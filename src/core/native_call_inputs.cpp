@@ -771,6 +771,7 @@ struct Budget {
     // Record exact target and depth pairs on the normal walk. Reuse
     // open results only on a retry of a still unresolved root.
     bool coalesce=false,repeated=false;
+    bool constant_test=false,use_constants=false;
     unsigned probes=0;
     std::array<std::uint64_t,target_limit> unresolved{};
     void remember(U32 target,const InputProbe &result,unsigned independent_level=0) {
@@ -1016,7 +1017,66 @@ struct Probe {
         unsigned preserved=0;
         bool operator==(const AbiState &) const=default;
     };
+    // Keep small Boolean facts separate from the local zero-bit scan.
+    // An assigned low byte can govern a later block or survive a call.
+    // A zero low byte alone never proves a wider register zero.
+    struct BranchFacts {
+        std::uint16_t zero=0,nonzero=0,whole=0;
+        void retain(unsigned mask) {
+            zero&=mask;
+            nonzero&=mask;
+            whole&=mask;
+        }
+        unsigned lost(BranchFacts next) const {
+            return (zero&~next.zero)|(nonzero&~next.nonzero)|(whole&~next.whole);
+        }
+        static unsigned low(Reg r) {
+            const auto n=gpr_number(r);
+            return n<0 || (r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH) ? 0u : 1u<<n;
+        }
+        void assign(unsigned id,const Ins &ins,const Operand *ops,bool clear) {
+            const auto bit=1u<<id;
+            const auto prior=*this;
+            retain(~bit);
+            if (!low(ops[0].reg.value) || (ops[0].actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return;
+            const bool full=ops[0].size>=32;
+            if (clear) {
+                zero|=bit;
+                if (full) whole|=bit;
+                return;
+            }
+            if (ins.operand_count_visible!=2 ||
+                (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX)) return;
+            if (ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                if (ops[1].imm.value.u&255) nonzero|=bit;
+                else {
+                    zero|=bit;
+                    if (full && !ops[1].imm.value.u) whole|=bit;
+                }
+            } else if (ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                const auto src=low(ops[1].reg.value);
+                if (prior.nonzero&src) nonzero|=bit;
+                if (prior.zero&src) {
+                    zero|=bit;
+                    if (full && ((prior.whole&src) || ops[1].size==8)) whole|=bit;
+                }
+            }
+        }
+        std::optional<bool> equal(const Ins &ins,const Operand *ops) const {
+            if (ins.operand_count_visible!=2 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
+            const auto r=ops[0].reg.value;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_TEST) {
+                if (ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[1].reg.value!=r) return {};
+            } else if (ins.mnemonic!=ZYDIS_MNEMONIC_CMP || ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+                ops[1].imm.value.u) return {};
+            const auto bit=low(r);
+            if (nonzero&bit) return false;
+            if ((ops[0].size==8 ? zero : whole)&bit) return true;
+            return {};
+        }
+    };
     struct State : AbiState {
+        BranchFacts facts;
         std::array<Value,16> values{};
         unsigned flags=ZYDIS_CPUFLAG_DF;
         unsigned narrow_values=0;
@@ -1386,6 +1446,10 @@ struct Probe {
         // Keep register identity exact on the first pass. Retry joins
         // can retain one real state covering the other's pending uses.
         if (!refine && (old.narrow_values!=s.narrow_values || old.flags!=s.flags)) return false;
+        // Before visiting a join keep only common facts. A processed
+        // state can cover a later edge only if its assumptions still hold.
+        const auto lost=old.facts.lost(s.facts);
+        if (budget.use_constants && lost && i<next_path && (lost&~killed_before_read(s.off))) return false;
         const bool can_cover=refine && !layout && !unix_abi;
         const bool witness=(needs_narrow(old,s) && (s.narrow_values&~old.narrow_values)) ||
                            (s.field_result&~old.field_result);
@@ -1397,7 +1461,9 @@ struct Probe {
                 if (i<next_path || !covered_state(s,old)) return false;
                 const auto outgoing=old.outgoing&s.outgoing;
                 const auto flags=old.flags&s.flags;
+                const auto weaker=s.facts.lost(old.facts);
                 old=s;
+                old.facts.retain(~weaker);
                 old.outgoing=outgoing;
                 old.flags=flags;
                 return true;
@@ -1413,6 +1479,7 @@ struct Probe {
             merged_outgoing|=weaker;
             return true;
         }
+        old.facts.retain(~lost);
         old.outgoing&=s.outgoing;
         old.flags&=s.flags;
         return true;
@@ -2030,6 +2097,7 @@ struct Probe {
         s.stack[7]=end;
         s.stack[1]=no_stack;
         s.values[1]=s.values[7]={};
+        s.facts.retain(~((1u<<1)|(1u<<7)));
         s.aliases[1]=s.aliases[7]=s.call_results[1]=s.call_results[7]=0;
         constexpr unsigned changed=(1u<<1)|(1u<<7);
         s.preserved&=~changed;
@@ -2247,6 +2315,7 @@ struct Probe {
             if (ins.operand_width!=64 || s.stack[5]==no_stack || s.stack[5]>-8) return false;
             s.outgoing=0;
             s.stack[4]=s.stack[5]+8;
+            s.facts.retain(~((1u<<4)|(1u<<5)));
             zeros.registers[4]=zeros.registers[5]=0;
             s.stack[5]=no_stack;
             s.values[5]={};
@@ -2543,6 +2612,10 @@ struct Probe {
                 }
             }
             if (id>=0) {
+                if (!depth && !unix_abi) {
+                    if (!i && id!=4) s.facts.assign(id,ins,ops,clear);
+                    else s.facts.retain(~(1u<<id));
+                }
                 s.copies&=~(1u<<id);
                 s.preserved&=~(1u<<id);
                 untouched&=~(1u<<id);
@@ -3117,6 +3190,12 @@ struct Probe {
                 const auto a=stack_base(s,ops[0].reg.value),b=stack_base(s,ops[1].reg.value);
                 if (a!=no_stack && b!=no_stack) frame_equal=a==b;
             }
+            if (!depth && !unix_abi && !frame_equal &&
+                (ins.mnemonic==ZYDIS_MNEMONIC_TEST || ins.mnemonic==ZYDIS_MNEMONIC_CMP)) {
+                const auto constant=s.facts.equal(ins,ops);
+                if (budget.use_constants) frame_equal=constant;
+                else budget.constant_test|=constant.has_value();
+            }
             if (ins.mnemonic!=ZYDIS_MNEMONIC_NOP) call_end=0;
             if (category==ZYDIS_CATEGORY_RET || category==ZYDIS_CATEGORY_COND_BR ||
                 category==ZYDIS_CATEGORY_UNCOND_BR || category==ZYDIS_CATEGORY_CALL)
@@ -3225,6 +3304,7 @@ struct Probe {
                 Continuation next;
                 if (!transfer(s,ins,ops,tail,&next)) return false;
                 if (tail || next.stop) return true;
+                s.facts.retain(nonvolatile);
                 call_end=s.off;
                 fixed_import=next.fixed_import;
                 zeros={};
@@ -4055,6 +4135,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         !probe.input_conflict && !probe.inconsistent_decode && !probe.return_storage) {
         Budget extra{budget.nested};
         extra.coalesce=budget.coalesce;
+        extra.use_constants=budget.use_constants;
         extra.active[0]=target;
         // The ordinary retry has its own bounded allowance. Only carry
         // independent same-depth summaries, never the result of a probe
@@ -4078,6 +4159,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         }
         if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
         const auto more=extended->run();
+        budget.constant_test|=extra.constant_test;
         budget.repeated|=extra.repeated;
         // A retry supersedes the original tentative layout even when
         // the ordinary summary must retain its earlier physical prefix.
@@ -4165,6 +4247,46 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     }
     return result;
 }
+
+// Removing an infeasible edge can close a partial input layout. Keep
+// the original observations unless the guarded walk proves at least
+// the same live prefix. A shorter register trial also needs matching
+// physical evidence from two distinct caller bodies.
+CallInputs check_constant_paths(const Image &image,U32 target,Budget &budget,
+                                const InputProbe &initial,CallInputs result) {
+    if (!budget.constant_test || budget.cycles || result.encoded || result.required || result.bounded_body ||
+        (result.resolved && !result.stack[0]) || (result.trial && !result.caller_trial) ||
+        result.count>4 || image.sysv_abi()) return result;
+    Budget retry{budget.nested};
+    retry.use_constants=true;
+    const auto guarded=inspect(image,target,retry,0);
+    const auto &more=guarded.inputs;
+    const auto &trial=more.trial;
+    if (retry.cycles || more.encoded || more.bounded_body || more.required ||
+        (!more.resolved && !more.caller_trial && (!trial || trial.required))) return result;
+    unsigned kept=result.count;
+    if (result.caller_trial) {
+        if (result.vectors || result.stack[0] || !more.caller_trial || !more.count ||
+            more.count>=kept || !trial || !trial.peers || trial.required || trial.vectors || trial.stack[0])
+            return result;
+        const auto peers=win64_call_peers(image,target,&trial);
+        if (!peers.supports(more.count) || !(peers.repeated&(1u<<more.count)) || peers.stack_seen) return result;
+        kept=more.count;
+    }
+    if ((result.vectors^(trial ? trial.vectors : more.vectors))&((1u<<kept)-1)) return result;
+    for (unsigned i=0;i<kept;++i)
+        if (result.bits[i] && (trial ? trial.bits[i] : more.bits[i])!=result.bits[i]) return result;
+    if (result.resolved) {
+        // A shorter stack prefix requires a closed walk. Reject even
+        // a conditional alternative, or a change of scalar width.
+        if (!more.resolved || more.corroborate || trial || more.unresolved ||
+            more.count!=result.count || !more.stack[0]) return result;
+        for (unsigned i=0;i<more.stack.size();++i)
+            if (more.stack[i] && more.stack[i]!=result.stack[i]) return result;
+    } else if (initial.stack_bytes&~guarded.stack_bytes) return result;
+    return more;
+}
+
 } // namespace
 
 bool preserved_probe_call(const Image &image,U32 ip,U32 target,unsigned length) {
@@ -4306,12 +4428,14 @@ CallInputs call_inputs(const Image &image,U32 target) {
         else if (retry.cycles || more.trial!=result.trial || (initial.stack_bytes&~candidate.stack_bytes))
             result.trial={};
     }
+    if (budget.constant_test) result=check_constant_paths(image,target,budget,initial,result);
     if (forward && !result.stack[0] && !result.trial.stack[0] && !result.encoded) {
         // One additional root proof only. Do not follow a chain here
         // or turn a caller-specific trial into a complete summary.
         Budget check{&cache.nested};
         const auto dest=inspect(image,forward,check,0);
-        const auto &inputs=dest.inputs;
+        const auto inputs=check.constant_test ? check_constant_paths(image,forward,check,dest,dest.inputs) :
+                                                dest.inputs;
         if (dest.stack_bytes && !check.cycles) {
             if (inputs.stack[0] && inputs.resolved && !inputs.encoded && !inputs.required &&
                 !inputs.unresolved && !inputs.bounded_body && !inputs.trial && !inputs.alternatives)

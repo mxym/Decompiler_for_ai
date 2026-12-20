@@ -2232,6 +2232,65 @@ def check_stack_probe(exe, path):
         assert ("entry rcx" in text(source)) == valid, (valid, source)
 
 
+def check_constant_guards(exe, path):
+    # A branch chosen by a preserved register can guard the only read
+    # of a further input. Check both outcomes and a conflicting join.
+    def inspect(assign, test, jump="74", helper="", after=""):
+        prologue = bytes.fromhex("57 4883ec20 8b442450 0301 03c2 4401c0 4401c8 " + assign)
+        call = direct(0xe8, 0x1000 + len(prologue), 0x1050) if helper else b""
+        done = bytes.fromhex("4883c420 5f c3")
+        guard = bytes.fromhex(after + " eb01 90 " + test + " " + jump + "06")
+        target = prologue + call + guard + done + bytes.fromhex("8b442458") + done
+        parts = [target.ljust(80, b"\xcc")]
+        if helper:
+            parts.append(bytes.fromhex(helper))
+        setup = "c7442420 07000000 4889d9 ba04000000 41b803000000 41b902000000"
+        return pe_call(exe, path, parts, setup, slots=(0x1000, 0x1060 if helper else 0x1050), frame=0x38)
+
+    for put, use, jump, helper, more in (
+            ("40b701", "4084ff", "74", "", ""),
+            ("40b701", "4080ff00", "74", "31c0 c3", ""),
+            ("bf00000000", "85ff", "75", "", ""),
+            ("40b7ff", "84c0", "74", "", "4088f8"),
+            ("85d2 7405 40b701 eb03 40b702", "4084ff", "74", "", "")):
+        result = inspect(put, use, jump, helper, more)
+        assert "sub_1000(" in result and "mem32[rsp+32]" in result, (put, result)
+    for put, use, jump, helper, more in (
+            ("40b700", "4084ff", "74", "", ""),
+            ("40b701", "4084ff", "75", "", ""),
+            ("40b701", "4084ff", "74", "", "408a39"),
+            ("40b701", "4084ff", "74", "", "0f45f9"),
+            ("bf00010000 40b700", "85ff", "75", "", ""),
+            ("b801000000", "84e4", "74", "", ""),
+            ("41b201", "4584d2", "74", "4531d2 c3", ""),
+            ("85d2 7405 40b701 eb03 40b700", "4084ff", "74", "", ""),
+            ("85d2 7405 40b700 eb03 40b701", "4084ff", "74", "", "")):
+        result = inspect(put, use, jump, helper, more)
+        assert "sub_1000(" not in result, (put, result)
+
+
+def check_trial_shrink(exe, path):
+    # An opaque call can keep the final register open. A conditional
+    # R8 use in a disjoint block is infeasible only on the zero path.
+    def read(flag, calls):
+        pre = "4883ec28 8b01 0302 85c0 750c "
+        cold = flag + " 85c0 7403 410300 eb09 4531c0 ff1570010000 "
+        target = bytes.fromhex(pre + cold + "31c0 4883c428 c3")
+        parts = [target]
+        for k in calls:
+            pc = program(parts + [b"\xc3"])[1][-1]
+            front = bytes.fromhex("4883ec28 4889d9 4889fa " + ("4989f0" if k == 3 else ""))
+            parts.append(front + direct(0xe8, pc + len(front), 0x1000) + bytes.fromhex("4883c428 c3"))
+        data, offsets = program(parts)
+        struct.pack_into("<I", data, 0x98 + 16, offsets[1])
+        path.write_bytes(data)
+        return text(run(exe, path, [f"explain {offsets[1]:x}"])[0])
+    for k in ((2,), (2, 2), (2, 2, 3)):
+        for op in ("31c0 90", "8b01 90", "0fb6c2"):
+            row = read(op, k)
+            assert ("sub_1000(" in row) == (op == "31c0 90" and k == (2, 2)), (op, k, row)
+
+
 def check_joined_kills(exe, path):
     # The branch after the join chooses two different ways to kill EDX.
     # A partial/conditional overwrite, address, or implicit read on just
@@ -4019,6 +4078,8 @@ if __name__ == "__main__":
         check_stack_probe(exe, root / "stack-probe.dll")
         check_joined_inputs(exe, root / "joins.dll")
         check_long_joins(exe, root / "long-joins.dll")
+        check_constant_guards(exe, root / "constant-guards.dll")
+        check_trial_shrink(exe, root / "trial-shrink.dll")
         check_joined_kills(exe, root / "joined-kills.dll")
         check_result_origins(exe, root / "result-origins.dll")
         check_leaf_copies(exe, root / "leaf-copies.dll")
