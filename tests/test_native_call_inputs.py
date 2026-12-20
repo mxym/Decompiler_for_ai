@@ -926,6 +926,11 @@ def check_peer_setups(exe, path):
         prefix = (third if n == 3 else b"") + copy
         peer = (frame + extra + prefix, end, 1)
         outer = (frame + (bytes.fromhex("45 31 c9") if n == 3 else third) + prefix, end, 2)
+        # Loading a pointer through itself supplies a physical value
+        # without being an independent reset for the enclosing function.
+        via_pointer = (frame + bytes.fromhex("48 8b 51 10 4c 8b 43 20") +
+                       (bytes.fromhex("45 31 c9") if n == 3 else b"") +
+                       bytes.fromhex("48 8b 09"), end, 2)
         skip = bytes.fromhex("85 c0 74") + bytes([len(extra)])
         expected = "sub_1010(rcx,rdx,r8" + (",r9)" if n == 3 else ")")
         for i, others in enumerate((
@@ -938,6 +943,8 @@ def check_peer_setups(exe, path):
             first, *_, repeat = run(exe, path, queries+queries[:1])
             assert first == repeat, (first, repeat)
             assert (expected in text(first)) == (i == 0), (n, i, first)
+        queries = image(leaf, [(before, after, 1), peer, via_pointer])
+        assert expected in text(run(exe, path, queries[:1])[0])
 
     # A branch-only block can assemble a buffer and pass its address.
     # It needs an independent, complete reset. Keep stack parameters,
@@ -1050,8 +1057,8 @@ def check_peer_setups(exe, path):
         view = text(run(exe, path, queries[:1])[0])
         assert ("sub_1010(" in view) == valid, (prefix, view)
 
-    # Only the first argument may be inherited at an aligned first
-    # call. Verify its full save, the prologue and the other positions.
+    # A forwarded receiver still needs a full save and an aligned
+    # frame. Here the second position is supplied locally.
     two = bytes.fromhex("48 83 ec 28 8b 01 85 d2 74 06 ff 15 20000000 48 83 c4 28 c3")
     pre = bytes.fromhex("53 48 83 ec 20")
     post = bytes.fromhex("48 83 c4 20 5b c3")
@@ -1064,6 +1071,30 @@ def check_peer_setups(exe, path):
         queries = image(two, [(pre + bytes.fromhex(save) + second, post, 1), peer])
         view = text(run(exe, path, queries[:1])[0])
         assert ("sub_1010(rcx,edx=7)" in view) == valid, (save, view)
+
+    # Two entry values may be saved independently. Neither a low-half
+    # save nor a reused destination proves both values were saved.
+    pair = bytes.fromhex("48 83 ec 28 8b 01 03 02 85 c0 74 06 ff 15 20000000 48 83 c4 28 c3")
+    both = arg + bytes.fromhex("48 89 f2")
+    post2 = bytes.fromhex("48 83 c4 28 5b 5e c3")
+    for save, valid in (("48 89 cb 48 89 d6", True), ("48 89 cb 89 d6", False),
+                        ("48 89 cb 48 89 d3", False), ("48 89 cb 48 89 d6 48 89 c6", False)):
+        prefix = bytes.fromhex("56 53 48 83 ec 28 " + save)
+        queries = image(pair, [(prefix, post2, 1), (frame + reset + both, end, 1)])
+        view = text(run(exe, path, queries[:1])[0])
+        assert ("sub_1010(rcx,rdx)" in view) == valid, (save, view)
+
+    # A call to this wrapper can establish its own reset. Reject
+    # additional positions on either side and self-dependent setters.
+    receiver = bytes.fromhex("48 89 cb")
+    for group, peer, valid in ((reset + arg, arg, True), (arg, arg, False),
+                               (reset + both, arg, False), (reset + arg, both, False),
+                               (reset + bytes.fromhex("48 89 c9"), arg, False),
+                               (reset + bytes.fromhex("48 8d 09"), arg, False),
+                               (arg, reset + arg, True)):
+        queries = image(leaf, [(pre + receiver, post, 1), (frame + peer, end, 1), (frame + group, end, 2)])
+        first, *_, repeat = run(exe, path, queries + queries[:1])
+        assert first == repeat and ("sub_1010(rcx)" in text(first)) == valid, (group, peer, first)
 
 
 def check_peer_entries(exe, path):
@@ -1100,6 +1131,27 @@ def check_peer_entries(exe, path):
         data[0x260:0x260+len(block)] = block
         struct.pack_into("<4i", data, 0x400, *(x-0x2000 for x in (0x1048, 0x1050, edge, 0x1060)))
         check(data, 0x4e0, valid)
+
+    # A reset before the dispatch can also reach the call through a
+    # complete switch. A second case can share a setter or bypass it.
+    reset = bytes.fromhex("ff 15 10000000")
+    for edge, before, valid in ((0x1058, reset, True), (0x1060, reset, True), (0x1063, reset, False),
+                                (0x1058, b"", False), (0x1058, reset + bytes.fromhex("48 89 f2"), False)):
+        front = frame + before + bytes.fromhex("83 f8 03 77")
+        front += bytes([0x40 - len(front) - 1]) + bytes.fromhex("89 c0 4c 8d 15")
+        front += struct.pack("<i", 0x2000 - 0x1000 - len(front) - 4)
+        data = fixture(front + bytes.fromhex("49 63 04 82 4c 01 d0 ff e0"))
+        for off in (0x40, 0x48, 0x50, 0x58):
+            data[0x200+off:0x200+off+len(end)] = end
+        action = bytes.fromhex("48 89 d9") + direct(0xe8, 0x1063, 0x1080) + end
+        data[0x260:0x260+len(action)] = action
+        data[0x280:0x280+len(leaf)] = leaf
+        struct.pack_into("<I", data, 0x98+140, 24)
+        struct.pack_into("<3I", data, 0x4ec, 0x1080, 0x1080+len(leaf), 0)
+        struct.pack_into("<4i", data, 0x400, *(x-0x2000 for x in (0x1048, 0x1050, edge, 0x1060)))
+        path.write_bytes(data)
+        view = text(run(exe, path, ["explain entry 128"])[0])
+        assert ("sub_1080(rbx)" in view) == valid, (edge, before, view)
 
     # A cleanup outside the argument group does not spoil the reset.
     # A partial protected call, or an exceptional entry after the reset,

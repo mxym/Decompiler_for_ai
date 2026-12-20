@@ -179,7 +179,7 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers
     if (it==code.ops.end() || it->ip!=pc || it->length!=5 || it->flow!=Flow::Call ||
         it->target!=target || code.transfer(pc)) return;
     unsigned written=0,wide=0,read=0;
-    bool reset=false,conditional=false;
+    bool reset=false,conditional=false,dependent=false;
     auto start=pc,first_write=pc;
     auto group=it;
     // A scratch move or comparison may separate a call from the next
@@ -229,6 +229,10 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers
         if ((read|written)&bit) return;
         if (src.type==ZYDIS_OPERAND_TYPE_MEMORY) read|=slot(src.mem.base)|slot(src.mem.index);
         else if (!clear && src.type==ZYDIS_OPERAND_TYPE_REGISTER) read|=slot(src.reg.value);
+        // MOV RCX,[RCX] supplies a new pointer but inherits its
+        // address. Record the physical slots without crediting an
+        // independent reset to this group.
+        dependent|=(read&bit)!=0;
         written|=bit;
         if (dst.size==64) wide|=bit;
         first_write=start=op.ip;
@@ -243,9 +247,10 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers
     }
     const auto count=std::bit_width(written);
     out.counts|=1u<<count;
+    if (wide&(1u<<(count-1))) out.wide|=1u<<count;
+    if (dependent) return;
     if (reset) (conditional ? guarded : out.fresh)|=1u<<count;
     else if (ordinary && !(guarded&(1u<<count)) && prior_reset(image,code,group,pc)) guarded|=1u<<count;
-    if (wide&(1u<<(count-1))) out.wide|=1u<<count;
 }
 
 // Sample a bounded neighborhood only for ambiguous outer calls. Raw E8

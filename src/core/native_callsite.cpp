@@ -1298,6 +1298,7 @@ class CallDefinitions {
     unsigned total=1024,remaining=0,call_checks=16;
     unsigned join_work=128;
     unsigned peer_work=256;
+    std::optional<CallPeers> entry_peers;
     std::vector<std::pair<U32,unsigned>> leaf_masks;
 
     void index_edges() {
@@ -1749,7 +1750,7 @@ public:
     // splits the setup, require a complete setup on *each* incoming path.
     // Never union positions from two different paths.
     bool fresh_setup(Iter call,const CallInputs &layout,U32 target,unsigned &lookups,
-                     std::optional<bool> &peer_support,std::span<const U32> roots,bool local_only) {
+                     std::optional<CallPeers> &peer_support,std::span<const U32> roots,bool local_only) {
         if (image.sysv_abi() || code.inferred || !layout.count ||
             layout.count>std::size(win)) return false;
         // An unseen entry could skip the proposed reset. The simple
@@ -1761,21 +1762,33 @@ public:
             return false;
         if (code.windowed ? !trial : !code.bound || code.resume_rva || code.ops.begin()->first!=entry)
             return false;
-        const auto confirmed=[&] {
+        const auto confirmed=[&](bool require_reset=true) {
             // An open caller can only use its own complete setup after
             // a real reset, never an assignment group from a peer.
             if (local_only) return false;
             if (!peer_support) {
                 if (!lookups) return false;
                 --lookups;
-                const auto peers=win64_call_peers(image,target);
-                peer_support=peers.supports(layout.count) && (peers.fresh&(1u<<layout.count));
+                peer_support=win64_call_peers(image,target);
             }
-            return *peer_support;
+            return peer_support->supports(layout.count) &&
+                   (!require_reset || (peer_support->fresh&(1u<<layout.count)));
+        };
+        const auto caller_reset=[&](unsigned inherited) {
+            // A direct call to the current function can supply the
+            // independent reset before its first outgoing call. Check
+            // both targets for incompatible or longer preparations.
+            if (!trial || !layout.unresolved || entry==target || code.windowed || code.fragment ||
+                code.overlap || !roots.empty() || !confirmed(false)) return false;
+            if (!entry_peers) entry_peers=win64_call_peers(image,entry);
+            if (!entry_peers->fresh) return false;
+            const auto n=std::bit_width(entry_peers->fresh)-1;
+            return n<=layout.count && !(inherited>>n) && entry_peers->supports(n);
         };
         unsigned work=56;
         const auto scan=[&](auto &self,Iter at,Setup writes,unsigned left,bool joined) -> bool {
-            unsigned saved_first=0;
+            std::array<unsigned,4> saved{};
+            unsigned modified_saves=0;
             while (left-- && work) {
                 --work;
                 const auto &current=at->second;
@@ -1802,11 +1815,24 @@ public:
                         // A compiler can place an arm after the shared
                         // call. Require every path, including that arm,
                         // to reach its own assignment and returning call.
-                        if (from==code.ops.end() || from==at ||
-                            from->second.direct!=at->first || !from->second.ins.raw.imm[0].is_relative ||
-                            (from->second.ins.mnemonic!=ZYDIS_MNEMONIC_JMP &&
-                             !setup_step(from->second,layout,true,writes)) ||
-                            !self(self,from,writes,left,true)) return false;
+                        if (from==code.ops.end() || from==at) return false;
+                        const auto &source=from->second;
+                        if (source.direct) {
+                            if (*source.direct!=at->first || !source.ins.raw.imm[0].is_relative ||
+                                (source.ins.mnemonic!=ZYDIS_MNEMONIC_JMP &&
+                                 !setup_step(source,layout,true,writes))) return false;
+                        } else {
+                            // index_edges includes the multiplicity of
+                            // each case. An ordinary indirect JMP reads
+                            // its destination without assigning a slot.
+                            if (!code.switch_edges_closed || source.ins.mnemonic!=ZYDIS_MNEMONIC_JMP ||
+                                source.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+                            const auto table=code.switches.find(edge->from);
+                            if (table==code.switches.end() || table->second.possible() ||
+                                table->second.prefix || table->second.roots_only ||
+                                !table->second.other_local.empty()) return false;
+                        }
+                        if (!self(self,from,writes,left,true)) return false;
                         count+=edge->count;
                     }
                     if (count!=current.incoming) return false;
@@ -1831,25 +1857,38 @@ public:
                 // A first call has no local reset. A separately verified
                 // reset can corroborate an explicit, straight-line setup
                 // beginning at a private, aligned Win64 allocation.
-                if (trial && !local_only && roots.empty() && !joined && !code.windowed &&
+                if (trial && !local_only && roots.empty() && !code.windowed &&
                     ins.mnemonic==ZYDIS_MNEMONIC_SUB && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     op.ops[0].reg.value==ZYDIS_REGISTER_RSP) {
                     const auto pushed=private_frame(at);
                     if (!pushed) return false;
-                    // A saved, unchanged incoming RCX can be forwarded to
-                    // the first call. Require explicit assignments to every
-                    // other input and a separate reset at another site.
-                    if (!writes.complete(layout.count) &&
-                        (layout.count<2 || layout.bits[0]!=64 || writes.high || !(*pushed&saved_first) ||
-                         (writes.modified&bit(ZYDIS_REGISTER_RCX)) ||
-                         writes.supplied!=(1u<<layout.count)-2)) return false;
-                    return confirmed();
+                    const auto inherited=((1u<<layout.count)-1)&~writes.supplied;
+                    // Only private saves with a matching reload are
+                    // allowed to look like additional stack positions.
+                    if (writes.high && (inherited || !writes.complete(layout.count)) &&
+                        (!layout.closed_stack || !restored(call,writes.spills))) return false;
+                    if (joined) return !inherited && !writes.high && caller_reset(0);
+                    for (unsigned i=0;i<layout.count;++i) {
+                        if (!(inherited&(1u<<i))) continue;
+                        if ((writes.modified&bit(win[i])) || !(saved[i]&*pushed)) return false;
+                    }
+                    if (confirmed()) return true;
+                    return !writes.high && caller_reset(inherited);
                 }
                 if (!setup_step(op,layout,trial,writes)) return false;
                 if (trial && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
-                    op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64 &&
-                    op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==ZYDIS_REGISTER_RCX)
-                    saved_first|=bit(op.ops[0].reg.value);
+                    op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size>=32 &&
+                    win64_nonvolatile_gpr(full(op.ops[0].reg.value)) &&
+                    !(modified_saves&bit(op.ops[0].reg.value))) {
+                    for (unsigned i=0;i<layout.count;++i)
+                        if (full(op.ops[1].reg.value)==win[i] && op.ops[1].size>=layout.bits[i])
+                            saved[i]|=bit(op.ops[0].reg.value);
+                }
+                for (unsigned i=0;i<ins.operand_count_visible;++i)
+                    if (op.ops[i].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                        (op.ops[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
+                        modified_saves|=bit(op.ops[i].reg.value);
             }
             return false;
         };
@@ -2301,7 +2340,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
     const bool pdb=image.pdb && image.pdb->available();
     struct Layout {
         CallInputs input;
-        std::optional<bool> peer_support;
+        std::optional<CallPeers> peer_support;
         std::optional<bool> fixed_bank;
     };
     std::map<U32,Layout> layouts;
