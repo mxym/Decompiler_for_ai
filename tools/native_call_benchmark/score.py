@@ -125,6 +125,19 @@ def display_key(text):
     return " ".join(TOKEN.findall(without_comments(text)))
 
 
+def enough_occurrences(body, key, required):
+    # A separator can end one expression and begin the next one. Never
+    # reuse an actual token or match only a suffix of a function name.
+    needle = f" {key} "
+    start = 0
+    for _ in range(required):
+        pos = body.find(needle, start)
+        if pos < 0:
+            return False
+        start = pos + len(needle) - 1
+    return True
+
+
 def get_records(path):
     result = {}
     with path.open(encoding="utf-8") as source:
@@ -148,10 +161,11 @@ def index_record(record, tool):
 
     body = f" {display_key(text)} "
     count_candidates = Counter(display_key(invocation) for _, _, _, invocation in rendered if invocation)
+    verified = {key for key, count in count_candidates.items() if key and enough_occurrences(body, key, count)}
     for site, target, ir_arity, invocation in rendered:
         key = display_key(invocation)
         args = arguments(invocation)
-        if not key or args is None or body.count(f" {key} ") < count_candidates[key]:
+        if key not in verified or args is None:
             hidden[site].append((target, ir_arity))
             if target is not None:
                 diagnostics["unverified_display"] += 1

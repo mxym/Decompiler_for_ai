@@ -12,10 +12,23 @@ from measure_call_lookup import frame_queries, in_group, origin_literal
 from measure_call_values import (explicit_bits, extra_direct, extra_values, measure_extra,
                                  stack_origin, target_scores, values, vector_origin)
 
-from score import arguments, call_status, display_integer, display_key, score, visible_forms
+from score import arguments, call_status, display_integer, display_key, index_record, score, visible_forms
 
 
 class VisibleCallTests(unittest.TestCase):
+    def test_adjacent_identical_calls_have_distinct_sites(self):
+        op = "sub_400(rcx,7)"
+        sites = [0x20, 0x25, 0x2a]
+        claims = [(pc, 0x400, 2, op) for pc in sites]
+        for body, valid in (("\n".join([op] * 3), True),
+                            (op + "; " + op + "\n" + op, True),
+                            (op + "\n" + op, False),
+                            (op + "\n" + op + "\nx" + op, False),
+                            (op + "\n" + op + "\n/* " + op + " */", False)):
+            _, _, visible, hidden, _ = index_record(("ok", [], body, claims), "dfa")
+            self.assertEqual(list(visible), sites if valid else [], body)
+            self.assertEqual(list(hidden), [] if valid else sites, body)
+
     def test_stack_and_typed_operands(self):
         def arg(location, value):
             return SimpleNamespace(tag="DW_TAG_call_site_parameter", attributes={
