@@ -5,11 +5,31 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
 from export_dfa_calls import CallAnchors, get_function, named_export_forms, same_row, unique_export_targets
 from measure_call_lookup import in_group, origin_literal
+from measure_call_values import values
 
 from score import arguments, call_status, display_integer, display_key, score, visible_forms
 
 
 class VisibleCallTests(unittest.TestCase):
+    def test_focused_values(self):
+        site = dict(target=0x1000, params=[["integer", 8], ["integer", 4]],
+                    stratum="integer", consistent_registers=True)
+
+        def parse(text):
+            return values({"lines": [{"text": text}]}, 0x1010, site, {})
+
+        self.assertEqual(parse("sub_1000(rcx,edx=7)"), {1: ("expression", 7)})
+        self.assertEqual(parse("call +0x1000 [ecx=6] [prior edx=0@+0x100b]"),
+                         {0: ("physical", 6), 1: ("physical", 0)})
+        self.assertEqual(parse("if call(+0x1000,rdx=7).eax { [prior rcx=2@+0x1008]"),
+                         {0: ("physical", 2), 1: ("physical", 7)})
+        self.assertEqual(parse("call(+0x1000,rcx=rsi).eax /* in edx=1 */"), {1: ("physical", 1)})
+        for bad in ("call +0x1000 [rdx=rcx] [prior edx=7@+0x1008]", "call +0x1000 [dl=1]",
+                    "call +0x1000 /* edx=1 */", 'call +0x1000 [rcx=image+4 /* "[edx=7]" */]',
+                    "call +0x2000 [edx=1]", "call +0x1000 [edx=2] && call +0x1000 [edx=3]",
+                    "call +0x1000 [rdx=mem32[rcx]]", "sub_1000(edx=5,rcx=4)"):
+            self.assertEqual(parse(bad), {}, bad)
+
     def test_lookup_groups(self):
         for group in ("strict", "stack"):
             self.assertFalse(in_group(None, group))

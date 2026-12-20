@@ -2,6 +2,8 @@
 
 from argparse import ArgumentParser
 from collections import Counter
+from contextlib import contextmanager
+from functools import partial
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -65,6 +67,40 @@ def matches(answer, target, names):
     return hits
 
 
+@contextmanager
+def session(executable, binary, encoder):
+    with subprocess.Popen([executable, binary, "--session-compact", "--gpu=off"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        scope = None
+
+        def request(row, command):
+            nonlocal scope
+            packet = (command + "\n").encode()
+            start = perf_counter_ns()
+            proc.stdin.write(packet)
+            proc.stdin.flush()
+            reply = proc.stdout.readline()
+            row["ns"].append(perf_counter_ns() - start)
+            if not reply:
+                raise RuntimeError(f"Session ended on {binary} during {command}")
+            row["tokens"].append(sum(len(encoder.encode_ordinary(s.decode())) for s in (packet, reply)))
+            answer = json.loads(reply)
+            if "error" in answer:
+                row["errors"].append([command, answer["error"]])
+            if answer.get("scope_ref") == "prev":
+                if scope is None:
+                    raise ValueError("Missing previous scope")
+                answer["scope"] = scope
+            if "scope" in answer:
+                scope = answer["scope"]
+            return answer
+
+        yield request
+        proc.stdin.close()
+        if proc.wait(timeout=60):
+            raise RuntimeError(f"Session failed on {binary}")
+
+
 def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="strict"):
     data = json.loads(truth.read_bytes())
     if sha256(binary.read_bytes()).hexdigest() != data["binary_sha256"]:
@@ -74,26 +110,13 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="st
     # No caller or instruction address goes into discovery or selection.
     targets = sorted({s["target"] for s in sites.values() if in_group(s, group)})
     results = []
-    with subprocess.Popen([executable, binary, "--session-compact", "--gpu=off"],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+    with session(executable, binary, encoder) as request:
         for target in targets:
             row = dict(file=binary.name, target=target, rank=rank, slot=slot, tokens=[], ns=[], errors=[],
                        status="no_xref")
             results.append(row)
 
-            def ask(command):
-                request = (command + "\n").encode()
-                start = perf_counter_ns()
-                proc.stdin.write(request)
-                proc.stdin.flush()
-                reply = proc.stdout.readline()
-                row["ns"].append(perf_counter_ns() - start)
-                row["tokens"].append(sum(len(encoder.encode_ordinary(s.decode())) for s in (request, reply)))
-                answer = json.loads(reply)
-                if "error" in answer:
-                    row["errors"].append([command, answer["error"]])
-                return answer
-
+            ask = partial(request, row)
             refs = ask(f"xref call:rva:{target:x} {rank}")
             if not refs.get("lines"):
                 continue
@@ -136,9 +159,6 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="st
                                    and site["params"][slot - 1][0] == "integer")
                 if row["has_slot"]:
                     row["origin_literal"] = origin_literal(site, slot, sources, scope, row["truncated"])
-        proc.stdin.close()
-        if proc.wait(timeout=60):
-            raise RuntimeError(f"Session failed on {binary}")
     return results
 
 

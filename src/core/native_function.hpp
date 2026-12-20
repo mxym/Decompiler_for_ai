@@ -258,6 +258,7 @@ struct FunctionCode {
     bool inferred = false;
     bool fragment = false;
     bool windowed = false;
+    bool window_incoming = false;
     bool has_targets = false, back_edge = false;
     bool overlap = false;
     enum class Breakpoints : std::uint8_t { Unknown, Final, Rejoined };
@@ -280,8 +281,9 @@ struct FunctionCode {
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
                                                const ZydisDecodedOperand &src,bool straight_line=false,
                                                bool *unchanged_entry=nullptr);
-FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,std::uint32_t ip,
-    std::span<const ZydisRegister> slots,unsigned requested,unsigned &work);
+FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,
+    decltype(FunctionCode::ops)::const_iterator at,std::span<const ZydisRegister> slots,unsigned requested,
+    std::span<std::uint32_t> writes={});
 void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it);
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
                                     std::optional<std::uint32_t> direct);

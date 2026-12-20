@@ -73,6 +73,14 @@ Use `--rank 2 --slot 2` to ask about RDX at the second xref. Rank and slot are i
 
 Use `--group stack` to sample targets with more than four scalar parameters. The query sequence stays fixed. The `stack` summary scores selected hits with matching compiler records. The `stack_slot` subset requires an integer parameter at the requested position. Arity follows the source declaration. Validate actual stack values separately against the stores.
 
+### 已知常量的实际查询成本
+
+`python tools/native_call_benchmark/measure_call_values.py DFA --pair DLL TRUTH --out values.jsonl`
+
+按严格整数调用记录挑选编译器给出常量的位置。每个地址先取一行 `explain call:rva:PC 1`，同一调用的各个位置共用这一行。只有没有明确数值的位置才继续请求 `origin`。按参数位宽与编译记录核对，显示的错误值直接计错。把有序参数、物理寄存器、追加查询和无法判定分别计数。每个调用点的成本包含实际请求和原始回复，计时包含会话通信，不含启动和评分。已知地址的任务不包含 xref。
+
+For strict integer calls, sample operands with compiler-recorded constants. Read one focused row per address, then request `origin` only for positions without a definite value. Score ordered expressions, physical writes and follow-ups separately. Incorrect visible values count as wrong without a retry. Costs include the actual requests and wire replies. Timings include session communication and exclude startup and scoring. This task starts at a known call address.
+
 The query never uses the compiler's call-site address to select or retry a result. `verified` checks the E8 destination from the binary and a CALL at that PC in the assembly reply. `source_nonempty` counts origin replies with at least one line. It does not prove the final value. Arity, slot order and known register constants are scored only for selected hits with independent compiler records in the requested group. A repeated target on a page is ambiguous. This measures a reader's ability to attribute one answer from that reply, separately from the full-function benchmark.
 
 `strict_slot` further requires the requested integer position to exist. `origin_constants` separately compares a single literal move or self-zeroing instruction on a known predecessor path to a compiler-recorded constant at that position. Compare at parameter width, applying zero extension on 32-bit writes. Exclude unknown constants and report partial paths, multiple source rows and unsupported expressions as unresolved.

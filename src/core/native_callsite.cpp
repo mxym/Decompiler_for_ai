@@ -2205,7 +2205,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
     // follow it. Count failed attempts toward the overall work bound.
     unsigned other_budget=observed_site_limit*branch_preparation_budget;
     unsigned checks=96,literal_checks=96,metadata_checks=4,sites=observed_site_limit;
-    unsigned physical_literal_work=96;
+    const bool window_inputs=code.window_incoming && !image.sysv_abi() && !code.overlap;
     unsigned peer_checks=24;
     std::optional<bool> padded_extent,restored_exits;
     const auto verified_tail=[&] {
@@ -2258,8 +2258,9 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         auto saved=layouts.find(*op.direct);
         // Large switch bodies can have thousands of calls to one target.
         // Beyond the normal budget only reuse a layout already checked
-        // here. No more target probes or per-site value propagation.
-        if (!sites && (setup || saved==layouts.end() || !saved->second.input.caller_trial)) continue;
+        // here. A verified window can still report its direct writes.
+        if (!sites && ((setup && !window_inputs) || saved==layouts.end() ||
+            !saved->second.input.caller_trial)) continue;
         if (saved==layouts.end()) {
             if (layouts.size()>=48) continue;
             auto input=call_inputs(image,*op.direct);
@@ -2287,13 +2288,13 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // an unresolved jump or infer where it leads.
         if (input.caller_trial && !unwind && !restored_exits && code.partial=="unresolved indirect jump" &&
             code.ops.begin()->first==entry) restored_exits=restored_register_exits(image,code);
-        const bool fresh=(input.caller_trial || (input.resolved && input.count &&
+        const bool fresh=(sites || !setup) && (input.caller_trial || (input.resolved && input.count &&
             ((open_caller && input.count<args.size() && (input.encoded ||
                 (input.corroborate && !input.bounded_body && !input.required))) ||
              (input.encoded && (input.required&~site.prepared))))) &&
             definitions.fresh_setup(call,input,*op.direct,peer_checks,saved->second.peer_support,roots,
                                     local_gap || (input.caller_trial && restored_exits.value_or(false)));
-        if (!sites && !fresh) continue;
+        if (!sites && !fresh && !window_inputs) continue;
         if (fresh) site.prepared|=input.required;
         const auto missing=input.required&~site.prepared;
         const auto used=args.first(input.count);
@@ -2443,20 +2444,24 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // An incomplete caller still cannot supply values across edges.
         const bool straight_line=open_caller && (local_inputs || tail || (fresh && local_gap)) && !site.incomplete &&
             (code.local_branches_known() || verified_tail());
-        if (open_caller && !straight_line) candidates=0;
+        const bool window_literals=window_inputs && (site.incomplete || setup);
+        if (open_caller && !straight_line && !window_literals) candidates=0;
         // Sequenced writes retain their physical destination and order.
         // Their exact immediate still belongs in the argument it supplies.
         auto literals=site.sequence_setup && !site.incomplete ? literal_writes : FunctionCode::KnownCall::Literals{};
-        // Near a physically established input, one local scan for all
-        // positions is independent of earlier optional call expressions.
-        const auto nearby=!literal_checks && site.incomplete && candidates && !open_caller && physical_literal_work ?
-            nearby_call_literals(image,code,call->first,used,candidates,physical_literal_work) :
+        // Direct writes in a straight line require no predecessor search.
+        // A grouped setup can have a separate setter before its first
+        // row. Preserve that row. A literal never closes a partial layout.
+        const bool local_only=window_literals || !literal_checks;
+        const auto nearby=local_only && candidates && (window_literals || !open_caller) ?
+            nearby_call_literals(image,code,call,used,candidates) :
             FunctionCode::KnownCall::Literals{};
-        for (unsigned i=0;i<input.count && candidates && (literal_checks || nearby.mask);++i) {
+        if (!sites && !fresh && !nearby.mask) continue;
+        for (unsigned i=0;i<input.count && candidates && ((!local_only && literal_checks) || nearby.mask);++i) {
             const auto mask=1u<<i;
             if (!(candidates&mask)) continue;
             candidates&=~mask;
-            if (literal_checks) --literal_checks;
+            if (!local_only) --literal_checks;
             else if (!(nearby.mask&mask)) continue;
             ZydisDecodedOperand src{};
             src.type=ZYDIS_OPERAND_TYPE_REGISTER;
@@ -2844,6 +2849,44 @@ static std::string call_literal(const FunctionCode::KnownCall &site,unsigned ind
     if (!site.literals || !(site.literals->mask&(1u<<index))) return {};
     const auto value=site.literals->values[index];
     return value<1000 ? std::to_string(value) : "0x"+hex_rva(value);
+}
+
+// A one-line request can omit a separate XOR whose flags must survive,
+// or a setter before a stack spill. Keep those instructions in the body.
+// Label the physical write separately from proven arguments.
+std::string focused_call_literals(const Image &image,const FunctionCode &code,U32 call,
+                                 std::span<const BodyRow *const> earlier) {
+    if (earlier.empty() || image.sysv_abi() || image.is_elf() || image.project || code.inferred ||
+        code.automatic_types || code.windowed || !code.bound || !code.partial.empty()) return {};
+    const auto at=code.ops.find(call);
+    if (at==code.ops.end() || !at->second.direct || at->second.linked() ||
+        at->second.ins.length!=5 || *at->second.direct==call+5) return {};
+    unsigned wanted=15;
+    if (const auto found=code.known_calls.find(call);found!=code.known_calls.end()) {
+        const auto &site=found->second;
+        if (!site.observed || !site.incomplete) return {};
+        wanted&=~(site.inputs|site.prepared|site.vectors);
+        if (!wanted) return {};
+    }
+    std::array<U32,4> writes{};
+    const auto literals=nearby_call_literals(image,code,at,slots(image),wanted,writes);
+    std::string out;
+    for (unsigned i=0;i<writes.size();++i) {
+        if (!(literals.mask&(1u<<i))) continue;
+        const auto &op=code.ops.find(writes[i])->second;
+        const auto row=std::ranges::find_if(earlier,[&](const auto r) {
+            return r->rva==writes[i] && r->op==&op && !op.names && !r->has_action() &&
+                r->count==1 && r->compact_count==1 && (r->kind==BodyRowKind::Statement ||
+                r->kind==BodyRowKind::ShortAssembly || r->kind==BodyRowKind::Assembly);
+        });
+        if (row==earlier.end()) continue;
+        out+=out.empty() ? " [prior " : ",";
+        out+=ZydisRegisterGetString(op.ops[0].reg.value);
+        const auto n=literals.values[i];
+        out+="="+(n<1000 ? std::to_string(n) : "0x"+hex_rva(n))+"@+0x"+hex_rva(writes[i]);
+    }
+    if (!out.empty()) out+="]";
+    return out;
 }
 
 std::string focused_call_copies(const Image &image,const FunctionCode &code,U32 call,

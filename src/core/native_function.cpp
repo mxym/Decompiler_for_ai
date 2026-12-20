@@ -5704,6 +5704,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     // fragment that would discard the caller's argument preparation.
     std::size_t focused_row=size;
     std::string prior_call_copies;
+    std::string prior_literals;
     if (format.call_site!=UINT32_MAX && !first && limit && (end<size || format.require_call)) {
         const auto at=direct_call_row(image,code,body,format);
         if (!at && format.require_call) return no_call_page();
@@ -5717,11 +5718,15 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             answer.outline_rows=0;
             answer.preview_body_rows.reset();
             answer.selected_page_skip=static_cast<std::uint32_t>(first);
-            if (!row_at(focused_row).has_action() && row_at(focused_row).region==RegionForm::None) {
+            if (!row_at(focused_row).has_action()) {
                 std::array<const BodyRow *,8> earlier;
                 const auto n=std::min(first,earlier.size());
                 for (std::size_t k=0;k<n;++k) earlier[k]=&row_at(first-n+k);
-                prior_call_copies=focused_call_copies(image,code,format.call_site,std::span(earlier).first(n));
+                const auto prior=std::span(earlier).first(n);
+                if (row_at(focused_row).region==RegionForm::None)
+                    prior_call_copies=focused_call_copies(image,code,format.call_site,prior);
+                if (format.require_call && limit==1 && !image.sysv_abi())
+                    prior_literals=focused_call_literals(image,code,format.call_site,prior);
             }
         }
     }
@@ -5807,6 +5812,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 line.text.append(" /* ").append(image.literal(*at)).append(" */");
         if (i==focused_row && !prior_call_copies.empty() && text.starts_with("call ") && text.find('\n')==text.npos)
             line.text+=prior_call_copies;
+        if (i==focused_row && !prior_literals.empty() && text.find('\n')==text.npos)
+            line.text+=prior_literals;
         if (single) {
             const auto raw=[](const BodyRow &r){return r.kind==BodyRowKind::Assembly || r.short_assembly();};
             describe(line.text,raw(row) || (row.has_action() && raw(body.compact_at(row.inline_action-1))));
@@ -6104,6 +6111,8 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
             link_targets(code);
             // A branch in another window can enter the middle of a local
             // expression. Preserve its landing label and prohibit folding it.
+            code.window_incoming=code.windowed && partial.empty() && !incoming.empty() &&
+                incoming.size()==labels.size();
             if (!incoming.empty())
                 for (auto it=std::lower_bound(labels.begin(),labels.end(),part.front().ip);it!=labels.end() && *it<=end;++it)
                     if (auto op=code.ops.find(*it);op!=code.ops.end())

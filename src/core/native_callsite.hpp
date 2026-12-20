@@ -24,6 +24,8 @@ using RenderUpdate=std::string(*)(const Image &,const FunctionCode &,const BodyR
 // page of a focused direct-call explanation. No new analysis pass.
 std::string focused_call_copies(const Image &,const FunctionCode &,std::uint32_t,
                                std::span<const BodyRow *const>);
+std::string focused_call_literals(const Image &,const FunctionCode &,std::uint32_t,
+                                 std::span<const BodyRow *const>);
 struct CallArgumentValues {
     std::array<std::string,6> values;
     unsigned remove_rows=0;

@@ -955,6 +955,70 @@ def check_peer_entries(exe, path):
         check(data, 0x400, valid)
 
 
+def check_focused_literals(exe, path):
+    def view(between="", prefix="31 d2", end="b9 04000000", skip=False):
+        leaf = bytes.fromhex("ff 25 50000000")
+        setup = bytes.fromhex(prefix + " " + between + " " + end)
+        caller = bytes.fromhex("48 83 ec 38")
+        if skip:
+            caller += bytes.fromhex("85 db 74 02")
+        caller += setup
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("48 83 c4 38 c3")
+        data, _ = program([leaf, caller])
+        struct.pack_into("<I", data, 0x98+16, 0x1010)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        views = ["explain entry", ask, "next", "explain entry", ask]
+        whole, row, resume, after, again = run(exe, path, views, mode="--session-compact")
+        assert text(whole) == text(after) and text(row) == text(again)
+        assert "[prior " not in text(whole) + text(resume)
+        return text(row), text(whole)
+
+    row, whole = view()
+    assert row == "call +0x1000 [ecx=4] [prior edx=0@+0x1014]", row
+    assert "xor edx, edx" in whole
+    row, _ = view("48 89 d9 89 74 24 30", "45 31 c0", "")
+    assert row == "call +0x1000 [prior r8d=0@+0x1014]", row
+    for between in ("b2 02", "0f 44 d0", "8b 02", "ff d3", "48 89 54 24 30"):
+        assert "[prior " not in view(between)[0]
+    assert "[prior " not in view(skip=True)[0]
+
+
+def check_window_literals(exe, path):
+    # A branch in another window can bypass a local setter. Opening
+    # the call first must agree with revisiting it after the entry.
+    def view(bypass=False, between="89 7c 24 30", late=False):
+        leaf = bytes.fromhex("48 83 ec 28 8b 01 03 02 44 01 c0 74 06 ff 15 20000000 48 83 c4 28 c3")
+        base = 0x1020
+        caller = bytearray.fromhex("48 83 ec 38 85 db")
+        branch = base + len(caller)
+        caller += b'\x00' * 6
+        caller += b'\x90' * 4300
+        if late:
+            for i in range(300):
+                caller += bytes.fromhex("41 b8 08000000 89 7c 24 30")
+                caller += direct(0xe8, base+len(caller), 0x1000)
+        start = base + len(caller)
+        caller += bytes.fromhex("41 b8 27000000 " + between)
+        pc = base + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("48 83 c4 38 c3")
+        caller[branch-base:branch-base+6] = b"\x0f\x84" + struct.pack("<i", (start+6 if bypass else start)-branch-6)
+        data, _ = program([leaf, caller])
+        struct.pack_into("<I", data, 0x98+16, base)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        row, _, repeat = run(exe, path, [ask, "explain entry", ask], mode="--session-compact")
+        assert text(row) == text(repeat)
+        return text(row)
+
+    for late in (False, True):
+        assert view(late=late) == "call +0x1000 [in r8d=39]"
+        assert "r8d=39" not in view(True, late=late)
+    for op in ("41 b0 04", "45 0f 44 c1", "ff d3", "45 87 c1"):
+        assert "r8d=39" not in view(between=op)
+
+
 def check_repeated_call_window(exe, path):
     # Each arm passes a three-byte local buffer. A shared continuation
     # outside the last rendering window either kills R8 or reads it on
@@ -2386,6 +2450,8 @@ if __name__ == "__main__":
         check_peer_setups(exe, root / "peers.dll")
         check_peer_entries(exe, root / "peer-entries.dll")
         check_repeated_call_window(exe, root / "repeated.dll")
+        check_window_literals(exe, root / "window-literals.dll")
+        check_focused_literals(exe, root / "focused-literals.dll")
         check_stack_probe(exe, root / "stack-probe.dll")
         check_joined_inputs(exe, root / "joins.dll")
         check_joined_kills(exe, root / "joined-kills.dll")

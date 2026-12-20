@@ -358,20 +358,22 @@ std::optional<std::uint64_t> register_literal(const Image &image,const FunctionC
     return {};
 }
 
-FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,std::uint32_t ip,
-    std::span<const ZydisRegister> slots,unsigned requested,unsigned &work) {
+FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,
+    decltype(FunctionCode::ops)::const_iterator at,std::span<const ZydisRegister> slots,unsigned requested,
+    std::span<std::uint32_t> writes) {
     FunctionCode::KnownCall::Literals result;
-    if (code.overlap || code.fragment || code.windowed || code.resume_rva || !code.partial.empty()) return result;
+    if (code.overlap || code.fragment || (code.windowed && !code.window_incoming) ||
+        code.resume_rva || !code.partial.empty()) return result;
     const auto begin=code.ops.begin();
-    auto at=code.ops.find(ip);
     if (at==code.ops.end()) return result;
     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
-    for (unsigned left=12; left && work && requested && at!=begin; --left) {
-        --work;
+    // The preceding call is a barrier. Across a window each instruction
+    // can therefore be inspected by at most one of these local scans.
+    for (unsigned left=12; left && requested && at!=begin; --left) {
         const auto &[next,use]=*at;
         if (use.incoming || use.non_branch_entry || use.remote_label) break;
         const auto &[pc,op]=*--at;
-        if (pc+op.ins.length!=next || literal_barrier(op.ins,image.pe.subsystem)) break;
+        if (std::uint64_t(pc)+op.ins.length!=next || literal_barrier(op.ins,image.pe.subsystem)) break;
         const auto operands=data_operands(image,pc,op,scratch);
         if (!operands.data()) break;
         for (const auto &v:operands) {
@@ -387,6 +389,24 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
             if (const auto n=direct_literal(op)) {
                 result.mask|=bit;
                 result.values[index]=*n;
+                if (index<writes.size()) writes[index]=pc;
+            }
+        }
+        // Without a callee-side read, a register consumed by a more
+        // recent instruction may be just a temporary for that operation.
+        if (!writes.empty()) {
+            const auto used=[&](Reg reg) {
+                const auto key=gpr_number(reg);
+                if (key<0) return;
+                for (unsigned i=0;i<slots.size();++i)
+                    if (gpr_number(slots[i])==key) requested&=~(1u<<i);
+            };
+            for (const auto &v:operands) {
+                if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                    used(v.mem.base);
+                    used(v.mem.index);
+                } else if (v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                           (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) used(v.reg.value);
             }
         }
     }
