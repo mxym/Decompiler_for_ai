@@ -12,6 +12,7 @@ import subprocess
 from time import perf_counter_ns
 
 from export_dfa_calls import CallAnchors, body, named_export_forms
+from frame_arguments import FrameEvidence, frame_slots, score_frame, snapshots
 from ground_truth import call_target
 from score import arguments, call_status, constant_results, visible_forms
 
@@ -101,18 +102,40 @@ def session(executable, binary, encoder):
             raise RuntimeError(f"Session failed on {binary}")
 
 
+def read_origin(ask, row, pc, slot):
+    source = ask(f"origin rva:{pc:x},{SLOTS[slot][0]}")
+    scope = source.get("scope")
+    lines = list(source.get("lines", []))
+    while source.get("limited") and len(row["ns"]) < 258:
+        source = ask("next")
+        lines.extend(source.get("lines", []))
+    row["source_rows"] = row.get("source_rows", 0) + len(lines)
+    row["truncated"] = row.get("truncated", False) or bool(source.get("limited"))
+    return scope, lines
+
+
+def frame_queries(ask, row, pc, text, names):
+    hits = matches(text, row["target"], names)
+    lines = body(text)
+    shown = frame_slots(hits, snapshots(lines[0])) if len(lines) == 1 else {}
+    sources = {i: read_origin(ask, row, pc, i)[1] for i, value in shown.items() if value is None}
+    row["frame_slots"] = shown
+    return shown, sources
+
+
 def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="strict"):
     data = json.loads(truth.read_bytes())
     if sha256(binary.read_bytes()).hexdigest() != data["binary_sha256"]:
         raise ValueError(f"Wrong binary for {truth}")
     anchors = CallAnchors(binary, unique_names=True)
+    frames = FrameEvidence(anchors) if route == "frame" else None
     sites = data["sites"]
     # No caller or instruction address goes into discovery or selection.
     targets = sorted({s["target"] for s in sites.values() if in_group(s, group)})
     results = []
     with session(executable, binary, encoder) as request:
         for target in targets:
-            row = dict(file=binary.name, target=target, rank=rank, slot=slot, tokens=[], ns=[], errors=[],
+            row = dict(file=binary.name, target=target, rank=rank, slot=None if frames else slot, tokens=[], ns=[], errors=[],
                        status="no_xref")
             results.append(row)
 
@@ -124,15 +147,11 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="st
                 row["status"] = "no_such_rank"
                 continue
             pc = row["pc"] = refs["lines"][rank - 1]["rva"]
-            text = ask(f"explain call:@{rank} 1" if route == "row" else f"explain @{rank}")
-            source = ask(f"origin rva:{pc:x},{SLOTS[slot - 1][0]}")
-            scope = source.get("scope")
-            sources = list(source.get("lines", []))
-            while source.get("limited") and len(row["ns"]) < 258:
-                source = ask("next")
-                sources.extend(source.get("lines", []))
-            row["source_rows"] = len(sources)
-            row["truncated"] = bool(source.get("limited"))
+            text = ask(f"explain @{rank}" if route == "page" else f"explain call:@{rank} 1")
+            if frames:
+                shown, trails = frame_queries(ask, row, pc, text, anchors.export_names)
+            else:
+                scope, sources = read_origin(ask, row, pc, slot - 1)
             assembly = ask(f"asm rva:{pc:x} 1")
 
             # Use compiler site information only after all queries have completed.
@@ -155,6 +174,10 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="st
                     record = ("ok", {}, {pc: visible}, {}, {})
                     row["status"], _ = call_status(record, pc, site, "dfa")
                 row["constants"] = list(constant_results(visible, site))
+                if frames:
+                    reference = frames.for_call(site["caller"], pc)
+                    row["frames"] = score_frame(reference, shown, trails)
+                    continue
                 row["has_slot"] = (slot <= len(site["expected_registers"]) and slot <= len(site["params"])
                                    and site["params"][slot - 1][0] == "integer")
                 if row["has_slot"]:
@@ -180,7 +203,7 @@ def summary(rows):
 def main():
     cli = ArgumentParser(description=__doc__)
     cli.add_argument("executable", type=Path)
-    cli.add_argument("--route", choices=("page", "row"), default="row")
+    cli.add_argument("--route", choices=("page", "row", "frame"), default="row")
     cli.add_argument("--group", choices=("strict", "stack"), default="strict")
     cli.add_argument("--rank", type=int, default=1, help="One-based index in the xref reply")
     cli.add_argument("--slot", type=int, choices=range(1, 5), default=1, help="Win64 integer register position")
@@ -201,9 +224,12 @@ def main():
         with args.out.open("w", encoding="utf-8") as out:
             for row in rows:
                 print(json.dumps(row), file=out)
-    result = dict(route=args.route, rank=args.rank, slot=args.slot, all=summary(rows))
+    result = dict(route=args.route, rank=args.rank, slot=None if args.route == "frame" else args.slot, all=summary(rows))
     result[args.group] = summary([r for r in rows if r.get("in_group")])
-    result[args.group + "_slot"] = summary([r for r in rows if r.get("has_slot")])
+    if args.route == "frame":
+        result["frames"] = Counter(v for r in rows for v in r.get("frames", {}).values())
+    else:
+        result[args.group + "_slot"] = summary([r for r in rows if r.get("has_slot")])
     print(json.dumps(result))
 
 

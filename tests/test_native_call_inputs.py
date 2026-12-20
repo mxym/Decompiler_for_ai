@@ -113,6 +113,15 @@ def check_private_spill(exe, path):
         result = inspect(save=save)
         assert "sub_1000(7)" not in result, result
 
+    # Adjacent dwords can be restored in either order. A write to the
+    # final byte or a bit string with a variable offset is a barrier.
+    for other, valid in (("44 89 4424 24", True), ("44 89 4424 23", False),
+                         ("0f ab 5424 28", False)):
+        view = inspect(between=other, reload="44 8b 4424 24 8b 5424 20")
+        assert ("sub_1000(7)" in view) == valid, (other, view)
+    view = inspect(save="48 89 5424 20", between="44 89 4424 24", reload="48 8b 5424 20")
+    assert "sub_1000(7)" not in view, view
+
     # The same normal continuation can be shared with other callers.
     # A direct jump still runs the reload. A branch may skip it.
     for edge, valid in (("eb 01 90", True), ("eb 02 31 c0", True), ("75 04", False),
@@ -140,6 +149,26 @@ def check_private_spill(exe, path):
         view = inspect(save, restore, between=between)
         assert ("sub_1000(7)" in view) == valid, (save, restore, between, view)
     assert "sub_1000(7)" not in inspect(packed, load, leaf="8b 4424 30 01c8 c3")
+
+
+def check_frame_addresses(exe, path):
+    # Address propagation is tied to the RSP at this physical call.
+    # A copied address survives a later replacement of the original.
+    for tail, valid in (("48 89 e9", True), ("48 89 eb 48 31 ed 48 89 d9", True),
+                        ("48 89 e9 48 8d 6c24 30", True), ("89 e9", False),
+                        ("40 b5 02 48 89 e9", False), ("48 83 ec 10 48 89 e9", False),
+                        ("55 48 89 e9", False), ("ff d0 48 89 e9", False),
+                        ("85 d2 74 02 31 ed 48 89 e9", False),
+                        ("48 0f 45 eb 48 89 e9", False)):
+        setup = "48 8d 6c24 20 " + tail
+        pe_call(exe, path, [bytes.fromhex("48 8b 01 c3")], setup, slots=(0x1000, 0x1010), frame=0x58)
+        pc = 0x1014 + len(bytes.fromhex(setup))
+        for mode in ("--session", "--session-compact"):
+            rows = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry"] * 2, mode=mode)
+            assert text(rows[0]) == text(rows[2]) and text(rows[1]) == text(rows[3]), rows
+            assert ("sub_1000(rsp+32)" in text(rows[0])) == valid, (tail, rows)
+            if tail == "48 89 e9":
+                assert "sub_1000(rbp)" in text(rows[1]), rows
 
 
 def check_pe(exe, path):
@@ -315,7 +344,7 @@ def check_fresh_setup(exe, path):
             assert "sub_1000(2)" in view, view
 
     # The callee has an opaque child and a private frame. Only accept
-    # a matched spill *above* the first stack slot after a real reset.
+    # a matched spill above the first stack slot without another caller.
     save = "4c 89 5424 28"
     load = "4c 8b 5424 28"
     for before, after, valid in (
@@ -335,6 +364,24 @@ def check_fresh_setup(exe, path):
     for callee in (frame_alias, hidden):
         view = pe_call(exe, path, [callee], call.hex() + save + copy.hex(), after=load, frame=0x38)
         assert "sub_1000(" not in view, view
+
+    # The fifth slot additionally needs a matching fresh caller and
+    # restoration to the original register. Neither alone is enough.
+    for extra, restore, valid in (("", "4c 8b 5424 20", True), ("", "48 8b 5424 20", False),
+                                  ("ba 09000000", "4c 8b 5424 20", False)):
+        groups = [(call + copy + bytes.fromhex(extra), b""),
+                  (call + bytes.fromhex("4c 89 5424 20") + copy, bytes.fromhex(restore))]
+        data, entries = program([leaf] + [bytes.fromhex("48 83 ec 38") + setup + bytes(5) + after +
+                                         bytes.fromhex("48 83 c4 38 c3") for setup, after in groups])
+        struct.pack_into("<I", data, 0x98 + 16, entries[1])
+        for ip, (setup, _) in zip(entries[1:], groups):
+            pc = ip + 4 + len(setup)
+            off = pc - 0x1000 + 0x200
+            data[off:off + 5] = direct(0xe8, pc, 0x1000)
+        path.write_bytes(data)
+        view = text(run(exe, path, [f"explain {entries[-1]:x} 48"])[0])
+        assert ("sub_1000(7)" in view) == valid, (extra, restore, view)
+        assert "[rsp+32]" in view, view
 
     # Keep all saves visible. Every register needs a matching reload,
     # even when the scalar and vector loads run in a different order.
@@ -2566,6 +2613,7 @@ if __name__ == "__main__":
         check_nested_inputs(exe, root / "nested.dll")
         check_carried_temporary(exe, root / "temporaries.dll")
         check_private_spill(exe, root / "spill.dll")
+        check_frame_addresses(exe, root / "frame-addresses.dll")
         check_stack_arguments(exe, root / "physical-stack.dll")
         check_wide_stack(exe, root / "wide-stack.dll")
         check_stack_forwarding(exe, root / "stack-forward.dll")

@@ -224,7 +224,7 @@ struct FunctionCode {
     struct KnownCall {
         struct Literals {
             std::array<std::uint64_t,6> values{};
-            unsigned mask=0;
+            unsigned mask=0,stack_addresses=0;
         };
         std::string name;
         unsigned omit=0,count=0,wide=0;
@@ -282,7 +282,7 @@ struct FunctionCode {
 
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
                                                const ZydisDecodedOperand &src,bool straight_line=false,
-                                               bool *unchanged_entry=nullptr);
+                                               bool *unchanged_entry=nullptr,unsigned *stack_offset=nullptr);
 struct StoredDefinition {
     bool written=false;
     std::optional<std::uint64_t> value;
@@ -405,6 +405,10 @@ struct FunctionBody {
     std::vector<BodyRow> alternatives;
     struct ProjectedCall { std::uint32_t site,previous,input,test; };
     std::vector<ProjectedCall> projected_e8_sites;
+    // Only folded calls with a separately proven frame address need
+    // the argument expressions consumed by the compact row.
+    struct FrameSetup { std::uint32_t site; std::array<std::string,6> inputs; };
+    std::vector<FrameSetup> frame_setups;
     void project_call(BodyRow &row,std::uint32_t site,std::size_t input=UINT32_MAX,std::size_t test=UINT32_MAX) {
         if (site==UINT32_MAX || projected_e8_sites.size()>=4096) return;
         projected_e8_sites.push_back({site,row.projected_calls,static_cast<unsigned>(input),static_cast<unsigned>(test)});

@@ -12,38 +12,8 @@ from struct import pack
 from export_dfa_calls import CallAnchors, body
 from ground_truth import call_target
 from measure_call_lookup import SLOTS, matches, origin_literal, session, strict
-from score import (C_COMMENTS, REGISTER_SLOT, WRITTEN_SLOT, arguments, call_status,
-                   display_integer, expression_args)
-
-
-def snapshots(line):
-    """Read physical writes only from a single call's lists, ignoring previews."""
-    def clean(m):
-        note = m[0]
-        return "[" + note[2:-2].strip() + "]" if re.fullmatch(r"/\*\s*in\s+[^*/]+\*/", note) else " "
-
-    text = C_COMMENTS.sub(clean, line)
-    calls = list(re.finditer(r"\bcall(?=\s|\()", text))
-    if len(calls) != 1:
-        return []
-    text = text[calls[0].end():].lstrip()
-    parts = []
-    if text.startswith("("):
-        parsed = expression_args(text, 0)
-        if not parsed:
-            return []
-        items, end = parsed
-        parts.extend(items[1:])
-        text = text[end:]
-    # A nested memory expression is not a separate assignment list.
-    for m in re.finditer(r"\[(?:[^\[\]]|\[[^\[\]]*\])*\]", text):
-        content = m[0][1:-1].strip()
-        if content.startswith("prior "):
-            content = re.sub(r"@\+0x[0-9a-fA-F]+(?=,|$)", "", content[6:])
-        items = arguments("f(" + content.removeprefix("in ") + ")")
-        if items:
-            parts.extend(items)
-    return parts
+from frame_arguments import snapshots
+from score import REGISTER_SLOT, WRITTEN_SLOT, call_status, display_integer
 
 
 def values(answer, pc, site, names):

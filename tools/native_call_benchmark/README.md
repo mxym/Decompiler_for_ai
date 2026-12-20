@@ -69,6 +69,10 @@ The script selects strict integer calls by DWARF site and a target unique in the
 
 Use `--rank 2 --slot 2` to ask about RDX at the second xref. Rank and slot are independent. Each run pays for its full xref request. If the requested row is missing, the benchmark records that outcome without choosing another site. The first four Win64 integer positions use RCX, RDX, R8 and R9.
 
+`--route frame` 问哪些可见的 Win64 整数位置指向调用者栈帧。仍从目标和第 `--rank` 条引用出发，按 `explain call:@N 1` 的唯一调用表达式或物理位置列表选择前四个寄存器中的待查位置。已显示栈地址时无需追问，只对仍是寄存器或参数名的位置追 `origin`，最后核对原始 CALL。此模式忽略 `--slot`。所有请求结束后，才使用该调用点的调试记录分组，并用独立的 Capstone 解码核对。
+
+In `--route frame`, follow visible full-register copies only when the row omits the address. The reference checks up to 16 straight-line instructions for full MOV copies back to an RSP-relative LEA at offset 32 or higher. `direct` counts a matching displayed address, `via_origin` requires the actual LEA in the reply for that slot, and `unresolved` counts missed references, including absent slots. `wrong` is a conflicting offset. `no_reference` counts displayed addresses outside the independent check. These are physical locations. They do not establish source-level pointer types.
+
 可选 `--group stack` 只按超过四个标量参数的目标取样，仍对第一条引用执行同样的请求。结果中 `stack` 只统计有这类编译器记录的选中点，`stack_slot` 还要求所查位置为整数。参数数目按源声明比较，栈槽的实际内容需另查写入指令。
 
 Use `--group stack` to sample targets with more than four scalar parameters. The query sequence stays fixed. The `stack` summary scores selected hits with matching compiler records. The `stack_slot` subset requires an integer parameter at the requested position. Arity follows the source declaration. Validate actual stack values separately against the stores.

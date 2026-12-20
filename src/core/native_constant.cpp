@@ -225,7 +225,7 @@ struct Constants {
     }
 
     Value before(Iter it,Reg r,const Bound *pending=nullptr,bool fallthrough=false,
-                 bool *unchanged_entry=nullptr) {
+                 bool *unchanged_entry=nullptr,unsigned *stack_offset=nullptr) {
         const auto id=gpr_number(r);
         if (id<0 || id==gpr_number(ZYDIS_REGISTER_RSP)) return {};
         while (remaining && it!=begin) {
@@ -242,9 +242,15 @@ struct Constants {
             if (literal_barrier(ins,image.pe.subsystem)) return {};
             const auto args=data_operands(image,ip,op,scratch);
             if (!args.data()) return {};
+            // Only a single straight-line chain of full copies can
+            // transport a frame address. A changed RSP invalidates the
+            // coordinate, even if the address register survives.
+            if (stack_offset && (op.names || !visible_data(ins))) stack_offset=nullptr;
             for (const auto &v:args) {
-                if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
-                    gpr_number(v.reg.value)!=id) continue;
+                if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                const auto dest=gpr_number(v.reg.value);
+                if (dest==4) stack_offset=nullptr;
+                if (dest!=id) continue;
                 // SETcc writes either 0 or 1 to just one byte. Only the
                 // reaching definition can establish the remaining bits.
                 if (&v==args.data() && ins.operand_count_visible==1 && v.size==8 &&
@@ -266,7 +272,7 @@ struct Constants {
                     const auto right=before(it,op.ops[1].reg.value);
                     return left.slice(op.ops[0].size).join(right.slice(op.ops[0].size));
                 }
-                return definition(it);
+                return definition(it,stack_offset);
             }
         }
         if (unchanged_entry && remaining && it==begin && !it->second.incoming)
@@ -274,7 +280,7 @@ struct Constants {
         return {};
     }
 
-    Value definition(Iter it) {
+    Value definition(Iter it,unsigned *stack_offset) {
         const auto &op=it->second;
         const auto &ins=op.ins;
         const auto *v=op.ops;
@@ -290,6 +296,11 @@ struct Constants {
             ins.address_width==64) {
             const auto &mem=v[1].mem;
             if (mem.base==ZYDIS_REGISTER_RIP) return {};
+            if (stack_offset && width==64 && mem.base==ZYDIS_REGISTER_RSP &&
+                mem.index==ZYDIS_REGISTER_NONE && mem.disp.value>=32 && mem.disp.value<=INT32_MAX) {
+                *stack_offset=static_cast<unsigned>(mem.disp.value);
+                return {};
+            }
             const auto base=mem.base==ZYDIS_REGISTER_NONE ? Value::exact(0) : before(it,mem.base);
             auto add=Value::exact(U64(mem.disp.value));
             if (mem.index!=ZYDIS_REGISTER_NONE) {
@@ -304,7 +315,8 @@ struct Constants {
             const auto &arg=v[1];
             if (!arg.size || arg.size>64) return {};
             const bool reg=arg.type==ZYDIS_OPERAND_TYPE_REGISTER;
-            const auto src=reg ? before(it,arg.reg.value) : Value{};
+            const auto src=reg ? before(it,arg.reg.value,nullptr,false,nullptr,
+                m==ZYDIS_MNEMONIC_MOV && width==64 && arg.size==64 ? stack_offset : nullptr) : Value{};
             const bool sign=m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD;
             return src.extend(arg.size,sign,reg ? byte_shift(arg.reg.value) : 0).slice(width);
         }
@@ -335,14 +347,17 @@ struct Constants {
 } // namespace
 
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
-                                               const ZydisDecodedOperand &src,bool straight_line,bool *unchanged_entry) {
+                                               const ZydisDecodedOperand &src,bool straight_line,bool *unchanged_entry,
+                                               unsigned *stack_offset) {
     if (unchanged_entry) *unchanged_entry=false;
+    if (stack_offset) *stack_offset=0;
     if (code.overlap || code.fragment || code.windowed || code.resume_rva || (!straight_line && !code.partial.empty()) ||
         src.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(src.reg.value)<0) return {};
     const auto it=code.ops.find(ip);
     if (it==code.ops.end()) return {};
     Constants constants{image,code.ops.begin(),straight_line};
-    const auto value=constants.before(it,src.reg.value,nullptr,false,unchanged_entry)
+    const auto value=constants.before(it,src.reg.value,nullptr,false,unchanged_entry,
+                                      src.size==64 ? stack_offset : nullptr)
         .slice(src.size,byte_shift(src.reg.value));
     if (value.full()) return value.value;
     return {};

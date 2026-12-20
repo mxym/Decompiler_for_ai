@@ -35,5 +35,6 @@ CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &cod
                                       unsigned &remaining,unsigned window_unused);
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression=false,
-                             std::span<const std::string> inputs={},bool show_inferred_inputs=true);
+                             std::span<const std::string> inputs={},bool show_inferred_inputs=true,
+                             bool show_frame_addresses=false);
 } // namespace dfa::native

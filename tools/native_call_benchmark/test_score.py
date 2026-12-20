@@ -6,8 +6,9 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from elftools.dwarf.structs import DWARFStructs
 
 from export_dfa_calls import CallAnchors, get_function, named_export_forms, same_row, unique_export_targets
+from frame_arguments import frame_setters, score_frame
 from ground_truth import DWARFExprParser, operand_evidence, stack_types
-from measure_call_lookup import in_group, origin_literal
+from measure_call_lookup import frame_queries, in_group, origin_literal
 from measure_call_values import (explicit_bits, extra_direct, extra_values, measure_extra,
                                  stack_origin, target_scores, values, vector_origin)
 
@@ -246,6 +247,51 @@ class VisibleCallTests(unittest.TestCase):
                 self.assertEqual(result["constants"]["historical_strict"], constants)
                 kind = "wrong_slot_order" if constants.get("wrong_slot") else "correct"
                 self.assertEqual(result["calls"]["historical_strict"], {kind: 1})
+
+
+class FrameLookupTests(unittest.TestCase):
+    def test_use_only_shown_slots(self):
+        def select(line):
+            requests = []
+
+            def ask(command):
+                requests.append(command)
+                return {"lines": []}
+
+            row = {"target": 0x1200, "ns": []}
+            slots, _ = frame_queries(ask, row, 0x1000, {"lines": [{"text": line}]}, {})
+            return slots, requests
+
+        self.assertEqual(select("sub_1200(rdi,rsp+48,edi,xmm3.f32)"),
+                         ({0: None, 1: 48}, ["origin rva:1000,rcx"]))
+        self.assertEqual(select("call +0x1200 [rcx=rbp=rsp+32,edx=2] [in r9]"),
+                         ({0: 32, 3: None}, ["origin rva:1000,r9"]))
+        self.assertEqual(select("call +0x1200 [r8=rsp+0x38,rdx=[rsp+40]]"),
+                         ({2: 56}, []))
+        for line in ("call +0x1200", "call +0x1200 [r8=rdi,r8=rsi]",
+                     "if (sub_1200(rdi) || sub_1200(rsi)) ret", "sub_1300(rsi)"):
+            self.assertEqual(select(line), ({}, []))
+
+    def test_location_and_overwrites(self):
+        decoder = Cs(CS_ARCH_X86, CS_MODE_64)
+        decoder.detail = True
+
+        def slots(tail="", labels=()):
+            code = bytes.fromhex("48 8d 5c24 38 " + tail + " 48 89 da")
+            return frame_setters(list(decoder.disasm(code, 0x1000)), labels)
+
+        expected = {1: (56, 0x1000)}
+        self.assertEqual(slots(), expected)
+        self.assertEqual(slots("48 8d 4c24 20"), {**expected, 0: (32, 0x1005)})
+        for tail in ("30 ff", "b3 00", "66 89 c3", "89 cb", "48 83 ec 10", "55", "ff d0", "75 00"):
+            self.assertEqual(slots(tail), {}, tail)
+        self.assertEqual(slots(labels={0x1005}), {})
+        self.assertEqual(score_frame(expected, {1: 56}, {}), {1: "direct"})
+        self.assertEqual(score_frame(expected, {1: 48}, {}), {1: "wrong"})
+        row = {"rva": 0x1000, "text": "lea rbx, [rsp+0x38]"}
+        self.assertEqual(score_frame(expected, {1: None}, {1: [row]}), {1: "via_origin"})
+        self.assertEqual(score_frame(expected, {}, {0: [row]}), {1: "unresolved"})
+        self.assertEqual(score_frame({}, {0: 32}, {}), {0: "no_reference"})
 
 
 class OrderedCallTests(unittest.TestCase):
