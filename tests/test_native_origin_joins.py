@@ -143,7 +143,8 @@ def check_edges(exe, path):
         exe, path, "decompile 1000 7", "origin 1040,rax", "guards 1028", "branch 1006",
         "calls 1000", "decompile 1018[1]", "decompile 1018[2]", "origin 1040,rax")
     assert joined == again and [x["rva"] for x in joined["lines"]] == [0x1020, 0x1028, 0x1038, 0x1000]
-    assert guards["lines"][0]["rva"] == 0x1006 and branch["lines"][1]["rva"] == 0x1003
+    assert [x["rva"] for x in guards["lines"]] == [0x1018, 0x1006], guards
+    assert text(guards)[0] == "case edx@+0x1003 [1..2]" and branch["lines"][1]["rva"] == 0x1003
     assert first == second and first["lines"][0]["rva"] == 0x1028
     _, _, same, gate = session(exe, path, "explain 1000", "calls 1000", "origin 1040,rax", "guards 1028")
     assert same == joined and gate == guards

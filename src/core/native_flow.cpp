@@ -616,17 +616,22 @@ struct Block {
 };
 struct Choice {
     unsigned distance, block;
-    bool taken, direct_entry, before_retest = false;
+    bool taken, direct_entry, before_retest = false, table_entry = false;
 };
 struct GuardResult {
     unsigned target = missing;
     std::size_t sorted = 0;
     std::vector<Choice> choices;
+    // Sorted by dispatch block, then destination RVA. Store one entry
+    // per distinct arm, expanding aliases only for visible rows.
+    std::vector<std::pair<unsigned,std::uint32_t>> arms;
 
     void order_through(std::size_t last) {
         if (last<=sorted) return;
         auto later=[](const Choice &a,const Choice &b) {
-            return a.distance!=b.distance ? a.distance>b.distance : a.block>b.block;
+            if (a.distance!=b.distance) return a.distance>b.distance;
+            if (a.table_entry!=b.table_entry) return b.table_entry;
+            return a.block>b.block;
         };
         // Linear chains already arrive in reverse distance order. For a
         // general graph keep the unconsumed part as a reverse min-heap.
@@ -672,7 +677,8 @@ struct Graph {
         auto size=sizeof(Graph)+blocks.capacity()*sizeof(Block)+entries.capacity()*sizeof(entries.front())+
             (owner.capacity()+offsets.capacity()+parents.capacity()+distances.capacity())*sizeof(unsigned)+
             branches.capacity()*sizeof(branches.front())+switch_edges.capacity()*sizeof(switch_edges.front());
-        for (const auto &result:recent) size+=result.choices.capacity()*sizeof(Choice);
+        for (const auto &result:recent)
+            size+=result.choices.capacity()*sizeof(Choice)+result.arms.capacity()*sizeof(result.arms.front());
         return size+gpu_offsets.size+gpu_parents.size+depth.size+front.size+next.size+count.size+
                gpu_branches.size+gpu_choices.size;
     }
@@ -748,6 +754,7 @@ struct Graph {
     bool device_result(gpu::Device &d, unsigned target, GuardResult &result) {
         // Each conditional edge can produce at most one row.
         const auto capacity = static_cast<cl_uint>(branches.size());
+        if (!capacity) return true;
         if (!gpu_branches.value) {
             const auto n = branches.size() * sizeof(branches.front());
             if (!d.reserve(gpu_branches, n, CL_MEM_READ_ONLY) || !d.write(gpu_branches, branches.data(), n)) {
@@ -887,6 +894,53 @@ struct Graph {
         }
         return nullptr;
     }
+    void host_distances(gpu::Device &device,unsigned target,GpuMode mode) {
+        distances.resize(blocks.size());
+        if (!device.read(depth,distances.data(),distances.size()*sizeof(cl_uint))) {
+            if (mode==GpuMode::On) throw std::runtime_error("GPU control-flow distances unavailable");
+            cpu_distances(target);
+        }
+    }
+    void table_choices(unsigned target,GuardResult &result,const ReverseDominators *dom) const {
+        if (code.switches.empty() || code.overlapping) return;
+        for (std::size_t first=0,last;first<switch_edges.size();first=last) {
+            const auto source=switch_edges[first].first;
+            last=first+1;
+            while (last<switch_edges.size() && switch_edges[last].first==source) ++last;
+            if (source==missing || source==target || last-first<2 || distances[source]==missing) continue;
+            const auto &op=code.ops[blocks[source].last];
+            if (op.flow!=Flow::IndirectJump) continue;
+            const auto ip=op.ip;
+            const auto found=code.switches.find(ip);
+            if (found==code.switches.end()) continue;
+            const auto &table=found->second;
+            if (table.possible() || table.prefix || table.roots_only || !table.other_local.empty() ||
+                table.distinct_targets!=last-first || code.jumps.contains(ip)) continue;
+            const auto begin=result.arms.size();
+            unsigned distance=missing;
+            bool repeat=false;
+            for (auto i=first;i<last;++i) {
+                const auto arm=switch_edges[i].second;
+                if (distances[arm]==missing) continue;
+                // An arm which must return to this same dispatch before
+                // reaching the target belongs to an earlier iteration.
+                if (dom && dom->dominates(source,arm)) {repeat=true; continue;}
+                distance=std::min(distance,distances[arm]);
+                result.arms.emplace_back(source,code.ops[blocks[arm].first].ip);
+            }
+            const auto count=result.arms.size()-begin;
+            if (!count) continue;
+            // At an unconditional join only direct entries distinguish
+            // any cases. In a partial graph do not rule out other paths.
+            const bool direct=count==last-first || !code.partial.empty();
+            if (direct) {
+                result.arms.resize(begin);
+                if (distance) continue;
+                result.arms.emplace_back(source,code.ops[blocks[target].first].ip);
+            }
+            result.choices.push_back({distance,source,false,direct,!direct && repeat,distance==0});
+        }
+    }
     void repeat_choices(unsigned target, GuardResult &result, gpu::Device *device, GpuMode mode) {
         auto successors = [&](unsigned id, const auto &visit) {
             const auto &block = blocks[id];
@@ -897,6 +951,11 @@ struct Graph {
             for (; it != switch_edges.end() && it->first == id; ++it) visit(it->second);
         };
         const ReverseDominators dom(target, offsets, parents, successors);
+        if (!code.switches.empty()) {
+            if (device) host_distances(*device,target,mode);
+            device=nullptr;
+            table_choices(target,result,&dom);
+        }
         const auto first = result.choices.size();
         for (const auto &b : branches) {
             const auto branch = b[0], taken = b[1], fall = b[2];
@@ -908,13 +967,7 @@ struct Graph {
             result.choices.push_back({0, branch, repeat_fall, false, true});
         }
         if (first == result.choices.size()) return;
-        if (device) {
-            distances.resize(blocks.size());
-            if (!device->read(depth, distances.data(), distances.size() * sizeof(cl_uint))) {
-                if (mode == GpuMode::On) throw std::runtime_error("GPU control-flow distances unavailable");
-                cpu_distances(target);
-            }
-        }
+        if (device) host_distances(*device,target,mode);
         for (auto i = first; i < result.choices.size(); ++i) {
             auto &choice = result.choices[i];
             const auto &b = blocks[choice.block];
@@ -929,9 +982,14 @@ struct Graph {
         result.target = missing;
         result.sorted = 0;
         result.choices.clear();
-        if (!branches.empty() && offsets[target] != offsets[target + 1]) {
+        result.arms.clear();
+        if ((!branches.empty() || !code.switches.empty()) && offsets[target] != offsets[target + 1]) {
             auto *device = find_choices(target, mode, result);
             if (may_repeat) repeat_choices(target, result, device, mode);
+            else if (!code.switches.empty()) {
+                if (device) host_distances(*device,target,mode);
+                table_choices(target,result,nullptr);
+            }
         }
         result.target = target;
         return result;
@@ -2052,20 +2110,15 @@ FunctionView &FlowSession::State::view_for(FlowRange range,const FunctionCode *r
         if (complete && (ip==range.start || op.incoming)) code.labels.push_back(ip);
         if (op.non_branch_entry) code.call_entries.push_back(ip);
     }
-    // Keep local successors, including aliases, without copying the
-    // selector domain or case pages. Graph deduplicates block edges.
+    // A later guard query needs the original slot order, including
+    // aliases. Bound the copy by slots, not just distinct successors.
     std::size_t edges=0;
     for (const auto &[ip,targets]:src.jumps) edges+=targets.size();
-    for (const auto &[ip,table]:src.switches)
-        edges+=table.aliases.empty() ? table.targets.size() : table.aliases.size();
+    for (const auto &[ip,table]:src.switches) edges+=table.targets.size();
     if (edges>65536) return function_for(range);
     code.jumps=src.jumps;
     code.transfers=src.transfers;
-    for (const auto &[ip,table]:src.switches) {
-        auto &targets=code.jumps[ip];
-        table.each_transfer([&](auto target,unsigned){targets.push_back(target);});
-        if (table.pointer_slots) table.append_pointer_targets(code.transfers[ip]);
-    }
+    code.switches=src.switches;
     const auto bytes=listing_bytes(code);
     auto &fn=projected.emplace_front(range,std::move(code),bytes,false);
     if (!graph) trim(); // control_flow charges the graph after construction.
@@ -3053,6 +3106,42 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
     return local_evidence(image,graph,range,target,mode,reg,limit,false);
 }
 
+static void case_indices(std::string &text,const SwitchTable &table,const auto &selected) {
+    text+='[';
+    unsigned runs=0,other=0;
+    for (unsigned i=0;i<table.targets.size();) {
+        if (!selected(table.targets[i])) {++i; continue;}
+        const auto start=i++;
+        while (i<table.targets.size() && selected(table.targets[i])) ++i;
+        if (runs>=8) {other+=i-start; continue;}
+        if (runs++) text+=',';
+        text+=std::to_string(start);
+        if (i>start+1) text+=".."+std::to_string(i-1);
+    }
+    if (other) text+=",... +"+std::to_string(other)+" slots";
+    text+=']';
+}
+
+static std::string case_guard(const GuardResult &result,const Choice &choice,const SwitchTable &table,
+                              std::uint32_t target) {
+    const auto first=std::lower_bound(result.arms.begin(),result.arms.end(),std::pair{choice.block,0u});
+    const auto last=std::upper_bound(first,result.arms.end(),std::pair{choice.block,UINT32_MAX});
+    std::string text=choice.direct_entry ? "direct " : choice.before_retest ? "before retest " : "";
+    text+=choice.table_entry ? "case " : "via case ";
+    if (!table.selector.empty()) text+=table.selector+"@+0x"+hex_rva(table.compare)+" ";
+    if (choice.table_entry) {
+        case_indices(text,table,[&](auto address){return address==target;});
+        if (last-first==1) return text;
+        text+=" via ";
+    }
+    case_indices(text,table,[&](auto address) {
+        if (address==target) return false;
+        if (last-first==1) return first->second==address;
+        return std::binary_search(first,last,std::pair{choice.block,address});
+    });
+    return text;
+}
+
 static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowRange range,
                                    std::uint32_t target,unsigned limit,unsigned skip) {
     NativeAnswer out;
@@ -3076,6 +3165,11 @@ static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowR
         const auto &c = choices[i];
         const auto &b = g.blocks[c.block];
         const auto &op = g.code.ops[b.last];
+        if (op.flow==Flow::IndirectJump) {
+            const auto entry=g.code.ops[g.blocks[dest].first].ip;
+            out.lines.push_back({op.ip,case_guard(result,c,g.code.switches.at(op.ip),entry),context});
+            continue;
+        }
         auto text = std::string(c.direct_entry ? "direct " : c.before_retest ? "before retest " : "") +
                     (c.taken ? "taken: " : "fall-through: ") +
                     format_flow_instruction(image, op.ip, op.length, direct(op));

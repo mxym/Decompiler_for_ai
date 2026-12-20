@@ -40,10 +40,11 @@ def copied_selector(exe, root):
     def inspect(data, state):
         path = root / "copies.exe"
         path.write_bytes(data)
-        cmd = b"explain entry 64\nfunction-asm entry 64\nxref 1050\nexplain 102c[*] 8\n"
+        cmd = b"explain entry 64\nfunction-asm entry 64\nxref 1050\nexplain 102c[*] 8\nguards 1050\n"
         raw = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=cmd,
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
-        brief, listing, refs, cases = map(json.loads, raw.splitlines())
+        brief, listing, refs, cases, guards = map(json.loads, raw.splitlines())
+        assert ("case r10@+0x1025 [2]" in str(guards)) == (state == "full"), (state, guards)
         text = str(brief["lines"])
         assert ("switch (r10 at +0x1025)" in text) == (state == "full"), brief
         assert ("possible targets (r10 at +0x1025)" in text) == (state == "path"), brief
@@ -349,6 +350,60 @@ def scheduled_frame(before="", after=""):
     for at in (0x40, 0x50, 0x60, 0x70):
         emit(data, at, "48 89 c8 c3")
     return data, 0x1000 + len(code) - 2
+
+
+def guard_tables(exe, root):
+    path = root / "case-guards.exe"
+    def sample(kind):
+        data = fixture()
+        slots = (0x40, 0x48, 0x48, 0x48, 0x50, 0x40)
+        if kind == "large":
+            slots = (0x40, 0x48)*12
+        emit(data, 0, "89 c8 83 f8 %02x 77 69 48 8d 15 f2 0f 00 00 "
+             "48 63 04 82 48 01 d0 ff e0" % (len(slots)-1))
+        for i, off in enumerate(slots):
+            struct.pack_into("<i", data, 0x400+4*i, off-0x1000)
+        emit(data, 0x40, "31 c0 " + {"repeat": "eb bc", "mixed": "eb 04"}.get(kind, "eb 1c"))
+        emit(data, 0x48, "ff c0 eb 14")
+        emit(data, 0x50, "eb 0e" if kind == "shared" else "c3")
+        emit(data, 0x60, "31 c9 c3")
+        emit(data, 0x70, "c3")
+        path.write_bytes(data)
+
+    def ask(cmd, compact):
+        return list(map(json.loads, subprocess.check_output(
+            [exe, path, "--session-compact" if compact else "--session", "--gpu=off"],
+            input=cmd.encode(), timeout=20).splitlines()))
+
+    for kind in ("ordinary", "mixed", "repeat", "shared", "large"):
+        sample(kind)
+        for compact in (True, False):
+            a,b,c,d,e,f,h = ask("guards 1048 1\nnext\nguards 1048 24\nguards 1042 4\n"
+                                "guards 1060 4\nguards 1015 1\nguards 1048 1\n", compact)
+            assert a["limited"] and a["lines"]+b["lines"] == c["lines"], (kind, a, b, c)
+            assert a["lines"] == h["lines"] and a["lines"][0]["rva"] == 0x1015, (kind, a, h)
+            first = a["lines"][0]["text"]
+            prefix = "case eax@+0x1002 "
+            assert not any(row["rva"] == 0x1015 for row in f["lines"]), f
+            if kind == "large":
+                assert first == prefix + "[1,3,5,7,9,11,13,15,... +4 slots]", first
+                continue
+            assert d["lines"][0]["text"] == prefix + "[0,5]", d
+            if kind == "mixed":
+                assert first == prefix + "[1..3] via [0,5]", first
+            elif kind == "repeat":
+                assert first == "before retest " + prefix + "[1..3]", first
+                assert e["lines"][0]["text"] == "before retest via " + prefix + "[1..3]", e
+            else:
+                assert first == prefix + "[1..3]", first
+            if kind == "shared":
+                assert not any("case " in row["text"] for row in e["lines"]), e
+            elif kind != "repeat":
+                assert e["lines"][0]["text"] == "via " + prefix + "[0..3,5]", e
+            _, jump = ask("guards 1048 1\nasm @1 1\n", compact)
+            assert jump["lines"][0]["rva"] == 0x1015 and "jmp" in str(jump), jump
+            _, arm = ask("guards 1048 1\nexplain @1[1] 1\n", compact)
+            assert arm["lines"][0]["rva"] == 0x1048, arm
 
 
 def restored_tables(exe, root):
@@ -704,6 +759,7 @@ def run(exe, root):
     relative_inputs(exe, root)
     separated_cases(exe, root)
     restored_tables(exe, root)
+    guard_tables(exe, root)
     guarded_tables(exe, root)
     sibling_tables(exe, root)
     selector_calls(exe, root)

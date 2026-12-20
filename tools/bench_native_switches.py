@@ -1,7 +1,9 @@
-"""Check the set of directly visible handlers for generated x86-64 switches.
+"""Check visible switch handlers or locate table slots from known destination RVAs.
 
 Linux with GCC or Clang and GNU nm. Only compilers, nm and dfa are run.
 The generated ELFs are inspected as data. No disassembler is needed.
+For --lookup use the native_call_benchmark dependencies and tiktoken.
+The lookup runs only DFA and never executes the supplied image.
 """
 import argparse
 from collections import Counter
@@ -103,12 +105,84 @@ def measure(exe, image, expected):
     return dict(result, ms=elapsed, functions_with_gaps_by_family=gaps)
 
 
+def case_lookup(ask, target, route):
+    """Use just a destination RVA to locate and check a single incoming arm."""
+    if route == "guards":
+        page = ask(f"guards rva:{target:x} 1")
+        for row in page.get("lines", []):
+            match = re.search(r"\bcase (?:.*?@\+0x[\da-fA-F]+ )?\[(\d+)", row["text"])
+            if match and "via case " not in row["text"]:
+                return row["rva"], int(match[1])
+        return None
+
+    def pages(command, limit):
+        for _ in range(limit):
+            reply = ask(command)
+            yield reply.get("lines", [])
+            if not reply.get("limited"):
+                break
+            command = "next"
+
+    for group in pages(f"xref rva:{target:x} 4", 16):
+        jumps = [x["rva"] for x in group if "indirect-jump" in x["text"]]
+        if jumps:
+            for jump in jumps[:4]:
+                for rows in pages(f"explain rva:{jump:x}[*] 8", 256):
+                    for row in rows:
+                        if row["rva"] == target and re.fullmatch(r"\[\d+\]", row["text"]):
+                            return jump, int(row["text"][1:-1])
+            break
+    return None
+
+
+def measure_lookup(exe, image, targets, route):
+    import sys
+    import tiktoken
+    from functools import partial
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "native_call_benchmark"))
+    from measure_call_lookup import session, summary
+
+    rows = []
+    with session(exe, image, tiktoken.get_encoding("o200k_base")) as request:
+        for target in targets:
+            row = dict(tokens=[], ns=[], errors=[], status="missing")
+            rows.append(row)
+            ask = partial(request, row)
+            choice = case_lookup(ask, target, route)
+            if not choice:
+                continue
+            jump, index = choice
+            page = ask(f"explain rva:{jump:x}[{index}] 1")
+            raw = ask(f"asm rva:{target:x} 1")
+            row["status"] = "mismatch"
+            if not raw.get("lines") or raw["lines"][0]["rva"] != target or not page.get("lines"):
+                continue
+            if page["lines"][0]["rva"] == target:
+                row.update(status="same_entry", verified=True)
+            elif re.search(rf"\bfragment from \+0x{target:x}\b", page.get("scope", "")):
+                # Folded jumps require a separate check of the raw instruction.
+                row["status"] = "fragment"
+    return summary(rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dfa", type=Path, nargs="+", help="one or more dfa builds to compare")
     parser.add_argument("--cc", default="cc")
     parser.add_argument("--opt", choices=("O2", "O3", "Os"), default="O2")
+    parser.add_argument("--lookup", nargs=2, type=Path, metavar=("IMAGE", "TARGETS"),
+                        help="Compare guards and xref for a whitespace-separated list of hex destination RVAs")
     args = parser.parse_args()
+    if args.lookup:
+        image, source = args.lookup
+        targets = sorted({int(text, 16) for text in source.read_text(encoding="utf-8-sig").split()})
+        if not targets or targets[0] < 0 or targets[-1] > 0xffffffff:
+            parser.error("Expected one or more 32-bit RVAs")
+        for exe in args.dfa:
+            for route in ("xref", "guards"):
+                result = measure_lookup(exe.resolve(), image, targets, route)
+                print(json.dumps(dict(exe=exe.name, route=route, **result)), flush=True)
+        return
     code, expected = program()
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "cases.c"
