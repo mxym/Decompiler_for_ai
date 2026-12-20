@@ -709,9 +709,12 @@ def check(exe, root):
     path.write_bytes(earlier)
     assert query("--xref=1004")["lines"]==[{"rva":0x1035,"text":"indirect-jump"}]
 
-    # A compiler can hoist a table address across a call. Argument registers
-    # and partial overwrites of a callee-saved register invalidate that proof.
-    for flavor in ("preserved","overwritten","volatile"):
+    # A plain RET leaves even a volatile table register intact. A byte
+    # write on any callee path or an opaque nested call invalidates it.
+    for flavor,helper,valid in (("preserved","c3",True),("overwritten","c3",False),
+                                ("volatile","c3",True),("volatile","41 b0 01 c3",False),
+                                ("volatile","85 c9 75 01 c3 45 31 c0 c3",False),
+                                ("volatile","ff d1 c3",False)):
         dispatch=bytearray(b"\xcc"*0x90)
         dispatch[:7]=bytes.fromhex("4c 8d 25 79 00 00 00")
         dispatch[7:16]=bytes.fromhex("e8 84 00 00 00 90 90 90 90")
@@ -720,9 +723,9 @@ def check(exe, root):
         struct.pack_into("<iii",dispatch,0x80,0x35-0x80,0x35-0x80,0x38-0x80)
         if flavor=="overwritten": dispatch[12:15]=bytes.fromhex("45 31 e4")
         if flavor=="volatile": dispatch[2],dispatch[26],dispatch[29]=0x05,0x88,0xc2
-        path.write_bytes(program([dispatch,b"\xc3"])[0])
+        path.write_bytes(program([dispatch,bytes.fromhex(helper)])[0])
         summary,refs=session("explain entry 128\nxref 1038\n","--gpu=off")
-        if flavor=="preserved":
+        if valid:
             assert "0..1:+0x1035" in str(summary) and "2:+0x1038" in str(summary)
             assert refs["lines"]==[{"at":"0x101e","rva":0x101e,"text":"indirect-jump"}]
         else:

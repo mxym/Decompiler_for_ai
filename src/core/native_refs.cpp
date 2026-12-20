@@ -469,6 +469,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         const auto owner=(std::uint64_t(start)<<32)|end;
         const auto cached=fn ? owners.find(owner) : owners.end();
         const auto *known=cached==owners.end() ? nullptr : &cached->second->tables;
+        if (retry && known && known->contains(jump)) return false;
         if (owner!=fact_owner || !known) {
             facts.clear_walk();
             fact_owner=owner;
@@ -477,17 +478,35 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         auto table=switch_at(image,jump,start,end,[&](auto ip){return previous_start(ip,path_start);},
                              SwitchView::Destinations,known,&facts);
         if (!table) return false;
+        // A local label needs to agree with the instructions already
+        // reached, even when the bytes at the label decode on their own.
+        if (table->roots_only) for (auto dest:table->targets) {
+            ZydisDecodedInstruction ins;
+            if (const auto n=previous_start(dest,start);n &&
+                (!intel_decoder().read(image.at(dest-n,true),ins,nullptr) || ins.length>n)) return false;
+            if (!intel_decoder().read(image.at(dest,true),ins,nullptr) || ins.length>end-dest) return false;
+            const auto n=previous_start(dest+ins.length,dest);
+            if (n && n<ins.length) return false;
+        }
         // A new successor normally changes the graph. Previously reached
         // terminal instructions have no outgoing state, and this jump
         // still contributes the same partial-coverage condition.
         if (!table->partial_paths || !table->other_local.empty() || !facts.exits_only(table->targets))
             facts.clear_walk();
-        switch_proofs.push_back({table->proof_start,jump,table->partial_paths});
-        table_sites.insert(jump);
+        // Keep provisional tables in the bounded owner graph for sibling
+        // proofs. Their labels have no unconditional jump in the index.
+        // Leave this site eligible for independent register resolution.
+        const bool publish=!table->roots_only;
+        if (publish) {
+            switch_proofs.push_back({table->proof_start,jump,table->partial_paths});
+            table_sites.insert(jump);
+        }
         for (const auto dest : table->targets) {
             if (retry && extra_edges.contains((std::uint64_t(jump)<<32)|dest)) continue;
-            add(dest,jump,IndirectJump);
-            flow.branch(jump,dest);
+            if (publish) {
+                add(dest,jump,IndirectJump);
+                flow.branch(jump,dest);
+            } else flow.root(dest);
             enqueue(dest);
         }
         if (fn) {
@@ -516,7 +535,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 recent_tables.pop_back();
             }
         }
-        return true;
+        return publish;
     };
     auto walk = [&](std::uint32_t seed) {
         pending.push_back(seed);
@@ -775,7 +794,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 if (jobs.size()==batch_size) resolve();
             }
             resolve();
-            if (!switched && found.empty()) break;
+            if (!switched && found.empty() && pending.empty()) break;
             ++flow.version;
             for (auto e:found) follow(e.target,e.source,e.call);
             if (!pending.empty()) walk(pending.back());

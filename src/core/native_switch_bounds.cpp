@@ -409,8 +409,8 @@ struct CallProofs {
     std::map<std::uint64_t,bool> addresses;
     unsigned loop_bases=0,selectors=0;
     std::map<std::uint32_t,unsigned> helpers;
-    bool keeps_selector(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,unsigned reg) {
-        if (!(selectors&(1u<<reg)) || !ins.raw.imm[0].is_relative || !ins.raw.imm[0].value.s ||
+    bool untouched(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,unsigned reg) {
+        if (!ins.raw.imm[0].is_relative || !ins.raw.imm[0].value.s ||
             ins.operand_width!=64 || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
         const auto target=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
         if (target<0 || target>=image.pe.image_size) return false;
@@ -430,7 +430,7 @@ struct CallProofs {
         if (const auto it=addresses.find(key);it!=addresses.end()) return it->second;
         if (addresses.size()>=128) return false;
         const auto r=ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,reg);
-        const bool kept=direct_call_preserves(image,ip,ins,r,false);
+        const bool kept=direct_call_preserves(image,ip,ins,r,false) || untouched(image,ip,ins,reg);
         addresses.emplace(key,kept);
         return kept;
     }
@@ -766,7 +766,8 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
         for (unsigned i=0;i<s.regs.size();++i) {
             if (!all && nonvolatile_gpr(ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,i),image.sysv_abi())) continue;
             if (!all && s.regs[i].rva!=unknown_rva && calls.keeps_address(image,ip,ins,i)) continue;
-            if (!all && s.regs[i].maximum<=UINT32_MAX && calls.keeps_selector(image,ip,ins,i)) continue;
+            if (!all && (calls.selectors&(1u<<i)) && s.regs[i].maximum<=UINT32_MAX &&
+                calls.untouched(image,ip,ins,i)) continue;
             s.regs[i]={};
             s.extended32&=~(1u<<i);
             if constexpr (extended) s.forget(i);
@@ -1278,7 +1279,7 @@ struct SwitchFacts::Workspace {
 
 namespace {
 using Tables = std::map<std::uint32_t,SwitchTable>;
-enum class Goal { Base, Probe, Bound, Closure, SpillTrial };
+enum class Goal { Base, CarriedBase, Probe, Bound, Closure, SpillTrial };
 struct Query {
     Goal goal;
     std::uint32_t load,jump;
@@ -1320,7 +1321,8 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                    std::is_same_v<S,State> ? &facts->basic : &facts->extended;
     const bool copied=checked>=0;
     const bool closing=goal==Goal::Closure;
-    const bool probing=goal==Goal::Base || goal==Goal::Probe;
+    const bool base_only=goal==Goal::Base || goal==Goal::CarriedBase;
+    const bool probing=base_only || goal==Goal::Probe;
     if (end<=start || end-start>192*1024 || index>=16 || base>fixed_switch_base) return {};
     const auto base_rva=[base](const auto &regs) {
         return base==fixed_switch_base ? 0u : regs[base].rva;
@@ -1384,7 +1386,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         if (dest<0 || dest>load || load-dest>switch_entry_window) return;
         const auto ip=static_cast<std::uint32_t>(dest);
         if (taken.regs[index].maximum<before.regs[index].maximum ||
-            (base==fixed_switch_base && copied_bound(image,ip,load,index,before,taken)))
+            ((base==fixed_switch_base || taken.compare.width==8) && copied_bound(image,ip,load,index,before,taken)))
             taken_entry=std::max(taken_entry,ip);
     };
     WidenLimits limits{};
@@ -1415,14 +1417,16 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     enqueue(start,entry);
     CallProofs calls;
     if (goal==Goal::SpillTrial) calls.trial=static_cast<int>(index);
-    // Check only loop bases identified on the initial path. A call before
-    // the first dispatch cannot supply a new volatile table address.
+    // A direct helper can preserve the table register even before the
+    // first dispatch. Never infer a new base from the return convention.
     if (closing) {
         for (const auto &[ip,t]:*known) if (t.loop) {
             if (t.loop->base<16) calls.loop_bases|=1u<<t.loop->base;
             if (t.loop->index<16) calls.selectors|=1u<<t.loop->index;
         }
-    } else if (goal!=Goal::Base) {
+    } else if (base_only) {
+        if (goal==Goal::CarriedBase && base<16) calls.loop_bases=1u<<base;
+    } else {
         calls.selectors=1u<<index;
         if (checked>=0 && checked<16) calls.selectors|=1u<<checked;
     }
@@ -1478,7 +1482,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                 }
             }
             if (address==unknown_rva) { retry=candidate; return {}; }
-            if (goal==Goal::Base) return SwitchBound{address,0,true};
+            if (base_only) return SwitchBound{address,0,true};
             if (s.regs[index].maximum>=65536) { retry=candidate; return {}; }
             if (goal==Goal::Probe) return SwitchBound{address,static_cast<std::uint32_t>(s.regs[index].maximum),true};
         }
@@ -1855,8 +1859,9 @@ std::optional<SwitchBound> SwitchFacts::Workspace::lookup(std::uint32_t load,std
 }
 
 std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,std::uint32_t end,
-                                        std::uint32_t load,unsigned base,const Tables *known) {
-    if (const auto probe=walk(image,start,end,known,{Goal::Base,load,load,0,base,{}}))
+                                        std::uint32_t load,unsigned base,const Tables *known,bool through_helpers) {
+    const auto goal=through_helpers ? Goal::CarriedBase : Goal::Base;
+    if (const auto probe=walk(image,start,end,known,{goal,load,load,0,base,{}}))
         return probe->base;
     return {};
 }

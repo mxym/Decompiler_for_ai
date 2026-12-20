@@ -17,6 +17,9 @@ struct SwitchTable {
     std::uint32_t alternate_entry = 0; // An actual entry beyond proof_start, if present.
     bool partial_paths = false;
     bool prefix = false;
+    // A checked local label can start decoding without asserting that
+    // this jump has an unconditional edge to it in the reverse index.
+    bool roots_only = false;
     bool local_complete = false; // Checked the entire byte domain.
     // Local alternatives beyond the displayed prefix can invalidate
     // argument aliases. They are not additional cases or xref evidence.
@@ -76,7 +79,8 @@ struct SwitchFacts {
 bool possible_spill_loop(const Image &image,std::uint32_t start,std::uint32_t end,std::uint32_t jump,
                          const SwitchTable &table,const std::map<std::uint32_t,SwitchTable> *known);
 std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,std::uint32_t end,
-    std::uint32_t load,unsigned base,const std::map<std::uint32_t,SwitchTable> *known=nullptr);
+    std::uint32_t load,unsigned base,const std::map<std::uint32_t,SwitchTable> *known=nullptr,
+    bool through_helpers=false);
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
     const std::map<std::uint32_t,SwitchTable> *known=nullptr,bool probe=false,int checked=-1,

@@ -195,6 +195,48 @@ def pointer_prefixes(exe, root):
             assert brief["lines"] == again["lines"], again
 
 
+def local_case_calls(exe, root):
+    # The first table has real code labels even if its selector has
+    # unproved high values. Index the E8 inside the case, not a new
+    # unconditional jump into it. Corrupt relocation runs supply neither.
+    path = root / "local-cases.exe"
+
+    def inspect(data, expected, dispatch):
+        emit(data, 0x50, "e8 5b000000 c3")
+        emit(data, 0xb0, "8b c1 c3")
+        path.write_bytes(data)
+        output = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+            input=b"xref call:10b0\nxref 1050\nexplain call:1050 1\nxref call:10b0\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        refs, edges, call, again = map(json.loads, output.splitlines())
+        assert refs["lines"] == again["lines"] and refs["coverage"] == "partial", refs
+        assert [r["rva"] for r in refs["lines"]] == ([0x1050] if expected else []), refs
+        assert not [r for r in edges["lines"] if r["rva"] == dispatch], edges
+        assert ("error" not in call) == expected, call
+
+    for flaw in ("", "missing", "duplicate", "continued", "gap", "other", "writable", "later"):
+        data = masked_slots(flaw)
+        # Keep the hoisted base beyond the independent short backwards
+        # register walk. Do not overwrite the first case while doing so.
+        struct.pack_into("<Q", data, 0x400, 0x140001078)
+        emit(data, 7, "90 "*32 + "89 c8 83 e0 0f 41 ff 24 c4")
+        emit(data, 0x78, "c3")
+        inspect(data, not flaw, 0x102c)
+    for first in (0x1078, 0x1001):
+        # The immediate bytes at +1 decode as XOR EAX,EAX by themselves.
+        # They belong to MOV, so the entire run is unsuitable for seeding.
+        data = masked_slots()
+        emit(data, 0, "b8 31 c0 90 90 4c 8d 25 f4 0f 00 00" + " 90"*32 +
+             " 89 c8 83 e0 0f 41 ff 24 c4")
+        struct.pack_into("<QQ", data, 0x400, 0x140001078, 0x140000000 + first)
+        emit(data, 0x78, "c3")
+        inspect(data, first == 0x1078, 0x1031)
+    # On a back edge the saved selector can have an unknown alias. A
+    # definite overlap invalidates the table even for the local listing.
+    for write in ("89 01", "89 4c 24 28"):
+        inspect(saved_selector(spill=write), write == "89 01", 0x1021)
+
+
 def retry_default(exe, root):
     # Hoist the table, test an outer exit, then retry that exit on JA.
     # The selector load can use memory or a zero-extended register.
@@ -296,6 +338,29 @@ def guarded_tables(exe, root):
         struct.pack_into("<3i", data, 0x400, *(x-0x2000 for x in (0x1040, 0x1048, 0x1050)))
         return data
 
+    # The byte bound arrives at MOVZX on a taken branch. A different
+    # input, signed check, skipped load or a bypass must not bound RAX.
+    for jump, copy, bypass, valid in (
+            ("76 14", "0f b6 c1", "", True), ("76 14", "0f b6 c2", "", False),
+            ("7e 14", "0f b6 c1", "", False), ("76 17", "0f b6 c1", "", False),
+            ("76 14", "0f b6 c1", "eb 12", False)):
+        data = sample("")
+        emit(data, 0, "4c 8d 05 f9 0f 00 00 80 f9 02 " + jump + " " + bypass + " c3")
+        emit(data, 0x20, copy + " 49 63 04 80 4c 01 c0 ff e0")
+        check(data, valid)
+
+    # Direct helper with more than one return. Even a conditional byte
+    # write into the table base invalidates the preserved register.
+    for leaf, valid in (("c3", True), ("41 b0 01 c3", False), ("45 31 c0 c3", False),
+                        ("ff d3 c3", False)):
+        data = sample("")
+        struct.pack_into("<I", data, 0x98 + 140, 24)
+        struct.pack_into("<III", data, 0x4ec, 0x1080, 0x10a0, 0)
+        emit(data, 0, "4c 8d 05 f9 0f 00 00 e8 74 00 00 00 83 f8 02 77 67 "
+             "89 c0 49 63 04 80 4c 01 c0 ff e0")
+        emit(data, 0x80, "85 d2 75 03 89 d0 c3 " + leaf)
+        check(data, valid)
+
     # SETB after a full definition of ECX, then AND with an unknown
     # byte. Only a nonzero result proves the pre-mask comparison.
     below = "89 c9 83 f9 03 0f 92 c0 "
@@ -338,6 +403,7 @@ def run(exe, root):
     sibling_tables(exe, root)
     selector_calls(exe, root)
     pointer_prefixes(exe, root)
+    local_case_calls(exe, root)
     copied_selector(exe, root)
     retry_default(exe, root)
     path = root / "loops.exe"
