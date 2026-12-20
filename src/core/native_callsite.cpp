@@ -2438,7 +2438,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
         return slot>=0 && slot<(sysv ? 8 : 4) && !(layout.vectors&(1u<<slot)) ? 1u<<(16+slot) : 0u;
     };
     struct Preparation {
-        unsigned used=0,covered=0,changed_pointers=0;
+        unsigned used=0,covered=0,changed_pointers=0,typed_slots=0;
         unsigned stack_needed=0,vectors_needed=0;
         // A complete reaching write can settle a partial update. Only
         // an independent final assignment can rule out a competing XMM.
@@ -2473,7 +2473,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     };
     if (site && (stack_count || (layout.vectors && !site->incomplete))) facts.emplace(layout.stack);
     std::array<std::optional<Reload>,3> reloads;
-    std::optional<unsigned> carried;
+    std::optional<unsigned> carried,local_gpr;
     const bool spills=stack && layout.closed_stack && !layout.bounded_body && !layout.caller_trial &&
         !padded_extent && !code.overlap && !code.windowed && !code.fragment;
     // Once all incoming values have been recorded, the remaining
@@ -2483,7 +2483,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     // covers a shorter one, never the other way around.
     struct Visit {
         U32 ip;
-        unsigned used,covered,pointers,settled,assigned,flags,overlap;
+        unsigned used,covered,pointers,settled,assigned,flags,overlap,typed;
         bool operator==(const Visit &) const = default;
     };
     struct Check { Visit visit; unsigned left; };
@@ -2494,7 +2494,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             unsigned(f.hidden_writes)<<2 | unsigned(f.spill_blocked)<<3;
         const unsigned watched=mixed ? ~0u : pointers | (stack_count && body ? bit(ZYDIS_REGISTER_RBP) : 0);
         const Visit here{ip,f.used,f.covered,f.changed_pointers&watched,f.settled_gpr,f.assigned_gpr,
-                         flags,f.first_overlap};
+                         flags,f.first_overlap,f.typed_slots};
         for (unsigned i=0;i<visits;++i) {
             auto &prior=checked[i];
             if (prior.visit!=here) continue;
@@ -2676,6 +2676,11 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                                     op.ops[1].mem.base==args[id] && op.ops[1].mem.index==ZYDIS_REGISTER_NONE &&
                                     op.ops[1].mem.segment!=ZYDIS_REGISTER_FS && op.ops[1].mem.segment!=ZYDIS_REGISTER_GS)
                                     flow.covered|=bit(args[id]);
+                                // Record a typed final write only for an independently
+                                // consumed scalar. A raw bit copy can be a variadic pair.
+                                if (mixed && !trial->peers && !(trial->typed_setup&(1u<<id)) &&
+                                    xmm_argument_write(op.ins,effect,layout.bits[id],true))
+                                    flow.typed_slots|=bit(args[id]);
                                 flow.vectors_needed&=~(1u<<id);
                             }
                         }
@@ -2795,12 +2800,41 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                     flow.stack_read|=(v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)!=0;
                 }
             }
+            // Walking backwards, these uses precede the final XMM
+            // setter or supply it directly. Later integer assignments
+            // have already vetoed this path. A mere MOV is ambiguous.
+            if (flow.typed_slots && !flow.hidden_writes && (read&flow.typed_slots)) {
+                unsigned consumed=0;
+                switch (op.ins.mnemonic) {
+                case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST:
+                    if (op.live_flags_after) consumed=read;
+                    break;
+                case ZYDIS_MNEMONIC_CVTSI2SS: case ZYDIS_MNEMONIC_CVTSI2SD:
+                case ZYDIS_MNEMONIC_VCVTSI2SS: case ZYDIS_MNEMONIC_VCVTSI2SD:
+                    consumed=read;
+                    break;
+                default:
+                    for (unsigned i=0;i<op.ins.operand_count_visible;++i)
+                        if (op.ops[i].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA)
+                            consumed|=inputs(op.ops[i]);
+                }
+                flow.covered|=flow.typed_slots&consumed&~written;
+            }
             // An encoded prefix may still have an alternative ABI
             // position. Reading that register for local work does not
             // stop the same value from reaching the call in that slot.
             const unsigned consumed=mixed && !flow.hidden_writes ?
                 ((flow.assigned_gpr&~(layout.vectors|layout.required))<<16)&flow.used : 0;
-            const auto excluded=flow.covered|((layout.alternatives || layout.caller_trial) ? consumed : flow.used);
+            auto excluded=flow.covered|((layout.alternatives || layout.caller_trial) ? consumed : flow.used);
+            // The integer setter can precede the consumed XMM scratch.
+            // Ask for it only on an actual conflict, never across a join.
+            if (mixed && !flow.hidden_writes && layout.alternatives) {
+                const auto scratch=((candidates&flow.used&~excluded)>>16)&~(layout.vectors|layout.required);
+                if (scratch) {
+                    if (!local_gpr) local_gpr=local_definitions(at,layout,15u&~(layout.vectors|layout.required));
+                    excluded|=(scratch&*local_gpr)<<16;
+                }
+            }
             if (const auto suspect=candidates&~excluded) {
                 if (!layout.closed_stack || layout.corroborate || layout.encoded || layout.caller_trial ||
                     !layout.resolved || layout.vectors || layout.stack[0] ||

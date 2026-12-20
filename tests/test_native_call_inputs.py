@@ -3545,6 +3545,24 @@ def check_scalar_scratch(exe, path):
         assert "sub_1000(" not in view, view
 
 
+    # An integer assignment can precede a scratch XMM computation.
+    # An earlier GPR can supply a conversion or a checked address.
+    for x in (pointer + "f30f1003 " + before + "f30f58c8",
+              "4889f2 f30f2aca " + pointer, "4889f2 8b02 " + before + pointer,
+              "4889f2 85d2 7401 90 " + before + pointer):
+        view = ask(x)
+        assert "sub_1000(" in view and "xmm1.f32" in view, (x, view)
+
+    # No integer setter on every path, a late low byte write, a bit
+    # copy, a competing assignment, or a use only after the XMM write.
+    for x in ("85db 7403 " + pointer + "f30f1003 " + before + "f30f58c8",
+              pointer + "f30f1003 " + before + "f30f58c8 b104",
+              "4889f2 8b02 660f6eca " + pointer, "4889f2 8b02 ba04000000 " + before + pointer,
+              "4889f2 " + before + "8b02 " + pointer, "4889f2 89d0 " + before + pointer):
+        view = ask(x)
+        assert "sub_1000(" not in view, (x, view)
+
+
 def check_stack_scalar_types(exe, path):
     first = "8b01 01d0 4401c0 4401c8 "
     prep = "4889d9 ba04000000 41b803000000 41b902000000 "
