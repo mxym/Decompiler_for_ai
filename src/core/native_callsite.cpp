@@ -1462,30 +1462,80 @@ class CallDefinitions {
 
 public:
     CallDefinitions(const Image &image,const FunctionCode &code,U32 entry) : image(image),code(code),entry(entry) {}
+    struct Spills {
+        std::array<const FunctionOp *,4> saves{};
+        unsigned count=0;
+        bool blocked=false;
+
+        void add(const FunctionOp &op) {
+            if (blocked) return;
+            const auto &v=op.ops[0];
+            const auto begin=v.mem.disp.value;
+            for (unsigned i=0;i<count;++i) {
+                const auto &other=saves[i]->ops[0];
+                const auto prev=other.mem.disp.value;
+                if (begin<prev+other.size/8 && prev<begin+v.size/8) {
+                    blocked=true;
+                    return;
+                }
+            }
+            if (count==saves.size()) blocked=true;
+            else saves[count++]=&op;
+        }
+    };
     struct Setup {
         unsigned supplied=0,full_writes=0,modified=0;
         std::int64_t low=INT64_MAX,high=0,base=INT64_MAX;
-        const FunctionOp *spill=nullptr;
+        Spills spills;
         bool later_store=false;
         bool complete(unsigned count) const {
             return supplied==(1u<<count)-1 && (!high || (base<=low && high-base<=8));
         }
     };
+    bool restored(Iter call,const Spills &spills) const {
+        if (spills.blocked || !spills.count) return false;
+        // Every private save is disjoint and must have its own load on
+        // the same continuation. No load can cover a missing neighbour.
+        for (unsigned i=0;i<spills.count;++i) {
+            const auto &save=*spills.saves[i];
+            if (!stack_reload(call,save.ops[0].mem.disp.value).matches(save)) return false;
+        }
+        return true;
+    }
+    // A scratch operation may interrupt the assignments without making
+    // one. Check all destinations, including the second one in XCHG.
+    // The caller has already ruled out hidden data writes.
+    static bool scratch_step(const FunctionOp &op) {
+        if (!op.ins.operand_count_visible) return false;
+        for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
+            const auto &v=op.ops[i];
+            if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+            if (bit(v.reg.value)) {
+                const auto r=full(v.reg.value);
+                if (r==ZYDIS_REGISTER_RSP || std::ranges::find(win,r)!=std::end(win)) return false;
+            } else if (xmm_id(v.reg.value)<4) return false;
+        }
+        return true;
+    }
     // Only writes to a local buffer passed by address may extend beyond
     // the home space. Keep this information separate for each predecessor.
     bool setup_step(const FunctionOp &op,const CallInputs &layout,bool trial,Setup &writes) const {
-        auto &[supplied,full_writes,modified,low,high,base,spill,later_store]=writes;
+        auto &[supplied,full_writes,modified,low,high,base,spills,later_store]=writes;
         const auto args=slots(image);
         const auto &ins=op.ins;
         if (address_hint(ins)) return true;
+        if (trial && ins.mnemonic==ZYDIS_MNEMONIC_CDQE) return true;
         if (!visible_data(ins) || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
         const auto m=ins.mnemonic;
         if (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_CMP) return true;
-        // A flag update in an object field does not assign an ABI
+        // An update in an object field does not assign an ABI
         // register. As with stores below, exclude frame-relative writes.
         if (trial && ins.operand_count_visible==2 && ins.address_width==64 &&
-            (m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR) &&
-            op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+            (m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR ||
+             m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
+            op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            (op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE || op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) &&
             op.ops[0].mem.index==ZYDIS_REGISTER_NONE && op.ops[0].mem.base!=ZYDIS_REGISTER_RBP &&
             win64_nonvolatile_gpr(op.ops[0].mem.base)) {
             later_store=true;
@@ -1526,26 +1576,28 @@ public:
             modified|=bit(reg);
             return true;
         }
-        if (!product && (ins.operand_count_visible!=2 || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
-            m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD &&
-            !zero(op)))) return false;
         const auto &dst=op.ops[0],&src=op.ops[1];
-        if (trial && dst.type==ZYDIS_OPERAND_TYPE_MEMORY && m==ZYDIS_MNEMONIC_MOV) {
+        if (trial && ins.operand_count_visible==2 && dst.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            (m==ZYDIS_MNEMONIC_MOV || xmm_store_copy(ins,op.ops))) {
             if (dst.mem.base==ZYDIS_REGISTER_RSP) {
                 const auto off=dst.mem.disp.value;
-                if (!frame_slot(dst,ins.address_width) || off<0 || off>4096 || !dst.size || dst.size>64)
+                if (!frame_slot(dst,ins.address_width) || off<0 || off>4096 || !dst.size || dst.size>128)
                     return false;
                 if (off+dst.size/8>32) {
                     if (off<40) return false;
-                    spill=high || later_store ? nullptr : &op;
+                    if (later_store) spills.blocked=true;
+                    else spills.add(op);
                     low=std::min(low,off);
                     high=std::max(high,off+dst.size/8);
                 }
             } else if (!win64_nonvolatile_gpr(dst.mem.base) || dst.mem.base==ZYDIS_REGISTER_RBP ||
                        dst.mem.index!=ZYDIS_REGISTER_NONE) return false;
-            later_store=true;
+            else later_store=true;
             return true;
         }
+        if (!product && (ins.operand_count_visible!=2 || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
+            m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD &&
+            !zero(op)))) return trial && scratch_step(op);
         if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !bit(dst.reg.value) ||
             full(dst.reg.value)==ZYDIS_REGISTER_RSP ||
             (dst.reg.value>=ZYDIS_REGISTER_AH && dst.reg.value<=ZYDIS_REGISTER_BH)) return false;
@@ -1563,7 +1615,8 @@ public:
         if (!zero(op) && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
             !win64_nonvolatile_gpr(full(src.reg.value)) && full(src.reg.value)!=ZYDIS_REGISTER_RAX)
             return false;
-        if (trial && !(modified&bit(reg)) && m==ZYDIS_MNEMONIC_LEA && dst.size==64 && ins.address_width==64 &&
+        if (trial && layout.bits[i]==64 && !(modified&bit(reg)) &&
+            m==ZYDIS_MNEMONIC_LEA && dst.size==64 && ins.address_width==64 &&
             src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.mem.type==ZYDIS_MEMOP_TYPE_AGEN &&
             src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
             src.mem.disp.value>=40 && src.mem.disp.value<=4096) base=src.mem.disp.value;
@@ -1641,12 +1694,12 @@ public:
                         op.linked() || op.no_return || (op.direct && *op.direct==ip+ins.length)) return false;
                     if (writes.complete(layout.count)) return true;
                     // Only a full register setup after a real reset can
-                    // use a paired spill above the fifth slot. The callee
+                    // use paired spills above the fifth slot. The callee
                     // must exclude stack reads even with an opaque call.
                     return trial && layout.closed_stack && roots.empty() && !code.windowed &&
-                        !code.fragment && !code.overlap && writes.spill &&
+                        !code.fragment && !code.overlap &&
                         writes.supplied==(1u<<layout.count)-1 &&
-                        stack_reload(call,writes.low).matches(*writes.spill);
+                        restored(call,writes.spills);
                 }
                 // A first call has no local reset. A separately verified
                 // reset can corroborate an explicit, straight-line setup

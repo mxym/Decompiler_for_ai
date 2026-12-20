@@ -336,6 +336,41 @@ def check_fresh_setup(exe, path):
         view = pe_call(exe, path, [callee], call.hex() + save + copy.hex(), after=load, frame=0x38)
         assert "sub_1000(" not in view, view
 
+    # Keep all saves visible. Every register needs a matching reload,
+    # even when the scalar and vector loads run in a different order.
+    save2 = "4c 89 5c24 30 "
+    load2 = "4c 8b 5c24 30 "
+    vector = "0f 11 5c24 40 "
+    restore = "0f 10 6424 40 "
+    for before, after, valid in (
+        (save2 + save, load2 + load, True),
+        (vector + save, load + restore, True),
+        (vector + save2 + save, load2 + restore + load, True),
+        ("66 0f d6 5c24 40", "f3 0f 7e 6424 40", True),
+        (save2 + save, load, False),
+        (save2 + save, load2 + "75 05 " + load, False),
+        (save2 + save, load2 + "48 83 c4 08 " + load, False),
+        (save2 + save, load2 + "48 89 03 " + load, False),
+        (save2 + save, load2 + "44 8b 5424 28", False),
+        (save2 + save, load2 + "f3 0f 7e 6424 28", False),
+        (vector + "4c 89 5c24 48", restore + "4c 8b 5c24 48", False),
+        ("0f 11 7424 40", restore, False),
+        ("0f 11 5c24 20", "0f 10 5c24 20", False),
+    ):
+        view = pe_call(exe, path, [leaf], call.hex() + before + copy.hex(), after=after, frame=0x68)
+        assert ("sub_1000(7)" in view) == valid, (before, after, view)
+        if valid:
+            assert "rsp+" in view and view.index("rsp+") < view.index("sub_1000("), view
+
+    # Scratch work cannot write any part of an extra position, even as
+    # the second destination or through the implicit RDX:RAX pair.
+    for step, valid in (("48 98", True), ("0f 57 f6", True), ("83 43 08 01", True),
+                        ("48 0f a3 e8", True), ("48 87 d8", True), ("48 87 da", False),
+                        ("41 87 d8", False), ("66 0f ef db", False), ("48 f7 e7", False),
+                        ("83 44 24 28 01", False), ("48 83 45 00 01", False)):
+        view = pe_call(exe, path, [leaf], call.hex() + step + copy.hex())
+        assert ("sub_1000(7)" in view) == valid, (step, view)
+
     # An unrelated indirect transfer leaves the caller open. Explicit
     # writes establish only the register at this call, never a literal
     # from another path. The declaration requires the full dword.
