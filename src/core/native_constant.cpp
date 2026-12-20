@@ -2,6 +2,7 @@
 #include "native_value_bits.hpp"
 #include "native_xref_decode.hpp"
 #include "native_xmm.hpp"
+#include <algorithm>
 #include <bit>
 
 namespace dfa::native {
@@ -473,6 +474,49 @@ void exclude_live_slots(StackSetup &setup,const FunctionCode &code,Iter call,uns
     if (taken!=code.ops.end() && setup.permitted) inspect(taken,taken->first,false);
 }
 
+// Each destination carries its own outstanding source. A MOV can
+// make several arguments depend on the same earlier definition.
+// Collect them in the existing bounded walk over the local setup.
+struct FrameSources {
+    std::array<Reg,4> source{};
+    unsigned pending=0;
+
+    void step(CallWrites &out,const FunctionOp &op,std::uint32_t pc,std::span<const ZydisDecodedOperand> operands) {
+        const auto &ins=op.ins;
+        // data_operands provides all implicit writes whenever the
+        // visible list is insufficient (e.g. DIV, PUSH, REP STOS).
+        for (const auto &v:operands) {
+            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            const auto id=gpr_number(v.reg.value);
+            if (id<0) continue;
+            if (id==4) {
+                pending=0;
+                return;
+            }
+            for (unsigned active=pending;active;active&=active-1) {
+                const unsigned i=std::countr_zero(active);
+                if (id!=gpr_number(source[i])) continue;
+                pending&=~(1u<<i);
+                if (op.names || &v!=operands.data() || ins.operand_count_visible!=2 || v.size!=64 ||
+                    v.actions!=ZYDIS_OPERAND_ACTION_WRITE || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+                    (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) continue;
+                if (!out.assigned[i]) out.assigned[i]=pc;
+                const auto &src=op.ops[1];
+                if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    src.size==64 && gpr_number(src.reg.value)>=0 && src.reg.value!=ZYDIS_REGISTER_RSP) {
+                    source[i]=src.reg.value;
+                    pending|=1u<<i;
+                } else if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && ins.address_width==64 &&
+                           src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.mem.base==ZYDIS_REGISTER_RSP &&
+                           src.mem.index==ZYDIS_REGISTER_NONE && src.mem.disp.value>=32 &&
+                           src.mem.disp.value<=INT32_MAX) {
+                    out.frame[i]=static_cast<unsigned>(src.mem.disp.value);
+                }
+            }
+        }
+    }
+};
+
 void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std::uint32_t pc,
                   std::span<const ZydisDecodedOperand> operands) {
     const auto &ins=op.ins;
@@ -530,27 +574,33 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
     CallWrites *writes) {
     FunctionCode::KnownCall::Literals result;
     if (code.overlap || code.fragment || (code.windowed && !code.window_incoming) ||
-        code.resume_rva || !code.partial.empty()) return result;
+        code.resume_rva || (!code.partial.empty() && (!writes || !writes->local_frame))) return result;
     const auto begin=code.ops.begin();
     if (at==code.ops.end()) return result;
     const auto call=at;
     StackSetup setup{0,writes && writes->slots};
+    FrameSources frame;
+    if (writes && writes->addresses && slots.size()==frame.source.size()) {
+        frame.pending=writes->addresses&15u;
+        std::ranges::copy(slots,frame.source.begin());
+    }
     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
     // The preceding call is a barrier. Across a window each instruction
     // can therefore be inspected by at most one of these local scans.
     for (unsigned n=0;n<16 && at!=begin;++n) {
         if (n==12) {
-            if (!setup.active) break;
+            if (!setup.active && !frame.pending) break;
             requested=0;
             writes->vectors=0;
         }
-        if (!requested && !setup.active && (!writes || !writes->vectors)) break;
+        if (!requested && !setup.active && !frame.pending && (!writes || !writes->vectors)) break;
         const auto &[next,use]=*at;
         if (use.incoming || use.non_branch_entry || use.remote_label) break;
         const auto &[pc,op]=*--at;
         if (std::uint64_t(pc)+op.ins.length!=next || literal_barrier(op.ins,image.pe.subsystem)) break;
         const auto operands=data_operands(image,pc,op,scratch);
         if (!operands.data()) break;
+        if (frame.pending) frame.step(*writes,op,pc,operands);
         if (writes && (writes->vectors || setup.active)) prior_writes(*writes,setup,op,pc,operands);
         if (!requested) continue;
         for (const auto &v:operands) {

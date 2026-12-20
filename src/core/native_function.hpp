@@ -294,6 +294,12 @@ std::optional<std::uint64_t> stored_register(const Image &image,const FunctionCo
 struct CallWrites {
     std::array<std::uint32_t,4> gpr{},xmm{};
     std::array<std::uint32_t,WinStackWidths{}.size()> stack{};
+    // Only the selected call needs the final RSP-relative values.
+    // Record the instruction assigning the actual argument register,
+    // which need not be the LEA if the address travelled through MOVs.
+    std::array<std::uint32_t,4> frame{},assigned{};
+    unsigned addresses=0;
+    bool local_frame=false;
     unsigned vectors=0,slots=0;
 };
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,

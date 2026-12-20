@@ -5790,6 +5790,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     std::size_t focused_row=size;
     std::string prior_call_copies;
     std::string prior_literals;
+    FocusedCall focus;
     if (format.call_site!=UINT32_MAX && !first && limit && (end<size || format.require_call)) {
         const auto at=direct_call_row(image,code,body,format);
         if (!at && format.require_call) return no_call_page();
@@ -5810,8 +5811,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 const auto prior=std::span(earlier).first(n);
                 if (row_at(focused_row).region==RegionForm::None)
                     prior_call_copies=focused_call_copies(image,code,format.call_site,prior);
-                if (format.require_call && limit==1 && !image.sysv_abi())
-                    prior_literals=focused_call_literals(image,code,format.call_site,row_at(focused_row).rva,prior);
+                if (selected && !image.sysv_abi())
+                    prior_literals=focused_call_literals(image,code,format.call_site,row_at(focused_row).rva,prior,focus);
             }
         }
     }
@@ -5833,7 +5834,6 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         auto &row = row_at(i);
         if (row.saved_input || (mode==NativeMode::Explain && row.has_action() &&
             body.compact_at(row.inline_action-1).saved_input)) saved();
-        FocusedCall focus;
         if (selected && (row.kind==BodyRowKind::ForwardCall || row.kind==BodyRowKind::CallSetup ||
                          row.projected_calls))
             focus.origins=focused_origins(image,code,body,format.call_site);
@@ -5856,7 +5856,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         // view choice and the shared cache. Only decorate a surviving row.
         // A single call has no preceding setup in view. Keep any
         // incoming-register or frame proof out of the shared row cache.
-        const bool detail=focus.origins || (selected && [&] {
+        const bool detail=focus.origins || focus.addresses || (selected && [&] {
             const auto site=code.known_calls.find(format.call_site);
             return site!=code.known_calls.end() && site->second.literals && site->second.literals->stack_addresses;
         }());

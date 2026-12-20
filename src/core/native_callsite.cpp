@@ -3041,30 +3041,43 @@ const FunctionBody::CallOrigins *focused_origins(const Image &image,const Functi
 // or a setter before a stack spill. Keep those instructions in the body.
 // Label the physical write separately from proven arguments.
 std::string focused_call_literals(const Image &image,const FunctionCode &code,U32 call,U32 row_start,
-                                 std::span<const BodyRow *const> earlier) {
-    if (earlier.empty() || image.sysv_abi() || image.is_elf() || image.project || code.inferred ||
-        code.automatic_types || code.windowed || !code.bound || !code.partial.empty()) return {};
+                                 std::span<const BodyRow *const> earlier,FocusedCall &focus) {
+    if (image.sysv_abi() || image.is_elf() || image.project || code.inferred ||
+        code.automatic_types || code.windowed || !code.bound || code.ops.empty()) return {};
     const auto at=code.ops.find(call);
-    if (at==code.ops.end() || !at->second.direct || at->second.linked() ||
+    if (at==code.ops.end() || !at->second.direct || at->second.remote_label ||
         at->second.ins.length!=5 || *at->second.direct==call+5) return {};
-    unsigned wanted=15;
+    // A recursive CALL to the exact entry is linked locally. Report
+    // the physical write without inferring the function from itself.
+    if (at->second.destination && (*at->second.direct!=code.ops.begin()->first ||
+        at->second.destination!=&code.ops.begin()->second)) return {};
+    const bool local_frame=at->second.destination || !code.partial.empty();
+    if (!code.local_branches_known() &&
+        !padded_call_extent(image,code,code.ops.begin()->first)) return {};
+    unsigned wanted=15,wide=0;
     bool stack=true;
     if (const auto found=code.known_calls.find(call);found!=code.known_calls.end()) {
         const auto &site=found->second;
-        if (!site.observed || !site.incomplete) return {};
-        wanted&=~(site.inputs|site.prepared|site.vectors);
-        stack=!site.stack[0];
+        if (!site.observed) return {};
+        wide=site.inputs&site.wide&~site.vectors;
+        if (site.literals) wide&=~site.literals->mask;
+        wanted=site.incomplete ? wanted&~(site.inputs|site.prepared|site.vectors) : 0;
+        stack=site.incomplete && !site.stack[0];
     }
+    if (!wide && !wanted && !stack) return {};
     const auto separate=[](const BodyRow &r) {
         return r.op && !r.op->names && !r.has_action() && r.count==1 && r.compact_count==1 &&
             (r.kind==BodyRowKind::Statement || r.kind==BodyRowKind::ShortAssembly ||
              r.kind==BodyRowKind::Assembly || r.kind==BodyRowKind::Vector);
     };
     CallWrites writes;
+    writes.addresses=wide|wanted;
+    writes.local_frame=local_frame;
     // Stacked stores can have been compacted into text, or a group of
     // writes. Their instruction addresses survive in the decoded code.
-    if (stack) writes.slots=(1u<<writes.stack.size())-1;
+    if (stack && !local_frame) writes.slots=(1u<<writes.stack.size())-1;
     for (auto r:earlier) {
+        if (local_frame || !wanted) break;
         if (!separate(*r) || !r->op->ins.operand_count_visible) continue;
         const auto &dst=r->op->ops[0];
         if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
@@ -3072,7 +3085,17 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,U3
             if (id>=0 && id<4) writes.vectors|=wanted&(1u<<id);
         }
     }
-    const auto literals=nearby_call_literals(image,code,at,slots(image),wanted,&writes);
+    const auto literals=nearby_call_literals(image,code,at,slots(image),local_frame ? 0 : wanted,&writes);
+    // A verified input can use its address in the call itself. A spare
+    // register is only an observed prior write, never a new argument.
+    focus.site=call;
+    for (unsigned i=0;i<writes.frame.size();++i) {
+        if (!writes.frame[i]) continue;
+        if (!(wide&(1u<<i)) && writes.assigned[i]<row_start) continue;
+        focus.frame[i]=writes.frame[i];
+        focus.assigned[i]=writes.assigned[i];
+        focus.addresses|=1u<<i;
+    }
     // A caller can clear a vector early for a conversion after a private
     // leaf. Omit the write if the complete leaf never touches that vector.
     unsigned unused=0;
@@ -3090,6 +3113,8 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,U3
     };
     const auto number=[](std::uint64_t n) {return n<1000 ? std::to_string(n) : "0x"+hex_rva(n);};
     for (unsigned i=0;i<writes.gpr.size();++i) {
+        if (writes.frame[i] && (wanted&(1u<<i)) && writes.assigned[i] && writes.assigned[i]<row_start)
+            add(writes.assigned[i],ZydisRegisterGetString(slots(image)[i]),"rsp+"+std::to_string(writes.frame[i]));
         if (literals.mask&(1u<<i)) if (const auto *op=prior(writes.gpr[i]))
             add(writes.gpr[i],ZydisRegisterGetString(op->ops[0].reg.value),number(literals.values[i]));
         const auto pc=writes.xmm[i];
@@ -3353,6 +3378,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         (known->second.observed ? !compact || !show_inferred_inputs : !known->second.count))
         known=code.known_calls.end();
     const auto *observed=known!=code.known_calls.end() && known->second.observed ? &known->second : nullptr;
+    const unsigned frame=observed && focus && focus->site==ip ? focus->addresses : 0;
     const bool physical=observed && (observed->incomplete || observed->sequence_setup);
     if (physical && expression && !observed->incomplete) return {};
     unsigned visible_inputs=observed ? observed->inputs : 0;
@@ -3361,6 +3387,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         // A partial register list adds detail only when it conveys a
         // value, a distinct width, or a proved caller-side definition.
         evidenced_inputs=(observed->literals ? observed->literals->mask : 0u)|observed->prepared;
+        evidenced_inputs|=frame;
         if (observed->stack[0]) evidenced_inputs|=observed->inputs;
         if (!row.repeated_call) evidenced_inputs|=observed->bytes|observed->words;
         if (!expression) evidenced_inputs|=observed->entry_read32;
@@ -3371,6 +3398,29 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         const auto &[at,op]=*begin;
         const auto &dst=op.ops[0];
         const bool stack=dst.type==ZYDIS_OPERAND_TYPE_MEMORY;
+        // A sequenced setup retains all real loads and stores. Fold
+        // just the pure address already shown at its argument position
+        // when nothing in the remaining setup or continuation needs
+        // its register. A use as a memory base counts as a read.
+        if (frame && physical && !observed->incomplete && !chain && !prefix && !leading &&
+            dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==64 &&
+            (op.ins.mnemonic==ZYDIS_MNEMONIC_LEA || register_copy(op))) {
+            const auto reg=dst.reg.value;
+            const auto args=slots(image);
+            const auto slot=static_cast<unsigned>(std::ranges::find(args,reg)-args.begin());
+            if (slot<focus->assigned.size() && (frame&(1u<<slot)) && at==focus->assigned[slot] &&
+                (visible_inputs&(1u<<slot)) && (slot>=inputs.size() || inputs[slot].empty())) {
+                bool used=false;
+                auto next=begin;
+                for (unsigned n=i+1;n<setup_count && !used;++n) {
+                    const auto &later=(++next)->second;
+                    if (!visible_data(later.ins)) used=true;
+                    else for (unsigned j=0;j<later.ins.operand_count_visible;++j)
+                        used|=(dfa::native::inputs(later.ops[j])&bit(reg))!=0;
+                }
+                if (!used && dead_from(image,code,ip+row.op->ins.length,reg)) continue;
+            }
+        }
         const bool omit=!stack && known!=code.known_calls.end() && (known->second.omit&bit(dst.reg.value));
         const bool brief=compact && !omit && (!stack || prefix);
         auto origin=(row.entry_inputs>>(3*(i+extra)))&Copies::slot;
@@ -3432,6 +3482,14 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (const auto addr=xref::static_address(image,load,source.ins,source.ops[1]))
                 input+=" /* "+image.literal(*addr)+" */";
         }
+        // Keep a physical copy in its original place. Only the final
+        // full write of this register can use the selected call's fact.
+        if (focus && focus->site==ip && focus->addresses && !chain && !prefix && !leading &&
+            !stack && !omit && !origin && dst.size==64 && register_copy(op)) {
+            for (unsigned slot=0;slot<focus->assigned.size();++slot)
+                if (at==focus->assigned[slot] && dst.reg.value==slots(image)[slot])
+                    input=std::string(ZydisRegisterGetString(dst.reg.value))+"=rsp+"+std::to_string(focus->frame[slot]);
+        }
         auto index=i;
         if (stack && observed && !physical && observed->stack[0]) index=4;
         if (known!=code.known_calls.end() && !stack) {
@@ -3471,7 +3529,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (observed->incomplete) {
                 if (i) sequence+=",";
                 sequence+=values[i];
-            } else sequence+=values[i]+"; ";
+            } else if (!values[i].empty()) sequence+=values[i]+"; ";
             values[i].clear();
         }
     }
@@ -3498,7 +3556,8 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             continue;
         }
         if (i<inputs.size() && !inputs[i].empty()) {
-            if (show_frame_addresses && observed && observed->literals &&
+            if (frame&(1u<<i)) joined+="rsp+"+std::to_string(focus->frame[i]);
+            else if (show_frame_addresses && observed && observed->literals &&
                 (observed->literals->stack_addresses&(1u<<i)) && !inputs[i].starts_with("rsp+"))
                 joined+=call_literal(*observed,i,true);
             else joined+=inputs[i];
@@ -3507,6 +3566,11 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         if (known!=code.known_calls.end() && values[i].empty()) {
             const auto &site=known->second;
             const auto bits=physical_width(site,i);
+            if (frame&(1u<<i)) {
+                if (site.incomplete) joined+=std::string(ZydisRegisterGetString(slots(image)[i]))+"=";
+                joined+="rsp+"+std::to_string(focus->frame[i]);
+                continue;
+            }
             const auto literal=call_literal(site,i,show_frame_addresses);
             if (!literal.empty() && !site.incomplete) {
                 joined+=literal;

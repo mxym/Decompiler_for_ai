@@ -170,6 +170,30 @@ def check_frame_addresses(exe, path):
             if tail == "48 89 e9":
                 assert "sub_1000(rbp)" in text(rows[1]), rows
 
+    # Two frame addresses around an outgoing store. A focused answer
+    # may drop the pure LEAs only when the continuation cannot use the
+    # registers. It must keep the store and preserve the ordinary page.
+    setup = "4c 8d 44 24 20 48 8d 54 24 28 48 c7 44 24 20 00000000"
+    leaf = bytes.fromhex("48 8b 01 48 03 02 49 03 00 c3")
+    pc = 0x1014 + len(bytes.fromhex(setup))
+    for tail, live in (("31 d2 45 31 c0", False), ("4c 89 c0", True)):
+        pe_call(exe, path, [leaf], setup, slots=(0x1000, 0x1010), frame=0x48, after=tail)
+        query = f"explain call:rva:{pc:x} 1"
+        whole, focused, again = run(exe, path, ["explain entry", query, "explain entry"],
+                                    mode="--session-compact")
+        cold, = run(exe, path, [query], mode="--session-compact")
+        scope = None
+        for page in (whole, focused, again):
+            if page.pop("scope_ref", None) == "prev":
+                assert scope is not None
+                page["scope"] = scope
+            scope = page.get("scope")
+        assert whole == again and focused == cold, (whole, focused, again, cold)
+        assert text(focused).endswith("mem64[rsp+32]=0; sub_1000(rcx,rsp+40,rsp+32)"), focused
+        assert ("r8=rsp+32;" in text(focused)) == live, focused
+        if not live:
+            assert "rdx=rsp+40;" not in text(focused), focused
+
 
 def check_pe(exe, path):
     # Several balanced tail transfers carry original arguments through different
@@ -1080,6 +1104,24 @@ def check_focused_literals(exe, path):
     # separate. Only the selected call may repeat those earlier writes.
     def selected(*args, **kwargs):
         return view(*args, end="8b09", **kwargs)[0]
+
+    # A raw call has no reliable signature. Preserve the actual slot,
+    # assignment PC and width without turning a prior LEA into a parameter.
+    address = "48 8d 54 24 28"
+    for between in ("90", "d1 e8", "f3 ab", "48 89 0a"):
+        row = selected(between, address)
+        assert "[prior rdx=rsp+40@+0x1014]" in row and "sub_1000(" not in row, row
+    for between in ("55", "48 83 ec 08", "40 b4 02", "b2 02", "48 0f 45 d1", "f7 f3", "ff d3"):
+        assert "rdx=rsp+40" not in selected(between, address), between
+    for changed in ("48 8d 54 24 18", "8d 54 24 28", "67 48 8d 54 24 28", "48 8d 54 44 28"):
+        assert "rdx=rsp+" not in selected("90", changed), changed
+    assert "rdx=rsp+" not in selected("90", address, skip=True)
+    # DIV replaces RAX and RDX implicitly. R8 and copies made before
+    # the overwrite still refer to the original address.
+    assert "r8=rsp+40@+0x1014" in selected("f7 f3", "4c 8d 44 24 28")
+    row = selected("48 89 c2 49 89 c0 31 c0", "48 8d 44 24 28")
+    assert "rdx=rsp+40@+0x1019" in row and "r8=rsp+40@+0x101c" in row, row
+    assert "rdx=rsp+40" not in selected("89 c2 90", "48 8d 44 24 28")
 
     row = selected(sixth, fifth)
     assert "[prior mem32[rsp+32]=0@+0x1014,mem32[rsp+40]=9@+0x101c]" in row, row
