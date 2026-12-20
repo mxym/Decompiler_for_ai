@@ -907,6 +907,8 @@ struct Probe {
 
     std::array<unsigned,16> reads{};
     unsigned initial_args=0;
+    // Shared by all additional no-read proofs in one outer pass.
+    unsigned silent_work=192;
     unsigned untouched=0;
     unsigned nonvolatile=0;
     unsigned frontier=0;
@@ -1078,16 +1080,41 @@ struct Probe {
         return entry.mask;
     }
     unsigned dead_inputs(unsigned off,unsigned &left,unsigned forks,unsigned watch=0,unsigned lanes=0) const {
+        return dead_in({bytes,0,0},off,left,forks,watch,lanes,0);
+    }
+
+    struct InputWindow { std::span<const std::uint8_t> data; U32 start; unsigned depth; };
+    // A call to an incompletely analysed helper is not in itself a
+    // read. For still-live Win64 argument slots check every local
+    // path to a full overwrite or a return. A subsequent call must
+    // both exclude the read in its own body and leave a continuation
+    // that excludes it. Never infer a kill just from volatility.
+    unsigned silent_inputs(U32 target,unsigned &left,unsigned levels,unsigned wanted) const {
+        if (!target || target==base || !left || !wanted) return 0;
+        const auto piece=image.runtime_piece(target);
+        if (!piece || piece->entry!=target || piece->begin!=target || !piece->win64_unwind ||
+            piece->entry_end!=piece->end || piece->end<=target || piece->handler_flags ||
+            piece->handler || piece->handler_data || image.go_code(target)) return 0;
+        const auto n=std::min(piece->end-target,limit);
+        const auto code=image.at(target,true);
+        if (code.size()<n || !image.readonly_section(target,n,true) ||
+            !image.contiguous_code(target,n)) return 0;
+        return dead_in({code.first(n),target,levels},0,left,6,0,0,wanted)&wanted;
+    }
+
+    unsigned dead_in(const InputWindow &window,unsigned off,unsigned &left,unsigned forks,
+                     unsigned watch,unsigned lanes,unsigned wanted) const {
         const auto bit=[](Reg reg) {
             const int i=gpr_number(reg);
             return i<0 ? 0u : 1u<<i;
         };
         unsigned read=watch ? ~watch : 1u<<4,dead=0;
-        while (left && off<bytes.size()) {
+        while (left && off<window.data.size()) {
+            if (wanted && !(wanted&~(read|dead))) break;
             --left;
             Ins ins;
             Operand ops[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data_selected(bytes.subspan(off),ins,ops)) break;
+            if (!intel_decoder().read_data_selected(window.data.subspan(off),ins,ops)) break;
             off+=ins.length;
             if (ins.mnemonic==ZYDIS_MNEMONIC_RET && !ins.operand_count_visible &&
                 ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_width==64) {
@@ -1100,18 +1127,38 @@ struct Probe {
             }
             if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
             const auto category=ins.meta.category;
+            if (wanted && window.depth && category==ZYDIS_CATEGORY_CALL &&
+                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_count_visible==1 &&
+                ops[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative) {
+                const auto dest=std::int64_t(window.start)+off+ops[0].imm.value.s;
+                if (dest<=0 || dest>UINT32_MAX || !ops[0].imm.value.s) break;
+                const auto pending=wanted&~(read|dead);
+                read|=pending&~silent_inputs(static_cast<U32>(dest),left,window.depth-1,pending);
+                continue;
+            }
             if (category==ZYDIS_CATEGORY_COND_BR || category==ZYDIS_CATEGORY_UNCOND_BR) {
                 if (!visible_data(ins) || ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN || ins.operand_count_visible!=1 ||
                     ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[0].imm.is_relative) break;
                 const auto dest=std::int64_t(off)+ops[0].imm.value.s;
-                if (dest<off || static_cast<std::uint64_t>(dest)>=bytes.size()) break;
+                if (dest<off || static_cast<std::uint64_t>(dest)>=window.data.size()) {
+                    // A direct tail transfer has no local continuation.
+                    // The destination must start a different runtime function.
+                    const auto target=std::int64_t(window.start)+dest;
+                    if (wanted && window.depth && ins.mnemonic==ZYDIS_MNEMONIC_JMP &&
+                        ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && target>0 && target<=UINT32_MAX &&
+                        target!=window.start)
+                        dead|=silent_inputs(static_cast<U32>(target),left,window.depth-1,wanted&~(read|dead));
+                    break;
+                }
                 if (category==ZYDIS_CATEGORY_UNCOND_BR) {
                     off=static_cast<unsigned>(dest);
                     continue;
                 }
                 if (!forks || counter_branch(ins)) break;
-                const auto taken=dead_inputs(static_cast<unsigned>(dest),left,forks-1,watch,lanes);
-                if (taken&~read) dead|=taken&~read&dead_inputs(off,left,forks-1,watch,lanes);
+                const auto pending=wanted&~(read|dead);
+                const auto taken=dead_in(window,static_cast<unsigned>(dest),left,forks-1,watch,lanes,pending);
+                if (taken&(wanted ? pending : ~read))
+                    dead|=taken&~read&dead_in(window,off,left,forks-1,watch,lanes,pending&taken);
                 break;
             }
             if (category==ZYDIS_CATEGORY_CALL || category==ZYDIS_CATEGORY_RET ||
@@ -2351,7 +2398,26 @@ struct Probe {
             }
             // A nested helper can overwrite an input on every path
             // even when a different slot reaches an opaque operation.
-            defer(s,child.unused|child.overwritten|unchanged_self);
+            auto excluded=child.unused|child.overwritten|unchanged_self;
+            if (!depth && !unix_abi && !layout && !tail && !leaf_only && silent_work &&
+                !child_inputs.resolved && !child_inputs.encoded && !unchanged_self &&
+                dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative) {
+                // Restrict the negative proof to unchanged entry values.
+                // Copies, aliases, homed inputs and positive observations
+                // are handled by the original argument analysis below.
+                const auto target=std::int64_t(base)+s.off+dest.imm.value.s;
+                unsigned pending=0;
+                for (unsigned i=0;i<slots.size();++i) {
+                    const auto reg=slots[i];
+                    const auto v=s.values[reg];
+                    if (v.origin==reg+1 && v.bytes==255 && !reads[reg] && !child_inputs.bits[i] &&
+                        !(child_inputs.required&(1u<<i))) pending|=1u<<reg;
+                }
+                pending&=~(excluded|frontier);
+                if (pending && target>0 && target<=UINT32_MAX)
+                    excluded|=silent_inputs(static_cast<U32>(target),silent_work,2,pending);
+            }
+            defer(s,excluded);
             if (!depth && !unix_abi && !layout) {
                 displaced|=homed_arguments(s);
                 for (auto reg:slots) {

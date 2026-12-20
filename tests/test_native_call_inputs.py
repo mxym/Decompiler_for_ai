@@ -709,6 +709,51 @@ def check_helper_budget(exe, path):
         view = text(run(exe, path, [f"explain {entry:x}"])[0])
         assert (f"sub_{dest:x}(rcx,rdx,r8d)" in view) == valid, (arm, view)
 
+    # An unresolved child can pass the same position into a second
+    # helper and then branch on return. Both the nested transfer and
+    # every local continuation must exclude the read.
+    def nested(leaf, after, *, unwind=True, jump=False):
+        helper = bytes.fromhex(leaf)
+        child = 0x1010
+        if jump:
+            bridge = direct(0xe9, child, 0x1000)
+        else:
+            bridge = bytes.fromhex("48 83 ec 28") + direct(0xe8, child + 4, 0x1000)
+            bridge += bytes.fromhex(after + " 48 83 c4 28 ff e0")
+        dest = child + (len(bridge) + 15) // 16 * 16
+        head = bytes.fromhex("48 83 ec 28 8b 01 03 02 44 01 c0")
+        body = head + direct(0xe8, dest + len(head), child) + bytes.fromhex("31 c0 48 83 c4 28 c3")
+        entry = dest + 32
+        caller = bytes.fromhex("48 83 ec 28") + direct(0xe8, entry + 4, dest) + bytes.fromhex("48 83 c4 28 c3")
+        data, locations = program([helper, bridge, body, caller])
+        assert locations == [0x1000, child, dest, entry]
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        info = entry + 16
+        offset = 0x200 + info - 0x1000
+        data[offset:offset + 12] = bytes.fromhex("01 00 00 00 01 04 01 00 04 42 00 00")
+        struct.pack_into("<I", data, 0x98 + 240 + 8, info + 12 - 0x1000)
+        if unwind:
+            struct.pack_into("<I", data, 0x408, info)
+        struct.pack_into("<I", data, 0x414, info if jump else info + 4)
+        path.write_bytes(data)
+        query = f"explain {entry:x}"
+        cold, = run(exe, path, [query])
+        _, _, warm = run(exe, path, ["explain 1000", "explain 1010", query])
+        assert cold == warm
+        return text(cold).replace(f"sub_{dest:x}(", "wrapper(")
+
+    kill = "45 31 c9 ff e0"
+    both = "85 c9 74 05 45 31 c9 eb 03 45 31 c9"
+    prefix = "wrapper(rcx,rdx,r8d)"
+    assert prefix in nested(kill, both)
+    assert prefix in nested(kill, "", jump=True)
+    assert prefix not in nested(kill, both, unwind=False)
+    assert prefix not in nested("41 b1 00 ff e0", both)
+    assert prefix not in nested("41 8b 01 45 31 c9 ff e0", both)
+    for after in ("85 c9 74 05 45 31 c9 eb 03 45 89 ca", "45 0f 45 c8",
+                  "41 b1 03", "45 89 ca 45 31 c9", "eb fe", "ff d0 45 31 c9"):
+        assert prefix not in nested(kill, after), after
+
     # Expensive descendants must not hide the wrapper's own return or
     # cause it to be inferred when a late use or truncation prevents it.
     helpers = [b"\x90" * 398 + bytes.fromhex("31 c0 c3")] * 4
