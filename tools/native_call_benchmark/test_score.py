@@ -202,6 +202,7 @@ class VisibleCallTests(unittest.TestCase):
         for name in ("Box::operator==", "operator++", "View<...>::iterator::operator[]",
                      "Fn::operator()", "operator new[]", "Flags::operator<<=", "Ptr::operator->*",
                      "Pair::operator,", "Num::operator<=>", "Bit::operator!",
+                     "Box::operator< <...>", "ns::Box::operator<< <...>", "operator> <...>",
                      "ns::operator==[abi:tag17]<...>", "Box::operator[]<...>",
                      "ns::get[abi:cxx11]", "get[abi:a][abi:b]<...>"):
             with self.subTest(name=name):
@@ -213,6 +214,7 @@ class VisibleCallTests(unittest.TestCase):
                 self.assertTrue(same_row("call +0x1020 -> "+name+" [rcx=7]", "call +0x1020 [rcx=7]"))
                 self.assertFalse(same_row("call +0x1020 -> "+name+" [rcx=7]", "call +0x1020 [rcx=8]"))
         for invalid in ("flags==(rcx)", "myoperator++(rcx)", '"operator==(rcx)"', "/* operator++(rdx) */",
+                        "x << <...>(rcx)", "x <...>(rcx)", "operator<< <v>(rcx)",
                         "p[index](rcx)", "f[abi:](rcx)", "operator==[other:tag](rcx)"):
             self.assertEqual(visible_forms(invalid + " /* +0x1020 */"), ([], []))
         self.assertEqual(visible_forms("Value::operator==(rcx,rdx)"), ([], []))
