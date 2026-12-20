@@ -201,7 +201,9 @@ class VisibleCallTests(unittest.TestCase):
     def test_symbolic_operators_keep_their_own_arguments(self):
         for name in ("Box::operator==", "operator++", "View<...>::iterator::operator[]",
                      "Fn::operator()", "operator new[]", "Flags::operator<<=", "Ptr::operator->*",
-                     "Pair::operator,", "Num::operator<=>", "Bit::operator!"):
+                     "Pair::operator,", "Num::operator<=>", "Bit::operator!",
+                     "ns::operator==[abi:tag17]<...>", "Box::operator[]<...>",
+                     "ns::get[abi:cxx11]", "get[abi:a][abi:b]<...>"):
             with self.subTest(name=name):
                 call = name + "(rbx,u32(pair(3,4)))"
                 self.assertEqual(visible_forms(call + ".al /* +0x1020 */"), ([], [(0x1020, 2, call)]))
@@ -210,7 +212,8 @@ class VisibleCallTests(unittest.TestCase):
                 self.assertEqual(visible_forms(anchored), ([], [(0x1020, 2, anchored)]))
                 self.assertTrue(same_row("call +0x1020 -> "+name+" [rcx=7]", "call +0x1020 [rcx=7]"))
                 self.assertFalse(same_row("call +0x1020 -> "+name+" [rcx=7]", "call +0x1020 [rcx=8]"))
-        for invalid in ("flags==(rcx)", "myoperator++(rcx)", '"operator==(rcx)"', "/* operator++(rdx) */"):
+        for invalid in ("flags==(rcx)", "myoperator++(rcx)", '"operator==(rcx)"', "/* operator++(rdx) */",
+                        "p[index](rcx)", "f[abi:](rcx)", "operator==[other:tag](rcx)"):
             self.assertEqual(visible_forms(invalid + " /* +0x1020 */"), ([], []))
         self.assertEqual(visible_forms("Value::operator==(rcx,rdx)"), ([], []))
 

@@ -12,7 +12,10 @@ LABEL = r"[\w:$~][\w:$~!.<>]*"
 # only after the C++ operator keyword, never after an ordinary variable.
 OPERATOR = (r"(?:\[\]|\(\)|<=>|->\*?|\+\+|--|&&|\|\||<<=?|>>=?|"
             r"[+\-*/%&|^!<>=]=?|[~,]| (?:new|delete)(?:\[\])?)")
-DFA_NAME = rf"(?:(?:{LABEL}::)?\boperator{OPERATOR}|{LABEL})"
+# Demangling can retain an ABI tag before the compact template marker.
+# Do not consume an arbitrary subscript or a comparison after the name.
+ABI_TAG = r"\[abi:[a-zA-Z_0-9]+\]"
+DFA_NAME = rf"(?:(?:{LABEL}::)?\boperator{OPERATOR}|{LABEL})(?:{ABI_TAG})*(?:<\.\.\.>)?"
 WRITTEN_SLOT = re.compile(r"^(?P<reg>(?:r|e)?[cd]x|[cd]l|[cd]h|r[89][dwb]?)\s*=(?!=)")
 REGISTER_SLOT = dict.fromkeys(("rcx", "ecx", "cx", "cl"), 0)
 REGISTER_SLOT.update(dict.fromkeys(("rdx", "edx", "dx", "dl"), 1))
