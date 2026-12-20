@@ -5878,7 +5878,13 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         // incoming-register or frame proof out of the shared row cache.
         const bool detail=focus.origins || focus.addresses || (selected && [&] {
             const auto site=code.known_calls.find(format.call_site);
-            return site!=code.known_calls.end() && site->second.literals && site->second.literals->stack_addresses;
+            if (site==code.known_calls.end()) return false;
+            const auto &info=site->second;
+            if (info.literals && info.literals->stack_addresses) return true;
+            // A focused stack constant has a physical store width even
+            // when this call has no frame addresses or incoming copies.
+            return info.prepared_values && std::ranges::any_of(*info.prepared_values,
+                       [](const auto &value){return value.write_bits!=0;});
         }());
         const bool decorate=(row.kind==BodyRowKind::CallSetup && row.late_preview) || (detail && direct_input);
         if (decorate) {

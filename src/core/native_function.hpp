@@ -242,7 +242,11 @@ struct FunctionCode {
         struct PreparedValue {
             enum Kind : std::uint8_t { Missing,Number,Register,Vector,Address,Scalar };
             Kind kind=Missing;
+            // A physical write may cover more bytes than the callee read.
+            std::uint8_t write_bits=0;
             std::uint64_t value=0;
+            PreparedValue()=default;
+            PreparedValue(Kind k,std::uint64_t v,std::uint8_t width=0):kind(k),write_bits(width),value(v) {}
             bool operator==(const PreparedValue &) const=default;
         };
         // Stack slots followed by the four Win64 scalar register positions.

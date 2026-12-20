@@ -12,6 +12,18 @@ using WinStackWidths=std::array<std::uint8_t,8>;
 // effects. This does not establish a general memory or flags contract.
 bool preserved_probe_call(const Image &image,std::uint32_t ip,std::uint32_t target,unsigned length);
 
+// A possible layout is not a signature. Keep the original partial
+// observations alongside it until the physical caller has been checked.
+// Unfinished bodies also require agreement across independent callers.
+struct WinCallTrial {
+    std::array<std::uint8_t,4> bits{};
+    WinStackWidths stack{};
+    std::uint8_t vectors=0,required=0,typed_setup=0;
+    bool peers=false;
+    bool operator==(const WinCallTrial &) const = default;
+    explicit operator bool() const {return bits[0]!=0;}
+};
+
 // Scalar input locations at a particular target. Unencoded widths are
 // physical observations. A corroborated declaration can require more
 // bits at the call. A zero width denotes a gap in the observations.
@@ -51,6 +63,7 @@ struct CallInputs {
     // A suffix of untouched Win64 registers only reaches an opaque call.
     // The prefix still needs independent evidence at this particular site.
     bool caller_trial=false;
+    WinCallTrial trial{};
 };
 
 struct EncodedInputs {
@@ -79,9 +92,14 @@ CallInputs call_inputs(const Image &image,std::uint32_t target);
 // evidence only, never a replacement for the target's own reads.
 struct CallPeers {
     unsigned counts=0,fresh=0,wide=0;
+    // Physical positions repeated in different verified caller bodies.
+    unsigned repeated=0,stack_seen=0,stack_repeated=0;
+    bool supports_stack(unsigned n) const {
+        return n && n<=8 && (stack_repeated&(1u<<(n-1))) && !(stack_seen>>n);
+    }
     bool supports(unsigned n) const {
         return (counts>>n)==1 && !(fresh&~(1u<<n));
     }
 };
-CallPeers win64_call_peers(const Image &image,std::uint32_t target);
+CallPeers win64_call_peers(const Image &image,std::uint32_t target,const WinCallTrial *trial=nullptr);
 } // namespace dfa::native

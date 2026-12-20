@@ -172,12 +172,73 @@ bool prior_reset(const Image &image,const PeerBody &code,Position start,U32 call
     return scan(scan,start);
 }
 
+// Count independently prepared stack ranges. Only the nearest writes to
+// one RSP epoch count. A store seen on another path, behind a call, or
+// through a possibly aliasing address cannot fill a gap in this group.
+void stack_group(const Image &image,const PeerBody &code,Position it,const WinCallTrial &trial,CallPeers &out) {
+    unsigned written=0,bank=0,integer=0,vectors=0;
+    bool widths=true;
+    const auto label=std::upper_bound(code.labels.begin(),code.labels.end(),it->ip);
+    const auto start=label==code.labels.begin() ? 0u : *std::prev(label);
+    for (unsigned steps=0;steps<32 && it!=code.ops.begin() && it->ip>start;++steps) {
+        const auto next=it->ip;
+        const auto &op=*--it;
+        if (op.ip+op.length!=next || op.flow!=Flow::Next) break;
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(image.at(op.ip,true),ins,ops) || ins.length!=op.length ||
+            ins.address_width!=64 || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        if (!ins.operand_count_visible || ins.mnemonic==ZYDIS_MNEMONIC_PUSH ||
+            ins.mnemonic==ZYDIS_MNEMONIC_POP || ins.mnemonic==ZYDIS_MNEMONIC_XCHG) break;
+        const auto &dst=ops[0];
+        if (!(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+            if (ins.mnemonic==ZYDIS_MNEMONIC_TEST || ins.mnemonic==ZYDIS_MNEMONIC_CMP) continue;
+            break;
+        }
+        const bool clear=dst.type==ZYDIS_OPERAND_TYPE_REGISTER && ins.operand_count_visible==2 &&
+            (ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
+            ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value==dst.reg.value;
+        if (!clear && dst.actions!=ZYDIS_OPERAND_ACTION_WRITE) break;
+        if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            if (enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP) break;
+            const auto reg=slot(dst.reg.value);
+            // A narrower later write cannot inherit an earlier full
+            // definition. Never treat XMM<i> as evidence for GPR<i>.
+            if (reg && !(bank&reg) && dst.size>=32) integer|=reg;
+            bank|=reg;
+            if (dst.reg.value>=ZYDIS_REGISTER_XMM0 && dst.reg.value<=ZYDIS_REGISTER_XMM3) {
+                vectors|=1u<<(dst.reg.value-ZYDIS_REGISTER_XMM0);
+                bank|=vectors;
+            }
+            continue;
+        }
+        if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.base!=ZYDIS_REGISTER_RSP ||
+            dst.mem.index!=ZYDIS_REGISTER_NONE || ins.operand_count_visible!=2) break;
+        const auto off=dst.mem.disp.value;
+        if (off<32 || off>=96) break;
+        if (off%8 || dst.size>64 || (ins.mnemonic!=ZYDIS_MNEMONIC_MOV &&
+            ins.mnemonic!=ZYDIS_MNEMONIC_MOVSS && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSD &&
+            ins.mnemonic!=ZYDIS_MNEMONIC_VMOVSS && ins.mnemonic!=ZYDIS_MNEMONIC_VMOVSD)) return;
+        const auto ordinal=static_cast<unsigned>((off-32)/8);
+        if (!(written&(1u<<ordinal)) && dst.size<trial.stack[ordinal]) widths=false;
+        written|=1u<<ordinal;
+    }
+    if (!written || (written&(written+1)) || std::popcount(bank)<2) return;
+    const auto highest=std::bit_floor(written);
+    out.stack_seen|=highest;
+    // Only a compatible, full-width group can corroborate an
+    // otherwise unobserved register. Keep longer groups as vetoes.
+    if (widths && !(trial.required&(~integer|vectors))) out.stack_repeated|=highest;
+}
+
 void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers &out,unsigned &guarded,
-             bool ordinary) {
+             bool ordinary,const WinCallTrial *trial) {
     auto it=std::lower_bound(code.ops.begin(),code.ops.end(),pc,
         [](const auto &op,U32 at){return op.ip<at;});
     if (it==code.ops.end() || it->ip!=pc || it->length!=5 || it->flow!=Flow::Call ||
         it->target!=target || code.transfer(pc)) return;
+    if (trial) stack_group(image,code,it,*trial,out);
     unsigned written=0,wide=0,read=0;
     bool reset=false,conditional=false,dependent=false;
     auto start=pc,first_write=pc;
@@ -256,7 +317,7 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers
 // Sample a bounded neighborhood only for ambiguous outer calls. Raw E8
 // matches select small runtime functions for the existing flow decoder.
 // Neither a byte match nor a previous interactive query is evidence.
-CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies) {
+CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallTrial *trial) {
     CallPeers result;
     const auto *section=image.readonly_section(target,1,true);
     if (!section || !(section->characteristics&0x20000000u)) return {};
@@ -273,12 +334,12 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies) {
     // Each is visited once in this scan. Cache hits cost the same
     // allowance so that the query order cannot change the evidence.
     unsigned extended=6,extra_sites=24,extra_bytes=24*1024;
-    unsigned guarded=0,prior=0,repeated=0;
+    unsigned guarded=0,prior=0,repeated=0,prior_stack=0;
     CallPeers group;
     U32 last=UINT32_MAX;
     PeerBodies::Body listing;
     ExceptionRootScan exceptions(image);
-    while (p<limit && candidates && (remaining || extra_sites)) {
+    while (p<limit && candidates && (remaining || extra_sites || (trial && (owners || extended)))) {
         p=static_cast<const std::uint8_t *>(std::memchr(p,0xe8,limit-p));
         if (!p) break;
         const U32 pc=start+static_cast<U32>(p-bytes.data());
@@ -292,21 +353,33 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies) {
         const auto length=owner->end-owner->begin;
         const bool ordinary=!owner->handler_flags && length<=4096;
         auto &sites=ordinary ? remaining : extra_sites;
-        if (!sites || (!ordinary && owner->begin!=last && length>extra_bytes)) continue;
+        // One large loop can use up every site in this class. For a
+        // trial, retain the first call in each remaining independent
+        // owner. Both the owner count and decoded byte cap still apply.
+        if (!sites && (!trial || owner->begin==last)) continue;
         if (owner->begin!=last) {
+            if (!ordinary && length>extra_bytes) continue;
             auto &allowance=ordinary ? owners : extended;
             if (!allowance) {sites=0;continue;}
             if (!image.readonly_section(owner->begin,length,true)) continue;
             --allowance;
             prior|=group.counts;
+            prior_stack|=group.stack_repeated;
             group={};
             last=owner->begin;
             if (!ordinary) extra_bytes-=length;
             listing=bodies.get(image,*owner,exceptions);
         }
-        --sites;
+        if (sites) --sites;
+        if (trial && !sites) {
+            // No further sites in this runtime range can count. Do not
+            // let repeated E8 bytes consume the remaining candidate budget.
+            p=bytes.data()+std::min<std::size_t>(owner->end-start,bytes.size()-4);
+        }
         if (listing) {
-            observe(image,*listing,pc,target,group,guarded,ordinary);
+            observe(image,*listing,pc,target,group,guarded,ordinary,trial);
+            result.stack_seen|=group.stack_seen;
+            result.stack_repeated|=prior_stack&group.stack_repeated;
             repeated|=prior&group.counts;
             result.counts|=group.counts;
             result.fresh|=group.fresh;
@@ -315,6 +388,7 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies) {
     }
     // Repeated guarded sites in one caller can all share a private
     // calling convention. Require a matching group in another body.
+    result.repeated=repeated;
     result.fresh|=guarded&repeated;
     return result;
 }
@@ -323,19 +397,39 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies) {
 struct Image::CallPeerCache {
     static constexpr unsigned bits=12;
     std::array<std::atomic<std::uint64_t>,1u<<bits> cells{};
+    // The unqualified register summary cannot answer a width- and
+    // class-specific stack query, even for the same target.
+    struct Detail {U32 target=0; WinCallTrial trial; CallPeers result;};
+    std::array<Detail,512> details{};
+    std::mutex mutex;
     PeerBodies bodies;
 };
 
-CallPeers win64_call_peers(const Image &image,U32 target) {
+CallPeers win64_call_peers(const Image &image,U32 target,const WinCallTrial *trial) {
     if (!target || image.sysv_abi()) return {};
     std::call_once(image.peers_once,[&]{image.call_peers=std::make_shared<Image::CallPeerCache>();});
-    auto &word=image.call_peers->cells[((target^(target>>12))*2654435761u)>>(32-Image::CallPeerCache::bits)];
-    const auto memo=word.load(std::memory_order_relaxed);
-    if ((memo>>32)==target)
-        return {unsigned(memo&31),unsigned((memo>>5)&31),unsigned((memo>>10)&31)};
-    const auto result=nearby(image,target,image.call_peers->bodies);
-    word.store((std::uint64_t(target)<<32)|result.counts|(result.fresh<<5)|(result.wide<<10),
-               std::memory_order_relaxed);
+    auto &cache=*image.call_peers;
+    const auto index=((target^(target>>12))*2654435761u)>>(32-Image::CallPeerCache::bits);
+    auto &word=cache.cells[index];
+    if (trial) {
+        std::lock_guard lock(cache.mutex);
+        const auto &saved=cache.details[index%cache.details.size()];
+        if (saved.target==target && saved.trial==*trial) return saved.result;
+    } else {
+        const auto memo=word.load(std::memory_order_relaxed);
+        if ((memo>>32)==target)
+            return {unsigned(memo&31),unsigned((memo>>5)&31),unsigned((memo>>10)&31),unsigned((memo>>15)&31)};
+    }
+    auto result=nearby(image,target,cache.bodies,trial);
+    if (trial) {
+        std::lock_guard lock(cache.mutex);
+        cache.details[index%cache.details.size()]={target,*trial,result};
+        // The extra owners are specific to this trial. A regular query
+        // must get its own evidence regardless of which query ran first.
+        return result;
+    }
+    word.store((std::uint64_t(target)<<32)|result.counts|(result.fresh<<5)|(result.wide<<10)|
+               (result.repeated<<15),std::memory_order_relaxed);
     return result;
 }
 } // namespace dfa::native

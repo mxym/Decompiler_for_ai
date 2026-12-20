@@ -579,6 +579,113 @@ def check_nested_inputs(exe, path):
                 assert (f"sub_{dest:x}(7)" in text(answer)) == valid, (prefix, answer)
 
 
+def check_scalar_trials(exe, path):
+    regs = "4889d9 ba04000000 41b803000000 41b902000000"
+    fifth = "c7442420 07000000 "
+    sixth = "c7442428 09000000 "
+    leaf = "8b442428 0301 03c2 4401c0 4401c8 "
+    tail = "85d2 7406 ff2500010000 c3"
+
+    # Each caller has its own PE range. A different encounter order
+    # must not change a callee trial or the evidence for this site.
+    def views(code, setups, focus=False):
+        parts = [bytes.fromhex(code)]
+        sites = []
+        for setup in setups:
+            ip = 0x1000 + sum((len(b) + 15) // 16 * 16 for b in parts)
+            caller = bytes.fromhex("4883ec48 " + setup)
+            sites.append(ip + len(caller))
+            caller += direct(0xe8, sites[-1], 0x1000)
+            parts.append(caller + bytes.fromhex("4883c448 c3"))
+        data, entries = program(parts)
+        struct.pack_into("<I", data, 0x98 + 16, entries[1])
+        path.write_bytes(data)
+        commands = [f"explain {entry:x} 128" for entry in entries[1:]]
+        if focus:
+            commands = [f"explain call:rva:{site:x} 1" for site in sites]
+        results = [text(r) for r in run(exe, path, commands, mode="--session-compact")]
+        if len(commands) > 1:
+            cold = run(exe, path, commands[::-1], mode="--session-compact")
+            assert results == [text(r) for r in reversed(cold)]
+        return results
+
+    # A known stack position at a partially analysed target still needs
+    # a reaching store on every path and evidence from independent bodies.
+    assert "sub_1000(" not in views(leaf + tail, [fifth + regs])[0]
+    a, b, skipped = views(leaf + tail, [fifth + regs] * 2 + ["85d2 7408 " + fifth + regs])
+    assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in a and a == b, (a, b)
+    assert "sub_1000(" not in skipped, skipped
+    longer = views(leaf + tail, [fifth + regs] * 2 + [fifth + sixth + regs])
+    assert all("sub_1000(" not in x for x in longer), longer
+
+    # A store hoisted past the usual lookback counts. An overlapping
+    # replacement between the setter and call cancels the older value.
+    hoisted = fifth + "90 " * 19
+    whole, partial = views(leaf + "c3", [hoisted + regs, hoisted + "c6442420 01 " + regs])
+    assert "sub_1000(rbx,edx=4,3,2,u32(7))" in whole, whole
+    assert "sub_1000(" not in partial, partial
+
+    # The helper consumes only a byte. A focused query needs the entire
+    # store even with no incoming-register or frame-address decoration.
+    narrow = "0fb6442428 0301 03c2 4401c0 4401c8 " + tail
+    literal = "c7442420 01010000 "
+    setups = [literal + regs, literal + "90 " + regs, "b801010000 89442420 90 " + regs]
+    full = views(narrow, setups)
+    assert all("u8(1)" in x for x in full), full
+    selected = views(narrow, setups, focus=True)
+    assert all(x.count("mem32[rsp+32]=257") == 1 and "u8(1)" not in x for x in selected), selected
+
+    # The same rule holds for fully analysed targets and later slots.
+    # An agreement on the low byte cannot establish the high bytes.
+    closed = "0fb6442430 03442428 0301 03c2 4401c0 4401c8 c3"
+    wide = "c7442428 01010000 "
+    both = "85d2 740a " + wide + "eb08 "
+    configs = [fifth + setup + "90 " + regs for setup in
+               (wide, both + wide, both + "c7442428 01020000 ", both + "c7442428 02010000 ")]
+    before = views(closed, configs)
+    selected = views(closed, configs, focus=True)
+    assert all("u8(1)" in x for x in before[:3]), before
+    assert all("mem32[rsp+40]=257" in x for x in selected[:2]), selected
+    assert "u8(1)" in selected[2] and "257" not in selected[2] and "513" not in selected[2], selected
+    assert "mem8[rsp+40])" in selected[3], selected
+
+    # The fourth register reaches a transfer but has no local use.
+    # Different register classes or short writes cannot fill the gap.
+    gap = "8b442428 0301 03c2 4401c0 " + tail
+    prefix = "4889d9 ba04000000 41b803000000 "
+    complete = views(gap, [fifth + regs] * 2)
+    assert all("sub_1000(" in x for x in complete), complete
+    for setup in (fifth + prefix, fifth + prefix + "41b103", fifth + prefix + "f30f101b",
+                  "c6442420 01 " + regs):
+        bad = views(gap, [fifth + regs, setup])
+        assert all("sub_1000(" not in x for x in bad), bad
+
+    mixed = "53 4883ec20 89cb f30f2cc1 85c0 7406 ff1500020000 01d8 4883c420 5b c3"
+    bitcast = "660f7ec8 03c1 c3"
+    for code in (mixed, bitcast):
+        ok, wrong, duplicate = views(code, ["f30f100b b906000000", "f20f100b b906000000",
+                                             "f30f100b ba03000000 b906000000"])
+        assert "sub_1000(6,xmm1.f32)" in ok, ok
+        assert "sub_1000(" not in wrong + duplicate, (wrong, duplicate)
+    assert "sub_1000(" not in views(bitcast, ["0f28ce b906000000"])[0]
+
+    # The local low dword is a complete definition. A low word is not.
+    pair = "8b01 03c2 " + tail
+    two = "4889d9 ba04000000"
+    assert "sub_1000(" not in views(pair, [two])[0]
+    a, b, zero, partial = views(pair, [two, two, "4889d9 31d2", "4889d9 66ba0500"])
+    assert "sub_1000(rbx,edx=4)" in a and a == b and "sub_1000(rbx,edx=0)" in zero
+    assert "sub_1000(" not in partial, partial
+    for conflict in (fifth + two, two + " 41b803000000"):
+        bad = views(pair, [two, two, conflict])
+        assert all("sub_1000(" not in x for x in bad), bad
+    # A retry that finds an extra input or invalid decode must discard
+    # its earlier register-only trial even if two callers agree.
+    for suffix in ("03442428 c3", "0f"):
+        bad = views("8b01 03c2 " + "90 " * 790 + suffix, [two, two])
+        assert all("sub_1000(" not in x for x in bad), bad
+
+
 def check_stack_arguments(exe, path):
     prefix = "03 01 03 c2 44 01 c0 44 01 c8"
     fifth = "c7 44 24 20 07000000 "
@@ -1518,27 +1625,63 @@ def check_window_literals(exe, path):
 def check_late_calls(exe, path):
     # Earlier successes in the same function must not displace a later
     # verified call. A known target still needs each site's own checks.
-    entry = 0x1010
+    entry = 0x1020
     leaf = bytes.fromhex("48 89 c8 48 01 d0 c3")
+    later = bytes.fromhex("8b442428 0301 03c2 4401c0 4401c8 c3")
     caller = bytearray.fromhex("48 83 ec 38")
     sites = []
     for i in range(302):
+        if i == 298:
+            # This target first appears after the normal site budget.
+            caller += bytes.fromhex("c7442420 07000000 41b803000000 41b902000000")
         if i == 299:
             caller += bytes.fromhex("41 b8 07000000")
         if i == 300:
             caller += bytes.fromhex("c7 44 24 20 02000000")
         caller += bytes.fromhex("48 89 da 48 89 f1")
         sites.append(entry + len(caller))
-        caller += direct(0xe8, sites[-1], 0x1000)
+        caller += direct(0xe8, sites[-1], 0x1010 if i == 298 else 0x1000)
     caller += bytes.fromhex("48 83 c4 38 c3")
-    data, _ = program([leaf, caller])
+    data, _ = program([leaf, later, caller])
     struct.pack_into("<I", data, 0x98 + 16, entry)
     path.write_bytes(data)
-    queries = [f"explain call:rva:{sites[i]:x} 1" for i in (301, 300, 299, 256, 255, 301)]
+    queries = [f"explain call:rva:{sites[i]:x} 1" for i in (301, 300, 299, 256, 255, 301, 298)]
     rows = [text(v) for v in run(exe, path, queries, mode="--session-compact")]
     assert rows[0] == rows[3] == rows[4] == rows[5] == "sub_1000(rcx=rsi,rdx=rbx)", rows
     assert "mem32[rsp+32]=2" in rows[1] and "r8d=7" in rows[2], rows
     assert all("sub_1000(" not in v for v in rows[1:3]), rows
+    assert "sub_1010(" in rows[6] and "7" in rows[6], rows[6]
+
+
+def check_mixed_call_budget(exe, path):
+    # A long run of partial calls must neither hide the other independent
+    # owner in the peer scan nor displace the fresh call to a second target.
+    partial = bytes.fromhex("8b01 03c2 85d2 7406 ff2500010000 c3")
+    single = bytes.fromhex("89c8 85c9 7406 ff2500010000 c3")
+    pair = bytes.fromhex("4889d9 ba04000000")
+    frame = bytes.fromhex("4883ec28")
+    leave = bytes.fromhex("4883c428 c3")
+    for peer_first in (False, True):
+        start = 0x1040 if peer_first else 0x1020
+        caller = bytearray(frame)
+        for _ in range(266):
+            caller += pair
+            site = start + len(caller)
+            caller += direct(0xe8, site, 0x1000)
+        caller += bytes.fromhex("b905000000")
+        last = start + len(caller)
+        caller += direct(0xe8, last, 0x1010) + leave
+        peer = frame + pair
+        peer_entry = 0x1020 if peer_first else start + (len(caller) + 15) // 16 * 16
+        peer += direct(0xe8, peer_entry + len(peer), 0x1000) + leave
+        order = [peer, caller] if peer_first else [caller, peer]
+        data, entries = program([partial, single, *order])
+        assert entries[2:] == ([peer_entry, start] if peer_first else [start, peer_entry])
+        struct.pack_into("<I", data, 0x98 + 16, start)
+        path.write_bytes(data)
+        commands = [f"explain call:rva:{pc:x} 1" for pc in (site, last)]
+        rows = [text(r) for r in run(exe, path, commands, mode="--session-compact")]
+        assert rows == ["sub_1000(rcx=rbx,edx=4)", "sub_1010(ecx=5)"], rows
 
 
 def check_repeated_call_window(exe, path):
@@ -3376,6 +3519,7 @@ if __name__ == "__main__":
         check_vector_saves(exe, root / "vector-save.dll")
         check_private_spill(exe, root / "spill.dll")
         check_frame_addresses(exe, root / "frame-addresses.dll")
+        check_scalar_trials(exe, root / "scalar-trials.dll")
         check_stack_arguments(exe, root / "physical-stack.dll")
         check_wide_stack(exe, root / "wide-stack.dll")
         check_stack_forwarding(exe, root / "stack-forward.dll")
@@ -3388,6 +3532,7 @@ if __name__ == "__main__":
         check_anonymous_recursion(exe, root / "anonymous.dll")
         check_peer_setups(exe, root / "peers.dll")
         check_peer_entries(exe, root / "peer-entries.dll")
+        check_mixed_call_budget(exe, root / "mixed-budget.dll")
         check_repeated_call_window(exe, root / "repeated.dll")
         check_window_literals(exe, root / "window-literals.dll")
         check_focused_literals(exe, root / "focused-literals.dll")

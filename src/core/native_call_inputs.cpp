@@ -934,7 +934,7 @@ struct Probe {
     StackMask consumed_outgoing=0,merged_outgoing=0;
     std::array<std::uint8_t,4> exposed_reads{};
     std::array<std::uint8_t,4> scalar_reads{};
-    unsigned scalar_vectors=0,pending_vectors=0;
+    unsigned scalar_vectors=0,pending_vectors=0,typed_vectors=0;
     bool has_lane_copies=false;
     unsigned remaining=480,revisited=0;
     bool incomplete=false;
@@ -959,6 +959,7 @@ struct Probe {
     unsigned field_exits=0;
     bool narrow_exit=false;
     bool independent_scalar_exit=false;
+    bool unchanged_rax_exit=false;
     bool input_conflict=false;
     unsigned high_reads=0;
     unsigned low_reads=0;
@@ -1450,10 +1451,13 @@ struct Probe {
                 if (scalar_reads[std::countr_zero(mask)]!=32) return false;
             return true;
         }
-        // A plain bit transfer does not determine the scalar class. A
-        // compatible declaration can identify a register copy or bitcast.
-        if (!extended && (m==ZYDIS_MNEMONIC_MOVD || m==ZYDIS_MNEMONIC_MOVQ ||
-            m==ZYDIS_MNEMONIC_VMOVD || m==ZYDIS_MNEMONIC_VMOVQ)) return false;
+        // A bit transfer into a GPR establishes the position and width,
+        // not the type. Keep it conditional on a later scalar use, a
+        // declaration or a typed producer at this particular caller.
+        const bool bits=m==ZYDIS_MNEMONIC_MOVD || m==ZYDIS_MNEMONIC_MOVQ ||
+                        m==ZYDIS_MNEMONIC_VMOVD || m==ZYDIS_MNEMONIC_VMOVQ;
+        if (bits && !extended && (i!=1 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            gpr_number(ops[0].reg.value)<0)) return false;
         const auto parts=xmm_use_lanes(ins,ops,reg-ZYDIS_REGISTER_XMM0);
         if (parts!=1 && parts!=3) return false;
         if (sources&(parts==1 ? 0x80u : 0x8080u)) return false;
@@ -1466,6 +1470,7 @@ struct Probe {
             scalar_reads[slot]=static_cast<std::uint8_t>(width);
         }
         scalar_vectors|=low;
+        if (!bits || extended) typed_vectors|=low;
         return true;
     }
     static bool zero(const Ins &ins,const Operand *ops) {
@@ -2571,7 +2576,7 @@ struct Probe {
             // A value copied into a different outgoing argument register
             // remains useful evidence even when the next callee is opaque.
             // A pass-through in the original register proves nothing.
-            if (!depth && !unix_abi && layout && !shared_lifetime) {
+            if (!depth && !unix_abi && !shared_lifetime) {
                 for (auto reg:slots) {
                     if (child.unused&(1u<<reg)) continue;
                     const auto v=s.values[reg];
@@ -2823,6 +2828,12 @@ struct Probe {
                 }
                 const auto v=s.values[0];
                 if (v.origin>1 && !observe(v,255)) return false;
+                // Returning with the incoming RAX untouched cannot echo
+                // an arbitrary hidden destination supplied in RCX or RDX.
+                // Check a single normal path, before merging exit effects.
+                if (!depth && !unix_abi && v.origin==1 && v.bytes==255 && !s.call_results[0] &&
+                    !s.stored && !s.forwarded_stores && !s.passed_addresses && !s.after_self_call)
+                    unchanged_rax_exit=true;
                 // A scalar return can be as narrow as AL. Stale upper
                 // bytes in a wider copy alone cannot imply an argument.
                 if (!unix_abi && !layout && v.origin>1 && v.bytes && !(v.bytes&1))
@@ -3058,7 +3069,7 @@ struct Probe {
     }
 
     CallInputs scalar_layout(const CallInputs &integer,unsigned observed) const {
-        if (pending_vectors&~scalar_vectors) return {};
+        if ((pending_vectors&~scalar_vectors) || (!extended && (scalar_vectors&~typed_vectors))) return {};
         const auto *declaration=extended ? extended : layout;
         // Keep an unencoded integer prefix available as partial evidence.
         // A mixed declaration cannot be shortened into a GPR-only call.
@@ -3115,6 +3126,99 @@ struct Probe {
         result.resolved=!input_conflict && !partial;
         result.corroborate=layout!=nullptr;
         return result;
+    }
+
+    // An open child or a tail transfer cannot erase a physical input
+    // already read on a verified path. Retain a trial separately from
+    // the normal summary. Never pass it to nested probes as a signature.
+    WinCallTrial scalar_trial(const CallInputs &integer,unsigned observed) const {
+        if (input_conflict || inconsistent_decode || stack_argument_address || return_storage ||
+            (high_reads&~low_reads) || (observed&scalar_vectors) || (pending_vectors&~scalar_vectors) ||
+            shared_lifetime || padded_fallthrough || (!stack_bytes && !scalar_vectors && !extended)) return {};
+        // Return storage can shift every argument by one. Use the same
+        // independent scalar exit witness as for a register-only layout.
+        const bool independent=unchanged_rax_exit || (!layout && !extended &&
+            (independent_scalar_exit || (!returned_inputs && !return_entry_pointer)) &&
+            (narrow_exit || !(indirect_return_storage&~field_exits)));
+        if (indirect_return_storage && (!independent || uncertain_flow || unknown_jump || open_tail ||
+            !normal_exit || direct_tail)) return {};
+        const bool partial=uncertain_flow || !normal_exit || direct_tail || open_tail ||
+                           unknown_jump || self_call || bounded_callee;
+        if (partial && (leaf_only || (!stack_bytes &&
+            (uncertain_flow || !normal_exit || unknown_jump || self_call || bounded_callee)))) return {};
+        auto occupied=observed|scalar_vectors;
+        // A named scalar can be unused (for example, only its type
+        // distinguishes overloads). Allow a trailing scalar only if the
+        // physical caller actually writes the correct XMM width.
+        const unsigned trailing=extended && !stack_bytes && !partial && extended->count<=4 &&
+            extended->count>=2 && observed && !incomplete && !indirect_return_storage &&
+            occupied==((1u<<(extended->count-1))-1) ?
+            extended->floating&(1u<<(extended->count-1)) : 0u;
+        occupied|=trailing;
+        const auto count=stack_bytes ? 4u : static_cast<unsigned>(std::bit_width(occupied));
+        if (!occupied) return {};
+        const auto missing=((1u<<count)-1)&~occupied;
+        // A contiguous stack suffix can disambiguate a named receiver
+        // shift, including when a register is only forwarded or unused.
+        // Every hole still requires a fresh definition in the right bank.
+        const bool named_gap=missing && extended && stack_bytes && !partial && std::popcount(occupied)>=2;
+        if (missing && !named_gap && (layout || extended || (missing&~integer.unresolved))) return {};
+        WinCallTrial candidate;
+        candidate.peers=partial && stack_bytes;
+        candidate.vectors=static_cast<std::uint8_t>(scalar_vectors|trailing);
+        if (!extended) candidate.typed_setup=static_cast<std::uint8_t>(scalar_vectors&~typed_vectors);
+        unsigned total=count;
+        for (auto used=stack_bytes;used;used>>=8) {
+            if (!(used&255)) return {};
+            candidate.stack[total++-4]=static_cast<std::uint8_t>(
+                8*std::bit_ceil(static_cast<unsigned>(std::bit_width(used&255))));
+        }
+        const auto *decl=extended ? extended : layout;
+        const unsigned receiver=decl && decl->optional_object && total==decl->count+1;
+        if (named_gap) candidate.vectors|=static_cast<std::uint8_t>((decl->floating<<receiver)&missing);
+        if (decl && (decl->count+receiver!=total || ((decl->floating<<receiver)&15)!=candidate.vectors)) return {};
+        candidate.required=static_cast<std::uint8_t>(missing&~candidate.vectors);
+        for (unsigned i=0;i<total;++i) {
+            const auto declared=decl ? (receiver && !i ? 64u : decl->bits[i-receiver]) : 0u;
+            if (i>=4) {
+                if (decl && candidate.stack[i-4]!=declared) return {};
+                continue;
+            }
+            unsigned width=integer.bits[i];
+            if (scalar_vectors&(1u<<i)) width=scalar_reads[i];
+            if (trailing&(1u<<i)) width=declared;
+            if (named_gap && (missing&(1u<<i))) width=declared;
+            else if (missing&(1u<<i)) {
+                const auto reg=1u<<win[i];
+                if ((forwarded64|forwarded32)&reg) width=(forwarded64&reg) ? 64u : 32u;
+                else {
+                    if (!stack_bytes || !(frontier&reg) || leaf_only) return {};
+                    candidate.peers=true;
+                    width=64;
+                }
+            }
+            if (!width || (decl && width!=declared)) return {};
+            candidate.bits[i]=static_cast<std::uint8_t>(width);
+        }
+        return candidate;
+    }
+
+    // The ordinary walk treats a computed jump as an exit. A retry
+    // can recognize its table but run out of work in the arms. In that
+    // case keep only a full physical bank independently read by both
+    // walks, never an input inferred from the unfinished table.
+    bool same_dispatch_inputs(const Probe &before,const WinCallTrial &prior) {
+        if (!prior.peers || !prior.bits[3] || prior.required || prior.vectors || !before.unknown_jump ||
+            !before.dispatches.empty() || dispatches.empty() || !exhausted || inconsistent_decode ||
+            input_conflict || return_storage || indirect_return_storage || self_call || stack_argument_address ||
+            scalar_vectors || pending_vectors || high_reads || padded_fallthrough || written_slots ||
+            unknown_jump || stack_bytes!=before.stack_bytes) return false;
+        for (unsigned i=0;i<4;++i) {
+            const auto id=win[i];
+            if (reads[id]!=prior.bits[i] || before.reads[id]!=reads[id] || exposed_reads[i]) return false;
+        }
+        for (unsigned i=0;i<queued;++i) note_switch_entry(dispatches,base+path(i).off);
+        return std::ranges::none_of(dispatches,[](const auto &p){return p.second.possible();});
     }
 
     InputProbe run() {
@@ -3216,8 +3320,12 @@ struct Probe {
             if (exhausted && uncertain_flow && !rejected_flow && !unknown_jump) return summary(result);
             if (uncertain_flow || unknown_jump || reads[win[i]]<exposed_reads[i]) input_conflict=true;
         }
-        if (!depth && !unix_abi && (stack_bytes || extended || scalar_vectors || pending_vectors))
-            return summary(scalar_layout(result,observed));
+        if (!depth && !unix_abi && (stack_bytes || extended || scalar_vectors || pending_vectors)) {
+            auto scalar=scalar_layout(result,observed);
+            if (!scalar.resolved && !scalar.stack[0] && !scalar.vectors)
+                scalar.trial=scalar_trial(result,observed);
+            return summary(scalar);
+        }
         // Keep these reads for the current call's physical display.
         // Recursive transfers keep only the storage and return-alias facts.
         if (self_call && (!independent_return || uncertain_flow || input_conflict || unknown_jump ||
@@ -3286,13 +3394,13 @@ struct Probe {
         // ordinary exit. An opaque call on one path is only a possible
         // echo. A zero-extended exit or a retained input field from
         // before the first store provides independent counterevidence.
-        // Never overrule an explicit alias, an open branch or a named
-        // layout. Still require the caller-side checks for open inputs.
-        const bool independent_exit=!depth && !unix_abi && !layout && !return_storage &&
-            (independent_scalar_exit || (!returned_inputs && !return_entry_pointer)) &&
-            !uncertain_flow && !input_conflict &&
-            !unknown_jump && !open_tail && normal_exit &&
-            (narrow_exit || !(indirect_return_storage&~field_exits));
+        // A normal untouched RAX is also independent of the argument
+        // registers. Never overrule an explicit alias or open branch.
+        const bool independent_exit=!depth && !unix_abi && !return_storage &&
+            !uncertain_flow && !input_conflict && !unknown_jump && !open_tail && normal_exit &&
+            ((unchanged_rax_exit && !direct_tail) || (!layout &&
+             (independent_scalar_exit || (!returned_inputs && !return_entry_pointer)) &&
+             (narrow_exit || !(indirect_return_storage&~field_exits))));
         const bool storage_risk=indirect_return_storage && !independent_exit && (!layout || layout->unknown_return);
         if (storage_risk) result.resolved=false;
         if (result.encoded && !storage_risk && !input_conflict) {
@@ -3339,6 +3447,19 @@ struct Probe {
             for (unsigned i=0;i<result.count;++i)
                 if (result.bits[i]==32 && ((entry_read32|(local_cutoff ? cutoff_read32 : 0))&(1u<<slots[i])))
                     result.entry_read32|=1u<<i;
+        // A complete observed register bank can survive an unfinished
+        // control-flow walk. Keep it conditional on a complete local
+        // assignment group and the same shape at independent callers.
+        // This is never an interprocedural or hidden-result contract.
+        if (!depth && !unix_abi && !layout && !leaf_only && !result.resolved &&
+            !result.encoded && !result.required && !input_conflict && !high_only && contiguous &&
+            !return_storage && !storage_risk && !self_call && !inconsistent_decode &&
+            !stack_argument_address && !written_slots && !padded_fallthrough &&
+            result.count>=2 && (normal_exit || direct_tail || exhausted)) {
+            for (unsigned i=0;i<result.count;++i)
+                result.trial.bits[i]=static_cast<std::uint8_t>(result.bits[i]);
+            result.trial.peers=true;
+        }
         return summary(result);
     }
 };
@@ -3501,6 +3622,9 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             retry->refine=true;
             retry->remaining=Probe::refined_steps;
             const auto more=retry->run();
+            if (retry->cleanup_unwinds && (retry->input_conflict || retry->inconsistent_decode ||
+                retry->uncertain_flow || retry->unknown_jump || retry->open_tail || more.inputs.trial!=result.inputs.trial))
+                result.inputs.trial={};
             if (retry->cleanup_unwinds && !retry->uncertain_flow && !retry->input_conflict &&
                 !retry->unknown_jump && !retry->open_tail && !retry->inconsistent_decode &&
                 (more.inputs.resolved || (!result.inputs.resolved && more.inputs.caller_trial)) &&
@@ -3574,6 +3698,22 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
         const auto more=extended->run();
         budget.repeated|=extra.repeated;
+        // A retry supersedes the original tentative layout even when
+        // the ordinary summary must retain its earlier physical prefix.
+        // A new trial must preserve every observed class, lane and byte.
+        if (!extended->same_dispatch_inputs(probe,result.inputs.trial)) result.inputs.trial={};
+        const auto &trial=more.inputs.trial;
+        if (trial && !extra.cycles && !extended->input_conflict && !extended->inconsistent_decode &&
+            !(probe.stack_bytes&~more.stack_bytes) && !(probe.scalar_vectors&~trial.vectors)) {
+            bool compatible=true;
+            for (unsigned i=0;i<4;++i) {
+                const auto bits=probe.reads[probe.slots[i]];
+                if (bits && ((trial.vectors&(1u<<i)) || trial.bits[i]<bits)) compatible=false;
+                if (probe.scalar_reads[i] && (!(trial.vectors&(1u<<i)) || trial.bits[i]!=probe.scalar_reads[i]))
+                    compatible=false;
+            }
+            if (compatible) result.inputs.trial=trial;
+        }
         if (stack_replay) {
             // scalar_layout already requires a contiguous positional
             // layout, a real return and closed transfers. Every earlier
@@ -3598,10 +3738,10 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             // A known tail transfer with an opaque destination is not a
             // closed signature. A matching prefix may still be passed to
             // the caller for its independent preparation check below.
-            const bool trial=more.inputs.caller_trial && !more.inputs.resolved &&
+            const bool register_trial=more.inputs.caller_trial && !more.inputs.resolved &&
                 more.inputs.bits==result.inputs.bits && more.inputs.count==result.inputs.count;
             if (extended->uncertain_flow || extended->input_conflict || extended->inconsistent_decode ||
-                (extended->unknown_jump && !trial) || extra.cycles || !extended->normal_exit ||
+                (extended->unknown_jump && !register_trial) || extra.cycles || !extended->normal_exit ||
                 more.inputs.bounded_body || more.inputs.count<result.inputs.count) return result;
             for (unsigned i=0;i<result.inputs.count;++i)
                 if ((more.inputs.vectors&(1u<<i)) || more.inputs.bits[i]<result.inputs.bits[i]) return result;
@@ -3667,6 +3807,13 @@ struct Image::InputSummaries {
     static constexpr unsigned bits=14;
     std::array<std::atomic<std::uint64_t>,1u<<bits> cells{};
     NestedInputs nested;
+    // The common one-word cache stays lock free. An unresolved summary
+    // and its separate trial cannot be packed in the same word. Allocate
+    // these slots only on demand. A collision just costs a new proof.
+    struct TrialSlot {U32 key=0; CallInputs inputs;};
+    using Trials=std::array<TrialSlot,1024>;
+    std::unique_ptr<Trials> trials;
+    std::mutex mutex;
 };
 
 CallInputs call_inputs(const Image &image,U32 target) {
@@ -3680,7 +3827,14 @@ CallInputs call_inputs(const Image &image,U32 target) {
     // Four Win64 base-five digits fit in ten bits. The full fourteen
     // bits are needed by System V and remain unchanged there.
     constexpr unsigned win_closed_stack=1u<<13,win_scalar_layout=5,win_declared_stack=6;
-    if ((memo>>32)==target) {
+    // A scalar tag with no register digits is never a real layout.
+    const auto trial_key=(std::uint64_t(target)<<32)|win_scalar_layout;
+    auto &cache=*image.input_summaries;
+    if (memo==trial_key && !image.sysv_abi()) {
+        std::lock_guard lock(cache.mutex);
+        const auto &slot=(*cache.trials)[index%cache.trials->size()];
+        if (slot.key==target) return slot.inputs;
+    } else if ((memo>>32)==target) {
         CallInputs result;
         result.count=memo&7;
         if ((result.count==win_scalar_layout || result.count==win_declared_stack) && !image.sysv_abi()) {
@@ -3767,6 +3921,15 @@ CallInputs call_inputs(const Image &image,U32 target) {
         for (unsigned i=0;i<result.stack.size();++i)
             if (result.stack[i] && result.stack[i]!=more.stack[i]) fits=false;
         if (fits) result=more;
+        else if (retry.cycles || more.trial!=result.trial || (initial.stack_bytes&~candidate.stack_bytes))
+            result.trial={};
+    }
+    if (result.trial) {
+        std::lock_guard lock(cache.mutex);
+        if (!cache.trials) cache.trials=std::make_unique<Image::InputSummaries::Trials>();
+        (*cache.trials)[index%cache.trials->size()]={target,result};
+        word.store(trial_key,std::memory_order_relaxed);
+        return result;
     }
     if (result.stack[0] || result.vectors) {
         // GPR 8/16/32/64 and XMM 32/64 occupy 1..6. Four such digits
