@@ -497,6 +497,8 @@ std::string dispatch_update(const Image &image,const FunctionCode &code,const Bo
 std::string compact_operation(const Image &image,const FunctionCode &code,FunctionBody &body,BodyRow row);
 // Every unresolved register exit restores a verified Win64 frame.
 bool restored_register_exits(const Image &image,const FunctionCode &code);
+// A verified teardown also allows nearby physical writes in a point query.
+bool restored_caller_writes(const Image &image,const FunctionCode &code);
 bool frame_tail(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
 bool flags_live_before(const FunctionOp &op);
 bool frame_flags_used(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);

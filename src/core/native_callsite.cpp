@@ -3745,7 +3745,7 @@ const FunctionBody::CallOrigins *focused_origins(const Image &image,const Functi
 // or a setter before a stack spill. Keep those instructions in the body.
 // Label the physical write separately from proven arguments.
 std::string focused_call_literals(const Image &image,const FunctionCode &code,FunctionBody &body,U32 call,U32 row_start,
-                                 std::span<const BodyRow *const> earlier,FocusedCall &focus) {
+                                 std::span<const BodyRow *const> earlier,FocusedCall &focus,bool listing) {
     if (image.sysv_abi() || image.is_elf() || image.project || code.inferred ||
         code.automatic_types || code.windowed || !code.bound || code.ops.empty()) return {};
     const auto at=code.ops.find(call);
@@ -3760,7 +3760,11 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // CALL. Keep these facts local to the selected row. A recursive
     // edge cannot independently establish its own argument layout.
     const bool recursive=at->second.destination!=nullptr;
-    if (!code.local_branches_known() &&
+    // A full teardown at every indirect exit separates these
+    // near-call preparations from the unknown destinations. Keep
+    // the partial scope, and never use this to infer a signature.
+    const bool restored=!recursive && restored_caller_writes(image,code);
+    if (!restored && !code.local_branches_known() &&
         !padded_call_extent(image,code,code.ops.begin()->first)) return {};
     unsigned wanted=15,wide=0,observed=0;
     bool stack=true;
@@ -3768,7 +3772,8 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         const auto &site=found->second;
         if (!site.observed) return {};
         wide=site.inputs&site.wide&~site.vectors;
-        if (site.incomplete && !recursive) observed=site.inputs&~site.vectors&15u;
+        if (!recursive && (site.incomplete || ((restored || listing) && !site.sequence_setup)))
+            observed=site.inputs&~site.vectors&15u;
         if (site.literals) {
             wide&=~site.literals->mask;
             observed&=~site.literals->mask;
@@ -3788,6 +3793,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // Stacked stores can have been compacted into text, or a group of
     // writes. Their instruction addresses survive in the decoded code.
     if (stack && !recursive) writes.slots=(1u<<writes.stack.size())-1;
+    if (listing && !recursive) writes.vectors=wanted;
     for (auto r:earlier) {
         if (recursive || !wanted) break;
         if (!separate(*r) || !r->op->ins.operand_count_visible) continue;
@@ -3844,6 +3850,10 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         direct_leaf_untouched(image,call,at->second.ins,&unused);
     const auto prior=[&](U32 pc) -> const FunctionOp * {
         if (!pc) return nullptr;
+        if (listing && pc<call) {
+            const auto &op=code.ops.find(pc)->second;
+            return op.names ? nullptr : &op;
+        }
         for (auto r:earlier) if (r->rva==pc && separate(*r) && r->op==&code.ops.find(pc)->second) return r->op;
         return nullptr;
     };
@@ -3858,9 +3868,8 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         const auto bit=1u<<i;
         if (literals.mask&bit) {
             if (observed&bit) {
-                // The partial row already has this location. Decorate
-                // it once without claiming a complete signature. Keep
-                // any assignment contained in the row in place.
+                // The row already has this location. Spell the actual
+                // write once and keep any assignment in the row intact.
                 if (writes.gpr[i]<row_start) {
                     const auto &op=code.ops.find(writes.gpr[i])->second;
                     if (!op.names) {
@@ -4155,7 +4164,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     const auto *observed=known!=code.known_calls.end() && known->second.observed ? &known->second : nullptr;
     const bool selected=observed && focus && focus->site==ip;
     const unsigned frame=selected ? focus->addresses : 0;
-    const unsigned constants=selected && observed->incomplete ? focus->present : 0;
+    const unsigned constants=selected ? focus->present : 0;
     const auto frame_text=[&](unsigned index) {
         if (focus->saved_frames&(1u<<index)) focus->saved=true;
         return "rsp+"+std::to_string(focus->frame[index]);

@@ -1821,7 +1821,8 @@ const Project *comments(const Image &image) {
 }
 
 NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const FunctionCode &code, std::string scope,
-                           std::size_t limit, std::size_t skip, bool operands, RecentFunction *recent, bool compact = false) {
+                           std::size_t limit, std::size_t skip, bool operands, RecentFunction *recent, bool compact = false,
+                           FunctionBody *point = nullptr) {
     NativeAnswer answer;
     answer.scope = "assembly" + scope;
     answer.resume_rva = code.resume_rva;
@@ -1857,13 +1858,24 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
             // body. Keep a proven call signature there too. Do not fold
             // setup instructions into it or change the assembly command.
             if (compact && op.ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.direct && op.ins.length==5) {
+                // A one-call explanation has no other rows in view.
+                // Apply the same local evidence as the pseudo-C page.
+                FocusedCall focus;
+                std::string prior;
+                if (point) prior=focused_call_literals(image,code,*point,ip,ip,{},focus,true);
                 const auto site=code.known_calls.find(ip);
                 if (site!=code.known_calls.end() && site->second.observed && site->second.count &&
-                    !site->second.incomplete && !site->second.sequence_setup) {
+                    (!site->second.incomplete || point) && !site->second.sequence_setup) {
                     BodyRow call{ip,BodyRowKind::ForwardCall};
                     call.op=&op;
-                    text=render_call_site(image,code,call,true,statement,update_expression);
+                    text=render_call_site(image,code,call,true,statement,update_expression,false,{},true,
+                                          point ? &focus : nullptr);
                 }
+                if (!prior.empty()) {
+                    if (text.empty()) text=instruction_text(fmt,image,ip,op,compact);
+                    text+=prior;
+                }
+                if (focus.saved) answer.scope+="; assumes Win64 callee-save";
             }
             if (text.empty()) text=instruction_text(fmt,image,ip,op,compact);
         } else {
@@ -6903,7 +6915,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         scope += "; partial: " + code.partial;
     if (mode == NativeMode::FunctionAssembly)
         return assembly_page(fmt, image, code, std::move(scope), limit, skip, recent != nullptr, recent);
-    auto assembly_view=[&](std::string detail,BodyFormat page,unsigned outline=0,bool compact=true) {
+    auto assembly_view=[&](std::string detail,BodyFormat page,unsigned outline=0,bool compact=true,
+                           FunctionBody *point=nullptr) {
         // Assembly is paged by instruction, including when multiple
         // consecutive instructions share a single JSON record.
         std::size_t first=skip;
@@ -6916,7 +6929,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             }
         }
         auto result=assembly_page(fmt,image,code,std::move(detail),first!=skip ? limit : limit-outline,
-                                  first,compact || recent,recent,compact);
+                                  first,compact || recent,recent,compact,point);
         if (first!=skip) result.selected_page_skip=static_cast<std::uint32_t>(first);
         return result;
     };
@@ -7259,7 +7272,9 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                                  format.direct_ref_target,format.require_call};
     NativeAnswer answer;
     if (assembly) {
-        answer=assembly_view(std::move(scope),page_format,count);
+        const bool point=page_format.require_call && !skip && limit==1 && !count && !go &&
+            !image.project && !image.sysv_abi() && !format.overview;
+        answer=assembly_view(std::move(scope),page_format,count,true,point ? &*body : nullptr);
     } else {
         answer=body_page(image,code,*body,std::move(scope),mode,limit-count,skip,page_format,
                          overview && limit==default_native_limit && (!count || code.switches.empty()),count);

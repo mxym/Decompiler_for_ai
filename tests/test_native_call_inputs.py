@@ -4285,8 +4285,58 @@ def check_restored_register_exit(exe, path):
         data.extend(bytes.fromhex("01 05 02 00 05 52 01") + bytes([save]))
         path.write_bytes(data)
         row, view = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry"])
-        assert ("sub_1000(ecx)" in text(row)) == valid, (close, save, setup, row, view)
+        # The listing and the structured view must agree in a point
+        # query. The body already has the physical setter on its own row.
+        assert ("sub_1000(ecx)" in text(view)) == valid, (close, save, setup, row, view)
+        assert ("sub_1000(ecx=7)" in text(row)) == valid, (close, save, setup, row, view)
+        if not valid:
+            assert "sub_1000(" not in text(row)
         assert "sub_1000(7)" not in text(row) and "unresolved indirect jump" in view["scope"], view
+
+
+def check_tail_writes(exe, path):
+    # A complete outer-frame teardown can rule out an unseen local
+    # predecessor. It cannot tell us the destination of the exit.
+    plain = "53 4883ec30"
+    close = "4883c430 5b "
+    unwind = "01 05 02 00 05 52 01 30"
+    def inspect(tail, start=plain, info=unwind, extra=""):
+        callee = bytes.fromhex("8b01 01d0 c3")
+        caller = bytes.fromhex(start + " 4889f9 ba5d000000 " + extra + " 4889fb")
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex(tail)
+        data, entries = program([callee, caller])
+        assert entries == [0x1000, 0x1010]
+        struct.pack_into("<I", data, 0x414, 0x2018)
+        data.extend(bytes.fromhex(info))
+        size = len(data) - 0x400
+        struct.pack_into("<III", data, 0x98 + 240 + 40 + 8, size, 0x2000, size)
+        path.write_bytes(data)
+        focus = f"explain call:rva:{pc:x} 1"
+        first, body, raw, again = run(exe, path, [focus, "explain 1010", "function-asm 1010 48", focus])
+        assert first == again and "unresolved indirect jump" in body["scope"], body
+        assert "mov edx, 0x5D" in text(raw), raw
+        return text(first)
+
+    for jmp in ("ffe0", "ff20", "ff6008", "ff2570000000"):
+        assert "edx=93@+0x1018" in inspect(close + jmp)
+    # All exits must agree, including any alternative epilogue.
+    assert "edx=93" in inspect("85db 7407 " + close + "ffe0 " + close + "ff20")
+    for tail in ("ffe0", "4883c428 5b ffe0", "4883c430 5e ffe0", "85db 7404 " + close + "ffe0",
+                 close + "ff2488", close + "ff2424", "85db 7407 " + close + "ffe0 ffe1"):
+        assert "edx=93" not in inspect(tail)
+    fp = "55 4883ec30 488d6c2420"
+    frame = "01 0a 03 25 0a03 0552 0150 0000"
+    assert "edx=93" in inspect("4883c430 5d ffe0", fp, frame)
+    assert "edx=93" not in inspect("4883c430 5d ffe0", fp, frame.replace("25", "15"))
+    xmm = plain + " 0f29742420"
+    spill = "01 0a 04 00 0a68 0200 0552 0130"
+    assert "edx=93" in inspect("0f28742420 " + close + "ff20", xmm, spill)
+    for load in ("0f28742410", "0f287c2420", ""):
+        assert "edx=93" not in inspect(load + " " + close + "ff20", xmm, spill)
+    assert "edx=0@" in inspect(close + "ffe0", extra="31d2")
+    for extra in ("b204", "0f45d3", "ff13", "85db 7403"):
+        assert "edx=93" not in inspect(close + "ffe0", extra=extra)
 
 
 def check_crt_transfer(exe, path):
@@ -4724,6 +4774,7 @@ if __name__ == "__main__":
         check_import_extent(exe, root / "import-extent.dll")
         check_local_setup_before_gap(exe, root / "local-setup.dll")
         check_restored_register_exit(exe, root / "register-exit.dll")
+        check_tail_writes(exe, root / "tail-writes.dll")
         check_crt_transfer(exe, root / "receipt.dll")
         check_alternate_returns(exe, root / "alternate-exits.dll")
         check_result_positions(exe, root / "slots.dll")

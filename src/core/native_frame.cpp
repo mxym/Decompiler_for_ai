@@ -881,15 +881,19 @@ void bind_local_registers(const Locals &locals,FunctionCode &code) {
 }
 
 // The same physical frame check can guard local operand names and
-// caller-side evidence before a register jump. Only the latter accepts
-// an unknown transfer after a complete, unwind-verified restoration.
+// caller-side evidence before an indirect jump. An unknown target
+// cannot establish a layout. For an isolated physical write we also
+// accept non-indexed memory exits after an unwind-checked teardown.
 struct FixedFrame {
     U32 body;
     unsigned saved,allocation;
     bool calls;
 };
+enum class FramePurpose { Locals, RegisterExits, CallWrites };
 std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &code,
-                                        const Locals &locals,bool pdb,bool register_exits) {
+                                        const Locals &locals,bool pdb,FramePurpose purpose) {
+    const bool register_exits=purpose!=FramePurpose::Locals;
+    const bool local_writes=purpose==FramePurpose::CallWrites;
     if (!code.jumps.empty() || !code.switches.empty() || code.ops.empty()) return {};
     const auto shadow=image.sysv_abi() ? 0u : 32u;
     unsigned saved=0,allocation=0,remaining=0;
@@ -899,7 +903,9 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
     const bool pe=register_exits || (!image.symbols && !locals.cfa.empty());
     const auto entry=code.ops.begin()->first;
     using Op=Image::FrameOp;
-    std::array<Op,9> proof; // eight nonvolatile GPRs and one allocation
+    std::array<Op,10> proof; // Eight GPRs, allocation and optional frame pointer.
+    unsigned restore_xmm=0;
+    Offsets spills{};
     auto next=entry;
     U32 body=0;
     bool indirect=false;
@@ -927,11 +933,22 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
                 if (pe && proof[remaining/8].reg!=unsigned(reg-ZYDIS_REGISTER_RAX)) return {};
             } else {
                 if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return {};
-                if (register_exits && m==ZYDIS_MNEMONIC_JMP) {
-                    if (op.direct || op.linked() || ins.operand_count_visible!=1 ||
-                        op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                        op.ops[0].size!=64 || op.ops[0].reg.value==ZYDIS_REGISTER_RSP ||
+                if (local_writes && m==ZYDIS_MNEMONIC_JMP && op.direct && !op.linked()) {
+                    // Another epilogue may transfer directly to a
+                    // separate routine. A local target is never an exit.
+                    const auto dest=image.runtime_piece(*op.direct);
+                    if (!dest || dest->entry!=*op.direct || dest->begin!=*op.direct ||
+                        (*op.direct>=entry && *op.direct<*code.bound)) return {};
+                } else if (register_exits && m==ZYDIS_MNEMONIC_JMP) {
+                    const auto &target=op.ops[0];
+                    if (op.direct || op.linked() || ins.operand_count_visible!=1 || target.size!=64 ||
                         (ins.attributes&ZYDIS_ATTRIB_HAS_BND)) return {};
+                    if (target.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                        if (gpr_number(target.reg.value)<0 || target.reg.value==ZYDIS_REGISTER_RSP) return {};
+                    } else if (!local_writes || target.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+                               target.mem.type!=ZYDIS_MEMOP_TYPE_MEM || ins.address_width!=64 ||
+                               target.mem.index!=ZYDIS_REGISTER_NONE || target.mem.base==ZYDIS_REGISTER_RSP ||
+                               target.mem.base==ZYDIS_REGISTER_NONE || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) return {};
                     indirect=true;
                 } else if (m!=ZYDIS_MNEMONIC_RET || ins.operand_width!=64 || ins.operand_count_visible) return {};
                 closing=false;
@@ -961,7 +978,31 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
                     if ((saved+n)%16!=8 || next-entry>255) return {};
                     proof[saved/8]={Op::Allocate,next-entry,0,n};
                     const auto end=register_exits ? *code.bound : locals.cfa.back().ip;
-                    if (!image.matches_frame(entry,end,std::span(proof).first(saved/8+1))) return {};
+                    unsigned count=saved/8+1;
+                    // An RBP-relative frame must have the exact bias in
+                    // the unwind code. The actual teardown still uses RSP.
+                    const auto after=std::next(it);
+                    if (local_writes && after!=code.ops.end() && after->first==next && !after->second.incoming) {
+                        const auto &lea=after->second;
+                        const auto &base=lea.ops[1];
+                        if (lea.ins.mnemonic==ZYDIS_MNEMONIC_LEA &&
+                            lea.ops[0].reg.value==ZYDIS_REGISTER_RBP &&
+                            base.type==ZYDIS_OPERAND_TYPE_MEMORY && lea.ins.address_width==64 &&
+                            base.mem.base==ZYDIS_REGISTER_RSP && base.mem.index==ZYDIS_REGISTER_NONE &&
+                            base.mem.disp.value>=0 && base.mem.disp.value<=n &&
+                            std::ranges::any_of(std::span(proof).first(saved/8),[](const auto &p) {return p.reg==5;}))
+                            proof[count++]={Op::SetFrame,next+lea.ins.length-entry,5,static_cast<unsigned>(base.mem.disp.value)};
+                    }
+                    if (!image.matches_frame(entry,end,std::span(proof).first(count))) {
+                        if (!local_writes) return {};
+                        // Reuse the full prologue check for vector spills.
+                        // It checks the last decoded op against the extent.
+                        const auto &[last,tail]=*code.ops.rbegin();
+                        if (std::uint64_t(last)+tail.ins.length!=end) return {};
+                        std::vector<const FunctionOp *> saves;
+                        if (!checked_slots(image,code,{},true,spills,false,false,&saves) || saves.empty()) return {};
+                        for (auto *save:saves) restore_xmm|=slot_move(*save)->bit();
+                    }
                 }
                 allocation=n;
                 body=next;
@@ -969,6 +1010,16 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
             }
         } else if (const auto n=adjust(op,ZYDIS_MNEMONIC_ADD)) {
             if (n!=allocation) return {};
+            auto before=it;
+            for (auto pending=restore_xmm;pending;) {
+                if (before==code.ops.begin() || before->second.incoming) return {};
+                const auto next_ip=before->first;
+                const auto &prior=*--before;
+                const auto move=slot_move(prior.second);
+                if (prior.first+prior.second.ins.length!=next_ip || !move || !move->load ||
+                    !(pending&move->bit()) || spills[move->id]!=move->disp) return {};
+                pending&=~move->bit();
+            }
             remaining=saved;
             closing=true;
             continue;
@@ -994,7 +1045,7 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
 template<class Code,class Emit>
 void visit_fixed_locals(const Image &image,const Locals &locals,Code &code,bool pdb,Emit emit) {
     if (locals.slots.empty()) return;
-    const auto frame=checked_frame(image,code,locals,pdb,false);
+    const auto frame=checked_frame(image,code,locals,pdb,FramePurpose::Locals);
     if (!frame) return;
     const auto &[first,saved,allocation,calls]=*frame;
     const auto shadow=image.sysv_abi() ? 0u : 32u;
@@ -1051,11 +1102,19 @@ void bind_fixed_locals(const Image &image,const Locals &locals,FunctionCode &cod
 
 } // namespace
 
-bool restored_register_exits(const Image &image,const FunctionCode &code) {
+static bool verified_exits(const Image &image,const FunctionCode &code,FramePurpose purpose) {
     if (image.sysv_abi() || !code.bound || code.inferred || code.fragment || code.windowed ||
         code.overlap || code.resume_rva || code.switch_limited || code.ops.size()>1024 ||
         code.partial!="unresolved indirect jump") return false;
-    return checked_frame(image,code,{},false,true).has_value();
+    return checked_frame(image,code,{},false,purpose).has_value();
+}
+
+bool restored_register_exits(const Image &image,const FunctionCode &code) {
+    return verified_exits(image,code,FramePurpose::RegisterExits);
+}
+
+bool restored_caller_writes(const Image &image,const FunctionCode &code) {
+    return verified_exits(image,code,FramePurpose::CallWrites);
 }
 
 FixedLocals fixed_local_operands(const Image &image,const FunctionCode &code,const Project &types) {
