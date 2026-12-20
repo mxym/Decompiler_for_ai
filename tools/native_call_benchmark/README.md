@@ -85,6 +85,10 @@ For strict integer calls, sample operands with compiler-recorded constants. Read
 
 Pass `--extra` to `measure_call_values.py` with freshly generated truth files to score XMM and outgoing stack constants separately. Require a recorded location and a scalar literal. Check floats by their bits, including signed zero. A missing XMM value costs one lane-specific origin query. The report distinguishes exact values, wider or narrower ordered expressions, incorrect answers and unresolved inputs. Each target in each binary has equal weight within its group.
 
+使用 `--extra --follow-stack` 可按需追查缺失的物理栈值。只在结果中已有的值不足以作答时追加 `origin rva:PC,mem32[rsp+32]` 一类请求。按声明选宽度时，若具体函数的固定 CFA 参数位置和调用方的 RSP 偏移能对上，以该位置类型为准。记录 `concrete_slots` 以区分它与源码序号不同的情况。带有额外覆盖限制的匹配另记 `path`，不计入确定正确。
+
+With `--extra --follow-stack`, a missing stack value costs one query at the exact RSP offset. If the target has a fixed CFA location for a formal at that same offset, use its physical type for this query and keep the original source signature for arity checks. A matching value with a qualified scope is reported as `path` and excluded from the definite score.
+
 The query never uses the compiler's call-site address to select or retry a result. `verified` checks the E8 destination from the binary and a CALL at that PC in the assembly reply. `source_nonempty` counts origin replies with at least one line. It does not prove the final value. Arity, slot order and known register constants are scored only for selected hits with independent compiler records in the requested group. A repeated target on a page is ambiguous. This measures a reader's ability to attribute one answer from that reply, separately from the full-function benchmark.
 
 `strict_slot` further requires the requested integer position to exist. `origin_constants` separately compares a single literal move or self-zeroing instruction on a known predecessor path to a compiler-recorded constant at that position. Compare at parameter width, applying zero extension on 32-bit writes. Exclude unknown constants and report partial paths, multiple source rows and unsupported expressions as unresolved.

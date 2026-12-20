@@ -52,7 +52,12 @@ struct OriginScan {
     explicit OriginScan(const OriginScan *outer) : context(outer ? outer->context : Context{}) {}
     // The exact byte slice of a load whose full frame was outside the
     // linear history. A query for AH can need just byte 1 of a MOV.
-    struct StackRead {unsigned row,bits,byte;};
+    struct StackRead {
+        unsigned row,bits,byte;
+        // Explicit memory queries read at the point just before an
+        // instruction. Ordinary reads still use its decoded memory operand.
+        std::optional<std::int32_t> rsp_offset{};
+    };
     std::optional<StackRead> stack_read;
     bool report_vector_stack_slice=false;
     struct StackInput {
@@ -102,12 +107,16 @@ struct StackOrigin {
     struct Store {
         NativeLine line;
         ZydisRegister reg;
-        bool immediate;
+        bool literal;
+        unsigned vector_bits=0;
     };
     std::vector<Store> stores;
     std::string incoming;
     bool assumes_call_frame=false;
 };
+std::optional<OriginScan::StackRead> stack_operand(std::string_view name);
+std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const std::uint32_t> path,
+    const OriginScan::StackRead &read,OriginCache &cache);
 // Block 0 contains the read. The other blocks form its predecessor closure.
 std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,std::span<const StackBlock> blocks,
                                         unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache);

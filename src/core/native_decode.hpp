@@ -14,6 +14,19 @@ extern "C" {
 
 namespace dfa::native {
 struct Image;
+// A 32-bit GPR definition clears the upper half. A narrower write
+// cannot define the whole register for callers of this helper.
+inline std::optional<std::uint64_t> direct_gpr_literal(
+    const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
+    if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) ||
+        ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        (v[0].size!=32 && v[0].size!=64)) return {};
+    if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+        return v[0].size==32 ? std::uint32_t(v[1].imm.value.u) : v[1].imm.value.u;
+    if ((ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
+        v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && v[1].reg.value==v[0].reg.value) return 0;
+    return {};
+}
 // The same register is inspected at every step of several backwards
 // walks. Normalize its physical id once, including high-byte aliases.
 // The operand still supplies the exact width and byte position.

@@ -98,13 +98,19 @@ bool fixed_scalar(const Image &image,std::uint32_t rva,unsigned size) {
 }
 }
 
-std::optional<std::uint64_t> Image::fixed_float_bits(std::uint32_t rva,unsigned bits) const {
-    if (bits!=32 && bits!=64) return {};
+std::optional<std::uint64_t> Image::fixed_word(std::uint32_t rva,unsigned bits) const {
+    if (sysv_abi() || (bits!=32 && bits!=64)) return {};
     const auto *section=readonly_section(rva,bits/8);
     if (!section || !fixed_scalar(*this,rva,bits/8) || !loader_unchanged(rva,bits/8)) return {};
     const auto *data=bytes.data()+section->raw_offset+(rva-section->rva);
-    if (bits==32 && std::isfinite(value_at<float>(data))) return value_at<std::uint32_t>(data);
-    if (bits==64 && std::isfinite(value_at<double>(data))) return value_at<std::uint64_t>(data);
+    return bits==32 ? value_at<std::uint32_t>(data) : value_at<std::uint64_t>(data);
+}
+
+std::optional<std::uint64_t> Image::fixed_float_bits(std::uint32_t rva,unsigned bits) const {
+    if (const auto value=fixed_word(rva,bits)) {
+        if (bits==32 ? std::isfinite(std::bit_cast<float>(std::uint32_t(*value))) :
+                       std::isfinite(std::bit_cast<double>(*value))) return value;
+    }
     return {};
 }
 
@@ -118,6 +124,13 @@ std::string Image::float_text(std::uint64_t value,unsigned bits) {
 
 std::optional<std::string> Image::float_literal(std::uint32_t rva, unsigned bits,bool substitute) const {
     if (bits != 32 && bits != 64) return {};
+    // Use the same loader and relocation proof when displaying an
+    // origin and when substituting an immutable PE scalar.
+    if (!sysv_abi()) {
+        const auto raw=fixed_float_bits(rva,bits);
+        if (!raw) return {};
+        return float_text(*raw,bits);
+    }
     const auto *section = readonly_section(rva, bits / 8);
     if (!section || (substitute && !fixed_scalar(*this,rva,bits/8))) return {};
     const auto *data = bytes.data() + section->raw_offset + (rva - section->rva);

@@ -1479,6 +1479,7 @@ std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,
     unsigned size=1,edges=256;
     bool cycle=false;
     for (unsigned i=0;i<size;++i) {
+        if (read.rsp_offset && g.external(ids[i])) return {};
         const auto &b=g.blocks[ids[i]];
         blocks[i].code=std::span(g.code.ops).subspan(b.first,b.last-b.first+1);
         for (const auto pred:g.predecessors(ids[i])) {
@@ -1496,6 +1497,7 @@ std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,
     auto &code=blocks[0].code;
     const auto load=static_cast<unsigned>(std::lower_bound(code.begin(),code.end(),ip,
         [](const Op &op,std::uint32_t at) {return op.ip<at;})-code.begin());
+    if (load>=code.size() || code[load].ip!=ip) return {};
     if (!cycle) code=code.first(load+1);
     return stack_origin(image,entry,std::span(blocks).first(size),load,read,remaining,g.origin);
 }
@@ -1504,7 +1506,7 @@ std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,
 // stack load, e.g. a copy from an argument home into a local variable.
 bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrigin::Store &store,
                  unsigned &remaining,OriginAssumptions &assumptions,std::vector<NativeLine> &inputs,bool nested=false) {
-    if (store.immediate) return true;
+    if (store.literal) return true;
     if (store.reg==ZYDIS_REGISTER_NONE || !remaining) return false;
     const auto ip=store.line.rva;
     const auto reg=ZydisRegisterGetString(store.reg);
@@ -1529,6 +1531,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
         pos=g.blocks[id].last+1;
     }
     OriginScan scan(g.origin);
+    if (store.vector_bits) scan.xmm_lanes=store.vector_bits==32 ? 1u : 3u;
     scan.expand_select=false;
     scan.expand_operands=false;
     scan.join_call_inputs=false;
@@ -1560,7 +1563,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
         store.line.text+=" ; "+rows.front().text;
         return true;
     }
-    bool complete=!scan.uncertain && scan.pending.empty() && !scan.needs_stack_path;
+    bool complete=!scan.uncertain && scan.pending.empty() && scan.xmm_pending.empty() && !scan.needs_stack_path;
     std::vector<NativeLine> earlier;
     if (!nested && scan.stack_read && scan.stack_read->row+1==rows.size() && remaining) {
         auto prior=stack_predecessors(g,image,entry,rows.back().rva,*scan.stack_read,remaining);
@@ -1584,6 +1587,51 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
     }
     for (auto &row:earlier) inputs.push_back(std::move(row));
     return complete;
+}
+
+// An explicit RSP operand is read before the selected instruction.
+// Never treat the current CALL, PUSH or store as a reaching definition.
+NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entry,std::uint32_t ip,
+                            std::span<const std::uint32_t> path,std::string_view name,
+                            unsigned limit,bool entry_known,bool walk) {
+    NativeAnswer result;
+    const auto read=stack_operand(name);
+    if (!read) {
+        result.error="expected mem8, mem16, mem32 or mem64 with [rsp+offset]";
+        return result;
+    }
+    result.scope=name;
+    auto source=stack_path_origin(image,path,*read,g.origin);
+    unsigned remaining=768;
+    if (!source && walk && entry_known && !g.code.overlapping && !g.code.resume)
+        source=stack_predecessors(g,image,entry,ip,*read,remaining);
+    if (!source) {
+        result.scope+="; stack value unresolved";
+        return result;
+    }
+    if (source->stores.size()>1) result.scope+="; "+std::to_string(source->stores.size())+" possible stores";
+    else result.scope+="; known predecessor path";
+    OriginAssumptions assumptions{.call_frame=source->assumes_call_frame};
+    if (!source->incoming.empty()) result.lines.push_back({entry,"entry"+source->incoming});
+    std::vector<NativeLine> inputs;
+    bool unresolved=false;
+    for (auto &store:source->stores) {
+        if (!store.literal && (!walk || !entry_known || !g.entries.empty() ||
+            !store_input(g,image,entry,store,remaining,assumptions,inputs))) unresolved=true;
+        result.lines.push_back(std::move(store.line));
+    }
+    for (auto &row:inputs) {
+        if (std::ranges::none_of(result.lines,[&](const auto &line) {
+                return row.rva==line.rva && row.text==line.text && row.reader_entry==line.reader_entry;
+            })) result.lines.push_back(std::move(row));
+    }
+    if (unresolved) result.scope+="; earlier source unresolved";
+    assumptions.note(result,image);
+    if (result.lines.size()>limit) {
+        result.lines.resize(limit);
+        result.limited=true;
+    }
+    return result;
 }
 
 void joined_stack(const Graph &g,const Image &image,std::uint32_t entry,std::span<DeferredLoad> loads,
@@ -2802,6 +2850,12 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
         if (!walk || pred.size()!=1) break;
         block=pred.front();
         pos=g.blocks[block].last+1;
+    }
+    if (mode==NativeMode::Origin && reg.starts_with("mem")) {
+        auto result=stack_evidence(g,image,range.start,target,std::span(history).subspan(begin),
+                                   reg,limit,function_entry,walk);
+        annotate(result);
+        return result;
     }
     OriginScan source(g.origin);
     source.report_vector_stack_slice=mode==NativeMode::Origin && !join && reached && function_entry &&

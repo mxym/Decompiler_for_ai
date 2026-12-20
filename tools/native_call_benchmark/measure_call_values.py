@@ -76,12 +76,19 @@ def values(answer, pc, site, names):
     return results
 
 
+def slot_type(site, index):
+    # An optimized private clone can omit a formal. An exact CFA slot
+    # in the concrete target takes precedence over the source ordinal.
+    return site.get("stack_types", {}).get(str(8 * index), site["params"][index])
+
+
 def extra_values(site):
     """Return exact bits for a recorded register or outgoing RSP slot."""
     if site["stratum"] not in ("stack", "float"):
         return {}
     result = {}
-    for i, (kind, width) in enumerate(site["params"]):
+    for i in range(len(site["params"])):
+        kind, width = slot_type(site, i)
         if i < 4:
             if kind != "float" or [0x50 + 17 + i] in site.get("other_locations", ()):
                 continue
@@ -180,11 +187,28 @@ def vector_origin(reply, reg, width):
         return float_bits(match[1], width)
 
 
-def measure_extra(request, row, answer, site, names, todo):
+def stack_origin(reply, operand, width):
+    lines = reply.get("lines", [])
+    if len(lines) != 1 or reply.get("limited"):
+        return None, False
+    scope = reply.get("scope", "")
+    expected = operand + "; known predecessor path"
+    if scope != expected and not scope.startswith(expected + "; "):
+        return None, False
+    if match := re.fullmatch(r"(u(?:8|16|32|64)\([^)]+\))(?: ; from \+0x[0-9a-f]+)?", lines[0]["text"]):
+        value = explicit_bits(match[1])
+        if value and value[0] == width:
+            return value[1], scope == expected
+    return None, False
+
+
+def measure_extra(request, row, answer, site, names, todo, follow_stack=False):
     direct = extra_direct(answer, row["pc"], site, names)
     row["kinds"] = []
     for i, expected in todo.items():
-        kind, size = site["params"][i]
+        kind, size = slot_type(site, i)
+        if (kind, size) != tuple(site["params"][i]):
+            row.setdefault("concrete_slots", []).append(i + 1)
         row["kinds"].append("xmm" if i < 4 else "stack_" + kind)
         width = size * 8
         if i in direct:
@@ -201,6 +225,17 @@ def measure_extra(request, row, answer, site, names, todo):
             reply = request(row, f"origin rva:{row['pc']:x},{reg}")
             got = vector_origin(reply, reg, width)
             status = "unresolved" if got is None else "correct" if got == expected else "wrong"
+        elif follow_stack:
+            source = "stack_origin"
+            operand = f"mem{width}[rsp+{8*i}]"
+            reply = request(row, f"origin rva:{row['pc']:x},{operand}")
+            got, definite = stack_origin(reply, operand, width)
+            if got is None:
+                status = "unresolved"
+            elif got != expected:
+                status = "wrong"
+            else:
+                status = "correct" if definite else "path"
         else:
             source, status = "stack", "unresolved"
         row["slots"].append([i + 1, source, status])
@@ -223,11 +258,11 @@ def target_scores(rows):
             for group, counts in groups.items()}
 
 
-def measure(executable, binary, truth, encoder, extra=False):
+def measure(executable, binary, truth, encoder, extra=False, follow_stack=False):
     data = json.loads(truth.read_bytes())
     if sha256(binary.read_bytes()).hexdigest() != data["binary_sha256"]:
         raise ValueError(f"Wrong binary for {truth}")
-    if extra and any("stack_at_rsp" not in site for site in data["sites"].values()):
+    if extra and any("stack_at_rsp" not in site or "stack_types" not in site for site in data["sites"].values()):
         raise ValueError(f"Regenerate {truth} with stack locations before using --extra")
     anchors = CallAnchors(binary, unique_names=True)
     results = []
@@ -246,7 +281,7 @@ def measure(executable, binary, truth, encoder, extra=False):
             row = dict(file=binary.name, pc=pc, target=site["target"], tokens=[], ns=[], errors=[], slots=[])
             answer = request(row, f"explain call:rva:{pc:x} 1")
             if extra:
-                measure_extra(request, row, answer, site, anchors.export_names, todo)
+                measure_extra(request, row, answer, site, anchors.export_names, todo, follow_stack)
                 results.append(row)
                 continue
             direct = values(answer, pc, site, anchors.export_names)
@@ -282,13 +317,17 @@ def main():
     cli.add_argument("--pair", nargs=2, action="append", type=Path, required=True, metavar=("DLL", "TRUTH"))
     cli.add_argument("--extra", action="store_true",
                      help="Measure recorded Win64 XMM and stack constants from extended truth files")
+    cli.add_argument("--follow-stack", action="store_true",
+                     help="With --extra, ask about missing values using physical stack operands")
     cli.add_argument("--out", type=Path, help="Write per-call metrics as JSONL")
     args = cli.parse_args()
+    if args.follow_stack and not args.extra:
+        cli.error("--follow-stack requires --extra")
     import tiktoken
     encoder = tiktoken.get_encoding("o200k_base")
     rows = []
     for binary, truth in args.pair:
-        rows.extend(measure(args.executable.resolve(), binary, truth, encoder, args.extra))
+        rows.extend(measure(args.executable.resolve(), binary, truth, encoder, args.extra, args.follow_stack))
     if not rows:
         raise ValueError("No compiler-known Win64 values for the selected group")
     if args.out:

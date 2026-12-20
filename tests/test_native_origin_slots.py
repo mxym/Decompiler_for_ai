@@ -9,6 +9,122 @@ from test_native_origin_joins import session, text
 from test_native_query import program
 
 
+def check_stack_operand(exe, path):
+    # Read at the selected PC, including a PC which itself changes the slot.
+    frame = "4883ec38 "
+    finish = " 4883c438 c3"
+    put = "c7442420 78563412 "
+    other = "c7442420 06000000 "
+    cases = {
+        "before": (put, other),
+        "word": ("48c7442420 ffffffff", "ff d0"),
+        "copy": ("b8 01020304 4889442420 31c0", "ff d0"),
+        "high": ("b8 cdab0000 88642420", "ff d0"),
+        "alias": ("488d442420 c700 08000000", "90"),
+        "changed_sp": ("4883ec10 48c7442430 77000000 4883c410", "90"),
+        "dynamic": ("4829c4 " + put, "90"),
+        "old_frame": (put + "4829c4", "90"),
+        "old_alias": ("488d4c2420 4829c4 c70101000000", "90"),
+        "later": (put + "c6442421 ff", "ff d0"),
+        "unknown": (put + "8901", "ff d0"),
+        "unrelated": (put + "89442428", "ff d0"),
+        "conditional": ("31c0 0f44c1 89442420", "90"),
+        "partial": ("31c0 b407 89442420", "90"),
+        "vector": ("0f57c0 f30f11442420 0f2801", "ff d0"),
+        "vector_changed": ("0f57c0 0f2801 f30f11442420", "90"),
+        "far": ("31c0 " + "90 " * 32 + "89442420", "90"),
+        "callee": (put + "ff d0", "90"),
+        "branch": ("85c9 740a " + put + "eb08 " + other, "ff d0"),
+        "bypass": ("85c9 7408 " + put, "ff d0"),
+        "loop": (put + "85c9 7408 " + other + "85d2 75f0", "ff d0"),
+        "merge": (put + "85c9 7401 90", "ff d0"),
+        "incoming": ("", "ff d0"),
+        "at_sp": ("c70424 03000000", "90"),
+        "below_sp": ("c74424fc 09000000", "90"),
+    }
+    data, starts = program([bytes.fromhex(frame + left + " " + right + finish) for left, right in cases.values()])
+    path.write_bytes(data)
+    pos = {name: start + len(bytes.fromhex(frame + cases[name][0])) for name, start in zip(cases, starts)}
+
+    def ask(name, operand="mem32[rsp+32]"):
+        return f"origin {pos[name]:x},{operand}"
+
+    for compact in (False, True):
+        queries = [ask(name) for name in cases]
+        results = dict(zip(cases, session(exe, path, *queries, compact=compact)))
+        scope = None
+        for answer in results.values():
+            if answer.pop("scope_ref", None) == "prev":
+                answer["scope"] = scope
+            scope = answer.get("scope")
+        assert text(results["before"]) == ["u32(0x12345678)"]
+        assert results["before"]["lines"][0]["rva"] == pos["before"] - 8
+        for name, value in (("word", "0xffffffff"), ("alias", "8"), ("changed_sp", "119"),
+                            ("unrelated", "0x12345678"), ("merge", "0x12345678"), ("dynamic", "0x12345678")):
+            assert text(results[name]) == [f"u32({value})"], (name, results[name])
+        for name, value in (("copy", "0x4030201"), ("vector", "0"), ("far", "0")):
+            assert text(results[name])[0].startswith(f"u32({value}) ; from +0x"), (name, results[name])
+        for name in ("unknown", "callee", "later", "bypass", "incoming", "high", "old_frame", "old_alias"):
+            assert not text(results[name]) and "stack value unresolved" in results[name]["scope"], results[name]
+        for name in ("partial", "conditional", "vector_changed"):
+            assert not any(line.startswith("u32(") for line in text(results[name])), results[name]
+        for name in ("branch", "loop"):
+            assert text(results[name]) == ["u32(0x12345678)", "u32(6)"]
+            assert "2 possible stores" in results[name]["scope"]
+        page, rest = session(exe, path, ask("branch") + " 1", "next", compact=compact)
+        assert page["limited"] and not rest["limited"]
+        assert page["lines"] + rest["lines"] == results["branch"]["lines"]
+        for name, spec, expected in (
+                ("before", "mem16[rsp+0x21]", "u16(0x3456)"), ("word", "mem64[rsp+32]", "u64(0xffffffffffffffff)"),
+                ("copy", "mem64[rsp+32]", "u64(0x4030201)"), ("high", "mem8[rsp+32]", "u8(171)"),
+                ("later", "mem8[rsp+33]", "u8(255)"), ("at_sp", "mem32[rsp]", "u32(3)"),
+                ("below_sp", "mem32[rsp-4]", "u32(9)")):
+            result, = session(exe, path, ask(name, spec), compact=compact)
+            assert text(result)[0].split(" ; ")[0] == expected, (name, result)
+    invalid = ("mem0[rsp]", "mem128[rsp]", "mem32[rax]", "mem32[rsp+]", "mem32[rsp+rax]",
+               "mem32[rsp+-1]", "mem32[rsp+0x]", "mem32[rsp+2147483648]", "mem8[rsp-2147483649]")
+    error = "expected mem8, mem16, mem32 or mem64 with [rsp+offset]"
+    session(exe, path, *(ask("word", name) for name in invalid), errors=[error] * len(invalid))
+
+    # A RIP-relative load of a constant may reach the store through
+    # either register bank. Keep the load for writable/relocated memory.
+    for load, store in (("48 8b 05", "48 89 44 24 20"), ("f2 0f 10 05", "f2 0f 11 44 24 20")):
+        for kind in ("constant", "writable", "relocation"):
+            src = bytes.fromhex(frame + load)
+            src += struct.pack("<i", 0x2020 - (0x1000 + len(src) + 4))
+            ip = 0x1000 + len(src)
+            src += bytes.fromhex(store)
+            target = 0x1000 + len(src)
+            data, _ = program([src + bytes.fromhex("ff d0" + finish)])
+            sh = 0x98 + 240 + 40
+            data.extend(bytes(0x440 - len(data)))
+            for offset in (8, 16):
+                struct.pack_into("<I", data, sh + offset, 0x40)
+            struct.pack_into("<I", data, sh + 36, 0xc0000040 if kind == "writable" else 0x40000040)
+            struct.pack_into("<Q", data, 0x420, 0x8000000000000000)
+            if kind == "relocation":
+                struct.pack_into("<II", data, 0x98 + 112 + 5 * 8, 0x2030, 12)
+                struct.pack_into("<IIHH", data, 0x430, 0x2000, 12, 0xa020, 0)
+            path.write_bytes(data)
+            result, = session(exe, path, f"origin {target:x},mem64[rsp+32]")
+            assert result["lines"][0]["rva"] == ip
+            if kind == "constant":
+                assert text(result) == ["u64(0x8000000000000000) ; from +0x1004"], result
+            else:
+                assert not any("u64(" in line or "image+0x2020 = " in line for line in text(result)), result
+
+    # The call itself has no memory operand. The selected reference
+    # still points at the CALL, even with setup instructions next to it.
+    caller = bytes.fromhex(frame + "31c0 89442420 b907000000")
+    pc = 0x1010 + len(caller)
+    caller += b"\xe8" + struct.pack("<i", 0x1000-pc-5) + bytes.fromhex(finish)
+    data, _ = program([bytes.fromhex("8b442428 c3"), caller])
+    path.write_bytes(data)
+    refs, stack, raw = session(exe, path, "xref call:1000 1", "origin @1,mem32[rsp+32]", "asm @1 1", compact=True)
+    assert refs["lines"][0]["rva"] == pc and text(stack) == ["u32(0) ; from +0x1014"]
+    assert raw["lines"][0]["rva"] == stack["lines"][0]["rva"] == 0x1016
+
+
 def check_joins(exe, path):
     save = "48 89 4c 24 08 "
     load = "48 8b 44 24 08 "
@@ -383,6 +499,7 @@ def check_vector_spill_gpr_slices(exe, path):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
+        check_stack_operand(exe, Path(tmp)/"operands-stack.dll")
         check_joins(exe, Path(tmp)/"joins.dll")
         check_helpers(exe, Path(tmp)/"helper.bin")
         check_reuse(exe, Path(tmp)/"reuse.dll")

@@ -160,6 +160,33 @@ def operand_evidence(die, parser):
     return registers, unsupported, stack
 
 
+def stack_types(target, parser, stack):
+    """Match a concrete callee's fixed CFA slots to caller RSP locations."""
+    if not stack or attr(target, "frame_base") != [0x9c]:  # DW_OP_call_frame_cfa
+        return {}
+    seen, result = set(), {}
+    for child in target.iter_children():
+        if child.tag != "DW_TAG_formal_parameter":
+            continue
+        location = attr(child, "location")
+        if not isinstance(location, (list, bytes, bytearray)):
+            continue  # A location list needs a PC range, not a guessed entry.
+        ops = expression(parser, location)
+        if len(ops) != 1 or ops[0].op_name != "DW_OP_fbreg":
+            continue
+        offset = ops[0].args[0]
+        if offset not in stack:
+            continue
+        if offset in seen:
+            result.pop(offset, None)
+            continue
+        seen.add(offset)
+        kind, width = type_of(canonical(child))
+        if (kind == "integer" and width in (1, 2, 4, 8)) or (kind == "float" and width in (4, 8)):
+            result[offset] = kind, width
+    return result
+
+
 def stratum(sig):
     params = sig["params"]
     ret, size = sig["result"]
@@ -250,7 +277,8 @@ def construct(binary, debug):
                 if target not in funcs or "DW_AT_call_origin" not in die.attributes:
                     counts["unknown_target_signature"] += 1
                     continue
-                sig = signature(die.get_DIE_from_attribute("DW_AT_call_origin"))
+                concrete = die.get_DIE_from_attribute("DW_AT_call_origin")
+                sig = signature(concrete)
                 own = {k: v for k, v in sig.items() if k != "offset"}
                 if not any(sig["offset"] == candidate["offset"] or (sig["linkage"]
                            and {k: v for k, v in candidate.items() if k != "offset"} == own)
@@ -271,6 +299,7 @@ def construct(binary, debug):
                 strict = coherent and set(registers) == set(expected)
                 row = dict(caller=caller, target=target, stratum=group, **own,
                            registers=registers, other_locations=unsupported, stack_at_rsp=stack,
+                           stack_types=stack_types(concrete, parser, stack),
                            expected_registers=expected, consistent_registers=coherent,
                            strict_registers=strict)
                 if ip in sites and row != sites[ip]:

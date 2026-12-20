@@ -6,10 +6,10 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from elftools.dwarf.structs import DWARFStructs
 
 from export_dfa_calls import CallAnchors, get_function, named_export_forms, same_row, unique_export_targets
-from ground_truth import DWARFExprParser, operand_evidence
+from ground_truth import DWARFExprParser, operand_evidence, stack_types
 from measure_call_lookup import in_group, origin_literal
 from measure_call_values import (explicit_bits, extra_direct, extra_values, measure_extra,
-                                 target_scores, values, vector_origin)
+                                 stack_origin, target_scores, values, vector_origin)
 
 from score import arguments, call_status, display_integer, display_key, score, visible_forms
 
@@ -82,6 +82,43 @@ class VisibleCallTests(unittest.TestCase):
         self.assertEqual(metrics["xmm"]["direct"], 0.5)
         self.assertEqual(metrics["xmm"]["correct"], 1)
         self.assertEqual(metrics["stack_float"]["correct"], 0.5)
+
+    def test_concrete_stack_width_and_origin(self):
+        def formal(location):
+            type_die = SimpleNamespace(tag="DW_TAG_base_type", offset=10, attributes={
+                "DW_AT_encoding": SimpleNamespace(value=7), "DW_AT_byte_size": SimpleNamespace(value=4)})
+            return SimpleNamespace(tag="DW_TAG_formal_parameter", offset=20,
+                                   get_DIE_from_attribute=lambda _: type_die, attributes={
+                                       "DW_AT_location": SimpleNamespace(value=location), "DW_AT_type": type_die})
+
+        parser = DWARFExprParser(DWARFStructs(True, 32, 8, dwarf_version=5))
+        children = [formal([0x91, 0x28]), formal([0x91, 0x20]), formal([0x91, 0x20]),
+                    formal([0x91, 0x30, 0x06]), formal(721)]
+        target = SimpleNamespace(attributes={"DW_AT_frame_base": SimpleNamespace(value=[0x9c])},
+                                 iter_children=lambda: iter(children))
+        self.assertEqual(stack_types(target, parser, {32, 40, 48}), {40: ("integer", 4)})
+        target.attributes.clear()
+        self.assertEqual(stack_types(target, parser, {40}), {})
+        site = dict(target=0x1000, params=[["integer", 8]] * 6, stratum="stack",
+                    stack_types={"40": ["integer", 4]}, stack_at_rsp={"40": {"constant": -1}})
+        self.assertEqual(extra_values(site), {5: 0xffffffff})
+        operand = "mem32[rsp+40]"
+        reply = dict(scope=operand + "; known predecessor path", lines=[{"text": "u32(0xffffffff) ; from +0x1000"}])
+        self.assertEqual(stack_origin(reply, operand, 32), (0xffffffff, True))
+        for extra in (dict(limited=True), dict(lines=reply["lines"] * 2), dict(scope=operand + "; 2 possible stores"),
+                      dict(lines=[{"text": "u64(0xffffffff)"}]), dict(lines=[{"text": "u32(0) ; old"}])):
+            self.assertEqual(stack_origin(dict(reply, **extra), operand, 32), (None, False))
+
+        def query(row, command):
+            self.assertEqual(command, "origin rva:1090,mem32[rsp+40]")
+            return reply
+
+        for scope, expected in (("", "correct"), ("; partial: unresolved indirect jump", "path")):
+            reply["scope"] = operand + "; known predecessor path" + scope
+            row = dict(pc=0x1090, slots=[])
+            measure_extra(query, row, {"lines": []}, site, {}, extra_values(site), True)
+            self.assertEqual(row["slots"], [[6, "stack_origin", expected]])
+            self.assertEqual(row["concrete_slots"], [6])
 
     def test_focused_values(self):
         site = dict(target=0x1000, params=[["integer", 8], ["integer", 4]],

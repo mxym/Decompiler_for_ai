@@ -784,7 +784,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
     if (mode == NativeMode::Origin) {
         const auto split = address.find(',');
         if (split == address.npos) {
-            answer.error = "expected --origin=LOCATION,REGISTER";
+            answer.error = "expected --origin=LOCATION,OPERAND";
             return answer;
         }
         reg = address.substr(split + 1);

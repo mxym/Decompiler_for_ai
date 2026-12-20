@@ -11,6 +11,7 @@ extern "C" {
 #include <array>
 #include <bit>
 #include <bitset>
+#include <charconv>
 
 
 namespace dfa::native {
@@ -547,12 +548,21 @@ struct StackHistory {
         return w;
     }
     StackHistory(const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,bool allow_abi=false,
-                 bool vector_stores=false) : sysv(image.sysv_abi()) {
+                 bool vector_stores=false,Frame *finish=nullptr) : sysv(image.sysv_abi()) {
         State state;
         for (std::size_t i=0;i<path.size();++i) {
             before[i]=state.frame;
             writes[i]=advance(decoder,image,path[i],state,allow_abi,vector_stores,&before[i].memory);
+            if (finish && state.frame.sp==Frame::unknown) {
+                // The query only needs the current RSP. A dynamic stack
+                // allocation blocks older aliases but leaves subsequent
+                // spills in a common coordinate system.
+                writes[i].bytes=-1;
+                state={};
+                state.frame.entry_coordinates=false;
+            }
         }
+        if (finish) *finish=state.frame;
     }
     struct Definition {
         int index=-1;
@@ -2047,6 +2057,132 @@ bool win64_private_inputs_safe(const Image &image,std::uint32_t ip,const ZydisDe
     return !image.sysv_abi() && LeafWrites{}.prove(decoder,image,ip,call);
 }
 
+std::optional<OriginScan::StackRead> stack_operand(std::string_view name) {
+    if (!name.starts_with("mem") || !name.ends_with("]")) return {};
+    name.remove_prefix(3);
+    name.remove_suffix(1);
+    unsigned bits=0;
+    const auto end=name.data()+name.size();
+    const auto [bracket,ec]=std::from_chars(name.data(),end,bits);
+    if (ec!=std::errc{} || (bits!=8 && bits!=16 && bits!=32 && bits!=64)) return {};
+    name.remove_prefix(bracket-name.data());
+    if (!name.starts_with("[rsp")) return {};
+    name.remove_prefix(4);
+    std::int32_t offset=0;
+    if (!name.empty()) {
+        const bool negative=name.front()=='-';
+        if (!negative && name.front()!='+') return {};
+        name.remove_prefix(1);
+        const bool hex=name.starts_with("0x");
+        if (hex) name.remove_prefix(2);
+        std::uint32_t value=0;
+        const auto [pos,error]=std::from_chars(name.data(),end,value,hex ? 16 : 10);
+        if (error!=std::errc{} || pos!=end || value>std::uint32_t(INT32_MAX)+negative) return {};
+        offset=static_cast<std::int32_t>(negative ? -std::int64_t(value) : value);
+    }
+    return OriginScan::StackRead{0,bits,0,offset};
+}
+
+namespace {
+std::string stack_bits(std::uint64_t value,unsigned bits) {
+    if (bits<64) value&=(UINT64_C(1)<<bits)-1;
+    return "u"+std::to_string(bits)+"("+(value<1000 ? std::to_string(value) : "0x"+hex_rva(value))+")";
+}
+
+// Fold just a direct definition on the selected store's own history.
+// An implicit, partial or conditional replacement ends the search too.
+std::optional<std::pair<std::uint32_t,std::uint64_t>> stored_literal(
+        const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,
+        ZydisRegister reg,unsigned bits) {
+    const auto vector=xmm_id(reg);
+    const auto root=parent(reg);
+    // The caller already bounded the known predecessor history to 128.
+    while (!path.empty()) {
+        const auto ip=path.back();
+        path=path.first(path.size()-1);
+        Instruction op;
+        if (!decoder.read(image,ip,op) || opaque(op.ins) || op.ins.meta.category==ZYDIS_CATEGORY_CALL ||
+            op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(op.ins.mnemonic)) break;
+        for (unsigned j=0;j<op.ins.operand_count;++j) {
+            const auto &dst=op.op[j];
+            if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            if (vector>=0 ? xmm_id(dst.reg.value)!=vector : parent(dst.reg.value)!=root) continue;
+            if (j || op.ins.operand_count_visible<2 || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return {};
+            const auto &src=op.op[1];
+            std::optional<std::uint64_t> value;
+            if (vector>=0) {
+                const auto need=bits==32 ? 1u : 3u;
+                const auto effect=xmm_write(op.ins,op.op,need);
+                if (!effect.known || effect.masked || effect.affected!=need) return {};
+                if (effect.zero==need) value=0;
+                else if (xmm_load_copy(op.ins,op.op) && src.size==bits && xmm_scalar_result_bits(op.ins)==bits)
+                    if (const auto addr=xref::static_address(image,ip,op.ins,src))
+                        value=image.fixed_word(*addr,bits);
+            } else {
+                value=direct_gpr_literal(op.ins,op.op);
+                if (!value && op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.size==dst.size)
+                    if (const auto addr=xref::static_address(image,ip,op.ins,src))
+                        value=image.fixed_word(*addr,src.size);
+                if (value && reg>=ZYDIS_REGISTER_AH && reg<=ZYDIS_REGISTER_BH) *value>>=8;
+            }
+            if (value) return std::pair{ip,*value};
+            return {};
+        }
+    }
+    return {};
+}
+
+// Report the bytes actually queried, including a slice of a wider
+// immediate or the sign-extended imm32 of a qword write.
+std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Image &image,std::uint32_t ip,
+    const StackHistory::Write &w,std::int64_t start,const OriginScan::StackRead &read) {
+    Instruction op;
+    if (w.source<0 || !decoder.read(image,ip,op)) return {};
+    const auto &v=op.op[w.source];
+    const bool imm=v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
+    if (!imm && v.type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
+    const auto byte=static_cast<unsigned>(start-w.address);
+    auto reg=imm ? ZYDIS_REGISTER_NONE : register_part(v.reg.value,read.bits,byte);
+    unsigned vector_bits=0;
+    std::string text;
+    if (read.rsp_offset && imm) {
+        if (byte>=8) return {};
+        text=stack_bits(v.imm.value.u>>(byte*8),read.bits);
+    } else {
+        if (read.rsp_offset && !byte && (read.bits==32 || read.bits==64) &&
+            xmm_id(v.reg.value)>=0 && xmm_store_copy(op.ins,op.op)) {
+            reg=v.reg.value;
+            vector_bits=read.bits;
+        }
+        text=decoder.format(op,image.pe.image_base+ip);
+        if (!read.rsp_offset) text.insert(0,"stack store: ");
+    }
+    return StackOrigin::Store{{ip,std::move(text)},reg,imm,vector_bits};
+}
+} // namespace
+
+std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const std::uint32_t> path,
+        const OriginScan::StackRead &read,OriginCache &cache) {
+    if (!read.rsp_offset || path.empty() || path.size()>128) return {};
+    const Decoder decoder(&cache);
+    Frame finish;
+    const StackHistory history(decoder,image,path,false,true,&finish);
+    if (finish.sp==Frame::unknown) return {};
+    const auto start=finish.sp+*read.rsp_offset;
+    const auto index=history.find(static_cast<unsigned>(path.size()),start,read.bits,false).index;
+    if (index<0) return {};
+    auto store=describe_store(decoder,image,path[index],history.writes[index],start,read);
+    if (!store) return {};
+    if (store->reg!=ZYDIS_REGISTER_NONE)
+        if (const auto source=stored_literal(decoder,image,path.first(index),store->reg,read.bits)) {
+            store->line.text=stack_bits(source->second,read.bits)+" ; from +0x"+hex_rva(source->first);
+            store->literal=true;
+        }
+    StackOrigin result;
+    result.stores.push_back(std::move(*store));
+    return result;
+}
+
 // First normalize addresses in entry-RSP coordinates. A back edge can
 // destroy a previously known stack alias, so retain writes only after all
 // block inputs have converged. The work list and the reverse walk use the
@@ -2083,9 +2219,16 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
         if (code.size()>remaining) return {};
         remaining-=static_cast<unsigned>(code.size());
         for (unsigned n=0;n<code.size();++n) {
-            if (!i && n==load) result.assumes_call_frame=state.frame.assumes_call_frame;
-            writes[nodes[i].start+n]=StackHistory::advance(decoder,image,code[n].ip,state,true,false,
-                                                            !i && n==load ? &slot : nullptr);
+            const bool here=!i && n==load;
+            if (here) {
+                result.assumes_call_frame=state.frame.assumes_call_frame;
+                if (read.rsp_offset) {
+                    slot=state.frame.sp+*read.rsp_offset;
+                    if (!nodes[i].children) break;
+                }
+            }
+            writes[nodes[i].start+n]=StackHistory::advance(decoder,image,code[n].ip,state,true,read.rsp_offset.has_value(),
+                                                            here && !read.rsp_offset ? &slot : nullptr);
             if (state.frame.sp==Frame::unknown || !state.frame.entry_coordinates) return {};
         }
         for (auto children=nodes[i].children;children;children&=children-1) {
@@ -2131,13 +2274,10 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
             if (w.source<0 || start<w.address || end>w.address+w.bytes) return false;
             const auto ip=block.code[n].ip;
             for (const auto &store:result.stores) if (store.line.rva==ip) return true;
-            Instruction op;
-            if (result.stores.size()>=4 || !decoder.read(image,ip,op)) return false;
-            const auto &v=op.op[w.source];
-            const bool imm=v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
-            if (!imm && v.type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
-            const auto reg=imm ? ZYDIS_REGISTER_NONE : register_part(v.reg.value,read.bits,static_cast<unsigned>(start-w.address));
-            result.stores.push_back({{ip,"stack store: "+decoder.format(op,image.pe.image_base+ip)},reg,imm});
+            if (result.stores.size()>=4) return false;
+            auto store=describe_store(decoder,image,ip,w,start,read);
+            if (!store) return false;
+            result.stores.push_back(std::move(*store));
             return true;
         }
         if (block.code.front().ip==entry) {
@@ -2499,7 +2639,8 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
     const auto vector=mode==NativeMode::Origin && reg.starts_with("xmm") ? xmm_query(reg) : std::nullopt;
     auto wanted = mode == NativeMode::Origin && !vector ? gpr(reg) : ZYDIS_REGISTER_NONE;
     if (mode == NativeMode::Origin && wanted == ZYDIS_REGISTER_NONE && !vector) {
-        out.error = "expected a lowercase GPR or xmm0..xmm31[.f32|.f64|.u128]";
+        if (stack_operand(reg)) out.scope=std::string(reg)+"; stack value unresolved";
+        else out.error = "expected a lowercase GPR, xmm0..xmm31[.f32|.f64|.u128] or mem32[rsp+offset]";
         return out;
     }
     // The flow graph supplies the predecessor path. Nested operand queries

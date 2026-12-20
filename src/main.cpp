@@ -32,7 +32,7 @@ void help() {
         "dfa FILE --explain=call:ADDR            Body page containing this direct call instruction\n"
         "dfa FILE --fields=FUNCTION              Observed field offsets, widths and accesses\n"
         "dfa FILE --explain=FUNCTION --from=RVA      Explain the reachable body from this instruction\n"
-        "dfa FILE --branch=ADDR | --origin=ADDR,REG [--from=ADDR]\n"
+        "dfa FILE --branch=ADDR | --origin=ADDR,OPERAND [--from=ADDR]  (rax, xmm1.f32, mem32[rsp+32])\n"
         "dfa FILE --guards=ADDR [--from=ENTRY]   Branch edges leading to an instruction\n"
         "dfa FILE --handlers=FUNCTION            Exception landing pads, catch and cleanup targets\n"
         "dfa FILE --function-asm=ADDR,ADDR,...   Decode requested functions together\n"
