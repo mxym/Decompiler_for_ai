@@ -1446,6 +1446,15 @@ struct Probe {
         return origins;
     }
 
+    // A Win64 aggregate result address enters in RCX, or in RDX
+    // after a receiver. Filter the original entry slots, never the
+    // registers used by the final store or the outgoing call. A nested
+    // helper can receive its parent's destination in any position.
+    unsigned result_candidates(unsigned origins) const {
+        if (unix_abi || depth || layout) return origins;
+        return origins&((1u<<win[0])|(1u<<win[1]));
+    }
+
     struct HomeMove {
         Value source{};
         Value reload{};
@@ -2423,11 +2432,11 @@ struct Probe {
             else if (!child_inputs.resolved || child_inputs.bounded_body) open_tail=true;
             retain_alternatives(s);
             returned_inputs|=child_return;
-            if ((s.stored|s.forwarded_stores)&child_return&~s.separate) return_storage=true;
+            if (result_candidates((s.stored|s.forwarded_stores)&child_return&~s.separate)) return_storage=true;
             exit_seen=true;
             if (!child_inputs.resolved) uncertain_return=true;
             possible_returns|=candidates;
-            indirect_return_storage|=s.stored&candidates;
+            indirect_return_storage|=result_candidates(s.stored&candidates);
             return true;
         }
         // A compiler can keep an entry value in a volatile register
@@ -2610,11 +2619,11 @@ struct Probe {
                 const auto returned=pointer_origins(s,0);
                 returned_inputs|=returned;
                 const unsigned separate=(s.copies&1) ? s.separate : 0;
-                if ((s.stored|s.forwarded_stores)&returned&~separate) return_storage=true;
+                if (result_candidates((s.stored|s.forwarded_stores)&returned&~separate)) return_storage=true;
                 if (s.call_results[0]) {
                     uncertain_return=true;
                     possible_returns|=s.call_results[0]&initial_args;
-                    indirect_return_storage|=s.stored&(unix_abi ? s.passed_addresses : s.call_results[0]);
+                    indirect_return_storage|=result_candidates(s.stored&(unix_abi ? s.passed_addresses : s.call_results[0]));
                 }
                 if (!returned && !s.call_results[0])
                     field_exits|=s.field_result&s.stored&~s.passed_addresses;
@@ -2629,7 +2638,7 @@ struct Probe {
                 }
                 if (v.origin>1 && v.bytes==255) {
                     return_entry_pointer=true;
-                    indirect_return_storage|=s.passed_addresses&(1u<<(v.origin-1));
+                    indirect_return_storage|=result_candidates(s.passed_addresses&(1u<<(v.origin-1)));
                 }
                 independent_return|=!s.after_self_call;
                 exit_seen=normal_exit=true;

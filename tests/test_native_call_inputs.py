@@ -2609,6 +2609,55 @@ def check_alternate_returns(exe, path):
         assert ("sub_1000(rbx,edx=7)" in out) == valid, (scalar, echo, out)
 
 
+def check_result_positions(exe, path):
+    # A store through a later input followed by a copy into RAX does
+    # not make that input an implicit Win64 destination. The entry
+    # position must survive moves in either direction.
+    setup = "ff 15 10000000 48 89 d9 48 89 f2 49 89 f8 "
+    for body, extra, valid in (
+        ("48 8b 01 48 03 02 49 89 00 4c 89 c0 c3", "", True),
+        ("49 8b 00 48 03 02 48 89 01 48 89 c8 c3", "", False),
+        ("49 8b 00 48 03 01 48 89 02 48 89 d0 c3", "", False),
+        ("48 8b 01 48 03 02 4c 89 c1 48 89 01 48 89 c8 c3", "", True),
+        ("49 8b 00 48 03 02 49 89 c8 49 89 00 4c 89 c0 c3", "", False),
+        ("48 8b 01 48 03 02 49 03 00 49 89 01 4c 89 c8 c3", "4d 89 e1", True),
+        ("48 83 ec 28 48 8b 01 48 03 02 49 89 00 4c 89 c1 ff 15 20000000 48 83 c4 28 c3", "", True),
+    ):
+        leaf = bytes.fromhex(body)
+        entry = 0x1000 + (len(leaf) + 15) // 16 * 16
+        view = pe_call(exe, path, [leaf], setup + extra, slots=(0x1000, entry))
+        assert ("sub_1000(" in view) == valid, (body, view)
+        if valid:
+            args = "rbx,rdx=rsi,rdi" + (",r12" if extra else "")
+            assert f"sub_1000({args})" in view, (body, view)
+        else:
+            assert "call +0x1000 [rcx=rbx,rdx=rsi,r8=rdi]" in view, (body, view)
+
+    # An outer result in RCX may travel to a helper in R8. Preserve its
+    # effect in both a tail jump and a returning call, even after that
+    # helper has already been inspected as an independent target.
+    helper = bytes.fromhex("48 8b 01 48 03 02 49 89 00 4c 89 c0 c3")
+    for tail in (False, True):
+        front = b"" if tail else bytes.fromhex("48 83 ec 28")
+        front += bytes.fromhex("49 89 c9 4c 89 c1 4d 89 c8")
+        back = b"" if tail else bytes.fromhex("48 83 c4 28 c3")
+        outer = front + direct(0xe9 if tail else 0xe8, 0x1010 + len(front), 0x1000) + back
+        prefix = bytes.fromhex("48 83 ec 28 " + setup)
+        caller = prefix + bytes(5) + bytes.fromhex("48 83 c4 28 c3")
+        data, (first, second, a, b) = program([helper, outer, caller, caller])
+        for entry, target in ((a, first), (b, second)):
+            ip = entry + len(prefix)
+            offset = 0x200 + ip - 0x1000
+            data[offset:offset + 5] = direct(0xe8, ip, target)
+        struct.pack_into("<I", data, 0x98 + 16, a)
+        path.write_bytes(data)
+        direct_view, relay, repeat = run(exe, path, [f"explain {ip:x}" for ip in (a, b, a)])
+        reverse, cold = run(exe, path, [f"explain {ip:x}" for ip in (b, a)])
+        assert direct_view == repeat == cold and relay == reverse
+        assert "sub_1000(rbx,rdx=rsi,rdi)" in text(direct_view), (tail, direct_view)
+        assert "sub_1010(" not in text(relay) and "call +0x1010" in text(relay), (tail, relay)
+
+
 def check_return_storage(exe, path):
     pointer_writer = bytes.fromhex("48 89 c8 c7 01 11000000 c7 41 04 01000000 c3")
     void_writer = bytes.fromhex("c7 01 11000000 31 c0 c3")
@@ -2846,6 +2895,7 @@ if __name__ == "__main__":
         check_restored_register_exit(exe, root / "register-exit.dll")
         check_crt_transfer(exe, root / "receipt.dll")
         check_alternate_returns(exe, root / "alternate-exits.dll")
+        check_result_positions(exe, root / "slots.dll")
         check_return_storage(exe, root / "result.dll")
         check_return_storage_display(exe, root / "result-display.dll")
         check_win64_homes(exe, root / "win64-home.dll")
