@@ -679,6 +679,26 @@ def check_scalar_trials(exe, path):
     longer = views(leaf + tail, [fifth + regs] * 2 + [fifth + sixth + regs])
     assert all("sub_1000(" not in x for x in longer), longer
 
+    # One path returns without calling. The only predecessor that
+    # reaches the call contains the complete stack write. An entry
+    # that skips that write or a stack change cannot corroborate it.
+    plain = fifth + regs
+    conditional = "85db 74" + f"{len(bytes.fromhex(regs)) + 5:02x} "
+    for selected in (False, True):
+        branch = fifth + conditional + regs
+        both = views(leaf + tail, [plain, branch], focus=selected)
+        assert all("sub_1000(" in row for row in both), both
+        # A store before the branch can belong to the other arm.
+        # Do not extend a complete fallthrough group past that branch.
+        guard = "85db 74" + f"{len(bytes.fromhex(plain)) + 5:02x} "
+        saved = "4889442428 " + guard + plain
+        left, right = views(leaf + tail, [plain, saved], focus=selected)
+        assert "sub_1000(" in left, (left, right)
+        for other in ("85db 7408 " + branch, fifth + "4883ec10 4883c410 " + conditional + regs,
+                      sixth + branch, "85db 740c " + branch):
+            first, second = views(leaf + tail, [plain, other], focus=selected)
+            assert "sub_1000(" not in first, (other, first, second)
+
     # Equivalent predecessor states in a row of diamonds must not
     # repeatedly spend the entire scan. Two arms that differ in a
     # competing stack store or a pending source are still distinct.
@@ -1947,6 +1967,42 @@ def check_peer_setups(exe, path):
         queries = image(leaf, [(pre + receiver, post, 1), (frame + peer, end, 1), (frame + group, end, 2)])
         first, *_, repeat = run(exe, path, queries + queries[:1])
         assert first == repeat and ("sub_1010(rcx)" in text(first)) == valid, (group, peer, first)
+
+
+def check_msvc_stack_peer(exe, path):
+    from test_native_seh import cpp_invoice
+
+    leaf = bytes.fromhex("8b442428 0301 03c2 4401c0 4401c8 85d2 7406 ff2500010000 c3")
+    start = bytes.fromhex("53 4883ec30")
+    prep = bytes.fromhex("c7442420 07000000 4889d9 ba04000000 41b803000000 41b902000000")
+    end = bytes.fromhex("4883c430 5b c3")
+
+    def sender(at, group):
+        prefix = start + group
+        return prefix + direct(0xe8, at+len(prefix), 0x1080) + end
+
+    caller = sender(0x10a0, prep)
+    for valid, cleanup, group in [(True, 0x1050, prep), (False, 0x1010, prep),
+                                  (False, 0x1051, prep), (False, 0, prep), (False, 0x1050, prep[8:])]:
+        data = cpp_invoice(3)
+        peer = sender(0x1000, group)
+        data[0x200:0x241] = peer.ljust(65, b"\xcc")
+        data[0x280:0x280+len(leaf)] = leaf
+        data[0x2a0:0x2a0+len(caller)] = caller
+        data[0x440:0x448] = bytes.fromhex("19 05 02 00 05 52 01 30")
+        struct.pack_into("<I", data, 0x98+16, 0x10a0)
+        struct.pack_into("<I", data, 0x98+140, 48)
+        struct.pack_into("<6I", data, 0x418, 0x1080, 0x1080+len(leaf), 0, 0x10a0, 0x10a0+len(caller), 0)
+        if cleanup:
+            struct.pack_into("<7I", data, 0x450, 0x19930522, 1, 0x2070, 0, 0, 3, 0x20d0)
+            struct.pack_into("<II", data, 0x470, 0xffffffff, cleanup)
+            pc = 0x1000 + len(start) + len(group)
+            for i, (at, state) in enumerate(((0x1000, -1), (pc, 0), (pc+5, -1))):
+                struct.pack_into("<Ii", data, 0x4d0+i*8, at, state)
+        path.write_bytes(data)
+        commands = ["explain entry", "explain 1000", "explain entry"]
+        first, peer, again = run(exe, path, commands, mode="--session-compact")
+        assert text(first) == text(again) and ("sub_1080(" in text(first)) == valid, (cleanup, first, peer)
 
 
 def check_peer_entries(exe, path):
@@ -4937,6 +4993,7 @@ if __name__ == "__main__":
         check_reconverging_values(exe, root / "diamonds.dll")
         check_anonymous_recursion(exe, root / "anonymous.dll")
         check_peer_setups(exe, root / "peers.dll")
+        check_msvc_stack_peer(exe, root / "msvc-stack-peer.dll")
         check_peer_entries(exe, root / "peer-entries.dll")
         check_mixed_call_budget(exe, root / "mixed-budget.dll")
         check_repeated_call_window(exe, root / "repeated.dll")

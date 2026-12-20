@@ -43,7 +43,7 @@ bool closed(const FlowListing &code) {
 struct PeerBody {
     std::vector<FlowInstruction> ops;
     std::vector<U32> labels,linked;
-    bool dispatch=false;
+    bool dispatch=false,external_cleanups=false;
     bool transfer(U32 pc) const {
         return std::binary_search(linked.begin(),linked.end(),pc);
     }
@@ -61,12 +61,28 @@ struct PeerBodies {
         if (owner.handler_flags) {
             if (!owner.win64_unwind) return {};
             paths=exceptions.get(owner,false);
-            if (!paths.gnu_roots || !paths.cleanup_only || paths.paths.size()>64) return {};
+            if (!paths.cleanup_only || paths.paths.size()>64) return {};
+            // MSVC cleanup-only funclets unwind in disjoint runtime
+            // ranges. A catch, a resume or a local landing could enter
+            // the setup and bypass a write. Never feed these funclets
+            // to the GNU protected-interval walk.
+            if (!paths.gnu_roots) {
+                if (!paths.msvc_roots || paths.paths.empty()) return {};
+                for (const auto &p:paths.paths) {
+                    if (!p.entry || p.filter || !p.continuations.empty() ||
+                        (p.entry>=owner.begin && p.entry<owner.end)) return {};
+                    const auto cleanup=image.runtime_piece(p.entry);
+                    if (!cleanup || cleanup->entry!=p.entry || cleanup->begin!=p.entry ||
+                        cleanup->entry_end!=cleanup->end ||
+                        !(cleanup->end<=owner.begin || owner.end<=cleanup->begin)) return {};
+                }
+            }
         }
-        auto code=peer_listing(image,{owner.begin,owner.end},paths.paths.empty() ? nullptr : &paths);
+        auto code=peer_listing(image,{owner.begin,owner.end},paths.gnu_roots && !paths.paths.empty() ? &paths : nullptr);
         if (code.ops.empty() || !closed(code)) return {};
         auto out=std::make_shared<PeerBody>();
         out->dispatch=!code.switches.empty();
+        out->external_cleanups=paths.msvc_roots;
         out->ops=std::move(code.ops);
         out->labels=std::move(code.labels);
         if (out->ops.capacity()>2*out->ops.size()+64) out->ops.shrink_to_fit();
@@ -191,11 +207,22 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
     for (unsigned steps=0;steps<32 && it!=code.ops.begin() && it->ip>start;++steps) {
         const auto next=it->ip;
         const auto &op=*--it;
-        if (op.ip+op.length!=next || op.flow!=Flow::Next) break;
+        // The last incoming label bounds this scan. On the fallthrough
+        // of an ordinary Jcc, earlier setters in the same run still
+        // reach the call. A bypass edge would be a later label.
+        const bool condition=op.flow==Flow::Conditional && slots;
+        if (op.ip+op.length!=next || (op.flow!=Flow::Next && !condition)) break;
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         if (!intel_decoder().read(image.at(op.ip,true),ins,ops) || ins.length!=op.length ||
             ins.address_width!=64 || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
+        if (condition) {
+            // Do not grow an already complete group across the guard.
+            // A value saved for its failure arm can occupy the next slot.
+            const auto expected=(1u<<slots)-1;
+            if ((written&expected)==expected || !flags_only(ins) || op.target==next) break;
+            continue;
+        }
         if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
         if (!ins.operand_count_visible || ins.mnemonic==ZYDIS_MNEMONIC_PUSH ||
             ins.mnemonic==ZYDIS_MNEMONIC_POP || ins.mnemonic==ZYDIS_MNEMONIC_XCHG) break;
@@ -366,6 +393,7 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers
         [](const auto &op,U32 at){return op.ip<at;});
     if (it==code.ops.end() || it->ip!=pc || it->length!=5 || it->flow!=Flow::Call ||
         it->target!=target || code.transfer(pc)) return;
+    if (code.external_cleanups && (!trial || !trial->stack[0])) return;
     if (trial) {
         stack_group(image,code,it,*trial,out);
         // Stack and scalar trials have their own cache and use no
