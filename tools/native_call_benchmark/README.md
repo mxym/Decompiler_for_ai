@@ -81,6 +81,10 @@ Use `--group stack` to sample targets with more than four scalar parameters. The
 
 For positions 5 to 12, set `--group stack` and choose `--bits` before discovery. For example, `--slot 6 --bits 64` asks for the bits at RSP+40. A single unambiguous value avoids the follow-up. The benchmark still checks the physical CALL. The `stack_slot` subset now includes matching-width scalars. `stack_values` reports expression, physical store and origin outcomes separately. Neither `path` nor `no_reference` counts as a definitive match.
 
+加 `--follow-store` 可测继续追查寄存器的成本。栈来源只有一条普通 MOV 写入且更早的来源未解时，按该写入地址查询源寄存器并取完续页。汇总的 `store_followups` 统计启动这种追问的任务数，`requests` 计入续页。常量评分仍只看原来的栈查询。
+
+Add `--follow-store` to count a register lookup when the stack origin contains just a single plain MOV with an unresolved earlier source. The benchmark asks for the source register at the store and reads the continuation pages. `store_followups` counts tasks that trigger this lookup. `requests` includes the extra pages. The stack constant score uses only the original stack query.
+
 ### 已知常量的实际查询成本
 
 `python tools/native_call_benchmark/measure_call_values.py DFA --pair DLL TRUTH --out values.jsonl`

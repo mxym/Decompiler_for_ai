@@ -132,6 +132,35 @@ class VisibleCallTests(unittest.TestCase):
         score_stack(row, dict(site, stack_types={"40": ["integer", 4]}), result)
         self.assertFalse(row["has_slot"])
 
+    def test_stack_follow_store(self):
+        def run(lines, follow=True, unresolved=True):
+            commands = []
+            row = dict(slot=5, pc=0x2000, target=0x1000, ns=[])
+
+            def ask(command):
+                commands.append(command)
+                if len(commands) == 1:
+                    return dict(lines=lines, scope="earlier source unresolved" if unresolved else "")
+                if len(commands) == 2:
+                    return dict(lines=[dict(text="mov r12d, 7")], limited=True)
+                return dict(lines=[dict(text="entry rcx")])
+
+            score = stack_query(ask, row, {}, {}, 32, follow)
+            return commands, row, score
+
+        store = dict(rva=0x1ff0, text="mov [rsp+0x20], r12d")
+        commands, row, score = run([store])
+        self.assertEqual(commands, ["origin rva:2000,mem32[rsp+32]", "origin rva:1ff0,r12d", "next"])
+        self.assertEqual(row["follow_store"], "r12d")
+        self.assertEqual(row["source_rows"], 3)
+        self.assertEqual(score, run([store], follow=False)[2])
+        self.assertIsNone(score[1])
+        for commands, row, _ in (run([store], False), run([store], unresolved=False), run([store, store]),
+                                 run([dict(store, text="mov [rsp+0x20], xmm0")]),
+                                 run([dict(store, text="mov [rsp+0x20], r12d ; from +0x1010")])):
+            self.assertEqual(len(commands), 1)
+            self.assertNotIn("follow_store", row)
+
     def test_concrete_stack_width_and_origin(self):
         def formal(location):
             type_die = SimpleNamespace(tag="DW_TAG_base_type", offset=10, attributes={

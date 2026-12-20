@@ -12,7 +12,7 @@ import subprocess
 from time import perf_counter_ns
 
 from export_dfa_calls import CallAnchors, body, named_export_forms
-from frame_arguments import FrameEvidence, frame_slots, score_frame, snapshots
+from frame_arguments import FrameEvidence, enclosing, frame_slots, score_frame, snapshots
 from ground_truth import call_target
 from operand_values import extra_values, slot_type, stack_origin, visible_operands
 from score import arguments, call_status, constant_results, visible_forms
@@ -119,7 +119,7 @@ def read_origin(ask, row, pc, slot):
     return read_operand(ask, row, pc, SLOTS[slot][0])
 
 
-def stack_query(ask, row, answer, names, width):
+def stack_query(ask, row, answer, names, width, follow_store=False):
     """Only the requested position, width and public response may guide the follow-up."""
     i = row["slot"] - 1
     row["bits"] = width
@@ -134,6 +134,13 @@ def stack_query(ask, row, answer, names, width):
     operand = f"mem{width}[rsp+{8*i}]"
     scope, lines = read_operand(ask, row, row["pc"], operand)
     reply = dict(scope=scope or "", lines=lines, limited=row["truncated"])
+    if follow_store and not row["truncated"] and len(lines) == 1 and "earlier source unresolved" in (scope or ""):
+        store = re.fullmatch(r"mov \[rsp(?:\+0x[0-9a-fA-F]+)?\], (\w+)", lines[0]["text"])
+        if store and enclosing(store[1]) and "rva" in lines[0]:
+            # Count the additional dialogue. The original store remains
+            # the sole evidence used for the stack constant score.
+            row["follow_store"] = store[1]
+            read_operand(ask, row, lines[0]["rva"], store[1])
     return "origin", *stack_origin(reply, operand, width)
 
 
@@ -165,7 +172,8 @@ def frame_queries(ask, row, pc, text, names):
     return shown, sources
 
 
-def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="strict", bits=None):
+def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="strict", bits=None,
+            follow_store=False):
     data = json.loads(truth.read_bytes())
     stacked = route != "frame" and slot > len(SLOTS)
     if stacked and (group != "stack" or bits not in (8, 16, 32, 64)):
@@ -198,7 +206,7 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="st
             if frames:
                 shown, trails = frame_queries(ask, row, pc, text, anchors.export_names)
             elif stacked:
-                stack = stack_query(ask, row, text, anchors.export_names, bits)
+                stack = stack_query(ask, row, text, anchors.export_names, bits, follow_store)
             else:
                 scope, sources = read_origin(ask, row, pc, slot - 1)
             assembly = ask(f"asm rva:{pc:x} 1")
@@ -260,6 +268,8 @@ def main():
     cli.add_argument("--rank", type=int, default=1, help="One-based index in the xref reply")
     cli.add_argument("--slot", type=int, choices=range(1, 13), default=1, help="Win64 argument position")
     cli.add_argument("--bits", type=int, choices=(8, 16, 32, 64), help="Physical width for positions 5 to 12")
+    cli.add_argument("--follow-store", action="store_true",
+                     help="Count an extra register origin for an unresolved single stack MOV")
     cli.add_argument("--pair", nargs=2, action="append", type=Path, required=True, metavar=("DLL", "TRUTH"))
     cli.add_argument("--out", type=Path, help="Write per-target metrics as JSONL")
     args = cli.parse_args()
@@ -270,12 +280,14 @@ def main():
             cli.error("Positions 5 to 12 require --group stack and --bits")
     elif args.bits:
         cli.error("--bits applies only to stack positions on the row and page routes")
+    if args.follow_store and not args.bits:
+        cli.error("--follow-store requires a stack position and --bits")
     import tiktoken
     encoder = tiktoken.get_encoding("o200k_base")
     rows = []
     for binary, truth in args.pair:
         rows.extend(measure(args.executable.resolve(), binary, truth, encoder, args.route, args.rank, args.slot,
-                            args.group, args.bits))
+                            args.group, args.bits, args.follow_store))
     if not rows:
         raise ValueError(f"No targets in group {args.group}")
     if args.out:
@@ -290,6 +302,8 @@ def main():
         result[args.group + "_slot"] = summary([r for r in rows if r.get("has_slot")])
         if args.bits:
             result["bits"] = args.bits
+            if args.follow_store:
+                result["store_followups"] = sum("follow_store" in r for r in rows)
             result["stack_values"] = Counter(r["stack_source"] + "_" + r["stack_value"]
                                              for r in rows if "stack_value" in r)
     print(json.dumps(result))
