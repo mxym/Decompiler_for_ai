@@ -1518,8 +1518,12 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
     const auto ip=store.line.rva;
     const auto reg=ZydisRegisterGetString(store.reg);
     const auto &ops=g.code.ops;
-    auto pos=static_cast<unsigned>(std::lower_bound(ops.begin(),ops.end(),ip,
-        [](const Op &op,std::uint32_t at) {return op.ip<at;})-ops.begin());
+    const auto position=[&](std::uint32_t address) {
+        return static_cast<unsigned>(std::lower_bound(ops.begin(),ops.end(),address,
+            [](const Op &op,std::uint32_t at) {return op.ip<at;})-ops.begin());
+    };
+    auto pos=position(ip);
+    if (pos>=ops.size() || ops[pos].ip!=ip) return false;
     auto id=g.owner[pos];
     std::array<std::uint32_t,128> history;
     auto begin=history.size();
@@ -1554,15 +1558,41 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
         assumptions.merge(scan.assumptions);
         return false;
     }
-    if (!scan.stack_read && !scan.uncertain && !scan.pending.empty() && !reached && remaining && begin) {
+    // The linear prefix can end at a join even when a single definition
+    // dominates every incoming arm. Continue at that instruction, not
+    // at the later store, and share the same work and display limits.
+    while (!scan.stack_read && !scan.uncertain && !scan.pending.empty() && !reached && remaining && begin) {
         auto defs=reaching_definitions(g,image,id,pos,entry,scan.pending,true,remaining);
-        if (defs.incoming && !defs.unknown && !defs.bounded && defs.lines.size()==1) {
+        if (defs.unknown || defs.bounded || defs.lines.size()!=1) break;
+        if (defs.incoming) {
             auto &line=rows.empty() ? store.line : rows.back();
             line.text+=(scan.pending_base ? " ; base: " : " ; ")+defs.lines.front().text;
             assumptions.merge(defs.assumptions);
             scan.pending={};
             if (rows.empty()) {assumptions.merge(scan.assumptions); return true;}
+            break;
         }
+        if (!remaining || rows.size()>=3 || scan.needs_stack_path || !scan.xmm_pending.empty()) break;
+        const auto writer=defs.lines.front().rva;
+        if (writer==ip || std::ranges::any_of(rows,[&](const NativeLine &line){return line.rva==writer;})) break;
+        pos=position(writer);
+        if (pos>=ops.size() || ops[pos].ip!=writer) break;
+        id=g.owner[pos];
+        // Recheck width, implicit writes and the source operand using
+        // the same interpretation as for a write in the current block.
+        --remaining;
+        OriginScan prior(g.origin);
+        prior.expand_select=prior.expand_operands=prior.join_call_inputs=false;
+        const std::array path{writer};
+        auto one=local_query(image,NativeMode::Origin,entry,writer,scan.pending,1,path,false,&prior);
+        if (!one.error.empty() || one.limited || one.lines.size()!=1 || one.lines.front().rva!=writer ||
+            prior.possible_return || prior.needs_operand_paths || (prior.uncertain && !prior.stack_read)) break;
+        if (scan.pending_base) one.lines.front().text.insert(0,"base: ");
+        rows.push_back(std::move(one.lines.front()));
+        prior.assumptions.merge(defs.assumptions);
+        prior.assumptions.merge(scan.assumptions);
+        if (prior.stack_read) prior.stack_read->row=static_cast<unsigned>(rows.size()-1);
+        scan=std::move(prior);
     }
     if (rows.empty() || (scan.uncertain && !scan.stack_read)) return false;
     assumptions.merge(scan.assumptions);
@@ -1678,13 +1708,22 @@ void joined_stack(const Graph &g,const Image &image,std::uint32_t entry,std::spa
         auto assumptions=load.assumptions;
         assumptions.call_frame|=source->assumes_call_frame;
         bool unknown=false;
+        // A deeper input chain must never crowd another possible store
+        // out of the answer. Keep the complete set of stores together.
+        std::vector<NativeLine> inputs;
         for (auto &store:source->stores) {
-            std::vector<NativeLine> inputs;
             if (!store_input(g,image,entry,store,remaining,assumptions,inputs)) unknown=true;
             add(store.line);
-            for (auto &input:inputs) add(input);
         }
         if (extra.size()>room || out.lines.size()+extra.size()>limit) continue;
+        for (auto &input:inputs) {
+            add(input);
+            if (extra.size()>room || out.lines.size()+extra.size()>limit) {
+                extra.pop_back();
+                unknown=true;
+                break;
+            }
+        }
         room-=static_cast<unsigned>(extra.size());
         out.lines[read.row].text+=note;
         for (auto &row:extra) out.lines.push_back(std::move(row));

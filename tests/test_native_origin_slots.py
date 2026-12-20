@@ -125,6 +125,56 @@ def check_stack_operand(exe, path):
     assert raw["lines"][0]["rva"] == stack["lines"][0]["rva"] == 0x1016
 
 
+def check_stack_writers(exe, path):
+    # Each query starts immediately before a CALL. The path to the
+    # store crosses a join, and its source can cross a different join.
+    gate = "85 c9 74 01 90 "
+    cases = {
+        "copy": "4889cb " + gate,
+        "alias": "4989ca " + gate + "4c89d3 " + gate,
+        "conflict": "4889cb 85d2 7403 4c89c3 ",
+        "replace": "4889cb " + gate + "4889d3 " + gate,
+        "reload": "48894c2430 " + gate + "488b5c2430 4889542430 " + gate,
+        "field": "488b5918 " + gate,
+        "partial": "4889cb " + gate + "b30a " + gate,
+        "conditional": "4889cb 85d2 480f45da " + gate,
+        "loop": "4889cb 45ffc0 75fb " + gate,
+        "changed_loop": "4889cb 45ffc0 7403 4889d3 75f6 " + gate,
+        "constant": "bb25000000 " + gate,
+    }
+    prefixes = [bytes.fromhex("4883ec38 " + value + "48895c2420") for value in cases.values()]
+    data, starts = program([code + bytes.fromhex("ffd0 4883c438 c3") for code in prefixes])
+    path.write_bytes(data)
+    queries = {name: f"origin {entry + len(code):x},mem64[rsp+32]"
+               for name, entry, code in zip(cases, starts, prefixes)}
+    for compact in (True, False):
+        results = dict(zip(cases, session(exe, path, *queries.values(), compact=compact)))
+        for name in ("copy", "alias", "reload", "field", "loop"):
+            assert str(results[name]).count("entry rcx (Win64 arg1)") == 1, results[name]
+        assert "base: entry rcx" in str(results["field"])
+        assert "stack from" in str(results["reload"]) and "entry rdx" not in str(results["reload"])
+        assert "entry rdx" in str(results["replace"]) and "entry rcx" not in str(results["replace"])
+        assert "mov ebx, 0x25" in str(results["constant"])
+        for name in ("conflict", "partial", "conditional", "changed_loop"):
+            assert text(results[name]) == ["mov [rsp+0x20], rbx"], results[name]
+        one, two, last, repeat = session(exe, path, queries["alias"] + " 1", "next", "next",
+                                         queries["alias"], compact=compact)
+        assert one["next_skip"] == 1 and two["next_skip"] == 2 and not last["limited"]
+        assert one["lines"] + two["lines"] + last["lines"] == repeat["lines"] == results["alias"]["lines"]
+
+    # Three possible stores with two predecessor copies each overflow
+    # the secondary evidence budget. No alternative can disappear.
+    code = bytes.fromhex("4989ca 4c89d3 4989d3 4c89df 4c89c5 4889ee " + gate +
+                         "48895c2408 85c9740548897c2408 85d274054889742408 " + gate*2 + "488b442408")
+    data, _ = program([code + b"\xc3"])
+    path.write_bytes(data)
+    for compact in (True, False):
+        answer, = session(exe, path, f"origin {0x1000 + len(code):x},rax", compact=compact)
+        assert "possible stores " in str(answer) and "earlier source unresolved" in answer["scope"], answer
+        assert [row.split(" ;")[0].split(", ")[-1] for row in text(answer)
+                if row.startswith("stack store: ")] == ["rbx", "rdi", "rsi"], answer
+
+
 def check_joins(exe, path):
     save = "48 89 4c 24 08 "
     load = "48 8b 44 24 08 "
@@ -500,6 +550,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         check_stack_operand(exe, Path(tmp)/"operands-stack.dll")
+        check_stack_writers(exe, Path(tmp)/"joined-writers.dll")
         check_joins(exe, Path(tmp)/"joins.dll")
         check_helpers(exe, Path(tmp)/"helper.bin")
         check_reuse(exe, Path(tmp)/"reuse.dll")
