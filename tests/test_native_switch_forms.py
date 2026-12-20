@@ -974,14 +974,21 @@ def run(exe, root):
     # One path restores the whole frame and jumps to another function.
     # A different restoration order, an extra stack write or a branch
     # into the prologue cannot close a provisional selector proof.
-    for saved, extra, restore, exact in (
-        ("53 55", "", "48 83 c4 08 5d 5b", True),
-        ("53 55", "", "48 83 c4 08 5b 5d", False),
-        ("53 55", "50", "48 83 c4 08 5d 5b", False),
-        ("53 55", "", "48 83 c4 18 5d 5b", False),
-        ("53 55", "75 f9", "48 83 c4 08 5d 5b", False),
+    for setup, restore, exact in (
+        ("53 55 48 83 ec 08", "48 83 c4 08 5d 5b", True),
+        ("53 55 48 83 ec 08", "48 83 c4 08 5b 5d", False),
+        ("53 55 48 83 ec 08 50", "48 83 c4 08 5d 5b", False),
+        ("53 55 48 83 ec 08", "48 83 c4 18 5d 5b", False),
+        ("53 55 48 83 ec 08 75 f9", "48 83 c4 08 5d 5b", False),
+        ("53", "90 90 90 90 90 5b", True),
+        ("85 f6 74 24 53", "90 90 90 90 90 5b", True),
+        ("85 f6 74 01 53", "90 90 90 90 90 5b", False),
+        ("48 83 ec 18", "48 83 c4 18 90 90", True),
+        ("", "90 90 90 90 90 90", True),
+        ("", "90 90 90 90 90 5b", False),
     ):
-        data, jump = absolute(prefix=saved+" 48 83 ec 08 "+extra+" 0f b7 47 04 eb 02 cc cc 66 83 f8 03")
+        data, jump = absolute(prefix=setup+" 0f b7 47 04 eb 02 cc cc 66 83 f8 03")
+        data[0x228] = 0xc3
         for offset in (0x400, 0x500):
             struct.pack_into("<Q", data, offset+24+16, 0x70)
             struct.pack_into("<QQ", data, offset+48+8, 0x401070, 0x10)

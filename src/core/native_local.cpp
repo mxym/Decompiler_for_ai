@@ -2335,7 +2335,8 @@ struct HelperFlow {
     unsigned calls=0,tables=0;
 };
 static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &image,DirectBody body,
-                                          HelperFlow *flow=nullptr,unsigned *unused_vectors=nullptr) {
+                                          HelperFlow *flow=nullptr,unsigned *unused_vectors=nullptr,
+                                          bool tail_exit=false) {
     using Leaf=OriginCache::Data::Leaf;
     const Leaf unknown{body.start};
     if (!body.size || body.size>leaf_byte_limit) return unknown;
@@ -2417,6 +2418,7 @@ static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &i
             continue;
         }
         if (const auto delta=fixed_sp_change(op,ZYDIS_REGISTER_NONE)) {
+            if (tail_exit) return unknown;
             if (op.ins.mnemonic==ZYDIS_MNEMONIC_POP)
                 changed|=1u<<(op.op[0].reg.value-ZYDIS_REGISTER_RAX);
             if (!enqueue(end,depth-*delta)) return unknown;
@@ -2429,7 +2431,12 @@ static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &i
         const bool fill=op.ins.address_width==64 && (op.ins.attributes&ZYDIS_ATTRIB_HAS_REP) &&
             (m==ZYDIS_MNEMONIC_STOSB || m==ZYDIS_MNEMONIC_STOSW ||
              m==ZYDIS_MNEMONIC_STOSD || m==ZYDIS_MNEMONIC_STOSQ);
-        if (restores_vector_state(m) || (!tracked_leaf_op(op.ins,false) && m!=ZYDIS_MNEMONIC_BT && !fill))
+        // For an exit we check only register and memory effects, never
+        // model lane values or propagate a callee's vector arguments.
+        const bool vector_exit=tail_exit && (cat==ZYDIS_CATEGORY_AVX512 || cat==ZYDIS_CATEGORY_KMASK ||
+            cat==ZYDIS_CATEGORY_BROADCAST || cat==ZYDIS_CATEGORY_VEX);
+        if (restores_vector_state(m) || (!tracked_leaf_op(op.ins,false) && !vector_exit &&
+            m!=ZYDIS_MNEMONIC_BT && !fill))
             return unknown;
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL) changed|=0xffff0000u;
         for (unsigned j=0;j<op.ins.operand_count;++j) {
@@ -2453,6 +2460,7 @@ static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &i
                     if (id>=0 && id<16) changed|=1u<<(16+id);
                 }
             } else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                if (tail_exit && write) return unknown;
                 if (write && local_frame_write(op,v,-depth)) continue;
                 if (parent(v.mem.base)==ZYDIS_REGISTER_RSP && (write || op.ins.mnemonic==ZYDIS_MNEMONIC_LEA))
                     stack_address=true;
@@ -2495,6 +2503,21 @@ unsigned direct_leaf_untouched(const Image &image,std::uint32_t ip,const ZydisDe
     const auto body=direct_body(image,ip,call,leaf_byte_limit);
     if (!body || !image.readonly_section(body->start,body->size,true)) return 0;
     return leaf_writes(decoder,image,*body,nullptr,unused_vectors).untouched;
+}
+
+bool win64_leaf_exit(const Image &image,std::uint32_t entry) {
+    if (image.sysv_abi() || image.go_code(entry) || image.runtime_piece(entry)) return false;
+    const auto limit=std::min<std::size_t>(leaf_byte_limit,image.at(entry,true).size());
+    const auto length=image.inferred_length(entry,limit);
+    if (!length || !image.contiguous_code(entry,length) || !image.readonly_section(entry,length,true)) return false;
+    static const Decoder decoder;
+    const auto kept=leaf_writes(decoder,image,{entry,length},nullptr,nullptr,true).untouched;
+    // All integer nonvolatiles and the low 128 bits of XMM6..15.
+    constexpr unsigned vectors=0xffc0u<<16;
+    if ((kept&vectors)!=vectors) return false;
+    for (unsigned i=0;i<16;++i)
+        if (!(kept&(1u<<i)) && win64_nonvolatile_gpr(ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,i))) return false;
+    return true;
 }
 
 unsigned direct_selector_untouched(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call) {

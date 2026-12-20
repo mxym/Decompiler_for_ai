@@ -351,6 +351,78 @@ def scheduled_frame(before="", after=""):
     return data, 0x1000 + len(code) - 2
 
 
+def restored_tables(exe, root):
+    path = root / "exit.dll"
+
+    def check(prefix, info, restore, exact, before="", dest=0x1080, leaf=""):
+        data = fixture()
+        struct.pack_into("<II", data, 0x98 + 136, 0x20e0, 24)
+        struct.pack_into("<6I", data, 0x4e0, 0x1000, 0x1080, 0x2080, 0x1080, 0x10a0, 0x20a0)
+        unwind = bytes.fromhex(info)
+        data[0x480:0x480 + len(unwind)] = unwind
+        data[0x4a0:0x4a4] = bytes.fromhex("01 00 00 00")
+        struct.pack_into("<iii", data, 0x400, *(p-0x2000 for p in (0x1040, 0x1048, 0x1050)))
+        head = bytes.fromhex(prefix + " 4c 8d 05")
+        head += struct.pack("<i", 0x2000 - 0x1004 - len(head))
+        head += bytes.fromhex("89 c8 85 d2 74 01 90 " + before)
+        emit(data, 0, head.hex() + " eb %02x" % (0x20 - len(head) - 2))
+        emit(data, 0x20, "83 f8 02 77 3b 49 63 04 80 4c 01 c0 ff e0")
+        for at in (0x40, 0x48, 0x50):
+            emit(data, at, "eb %02x" % (0x60 - at - 2))
+        if leaf:
+            dest = 0x10a0
+            emit(data, 0xa0, leaf)
+        tail = bytes.fromhex(restore)
+        emit(data, 0x60, tail.hex() + " eb %02x" % (dest - 0x1062 - len(tail)))
+        emit(data, 0x80, "b8 07 00 00 00 c3")
+        path.write_bytes(data)
+        result = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+            input=b"explain 102c[*] 12\nxref 1050\nfunction-asm entry 100\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        page, refs, listing = map(json.loads, result.splitlines())
+        assert page.get("scope", "").startswith("switch;") == exact, (prefix, restore, leaf, page)
+        assert [r["rva"] for r in page["lines"]] == [0x1040, 0x1048, 0x1050], page
+        assert [r["rva"] for r in refs["lines"]] == [0x102c], refs
+        assert ("partial" not in listing["scope"]) == exact, (prefix, restore, leaf, listing)
+
+    # Check a complete register save without a SUB, an allocation without
+    # a saved GPR, and a function with no local frame.
+    save = "01 01 01 00 01 60"
+    pair = "01 02 02 00 02 70 01 60"
+    space = "01 04 01 00 04 42"
+    empty = "01 00 00 00"
+    check("56", save, "5e", True)
+    check("56", save, "5f", False)
+    check("56", save, "5e", False, before="50")
+    check("56", save, "5e", False, dest=0x1081)
+    check("56", "01 01 01 00 01 70", "5e", False)
+    check("56 57", pair, "5f 5e c5 f8 77", True)
+    check("56 57", pair, "5e 5f", False)
+    check("48 83 ec 28", space, "48 83 c4 28", True)
+    check("48 83 ec 28", space, "48 83 c4 20", False)
+    check("48 83 ec 28", space, "48 83 c4 28", False, before="48 83 c4 28")
+    check("56 48 83 ec 20", "01 05 02 00 05 32 01 60", "48 83 c4 20 5e", True)
+    check("56 48 83 ec 20", "01 05 02 00 05 32 01 70", "48 83 c4 20 5e", False)
+    check("", empty, "", True)
+    check("", empty, "", False, before="48 89 cc")
+    check("", empty, "", False, before="50")
+
+    # Without a runtime record the external function must have a closed
+    # local graph. A single unverified arm invalidates the exit proof.
+    for leaf, exact in (
+        ("85 c9 74 03 8b 01 c3 31 c0 c3", True),
+        ("85 c9 74 04 ff c9 75 fc 31 c0 c3", True),
+        ("85 c9 74 03 8b 01 c3 ff e0", False),
+        ("85 c9 74 01 8b 01 c3", False),
+        ("85 c9 74 03 8b 01 c3 50 c3", False),
+        ("89 01 c3", False),
+        ("66 0f ef f6 c3", False),
+        ("31 db c3", False),
+        ("c2 08 00", False),
+    ):
+        check("56", save, "5e", exact, leaf=leaf)
+
+
 def separated_cases(exe, root):
     path = root / "separated.exe"
 
@@ -631,6 +703,7 @@ def run(exe, root):
     byte_roots(exe, root)
     relative_inputs(exe, root)
     separated_cases(exe, root)
+    restored_tables(exe, root)
     guarded_tables(exe, root)
     sibling_tables(exe, root)
     selector_calls(exe, root)

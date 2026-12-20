@@ -124,12 +124,14 @@ struct FixedLayout {
     RuntimeRow row;
     unsigned prologue,alloc_end,bytes;
 };
-enum class FrameCheck { Ordinary, Standalone, Cleanup, Cold };
+enum class FrameCheck { Ordinary, Standalone, Cleanup, Cold, Primary };
 std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,std::span<const Image::FrameOp> proof,
                                         FrameCheck check=FrameCheck::Ordinary) {
     const bool standalone=check==FrameCheck::Standalone;
     const bool cold=check==FrameCheck::Cold;
     using Op=Image::FrameOp;
+    const bool pushes_only=check==FrameCheck::Primary &&
+        std::ranges::all_of(proof,[](const auto &op) {return op.kind==Op::Push;});
     const auto table=runtime_table(image);
     const auto next=next_runtime(table,site);
     if (!next) return {};
@@ -139,7 +141,9 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         (next>=2 && row_at(next-2).end>row.begin) || (next<table.size()/12 && row_at(next).begin<row.end)) return {};
     const auto info=image.at(row.unwind);
     // Dynamic, chained and machine frames require a different coordinate system.
-    if (info.size()<4 || (info[0]&7)!=1 || (info[0]>>3)>3 || info[3] || (!info[1])!=cold ||
+    const bool empty=pushes_only && proof.empty();
+    if (info.size()<4 || (info[0]&7)!=1 || (info[0]>>3)>3 || info[3] || (!info[1])!=(cold || empty) ||
+        (empty && (site!=row.begin || info[0]!=1 || info[2])) ||
         !unwind_info(image,row).valid) return {};
     if (proof.empty()) {
         if (cold || site-row.begin<info[1] || (standalone && info[0]!=1)) return {};
@@ -200,7 +204,7 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         if (!bytes || (bytes&7) || !match(Op::Allocate,end,0,bytes)) return {};
         alloc_end=end;
     }
-    if (!bytes || used!=(1u<<proof.size())-1) return {};
+    if ((!bytes && !pushes_only) || used!=(1u<<proof.size())-1) return {};
     return FixedLayout{row,info[1],alloc_end,bytes};
 }
 } // namespace
@@ -235,10 +239,10 @@ bool Image::matches_frame(std::uint32_t begin,std::uint32_t end,std::span<const 
 }
 
 bool Image::matches_primary_frame(std::uint32_t begin,std::uint32_t body,std::span<const FrameOp> proof) const {
-    if (proof.empty() || body<=begin) return false;
-    const auto layout=fixed_layout(*this,begin,proof);
-    return layout && layout->prologue==body-begin && layout->alloc_end==layout->prologue &&
-        contiguous_code(begin,layout->prologue);
+    if (body<begin || (begin==body)!=proof.empty()) return false;
+    const auto layout=fixed_layout(*this,begin,proof,FrameCheck::Primary);
+    return layout && layout->prologue==body-begin && (!layout->bytes || layout->alloc_end==layout->prologue) &&
+        (!layout->prologue || contiguous_code(begin,layout->prologue));
 }
 
 bool Image::matches_cleanup_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const {

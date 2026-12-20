@@ -80,6 +80,9 @@ bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecode
 // No writes on any reachable path. GPRs in low bits, XMM0..15 in high bits.
 unsigned direct_leaf_untouched(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,
                                unsigned *unused_vectors=nullptr);
+// A restored tail can leave the current graph through a Win64 leaf
+// without an unwind row. Check all reachable paths, including loops.
+bool win64_leaf_exit(const Image &image,std::uint32_t entry);
 // Same write check with one extra level of direct helpers and local switches.
 unsigned direct_selector_untouched(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call);
 // A Win64 leaf whose stores cannot reach private caller slots above shadow space.

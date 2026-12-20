@@ -984,7 +984,7 @@ struct Frame {
     bool argument(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,bool saving) const {
         if (ins.operand_count_visible!=2 || number(v[0])<0 || v[0].size<32) return false;
         const auto reg=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,v[0].reg.value);
-        if (reg==ZYDIS_REGISTER_RSP || (nonvolatile_gpr(reg,true) &&
+        if (reg==ZYDIS_REGISTER_RSP || (nonvolatile_gpr(reg,!primary_frame) &&
             (!saving || std::find(saved.begin(),saved.begin()+count,reg)==saved.begin()+count))) return false;
         switch (ins.mnemonic) {
         case ZYDIS_MNEMONIC_LEA:
@@ -1010,6 +1010,11 @@ struct Frame {
             if (!intel_decoder().read(image.at(ip,true),ins,ops) || ins.length>end-ip) return {};
             ip+=ins.length;
             if (ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64 || ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+            // A fast return may branch away before the first save.
+            // The other arm must still execute every save in order.
+            if (!f.count && (ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_TEST ||
+                (ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.raw.imm[0].is_relative &&
+                 ins.raw.imm[0].value.s>0))) continue;
             const auto &a=ops[0],&b=ops[1];
             if (f.argument(ins,ops,true)) continue;
             if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH && number(a)>=0 && a.size==64 &&
@@ -1018,8 +1023,13 @@ struct Frame {
                 f.saved[f.count++]=a.reg.value;
                 continue;
             }
-            if (!f.count || ins.mnemonic!=ZYDIS_MNEMONIC_SUB || number(a)<0 || a.reg.value!=ZYDIS_REGISTER_RSP ||
-                b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !b.imm.value.u || b.imm.value.u>65536) return {};
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_SUB || number(a)<0 || a.reg.value!=ZYDIS_REGISTER_RSP) {
+                // A leaf may need only saves, or no stack at all. Track
+                // changes starting with the first non-prologue instruction.
+                f.body=f.count ? ip-ins.length : start;
+                return f;
+            }
+            if (b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !b.imm.value.u || b.imm.value.u>65536) return {};
             f.bytes=static_cast<unsigned>(b.imm.value.u);
             if ((f.bytes+8*f.count)%16!=8) return {};
             f.body=ip;
@@ -1051,7 +1061,7 @@ struct Frame {
                 b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && b.imm.value.u && b.imm.value.u<=65536) {
                 f.bytes=static_cast<unsigned>(b.imm.value.u);
                 const auto depth=8*f.count+f.bytes;
-                if (!f.count || depth%16!=8) return {};
+                if (depth%16!=8) return {};
                 proof[i]={Op::Allocate,ip-start,0,f.bytes};
                 for (unsigned j=0;j<i;++j) if (proof[j].kind==Op::Save) proof[j].value+=depth;
                 if (!image.matches_primary_frame(start,ip,std::span(proof).first(i+1))) return {};
@@ -1061,6 +1071,13 @@ struct Frame {
                 return f;
             }
             const bool push=ins.mnemonic==ZYDIS_MNEMONIC_PUSH;
+            if (!push && !slots && image.matches_primary_frame(start,ip-ins.length,std::span(proof).first(i))) {
+                f.begin=start;
+                f.body=ip-ins.length;
+                f.primary_frame=true;
+                return f;
+            }
+            if (ins.operand_count_visible<(push ? 1 : 2)) return {};
             const auto &src=push ? a : b;
             if (number(src)<0 || src.size!=64 || !win64_nonvolatile_gpr(src.reg.value)) return {};
             const auto r=static_cast<unsigned>(number(src));
@@ -1089,19 +1106,39 @@ struct Frame {
         if (image.sysv_abi()) return sysv(image,start,end);
         const auto layout=image.fixed_stack_allocation(jump);
         if (!layout || layout->begin!=start || layout->end!=end) return primary(image,start,end,jump);
+        using Op=Image::FrameOp;
+        std::array<Op,19> proof;
+        unsigned used=0;
         for (auto ip=start;ip<layout->body;) {
             ZydisDecodedInstruction ins;
             ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
             if (!intel_decoder().read(image.at(ip,true),ins,v) || ins.length>layout->body-ip) return {};
             ip+=ins.length;
+            if (used==proof.size()) return {};
             if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
-                if (f.count==f.saved.size()) return {};
+                if (f.count==f.saved.size() ||
+                    std::find(f.saved.begin(),f.saved.begin()+f.count,v[0].reg.value)!=f.saved.begin()+f.count) return {};
                 f.saved[f.count++]=v[0].reg.value;
+                proof[used++]={Op::Push,ip-start,static_cast<unsigned>(number(v[0])),0};
+            } else if (ins.mnemonic==ZYDIS_MNEMONIC_SUB) {
+                proof[used++]={Op::Allocate,ip-start,0,layout->bytes};
+            } else if (xmm_store_copy(ins,v)) {
+                proof[used++]={Op::SaveXmm,ip-start,static_cast<unsigned>(xmm_id(v[1].reg.value)),
+                               static_cast<unsigned>(v[0].mem.disp.value)};
             }
         }
+        const auto operations=std::span(proof).first(used);
+        if (!image.matches_frame(start,end,operations) && !image.matches_cleanup_frame(start,end,operations))
+            return primary(image,start,end,jump);
         f.bytes=layout->bytes;
-        if (!f.count || (f.bytes+8*f.count)%16!=8) return {};
+        if ((f.bytes+8*f.count)%16!=8) return {};
+        f.begin=start;
+        f.body=layout->body;
+        f.primary_frame=true;
         return f;
+    }
+    bool restored(unsigned n) const {
+        return body && n==(!bytes && !count ? active : count+1);
     }
     unsigned advance(unsigned n,std::uint32_t ip,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) const {
         if (body) {
@@ -1119,12 +1156,13 @@ struct Frame {
             if (n>=active-max_slots) {
                 const auto slots=active-n;
                 if (ins.meta.category==ZYDIS_CATEGORY_CALL)
-                    return !(slots&1) && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                    return (bytes+8*(count+slots))%16==8 && (!primary_frame || bytes>=32) &&
+                           ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
                            ins.operand_width==64 ? n : 0;
                 if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64)
                     return !primary_frame && slots<max_slots ? n-1 : 0;
                 const bool discard=ins.mnemonic==ZYDIS_MNEMONIC_POP && number(v[0])>=0 &&
-                    v[0].size==64 && v[0].reg.value!=ZYDIS_REGISTER_RSP && !nonvolatile_gpr(v[0].reg.value,true);
+                    v[0].size==64 && v[0].reg.value!=ZYDIS_REGISTER_RSP && !nonvolatile_gpr(v[0].reg.value,!primary_frame);
                 if (slots && discard) return n+1;
                 if (slots && ins.mnemonic==ZYDIS_MNEMONIC_ADD && number(v[0])>=0 &&
                     v[0].reg.value==ZYDIS_REGISTER_RSP && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
@@ -1139,13 +1177,15 @@ struct Frame {
                 // A single unused stack slot may be discarded by popping
                 // into a scratch register instead of ADD RSP,8.
                 if (bytes==8 && discard) return 1;
+                if (!bytes && count) n=1; // The first POP starts the epilogue.
             } else if (ins.mnemonic!=ZYDIS_MNEMONIC_POP) {
-                return n<=count+1 && (ins.mnemonic==ZYDIS_MNEMONIC_NOP || argument(ins,v,false)) ? n : 0;
+                return n<=count+1 && (ins.mnemonic==ZYDIS_MNEMONIC_NOP ||
+                       ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER || argument(ins,v,false)) ? n : 0;
             }
         }
-        if (ins.mnemonic==ZYDIS_MNEMONIC_ADD && number(v[0])>=0 && v[0].reg.value==ZYDIS_REGISTER_RSP &&
+        if (bytes && ins.mnemonic==ZYDIS_MNEMONIC_ADD && number(v[0])>=0 && v[0].reg.value==ZYDIS_REGISTER_RSP &&
             v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[1].imm.value.u==bytes) return 1;
-        if (n && n<=count && ins.mnemonic==ZYDIS_MNEMONIC_POP && number(v[0])>=0 &&
+        if (n && n<=count && ins.mnemonic==ZYDIS_MNEMONIC_POP && ins.operand_width==64 && number(v[0])>=0 &&
             v[0].reg.value==saved[count-n]) return n+1;
         return 0;
     }
@@ -1208,7 +1248,8 @@ bool cold_path(const Image &image,NoReturnCalls &exits,std::int64_t target,bool 
     const auto owner=image.runtime_piece(ip);
     if (image.at(ip,true).empty()) return false;
     if (restored && owner && ip==owner->entry && ip==owner->begin) return true;
-    if (restored && !owner && !image.sysv_abi() && tail_adapter(image,ip,caller)) return true;
+    if (restored && !owner && !image.sysv_abi() &&
+        (tail_adapter(image,ip,caller) || win64_leaf_exit(image,ip))) return true;
     const auto end=owner ? owner->end : image.pe.image_size;
     bool constants=true;
     for (unsigned n=0;n<4 && ip<end;++n) {
@@ -1412,7 +1453,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     };
     S entry;
     const auto frame=closing ? Frame::read(image,start,end,jump) : Frame{};
-    if (frame.body) entry.restoring=Frame::prologue;
+    if (frame.body) entry.restoring=frame.begin==frame.body ? Frame::active : Frame::prologue;
     if constexpr (std::is_same_v<S,ExtendedState>) { entry.sp=0; entry.exposed=false; }
     enqueue(start,entry);
     CallProofs calls;
@@ -1439,12 +1480,15 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         if (rejoined || joins.size()>=64) { partial=true; return; }
         joins.push_back(join);
     };
+    std::vector<std::uint32_t> tails;
     auto external=[&](std::int64_t target,bool restored) {
         if (probing || partial) return;
         if (leaf) { partial=true; return; }
+        if (restored && std::find(tails.begin(),tails.end(),target)!=tails.end()) return;
         std::optional<std::uint32_t> join;
         if (!cold_path(image,exits,target,restored,join,start)) { partial=true; return; }
         if (join) require_join(*join);
+        else if (restored && tails.size()<32) tails.push_back(static_cast<std::uint32_t>(target));
     };
     unsigned fuel=std::clamp(2u*(end-start),16384u,192u*1024);
     // Visit converging branches together. Depth first traversal can spend
@@ -1562,8 +1606,8 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             if (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_CALL ||
                 (cat==ZYDIS_CATEGORY_UNCOND_BR && ins.raw.imm[0].is_relative)) s.selector=0;
         }
-        const bool restored=frame.bytes && s.restoring==frame.count+1 && cat==ZYDIS_CATEGORY_UNCOND_BR;
-        if (frame.bytes) s.restoring=frame.advance(s.restoring,ip,ins,ops);
+        const bool restored=frame.restored(s.restoring) && cat==ZYDIS_CATEGORY_UNCOND_BR;
+        if (frame.body) s.restoring=frame.advance(s.restoring,ip,ins,ops);
         if (cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET || ins.mnemonic==ZYDIS_MNEMONIC_HLT ||
             undefined_opcode(ins.mnemonic)) continue;
         if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
