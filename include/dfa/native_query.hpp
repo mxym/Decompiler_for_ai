@@ -53,6 +53,10 @@ struct NativeAnswer {
     std::optional<std::uint32_t> selected_page_skip = std::nullopt;
     // A separately rooted call has no ordinary-flow handler context.
     bool cleanup_call = false;
+    // Physical evidence for a caller: lookup. It is not a body row and
+    // does not change the row limit, row numbers, or continuation offset.
+    bool caller_lookup = false;
+    std::optional<NativeLine> selected_call = std::nullopt;
     std::uint32_t rows_consumed(std::uint32_t limit) const {
         return preview_body_rows.value_or(limit-outline_rows);
     }

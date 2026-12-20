@@ -30,6 +30,7 @@ void help() {
         "dfa FILE --xref=TARGET [--native-limit=N] [--native-skip=N] [--json]\n"
         "dfa FILE --calls=FUNCTION               Reachable calls made by one function\n"
         "dfa FILE --explain=call:ADDR            Body page containing this direct call instruction\n"
+        "dfa FILE --explain=caller:ADDR[,N]      Nth direct call to ADDR and its body page (default 1)\n"
         "dfa FILE --fields=FUNCTION              Observed field offsets, widths and accesses\n"
         "dfa FILE --explain=FUNCTION --from=RVA      Explain the reachable body from this instruction\n"
         "dfa FILE --branch=ADDR | --origin=ADDR,OPERAND [--from=ADDR]  (rax, xmm1.f32, mem32[rsp+32])\n"
@@ -282,6 +283,7 @@ int run(Options o, bool json_errors) {
         }
         if (!answer.byte_dump.empty()) std::cout << answer.byte_dump << '\n';
         if (o.mode==Mode::Fields) group_field_condition(answer.lines);
+        if (answer.selected_call) write_native_lines({&*answer.selected_call,1},false);
         write_native_lines(answer.lines,false);
         write_text_scope(answer.scope,answer.lines.empty());
         if (answer.resume_rva) {

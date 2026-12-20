@@ -65,6 +65,8 @@ The script selects strict integer calls by DWARF site and a target unique in the
 
 `python tools/native_call_benchmark/measure_call_lookup.py DFA --pair DLL TRUTH --route row --out results.jsonl`
 
+给 `row` 或 `frame` 加 `--caller`，用 `explain caller:rva:T,N 1` 一次选择对应调用和原指令，保留相同的来源追问。比较两次输出的 `pc`、`coverage`、`verified`、参数和来源。两种路径都从输入文件另行读取原 CALL 字节验证目标。
+
 按严格整数样本中的目标去重，只给目标地址。用 `xref call:rva:T 1` 取首个结果，接 `explain call:@1 1`（`--route page` 使用 `explain @1`），对 xref 返回的物理位置做 `origin rva:PC,rcx` 及续页，最后 `asm rva:PC 1`。计入每次请求和原始 JSON 的 o200k_base token，耗时是会话请求到读完响应的时间。每个文件启动一个 CPU 精简会话。计时包含首条请求的等待，排除 Python 评分和进程退出。
 
 Use `--rank 2 --slot 2` to ask about RDX at the second xref. Rank and slot are independent. Each run pays for its full xref request. If the requested row is missing, the benchmark records that outcome without choosing another site. The first four Win64 integer positions use RCX, RDX, R8 and R9.

@@ -173,7 +173,7 @@ def frame_queries(ask, row, pc, text, names):
 
 
 def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="strict", bits=None,
-            follow_store=False):
+            follow_store=False, caller=False):
     data = json.loads(truth.read_bytes())
     stacked = route != "frame" and slot > len(SLOTS)
     if stacked and (group != "stack" or bits not in (8, 16, 32, 64)):
@@ -195,24 +195,37 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="st
             results.append(row)
 
             ask = partial(request, row)
-            refs = ask(f"xref call:rva:{target:x} {rank}")
-            if not refs.get("lines"):
-                continue
-            if len(refs["lines"]) < rank:
-                row["status"] = "no_such_rank"
-                continue
-            pc = row["pc"] = refs["lines"][rank - 1]["rva"]
-            text = ask(f"explain @{rank}" if route == "page" else f"explain call:@{rank} 1")
+            if caller:
+                suffix = f",{rank}" if rank != 1 else ""
+                text = ask(f"explain caller:rva:{target:x}{suffix} 1")
+                row["coverage"] = text.get("coverage")
+                ins = text.get("call", {})
+                if "rva" not in ins:
+                    if rank > 1:
+                        row["status"] = "no_such_rank"
+                    continue
+                pc = row["pc"] = ins["rva"]
+            else:
+                refs = ask(f"xref call:rva:{target:x} {rank}")
+                row["coverage"] = refs.get("coverage")
+                if not refs.get("lines"):
+                    continue
+                if len(refs["lines"]) < rank:
+                    row["status"] = "no_such_rank"
+                    continue
+                pc = row["pc"] = refs["lines"][rank - 1]["rva"]
+                text = ask(f"explain @{rank}" if route == "page" else f"explain call:@{rank} 1")
             if frames:
                 shown, trails = frame_queries(ask, row, pc, text, anchors.export_names)
             elif stacked:
                 stack = stack_query(ask, row, text, anchors.export_names, bits, follow_store)
             else:
                 scope, sources = read_origin(ask, row, pc, slot - 1)
-            assembly = ask(f"asm rva:{pc:x} 1")
+            if not caller:
+                assembly = ask(f"asm rva:{pc:x} 1")
+                ins = next(iter(assembly.get("lines", [])), {})
 
             # Use compiler site information only after all queries have completed.
-            ins = next(iter(assembly.get("lines", [])), {})
             if (call_target(anchors.pe, pc) != target or ins.get("rva") != pc
                     or not re.match(r"call\s", ins.get("text", ""))):
                 row["status"] = "unverified_call"
@@ -266,6 +279,7 @@ def main():
     cli.add_argument("--route", choices=("page", "row", "frame"), default="row")
     cli.add_argument("--group", choices=("strict", "stack"), default="strict")
     cli.add_argument("--rank", type=int, default=1, help="One-based index in the xref reply")
+    cli.add_argument("--caller", action="store_true", help="Select a direct caller with its instruction and body in one request")
     cli.add_argument("--slot", type=int, choices=range(1, 13), default=1, help="Win64 argument position")
     cli.add_argument("--bits", type=int, choices=(8, 16, 32, 64), help="Physical width for positions 5 to 12")
     cli.add_argument("--follow-store", action="store_true",
@@ -275,6 +289,8 @@ def main():
     args = cli.parse_args()
     if args.rank < 1:
         cli.error("--rank must be positive")
+    if args.caller and args.route == "page":
+        cli.error("--caller uses a selected row or frame")
     if args.slot > 4 and args.route != "frame":
         if args.group != "stack" or not args.bits:
             cli.error("Positions 5 to 12 require --group stack and --bits")
@@ -287,7 +303,7 @@ def main():
     rows = []
     for binary, truth in args.pair:
         rows.extend(measure(args.executable.resolve(), binary, truth, encoder, args.route, args.rank, args.slot,
-                            args.group, args.bits, args.follow_store))
+                            args.group, args.bits, args.follow_store, args.caller))
     if not rows:
         raise ValueError(f"No targets in group {args.group}")
     if args.out:
@@ -295,6 +311,8 @@ def main():
             for row in rows:
                 print(json.dumps(row), file=out)
     result = dict(route=args.route, rank=args.rank, slot=None if args.route == "frame" else args.slot, all=summary(rows))
+    if args.caller:
+        result["caller"] = True
     result[args.group] = summary([r for r in rows if r.get("in_group")])
     if args.route == "frame":
         result["frames"] = Counter(v for r in rows for v in r.get("frames", {}).values())

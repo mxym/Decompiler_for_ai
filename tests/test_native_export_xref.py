@@ -142,6 +142,21 @@ def check_direct_calls(exe, root):
         assert anchored["lines"] == decimal["lines"] == filtered["lines"]
         assert ambiguous.get("error", "").startswith("ambiguous address: previous JSON dec:4128"), ambiguous
         assert all(row["coverage"] == "partial" for row in (first, second, full, filtered, empty))
+        choices = ["explain caller:1020 1", "explain caller:1020,2 1", "explain caller:1020,3 1",
+                   "explain caller:1020,4294967295 1", "asm 1020 1", "explain caller:4128,1 1"]
+        choices += ["explain caller:1020," + n for n in ("", "0", "-1", "1,2", "1x", "4294967296")]
+        raw = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                                      input=("\n".join(choices)+"\n").encode(), timeout=30)
+        a, b, missing, huge, _, *bad = map(json.loads, raw.splitlines())
+        assert [a["call"]["rva"], b["call"]["rva"]] == [0x1009, 0x100e]
+        assert all(row["coverage"] == "partial" for row in (a, b, missing, huge))
+        for row in (missing, huge):
+            assert "call" not in row and not row["lines"] and not row["limited"], row
+        assert all(row.get("error") for row in bad), bad
+        pending, chosen, ready = map(json.loads, subprocess.check_output([exe, path, mode, "--gpu=off"],
+            input=b"xref call:1020 2 &\nexplain caller:1020,2 1\nwait\n", timeout=30).splitlines())
+        assert pending.get("pending") == "xref" and ready["lines"] == filtered["lines"]
+        assert chosen["call"] == b["call"] and chosen["lines"] == b["lines"]
     single = json.loads(subprocess.check_output(
         [exe, path, "--xref=call:1020", "--json", "--gpu=off"], timeout=30))
     assert [(r["rva"], r["text"]) for r in single["lines"]] == [(0x1009, "call"), (0x100e, "call")]
@@ -163,6 +178,12 @@ def check_direct_address_domain(exe, root):
         assert [row["rva"] for row in first["lines"]+second["lines"]] == [0x1000, 0x1030]
         assert data_error.get("error") == header_error.get("error") == error, (data_error, header_error)
         assert [(row["rva"], row["text"]) for row in address["lines"]] == [(0x1005, "address")]
+        raw = subprocess.check_output([exe, path, mode, "--gpu=off"],
+            input=b"explain caller:sym:add_tax 1\nexplain caller:1020,2 1\nexplain caller:sym:currency 1\n",
+            timeout=30)
+        a, b, invalid = map(json.loads, raw.splitlines())
+        assert a["call"]["rva"] == 0x1000 and "add_tax" in a["lines"][0]["text"], a
+        assert b["call"]["rva"] == 0x1030 and invalid["error"] == error
         assert empty["lines"] == [] and "error" not in empty, empty
 
     # The executable segment covers RVA 0x1080 only in memory: no file

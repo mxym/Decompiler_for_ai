@@ -418,6 +418,50 @@ NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex 
     return result;
 }
 
+// Select one direct caller without materializing the preceding rows.
+// Release the index lock before the body lookup, which can consult the
+// index itself. Keep the instruction separate from the folded body row.
+template<class Cache>
+NativeAnswer caller_instruction(const native::Image &image,native::ReferenceIndex &index,
+                                Cache &cache,std::string_view address) {
+    unsigned rank=1;
+    if (const auto split=address.find(',');split!=address.npos) {
+        const auto ordinal=address.substr(split+1);
+        const auto end=ordinal.data()+ordinal.size();
+        const auto parsed=std::from_chars(ordinal.data(),end,rank);
+        if (parsed.ec!=std::errc{} || parsed.ptr!=end || !rank)
+            return selection_error("expected caller:ADDRESS[,N] with N starting at 1");
+        address=address.substr(0,split);
+    }
+    const auto key="call:"+std::string(address);
+    NativeAnswer refs;
+    {
+        std::lock_guard lock(index.access);
+        refs=reference_query(image,index,cache(),{NativeMode::References,key,1,rank-1,{}},true);
+    }
+    if (!refs.error.empty()) return refs;
+    refs.caller_lookup=true;
+    if (refs.lines.empty()) {
+        refs.limited=false;
+        return refs;
+    }
+    const auto pc=refs.lines.front().rva;
+    const auto code=image.at(pc,true);
+    ZydisDecodedInstruction call;
+    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
+    if (!refs.direct_ref_target || !native::intel_decoder().read(code,call,operands) ||
+        call.mnemonic!=ZYDIS_MNEMONIC_CALL || call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        !call.raw.imm[0].is_relative ||
+        std::int64_t(pc)+call.length+call.raw.imm[0].value.s!=*refs.direct_ref_target)
+        return selection_error("direct call does not match requested target");
+    NativeAnswer instruction;
+    assembly_span(image,code.first(call.length),pc,1,false,instruction);
+    if (!instruction.error.empty()) return instruction;
+    if (instruction.lines.empty()) return native::no_call_page();
+    refs.selected_call=std::move(instruction.lines.front());
+    return refs;
+}
+
 using ExceptionPath=native::ExceptionPaths::Path;
 bool trusted_entries(const native::ExceptionPaths &paths) {
     return paths.gnu_roots || paths.seh_roots || paths.msvc_roots;
@@ -1564,8 +1608,26 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 return result;
             }
             HandlerSite eh;
-            const bool call_selector=request.mode==NativeMode::Explain && request.location.starts_with("call:");
-            if (call_selector) request.location.remove_prefix(5);
+            const bool caller=request.mode==NativeMode::Explain && request.location.starts_with("caller:");
+            const bool call_selector=caller || (request.mode==NativeMode::Explain && request.location.starts_with("call:"));
+            std::string site;
+            std::optional<NativeLine> instruction;
+            bool partial=false;
+            if (caller) {
+                if (!request.from.empty()) return selection_error("caller: already selects a body page");
+                auto refs=caller_instruction(image,index,reference_cache,request.location.substr(7));
+                if (!refs.selected_call) {
+                    annotate(refs);
+                    return refs;
+                }
+                instruction=std::move(refs.selected_call);
+                partial=refs.partial_xref;
+                site="rva:"+native::hex_rva(instruction->rva);
+                request.location=site;
+                request.direct_ref_target=refs.direct_ref_target;
+                request.direct_call_owner=request.selected_reader=0;
+                request.reader_entries={};
+            } else if (call_selector) request.location.remove_prefix(5);
             auto result = query_image(image,selected,request,evidence ? UINT32_MAX : request.limit,mode==NativeMode::Session ? &history : nullptr,
                                       flow,gpu,eh,exceptions,index,lookup,call_selector);
             if (call_selector && request.from.empty() && result.error==native::no_call_row) {
@@ -1574,10 +1636,19 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     if (const auto owner=image.runtime_piece(*at))
                         if (auto side=locations.secondary_evidence(*owner,owner->handler ? &exceptions.get(*owner) : nullptr,
                                    *at,request.mode,{},request.limit,request.skip,request.terse_blocks)) {
-                            annotate(*side,{},request.location);
-                            return std::move(*side);
+                            result=std::move(*side);
+                            eh={};
                         }
                 }
+            }
+            if (instruction) {
+                if (result.error==native::no_call_row) {
+                    result={};
+                    result.scope="instruction only";
+                }
+                result.selected_call=std::move(instruction);
+                result.caller_lookup=true;
+                result.partial_xref=partial;
             }
             if (evidence) {
                 const auto total=result.lines.size();

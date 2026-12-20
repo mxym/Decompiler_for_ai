@@ -198,6 +198,10 @@ struct IntelDecoder {
     IntelDecoder() {
         ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
         ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
+        // Automatic padding also truncates a 67h-prefixed relative
+        // branch to the address size. Long-mode targets retain RIP's
+        // high bits. ZydisCalcAbsoluteAddress already handles EIP memory.
+        ZydisFormatterSetProperty(&formatter, ZYDIS_FORMATTER_PROP_ADDR_PADDING_ABSOLUTE, 16);
     }
     static ZydisVisibleCache *operand_cache() {
         struct Cache : ZydisVisibleCache {

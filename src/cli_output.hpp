@@ -182,7 +182,11 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
     write_native_lines(answer.lines,true,mixed && !prior_scope && site_rows(mode));
     std::cout << "],\"limited\":" << (answer.limited ? "true" : "false");
     if (answer.outline_rows) std::cout << ",\"outline_rows\":" << answer.outline_rows;
-    if (mode == dfa::NativeMode::References)
+    if (answer.selected_call) {
+        std::cout << ",\"call\":";
+        write_native_lines({&*answer.selected_call,1},true);
+    }
+    if (mode == dfa::NativeMode::References || answer.caller_lookup)
         std::cout << ",\"coverage\":\"" << (answer.partial_xref ? "partial" : "reachable_only") << "\"";
     if (!answer.next_address.empty())
         std::cout << ",\"next_address\":\"" << answer.next_address << '"';
@@ -335,11 +339,13 @@ struct SessionAddresses {
             for (const auto &line : function.lines) rows.push_back({line.rva, {}});
         // Compact instruction pages expose decimal RVAs too. Remember them
         // across mode changes without retaining arbitrarily large batches.
-        if (!rows.empty() && (offsets || site_rows(mode) || (compact && rows.size()<=compact_history_limit))) {
+        if ((!rows.empty() && (offsets || site_rows(mode))) ||
+            (compact && (!rows.empty() || answer.selected_call) && rows.size()<=compact_history_limit)) {
             auto &page=recent[next_page++ % recent.size()];
             page.numbers.clear();
             page.offsets=offsets;
             for (const auto &row : rows) page.numbers.push_back(row.n);
+            if (answer.selected_call) page.numbers.push_back(answer.selected_call->rva);
             if (compact && answer.next_rva) page.numbers.push_back(*answer.next_rva);
             if (!std::is_sorted(page.numbers.begin(),page.numbers.end()))
                 std::sort(page.numbers.begin(),page.numbers.end());
@@ -470,6 +476,8 @@ struct SessionPage {
         const auto count=result.rows_consumed(q.limit);
         const auto offset=result.selected_page_skip.value_or(q.skip);
         if (offset > UINT32_MAX - count) return {};
+        if (result.selected_call)
+            return SessionPage{q.mode,"call:dec:"+std::to_string(result.selected_call->rva),{},q.limit,offset+count};
         if (compact && !result.functions.empty()) {
             // Carry the original spellings and order, including duplicate
             // requests. Exhausted functions have no rows to number with @N.
@@ -540,10 +548,20 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         request.mode != dfa::NativeMode::SearchNext) {
                         // Apply the same address grammar and JSON-decimal
                         // ambiguity checks inside the direct-call selector.
-                        const bool call_selector=(request.mode==dfa::NativeMode::References ||
+                        const bool caller=request.mode==dfa::NativeMode::Explain &&
+                                          request.location.starts_with("caller:");
+                        const bool call_selector=caller || ((request.mode==dfa::NativeMode::References ||
                                                   request.mode==dfa::NativeMode::Explain) &&
-                                               request.location.starts_with("call:");
-                        if (call_selector) request.location.remove_prefix(5);
+                                               request.location.starts_with("call:"));
+                        std::string_view rank;
+                        if (caller) {
+                            request.location.remove_prefix(7);
+                            const auto split=request.location.find(',');
+                            if (split!=request.location.npos) {
+                                rank=request.location.substr(split);
+                                request.location=request.location.substr(0,split);
+                            }
+                        } else if (call_selector) request.location.remove_prefix(5);
                         if (request.location.find('@')!=request.location.npos) {
                             std::optional<std::uint64_t> fragment;
                             result.error=previous.expand(request.location,request.mode,location,request.location,&fragment,&request.selected_reader,
@@ -559,8 +577,9 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         else if (compact && result.error.empty() && !request.from.empty())
                             result.error=previous.ambiguity(request.from,true);
                         if (call_selector && result.error.empty()) {
-                            filtered_reference="call:";
+                            filtered_reference=caller ? "caller:" : "call:";
                             filtered_reference.append(request.location);
+                            filtered_reference.append(rank);
                             request.location=filtered_reference;
                         }
                     }

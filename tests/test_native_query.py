@@ -358,7 +358,23 @@ def check_pe_call_pages(exe, tmp):
                 assert page==after,(page,after)
             refs = ask(f"xref call:{target:x}", "explain @2", "next")
             assert refs[1:] == [focused, after], (n, refs)
+            # Ranking a caller must select the very same body window.
+            # The proof is separate, and is not repeated on continuation.
+            combined, continued, machine = ask(f"explain caller:rva:{target:x},2", "next",
+                                                f"asm rva:{second:x} 1")
+            proof = machine["lines"][0]
+            assert combined.pop("call") == proof and combined.pop("coverage") == refs[0]["coverage"]
+            assert [combined, continued] == [focused, after], (n, combined, continued)
             if n == 22:
+                direct = ask(f"explain caller:off:{0x200+target-0x1000:x}",
+                             f"explain caller:va:{0x140000000+target:x},1",
+                             f"asm rva:{target:x} 1", "explain caller:@1")
+                assert direct[0] == direct[1] == direct[3] and direct[0]["call"]["rva"] == first
+                assert direct[0]["lines"] == home["lines"]
+                one = json.loads(subprocess.check_output(
+                    [exe,path,f"--explain=caller:{target:x},2","--gpu=off","--json"],
+                    env=dict(os.environ, DFA_CACHE=str(Path(tmp) / "direct-call-page-cache")),timeout=10))
+                assert one["call"] == proof and one["lines"] == focused["lines"]
                 rows = ask("calls direct:1000", "explain @2 12", "calls direct:1000", "asm @2 1",
                            "explain @1", "calls direct:1000", "explain @3", "explain @2")
                 assert rows[1] == rows[4] == rows[7] == home and "error" in rows[6], rows
@@ -440,6 +456,21 @@ def check_direct_call_selector(exe, tmp):
         assert following["lines"][0]["rva"]>0x1012 and cmp.get("error") and jump.get("error")
 
 
+    # The 67h prefix changes EIP-based memory addressing. Direct calls
+    # and jumps in the same image still need the full 64-bit instruction PC.
+    data,entries=program([bytes.fromhex("4883ec28 67e806000000 4883c428 c3"),
+                          bytes.fromhex("678b05f9ffffff 6775f6 c3")])
+    path.write_bytes(data)
+    selected,call,asm,linear=call_pages(exe,path,tmp,"--session-compact",
+        "explain caller:1010 1","asm 1004 1","asm 1010 2","linear-asm 1010..101b 3")
+    assert selected["call"]==call["lines"][0]
+    assert int(selected["call"]["text"].split()[1],16)==0x140001010,selected
+    for page in (asm,linear):
+        load,jump=page["lines"][:2]
+        assert int(load["text"].split("[")[1].split("]")[0],16)==0x40001010,load
+        assert int(jump["text"].split()[1],16)==0x140001010,jump
+
+
 def check_compound_call_selection(exe, tmp):
     # A condition may contain two calls of the same function with
     # different arguments. Both appear on the very first display row.
@@ -459,6 +490,12 @@ def check_compound_call_selection(exe, tmp):
             assert a["lines"]==[{"rva":0x100d,"text":f"sub_1040(11).{width}"}],a
             assert b["lines"]==[{"rva":0x101b,"text":f"sub_1040(42).{width}"}],b
             assert a["next_skip"]==b["next_skip"]==1 and tail==again and tail["lines"],tail
+            first,second,after=call_pages(exe,path,tmp,mode,
+                "explain caller:1040 1","explain caller:1040,2 1","next")
+            for selected,expected,pc in ((first,a,0x100d),(second,b,0x101b)):
+                assert selected.pop("call")["rva"]==pc
+                assert selected.pop("coverage")==refs["coverage"] and selected==expected,selected
+            assert after==tail,after
 
 
 def check_cold_call_pages(exe, tmp):
