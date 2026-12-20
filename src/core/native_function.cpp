@@ -109,7 +109,13 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
         if (!table) return false;
         code.has_targets=true;
         table->each_transfer([&](auto target,unsigned){pending.push_back(target);});
-        code.switches.emplace(jump->first,std::move(*table));
+        // Keep provisional roots out of the switch graph. They are
+        // independent entries for data flow. The indirect transfer
+        // retains its original conditional selector queries.
+        if (table->roots_only) {
+            auto &entries=call_entries;
+            entries.insert(entries.end(),table->targets.begin(),table->targets.end());
+        } else code.switches.emplace(jump->first,std::move(*table));
         return true;
     };
     while (!pending.empty()) {

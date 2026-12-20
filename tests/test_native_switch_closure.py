@@ -477,7 +477,69 @@ def guarded_tables(exe, root):
         check(data, step == 1 and not escape)
 
 
+def byte_roots(exe, root):
+    # An enum may use a byte but have only a few local labels. These
+    # anchors admit exact call queries without guessing a switch bound.
+    path = root / "enum.exe"
+
+    def check(index="0f b6 01", suffix="", kind="ordinary", valid=False):
+        data = fixture()
+        code = bytes.fromhex(index)
+        code += bytes.fromhex("48 8d 15") + struct.pack("<i", 0x1000-len(code)-7)
+        code += bytes.fromhex("48 63 04 82 48 01 d0 " + suffix + " ff e0")
+        data[0x200:0x200+len(code)] = code
+        emit(data, len(code), "b8 05 00 00 00 c3")
+        emit(data, 0x40, "e8 4b 00 00 00 c3")
+        emit(data, 0x60, "e8 2b 00 00 00 c3")
+        emit(data, 0x90, "c3")
+        first = 0x1000+len(code)
+        jump = first-2
+        slots = [0x1040, first, 0x1040]
+        if kind == "gap":
+            slots.extend([0, 0x1060])
+        elif kind == "middle":
+            slots.append(first+1)
+        elif kind == "earlier":
+            slots.append(0x1001)
+        elif kind == "no_start":
+            slots = [0x1040, 0x1060]
+        elif kind == "foreign":
+            slots.append(0x1090)
+        elif kind == "writable":
+            struct.pack_into("<I", data, 0x98+240+40+36, 0xc0000040)
+        struct.pack_into(f"<{len(slots)}i", data, 0x400, *(ip-0x2000 for ip in slots))
+        path.write_bytes(data)
+        queries = ("xref call:1090 32\nexplain call:1040 1\nfunction-asm entry 64\n"
+                   f"xref 1040 32\nexplain {jump:x}[*] 8\nexplain call:1040 1\nxref call:1090 32\n")
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=queries.encode(),
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        refs, answer, listing, edges, cases, repeat, again = map(json.loads, result.splitlines())
+        assert refs == again and answer == repeat
+        assert [r["rva"] for r in refs["lines"]] == ([0x1040] if valid else []), (index, kind, refs)
+        assert bool(answer.get("lines")) == valid, (index, kind, answer)
+        assert not any(r["text"] == "indirect-jump" for r in edges["lines"]), edges
+        if valid:
+            assert refs["coverage"] == "partial" and "partial" in listing["scope"], listing
+            ips = {r["rva"] for r in listing["lines"]}
+            assert first in ips and 0x1040 in ips and not ips.intersection((0x1060, 0x1090)), listing
+            assert [r["rva"] for r in cases["lines"]] == slots[:3], cases
+            assert "selector range unproven" in cases["scope"], cases
+
+    check(valid=True)
+    check(kind="foreign", valid=True)
+    check(suffix="48 8d 79 20", valid=True)
+    check(index="0f b6 c1 83 c0 fe", valid=True)
+    check(index="0f b6 c2 8d 40 f0", valid=True)
+    check(index="0f b6 01 83 e8 02", valid=True)
+    for kind in ("gap", "middle", "earlier", "writable", "no_start"):
+        check(kind=kind)
+    for index in ("0f b7 01", "0f b6 01 b0 01", "0f b6 01 89 d0", "b9 01000000 0f b6 c1",
+                  "31 c9 ff c1 0f b6 c1", "0f b6 01 83 c0 02"):
+        check(index=index)
+
+
 def run(exe, root):
+    byte_roots(exe, root)
     separated_cases(exe, root)
     guarded_tables(exe, root)
     sibling_tables(exe, root)

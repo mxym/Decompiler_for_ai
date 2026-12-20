@@ -285,7 +285,13 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             code.labels.push_back(target);
             todo.push_back(target);
         });
-        code.switches.emplace(jump,std::move(*table));
+        // Keep provisional roots out of the switch graph. They are
+        // independent entries for data flow. The indirect transfer
+        // retains its original conditional selector queries.
+        if (table->roots_only) {
+            auto &entries=code.call_entries;
+            entries.insert(entries.end(),table->targets.begin(),table->targets.end());
+        } else code.switches.emplace(jump,std::move(*table));
         return true;
     };
     while (!todo.empty()) {

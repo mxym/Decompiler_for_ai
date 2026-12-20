@@ -762,6 +762,121 @@ unsigned pointer_prefix(const Image &image, std::uint32_t address,
     return distance/8;
 }
 
+// Reject a locally manufactured index even when the general constant
+// evaluator stopped at an unmodelled operation (e.g. INC after XOR).
+bool variable_byte(const Image &image,std::span<const std::uint32_t> ips,const ZydisDecodedOperand &src) {
+    auto field=[](const auto &op) {
+        return op.type==ZYDIS_OPERAND_TYPE_MEMORY && op.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+            ZydisRegisterGetClass(op.mem.base)==ZYDIS_REGCLASS_GPR64 &&
+            op.mem.index==ZYDIS_REGISTER_NONE && (op.mem.segment==ZYDIS_REGISTER_DS || op.mem.segment==ZYDIS_REGISTER_SS);
+    };
+    if (!reg(src)) return field(src);
+    if (high_byte(src.reg.value)) return false;
+    const auto input=parent(src.reg.value);
+    for (auto i=ips.size()-1;i;--i) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!intel_decoder().read_data(image.at(ips[i-1],true),ins,ops) || ins.length!=ips[i]-ips[i-1]) return false;
+        for (unsigned k=0;k<ins.operand_count;++k) {
+            const auto &op=ops[k];
+            if (!reg(op) || !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) || parent(op.reg.value)!=input) continue;
+            return !k && (ins.mnemonic==ZYDIS_MNEMONIC_MOV || ins.mnemonic==ZYDIS_MNEMONIC_MOVZX) &&
+                   !high_byte(op.reg.value) && field(ops[1]);
+        }
+    }
+    return true;
+}
+
+// A byte is often the storage type of an enum rather than a proof
+// that all 256 entries exist. A run of same-function displacements
+// can supply independent decoding roots. It cannot supply the extent
+// of the enum, a default edge or a complete set of predecessors.
+std::optional<SwitchTable> relative_roots(const Image &image,Window w,std::span<const std::uint32_t> ips,
+                                          FunctionRegions::Span range) {
+    if (w.size()<5 || !reg(w.back().a,64)) return {};
+    const auto form=dispatch(w,static_cast<int>(w.size())-1);
+    if (!form || form->pointers || form->displacement) return {};
+    const auto &load=w[form->load];
+    const auto &mem=load.b.mem;
+    if (load.m!=ZYDIS_MNEMONIC_MOVSXD || mem.disp.value || form->origin!=mem.base) return {};
+    const auto base=producer(w,form->load,mem.base).definition;
+    if (base<0 || !table_address(w[base]) || producer(w,form->sum,form->origin).definition!=base) return {};
+    int index=writer(w,form->load,mem.index);
+    if (index<0) return {};
+    const auto &update=w[index];
+    std::int64_t bias=0;
+    if (reg(update.a,32) && update.m==ZYDIS_MNEMONIC_LEA && update.b.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+        update.address_width==64 && update.b.mem.index==ZYDIS_REGISTER_NONE &&
+        ZydisRegisterGetClass(update.b.mem.base)==ZYDIS_REGCLASS_GPR64) {
+        bias=-update.b.mem.disp.value;
+        index=writer(w,index,update.b.mem.base);
+    } else if (reg(update.a,32) && (update.m==ZYDIS_MNEMONIC_ADD || update.m==ZYDIS_MNEMONIC_SUB) &&
+               update.b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        bias=static_cast<std::int32_t>(update.b.imm.value.u);
+        if (update.m==ZYDIS_MNEMONIC_ADD) bias=-bias;
+        index=writer(w,index,mem.index);
+    }
+    if (index<0 || bias<0 || bias>254) return {};
+    const auto &extend=w[index];
+    if (extend.m!=ZYDIS_MNEMONIC_MOVZX || !reg(extend.a) || extend.a.size<32 || extend.b.size!=8 ||
+        std::any_of(w.begin(),w.end(),[](const auto &op) {
+            return range_branch(op.m) || op.m==ZYDIS_MNEMONIC_JZ || op.m==ZYDIS_MNEMONIC_JNZ;
+        })) return {};
+    const auto &jump=w.back();
+    if (image.function_range(jump.ip)!=range) return {};
+    const auto addr=std::int64_t(w[base].ip)+w[base].length+w[base].b.mem.disp.value;
+    if (addr<0 || addr>=image.pe.image_size || (addr&3)) return {};
+    const auto table=static_cast<std::uint32_t>(addr);
+    const auto bytes=image.at(table);
+    const auto n=std::min<std::size_t>(bytes.size()/4,256-static_cast<unsigned>(bias));
+    if (n<3 || !image.readonly_section(table,n*4) || !image.loader_unchanged(table,static_cast<unsigned>(n)*4))
+        return {};
+    const auto after=jump.ip+jump.length;
+    std::array<std::uint32_t,256> labels;
+    unsigned used=0;
+    for (unsigned i=0;i<n;++i) {
+        const auto dest=addr+table_delta(bytes.data()+i*4,4,true);
+        if (dest<range.first || dest>=range.second) continue;
+        // A gap, back edge or entry into the dispatch itself makes
+        // a physical run ambiguous. Do not search for a later run.
+        if (i!=used || dest<after) return {};
+        labels[used++]=static_cast<std::uint32_t>(dest);
+    }
+    if (used<2 || used==n) return {};
+    std::sort(labels.begin(),labels.begin()+used);
+    const auto last=std::unique(labels.begin(),labels.begin()+used);
+    if (labels.front()!=after || last-labels.begin()<2 || last[-1]-after>8192) return {};
+    if (!variable_byte(image,ips.first(ips.size()-w.size()+index+1),extend.b)) return {};
+
+    // Verify label alignment against a single instruction stream, not
+    // by decoding each proposed target in isolation. Only accept block
+    // starts, including successors of calls that may not return.
+    const auto code=image.at(after,true);
+    if (code.size()<=last[-1]-after || !image.contiguous_code(after,last[-1]-after+1) ||
+        !image.readonly_section(after,last[-1]-after+1,true)) return {};
+    auto next=labels.begin();
+    bool boundary=true;
+    for (auto ip=after;next!=last;) {
+        if (ip>*next || ip>=range.second) return {};
+        ZydisDecodedInstruction ins;
+        if (!intel_decoder().read(code.subspan(ip-after),ins,nullptr) || ins.length>range.second-ip) return {};
+        if (ip==*next) {
+            if (!boundary) return {};
+            ++next;
+        }
+        const auto cat=ins.meta.category;
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_NOP)
+            boundary=cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR ||
+                     cat==ZYDIS_CATEGORY_CALL || ins.mnemonic==ZYDIS_MNEMONIC_INT3;
+        ip+=ins.length;
+    }
+    SwitchTable out{load.ip,{},std::min(extend.ip,w[base].ip),{},{}};
+    out.prefix=out.partial_paths=out.roots_only=true;
+    out.targets.assign(labels.begin(),last);
+    out.distinct_targets=static_cast<unsigned>(out.targets.size());
+    return out;
+}
+
 // Keep this last. A proven branch, mask or constant must never be
 // widened merely because another indexed jump uses adjacent storage.
 std::optional<SwitchTable> adjacent_table(const Image &image,Window w,std::span<const std::uint32_t> ips,
@@ -1694,6 +1809,8 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     // without assigning the unrelated branch as the switch default.
     if (!result && independent && ips.size()-independent>=5)
         result=prove(sequence.subspan(independent));
+    if (!result && (known || view==SwitchView::Destinations))
+        result=relative_roots(image,sequence.subspan(first),ips,{start,end});
     if (!result) return adjacent_table(image,sequence.subspan(first),ips,{start,end},view,known);
     return result;
 }
