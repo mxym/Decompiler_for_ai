@@ -2331,6 +2331,31 @@ def check_itanium_templates(exe, path):
     assert "select<...>(" not in incomplete and "sub_1040(" not in incomplete, incomplete
 
 
+def check_stack_replay(exe, path):
+    # The fifth position is read before a scalar conversion. The remaining
+    # path outlives the register-only probe, even with an earlier RET.
+    def view(tail="c3", prefix="f3", padding=1200, branch=False, sixth=False):
+        early = bytes.fromhex("8b442428 0301 " + prefix + "0f2cc1 4401c0 4401c8")
+        if branch:
+            early += bytes.fromhex("85c0 7401 c3")
+        body = early + b"\x90"*padding + bytes.fromhex(tail)
+        caller = "c7442420 07000000 " + ("c7442428 09000000 " if sixth else "")
+        caller += "4889d9 " + prefix + "0f100b 41b8 03000000 41b9 02000000"
+        entry = 0x1000 + (len(body)+15)//16*16
+        return pe_call(exe, path, [body], caller, slots=(0x1000,entry), frame=0x48)
+
+    assert "sub_1000(rcx,xmm1.f32,3,2,u32(7))" in view()
+    assert "sub_1000(rcx,xmm1.f64,3,2,u32(7))" in view(prefix="f2", padding=2140, branch=True)
+    late = view("03442430 c3", sixth=True)
+    assert "sub_1000(rcx,xmm1.f32,3,2,u32(7),u32(9))" in late, late
+    # Reject a skipped stack slot, mixed register banks, a conflicting
+    # scalar width, an open jump, an invalid suffix and a second cutoff.
+    for tail in ("03442438 c3", "03c2 c3", "f20f2cc1 c3", "ffe3", "0f"):
+        bad = view(tail, branch=True)
+        assert "sub_1000(" not in bad, (tail,bad)
+    assert "sub_1000(" not in view(padding=3900, branch=True)
+
+
 def check_bounded_target(exe, path):
     narrow_exit = bytes.fromhex("89 c8 c3")
     late_exit = bytes.fromhex("31 c0 c3")
@@ -3205,6 +3230,7 @@ if __name__ == "__main__":
         check_elf_cutoff_prefix(exe, root / "cutoff-prefix.so")
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
+        check_stack_replay(exe, root / "stack-replay.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
         check_byte_import(exe, root / "byte-import.dll")
         check_import_budget(exe, root / "import-budget.dll")

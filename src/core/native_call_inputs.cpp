@@ -3417,16 +3417,21 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
     // Reaching the first return can take many visits to the same code
     // with different live inputs. Only enlarge the existing retry for an
     // unresolved, contiguous prefix in one verified runtime function.
-    const bool replay=observed && !depth && !layout && !shared && !image.sysv_abi() &&
-        piece && piece->entry_end==piece->end && !probe.unknown_jump &&
-        !result.inputs.resolved && !result.inputs.caller_trial &&
-        extent<=Probe::retry_limit && bytes.size()>=extent &&
+    const bool replayable=!depth && probe.exhausted && !result.inputs.resolved && !shared &&
+        !image.sysv_abi() && !inferred_leaf && piece && piece->entry_end==piece->end &&
+        !probe.unknown_jump && extent<=Probe::retry_limit && bytes.size()>=extent &&
         image.readonly_section(target,extent,true) && (n==extent || image.contiguous_code(target,extent));
+    const bool replay=observed && replayable && !layout && !result.inputs.caller_trial;
+    // A stack read survives a cutoff even if a mixed register layout has
+    // no usable integer prefix. Let it request the same single, bounded
+    // replay. Never use the interrupted walk as a complete signature.
+    const bool stack_replay=replayable && probe.stack_bytes &&
+        !probe.indirect_return_storage && !probe.stack_argument_address;
     const bool retry_prefix=observed && (probe.normal_exit || helper_cutoff || replay);
     const bool verify_outgoing=(probe.merged_outgoing&probe.consumed_outgoing)!=0;
     const bool missed=!result.inputs.resolved &&
         (probe.can_refine || (layout && probe.exhausted) || retry_prefix || forwarded_gap || verify_outgoing);
-    if (!depth && !image.sysv_abi() && (finish_prefix || missed) &&
+    if (!depth && !image.sysv_abi() && (finish_prefix || missed || stack_replay) &&
         !probe.input_conflict && !probe.inconsistent_decode && !probe.return_storage) {
         Budget extra{budget.nested};
         extra.active[0]=target;
@@ -3439,18 +3444,36 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
             if (!extra.count) return result;
             extra.inherited=extra.count;
         }
-        auto extended=std::make_unique<Probe>(image,bytes.first(replay ? extent : n),target,extent,extra,0,
+        const bool whole=replay || stack_replay;
+        auto extended=std::make_unique<Probe>(image,bytes.first(whole ? extent : n),target,extent,extra,0,
                                               layout ? &*layout : nullptr,inferred_leaf,shared,possible_handler);
         extended->refine=true;
         // Keep the same shared allowance for nested calls. Further visits
         // can only reuse known helpers or leave the transfer open.
         extended->remaining=Probe::refined_steps;
-        if (replay) {
+        if (whole) {
             extended->path_limit=Probe::max_paths;
             extended->remaining*=4;
         }
         if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
         const auto more=extended->run();
+        if (stack_replay) {
+            // scalar_layout already requires a contiguous positional
+            // layout, a real return and closed transfers. Every earlier
+            // byte read and every observed register must survive as well.
+            if (!more.inputs.resolved || !more.inputs.stack[0] || more.inputs.unresolved ||
+                extra.cycles || extended->exhausted || extended->inconsistent_decode ||
+                (probe.stack_bytes&~more.stack_bytes) || (probe.scalar_vectors&~more.inputs.vectors))
+                return result;
+            for (unsigned i=0;i<4;++i) {
+                const auto bits=probe.reads[probe.slots[i]];
+                if (bits && ((more.inputs.vectors&(1u<<i)) || more.inputs.bits[i]<bits)) return result;
+                // A declaration can already identify an XMM position
+                // before the first actual lane read supplies its width.
+                if (probe.scalar_reads[i] && more.inputs.bits[i]!=probe.scalar_reads[i]) return result;
+            }
+            return more;
+        }
         if (replay) {
             // An unvisited exit might consume a wider value, an incoming
             // stack slot or a hidden return pointer. A second cutoff is
