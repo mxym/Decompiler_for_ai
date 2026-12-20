@@ -29,6 +29,10 @@ struct FocusedCall {
     bool saved=false;
     std::array<std::uint32_t,4> frame{},assigned{};
     unsigned addresses=0,saved_frames=0;
+    // A verified write at a partial call site. Preserve the submitted
+    // register width independently of the bytes consumed by the target.
+    std::array<std::uint64_t,4> constants{};
+    unsigned present=0,dwords=0;
     unsigned projected_copies=0;
     std::uint32_t site=0;
     std::string inline_call;

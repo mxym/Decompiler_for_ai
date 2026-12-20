@@ -396,11 +396,11 @@ StoredDefinition stored_definition(const Image &image,std::uint32_t ip,const Ins
     return {};
 }
 
-std::optional<U64> stored_register(const Image &image,const FunctionCode &code,Iter store) {
+std::optional<U64> stored_register(const Image &image,const FunctionCode &code,Iter store,bool verified_local) {
     const auto &copy=store->second;
     const auto *v=copy.ops;
-    if (code.overlap || code.fragment || code.windowed || code.resume_rva || !code.partial.empty() ||
-        copy.names || copy.ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+    if (code.overlap || code.fragment || code.windowed || code.resume_rva ||
+        (!verified_local && !code.partial.empty()) || copy.names || copy.ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
         v[0].actions!=ZYDIS_OPERAND_ACTION_WRITE || (v[0].size!=32 && v[0].size!=64) ||
         v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
         (copy.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(copy.ins,v))) return {};
@@ -574,7 +574,7 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
     CallWrites *writes) {
     FunctionCode::KnownCall::Literals result;
     if (code.overlap || code.fragment || (code.windowed && !code.window_incoming) ||
-        code.resume_rva || (!code.partial.empty() && (!writes || !writes->local_frame))) return result;
+        code.resume_rva || (!code.partial.empty() && (!writes || !writes->verified_local))) return result;
     const auto begin=code.ops.begin();
     if (at==code.ops.end()) return result;
     const auto call=at;

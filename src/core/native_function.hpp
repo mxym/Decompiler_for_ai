@@ -294,7 +294,7 @@ struct StoredDefinition {
 StoredDefinition stored_definition(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
     std::span<const ZydisDecodedOperand> operands,ZydisRegister reg,unsigned bits);
 std::optional<std::uint64_t> stored_register(const Image &image,const FunctionCode &code,
-    decltype(FunctionCode::ops)::const_iterator store);
+    decltype(FunctionCode::ops)::const_iterator store,bool verified_local=false);
 struct CallWrites {
     std::array<std::uint32_t,4> gpr{},xmm{};
     std::array<std::uint32_t,WinStackWidths{}.size()> stack{};
@@ -303,7 +303,9 @@ struct CallWrites {
     // which need not be the LEA if the address travelled through MOVs.
     std::array<std::uint32_t,4> frame{},assigned{};
     unsigned addresses=0;
-    bool local_frame=false;
+    // The caller checked the non-returning or padded exit. A
+    // straight-line search still stops at every additional entry.
+    bool verified_local=false;
     unsigned vectors=0,slots=0;
 };
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,

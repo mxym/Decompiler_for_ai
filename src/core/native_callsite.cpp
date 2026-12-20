@@ -2286,6 +2286,33 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     std::optional<unsigned> carried;
     const bool spills=stack && layout.closed_stack && !layout.bounded_body && !layout.caller_trial &&
         !padded_extent && !code.overlap && !code.windowed && !code.fragment;
+    // Once all incoming values have been recorded, the remaining
+    // walk only checks for competing preparations. Different arms of
+    // a diamond often reach the same branch again with the same state.
+    // Keep at most one proof per identical state. A longer lookback
+    // covers a shorter one, never the other way around.
+    struct Visit {
+        U32 ip;
+        unsigned used,covered,pointers,settled,flags,overlap;
+        bool operator==(const Visit &) const = default;
+    };
+    struct Check { Visit visit; unsigned left; };
+    std::array<Check,12> checked;
+    unsigned visits=0;
+    const auto redundant=[&](U32 ip,const Preparation &f,unsigned left) {
+        const unsigned flags=unsigned(f.stack_read) | unsigned(f.stack_address)<<1 |
+            unsigned(f.hidden_writes)<<2 | unsigned(f.spill_blocked)<<3;
+        const Visit here{ip,f.used,f.covered,f.changed_pointers&pointers,f.settled_gpr,flags,f.first_overlap};
+        for (unsigned i=0;i<visits;++i) {
+            auto &prior=checked[i];
+            if (prior.visit!=here) continue;
+            if (prior.left>=left) return true;
+            prior.left=left;
+            return false;
+        }
+        if (visits<checked.size()) checked[visits++]={here,left};
+        return false;
+    };
     unsigned work=follow_branches ? branch_preparation_budget : preparation_budget;
     const auto scan=[&](auto &self,Iter pos,unsigned left,Preparation flow) -> bool {
         // Once the usual lookback ends, follow only still-unproved
@@ -2297,6 +2324,11 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             --budget;
             const auto &[after,current]=*pos;
             if (current.non_branch_entry || current.remote_label) return true;
+            // Never resolve a pending store, partial write or scalar
+            // producer by following a back edge to the same question.
+            if (follow_branches && (current.incoming || current.ins.meta.category==ZYDIS_CATEGORY_COND_BR) &&
+                !(flow.stack_needed|flow.vectors_needed|flow.partial_gpr|flow.sources.pending) &&
+                !flow.stack_write && redundant(after,flow,left)) return false;
             if (current.incoming) {
                 unsigned n=0;
                 for (auto e=edges_into(after);e!=edges.end() && e->to==after;++e) {
@@ -3337,12 +3369,16 @@ static unsigned physical_width(const FunctionCode::KnownCall &site,unsigned inde
     return 32;
 }
 
+static std::string call_number(std::uint64_t value) {
+    return value<1000 ? std::to_string(value) : "0x"+hex_rva(value);
+}
+
 static std::string call_literal(const FunctionCode::KnownCall &site,unsigned index,bool show_frame_addresses=false) {
     if (!site.literals || !(site.literals->mask&(1u<<index))) return {};
     const auto value=site.literals->values[index];
     if (site.literals->stack_addresses&(1u<<index))
         return show_frame_addresses ? "rsp+"+std::to_string(value) : std::string{};
-    return value<1000 ? std::to_string(value) : "0x"+hex_rva(value);
+    return call_number(value);
 }
 
 static unsigned focused_preserved(const Image &image,U32 ip,const FunctionOp &op,unsigned live,unsigned &probes) {
@@ -3460,20 +3496,28 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // the physical write without inferring the function from itself.
     if (at->second.destination && (*at->second.direct!=code.ops.begin()->first ||
         at->second.destination!=&code.ops.begin()->second)) return {};
-    const bool local_frame=at->second.destination || !code.partial.empty();
+    // Padding on a different exit leaves the function partial. It
+    // does not add an entry between the last physical write and this
+    // CALL. Keep these facts local to the selected row. A recursive
+    // edge cannot independently establish its own argument layout.
+    const bool recursive=at->second.destination!=nullptr;
     if (!code.local_branches_known() &&
         !padded_call_extent(image,code,code.ops.begin()->first)) return {};
-    unsigned wanted=15,wide=0;
+    unsigned wanted=15,wide=0,observed=0;
     bool stack=true;
     if (const auto found=code.known_calls.find(call);found!=code.known_calls.end()) {
         const auto &site=found->second;
         if (!site.observed) return {};
         wide=site.inputs&site.wide&~site.vectors;
-        if (site.literals) wide&=~site.literals->mask;
+        if (site.incomplete && !recursive) observed=site.inputs&~site.vectors&15u;
+        if (site.literals) {
+            wide&=~site.literals->mask;
+            observed&=~site.literals->mask;
+        }
         wanted=site.incomplete ? wanted&~(site.inputs|site.prepared|site.vectors) : 0;
         stack=site.incomplete && !site.stack[0];
     }
-    if (!wide && !wanted && !stack) return {};
+    if (!wide && !wanted && !observed && !stack) return {};
     const auto separate=[](const BodyRow &r) {
         return r.op && !r.op->names && !r.has_action() && r.count==1 && r.compact_count==1 &&
             (r.kind==BodyRowKind::Statement || r.kind==BodyRowKind::ShortAssembly ||
@@ -3481,12 +3525,12 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     };
     CallWrites writes;
     writes.addresses=wide|wanted;
-    writes.local_frame=local_frame;
+    writes.verified_local=!code.partial.empty();
     // Stacked stores can have been compacted into text, or a group of
     // writes. Their instruction addresses survive in the decoded code.
-    if (stack && !local_frame) writes.slots=(1u<<writes.stack.size())-1;
+    if (stack && !recursive) writes.slots=(1u<<writes.stack.size())-1;
     for (auto r:earlier) {
-        if (local_frame || !wanted) break;
+        if (recursive || !wanted) break;
         if (!separate(*r) || !r->op->ins.operand_count_visible) continue;
         const auto &dst=r->op->ops[0];
         if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
@@ -3494,7 +3538,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
             if (id>=0 && id<4) writes.vectors|=wanted&(1u<<id);
         }
     }
-    const auto literals=nearby_call_literals(image,code,at,slots(image),local_frame ? 0 : wanted,&writes);
+    const auto literals=nearby_call_literals(image,code,at,slots(image),recursive ? 0 : wanted|observed,&writes);
     // A verified input can use its address in the call itself. A spare
     // register is only an observed prior write, never a new argument.
     focus.site=call;
@@ -3505,7 +3549,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         focus.assigned[i]=writes.assigned[i];
         focus.addresses|=1u<<i;
     }
-    if ((wide&~focus.addresses) && !local_frame) {
+    if ((wide&~focus.addresses) && !recursive && code.partial.empty()) {
         if (const auto *frames=focused_frames(image,code,body,call)) {
             for (unsigned i=0;i<frames->offsets.size();++i) {
                 const auto value=frames->offsets[i];
@@ -3532,12 +3576,26 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         out+=out.empty() ? " [prior " : ",";
         out+=key+"="+value+"@+0x"+hex_rva(pc);
     };
-    const auto number=[](std::uint64_t n) {return n<1000 ? std::to_string(n) : "0x"+hex_rva(n);};
     for (unsigned i=0;i<writes.gpr.size();++i) {
         if (writes.frame[i] && (wanted&(1u<<i)) && writes.assigned[i] && writes.assigned[i]<row_start)
             add(writes.assigned[i],ZydisRegisterGetString(slots(image)[i]),"rsp+"+std::to_string(writes.frame[i]));
-        if (literals.mask&(1u<<i)) if (const auto *op=prior(writes.gpr[i]))
-            add(writes.gpr[i],ZydisRegisterGetString(op->ops[0].reg.value),number(literals.values[i]));
+        const auto bit=1u<<i;
+        if (literals.mask&bit) {
+            if (observed&bit) {
+                // The partial row already has this location. Decorate
+                // it once without claiming a complete signature. Keep
+                // any assignment contained in the row in place.
+                if (writes.gpr[i]<row_start) {
+                    const auto &op=code.ops.find(writes.gpr[i])->second;
+                    if (!op.names) {
+                        focus.present|=bit;
+                        focus.constants[i]=literals.values[i];
+                        if (op.ops[0].size==32) focus.dwords|=bit;
+                    }
+                }
+            } else if (const auto *op=prior(writes.gpr[i]))
+                add(writes.gpr[i],ZydisRegisterGetString(op->ops[0].reg.value),call_number(literals.values[i]));
+        }
         const auto pc=writes.xmm[i];
         if (unused&(1u<<i)) continue;
         const auto *op=prior(pc);
@@ -3561,8 +3619,8 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         const auto *v=store->second.ops;
         const auto bits=v[0].size;
         const auto value=v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?
-            std::optional{PreparedArguments::number(v[1].imm.value.u,bits).value} : stored_register(image,code,store);
-        if (value) add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",number(*value));
+            std::optional{PreparedArguments::number(v[1].imm.value.u,bits).value} : stored_register(image,code,store,writes.verified_local);
+        if (value) add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",call_number(*value));
     }
     if (!out.empty()) out+="]";
     return out;
@@ -3813,7 +3871,9 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         (known->second.observed ? !compact || !show_inferred_inputs : !known->second.count))
         known=code.known_calls.end();
     const auto *observed=known!=code.known_calls.end() && known->second.observed ? &known->second : nullptr;
-    const unsigned frame=observed && focus && focus->site==ip ? focus->addresses : 0;
+    const bool selected=observed && focus && focus->site==ip;
+    const unsigned frame=selected ? focus->addresses : 0;
+    const unsigned constants=selected && observed->incomplete ? focus->present : 0;
     const auto frame_text=[&](unsigned index) {
         if (focus->saved_frames&(1u<<index)) focus->saved=true;
         return "rsp+"+std::to_string(focus->frame[index]);
@@ -3827,7 +3887,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         // A partial register list adds detail only when it conveys a
         // value, a distinct width, or a proved caller-side definition.
         evidenced_inputs=(observed->literals ? observed->literals->mask : 0u)|observed->prepared;
-        evidenced_inputs|=frame;
+        evidenced_inputs|=frame|constants;
         if (observed->stack[0]) evidenced_inputs|=observed->inputs;
         if (!row.repeated_call) evidenced_inputs|=observed->bytes|observed->words;
         if (!expression) evidenced_inputs|=observed->entry_read32;
@@ -4066,6 +4126,12 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (frame&(1u<<i)) {
                 if (site.incomplete) joined+=std::string(ZydisRegisterGetString(slots(image)[i]))+"=";
                 joined+=frame_text(i);
+                continue;
+            }
+            if (constants&(1u<<i)) {
+                const unsigned width=focus->dwords&(1u<<i) ? 32 : 64;
+                joined+=ZydisRegisterGetString(physical_register(slots(image)[i],width));
+                joined+="="+call_number(focus->constants[i]);
                 continue;
             }
             const auto literal=call_literal(site,i,show_frame_addresses);

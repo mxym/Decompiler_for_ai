@@ -618,6 +618,19 @@ def check_scalar_trials(exe, path):
     longer = views(leaf + tail, [fifth + regs] * 2 + [fifth + sixth + regs])
     assert all("sub_1000(" not in x for x in longer), longer
 
+    # Equivalent predecessor states in a row of diamonds must not
+    # repeatedly spend the entire scan. Two arms that differ in a
+    # competing stack store or a pending source are still distinct.
+    diamond = "85db 7401 90 "
+    joined = views(leaf + "c3", [diamond * 5 + fifth + regs])[0]
+    assert "sub_1000(" in joined and "mem32[rsp+32]=7" in joined, joined
+    extra = "85db 7408 " + sixth
+    conflict = views(leaf + "c3", [extra + diamond * 2 + fifth + regs])[0]
+    assert "sub_1000(" not in conflict, conflict
+    split = "85db 7407 b807000000 eb05 b809000000 "
+    row = views(leaf + "c3", [split + diamond + "89442420 " + regs])[0]
+    assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=eax)" in row, row
+
     # A store hoisted past the usual lookback counts. An overlapping
     # replacement between the setter and call cancels the older value.
     hoisted = fifth + "90 " * 19
@@ -1703,6 +1716,52 @@ def check_focused_literals(exe, path):
         for later in ("f30f100b", "f30f110b", "0f58c1", "c5fc77 0f28c1", "ff d3"):
             assert "[prior " not in selected(later, zero)
         assert "[prior " not in selected(prefix=zero, body="8b01 894104 c3")
+
+
+def check_padded_writes(exe, path):
+    def selected(prep, gap="90", neighbor="53 5b c3", arm="ff15 80000000 90", body="ff25 50000000"):
+        target = bytes.fromhex(body)
+        entry = 0x1010
+        code = bytearray.fromhex("4883ec38 85ff 7500 " + prep + " 8b09")
+        pc = entry + len(code)
+        code += direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")
+        code[7] = len(code) - 8
+        code += bytes.fromhex(arm)
+        data, (_, caller, after) = program([target, code, bytes.fromhex(neighbor)])
+        assert caller == entry
+        end = caller + len(code)
+        data[0x200+end-0x1000:0x200+after-0x1000] = bytes.fromhex(gap) * (after-end)
+        struct.pack_into("<I", data, 0x98 + 16, caller)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        front, row, again = run(exe, path, ["explain entry", ask, "explain entry"])
+        assert front == again and "[prior " not in text(front)
+        assert "partial" in front["scope"], front
+        assert text(run(exe, path, [ask])[0]) == text(row)
+        return text(row)
+
+    fifth = "c7442420 07000000"
+    for setup, fact in (("31d2", "edx=0"), ("41b817000000", "r8d=23"),
+                        (fifth, "mem32[rsp+32]=7"), ("31c0 89442420", "mem32[rsp+32]=0")):
+        row = selected(setup)
+        assert f"[prior {fact}@" in row and "sub_1000(" not in row, row
+    for setup in ("85db 7408 " + fifth, "85db 7402 31d2", fifth + " c644242101",
+                  "31d2 b201", "31c0 f7e3 89442420", fifth + " 4883c408", fifth + " ffd3"):
+        row = selected(setup)
+        assert "[prior " not in row, (setup, row)
+    for option in (dict(gap="cc"), dict(neighbor="eb f0"), dict(arm="ffe0")):
+        assert "[prior " not in selected(fifth, **option), option
+
+    # The target consumes a register but a different exit is open.
+    # Keep the actual write width in the local physical snapshot once.
+    partial = "8b01 03c2 4401c0 85c9 7402 0f0b c3"
+    for prep, fact in (("ba01010000", "edx=257"), ("4831d2", "rdx=0")):
+        row = selected(prep, body=partial)
+        assert row.count(fact) == 1 and "[prior " not in row and "sub_1000(" not in row, row
+    for prep in ("85db 7405 ba01010000", "ba01010000 b207", "ba01010000 0f44d3",
+                 "ba01010000 ffd3", "ba01010000 f7e3"):
+        row = selected(prep, body=partial)
+        assert "edx=257" not in row, (prep, row)
 
 
 def check_window_literals(exe, path):
@@ -3653,6 +3712,7 @@ if __name__ == "__main__":
         check_repeated_call_window(exe, root / "repeated.dll")
         check_window_literals(exe, root / "window-literals.dll")
         check_focused_literals(exe, root / "focused-literals.dll")
+        check_padded_writes(exe, root / "padded-writes.dll")
         check_stack_probe(exe, root / "stack-probe.dll")
         check_joined_inputs(exe, root / "joins.dll")
         check_long_joins(exe, root / "long-joins.dll")
