@@ -1250,6 +1250,43 @@ def check_joined_kills(exe, path):
     assert "sub_1000(9)" in out, out
 
 
+def check_long_joins(exe, path):
+    # Neither the first 40 states nor the short retry reaches the
+    # return. A late read can add a position or invalidate the prefix.
+    step = bytes.fromhex("85 c9 74 01 90 90 90 90 90")
+
+    def inspect(head, count, tail):
+        leaf = bytes.fromhex(head) + step*count + bytes.fromhex(tail)
+        entry = 0x1000 + (len(leaf)+15)//16*16
+        return pe_call(exe, path, [leaf], "b9 07000000", slots=(0x1000, entry))
+
+    for count in (190, 241):
+        for tail, expected in (("89 c8 c3", "sub_1000(7)"), ("8b 02 c3", "sub_1000(7,rdx)"),
+                               ("8b 44 24 28 c3", None), ("0f", None)):
+            out = inspect("85 c9", count, tail)
+            assert (expected in out if expected else "sub_1000(" not in out), (count, tail, out)
+    assert "sub_1000(" not in inspect("85 c9", 272, "8b 44 24 28 c3")
+
+    # One arm forwards R8D and the other supplies zero. A later use,
+    # unlike a full overwrite, must retain R8D in either branch order.
+    for branch in ("74 04 31 d2 eb 03 44 89 c2", "74 05 44 89 c2 eb 02 31 d2"):
+        for tail, expected in (("89 d0 c3", "sub_1000(7,edx,r8d)"),
+                               ("31 d2 89 d0 c3", "sub_1000(7,edx)")):
+            out = inspect("85 c9 85 d2 " + branch, 84, tail)
+            assert expected in out, (branch, tail, out)
+
+    # A return on one path and an indirect tail on another can still
+    # support a caller check. An extra supplied argument or a live
+    # suffix without any local preparation must keep the call open.
+    for delay in (0, 550, 1300):
+        leaf = bytes.fromhex("48 85 c9 75 03 31 c0 c3") + b"\x90"*delay + bytes.fromhex("ff 21")
+        entry = 0x1000 + (len(leaf)+15)//16*16
+        for setup, valid in (("ff d0 48 89 d9", True), ("ff d0 48 89 d9 48 89 f2", False),
+                             ("48 89 d9", False)):
+            out = pe_call(exe, path, [leaf], setup, slots=(0x1000, entry))
+            assert ("sub_1000(rbx)" in out) == valid, (delay, setup, out)
+
+
 def check_joined_inputs(exe, path):
     # A returning call kills the spare slots on both arms. An input
     # prepared by only one arm is insufficient, as is any path with
@@ -2049,10 +2086,16 @@ def check_bounded_target(exe, path):
     mixed = dict(killed=kill_integer+kill_other_xmm, extra="66 0f ef c9")
     complete = view(narrow_exit, vector_exit, **mixed)
     assert "sub_1000(9,f64(0))" in complete, complete
+    # The old cutoff at 960 visits hid the second argument. The longer
+    # retry now reaches the scalar conversion and its return. Keep a
+    # separate case beyond even the expanded visit allowance.
+    delayed = view(narrow_exit, vector_exit, padding=1200, **mixed)
+    assert "sub_1000(9,f64(0))" in delayed, delayed
     variable = view(narrow_exit, vector_exit, killed=kill_integer+kill_other_xmm, extra="f2 0f 10 0b")
     assert "sub_1000(9,xmm1.f64)" in variable, variable
     for negative in (view(narrow_exit, stack_exit, extra=sixth_setup),
-                     view(narrow_exit, vector_exit, padding=1200, **mixed),
+                     view(narrow_exit, vector_exit, padding=3900, **mixed),
+                     view(narrow_exit, vector_exit[:-1] + stack_exit, padding=1200, **mixed),
                      view(narrow_exit, vector_exit[:-1]+bytes.fromhex("f3 0f 2c c1 c3"), **mixed),
                      view(narrow_exit, vector_exit[:-1]+stack_exit, **mixed),
                      view(stack_exit, late_exit, extra=sixth_setup),
@@ -2687,6 +2730,7 @@ if __name__ == "__main__":
         check_focused_literals(exe, root / "focused-literals.dll")
         check_stack_probe(exe, root / "stack-probe.dll")
         check_joined_inputs(exe, root / "joins.dll")
+        check_long_joins(exe, root / "long-joins.dll")
         check_joined_kills(exe, root / "joined-kills.dll")
         check_result_origins(exe, root / "result-origins.dll")
         check_leaf_copies(exe, root / "leaf-copies.dll")

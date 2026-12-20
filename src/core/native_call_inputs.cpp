@@ -822,7 +822,7 @@ bool preserving_stack_helper(const Image &image,U32 target,std::size_t bound=96)
 
 struct Probe {
     static constexpr unsigned win[]={1,2,8,9},sysv[]={7,6,2,1,8,9};
-    static constexpr unsigned limit=2048;
+    static constexpr unsigned limit=2048,retry_limit=2*limit;
     static constexpr int no_stack=INT32_MIN;
     static constexpr unsigned stack_limit=1<<20;
 
@@ -960,20 +960,32 @@ struct Probe {
     std::array<State,40> paths{};
     // Only a refinement needs the larger worklist. Keep its storage
     // off the recursive stack and retain a local instruction limit.
-    static constexpr unsigned refined_paths=128;
+    static constexpr unsigned refined_paths=128,refined_steps=960;
+    static constexpr unsigned max_paths=255;
+    unsigned path_limit=refined_paths;
     std::vector<State> extra_paths;
     std::map<U32,SwitchTable> dispatches;
     unsigned queued=0,next_path=0;
-    std::array<std::uint64_t,limit/64> starts{},covered{};
+    std::array<std::uint64_t,retry_limit/64> starts{},covered{};
     // Each join sees only states at its instruction, in queue order.
     // scheduled guards the sparse heads, so small probes need not clear
     // a table spanning the whole decode window.
     static constexpr unsigned char no_path=0xff;
-    static_assert(refined_paths<=no_path);
-    std::array<std::uint64_t,limit/64> scheduled{};
-    std::array<unsigned char,limit> first_path;
-    std::array<unsigned char,refined_paths> following;
-    std::array<int,limit> stack_at;
+    static_assert(max_paths<=no_path);
+    std::array<std::uint64_t,retry_limit/64> scheduled{};
+    std::array<unsigned char,max_paths> following;
+    // Only the outermost retry can cross the ordinary byte window.
+    // Keep the additional, sparsely initialized positions off the
+    // recursive stack. The bitmaps above guard both halves together.
+    struct Positions {
+        std::array<unsigned char,limit> first;
+        std::array<int,limit> stack;
+    };
+    Positions positions;
+    std::unique_ptr<Positions> more_positions;
+    unsigned char &first_path(unsigned off) {
+        return off<limit ? positions.first[off] : more_positions->first[off-limit];
+    }
 
     Probe(const Image &im,std::span<const std::uint8_t> data,U32 target,unsigned length,Budget &work,
           unsigned level,const EncodedInputs *prototype,bool inferred_leaf,bool lifetime_alias,bool has_handler) :
@@ -981,9 +993,10 @@ struct Probe {
         bytes(data),base(target),extent(length),budget(work),depth(level),
         extended(!unix_abi && prototype && prototype->extended_win64() ? prototype : nullptr),
         layout(extended ? nullptr : prototype),leaf_only(inferred_leaf),shared_lifetime(lifetime_alias),possible_handler(has_handler) {
+        if (bytes.size()>limit) more_positions=std::make_unique_for_overwrite<Positions>();
         auto &entry=paths[queued++];
         scheduled[0]=1;
-        first_path[0]=0;
+        first_path(0)=0;
         following[0]=no_path;
         for (auto reg:slots) initial_args|=1u<<reg;
         if (depth && !unix_abi) untouched=initial_args|(3u<<10);
@@ -1199,7 +1212,7 @@ struct Probe {
         if (s.off>=bytes.size()) return false;
         auto &word=scheduled[s.off/64];
         const auto bit=std::uint64_t{1}<<(s.off%64);
-        auto *link=&first_path[s.off];
+        auto *link=&first_path(s.off);
         if (word&bit) {
             if (path(*link).stack[4]!=s.stack[4]) return false;
             do {
@@ -1208,8 +1221,8 @@ struct Probe {
             } while (*link!=no_path);
         }
         if (queued<paths.size()) paths[queued++]=s;
-        else if (refine && queued<refined_paths) {
-            if (extra_paths.empty()) extra_paths.reserve(refined_paths-paths.size());
+        else if (refine && queued<path_limit) {
+            if (extra_paths.empty()) extra_paths.reserve(path_limit-paths.size());
             extra_paths.push_back(s);
             ++queued;
         } else {
@@ -1258,7 +1271,8 @@ struct Probe {
     bool mark(unsigned off,unsigned size,int stack) {
         const auto index=off/64,shift=off%64;
         const auto bit=std::uint64_t{1}<<shift;
-        if (starts[index]&bit) return stack_at[off]==stack;
+        auto &prior=off<limit ? positions.stack[off] : more_positions->stack[off-limit];
+        if (starts[index]&bit) return prior==stack;
         const auto mask=(std::uint64_t{1}<<size)-1;
         if (covered[index]&(mask<<shift)) return false;
         if (shift+size>64) {
@@ -1267,7 +1281,7 @@ struct Probe {
         }
         starts[index]|=bit;
         covered[index]|=mask<<shift;
-        stack_at[off]=stack;
+        prior=stack;
         return true;
     }
 
@@ -2529,7 +2543,7 @@ struct Probe {
             // state. The queued path starts without local zero-bit facts,
             // so it already covers this continuation conservatively.
             if (!unix_abi && s.off!=origin && (scheduled[s.off/64]&(std::uint64_t{1}<<(s.off%64)))) {
-                for (auto i=first_path[s.off];i!=no_path;i=following[i])
+                for (auto i=first_path(s.off);i!=no_path;i=following[i])
                     if (merge(i,s)) return true;
             }
             // On a missed top-level proof the retry can still finish
@@ -3201,7 +3215,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
         auto retry=std::make_unique<Probe>(image,bytes.first(n),target,extent,local,depth,
                                           nullptr,false,false,possible_handler);
         retry->refine=true;
-        retry->remaining=960;
+        retry->remaining=Probe::refined_steps;
         const auto more=retry->run();
         if (more.inputs.resolved && !more.inputs.bounded_body && !retry->uncertain_flow &&
             !retry->input_conflict && !retry->unknown_jump && !local.cycles &&
@@ -3242,7 +3256,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
                 layout ? &*layout : nullptr,false,shared,true);
             retry->cleanups=&paths;
             retry->refine=true;
-            retry->remaining=960;
+            retry->remaining=Probe::refined_steps;
             const auto more=retry->run();
             if (retry->cleanup_unwinds && !retry->uncertain_flow && !retry->input_conflict &&
                 !retry->unknown_jump && !retry->open_tail && !retry->inconsistent_decode &&
@@ -3268,11 +3282,19 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
     // the outer function reached its own epilogue. Only a retry with
     // a proven layout can replace the original observations.
     const bool helper_cutoff=!budget.instructions && probe.remaining;
-    const bool retry_prefix=probe.exhausted && result.inputs.count &&
-        (probe.normal_exit || helper_cutoff) && !probe.rejected_flow &&
+    const bool observed=probe.exhausted && result.inputs.count && !probe.rejected_flow &&
         !probe.indirect_return_storage && !inferred_leaf &&
         std::all_of(result.inputs.bits.begin(),result.inputs.bits.begin()+result.inputs.count,
                     [](unsigned width){return width!=0;});
+    // Reaching the first return can take many visits to the same code
+    // with different live inputs. Only enlarge the existing retry for an
+    // unresolved, contiguous prefix in one verified runtime function.
+    const bool replay=observed && !depth && !layout && !shared && !image.sysv_abi() &&
+        piece && piece->entry_end==piece->end && !probe.unknown_jump &&
+        !result.inputs.resolved && !result.inputs.caller_trial &&
+        extent<=Probe::retry_limit && bytes.size()>=extent &&
+        image.readonly_section(target,extent,true) && (n==extent || image.contiguous_code(target,extent));
+    const bool retry_prefix=observed && (probe.normal_exit || helper_cutoff || replay);
     const bool verify_outgoing=(probe.merged_outgoing&probe.consumed_outgoing)!=0;
     const bool missed=!result.inputs.resolved &&
         (probe.can_refine || (layout && probe.exhausted) || retry_prefix || forwarded_gap || verify_outgoing);
@@ -3289,12 +3311,33 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
             if (!extra.count) return result;
             extra.inherited=extra.count;
         }
-        auto extended=std::make_unique<Probe>(image,bytes.first(n),target,extent,extra,0,
+        auto extended=std::make_unique<Probe>(image,bytes.first(replay ? extent : n),target,extent,extra,0,
                                               layout ? &*layout : nullptr,inferred_leaf,shared,possible_handler);
         extended->refine=true;
-        extended->remaining=960;
+        // Keep the same shared allowance for nested calls. Further visits
+        // can only reuse known helpers or leave the transfer open.
+        extended->remaining=Probe::refined_steps;
+        if (replay) {
+            extended->path_limit=Probe::max_paths;
+            extended->remaining*=4;
+        }
         if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
         const auto more=extended->run();
+        if (replay) {
+            // An unvisited exit might consume a wider value, an incoming
+            // stack slot or a hidden return pointer. A second cutoff is
+            // not evidence for the short answer.
+            // A known tail transfer with an opaque destination is not a
+            // closed signature. A matching prefix may still be passed to
+            // the caller for its independent preparation check below.
+            const bool trial=more.inputs.caller_trial && !more.inputs.resolved &&
+                more.inputs.bits==result.inputs.bits && more.inputs.count==result.inputs.count;
+            if (extended->uncertain_flow || extended->input_conflict || extended->inconsistent_decode ||
+                (extended->unknown_jump && !trial) || extra.cycles || !extended->normal_exit ||
+                more.inputs.bounded_body || more.inputs.count<result.inputs.count) return result;
+            for (unsigned i=0;i<result.inputs.count;++i)
+                if ((more.inputs.vectors&(1u<<i)) || more.inputs.bits[i]<result.inputs.bits[i]) return result;
+        }
         if (finish_prefix) {
             if (extended->inconsistent_decode) return {};
             // A later read can widen an observed input. Never replace an
