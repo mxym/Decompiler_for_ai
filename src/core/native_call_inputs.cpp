@@ -671,6 +671,9 @@ struct InputProbe {
     // The import still has an int second argument. A locally defined
     // low byte supplies the entire value used by the byte operation.
     bool byte_character=false;
+    // A local overwrite rules out this input register. Unlike a closed
+    // summary it says nothing about later aliases of incoming pointers.
+    unsigned overwritten=0;
 };
 
 // A verified import is a fact about this image, independent of which
@@ -1073,7 +1076,8 @@ struct Probe {
             Operand ops[ZYDIS_MAX_OPERAND_COUNT];
             if (!intel_decoder().read_data_selected(bytes.subspan(off),ins,ops)) break;
             off+=ins.length;
-            if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
+            if (ins.mnemonic==ZYDIS_MNEMONIC_RET && !ins.operand_count_visible &&
+                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_width==64) {
                 // A selected value in a nonvolatile register still
                 // needs a proven overwrite (e.g. the saved value).
                 if (watch && (watch&nonvolatile)) break;
@@ -1084,7 +1088,7 @@ struct Probe {
             if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
             const auto category=ins.meta.category;
             if (category==ZYDIS_CATEGORY_COND_BR || category==ZYDIS_CATEGORY_UNCOND_BR) {
-                if (!visible_data(ins) || ins.operand_count_visible!=1 ||
+                if (!visible_data(ins) || ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN || ins.operand_count_visible!=1 ||
                     ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[0].imm.is_relative) break;
                 const auto dest=std::int64_t(off)+ops[0].imm.value.s;
                 if (dest<off || static_cast<std::uint64_t>(dest)>=bytes.size()) break;
@@ -1101,8 +1105,10 @@ struct Probe {
                 category==ZYDIS_CATEGORY_INTERRUPT || category==ZYDIS_CATEGORY_SYSCALL ||
                 category==ZYDIS_CATEGORY_SYSTEM) break;
             const bool clear=zero(ins,ops);
-            if (!ins.operand_count_visible ||
-                (!visible_data(ins) && ins.mnemonic!=ZYDIS_MNEMONIC_POP)) break;
+            // PUSH reads its source and RSP. The selected decoder also
+            // supplies the implicit stack operands for both operations.
+            if (!ins.operand_count_visible || (!visible_data(ins) &&
+                ins.mnemonic!=ZYDIS_MNEMONIC_POP && ins.mnemonic!=ZYDIS_MNEMONIC_PUSH)) break;
             unsigned written=0;
             for (unsigned i=0;i<ins.operand_count;++i) {
                 const auto &v=ops[i];
@@ -1699,40 +1705,35 @@ struct Probe {
         return true;
     }
 
-    bool comparison_follows(unsigned off,int id,unsigned live) const {
-        if (off>=bytes.size()) return false;
-        Ins ins;
-        Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(bytes.subspan(off),ins,ops) ||
-            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
-        if (ins.mnemonic!=ZYDIS_MNEMONIC_CMP && ins.mnemonic!=ZYDIS_MNEMONIC_TEST) return false;
-        for (unsigned i=0;i<ins.operand_count_visible;++i) {
-            const auto &v=ops[i];
-            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(v.reg.value)==id &&
-                !(live&register_bytes(v.reg.value,v.size))) return true;
-        }
-        return false;
-    }
+    enum class UpperUse { Live, Dead, ReturnOnly, Unknown };
 
-    enum class UpperUse { Live, Dead, ReturnOnly };
-
-    // The low byte determines parity, while ZF and SF can depend on
-    // every surviving upper lane of a logical result. Plain copies and
-    // stores may separate that result from the flag replacement.
-    bool replaces_logical_flags(unsigned off) const {
-        constexpr auto affected=ZYDIS_CPUFLAG_ZF|ZYDIS_CPUFLAG_SF;
+    // Stale bytes above bit 7 cannot affect parity or auxiliary carry.
+    // ADD and SUB can also expose them through overflow and carry. Only
+    // definite flag writes count: INC preserves CF, a shift can be zero.
+    bool replaces_result_flags(unsigned off,bool arithmetic=false) const {
+        unsigned affected=ZYDIS_CPUFLAG_ZF|ZYDIS_CPUFLAG_SF;
+        if (arithmetic) affected|=ZYDIS_CPUFLAG_OF|ZYDIS_CPUFLAG_CF;
         for (unsigned n=0;n<6 && off<bytes.size();++n) {
             Ins ins;
             Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
             if (!intel_decoder().read(bytes.subspan(off),ins,ops) ||
                 ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) break;
-            if (const auto *f=ins.cpu_flags) {
-                if (f->tested&affected) return false;
-                if (((f->modified|f->set_0|f->set_1)&affected)==affected) return true;
+            const auto *f=ins.cpu_flags;
+            if (f && (f->tested&affected)) return false;
+            switch (ins.mnemonic) {
+            case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_NEG:
+            case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_CMP:
+            case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_XOR:
+            case ZYDIS_MNEMONIC_TEST:
+                if (!f) return false;
+                affected&=~(f->modified|f->set_0|f->set_1);
+                if (!affected) return true;
+                break;
+            case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_NOP:
+            case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD:
+                break;
+            default:return false;
             }
-            if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_LEA &&
-                ins.mnemonic!=ZYDIS_MNEMONIC_NOP && ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX &&
-                ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD) break;
             off+=ins.length;
         }
         return false;
@@ -1770,6 +1771,12 @@ struct Probe {
                 bit(from.reg.value)) {
                 // Either value can survive. Never clear the old destination.
                 if (regs&bit(from.reg.value)) regs|=dest;
+            } else if (m==ZYDIS_MNEMONIC_MOV && dest && to.size>=32 &&
+                       from.type==ZYDIS_OPERAND_TYPE_REGISTER && bit(from.reg.value)) {
+                // An ordinary copy can postpone the first actual use.
+                // A dword assignment also clears the high half.
+                const bool carries=(regs&bit(from.reg.value)) && (live&register_bytes(from.reg.value,from.size));
+                regs=(regs&~dest)|(carries ? dest : 0u);
             } else if (dest && from.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                        (m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR)) {
                 if ((regs&dest) && (live&register_bytes(to.reg.value,to.size))) flags|=affected;
@@ -1794,7 +1801,7 @@ struct Probe {
             }
             if (!regs && !flags) return UpperUse::Dead;
         }
-        return UpperUse::Live;
+        return UpperUse::Unknown;
     }
 
     bool update(State &s,const Ins &ins,const Operand *ops,ZeroBits &zeros) {
@@ -1981,19 +1988,17 @@ struct Probe {
                         if (dead_inputs(s.off,left,3,watch,live)&watch) continue;
                     }
                 }
-                // Logical immediates preserve byte positions. Carry and
-                // borrow can affect higher bytes but never lower ones.
-                // Retain the dependency through narrow comparisons, even
-                // across loop edges. The flags must be replaced at once.
+                // Carry and borrow can affect higher bytes but never lower
+                // ones. Check flag consumers independently of data uses.
                 if (!unix_abi && !i && reg>=0 && op.size>=32 && reg!=4 && s.values[reg].origin &&
-                    (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND ||
-                     m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR) &&
+                    (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
                     ins.operand_count_visible==2 && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                     const auto live=s.values[reg].bytes&register_bytes(op.reg.value,op.size);
-                    if (live && !(live&1) && comparison_follows(s.off,reg,live)) {
+                    if (live && !(live&1) && !(s.preserved&(1u<<reg)) &&
+                        replaces_result_flags(s.off,true)) {
                         residual=s.values[reg];
-                        residual.bytes=static_cast<unsigned char>(m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB ?
-                            (~0u<<std::countr_zero(live))&register_bytes(op.reg.value,op.size) : live);
+                        residual.bytes=static_cast<unsigned char>(
+                            (~0u<<std::countr_zero(live))&register_bytes(op.reg.value,op.size));
                         continue;
                     }
                 }
@@ -2008,7 +2013,7 @@ struct Probe {
                         const auto source=1u<<(s.values[reg].origin-1);
                         if (dst!=4 && op.size==32 && (nonvolatile&source) &&
                             (!residual.origin || residual.origin==s.values[reg].origin) &&
-                            replaces_logical_flags(s.off)) {
+                            replaces_result_flags(s.off)) {
                             residual={s.values[reg].origin,static_cast<unsigned char>(live|residual.bytes)};
                             continue;
                         }
@@ -2021,6 +2026,15 @@ struct Probe {
                             // an independently established caller setup.
                             frontier|=1u<<(s.values[reg].origin-1);
                             incomplete=true;
+                            continue;
+                        }
+                        // An immediate mask preserves byte positions. If
+                        // the short lookahead cannot decide the data use,
+                        // follow the stale lanes through the regular flow.
+                        if (use==UpperUse::Unknown && !i && dst!=4 && !(s.preserved&(1u<<reg)) &&
+                            ins.operand_count_visible==2 && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                            replaces_result_flags(s.off)) {
+                            residual={s.values[reg].origin,static_cast<unsigned char>(live)};
                             continue;
                         }
                     }
@@ -2314,7 +2328,7 @@ struct Probe {
             }
             // A nested helper can overwrite an input on every path
             // even when a different slot reaches an opaque operation.
-            defer(s,child.unused|unchanged_self);
+            defer(s,child.unused|child.overwritten|unchanged_self);
             if (!depth && !unix_abi && !layout) {
                 displaced|=homed_arguments(s);
                 for (auto reg:slots) {
@@ -2874,18 +2888,29 @@ struct Probe {
                 stored_inputs&returned_inputs&~(complete ? 0u : direct_stores) : 0u;
             const auto kept=untouched && !incomplete && normal_exit && !input_conflict &&
                 image.readonly_section(base,bytes.size(),true) ? untouched : 0u;
-            unsigned unused=0;
-            if (depth && !unix_abi && !layout && complete && normal_exit && !inputs.resolved &&
-                !unknown_jump && !return_storage && !indirect_return_storage && !high_reads) {
-                unused=initial_args&~(frontier|stored_inputs|returned_inputs|possible_returns);
-                for (auto reg:slots) if (reads[reg]) unused&=~(1u<<reg);
+            unsigned unused=0,overwritten=0;
+            if (depth && !unix_abi && !layout && !inputs.resolved) {
+                if (complete && normal_exit && !unknown_jump && !return_storage &&
+                    !indirect_return_storage && !high_reads)
+                    unused=initial_args&~(frontier|stored_inputs|returned_inputs|possible_returns);
+                // An open child can still kill a register on every path
+                // before the first read. Later opaque transfers cannot
+                // recover its old value. Reuse the bounded join proof,
+                // without closing the child's layout or its stack.
+                else if (!leaf_only && !possible_handler && !inconsistent_decode &&
+                         image.readonly_section(base,bytes.size(),true))
+                    overwritten=initial_args&killed_before_read(0)&~(stored_inputs|returned_inputs);
+                for (auto reg:slots) if (reads[reg]) {
+                    unused&=~(1u<<reg);
+                    overwritten&=~(1u<<reg);
+                }
             }
             const bool returning=depth && !unix_abi && complete && !unknown_jump && !open_tail &&
                 (normal_exit || direct_tail) && !return_storage && !indirect_return_storage &&
                 !high_reads && inputs.count && !inputs.bounded_body;
             return InputProbe{inputs,stored_inputs,returned_inputs,CallEnd::Returns,
                 frame_only && !incomplete && exit_seen,complete ? possible_returns : ~0u,separate,kept,unused,returning,
-                stack_bytes};
+                stack_bytes,false,overwritten};
         };
         while (next_path<queued) {
             if (walk(path(next_path++))) continue;

@@ -658,6 +658,33 @@ def check_stack_forwarding(exe, path):
 
 
 def check_helper_budget(exe, path):
+    # A helper with an open continuation overwrites R9 on both arms.
+    # A pre-save, address use, partial or conditional write must keep
+    # the fourth position open, even if the other arm always kills it.
+    for arm, valid in (("45 31 c9", True), ("44 8b 0a", True),
+                       ("41 b1 03", False), ("45 0f 45 c8", False),
+                       ("41 8b 01 45 31 c9", False), ("41 51 41 59 45 31 c9", False),
+                       ("45 89 ca 45 31 c9", False), ("eb fe", False)):
+        child = bytes.fromhex("53 85 c9 74 08 41 b9 03000000 eb")
+        code = bytes.fromhex(arm)
+        child += bytes([len(code)]) + code + bytes.fromhex("5b ff e0")
+        dest = 0x1000 + (len(child)+15)//16*16
+        wrapper = bytes.fromhex("48 83 ec 28 8b 01 03 02 44 01 c0")
+        wrapper += direct(0xe8, dest+len(wrapper), 0x1000) + bytes.fromhex("31 c0 48 83 c4 28 c3")
+        entry = dest + 32
+        caller = bytes.fromhex("48 83 ec 28") + direct(0xe8, entry+4, dest) + bytes.fromhex("48 83 c4 28 c3")
+        data, locations = program([child, wrapper, caller])
+        assert locations == [0x1000, dest, entry]
+        struct.pack_into("<I", data, 0x98+16, entry)
+        # A valid unwind row without a handler excludes an exceptional
+        # entry before either overwrite. A missing row proves nothing.
+        data[0x200+entry+16-0x1000:0x200+entry+24-0x1000] = bytes.fromhex("01 01 01 00 01 30 00 00")
+        struct.pack_into("<I", data, 0x98+240+8, entry+24-0x1000)
+        struct.pack_into("<I", data, 0x408, entry+16)
+        path.write_bytes(data)
+        view = text(run(exe, path, [f"explain {entry:x}"])[0])
+        assert (f"sub_{dest:x}(rcx,rdx,r8d)" in view) == valid, (arm, view)
+
     # Expensive descendants must not hide the wrapper's own return or
     # cause it to be inferred when a late use or truncation prevents it.
     helpers = [b"\x90" * 398 + bytes.fromhex("31 c0 c3")] * 4
@@ -867,6 +894,21 @@ def check_peer_setups(exe, path):
     scratch = bytes.fromhex("85 c0 48 89 c6")
     arg = bytes.fromhex("48 89 d9")
     save = bytes.fromhex("48 8b 54 24 50 49 89 d6")
+    # An explicit overwrite in a nested call cannot make a previously
+    # proven caller setup disappear. One arm of a join contains stale
+    # scratch work, but every arm must still enter before the full setup.
+    opaque = frame + bytes.fromhex("8b 01 31 d2 45 31 c0 45 31 c9") + reset + bytes.fromhex("31 c0") + end
+    older = bytes.fromhex("48 89 fa")
+    for fresh, extra, skip, valid in ((True, False, False, True), (False, False, False, False),
+                                      (True, True, False, False), (True, False, True, False)):
+        before = frame + older + bytes.fromhex("85 ff 75") + bytes([len(end) + (len(arg) if skip else 0)])
+        local_group = (older if extra else b"") + arg
+        peer = (frame + (reset if fresh else b"") + arg, end, 1)
+        queries = image(opaque, [(before + end + local_group, end, 1), peer])
+        first, _, again = run(exe, path, queries+queries[:1])
+        assert first == again, (first, again)
+        assert ("sub_1010(" in text(first)) == valid, (fresh, extra, skip, first)
+
     for gap, valid in ((scratch, True), (save, False),
                        (bytes.fromhex("85 c0 74 03 48 89 c6"), False)):
         queries = image(leaf, [(frame + branch + local + store, end, 1),
@@ -1351,6 +1393,22 @@ def check_partial_sources(exe, path):
         child += bytes((0x75, 256-len(child), 0xc3))
         view = pe_call(exe, path, [child, b"\xc3"] if len(child)<=16 else [child])
         assert ("sub_1000(rcx,rdx,r8d)" if extra else "sub_1000(rcx,rdx)") in view, view
+
+    # R8B is local. Updating a counter kills the mask flags before the
+    # loop test. A wide use of the result or a live arithmetic carry
+    # still observes R8D, even through a copy and a partial flag update.
+    for ops, extra in (("41 83 e0 e0 ff c0 41 80 f8 40", False),
+                       ("41 83 c8 07 45 89 c2 48 ff c0 41 80 fa 40", False),
+                       ("41 83 f0 07 45 89 c2 ff c0 45 85 d2", True),
+                       ("41 83 e0 e0 0f 94 c0 41 80 f8 40", True),
+                       ("41 83 c0 05 ff c0 0f 92 c0 41 80 f8 40", True),
+                       ("41 83 e8 05 ff c0 41 80 f8 40", False)):
+        child = bytes.fromhex("31 c0 8b 12 44 8a 01 " + ops)
+        child += bytes((0x75, 256+4-len(child)-2, 0xc3))
+        bodies = [child, b"\xc3"] if len(child)<=16 else [child]
+        view = pe_call(exe, path, bodies, "48 89 d9 48 89 f2")
+        expected = "sub_1000(rbx,rdx=rsi" + (",r8d)" if extra else ")")
+        assert expected in view, (ops, view)
 
 
 def check_spilled_results(exe, path):

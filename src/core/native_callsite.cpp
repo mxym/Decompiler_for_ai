@@ -2387,9 +2387,22 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         if ((!site.incomplete || partial_stack) && !fresh && (!input.encoded || input.corroborate)) {
             const bool follow_branches=image.sysv_abi() ?
                 code.partial.empty() && input.encoded && input.count<args.size() : !code.windowed && !code.fragment;
-            if (definitions.other_preparation(call,input,args,other_budget,tail,follow_branches,&site))
+            if (definitions.other_preparation(call,input,args,other_budget,tail,follow_branches,&site)) {
+                // An opaque helper can leave just the observed integer
+                // prefix. Proving that it overwrites the remaining slots
+                // must not discard a valid independent caller proof.
+                // Try that proof only after the ordinary check failed.
                 site.incomplete=true;
-            else site.stack=input.stack;
+                if (!open_caller && !unwind && !recursive && !image.sysv_abi() && !input.encoded &&
+                    input.resolved && input.corroborate && !input.required && !input.unresolved &&
+                    !input.bounded_body && !input.vectors && !input.stack[0] &&
+                    input.count && input.count<args.size()) {
+                    auto trial=input;
+                    trial.caller_trial=true;
+                    if (definitions.fresh_setup(call,trial,*op.direct,peer_checks,saved->second.peer_support,roots,false))
+                        site.incomplete=false;
+                }
+            } else site.stack=input.stack;
         }
         if (input.vectors && site.incomplete) continue;
         if (!site.inputs && (site.incomplete || setup)) continue;
