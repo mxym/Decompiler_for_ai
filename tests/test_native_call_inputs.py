@@ -1026,6 +1026,37 @@ def check_stack_probe(exe, path):
         assert (size["lines"][0]["rva"] == 0x1040) == (off == 0), (off, size)
 
 
+def check_joined_kills(exe, path):
+    # The branch after the join chooses two different ways to kill EDX.
+    # A partial/conditional overwrite, address, or implicit read on just
+    # one branch must keep the extra argument live.
+    def view(other):
+        first = bytes.fromhex("85 c9 75 03 31 c0 c3")
+        first += bytes.fromhex("85 c9 74 01 90") * 46
+        first += bytes.fromhex("f6 c1 01 74 02 31 d2 f6 c1 02")
+        arm = bytes.fromhex(other)
+        leaf = first + bytes([0x75, len(arm)+2]) + arm + bytes.fromhex("eb 02 31 d2")
+        leaf += bytes.fromhex("89 c8 c3")
+        entry = 0x1000 + (len(leaf)+15)//16*16
+        return pe_call(exe, path, [leaf], "b9 09000000", slots=(0x1000, entry))
+    for op in ("ba 04000000", "31 d2", "b2 01 01 d1", "0f 44 d1 01 d1", "8b 0a", "89 c8 f7 f1"):
+        out = view(op)
+        if op in ("ba 04000000", "31 d2"):
+            assert "sub_1000(9)" in out, out
+        else:
+            assert ("sub_1000(9,rdx)" if op == "8b 0a" else "sub_1000(9,edx)") in out, out
+
+    # Many joins differ in EDX on arrival. Both arms replace it before
+    # use. Replaying all those continuations used to exhaust the probe.
+    group = bytes.fromhex("89 ca f6 c1 01 74 02 31 d2 f6 c1 02")
+    group += bytes.fromhex("8d 41 08 8d 40 08 89 c0") * 2
+    group += bytes.fromhex("75 04 31 d2 eb 02 89 ca")
+    leaf = bytes.fromhex("85 c9 75 03 31 c0 c3") + group * 39 + bytes.fromhex("89 c8 c3")
+    entry = 0x1000 + (len(leaf)+15)//16*16
+    out = pe_call(exe, path, [leaf], "b9 09000000", slots=(0x1000, entry))
+    assert "sub_1000(9)" in out, out
+
+
 def check_joined_inputs(exe, path):
     # A returning call kills the spare slots on both arms. An input
     # prepared by only one arm is insufficient, as is any path with
@@ -2357,6 +2388,7 @@ if __name__ == "__main__":
         check_repeated_call_window(exe, root / "repeated.dll")
         check_stack_probe(exe, root / "stack-probe.dll")
         check_joined_inputs(exe, root / "joins.dll")
+        check_joined_kills(exe, root / "joined-kills.dll")
         check_result_origins(exe, root / "result-origins.dll")
         check_leaf_copies(exe, root / "leaf-copies.dll")
         check_partial_sources(exe, root / "partial-sources.dll")

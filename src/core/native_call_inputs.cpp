@@ -951,7 +951,14 @@ struct Probe {
     std::map<U32,SwitchTable> dispatches;
     unsigned queued=0,next_path=0;
     std::array<std::uint64_t,limit/64> starts{},covered{};
+    // Each join sees only states at its instruction, in queue order.
+    // scheduled guards the sparse heads, so small probes need not clear
+    // a table spanning the whole decode window.
+    static constexpr unsigned char no_path=0xff;
+    static_assert(refined_paths<=no_path);
     std::array<std::uint64_t,limit/64> scheduled{};
+    std::array<unsigned char,limit> first_path;
+    std::array<unsigned char,refined_paths> following;
     std::array<int,limit> stack_at;
 
     Probe(const Image &im,std::span<const std::uint8_t> data,U32 target,unsigned length,Budget &work,
@@ -961,6 +968,9 @@ struct Probe {
         extended(!unix_abi && prototype && prototype->extended_win64() ? prototype : nullptr),
         layout(extended ? nullptr : prototype),leaf_only(inferred_leaf),shared_lifetime(lifetime_alias),possible_handler(has_handler) {
         auto &entry=paths[queued++];
+        scheduled[0]=1;
+        first_path[0]=0;
+        following[0]=no_path;
         for (auto reg:slots) initial_args|=1u<<reg;
         if (depth && !unix_abi) untouched=initial_args|(3u<<10);
         nonvolatile=(1u<<3)|(1u<<5)|(0xfu<<12);
@@ -1028,20 +1038,26 @@ struct Probe {
         return i<paths.size() ? paths[i] : extra_paths[i-paths.size()];
     }
     // On a retry, two paths can differ only in a scratch value that the
-    // continuation immediately replaces. Prove that locally. Stop before
-    // any transfer, partial/conditional update or unknown implicit use.
+    // continuation replaces. Check both sides of a local conditional.
+    // Never infer a kill from a partial or conditional write.
     struct Kills {unsigned short key=0,mask=0;};
     std::array<Kills,32> kills{};
     unsigned killed_before_read(unsigned off) {
         auto &entry=kills[off%kills.size()];
         if (entry.key==off+1) return entry.mask;
         entry.key=static_cast<unsigned short>(off+1);
+        unsigned left=32;
+        entry.mask=static_cast<unsigned short>(dead_inputs(off,left,2));
+        return entry.mask;
+    }
+    unsigned dead_inputs(unsigned off,unsigned &left,unsigned forks) const {
         const auto bit=[](Reg reg) {
             const int i=gpr_number(reg);
             return i<0 ? 0u : 1u<<i;
         };
         unsigned read=1u<<4,dead=0;
-        for (unsigned n=0;n<12 && off<bytes.size();++n) {
+        while (left && off<bytes.size()) {
+            --left;
             Ins ins;
             Operand ops[ZYDIS_MAX_OPERAND_COUNT];
             if (!intel_decoder().read_data_selected(bytes.subspan(off),ins,ops)) break;
@@ -1052,28 +1068,41 @@ struct Probe {
                 break;
             }
             if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+            const auto category=ins.meta.category;
+            if (category==ZYDIS_CATEGORY_COND_BR || category==ZYDIS_CATEGORY_UNCOND_BR) {
+                if (!visible_data(ins) || ins.operand_count_visible!=1 ||
+                    ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[0].imm.is_relative) break;
+                const auto dest=std::int64_t(off)+ops[0].imm.value.s;
+                if (dest<off || static_cast<std::uint64_t>(dest)>=bytes.size()) break;
+                if (category==ZYDIS_CATEGORY_UNCOND_BR) {
+                    off=static_cast<unsigned>(dest);
+                    continue;
+                }
+                if (!forks || counter_branch(ins)) break;
+                const auto taken=dead_inputs(static_cast<unsigned>(dest),left,forks-1);
+                if (taken&~read) dead|=taken&~read&dead_inputs(off,left,forks-1);
+                break;
+            }
+            if (category==ZYDIS_CATEGORY_CALL || category==ZYDIS_CATEGORY_RET ||
+                category==ZYDIS_CATEGORY_INTERRUPT || category==ZYDIS_CATEGORY_SYSCALL ||
+                category==ZYDIS_CATEGORY_SYSTEM) break;
             const bool clear=zero(ins,ops);
-            if (!clear && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_LEA &&
-                ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX &&
-                ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD && ins.mnemonic!=ZYDIS_MNEMONIC_POP &&
-                ins.mnemonic!=ZYDIS_MNEMONIC_TEST && ins.mnemonic!=ZYDIS_MNEMONIC_CMP &&
-                ins.mnemonic!=ZYDIS_MNEMONIC_ADD && ins.mnemonic!=ZYDIS_MNEMONIC_SUB) break;
-            if (!ins.operand_count_visible || (ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
-                (ops[0].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))) break;
+            if (!ins.operand_count_visible ||
+                (!visible_data(ins) && ins.mnemonic!=ZYDIS_MNEMONIC_POP)) break;
+            unsigned written=0;
             for (unsigned i=0;i<ins.operand_count;++i) {
                 const auto &v=ops[i];
                 if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) read|=bit(v.mem.index)|bit(v.mem.base);
-                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && !clear &&
-                    (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) read|=bit(v.reg.value);
+                if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
+                const unsigned reg=bit(v.reg.value);
+                if (!clear && (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) read|=reg;
+                if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if (v.size<32 || (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) read|=reg;
+                else written|=reg;
             }
-            const auto &dst=ops[0];
-            if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER && (dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
-                if (dst.size<32 || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) break;
-                dead|=bit(dst.reg.value)&~read;
-            }
+            dead|=written&~read;
         }
-        entry.mask=static_cast<unsigned short>(dead);
-        return entry.mask;
+        return dead;
     }
     bool covered_state(const State &old,State incoming) {
         // Use one real incoming state. Combining the stores from two
@@ -1112,7 +1141,6 @@ struct Probe {
     }
     bool merge(unsigned i,const State &s) {
         auto &old=path(i);
-        if (old.off!=s.off) return false;
         // An exact retry state can keep a single path's width witness.
         // A path with *more* live nonvolatile bytes also checks every
         // possible conflicting use of a subset of those same bytes.
@@ -1137,11 +1165,15 @@ struct Probe {
     }
     bool schedule(const State &s) {
         if (s.off>=bytes.size()) return false;
-        for (unsigned i=0;i<queued;++i) {
-            const auto &old=path(i);
-            if (old.off!=s.off) continue;
-            if (old.stack[4]!=s.stack[4]) return false;
-            if (merge(i,s)) return true;
+        auto &word=scheduled[s.off/64];
+        const auto bit=std::uint64_t{1}<<(s.off%64);
+        auto *link=&first_path[s.off];
+        if (word&bit) {
+            if (path(*link).stack[4]!=s.stack[4]) return false;
+            do {
+                if (merge(*link,s)) return true;
+                link=&following[*link];
+            } while (*link!=no_path);
         }
         if (queued<paths.size()) paths[queued++]=s;
         else if (refine && queued<refined_paths) {
@@ -1153,7 +1185,9 @@ struct Probe {
             undecoded(s,true);
             return true;
         }
-        scheduled[s.off/64]|=std::uint64_t{1}<<(s.off%64);
+        *link=static_cast<unsigned char>(queued-1);
+        following[queued-1]=no_path;
+        word|=bit;
         return true;
     }
     // A verified local switch is neither a tail call nor an escape of
@@ -2440,7 +2474,7 @@ struct Probe {
             // state. The queued path starts without local zero-bit facts,
             // so it already covers this continuation conservatively.
             if (!unix_abi && s.off!=origin && (scheduled[s.off/64]&(std::uint64_t{1}<<(s.off%64)))) {
-                for (unsigned i=0;i<queued;++i)
+                for (auto i=first_path[s.off];i!=no_path;i=following[i])
                     if (merge(i,s)) return true;
             }
             // On a missed top-level proof the retry can still finish
