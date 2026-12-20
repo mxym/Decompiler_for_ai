@@ -6,9 +6,10 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from elftools.dwarf.structs import DWARFStructs
 
 from export_dfa_calls import CallAnchors, get_function, named_export_forms, same_row, unique_export_targets
-from frame_arguments import frame_setters, score_frame
+from frame_arguments import frame_setters, literal_setters, score_frame
 from ground_truth import DWARFExprParser, operand_evidence, stack_types
-from measure_call_lookup import frame_queries, in_group, origin_literal, score_stack, stack_query
+from measure_call_lookup import (frame_queries, in_group, origin_literal, register_literal, register_score,
+                                 score_stack, stack_query)
 from measure_call_values import extra_direct, measure_extra, target_scores, values, vector_origin
 from operand_values import explicit_bits, extra_values, stack_origin
 
@@ -16,6 +17,51 @@ from score import arguments, call_status, display_integer, display_key, index_re
 
 
 class VisibleCallTests(unittest.TestCase):
+    def test_last_register_writer(self):
+        decoder = Cs(CS_ARCH_X86, CS_MODE_64)
+        decoder.detail = True
+
+        def writes(tail, labels=()):
+            code = bytes.fromhex("ba ff ff ff ff " + tail)
+            return literal_setters(list(decoder.disasm(code, 0x1000)), labels)
+
+        self.assertEqual(writes("45 31 c0"), {1: 0xffffffff, 2: 0})
+        self.assertEqual(writes("48 c7 c2 ff ff ff ff"), {1: (1 << 64) - 1})
+        self.assertEqual(writes("29 d2"), {1: 0})
+        self.assertEqual(writes("31 c9", {0x1005}), {0: 0})
+        for tail in ("b6 00", "48 99", "89 c2", "ff d0", "75 00"):
+            self.assertEqual(writes(tail), {}, tail)
+
+    def test_selected_register_literal(self):
+        def select(*lines, index=1):
+            answer = {"lines": [{"rva": 0x1020, "text": line} for line in lines]}
+            return register_literal(answer, 0x1000, {}, index)
+
+        self.assertEqual(select("sub_1000(rcx,edx=7)"), ("expression", 7))
+        self.assertEqual(select("sub_1000(rcx,0)"), ("expression", 0))
+        self.assertIsNone(select("sub_1000(rcx,-1)"))
+        self.assertIsNone(select("sub_1000(rcx,0x10000000000000000)"))
+        self.assertEqual(select("sub_1000(rcx,rdx=-1)"), ("expression", (1 << 64) - 1))
+        self.assertEqual(select("call +0x1000 [edx=-1]"), ("physical", 0xffffffff))
+        self.assertEqual(select("call +0x1000 [in edx=7]"), ("physical", 7))
+        self.assertEqual(select("call +0x1000 [prior r9d=4@+0x1010]", index=3), ("physical", 4))
+        self.assertIsNone(select("sub_1000(rcx,1)", "sub_1000(rcx,1)"))
+        for line in ("sub_1000(edx=1,2)", "sub_1000(rcx,ecx=1)", "sub_1000(rcx,rdx)",
+                     "sub_1000(rcx,dl=1)", "sub_1000(7)", "sub_1001(rcx,7)",
+                     "call +0x1000 [edx=7,dh=0]", "call +0x1000 [dx=1]",
+                     "call +0x1000 [edx=7] [prior rdx=1@+0x1010]",
+                     "sub_1000(rcx,7); sub_1000(rcx,7)"):
+            self.assertIsNone(select(line), line)
+
+    def test_register_reference_width(self):
+        direct = ("physical", 0xffffffff)
+        site = dict(params=[["integer", 4]], expected_registers=[2], registers={"2": {"constant": -1}})
+        self.assertEqual(register_score(site, 1, direct), "correct")
+        self.assertEqual(register_score(site, 2, direct), "no_reference")
+        self.assertEqual(register_score(dict(site, registers={}), 1, direct), "no_reference")
+        for kind, width, result in (("integer", 8, "wrong"), ("float", 4, "no_reference")):
+            self.assertEqual(register_score(dict(site, params=[[kind, width]]), 1, direct), result)
+
     def test_adjacent_identical_calls_have_distinct_sites(self):
         op = "sub_400(rcx,7)"
         sites = [0x20, 0x25, 0x2a]

@@ -65,11 +65,17 @@ The script selects strict integer calls by DWARF site and a target unique in the
 
 `python tools/native_call_benchmark/measure_call_lookup.py DFA --pair DLL TRUTH --route row --out results.jsonl`
 
-给 `row` 或 `frame` 加 `--caller`，用 `explain caller:rva:T,N 1` 一次选择对应调用和原指令，保留相同的来源追问。比较两次输出的 `pc`、`coverage`、`verified`、参数和来源。两种路径都从输入文件另行读取原 CALL 字节验证目标。
+给 `row`、`value` 或 `frame` 加 `--caller`，用 `explain caller:rva:T,N 1` 一次选择对应调用和原指令，保留相同的来源追问。比较两次输出的 `pc`、`coverage`、`verified`、参数和来源。两种路径都从输入文件另行读取原 CALL 字节验证目标。
 
 按严格整数样本中的目标去重，只给目标地址。用 `xref call:rva:T 1` 取首个结果，接 `explain call:@1 1`（`--route page` 使用 `explain @1`），对 xref 返回的物理位置做 `origin rva:PC,rcx` 及续页，最后 `asm rva:PC 1`。计入每次请求和原始 JSON 的 o200k_base token，耗时是会话请求到读完响应的时间。每个文件启动一个 CPU 精简会话。计时包含首条请求的等待，排除 Python 评分和进程退出。
 
 Use `--rank 2 --slot 2` to ask about RDX at the second xref. Rank and slot are independent. Each run pays for its full xref request. If the requested row is missing, the benchmark records that outcome without choosing another site. The first four Win64 integer positions use RCX, RDX, R8 and R9.
+
+用 `--route value --caller --slot 2 --rank 2` 查第二处直接调用的 RDX。单行里只有一个能与目标对应的调用，且所问位置有整数常量时可以省去 `origin`。只有字节或字赋值、同位置多次写入、位置错序或目标不明时继续追问。与同组选项的 `--route row` 对照。目标列表来自参考文件，调用点与追问决策只用公开回复。最后按实参宽度对照编译器记录。`register_values` 按表达式、物理位置和追问区分来源，`no_reference` 表示编译器没提供可比的值。第一至第四个整数位置各测一次时，同一处调用会产生四个任务。
+
+没有明确写入宽度的负数继续查来源。`register_writes` 用 Capstone 在原始调用前的直线段独立核对整寄存器。该检查也覆盖没有编译器常量的调用，结果与 `register_values` 分开。
+
+Use `--route value` with `--group strict` and `--slot 1` through `4` to measure a value question. Compare with `--route row` for a fixed origin query. Only a unique visible literal for the requested position can skip that query. Scoring uses compiler constants after the requests finish. A 32-bit register write zero-extends to 64 bits. Byte and word writes alone still need a follow-up. Check `register_values` for outcomes by source and `all` for the cost including unscored selections.
 
 `--route frame` 问哪些可见的 Win64 整数位置指向调用者栈帧。仍从目标和第 `--rank` 条引用出发，按 `explain call:@N 1` 的唯一调用表达式或物理位置列表选择前四个寄存器中的待查位置。已显示栈地址时无需追问，只对仍是寄存器或参数名的位置追 `origin`，最后核对原始 CALL。此模式忽略 `--slot`。所有请求结束后，才使用该调用点的调试记录分组，并用独立的 Capstone 解码核对。
 

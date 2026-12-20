@@ -15,21 +15,29 @@ from export_dfa_calls import CallAnchors, body, named_export_forms
 from frame_arguments import FrameEvidence, enclosing, frame_slots, score_frame, snapshots
 from ground_truth import call_target
 from operand_values import extra_values, slot_type, stack_origin, visible_operands
-from score import arguments, call_status, constant_results, visible_forms
+from score import REGISTER_SLOT, WRITTEN_SLOT, arguments, call_status, constant_results, display_integer, visible_forms
 
 
 SLOTS = (("rcx", "ecx"), ("rdx", "edx"), ("r8", "r8d"), ("r9", "r9d"))
 
 
-def origin_literal(site, slot, sources, scope, truncated):
-    """Compare only an unambiguous direct write to the requested register."""
+def register_reference(site, slot):
     if slot > len(site["expected_registers"]) or slot > len(site["params"]):
         return None
     reg = site["expected_registers"][slot - 1]
     expected = site["registers"].get(str(reg), {}).get("constant")
-    width = site["params"][slot - 1][1]
-    if expected is None or width not in (1, 2, 4, 8):
+    kind, width = site["params"][slot - 1]
+    if kind != "integer" or expected is None or width not in (1, 2, 4, 8):
         return None
+    return expected, width
+
+
+def origin_literal(site, slot, sources, scope, truncated):
+    """Compare only an unambiguous direct write to the requested register."""
+    reference = register_reference(site, slot)
+    if reference is None:
+        return None
+    expected, width = reference
     if truncated or len(sources) != 1 or scope != "known predecessor path":
         return "unresolved"
     line = sources[0]["text"].strip()
@@ -119,6 +127,46 @@ def read_origin(ask, row, pc, slot):
     return read_operand(ask, row, pc, SLOTS[slot][0])
 
 
+def register_literal(answer, target, names, index):
+    """Decide whether to follow up using only the selected row and the requested position."""
+    lines = body(answer)
+    hits = matches(answer, target, names)
+    if len(lines) != 1 or len(hits) != 1:
+        return None
+    kind, expression = hits[0]
+    if expression:
+        args = expression[1]
+        if index >= len(args) or any((m := WRITTEN_SLOT.match(arg)) and
+                                     REGISTER_SLOT.get(m["reg"]) != i for i, arg in enumerate(args)):
+            return None
+        source, item = "expression", args[index]
+    elif kind in ("snapshot", "physical_evidence"):
+        # A second write to any alias (including CH/DH) makes the
+        # isolated literal insufficient to characterize the final value.
+        candidates = [x for x in snapshots(lines[0]) if (m := re.match(r"(\w+)\b", x))
+                      and enclosing(m[1]) == SLOTS[index][0]]
+        if len(candidates) != 1 or not WRITTEN_SLOT.match(candidates[0]):
+            return None
+        source, item = "physical", candidates[0]
+    else:
+        return None
+    # The reference width is withheld until scoring. A dword write
+    # establishes the high half too. A byte or word write does not.
+    value = display_integer(item, 64)
+    # An unqualified negative literal can represent either a signed
+    # argument or a value written through the 32-bit register alias.
+    # Only an explicit full or dword destination fixes the high half.
+    return (source, value) if value is not None and 0 <= value < (1 << 64) else None
+
+
+def register_score(site, slot, direct):
+    reference = register_reference(site, slot)
+    if reference is None:
+        return "no_reference"
+    expected, width = reference
+    return "wrong" if (direct[1] - expected) % (1 << (8 * width)) else "correct"
+
+
 def stack_query(ask, row, answer, names, width, follow_store=False):
     """Only the requested position, width and public response may guide the follow-up."""
     i = row["slot"] - 1
@@ -175,6 +223,8 @@ def frame_queries(ask, row, pc, text, names):
 def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="strict", bits=None,
             follow_store=False, caller=False):
     data = json.loads(truth.read_bytes())
+    if route == "value" and (group != "strict" or not 1 <= slot <= len(SLOTS) or bits is not None):
+        raise ValueError("Register values require --group strict and --slot 1 to 4 without --bits")
     stacked = route != "frame" and slot > len(SLOTS)
     if stacked and (group != "stack" or bits not in (8, 16, 32, 64)):
         raise ValueError("Stack positions require --group stack and an explicit --bits width")
@@ -184,6 +234,7 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="st
         raise ValueError(f"Wrong binary for {truth}")
     anchors = CallAnchors(binary, unique_names=True)
     frames = FrameEvidence(anchors) if route == "frame" else None
+    writes = FrameEvidence(anchors) if route == "value" else None
     sites = data["sites"]
     # No caller or instruction address goes into discovery or selection.
     targets = sorted({s["target"] for s in sites.values() if in_group(s, group)})
@@ -220,7 +271,11 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="st
             elif stacked:
                 stack = stack_query(ask, row, text, anchors.export_names, bits, follow_store)
             else:
-                scope, sources = read_origin(ask, row, pc, slot - 1)
+                direct = register_literal(text, target, anchors.export_names, slot - 1) if route == "value" else None
+                if direct is None:
+                    scope, sources = read_origin(ask, row, pc, slot - 1)
+                if route == "value":
+                    row["register_source"] = direct[0] if direct else "origin"
             if not caller:
                 assembly = ask(f"asm rva:{pc:x} 1")
                 ins = next(iter(assembly.get("lines", [])), {})
@@ -231,6 +286,10 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="st
                 row["status"] = "unverified_call"
                 continue
             row["verified"] = True
+            if writes and direct is not None:
+                literal = writes.literal_at(pc, slot - 1)
+                row["register_write"] = ("unresolved" if literal is None else
+                                         "correct" if literal == direct[1] else "wrong")
             site = sites.get(str(pc))
             row["strict"] = strict(site) and site["target"] == target
             row["in_group"] = in_group(site, group) and site["target"] == target
@@ -254,7 +313,11 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="st
                 row["has_slot"] = (slot <= len(site["expected_registers"]) and slot <= len(site["params"])
                                    and site["params"][slot - 1][0] == "integer")
                 if row["has_slot"]:
-                    row["origin_literal"] = origin_literal(site, slot, sources, scope, row["truncated"])
+                    if direct is None:
+                        row["origin_literal"] = origin_literal(site, slot, sources, scope, row["truncated"])
+                    if route == "value":
+                        row["register_value"] = (register_score(site, slot, direct) if direct else
+                                                 row["origin_literal"] or "no_reference")
     return results
 
 
@@ -276,7 +339,7 @@ def summary(rows):
 def main():
     cli = ArgumentParser(description=__doc__)
     cli.add_argument("executable", type=Path)
-    cli.add_argument("--route", choices=("page", "row", "frame"), default="row")
+    cli.add_argument("--route", choices=("page", "row", "frame", "value"), default="row")
     cli.add_argument("--group", choices=("strict", "stack"), default="strict")
     cli.add_argument("--rank", type=int, default=1, help="One-based index in the xref reply")
     cli.add_argument("--caller", action="store_true", help="Select a direct caller with its instruction and body in one request")
@@ -291,6 +354,8 @@ def main():
         cli.error("--rank must be positive")
     if args.caller and args.route == "page":
         cli.error("--caller uses a selected row or frame")
+    if args.route == "value" and (args.group != "strict" or args.slot > 4 or args.bits):
+        cli.error("Register values require --group strict and --slot 1 to 4 without --bits")
     if args.slot > 4 and args.route != "frame":
         if args.group != "stack" or not args.bits:
             cli.error("Positions 5 to 12 require --group stack and --bits")
@@ -318,6 +383,10 @@ def main():
         result["frames"] = Counter(v for r in rows for v in r.get("frames", {}).values())
     else:
         result[args.group + "_slot"] = summary([r for r in rows if r.get("has_slot")])
+        if args.route == "value":
+            result["register_writes"] = Counter(r["register_write"] for r in rows if "register_write" in r)
+            result["register_values"] = Counter(r["register_source"] + "_" + r["register_value"]
+                                                for r in rows if "register_value" in r)
         if args.bits:
             result["bits"] = args.bits
             if args.follow_store:

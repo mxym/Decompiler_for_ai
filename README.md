@@ -14,14 +14,15 @@ dfa program.exe --session-compact
 
 在会话里每行输入一次查询。同一文件的映射、xref 索引和最近函数的解码结果可以复用。
 
-只想看谁调用了 `0x2040` 以及传了什么，可以先查第一处直接调用，有结果时再取这一行。
+用当前源码构建的 DFA，想知道谁调用了 `0x2040`、传了什么，可以一次取回第一处直接 CALL 的原指令和一行正文。
 
 ```text
-xref call:rva:2040 1
-explain call:@1 1
+explain caller:rva:2040 1
 ```
 
-若已知调用指令本身在 `0x1820`，直接输入 `explain call:rva:1820 1`。下面是其他会话示例。
+把目标写成 `caller:rva:2040,2` 取第二处。返回的 `call.rva` 是实际调用位置，正文可能从更早的赋值开始。若已知调用指令在 `0x1820`，用 `explain call:rva:1820 1` 直接读这一处，省去全局引用查询。需要先挑选调用时，可用 `xref call:rva:2040 4` 列出四处，再用 `explain call:@1 1` 取第一处。
+
+其他会话示例
 
 ```text
 explain entry 4

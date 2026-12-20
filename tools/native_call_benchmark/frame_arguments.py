@@ -1,10 +1,10 @@
 """Screen Win64 stack addresses in call text, independently check their physical setters."""
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 import re
 
 import capstone as cs
-from capstone.x86 import X86_INS_LEA, X86_INS_MOV, X86_OP_MEM, X86_OP_REG, X86_REG_RSP
+from capstone.x86 import X86_INS_LEA, X86_INS_MOV, X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RSP
 
 from score import C_COMMENTS, REGISTER_SLOT, arguments, expression_args
 
@@ -116,6 +116,30 @@ def frame_setters(instructions, labels):
     return found
 
 
+def literal_setters(instructions, labels):
+    """Find the last physical write per register, including implicit clobbers."""
+    live = set(GPR)
+    found = {}
+    for ins in reversed(instructions):
+        if any(ins.group(g) for g in (cs.CS_GRP_JUMP, cs.CS_GRP_CALL, cs.CS_GRP_BRANCH_RELATIVE,
+                                      cs.CS_GRP_RET, cs.CS_GRP_INT, cs.CS_GRP_IRET)):
+            break
+        written = {enclosing(ins.reg_name(reg)) for reg in ins.regs_access()[1]}
+        if len(ins.operands) == 2:
+            dst, src = ins.operands
+            if dst.type == X86_OP_REG and dst.size in (4, 8):
+                reg = enclosing(ins.reg_name(dst.reg))
+                if reg in live and reg in written:
+                    if ins.mnemonic in ("mov", "movabs") and src.type == X86_OP_IMM:
+                        found[GPR.index(reg)] = src.imm & ((1 << (dst.size * 8)) - 1)
+                    elif ins.mnemonic in ("sub", "xor") and src.type == X86_OP_REG and src.reg == dst.reg:
+                        found[GPR.index(reg)] = 0
+        live.difference_update(written)
+        if ins.address in labels or not live:
+            break
+    return found
+
+
 class FrameEvidence:
     """A bounded reference from Capstone and PE unwind ranges, independent of DFA's listing."""
 
@@ -123,8 +147,17 @@ class FrameEvidence:
         self.anchors = anchors
         self.linear = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_64)
         self.cache = {}
+        self.entries = None
 
-    def for_call(self, entry, pc):
+    def literal_at(self, pc, index):
+        if self.entries is None:
+            self.entries = sorted(self.anchors.ranges)
+        i = bisect_right(self.entries, pc) - 1
+        if i < 0:
+            return None
+        return self.for_call(self.entries[i], pc, literal_setters).get(index)
+
+    def for_call(self, entry, pc, setters=frame_setters):
         end = self.anchors.ranges.get(entry)
         if not end or not entry < pc < end or end - entry > 1 << 20:
             return {}
@@ -147,7 +180,7 @@ class FrameEvidence:
         window = list(self.anchors.disassembler.disasm(code, start))
         if not window or window[-1].address + window[-1].size != pc:
             return {}
-        return frame_setters(window, labels)
+        return setters(window, labels)
 
 
 def score_frame(evidence, shown, sources):
