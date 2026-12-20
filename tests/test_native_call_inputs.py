@@ -660,6 +660,30 @@ def check_scalar_trials(exe, path):
         bad = views(gap, [fifth + regs, setup])
         assert all("sub_1000(" not in x for x in bad), bad
 
+    # A CMOV can delimit a group without invalidating the registers
+    # after it. It cannot fill a hole in the target's observed bank.
+    conditional = "4c0f44c0 " + fifth + "4889d9 ba04000000 41b902000000"
+    first, _ = views(gap, [fifth + regs, conditional])
+    assert "sub_1000(" in first, first
+    for operation in ("4c0f44c8 ", "4901c1 "):
+        bad = views(gap, [fifth + regs, operation + fifth + prefix])
+        assert all("sub_1000(" not in x for x in bad), bad
+
+    # Conflicting peers cannot confirm a fully read register bank
+    # either. A different scalar precision is also a conflict.
+    vector = "8b442428 0301 03c2 4401c0 f30f2ccb 03c1 " + tail
+    fp = fifth + prefix + "f30f101b"
+    for consumer, good, other in (
+            (leaf + tail, fifth + regs, fp),
+            (leaf + tail, fifth + regs, fifth + prefix + "41b107"),
+            (leaf + tail, fifth + regs, fifth + regs + " f30f101b"),
+            (vector, fp, fifth + regs),
+            (vector, fp, fifth + prefix + "f20f101b")):
+        bad = views(consumer, [good, other])
+        assert all("sub_1000(" not in x for x in bad), bad
+        a, b, wrong = views(consumer, [good, good, other])
+        assert "sub_1000(" in a and a == b and "sub_1000(" not in wrong, (a, b, wrong)
+
     mixed = "53 4883ec20 89cb f30f2cc1 85c0 7406 ff1500020000 01d8 4883c420 5b c3"
     bitcast = "660f7ec8 03c1 c3"
     for code in (mixed, bitcast):
@@ -668,6 +692,32 @@ def check_scalar_trials(exe, path):
         assert "sub_1000(6,xmm1.f32)" in ok, ok
         assert "sub_1000(" not in wrong + duplicate, (wrong, duplicate)
     assert "sub_1000(" not in views(bitcast, ["0f28ce b906000000"])[0]
+    for consumer, moves, scalar, bits in (
+            (bitcast, ("660f6ec8", "660f6e0b", "c5f96ec8"), "f30f100b", 32),
+            ("66480f7ec8 4803c1 c3", ("66480f6ec8", "f30f7e0b", "c4e1f96ec8"), "f20f100b", 64)):
+        *raw, typed = views(consumer, [move + " b906000000" for move in (*moves, scalar)])
+        assert all("sub_1000(" not in v for v in raw), raw
+        assert f"xmm1.f{bits}" in typed and "sub_1000(" in typed, typed
+        # Two distinct, full-width scalar setups independently establish
+        # the class. A raw move must still define the right number of bits.
+        setup = scalar + " b906000000"
+        copy = moves[1] + " b906000000"
+        other = ("f30f7e0b" if bits == 32 else "660f6e0b") + " b906000000"
+        first, _, _, mismatch = views(consumer, [copy, setup, setup, other])
+        assert f"xmm1.f{bits}" in first and "sub_1000(" in first, first
+        assert "sub_1000(" not in mismatch, mismatch
+        first, _, _ = views(consumer, [copy, setup, setup + " ba03000000"])
+        assert "sub_1000(" not in first, first
+    # A scratch source consumed by a scalar conversion does not
+    # conflict with a separate integer at the same argument ordinal.
+    via = "f20f1003 0f57c9 f20f5ac8 b906000000"
+    raw = "660f6e0b b906000000"
+    for op, valid in ((via, True), (via.replace("5ac8", "5aca"), False)):
+        first, _, _ = views(bitcast, [raw, "f30f100b b906000000", op])
+        assert ("sub_1000(6,xmm1.f32)" in first) == valid, first
+    # A scalar use in the target still determines the precision.
+    typed = views("f30f2cc1 03c1 c3", ["660f6ec8 b906000000"])[0]
+    assert "sub_1000(6,xmm1.f32)" in typed, typed
 
     # The local low dword is a complete definition. A low word is not.
     pair = "8b01 03c2 " + tail
@@ -848,6 +898,14 @@ def check_stack_arguments(exe, path):
                    escaped("4c894c2420", "4d85c9 488901", "488b442448")):
         assert "sub_1000(" not in result, result
 
+    # Folding a comparison into a memory read has the same lifetime
+    # rules as reloading the exposed home into a temporary first.
+    for cmp in ("837c2448 00", "f7442448 01000000", "0fbf442448", "03442448"):
+        assert "sub_1000(" in escaped(load=cmp)
+        assert "sub_1000(" not in escaped(read="", load=cmp)
+    assert "sub_1000(" not in escaped(read="4584c9", load="837c2448 00")
+    assert "sub_1000(" not in escaped(load="834c2448 01")
+
     # The value at a store can differ from the current register. Keep
     # the original writes even when their values fit in the argument list.
     for stores, suffix in (
@@ -967,6 +1025,37 @@ def check_stack_forwarding(exe, path):
     check(folded, fifth + sixth, True)
     framed = bytes.fromhex("48 83 ec 28 8b 44 24 50") + leaf[4:-1] + bytes.fromhex("48 83 c4 28 c3")
     check(framed, fifth, True)
+
+    # A sibling transfer restores entry RSP. Its destination's reads
+    # use the wrapper's own slots. Every intermediate transfer must
+    # preserve the complete value on every path.
+    def siblings(target, prefixes, values=fifth + sixth):
+        bodies = [target]
+        previous = 0x1000
+        for part in prefixes:
+            dest = previous + (len(bodies[-1]) + 15) // 16 * 16
+            prefix = bytes.fromhex(part)
+            bodies.append(prefix + direct(0xe9, dest + len(prefix), previous))
+            previous = dest
+        entry = previous + (len(bodies[-1]) + 15) // 16 * 16
+        body = pe_call(exe, path, bodies, values.hex() + " " + setup, slots=(previous, entry), frame=0x38)
+        return f"sub_{previous:x}(" in body
+
+    assert siblings(leaf, [""], fifth)
+    assert siblings(folded, ["", "4883ec28 4883c428"])
+    assert siblings(framed, ["85d2 7401 90"], fifth)
+    assert not siblings(folded, [""], fifth)
+    assert not siblings(folded, [""], fifth + bytes.fromhex("6689542428"))
+    for bad in ("4883ec28", "c6442428 00", "85d2 7405 c6442428 00", "89542430"):
+        assert not siblings(folded, [bad])
+    assert not siblings(folded, ["89542430", ""])
+    assert not siblings(bytes.fromhex("89542428") + leaf, [""], fifth)
+    # RDX newly aliases the wrapper's entry stack. The child reads
+    # the fifth position only after changing it via that alias.
+    indirect = bytes.fromhex("c74228 00000000") + leaf
+    assert not siblings(indirect, ["85d2 4889e2"], fifth)
+    assert not siblings(indirect, ["", "85d2 4889e2"], fifth)
+    assert siblings(leaf, ["85d2 4889e2"], fifth)
 
 
 def check_late_helpers(exe, path):
@@ -1230,6 +1319,34 @@ def check_anonymous_recursion(exe, path):
         assert ("sub_1000(3,edx=7)" in outer) == valid, (escape, target, unwind, outer)
         if valid:
             assert "sub_1000(ecx,edx)" in inner, inner
+
+
+    # The fifth argument is read before recursion. A self edge
+    # corroborates that read only with a complete outgoing store on
+    # every path, plus an independently reachable exit.
+    def recurse(stores, exit_path=True):
+        start = bytes.fromhex("4883ec28 8b442450 0301 03c2 4401c0 4401c8 85c0")
+        writes = bytes.fromhex(stores)
+        branch = bytes([0x74, len(writes)+5]) if exit_path else b"\x90\x90"
+        ip = 0x1000 + len(start + branch + writes)
+        code = start + branch + writes + direct(0xe8, ip, 0x1000) + bytes.fromhex("31c0 4883c428 c3")
+        call = bytes.fromhex("4883ec28 c7442420 07000000 4889d9 ba04000000 41b803000000 41b902000000")
+        next_ip = 0x1000 + (len(code)+15)//16*16
+        call += direct(0xe8, next_ip+len(call), 0x1000) + bytes.fromhex("4883c428 c3")
+        data, entries = program([code, call])
+        struct.pack_into("<I", data, 0x98+16, entries[1])
+        struct.pack_into("<I", data, 0x408, 0x2018)
+        struct.pack_into("<III", data, 0x98+240+40+8, 32, 0x2000, 32)
+        data.extend(bytes.fromhex("01 04 01 00 04 42 00 00"))
+        path.write_bytes(data)
+        view, = run(exe, path, ["explain entry"])
+        return "sub_1000(" in text(view)
+
+    assert recurse("89442420")
+    assert recurse("85d2 7406 89442420 eb04 89542420")
+    assert not recurse("89442420", False)
+    for bad in ("", "88442420", "85d2 7404 89442420"):
+        assert not recurse(bad), bad
 
 
 def check_peer_setups(exe, path):

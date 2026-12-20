@@ -241,6 +241,22 @@ unsigned xmm_scalar_result_bits(const ZydisDecodedInstruction &ins) {
     default:return 0;
     }
 }
+bool xmm_argument_write(const ZydisDecodedInstruction &ins,const XmmWrite &effect,
+                        unsigned bits,bool require_type) {
+    const unsigned need=bits==32 ? 1u : 3u;
+    if ((bits!=32 && bits!=64) || !effect.known || effect.masked || (effect.affected&need)!=need)
+        return false;
+    const auto spec=shape(ins.mnemonic,ins.meta.category);
+    switch (spec.form) {
+    case Low:
+        if (require_type) return false;
+        [[fallthrough]];
+    case ScalarMove: case Binary: case Unary: case Fma:
+        return spec.low==need;
+    default:
+        return !require_type && (spec.form==Copy || effect.zero==need);
+    }
+}
 static bool memory_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,unsigned memory) {
     if (ins.operand_count_visible!=2 || ops[memory].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
         ops[1-memory].type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(ops[1-memory].reg.value)<0 || masked(ins)) return false;

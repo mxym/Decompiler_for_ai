@@ -2208,9 +2208,10 @@ public:
         // A competing GPR setter rules out this interpretation, even
         // if another instruction also reads the register as scratch.
         candidate.alternatives=candidate.vectors!=0;
-        if (other_preparation(call,candidate,regs,work,padded,!code.windowed,&evidence,&trial)) return false;
+        bool bit_copy=false;
+        if (other_preparation(call,candidate,regs,work,padded,!code.windowed,&evidence,&trial,&bit_copy)) return false;
         candidate.alternatives=false;
-        if (trial.peers) {
+        if (trial.peers || bit_copy) {
             if (!peers) {
                 if (!lookups) return false;
                 --lookups;
@@ -2221,7 +2222,9 @@ public:
             if (integer) {
                 if (!peers->supports(candidate.count) || !(peers->repeated&(1u<<candidate.count)) ||
                     peers->stack_seen) return false;
-            } else if (!peers->supports_stack(count)) return false;
+            } else if (count) {
+                if (!peers->supports_stack(count)) return false;
+            } else if (!peers->scalar_repeated || peers->stack_seen) return false;
         }
         site.prepared=candidate.required;
         site.prepared_values=std::move(evidence.prepared_values);
@@ -2232,14 +2235,16 @@ public:
 
     bool other_preparation(Iter at,const CallInputs &inputs,std::span<const Reg> args,unsigned &budget,
                            bool padded_extent=false,bool follow_branches=false,
-                           FunctionCode::KnownCall *site=nullptr,const WinCallTrial *trial=nullptr);
+                           FunctionCode::KnownCall *site=nullptr,const WinCallTrial *trial=nullptr,
+                           bool *bit_copy=nullptr);
 };
 
 // A fresh write to another ABI register or the first outgoing stack
 // slot can establish a layout conflict. Retain the physical sequence
 // when a stack store initializes a temporary passed through a register.
 bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::span<const Reg> args,unsigned &budget,
-                                        bool padded_extent,bool follow_branches,FunctionCode::KnownCall *site,const WinCallTrial *trial) {
+                                        bool padded_extent,bool follow_branches,FunctionCode::KnownCall *site,const WinCallTrial *trial,
+                                        bool *bit_copy) {
     const bool sysv=image.sysv_abi();
     const auto al=sysv && !layout.encoded ? bit(ZYDIS_REGISTER_RAX) : 0u;
     unsigned extra=al,pointers=0;
@@ -2265,11 +2270,12 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     struct Preparation {
         unsigned used=0,covered=0,changed_pointers=0;
         unsigned stack_needed=0,vectors_needed=0;
+        unsigned settled_gpr=0,partial_gpr=0;
         PreparedArguments::Path sources;
         bool stack_read=false,stack_write=false,stack_address=false;
         bool spill_blocked=false,hidden_writes=false;
         unsigned first_overlap=48;
-        bool conflict() const { return stack_needed || vectors_needed || (stack_write && !stack_address); }
+        bool conflict() const { return stack_needed || vectors_needed || partial_gpr || (stack_write && !stack_address); }
     };
     unsigned stack_count=0;
     while (stack_count<layout.stack.size() && layout.stack[stack_count]) ++stack_count;
@@ -2359,19 +2365,39 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                     if (!zero(op) && (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) read|=position;
                     if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
                         if (facts) flow.sources.written(*facts,layout.stack,image,ip,op,n);
+                        if (trial && trial->peers && stack_count && !position) {
+                            // A final partial register update needs a
+                            // reaching definition for the remaining bytes.
+                            const auto reg=full(v.reg.value);
+                            if (const auto it=std::ranges::find(args,reg);it!=args.end()) {
+                                const auto i=static_cast<unsigned>(it-args.begin());
+                                const auto mask=1u<<i;
+                                if (!(flow.settled_gpr&mask)) {
+                                    if (!(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                                        (v.size>=32 || (v.size>=layout.bits[i] && low_register(v)))) {
+                                        flow.settled_gpr|=mask;
+                                        flow.partial_gpr&=~mask;
+                                    } else flow.partial_gpr|=mask;
+                                }
+                            }
+                        }
                         if (flow.vectors_needed) {
                             const auto id=xmm_id(v.reg.value);
                             if (id>=0 && id<4 && (flow.vectors_needed&(1u<<id))) {
                                 // A memory MOVSS also clears the upper lanes.
                                 // That does not prepare a double argument.
-                                const auto width=xmm_scalar_result_bits(op.ins);
                                 const auto need=layout.bits[id]==32 ? 1u : 3u;
                                 const auto effect=xmm_write(op.ins,op.ops,need);
-                                if (!width && trial && (trial->typed_setup&(1u<<id))) return true;
-                                if (width ? width!=layout.bits[id] : !xmm_full_copy(op.ins) && effect.zero!=need)
-                                    return true;
-                                if (n || !effect.known || effect.masked || (effect.affected&need)!=need ||
-                                    (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return true;
+                                if (n || (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
+                                    !xmm_argument_write(op.ins,effect,layout.bits[id],false)) return true;
+                                // A pair of raw bit copies does not by itself
+                                // establish a float. Keep the local width proof
+                                // and require two independent typed callers.
+                                if (trial && (trial->typed_setup&(1u<<id)) &&
+                                    !xmm_argument_write(op.ins,effect,layout.bits[id],true)) {
+                                    if (!bit_copy) return true;
+                                    *bit_copy=true;
+                                }
                                 // The path check has already found this
                                 // lane's reaching write. Merge exact bits
                                 // across all paths, including signed zero.

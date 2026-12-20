@@ -1,6 +1,7 @@
 #include "native_call_inputs.hpp"
 #include "native_exception.hpp"
 #include "native_function.hpp"
+#include "native_xmm.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -176,7 +177,7 @@ bool prior_reset(const Image &image,const PeerBody &code,Position start,U32 call
 // one RSP epoch count. A store seen on another path, behind a call, or
 // through a possibly aliasing address cannot fill a gap in this group.
 void stack_group(const Image &image,const PeerBody &code,Position it,const WinCallTrial &trial,CallPeers &out) {
-    unsigned written=0,bank=0,integer=0,vectors=0;
+    unsigned written=0,integer=0,vectors=0,consumed=0,seen=0;
     bool widths=true;
     const auto label=std::upper_bound(code.labels.begin(),code.labels.end(),it->ip);
     const auto start=label==code.labels.begin() ? 0u : *std::prev(label);
@@ -199,21 +200,52 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         const bool clear=dst.type==ZYDIS_OPERAND_TYPE_REGISTER && ins.operand_count_visible==2 &&
             (ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
             ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value==dst.reg.value;
-        if (!clear && dst.actions!=ZYDIS_OPERAND_ACTION_WRITE) break;
         if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
             if (enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP) break;
             const auto reg=slot(dst.reg.value);
-            // A narrower later write cannot inherit an earlier full
-            // definition. Never treat XMM<i> as evidence for GPR<i>.
-            if (reg && !(bank&reg) && dst.size>=32) integer|=reg;
-            bank|=reg;
-            if (dst.reg.value>=ZYDIS_REGISTER_XMM0 && dst.reg.value<=ZYDIS_REGISTER_XMM3) {
-                vectors|=1u<<(dst.reg.value-ZYDIS_REGISTER_XMM0);
-                bank|=vectors;
+            const auto id=xmm_id(dst.reg.value);
+            // A conditional or read/modify/write destination cannot
+            // establish a fresh register. It does not invalidate the
+            // other positions already proved closer to the call.
+            if (!clear && dst.actions!=ZYDIS_OPERAND_ACTION_WRITE &&
+                !(id>=0 && id<4 && (trial.vectors&(1u<<id)))) {
+                if ((trial.vectors&reg) || (id>=0 && id<4 && !(trial.vectors&(1u<<id))))
+                    widths=false;
+                break;
+            }
+            // Check even the positions already read by the target. A
+            // conflicting class or a narrow last write cannot support a
+            // different caller. Retain longer groups as vetoes.
+            if (reg && !(integer&reg)) {
+                const auto width=trial.bits[std::countr_zero(reg)];
+                if ((reg&trial.vectors) || (dst.size<32 && (dst.size<width || (reg&trial.required) ||
+                        (dst.reg.value>=ZYDIS_REGISTER_AH && dst.reg.value<=ZYDIS_REGISTER_BH))))
+                    widths=false;
+                integer|=reg;
+            } else if (id>=0 && id<4 && !(seen&(1u<<id))) {
+                const auto flag=1u<<id;
+                seen|=flag;
+                // A scratch input of the final scalar computation can
+                // share an ordinal with a separately prepared integer.
+                // Never use it to fill a missing position.
+                if ((consumed&flag) && !(trial.vectors&flag) && (integer&flag)) continue;
+                const auto width=trial.bits[id];
+                const auto effect=xmm_write(ins,ops,width==32 ? 1u : 3u);
+                if (!(trial.vectors&flag) || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
+                    !xmm_argument_write(ins,effect,width,(trial.typed_setup&flag)!=0)) widths=false;
+                else if ((trial.typed_setup&flag) && !trial.stack[0]) {
+                    for (unsigned i=1;i<ins.operand_count_visible;++i) {
+                        if (!effect.inputs[i] || ops[i].type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
+                        const auto src=xmm_id(ops[i].reg.value);
+                        if (src>=0 && src<4) consumed|=1u<<src;
+                    }
+                }
+                vectors|=flag;
             }
             continue;
         }
-        if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.base!=ZYDIS_REGISTER_RSP ||
+        if (dst.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+            dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.base!=ZYDIS_REGISTER_RSP ||
             dst.mem.index!=ZYDIS_REGISTER_NONE || ins.operand_count_visible!=2) break;
         const auto off=dst.mem.disp.value;
         if (off<32 || off>=96) break;
@@ -224,12 +256,17 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         if (!(written&(1u<<ordinal)) && dst.size<trial.stack[ordinal]) widths=false;
         written|=1u<<ordinal;
     }
-    if (!written || (written&(written+1)) || std::popcount(bank)<2) return;
+    if (trial.typed_setup && !trial.stack[0] && widths && !written && vectors==trial.vectors) {
+        unsigned expected=0;
+        for (unsigned i=0;i<trial.bits.size();++i) if (trial.bits[i]) expected|=1u<<i;
+        if ((integer|vectors)==expected) out.scalar_repeated=true;
+    }
+    if (!written || (written&(written+1)) || std::popcount(integer|vectors)<2) return;
     const auto highest=std::bit_floor(written);
     out.stack_seen|=highest;
     // Only a compatible, full-width group can corroborate an
     // otherwise unobserved register. Keep longer groups as vetoes.
-    if (widths && !(trial.required&(~integer|vectors))) out.stack_repeated|=highest;
+    if (widths && vectors==trial.vectors && !(trial.required&~integer)) out.stack_repeated|=highest;
 }
 
 void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers &out,unsigned &guarded,
@@ -238,7 +275,12 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers
         [](const auto &op,U32 at){return op.ip<at;});
     if (it==code.ops.end() || it->ip!=pc || it->length!=5 || it->flow!=Flow::Call ||
         it->target!=target || code.transfer(pc)) return;
-    if (trial) stack_group(image,code,it,*trial,out);
+    if (trial) {
+        stack_group(image,code,it,*trial,out);
+        // Stack and scalar trials have their own cache and use no
+        // integer reset counts.
+        if (trial->stack[0] || trial->vectors) return;
+    }
     unsigned written=0,wide=0,read=0;
     bool reset=false,conditional=false,dependent=false;
     auto start=pc,first_write=pc;
@@ -335,6 +377,7 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallT
     // allowance so that the query order cannot change the evidence.
     unsigned extended=6,extra_sites=24,extra_bytes=24*1024;
     unsigned guarded=0,prior=0,repeated=0,prior_stack=0;
+    bool prior_scalar=false;
     CallPeers group;
     U32 last=UINT32_MAX;
     PeerBodies::Body listing;
@@ -365,6 +408,7 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallT
             --allowance;
             prior|=group.counts;
             prior_stack|=group.stack_repeated;
+            prior_scalar|=group.scalar_repeated;
             group={};
             last=owner->begin;
             if (!ordinary) extra_bytes-=length;
@@ -380,6 +424,7 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallT
             observe(image,*listing,pc,target,group,guarded,ordinary,trial);
             result.stack_seen|=group.stack_seen;
             result.stack_repeated|=prior_stack&group.stack_repeated;
+            result.scalar_repeated|=prior_scalar && group.scalar_repeated;
             repeated|=prior&group.counts;
             result.counts|=group.counts;
             result.fresh|=group.fresh;

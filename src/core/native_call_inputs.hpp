@@ -94,6 +94,9 @@ struct CallPeers {
     unsigned counts=0,fresh=0,wide=0;
     // Physical positions repeated in different verified caller bodies.
     unsigned repeated=0,stack_seen=0,stack_repeated=0;
+    // Two distinct owners establish the same scalar classes. A bit
+    // copy of matching width can then supply a value at another site.
+    bool scalar_repeated=false;
     bool supports_stack(unsigned n) const {
         return n && n<=8 && (stack_repeated&(1u<<(n-1))) && !(stack_seen>>n);
     }

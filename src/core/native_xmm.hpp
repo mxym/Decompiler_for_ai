@@ -21,6 +21,10 @@ XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
 unsigned xmm_use_lanes(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,unsigned id);
 // Width of the scalar result before upper-lane clearing or merging.
 unsigned xmm_scalar_result_bits(const ZydisDecodedInstruction &ins);
+// A scalar consumer can give a bit copy its interpretation. When the
+// consumer is also a bit copy, require an actual floating producer.
+bool xmm_argument_write(const ZydisDecodedInstruction &ins,const XmmWrite &effect,
+                        unsigned bits,bool require_type);
 bool xmm_store_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops);
 bool xmm_load_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops);
 bool xmm_full_copy(const ZydisDecodedInstruction &ins);

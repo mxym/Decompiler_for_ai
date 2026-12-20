@@ -674,6 +674,9 @@ struct InputProbe {
     // A local overwrite rules out this input register. Unlike a closed
     // summary it says nothing about later aliases of incoming pointers.
     unsigned overwritten=0;
+    // A tail forwarder shares its caller's incoming argument area.
+    // Do not turn a child's private overwrite into an incoming read.
+    bool reads_stack_only=false;
 };
 
 // A verified import is a fact about this image, independent of which
@@ -932,6 +935,7 @@ struct Probe {
     StackMask stack_bytes=0;
     unsigned written_slots=0;
     StackMask consumed_outgoing=0,merged_outgoing=0;
+    StackMask self_supplied=~StackMask{},self_union=0;
     std::array<std::uint8_t,4> exposed_reads{};
     std::array<std::uint8_t,4> scalar_reads{};
     unsigned scalar_vectors=0,pending_vectors=0,typed_vectors=0;
@@ -945,6 +949,9 @@ struct Probe {
     bool self_call=false,independent_return=false;
     bool direct_tail=false;
     bool open_tail=false;
+    bool stack_overwrite=false;
+    bool inherited_stack=false;
+    bool unverified_tail=false;
     bool bounded_callee=false;
     bool stack_argument_address=false;
     bool shared_stack=false;
@@ -1599,7 +1606,7 @@ struct Probe {
 
     bool memory(State &s,const Operand &op,unsigned width,bool address,const Spill *stored=nullptr,HomeMove *move=nullptr,
                 bool atomic=false,bool scalar_access=false,std::uint64_t index_limit=UINT64_MAX,
-                bool update=false) {
+                bool update=false,bool compare=false) {
         if (!read(s,op.mem.base,width) || !read(s,op.mem.index,width)) return false;
         const auto frame=stack_base(s,op.mem.base);
         const auto index=stack_base(s,op.mem.index);
@@ -1674,6 +1681,8 @@ struct Probe {
         if (!unix_abi && depth && !layout && scalar_access && op.mem.base==ZYDIS_REGISTER_RSP &&
             at>=40 && end<=40+stack_span && op.size && op.size<=32 && op.size%8==0) {
             stack_bytes|=((StackMask{1}<<(op.size/8))-1u)<<(at-40);
+            stack_overwrite|=op.actions!=ZYDIS_OPERAND_ACTION_READ || atomic ||
+                at%8+op.size/8>8;
             return true;
         }
         // At the root, reads before an overwrite establish an
@@ -1715,11 +1724,15 @@ struct Probe {
                 // register. An anonymous body must establish that input
                 // independently. Keep possible pointer aliases for stores
                 // and returns without assigning any value to the reload.
-                if (move && !shared_lifetime && !depth && aligned_home &&
+                // A comparison or a narrow scalar operation can consume
+                // the stored bytes without making another pointer alias.
+                // It still needs a separate read of the original input.
+                if ((move || (!layout && scalar_access && !atomic && (op.size<=32 || compare))) &&
+                    !shared_lifetime && !depth && aligned_home &&
                     (s.home_exposed&bits)==bits && op.actions==ZYDIS_OPERAND_ACTION_READ &&
                     (layout ? (op.size==32 || op.size==64) : scalar_access)) {
                     if (!layout) exposed_reads[slot]=std::max(exposed_reads[slot],std::uint8_t(op.size));
-                    if (op.size==64)
+                    if (move && op.size==64)
                         move->possible_alias=static_cast<std::uint16_t>(layout ? 1u<<win[slot] : initial_args);
                 } else input_conflict=true;
             }
@@ -2127,7 +2140,8 @@ struct Probe {
                      m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_NOT);
                 if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
                             (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,scalar || scalar_stack_read,
-                            index<0 ? UINT64_MAX : ~zeros.registers[index],update || scalar_store)) return false;
+                            index<0 ? UINT64_MAX : ~zeros.registers[index],update || scalar_store,
+                            m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST)) return false;
             } else if (!clear && !borrow && !mask_constant && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                        (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
                 const auto reg=gpr_number(op.reg.value);
@@ -2456,6 +2470,11 @@ struct Probe {
                 if (destination!=base || depth || unix_abi || layout || leaf_only ||
                     possible_handler || cleanups || shared_lifetime) return false;
                 self_call=s.after_self_call=true;
+                // A self edge supplies no argument types. Check only
+                // whether its local outgoing stores agree with independent
+                // entry reads. Preserve the distinction between all / any.
+                self_supplied&=s.frame_escaped ? 0 : s.outgoing;
+                self_union|=s.outgoing;
                 for (auto reg:slots)
                     if (s.values[reg].origin==reg+1 && s.values[reg].bytes==255)
                         unchanged_self|=1u<<reg;
@@ -2480,11 +2499,32 @@ struct Probe {
                 }
             }
         }
+        bool passes_frame=false,passes_home=false;
+        if (!unix_abi) {
+            for (auto reg:slots) {
+                const auto address=s.stack[reg];
+                if (address==no_stack) continue;
+                passes_frame=true;
+                passes_home|=address>=8;
+            }
+        }
         if (child.stack_bytes) {
-            // A tail jump inherits the same stack arguments. A bounded
-            // register-only answer must never hide them at the root.
-            if (tail && depth && !layout) stack_bytes|=child.stack_bytes;
-            else if (tail || (child.stack_bytes&~s.outgoing)) {
+            // Only an exact direct jump with the entry RSP restored
+            // forwards incoming slots. An ordinary call has a distinct
+            // outgoing area. Never treat its local writes as inputs.
+            if (tail && !layout && !unix_abi) {
+                // A pointer passed by this jump can alias the inherited
+                // stack even if no address escaped before the jump.
+                const bool unchanged=child.reads_stack_only && !s.frame_escaped &&
+                    !(child.stack_bytes&s.replaced) && !(passes_frame && !child.frame_only);
+                if (!depth && (!unchanged || extended || leaf_only || shared_lifetime)) {
+                    input_conflict=true;
+                    return false;
+                }
+                stack_overwrite|=!unchanged;
+                inherited_stack=true;
+                stack_bytes|=child.stack_bytes;
+            } else if (tail || (child.stack_bytes&~s.outgoing)) {
                 input_conflict=true;
                 return false;
             } else consumed_outgoing|=child.stack_bytes;
@@ -2494,13 +2534,6 @@ struct Probe {
         // opaque call or any write on any arm removes the guarantee.
         untouched&=child.untouched;
         if (!unix_abi) {
-            bool passes_frame=false,passes_home=false;
-            for (auto reg:slots) {
-                const auto address=s.stack[reg];
-                if (address==no_stack) continue;
-                passes_frame=true;
-                passes_home|=address>=8;
-            }
             if (passes_home) {
                 defer(s);
                 input_conflict=true;
@@ -2639,6 +2672,9 @@ struct Probe {
             return true;
         }
         if (tail) {
+            unverified_tail|=!child.returning_prefix || !child.inputs.resolved ||
+                child.inputs.bounded_body || child.inputs.unresolved || child.inputs.required ||
+                child.inputs.encoded || !child.reads_stack_only;
             if (dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative && child.returning_prefix)
                 direct_tail=true;
             else if (!child_inputs.resolved || child_inputs.bounded_body) open_tail=true;
@@ -3079,12 +3115,14 @@ struct Probe {
         // An open exit or a possible return pointer leaves only physical
         // evidence. A missing register needs a caller-side definition
         // matching the shifted declaration even for that display.
-        const bool partial=return_storage || indirect_return_storage || open_tail || direct_tail ||
+        const bool forwarded=inherited_stack && direct_tail && !unverified_tail && !input_conflict &&
+            !incomplete && !stack_overwrite && !stack_argument_address && !written_slots;
+        const bool partial=return_storage || indirect_return_storage || open_tail || (direct_tail && !forwarded) ||
                            bounded_callee || uncertain_flow;
         if (partial && !layout) return fallback;
         const auto positions=layout && std::popcount(observed)>=3 ? 15u : observed|scalar_vectors;
         if (!positions || (observed&scalar_vectors) || (positions&(positions+1)) ||
-            (stack_bytes && positions!=15) || !normal_exit || unknown_jump || self_call ||
+            (stack_bytes && positions!=15) || (!normal_exit && !forwarded) || unknown_jump || self_call ||
             stack_argument_address || (high_reads&~low_reads)) return fallback;
         if (scalar_vectors && (input_conflict || (!declaration && (integer.unresolved&scalar_vectors)))) return {};
         auto result=integer;
@@ -3200,6 +3238,21 @@ struct Probe {
             if (!width || (decl && width!=declared)) return {};
             candidate.bits[i]=static_cast<std::uint8_t>(width);
         }
+        // For a closed recursion the body itself gives an independent
+        // upper bound. Every entry slot must have a direct consumer, an
+        // ordinary return must bypass recursion and all recursive calls
+        // must supply the bytes in their own frame. A later, weaker
+        // back-edge state cannot supply a missing write.
+        if (self_call && stack_bytes && independent_return && !missing && !scalar_vectors &&
+            !uncertain_flow && !unknown_jump && !direct_tail && !open_tail && !bounded_callee &&
+            !indirect_return_storage && !written_slots && !layout && !extended &&
+            !(uncertain_return && !narrow_exit) &&
+            std::bit_width(self_union)<=8*(total-4)) {
+            StackMask needed=0;
+            for (unsigned i=0;i<total-4;++i)
+                needed|=((StackMask{1}<<(candidate.stack[i]/8))-1)<<(8*i);
+            if (!(needed&(~self_supplied|merged_outgoing))) candidate.peers=false;
+        }
         return candidate;
     }
 
@@ -3264,7 +3317,10 @@ struct Probe {
                 !high_reads && inputs.count && !inputs.bounded_body;
             return InputProbe{inputs,stored_inputs,returned_inputs,CallEnd::Returns,
                 frame_only && !incomplete && exit_seen,complete ? possible_returns : ~0u,separate,kept,unused,returning,
-                stack_bytes,false,overwritten};
+                stack_bytes,false,overwritten,
+                returning && !incomplete && !layout && stack_bytes && !stack_overwrite &&
+                    !unverified_tail && !stack_argument_address && !shared_lifetime &&
+                    !inputs.encoded && !inputs.bounded_body && !inputs.required && !inputs.unresolved};
         };
         while (next_path<queued) {
             if (walk(path(next_path++))) continue;
@@ -3318,7 +3374,13 @@ struct Probe {
         for (unsigned i=0;i<exposed_reads.size();++i) {
             if (!exposed_reads[i]) continue;
             if (exhausted && uncertain_flow && !rejected_flow && !unknown_jump) return summary(result);
-            if (uncertain_flow || unknown_jump || reads[win[i]]<exposed_reads[i]) input_conflict=true;
+            const bool partial=(uncertain_flow || unknown_jump);
+            // On an open path keep only a tentative, fully observed bank.
+            // Neither a homed register nor another caller can supply a
+            // missing read here. scalar_trial still requires peers.
+            const bool tentative=partial && !layout && !extended && !depth && !unix_abi &&
+                stack_bytes && observed==15 && !scalar_vectors && !pending_vectors;
+            if ((partial && !tentative) || reads[win[i]]<exposed_reads[i]) input_conflict=true;
         }
         if (!depth && !unix_abi && (stack_bytes || extended || scalar_vectors || pending_vectors)) {
             auto scalar=scalar_layout(result,observed);
