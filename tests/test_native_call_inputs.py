@@ -862,6 +862,53 @@ def check_stack_forwarding(exe, path):
     check(framed, fifth, True)
 
 
+def check_late_helpers(exe, path):
+    def wrap(last, repeated=False, gap=""):
+        # Only the last target can consume the saved second argument.
+        # Repeating one incomplete independent helper has to leave the
+        # same argument evidence as six distinct short helpers.
+        first = [bytes.fromhex("48 83 ec 28 ff d0 48 83 c4 28 c3")] if repeated else [b"\x31\xc0\xc3"] * 6
+        dest = 0x1000 + 16 * len(first)
+        base = dest + 16
+        code = bytearray.fromhex("53 48 83 ec 20 89 d3 31 d2 45 31 c0 45 31 c9 85 c9")
+        for i in range(6):
+            code += direct(0xe8, base + len(code), 0x1000 if repeated else 0x1000 + 16*i)
+        code += bytes.fromhex("89 d9 " + gap)
+        code += direct(0xe8, base + len(code), dest) + bytes.fromhex("48 83 c4 20 5b c3")
+        entry = base + 16 * ((len(code) + 15) // 16)
+        view = pe_call(exe, path, [*first, bytes.fromhex(last), code], "b9 07000000 ba 0b000000",
+                       slots=(base, entry))
+        return f"sub_{base:x}(7,edx=11)" in view
+
+    for repeated in (False, True):
+        assert wrap("89 c8 c3", repeated)
+        assert not wrap("31 c9 89 c8 c3", repeated)
+        assert not wrap("89 c8 c3", repeated, gap="31 c9")
+        assert not wrap("8b 44 24 28 01 c8 c3", repeated)
+    assert wrap("48 83 ec 28 85 c9 ff d3 48 83 c4 28 c3", True)
+    assert not wrap("48 83 ec 28 ff d3 48 83 c4 28 c3", True)
+
+    # The final global constant lookup can run out partway through a
+    # three-register call. The local R8D setter still applies unless a
+    # partial replacement invalidates it.
+    for prior in (93, 94, 95, 96):
+        for change in (False, True):
+            caller = bytearray.fromhex("48 83 ec 28")
+            for _ in range(prior):
+                caller += direct(0xe8, 0x1020 + len(caller), 0x1000)
+            caller += bytes.fromhex("41 b8 0a000000")
+            if change:
+                caller += bytes.fromhex("41 b0 02")
+            caller += bytes.fromhex("85 db")
+            pc = 0x1020 + len(caller)
+            caller += direct(0xe8, pc, 0x1010) + bytes.fromhex("48 83 c4 28 c3")
+            data, _ = program([bytes.fromhex("89 c8 c3"), bytes.fromhex("89 c8 01 d0 44 01 c0 c3"), caller])
+            struct.pack_into("<I", data, 0x98 + 16, 0x1020)
+            path.write_bytes(data)
+            row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+            assert text(row) == "sub_1010(ecx,edx," + ("r8d" if change else "10") + ")", row
+
+
 def check_helper_budget(exe, path):
     # A helper with an open continuation overwrites R9 on both arms.
     # A pre-save, address use, partial or conditional write must keep
@@ -3333,6 +3380,7 @@ if __name__ == "__main__":
         check_wide_stack(exe, root / "wide-stack.dll")
         check_stack_forwarding(exe, root / "stack-forward.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
+        check_late_helpers(exe, root / "late-helpers.dll")
         check_late_calls(exe, root / "late-calls.dll")
         check_explained_assembly(exe, root / "explained-assembly.dll")
         check_local_buffers(exe, root / "buffers.dll")

@@ -2786,7 +2786,10 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // A grouped setup can have a separate setter before its first
         // row. Preserve that row. A literal never closes a partial layout.
         const bool local_only=window_literals || reused || !literal_checks;
-        const auto nearby=local_only && candidates && (window_literals || !open_caller) ?
+        // The last global lookup can land in the middle of this call.
+        // Keep the straight-line proof for every remaining slot.
+        const bool fallback=local_only || static_cast<unsigned>(std::popcount(candidates))>literal_checks;
+        const auto nearby=fallback && candidates && (window_literals || !open_caller) ?
             nearby_call_literals(image,code,call,used,candidates) :
             FunctionCode::KnownCall::Literals{};
         if (!sites && !reused && !fresh && !nearby.mask) continue;
@@ -2794,7 +2797,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             const auto mask=1u<<i;
             if (!(candidates&mask)) continue;
             candidates&=~mask;
-            if (!local_only) --literal_checks;
+            if (!local_only && literal_checks) --literal_checks;
             else if (!(nearby.mask&mask)) continue;
             ZydisDecodedOperand src{};
             src.type=ZYDIS_OPERAND_TYPE_REGISTER;

@@ -722,26 +722,38 @@ struct NestedInputs {
 };
 
 struct Budget {
-    static constexpr unsigned depth=6;
+    static constexpr unsigned depth=6,target_limit=7;
     struct Summary {U32 target; unsigned level; InputProbe probe;};
     NestedInputs *nested;
     unsigned dependencies=0;
     std::array<U32,depth> active{};
-    std::array<Summary,7> closed{};
+    std::array<Summary,target_limit> closed{};
     unsigned count=0,inherited=0;
     unsigned instructions=1536;
-    unsigned targets=7;
+    unsigned targets=target_limit;
     unsigned cycles=0;
+    // A repeated helper can cost more than all remaining paths.
+    // Record exact target and depth pairs on the normal walk. Reuse
+    // open results only on a retry of a still unresolved root.
+    bool coalesce=false,repeated=false;
+    unsigned probes=0;
+    std::array<std::uint64_t,target_limit> unresolved{};
     void remember(U32 target,const InputProbe &result,unsigned independent_level=0) {
         // Even an unresolved helper can consume the whole budget if
         // several arms repeat it. Reuse its observations (including any
         // stack requirements) only at the same depth and only when it
         // consulted no descendant. Each caller checks its own writes.
-        if ((result.inputs.resolved || (independent_level && result.stack_bytes)) && count<closed.size())
+        if (nested && !coalesce && independent_level && !result.inputs.resolved && !result.stack_bytes) {
+            const auto key=(std::uint64_t(target)<<8)|independent_level;
+            if (std::find(unresolved.begin(),unresolved.begin()+probes,key)!=unresolved.begin()+probes)
+                repeated=true;
+            else if (probes<unresolved.size()) unresolved[probes++]=key;
+        }
+        if ((result.inputs.resolved || (independent_level && (result.stack_bytes || coalesce))) && count<closed.size())
             closed[count++]={target,independent_level,result};
     }
 };
-InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth);
+InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,bool *skipped=nullptr);
 
 // Recognize stack helpers by their register effects, independently of
 // symbol names. Both scratch registers are saved, all branches stay
@@ -912,6 +924,7 @@ struct Probe {
     unsigned initial_args=0;
     // Shared by all additional no-read proofs in one outer pass.
     unsigned silent_work=192;
+    unsigned late_work=128,late_targets=4;
     unsigned untouched=0;
     unsigned nonvolatile=0;
     unsigned frontier=0;
@@ -2385,6 +2398,29 @@ struct Probe {
         bool stop=false;
         bool fixed_import=false;
     };
+    // When earlier helpers used up the shared allowance, an unexamined
+    // direct call may be the sole consumer of a forwarded position.
+    // Check only that helper. It gets no allowance for new descendants.
+    InputProbe late_helper(const State &s,U32 target) {
+        if (depth || layout || leaf_only || unix_abi || !late_work || !late_targets) return {};
+        for (const auto reg:slots) {
+            const auto v=s.values[reg];
+            if (!v.origin || !(initial_args&(1u<<(v.origin-1))) || reads[v.origin-1] ||
+                (v.bytes!=255 && v.bytes!=15)) continue;
+            --late_targets;
+            Budget local{budget.nested};
+            local.active[0]=base;
+            local.targets=1;
+            local.instructions=late_work;
+            const auto proof=inspect(image,target,local,1);
+            late_work=local.instructions;
+            const auto &args=proof.inputs;
+            if (!local.cycles && args.resolved && !args.bounded_body &&
+                !args.required && !args.unresolved && !args.encoded) return proof;
+            break;
+        }
+        return {};
+    }
     bool transfer(State &s,const Ins &ins,Operand *ops,bool tail,Continuation *next=nullptr) {
         const auto &dest=ops[0];
         if (tail && s.stack[4]) return false;
@@ -2430,7 +2466,11 @@ struct Probe {
                     const auto end=budget.active.begin()+depth+1;
                     const auto previous_cycles=budget.cycles;
                     if (std::find(budget.active.begin(),end,at)!=end) ++budget.cycles;
-                    else child=inspect(image,at,budget,depth+1);
+                    else {
+                        bool skipped=false;
+                        child=inspect(image,at,budget,depth+1,&skipped);
+                        if (skipped && !tail) child=late_helper(s,at);
+                    }
                     if (budget.cycles!=previous_cycles) uncertain_flow=rejected_flow=true;
                 }
             }
@@ -3332,7 +3372,7 @@ bool leaf_entry(const Image &image,U32 target,const PeSection &section) {
     return false;
 }
 
-InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) {
+InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,bool *skipped) {
     if (depth>=budget.active.size() ||
         std::find(budget.active.begin(),budget.active.begin()+depth,target)!=budget.active.begin()+depth ||
         (image.has_entry() && target==image.pe.entry_rva) || image.go_code(target) ||
@@ -3343,7 +3383,10 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
         if (prior.target==target && (prior.level==depth || (i>=budget.inherited && prior.probe.inputs.resolved)))
             return prior.probe;
     }
-    if (!budget.targets || !budget.instructions) return {};
+    if (!budget.targets || !budget.instructions) {
+        if (skipped) *skipped=true;
+        return {};
+    }
     if (depth && budget.nested) {
         InputProbe cached;
         if (budget.nested->find(target,depth,budget.instructions,cached)) {
@@ -3506,6 +3549,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
     if (!depth && !image.sysv_abi() && (finish_prefix || missed || stack_replay) &&
         !probe.input_conflict && !probe.inconsistent_decode && !probe.return_storage) {
         Budget extra{budget.nested};
+        extra.coalesce=budget.coalesce;
         extra.active[0]=target;
         // The ordinary retry has its own bounded allowance. Only carry
         // independent same-depth summaries, never the result of a probe
@@ -3529,6 +3573,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
         }
         if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
         const auto more=extended->run();
+        budget.repeated|=extra.repeated;
         if (stack_replay) {
             // scalar_layout already requires a contiguous positional
             // layout, a real return and closed transfers. Every earlier
@@ -3703,7 +3748,26 @@ CallInputs call_inputs(const Image &image,U32 target) {
         return result;
     }
     Budget budget{image.sysv_abi() ? nullptr : &image.input_summaries->nested};
-    auto result=inspect(image,target,budget,0).inputs;
+    const auto initial=inspect(image,target,budget,0);
+    auto result=initial.inputs;
+    // Never change an already supported layout to make room for another
+    // path. Require the retry to keep every observed slot and width.
+    if (budget.repeated && !budget.cycles && !image.sysv_abi() && !result.resolved && !result.caller_trial &&
+        !result.encoded && !result.required && result.count && !result.vectors &&
+        !(initial.stored&initial.returned&~initial.separate)) {
+        Budget retry{budget.nested};
+        retry.coalesce=true;
+        const auto candidate=inspect(image,target,retry,0);
+        const auto &more=candidate.inputs;
+        bool fits=!retry.cycles && (more.resolved || more.caller_trial) && !more.bounded_body &&
+            !more.encoded && !more.required && !more.vectors && more.count>=result.count &&
+            !(initial.stack_bytes&~candidate.stack_bytes);
+        for (unsigned i=0;i<result.count;++i)
+            if (result.bits[i] && more.bits[i]!=result.bits[i]) fits=false;
+        for (unsigned i=0;i<result.stack.size();++i)
+            if (result.stack[i] && result.stack[i]!=more.stack[i]) fits=false;
+        if (fits) result=more;
+    }
     if (result.stack[0] || result.vectors) {
         // GPR 8/16/32/64 and XMM 32/64 occupy 1..6. Four such digits
         // fit in 11 bits (1554). Eight stack widths in 1..4 fit in
