@@ -44,6 +44,10 @@ bool widen(unsigned back_edges,std::uint64_t value,unsigned rows) {
     if (rows<=32 && value<=UINT8_MAX && back_edges<rows) return false;
     return back_edges>=6 || (back_edges>=4 && value>UINT8_MAX);
 }
+// Widen towards a previously seen comparison before abandoning a
+// growing counter. A hint is never an assumption. Every incoming
+// value must fit and the entire body is reprocessed after widening.
+using WidenLimits=std::array<std::uint32_t,16>;
 struct State {
     std::array<Value,16> regs{};
     Compare compare;
@@ -57,17 +61,19 @@ struct State {
         if ((extended32&(1u<<i)) && reg.low_maximum<=INT32_MAX)
             reg.constrain(reg.low_maximum,64);
     }
-    bool merge(const State &other,unsigned back_edges,unsigned rows) {
+    bool merge(const State &other,unsigned back_edges,unsigned rows,const WidenLimits &limits) {
         bool changed=false;
         for (unsigned i=0;i<regs.size();++i) {
             auto &old=regs[i];
             const auto &added=other.regs[i];
             if (old.maximum<added.maximum) {
-                old.maximum=widen(back_edges,added.maximum,rows) ? UINT64_MAX : added.maximum;
+                const auto fallback=added.maximum<=limits[i] ? limits[i] : UINT64_MAX;
+                old.maximum=widen(back_edges,added.maximum,rows) ? fallback : added.maximum;
                 changed=true;
             }
             if (old.low_maximum<added.low_maximum) {
-                old.low_maximum=widen(back_edges,added.low_maximum,rows) ? UINT32_MAX : added.low_maximum;
+                const auto fallback=added.low_maximum<=limits[i] ? limits[i] : UINT32_MAX;
+                old.low_maximum=widen(back_edges,added.low_maximum,rows) ? fallback : added.low_maximum;
                 changed=true;
             }
             if (old.rva!=unknown_rva && old.rva!=added.rva) { old.rva=unknown_rva; changed=true; }
@@ -141,7 +147,90 @@ struct Values {
     }
 };
 
+// A materialized unsigned comparison can survive the flags being
+// overwritten. Track only the low byte produced by SETcc. The flag
+// outcomes for that byte and the original comparison are independent.
+struct SavedCondition {
+    Compare source;
+    int byte=-1;
+    unsigned char on_one=0,on_zero=0,one_flags=0,zero_flags=0;
+    bool operator==(const SavedCondition &) const = default;
+
+    void update(const State &s,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,
+                bool writes_flags) {
+        const auto m=ins.mnemonic;
+        const auto cat=ins.meta.category;
+        if (byte<0 && cat!=ZYDIS_CATEGORY_SETCC) return;
+        const auto low=[](const auto &op) {
+            const auto reg=number(op);
+            return reg>=0 && !high_byte(op.reg.value) ? reg : -1;
+        };
+        const auto dst=ins.operand_count_visible ? low(ops[0]) : -1;
+        if (cat==ZYDIS_CATEGORY_SETCC && dst>=0 && s.compare.reg>=0 &&
+            s.compare.reg!=dst && s.compare.width>=32) {
+            // Bit (CF*2 + ZF) encodes a possible CMP outcome.
+            unsigned char yes=0;
+            switch (m) {
+            case ZYDIS_MNEMONIC_SETB: yes=4; break;
+            case ZYDIS_MNEMONIC_SETBE: yes=6; break;
+            case ZYDIS_MNEMONIC_SETNB: yes=3; break;
+            case ZYDIS_MNEMONIC_SETNBE: yes=1; break;
+            case ZYDIS_MNEMONIC_SETZ: yes=2; break;
+            case ZYDIS_MNEMONIC_SETNZ: yes=5; break;
+            default: break;
+            }
+            if (yes) {
+                *this={s.compare,dst,yes,static_cast<unsigned char>(7^yes)};
+                return;
+            }
+        }
+        if (byte<0) return;
+        if (cat==ZYDIS_CATEGORY_CALL) { *this={}; return; }
+        bool overwritten=false;
+        for (unsigned i=0;i<ins.operand_count;++i) {
+            if (!(ops[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            const auto reg=number(ops[i]);
+            if (reg==source.reg) { *this={}; return; }
+            overwritten|=reg==byte;
+        }
+        if (writes_flags) one_flags=zero_flags=0;
+        if (ins.operand_count_visible==2 && dst>=0) {
+            const auto src=low(ops[1]);
+            const auto width=ops[0].size;
+            if ((m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX ||
+                 m==ZYDIS_MNEMONIC_MOVSX) && src==byte) {
+                byte=dst;
+                return;
+            }
+            if (m==ZYDIS_MNEMONIC_AND && width==8 && (dst==byte || src==byte)) {
+                // (predicate & mask) == 1 implies predicate, but a
+                // zero can also come from the other operand.
+                if (src!=byte || dst!=byte) on_zero=7;
+                byte=dst;
+                one_flags=1;
+                zero_flags=2;
+                return;
+            }
+            // MOVZX need only prove that bytes above the saved bit's
+            // byte are zero. SETcc already limits the byte to {0,1}.
+            if (dst==byte && (width==8 || s.regs[byte].upper(width)<=UINT8_MAX)) {
+                const bool imm=ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
+                if ((m==ZYDIS_MNEMONIC_TEST && (src==byte || (imm && (ops[1].imm.value.u&1)))) ||
+                    (m==ZYDIS_MNEMONIC_CMP && imm && ops[1].imm.value.u==0)) {
+                    one_flags=1;
+                    zero_flags=2;
+                } else if (m==ZYDIS_MNEMONIC_CMP && imm && ops[1].imm.value.u==1) {
+                    one_flags=2;
+                    zero_flags=4;
+                }
+            }
+        }
+        if (overwritten) *this={};
+    }
+};
+
 struct ExtendedState : State {
+    SavedCondition condition;
     static constexpr auto unknown=INT32_MIN;
     std::array<std::uint32_t,16> lower{};
     std::array<Values,16> values{};
@@ -214,8 +303,9 @@ struct ExtendedState : State {
         }
         return nullptr;
     }
-    bool merge(const ExtendedState &other,unsigned back_edges,unsigned rows) {
+    bool merge(const ExtendedState &other,unsigned back_edges,unsigned rows,const WidenLimits &limits) {
         bool changed=false;
+        if (condition.byte>=0 && condition!=other.condition) { condition={}; changed=true; }
         if ((outcomes|other.outcomes)!=outcomes) { outcomes|=other.outcomes; changed=true; }
         if ((selector&other.selector)!=selector) { selector&=other.selector; changed=true; }
         for (unsigned i=0;i<regs.size();++i) {
@@ -226,7 +316,7 @@ struct ExtendedState : State {
             const auto both=back_edges>=6 ? Values{} : a.join(b);
             if (values[i]!=both) { values[i]=both; changed=true; }
         }
-        changed|=State::merge(other,back_edges,rows);
+        changed|=State::merge(other,back_edges,rows,limits);
         auto combine=[&](auto &minimum,auto added) {
             if (added>=minimum) return;
             minimum=back_edges>=4 ? 0 : added;
@@ -658,6 +748,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
     const bool writes_flags=ins.cpu_flags && (ins.cpu_flags->modified|ins.cpu_flags->set_0|
                                               ins.cpu_flags->set_1|ins.cpu_flags->undefined);
     if constexpr (extended) {
+        s.condition.update(s,ins,v,writes_flags);
         if (ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_TEST)
             return compare_inputs(s,ins,v);
         if (writes_flags || ins.meta.category==ZYDIS_CATEGORY_CALL) s.outcomes=15;
@@ -777,23 +868,9 @@ ZydisMnemonic signed_order(ZydisMnemonic branch) {
     }
 }
 
-bool refine(ExtendedState &s,ZydisMnemonic branch,bool taken) {
-    auto &cmp=s.compare;
-    // A signed lower guard against a nonnegative constant excludes the
-    // entire negative half. An upper guard alone cannot do that.
-    if (const auto order=signed_order(branch);order!=ZYDIS_MNEMONIC_INVALID) {
-        if (cmp.reg<0 || cmp.width!=32 || cmp.limit>INT32_MAX) return true;
-        const bool lower=taken==(order==ZYDIS_MNEMONIC_JNB || order==ZYDIS_MNEMONIC_JNBE);
-        if (!lower && s.regs[cmp.reg].low_maximum>INT32_MAX) return true;
-        s.narrow(cmp.reg,INT32_MAX);
-        branch=order;
-    }
-    const auto accept=branch_mask(branch);
-    if (!accept) return true;
-    s.outcomes&=taken ? accept : ~accept;
-    if (!s.outcomes) return false;
+bool constrain_comparison(ExtendedState &s,Compare &cmp,unsigned outcomes) {
     if (cmp.reg<0) return true;
-    const bool below=s.outcomes&4,equal=s.outcomes&2,above=s.outcomes&1;
+    const bool below=outcomes&4,equal=outcomes&2,above=outcomes&1;
     const auto bits=mask(cmp.width);
     auto &operand=s.regs[cmp.reg];
     if ((!below && !equal && cmp.limit==bits) || (!above && !equal && !cmp.limit)) return false;
@@ -846,6 +923,30 @@ bool refine(ExtendedState &s,ZydisMnemonic branch,bool taken) {
         if (lo>value.low_maximum) return false;
     }
     return true;
+}
+
+bool refine(ExtendedState &s,ZydisMnemonic branch,bool taken) {
+    auto &cmp=s.compare;
+    // A signed lower guard against a nonnegative constant excludes the
+    // entire negative half. An upper guard alone cannot do that.
+    if (const auto order=signed_order(branch);order!=ZYDIS_MNEMONIC_INVALID) {
+        if (cmp.reg<0 || cmp.width!=32 || cmp.limit>INT32_MAX) return true;
+        const bool lower=taken==(order==ZYDIS_MNEMONIC_JNB || order==ZYDIS_MNEMONIC_JNBE);
+        if (!lower && s.regs[cmp.reg].low_maximum>INT32_MAX) return true;
+        s.narrow(cmp.reg,INT32_MAX);
+        branch=order;
+    }
+    const auto accept=branch_mask(branch);
+    if (!accept) return true;
+    s.outcomes&=taken ? accept : ~accept;
+    if (!s.outcomes) return false;
+    auto &saved=s.condition;
+    if (saved.one_flags) {
+        const unsigned parents=((s.outcomes&saved.one_flags) ? saved.on_one : 0u) |
+            ((s.outcomes&saved.zero_flags) ? saved.on_zero : 0u);
+        if (!parents || (parents!=7 && !constrain_comparison(s,saved.source,parents))) return false;
+    }
+    return constrain_comparison(s,cmp,s.outcomes);
 }
 
 bool refine(State &s,ZydisMnemonic branch,bool taken) {
@@ -1286,6 +1387,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             (base==fixed_switch_base && copied_bound(image,ip,load,index,before,taken)))
             taken_entry=std::max(taken_entry,ip);
     };
+    WidenLimits limits{};
     auto enqueue=[&](std::uint32_t ip,const S &state,bool backward=false) {
         const auto at=offset(ip);
         if (at>=positions.size()) { partial=true; return; }
@@ -1298,7 +1400,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         } else {
             auto &p=points[id];
             const unsigned rows=ordered ? static_cast<unsigned>(targets.size()) : 0;
-            if (!p.state.merge(state,backward ? p.revisits : 0,rows)) return;
+            if (!p.state.merge(state,backward ? p.revisits : 0,rows,limits)) return;
             p.revisits+=backward;
             if (!p.queued) {
                 p.queued=true;
@@ -1510,6 +1612,13 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                 } else partial=true;
                 continue;
             }
+            if constexpr (std::is_same_v<S,ExtendedState>) {
+                const auto &cmp=s.compare;
+                if ((ins.mnemonic==ZYDIS_MNEMONIC_JZ || ins.mnemonic==ZYDIS_MNEMONIC_JNZ) &&
+                    cmp.reg>=0 && cmp.width>=32 && cmp.limit>1 && cmp.limit<=65536 &&
+                    !limits[cmp.reg] && s.regs[cmp.reg].upper(cmp.width)<cmp.limit)
+                    limits[cmp.reg]=static_cast<std::uint32_t>(cmp.limit-1);
+            }
             const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
             if (include(dest)) {
                 auto taken=s;
@@ -1643,7 +1752,15 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         }
         snapshot->complete=true;
     }
-    return SwitchBound{address,static_cast<std::uint32_t>(regs[index].maximum),partial || goal==Goal::SpillTrial,taken_entry};
+    const auto limit=static_cast<std::uint32_t>(regs[index].maximum);
+    bool dense=false;
+    if constexpr (std::is_same_v<S,ExtendedState>) {
+        const auto &state=points[id].state;
+        const auto &domain=state.values[index];
+        dense=limit>0 && limit<=255 && !state.lower[index] &&
+            (!domain.count || (domain.count>0 ? domain.size()==limit+1 : domain.items[0]>limit));
+    }
+    return SwitchBound{address,limit,partial || goal==Goal::SpillTrial,taken_entry,dense};
 }
 
 std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint32_t end,

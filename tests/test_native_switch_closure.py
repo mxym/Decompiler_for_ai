@@ -267,7 +267,74 @@ def sibling_tables(exe, root):
         assert [r["rva"] for r in other["lines"]] == ([0x10ae] if bypass else []), other
 
 
+def guarded_tables(exe, root):
+    path = root / "guarded.exe"
+
+    def check(data, valid=True):
+        path.write_bytes(data)
+        output = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+            input=b"xref call:10b0\nexplain call:1050 1\nfunction-asm entry 128\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        refs, call, listing = map(json.loads, output.splitlines())
+        assert [r["rva"] for r in refs.get("lines", [])] == ([0x1050] if valid else []), refs
+        assert ("error" not in call) == valid, call
+        assert any(r["rva"] == 0x1050 for r in listing["lines"]) == valid, listing
+
+    def sample(code, branch=0x75, setup="4c 8d 52 10"):
+        data = fixture()
+        header = bytes.fromhex(code)
+        n = len(header)
+        assert n + 4 <= 0x20
+        data[0x200:0x204+n] = header + bytes([branch, 0x76-n, 0xeb, 0x1c-n])
+        addr = 0x20 + len(bytes.fromhex(setup))
+        emit(data, 0x20, setup + " 4c 8d 05 " + struct.pack("<i", 0x1000-addr-7).hex()
+             + " 49 63 0c 88 4c 01 c1 ff e1")
+        for at in (0x40, 0x48, 0x78):
+            emit(data, at, "c3")
+        emit(data, 0x50, "e8 5b000000 c3")
+        emit(data, 0xb0, "8b c1 c3")
+        struct.pack_into("<3i", data, 0x400, *(x-0x2000 for x in (0x1040, 0x1048, 0x1050)))
+        return data
+
+    # SETB after a full definition of ECX, then AND with an unknown
+    # byte. Only a nonzero result proves the pre-mask comparison.
+    below = "89 c9 83 f9 03 0f 92 c0 "
+    check(sample(below+"22 02 3c 01"))
+    check(sample(below+"22 02", 0x74))
+    check(sample(below+"20 c2 80 fa 01"))
+    check(sample(below+"0f b6 d0 85 d2", 0x74))
+    check(sample("48 83 f9 02 0f 96 c0 22 02 84 c0", 0x74))
+    check(sample("89 c9 83 f9 03 0f 93 c0 84 c0"))
+    check(sample(below+"22 02 3c 01", 0x74), False)
+    check(sample("83 f9 03 0f 92 c0 22 02 3c 01"), False)  # unknown upper half of RCX
+    check(sample("89 c9 83 f9 03 0f 9c c0 22 02 3c 01"), False)  # signed
+    check(sample("85 d2 74 1c "+below+"84 c0", 0x74), False)  # bypass
+    for tail in ("85 c0", "8b 09 84 c0", "8a 02 84 c0", "22 02 85 d2", "88 cd 84 c0"):
+        check(sample(below+tail, 0x74), False)  # high bits, replaced index, byte, flags or CH
+
+    # A one-based tag from three predecessors. Exclude an underflow,
+    # a singleton, and a known gap at zero or in the interior.
+    for x, y, z in ((1, 2, 3), (1, 3, 2), (1, 1, 3), (2, 3, 3), (3, 3, 3), (1, 2, 0)):
+        data = sample("", setup="48 ff c9")
+        emit(data, 0, f"b9 {x:02x}000000 85 d2 74 17 b9 {y:02x}000000 85 ff 74 0e b9 {z:02x}000000 eb 07")
+        check(data, sorted((x, y, z)) == [1, 2, 3])
+
+    # The exit is equality, not an unsigned range check. Reprocess
+    # every back edge. Incrementing by two skips the odd sentinel.
+    for limit, step, escape in ((11, 1, False), (39, 1, False), (19, 2, False), (19, 1, True)):
+        data = fixture()
+        emit(data, 0, f"45 31 e4 eb 0b 41 83 c4 {step:02x} 41 83 fc {limit:02x} 74 69 90")
+        emit(data, 0x10, "44 0f a3 e2 73 ef 44 89 e1 4c 8d 05 e0 0f 00 00 49 63 0c 88 4c 01 c1 ff e1")
+        emit(data, 0x40, "45 8b 21 eb c0" if escape else "eb c3")
+        emit(data, 0x50, "e8 5b000000 eb ae")
+        emit(data, 0x78, "c3")
+        emit(data, 0xb0, "8b c1 c3")
+        struct.pack_into(f"<{limit}i", data, 0x400, *[0x1040-0x2000]*(limit-1), 0x1050-0x2000)
+        check(data, step == 1 and not escape)
+
+
 def run(exe, root):
+    guarded_tables(exe, root)
     sibling_tables(exe, root)
     selector_calls(exe, root)
     pointer_prefixes(exe, root)

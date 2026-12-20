@@ -987,6 +987,14 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     const bool detached=relative32 && guard<0 && index.definition<0 &&
         w.front().ip>start && base_write>=0 && table_address(w[base_write]) &&
         (base_write==0 || index.mask==UINT32_MAX);
+    // Independent address setup can separate a predecessor guard
+    // from the final LEA. A decremented one-based tag is another common
+    // scheduling choice. Require a full incoming range, including zero,
+    // without borrowing a nearby branch as a default.
+    const bool incoming=relative32 && same_base && !remap && guard<0 && w.front().ip>start &&
+        base_write>0 && table_address(w[base_write]) && index.mask==UINT64_MAX &&
+        (index.definition<0 || (w[index.definition].m==ZYDIS_MNEMONIC_DEC &&
+                                 reg(w[index.definition].a,64)));
     // A taken branch may go straight to an indexed JMP, with the check
     // in a distant predecessor. Only its full address index can bound it.
     const bool copied_byte=masked && index.mask==255 && load && w[load-1].m==ZYDIS_MNEMONIC_MOVZX &&
@@ -1039,6 +1047,10 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     }
     if (!computed && (shifted || detached || state_loop || normalized || split_guard || split_pointer))
         computed=bounds({},needs_bound_proof);
+    if (!computed && incoming) {
+        computed=bounds({});
+        if (!computed || computed->partial || !computed->dense) return {};
+    }
     // Keep a single known value and full-byte dispatch on their existing
     // transfer paths. A byte alone does not prove a narrower switch.
     // The taken edge must actually narrow the full register on entry
@@ -1057,7 +1069,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (state_loop && !masked && (!computed || computed->maximum>255)) return {};
     bool same_selector=false,separate=false;
     if (computed) {
-        if (detached || ((reload || normalized || split_guard) && base_write>=0)) first=std::min(first,w[base_write].ip);
+        if (detached || incoming || ((reload || normalized || split_guard) && base_write>=0)) first=std::min(first,w[base_write].ip);
         if (remap && computed->base+w[selector_load].b.mem.disp.value!=*remap) return {};
         count=computed->maximum+1;
         selector=ZydisRegisterGetString(selector_reg);
@@ -1447,6 +1459,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
             break;
         }
         if (!closed || closed->base!=computed->base) return {};
+        if (incoming && (closed->partial || !closed->dense)) return {};
         if (closed->partial && (split_guard || masked_loop || (remap && !shared_origin) || (!same_base && !fixed))) return {};
         if (proposed && *proposed && closed->maximum!=computed->maximum) return {};
         if (closed->maximum<count) {

@@ -58,6 +58,8 @@ struct SwitchBound {
     std::uint32_t base, maximum;
     bool partial;
     std::uint32_t taken_entry=0;
+    // The extended walk excludes no index from zero through maximum.
+    bool dense=false;
 };
 // A whole-function walk can also establish bounds at sibling loads.
 // Keep only converged facts, scoped to the current function and table set.
