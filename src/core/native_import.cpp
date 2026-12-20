@@ -406,7 +406,11 @@ std::optional<std::uint32_t> Image::preceding_runtime_end(std::uint32_t rva) con
     const auto row=integer<RuntimeRow>(table.data()+(next-1)*12);
     if (row.begin>=row.end || row.end>rva) return {};
     const auto piece=runtime_piece(row.end-1);
-    if (!piece || piece->end!=row.end || piece->begin!=row.begin) return {};
+    if (!piece || piece->end!=row.end) return {};
+    // A validated chain is reported as one contiguous range. Its
+    // last physical row has the same end but a later start.
+    if (piece->begin!=row.begin && (!piece->win64_unwind || piece->entry!=piece->begin ||
+        piece->begin>row.begin || piece->entry_end!=row.end)) return {};
     return row.end;
 }
 

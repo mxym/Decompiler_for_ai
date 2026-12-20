@@ -86,6 +86,8 @@ std::string_view complete_lifetime_alias(std::string_view first,std::string_view
 InputEncoding msvc_scalar_inputs(std::string_view raw);
 InputEncoding call_input_encoding(const Image &image,std::uint32_t target);
 CallInputs call_inputs(const Image &image,std::uint32_t target);
+// Only pass a verified, ordinary Win64 import linkage.
+CallInputs scalar_import_inputs(std::string_view linkage);
 
 // Contiguous integer setups at verified direct calls. A fresh group
 // starts immediately after a returning call. Other groups are supporting

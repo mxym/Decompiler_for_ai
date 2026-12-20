@@ -69,10 +69,11 @@ CallInputs runtime_inputs(View linkage,CallEnd &end,bool &byte_character) {
     const auto same_module=[module](View expected) {return pe_module_is(module,expected);};
     const auto runtime=pe_runtime(module);
     const auto symbol=linkage.substr(split+1);
-    const auto fixed=[](std::initializer_list<unsigned> widths) {
+    const auto fixed=[](std::initializer_list<unsigned> widths,unsigned vectors=0) {
         CallInputs result;
         std::copy(widths.begin(),widths.end(),result.bits.begin());
         result.count=static_cast<unsigned>(widths.size());
+        result.vectors=static_cast<std::uint8_t>(vectors);
         result.resolved=result.encoded=true;
         return result;
     };
@@ -152,6 +153,24 @@ CallInputs runtime_inputs(View linkage,CallEnd &end,bool &byte_character) {
         same_module("api-ms-win-crt-string-l1-1-0.dll") || same_module("api-ms-win-crt-private-l1-1-0.dll"))
         lookup(contracts);
     if (!match && (crt || same_module("api-ms-win-crt-stdio-l1-1-0.dll"))) lookup(stream);
+    if (!match && (crt || same_module("api-ms-win-crt-math-l1-1-0.dll"))) {
+        // Fixed, scalar-only C math signatures. A local wrapper can
+        // pass the value straight through or change its precision.
+        const auto name=symbol.ends_with('f') && symbol!="erf" ? symbol.substr(0,symbol.size()-1) : symbol;
+        const unsigned bits=name.size()==symbol.size() ? 64u : 32u;
+        static constexpr View unary[]={
+            "acos","acosh","asin","asinh","atan","atanh","cbrt","ceil","cos","cosh","erf","erfc",
+            "exp","exp2","expm1","fabs","floor","ilogb","lgamma","log","log10","log1p","log2","logb",
+            "nearbyint","rint","round","sin","sinh","sqrt","tan","tanh","tgamma","trunc",
+        };
+        static constexpr View binary[]={
+            "atan2","copysign","fdim","fmax","fmin","fmod","hypot","nextafter","pow","remainder",
+        };
+        if (std::ranges::find(unary,name)!=std::end(unary)) return fixed({bits},1);
+        if (std::ranges::find(binary,name)!=std::end(binary)) return fixed({bits,bits},3);
+        if (name=="fma") return fixed({bits,bits,bits},7);
+        if (name=="ldexp" || name=="scalbn") return fixed({bits,32},1);
+    }
     if (!match) return {};
     CallInputs result;
     byte_character=match->byte_character;
@@ -709,6 +728,8 @@ struct InputProbe {
     // A tail forwarder shares its caller's incoming argument area.
     // Do not turn a child's private overwrite into an incoming read.
     bool reads_stack_only=false;
+    // Volatile low 128-bit lanes left intact by the complete body.
+    unsigned untouched_xmm=0;
 };
 
 // A verified import is a fact about this image, independent of which
@@ -1091,7 +1112,7 @@ struct Probe {
     // Shared by all additional no-read proofs in one outer pass.
     unsigned silent_work=192;
     unsigned late_work=128,late_targets=4;
-    unsigned untouched=0;
+    unsigned untouched=0,untouched_xmm=0;
     unsigned nonvolatile=0;
     unsigned frontier=0;
     unsigned surviving_inputs=0;
@@ -1103,6 +1124,7 @@ struct Probe {
     unsigned require_home=0;
     std::array<std::uint8_t,4> scalar_reads{};
     unsigned scalar_vectors=0,pending_vectors=0,typed_vectors=0;
+    bool scalar_helper=false,deferred_scalar=false;
     int scratch_at=no_stack;
     bool has_lane_copies=false;
     unsigned remaining=480,revisited=0;
@@ -1121,6 +1143,7 @@ struct Probe {
     bool bounded_callee=false;
     bool stack_argument_address=false;
     bool shared_stack=false;
+    bool uses_fixed_import=false;
     unsigned stored_inputs=0;
     unsigned direct_stores=0;
     unsigned returned_inputs=0;
@@ -1192,7 +1215,10 @@ struct Probe {
         first_path(0)=0;
         following[0]=no_path;
         for (auto reg:slots) initial_args|=1u<<reg;
-        if (depth && !unix_abi) untouched=initial_args|(3u<<10);
+        if (depth && !unix_abi) {
+            untouched=initial_args|(3u<<10);
+            untouched_xmm=0x3f;
+        }
         nonvolatile=(1u<<3)|(1u<<5)|(0xfu<<12);
         if (!unix_abi) nonvolatile|=3u<<6;
         // RAX, R10 and R11 can carry nonstandard live inputs. SysV AL
@@ -1518,9 +1544,13 @@ struct Probe {
     // argument pointers to an opaque callee. Carry the same entry-byte
     // origins to every distinct arm, including the ordinary default path.
     bool local_dispatch(const State &s,U32 ip) {
-        if (depth>1 || unix_abi || leaf_only || extent!=bytes.size() || extent>UINT32_MAX-base) return false;
-        can_refine=true;
-        if (!refine && !local_tables) return false;
+        if (depth>1 || unix_abi || (leaf_only && depth) || extent!=bytes.size() || extent>UINT32_MAX-base) return false;
+        // An anonymous leaf gets no second probe. Verify its table
+        // inside the bounded root walk. Every arm must still close.
+        if (!leaf_only) {
+            can_refine=true;
+            if (!refine && !local_tables) return false;
+        }
         auto found=dispatches.find(ip);
         if (found==dispatches.end()) {
             if (dispatches.size()>=4) return false;
@@ -1599,7 +1629,7 @@ struct Probe {
             if (!i && !write) return 0;
             return ins.mnemonic==ZYDIS_MNEMONIC_MOVSS ? lane : low;
         default:
-            if (!depth && !layout && write && !i) {
+            if ((!depth || scalar_helper) && !layout && write && !i) {
                 const auto changed=xmm_write(ins,ops,15);
                 if (changed.known && changed.affected==1) return lane;
                 if (changed.known && changed.affected==3) return low;
@@ -1628,9 +1658,45 @@ struct Probe {
         scalar_vectors|=inputs;
         return true;
     }
-    bool scalar_input(unsigned sources,const Ins &ins,const Operand *ops,unsigned i) {
-        if (unix_abi || depth || layout || ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX ||
+    bool packed_arithmetic(unsigned sources,unsigned bits,unsigned &carried) {
+        // Distinguish a scalar replicated by SHUFPS / UNPCKLPD
+        // from a packed argument. Every incoming element must be
+        // made entirely of the low scalar at its original position.
+        unsigned inputs=0;
+        const auto tag=bits==64 ? 32u : 16u;
+        constexpr auto displaced=0x80u, unverified=0xc0u;
+        const unsigned step=bits==64 ? 16 : 8;
+        for (unsigned shift=0;shift<32;shift+=step) {
+            const auto part=(sources>>shift)&255u;
+            if (bits==64 && ((sources>>(shift+8))&255u)!=part) return false;
+            if (!part) continue;
+            if (shift>=16 && bits==32 && (part==unverified || (part==displaced && inputs &&
+                (sources&0x1010)==0x1010))) {
+                // UNPCKLPS may leave untrusted words above the low
+                // pair. Their arithmetic results stay untrusted all
+                // the way to a discard or a conflicting wide use.
+                carried|=unverified<<shift;
+                continue;
+            }
+            if ((part&0x70)!=tag || !std::has_single_bit(part&15)) return false;
+            inputs|=part&15;
+        }
+        for (auto mask=inputs;mask;mask&=mask-1) {
+            auto &width=scalar_reads[std::countr_zero(mask)];
+            if (width && width!=bits) return false;
+            width=static_cast<std::uint8_t>(bits);
+        }
+        typed_vectors|=inputs;
+        scalar_vectors|=inputs;
+        return true;
+    }
+    bool scalar_input(unsigned sources,const Ins &ins,const Operand *ops,unsigned i,unsigned &carried) {
+        if (unix_abi || layout || ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX ||
             i>=ins.operand_count_visible) return false;
+        if (depth && !scalar_helper) {
+            deferred_scalar=true;
+            return false;
+        }
         const auto reg=ops[i].reg.value;
         if (reg<ZYDIS_REGISTER_XMM0 || reg>ZYDIS_REGISTER_XMM15) return false;
         const auto m=ins.mnemonic;
@@ -1655,14 +1721,22 @@ struct Probe {
                 if (scalar_reads[std::countr_zero(mask)]!=32) return false;
             return true;
         }
-        // A bit transfer into a GPR establishes the position and width,
+        if (m==ZYDIS_MNEMONIC_MOVLHPS && (!i || !(sources&65535))) return true;
+        if ((sources&0xf0f0f0f0u) && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].size==128) {
+            if (const auto width=xmm_packed_float_bits(ins))
+                return packed_arithmetic(sources,width,carried);
+        }
+        // A bit transfer into a GPR or memory establishes position and width,
         // not the type. Keep it conditional on a later scalar use, a
         // declaration or a typed producer at this particular caller.
         const bool bits=m==ZYDIS_MNEMONIC_MOVD || m==ZYDIS_MNEMONIC_MOVQ ||
                         m==ZYDIS_MNEMONIC_VMOVD || m==ZYDIS_MNEMONIC_VMOVQ;
-        if (bits && !extended && (i!=1 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-            gpr_number(ops[0].reg.value)<0)) return false;
+        if (bits && !extended && (i!=1 || (!xmm_store_copy(ins,ops) &&
+            (ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(ops[0].reg.value)<0)))) return false;
         const auto parts=xmm_use_lanes(ins,ops,reg-ZYDIS_REGISTER_XMM0);
+        return consume_scalar(sources,parts,!bits || extended);
+    }
+    bool consume_scalar(unsigned sources,unsigned parts,bool typed) {
         if (parts!=1 && parts!=3) return false;
         if (sources&(parts==1 ? 0x80u : 0x8080u)) return false;
         const auto low=sources&15;
@@ -1674,7 +1748,7 @@ struct Probe {
             scalar_reads[slot]=static_cast<std::uint8_t>(width);
         }
         scalar_vectors|=low;
-        if (!bits || extended) typed_vectors|=low;
+        if (typed) typed_vectors|=low;
         return true;
     }
     static bool zero(const Ins &ins,const Operand *ops) {
@@ -2334,6 +2408,7 @@ struct Probe {
         if (restores_vector_state(m)) return false;
         if (m==ZYDIS_MNEMONIC_VZEROUPPER) return true;
         if (m==ZYDIS_MNEMONIC_VZEROALL) {
+            untouched_xmm=0;
             s.vector=0;
             s.xmm_origins={};
             return true;
@@ -2514,7 +2589,7 @@ struct Probe {
                     auto sources=s.vector&vector_parts(ins,ops,i,false);
                     const auto x=xmm_id(op.reg.value);
                     if (has_lane_copies && x>=0 && x<16) sources|=s.xmm_origins[x];
-                    const auto transfer=sources && !unix_abi && !depth && !layout ?
+                    const auto transfer=sources && !unix_abi && (!depth || scalar_helper) && !layout ?
                         xmm_lane_transfer(ins,ops,i,sources) : std::nullopt;
                     if (transfer) {
                         carried_lanes|=*transfer;
@@ -2524,7 +2599,7 @@ struct Probe {
                         has_lane_copies=true;
                         pending_vectors|=*transfer&15;
                         if (extended && xmm_full_copy(ins)) scalar_vectors|=*transfer&15;
-                    } else if (sources && !scalar_input(sources,ins,ops,i)) {
+                    } else if (sources && !scalar_input(sources,ins,ops,i,carried_lanes)) {
                         input_conflict=true;
                         return false;
                     }
@@ -2646,6 +2721,9 @@ struct Probe {
                 s.copies&=~(1u<<id);
                 s.preserved&=~(1u<<id);
                 untouched&=~(1u<<id);
+            } else if (untouched_xmm) {
+                const auto x=xmm_id(op.reg.value);
+                if (x>=0 && x<6) untouched_xmm&=~(1u<<x);
             }
             if (op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) {
                 if (id>=0) zeros.registers[id]=0;
@@ -2772,6 +2850,41 @@ struct Probe {
     struct Continuation {
         bool stop=false;
         bool fixed_import=false;
+        unsigned kept=0;
+        std::array<U32,6> origins{};
+
+        void remember(const State &s,unsigned mask) {
+            for (;mask;mask&=mask-1) {
+                const auto i=std::countr_zero(mask);
+                const auto source=s.xmm_origins[i]|(i<4 ? s.vector&(0x01010101u<<i) : 0u);
+                if (!(source&15)) continue;
+                kept|=1u<<i;
+                origins[i]=source;
+            }
+        }
+        // Only a real use in this continuation can revive a saved
+        // scalar. A join or a second call ends this local proof.
+        bool consume(State &s,const Ins &ins,const Operand *ops) {
+            if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL) {
+                kept=0;
+                return false;
+            }
+            unsigned killed=0,used=0;
+            for (unsigned i=0;i<ins.operand_count;++i) {
+                const auto &v=ops[i];
+                if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
+                const auto reg=xmm_id(v.reg.value);
+                if (reg<0 || reg>=6 || !(kept&(1u<<reg))) continue;
+                if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) killed|=1u<<reg;
+                if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) || zero(ins,ops)) continue;
+                const auto parts=xmm_use_lanes(ins,ops,reg);
+                if (parts!=1 && parts!=3 && !xmm_full_copy(ins)) continue;
+                s.xmm_origins[reg]=origins[reg];
+                used|=1u<<reg;
+            }
+            kept&=~(killed|used);
+            return used!=0;
+        }
     };
     // When earlier helpers used up the shared allowance, an unexamined
     // direct call may be the sole consumer of a forwarded position.
@@ -2902,6 +3015,7 @@ struct Probe {
         // Compose the guarantee across a chain of local helpers. Any
         // opaque call or any write on any arm removes the guarantee.
         untouched&=child.untouched;
+        untouched_xmm&=child.untouched_xmm;
         if (!unix_abi) {
             if (passes_home) {
                 defer(s);
@@ -2942,6 +3056,20 @@ struct Probe {
         s.forwarded_stores|=child_stores;
         stored_inputs|=child_stores;
         const auto &child_inputs=child.inputs;
+        // A verified local helper is a scalar consumer in its caller.
+        // Only the low words reaching the helper count. Their original
+        // argument positions may differ from the outgoing register.
+        for (auto mask=unsigned(child_inputs.vectors);mask;mask&=mask-1) {
+            const unsigned slot=std::countr_zero(mask);
+            const auto bits=child_inputs.bits[slot];
+            const auto source=(s.vector&(0x01010101u<<slot))|s.xmm_origins[slot];
+            if (!source) continue;
+            if (layout || (bits!=32 && bits!=64) ||
+                !consume_scalar(source,bits==32 ? 1u : 3u,true)) {
+                input_conflict=true;
+                return false;
+            }
+        }
         // A nested transfer has no call-site proof for a bounded layout.
         // Keep its positive reads while recording the possible extra inputs.
         if (!child_inputs.resolved || child_inputs.bounded_body) {
@@ -3005,7 +3133,8 @@ struct Probe {
         // for explicit restores, but carry a separate set on each result.
         unsigned candidates=0;
         for (unsigned i=0;i<slots.size();++i) {
-            if (child_inputs.resolved && !child_inputs.bounded_body && child_inputs.bits[i]!=64) continue;
+            if ((child_inputs.vectors&(1u<<i)) ||
+                (child_inputs.resolved && !child_inputs.bounded_body && child_inputs.bits[i]!=64)) continue;
             const auto reg=slots[i];
             if (child.unused&(1u<<reg)) continue;
             if (unix_abi) {
@@ -3024,6 +3153,7 @@ struct Probe {
         if (unix_abi || !child_inputs.resolved || child_inputs.bounded_body)
             candidates=s.passed_addresses;
         for (unsigned i=0;i<child_inputs.count;++i) {
+            if (child_inputs.vectors&(1u<<i)) continue;
             const auto v=s.values[slots[i]];
             if (!v.origin || !v.bytes) continue;
             if (i==1 && child.byte_character && !(v.bytes&1)) continue;
@@ -3086,6 +3216,10 @@ struct Probe {
             s.call_results[reg]=0;
             s.narrow_values&=~(1u<<reg);
         }
+        // A compiler can keep a scalar in a volatile lane across a
+        // local helper whose complete body leaves that lane untouched.
+        if (!depth && !layout && next && child.untouched_xmm)
+            next->remember(s,child.untouched_xmm);
         s.clobber_volatile_xmm();
         s.flags=ZYDIS_CPUFLAG_DF;
         // The "came from a call" bit only guards checks on an encoded
@@ -3169,6 +3303,7 @@ struct Probe {
     }
 
     bool walk(State s) {
+        Continuation next;
         ZeroBits zeros;
         std::optional<bool> frame_equal;
         bool testing_result=false;
@@ -3183,6 +3318,7 @@ struct Probe {
             // state. The queued path starts without local zero-bit facts,
             // so it already covers this continuation conservatively.
             if (!unix_abi && s.off!=origin && (scheduled[s.off/64]&(std::uint64_t{1}<<(s.off%64)))) {
+                next.kept=0;
                 for (auto i=first_path(s.off);i!=no_path;i=following[i])
                     if (merge(i,s)) return true;
             }
@@ -3296,6 +3432,7 @@ struct Probe {
                 return true;
             }
             if (category==ZYDIS_CATEGORY_COND_BR || category==ZYDIS_CATEGORY_UNCOND_BR || category==ZYDIS_CATEGORY_CALL) {
+                next.kept=0;
                 const bool conditional=category==ZYDIS_CATEGORY_COND_BR;
                 if (ins.operand_count_visible!=1 ||
                     (category==ZYDIS_CATEGORY_UNCOND_BR && ins.mnemonic!=ZYDIS_MNEMONIC_JMP)) return false;
@@ -3348,12 +3485,13 @@ struct Probe {
                     zeros={};
                     continue;
                 }
-                Continuation next;
+                next.stop=next.fixed_import=false;
                 if (!transfer(s,ins,ops,tail,&next)) return false;
                 if (tail || next.stop) return true;
                 s.facts.retain(nonvolatile);
                 call_end=s.off;
                 fixed_import=next.fixed_import;
+                uses_fixed_import|=fixed_import;
                 zeros={};
                 continue;
             }
@@ -3404,6 +3542,7 @@ struct Probe {
                 }
                 take_entry_reads=entry_prefix && !depth && unix_abi && !layout;
                 step_read32=0;
+                if (next.kept && next.consume(s,ins,ops)) has_lane_copies=true;
                 const auto accepted=update(s,ins,ops,zeros);
                 take_entry_reads=false;
                 if (!accepted) return false;
@@ -3685,8 +3824,12 @@ struct Probe {
             // and a return actually occurred together.
             const auto separate=!unix_abi && !return_storage && !rejected_flow && !input_conflict && normal_exit ?
                 stored_inputs&returned_inputs&~(complete ? 0u : direct_stores) : 0u;
-            const auto kept=untouched && !incomplete && normal_exit && !input_conflict &&
-                image.readonly_section(base,bytes.size(),true) ? untouched : 0u;
+            const bool local=(untouched || untouched_xmm) && !incomplete && normal_exit && !input_conflict &&
+                image.readonly_section(base,bytes.size(),true);
+            const auto kept=local ? untouched : 0u;
+            const auto vectors=local && complete && !layout && !unknown_jump && !open_tail && !direct_tail &&
+                !possible_handler && !shared_lifetime && inputs.resolved && !inputs.unresolved &&
+                !inputs.bounded_body && !inputs.encoded ? untouched_xmm : 0u;
             unsigned unused=0,overwritten=0;
             if (depth && !unix_abi && !layout && !inputs.resolved) {
                 if (complete && normal_exit && !unknown_jump && !return_storage &&
@@ -3712,7 +3855,7 @@ struct Probe {
                 stack_bytes,false,overwritten,
                 returning && !incomplete && !layout && stack_bytes && !stack_overwrite &&
                     !unverified_tail && !stack_argument_address && !shared_lifetime &&
-                    !inputs.encoded && !inputs.bounded_body && !inputs.required && !inputs.unresolved};
+                    !inputs.encoded && !inputs.bounded_body && !inputs.required && !inputs.unresolved,vectors};
         };
         while (next_path<queued) {
             if (walk(path(next_path++))) continue;
@@ -3796,6 +3939,16 @@ struct Probe {
                 physical.trial=trial;
                 return summary(physical);
             }
+        }
+        if (depth && !unix_abi && (scalar_vectors || pending_vectors)) {
+            // Nested transfers have no caller-site fallback. Never
+            // publish an open bank or use its XMM slots as GPR inputs.
+            if (incomplete || !normal_exit || direct_tail || layout || extended || shared_lifetime ||
+                input_conflict || inconsistent_decode || uncertain_flow || stack_bytes || written_slots)
+                return summary();
+            auto scalar=scalar_layout(result,observed);
+            if (!scalar.resolved || !scalar.vectors || scalar.required || scalar.unresolved) return summary();
+            return summary(scalar);
         }
         if (!depth && !unix_abi && (stack_bytes || extended || scalar_vectors || pending_vectors)) {
             auto scalar=scalar_layout(result,observed);
@@ -4100,6 +4253,28 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     Probe probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
                 inferred_leaf,shared,possible_handler);
     auto result=probe.run();
+    if (depth==1 && probe.deferred_scalar && !layout && !shared && !probe.inconsistent_decode &&
+        !probe.stack_bytes && !result.inputs.resolved) {
+        // Keep late checks of an XMM helper out of the caller's shared
+        // instruction budget. Only a complete, independently proved
+        // register bank may replace the original partial observations.
+        Budget local{nullptr};
+        local.targets=0;
+        local.instructions=192;
+        local.active=budget.active;
+        auto retry=std::make_unique<Probe>(image,bytes.first(n),target,extent,local,depth,
+                                          nullptr,inferred_leaf,false,possible_handler);
+        retry->scalar_helper=true;
+        auto candidate=retry->run();
+        const auto &more=candidate.inputs;
+        bool compatible=more.resolved && more.vectors && !more.unresolved && !more.required &&
+            !candidate.stack_bytes && !local.cycles && !local.dependencies;
+        for (unsigned i=0;i<result.inputs.count && compatible;++i) {
+            const auto width=result.inputs.bits[i];
+            if (width && ((more.vectors&(1u<<i)) || more.bits[i]!=width)) compatible=false;
+        }
+        if (compatible) result=candidate;
+    }
     if (forward && !*forward && !depth && probe.stack_tail && probe.stack_tail!=UINT32_MAX &&
         !layout && !shared && !possible_handler && !probe.self_call && !probe.unknown_jump &&
         !probe.input_conflict && !probe.inconsistent_decode && !probe.uncertain_flow &&
@@ -4118,12 +4293,19 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     if ((depth==1 || (!depth && !budget.instructions)) && !image.sysv_abi() &&
         result.inputs.bounded_body && probe.exhausted &&
         !probe.input_conflict && !probe.rejected_flow && !probe.inconsistent_decode &&
-        previous_dependencies!=budget.dependencies && !layout && n==extent && !inferred_leaf) {
+        (previous_dependencies!=budget.dependencies || (depth==1 && !shared && probe.uses_fixed_import)) &&
+        !layout && n==extent && !inferred_leaf) {
         Budget local{nullptr};
         local.active=budget.active;
         local.targets=0;
-        local.closed=budget.closed;
-        local.count=budget.count;
+        // A child with only fixed imports has no unresolved
+        // descendants. Let it finish on its own as well, without
+        // consulting siblings or changing what the cache can reuse.
+        const bool independent=previous_dependencies==budget.dependencies;
+        if (!independent) {
+            local.closed=budget.closed;
+            local.count=budget.count;
+        }
         auto retry=std::make_unique<Probe>(image,bytes.first(n),target,extent,local,depth,
                                           nullptr,false,false,possible_handler);
         retry->refine=true;
@@ -4132,7 +4314,8 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         if (more.inputs.resolved && !more.inputs.bounded_body && !retry->uncertain_flow &&
             !retry->input_conflict && !retry->unknown_jump && !local.cycles &&
             more.inputs.count==result.inputs.count && more.inputs.bits==result.inputs.bits &&
-            !(result.stack_bytes&~more.stack_bytes)) result=more;
+            more.inputs.vectors==result.inputs.vectors && !(result.stack_bytes&~more.stack_bytes) &&
+            (!independent || (!local.dependencies && !retry->incomplete && retry->normal_exit))) result=more;
     }
     // A local dispatch in a helper can look like an opaque tail that
     // consumes all untouched arguments. Check that table in isolation.
@@ -4406,6 +4589,13 @@ struct Image::InputSummaries {
     std::mutex mutex;
 };
 
+CallInputs scalar_import_inputs(std::string_view linkage) {
+    CallEnd end=CallEnd::Returns;
+    bool byte_character=false;
+    const auto result=runtime_inputs(linkage,end,byte_character);
+    return result.vectors ? result : CallInputs{};
+}
+
 CallInputs call_inputs(const Image &image,U32 target) {
     if (!target) return {};
     std::call_once(image.inputs_once,[&]{image.input_summaries=std::make_shared<Image::InputSummaries>();});
@@ -4551,8 +4741,9 @@ CallInputs call_inputs(const Image &image,U32 target) {
         }
     }
     // Keep the single-word encoding and hot cache unchanged for
-    // the common case. Longer layouts use the existing full record.
-    if (result.trial || result.stack[8]) {
+    // the common case. Longer layouts and declared scalar imports
+    // need the full record. The compact scalar tag has no encoded bit.
+    if (result.trial || result.stack[8] || (result.encoded && result.vectors)) {
         std::lock_guard lock(cache.mutex);
         if (!cache.trials) cache.trials=std::make_unique<Image::InputSummaries::Trials>();
         (*cache.trials)[index%cache.trials->size()]={target,result};

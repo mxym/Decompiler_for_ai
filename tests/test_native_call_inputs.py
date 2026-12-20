@@ -2901,6 +2901,40 @@ def check_packed_scalars(exe, path):
         assert "sub_1000(" not in row, (code, row)
 
 
+def check_packed_scalar_math(exe, path):
+    def call(code, args):
+        raw = bytes.fromhex(code + " c3")
+        return pe_call(exe, path, [raw], args + " 4889d9", slots=(0x1000, 0x1000 + (len(raw)+15)//16*16))
+
+    one = "f30f100b"
+    pair = one + " f30f1013"
+    # Merge two low scalars, operate on all four words, then discard
+    # the high results. Publishing the high pair instead is ambiguous.
+    for setup in ("0f14ca 0f59c9", "c5f014ca c5f059c9", "0f14ca 0f59c9 0f58c9"):
+        row = call(setup + " 0f1309", pair)
+        assert "sub_1000(rbx,xmm1.f32,xmm2.f32)" in row, row
+        for store in ("0f1109", "0f1709", "0f28c1 0f1101", "0f1309 0f1709"):
+            row = call(setup + " " + store, pair)
+            assert "sub_1000(" not in row, row
+    # A floating shuffle may broadcast one scalar. Selecting the
+    # original high part or changing the element size invalidates it.
+    for args, broadcast, math, bits in ((one, "0fc6c900", "0f59c9", 32),
+                                         ("f20f100b", "660f14c9", "660f59c9", 64)):
+        row = call(broadcast + " " + math + " 0f1109", args)
+        assert f"sub_1000(rbx,xmm1.f{bits})" in row, row
+        for start in ("", "0fc6c939", "660f15c9", "0f15c9"):
+            row = call(start + " " + math + " 0f1109", args)
+            assert "sub_1000(" not in row, row
+    for setup in ("660f14c9 0f59c9", "0fc6c900 660f59c9"):
+        row = call(setup + " 0f1109", one)
+        assert "sub_1000(" not in row, row
+    # MOVQ to memory covers a whole double but carries no type.
+    # Require the caller to supply the width and class.
+    for setup in ("f30f7e0b", "f20f100b", one):
+        row = call("660fd609 8b41fc", setup)
+        assert ("sub_1000(rbx,xmm1.f64)" in row) == (setup == "f20f100b"), row
+
+
 def check_mixed_scalars(exe, path):
     single = "f3 0f 10 0b "
     double = "f2 0f 10 0b "
@@ -3127,6 +3161,82 @@ def check_forwarding(exe, path):
         assert ("Bill::quote(rsp+32)" in view) == valid, view
 
 
+def check_nested_scalar(exe, path):
+    def call(prefix="", child="f30f2cc1 01c8 c3", prepare="f30f100b b906000000"):
+        start = bytes.fromhex("4883ec28 " + prefix)
+        worker = start + direct(0xe8, 0x1000 + len(start), 0x1020) + bytes.fromhex("83c001 4883c428 c3")
+        leaf = bytes.fromhex(child)
+        return pe_call(exe, path, [worker, leaf], prepare, slots=(0x1000, 0x1030))
+    assert "sub_1000(6,xmm1.f32)" in call()
+    # XMM2 becomes XMM1. EDX remains the second input of the outer function.
+    result = call("01d1 0f28ca", prepare="f30f1013 ba02000000 b906000000")
+    assert "sub_1000(6,edx=2,xmm2.f32)" in result, result
+    assert "sub_1000(6)" in call("0f57c9", prepare="b906000000")
+    double = "f20f2cc1 01c8 c3"
+    assert "sub_1000(6,xmm1.f64)" in call(child=double, prepare="f20f100b b906000000")
+    for result in (call(child=double), call("0fc6c901"), call(child="f30f2cc1 01c8 f20f2cc1 c3")):
+        assert "sub_1000(" not in result, result
+
+
+def check_scalar_preservation(exe, path):
+    # A direct integer helper leaves the scalar live. Compiler-local
+    # register allocation may use a volatile lane across this call.
+    def view(helper, before="", use="f30f58c1"):
+        start = bytes.fromhex("4883ec28 " + before)
+        worker = start + direct(0xe8, 0x1000+len(start), 0x1020)
+        worker += bytes.fromhex("f30f2ac0 " + use + " 4883c428 c3")
+        child = bytes.fromhex(helper + " 89c8 c3")
+        caller = bytes.fromhex("4883ec28 f30f100b b906000000")
+        caller += direct(0xe8, 0x1030+len(caller), 0x1000) + bytes.fromhex("4883c428 c3")
+        data, slots = program([worker, child, caller])
+        assert slots == [0x1000, 0x1020, 0x1030]
+        struct.pack_into("<I", data, 0x98+16, 0x1030)
+        # Verify the worker's allocation and the helper's leaf record.
+        for off in (8, 16):
+            struct.pack_into("<I", data, 0x98+240+40+off, 48)
+        struct.pack_into("<I", data, 0x408, 0x2024)
+        struct.pack_into("<I", data, 0x414, 0x202c)
+        data[0x424:0x430] = bytes.fromhex("01040100 04420000 01000000")
+        path.write_bytes(data)
+        brief, = run(exe, path, ["explain entry"])
+        return text(brief)
+
+    for helper in ("", "0f57c0", "0f57d2", "c5f877", "85c9 7403 0f57d2"):
+        row = view(helper)
+        assert "sub_1000(6,xmm1.f32)" in row, row
+    # All paths, including an alternate overwrite. Treat a write
+    # through the YMM alias or a state reset as a clobber.
+    for helper in ("0f57c9", "c5f457c9", "c5fc77", "85c9 7403 0f57c9", "ffd0"):
+        row = view(helper)
+        assert "xmm1.f32" not in row, row
+    for helper, kept in (("0f57c9", True), ("0f57e4", False)):
+        row = view(helper, "0f28e1", "f30f58c4")
+        assert ("sub_1000(6,xmm1.f32)" in row) == kept, row
+
+
+def check_after_chained_rows(exe, path):
+    # The last row of a coalesced function is followed by a two-byte
+    # gap and a leaf. The byte at the end of the gap must be padding.
+    start = bytes.fromhex("4883ec28 b906000000 f30f100b")
+    caller = start + direct(0xe8, 0x1030+len(start), 0x1020) + bytes.fromhex("4883c428 c3")
+    before = bytes.fromhex("4883ec28") + b"\x90"*21 + bytes.fromhex("4883c428 c3")
+    leaf = bytes.fromhex("f30f2cc1 01c8 c3")
+    data, slots = program([before, leaf, caller])
+    assert slots == [0x1000, 0x1020, 0x1030]
+    struct.pack_into("<I", data, 0x98+16, 0x1030)
+    for off in (8, 16):
+        struct.pack_into("<I", data, 0x98+240+40+off, 60)
+    main = (0x1000, 0x1010, 0x2024)
+    struct.pack_into("<6I", data, 0x400, *main, 0x1010, 0x101e, 0x202c)
+    data[0x424:0x430] = bytes.fromhex("01040100 04420000 21000000")
+    data[0x430:0x43c] = struct.pack("<3I", *main)
+    for gap, valid in (("cccc", True), ("9090", True), ("eb00", False), ("b800", False)):
+        data[0x21e:0x220] = bytes.fromhex(gap)
+        path.write_bytes(data)
+        brief, = run(exe, path, ["explain entry"])
+        assert ("sub_1020(6,xmm1.f32)" in text(brief)) == valid, (gap, brief)
+
+
 def check_dispatch_inputs(exe, path):
     from test_native_switch_forms import fixture
 
@@ -3153,6 +3263,16 @@ def check_dispatch_inputs(exe, path):
         path.write_bytes(variant)
         brief, _, again = run(exe, path, ["explain entry", "explain 1000", "explain entry"])
         assert brief == again and ("sub_1000(rsp+32)" in text(brief)) == (not patch), (pos, brief)
+
+    # With no unwind row, a closed leaf can still have an in-range
+    # table. An edge into a neighboring function is not a local case.
+    for offset in (0x1060, 0x1051, dest):
+        variant = data.copy()
+        struct.pack_into("<II", variant, 0x98+136, 0x20ec, 12)
+        struct.pack_into("<i", variant, 0x40c, offset-0x2000)
+        path.write_bytes(variant)
+        brief, = run(exe, path, ["explain entry"])
+        assert ("sub_1000(rsp+32)" in text(brief)) == (offset == 0x1060), brief
 
     # The same local dispatch is reachable through a direct helper.
     # Validate all its arms under the parent's usual probe allowance.
@@ -3733,6 +3853,129 @@ def check_focused_origins(exe, path):
         assert text(line) == f"add_tax({expected})", line
 
 
+def check_direct_math(exe, path):
+    import json
+    import subprocess
+
+    expected = {"pow": "f64(0),f64(0)", "ldexp": "f64(0),edx=3", "sin": "f64(0)", "sinf": "xmm0.f32"}
+    for name, args in (("pow", "660fefc0 0f28c8"), ("ldexp", "660fefc0 ba03000000"),
+                       ("sin", "660fefc0"), ("sinf", "f30f1003")):
+        prep = bytes.fromhex("4883ec28 " + args)
+        where = 0x1000+len(prep)
+        body = prep + bytes.fromhex("ff15") + struct.pack("<i", 0x2160-where-6) + bytes.fromhex("4883c428 c3")
+        data, _ = program([body])
+        add_crt_import(data, "ucrtbase.dll", name)
+        path.write_bytes(data)
+        cmd = f"explain call:rva:{where:x} 1"
+        row, brief, raw, again = run(exe, path, [cmd, "explain entry", "function-asm entry 32", cmd], mode="--session-compact")
+        call = f"iat[ucrtbase.dll!{name}]({expected[name]})"
+        assert text(row) == text(again) == call and call in text(brief), (row, brief)
+        assert any(x["rva"] == where and "call [" in x["text"] for x in raw["lines"]), raw
+
+    for change in ("writable", "delayed", "register"):
+        data, _ = program([body if change != "register" else prep + bytes.fromhex("ffd0 4883c428 c3")])
+        add_crt_import(data, "ucrtbase.dll", "sinf", writable=change == "writable", delayed=change == "delayed")
+        path.write_bytes(data)
+        row = json.loads(subprocess.check_output([exe, path, "--session-compact"], input=(cmd+"\n").encode(),
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+        assert "error" in row, (change, row)
+
+
+def check_fixed_helper(exe, path):
+    # A large helper uses only a fixed math import. The first
+    # branch returns before the local walk reaches its limit.
+    for n, extra in ((80, ""), (520, ""), (520, " 03442450 ")):
+        head = bytes.fromhex("85c9 7503 31c0 c3 4883ec28 660fefc0 f20f2ac1")
+        where = 0x1010 + len(head)
+        helper = head + b"\xff\x15" + struct.pack("<i", 0x2160-where-6)
+        helper += b"\x90"*n + bytes.fromhex("f20f2cc0 " + extra + " 4883c428 c3")
+        body = bytes.fromhex("4883ec28") + direct(0xe8, 0x1004, 0x1010) + bytes.fromhex("4883c428 c3")
+        entry = 0x1010 + ((len(helper)+15)//16)*16
+        start = bytes.fromhex("53 4883ec20 b906000000")
+        caller = start + direct(0xe8, entry+len(start), 0x1000) + bytes.fromhex("4883c420 5b c3")
+        data, entries = program([body, helper, caller])
+        struct.pack_into("<I", data, 0x98+16, entry)
+        add_crt_import(data, "ucrtbase.dll", "sin")
+        path.write_bytes(data)
+        first, middle = run(exe, path, ["explain entry", "explain 1000"], mode="--session-compact")
+        assert entries[-1] == entry
+        assert ("sub_1000(6)" in text(first)) == (not extra), (first, middle)
+
+
+def check_math_import(exe, path):
+    def wrapper(module, symbol, setup, thunk=False, **options):
+        slot = 0x2160
+        start = bytes.fromhex("4883ec28")
+        dest = 0x1010
+        instruction = (direct(0xe8, 0x1004, dest) if thunk else
+                       b"\xff\x15" + struct.pack("<i", slot - 0x100a))
+        body = start + instruction + bytes.fromhex("4883c428 c3")
+        parts = [body]
+        if thunk:
+            parts.append(b"\xff\x25" + struct.pack("<i", slot - 0x1016))
+        # Both distinct callers use one cached summary.
+        commands = []
+        for i in range(2):
+            pc = (0x1020 if thunk else 0x1010) + 0x20*i
+            args = start + bytes.fromhex(setup)
+            site = pc + len(args)
+            parts.append(args + direct(0xe8, site, 0x1000) + bytes.fromhex("4883c428 c3"))
+            commands.append(f"explain call:rva:{site:x} 1")
+        data, entries = program(parts)
+        assert entries[-2:] == ([0x1020, 0x1040] if thunk else [0x1010, 0x1030]), entries
+        struct.pack_into("<I", data, 0x98+16, entries[-2])
+        add_crt_import(data, module, symbol, **options)
+        path.write_bytes(data)
+        rows = run(exe, path, [*commands, "explain 1000", commands[0]], mode="--session-compact")
+        assert text(rows[0]) == text(rows[1]) == text(rows[-1]), rows
+        return text(rows[0])
+
+    crt = "api-ms-win-crt-math-l1-1-0.dll"
+    for thunk in (False, True):
+        for module, name, prep, expected in (
+            (crt, "sin", "f20f1003", "xmm0.f64"),
+            ("ucrtbase.dll", "erf", "f20f1003", "xmm0.f64"),
+            ("msvcrt.dll", "powf", "f30f1003 f30f100e", "xmm0.f32,xmm1.f32"),
+            (crt, "ldexp", "f20f1003 ba03000000", "xmm0.f64,edx=3"),
+            (crt, "fma", "f20f1003 f20f100e f20f1017", "xmm0.f64,xmm1.f64,xmm2.f64"),
+        ):
+            row = wrapper(module, name, prep, thunk)
+            assert f"sub_1000({expected})" in row, row
+        for module, name, options in (("other.dll", "sin", {}), (crt, "sinf", {}), (crt, "sinx", {}),
+                                      (crt, "sin", dict(writable=True)), (crt, "sin", dict(delayed=True))):
+            row = wrapper(module, name, "f20f1003", thunk, **options)
+            assert "sub_1000(" not in row, row
+
+
+def check_declared_scalar_cache(exe, path):
+    # Both callers forward the same Win64 register without a setter.
+    # Re-reading a known import must not turn it into an inferred bank.
+    jump = b"\xff\x25" + struct.pack("<i", 0x2160 - 0x1006)
+    def wrapper(at):
+        return bytes.fromhex("4883ec28") + direct(0xe8, at+4, 0x1000) + bytes.fromhex("4883c428 c3")
+    data, entries = program([jump, wrapper(0x1010), wrapper(0x1020)])
+    struct.pack_into("<I", data, 0x98+16, 0x1010)
+    add_crt_import(data, "ucrtbase.dll", "floor")
+    path.write_bytes(data)
+    first, other, again = run(exe, path, ["explain 1010", "explain 1020", "explain 1010"], mode="--session-compact")
+    assert "floor(xmm0.f64)" in text(first) and text(first) == text(other) == text(again), (first, other, again)
+
+
+def check_packed_preparation(exe, path):
+    # Consumers identify the low scalar. The producing instruction
+    # must have the corresponding element width, even for a select.
+    for bits, convert, good, bad in (
+        (32, "f30f2cc1", ("0f5bce", "0f56ce", "0f57ce", "0f59ce", "0fc6ceff"),
+         ("f30fe6ce", "660f56ce", "660f57ce", "660f59ce")),
+        (64, "f20f2cc1", ("f30fe6ce", "660f54ce", "660f57ce", "660f59ce"),
+         ("0f5bce", "0f56ce", "0f57ce", "0f59ce")),
+    ):
+        for result in (*good, *bad, "660fefce", "660fdbce"):
+            row = pe_call(exe, path, [bytes.fromhex(convert + " 01c8 c3")],
+                          result + " b906000000", slots=(0x1000, 0x1010))
+            assert (f"sub_1000(6,xmm1.f{bits})" in row) == (result in good), (result, row)
+
+
 def check_byte_import(exe, path):
     def wrapper(symbol, write="b2 ff", module="ucrtbase.dll", thunk=False):
         head = bytes.fromhex("48 83 ec 28 41 b8 20000000 " + write)
@@ -4302,12 +4545,16 @@ if __name__ == "__main__":
         check_recursive_and_atomic(exe, root / "recursive.dll")
         check_thread_loads(exe, root / "thread-loads.dll")
         check_vector_parts(exe, root / "vector.dll")
+        check_packed_scalar_math(exe, root / "packed-math.dll")
         check_mixed_scalars(exe, root / "scalars.dll")
         check_packed_scalars(exe, root / "packed-scalars.dll")
         check_scalar_constants(exe, root / "scalar-constants.dll")
         check_cleanup_inputs(exe, root / "cleanup.dll")
         check_forwarding(exe, root / "forwarding.dll")
         check_focused_origins(exe, root / "origins.dll")
+        check_nested_scalar(exe, root / "nested-scalars.dll")
+        check_scalar_preservation(exe, root / "preserved-lanes.dll")
+        check_after_chained_rows(exe, root / "after-chain.dll")
         check_dispatch_inputs(exe, root / "dispatch.dll")
         check_elf(exe, root / "invoice.so")
         check_elf_entry_prefix(exe, root / "entry-prefix.so")
@@ -4317,6 +4564,11 @@ if __name__ == "__main__":
         check_stack_replay(exe, root / "stack-replay.dll")
         check_stack_joins(exe, root / "stack-joins.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
+        check_packed_preparation(exe, root / "scalar-producers.dll")
+        check_fixed_helper(exe, root / "fixed-helper.dll")
+        check_direct_math(exe, root / "direct-math.dll")
+        check_math_import(exe, root / "math-import.dll")
+        check_declared_scalar_cache(exe, root / "math-cache.dll")
         check_byte_import(exe, root / "byte-import.dll")
         check_import_budget(exe, root / "import-budget.dll")
         check_import_extent(exe, root / "import-extent.dll")

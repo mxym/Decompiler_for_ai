@@ -43,7 +43,7 @@ std::string xmm_part(XmmPart part) {
 }
 namespace {
 enum Form { Unknown, Copy, Low, ScalarMove, Binary, Unary, Fma, CompareMask, Packed, Xor, LowHalf, HighHalf, HighToLow, LowToHigh,
-            ShuffleDword, ShufflePair, UnpackLow, UnpackHigh, WidenFloat, NarrowFloat };
+            ShuffleDword, ShufflePair, UnpackLow, UnpackHigh, WidenFloat, NarrowFloat, IntToFloat };
 struct Shape { Form form=Unknown; unsigned low=0,source=0; };
 Shape shape(ZydisMnemonic m,ZydisInstructionCategory cat) {
     switch (m) {
@@ -67,8 +67,11 @@ Shape shape(ZydisMnemonic m,ZydisInstructionCategory cat) {
     BOTH(MOVAPS) BOTH(MOVAPD) BOTH(MOVUPS) BOTH(MOVUPD) BOTH(MOVDQA) BOTH(MOVDQU)
     case ZYDIS_MNEMONIC_VMOVDQA32: case ZYDIS_MNEMONIC_VMOVDQA64: case ZYDIS_MNEMONIC_VMOVDQU8:
     case ZYDIS_MNEMONIC_VMOVDQU16: case ZYDIS_MNEMONIC_VMOVDQU32: case ZYDIS_MNEMONIC_VMOVDQU64: return {Copy};
-    BOTH(XORPS) BOTH(XORPD) BOTH(PXOR) case ZYDIS_MNEMONIC_VPXORD: case ZYDIS_MNEMONIC_VPXORQ: return {Xor};
-    BOTH(ANDPS) BOTH(ANDPD) BOTH(ANDNPS) BOTH(ANDNPD) BOTH(ORPS) BOTH(ORPD)
+    BOTH(XORPS) return {Xor,0,1};
+    BOTH(XORPD) return {Xor,0,3};
+    BOTH(PXOR) case ZYDIS_MNEMONIC_VPXORD: case ZYDIS_MNEMONIC_VPXORQ: return {Xor};
+    BOTH(ANDPS) BOTH(ANDNPS) BOTH(ORPS) return {Packed,0,1};
+    BOTH(ANDPD) BOTH(ANDNPD) BOTH(ORPD) return {Packed,0,3};
     BOTH(PAND) BOTH(PANDN) BOTH(POR) return {Packed};
     BOTH(ADDPS) BOTH(SUBPS) BOTH(MULPS) BOTH(DIVPS) BOTH(MAXPS) BOTH(MINPS) return {Packed,1};
     BOTH(ADDPD) BOTH(SUBPD) BOTH(MULPD) BOTH(DIVPD) BOTH(MAXPD) BOTH(MINPD) return {Packed,3};
@@ -83,7 +86,8 @@ Shape shape(ZydisMnemonic m,ZydisInstructionCategory cat) {
     BOTH(UNPCKHPS) BOTH(PUNPCKHDQ) return {UnpackHigh,1};
     BOTH(UNPCKLPD) BOTH(PUNPCKLQDQ) return {UnpackLow,3};
     BOTH(UNPCKHPD) BOTH(PUNPCKHQDQ) return {UnpackHigh,3};
-    BOTH(CVTPS2PD) return {WidenFloat};
+    BOTH(CVTPS2PD) BOTH(CVTDQ2PD) case ZYDIS_MNEMONIC_VCVTUDQ2PD: return {WidenFloat};
+    BOTH(CVTDQ2PS) case ZYDIS_MNEMONIC_VCVTUDQ2PS: return {IntToFloat};
     BOTH(CVTPD2PS) return {NarrowFloat};
 #undef BOTH
     default:
@@ -183,6 +187,9 @@ XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
         }
         break;
     }
+    case IntToFloat:
+        w.inputs[last]=wanted;
+        break;
     case WidenFloat:
         w.inputs[last]=(wanted&3 ? 1u : 0u)|(wanted&12 ? 2u : 0u);
         break;
@@ -233,6 +240,11 @@ unsigned xmm_use_lanes(const ZydisDecodedInstruction &ins,const ZydisDecodedOper
     }
     return 15;
 }
+unsigned xmm_packed_float_bits(const ZydisDecodedInstruction &ins) {
+    const auto spec=shape(ins.mnemonic,ins.meta.category);
+    if (spec.form!=Packed || !spec.low || masked(ins)) return 0;
+    return spec.low==1 ? 32u : 64u;
+}
 unsigned xmm_scalar_result_bits(const ZydisDecodedInstruction &ins) {
     const auto spec=shape(ins.mnemonic,ins.meta.category);
     switch (spec.form) {
@@ -253,8 +265,21 @@ bool xmm_argument_write(const ZydisDecodedInstruction &ins,const XmmWrite &effec
         [[fallthrough]];
     case ScalarMove: case Binary: case Unary: case Fma:
         return spec.low==need;
-    default:
-        return !require_type && (spec.form==Copy || effect.zero==need);
+    default: break;
+    }
+    if (require_type) return false;
+    if (spec.form==Copy || effect.zero==need) return true;
+    // A known scalar consumer observes only the low element. A
+    // packed producer cannot independently establish a scalar ABI.
+    if (ins.avx.vector_length>128) return false;
+    switch (spec.form) {
+    case WidenFloat: return bits==64;
+    case NarrowFloat: case IntToFloat: return bits==32;
+    case ShufflePair: return spec.low==need;
+    // Logical masks have no arithmetic element width. Their
+    // floating suffix still distinguishes a sign change or select.
+    case Packed: case Xor: return (spec.low ? spec.low : spec.source)==need;
+    default: return false;
     }
 }
 static bool memory_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,unsigned memory) {
@@ -296,10 +321,12 @@ std::optional<unsigned> xmm_lane_transfer(const ZydisDecodedInstruction &ins,con
         unsigned lane=origin;
         if ((origin&128) || !(origin&15)) lane=128;
         else if (src<2 && (ins.mnemonic==ZYDIS_MNEMONIC_UNPCKLPD ||
-                          ins.mnemonic==ZYDIS_MNEMONIC_VUNPCKLPD))
+                          ins.mnemonic==ZYDIS_MNEMONIC_VUNPCKLPD ||
+                          (spec.form==ShufflePair && spec.low==3)))
             lane=(origin&15)|32|(src!=dest ? 128u : 0u);
         else if (!src && (ins.mnemonic==ZYDIS_MNEMONIC_UNPCKLPS ||
-                          ins.mnemonic==ZYDIS_MNEMONIC_VUNPCKLPS))
+                          ins.mnemonic==ZYDIS_MNEMONIC_VUNPCKLPS ||
+                          (spec.form==ShufflePair && spec.low==1)))
             lane=(origin&15)|16|(src!=dest ? 128u : 0u);
         else if (src!=dest) lane=128;
         result|=lane<<(dest*8);

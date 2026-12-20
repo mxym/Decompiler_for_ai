@@ -4259,6 +4259,16 @@ bool relative_call(const FunctionOp &op) {
         ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.raw.imm[0].is_relative;
 }
 
+// A point query may also identify an ordinary RIP-relative import.
+// Never infer a target from the displayed text or a register value.
+bool selected_call(const Image &image,std::uint32_t ip,const FunctionOp &op) {
+    if (relative_call(op)) return true;
+    return !op.direct && !op.linked() && !image.sysv_abi() &&
+        op.ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+        op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[0].mem.base==ZYDIS_REGISTER_RIP &&
+        !ordinary_import_target_name(image,ip,op.ins,op.ops[0]).empty();
+}
+
 // A recursive CALL can link to the current PE entry. Use the same
 // machine-site check when folding its inputs and when opening its page.
 bool direct_page_call(const Image &image,const FunctionCode &code,const FunctionOp &op) {
@@ -5629,7 +5639,7 @@ auto direct_site(const Image &image,const FunctionCode &code,BodyFormat format) 
     const auto it=code.ops.find(format.call_site);
     if (it==code.ops.end()) return it;
     const auto &op=it->second;
-    if (format.require_call) return relative_call(op) ? it : code.ops.end();
+    if (format.require_call) return selected_call(image,format.call_site,op) ? it : code.ops.end();
     if (!direct_page_call(image,code,op) ||
         (format.direct_ref_target && op.direct!=format.direct_ref_target) ||
         (format.overview && image.is_elf() && !import_thunk_name(image,*op.direct).empty()))
@@ -6874,7 +6884,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (code.overlap) return no_call_page();
         const auto site=code.ops.find(format.call_site);
         if (site!=code.ops.end()) {
-            if (!relative_call(site->second)) return no_call_page();
+            if (!selected_call(image,format.call_site,site->second)) return no_call_page();
         } else {
             // A call shared by independently entered landing pads has no
             // single ordinary predecessor or meaningful adjacent rows.

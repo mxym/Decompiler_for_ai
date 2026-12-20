@@ -21,6 +21,8 @@ XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
 unsigned xmm_use_lanes(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,unsigned id);
 // Width of the scalar result before upper-lane clearing or merging.
 unsigned xmm_scalar_result_bits(const ZydisDecodedInstruction &ins);
+// Width of an element of a lane-wise packed floating operation.
+unsigned xmm_packed_float_bits(const ZydisDecodedInstruction &ins);
 // A scalar consumer can give a bit copy its interpretation. When the
 // consumer is also a bit copy, require an actual floating producer.
 bool xmm_argument_write(const ZydisDecodedInstruction &ins,const XmmWrite &effect,
@@ -30,8 +32,9 @@ bool xmm_load_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
 bool xmm_full_copy(const ZydisDecodedInstruction &ins);
 // Propagate one operand of a lane-wise copy, mask, or shuffle. Each
 // byte names a source set in bits 0..3. Bits 4 and 5 retain a low
-// float or double from UNPCKLPS/PD until a matching wide store.
-// Bit 7 blocks a moved lane from proving an ordinary scalar input.
+// float or double selected by a floating shuffle or unpack. Bit 6
+// marks an unverified upper arithmetic result. Bit 7 blocks moved
+// and unverified lanes from proving an ordinary scalar input.
 std::optional<unsigned> xmm_lane_transfer(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,
                                           unsigned operand,unsigned sources);
 bool xmm_accumulates(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops);

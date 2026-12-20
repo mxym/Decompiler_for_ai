@@ -2871,7 +2871,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
     const bool reuse_layout=!image.sysv_abi() && code.bound && !code.inferred && !code.fragment &&
         !code.windowed && code.partial.empty() && !unwind && !code.resume_rva;
     const bool window_inputs=code.window_incoming && !image.sysv_abi() && !code.overlap;
-    unsigned peer_checks=24;
+    unsigned peer_checks=24,scalar_imports=32,import_work=1024;
     std::optional<bool> padded_extent,restored_exits;
     const auto verified_tail=[&] {
         if (!padded_extent) padded_extent=padded_call_extent(image,code,entry);
@@ -2907,28 +2907,41 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             (!setup && row.kind!=BodyRowKind::Statement && row.kind!=BodyRowKind::ShortAssembly) ||
             !row.op || row.op->ins.mnemonic!=ZYDIS_MNEMONIC_CALL) continue;
         const auto &op=*row.op;
-        if (!op.direct || op.ins.length!=5 || !op.ins.raw.imm[0].is_relative ||
-            op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) continue;
-        const bool recursive=*op.direct==entry && !image.sysv_abi() && code.bound && !code.inferred &&
+        if (op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) continue;
+        if (op.direct) {
+            if (op.ins.length!=5 || !op.ins.raw.imm[0].is_relative) continue;
+        } else if (!scalar_imports || !sites || image.sysv_abi() || op.linked() ||
+                   op.ops[0].type!=ZYDIS_OPERAND_TYPE_MEMORY || op.ops[0].mem.base!=ZYDIS_REGISTER_RIP ||
+                   !image.import_directory.present) continue;
+        const bool recursive=op.direct && *op.direct==entry && !image.sysv_abi() && code.bound && !code.inferred &&
             !code.fragment && !code.windowed && !op.remote_label && code.ops.begin()->first==entry;
-        if (!recursive && (op.linked() || code.ops.contains(*op.direct))) continue;
+        if (op.direct && !recursive && (op.linked() || code.ops.contains(*op.direct))) continue;
         const auto begin=code.ops.find(row.rva);
         if (begin==code.ops.end()) continue;
         const auto count=setup ? unsigned(row.count) : 0u;
         const auto call=std::next(begin,count);
-        if (call==code.ops.end() || &call->second!=&op || *op.direct==call->first+5 ||
+        if (call==code.ops.end() || &call->second!=&op || (op.direct && *op.direct==call->first+5) ||
             code.transfers.contains(call->first)) continue;
         const auto prior=code.known_calls.find(call->first);
         if (prior!=code.known_calls.end() && prior->second.count) continue;
-        auto saved=layouts.find(*op.direct);
+        auto saved=layouts.end();
         const bool reused=!sites && reuse_layout;
-        if (saved==layouts.end()) {
-            if (layouts.size()>=48 || (!sites && !reused)) continue;
-            auto input=call_inputs(image,*op.direct);
-            if ((input.count || input.resolved) && !allows(*op.direct,input)) input={};
-            saved=layouts.emplace(*op.direct,Layout{input,{},{},{}}).first;
+        CallInputs input;
+        std::string imported;
+        if (op.direct) {
+            saved=layouts.find(*op.direct);
+            if (saved==layouts.end()) {
+                if (layouts.size()>=48 || (!sites && !reused)) continue;
+                input=call_inputs(image,*op.direct);
+                if ((input.count || input.resolved) && !allows(*op.direct,input)) input={};
+                saved=layouts.emplace(*op.direct,Layout{input,{},{},{}}).first;
+            } else input=saved->second.input;
+        } else {
+            imported=ordinary_import_target_name(image,call->first,op.ins,op.ops[0]);
+            if (imported.empty()) continue;
+            input=scalar_import_inputs(imported);
+            if (!input.vectors) continue;
         }
-        auto input=saved->second.input;
         if (!sites && !reused) {
             const bool local=window_inputs && ((trial_work && input.trial) || (other_budget && input.resolved &&
                 !input.alternatives && (input.stack[0] || input.vectors || (input.encoded && !input.required))));
@@ -2938,7 +2951,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         const bool padded_inputs=!code.partial.empty() && !unwind && !recursive && !code.windowed &&
             !code.inferred && !code.fragment && code.ops.begin()->first==entry && !op.remote_label &&
             !op.incoming && !op.non_branch_entry && (input.trial || input.stack[0] || input.vectors) && verified_tail();
-        const bool confirmed=input.trial && !recursive && !unwind && !dwarf && !pdb &&
+        const bool confirmed=op.direct && input.trial && !recursive && !unwind && !dwarf && !pdb &&
             definitions.confirm_scalar(call,input.trial,input,site,trial_work,trial_lookups,
                                        saved->second.trial_support,padded_inputs);
         if (reused && !confirmed && (!other_budget || !input.resolved || !input.count || input.required ||
@@ -2947,7 +2960,8 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         if (recursive && (!input.resolved || input.unresolved || !input.count ||
             (!input.encoded && (input.bounded_body || input.required || !code.partial.empty())))) continue;
         if (input.count>args.size() || (!input.count && !(input.encoded && input.resolved))) continue;
-        if (!reused && !confirmed && !setup && !dwarf && !pdb && !input.vectors && definitions.forwards_extra(call,input,*op.direct))
+        if (op.direct && !reused && !confirmed && !setup && !dwarf && !pdb && !input.vectors &&
+            definitions.forwards_extra(call,input,*op.direct))
             input.bits[input.count++]=64;
         site.count=input.count;
         site.vectors=input.vectors;
@@ -2964,7 +2978,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // an unresolved jump or infer where it leads.
         if (input.caller_trial && !unwind && !restored_exits && code.partial=="unresolved indirect jump" &&
             code.ops.begin()->first==entry) restored_exits=restored_register_exits(image,code);
-        const bool fresh=(sites || !setup) && (input.caller_trial || (input.resolved && input.count &&
+        const bool fresh=op.direct && (sites || !setup) && (input.caller_trial || (input.resolved && input.count &&
             ((open_caller && input.count<args.size() && (input.encoded ||
                 (input.corroborate && !input.bounded_body && !input.required))) ||
              (input.encoded && (input.required&~site.prepared))))) &&
@@ -2995,7 +3009,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // the check for an outgoing stack argument in other_preparation.
         // This proves locations only, never values from an unseen edge.
         const auto fixed_bank=[&] {
-            if (image.sysv_abi() || !input.corroborate || !input.resolved) return false;
+            if (!op.direct || image.sysv_abi() || !input.corroborate || !input.resolved) return false;
             auto &fixed=saved->second.fixed_bank;
             if (!fixed) {
                 const auto encoding=call_input_encoding(image,*op.direct);
@@ -3032,7 +3046,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                 // must not discard a valid independent caller proof.
                 // Try that proof only after the ordinary check failed.
                 site.incomplete=true;
-                if (!open_caller && !unwind && !recursive && !image.sysv_abi() && !input.encoded &&
+                if (op.direct && !open_caller && !unwind && !recursive && !image.sysv_abi() && !input.encoded &&
                     input.resolved && input.corroborate && !input.required && !input.unresolved &&
                     !input.bounded_body && !input.vectors && !input.stack[0] &&
                     input.count && input.count<args.size()) {
@@ -3051,6 +3065,14 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             site.prepared|=definitions.prepared(call,trial,args);
         }
         if (input.vectors && site.incomplete) continue;
+        if (!op.direct) {
+            site.name="iat["+imported+"]";
+            site.show_target=false;
+        }
+        // A fixed import already establishes the positions. Optionally
+        // supply exact values from the usual all-predecessor walk.
+        if (input.encoded && input.vectors && !input.corroborate && !open_caller && import_work)
+            definitions.other_preparation(call,input,args,import_work,false,true,&site);
         if (!site.inputs && (site.incomplete || setup)) continue;
         const auto leading=setup ? (row.entry_inputs>>update_shift)&3u : 0u;
         site.sequence_setup=setup && (row.entry_inputs>>prefix_shift);
@@ -3213,7 +3235,8 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             }
         if (literals.mask) site.literals=std::make_shared<FunctionCode::KnownCall::Literals>(literals);
         code.known_calls.insert_or_assign(call->first,std::move(site));
-        if (sites && !confirmed) --sites;
+        if (!op.direct) --scalar_imports;
+        else if (sites && !confirmed) --sites;
         if (!setup) row.kind=BodyRowKind::ForwardCall;
     }
 }
@@ -4396,7 +4419,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     }
     std::string text;
     if (observed && observed->incomplete) {
-        if (expression) {
+        if (expression && row.op->direct) {
             text="call("+image.compact_callee(*row.op->direct,row.repeated_call);
             if (!sequence.empty()) text+=","+sequence;
             text+=")";
@@ -4409,7 +4432,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     } else if (known!=code.known_calls.end()) {
         const auto &site=known->second;
         std::string location;
-        if (site.observed) {
+        if (site.observed && row.op->direct) {
             const auto target=*row.op->direct;
             text=image.compact_callee(target,row.repeated_call);
             if (text.starts_with("+0x")) {
@@ -4425,7 +4448,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 }
             }
         } else text=site.name;
-        if (site.show_target && compact) {
+        if (site.show_target && compact && row.op->direct) {
             const auto target=*row.op->direct;
             const auto where="+0x"+hex_rva(target)+" -> ";
             if (row.repeated_call) {
@@ -4443,7 +4466,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (before_call) *before_call=std::move(sequence);
             else text.insert(0,sequence);
         }
-        if (site.show_target && !compact) text+=" /* +0x"+hex_rva(*row.op->direct)+" */";
+        if (site.show_target && !compact && row.op->direct) text+=" /* +0x"+hex_rva(*row.op->direct)+" */";
     } else if (expression && compact && row.op->direct) {
         text="call("+image.compact_callee(*row.op->direct,row.repeated_call);
         if (!joined.empty()) text+=","+joined;
