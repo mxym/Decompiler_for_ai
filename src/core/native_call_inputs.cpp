@@ -1728,6 +1728,7 @@ struct Probe {
             (m==ZYDIS_MNEMONIC_STOSQ || m==ZYDIS_MNEMONIC_STOSD ||
              m==ZYDIS_MNEMONIC_STOSW || m==ZYDIS_MNEMONIC_STOSB))
             return clear_local(s,ins,zeros);
+        if (restores_vector_state(m)) return false;
         if (m==ZYDIS_MNEMONIC_VZEROUPPER) return true;
         if (m==ZYDIS_MNEMONIC_VZEROALL) {
             s.vector=0;

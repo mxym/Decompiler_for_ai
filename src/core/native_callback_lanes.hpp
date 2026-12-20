@@ -17,9 +17,7 @@ inline unsigned callback_register(ZydisRegister reg) {
 // Do not treat a masked store, a conversion or a partial move as a copy.
 struct CallbackLane {unsigned operand,lane;};
 inline bool resets_callback_lanes(ZydisMnemonic m) {
-    return m==ZYDIS_MNEMONIC_VZEROALL || m==ZYDIS_MNEMONIC_FXRSTOR || m==ZYDIS_MNEMONIC_FXRSTOR64 ||
-           m==ZYDIS_MNEMONIC_XRSTOR || m==ZYDIS_MNEMONIC_XRSTOR64 ||
-           m==ZYDIS_MNEMONIC_XRSTORS || m==ZYDIS_MNEMONIC_XRSTORS64;
+    return m==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(m);
 }
 inline std::optional<CallbackLane> callback_lane(const ZydisDecodedInstruction &ins,unsigned lane) {
     if (lane>1 || ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) return {};

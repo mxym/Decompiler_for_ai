@@ -515,7 +515,7 @@ struct VectorSpills {
         if (pending) {
             if (next!=ip || op.incoming || op.no_return || terminal_instruction(ins,image.pe.subsystem) ||
                 kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR ||
-                ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL) return false;
+                ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(ins.mnemonic)) return false;
             // Legacy BLENDV instructions can read the mask implicitly.
             if (ins.operand_count>ins.operand_count_visible) {
                 ZydisDecodedOperand storage[ZYDIS_MAX_OPERAND_COUNT];

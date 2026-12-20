@@ -53,6 +53,37 @@ def pe_call(exe, path, bodies, setup="", names=(), slots=(0x1000, 0x1020),
     return text(first)
 
 
+def check_carried_temporary(exe, path):
+    # The helper reads ECX only. A later read in the caller can explain a
+    # second setter, but only when the actual body leaves that slot intact.
+    def inspect(put="41 89 c1", after="44 29 c8", body="89 c8 c3", between=""):
+        return pe_call(exe, path, [bytes.fromhex(body)], f"{put} {between} b9 07000000",
+                       slots=(0x1000, 0x1010), after=after)
+
+    for put, after, keep in (("41 89 c1", "44 29 c8", "r9d=eax"),
+                             ("49 89 c0", "49 89 00", "r8=rax"),
+                             ("89 c2", "01 d0", "edx=eax"),
+                             ("66 0f ef c0", "0f 11 03", "xmm0=0"),
+                             ("66 0f ef d2", "0f 11 13", "xmm2=0")):
+        view = inspect(put, after, "85 c9 74 02 31 c0 89 c8 c3")
+        assert keep in view and "sub_1000(7)" in view, view
+        assert "sub_1000(" not in inspect(put, "")
+    for body in ("85 c9 74 03 45 89 d1 89 c8 c3",  # one arm
+                 "85 c9 45 0f 45 ca 89 c8 c3",     # conditional write
+                 "41 b1 01 89 c8 c3",               # partial write
+                 "45 85 c9 89 c8 c3"):              # actual input beyond a gap
+        assert "sub_1000(" not in inspect(body=body)
+    for after in ("45 31 c9 44 29 c8", "41 b9 09000000 44 29 c8", "ff d3 44 29 c8"):
+        assert "sub_1000(" not in inspect(after=after)
+    for body in ("66 0f ef d2 89 c8 c3", "c5 fc 77 89 c8 c3", "c5 f8 57 d2 89 c8 c3",
+                 "0f ae 09 89 c8 c3", "48 0f ae 09 89 c8 c3"):
+        assert "sub_1000(" not in inspect("66 0f ef d2", "0f 11 13", body)
+    assert "sub_1000(" not in inspect("66 0f ef d2", "0f ae 09 0f 11 13")
+    assert "sub_1000(" not in inspect("89 c2", "01 d0", "89 c8 99 c3")
+    assert "sub_1000(" not in inspect("89 c2", "01 d0", between="f7 e1")
+    assert "sub_1000(" not in inspect(between="41 b8 02000000")
+
+
 def check_private_spill(exe, path):
     def inspect(save="89 5424 20", reload="8b 5424 20", leaf="89 c8 c3", between=""):
         return pe_call(exe, path, [bytes.fromhex(leaf)], f"{save} {between} b9 07000000",
@@ -2051,6 +2082,7 @@ if __name__ == "__main__":
         check_pe(exe, root / "invoice.dll")
         check_fresh_setup(exe, root / "prepared.dll")
         check_nested_inputs(exe, root / "nested.dll")
+        check_carried_temporary(exe, root / "temporaries.dll")
         check_private_spill(exe, root / "spill.dll")
         check_stack_arguments(exe, root / "physical-stack.dll")
         check_stack_forwarding(exe, root / "stack-forward.dll")

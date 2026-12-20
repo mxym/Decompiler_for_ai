@@ -41,6 +41,13 @@ inline ZydisRegister enclosing64(ZydisRegister r) {
 // Keep LOOP, JCXZ, string ops, implicit multiply/divide and CL shifts on
 // the full path. In particular, IMUL r/m has two implicit GPRs.
 inline bool visible_data(const ZydisDecodedInstruction &ins) { return ZydisDfaVisibleData(&ins); }
+// State restores can replace XMM registers without an explicit operand
+// for any of them. An unknown XRSTOR feature mask can include SSE.
+inline bool restores_vector_state(ZydisMnemonic m) {
+    return m==ZYDIS_MNEMONIC_FXRSTOR || m==ZYDIS_MNEMONIC_FXRSTOR64 ||
+           m==ZYDIS_MNEMONIC_XRSTOR || m==ZYDIS_MNEMONIC_XRSTOR64 ||
+           m==ZYDIS_MNEMONIC_XRSTORS || m==ZYDIS_MNEMONIC_XRSTORS64;
+}
 // Some memory-shaped operands encode padding or a cache-line hint. They
 // cannot establish a data load, a store, or the size of a record member.
 inline bool address_hint(const ZydisDecodedInstruction &ins) {
@@ -57,6 +64,8 @@ inline bool bit_string_index(const ZydisDecodedInstruction &ins,const ZydisDecod
 // ABI fallback requires a separately established function boundary.
 bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,ZydisRegister reg,
                            bool allow_abi=false);
+// No writes on any reachable path. GPRs in low bits, XMM0..15 in high bits.
+unsigned direct_leaf_untouched(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call);
 // A Win64 leaf whose stores cannot reach private caller slots above shadow space.
 bool win64_private_inputs_safe(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call);
 // A leaf that defines RAX once without changing any input registers.

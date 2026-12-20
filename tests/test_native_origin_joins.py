@@ -223,6 +223,17 @@ def check_partial_paths(exe, path):
     explicit, = session(exe, path, "origin 1009,rcx 12 0 1009")
     assert not explicit["lines"], explicit
 
+    # The target is also the byte immediately after INT3. Its direct
+    # predecessor proves just the taken edge, never a debugger resume.
+    for definition, reg in (("4889d1", "rcx"), ("660fefc0", "xmm0")):
+        value = bytes.fromhex(definition)
+        path.write_bytes(program([value+bytes.fromhex("85c0 7401 cc c3")])[0])
+        edge = 0x1000+len(value)+2
+        command = f"origin {edge+3:x},{reg}"
+        source, = after_body(exe, path, "explain entry", command)
+        assert source["lines"][0]["rva"] == 0x1000 and f"via +0x{edge:x}" in source["scope"], source
+        assert "partial: interrupt transfer" in source["scope"], source
+
     # Two direct writes survive an unrelated open exit. Check both a
     # diamond and a loop whose exit follows the join by one more block.
     for tail, writers in (("85d2 7407 b901000000 eb05 b902000000 c3", [0x100a, 0x1011]),

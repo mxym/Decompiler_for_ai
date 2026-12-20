@@ -1121,6 +1121,7 @@ class CallDefinitions {
     unsigned total=1024,remaining=0,call_checks=16;
     unsigned join_work=128;
     unsigned peer_work=256;
+    std::vector<std::pair<U32,unsigned>> leaf_masks;
 
     void index_edges() {
         if (indexed) return;
@@ -1155,6 +1156,58 @@ class CallDefinitions {
         if (pos==code.ops.begin()) return false;
         const auto &[ip,prior]=*std::prev(pos);
         return std::uint64_t(ip)+prior.ins.length==pos->first && !prior.as_flow(ip,image.pe.subsystem).stops();
+    }
+
+    // A private helper may leave a volatile temporary in a spare ABI
+    // slot. Require both a closed no-write summary and a real use on
+    // this call's continuation before disregarding its earlier setter.
+    unsigned carried_temporaries(Iter call,unsigned extra) {
+        if (!code.bound || code.inferred || code.overlap || code.fragment || code.windowed ||
+            !code.partial.empty() || call->second.no_return || !call->second.direct) return 0;
+        unsigned live=extra|(15u<<16),used=0;
+        auto it=std::next(call);
+        for (unsigned n=0;n<10 && live && it!=code.ops.end();++n,++it) {
+            const auto &[ip,op]=*it;
+            if (!fallthrough(it) || op.incoming || op.remote_label || op.non_branch_entry) break;
+            const auto &ins=op.ins;
+            if (address_hint(ins)) continue;
+            if (!visible_data(ins) || ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL ||
+                restores_vector_state(ins.mnemonic)) break;
+            const auto flow=op.as_flow(ip,image.pe.subsystem).flow;
+            if (flow!=Flow::Next && flow!=Flow::Conditional) break;
+            unsigned read=0,written=0;
+            for (unsigned i=0;i<ins.operand_count_visible;++i) {
+                const auto &v=op.ops[i];
+                if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                    if (ins.address_width==64) read|=inputs(v);
+                } else if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                    const auto reg=v.reg.value;
+                    const auto id=xmm_id(reg);
+                    if (id>=0 && id<4) {
+                        const auto mask=1u<<(16+id);
+                        if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) written|=mask;
+                        // A scalar destination may merely preserve its
+                        // upper lanes. Require a separate source operand.
+                        if (i && v.size<=128 && (v.actions&ZYDIS_OPERAND_ACTION_READ)) read|=mask;
+                    } else {
+                        if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) written|=bit(reg);
+                        if (v.size>=32 && (v.actions&ZYDIS_OPERAND_ACTION_READ)) read|=bit(reg);
+                    }
+                }
+            }
+            // A replacement includes zero idioms and conditional writes.
+            live&=~written;
+            used|=read&live;
+            live&=~used;
+        }
+        if (!used) return 0;
+        // Only ambiguous sites with an actual use pay for this proof.
+        // Share positive and negative results within the caller.
+        const auto target=*call->second.direct;
+        for (const auto &[entry_rva,mask]:leaf_masks) if (entry_rva==target) return used&mask;
+        const auto mask=direct_leaf_untouched(image,call->first,call->second.ins);
+        leaf_masks.emplace_back(target,mask);
+        return used&mask;
     }
 
     struct Reload {
@@ -1670,13 +1723,14 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
         unsigned used=0,covered=0,changed_pointers=0;
         unsigned stack_needed=0,vectors_needed=0;
         bool stack_read=false,stack_write=false,stack_address=false;
-        bool spill_blocked=false,upper_written=false;
+        bool spill_blocked=false,upper_written=false,hidden_writes=false;
         bool conflict() const { return stack_needed || vectors_needed || (stack_write && !stack_address); }
     };
     unsigned stack_count=0;
     while (stack_count<layout.stack.size() && layout.stack[stack_count]) ++stack_count;
     const auto first=sysv ? 0 : 32+8*int(stack_count);
     std::optional<Reload> reload;
+    std::optional<unsigned> carried;
     const bool spills=stack && layout.closed_stack && !layout.bounded_body && !layout.caller_trial &&
         !padded_extent && !code.overlap && !code.windowed && !code.fragment;
     unsigned work=follow_branches ? branch_preparation_budget : preparation_budget;
@@ -1694,7 +1748,10 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                     const auto from=code.ops.find(e->from);
                     if (from==code.ops.end()) return true;
                     auto branch=flow;
-                    if (!visible_data(from->second.ins)) branch.changed_pointers=pointers;
+                    if (!visible_data(from->second.ins)) {
+                        branch.changed_pointers=pointers;
+                        branch.hidden_writes=true;
+                    }
                     if (self(self,from,left,branch)) return true;
                     n+=e->count;
                 }
@@ -1705,10 +1762,17 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             const auto kind=op.as_flow(ip,image.pe.subsystem).flow;
             if (kind==Flow::Call) break;
             if (kind!=Flow::Next) {
-                if (!visible_data(op.ins)) flow.changed_pointers=pointers;
+                if (!visible_data(op.ins)) {
+                    flow.changed_pointers=pointers;
+                    flow.hidden_writes=true;
+                }
                 continue;
             }
             if (address_hint(op.ins)) continue;
+            if (op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(op.ins.mnemonic)) {
+                if (flow.vectors_needed) return true;
+                flow.hidden_writes=true;
+            }
             if (stack && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && op.ins.operand_count_visible==2 &&
                 op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64 &&
                 (bit(op.ops[0].reg.value)&pointers&~flow.changed_pointers) && op.ins.address_width==64 &&
@@ -1718,6 +1782,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             if (!visible_data(op.ins)) {
                 flow.changed_pointers=pointers;
                 flow.spill_blocked=true;
+                flow.hidden_writes=true;
                 if ((padded_extent && stack) || flow.stack_needed || flow.vectors_needed) {
                     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
                     const auto operands=data_operands(image,ip,op,scratch);
@@ -1817,7 +1882,16 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             // position. Reading that register for local work does not
             // stop the same value from reaching the call in that slot.
             const auto excluded=flow.covered|((layout.alternatives || layout.caller_trial) ? 0u : flow.used);
-            if (candidates&~excluded) return true;
+            if (const auto suspect=candidates&~excluded) {
+                if (!layout.closed_stack || layout.corroborate || layout.encoded || layout.caller_trial ||
+                    !layout.resolved || layout.vectors || layout.stack[0] ||
+                    flow.hidden_writes || !op.ins.operand_count_visible ||
+                    op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].size<32 ||
+                    (op.ops[0].actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
+                    lane(op.ops[0].reg.value)!=suspect) return true;
+                if (!carried) carried=carried_temporaries(at,extra);
+                if (suspect&~*carried) return true;
+            }
             flow.used=(flow.used&~written)|read;
             flow.covered|=written;
             if (frame_change || op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH || op.ins.mnemonic==ZYDIS_MNEMONIC_POP) {

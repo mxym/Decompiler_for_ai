@@ -2669,14 +2669,16 @@ unsigned first_xmm_repeat(const Image &image,std::span<const Op> ops,unsigned fi
 }
 }
 
-// An unresolved indirect edge elsewhere can make a global reaching
-// definition unsound. Answer the narrower question for one actual
-// chain of direct predecessors, and identify the edge it depends on.
+// An unresolved indirect edge or a resumable interrupt elsewhere can
+// make a global reaching definition unsound. Follow only direct edges
+// into the use. A stopped arm supplies no predecessor, even when the
+// instruction immediately after the trap is in another decoded block.
 static std::optional<NativeAnswer> incoming_path(const Image &image,const Graph &g,FlowRange range,
         unsigned block,std::uint32_t target,std::string_view reg,unsigned limit,
         std::span<std::uint32_t> history,std::size_t begin) {
     if (!range.end || g.code.resume || g.code.overlapping || !g.code.call_entries.empty() ||
-        (g.code.partial.find("unresolved indirect jump")==std::string::npos &&
+        (g.code.partial!="interrupt transfer" &&
+         g.code.partial.find("unresolved indirect jump")==std::string::npos &&
          g.code.partial.find("table bounds proven on known paths only")==std::string::npos)) return {};
     const auto &ops=g.code.ops;
     unsigned edge=missing;

@@ -259,6 +259,55 @@ def check_eax_return_paths(exe, path):
     assert answers == session(exe, path, *reversed(commands))[::-1]
 
 
+def check_vector_across_leaf(exe, path):
+    caller = bytes.fromhex("48 83 ec 28 66 0f ef c0 e8 00000000 0f 11 03 48 83 c4 28 c3")
+    # Only one of the two returns executes the arm. A single possible
+    # clobber, including an alias of a wider register, blocks the proof.
+    for change, kept in (("89 d0", True), ("66 0f ef c9", True), ("c5 f8 77", True),
+                         ("0f 11 01", True), ("f3 48 ab", True),
+                         ("c5 fc 77", False), ("f3 0f 10 c1", False),
+                         ("0f ae 09", False), ("48 0f ae 09", False),
+                         ("0f ae 29", False), ("48 0f ae 29", False),
+                         ("66 0f ef c0", False), ("c5 f4 57 c2", False), ("ff d2", False)):
+        arm = bytes.fromhex(change)
+        helper = bytes.fromhex("85 c9 74") + bytes([len(arm)]) + arm + bytes.fromhex("89 c8 c3")
+        data, (target, start) = program([helper, caller])
+        struct.pack_into("<i", data, 0x200+start-0x1000+9, target-start-13)
+        path.write_bytes(data)
+        queries = [f"origin {start+13:x},xmm0{suffix}" for suffix in ("", ".f32", ".f64")]
+        for compact in (True, False):
+            answers = session(exe, path, *queries, *queries[::-1], compact=compact)
+            for i, reply in enumerate(answers):
+                if reply.pop("scope_ref", None) == "prev":
+                    assert compact and i
+                    reply["scope"] = answers[i-1]["scope"]
+            assert answers[:3] == answers[3:][::-1], (change, answers)
+            for answer in answers[:3]:
+                assert answer["lines"][0]["rva"] == start+(4 if kept else 8), (change, answer)
+                assert ("callee result unresolved" in answer["scope"]) != kept, (change, answer)
+                if kept:
+                    assert ("assuming normal return" in answer["scope"]) == (change in ("0f 11 01", "f3 48 ab"))
+
+    # Replay both reaching definitions at a join. The helper itself
+    # branches and never touches XMM4. A third arm ends at a breakpoint.
+    helper = bytes.fromhex("85 c9 74 02 31 c0 89 c8 c3")
+    prefix = bytes.fromhex("48 83 ec 28 85 d2 74 01 cc 66 0f ef e4 85 c9 74 03 0f 28 e2")
+    data, (target, start) = program([helper, prefix+bytes.fromhex("e8 00000000 0f 11 23 48 83 c4 28 c3")])
+    call = start+len(prefix)
+    struct.pack_into("<i", data, 0x200+call-0x1000+1, target-call-5)
+    path.write_bytes(data)
+    answer, = session(exe, path, f"origin {call+5:x},xmm4")
+    assert [line["rva"] for line in answer["lines"]] == [start+9, start+17], answer
+    assert "known incoming edges" in answer["scope"] and "partial: interrupt transfer" in answer["scope"]
+
+    # The same restore also kills a value on a straight-line path.
+    data, (target, start) = program([bytes.fromhex("0f ae 09 c3"), caller])
+    struct.pack_into("<i", data, 0x200+start-0x1000+9, target-start-13)
+    path.write_bytes(data)
+    answer, = session(exe, path, f"origin {start+13:x},xmm0")
+    assert answer["lines"][0]["rva"] == start+8 and "callee result unresolved" in answer["scope"], answer
+
+
 def check_immediate_store_lanes(exe, path):
     # The whole m128 read falls back to lane-sized sources. Cover both
     # distinct addresses with equal literal bits, and different dword values.
@@ -339,6 +388,7 @@ if __name__ == "__main__":
         check_reuse(exe, Path(tmp)/"reuse.dll")
         check_operand_rows(exe, Path(tmp)/"operands.dll")
         check_eax_return_paths(exe, Path(tmp)/"eax-return.dll")
+        check_vector_across_leaf(exe, Path(tmp)/"vector-through-leaf.dll")
         check_immediate_store_lanes(exe, Path(tmp)/"immediate-lanes.dll")
         check_vector_spill_gpr_slices(exe, Path(tmp)/"vector-spill.dll")
         check_lane_selection(exe, Path(tmp)/"lanes.dll")

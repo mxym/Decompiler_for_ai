@@ -559,10 +559,9 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
                 }
             } else {
                 hide=false;
-                if ((slots&vectors) && (m==ZYDIS_MNEMONIC_VZEROALL ||
+                if ((slots&vectors) && (m==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(m) ||
                     ins.meta.category==ZYDIS_CATEGORY_XSAVE || ins.meta.category==ZYDIS_CATEGORY_XSAVEOPT ||
-                    m==ZYDIS_MNEMONIC_FXSAVE || m==ZYDIS_MNEMONIC_FXSAVE64 ||
-                    m==ZYDIS_MNEMONIC_FXRSTOR || m==ZYDIS_MNEMONIC_FXRSTOR64)) return {};
+                    m==ZYDIS_MNEMONIC_FXSAVE || m==ZYDIS_MNEMONIC_FXSAVE64)) return {};
                 bool data=!fixed && slots && separate_data(op,state,slots);
                 keep_stack|=data;
                 unsigned visible=0;
