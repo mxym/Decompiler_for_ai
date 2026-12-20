@@ -41,6 +41,14 @@ def audit_operands(rows, site):
                 elif size and int(reg[2] if reg else literal[1]) != size * 8:
                     issues.add("xmm_precision")
             else:
+                scalar = re.fullmatch(r"f(32|64)\([^()]+\)", value)
+                if scalar:
+                    visible = True
+                    if kind != "float":
+                        issues.add("stack_type")
+                    elif size and int(scalar[1]) != size * 8:
+                        issues.add("stack_precision")
+                    continue
                 loc = re.fullmatch(r"mem(8|16|32|64)\[rsp\+(\d+)\](?:=.*)?", value)
                 literal = re.fullmatch(r"u(8|16|32|64)\([^()]+\)", value)
                 if not (loc or literal):

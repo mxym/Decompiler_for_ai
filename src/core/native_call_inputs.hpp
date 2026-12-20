@@ -38,6 +38,9 @@ struct CallInputs {
     // Win64 uses a single ordinal for the GPR and XMM banks. A set
     // bit selects the low scalar in XMM<i> instead of the GPR at i.
     std::uint8_t vectors=0;
+    // A declaration or a numeric consumer establishes the scalar type
+    // of an already checked Win64 stack argument.
+    std::uint16_t stack_floating=0;
     unsigned count=0;
     // The selected width needs a reaching definition when the callee's
     // machine read and the declared width differ or a slot was unread.

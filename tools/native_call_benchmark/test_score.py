@@ -31,6 +31,13 @@ class VisibleCallTests(unittest.TestCase):
         args[0] = "xmm0.f64"
         self.assertEqual(dict(audit_operands(rows, site))[0], ["xmm_type"])
 
+    def test_stack_float_audit(self):
+        site = {"params": [("integer", 8)] * 6 + [("float", 8), ("float", 4)],
+                "stack_types": {"32": ("float", 4)}}
+        args = ["rcx", "rdx", "r8", "r9", "f32(1)", "f64(0)", "f32(-0.0)", "f32(0.1)"]
+        self.assertEqual(list(audit_operands([(0x1000, args, "")], site)), [
+            (4, []), (5, ["stack_type"]), (6, ["stack_precision"]), (7, [])])
+
     def test_last_register_writer(self):
         decoder = Cs(CS_ARCH_X86, CS_MODE_64)
         decoder.detail = True

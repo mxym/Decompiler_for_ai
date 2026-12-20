@@ -21,6 +21,8 @@ XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
 unsigned xmm_use_lanes(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,unsigned id);
 // Width of the scalar result before upper-lane clearing or merging.
 unsigned xmm_scalar_result_bits(const ZydisDecodedInstruction &ins);
+// Numeric scalar input, excluding bit copies and integer sources.
+unsigned xmm_numeric_source_bits(const ZydisDecodedInstruction &ins);
 // Width of an element of a lane-wise packed floating operation.
 unsigned xmm_packed_float_bits(const ZydisDecodedInstruction &ins);
 // A scalar consumer can give a bit copy its interpretation. When the

@@ -2244,6 +2244,7 @@ public:
             candidate.bits[candidate.count++]=width;
         }
         candidate.stack=trial.stack;
+        candidate.stack_floating=out.stack_floating;
         candidate.vectors=trial.vectors;
         candidate.required=trial.required;
         candidate.resolved=true;
@@ -3094,6 +3095,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             site.prepared|=definitions.prepared(call,trial,args);
         }
         if (input.vectors && site.incomplete) continue;
+        if (!site.incomplete) site.stack_floating=input.stack_floating;
         if (!op.direct) {
             site.name="iat["+imported+"]";
             site.show_target=false;
@@ -4107,6 +4109,9 @@ static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned s
             if (focus && written) bits=written;
             const auto mask=bits<64 ? (std::uint64_t{1}<<bits)-1 : UINT64_MAX;
             const auto value=raw&mask;
+            if (!focus && (site.stack_floating&(1u<<slot)) && (bits==32 || bits==64)) {
+                if (auto text=scalar_argument(value,bits);!text.empty()) return text;
+            }
             const auto literal=value<1000 ? std::to_string(value) :
                 mask-value<999 ? "-"+std::to_string(mask-value+1) : "0x"+hex_rva(value);
             if (site.incomplete || (focus && written)) return location()+"="+literal;
@@ -4307,7 +4312,20 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                     input=std::string(ZydisRegisterGetString(dst.reg.value))+"="+frame_text(slot);
         }
         auto index=i;
-        if (stack && observed && !physical && observed->stack[0]) index=4;
+        if (stack && observed && !physical && observed->stack[0]) {
+            index=4;
+            // A literal fifth slot may be folded into the setup row
+            // instead of reaching stack_argument below. Require the
+            // same complete store and the same independently proved bits.
+            if (!focus && (observed->stack_floating&1) && !op.names &&
+                op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                frame_slot(dst,op.ins.address_width) && dst.mem.base==ZYDIS_REGISTER_RSP &&
+                dst.mem.disp.value==32 && dst.size==observed->stack[0] && observed->prepared_values) {
+                const auto &value=(*observed->prepared_values)[0];
+                if (value.kind==PreparedArguments::Value::Number && value.write_bits==dst.size)
+                    if (auto text=scalar_argument(value.value,dst.size);!text.empty()) input=std::move(text);
+            }
+        }
         if (known!=code.known_calls.end() && !stack) {
             const auto reg=full(dst.reg.value);
             const auto args=slots(image);

@@ -245,6 +245,24 @@ unsigned xmm_packed_float_bits(const ZydisDecodedInstruction &ins) {
     if (spec.form!=Packed || !spec.low || masked(ins)) return 0;
     return spec.low==1 ? 32u : 64u;
 }
+unsigned xmm_numeric_source_bits(const ZydisDecodedInstruction &ins) {
+    if (masked(ins)) return 0;
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_CVTSI2SS: case ZYDIS_MNEMONIC_VCVTSI2SS:
+    case ZYDIS_MNEMONIC_CVTSI2SD: case ZYDIS_MNEMONIC_VCVTSI2SD:
+    case ZYDIS_MNEMONIC_VCVTUSI2SS: case ZYDIS_MNEMONIC_VCVTUSI2SD: return 0;
+    case ZYDIS_MNEMONIC_CVTSS2SI: case ZYDIS_MNEMONIC_VCVTSS2SI:
+    case ZYDIS_MNEMONIC_CVTTSS2SI: case ZYDIS_MNEMONIC_VCVTTSS2SI: return 32;
+    case ZYDIS_MNEMONIC_CVTSD2SI: case ZYDIS_MNEMONIC_VCVTSD2SI:
+    case ZYDIS_MNEMONIC_CVTTSD2SI: case ZYDIS_MNEMONIC_VCVTTSD2SI: return 64;
+    default: break;
+    }
+    const auto spec=shape(ins.mnemonic,ins.meta.category);
+    switch (spec.form) {
+    case Binary: case Fma: case Unary: case CompareMask: return spec.source==1 ? 32 : 64;
+    default: return scalar_compare_width(ins.mnemonic);
+    }
+}
 unsigned xmm_scalar_result_bits(const ZydisDecodedInstruction &ins) {
     const auto spec=shape(ins.mnemonic,ins.meta.category);
     switch (spec.form) {

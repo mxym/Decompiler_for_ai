@@ -962,6 +962,71 @@ bool preserving_stack_helper(const Image &image,U32 target,std::size_t bound=96)
     return false;
 }
 
+// One bit per Win64 stack position, doubles in the high half.
+// Track low-lane identity only inside a single walk. Incoming bytes
+// must reach a numeric use before any overwrite or call. The evidence
+// changes spelling only, never the number or width of arguments.
+struct StackScalars {
+    U32 load=0,numeric=0,conflict=0;
+    void address(unsigned slot,unsigned bits,bool whole) {
+        const auto pos=1u<<slot;
+        if (whole && (bits==32 || bits==64)) load=bits==32 ? pos : pos<<16;
+        else conflict|=pos;
+    }
+    void use(U32 pos,unsigned bits) {
+        if (bits && (pos&0xffff ? bits==32 : bits==64)) numeric|=pos;
+        else conflict|=(pos|(pos>>16))&0xffff;
+    }
+    struct Local {
+        U32 live=0;
+        std::array<U32,16> lanes{};
+    };
+    void consume(Local &local,const Ins &ins,const Operand *ops) {
+        if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) {
+            local.live=0;
+            if (load) use(load,0);
+            return;
+        }
+        const bool move=ins.mnemonic==ZYDIS_MNEMONIC_MOVSS || ins.mnemonic==ZYDIS_MNEMONIC_MOVSD ||
+                        ins.mnemonic==ZYDIS_MNEMONIC_VMOVSS || ins.mnemonic==ZYDIS_MNEMONIC_VMOVSD;
+        const auto width=xmm_numeric_source_bits(ins);
+        const auto dest=ins.operand_count_visible && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ?
+            xmm_id(ops[0].reg.value) : -1;
+        U32 copy=0,written=0;
+        if (load) {
+            if (move && dest>=0 && xmm_load_copy(ins,ops)) copy=load;
+            else use(load,width);
+        }
+        if (local.live) for (unsigned i=0;i<ins.operand_count;++i) {
+            const auto &op=ops[i];
+            if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
+            const auto id=xmm_id(op.reg.value);
+            if (id<0 || id>=16 || !(local.live&(1u<<id))) continue;
+            if (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) written|=1u<<id;
+            if (!(op.actions&ZYDIS_OPERAND_ACTION_READ) || i>=ins.operand_count_visible) continue;
+            const auto value=local.lanes[id];
+            if (width && xmm_use_lanes(ins,ops,id)==(width==32 ? 1u : 3u)) use(value,width);
+            else if (dest>=0 && i+1==ins.operand_count_visible &&
+                     (xmm_full_copy(ins) || (move && xmm_scalar_result_bits(ins)==(value>>16 ? 64 : 32))))
+                copy=value;
+        }
+        local.live&=~written;
+        if (copy && dest>=0 && dest<16 && ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE) {
+            local.lanes[dest]=copy;
+            local.live|=1u<<dest;
+        }
+    }
+    unsigned mask(const WinStackWidths &widths) const {
+        unsigned result=0;
+        auto bits=((numeric^(numeric>>16))&0xffff)&~conflict;
+        for (;bits;bits&=bits-1) {
+            const auto i=std::countr_zero(bits);
+            if (widths[i]==((numeric&(1u<<i)) ? 32 : 64)) result|=1u<<i;
+        }
+        return result;
+    }
+};
+
 struct Probe {
     static constexpr unsigned win[]={1,2,8,9},sysv[]={7,6,2,1,8,9};
     static constexpr unsigned limit=2048,retry_limit=2*limit;
@@ -1130,6 +1195,7 @@ struct Probe {
     unsigned require_home=0;
     std::array<std::uint8_t,4> scalar_reads{};
     unsigned scalar_vectors=0,pending_vectors=0,typed_vectors=0;
+    StackScalars stack_scalars;
     bool scalar_helper=false,deferred_scalar=false;
     int scratch_at=no_stack;
     bool has_lane_copies=false;
@@ -2026,7 +2092,11 @@ struct Probe {
             at%8+op.size/8<=8 && (update || op.actions==ZYDIS_OPERAND_ACTION_READ ||
                 op.actions==ZYDIS_OPERAND_ACTION_WRITE)) {
             const auto mask=StackMask::bytes(at-40,op.size/8);
-            if (op.actions&ZYDIS_OPERAND_ACTION_READ) stack_bytes|=mask&~s.replaced;
+            if ((op.actions&ZYDIS_OPERAND_ACTION_READ) && (mask&~s.replaced)) {
+                stack_bytes|=mask&~s.replaced;
+                if (!extended && !layout)
+                    stack_scalars.address(static_cast<unsigned>((at-40)/8),op.size,!(at%8) && !(mask&s.replaced));
+            }
             if (op.actions&ZYDIS_OPERAND_ACTION_WRITE) {
                 if (op.size<64 && s.saved_count && saved_at(s,at-at%8)) return false;
                 if (stored && *stored && at%8) return false;
@@ -2565,8 +2635,11 @@ struct Probe {
                 const bool scalar_stack_read=!unix_abi && !depth && !layout && !indexed &&
                     frame_base && width==64 && (op.size==32 || op.size==64) &&
                     op.actions==ZYDIS_OPERAND_ACTION_READ && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX &&
-                    i && i+1==ins.operand_count_visible && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                    xmm_id(ops[0].reg.value)>=0 && (xmm_scalar_result_bits(ins) || scalar_compare_width(m));
+                    i && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    (i+1==ins.operand_count_visible || (i+2==ins.operand_count_visible &&
+                        ops[i+1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) &&
+                    (xmm_numeric_source_bits(ins)==op.size ||
+                     (i+1==ins.operand_count_visible && xmm_id(ops[0].reg.value)>=0 && xmm_scalar_result_bits(ins)));
                 // A two-address arithmetic update consumes the old
                 // bytes before replacing them. Never use this path as
                 // a definition of an outgoing argument to a child.
@@ -3330,6 +3403,7 @@ struct Probe {
 
     bool walk(State s) {
         Continuation next;
+        StackScalars::Local stack_values;
         ZeroBits zeros;
         std::optional<bool> frame_equal;
         bool testing_result=false;
@@ -3380,6 +3454,7 @@ struct Probe {
                 return false;
             }
             const auto category=ins.meta.category;
+            if (category==ZYDIS_CATEGORY_CALL) stack_values.live=0;
             // A loop over an argument's home often ends at another
             // address in the same frame. Compare exact coordinates only
             // for the immediately following JE/JNE on this linear path.
@@ -3569,9 +3644,11 @@ struct Probe {
                 take_entry_reads=entry_prefix && !depth && unix_abi && !layout;
                 step_read32=0;
                 if (next.kept && next.consume(s,ins,ops)) has_lane_copies=true;
+                stack_scalars.load=0;
                 const auto accepted=update(s,ins,ops,zeros);
                 take_entry_reads=false;
                 if (!accepted) return false;
+                if (stack_scalars.load || stack_values.live) stack_scalars.consume(stack_values,ins,ops);
                 entry_read32|=step_read32;
                 cutoff_read32|=cutoff_step;
             }
@@ -3875,6 +3952,16 @@ struct Probe {
                     unused&=~(1u<<reg);
                     overwritten&=~(1u<<reg);
                 }
+            }
+            const auto &widths=inputs.trial.stack[0] ? inputs.trial.stack : inputs.stack;
+            if (!depth && widths[0] && !input_conflict) {
+                if (extended) {
+                    const auto total=4+stack_bytes.slots();
+                    const bool object=extended->optional_object && total==extended->count+1;
+                    if (total==extended->count+unsigned(object))
+                        inputs.stack_floating=static_cast<std::uint16_t>((extended->floating<<unsigned(object))>>4);
+                } else if (!layout)
+                    inputs.stack_floating=static_cast<std::uint16_t>(stack_scalars.mask(widths));
             }
             const bool returning=depth && !unix_abi && complete && !unknown_jump && !open_tail &&
                 (normal_exit || direct_tail) && !return_storage && !indirect_return_storage &&
@@ -4780,7 +4867,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
     // Keep the single-word encoding and hot cache unchanged for
     // the common case. Longer layouts and declared scalar imports
     // need the full record. The compact scalar tag has no encoded bit.
-    if (result.trial || result.stack[8] || (result.encoded && result.vectors)) {
+    if (result.trial || result.stack[8] || result.stack_floating || (result.encoded && result.vectors)) {
         std::lock_guard lock(cache.mutex);
         if (!cache.trials) cache.trials=std::make_unique<Image::InputSummaries::Trials>();
         (*cache.trials)[index%cache.trials->size()]={target,result};

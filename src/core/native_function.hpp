@@ -254,6 +254,7 @@ struct FunctionCode {
         using PreparedValues=std::array<PreparedValue,xmm_base+4>;
         std::shared_ptr<const PreparedValues> prepared_values;
         std::uint8_t vectors=0;
+        std::uint16_t stack_floating=0;
         std::shared_ptr<const Literals> literals;
     };
     std::map<std::uint32_t,KnownCall> known_calls;

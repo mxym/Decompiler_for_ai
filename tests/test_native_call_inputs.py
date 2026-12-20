@@ -3268,6 +3268,44 @@ def check_scalar_scratch(exe, path):
         assert "sub_1000(" not in view, view
 
 
+def check_stack_scalar_types(exe, path):
+    first = "8b01 01d0 4401c0 4401c8 "
+    prep = "4889d9 ba04000000 41b803000000 41b902000000 "
+    def show(code, val="0000803f", named=None, gap=""):
+        stack = "c7442420 "+val if len(val)==8 else "48b8 "+val+" 4889442420"
+        body = bytes.fromhex(first + code + " c3")
+        entry = 0x1000+((len(body)+15)//16*16)
+        return pe_call(exe, path, [body], prep+stack+gap, names=(named,) if named else (),
+                       slots=(0x1060, 0x1000) if named else (0x1000, entry), frame=0x38)
+
+    read = "f30f104c2428 "
+    math = "0f57c0 f30f58c1"
+    mem = "0f57c0 f30f58442428"
+    # Keep the same type when the last store is folded into the call.
+    # A move alone, an overwrite or a mixed-width use is insufficient.
+    for gap in ("", " 90"):
+        for code in (mem, read+math, read+"0f28d1 0f57c0 f30f58c2",
+                     "f30f2c442428", "c5fa2c442428", "0f57c0 f30fc244242803", "f30f5a442428"):
+            assert "f32(1)" in show(code, gap=gap)
+        for code in (read, read+"0f57c9 "+math, read+"f20f58c9", "0f57c0 f20f2a442428",
+                     "03442428 "+mem, read+"660f7ec8", read+"f30f10ca "+math):
+            assert "0x3f800000" in show(code, gap=gap)
+        assert "f32(-0.0)" in show(mem, "00000080", gap=gap)
+        assert "0x7f800000" in show(mem,"0000807f", gap=gap)
+        assert "0x7fc01234" in show(mem,"3412c07f", gap=gap)
+        assert "f32(0.1)" in show(mem,"cdcccc3d", gap=gap)
+        assert "f64(0.75)" in show("0f57c0 f20f58442428","000000000000e83f", gap=gap)
+        assert "f32(1)" in show(read, named="_Z5blendPjjjjf", gap=gap)
+        assert "0x3f800000" in show(read, named="_Z5blendPjjjjj", gap=gap)
+
+    show(mem)
+    pc = 0x1020 + 4 + len(bytes.fromhex(prep)) + 8
+    focus = f"explain call:rva:{pc:x} 1"
+    one, body, asm, two = run(exe, path, [focus, "explain 1020", "function-asm 1020 64", focus])
+    assert one == two and "mem32[rsp+32]=0x3f800000" in text(one)
+    assert "f32(1)" in text(body) and "0x3f800000" in text(asm).lower()
+
+
 def check_nested_scalar(exe, path):
     def call(prefix="", child="f30f2cc1 01c8 c3", prepare="f30f100b b906000000"):
         start = bytes.fromhex("4883ec28 " + prefix)
@@ -4663,6 +4701,7 @@ if __name__ == "__main__":
         check_indirect_child(exe, root / "indirect-child.dll")
         check_scalar_home_slot(exe, root / "scalar-home-slot.dll")
         check_scalar_scratch(exe, root / "scalar-scratch.dll")
+        check_stack_scalar_types(exe, root / "stack-scalar-types.dll")
         check_nested_scalar(exe, root / "nested-scalars.dll")
         check_scalar_preservation(exe, root / "preserved-lanes.dll")
         check_after_chained_rows(exe, root / "after-chain.dll")
