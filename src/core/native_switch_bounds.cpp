@@ -1378,6 +1378,7 @@ struct Query {
     int checked=-1;
     SwitchFacts::Workspace *facts=nullptr;
     std::uint32_t final_nop=0;
+    bool local_writes=false;
 };
 
 // A taken edge can land on MOVZX esi,ax immediately before JMP [rsi*8+...].
@@ -1405,7 +1406,7 @@ bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsig
 template<class S>
 std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std::uint32_t end,
                                     const Tables *known,const Query &query,bool &retry) {
-    const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop]=query;
+    const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes]=query;
     auto *snapshot=!facts || !targets.empty() ? nullptr :
                    std::is_same_v<S,State> ? &facts->basic : &facts->extended;
     const bool copied=checked>=0;
@@ -1503,6 +1504,8 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     };
     S entry;
     const auto frame=closing ? Frame::read(image,start,end,jump) : Frame{};
+    if (local_writes && (!closing || !frame.primary_frame || !frame.body || frame.bytes<32)) return {};
+    bool saw_exit=false;
     if (frame.body) entry.restoring=frame.begin==frame.body ? Frame::active : Frame::prologue;
     if constexpr (std::is_same_v<S,ExtendedState>) { entry.sp=0; entry.exposed=false; }
     enqueue(start,entry);
@@ -1667,6 +1670,23 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             undefined_opcode(ins.mnemonic)) continue;
         if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
             if (!ins.raw.imm[0].is_relative) {
+                // For a single call, a fully restored external tail is
+                // sufficient to separate local writes from its destination.
+                // The target and the table coverage remain unresolved.
+                if (local_writes && restored && !known->contains(ip)) {
+                    const auto &target=ops[0];
+                    if (ins.mnemonic!=ZYDIS_MNEMONIC_JMP || ins.operand_count_visible!=1 ||
+                        ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || target.size!=64 ||
+                        (ins.attributes&ZYDIS_ATTRIB_HAS_BND)) return {};
+                    if (target.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                        if (number(target)<0 || target.reg.value==ZYDIS_REGISTER_RSP) return {};
+                    } else if (target.type!=ZYDIS_OPERAND_TYPE_MEMORY || target.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+                               ins.address_width!=64 || target.mem.index!=ZYDIS_REGISTER_NONE ||
+                               target.mem.base==ZYDIS_REGISTER_RSP || target.mem.base==ZYDIS_REGISTER_NONE ||
+                               (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) return {};
+                    saw_exit=true;
+                    continue;
+                }
                 if constexpr (std::is_same_v<S,ExtendedState>) {
                     // Constrain a surviving selector separately on every
                     // slot. enqueue unions values at shared destinations.
@@ -1814,6 +1834,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                              ins.mnemonic!=ZYDIS_MNEMONIC_NOP)) return {};
     }
     if (closing) {
+        if (local_writes && !saw_exit) return {};
         if (partial) { retry=conditional; return {}; }
         for (const auto &[ip,table]:*known) {
             if (!table.possible()) continue;
@@ -1924,6 +1945,19 @@ bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,s
     return walk(image,first,fn->second,&tables,query).has_value();
 }
 } // namespace
+
+bool switch_call_writes(const Image &image,const std::map<std::uint32_t,SwitchTable> &tables,
+                        std::string_view partial,std::uint32_t start,std::uint32_t end) {
+    if (image.sysv_abi() || image.is_elf() || tables.empty() ||
+        (partial!="unresolved indirect jump" &&
+         partial!="unresolved indirect jump, table bounds proven on known paths only")) return false;
+    for (const auto &[ip,table]:tables)
+        if (table.prefix || table.roots_only || !table.other_local.empty() ||
+            (table.possible() && !table.loop)) return false;
+    Query query{Goal::Closure,start,tables.begin()->first,0,0,{}};
+    query.local_writes=true;
+    return walk(image,start,end,&tables,query).has_value();
+}
 
 SwitchFacts::SwitchFacts()=default;
 SwitchFacts::~SwitchFacts()=default;

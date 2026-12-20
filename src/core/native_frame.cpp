@@ -1110,7 +1110,8 @@ std::optional<Win64PointerFrame> checked_pointer_frame(const Image &image,U32 be
     using Op=Image::FrameOp;
     std::array<Op,20> proof;
     unsigned count=0,offset=0,bytes=0,saved=0,base=0;
-    bool established=false;
+    unsigned requested=0;
+    bool established=false,probed=false;
     // A call query already has the operations and their entry marks.
     // The independent switch proof can run before that map exists.
     auto at=code ? code->ops.begin() : decltype(code->ops.begin()){};
@@ -1140,18 +1141,36 @@ std::optional<Win64PointerFrame> checked_pointer_frame(const Image &image,U32 be
                 if (proof[i].value==static_cast<unsigned>(slot)) return {};
             saved|=1u<<(16+reg);
             proof[count++]={Op::SaveXmm,offset,reg,static_cast<unsigned>(slot)};
-        } else if (!bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH &&
+        } else if (!bytes && !probed && op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH &&
             dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==64 && win64_nonvolatile_gpr(dst.reg.value)) {
             const unsigned reg=gpr_number(dst.reg.value);
             if (frame.count>=frame.saved.size() || (saved&(1u<<reg))) return {};
             frame.saved[frame.count++]=dst.reg.value;
             saved|=1u<<reg;
             proof[count++]={Op::Push,offset,reg,0};
+        } else if (!bytes && !requested && op.ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                   dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                   (dst.reg.value==ZYDIS_REGISTER_EAX || dst.reg.value==ZYDIS_REGISTER_RAX) &&
+                   src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && src.imm.value.u>=4096 &&
+                   src.imm.value.u<=INT32_MAX) {
+            // Large allocations can materialize their size between saves.
+            // Only pushes of distinct nonvolatile GPRs may intervene.
+            requested=static_cast<unsigned>(src.imm.value.u);
+        } else if (!bytes && requested && !probed && op.ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
+                   op.ins.length==5 && op.ins.raw.imm[0].is_relative && (saved&(1u<<5))) {
+            const auto target=std::int64_t(begin)+offset+op.ins.raw.imm[0].value.s;
+            if (target<=0 || target>UINT32_MAX || (target>=begin && target<end) ||
+                !verified_probe_body(image,static_cast<U32>(target))) return {};
+            probed=true;
         } else if (!bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_SUB &&
                    dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RSP &&
-                   src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && src.imm.value.u<=INT32_MAX &&
-                   src.imm.value.u && (saved&(1u<<5))) {
-            bytes=static_cast<unsigned>(src.imm.value.u);
+                   (saved&(1u<<5))) {
+            if (probed && src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_RAX)
+                bytes=requested;
+            else if (!requested && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                     src.imm.value.u && src.imm.value.u<=INT32_MAX)
+                bytes=static_cast<unsigned>(src.imm.value.u);
+            else return {};
             proof[count++]={Op::Allocate,offset,0,bytes};
         } else if (bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA &&
                    dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RBP &&

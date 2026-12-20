@@ -8,6 +8,8 @@ namespace dfa::native {
 struct Image;
 using WinStackWidths=std::array<std::uint8_t,16>;
 
+// A separate unwind proof is required for the caller's allocation.
+bool verified_probe_body(const Image &image,std::uint32_t target);
 // Verify both the caller's fixed allocation and the helper's register
 // effects. This does not establish a general memory or flags contract.
 bool preserved_probe_call(const Image &image,std::uint32_t ip,std::uint32_t target,unsigned length);

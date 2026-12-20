@@ -5741,7 +5741,8 @@ std::string focused_call_text(const Image &image,const FunctionCode &code,Functi
 }
 
 NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBody &body, std::string scope,
-                       NativeMode mode, std::size_t limit, std::size_t skip,BodyFormat format,bool preview=false,unsigned outline_count=0) {
+                       NativeMode mode, std::size_t limit, std::size_t skip,BodyFormat format,bool preview=false,unsigned outline_count=0,
+                       const FunctionCode *neighbours=nullptr) {
     NativeAnswer answer;
     answer.scope = "pseudo-C" + scope;
     // A single selected call has its own context. In particular the
@@ -5831,11 +5832,11 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     if (format.call_site!=UINT32_MAX && !first && limit && (end<size || format.require_call)) {
         const auto at=direct_call_row(image,code,body,format);
         if (!at && format.require_call) return no_call_page();
-        if (at && *at>=end) {
+        if (at && (*at>=end || (selected && neighbours && !*at))) {
             focused_row=*at;
             // The outline consumes rows only on the first page.
             limit+=outline_count;
-            first=end+((focused_row-end)/limit)*limit;
+            first=focused_row<end ? 0 : end+((focused_row-end)/limit)*limit;
             end=first+std::min(limit,size-first);
             answer.lines.clear();
             answer.outline_rows=0;
@@ -5849,7 +5850,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 if (row_at(focused_row).region==RegionForm::None)
                     prior_call_copies=focused_call_copies(image,code,format.call_site,prior);
                 if (selected && !image.sysv_abi())
-                    prior_literals=focused_call_literals(image,code,body,format.call_site,row_at(focused_row).rva,prior,focus);
+                    prior_literals=focused_call_literals(image,neighbours ? *neighbours : code,body,
+                                                         format.call_site,row_at(focused_row).rva,prior,focus);
             }
         }
     }
@@ -6152,11 +6154,55 @@ bool frame_flags_used(const Image &image,const FunctionCode &code,std::uint32_t 
     return true;
 }
 
+// Queries on the seam of two rendering windows need the same local
+// history as queries in the middle. Re-decode a bounded slice only for
+// the single selected row. Never introduce foreign rows into either
+// window's map or change the offsets used for pagination.
+static std::unique_ptr<FunctionCode> call_neighbours(const Image &image,const FunctionCode &window,
+    std::span<const FlowInstruction> ops,std::span<const std::uint32_t> labels,
+    std::span<const std::uint32_t> incoming,std::size_t site,std::size_t width) {
+    constexpr std::size_t before=16, after=10;
+    const bool cross_left=site>=width && site%width<before;
+    const bool cross_right=site%width+after>=width && site/width<(ops.size()-1)/width;
+    if (!cross_left && !cross_right) return {};
+    const auto call=ops[site].ip;
+    const auto found=window.ops.find(call);
+    if (found==window.ops.end() || found->second.linked() || found->second.ins.length!=5 ||
+        window.automatic_types) return {};
+    auto slice=std::make_unique<FunctionCode>(std::pmr::get_default_resource());
+    slice->windowed=true;
+    slice->window_incoming=window.window_incoming;
+    slice->partial=window.partial;
+    const auto first=site-std::min(site,before);
+    auto label=std::lower_bound(labels.begin(),labels.end(),ops[first].ip);
+    for (auto i=first;i<std::min(ops.size(),site+after+1);++i) {
+        const auto &item=ops[i];
+        auto &op=slice->ops.try_emplace(slice->ops.end(),item.ip)->second;
+        if (!intel_decoder().read(image.at(item.ip,true),op.ins,op.ops) || op.ins.length!=item.length)
+            return {};
+        if (item.target!=UINT32_MAX) op.direct=item.target;
+        while (label!=labels.end() && *label<item.ip) ++label;
+        if (label!=labels.end() && *label==item.ip) op.incoming=incoming[label-labels.begin()];
+        if (const auto ix=window.ops.find(item.ip);ix!=window.ops.end()) {
+            op.incoming=std::max(op.incoming,ix->second.incoming);
+            op.non_branch_entry=ix->second.non_branch_entry;
+            op.names=ix->second.names;
+            op.remote_label=ix->second.remote_label;
+        }
+    }
+    for (auto &[pc,op]:slice->ops)
+        if (pc>call && op.ins.meta.category==ZYDIS_CATEGORY_COND_BR && op.direct)
+            if (const auto dest=slice->ops.find(*op.direct);dest!=slice->ops.end()) op.destination=&dest->second;
+    if (const auto known=window.known_calls.find(call);known!=window.known_calls.end())
+        slice->known_calls.insert(*known);
+    return slice;
+}
+
 NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &offsets, std::span<const FlowInstruction> ops,
                                   const std::map<std::uint32_t,SwitchTable> &switches,const TransferNotes &transfers,
                                   std::span<const std::uint32_t> labels,std::span<const std::uint32_t> incoming,
                                   const std::string &partial,NativeMode mode,std::uint32_t limit,std::uint32_t skip,
-                                  BodyFormat format,unsigned outline_count) {
+                                  BodyFormat format,unsigned outline_count,bool local_writes) {
     constexpr std::size_t width=4096;
     constexpr std::size_t window_limit=8;
     if (offsets.empty()) offsets.push_back({0,0});
@@ -6168,6 +6214,7 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
     // Reuse counted windows and walk any missing prefix just once. Only
     // the target window needs a row lookup. No intervening page is printed.
     auto target_window=windows;
+    std::size_t site_index=0;
     if (format.call_site!=UINT32_MAX && limit && mode==NativeMode::Explain) {
         const auto site=std::lower_bound(ops.begin(),ops.end(),format.call_site,
             [](const auto &op,auto ip){return op.ip<ip;});
@@ -6175,7 +6222,8 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
             (site->length==5 || format.require_call) && site->target!=UINT32_MAX &&
             (!format.direct_ref_target || site->target==*format.direct_ref_target)) {
             if (!skip) {
-                target_window=static_cast<std::size_t>(site-ops.begin())/width;
+                site_index=static_cast<std::size_t>(site-ops.begin());
+                target_window=site_index/width;
                 n=std::min(target_window,offsets.size()-1);
             } else {
                 // An explicit offset continues the same body, but the
@@ -6282,6 +6330,20 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
             cached->range=range;
             cached->index=n;
             recent.splice(recent.begin(),recent,cached);
+            // Keep the selector through one-row rendering. Translate the
+            // local position back to the whole body exactly once for next.
+            if (format.require_call && limit==1 && !outline_count && !format.overview &&
+                !image.project && !image.sysv_abi() && range.end && window.code->windowed &&
+                (window.code->window_incoming || local_writes)) {
+                if (local_writes) body.call_exits=true;
+                auto local=call_neighbours(image,*window.code,ops,labels,incoming,site_index,width);
+                auto scope=partial.empty() ? std::string{} : "; partial: "+partial;
+                auto result=body_page(image,*window.code,body,std::move(scope),mode,1,0,format,false,0,local.get());
+                if (!result.error.empty()) return result;
+                if (begin) result.selected_page_skip=static_cast<std::uint32_t>(begin+result.selected_page_skip.value_or(0));
+                result.limited|=n+1<windows;
+                return result;
+            }
             const auto row=direct_call_row(image,*window.code,body,format);
             if (!row && format.require_call) return no_call_page();
             format.call_site=UINT32_MAX;

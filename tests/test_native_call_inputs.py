@@ -2138,6 +2138,76 @@ def check_padded_writes(exe, path):
         assert "edx=257" not in row, (prep, row)
 
 
+def check_table_writes(exe, path):
+    # The helper preserves the requested size through a large RBP frame.
+    # The switch leads to a call or a restored indirect tail. A damaged
+    # probe, reversed saves, conflicting unwind metadata, a known local
+    # destination or a bypass must each stop the affected evidence.
+    from test_native_switch_forms import fixture
+    probe = bytes.fromhex("51 50 48 3d 00100000 48 8d 4c 24 18 72 19 48 81 e9 00100000 "
+                          "48 83 09 00 48 2d 00100000 48 3d 00100000 77 e7 "
+                          "48 29 c1 48 83 09 00 58 59 c3")
+    code = bytearray.fromhex("55 b8 28100000 53")
+    code += direct(0xe8, 0x1007, 0x10a0) + bytes.fromhex("4829c4 488dac2480000000")
+    code += bytes.fromhex("83f901 77 44 89c9 488d15")
+    code += struct.pack("<i", 0x2000-0x1000-len(code)-4)
+    code += bytes.fromhex("4863048a 4801d0 ffe0")
+    data = fixture(code)
+    struct.pack_into("<ii", data, 0x400, 0x1040-0x2000, 0x1060-0x2000)
+    setup = bytes.fromhex("41b827000000 c74424202a000000 897c2430")
+    setup += direct(0xe8, 0x1052, 0x1090) + bytes.fromhex("eb07")
+    data[0x240:0x240+len(setup)] = setup
+    data[0x260:0x26b] = bytes.fromhex("4881c428100000 5b 5d ffe2")
+    data[0x290:0x292] = bytes.fromhex("ffe0")
+    data[0x2a0:0x2a0+len(probe)] = probe
+    struct.pack_into("<II", data, 0x98+136, 0x20e0, 24)
+    struct.pack_into("<III", data, 0x4e0, 0x1000, 0x106b, 0x20b0)
+    struct.pack_into("<III", data, 0x4ec, 0x1090, 0x1092, 0)
+    data[0x4b0:0x4c0] = bytes.fromhex("01 17 05 85 17 03 0f 01 05 02 07 30 01 50 00 00")
+    for pos, patch in ((0, b""), (0x2a0+len(probe)-2, b"\x5a"), (0x267, b"\x5d"),
+                       (0x4b8, b"\x07"), (0x202, b"\x38"), (0x26a, b"\xe0"),
+                       (0x404, struct.pack("<i", 0x104e-0x2000))):
+        case = data.copy()
+        case[pos:pos+len(patch)] = patch
+        path.write_bytes(case)
+        ask = "explain call:rva:1052 1"
+        row, body, repeat = run(exe, path, [ask, "explain entry 80", ask], mode="--session-compact")
+        assert text(row) == text(repeat) and " [prior " not in text(body), (row, body)
+        assert "unresolved indirect jump" in row["scope"], row
+        assert ("r8d=39" in text(row)) == (not patch), (pos, row)
+        assert ("mem32[rsp+32]=42" in text(row)) == (not patch), (pos, row)
+
+
+def check_window_row(exe, path):
+    # Move the seam between every pair of operations, including right
+    # before and after CALL. A branch can bypass both writes.
+    def view(bypass, pad, between="89 7c 24 30"):
+        base = 0x1010
+        caller = bytearray.fromhex("48 83 ec 38 85 db")
+        branch = base + len(caller)
+        caller += bytearray(6) + b"\x90" * pad
+        start = base + len(caller)
+        caller += bytes.fromhex("41 b8 27000000 c7442420 2a000000 " + between)
+        pc = base + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("48 83 c4 38 c3")
+        caller[branch-base:branch-base+6] = b"\x0f\x84" + struct.pack("<i", (start+14 if bypass else start)-branch-6)
+        data, _ = program([bytes.fromhex("ffe0"), caller])
+        struct.pack_into("<I", data, 0x98+16, base)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        row, follow, _, repeat = run(exe, path, [ask, "next", "explain entry", ask], mode="--session-compact")
+        assert text(row) == text(repeat)
+        assert follow["lines"][0]["rva"] == pc+5, (row, follow)
+        return text(row)
+
+    for n in (4300, 4092, 4091, 4090, 4089):
+        row = view(False, n)
+        assert "r8d=39" in row and "mem32[rsp+32]=42" in row, row
+        assert view(True, n) == "call +0x1000"
+        assert "r8d=39" not in view(False, n, "41 b0 09")
+        assert "mem32[rsp+32]" not in view(False, n, "c6 44 24 21 00")
+
+
 def check_window_literals(exe, path):
     # A branch in another window can bypass a local setter. Opening
     # the call first must agree with revisiting it after the entry.
@@ -4820,6 +4890,8 @@ if __name__ == "__main__":
         check_mixed_call_budget(exe, root / "mixed-budget.dll")
         check_repeated_call_window(exe, root / "repeated.dll")
         check_window_literals(exe, root / "window-literals.dll")
+        check_table_writes(exe, root / "table-writes.dll")
+        check_window_row(exe, root / "window-row.dll")
         check_focused_literals(exe, root / "focused-literals.dll")
         check_padded_writes(exe, root / "padded-writes.dll")
         check_frame_slots(exe, root / "frame-slots.dll")

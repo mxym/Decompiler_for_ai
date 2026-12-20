@@ -1015,6 +1015,7 @@ struct FunctionView {
     CallPredecessors predecessors;
     std::size_t pending_calls=0;
     std::optional<std::vector<NativeLine>> outline,cleanup_calls;
+    std::optional<bool> call_exits;
 
     std::size_t storage_bytes() const {
         return bytes+predecessors.storage_bytes()+(graph ? graph->storage_bytes() : 0);
@@ -2789,10 +2790,17 @@ NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit,
          range.end && !code.ops.empty() &&
          code.ops.front().ip>=range.start && code.ops.back().ip<*range.end));
     if (format.require_call && !focus) return no_call_page();
+    // Verify a partially recovered switch graph once per function, not
+    // separately for every call or for each of its rendering windows.
+    const bool point=format.require_call && limit==1 && !skip && !count && !state->image.project;
+    if (point && range.end && !fn.call_exits && !code.partial.empty() && !code.incoming.empty() &&
+        code.incoming.size()==code.labels.size() && code.jumps.empty() && code.call_entries.empty())
+        fn.call_exits=switch_call_writes(state->image,code.switches,code.partial,range.start,*range.end);
     auto result=state->body_pages.page(state->image,range,fn.offsets,code.ops,code.switches,code.transfers,
                                        code.labels,code.incoming,code.partial,mode,limit-count,skip,
                                        {count!=0,format.terse,focus ? format.call_site : UINT32_MAX,
-                                        format.direct_ref_target,format.require_call},count);
+                                        format.direct_ref_target,format.require_call},count,
+                                       point && fn.call_exits.value_or(false));
     if (count && result.error.empty() && !result.selected_page_skip) {
         result.lines.insert(result.lines.begin(),fn.outline->begin(),fn.outline->end());
         result.outline_rows=count;

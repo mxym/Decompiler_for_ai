@@ -4683,6 +4683,10 @@ CallInputs check_constant_paths(const Image &image,U32 target,Budget &budget,
 
 } // namespace
 
+bool verified_probe_body(const Image &image,std::uint32_t target) {
+    return preserving_stack_helper(image,target);
+}
+
 bool preserved_probe_call(const Image &image,U32 ip,U32 target,unsigned length) {
     if (image.sysv_abi()) return false;
     const auto own=image.runtime_piece(ip);

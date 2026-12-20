@@ -3798,7 +3798,10 @@ const FunctionBody::CallOrigins *focused_origins(const Image &image,const Functi
 std::string focused_call_literals(const Image &image,const FunctionCode &code,FunctionBody &body,U32 call,U32 row_start,
                                  std::span<const BodyRow *const> earlier,FocusedCall &focus,bool listing,U32 landing) {
     if (image.sysv_abi() || image.is_elf() || image.project || code.inferred ||
-        code.automatic_types || code.windowed || !code.bound || code.ops.empty()) return {};
+        code.automatic_types || code.ops.empty()) return {};
+    if (code.windowed) {
+        if (!code.window_incoming && !body.call_exits.value_or(false)) return {};
+    } else if (!code.bound) return {};
     const auto at=code.ops.find(call);
     if (at==code.ops.end() || !at->second.direct || at->second.remote_label ||
         at->second.ins.length!=5 || *at->second.direct==call+5) return {};
@@ -3814,7 +3817,13 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // A full teardown at every indirect exit separates these
     // near-call preparations from the unknown destinations. Keep
     // the partial scope, and never use this to infer a signature.
-    const bool restored=!recursive && restored_caller_writes(image,code);
+    if (!recursive && !code.windowed && !code.partial.empty() && !body.call_exits) {
+        body.call_exits=restored_caller_writes(image,code) ||
+            (!code.overlap && !code.fragment && !code.resume_rva && !code.switch_limited &&
+             code.jumps.empty() && switch_call_writes(image,code.switches,code.partial,
+                                                       code.ops.begin()->first,*code.bound));
+    }
+    const bool restored=!recursive && body.call_exits.value_or(false);
     if (!restored && !code.guard_entries_known() &&
         !padded_call_extent(image,code,code.ops.begin()->first)) return {};
     unsigned wanted=15,wide=0,observed=0;
@@ -3847,7 +3856,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // Stacked stores can have been compacted into text, or a group of
     // writes. Their instruction addresses survive in the decoded code.
     if (stack && !recursive && !landing) writes.slots=(1u<<writes.stack.size())-1;
-    if (listing && !recursive && !landing) writes.vectors=wanted;
+    if ((listing || code.windowed) && !recursive && !landing) writes.vectors=wanted;
     for (auto r:earlier) {
         if (recursive || !wanted) break;
         if (!separate(*r) || !r->op->ins.operand_count_visible) continue;
@@ -3904,7 +3913,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         direct_leaf_untouched(image,call,at->second.ins,&unused);
     const auto prior=[&](U32 pc) -> const FunctionOp * {
         if (!pc) return nullptr;
-        if (listing && pc<call) {
+        if ((listing && pc<call) || (code.windowed && pc<row_start)) {
             const auto &op=code.ops.find(pc)->second;
             return op.names ? nullptr : &op;
         }

@@ -445,6 +445,8 @@ struct FunctionBody {
     };
     std::vector<CallFrames> call_frames;
     bool frames_checked=false;
+    // Applies only to local writes presented by an explicit call query.
+    std::optional<bool> call_exits;
     void project_call(BodyRow &row,std::uint32_t site,std::size_t input=UINT32_MAX,std::size_t test=UINT32_MAX) {
         if (site==UINT32_MAX || projected_e8_sites.size()>=4096) return;
         projected_e8_sites.push_back({site,row.projected_calls,static_cast<unsigned>(input),static_cast<unsigned>(test)});
@@ -628,6 +630,6 @@ struct LargeBodyPages {
                       std::span<const std::uint32_t> labels,
                       std::span<const std::uint32_t> incoming, const std::string &partial,
                       NativeMode mode, std::uint32_t limit, std::uint32_t skip,BodyFormat format={},
-                      unsigned outline_count=0);
+                      unsigned outline_count=0,bool local_writes=false);
 };
 } // namespace dfa::native

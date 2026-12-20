@@ -78,6 +78,10 @@ struct SwitchFacts {
     void clear_walk();
     bool exits_only(std::span<const std::uint32_t> targets) const;
 };
+// An unknown tail can still separate a local call preparation from
+// later control flow. Never turn this proof into a known jump target.
+bool switch_call_writes(const Image &image,const std::map<std::uint32_t,SwitchTable> &tables,
+                        std::string_view partial,std::uint32_t start,std::uint32_t end);
 // Only a candidate until switch_coverage checks the entire recovered graph.
 bool possible_spill_loop(const Image &image,std::uint32_t start,std::uint32_t end,std::uint32_t jump,
                          const SwitchTable &table,const std::map<std::uint32_t,SwitchTable> *known);
