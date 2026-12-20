@@ -21,7 +21,7 @@ struct WinCallTrial {
     std::array<std::uint8_t,4> bits{};
     WinStackWidths stack{};
     std::uint8_t vectors=0,required=0,typed_setup=0;
-    bool peers=false;
+    bool peers=false,recursive=false;
     bool operator==(const WinCallTrial &) const = default;
     explicit operator bool() const {return bits[0]!=0;}
 };

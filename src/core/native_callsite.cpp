@@ -2298,31 +2298,32 @@ public:
     }
 
     // Find explicit local assignments of the requested register slots.
-    // This proves only which physical values reach the CALL. A remote
-    // landing or a conditional, hidden or short write ends the proof.
-    bool local_definitions(Iter at,const CallInputs &shape,unsigned need) const {
+    // Stop each position at its own final write, including a short or
+    // conditional write. Keep the other positions in the same walk.
+    unsigned local_definitions(Iter at,const CallInputs &shape,unsigned need) const {
         const auto regs=slots(image);
+        unsigned found=0;
         for (unsigned i=0;i<20 && need;++i) {
             const auto &here=at->second;
-            if (here.incoming || here.non_branch_entry || here.remote_label || !fallthrough(at)) return false;
+            if (here.incoming || here.non_branch_entry || here.remote_label || !fallthrough(at)) return found;
             const auto &[pc,op]=*--at;
             if (op.as_flow(pc,image.pe.subsystem).flow!=Flow::Next || !visible_data(op.ins) ||
-                (op.ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+                (op.ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return found;
             for (unsigned j=0;j<op.ins.operand_count_visible;++j) {
                 const auto &v=op.ops[j];
                 if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
                 const auto base=full(v.reg.value);
-                if (base==ZYDIS_REGISTER_RSP) return false;
+                if (base==ZYDIS_REGISTER_RSP) return found;
                 const auto pos=std::ranges::find(regs,base);
                 const unsigned index=static_cast<unsigned>(pos-regs.begin());
                 if (index>=shape.count || !(need&(1u<<index))) continue;
-                if (j || (v.size<32 && !low_register(v)) || (v.size!=32 && v.size<shape.bits[index]) ||
-                    (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return false;
-                if (!direct_definition(op)) return false;
                 need&=~(1u<<index);
+                if (!j && (v.size>=32 || low_register(v)) && (v.size==32 || v.size>=shape.bits[index]) &&
+                    !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) && direct_definition(op))
+                    found|=1u<<index;
             }
         }
-        return !need;
+        return found;
     }
 
     bool confirm_scalar(Iter call,const WinCallTrial &trial,CallInputs &out,FunctionCode::KnownCall &site,
@@ -2344,7 +2345,7 @@ public:
         const auto regs=slots(image);
         const bool integer=!candidate.vectors && !candidate.stack[0];
         const unsigned required=integer ? (1u<<candidate.count)-1 : candidate.required;
-        if (!local_definitions(call,candidate,required) &&
+        if (local_definitions(call,candidate,required)!=required &&
             (integer || prepared(call,candidate,regs)!=required)) return false;
         FunctionCode::KnownCall evidence;
         // The same ordinal may still be live in the integer bank
@@ -2368,17 +2369,19 @@ public:
                     peers->stack_seen) return false;
             } else if (count) {
                 if (!peers->supports_stack(count)) {
-                    // The current site can be outside the bounded peer scan.
-                    // Count it once, using the verified outgoing writes above
-                    // plus four local register assignments in a closed body.
+                    // Count an additional runtime owner only when this site
+                    // supplies the verified stack group and fresh integer
+                    // assignments. Every gap in the callee needs an exact
+                    // local setter, even after a joined definition.
                     if (!peers->matching_owner || peers->matching_owner==entry || peers->stack_seen>>count ||
-                        candidate.required || candidate.vectors || bit_copy || !code.bound || code.inferred ||
+                        candidate.vectors || bit_copy || !code.bound || code.inferred ||
                         code.windowed || code.overlap || code.fragment || !code.partial.empty() ||
-                        !code.jumps.empty() || (!code.switches.empty() && !code.switch_edges_closed) ||
-                        !local_definitions(call,candidate,15)) return false;
+                        !code.jumps.empty() || (!code.switches.empty() && !code.switch_edges_closed)) return false;
                     const auto owner=image.runtime_piece(call->first);
                     if (!owner || owner->entry!=entry || owner->begin!=entry ||
                         owner->entry_end!=owner->end || owner->handler_flags) return false;
+                    const auto fresh=local_definitions(call,candidate,15);
+                    if ((candidate.required&~fresh) || std::popcount(fresh)<2) return false;
                 }
             } else if (!peers->scalar_repeated || peers->scalar_longer || peers->stack_seen) return false;
         }
@@ -3029,7 +3032,10 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         const bool padded_inputs=!code.partial.empty() && !unwind && !recursive && !code.windowed &&
             !code.inferred && !code.fragment && code.ops.begin()->first==entry && !op.remote_label &&
             !op.incoming && !op.non_branch_entry && (input.trial || input.stack[0] || input.vectors) && verified_tail();
-        const bool confirmed=op.direct && input.trial && !recursive && !unwind && !dwarf && !pdb &&
+        const bool recursive_trial=recursive && input.trial.recursive && code.partial.empty() &&
+            !code.overlap && code.jumps.empty() && (code.switches.empty() || code.switch_edges_closed) &&
+            !op.non_branch_entry && (!op.incoming || !input.trial.peers);
+        const bool confirmed=op.direct && input.trial && (!recursive || recursive_trial) && !unwind && !dwarf && !pdb &&
             definitions.confirm_scalar(call,input.trial,input,site,trial_work,trial_lookups,
                                        saved->second.trial_support,padded_inputs);
         if (reused && !confirmed && (!other_budget || !input.resolved || !input.count || input.required ||
@@ -3109,7 +3115,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         site.incomplete=(!(fresh && input.caller_trial) && (!input.resolved || input.unresolved)) ||
                         site.inputs!=(1u<<input.count)-1 ||
                         ((input.stack[0] || input.vectors) && !local_window && !padded &&
-                            (!code.bound || open_caller || code.inferred || unwind || recursive)) ||
+                            (!code.bound || open_caller || code.inferred || unwind || (recursive && !confirmed))) ||
                         (open_caller && !(local_inputs || tail || register_layout || fresh || local_window || padded)) ||
                         (input.bounded_body && !bounded_call_preparation(image,code,entry,call));
         if (open_caller) site.forwarded={};

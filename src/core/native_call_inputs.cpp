@@ -3875,6 +3875,13 @@ struct Probe {
             if (!width || (decl && width!=declared)) return {};
             candidate.bits[i]=static_cast<std::uint8_t>(width);
         }
+        // A recursive site must not be the sole reason to believe its
+        // own arguments. Establish a real non-recursive return and direct
+        // consumers of every slot. An open layout still requires an
+        // independent caller and the current site's preparation proof.
+        candidate.recursive=self_call && independent_return && normal_exit && stack_bytes &&
+            !missing && !scalar_vectors && !unknown_jump && !indirect_return_storage &&
+            !layout && !extended && !exhausted;
         // For a closed recursion the body itself gives an independent
         // upper bound. Every entry slot must have a direct consumer, an
         // ordinary return must bypass recursion and all recursive calls

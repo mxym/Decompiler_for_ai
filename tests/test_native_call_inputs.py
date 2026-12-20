@@ -675,6 +675,23 @@ def check_scalar_trials(exe, path):
         one = views(leaf + tail, [same], focus=selected)
         assert "sub_1000(" not in one[0], one
 
+    # Two fresh assignments plus the verified stack group give the same
+    # independent evidence when a branch separates the preparations.
+    # Missing reads still need a full setter of their own at this site.
+    pair = "4889d9 ba04000000 "
+    for selected in (True, False):
+        base = [fifth + regs, fifth + diamond + pair]
+        x, y = views(leaf + tail, base, focus=selected)
+        assert "sub_1000(" in y, (x, y)
+        for overwrite in ("b201", "0f44d3", "66badc00", "88f2"):
+            _, bad = views(leaf + tail, [base[0], base[1] + overwrite], focus=selected)
+            assert "sub_1000(" not in bad, (overwrite, bad)
+        hole = "8b442428 0301 03c2 4401c0 " + tail
+        for last, valid in (("41b903000000", True), ("", False), ("41b103", False),
+                            ("41b903000000 450f44c8", False)):
+            _, row = views(hole, [base[0], base[1] + last], focus=selected)
+            assert ("sub_1000(" in row) == valid, (last, row)
+
     joined = views(leaf + "c3", [diamond * 5 + fifth + regs])[0]
     assert "sub_1000(" in joined and "mem32[rsp+32]=7" in joined, joined
     extra = "85db 7408 " + sixth
@@ -1675,14 +1692,20 @@ def check_anonymous_recursion(exe, path):
         struct.pack_into("<III", data, 0x98+240+40+8, 32, 0x2000, 32)
         data.extend(bytes.fromhex("01 04 01 00 04 42 00 00"))
         path.write_bytes(data)
-        view, = run(exe, path, ["explain entry"])
-        return "sub_1000(" in text(view)
+        # Verify the self call as well as the external caller. The same
+        # address reached through a join needs a store on every arm.
+        query = f"explain call:rva:{ip:x} 1"
+        single, view, body, repeat = run(exe, path, [query, "explain entry", "explain 1000 32", query])
+        assert text(single) == text(repeat), (single, repeat)
+        inside = "sub_1000(" in text(single)
+        assert inside == ("sub_1000(" in text(body)), (body, single)
+        return "sub_1000(" in text(view), inside
 
-    assert recurse("89442420")
-    assert recurse("85d2 7406 89442420 eb04 89542420")
-    assert not recurse("89442420", False)
+    assert recurse("89442420") == (True, True)
+    assert recurse("85d2 7406 89442420 eb04 89542420") == (True, True)
+    assert recurse("89442420", False) == (False, False)
     for bad in ("", "88442420", "85d2 7404 89442420"):
-        assert not recurse(bad), bad
+        assert recurse(bad) == (False, False), bad
 
 
 def check_peer_setups(exe, path):
