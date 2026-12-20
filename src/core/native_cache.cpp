@@ -63,7 +63,8 @@ std::filesystem::path cache_root() {
     return root;
 }
 std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t size, std::string_view purpose,
-                                 CacheStamp mode, const MappedFile *source) {
+                                 CacheStamp mode, const MappedFile *source,
+                                 [[maybe_unused]] std::span<const std::uint8_t> unversioned_content) {
     std::error_code ec;
     auto root=cache_root();
     if (root.empty()) return {};
@@ -100,10 +101,16 @@ std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t 
         const bool ok=versioned && GetFileInformationByHandleEx(handle,FileBasicInfo,&times,sizeof(times)) &&
                       GetFileInformationByHandle(handle,&info);
         if (!source) CloseHandle(handle);
-        if (!ok || !times.ChangeTime.QuadPart) return {};
-        const auto id=(std::uint64_t(info.nFileIndexHigh)<<32)|info.nFileIndexLow;
-        stamp=std::to_string(times.LastWriteTime.QuadPart)+":"+std::to_string(times.ChangeTime.QuadPart)+":"+
-              std::to_string(info.dwVolumeSerialNumber)+":"+std::to_string(id)+":"+std::to_string(journal.record.Usn);
+        if (!ok || !times.ChangeTime.QuadPart) {
+            // exFAT and some shares have no USN. Only a consumer that
+            // supplies its entire selected input can opt into this path.
+            if (unversioned_content.empty()) return {};
+            stamp="content-v1:"+sha256_bytes(unversioned_content);
+        } else {
+            const auto id=(std::uint64_t(info.nFileIndexHigh)<<32)|info.nFileIndexLow;
+            stamp=std::to_string(times.LastWriteTime.QuadPart)+":"+std::to_string(times.ChangeTime.QuadPart)+":"+
+                  std::to_string(info.dwVolumeSerialNumber)+":"+std::to_string(id)+":"+std::to_string(journal.record.Usn);
+        }
     } else if (mode==CacheStamp::Precise) {
         WIN32_FILE_ATTRIBUTE_DATA info{};
         if (!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info)) return {};

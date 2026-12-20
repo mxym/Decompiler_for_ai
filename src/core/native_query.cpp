@@ -1339,7 +1339,11 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                 std::error_code ec;
                 const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();
-                cache=ec ? std::filesystem::path{} : native::cache_path(path,size,purpose,native::CacheStamp::FileIdentity,cache_source);
+                // Bound the extra read on unversioned media by one index
+                // file budget. Never hash a whole archive for one member.
+                const auto fallback=bytes.size()<=native::xref_file_limit ? bytes : std::span<const std::uint8_t>{};
+                cache=ec ? std::filesystem::path{} :
+                    native::cache_path(path,size,purpose,native::CacheStamp::FileIdentity,cache_source,fallback);
             }
             return *cache;
         };

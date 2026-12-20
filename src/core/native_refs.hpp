@@ -85,9 +85,18 @@ class ReferenceIndex {
     std::optional<std::uint32_t> string_start(const Image &image,std::uint32_t hit,bool wide);
     void string_table_uses(const Image &image,const std::filesystem::path &cache,std::uint32_t hit,std::uint32_t owner,
                            std::uint32_t limit,std::uint32_t skip,NativeAnswer &answer,bool single_slot=false);
-    std::optional<MappedFile> stored_;
+    struct StoredRun {
+        explicit StoredRun(const std::filesystem::path &file);
+        std::optional<MappedFile> mapping;
+        std::vector<std::uint8_t> local;
+        bool valid() const { return !local.empty() || (mapping && mapping->valid()); }
+        std::span<const std::uint8_t> bytes() const {
+            return mapping ? mapping->bytes() : std::span<const std::uint8_t>(local);
+        }
+    };
+    std::optional<StoredRun> stored_;
     std::span<const std::uint8_t> directory_;
-    std::optional<MappedFile> stored_region_;
+    std::optional<StoredRun> stored_region_;
     std::span<const std::uint8_t> region_bytes_;
     std::uint32_t mapped_region_ = UINT32_MAX;
     std::shared_ptr<const xref::EncodedIndex> recovered_;

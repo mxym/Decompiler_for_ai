@@ -126,9 +126,44 @@ def check_transfer_batches(exe, tmp, program):
             assert answer["limited"] == (skip+8 < 2*count), answer
 
 
+def check_xref_identity(exe, root, image):
+    # Move .text into the middle of the file. Replacing one byte in a
+    # relative call leaves both ends, the length and the write time intact.
+    path = root / "same-size.exe"
+    offset = 0x20000
+    data = image()
+    data.extend(bytes(2 * offset - len(data)))
+    data[offset:offset+512] = data[0x200:0x400]
+    struct.pack_into("<I", data, 0x98+240+20, offset)
+    path.write_bytes(data)
+    stamp = path.stat().st_mtime_ns
+    cache = root / "same-size-cache"
+    env = dict(os.environ, DFA_CACHE=str(cache))
+
+    def rows(request):
+        answers = subprocess.check_output([exe,path,"--session-compact","--gpu=off"],
+                                          input=request,env=env,timeout=30)
+        return [json.loads(line)["lines"] for line in answers.splitlines()]
+
+    assert rows(b"asm entry 1\n")[0] and not list(cache.rglob("*.qix"))
+    request = b"xref 1020 1\nxref 1040 1\n"
+    first,second = rows(request)
+    assert first and not second, (first,second)
+    index, = cache.rglob("*.qix")
+    published = index.stat().st_mtime_ns
+    assert rows(request)==[first,second] and index.stat().st_mtime_ns==published
+    with path.open("r+b") as fp:
+        fp.seek(offset+1)
+        fp.write(b"\x3b")
+    os.utime(path,ns=(stamp,stamp))
+    assert rows(request)==[second,first]
+    assert len(list(cache.rglob("*.qix")))==2
+
+
 def check_xref_cases(exe, tmp, image):
     root = Path(tmp) / "xref-cases"
     root.mkdir()
+    check_xref_identity(exe, root, image)
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
     base = 0x140000000
 

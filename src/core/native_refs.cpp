@@ -992,6 +992,18 @@ private:
     }
 };
 
+ReferenceIndex::StoredRun::StoredRun(const std::filesystem::path &file) : mapping(std::in_place,file) {
+#ifdef _WIN32
+    // An open mapped view on exFAT can block eviction despite FILE_SHARE_DELETE.
+    // Release small files immediately. Keep large indexes demand-paged.
+    if (mapping->valid() && mapping->size() && mapping->size()<=(64u<<10)) {
+        const auto bytes=mapping->bytes();
+        local.assign(bytes.begin(),bytes.end());
+        mapping.reset();
+    }
+#endif
+}
+
 ReferenceIndex::ReferenceIndex() = default;
 ReferenceIndex::~ReferenceIndex() = default;
 
