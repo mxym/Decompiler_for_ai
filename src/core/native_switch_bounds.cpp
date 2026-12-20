@@ -1,5 +1,6 @@
 #include "native_switch.hpp"
 #include "native_decode.hpp"
+#include "native_function.hpp"
 #include "native_noreturn.hpp"
 #include "native_unwind.hpp"
 #include "native_xmm.hpp"
@@ -1145,6 +1146,7 @@ struct Query {
     bool ordered=true;
     int checked=-1;
     SwitchFacts::Workspace *facts=nullptr;
+    std::uint32_t final_nop=0;
 };
 
 // A taken edge can land on MOVZX esi,ax immediately before JMP [rsi*8+...].
@@ -1172,7 +1174,7 @@ bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsig
 template<class S>
 std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std::uint32_t end,
                                     const Tables *known,const Query &query,bool &retry) {
-    const auto [goal,load,jump,index,base,targets,ordered,checked,facts]=query;
+    const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop]=query;
     auto *snapshot=!facts || !targets.empty() ? nullptr :
                    std::is_same_v<S,State> ? &facts->basic : &facts->extended;
     const bool copied=checked>=0;
@@ -1548,7 +1550,8 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         if (cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSCALL || cat==ZYDIS_CATEGORY_SYSTEM) return {};
         update(s,image,ip,ins,ops,calls);
         if (after<stop) enqueue(after,s);
-        else if (closing) return {};
+        else if (closing && (!final_nop || ip!=final_nop || after!=end ||
+                             ins.mnemonic!=ZYDIS_MNEMONIC_NOP)) return {};
     }
     if (closing) {
         if (partial) { retry=conditional; return {}; }
@@ -1628,7 +1631,7 @@ std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint
     return result;
 }
 
-bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,std::uint32_t last) {
+bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,std::uint32_t last,bool padded) {
     std::uint32_t jump=0;
     for (const auto &[ip,table]:tables) {
         if (!table.possible() || table.checked_local_domain()) continue;
@@ -1638,9 +1641,19 @@ bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,s
     if (!jump) return false;
     auto fn=image.function_range(image.is_elf() ? first : jump);
     if (!fn) fn=image.export_window(jump);
-    return fn && first==fn->first && (last<fn->second ||
-        (image.is_elf() && FunctionRegions{image,*fn,true}.locate(last,true).second)) &&
-        walk(image,first,fn->second,&tables,{Goal::Closure,first,jump,0,0,{}});
+    if (!fn || first!=fn->first || (last>=fn->second &&
+        !(image.is_elf() && FunctionRegions{image,*fn,true}.locate(last,true).second))) return false;
+    Query query{Goal::Closure,first,jump,0,0,{}};
+    if (padded) {
+        // The enclosing extent still has a fall-through. An independently
+        // checked NOP gap can only take it out of this local graph.
+        ZydisDecodedInstruction last_ins;
+        if (image.sysv_abi() || !intel_decoder().read(image.at(last,true),last_ins,nullptr) ||
+            last_ins.mnemonic!=ZYDIS_MNEMONIC_NOP || last_ins.length!=fn->second-last ||
+            !padded_runtime_exit(image,first,fn->second)) return false;
+        query.final_nop=last;
+    }
+    return walk(image,first,fn->second,&tables,query).has_value();
 }
 } // namespace
 
@@ -1725,7 +1738,9 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
 bool switch_coverage(const Image &image,Tables &tables,std::string &partial,
                      std::uint32_t first,std::uint32_t last) {
     const bool clean=partial.empty();
-    if ((partial.empty() || partial=="interrupt transfer") && closed_tables(image,tables,first,last)) {
+    const bool padded=partial=="extent ends at fall-through";
+    if ((partial.empty() || partial=="interrupt transfer" || padded) &&
+        closed_tables(image,tables,first,last,padded)) {
         for (auto &[ip,table]:tables) {
             if (table.prefix) continue;
             table.alternate_entry=0;

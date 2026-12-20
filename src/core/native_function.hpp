@@ -439,6 +439,8 @@ std::optional<std::uint32_t> shared_epilogue(const Image &image,const FunctionCo
                                               std::span<const RestoreRange> restores);
 std::string dispatch_update(const Image &image,const FunctionCode &code,const BodyRow &load,const BodyRow &use);
 std::string compact_operation(const Image &image,const FunctionCode &code,FunctionBody &body,BodyRow row);
+// Every unresolved register exit restores a verified Win64 frame.
+bool restored_register_exits(const Image &image,const FunctionCode &code);
 bool frame_tail(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
 bool flags_live_before(const FunctionOp &op);
 bool frame_flags_used(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);

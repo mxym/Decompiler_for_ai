@@ -1882,13 +1882,14 @@ def add_crt_import(data, module, symbol, *, writable=False, delayed=False):
         struct.pack_into("<I", data, section + 36, 0xc0000040)
     if delayed:
         struct.pack_into("<II", data, 0x98 + 216, runtime + 0x100, 64)
-        struct.pack_into("<8I", data, file + 0x100, 1, runtime + 0x180, 0, slot, runtime + 0x140, 0, 0, 0)
+        struct.pack_into("<8I", data, file + 0x100, 1, runtime + 0x170, 0, slot, runtime + 0x140, 0, 0, 0)
     else:
         struct.pack_into("<II", data, 0x98 + 120, runtime + 0x100, 40)
-        struct.pack_into("<5I", data, file + 0x100, runtime + 0x140, 0, 0, runtime + 0x180, slot)
+        struct.pack_into("<5I", data, file + 0x100, runtime + 0x140, 0, 0, runtime + 0x170, slot)
     for off in (0x140, 0x160):
         struct.pack_into("<Q", data, file + off, runtime + 0x1a0)
-    struct.pack_into("<32s", data, file + 0x180, module.encode())
+    assert len(module.encode()) < 48
+    struct.pack_into("<48s", data, file + 0x170, module.encode())
     struct.pack_into("<64s", data, file + 0x1a2, symbol.encode())
 
 
@@ -1914,6 +1915,123 @@ def check_import_budget(exe, path):
             path.write_bytes(data)
             view = text(run(exe, path, ["explain entry"])[0])
             assert ("sub_1000(3)" in view) == valid, (count, module, symbol, view)
+
+
+def check_import_extent(exe, path):
+    def inspect(symbol="_assert", module="ucrtbase.dll", end="90", gap="90", neighbor="",
+                unwind=True, thunk=False, normal=True, extra="", **options):
+        head = bytes.fromhex("48 83 ec 28 85 c9")
+        if normal:
+            head += bytes.fromhex("75 07 31 c0 48 83 c4 28 c3")
+        head += bytes.fromhex("41 b8 06000000 48 8d 15 30000000 48 8d 0d 35000000")
+        ip = 0x1000 + len(head)
+        tail = bytes.fromhex(end)
+        start = bytes.fromhex(neighbor + " 48 83 ec 28 " + extra + " b9 07000000")
+        finish = bytes.fromhex("48 83 c4 28 c3")
+        _, entries = program([head + bytes(5 if thunk else 6) + tail, start + bytes(5) + finish, bytes(6)])
+        _, entry, stub = entries
+        target = bytes.fromhex("ff 25") + struct.pack("<i", 0x2160 - stub - 6)
+        inner = direct(0xe8, ip, stub) if thunk else bytes.fromhex("ff 15") + struct.pack("<i", 0x2160 - ip - 6)
+        first = head + inner + tail
+        caller = start + direct(0xe8, entry + len(start), 0x1000) + finish
+        data, addresses = program([first, caller, target])
+        assert entries == addresses
+        hole = entry - 0x1000 - len(first)
+        fill = bytes.fromhex(gap)
+        assert hole >= len(fill)
+        data[0x200 + len(first):0x200 + len(first) + hole] = fill.ljust(hole, b"\x90")
+        add_crt_import(data, module, symbol, **options)
+        if unwind:
+            struct.pack_into("<I", data, 0x408, 0x2080)
+            data[0x480:0x488] = bytes.fromhex("01 04 01 00 04 42 00 00")
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        path.write_bytes(data)
+        outer, inner, again = run(exe, path, ["explain entry", "explain 1000 40", "explain entry"])
+        assert outer == again, (outer, again)
+        return text(outer), inner
+
+    for options in ({}, dict(symbol="strlen", end="66 90"), dict(thunk=True),
+                    dict(symbol="_wassert", module="api-ms-win-crt-runtime-l1-1-0.dll")):
+        call, body = inspect(**options)
+        assert "sub_1000(7)" in call, (options, call, body)
+        assert "falls through to" in text(body) and "noreturn" not in text(body), body
+    for options in (dict(symbol="unlisted"), dict(module="other.dll"), dict(end=""),
+                    dict(unwind=False), dict(normal=False), dict(end="89 da 90"), dict(gap="eb f1"),
+                    dict(neighbor="eb ef"), dict(delayed=True), dict(writable=True),
+                    dict(extra="ba 04000000")):
+        call, body = inspect(**options)
+        assert "sub_1000(" not in call, (options, call, body)
+
+
+def check_local_setup_before_gap(exe, path):
+    # The caller has a separate path ending at alignment. On the other
+    # path, a complete post-call reset can establish the register bank.
+    # A caller without a reset still needs a corroborated callee layout.
+    prologue = "53 48 83 ec 30"
+    reset = "ff 15 30000000"
+    def inspect(frame=prologue, before=reset, kill=False, extra="", fill="90", neighbor="31 c0 c3"):
+        target = bytes.fromhex("48 83 ec 28 85 c9")
+        if kill:
+            target += bytes.fromhex("31 d2 45 31 c0 45 31 c9")
+        target += bytes.fromhex("ff 15 70000000 48 83 c4 28 c3")
+        _, entry = program([target, bytes(5)])[1]
+        body = bytearray.fromhex(frame + " 85 ff 75 00")
+        where = len(body) - 1
+        body += bytes.fromhex(before + extra + " b9 07000000")
+        pc = entry + len(body)
+        body += direct(0xe8, pc, 0x1000) + bytes.fromhex("48 83 c4 30 5b c3")
+        body[where] = len(body) - where - 1
+        body += bytes.fromhex("ff 15 80000000 90")
+        data, (_, caller, after) = program([target, body, bytes.fromhex(neighbor)])
+        assert entry == caller
+        end = caller + len(body)
+        data[0x200+end-0x1000:0x200+after-0x1000] = bytes.fromhex(fill) * (after-end)
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        path.write_bytes(data)
+        view, call, repeat = run(exe, path, ["explain entry", f"explain call:rva:{pc:x} 1", "explain entry"])
+        assert view == repeat and "extent ends at fall-through" in view["scope"], view
+        return text(call)
+    for options in ({}, dict(before="", kill=True), dict(frame="f3 0f 1e fa " + prologue, before="", kill=True)):
+        row = inspect(**options)
+        assert "sub_1000(7)" in row, (options, row)
+    for options in (dict(before=""), dict(extra="ba 08000000"), dict(extra="0f 57 c9"),
+                    dict(extra="89 44 24 20"), dict(neighbor="eb d0"), dict(fill="cc"),
+                    dict(before="", kill=True, frame="53 48 83 ec 28"),
+                    dict(before="", kill=True, extra="48 83 c4 08"),
+                    dict(before="", kill=True, extra="c6 44 24 23 01")):
+        row = inspect(**options)
+        assert "sub_1000(" not in row, (options, row)
+
+
+def check_restored_register_exit(exe, path):
+    # The caller uses a callback after its own frame is gone. The
+    # destination remains unknown, and only local registers are shown.
+    callee = bytes.fromhex("48 83 ec 28 85 c9 74 06 ff 15 70000000 48 83 c4 28 c3")
+    restore = "48 83 c4 30 5b ff e0"
+    for close, save, setup, valid in (
+        (restore, 0x30, "", True),
+        ("85 db 74 02 31 db " + restore, 0x30, "", True),
+        (restore, 0x60, "", False),                   # unwind disagrees
+        ("48 83 c4 30 5e ff e0", 0x30, "", False),  # wrong register
+        ("48 83 c4 28 5b ff e0", 0x30, "", False),
+        ("48 83 c4 30 5b ff 20", 0x30, "", False),
+        ("85 db 74 04 " + restore, 0x30, "", False), # entry after ADD
+        ("ff e0", 0x30, "", False),
+        (restore, 0x30, "ba 01000000", False),
+    ):
+        body = bytes.fromhex("53 48 83 ec 30 ff 15 30000000 " + setup + " b9 07000000")
+        pc = 0x1020 + len(body)
+        body += direct(0xe8, pc, 0x1000) + bytes.fromhex(close)
+        data, entries = program([callee, body])
+        assert entries == [0x1000, 0x1020]
+        struct.pack_into("<I", data, 0x98 + 16, 0x1020)
+        struct.pack_into("<I", data, 0x414, 0x2018)
+        struct.pack_into("<III", data, 0x98 + 240 + 40 + 8, 32, 0x2000, 32)
+        data.extend(bytes.fromhex("01 05 02 00 05 52 01") + bytes([save]))
+        path.write_bytes(data)
+        row, view = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry"])
+        assert ("sub_1000(ecx)" in text(row)) == valid, (close, save, setup, row, view)
+        assert "sub_1000(7)" not in text(row) and "unresolved indirect jump" in view["scope"], view
 
 
 def check_crt_transfer(exe, path):
@@ -2260,6 +2378,9 @@ if __name__ == "__main__":
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
         check_import_budget(exe, root / "import-budget.dll")
+        check_import_extent(exe, root / "import-extent.dll")
+        check_local_setup_before_gap(exe, root / "local-setup.dll")
+        check_restored_register_exit(exe, root / "register-exit.dll")
         check_crt_transfer(exe, root / "receipt.dll")
         check_alternate_returns(exe, root / "alternate-exits.dll")
         check_return_storage(exe, root / "result.dll")

@@ -1624,20 +1624,54 @@ public:
         return true;
     }
 
+    // Check the allocation against the actual entry, including any
+    // nonvolatile saves. An arbitrary earlier RSP update cannot close
+    // the outgoing argument area.
+    std::optional<unsigned> private_frame(Iter at) const {
+        const auto &[ip,op]=*at;
+        if (ip-entry>32 || op.incoming || op.non_branch_entry || op.remote_label ||
+            op.ins.mnemonic!=ZYDIS_MNEMONIC_SUB || op.ins.operand_count_visible!=2 ||
+            op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].reg.value!=ZYDIS_REGISTER_RSP ||
+            op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || op.ops[1].imm.value.s<32 ||
+            op.ops[1].imm.value.s>4096) return {};
+        auto next=entry;
+        unsigned depth=0,pushed=0;
+        for (auto it=code.ops.begin();it!=at;++it) {
+            const auto &[addr,step]=*it;
+            if (addr!=next || step.incoming || step.non_branch_entry || step.remote_label) return {};
+            next+=step.ins.length;
+            if (addr==entry && step.ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64) continue;
+            if (step.ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || step.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                step.ops[0].size!=64 || !win64_nonvolatile_gpr(step.ops[0].reg.value)) return {};
+            const auto saved=bit(step.ops[0].reg.value);
+            if (pushed&saved) return {};
+            pushed|=saved;
+            depth+=8;
+        }
+        if (next!=ip || (depth+op.ops[1].imm.value.u)%16!=8) return {};
+        return pushed;
+    }
+
     // A returning call invalidates spare volatile inputs. When a branch
     // splits the setup, require a complete setup on *each* incoming path.
     // Never union positions from two different paths.
     bool fresh_setup(Iter call,const CallInputs &layout,U32 target,unsigned &lookups,
-                     std::optional<bool> &peer_support,std::span<const U32> roots) {
+                     std::optional<bool> &peer_support,std::span<const U32> roots,bool local_only) {
         if (image.sysv_abi() || code.inferred || !layout.count ||
             layout.count>std::size(win)) return false;
-        const bool trial=layout.caller_trial && layout.count<std::size(win) && code.partial.empty();
+        // An unseen entry could skip the proposed reset. The simple
+        // register check alone cannot close an unresolved suffix.
+        if (layout.caller_trial && !local_only && !code.local_branches_known()) return false;
+        const bool trial=layout.caller_trial && layout.count<std::size(win) && (code.partial.empty() || local_only);
         if (code.fragment && (roots.empty() || !code.local_branches_known() ||
             (!trial && (!layout.resolved || !layout.encoded || layout.alternatives || layout.bounded_body))))
             return false;
         if (code.windowed ? !trial : !code.bound || code.resume_rva || code.ops.begin()->first!=entry)
             return false;
         const auto confirmed=[&] {
+            // An open caller can only use its own complete setup after
+            // a real reset, never an assignment group from a peer.
+            if (local_only) return false;
             if (!peer_support) {
                 if (!lookups) return false;
                 --lookups;
@@ -1696,7 +1730,7 @@ public:
                     // Only a full register setup after a real reset can
                     // use paired spills above the fifth slot. The callee
                     // must exclude stack reads even with an opaque call.
-                    return trial && layout.closed_stack && roots.empty() && !code.windowed &&
+                    return trial && !local_only && layout.closed_stack && roots.empty() && !code.windowed &&
                         !code.fragment && !code.overlap &&
                         writes.supplied==(1u<<layout.count)-1 &&
                         restored(call,writes.spills);
@@ -1704,30 +1738,19 @@ public:
                 // A first call has no local reset. A separately verified
                 // reset can corroborate an explicit, straight-line setup
                 // beginning at a private, aligned Win64 allocation.
-                if (trial && roots.empty() && !joined && !code.windowed && ins.mnemonic==ZYDIS_MNEMONIC_SUB &&
-                    ins.operand_count_visible==2 && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                    op.ops[0].reg.value==ZYDIS_REGISTER_RSP && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-                    op.ops[1].imm.value.s>=32 && op.ops[1].imm.value.s<=4096 &&
-                    !op.incoming && !op.non_branch_entry && ip-entry<=32) {
-                    auto next=entry;
-                    unsigned depth=0,pushed=0;
-                    for (auto it=code.ops.begin();it!=at;++it) {
-                        const auto &[addr,step]=*it;
-                        if (addr!=next || step.incoming || step.non_branch_entry ||
-                            step.ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || step.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                            step.ops[0].size!=64 || !win64_nonvolatile_gpr(step.ops[0].reg.value)) return false;
-                        next+=step.ins.length;
-                        pushed|=bit(step.ops[0].reg.value);
-                        depth+=8;
-                    }
+                if (trial && !local_only && roots.empty() && !joined && !code.windowed &&
+                    ins.mnemonic==ZYDIS_MNEMONIC_SUB && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    op.ops[0].reg.value==ZYDIS_REGISTER_RSP) {
+                    const auto pushed=private_frame(at);
+                    if (!pushed) return false;
                     // A saved, unchanged incoming RCX can be forwarded to
                     // the first call. Require explicit assignments to every
                     // other input and a separate reset at another site.
                     if (!writes.complete(layout.count) &&
-                        (layout.count<2 || layout.bits[0]!=64 || writes.high || !(pushed&saved_first) ||
+                        (layout.count<2 || layout.bits[0]!=64 || writes.high || !(*pushed&saved_first) ||
                          (writes.modified&bit(ZYDIS_REGISTER_RCX)) ||
                          writes.supplied!=(1u<<layout.count)-2)) return false;
-                    return next==ip && (depth+op.ops[1].imm.value.u)%16==8 && confirmed();
+                    return confirmed();
                 }
                 if (!setup_step(op,layout,trial,writes)) return false;
                 if (trial && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
@@ -1738,6 +1761,7 @@ public:
             return false;
         };
         if (scan(scan,call,{},trial ? 20u : 12u,false)) return true;
+        if (local_only) return false;
         // An unrelated unfinished branch doesn't invalidate a known
         // physical register layout. Keep all assignments visible in
         // these callers. Don't carry values across the open graph.
@@ -2055,10 +2079,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                 // With an open extent, a different RSP epoch can place an
                 // earlier write in the outgoing slot. Only the entry's
                 // own private allocation ends this part of the proof.
-                if (padded_extent && stack && (ip!=entry || op.ins.mnemonic!=ZYDIS_MNEMONIC_SUB ||
-                    op.ins.operand_count_visible!=2 || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                    op.ops[0].reg.value!=ZYDIS_REGISTER_RSP || op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
-                    op.ops[1].imm.value.s<40)) return true;
+                if (padded_extent && stack && !private_frame(pos)) return true;
                 break;
             }
         }
@@ -2186,7 +2207,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
     unsigned checks=96,literal_checks=96,metadata_checks=4,sites=observed_site_limit;
     unsigned physical_literal_work=96;
     unsigned peer_checks=24;
-    std::optional<bool> padded_extent;
+    std::optional<bool> padded_extent,restored_exits;
     const auto verified_tail=[&] {
         if (!padded_extent) padded_extent=padded_call_extent(image,code,entry);
         return *padded_extent;
@@ -2258,11 +2279,20 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         site.observed=true;
         site.prepared=definitions.prepared(call,input,args);
         const bool open_caller=!code.partial.empty() || code.windowed || code.fragment;
+        const bool local_gap=open_caller && !unwind && !code.fragment && !code.windowed &&
+            !code.inferred && !input.encoded && !input.stack[0] && !input.vectors && !input.bounded_body &&
+            !input.required && code.ops.begin()->first==entry && !op.remote_label && verified_tail();
+        // A complete teardown also separates a register jump from
+        // earlier local preparations. Do not propagate constants across
+        // an unresolved jump or infer where it leads.
+        if (input.caller_trial && !unwind && !restored_exits && code.partial=="unresolved indirect jump" &&
+            code.ops.begin()->first==entry) restored_exits=restored_register_exits(image,code);
         const bool fresh=(input.caller_trial || (input.resolved && input.count &&
             ((open_caller && input.count<args.size() && (input.encoded ||
                 (input.corroborate && !input.bounded_body && !input.required))) ||
              (input.encoded && (input.required&~site.prepared))))) &&
-            definitions.fresh_setup(call,input,*op.direct,peer_checks,saved->second.peer_support,roots);
+            definitions.fresh_setup(call,input,*op.direct,peer_checks,saved->second.peer_support,roots,
+                                    local_gap || (input.caller_trial && restored_exits.value_or(false)));
         if (!sites && !fresh) continue;
         if (fresh) site.prepared|=input.required;
         const auto missing=input.required&~site.prepared;
@@ -2279,8 +2309,8 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             !input.required && !op.incoming && !op.non_branch_entry;
         const bool local_inputs=local_call && ((!input.corroborate && (input.encoded || code.partial!="interrupt transfer")) ||
                                                code.local_branches_known());
-        const bool tail=local_call && !local_inputs && input.resolved && input.encoded &&
-                        !input.alternatives && verified_tail();
+        const bool tail=local_call && !local_inputs && input.resolved && !input.alternatives &&
+                        (local_gap || (input.encoded && verified_tail()));
         // A named Win64 target can independently establish every physical
         // register even when an unrelated exit leaves the caller open.
         // A full bank requires an unambiguous fixed declaration, since an
@@ -2411,7 +2441,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         candidates&=~input.vectors;
         // An independently checked bare call may use local definitions.
         // An incomplete caller still cannot supply values across edges.
-        const bool straight_line=open_caller && (local_inputs || tail) && !site.incomplete &&
+        const bool straight_line=open_caller && (local_inputs || tail || (fresh && local_gap)) && !site.incomplete &&
             (code.local_branches_known() || verified_tail());
         if (open_caller && !straight_line) candidates=0;
         // Sequenced writes retain their physical destination and order.

@@ -870,26 +870,33 @@ void bind_local_registers(const Locals &locals,FunctionCode &code) {
     }
 }
 
-// Every path through a fixed x64 frame must run its one prologue.
-// The only transitions back to the caller's RSP are contiguous epilogues
-// ending in RET, with no edge into the middle of a restore sequence.
-template<class Code,class Emit>
-void visit_fixed_locals(const Image &image,const Locals &locals,Code &code,bool pdb,Emit emit) {
-    if (locals.slots.empty() || !code.jumps.empty() || !code.switches.empty()) return;
+// The same physical frame check can guard local operand names and
+// caller-side evidence before a register jump. Only the latter accepts
+// an unknown transfer after a complete, unwind-verified restoration.
+struct FixedFrame {
+    U32 body;
+    unsigned saved,allocation;
+    bool calls;
+};
+std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &code,
+                                        const Locals &locals,bool pdb,bool register_exits) {
+    if (!code.jumps.empty() || !code.switches.empty() || code.ops.empty()) return {};
     const auto shadow=image.sysv_abi() ? 0u : 32u;
     unsigned saved=0,allocation=0,remaining=0;
     bool closing=false,returned=false,calls=false;
     // A MinGW frame must also agree with the indexed PE unwind table,
     // instruction by instruction. Reject other saves and dynamic frames.
-    const bool pe=!image.symbols && !locals.cfa.empty();
+    const bool pe=register_exits || (!image.symbols && !locals.cfa.empty());
     const auto entry=code.ops.begin()->first;
     using Op=Image::FrameOp;
     std::array<Op,9> proof; // eight nonvolatile GPRs and one allocation
     auto next=entry;
-    auto body=code.ops.end();
+    U32 body=0;
+    bool indirect=false;
     std::size_t row=0;
     for (auto it=code.ops.begin();it!=code.ops.end();++it) {
         const auto &[ip,op]=*it;
+        if (register_exits && (op.remote_label || op.non_branch_entry)) return {};
         const auto &ins=op.ins;
         const auto m=ins.mnemonic;
         if (!locals.cfa.empty()) {
@@ -897,20 +904,26 @@ void visit_fixed_locals(const Image &image,const Locals &locals,Code &code,bool 
             while (row+1<cfa.size() && cfa[row+1].ip<=ip) ++row;
             const auto expected=8+(closing ? remaining : saved+allocation);
             if (row+1>=cfa.size() || cfa[row].ip>ip || cfa[row].bytes!=expected ||
-                cfa[row+1].ip<ip+ins.length) return;
+                cfa[row+1].ip<ip+ins.length) return {};
         }
-        if ((!allocation || closing) && ip!=next) return;
+        if ((!allocation || closing) && ip!=next) return {};
         next=ip+ins.length;
         if (closing) {
-            if (op.incoming) return;
+            if (op.incoming) return {};
             if (remaining) {
                 const auto reg=saved_register(op);
-                if (m!=ZYDIS_MNEMONIC_POP || reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RSP) return;
+                if (m!=ZYDIS_MNEMONIC_POP || reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RSP) return {};
                 remaining-=8;
-                if (pe && proof[remaining/8].reg!=unsigned(reg-ZYDIS_REGISTER_RAX)) return;
+                if (pe && proof[remaining/8].reg!=unsigned(reg-ZYDIS_REGISTER_RAX)) return {};
             } else {
-                if (m!=ZYDIS_MNEMONIC_RET || ins.operand_width!=64 || ins.operand_count_visible ||
-                    ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return;
+                if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return {};
+                if (register_exits && m==ZYDIS_MNEMONIC_JMP) {
+                    if (op.direct || op.linked() || ins.operand_count_visible!=1 ||
+                        op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                        op.ops[0].size!=64 || op.ops[0].reg.value==ZYDIS_REGISTER_RSP ||
+                        (ins.attributes&ZYDIS_ATTRIB_HAS_BND)) return {};
+                    indirect=true;
+                } else if (m!=ZYDIS_MNEMONIC_RET || ins.operand_width!=64 || ins.operand_count_visible) return {};
                 closing=false;
                 returned=true;
             }
@@ -918,52 +931,64 @@ void visit_fixed_locals(const Image &image,const Locals &locals,Code &code,bool 
         }
         const bool branch=ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR;
         if (!allocation) {
-            if (op.incoming || branch || ins.meta.category==ZYDIS_CATEGORY_CALL) return;
+            if (op.incoming || branch || ins.meta.category==ZYDIS_CATEGORY_CALL) return {};
             if (m==ZYDIS_MNEMONIC_PUSH) {
                 const auto reg=saved_register(op);
-                if (reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RSP) return;
+                if (reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RSP) return {};
                 if (pe) {
-                    if (saved>=64 || !win64_nonvolatile_gpr(reg) || next-entry>255) return;
+                    if (saved>=64 || !win64_nonvolatile_gpr(reg) || next-entry>255) return {};
                     const auto id=unsigned(reg-ZYDIS_REGISTER_RAX);
-                    for (unsigned i=0;i<saved/8;++i) if (proof[i].reg==id) return;
+                    for (unsigned i=0;i<saved/8;++i) if (proof[i].reg==id) return {};
                     proof[saved/8]={Op::Push,next-entry,id,0};
                 }
                 saved+=8;
                 continue;
             }
             if (const auto n=adjust(op,ZYDIS_MNEMONIC_SUB)) {
-                if (pdb && (n!=locals.frame || saved!=locals.saved)) return;
-                if (!locals.cfa.empty() && saved<locals.saved) return;
+                if (pdb && (n!=locals.frame || saved!=locals.saved)) return {};
+                if (!locals.cfa.empty() && saved<locals.saved) return {};
                 if (pe) {
-                    if ((saved+n)%16!=8 || next-entry>255) return;
+                    if ((saved+n)%16!=8 || next-entry>255) return {};
                     proof[saved/8]={Op::Allocate,next-entry,0,n};
-                    if (!image.matches_frame(entry,locals.cfa.back().ip,std::span(proof).first(saved/8+1))) return;
+                    const auto end=register_exits ? *code.bound : locals.cfa.back().ip;
+                    if (!image.matches_frame(entry,end,std::span(proof).first(saved/8+1))) return {};
                 }
                 allocation=n;
-                body=std::next(it);
+                body=next;
                 continue;
             }
         } else if (const auto n=adjust(op,ZYDIS_MNEMONIC_ADD)) {
-            if (n!=allocation) return;
+            if (n!=allocation) return {};
             remaining=saved;
             closing=true;
             continue;
         }
-        if (branch && (!op.direct || !op.destination)) return;
+        if (branch && (!op.direct || !op.destination)) return {};
         if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
             if (m!=ZYDIS_MNEMONIC_CALL || op.destination || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-                allocation<shadow || (saved+allocation)%16!=8) return;
+                allocation<shadow || (saved+allocation)%16!=8) return {};
             calls=true;
         }
         if (terminal_instruction(ins,image.pe.subsystem) || ins.meta.category==ZYDIS_CATEGORY_INTERRUPT ||
-            ins.meta.category==ZYDIS_CATEGORY_SYSCALL || implicit_touches(image,ip,op,mask(ZYDIS_REGISTER_RSP))) return;
+            ins.meta.category==ZYDIS_CATEGORY_SYSCALL || implicit_touches(image,ip,op,mask(ZYDIS_REGISTER_RSP))) return {};
         for (unsigned i=0;i<ins.operand_count_visible;++i) {
             const auto &v=op.ops[i];
             if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
-                full(v.reg.value)==ZYDIS_REGISTER_RSP) return;
+                full(v.reg.value)==ZYDIS_REGISTER_RSP) return {};
         }
     }
-    if (!returned || closing) return;
+    if (!returned || closing || (register_exits && !indirect)) return {};
+    return FixedFrame{body,saved,allocation,calls};
+}
+
+template<class Code,class Emit>
+void visit_fixed_locals(const Image &image,const Locals &locals,Code &code,bool pdb,Emit emit) {
+    if (locals.slots.empty()) return;
+    const auto frame=checked_frame(image,code,locals,pdb,false);
+    if (!frame) return;
+    const auto &[first,saved,allocation,calls]=*frame;
+    const auto shadow=image.sysv_abi() ? 0u : 32u;
+    auto body=code.ops.lower_bound(first);
     for (auto it=body;it!=code.ops.end();++it) {
         auto &[ip,op]=*it;
         if (op.names && !op.names->field.empty()) continue;
@@ -1015,6 +1040,13 @@ void bind_fixed_locals(const Image &image,const Locals &locals,FunctionCode &cod
 }
 
 } // namespace
+
+bool restored_register_exits(const Image &image,const FunctionCode &code) {
+    if (image.sysv_abi() || !code.bound || code.inferred || code.fragment || code.windowed ||
+        code.overlap || code.resume_rva || code.switch_limited || code.ops.size()>1024 ||
+        code.partial!="unresolved indirect jump") return false;
+    return checked_frame(image,code,{},false,true).has_value();
+}
 
 FixedLocals fixed_local_operands(const Image &image,const FunctionCode &code,const Project &types) {
     FixedLocals result;

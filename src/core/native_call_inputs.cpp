@@ -1,5 +1,6 @@
 #include "native_call_inputs.hpp"
 #include "native_exception.hpp"
+#include "native_function.hpp"
 #include "native_image.hpp"
 #include "native_noreturn.hpp"
 #include "native_switch.hpp"
@@ -939,6 +940,7 @@ struct Probe {
     unsigned forwarded32=0,forwarded64=0;
     unsigned displaced=0;
     bool needs_cleanups=false,cleanup_unwinds=false;
+    bool padded_fallthrough=false;
     const ExceptionPaths *cleanups=nullptr;
 
     std::array<State,40> paths{};
@@ -2121,7 +2123,11 @@ struct Probe {
         pad.clobber_volatile_xmm();
         return schedule(pad);
     }
-    bool transfer(State &s,const Ins &ins,Operand *ops,bool tail,bool *normal_stop=nullptr) {
+    struct Continuation {
+        bool stop=false;
+        bool fixed_import=false;
+    };
+    bool transfer(State &s,const Ins &ins,Operand *ops,bool tail,Continuation *next=nullptr) {
         const auto &dest=ops[0];
         if (tail && s.stack[4]) return false;
         if (!tail && ((s.stack[4]+8)%16 || (!unix_abi && s.stack[4]>-32))) return false;
@@ -2136,8 +2142,10 @@ struct Probe {
         }
         InputProbe child;
         unsigned unchanged_self=0;
-        if (!unix_abi && dest.type==ZYDIS_OPERAND_TYPE_MEMORY)
+        if (!unix_abi && dest.type==ZYDIS_OPERAND_TYPE_MEMORY) {
             child.inputs=runtime_inputs(ordinary_import_target_name(image,base+s.off-ins.length,ins,dest),child.end);
+            if (next) next->fixed_import=child.inputs.resolved && child.inputs.encoded;
+        }
         if (dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative) {
             const auto destination=std::int64_t(base)+s.off+dest.imm.value.s;
             if (destination>=base && destination<std::int64_t(base)+extent && !tail) {
@@ -2154,6 +2162,7 @@ struct Probe {
             } else if (destination>0 && destination<=UINT32_MAX) {
                 const auto at=static_cast<U32>(destination);
                 if (!unix_abi) child=import_probe(image,at);
+                if (next) next->fixed_import=child.inputs.resolved && child.inputs.encoded;
                 // Permit a longer chain of short, straight tail forwarders.
                 // Ordinary calls still share the fixed shallow depth budget.
                 if (!child.inputs.resolved && child.end==CallEnd::Returns &&
@@ -2302,7 +2311,7 @@ struct Probe {
                 incomplete=uncertain_flow=rejected_flow=deferred_vectors=true;
             }
             exit_seen=true;
-            if (normal_stop) *normal_stop=true;
+            if (next) next->stop=true;
             return true;
         }
         if (tail) {
@@ -2420,7 +2429,8 @@ struct Probe {
         ZeroBits zeros;
         std::optional<bool> frame_equal;
         bool testing_result=false;
-        bool call_padding=false;
+        unsigned call_end=0;
+        bool fixed_import=false;
         bool cutoff_prefix=!s.off && !depth && unix_abi && !layout;
         unsigned prefix_steps=0;
         const auto origin=s.off;
@@ -2476,7 +2486,7 @@ struct Probe {
                 const auto a=stack_base(s,ops[0].reg.value),b=stack_base(s,ops[1].reg.value);
                 if (a!=no_stack && b!=no_stack) frame_equal=a==b;
             }
-            if (ins.mnemonic!=ZYDIS_MNEMONIC_NOP) call_padding=false;
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_NOP) call_end=0;
             if (category==ZYDIS_CATEGORY_RET || category==ZYDIS_CATEGORY_COND_BR ||
                 category==ZYDIS_CATEGORY_UNCOND_BR || category==ZYDIS_CATEGORY_CALL)
                 entry_prefix=cutoff_prefix=false;
@@ -2575,10 +2585,11 @@ struct Probe {
                     zeros={};
                     continue;
                 }
-                bool normal_stop=false;
-                if (!transfer(s,ins,ops,tail,&normal_stop)) return false;
-                if (tail || normal_stop) return true;
-                call_padding=true;
+                Continuation next;
+                if (!transfer(s,ins,ops,tail,&next)) return false;
+                if (tail || next.stop) return true;
+                call_end=s.off;
+                fixed_import=next.fixed_import;
                 zeros={};
                 continue;
             }
@@ -2639,7 +2650,17 @@ struct Probe {
         if (bytes.size()==extent) {
             // A returning call may be followed by alignment at the end
             // of a runtime entry. Do not infer a return or a new edge.
-            if (!shared_lifetime || unix_abi || !call_padding) return false;
+            if (unix_abi || !call_end) return false;
+            if (!shared_lifetime) {
+                // A fixed import followed by alignment can end one arm
+                // of a Win64 function. Its continuation remains open.
+                // Validate the gap once, after walking all other arms.
+                if (depth || layout || extended || leaf_only || possible_handler || cleanups ||
+                    !fixed_import || call_end==s.off || s.exceptional) return false;
+                padded_fallthrough=true;
+                for (auto alias:s.aliases) frontier|=alias;
+                for (const auto &save:s.saved) frontier|=save.inputs;
+            }
             retain_live_inputs(s);
             return true;
         }
@@ -2766,7 +2787,8 @@ struct Probe {
             // An ordinary nested call in a private frame can leave a
             // register suffix open without sharing our incoming slots.
             // Never use that distinction across an escaped frame or tail.
-            const bool private_frame=inputs.caller_trial && !shared_stack && !shared_lifetime && !self_call;
+            const bool private_frame=inputs.caller_trial && !shared_stack && !shared_lifetime &&
+                                     !self_call && !padded_fallthrough;
             inputs.closed_stack=!depth && !unix_abi && ((inputs.resolved && !incomplete) || private_frame) &&
                 complete && normal_exit && !direct_tail && !open_tail && !unknown_jump && !bounded_callee &&
                 !stack_argument_address && !stack_bytes;
@@ -2796,6 +2818,16 @@ struct Probe {
             incomplete=uncertain_flow=rejected_flow=true;
             frontier|=initial_args;
         }
+        // Preserve only the locally observed inputs. Padding supplies
+        // neither a return nor a no-return contract. Require a real RET
+        // on another path and a separate, verified next runtime entry.
+        if (padded_fallthrough && ((!normal_exit && !exhausted) || input_conflict ||
+            indirect_return_storage || unknown_jump || open_tail ||
+            stack_bytes || scalar_vectors || pending_vectors || self_call ||
+            !padded_runtime_exit(image,base,base+extent))) {
+            incomplete=uncertain_flow=rejected_flow=true;
+            frontier|=initial_args;
+        }
         if (merged_outgoing&consumed_outgoing) {
             incomplete=uncertain_flow=rejected_flow=true;
             return summary();
@@ -2820,6 +2852,9 @@ struct Probe {
                 observed|=1u<<i;
             } else if (frontier&(1u<<reg)) result.unresolved|=1u<<i;
         }
+        // A budget cutoff may still be retried. Never use the bounded
+        // prefix alone to justify two different incomplete regions.
+        if (padded_fallthrough && (uncertain_flow || !normal_exit)) return summary(result);
         // An interrupted proof may use the ordinary bounded retry. Do
         // not certify even a prefix from an unverified home reload.
         for (unsigned i=0;i<exposed_reads.size();++i) {

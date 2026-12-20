@@ -152,7 +152,7 @@ def run(exe, root):
     retry_default(exe, root)
     path = root / "loops.exe"
 
-    def check(data, valid=True, interrupt=False):
+    def check(data, valid=True, interrupt=False, padded=False):
         path.write_bytes(data)
         result = subprocess.check_output(
             [exe, path, "--session", "--gpu=off"],
@@ -163,7 +163,9 @@ def run(exe, root):
             scope = view["scope"]
             assert ("alternate entry" in scope) != valid, view
             assert ("interrupt transfer" in scope) == interrupt, view
-            if valid and not interrupt:
+            if padded:
+                assert "extent ends at fall-through" in scope, view
+            elif valid and not interrupt:
                 assert "partial" not in scope, view
         if valid:
             for view in (explain, body):
@@ -229,6 +231,21 @@ def run(exe, root):
         damaged = shared.copy()
         emit(damaged, at, code)
         check(damaged, valid=False)
+
+    # Keep the open boundary visible while proving both table loops.
+    # The final instruction, gap, adjacent runtime entry and selectors
+    # all matter independently.
+    padded = shared.copy()
+    padded[0x27f:0x290] = b"\x90" * 17
+    emit(padded, 0x90, "31 c0 c3")
+    struct.pack_into("<II", padded, 0x98 + 136, 0x20e0, 24)
+    struct.pack_into("<III", padded, 0x4ec, 0x1090, 0x1093, 0)
+    assert {0x1018, 0x1058, 0x1060, 0x1070} <= check(padded, padded=True)
+    for at, code in ((0x7f, "99"), (0x80, "eb 8c"), (0x90, "eb 7c"),
+                     (0x60, "45 31 c0"), (0x74, "d9")):
+        damaged = padded.copy()
+        emit(damaged, at, code)
+        check(damaged, valid=False, padded=True)
 
     # Widen a growing unrelated counter before the instruction budget
     # runs out. The new selector is read afresh on every iteration.
