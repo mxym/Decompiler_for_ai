@@ -28,12 +28,12 @@ struct FocusedCall {
     const FunctionBody::CallOrigins *origins=nullptr;
     bool saved=false;
     std::array<std::uint32_t,4> frame{},assigned{};
-    unsigned addresses=0;
+    unsigned addresses=0,saved_frames=0;
     unsigned projected_copies=0;
     std::uint32_t site=0;
     std::string inline_call;
 };
-std::string focused_call_literals(const Image &,const FunctionCode &,std::uint32_t,std::uint32_t,
+std::string focused_call_literals(const Image &,const FunctionCode &,FunctionBody &,std::uint32_t,std::uint32_t,
                                   std::span<const BodyRow *const>,FocusedCall &);
 const FunctionBody::CallOrigins *focused_origins(const Image &,const FunctionCode &,FunctionBody &,std::uint32_t);
 struct CallArgumentValues {

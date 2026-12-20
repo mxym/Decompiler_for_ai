@@ -5823,7 +5823,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 if (row_at(focused_row).region==RegionForm::None)
                     prior_call_copies=focused_call_copies(image,code,format.call_site,prior);
                 if (selected && !image.sysv_abi())
-                    prior_literals=focused_call_literals(image,code,format.call_site,row_at(focused_row).rva,prior,focus);
+                    prior_literals=focused_call_literals(image,code,body,format.call_site,row_at(focused_row).rva,prior,focus);
             }
         }
     }

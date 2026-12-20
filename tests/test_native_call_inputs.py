@@ -2479,10 +2479,10 @@ def add_crt_import(data, module, symbol, *, writable=False, delayed=False):
 def check_focused_origins(exe, path):
     # A one-line selection has no surrounding assignments. Publish only
     # the 64-bit value common to all incoming paths at the actual CALL.
-    def select(setup="", *, mode="--session-compact", delayed=None, reverse=False):
+    def select(setup="", *, mode="--session-compact", delayed=None, reverse=False, save="48 89 d3"):
         head = bytes.fromhex("48 83 ec 28")
         if delayed is not None:
-            head += bytes.fromhex("48 89 d3")
+            head += bytes.fromhex(save)
             head += b"\xff\x15" + struct.pack("<i", 0x2160 - 0x1010 - len(head) - 6)
         head += bytes.fromhex(setup)
         pc = 0x1010 + len(head)
@@ -2536,6 +2536,27 @@ def check_focused_origins(exe, path):
     for setup, delayed in (("48 89 d9", True), ("48 89 d1", False)):
         line, _, scope = select(setup, delayed=delayed)
         assert "entry." not in line and "callee-save" not in scope, (line, scope)
+
+    # An address can reach the final copy through a join, a loop or a
+    # preserved register. The folded copy and a separate row agree.
+    same = "488d442420 85d2 7405 488d442420 4889c1"
+    for code in (same, same + " 90", same + " 897708", "488d442420 48ffc9 75fb 4889c1",
+                 "488d442420 " + "90 " * 20 + "4889c1"):
+        line, _, _ = select(code, reverse=True)
+        assert line == "sub_1000(rsp+32)", (code, line)
+    for code in ("488d442420 488d4804", "488d442420 488d5804 4889d9"):
+        assert select(code)[0] == "sub_1000(rsp+36)"
+    for code in ("488d442420 85d2 7405 488d442424 4889c1", "488d442420 48ffc8 75fb 4889c1",
+                 "488d442420 85d2 7402 89c0 4889c1", "488d5c2420 85d2 7402 b301 4889d9",
+                 "488d442420 4883ec08 4883c408 4889c1", "488d442420 50 58 4889c1",
+                 "488d442420 f7e7 4889c1", "488d442420 67488d4804", "488d442420 8d4804"):
+        line, _, _ = select(code)
+        assert "sub_1000(" in line and "rsp+" not in line, (code, line)
+    line, body, scope = select("4889d9", delayed=False, save="488d5c2420", reverse=True)
+    assert line == "sub_1000(rsp+32)" and "callee-save" in scope and "sub_1000(rbx)" in body
+    assert "rsp+" not in select("4889d9", delayed=True, save="488d5c2420")[0]
+    assert select("4889d3 85c0 7403 4889d3 4889d9")[0] == "sub_1000(entry.rdx)"
+    assert select("4889d3 85c0 7403 4c89c3 4889d9")[0] == "sub_1000(rbx)"
 
     # The sixth SysV integer input is R9. Only one of these two joins
     # has the same origin on both incoming edges.

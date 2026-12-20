@@ -427,6 +427,12 @@ struct FunctionBody {
     };
     std::vector<CallOrigins> call_origins;
     std::uint32_t origins_through=0;
+    struct CallFrames {
+        std::uint32_t ip;
+        std::array<std::uint32_t,4> offsets{};
+    };
+    std::vector<CallFrames> call_frames;
+    bool frames_checked=false;
     void project_call(BodyRow &row,std::uint32_t site,std::size_t input=UINT32_MAX,std::size_t test=UINT32_MAX) {
         if (site==UINT32_MAX || projected_e8_sites.size()>=4096) return;
         projected_e8_sites.push_back({site,row.projected_calls,static_cast<unsigned>(input),static_cast<unsigned>(test)});

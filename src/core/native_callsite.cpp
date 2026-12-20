@@ -7,6 +7,7 @@
 #include "native_xmm.hpp"
 #include <algorithm>
 #include <array>
+#include <type_traits>
 
 namespace dfa::native {
 namespace {
@@ -308,19 +309,9 @@ bool register_copy(const FunctionOp &op) {
            full(op.ops[0].reg.value)!=ZYDIS_REGISTER_RSP && full(op.ops[1].reg.value)!=ZYDIS_REGISTER_RSP;
 }
 
-struct Copies {
-    static constexpr unsigned slot=7,narrow=8,saved=16;
-    std::array<std::uint8_t,16> regs{};
-
-    bool merge(const Copies &other) {
-        bool changed=false;
-        for (unsigned i=0;i<regs.size();++i) {
-            const auto a=regs[i],b=other.regs[i];
-            regs[i]=(a&slot)==(b&slot) ? a|b : 0;
-            changed|=a!=regs[i];
-        }
-        return changed;
-    }
+template<class Value,U32 saved_bit> struct RegisterSources {
+    static constexpr U32 saved=saved_bit;
+    std::array<Value,16> regs{};
     unsigned candidates(bool sysv) const {
         unsigned mask=0;
         for (unsigned i=0;i<regs.size();++i)
@@ -330,6 +321,20 @@ struct Copies {
     void cross_call(unsigned preserved) {
         for (unsigned i=0;i<regs.size();++i)
             regs[i]=regs[i] && (preserved&(1u<<i)) ? regs[i]|saved : 0;
+    }
+};
+
+struct Copies : RegisterSources<std::uint8_t,16> {
+    static constexpr unsigned slot=7,narrow=8;
+
+    bool merge(const Copies &other) {
+        bool changed=false;
+        for (unsigned i=0;i<regs.size();++i) {
+            const auto a=regs[i],b=other.regs[i];
+            regs[i]=(a&slot)==(b&slot) ? a|b : 0;
+            changed|=a!=regs[i];
+        }
+        return changed;
     }
     void step(const Image &image,U32 ip,const FunctionOp &op) {
         const auto &ins=op.ins;
@@ -488,24 +493,87 @@ void finalize_objects(FunctionCode &code,bool complete,const PassedBases &passed
     }
 }
 
-struct CopyPoint {
-    Copies before;
+// Addresses relative to the *current* RSP. A stack adjustment kills
+// every outstanding address, including one held in a saved register.
+// Keep these states out of ordinary function and entry-copy queries.
+struct FrameCopies : RegisterSources<U32,1u<<31> {
+
+    bool merge(const FrameCopies &other) {
+        bool changed=false;
+        for (unsigned i=0;i<regs.size();++i) {
+            const auto a=regs[i],b=other.regs[i];
+            regs[i]=((a^b)&~saved) ? 0 : a|b;
+            changed|=regs[i]!=a;
+        }
+        return changed;
+    }
+    void step(const Image &image,U32 ip,const FunctionOp &op) {
+        const auto &ins=op.ins;
+        if (register_copy(op)) {
+            const auto &dst=op.ops[0],&src=op.ops[1];
+            regs[gpr_number(dst.reg.value)]=dst.size==64 && !op.names ? regs[gpr_number(src.reg.value)] : 0;
+            return;
+        }
+        if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && ins.operand_count_visible==2 && ins.address_width==64 &&
+            ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && !op.names &&
+            op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64 &&
+            op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[1].mem.index==ZYDIS_REGISTER_NONE) {
+            const auto &src=op.ops[1].mem;
+            const auto to=gpr_number(op.ops[0].reg.value),from=gpr_number(src.base);
+            if (to>=0 && to!=4 && from>=0) {
+                const auto prior=regs[from];
+                const auto offset=std::int64_t(prior&~saved)+src.disp.value;
+                regs[to]=(from==4 || prior) && offset>0 && offset<=INT32_MAX ?
+                    static_cast<U32>(offset)|(prior&saved) : 0;
+                return;
+            }
+        }
+        if (ins.meta.category==ZYDIS_CATEGORY_INTERRUPT || ins.meta.category==ZYDIS_CATEGORY_SYSCALL ||
+            ins.meta.category==ZYDIS_CATEGORY_SYSTEM || ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN ||
+            ins.mnemonic==ZYDIS_MNEMONIC_PUSH || ins.mnemonic==ZYDIS_MNEMONIC_POP) {
+            regs={};
+            return;
+        }
+        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
+        const auto operands=data_operands(image,ip,op,all);
+        if (!operands.data()) {
+            regs={};
+            return;
+        }
+        for (const auto &v:operands) {
+            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            const auto r=gpr_number(v.reg.value);
+            if (r==4) {
+                regs={};
+                return;
+            }
+            if (r>=0) regs[r]=0;
+        }
+    }
+};
+
+template<class State> struct TransferPoint {
+    State before;
     unsigned preserved=0;
     U32 call=UINT32_MAX;
     bool reached=false;
 };
 
+using CopyPoint=TransferPoint<Copies>;
+
 // Snapshot rendering and individual call queries use the same join,
 // implicit writes and callee-preservation rules. Results are usable
 // only once the worklist, including back edges, has converged.
-template<class Code,class Locate,class Observe,class Preserve>
+template<class State=Copies,class Code,class Locate,class Observe,class Preserve>
 bool propagate_copies(const Image &image,Code &code,U32 last,unsigned budget,
                       Locate locate,Observe observe,Preserve preserve) {
-    const auto args=slots(image);
-    Copies start;
-    for (unsigned i=0;i<args.size();++i) start.regs[args[i]-ZYDIS_REGISTER_RAX]=i+1;
+    State start;
+    if constexpr (std::is_same_v<State,Copies>) {
+        const auto args=slots(image);
+        for (unsigned i=0;i<args.size();++i) start.regs[args[i]-ZYDIS_REGISTER_RAX]=i+1;
+    }
     using Iter=decltype(code.ops.begin());
-    std::vector<std::pair<Iter,Copies>> work{{code.ops.begin(),start}};
+    std::vector<std::pair<Iter,State>> work{{code.ops.begin(),start}};
     while (!work.empty()) {
         auto [it,state]=work.back();
         work.pop_back();
@@ -517,7 +585,7 @@ bool propagate_copies(const Image &image,Code &code,U32 last,unsigned budget,
             if (!code.back_edge && ip>last) break;
             const auto kind=ins.meta.category;
             bool first=false;
-            CopyPoint *merged=nullptr;
+            TransferPoint<State> *merged=nullptr;
             if (op.incoming || kind==ZYDIS_CATEGORY_CALL) {
                 auto &point=locate(ip,op);
                 merged=&point;
@@ -3035,6 +3103,87 @@ static std::string call_literal(const FunctionCode::KnownCall &site,unsigned ind
     return value<1000 ? std::to_string(value) : "0x"+hex_rva(value);
 }
 
+static unsigned focused_preserved(const Image &image,U32 ip,const FunctionOp &op,unsigned live,unsigned &probes) {
+    const auto preserved=preserved_call_registers(image,ip,op,live,probes);
+    if (live==preserved || op.linked() || op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+        op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || op.ins.operand_width!=64 ||
+        op.ins.operand_count_visible!=1 || image.go_code(ip)) return preserved;
+    if (op.direct) {
+        const auto target=*op.direct;
+        if (image.go_code(target) || (image.has_entry() && target==image.pe.entry_rva) ||
+            (!image.sysv_abi() && image.vectorcall_entry(target))) return preserved;
+        const auto owner=image.function_home(target);
+        if (owner && owner->first!=target) return preserved;
+    }
+    // 'live' contains nonvolatile GPRs only. An ordinary import
+    // lacks a body to check, so mark the displayed result as
+    // conditional on the platform's callee-save convention.
+    if (image.sysv_abi())
+        return op.direct && !import_thunk_name(image,*op.direct).empty() ? live : preserved;
+    if (!windows_user_subsystem(image.pe.subsystem)) return preserved;
+    const bool imported=op.direct ? !ordinary_import_thunk_name(image,*op.direct).empty() :
+        !ordinary_import_target_name(image,ip,op.ins,op.ops[0]).empty();
+    return imported ? live : preserved;
+}
+
+template<class State>
+static std::vector<TransferPoint<State>> focused_points(const Image &image,const FunctionCode &code) {
+    std::vector<U32> joins;
+    bool possible=!std::is_same_v<State,FrameCopies>;
+    for (const auto &[ip,op]:code.ops) {
+        if (op.non_branch_entry || op.remote_label) return {};
+        if (op.incoming || op.ins.meta.category==ZYDIS_CATEGORY_CALL) joins.push_back(ip);
+        if (!possible && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && op.ins.operand_count_visible==2 &&
+            op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[1].mem.base==ZYDIS_REGISTER_RSP)
+            possible=true;
+    }
+    if (!possible) return {};
+    using Point=TransferPoint<State>;
+    std::vector<Point> points(joins.size());
+    const auto at=[&](U32 ip,const FunctionOp &) -> Point & {
+        return points[std::lower_bound(joins.begin(),joins.end(),ip)-joins.begin()];
+    };
+    unsigned probes=96;
+    const auto keep=[&](U32 ip,const FunctionOp &op,unsigned live) {
+        return focused_preserved(image,ip,op,live,probes);
+    };
+    if (!propagate_copies<State>(image,code,code.ops.rbegin()->first,
+            768+2*static_cast<unsigned>(code.ops.size()),at,
+            [](const FunctionOp &,const State &){},keep)) return {};
+    return points;
+}
+
+// A register can receive an address well before the adjacent setup or
+// via several predecessors. Visit a bounded, closed caller once, keeping
+// only addresses common to every incoming path at each call.
+static const FunctionBody::CallFrames *focused_frames(const Image &image,const FunctionCode &code,
+                                                      FunctionBody &body,U32 site) {
+    if (code.overlap || code.fragment || code.resume_rva || !code.jumps.empty() ||
+        body.split_entry || code.ops.size()>4096 || !code.partial.empty()) return {};
+    if (!body.frames_checked) {
+        body.frames_checked=true;
+        const auto entry=code.ops.begin()->first;
+        const auto range=image.function_range(entry);
+        if (!range || range->first!=entry || range->second!=*code.bound ||
+            image.go_code(entry) || image.vectorcall_entry(entry)) return {};
+        const auto points=focused_points<FrameCopies>(image,code);
+        for (const auto &point:points) {
+            if (point.call==UINT32_MAX) continue;
+            FunctionBody::CallFrames item{point.call};
+            unsigned valid=0;
+            for (unsigned i=0;i<std::size(win);++i) {
+                const auto value=point.before.regs[win[i]-ZYDIS_REGISTER_RAX];
+                if ((value&~FrameCopies::saved)<32) continue;
+                item.offsets[i]=value;
+                valid|=1u<<i;
+            }
+            if (valid) body.call_frames.push_back(item);
+        }
+    }
+    const auto at=std::ranges::lower_bound(body.call_frames,site,{},&FunctionBody::CallFrames::ip);
+    return at!=body.call_frames.end() && at->ip==site ? &*at : nullptr;
+}
+
 const FunctionBody::CallOrigins *focused_origins(const Image &image,const FunctionCode &code,
                                                  FunctionBody &body,U32 site) {
     if (image.project || code.inferred || code.fragment || !code.bound || code.overlap ||
@@ -3048,46 +3197,8 @@ const FunctionBody::CallOrigins *focused_origins(const Image &image,const Functi
     if (site>body.origins_through) {
         // Calls with no adjacent register setup may never have needed
         // the snapshot pass. Keep this work out of whole-body queries.
-        std::vector<U32> joins;
-        const auto back=code.ops.rbegin()->first;
-        for (const auto &[ip,op]:code.ops) {
-            if (op.non_branch_entry || op.remote_label) {
-                body.origins_through=back;
-                return {};
-            }
-            if (op.incoming || op.ins.meta.category==ZYDIS_CATEGORY_CALL) joins.push_back(ip);
-        }
-        std::vector<CopyPoint> points(joins.size());
-        const auto at=[&](U32 ip,const FunctionOp &) -> CopyPoint & {
-            return points[std::lower_bound(joins.begin(),joins.end(),ip)-joins.begin()];
-        };
-        unsigned probes=96;
-        const auto keep=[&](U32 ip,const FunctionOp &op,unsigned live) {
-            const auto preserved=preserved_call_registers(image,ip,op,live,probes);
-            if (live==preserved || op.linked() || op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
-                op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || op.ins.operand_width!=64 ||
-                op.ins.operand_count_visible!=1 || image.go_code(ip)) return preserved;
-            if (op.direct) {
-                const auto target=*op.direct;
-                if (image.go_code(target) || (image.has_entry() && target==image.pe.entry_rva) ||
-                    (!image.sysv_abi() && image.vectorcall_entry(target))) return preserved;
-                const auto owner=image.function_home(target);
-                if (owner && owner->first!=target) return preserved;
-            }
-            // 'live' contains nonvolatile GPRs only. An ordinary import
-            // lacks a body to check, so mark the displayed result as
-            // conditional on the platform's callee-save convention.
-            if (image.sysv_abi())
-                return op.direct && !import_thunk_name(image,*op.direct).empty() ? live : preserved;
-            if (!windows_user_subsystem(image.pe.subsystem)) return preserved;
-            const bool imported=op.direct ? !ordinary_import_thunk_name(image,*op.direct).empty() :
-                !ordinary_import_target_name(image,ip,op.ins,op.ops[0]).empty();
-            return imported ? live : preserved;
-        };
-        if (propagate_copies(image,code,back,768+2*static_cast<unsigned>(code.ops.size()),at,
-                             [](const FunctionOp &,const Copies &) {},keep))
-            remember_origins(image,body,points,back);
-        else body.origins_through=back;
+        const auto points=focused_points<Copies>(image,code);
+        remember_origins(image,body,points,code.ops.rbegin()->first);
     }
     const auto at=std::ranges::lower_bound(body.call_origins,site,{},&FunctionBody::CallOrigins::ip);
     return at!=body.call_origins.end() && at->ip==site ? &*at : nullptr;
@@ -3096,7 +3207,7 @@ const FunctionBody::CallOrigins *focused_origins(const Image &image,const Functi
 // A one-line request can omit a separate XOR whose flags must survive,
 // or a setter before a stack spill. Keep those instructions in the body.
 // Label the physical write separately from proven arguments.
-std::string focused_call_literals(const Image &image,const FunctionCode &code,U32 call,U32 row_start,
+std::string focused_call_literals(const Image &image,const FunctionCode &code,FunctionBody &body,U32 call,U32 row_start,
                                  std::span<const BodyRow *const> earlier,FocusedCall &focus) {
     if (image.sysv_abi() || image.is_elf() || image.project || code.inferred ||
         code.automatic_types || code.windowed || !code.bound || code.ops.empty()) return {};
@@ -3151,6 +3262,18 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,U3
         focus.frame[i]=writes.frame[i];
         focus.assigned[i]=writes.assigned[i];
         focus.addresses|=1u<<i;
+    }
+    if ((wide&~focus.addresses) && !local_frame) {
+        if (const auto *frames=focused_frames(image,code,body,call)) {
+            for (unsigned i=0;i<frames->offsets.size();++i) {
+                const auto value=frames->offsets[i];
+                if (!value || !(wide&(1u<<i)) || (focus.addresses&(1u<<i))) continue;
+                focus.frame[i]=value&~FrameCopies::saved;
+                focus.assigned[i]=writes.assigned[i];
+                focus.addresses|=1u<<i;
+                if (value&FrameCopies::saved) focus.saved_frames|=1u<<i;
+            }
+        }
     }
     // A caller can clear a vector early for a conversion after a private
     // leaf. Omit the write if the complete leaf never touches that vector.
@@ -3444,6 +3567,10 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         known=code.known_calls.end();
     const auto *observed=known!=code.known_calls.end() && known->second.observed ? &known->second : nullptr;
     const unsigned frame=observed && focus && focus->site==ip ? focus->addresses : 0;
+    const auto frame_text=[&](unsigned index) {
+        if (focus->saved_frames&(1u<<index)) focus->saved=true;
+        return "rsp+"+std::to_string(focus->frame[index]);
+    };
     const bool physical=observed && (observed->incomplete || observed->sequence_setup);
     if (physical && expression && !observed->incomplete) return {};
     unsigned visible_inputs=observed ? observed->inputs : 0;
@@ -3563,7 +3690,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             !stack && !omit && !origin && dst.size==64 && register_copy(op)) {
             for (unsigned slot=0;slot<focus->assigned.size();++slot)
                 if (at==focus->assigned[slot] && dst.reg.value==slots(image)[slot])
-                    input=std::string(ZydisRegisterGetString(dst.reg.value))+"=rsp+"+std::to_string(focus->frame[slot]);
+                    input=std::string(ZydisRegisterGetString(dst.reg.value))+"="+frame_text(slot);
         }
         auto index=i;
         if (stack && observed && !physical && observed->stack[0]) index=4;
@@ -3587,6 +3714,17 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 const auto bits=op.ops[0].size;
                 const bool narrow_address=op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && bits==32;
                 const bool update=!i && leading;
+                // Folding a pure final copy must not hide evidence
+                // that would be visible with the copy on its own row.
+                if (focus && !physical && !chain && !update && !prefix &&
+                    bits==64 && width==64 && !op.names) {
+                    if ((frame&(1u<<slot)) && (register_copy(op) || op.ins.mnemonic==ZYDIS_MNEMONIC_LEA))
+                        input=frame_text(slot);
+                    else if (register_copy(op) && !origin && !op.object_inputs[1]) {
+                        if (const auto n=incoming(slot))
+                            input=std::string("entry.")+ZydisRegisterGetString(args[n-1]);
+                    }
+                }
                 if ((narrow_address && !update) || (width && width!=bits && (!update || width<bits))) {
                     const auto cast=width ? std::min<unsigned>(width,bits) : bits;
                     input="u"+std::to_string(cast)+"("+input+")";
@@ -3632,7 +3770,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             continue;
         }
         if (i<inputs.size() && !inputs[i].empty()) {
-            if (frame&(1u<<i)) joined+="rsp+"+std::to_string(focus->frame[i]);
+            if (frame&(1u<<i)) joined+=frame_text(i);
             else if (show_frame_addresses && observed && observed->literals &&
                 (observed->literals->stack_addresses&(1u<<i)) && !inputs[i].starts_with("rsp+"))
                 joined+=call_literal(*observed,i,true);
@@ -3650,7 +3788,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             const auto bits=physical_width(site,i);
             if (frame&(1u<<i)) {
                 if (site.incomplete) joined+=std::string(ZydisRegisterGetString(slots(image)[i]))+"=";
-                joined+="rsp+"+std::to_string(focus->frame[i]);
+                joined+=frame_text(i);
                 continue;
             }
             const auto literal=call_literal(site,i,show_frame_addresses);
