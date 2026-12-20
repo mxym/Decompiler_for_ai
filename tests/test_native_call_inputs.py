@@ -545,6 +545,28 @@ def check_stack_arguments(exe, path):
         result = inspect("31c0", stores, body)
         assert "sub_1000(" not in result, result
 
+    # The incoming bytes may have a shorter lifetime than the slot.
+    # Read-modify-write reads them first. A write on one arm of a
+    # diamond must not suppress a read on the other arm.
+    for load in ("8b442428 89442428", "83442428 08 8b442428", "ff442428 8b442428",
+                 "c6442428 00 8b442428", "85d2 7404 89542428 8b442428",
+                 "8b442428 48894c2428 488b442428"):
+        result = inspect(load)
+        assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in result, result
+    result = inspect("0fb6442429", "6689442420 ")
+    assert "sub_1000(rbx,edx=4,3,2,ax)" in result, result
+    result = inspect("4883442428 08 488b442428", pointer)
+    assert "sub_1000(rbx,edx=4,3,2,mem64[rsp+32]=rbx)" in result, result
+
+    # Full overwrites, unsupplied high bytes and ambiguous writes.
+    for result in (inspect("89442428 8b442428"), inspect("8b442428 89442430", fifth + sixth),
+                   inspect("c6442428 00 8b442428", "88442420 "), inspect("0fb6442429", "88442420 "),
+                   inspect("85d2 7406 89542428 eb04 89542428 8b442428"),
+                   inspect("8b442428 0fbb442428"), inspect("8b442428 f083442428 02"),
+                   inspect("8b442428 0fb14c2428"), inspect("8b442428 4889442429"),
+                   inspect("8b442428 48894c2428 89442428")):
+        assert "sub_1000(" not in result, result
+
     # R9 is saved in its home. Passing a local address to opaque code
     # may change the saved bytes. A reload cannot prove the input or
     # widen it, and returning the pointer could echo a destination.
@@ -583,7 +605,7 @@ def check_stack_arguments(exe, path):
         assert "sub_1000(" not in result, result
     for result in (inspect("8b442430", sixth), inspect("8b442428 03442430"),
                    inspect("488b442428"), inspect("8b442428", fifth, prefix.replace("44 01 c0", "")),
-                   inspect("8b442428 89442428"), inspect("8b442428 488d442428")):
+                   inspect("8b442428 488d442428")):
         assert "sub_1000(" not in result, result
 
 

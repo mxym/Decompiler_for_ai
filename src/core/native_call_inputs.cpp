@@ -862,6 +862,9 @@ struct Probe {
         std::array<std::uint16_t,16> aliases{};
         std::array<Spill,8> saved{};
         unsigned saved_count=0;
+        // Incoming stack bytes that this path has replaced. Stack
+        // arguments can become temporary storage after their last use.
+        StackMask replaced=0;
         std::uint32_t home=0;
         std::uint32_t home_origins=0;
         std::uint32_t home_exposed=0;
@@ -914,6 +917,7 @@ struct Probe {
     unsigned frontier=0;
     unsigned surviving_inputs=0;
     StackMask stack_bytes=0;
+    unsigned written_slots=0;
     StackMask consumed_outgoing=0,merged_outgoing=0;
     std::array<std::uint8_t,4> exposed_reads{};
     std::array<std::uint8_t,4> scalar_reads{};
@@ -1510,7 +1514,8 @@ struct Probe {
     };
 
     bool memory(State &s,const Operand &op,unsigned width,bool address,const Spill *stored=nullptr,HomeMove *move=nullptr,
-                bool atomic=false,bool scalar_access=false,std::uint64_t index_limit=UINT64_MAX) {
+                bool atomic=false,bool scalar_access=false,std::uint64_t index_limit=UINT64_MAX,
+                bool update=false) {
         if (!read(s,op.mem.base,width) || !read(s,op.mem.index,width)) return false;
         const auto frame=stack_base(s,op.mem.base);
         const auto index=stack_base(s,op.mem.index);
@@ -1586,12 +1591,24 @@ struct Probe {
             stack_bytes|=((StackMask{1}<<(op.size/8))-1u)<<(at-40);
             return true;
         }
-        // At the root we can describe the physical slot itself, including
-        // a pointer-width load. Do not forward it into a nested alias proof.
-        if (!unix_abi && !depth && !layout && scalar_access && op.mem.base==ZYDIS_REGISTER_RSP &&
-            op.actions==ZYDIS_OPERAND_ACTION_READ && at>=40 && end<=40+stack_span && at%8==0 &&
-            op.size>=8 && op.size<=64 && std::has_single_bit(unsigned(op.size))) {
-            stack_bytes|=((StackMask{1}<<(op.size/8))-1u)<<(at-40);
+        // At the root, reads before an overwrite establish an
+        // incoming position. Later reads of a local spill do not. Keep
+        // byte coverage on each path, including across loop back edges.
+        if (!unix_abi && !depth && !layout && (scalar_access || update) && !atomic &&
+            op.mem.base==ZYDIS_REGISTER_RSP && width==64 && at>=40 && end<=40+stack_span &&
+            op.size>=8 && op.size<=64 && std::has_single_bit(unsigned(op.size)) &&
+            at%8+op.size/8<=8 && (update || op.actions==ZYDIS_OPERAND_ACTION_READ ||
+                op.actions==ZYDIS_OPERAND_ACTION_WRITE)) {
+            const auto mask=((StackMask{1}<<(op.size/8))-1u)<<(at-40);
+            if (op.actions&ZYDIS_OPERAND_ACTION_READ) stack_bytes|=mask&~s.replaced;
+            if (op.actions&ZYDIS_OPERAND_ACTION_WRITE) {
+                if (op.size<64 && s.saved_count && saved_at(s,at-at%8)) return false;
+                if (stored && *stored && at%8) return false;
+                write_saved(s,at,end,stored ? *stored : Spill{});
+                if (stored && *stored && !saved_at(s,at)) return false;
+                s.replaced|=mask;
+                written_slots|=1u<<((at-40)/8);
+            }
             return true;
         }
         if (at<8 || end>(unix_abi ? 8 : 40) || !op.size || op.size%8) {
@@ -2006,9 +2023,17 @@ struct Probe {
                     op.actions==ZYDIS_OPERAND_ACTION_READ && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX &&
                     i && i+1==ins.operand_count_visible && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     xmm_id(ops[0].reg.value)>=0 && (xmm_scalar_result_bits(ins) || scalar_compare_width(m));
+                // A two-address arithmetic update consumes the old
+                // bytes before replacing them. Never use this path as
+                // a definition of an outgoing argument to a child.
+                const bool update=!i && !depth && !unix_abi && !layout && !indexed &&
+                    op.actions==(ZYDIS_OPERAND_ACTION_READ|ZYDIS_OPERAND_ACTION_WRITE) &&
+                    (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND ||
+                     m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_INC ||
+                     m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_NOT);
                 if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
                             (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,scalar || scalar_stack_read,
-                            index<0 ? UINT64_MAX : ~zeros.registers[index])) return false;
+                            index<0 ? UINT64_MAX : ~zeros.registers[index],update)) return false;
             } else if (!clear && !borrow && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                        (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
                 const auto reg=gpr_number(op.reg.value);
@@ -2931,7 +2956,7 @@ struct Probe {
         auto used=stack_bytes;
         for (unsigned i=0;used;++i,used>>=8) {
             if (!(used&255)) return fallback;
-            result.stack[i]=static_cast<std::uint8_t>(8*std::bit_width(used&255));
+            result.stack[i]=static_cast<std::uint8_t>(8*std::bit_ceil(static_cast<unsigned>(std::bit_width(used&255))));
             ++total;
         }
         // Ordinary nested names need not distinguish a static method from
@@ -3007,6 +3032,10 @@ struct Probe {
             incomplete=uncertain_flow=rejected_flow=true;
             frontier|=initial_args;
         }
+        // A write alone cannot establish an incoming parameter.
+        // Do not infer a shorter signature by ignoring a final spill.
+        if (written_slots && std::bit_width(written_slots)>(std::bit_width(stack_bytes)+7)/8)
+            input_conflict=incomplete=true;
         // Preserve only the locally observed inputs. Padding supplies
         // neither a return nor a no-return contract. Require a real RET
         // on another path and a separate, verified next runtime entry.
