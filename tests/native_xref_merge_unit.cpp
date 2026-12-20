@@ -2,6 +2,7 @@
 #include "native_xref_replay.hpp"
 #include "native_cache.hpp"
 #include "native_image.hpp"
+#include "native_switch.hpp"
 #include "native_xref_step.hpp"
 #include "native_xref_sources.hpp"
 #include "native_xref_flow.hpp"
@@ -91,7 +92,52 @@ bool check_local_transfers() {
     return !resolve(site,{0}).complete;
 }
 
+bool check_switch_walks() {
+    using namespace dfa::native;
+    // Alternate two owners with the same relative layout. The last load
+    // lies past the decode cache capacity, so it must still be visited.
+    std::vector<std::uint8_t> bytes(0x20000,0x90);
+    const auto put=[&](unsigned at,std::uint32_t n){std::memcpy(bytes.data()+at,&n,4);};
+    const auto code=[&](unsigned at,std::initializer_list<std::uint8_t> data) {
+        std::copy(data.begin(),data.end(),bytes.begin()+at);
+    };
+    for (unsigned n=0;n<3;++n) {
+        const auto start=0x1000+n*0x9000,load=start+(n==2 ? 32 : 0x8100);
+        const auto row=0x1f000+12*n;
+        put(row,start); put(row+4,load+0x20); put(row+8,0x1f100);
+        code(start,{0x48,0x8d,0x0d,0x59,0,0,0}); // rcx = start+0x60
+        code(start+7,{0x83,0xe0,static_cast<std::uint8_t>(n ? 7 : 3)});
+        if (n==2) code(start+10,{0x41,0xf7,0xe1}); // mul r9d implicitly replaces eax
+        code(load,{0x48,0x63,0x14,0x81,0x48,0x01,0xca,0xff,0xe2,0xc3});
+    }
+    put(0x1f100,1);
+    Image image(bytes);
+    image.pe.image_size=0x20000;
+    image.pe.sections.push_back({".text",0x1000,0x1f000,0x1000,0x1f000,0x60000020});
+    image.pe.exception={true,0x1f000,36};
+    SwitchFacts facts;
+    for (unsigned n:{0,1,2,0,2}) {
+        const auto start=0x1000+n*0x9000,load=start+(n==2 ? 32 : 0x8100);
+        const std::array targets{load+9,load+9};
+        for (unsigned i=0;i<3;++i) {
+            facts.clear_walk();
+            auto bound=[&](SwitchFacts *workspace) {
+                const auto rows=std::span(targets).first(i);
+                return switch_bound(image,start,load+0x20,load,load+7,0,1,rows,nullptr,false,-1,workspace);
+            };
+            const auto plain=bound(nullptr),cached=bound(&facts);
+            if (bool(plain)!=(n!=2) || bool(cached)!=bool(plain)) return false;
+            if (plain && (cached->base!=start+0x60 || cached->maximum!=(n ? 7 : 3) ||
+                          cached->base!=plain->base || cached->maximum!=plain->maximum ||
+                          cached->partial!=plain->partial || cached->dense!=plain->dense ||
+                          cached->taken_entry!=plain->taken_entry)) return false;
+        }
+    }
+    return true;
+}
+
 bool check_transfer_cache() {
+    if (!check_switch_walks()) return false;
     using namespace dfa::native;
     using Decode=xref::TransferDecode;
     for (unsigned n=0;n<=ZYDIS_REGISTER_MAX_VALUE;++n) {

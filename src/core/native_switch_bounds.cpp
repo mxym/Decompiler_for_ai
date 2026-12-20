@@ -1286,6 +1286,42 @@ bool cold_path(const Image &image,NoReturnCalls &exits,std::int64_t target,bool 
 // traversal. Clearing a vector drops every old state. Only the explicit
 // snapshots and exact negative keys below are used as evidence.
 struct SwitchFacts::Workspace {
+    // Sibling tables and retries can change the graph, never the instruction
+    // bytes. Keep only exact, local PE decodes for the active function. All
+    // paths, overlapping-boundary checks and incoming states are re-evaluated.
+    struct Decoded {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    };
+    struct Instructions {
+        static constexpr unsigned page_size=256;
+        std::array<std::unique_ptr<Decoded[]>,128> pages;
+        std::vector<const Decoded *> slots;
+        std::uint32_t start=0,end=0;
+        unsigned used=0;
+
+        void select(std::uint32_t first,std::uint32_t last) {
+            if (start==first && end==last) return;
+            slots.assign(last-first,nullptr);
+            start=first;
+            end=last;
+            used=0;
+        }
+        const Decoded *read(std::size_t at,std::span<const std::uint8_t> bytes,Decoded &scratch) {
+            if (auto *hit=slots[at]) return hit;
+            // Stop admitting entries at capacity. Keep every previously
+            // decoded address and still visit all uncached instructions.
+            if (used==pages.size()*page_size)
+                return intel_decoder().read_data_selected(bytes,scratch.ins,scratch.ops) ? &scratch : nullptr;
+            auto &page=pages[used/page_size];
+            if (!page) page=std::make_unique_for_overwrite<Decoded[]>(page_size);
+            auto &out=page[used%page_size];
+            if (!intel_decoder().read_data_selected(bytes,out.ins,out.ops)) return nullptr;
+            ++used;
+            slots[at]=&out;
+            return &out;
+        }
+    } instructions;
     template<class S> struct Point { S state; std::uint32_t ip; bool queued; unsigned revisits=0; };
     std::vector<Point<State>> small;
     std::vector<Point<ExtendedState>> large;
@@ -1378,6 +1414,8 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     }
     if (!owner || owner->first!=start || owner->second!=end) return {};
     using Point=SwitchFacts::Workspace::Point<S>;
+    auto *instructions=facts ? &facts->instructions : nullptr;
+    if (instructions) instructions->select(start,end);
     std::vector<int> positions(end-start,-1);
     // During a copied-selector probe keep paths lacking the base in a
     // separate partition. A later LEA can move them back into the main
@@ -1438,7 +1476,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         if (id<0) {
             if (rejoined || points.size()>=65536) { partial=true; return; }
             id=static_cast<int>(points.size());
-            points.push_back({state,ip,true});
+            points.emplace_back(state,ip,true);
             work.push_back(id);
         } else {
             auto &p=points[id];
@@ -1533,9 +1571,14 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         const bool local=ip>=start && ip<end;
         const auto stop=local ? end : regions.locate(ip).second;
         const auto bytes=local && code.size()>=end-start ? code.subspan(ip-start) : image.at(ip,true);
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-        if (stop<=ip || !intel_decoder().read_data(bytes.first(std::min<std::size_t>(stop-ip,bytes.size())),ins,ops)) return {};
+        if (stop<=ip) return {};
+        const auto window=bytes.first(std::min<std::size_t>(stop-ip,bytes.size()));
+        SwitchFacts::Workspace::Decoded scratch;
+        const auto *decoded=instructions && local ? instructions->read(at,window,scratch) :
+            intel_decoder().read_data(window,scratch.ins,scratch.ops) ? &scratch : nullptr;
+        if (!decoded) return {};
+        const auto &ins=decoded->ins;
+        const auto &ops=decoded->ops;
         if constexpr (std::is_same_v<S,State>) {
             if (ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
                 (branch_mask(ins.mnemonic) || signed_order(ins.mnemonic)!=ZYDIS_MNEMONIC_INVALID)) {
