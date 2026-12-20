@@ -3465,6 +3465,10 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
                 more.inputs.bounded_body || more.inputs.count<result.inputs.count) return result;
             for (unsigned i=0;i<result.inputs.count;++i)
                 if ((more.inputs.vectors&(1u<<i)) || more.inputs.bits[i]<result.inputs.bits[i]) return result;
+            // A load after the original cutoff can establish an additional
+            // integer input. With the whole frame checked, keep the longer
+            // prefix for fresh_setup. It still cannot close its own suffix.
+            if (more.inputs.caller_trial && more.inputs.closed_stack) return more;
         }
         if (finish_prefix) {
             if (extended->inconsistent_decode) return {};

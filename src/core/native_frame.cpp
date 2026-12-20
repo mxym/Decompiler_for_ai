@@ -175,22 +175,24 @@ std::optional<SlotMove> slot_move(const FunctionOp &op) {
 // independent unwind records. Keep one immutable offset per saved register.
 // The path state below tracks which of these slots are still live.
 using Offsets=std::array<unsigned,32>;
-bool checked_slots(const Image &image,const FunctionCode &code,unsigned all,bool calls,Offsets &offsets,
-                   bool pushes_only=false,bool recursive=false) {
+bool checked_slots(const Image &image,const FunctionCode &code,std::optional<unsigned> all,bool calls,Offsets &offsets,
+                   bool pushes_only=false,bool recursive=false,std::vector<const FunctionOp *> *saves=nullptr) {
     using Op=Image::FrameOp;
     const auto start=code.ops.begin()->first;
     std::vector<Op> proof;
     proof.reserve(19);
-    unsigned pushed=0,allocated=0,seen=0;
+    unsigned pushed=0,allocated=0,seen=0,prior_end=0;
     for (const auto &[ip,op]:code.ops) {
         const auto end=ip-start+op.ins.length;
         const auto cat=op.ins.meta.category;
         if (end>255 || (op.incoming && !(recursive && ip==start)) ||
             cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_COND_BR ||
             cat==ZYDIS_CATEGORY_UNCOND_BR || op.ins.mnemonic==ZYDIS_MNEMONIC_RET) break;
+        if (saves && (ip-start!=prior_end || op.non_branch_entry || op.remote_label)) break;
+        prior_end=end;
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
             const auto reg=saved_register(op);
-            if (allocated) return false;
+            if (allocated || (saves && (!win64_nonvolatile_gpr(reg) || (seen&mask(reg))))) return false;
             seen|=mask(reg);
             pushed+=8;
             proof.push_back({Op::Push,end,unsigned(reg-ZYDIS_REGISTER_RAX),0});
@@ -204,14 +206,22 @@ bool checked_slots(const Image &image,const FunctionCode &code,unsigned all,bool
             const unsigned d=move->disp;
             if (move->vector()) {
                 if (d%16 || d+16>allocated || (calls && d<32)) return false;
+                if (saves) {
+                    if (seen&move->bit()) return false;
+                    saves->push_back(&op);
+                }
             } else if (pushed || allocated || d<8 || d>32 || d%8) return false;
             for (const auto &prior:proof) if (prior.kind==kind && prior.value==d) return false;
             seen|=move->bit();
             offsets[move->id]=d;
             proof.push_back({kind,end,move->id%16,d});
+        } else if (saves && !address_hint(op.ins) &&
+                   (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                    full(op.ops[0].reg.value)==ZYDIS_REGISTER_RSP)) {
+            break;
         }
     }
-    if (!allocated || seen!=all) return false;
+    if (!allocated || (all && seen!=*all)) return false;
     for (auto &op:proof) if (op.kind==Op::Save) op.value+=pushed+allocated;
     const auto &[last,op]=*code.ops.rbegin();
     if (code.separate_cleanup)
@@ -1204,6 +1214,18 @@ std::optional<U32> shared_epilogue(const Image &image,const FunctionCode &code,s
         if (bytes.size()<length || !std::equal(ref.begin(),ref.begin()+length,bytes.begin())) return {};
     }
     return resume;
+}
+
+// Recognize individual prologue stores even if the rest of the body
+// is unsuitable for hiding the frame. The instruction and unwind
+// record must agree on the register, displacement and instruction end.
+std::vector<const FunctionOp *> prologue_vector_saves(const Image &image,const FunctionCode &code) {
+    std::vector<const FunctionOp *> saves;
+    Offsets offsets{};
+    if (!code.ops.empty() && code.bound && !code.inferred && !code.overlap && !code.fragment &&
+        !code.windowed && code.partial.empty() && !code.resume_rva && !image.sysv_abi() &&
+        checked_slots(image,code,std::nullopt,true,offsets,false,false,&saves)) return saves;
+    return {};
 }
 
 // Keep the original body, assembly addresses and labels intact. Only

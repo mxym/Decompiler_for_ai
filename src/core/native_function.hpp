@@ -479,6 +479,7 @@ void inline_cleanups(const Image &image,const FunctionCode &code,FunctionBody &b
                      std::span<const FunctionBody::Cleanup> cleanups);
 void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &code);
 void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body);
+std::vector<const FunctionOp *> prologue_vector_saves(const Image &image,const FunctionCode &code);
 struct RestoreRange { std::uint32_t first,last; };
 std::optional<std::uint32_t> shared_epilogue(const Image &image,const FunctionCode &code,
                                               std::span<const RestoreRange> restores);

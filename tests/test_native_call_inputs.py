@@ -82,6 +82,49 @@ def check_carried_temporary(exe, path):
     assert "sub_1000(" not in inspect("89 c2", "01 d0", "89 c8 99 c3")
     assert "sub_1000(" not in inspect("89 c2", "01 d0", between="f7 e1")
     assert "sub_1000(" not in inspect(between="41 b8 02000000")
+    # Join or jump into a continuation that uses the preserved value.
+    for after in ("85 c0 74 01 90 44 29 c8", "eb 01 90 44 29 c8"):
+        assert "sub_1000(7)" in inspect(after=after)
+    for after in ("eb 03 44 29 c8 90", "eb 01 90 41 b1 02 44 29 c8"):
+        assert "sub_1000(" not in inspect(after=after)
+
+    # A second leaf may intervene. A partial write on just one edge
+    # prevents carrying the temporary across that helper.
+    later = direct(0xe8, 0x1031, 0x1010).hex() + " 44 29 c8"
+    for body, preserved in (("89 c8 c3", True), ("41 b1 01 89 c8 c3", False),
+                            ("85 c9 74 03 45 89 d1 89 c8 c3", False)):
+        view = pe_call(exe, path, [bytes.fromhex("89 c8 c3"), bytes.fromhex(body)],
+                       "41 89 c1 b907000000", slots=(0x1000, 0x1020), after=later)
+        assert ("sub_1000(7)" in view) == preserved, view
+        assert "r9d=eax" in view, view
+
+
+def check_vector_saves(exe, path):
+    # ALLOC_SMALL and SAVE_XMM128. The store aliases the fifth slot.
+    def inspect(record="09 68 0200", extra="", size=0x38, target="89 c8 c3"):
+        mov = "0f 29 74 24 20"
+        head = bytes.fromhex("4883ec") + bytes([size]) + bytes.fromhex(mov + " " + extra + " b907000000")
+        caller = head + direct(0xe8, 0x1010 + len(head), 0x1000)
+        caller += bytes.fromhex("0f28742420 4883c4") + bytes([size, 0xc3])
+        data, (_, entry) = program([bytes.fromhex(target), caller])
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        if record:
+            unwind = bytes.fromhex("01 09 03 00 " + record + " 04 62 0000")
+            offset = 0x98 + 240 + 40
+            vaddr, raw, base = struct.unpack_from("<III", data, offset + 12)
+            struct.pack_into("<I", data, base + 20, vaddr + raw)
+            struct.pack_into("<I", data, offset + 8, raw + len(unwind))
+            struct.pack_into("<I", data, offset + 16, raw + len(unwind))
+            data += unwind
+        path.write_bytes(data)
+        page, = run(exe, path, [f"explain {entry:x}"])
+        return text(page)
+
+    assert "sub_1000(7)" in inspect()
+    for bad in (inspect(""), inspect("09 78 0200"), inspect("08 68 0200"), inspect("09 68 0300"),
+                inspect(size=0x48), inspect(extra="c7442420 07000000"), inspect(target="8b442428 01c8 c3"),
+                inspect(extra="0f28f1"), inspect(extra="4d89c2")):  # incoming XMM1 or R8 survives
+        assert "sub_1000(" not in bad and "xmm6" in bad, bad
 
 
 def check_private_spill(exe, path):
@@ -2365,6 +2408,22 @@ def check_bounded_target(exe, path):
         view = pe_call(exe, path, [child, parent], setup, slots=(target, target+16), frame=0x38)
         assert (f"sub_{target:x}(7)" in view) == valid, (setup, view)
 
+    # The second input is consumed only after reloading its home. An
+    # opaque nested call keeps the suffix open even on a complete scan.
+    def reload(setup, padding=560, result="31 c0"):
+        body = bytes.fromhex("89542410 4883ec28 85c9") + b"\x90" * padding
+        body += bytes.fromhex("8b542438 01d1 ff1510000000 " + result + " 4883c428 c3")
+        entry = 0x1000 + (len(body) + 15) // 16 * 16
+        return pe_call(exe, path, [body], setup, slots=(0x1000, entry), frame=0x38)
+
+    args = "b909000000 ba07000000"
+    ready = "ff1510000000 " + args
+    for padding in (5, 560, 1200):
+        assert "sub_1000(9,edx=7)" in reload(ready, padding)
+    for negative in (reload(args), reload("ff1510000000 b909000000"),
+                     reload(ready + " 41b803000000"), reload(ready, result="8b442458")):
+        assert "sub_1000(" not in negative, negative
+
 
 def check_lifetime_aliases(exe, path):
     ctor = ("_ZN7grammar7CounterC1Ej", "_ZN7grammar7CounterC2Ej")
@@ -3105,6 +3164,7 @@ if __name__ == "__main__":
         check_fresh_setup(exe, root / "prepared.dll")
         check_nested_inputs(exe, root / "nested.dll")
         check_carried_temporary(exe, root / "temporaries.dll")
+        check_vector_saves(exe, root / "vector-save.dll")
         check_private_spill(exe, root / "spill.dll")
         check_frame_addresses(exe, root / "frame-addresses.dll")
         check_stack_arguments(exe, root / "physical-stack.dll")

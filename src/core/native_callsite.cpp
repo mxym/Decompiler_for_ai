@@ -1368,6 +1368,16 @@ class CallDefinitions {
     unsigned peer_work=256;
     std::optional<CallPeers> entry_peers;
     std::vector<std::pair<U32,unsigned>> leaf_masks;
+    std::optional<std::vector<const FunctionOp *>> vector_saves;
+
+    bool prologue_save(const FunctionOp &op) {
+        if (op.ins.operand_count_visible!=2 || op.ops[0].size!=128 ||
+            op.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            op.ops[1].reg.value<ZYDIS_REGISTER_XMM6 || op.ops[1].reg.value>ZYDIS_REGISTER_XMM15)
+            return false;
+        if (!vector_saves) vector_saves=prologue_vector_saves(image,code);
+        return std::ranges::find(*vector_saves,&op)!=vector_saves->end();
+    }
 
     void index_edges() {
         if (indexed) return;
@@ -1404,19 +1414,45 @@ class CallDefinitions {
         return std::uint64_t(ip)+prior.ins.length==pos->first && !prior.as_flow(ip,image.pe.subsystem).stops();
     }
 
+    unsigned leaf_mask(Iter call) {
+        const auto &[ip,op]=*call;
+        if (!op.direct || op.linked() || op.no_return || op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+            op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || !op.ins.raw.imm[0].is_relative) return 0;
+        for (const auto &[entry_rva,mask]:leaf_masks) if (entry_rva==*op.direct) return mask;
+        const auto mask=direct_leaf_untouched(image,ip,op.ins);
+        leaf_masks.emplace_back(*op.direct,mask);
+        return mask;
+    }
+
     // A private helper may leave a volatile temporary in a spare ABI
-    // slot. Require both a closed no-write summary and a real use on
-    // this call's continuation before disregarding its earlier setter.
+    // slot. Only use the continuation of this call. At a shared block
+    // the other incoming edges say nothing about that continuation.
     unsigned carried_temporaries(Iter call,unsigned extra) {
         if (!code.bound || code.inferred || code.overlap || code.fragment || code.windowed ||
             !code.partial.empty() || call->second.no_return || !call->second.direct) return 0;
-        unsigned live=extra|(15u<<16),used=0;
+        unsigned live=extra|(15u<<16),used=0,crossed=0,checked=0;
+        std::array<Iter,2> later;
         auto it=std::next(call);
-        for (unsigned n=0;n<10 && live && it!=code.ops.end();++n,++it) {
-            const auto &[ip,op]=*it;
-            if (!fallthrough(it) || op.incoming || op.remote_label || op.non_branch_entry) break;
+        bool jumped=false;
+        for (unsigned n=0;n<24 && live && it!=code.ops.end();++n) {
+            const auto current=it++;
+            const auto &[ip,op]=*current;
+            if ((!jumped && !fallthrough(current)) || op.remote_label || op.non_branch_entry || current==call) break;
+            jumped=false;
             const auto &ins=op.ins;
             if (address_hint(ins)) continue;
+            // A second small leaf can intervene before the actual use.
+            // Require a no-write proof for every intervening call too.
+            if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+                if (crossed==later.size() || !op.direct || op.no_return || op.linked()) break;
+                later[crossed++]=current;
+                continue;
+            }
+            if (ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.direct && op.destination) {
+                it=code.ops.find(*op.direct);
+                jumped=true;
+                continue;
+            }
             if (!visible_data(ins) || ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL ||
                 restores_vector_state(ins.mnemonic)) break;
             const auto flow=op.as_flow(ip,image.pe.subsystem).flow;
@@ -1443,17 +1479,12 @@ class CallDefinitions {
             }
             // A replacement includes zero idioms and conditional writes.
             live&=~written;
+            // Only decode a helper if a live value is actually used.
+            if (read&live) while (checked<crossed && live) live&=leaf_mask(later[checked++]);
             used|=read&live;
             live&=~used;
         }
-        if (!used) return 0;
-        // Only ambiguous sites with an actual use pay for this proof.
-        // Share positive and negative results within the caller.
-        const auto target=*call->second.direct;
-        for (const auto &[entry_rva,mask]:leaf_masks) if (entry_rva==target) return used&mask;
-        const auto mask=direct_leaf_untouched(image,call->first,call->second.ins);
-        leaf_masks.emplace_back(target,mask);
-        return used&mask;
+        return used ? used&leaf_mask(call) : 0;
     }
 
     struct Reload {
@@ -1682,7 +1713,7 @@ public:
     }
     // Only writes to a local buffer passed by address may extend beyond
     // the home space. Keep this information separate for each predecessor.
-    bool setup_step(const FunctionOp &op,const CallInputs &layout,bool trial,Setup &writes) const {
+    bool setup_step(const FunctionOp &op,const CallInputs &layout,bool trial,Setup &writes) {
         auto &[supplied,full_writes,modified,low,high,base,spills,later_store]=writes;
         const auto args=slots(image);
         const auto &ins=op.ins;
@@ -1746,6 +1777,7 @@ public:
                 if (!frame_slot(dst,ins.address_width) || off<0 || off>4096 || !dst.size || dst.size>128)
                     return false;
                 if (off+dst.size/8>32) {
+                    if (layout.closed_stack && prologue_save(op)) return true;
                     if (off<32 || (off<40 && !layout.closed_stack)) return false;
                     if (later_store) spills.blocked=true;
                     else spills.add(op);
@@ -2225,6 +2257,11 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                         flow.spill_blocked=true;
                     }
                     const auto offset=v.mem.disp.value;
+                    // Unwind data proves the purpose of the store only.
+                    // If additional incoming argument registers are live
+                    // here, this could still forward an unread suffix.
+                    if (write && !n && !flow.used && !flow.hidden_writes && layout.closed_stack &&
+                        !padded_extent && prologue_save(op)) continue;
                     if (write && flow.stack_needed && offset<first && offset+v.size/8>32) {
                         // The closest reaching write must cover the complete
                         // observed scalar on this path, at the same RSP.
