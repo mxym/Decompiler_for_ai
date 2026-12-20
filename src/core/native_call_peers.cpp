@@ -178,6 +178,7 @@ bool prior_reset(const Image &image,const PeerBody &code,Position start,U32 call
 // through a possibly aliasing address cannot fill a gap in this group.
 void stack_group(const Image &image,const PeerBody &code,Position it,const WinCallTrial &trial,CallPeers &out) {
     unsigned written=0,integer=0,vectors=0,consumed=0,seen=0;
+    unsigned stack_gpr=0,stack_xmm=0,needs_integer=0,addressed=0,stored_gpr=0;
     bool widths=true;
     const auto label=std::upper_bound(code.labels.begin(),code.labels.end(),it->ip);
     const auto start=label==code.labels.begin() ? 0u : *std::prev(label);
@@ -204,6 +205,35 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             if (enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP) break;
             const auto reg=slot(dst.reg.value);
             const auto id=xmm_id(dst.reg.value);
+            // LEA can pass a local buffer either in a register or
+            // through a pointer stored in an outgoing stack slot.
+            const auto gpr=gpr_number(dst.reg.value);
+            if (gpr>=0) {
+                const auto source=1u<<gpr;
+                if (((reg&~integer) || (stored_gpr&source)) && ins.mnemonic==ZYDIS_MNEMONIC_LEA &&
+                    dst.size==64 && ops[1].mem.base==ZYDIS_REGISTER_RSP &&
+                    ops[1].mem.index==ZYDIS_REGISTER_NONE) {
+                    const auto offset=ops[1].mem.disp.value;
+                    if (offset>=32 && offset<96) addressed|=1u<<((offset-32)/8);
+                }
+                stored_gpr&=~source;
+            }
+            // A temporary that supplied a proved stack slot is not
+            // another argument of the same ordinal. It cannot stand
+            // in for the matching register in the other bank. A later
+            // write, if present, was checked before we saw the store.
+            if (reg && (reg&stack_gpr&trial.vectors)) {
+                if (clear || dst.actions==ZYDIS_OPERAND_ACTION_WRITE) continue;
+                break;
+            }
+            if (id>=0 && id<4 && (stack_xmm&(1u<<id)) && !(trial.vectors&(1u<<id))) {
+                const unsigned bit=1u<<id;
+                if (trial.required&bit) widths=false;
+                needs_integer|=bit;
+                if (!(dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                    (dst.actions==ZYDIS_OPERAND_ACTION_WRITE || xmm_write(ins,ops,15).zero==15)) continue;
+                break;
+            }
             // A conditional or read/modify/write destination cannot
             // establish a fresh register. It does not invalidate the
             // other positions already proved closer to the call.
@@ -249,11 +279,38 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             dst.mem.index!=ZYDIS_REGISTER_NONE || ins.operand_count_visible!=2) break;
         const auto off=dst.mem.disp.value;
         if (off<32 || off>=96) break;
-        if (off%8 || dst.size>64 || (ins.mnemonic!=ZYDIS_MNEMONIC_MOV &&
-            ins.mnemonic!=ZYDIS_MNEMONIC_MOVSS && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSD &&
-            ins.mnemonic!=ZYDIS_MNEMONIC_VMOVSS && ins.mnemonic!=ZYDIS_MNEMONIC_VMOVSD)) return;
+        if (off%8 || !frame_slot(dst,ins.address_width) || !dst.size ||
+            (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops))) return;
         const auto ordinal=static_cast<unsigned>((off-32)/8);
-        if (!(written&(1u<<ordinal)) && dst.size<trial.stack[ordinal]) widths=false;
+        if (dst.size>64) {
+            // An aligned start and whole slots are required even for
+            // unaligned SIMD stores. Nonvolatile saves may look like
+            // an argument group and cannot corroborate another caller.
+            // A block copy can also initialize a local object beside
+            // the arguments. Require independent callee evidence for
+            // every position before counting it, even for a veto.
+            if (dst.size%64 || ops[1].size!=dst.size || !xmm_store_copy(ins,ops)) return;
+            if (off+dst.size/8>96 || !trial.stack[ordinal+dst.size/64-1]) {
+                widths=false;
+                continue;
+            }
+            const auto id=xmm_id(ops[1].reg.value);
+            if (id<0 || (id>=6 && id<=15)) return;
+            const auto mask=((1u<<(dst.size/64))-1u)<<ordinal;
+            if ((mask&~written) && id<4) stack_xmm|=1u<<id;
+            written|=mask;
+            continue;
+        }
+        if (!(written&(1u<<ordinal))) {
+            if (dst.size<trial.stack[ordinal]) widths=false;
+            else if (trial.stack[ordinal] && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                const auto gpr=gpr_number(ops[1].reg.value);
+                if (gpr>=0 && dst.size==64) stored_gpr|=1u<<gpr;
+                stack_gpr|=slot(ops[1].reg.value);
+                const auto id=xmm_id(ops[1].reg.value);
+                if (id>=0 && id<4) stack_xmm|=1u<<id;
+            }
+        }
         written|=1u<<ordinal;
     }
     if (trial.typed_setup && !trial.stack[0] && widths && !written && vectors==trial.vectors) {
@@ -261,12 +318,18 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         for (unsigned i=0;i<trial.bits.size();++i) if (trial.bits[i]) expected|=1u<<i;
         if ((integer|vectors)==expected) out.scalar_repeated=true;
     }
+    if (written&addressed) {
+        // Retain independent lower slots as possible conflicts.
+        written&=(1u<<std::countr_zero(addressed))-1;
+        widths=false;
+    }
     if (!written || (written&(written+1)) || std::popcount(integer|vectors)<2) return;
     const auto highest=std::bit_floor(written);
     out.stack_seen|=highest;
     // Only a compatible, full-width group can corroborate an
     // otherwise unobserved register. Keep longer groups as vetoes.
-    if (widths && vectors==trial.vectors && !(trial.required&~integer)) out.stack_repeated|=highest;
+    if (widths && vectors==trial.vectors && !((trial.required|needs_integer)&~integer))
+        out.stack_repeated|=highest;
 }
 
 void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers &out,unsigned &guarded,

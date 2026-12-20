@@ -429,6 +429,7 @@ struct StackSetup {
     unsigned initialized=0;
     bool active=false;
     unsigned permitted=~0u;
+    bool changed_base=false;
 
     void exclude_from(std::int64_t start) {
         if (start>=32 && start<32+8*std::int64_t(WinStackWidths{}.size()))
@@ -442,7 +443,7 @@ struct StackSetup {
 
 // A read on the continuation can disqualify optional evidence. Never
 // propagate a value across the call or infer anything on another path.
-void exclude_live_slots(StackSetup &setup,const FunctionCode &code,Iter call,unsigned subsystem) {
+void exclude_live_slots(StackSetup &setup,const FunctionCode &code,Iter call,unsigned subsystem,unsigned base) {
     auto taken=code.ops.end();
     const auto inspect=[&](Iter it,std::uint64_t expected,bool branch) {
         for (unsigned n=0;n<10 && setup.permitted && it!=code.ops.end();++it,++n) {
@@ -461,12 +462,14 @@ void exclude_live_slots(StackSetup &setup,const FunctionCode &code,Iter call,uns
             if (literal_barrier(ins,subsystem) || !visible_data(ins)) break;
             for (unsigned j=0;j<ins.operand_count_visible;++j) {
                 const auto &v=op.ops[j];
-                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(v.reg.value)==4 &&
-                    (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return;
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                    (gpr_number(v.reg.value)==4 || (base && gpr_number(v.reg.value)==5))) return;
                 if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
                 if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return;
                 if (v.mem.base==ZYDIS_REGISTER_RSP && v.mem.index==ZYDIS_REGISTER_NONE)
                     setup.exclude_from(v.mem.disp.value);
+                if (base && v.mem.base==ZYDIS_REGISTER_RBP && v.mem.index==ZYDIS_REGISTER_NONE)
+                    setup.exclude_from(v.mem.disp.value+base);
             }
         }
     };
@@ -528,6 +531,7 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
                 writes.slots=0;
                 setup.active=false;
             }
+            if (write && gpr_number(v.reg.value)==5) setup.changed_base=true;
             if (!writes.vectors) continue;
             const auto id=xmm_id(v.reg.value);
             if (id<0 || id>=4 || !(writes.vectors&(1u<<id))) continue;
@@ -542,16 +546,21 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
             if (id>=0 && id<4) writes.vectors&=~(1u<<id);
         }
         if (!setup.active) continue;
-        const auto start=v.mem.disp.value;
-        if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && v.mem.base==ZYDIS_REGISTER_RSP) {
+        const bool rbp=v.mem.base==ZYDIS_REGISTER_RBP;
+        if (rbp && !setup.changed_base) writes.uses_base=true;
+        // The call's frame coordinate applies only up to the closest
+        // RBP definition. A partial write or POP invalidates it too.
+        const bool relative=rbp && writes.base && !setup.changed_base;
+        const bool local=v.mem.base==ZYDIS_REGISTER_RSP || relative;
+        const auto start=v.mem.disp.value+(relative ? writes.base : 0);
+        if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && local) {
             setup.exclude_from(start);
             continue;
         }
-        const bool exact=ins.address_width==64 && v.mem.base==ZYDIS_REGISTER_RSP &&
-            v.mem.index==ZYDIS_REGISTER_NONE && v.mem.segment==ZYDIS_REGISTER_SS;
+        const bool exact=local && frame_slot(v,ins.address_width);
         if (!exact || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || !v.size ||
             (write && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,op.ops))) {
-            if (write || (v.mem.base==ZYDIS_REGISTER_RSP && !exact)) writes.slots=0;
+            if (write || (local && !exact)) writes.slots=0;
             continue;
         }
         if (write && start>=32 && start<32+8*std::int64_t(writes.stack.size()) && start%8==0 &&
@@ -638,7 +647,7 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
         }
     }
     if (writes) {
-        if ((setup.initialized&setup.permitted)&1u) exclude_live_slots(setup,code,call,image.pe.subsystem);
+        if ((setup.initialized&setup.permitted)&1u) exclude_live_slots(setup,code,call,image.pe.subsystem,writes->base);
         setup.finish(*writes);
     }
     return result;

@@ -10,6 +10,7 @@
 #include <type_traits>
 
 namespace dfa::native {
+static const FunctionBody::CallFrames *focused_frames(const Image &,const FunctionCode &,FunctionBody &,std::uint32_t);
 namespace {
 using Reg=ZydisRegister;
 using U32=std::uint32_t;
@@ -493,10 +494,14 @@ void finalize_objects(FunctionCode &code,bool complete,const PassedBases &passed
     }
 }
 
-// Addresses relative to the *current* RSP. A stack adjustment kills
-// every outstanding address, including one held in a saved register.
-// Keep these states out of ordinary function and entry-copy queries.
+// Addresses relative to the current RSP. Use displacement + 1 so
+// that a prologue may save RSP in RBP before the allocation. Zero
+// remains the lattice's unknown value. Stack adjustments invalidate
+// copies except for a verified rebasing of that frame pointer.
 struct FrameCopies : RegisterSources<U32,1u<<31> {
+    static U32 decode(U32 value) {
+        return (value&~saved)>1 ? value-1 : 0;
+    }
 
     bool merge(const FrameCopies &other) {
         bool changed=false;
@@ -514,6 +519,21 @@ struct FrameCopies : RegisterSources<U32,1u<<31> {
             regs[gpr_number(dst.reg.value)]=dst.size==64 && !op.names ? regs[gpr_number(src.reg.value)] : 0;
             return;
         }
+        if (ins.operand_count_visible==2 && !op.names && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+            op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto &src=op.ops[1];
+            if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[0].reg.value==ZYDIS_REGISTER_RBP &&
+                src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_RSP) {
+                regs[5]=1;
+                return;
+            }
+            if (ins.mnemonic==ZYDIS_MNEMONIC_SUB && op.ops[0].reg.value==ZYDIS_REGISTER_RSP &&
+                src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && regs[5]==1 && src.imm.value.u<INT32_MAX) {
+                regs={};
+                regs[5]=static_cast<U32>(src.imm.value.u)+1;
+                return;
+            }
+        }
         if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && ins.operand_count_visible==2 && ins.address_width==64 &&
             ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && !op.names &&
             op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64 &&
@@ -521,9 +541,9 @@ struct FrameCopies : RegisterSources<U32,1u<<31> {
             const auto &src=op.ops[1].mem;
             const auto to=gpr_number(op.ops[0].reg.value),from=gpr_number(src.base);
             if (to>=0 && to!=4 && from>=0) {
-                const auto prior=regs[from];
+                const auto prior=from==4 ? 1u : regs[from];
                 const auto offset=std::int64_t(prior&~saved)+src.disp.value;
-                regs[to]=(from==4 || prior) && offset>0 && offset<=INT32_MAX ?
+                regs[to]=prior && offset>0 && offset<=INT32_MAX ?
                     static_cast<U32>(offset)|(prior&saved) : 0;
                 return;
             }
@@ -1380,6 +1400,7 @@ class CallDefinitions {
     const Image &image;
     const FunctionCode &code;
     const U32 entry;
+    FunctionBody *body;
     std::vector<Edge> edges;
     bool indexed=false;
     unsigned total=1024,remaining=0,call_checks=16;
@@ -1718,7 +1739,8 @@ class CallDefinitions {
     }
 
 public:
-    CallDefinitions(const Image &image,const FunctionCode &code,U32 entry) : image(image),code(code),entry(entry) {}
+    CallDefinitions(const Image &image,const FunctionCode &code,U32 entry,FunctionBody *body=nullptr)
+        : image(image),code(code),entry(entry),body(body) {}
     struct Spills {
         std::array<const FunctionOp *,4> saves{};
         unsigned count=0;
@@ -2281,6 +2303,19 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     while (stack_count<layout.stack.size() && layout.stack[stack_count]) ++stack_count;
     const auto first=sysv ? 0 : 32+8*int(stack_count);
     std::optional<PreparedArguments> facts;
+    std::optional<U32> frame_base;
+    // Normalize aliases only for a verified stack prefix. For a
+    // register-only call a local at RBP may be a saved register or
+    // an object, not evidence of an otherwise unseen stack group.
+    const auto frame_offset=[&](const Preparation &flow) -> U32 {
+        if (!stack_count || !body || flow.hidden_writes ||
+            (flow.changed_pointers&bit(ZYDIS_REGISTER_RBP))) return 0;
+        if (!frame_base) {
+            const auto *point=focused_frames(image,code,*body,at->first);
+            frame_base=point ? point->base : 0;
+        }
+        return (*frame_base&FrameCopies::saved) ? 0 : *frame_base;
+    };
     if (site && (stack_count || (layout.vectors && !site->incomplete))) facts.emplace(layout.stack);
     std::array<std::optional<Reload>,3> reloads;
     std::optional<unsigned> carried;
@@ -2302,7 +2337,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     const auto redundant=[&](U32 ip,const Preparation &f,unsigned left) {
         const unsigned flags=unsigned(f.stack_read) | unsigned(f.stack_address)<<1 |
             unsigned(f.hidden_writes)<<2 | unsigned(f.spill_blocked)<<3;
-        const Visit here{ip,f.used,f.covered,f.changed_pointers&pointers,f.settled_gpr,flags,f.first_overlap};
+        const unsigned watched=pointers | (stack_count && body ? bit(ZYDIS_REGISTER_RBP) : 0);
+        const Visit here{ip,f.used,f.covered,f.changed_pointers&watched,f.settled_gpr,flags,f.first_overlap};
         for (unsigned i=0;i<visits;++i) {
             auto &prior=checked[i];
             if (prior.visit!=here) continue;
@@ -2369,9 +2405,14 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             if (stack && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && op.ins.operand_count_visible==2 &&
                 op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64 &&
                 (bit(op.ops[0].reg.value)&pointers&~flow.changed_pointers) && op.ins.address_width==64 &&
-                op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[1].mem.base==ZYDIS_REGISTER_RSP &&
-                op.ops[1].mem.index==ZYDIS_REGISTER_NONE && op.ops[1].mem.disp.value==first)
-                flow.stack_address=true;
+                op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[1].mem.index==ZYDIS_REGISTER_NONE) {
+                const auto &src=op.ops[1].mem;
+                if (src.base==ZYDIS_REGISTER_RSP && src.disp.value==first) flow.stack_address=true;
+                if (src.base==ZYDIS_REGISTER_RBP) {
+                    if (const auto offset=frame_offset(flow);offset && src.disp.value+offset==first)
+                        flow.stack_address=true;
+                }
+            }
             if (!visible_data(op.ins)) {
                 flow.changed_pointers=pointers;
                 flow.spill_blocked=true;
@@ -2452,17 +2493,26 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                     read|=inputs(v)&extra;
                     if (!stack) continue;
                     const bool write=v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
-                    if (!frame_slot(v,op.ins.address_width) || v.mem.base!=ZYDIS_REGISTER_RSP) {
-                        if (write && flow.stack_needed) return true;
-                        flow.spill_blocked|=write;
-                        continue;
+                    auto offset=v.mem.disp.value;
+                    const bool exact=frame_slot(v,op.ins.address_width);
+                    if (!exact || v.mem.base!=ZYDIS_REGISTER_RSP) {
+                        if (!write) continue;
+                        // A known RBP coordinate can also contradict a
+                        // completed layout. Check the first extra slot
+                        // independently of the order of the stores.
+                        const auto delta=exact && v.mem.base==ZYDIS_REGISTER_RBP ? frame_offset(flow) : 0;
+                        if (!delta) {
+                            if (flow.stack_needed) return true;
+                            flow.spill_blocked=true;
+                            continue;
+                        }
+                        offset+=delta;
                     }
                     if (write && (flow.stack_needed || spills) && (!v.size || op.ins.mnemonic==ZYDIS_MNEMONIC_BTS ||
                         op.ins.mnemonic==ZYDIS_MNEMONIC_BTC || op.ins.mnemonic==ZYDIS_MNEMONIC_BTR)) {
                         if (flow.stack_needed) return true;
                         flow.spill_blocked=true;
                     }
-                    const auto offset=v.mem.disp.value;
                     // Unwind data proves the purpose of the store only.
                     // If additional incoming argument registers are live
                     // here, this could still forward an unread suffix.
@@ -2471,14 +2521,34 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                     if (write && flow.stack_needed && offset<first && offset+v.size/8>32) {
                         // The closest reaching write must cover the complete
                         // observed scalar on this path, at the same RSP.
-                        if (offset<32 || offset%8 || v.size>64) return true;
+                        if (offset<32 || offset%8) return true;
                         const auto slot=static_cast<unsigned>((offset-32)/8);
-                        if (flow.stack_needed&(1u<<slot)) {
+                        if (v.size>64) {
+                            // One unmasked copy can prepare adjacent scalar
+                            // positions. Require complete ABI slots within
+                            // the independently observed group. Do not
+                            // publish a scalar value for an unknown lane.
+                            if (n || v.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+                                offset+v.size/8>first || v.size%64 ||
+                                !xmm_store_copy(op.ins,op.ops) || op.ops[1].size!=v.size ||
+                                prologue_save(op)) return true;
+                            const auto mask=((1u<<(v.size/64))-1u)<<slot;
+                            if (facts) for (auto set=mask&flow.stack_needed;set;set&=set-1)
+                                facts->record(std::countr_zero(set),{});
+                            flow.stack_needed&=~mask;
+                        } else if (flow.stack_needed&(1u<<slot)) {
                             if (n || (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV &&
                                 (v.size!=layout.stack[slot] || !xmm_store_copy(op.ins,op.ops))) ||
                                 v.actions!=ZYDIS_OPERAND_ACTION_WRITE || v.size<layout.stack[slot]) return true;
                             if (facts) flow.sources.store(*facts,op,slot,layout.stack[slot],
                                                           flow.changed_pointers,flow.hidden_writes);
+                            // A GPR can supply an outgoing stack slot
+                            // while the actual register input at that
+                            // ordinal comes from XMM. Only the closest
+                            // full store on this path covers that use.
+                            if (trial && layout.vectors && op.ins.operand_count_visible==2 &&
+                                op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
+                                flow.covered|=bit(op.ops[1].reg.value)&extra;
                             flow.stack_needed&=~(1u<<slot);
                         }
                     }
@@ -2655,7 +2725,8 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         std::optional<bool> fixed_bank;
     };
     std::map<U32,Layout> layouts;
-    CallDefinitions definitions(image,code,entry);
+    CallDefinitions definitions(image,code,entry,
+        !unwind && !code.inferred && !code.windowed && code.bound && !image.sysv_abi() ? &body : nullptr);
     // A loop with several incoming edges can use the whole local scan.
     // Give each site its own allowance independent of how many calls
     // follow it. Count failed attempts toward the overall work bound.
@@ -3411,9 +3482,14 @@ static std::vector<TransferPoint<State>> focused_points(const Image &image,const
     for (const auto &[ip,op]:code.ops) {
         if (op.non_branch_entry || op.remote_label) return {};
         if (op.incoming || op.ins.meta.category==ZYDIS_CATEGORY_CALL) joins.push_back(ip);
-        if (!possible && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && op.ins.operand_count_visible==2 &&
-            op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[1].mem.base==ZYDIS_REGISTER_RSP)
-            possible=true;
+        if (!possible && op.ins.operand_count_visible==2) {
+            const auto &src=op.ops[1];
+            possible=(op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                      src.mem.base==ZYDIS_REGISTER_RSP) ||
+                     (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                      op.ops[0].reg.value==ZYDIS_REGISTER_RBP && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                      src.reg.value==ZYDIS_REGISTER_RSP);
+        }
     }
     if (!possible) return {};
     using Point=TransferPoint<State>;
@@ -3436,8 +3512,8 @@ static std::vector<TransferPoint<State>> focused_points(const Image &image,const
 // only addresses common to every incoming path at each call.
 static const FunctionBody::CallFrames *focused_frames(const Image &image,const FunctionCode &code,
                                                       FunctionBody &body,U32 site) {
-    if (code.overlap || code.fragment || code.resume_rva || !code.jumps.empty() ||
-        body.split_entry || code.ops.size()>4096 || !code.partial.empty()) return {};
+    if (!code.bound || code.ops.empty() || code.overlap || code.fragment || code.resume_rva ||
+        !code.jumps.empty() || body.split_entry || code.ops.size()>4096 || !code.partial.empty()) return {};
     if (!body.frames_checked) {
         body.frames_checked=true;
         const auto entry=code.ops.begin()->first;
@@ -3448,14 +3524,15 @@ static const FunctionBody::CallFrames *focused_frames(const Image &image,const F
         for (const auto &point:points) {
             if (point.call==UINT32_MAX) continue;
             FunctionBody::CallFrames item{point.call};
+            item.base=FrameCopies::decode(point.before.regs[5]);
             unsigned valid=0;
             for (unsigned i=0;i<std::size(win);++i) {
-                const auto value=point.before.regs[win[i]-ZYDIS_REGISTER_RAX];
+                const auto value=FrameCopies::decode(point.before.regs[win[i]-ZYDIS_REGISTER_RAX]);
                 if ((value&~FrameCopies::saved)<32) continue;
                 item.offsets[i]=value;
                 valid|=1u<<i;
             }
-            if (valid) body.call_frames.push_back(item);
+            if (valid || item.base) body.call_frames.push_back(item);
         }
     }
     const auto at=std::ranges::lower_bound(body.call_frames,site,{},&FunctionBody::CallFrames::ip);
@@ -3539,6 +3616,23 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         }
     }
     const auto literals=nearby_call_literals(image,code,at,slots(image),recursive ? 0 : wanted|observed,&writes);
+    // Most calls need no frame pass. If a store through RBP may
+    // alias a stack preparation, retry only the stack walk with a
+    // coordinate proved on every path into this call. Never share
+    // this interpretation with another function or with the assembler.
+    unsigned saved_stores=0;
+    if (writes.uses_base && code.partial.empty()) {
+        if (const auto *frames=focused_frames(image,code,body,call);frames && frames->base) {
+            CallWrites retry;
+            retry.base=frames->base&~FrameCopies::saved;
+            retry.slots=(1u<<retry.stack.size())-1;
+            nearby_call_literals(image,code,at,slots(image),0,&retry);
+            if (frames->base&FrameCopies::saved)
+                for (unsigned i=0;i<retry.stack.size();++i)
+                    if (retry.stack[i]!=writes.stack[i]) saved_stores|=1u<<i;
+            writes.stack=retry.stack;
+        }
+    }
     // A verified input can use its address in the call itself. A spare
     // register is only an observed prior write, never a new argument.
     focus.site=call;
@@ -3620,7 +3714,10 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         const auto bits=v[0].size;
         const auto value=v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?
             std::optional{PreparedArguments::number(v[1].imm.value.u,bits).value} : stored_register(image,code,store,writes.verified_local);
-        if (value) add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",call_number(*value));
+        if (value) {
+            if (saved_stores&(1u<<i)) focus.saved=true;
+            add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",call_number(*value));
+        }
     }
     if (!out.empty()) out+="]";
     return out;

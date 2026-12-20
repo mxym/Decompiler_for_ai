@@ -638,6 +638,51 @@ def check_scalar_trials(exe, path):
     assert "sub_1000(rbx,edx=4,3,2,u32(7))" in whole, whole
     assert "sub_1000(" not in partial, partial
 
+    # RSP and RBP can address different parts of the same allocation.
+    # Do not confuse a private spill with the nearest write of slot 5.
+    base = "488d6c2440 " + fifth
+    ok, clash, changed = views(leaf + "c3", [base + m + regs for m in (
+        "48895df8 ", "c645e101 ", "48895df8 4889dd ")])
+    assert "sub_1000(" in ok and "sub_1000(" not in clash + changed, (ok, clash, changed)
+
+    # Even after all required positions are accounted for, a sixth
+    # argument in the same frame invalidates the five-slot layout.
+    rbp = "488d6c2440 "
+    for extra in ("c745e8 09000000 ", sixth):
+        # The two paths appear identical at the branch except for
+        # whether the backward check has crossed a definition of RBP.
+        fork = "85db 7405 4889ed eb02 90 90 "
+        rows = views(leaf + "c3", [rbp + extra + fifth + regs, rbp + fifth + extra + regs,
+                                   rbp + extra + fork + fifth + regs])
+        assert all("sub_1000(" not in row for row in rows), rows
+
+    # RCX points at a local object immediately above the fifth slot.
+    # Its address and its initialization can use different frame bases.
+    for take in ("488d4de8 ", "488d4c2428 "):
+        rows = views(leaf + "c3", [rbp + store + fifth + take + regs[7:]
+                                   for store in ("c745e8 09000000 ", sixth)])
+        assert all("sub_1000(" in row for row in rows), rows
+
+    # Two adjacent slots are copied by one MOVUPS. A store extending
+    # past the consumed positions, misalignment, a lane mask or a partial
+    # overwrite cannot establish a complete group.
+    packed = "0f11442420 "
+    pair = "8b442428 03442430 0301 03c2 4401c0 4401c8 "
+    for count, copy in ((2, packed), (2, "c5f811442420 "), (4, "c5fc11442420 ")):
+        consumer = pair + ("03442438 03442440 " if count == 4 else "") + "c3"
+        out = views(consumer, [copy + regs])[0]
+        assert "sub_1000(" in out and all(f"mem32[rsp+{32+8*i}]" in out for i in range(count)), out
+    for setup in ("0f11442424 ", "c5fc11442420 ", packed + "c644242903 ", "85c0 7405 " + packed,
+                  "62f17c0911442420 "):
+        bad = views(pair + "c3", [setup + regs])[0]
+        assert "sub_1000(" not in bad, bad
+    # Differing origins across paths keep the location and drop
+    # the literal from the other path.
+    alt = "85db 7407 " + packed + "eb10 " + fifth + sixth
+    out = views(pair + "c3", [alt + regs])[0]
+    assert "sub_1000(" in out and "mem32[rsp+32],mem32[rsp+40]" in out, out
+    assert all("sub_1000(" in t for t in views(pair + tail, [packed + regs] * 2))
+
     # The helper consumes only a byte. A focused query needs the entire
     # store even with no incoming-register or frame-address decoration.
     narrow = "0fb6442428 0301 03c2 4401c0 4401c8 " + tail
@@ -668,6 +713,18 @@ def check_scalar_trials(exe, path):
     prefix = "4889d9 ba04000000 41b803000000 "
     complete = views(gap, [fifth + regs] * 2)
     assert all("sub_1000(" in x for x in complete), complete
+    # A local buffer passed via RCX cannot corroborate or veto a stack
+    # group. A separate sixth scalar is a conflict. A whole block copy
+    # beyond any consumed positions is not evidence of extra arguments.
+    for store in ("c5f97e442428", "89442428", "0f11442428"):
+        for offset, valid in ((40, True), (41, True), (56, store == "0f11442428")):
+            local = fifth + store + f" 488d4c24{offset:02x} " + regs[7:]
+            row = views(gap, [fifth + regs, fifth + regs, local])[0]
+            assert ("sub_1000(" in row) == valid, (store, offset, row)
+    for extra in ("89442430", "0f11442430"):
+        front = fifth + sixth + extra + " 488d4c2430 " + regs[7:]
+        row = views(gap, [fifth + regs, fifth + regs, front])[0]
+        assert "sub_1000(" not in row, row
     for setup in (fifth + prefix, fifth + prefix + "41b103", fifth + prefix + "f30f101b",
                   "c6442420 01 " + regs):
         bad = views(gap, [fifth + regs, setup])
@@ -686,6 +743,18 @@ def check_scalar_trials(exe, path):
     # either. A different scalar precision is also a conflict.
     vector = "8b442428 0301 03c2 4401c0 f30f2ccb 03c1 " + tail
     fp = fifth + prefix + "f30f101b"
+    # Temporary registers used to supply a stack slot can share an
+    # ordinal with a real argument in the opposite register bank.
+    vector_store = "f30f101b f30f115c2420 " + regs
+    register_store = "41b90b000000 44894c2420 " + prefix + "f30f101b"
+    for consumer, good, other, extra in (
+            (leaf + tail, fifth + regs, vector_store, " f30f101b"),
+            (vector, fp, register_store, " 41b904000000")):
+        valid = views(consumer, [good, other])
+        assert all("sub_1000(" in x for x in valid), valid
+        invalid = views(consumer, [good, other + extra])
+        assert all("sub_1000(" not in x for x in invalid), invalid
+
     for consumer, good, other in (
             (leaf + tail, fifth + regs, fp),
             (leaf + tail, fifth + regs, fifth + prefix + "41b107"),
@@ -1716,6 +1785,44 @@ def check_focused_literals(exe, path):
         for later in ("f30f100b", "f30f110b", "0f58c1", "c5fc77 0f28c1", "ff d3"):
             assert "[prior " not in selected(later, zero)
         assert "[prior " not in selected(prefix=zero, body="8b01 894104 c3")
+
+
+def check_frame_slots(exe, path):
+    # All fixtures have the same direct callee with no usable layout.
+    # Keep a physical store only when the intervening RBP write cannot
+    # replace it or when the closer store supplies its own exact value.
+    fifth = "c7442420 07000000 "
+    fixed = "55 4883ec60 488d6c2460 "
+    before = "55 4889e5 4883ec60 "
+
+    def view(middle, start=fixed, prep=fifth, after=""):
+        body = bytearray.fromhex(start + prep + middle + " 8b09")
+        pc = 0x1010 + len(body)
+        body += direct(0xe8, pc, 0x1000) + bytes.fromhex(after + " 4883c460 5d c3")
+        data, (_, entry) = program([bytes.fromhex("ff25 80000000"), body])
+        assert entry == 0x1010
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        full, call, repeat, again = run(exe, path, ["explain entry", ask, "explain entry", ask])
+        assert full == repeat and call == again and "[prior " not in text(full)
+        return text(call)
+
+    for start in (fixed, before, fixed + "85db 7401 90 "):
+        row = view("48895df0", start)
+        assert "mem32[rsp+32]=7@" in row and "sub_1000(" not in row, row
+    # The RBP slot itself is the closer definition. A partial overlap
+    # or a dependent address cannot retain the original value.
+    row = view("c745c0 09000000")
+    assert "mem32[rsp+32]=9@" in row and "=7@" not in row, row
+    for update in ("48895dc0", "c645c100", "48895dba", "48895c05f0",
+                   "488d55c0", "48895df0 4889ed 4088cd", "48895df0 4889fd"):
+        row = view(update)
+        assert "mem32[rsp+32]=7@" not in row, (update, row)
+    row = view("48895df0", fixed + "85db 7405 488d6c2430 ")
+    assert "mem32[rsp+32]=7@" not in row, row
+    row = view("48895df0", after="8b45c0")
+    assert "mem32[rsp+32]=7@" not in row, row
 
 
 def check_padded_writes(exe, path):
@@ -3713,6 +3820,7 @@ if __name__ == "__main__":
         check_window_literals(exe, root / "window-literals.dll")
         check_focused_literals(exe, root / "focused-literals.dll")
         check_padded_writes(exe, root / "padded-writes.dll")
+        check_frame_slots(exe, root / "frame-slots.dll")
         check_stack_probe(exe, root / "stack-probe.dll")
         check_joined_inputs(exe, root / "joins.dll")
         check_long_joins(exe, root / "long-joins.dll")

@@ -5895,7 +5895,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         const auto &original=render_row(image,code,body,decorate ? decorated : row,mode==NativeMode::Explain,detail ? &focus : nullptr);
         std::string projected_move;
         if (detail) projected_move=focused_call_text(image,code,body,row,format.call_site,focus);
-        if (focus.saved && (decorate || !projected_move.empty())) saved();
+        if (focus.saved && (decorate || !projected_move.empty() || !prior_literals.empty())) saved();
         if (brief_calls && !format.terse && row.kind==BodyRowKind::MoveList &&
             !row.has_action() && row.region==RegionForm::None && !row.compact_label && !row.compact_exit())
             if (const auto slots=entry_move_list(code,body,row))

@@ -306,6 +306,8 @@ struct CallWrites {
     // The caller checked the non-returning or padded exit. A
     // straight-line search still stops at every additional entry.
     bool verified_local=false;
+    bool uses_base=false;
+    unsigned base=0;
     unsigned vectors=0,slots=0;
 };
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,
@@ -435,6 +437,7 @@ struct FunctionBody {
     std::uint32_t origins_through=0;
     struct CallFrames {
         std::uint32_t ip;
+        std::uint32_t base=0;  // RBP relative to the call's RSP, with the same saved bit
         std::array<std::uint32_t,4> offsets{};
     };
     std::vector<CallFrames> call_frames;
