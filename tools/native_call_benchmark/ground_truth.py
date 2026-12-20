@@ -102,9 +102,37 @@ def call_target(pe, call):
     return None
 
 
+def expression(parser, raw):
+    try:
+        return parser.parse_expr(raw)
+    except (KeyError, ValueError, IndexError):
+        return []
+
+
+def direct_value(ops):
+    if len(ops) != 1:
+        return {}
+    op = ops[0]
+    literal = re.fullmatch(r"DW_OP_lit(\d+)", op.op_name)
+    reg = re.fullmatch(r"DW_OP_breg(\d+)", op.op_name)
+    if literal:
+        return {"constant": int(literal[1])}
+    if re.fullmatch(r"DW_OP_const(?:[1248][su]|[su])", op.op_name):
+        return {"constant": op.args[0]}
+    if op.op_name == "DW_OP_addr":
+        return {"address": op.args[0]}
+    if reg and op.args == [0]:
+        return {"register": int(reg[1])}
+    # Preserve exact object bytes for signed zero and narrow floats.
+    # The prototype and its physical location are checked separately.
+    if op.op_name == "DW_OP_const_type" and len(op.args) == 2 and len(op.args[1]) in (1, 2, 4, 8):
+        return {"typed_bytes": bytes(op.args[1]).hex()}
+    return {}
+
+
 def operand_evidence(die, parser):
-    registers = {}
-    unsupported = []
+    registers, stack = {}, {}
+    unsupported, repeated = [], set()
     for child in die.iter_children():
         if child.tag != "DW_TAG_call_site_parameter":
             continue
@@ -112,28 +140,24 @@ def operand_evidence(die, parser):
         # The DW_OP_reg0–DW_OP_reg31 encodings occupy opcodes 0x50–0x6f.
         register = location[0] - 0x50 if len(location) == 1 and 0x50 <= location[0] <= 0x6f else None
         if register is None or register in registers:
+            # Preserve the original register-only consistency checks.
             unsupported.append(list(location))
-            continue
-        raw = attr(child, "call_value", [])
-        value = {}
-        try:
-            ops = parser.parse_expr(raw)
-        except (KeyError, ValueError, IndexError):
-            ops = []
-        if len(ops) == 1:
-            op = ops[0]
-            literal = re.fullmatch(r"DW_OP_lit(\d+)", op.op_name)
-            reg = re.fullmatch(r"DW_OP_breg(\d+)", op.op_name)
-            if literal:
-                value["constant"] = int(literal[1])
-            elif re.fullmatch(r"DW_OP_const(?:[1248][su]|[su])", op.op_name):
-                value["constant"] = op.args[0]
-            elif op.op_name == "DW_OP_addr":
-                value["address"] = op.args[0]
-            elif reg and op.args == [0]:
-                value["register"] = int(reg[1])
-        registers[register] = value
-    return registers, unsupported
+            if register is not None:
+                continue
+            ops = expression(parser, location)
+            if len(ops) != 1 or ops[0].op_name != "DW_OP_breg7":
+                continue
+            offset = ops[0].args[0]
+            if offset < 32 or offset % 8:
+                continue
+            if offset in stack:
+                repeated.add(offset)
+            stack[offset] = direct_value(expression(parser, attr(child, "call_value", [])))
+        else:
+            registers[register] = direct_value(expression(parser, attr(child, "call_value", [])))
+    for offset in repeated:
+        del stack[offset]
+    return registers, unsupported, stack
 
 
 def stratum(sig):
@@ -239,14 +263,14 @@ def construct(binary, debug):
                         or not any(end <= stop for stop, _ in funcs[caller])):
                     counts["unverified_caller"] += 1
                     continue
-                registers, unsupported = operand_evidence(die, parser)
+                registers, unsupported, stack = operand_evidence(die, parser)
                 group = stratum(sig)
                 expected = [(INTEGER_REGISTERS if k == "integer" else FLOAT_REGISTERS)[i]
                             for i, (k, _) in enumerate(sig["params"][:4])]
                 coherent = not unsupported and set(registers) <= set(expected)
                 strict = coherent and set(registers) == set(expected)
                 row = dict(caller=caller, target=target, stratum=group, **own,
-                           registers=registers, other_locations=unsupported,
+                           registers=registers, other_locations=unsupported, stack_at_rsp=stack,
                            expected_registers=expected, consistent_registers=coherent,
                            strict_registers=strict)
                 if ip in sites and row != sites[ip]:

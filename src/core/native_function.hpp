@@ -239,14 +239,16 @@ struct FunctionCode {
         std::uint8_t bytes=0,words=0;
         std::uint8_t entry_read32=0;
         WinStackWidths stack{};
-        struct StackValue {
-            enum Kind : std::uint8_t { Missing,Number,Register,Vector,Address };
+        struct PreparedValue {
+            enum Kind : std::uint8_t { Missing,Number,Register,Vector,Address,Scalar };
             Kind kind=Missing;
             std::uint64_t value=0;
-            bool operator==(const StackValue &) const=default;
+            bool operator==(const PreparedValue &) const=default;
         };
-        using StackValues=std::array<StackValue,WinStackWidths{}.size()>;
-        std::shared_ptr<const StackValues> stack_values;
+        // Stack slots followed by the four Win64 scalar register positions.
+        static constexpr unsigned xmm_base=WinStackWidths{}.size();
+        using PreparedValues=std::array<PreparedValue,xmm_base+4>;
+        std::shared_ptr<const PreparedValues> prepared_values;
         std::uint8_t vectors=0;
         std::shared_ptr<const Literals> literals;
     };
@@ -281,9 +283,14 @@ struct FunctionCode {
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
                                                const ZydisDecodedOperand &src,bool straight_line=false,
                                                bool *unchanged_entry=nullptr);
+struct CallWrites {
+    std::array<std::uint32_t,4> gpr{},xmm{};
+    std::array<std::uint32_t,WinStackWidths{}.size()> stack{};
+    unsigned vectors=0,slots=0;
+};
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,
     decltype(FunctionCode::ops)::const_iterator at,std::span<const ZydisRegister> slots,unsigned requested,
-    std::span<std::uint32_t> writes={});
+    CallWrites *writes=nullptr);
 void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it);
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
                                     std::optional<std::uint32_t> direct);

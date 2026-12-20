@@ -243,6 +243,8 @@ struct Image {
     std::optional<StringSpan> string_span(std::uint32_t hit, bool wide) const;
     std::string literal(std::uint32_t rva) const;
     std::optional<std::string> float_literal(std::uint32_t rva, unsigned bits, bool substitute=false) const;
+    std::optional<std::uint64_t> fixed_float_bits(std::uint32_t rva,unsigned bits) const;
+    static std::string float_text(std::uint64_t value,unsigned bits);
 
     std::optional<std::uint32_t> resolve(std::string_view value) const {
         if (project) if (auto address=project->resolve(value)) return address;

@@ -956,15 +956,16 @@ def check_peer_entries(exe, path):
 
 
 def check_focused_literals(exe, path):
-    def view(between="", prefix="31 d2", end="b9 04000000", skip=False):
-        leaf = bytes.fromhex("ff 25 50000000")
+    def view(between="", prefix="31 d2", end="b9 04000000", skip=False,
+             after="", body="ff 25 50000000"):
+        leaf = bytes.fromhex(body)
         setup = bytes.fromhex(prefix + " " + between + " " + end)
         caller = bytes.fromhex("48 83 ec 38")
         if skip:
-            caller += bytes.fromhex("85 db 74 02")
+            caller += bytes.fromhex("85 db 74") + bytes([len(bytes.fromhex(prefix))])
         caller += setup
         pc = 0x1010 + len(caller)
-        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("48 83 c4 38 c3")
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex(after + " 48 83 c4 38 c3")
         data, _ = program([leaf, caller])
         struct.pack_into("<I", data, 0x98+16, 0x1010)
         path.write_bytes(data)
@@ -983,6 +984,29 @@ def check_focused_literals(exe, path):
     for between in ("b2 02", "0f 44 d0", "8b 02", "ff d3", "48 89 54 24 30"):
         assert "[prior " not in view(between)[0]
     assert "[prior " not in view(skip=True)[0]
+
+    fifth = "c7 44 24 20 00000000 "
+    sixth = "c7 44 24 28 09000000 "
+    # Break the normal contiguous snapshot so the earlier rows are
+    # separate. Only the selected call may repeat those earlier writes.
+    def selected(*args, **kwargs):
+        return view(*args, end="8b09", **kwargs)[0]
+
+    row = selected(sixth, fifth)
+    assert "[prior mem32[rsp+32]=0@+0x1014,mem32[rsp+40]=9@+0x101c]" in row, row
+    assert "mem32[rsp+40]" in selected(sixth, "48 89 54 24 20")
+    assert "[prior " not in selected(prefix=sixth)
+    assert "[prior " not in selected(prefix=fifth, skip=True)
+    for op in ("c644242107", "89442420", "8903", "488d442420", "8b442420", "ff d3"):
+        assert "[prior " not in selected(op, fifth), op
+    assert "[prior " not in selected(fifth, "488d442420")
+    assert "[prior " not in selected(sixth, fifth, after="85c0 7404 8b442420")
+    assert "[prior " not in selected(prefix="c644242007")
+    for zero in ("0f57c9", "660fefc9", "c5f057c9"):
+        assert "[prior xmm1=0@+0x1014]" in selected(prefix=zero)
+        for later in ("f30f100b", "f30f110b", "0f58c1", "c5fc77 0f28c1", "ff d3"):
+            assert "[prior " not in selected(later, zero)
+        assert "[prior " not in selected(prefix=zero, body="8b01 894104 c3")
 
 
 def check_window_literals(exe, path):
@@ -1390,6 +1414,42 @@ def check_thread_loads(exe, path):
         assert ("sub_1000(" in out) == (i < 2), (op, out)
 
 
+def check_scalar_constants(exe, path):
+    def selected(kind, number, writable=False, reloc=False, setup=""):
+        prefix = "f3" if kind == "f" else "f2"
+        callee = bytes.fromhex(prefix + "0f2cc1 01c8 c3")
+        caller = bytes.fromhex("4883ec28 " + prefix + "0f100d 04100000 " + setup + " b906000000")
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c428 c3")
+        data, _ = program([callee, caller])
+        struct.pack_into("<I", data, 0x98+16, 0x1010)
+        # The literal lives past the two runtime function records.
+        sh = 0x98+240+40
+        data.extend(bytes(0x440-len(data)))
+        for offset in (8, 16):
+            struct.pack_into("<I", data, sh+offset, 0x40)
+        struct.pack_into("<I", data, sh+36, 0xc0000040 if writable else 0x40000040)
+        struct.pack_into("<" + kind, data, 0x420, number)
+        if reloc:
+            struct.pack_into("<II", data, 0x98+112+5*8, 0x2030, 12)
+            struct.pack_into("<IIHH", data, 0x430, 0x2000, 12, 0xa020, 0)
+        path.write_bytes(data)
+        cmd = f"explain call:rva:{pc:x} 1"
+        row, assembly, again = run(exe, path, [cmd, "function-asm entry 24", cmd], mode="--session-compact")
+        assert text(row) == text(again)
+        assert any(line["rva"] == 0x1014 for line in assembly["lines"])
+        return text(row)
+
+    for kind, width in (("f", 32), ("d", 64)):
+        for number in (-0.0, 1.25, -37.5):
+            assert selected(kind, number) == f"sub_1000(6,f{width}({number}))"
+        for case in (dict(writable=True), dict(reloc=True)):
+            assert selected(kind, 1.25, **case) == f"sub_1000(6,xmm1.f{width})"
+        for number in (float("inf"), float("nan")):
+            assert selected(kind, number) == f"sub_1000(6,xmm1.f{width})"
+        assert selected(kind, 1.25, setup="0f57c9") == f"sub_1000(6,f{width}(0))"
+
+
 def check_mixed_scalars(exe, path):
     single = "f3 0f 10 0b "
     double = "f2 0f 10 0b "
@@ -1426,7 +1486,11 @@ def check_mixed_scalars(exe, path):
                  "0f28d1 0f54d2 f30f2cc2 01c8 c3", "0f28d1 f30fc2d1 06 89c8 c3"):
         result = view(code)
         assert "sub_1000(6,xmm1.f32)" in result, result
-    for prep in ("0f57c9 ", "85c0 7406 " + single + "eb04 " + single):
+    for prep in ("0f57c9 ", "660fefc9 ", "c5f057c9 ", "85c0 7405 0f57c9 eb04 660fefc9 "):
+        result = view(setup=prep + first)
+        assert "sub_1000(6,f32(0))" in result, result
+    for prep in ("85c0 7406 " + single + "eb04 " + single,
+                 "85c0 7405 0f57c9 eb04 " + single, "0f57c9 " + single):
         result = view(setup=prep + first)
         assert "sub_1000(6,xmm1.f32)" in result, result
     for prep in ("", double, single + double, "f30f1013 ", "85c0 7404 " + single,
@@ -1463,6 +1527,10 @@ def check_mixed_scalars(exe, path):
     for name in ("_Z5blendPijjjf", "?blend@@YAIPEAHIIIM@Z"):
         result = view(stack, prep, name)
         assert "blend(rbx,edx=3,2,1,xmm0.f32)" in result, result
+        # Keep XMM0 out of the candidate argument bank. The fifth slot
+        # retains the old value of scratch XMM4 despite the later load.
+        result = view(stack, "0f57e4 " + prep.replace("114424", "116424") + " f30f1026", name)
+        assert "blend(rcx,3,2,1,f32(0))" in result, result
     for name in ("_Z5blendPijjjd", "_Z5blendPijjjjj"):
         result = view(stack, prep, name)
         assert "blend(" not in result, result
@@ -1847,7 +1915,9 @@ def check_bounded_target(exe, path):
     # It still has to see the complete path and prove one scalar width.
     mixed = dict(killed=kill_integer+kill_other_xmm, extra="66 0f ef c9")
     complete = view(narrow_exit, vector_exit, **mixed)
-    assert "sub_1000(9,xmm1.f64)" in complete, complete
+    assert "sub_1000(9,f64(0))" in complete, complete
+    variable = view(narrow_exit, vector_exit, killed=kill_integer+kill_other_xmm, extra="f2 0f 10 0b")
+    assert "sub_1000(9,xmm1.f64)" in variable, variable
     for negative in (view(narrow_exit, stack_exit, extra=sixth_setup),
                      view(narrow_exit, vector_exit, padding=1200, **mixed),
                      view(narrow_exit, vector_exit[:-1]+bytes.fromhex("f3 0f 2c c1 c3"), **mixed),
@@ -2466,6 +2536,7 @@ if __name__ == "__main__":
         check_thread_loads(exe, root / "thread-loads.dll")
         check_vector_parts(exe, root / "vector.dll")
         check_mixed_scalars(exe, root / "scalars.dll")
+        check_scalar_constants(exe, root / "scalar-constants.dll")
         check_cleanup_inputs(exe, root / "cleanup.dll")
         check_forwarding(exe, root / "forwarding.dll")
         check_dispatch_inputs(exe, root / "dispatch.dll")

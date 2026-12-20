@@ -2219,7 +2219,7 @@ struct HelperFlow {
     unsigned calls=0,tables=0;
 };
 static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &image,DirectBody body,
-                                          HelperFlow *flow=nullptr) {
+                                          HelperFlow *flow=nullptr,unsigned *unused_vectors=nullptr) {
     using Leaf=OriginCache::Data::Leaf;
     const Leaf unknown{body.start};
     if (!body.size || body.size>leaf_byte_limit) return unknown;
@@ -2227,6 +2227,7 @@ static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &i
     std::array<std::uint16_t,leaf_byte_limit> state{}; // depth + 1 at a queued start
     std::array<std::uint16_t,192> queue{};
     unsigned size=0,changed=1u<<4; // Never infer an untouched RSP from a balanced frame.
+    unsigned unused=15;
     bool returns=false,stores=false,stack_address=false;
     const auto enqueue=[&](std::int64_t dest,std::int64_t depth) {
         if (dest<0 || std::uint64_t(dest)>=body.size) return false;
@@ -2317,6 +2318,11 @@ static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &i
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL) changed|=0xffff0000u;
         for (unsigned j=0;j<op.ins.operand_count;++j) {
             const auto &v=op.op[j];
+            if (unused_vectors && unused && (v.type==ZYDIS_OPERAND_TYPE_REGISTER ||
+                                              v.type==ZYDIS_OPERAND_TYPE_MEMORY)) {
+                const auto id=xmm_id(v.type==ZYDIS_OPERAND_TYPE_REGISTER ? v.reg.value : v.mem.index);
+                if (id>=0 && id<4) unused&=~(1u<<id);
+            }
             const auto write=v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
             if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
                 const auto reg=parent(v.reg.value);
@@ -2344,6 +2350,7 @@ static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &i
     }
     if (flow && (flow->entries&flow->protected_bytes).any()) return unknown;
     if (!returns || (stores && (stack_address || !image.readonly_section(body.start,body.size,true)))) return unknown;
+    if (unused_vectors && !flow) *unused_vectors=unused;
     return {body.start,~changed,stores};
 }
 
@@ -2365,11 +2372,13 @@ bool preserved_on_returns(const Decoder &decoder,const Image &image,const ZydisD
 }
 } // namespace
 
-unsigned direct_leaf_untouched(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call) {
+unsigned direct_leaf_untouched(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,
+                               unsigned *unused_vectors) {
+    if (unused_vectors) *unused_vectors=0;
     static const Decoder decoder;
     const auto body=direct_body(image,ip,call,leaf_byte_limit);
     if (!body || !image.readonly_section(body->start,body->size,true)) return 0;
-    return leaf_writes(decoder,image,*body).untouched;
+    return leaf_writes(decoder,image,*body,nullptr,unused_vectors).untouched;
 }
 
 unsigned direct_selector_untouched(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call) {

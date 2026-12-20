@@ -1110,9 +1110,9 @@ constexpr unsigned observed_site_limit=256;
 // Collect values while proving that each stack slot has a reaching
 // store on every path. A store proves the slot even if the paths
 // disagree on its value or its source register is no longer live.
-struct StackArguments {
-    using Value=FunctionCode::KnownCall::StackValue;
-    using Values=FunctionCode::KnownCall::StackValues;
+struct PreparedArguments {
+    using Value=FunctionCode::KnownCall::PreparedValue;
+    using Values=FunctionCode::KnownCall::PreparedValues;
     Values values{};
     unsigned seen=0;
 
@@ -1126,13 +1126,25 @@ struct StackArguments {
         if (bits<64) value&=(std::uint64_t{1}<<bits)-1;
         return {Value::Number,value};
     }
+    static Value scalar(const Image &image,U32 ip,const FunctionOp &op,unsigned bits,const XmmWrite &effect) {
+        const auto need=bits==32 ? 1u : 3u;
+        if (op.names || !effect.known || effect.masked || effect.affected!=need ||
+            (op.ops[0].actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return {};
+        if (effect.zero==need) return {Value::Scalar,0};
+        if (!xmm_load_copy(op.ins,op.ops) || op.ops[1].size!=bits ||
+            xmm_scalar_result_bits(op.ins)!=bits) return {};
+        const auto source=xref::static_address(image,ip,op.ins,op.ops[1]);
+        if (source) if (const auto raw=image.fixed_float_bits(*source,bits))
+            return {Value::Scalar,*raw};
+        return {};
+    }
 
     struct Path {
         unsigned changed_xmm=0;
-        unsigned pending=0,stable=0;
+        unsigned pending=0,stable=0,vectors=0;
         std::array<std::uint16_t,WinStackWidths{}.size()> source{};
 
-        void store(StackArguments &out,const FunctionOp &op,unsigned slot,unsigned width,
+        void store(PreparedArguments &out,const FunctionOp &op,unsigned slot,unsigned width,
                    unsigned changed,bool hidden) {
             if (op.names || op.ins.operand_count_visible!=2) return out.record(slot,{});
             const auto &src=op.ops[1];
@@ -1151,28 +1163,43 @@ struct StackArguments {
             const auto m=op.ins.mnemonic;
             const bool scalar=(width==32 && (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_VMOVSS)) ||
                 (width==64 && (m==ZYDIS_MNEMONIC_MOVSD || m==ZYDIS_MNEMONIC_VMOVSD));
-            if (!hidden && scalar && lane>=0 && !(changed_xmm&(1u<<lane)))
-                return out.record(slot,{Value::Vector,static_cast<unsigned>(lane)});
+            if (scalar && lane>=0) {
+                source[slot]=static_cast<std::uint16_t>(lane);
+                vectors|=1u<<slot;
+                pending|=1u<<slot;
+                if (!hidden && !(changed_xmm&(1u<<lane))) stable|=1u<<slot;
+                return;
+            }
             out.record(slot,{});
         }
-        void commit(StackArguments &out,unsigned i,Value v={}) {
-            if (v.kind==Value::Missing && (stable&(1u<<i)))
-                v={Value::Register,static_cast<unsigned>(ZYDIS_REGISTER_RAX+std::countr_zero(source[i]))};
+        void commit(PreparedArguments &out,unsigned i,Value v={}) {
+            if (v.kind==Value::Missing && (stable&(1u<<i))) {
+                if (vectors&(1u<<i)) v={Value::Vector,source[i]};
+                else v={Value::Register,static_cast<unsigned>(ZYDIS_REGISTER_RAX+std::countr_zero(source[i]))};
+            }
             out.record(i,v);
             pending&=~(1u<<i);
         }
-        void finish(StackArguments &out) {
+        void finish(PreparedArguments &out) {
             while (pending) commit(out,std::countr_zero(pending));
         }
-        void written(StackArguments &out,const WinStackWidths &widths,const FunctionOp &op,unsigned j) {
+        void written(PreparedArguments &out,const WinStackWidths &widths,const Image &image,U32 ip,
+                     const FunctionOp &op,unsigned j) {
             const auto &dst=op.ops[j];
             const auto lane=xmm_id(dst.reg.value);
             if (lane>=0) changed_xmm|=1u<<lane;
             if (!pending) return;
+            for (auto mask=pending&vectors;lane>=0 && mask;mask&=mask-1) {
+                const unsigned i=std::countr_zero(mask);
+                if (source[i]!=lane) continue;
+                const auto need=widths[i]==32 ? 1u : 3u;
+                const auto effect=xmm_write(op.ins,op.ops,need);
+                commit(out,i,j ? Value{} : scalar(image,ip,op,widths[i],effect));
+            }
             const auto reg=bit(dst.reg.value);
             // A scratch register can hold a different value at the call.
             // Inspect only its closest definition before the store.
-            for (auto mask=pending;reg && mask;mask&=mask-1) {
+            for (auto mask=pending&~vectors;reg && mask;mask&=mask-1) {
                 const unsigned i=std::countr_zero(mask);
                 if (source[i]!=reg) continue;
                 Value v{};
@@ -1888,7 +1915,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     struct Preparation {
         unsigned used=0,covered=0,changed_pointers=0;
         unsigned stack_needed=0,vectors_needed=0;
-        StackArguments::Path sources;
+        PreparedArguments::Path sources;
         bool stack_read=false,stack_write=false,stack_address=false;
         bool spill_blocked=false,upper_written=false,hidden_writes=false;
         bool conflict() const { return stack_needed || vectors_needed || (stack_write && !stack_address); }
@@ -1896,8 +1923,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     unsigned stack_count=0;
     while (stack_count<layout.stack.size() && layout.stack[stack_count]) ++stack_count;
     const auto first=sysv ? 0 : 32+8*int(stack_count);
-    std::optional<StackArguments> facts;
-    if (site && stack_count && !site->incomplete) facts.emplace();
+    std::optional<PreparedArguments> facts;
+    if (site && (stack_count || layout.vectors) && !site->incomplete) facts.emplace();
     std::optional<Reload> reload;
     std::optional<unsigned> carried;
     const bool spills=stack && layout.closed_stack && !layout.bounded_body && !layout.caller_trial &&
@@ -1978,7 +2005,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                     const auto position=lane(v.reg.value);
                     if (!zero(op) && (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) read|=position;
                     if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
-                        if (facts) flow.sources.written(*facts,layout.stack,op,n);
+                        if (facts) flow.sources.written(*facts,layout.stack,image,ip,op,n);
                         if (flow.vectors_needed) {
                             const auto id=xmm_id(v.reg.value);
                             if (id>=0 && id<4 && (flow.vectors_needed&(1u<<id))) {
@@ -1991,6 +2018,11 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                                     return true;
                                 if (n || !effect.known || effect.masked || (effect.affected&need)!=need ||
                                     (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return true;
+                                // The path check has already found this
+                                // lane's reaching write. Merge exact bits
+                                // across all paths, including signed zero.
+                                if (facts) facts->record(FunctionCode::KnownCall::xmm_base+id,
+                                    PreparedArguments::scalar(image,ip,op,layout.bits[id],effect));
                                 flow.vectors_needed&=~(1u<<id);
                             }
                         }
@@ -2090,8 +2122,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     initial.stack_needed=(1u<<stack_count)-1;
     initial.vectors_needed=layout.vectors;
     if (scan(scan,at,stack_count || layout.vectors ? 16 : 10,initial)) return true;
-    if (facts && std::ranges::any_of(facts->values,[](const auto &v) {return v.kind!=StackArguments::Value::Missing;}))
-        site->stack_values=std::make_shared<StackArguments::Values>(facts->values);
+    if (facts && std::ranges::any_of(facts->values,[](const auto &v) {return v.kind!=PreparedArguments::Value::Missing;}))
+        site->prepared_values=std::make_shared<PreparedArguments::Values>(facts->values);
     return false;
 }
 
@@ -2862,28 +2894,73 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,U3
     if (at==code.ops.end() || !at->second.direct || at->second.linked() ||
         at->second.ins.length!=5 || *at->second.direct==call+5) return {};
     unsigned wanted=15;
+    bool stack=true;
     if (const auto found=code.known_calls.find(call);found!=code.known_calls.end()) {
         const auto &site=found->second;
         if (!site.observed || !site.incomplete) return {};
         wanted&=~(site.inputs|site.prepared|site.vectors);
-        if (!wanted) return {};
+        stack=!site.stack[0];
     }
-    std::array<U32,4> writes{};
-    const auto literals=nearby_call_literals(image,code,at,slots(image),wanted,writes);
+    const auto separate=[](const BodyRow &r) {
+        return r.op && !r.op->names && !r.has_action() && r.count==1 && r.compact_count==1 &&
+            (r.kind==BodyRowKind::Statement || r.kind==BodyRowKind::ShortAssembly ||
+             r.kind==BodyRowKind::Assembly || r.kind==BodyRowKind::Vector);
+    };
+    CallWrites writes;
+    for (auto r:earlier) {
+        if (!separate(*r) || !r->op->ins.operand_count_visible) continue;
+        const auto &dst=r->op->ops[0];
+        if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto id=xmm_id(dst.reg.value);
+            if (id>=0 && id<4) writes.vectors|=wanted&(1u<<id);
+        } else if (stack && dst.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.size>=32 && dst.mem.base==ZYDIS_REGISTER_RSP &&
+                   r->op->ins.mnemonic==ZYDIS_MNEMONIC_MOV && r->op->ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const auto off=dst.mem.disp.value;
+            if (off>=32 && !(off%8) && off/8-4<static_cast<int>(writes.stack.size()))
+                writes.slots|=1u<<(off/8-4);
+        }
+    }
+    const auto literals=nearby_call_literals(image,code,at,slots(image),wanted,&writes);
+    // A caller can clear a vector early for a conversion after a private
+    // leaf. Omit the write if the complete leaf never touches that vector.
+    unsigned unused=0;
+    if (std::ranges::any_of(writes.xmm,[](U32 pc){return pc!=0;}))
+        direct_leaf_untouched(image,call,at->second.ins,&unused);
+    const auto prior=[&](U32 pc) -> const FunctionOp * {
+        if (!pc) return nullptr;
+        for (auto r:earlier) if (r->rva==pc && separate(*r) && r->op==&code.ops.find(pc)->second) return r->op;
+        return nullptr;
+    };
     std::string out;
-    for (unsigned i=0;i<writes.size();++i) {
-        if (!(literals.mask&(1u<<i))) continue;
-        const auto &op=code.ops.find(writes[i])->second;
-        const auto row=std::ranges::find_if(earlier,[&](const auto r) {
-            return r->rva==writes[i] && r->op==&op && !op.names && !r->has_action() &&
-                r->count==1 && r->compact_count==1 && (r->kind==BodyRowKind::Statement ||
-                r->kind==BodyRowKind::ShortAssembly || r->kind==BodyRowKind::Assembly);
-        });
-        if (row==earlier.end()) continue;
+    const auto add=[&](U32 pc,std::string key,std::string value) {
         out+=out.empty() ? " [prior " : ",";
-        out+=ZydisRegisterGetString(op.ops[0].reg.value);
-        const auto n=literals.values[i];
-        out+="="+(n<1000 ? std::to_string(n) : "0x"+hex_rva(n))+"@+0x"+hex_rva(writes[i]);
+        out+=key+"="+value+"@+0x"+hex_rva(pc);
+    };
+    const auto number=[](std::uint64_t n) {return n<1000 ? std::to_string(n) : "0x"+hex_rva(n);};
+    for (unsigned i=0;i<writes.gpr.size();++i) {
+        if (literals.mask&(1u<<i)) if (const auto *op=prior(writes.gpr[i]))
+            add(writes.gpr[i],ZydisRegisterGetString(op->ops[0].reg.value),number(literals.values[i]));
+        const auto pc=writes.xmm[i];
+        if (unused&(1u<<i)) continue;
+        const auto *op=prior(pc);
+        if (!op) continue;
+        const auto bits=xmm_scalar_result_bits(op->ins);
+        if (!bits) {
+            const auto effect=xmm_write(op->ins,op->ops,15);
+            if (effect.known && !effect.masked && effect.zero==15)
+                add(pc,"xmm"+std::to_string(i),"0");
+            continue;
+        }
+        const auto lanes=bits==32 ? 1u : 3u;
+        const auto v=PreparedArguments::scalar(image,pc,*op,bits,xmm_write(op->ins,op->ops,lanes));
+        if (v.kind==PreparedArguments::Value::Scalar)
+            add(pc,xmm_part({i,lanes}),Image::float_text(v.value,bits));
+    }
+    for (unsigned i=0;i<writes.stack.size();++i) if (const auto *op=prior(writes.stack[i])) {
+        const auto bits=op->ops[0].size;
+        if (bits!=32 && bits!=64) continue;
+        const auto stored=PreparedArguments::number(op->ops[1].imm.value.u,bits);
+        add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",number(stored.value));
     }
     if (!out.empty()) out+="]";
     return out;
@@ -3068,11 +3145,16 @@ const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &pro
     return &copy;
 }
 
+static std::string scalar_argument(std::uint64_t value,unsigned bits) {
+    const auto text=Image::float_text(value,bits);
+    return text.empty() ? std::string{} : "f"+std::to_string(bits)+"("+text+")";
+}
+
 static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned slot) {
-    using Value=FunctionCode::KnownCall::StackValue;
+    using Value=FunctionCode::KnownCall::PreparedValue;
     const auto bits=site.stack[slot];
-    if (site.stack_values && !site.incomplete) {
-        const auto [kind,value]=(*site.stack_values)[slot];
+    if (site.prepared_values && !site.incomplete) {
+        const auto [kind,value]=(*site.prepared_values)[slot];
         switch (kind) {
         case Value::Number: {
             const auto mask=bits<64 ? (std::uint64_t{1}<<bits)-1 : UINT64_MAX;
@@ -3082,6 +3164,7 @@ static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned s
         }
         case Value::Register: return ZydisRegisterGetString(physical_register(static_cast<Reg>(value),bits));
         case Value::Vector: return xmm_part({static_cast<unsigned>(value),bits==32 ? 1u : 3u});
+        case Value::Scalar: return scalar_argument(value,bits);
         case Value::Address: return "rsp+"+std::to_string(value);
         default: break;
         }
@@ -3216,7 +3299,15 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         }
         if (!joined.empty()) joined+=compact ? "," : ", ";
         if (observed && (observed->vectors&(1u<<i))) {
-            joined+=xmm_part({i,physical_width(*observed,i)==32 ? 1u : 3u});
+            const auto bits=physical_width(*observed,i);
+            if (!observed->incomplete && observed->prepared_values && i<4) {
+                const auto &v=(*observed->prepared_values)[FunctionCode::KnownCall::xmm_base+i];
+                if (v.kind==FunctionCode::KnownCall::PreparedValue::Scalar) {
+                    joined+=scalar_argument(v.value,bits);
+                    continue;
+                }
+            }
+            joined+=xmm_part({i,bits==32 ? 1u : 3u});
             continue;
         }
         if (i<inputs.size() && !inputs[i].empty()) {

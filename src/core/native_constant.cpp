@@ -1,5 +1,7 @@
 #include "native_field_index.hpp"
 #include "native_value_bits.hpp"
+#include "native_xmm.hpp"
+#include <bit>
 
 namespace dfa::native {
 namespace {
@@ -358,24 +360,132 @@ std::optional<std::uint64_t> register_literal(const Image &image,const FunctionC
     return {};
 }
 
+namespace {
+// A local array or structure can occupy the same offsets as the outgoing
+// arguments. Only show optional stores in the contiguous setup beginning
+// after the shadow space, below any address-taken or reused local.
+struct StackSetup {
+    unsigned initialized=0;
+    bool active=false;
+    unsigned permitted=~0u;
+
+    void exclude_from(std::int64_t start) {
+        if (start>=32 && start<32+8*std::int64_t(WinStackWidths{}.size()))
+            permitted&=(1u<<((start-32)/8))-1;
+    }
+
+    void finish(CallWrites &writes) const {
+        for (unsigned i=std::countr_one(initialized&permitted);i<writes.stack.size();++i) writes.stack[i]=0;
+    }
+};
+
+// A read on the continuation can disqualify optional evidence. Never
+// propagate a value across the call or infer anything on another path.
+void exclude_live_slots(CallWrites &writes,const FunctionCode &code,Iter call,unsigned subsystem) {
+    auto expected=std::uint64_t(call->first)+call->second.ins.length;
+    auto it=std::next(call);
+    for (unsigned n=0;n<10 && writes.slots && it!=code.ops.end();++it,++n) {
+        const auto &[ip,op]=*it;
+        const auto &ins=op.ins;
+        if (ip!=expected || op.remote_label || op.non_branch_entry) break;
+        expected+=ins.length;
+        if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        if (literal_barrier(ins,subsystem) || !visible_data(ins)) break;
+        for (unsigned j=0;j<ins.operand_count_visible;++j) {
+            const auto &v=op.ops[j];
+            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(v.reg.value)==4 &&
+                (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return;
+            if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
+            if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return;
+            const auto start=v.mem.disp.value;
+            if (v.mem.base==ZYDIS_REGISTER_RSP && v.mem.index==ZYDIS_REGISTER_NONE &&
+                start>=32 && start<32+8*std::int64_t(writes.stack.size()))
+                writes.slots&=(1u<<((start-32)/8))-1;
+        }
+    }
+}
+
+void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std::uint32_t pc,
+                  std::span<const ZydisDecodedOperand> operands) {
+    const auto &ins=op.ins;
+    if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(ins.mnemonic)) writes.vectors=0;
+    for (const auto &v:operands) {
+        const bool write=v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
+        if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            if (write && gpr_number(v.reg.value)==4) {
+                writes.slots=0;
+                setup.active=false;
+            }
+            if (!writes.vectors) continue;
+            const auto id=xmm_id(v.reg.value);
+            if (id<0 || id>=4 || !(writes.vectors&(1u<<id))) continue;
+            // Stop at a use too. Without a verified layout a consumed
+            // temporary adds noise to the selected call's input evidence.
+            if (write && &v==operands.data() && !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) writes.xmm[id]=pc;
+            writes.vectors&=~(1u<<id);
+        }
+        if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
+        if (writes.vectors) {
+            const auto id=xmm_id(v.mem.index);
+            if (id>=0 && id<4) writes.vectors&=~(1u<<id);
+        }
+        if (!setup.active) continue;
+        const auto start=v.mem.disp.value;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && v.mem.base==ZYDIS_REGISTER_RSP) {
+            setup.exclude_from(start);
+            continue;
+        }
+        const bool exact=ins.address_width==64 && v.mem.base==ZYDIS_REGISTER_RSP &&
+            v.mem.index==ZYDIS_REGISTER_NONE && v.mem.segment==ZYDIS_REGISTER_SS;
+        if (!exact || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || !v.size ||
+            (write && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,op.ops))) {
+            if (write || (v.mem.base==ZYDIS_REGISTER_RSP && !exact)) writes.slots=0;
+            continue;
+        }
+        if (write && start>=32 && start<32+8*std::int64_t(writes.stack.size()) && start%8==0 &&
+            v.size>=32 && v.size<=64 && v.actions==ZYDIS_OPERAND_ACTION_WRITE)
+            setup.initialized|=1u<<((start-32)/8);
+        for (auto mask=writes.slots;mask;mask&=mask-1) {
+            const auto i=std::countr_zero(mask);
+            const auto at=32+8*i;
+            if (start>=at+8 || start<=at-int((v.size+7)/8)) continue;
+            if (write && start==at && v.size>=32 && &v==operands.data() && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                ins.operand_count_visible==2 && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                (v.actions&ZYDIS_OPERAND_ACTION_WRITE)) writes.stack[i]=pc;
+            writes.slots&=~(1u<<i);
+        }
+    }
+}
+}
+
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,
     decltype(FunctionCode::ops)::const_iterator at,std::span<const ZydisRegister> slots,unsigned requested,
-    std::span<std::uint32_t> writes) {
+    CallWrites *writes) {
     FunctionCode::KnownCall::Literals result;
     if (code.overlap || code.fragment || (code.windowed && !code.window_incoming) ||
         code.resume_rva || !code.partial.empty()) return result;
     const auto begin=code.ops.begin();
     if (at==code.ops.end()) return result;
+    if (writes && writes->slots) exclude_live_slots(*writes,code,at,image.pe.subsystem);
+    StackSetup setup{0,writes && writes->slots};
     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
     // The preceding call is a barrier. Across a window each instruction
     // can therefore be inspected by at most one of these local scans.
-    for (unsigned left=12; left && requested && at!=begin; --left) {
+    for (unsigned n=0;n<16 && at!=begin;++n) {
+        if (n==12) {
+            if (!setup.active) break;
+            requested=0;
+            writes->vectors=0;
+        }
+        if (!requested && !setup.active && (!writes || !writes->vectors)) break;
         const auto &[next,use]=*at;
         if (use.incoming || use.non_branch_entry || use.remote_label) break;
         const auto &[pc,op]=*--at;
         if (std::uint64_t(pc)+op.ins.length!=next || literal_barrier(op.ins,image.pe.subsystem)) break;
         const auto operands=data_operands(image,pc,op,scratch);
         if (!operands.data()) break;
+        if (writes && (writes->vectors || setup.active)) prior_writes(*writes,setup,op,pc,operands);
+        if (!requested) continue;
         for (const auto &v:operands) {
             if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
             const auto key=gpr_number(v.reg.value);
@@ -389,12 +499,12 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
             if (const auto n=direct_literal(op)) {
                 result.mask|=bit;
                 result.values[index]=*n;
-                if (index<writes.size()) writes[index]=pc;
+                if (writes && index<writes->gpr.size()) writes->gpr[index]=pc;
             }
         }
         // Without a callee-side read, a register consumed by a more
         // recent instruction may be just a temporary for that operation.
-        if (!writes.empty()) {
+        if (writes) {
             const auto used=[&](Reg reg) {
                 const auto key=gpr_number(reg);
                 if (key<0) return;
@@ -410,6 +520,7 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
             }
         }
     }
+    if (writes) setup.finish(*writes);
     return result;
 }
 

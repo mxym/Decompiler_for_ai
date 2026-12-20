@@ -1,16 +1,88 @@
 import unittest
 from collections import Counter
+from types import SimpleNamespace
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+from elftools.dwarf.structs import DWARFStructs
 
 from export_dfa_calls import CallAnchors, get_function, named_export_forms, same_row, unique_export_targets
+from ground_truth import DWARFExprParser, operand_evidence
 from measure_call_lookup import in_group, origin_literal
-from measure_call_values import values
+from measure_call_values import (explicit_bits, extra_direct, extra_values, measure_extra,
+                                 target_scores, values, vector_origin)
 
 from score import arguments, call_status, display_integer, display_key, score, visible_forms
 
 
 class VisibleCallTests(unittest.TestCase):
+    def test_stack_and_typed_operands(self):
+        def arg(location, value):
+            return SimpleNamespace(tag="DW_TAG_call_site_parameter", attributes={
+                "DW_AT_location": SimpleNamespace(value=list(bytes.fromhex(location))),
+                "DW_AT_call_value": SimpleNamespace(value=list(bytes.fromhex(value))),
+            })
+
+        rows = [arg("61", "a4 01 04 00 00 00 80"),  # XMM0, negative zero
+                arg("77 20", "31"), arg("77 28", "33"), arg("77 28", "34"),
+                arg("77 c0 00", "32"),  # signed LEB128 +64
+                arg("77 18", "35"), arg("77 21", "36"), arg("76 20", "37"),
+                arg("77 30 06", "38"), arg("77 38", "31 32 22")]
+        parser = DWARFExprParser(DWARFStructs(True, 32, 8, dwarf_version=5))
+        regs, other, stack = operand_evidence(SimpleNamespace(iter_children=lambda: iter(rows)), parser)
+        self.assertEqual(regs, {17: {"typed_bytes": "00000080"}})
+        self.assertEqual(len(other), len(rows)-1)
+        self.assertEqual(stack, {32: {"constant": 1}, 64: {"constant": 2}, 56: {}})
+
+    def test_extra_call_values(self):
+        site = dict(target=0x1000, params=[["float", 4], ["integer", 4], ["integer", 8],
+                                         ["integer", 8], ["integer", 4], ["float", 8]],
+                    stratum="float", registers={"17": {"typed_bytes": "00000080"}},
+                    stack_at_rsp={"32": {"constant": -1}, "40": {"typed_bytes": "000000000000f03f"}})
+        todo = extra_values(site)
+        self.assertEqual(todo, {0: 0x80000000, 4: 0xffffffff, 5: 0x3ff0000000000000})
+        self.assertEqual(extra_values(dict(site, stratum="variadic")), {})
+        self.assertNotIn(0, extra_values(dict(site, other_locations=[[0x61]])))
+        self.assertEqual(extra_values(dict(site, registers={"17": {"typed_bytes": "0000"}})),
+                         {4: 0xffffffff, 5: 0x3ff0000000000000})
+        self.assertEqual(explicit_bits("f32(-0.0)"), (32, 0x80000000))
+        for bad in ("1", "f32(1+2)", "f64(1e999)", "f32(nan)", "f32(1e39)", "u32(eax)"):
+            self.assertIsNone(explicit_bits(bad))
+
+        def answer(line):
+            return {"lines": [{"text": line}]}
+
+        def probe(line, request=None):
+            row = {"pc": 0x1010, "file": "a", "target": 0x1000, "slots": []}
+            measure_extra(request, row, answer(line), site, {}, todo)
+            return row
+
+        physical = ("call +0x1000 [edx=4] [prior xmm0.f32=-0.0@+0x1002,"
+                    "mem64[rsp+32]=0xffffffff@+0x1004,mem64[rsp+40]=0x3ff0000000000000@+0x1008]")
+        row = probe(physical)
+        self.assertEqual(row["slots"], [[i, "physical", "correct"] for i in (1, 5, 6)])
+        doubled = physical.replace("[edx=4]", "[xmm0=0,mem32[rsp+32]=1]")
+        self.assertEqual(extra_direct(answer(doubled), 0x1010, site, {}), {5: ("physical", 64, todo[5])})
+        changed = probe("sub_1000(f32(0),4,r8,r9,u8(255),f64(1))")
+        self.assertEqual([status for _, _, status in changed["slots"]], ["wrong", "narrow", "correct"])
+        self.assertEqual(probe("sub_1000(f64(0),4,r8,r9,u32(0),f64(1))")["slots"][0][-1], "wide")
+        self.assertEqual(extra_direct(answer("sub_1000(f32(-0.0))"), 0x1010, site, {}), {})
+        reply = dict(answer("movss xmm0,mem ; image+0x2010 = -0.0"),
+                     scope="xmm0.f32; known predecessor path")
+        self.assertIsNone(vector_origin(dict(reply, limited=True), "xmm0.f32", 32))
+        self.assertIsNone(vector_origin(reply, "xmm1.f32", 32))
+
+        def ask(row, command):
+            self.assertEqual(command, "origin rva:1010,xmm0.f32")
+            return reply
+
+        followed = probe("call +0x1000", ask)
+        self.assertEqual(followed["slots"], [[1, "origin", "correct"], [5, "stack", "unresolved"],
+                                              [6, "stack", "unresolved"]])
+        metrics = target_scores([row, row, dict(followed, file="b")])
+        self.assertEqual(metrics["xmm"]["direct"], 0.5)
+        self.assertEqual(metrics["xmm"]["correct"], 1)
+        self.assertEqual(metrics["stack_float"]["correct"], 0.5)
+
     def test_focused_values(self):
         site = dict(target=0x1000, params=[["integer", 8], ["integer", 4]],
                     stratum="integer", consistent_registers=True)

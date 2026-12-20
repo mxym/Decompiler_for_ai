@@ -1,5 +1,6 @@
 #include "native_image.hpp"
 #include "dfa/zip_name.hpp"
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -39,9 +40,7 @@ bool wide_text(const Image &image,std::uint32_t rva,std::span<const std::uint8_t
     return false;
 }
 
-template<class T> std::optional<std::string> finite_literal(const std::uint8_t *data) {
-    T value;
-    std::memcpy(&value, data, sizeof(value));
+template<class T> std::optional<std::string> finite_text(T value) {
     if (!std::isfinite(value)) return {};
     char buffer[64];
     const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value);
@@ -53,6 +52,10 @@ template<class T> T value_at(const std::uint8_t *data) {
     T value;
     std::memcpy(&value,data,sizeof(value));
     return value;
+}
+
+template<class T> std::optional<std::string> finite_literal(const std::uint8_t *data) {
+    return finite_text(value_at<T>(data));
 }
 
 bool fixed_scalar(const Image &image,std::uint32_t rva,unsigned size) {
@@ -93,6 +96,24 @@ bool fixed_scalar(const Image &image,std::uint32_t rva,unsigned size) {
     }
     return true;
 }
+}
+
+std::optional<std::uint64_t> Image::fixed_float_bits(std::uint32_t rva,unsigned bits) const {
+    if (bits!=32 && bits!=64) return {};
+    const auto *section=readonly_section(rva,bits/8);
+    if (!section || !fixed_scalar(*this,rva,bits/8) || !loader_unchanged(rva,bits/8)) return {};
+    const auto *data=bytes.data()+section->raw_offset+(rva-section->rva);
+    if (bits==32 && std::isfinite(value_at<float>(data))) return value_at<std::uint32_t>(data);
+    if (bits==64 && std::isfinite(value_at<double>(data))) return value_at<std::uint64_t>(data);
+    return {};
+}
+
+std::string Image::float_text(std::uint64_t value,unsigned bits) {
+    auto text=bits==32 ? finite_text(std::bit_cast<float>(std::uint32_t(value))) :
+                         finite_text(std::bit_cast<double>(value));
+    if (!text) return {};
+    if (*text=="-0") *text="-0.0";
+    return *text;
 }
 
 std::optional<std::string> Image::float_literal(std::uint32_t rva, unsigned bits,bool substitute) const {
