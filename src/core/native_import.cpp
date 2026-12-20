@@ -124,10 +124,11 @@ struct FixedLayout {
     RuntimeRow row;
     unsigned prologue,alloc_end,bytes;
 };
-enum class FrameCheck { Ordinary, Standalone, Cleanup };
+enum class FrameCheck { Ordinary, Standalone, Cleanup, Cold };
 std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,std::span<const Image::FrameOp> proof,
                                         FrameCheck check=FrameCheck::Ordinary) {
     const bool standalone=check==FrameCheck::Standalone;
+    const bool cold=check==FrameCheck::Cold;
     using Op=Image::FrameOp;
     const auto table=runtime_table(image);
     const auto next=next_runtime(table,site);
@@ -138,14 +139,14 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         (next>=2 && row_at(next-2).end>row.begin) || (next<table.size()/12 && row_at(next).begin<row.end)) return {};
     const auto info=image.at(row.unwind);
     // Dynamic, chained and machine frames require a different coordinate system.
-    if (info.size()<4 || (info[0]&7)!=1 || (info[0]>>3)>3 || info[3] || !info[1] ||
+    if (info.size()<4 || (info[0]&7)!=1 || (info[0]>>3)>3 || info[3] || (!info[1])!=cold ||
         !unwind_info(image,row).valid) return {};
     if (proof.empty()) {
-        if (site-row.begin<info[1] || (standalone && info[0]!=1)) return {};
+        if (cold || site-row.begin<info[1] || (standalone && info[0]!=1)) return {};
     } else {
         if (row.begin!=site || info[1]>row.end-row.begin || proof.size()>19) return {};
         const bool handler=(info[0]>>3)!=0;
-        if (handler!=(check==FrameCheck::Cleanup)) return {};
+        if (handler!=(check==FrameCheck::Cleanup || cold)) return {};
     }
     // A Win64 prologue saves at most eight integer and ten vector registers
     // and makes one allocation. Match each decoded operation exactly once.
@@ -174,7 +175,7 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         // never stack coordinates derived from such a coalesced record.
         const bool save=op==4 || op==5 || op==8 || op==9;
         const bool coalesced=standalone && previous_save && (save || op==1 || op==2);
-        if (!end || end>previous || (end==previous && proof.empty() && !coalesced)) return {};
+        if ((!end)!=cold || end>previous || (end==previous && proof.empty() && !coalesced)) return {};
         previous=end;
         previous_save=save;
         if (op==0) { // PUSH_NONVOL
@@ -190,7 +191,7 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
             if (!match(vector ? Op::SaveXmm : Op::Save,end,arg,slot)) return {};
             continue;
         }
-        if (alloc_end) return {};
+        if (bytes) return {};
         if (op==2) bytes=8*(arg+1);
         else if (op==1 && arg<=1 && i+1+arg<=info[2]) {
             bytes=arg ? integer<std::uint32_t>(entry+2) : 8u*integer<std::uint16_t>(entry+2);
@@ -199,7 +200,7 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         if (!bytes || (bytes&7) || !match(Op::Allocate,end,0,bytes)) return {};
         alloc_end=end;
     }
-    if (!alloc_end || used!=(1u<<proof.size())-1) return {};
+    if (!bytes || used!=(1u<<proof.size())-1) return {};
     return FixedLayout{row,info[1],alloc_end,bytes};
 }
 } // namespace
@@ -244,6 +245,46 @@ bool Image::matches_cleanup_frame(std::uint32_t begin,std::uint32_t end,std::spa
     if (proof.empty()) return false;
     const auto layout=fixed_layout(*this,begin,proof,FrameCheck::Cleanup);
     return layout && layout->row.end==end && contiguous_code(begin,layout->prologue);
+}
+
+// A split Win64 cold range can start in an already established frame.
+// Its offset-zero unwind records describe saved slots instead of PUSHes.
+// Compare that layout to both the primary instructions and their records.
+bool Image::matches_cold_frame(std::uint32_t site,const RuntimePiece &cold) const {
+    if (!cold.win64_unwind || !cold.handler || !cold.handler_data || cold.entry!=cold.begin ||
+        cold.entry_end!=cold.end || at(cold.handler,true).empty()) return false;
+    const auto owner=runtime_piece(site);
+    if (!owner || owner->entry!=owner->begin || owner->entry_end!=owner->end ||
+        owner->handler!=cold.handler || owner->handler_flags!=cold.handler_flags || !owner->handler_data ||
+        (cold.begin<owner->end && owner->begin<cold.end)) return false;
+    const auto frame=fixed_stack_allocation(site);
+    if (!frame || frame->begin!=owner->begin || frame->end!=owner->end || frame->bytes>UINT32_MAX-64) return false;
+    std::array<FrameOp,9> proof;
+    unsigned used=0,count=0;
+    for (auto ip=frame->begin;ip<frame->body;) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(at(ip,true),ins,v) || ins.length>frame->body-ip) return false;
+        ip+=ins.length;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
+            const unsigned id=ZydisRegisterGetId(v[0].reg.value);
+            if (id>=16 || (used&(1u<<id)) || count>=proof.size()-1) return false;
+            used|=1u<<id;
+            proof[count++]={FrameOp::Push,ip-frame->begin,id,0};
+        } else if (ins.mnemonic==ZYDIS_MNEMONIC_SUB) {
+            if (ip!=frame->body) return false;
+        } else if (ip==frame->body) return false;
+    }
+    const auto depth=frame->bytes+8*count;
+    if (!count || depth%16!=8) return false;
+    proof[count]={FrameOp::Allocate,frame->body-frame->begin,0,frame->bytes};
+    const auto ops=std::span(proof).first(count+1);
+    if (!matches_cleanup_frame(owner->begin,owner->end,ops)) return false;
+    for (unsigned i=0;i<count;++i)
+        proof[i]={FrameOp::Save,0,proof[i].reg,depth-8*(i+1)};
+    proof[count]={FrameOp::Allocate,0,0,depth};
+    const auto layout=fixed_layout(*this,cold.begin,ops,FrameCheck::Cold);
+    return layout && layout->row.end==cold.end;
 }
 
 // A bounded lookup for a fixed Win64 frame when the caller's entry lies

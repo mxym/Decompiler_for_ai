@@ -41,9 +41,10 @@ bool before_guard(ZydisMnemonic m,const ZydisDecodedOperand *ops) {
 }
 // These instructions may be scheduled between the range branch and the
 // indirect jump. Only the explicit first operand can write a GPR. Match
-// scalar MOVSD by its XMM destination to exclude the string instruction.
-bool scheduled_write(ZydisMnemonic m,const ZydisDecodedOperand *ops) {
-    switch (m) {
+// SIMD operations by their explicit destination. Never infer independence
+// from a mnemonic shared with a string operation or from implicit writes.
+bool scheduled_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+    switch (ins.mnemonic) {
     case ZYDIS_MNEMONIC_BT:
         return reg(ops[0]);
     case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_INC:
@@ -51,12 +52,22 @@ bool scheduled_write(ZydisMnemonic m,const ZydisDecodedOperand *ops) {
     case ZYDIS_MNEMONIC_SHL:
         return ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
             (reg(ops[0],64) || (reg(ops[0],32) && (ops[1].imm.value.u&31)));
+    case ZYDIS_MNEMONIC_IMUL:
+        // The one-operand form has hidden RDX:RAX destinations.
+        return ins.operand_count_visible>=2 && (reg(ops[0],32) || reg(ops[0],64));
     case ZYDIS_MNEMONIC_MOVSS: case ZYDIS_MNEMONIC_MOVSD:
         return reg(ops[0]) && ZydisRegisterGetClass(ops[0].reg.value)==ZYDIS_REGCLASS_XMM;
     case ZYDIS_MNEMONIC_CVTTSD2SI: case ZYDIS_MNEMONIC_CVTTSS2SI:
         return reg(ops[0],32) || reg(ops[0],64);
-    default: return false;
+    default: break;
     }
+    if (!ins.operand_count_visible || ins.operand_count!=ins.operand_count_visible ||
+        !reg(ops[0]) || !(ops[0].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return false;
+    const auto cls=ZydisRegisterGetClass(ops[0].reg.value);
+    if (cls!=ZYDIS_REGCLASS_XMM && cls!=ZYDIS_REGCLASS_YMM && cls!=ZYDIS_REGCLASS_ZMM) return false;
+    for (unsigned i=1;i<ins.operand_count_visible;++i)
+        if (ops[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return false;
+    return true;
 }
 using Window = std::span<const Instruction>;
 int writer(Window w, int before, ZydisRegister r) {
@@ -583,6 +594,36 @@ bool connects(const Image &image,FunctionRegions::Span from,FunctionRegions::Spa
         seen=ip;
         return true;
     });
+}
+
+// Keep a split case as an outgoing edge. Matching unwind layouts alone
+// do not join functions. Require a link from the switch or a direct path,
+// then verify every interior label against the cold row's boundaries.
+bool cold_cases(const Image &image,FunctionRegions::Span home,const Image::RuntimePiece &row,
+                std::uint32_t load,std::uint32_t fallback,std::span<const std::uint32_t> starts) {
+    const FunctionRegions::Span span{row.begin,row.end};
+    if (row.end<=row.begin || row.end-row.begin>65536 || !image.matches_cold_frame(load,row) ||
+        !image.readonly_section(row.begin,row.end-row.begin,true) ||
+        !image.contiguous_code(row.begin,row.end-row.begin)) return false;
+    auto first=std::lower_bound(starts.begin(),starts.end(),row.begin);
+    const auto last=std::lower_bound(first,starts.end(),row.end);
+    const bool direct=fallback>=row.begin && fallback<row.end;
+    if (first==last) return false;
+    const bool anchored=*first==row.begin && last-first>1;
+    if (!direct && !anchored && !connects(image,home,span,fallback)) return false;
+    auto code=image.at(row.begin,true);
+    if (code.size()<row.end-row.begin) return false;
+    code=code.first(row.end-row.begin);
+    for (auto ip=row.begin;!code.empty();) {
+        ZydisDecodedInstruction ins;
+        if (!intel_decoder().read(code,ins,nullptr)) return false;
+        if (first!=last && *first==ip) ++first;
+        const auto after=ip+ins.length;
+        if ((first!=last && *first<after) || (direct && fallback>ip && fallback<after)) return false;
+        code=code.subspan(ins.length);
+        ip=after;
+    }
+    return first==last;
 }
 
 // A compiler can place many small enum tables consecutively. In such
@@ -1449,7 +1490,13 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                                 !connects(image,piece,regions.initial,ip)) return {};
                             linked=piece;
                         } else if (*linked!=piece) return {};
-                    } else if (remote->begin!=ip || remote->entry!=ip || !same_default) return {};
+                    } else if (remote->begin!=ip || remote->entry!=ip || !same_default) {
+                        if (!relative32 || image.symbols) return {};
+                        if (!linked) {
+                            if (!cold_cases(image,regions.initial,*remote,v.ip,*cold,starts)) return {};
+                            linked=piece;
+                        } else if (*linked!=piece) return {};
+                    }
                 }
                 span={ip,remote ? remote->end : image.pe.image_size};
             } else local=true;
@@ -1595,7 +1642,7 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
             const bool update=!guard && reg(decoded[ips.size()-1].a,64) && (counter ||
                 (m==ZYDIS_MNEMONIC_XOR && reg(ops[0]) && ops[0].size>=32 &&
                  reg(ops[1]) && ops[0].reg.value==ops[1].reg.value));
-            const bool scheduled=update || (!guard && (scheduled_write(m,ops) || ins.meta.category==ZYDIS_CATEGORY_CMOV));
+            const bool scheduled=update || (!guard && (scheduled_write(ins,ops) || ins.meta.category==ZYDIS_CATEGORY_CMOV));
             const bool packed=!guard && reg(ops[0]) && ops[0].size>=32 &&
                 (double_shift || (m==ZYDIS_MNEMONIC_OR && reg(ops[1])) ||
                  (m==ZYDIS_MNEMONIC_XOR && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE));

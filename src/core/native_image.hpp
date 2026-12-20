@@ -110,6 +110,7 @@ struct Image {
     bool matches_primary_frame(std::uint32_t begin,std::uint32_t body,std::span<const FrameOp> proof) const;
     // Normal-flow display only, after proving the cleanup roots separate.
     bool matches_cleanup_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const;
+    bool matches_cold_frame(std::uint32_t site,const RuntimePiece &cold) const;
     std::optional<RuntimePiece> handler_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const;
     std::vector<RuntimePiece> nearby_typed_records(const RuntimePiece &owner) const;
     std::optional<std::pair<std::uint32_t,std::uint32_t>> function_range(std::uint32_t rva) const {

@@ -309,6 +309,85 @@ def sibling_tables(exe, root):
         assert [r["rva"] for r in other["lines"]] == ([0x10ae] if bypass else []), other
 
 
+def cold_frame(flavor="ok"):
+    data = fixture()
+    struct.pack_into("<II", data, 0x98+136, 0x20e0, 24)
+    struct.pack_into("<6I", data, 0x4e0, 0x1000, 0x1080, 0x2080, 0x1080, 0x10b0, 0x20a0)
+    # Hot code pushes RBX and allocates 32 bytes. The cold range has
+    # no prologue and records RBX at +32 within the 40-byte frame.
+    data[0x480:0x48c] = bytes.fromhex("19 05 02 00 05 32 01 30 d0 10 00 00")
+    data[0x4a0:0x4b0] = bytes.fromhex("19 00 03 00 00 34 04 00 00 42 00 00 d0 10 00 00")
+    struct.pack_into("<iii", data, 0x400, *(p-0x2000 for p in (0x1030, 0x1090, 0x10a0)))
+    emit(data, 0, "53 48 83 ec 20 83 f9 02 0f 87 82000000 89 c8 48 8d 15 e90f0000 "
+         "48 63 04 82 48 01 d0 ff e0")
+    for at in (0x30, 0x80, 0x90, 0xa0):
+        emit(data, at, "b8 31 c0 90 90 48 83 c4 20 5b c3")
+    emit(data, 0xd0, "c3 c3")
+    if flavor == "middle":
+        struct.pack_into("<i", data, 0x408, 0x10a1-0x2000)
+    elif flavor == "unlinked":
+        data[0x20a] = 0x22
+        struct.pack_into("<i", data, 0x404, 0x1030-0x2000)
+    else:
+        changes = {"save": (0x4a6, 3), "allocation": (0x4a9, 0x32), "prologue": (0x4a1, 1),
+                   "handler": (0x4ac, 0xd1), "overwrite": (0x200, 0x56), "offset": (0x4a4, 1),
+                   "register": (0x4a5, 0x64)}
+        if flavor in changes:
+            off, v = changes[flavor]
+            data[off] = v
+    return data
+
+
+def scheduled_frame(before="", after=""):
+    data = fixture()
+    struct.pack_into("<iii", data, 0x400, *(p-0x2000 for p in (0x1040, 0x1050, 0x1060)))
+    # CMP and the leaf dispatch can be separated by unrelated work.
+    code = bytes.fromhex("89 c8 83 f8 02 77 69 " + before + " 48 8d 15")
+    code += struct.pack("<i", 0x2000 - 0x1004 - len(code))
+    code += bytes.fromhex("48 63 04 82 48 01 d0 " + after + " ff e0")
+    data[0x200:0x200 + len(code)] = code
+    for at in (0x40, 0x50, 0x60, 0x70):
+        emit(data, at, "48 89 c8 c3")
+    return data, 0x1000 + len(code) - 2
+
+
+def separated_cases(exe, root):
+    path = root / "separated.exe"
+
+    def query(data, commands):
+        path.write_bytes(data)
+        result = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+            input=commands.encode(), env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        return list(map(json.loads, result.splitlines()))
+
+    for flavor in ("ok", "middle", "unlinked", "save", "allocation", "handler", "offset",
+                   "overwrite", "prologue", "register"):
+        page, refs, arm, listing = query(cold_frame(flavor),
+            "explain 101e[*] 12\nxref 10a0\nexplain 101e[2] 5\nfunction-asm entry 128\n")
+        valid = flavor == "ok"
+        assert page.get("scope", "").startswith("switch;") == valid, (flavor, page)
+        assert [row["rva"] for row in refs["lines"]] == ([0x101e] if valid else []), (flavor, refs)
+        assert all(row["rva"] < 0x1080 for row in listing["lines"]), listing
+        if valid:
+            assert [row["rva"] for row in page["lines"]] == [0x1030, 0x1090, 0x10a0], page
+            assert arm["lines"][0]["rva"] == 0x10a0 and "outside primary" in arm["scope"], arm
+
+    for before, after, product in (
+            ("48 69 c9 38 01 00 00", "0f 28 f0", "rcx*=312"),
+            ("6b c9 0d", "c5 f8 28 f0", "ecx*=13"),
+            ("48 69 c0 38 01 00 00", "", ""),  # subscript overwritten
+            ("48 f7 e9", "", ""),              # implicit RDX:RAX
+            ("", "48 0f af c1", ""),          # target overwritten
+            ("", "66 48 0f 7e c0", "")):      # vector to the target GPR
+        data, pc = scheduled_frame(before, after)
+        page, view, refs = query(data, f"explain {pc:x}[*] 12\nexplain entry 64\nxref 1050\n")
+        assert page.get("scope", "").startswith("switch;") == bool(product), (before, after, page)
+        assert [r["rva"] for r in refs["lines"]] == ([pc] if product else []), (before, after, refs)
+        if product:
+            text = str(view["lines"])
+            assert text.index(product) < text.index("xmm6") < text.index("switch ("), view
+
+
 def guarded_tables(exe, root):
     path = root / "guarded.exe"
 
@@ -399,6 +478,7 @@ def guarded_tables(exe, root):
 
 
 def run(exe, root):
+    separated_cases(exe, root)
     guarded_tables(exe, root)
     sibling_tables(exe, root)
     selector_calls(exe, root)

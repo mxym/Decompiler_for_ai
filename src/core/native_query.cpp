@@ -1332,10 +1332,10 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (!cache) {
                 // Coverage counters are stored alongside the edges. Invalidate
                 // older indexes even when a stronger proof keeps every target.
-                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v30-elf-go-switch" :
-                                    image.is_elf() ? "refs-v29-elf-switch" :
-                                    image.coff && image.coff->has_go_section ? "refs-v53-pe-go-switch" :
-                                    image.symbols ? "refs-v27-native-switch" : "refs-v53-switch";
+                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v31-elf-go-switch" :
+                                    image.is_elf() ? "refs-v30-elf-switch" :
+                                    image.coff && image.coff->has_go_section ? "refs-v54-pe-go-switch" :
+                                    image.symbols ? "refs-v28-native-switch" : "refs-v54-switch";
                 if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                 std::error_code ec;
                 const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();
