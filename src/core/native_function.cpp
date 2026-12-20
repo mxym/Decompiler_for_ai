@@ -6635,14 +6635,17 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
             if (next->ip!=ip || next->length!=insn.ins.length) return;
             continue;
         }
-        if (insn.ins.meta.category!=ZYDIS_CATEGORY_CALL || !insn.direct || insn.linked() ||
-            insn.ins.length!=5 || insn.ins.opcode!=0xe8 || !insn.ins.raw.imm[0].is_relative ||
-            *insn.direct==ip+5 || insn.no_return || image.at(*insn.direct,true).empty()) continue;
+        if (!relative_call(insn) || insn.linked() || insn.ins.length!=5 ||
+            *insn.direct==ip+5 || image.at(*insn.direct,true).empty()) continue;
         // Compact summaries supplement the normal body with local calls
         // whose input locations can be verified. Keep import bookkeeping
         // and bare transfers in the ordinary session.
-        if (terse && !ordinary_import_thunk_name(image,*insn.direct).empty()) continue;
-        calls.rows.push_back({.rva=ip,.kind=BodyRowKind::Statement,.op=&insn,.text={}});
+        if (terse && (insn.no_return || !ordinary_import_thunk_name(image,*insn.direct).empty())) continue;
+        // A terminal CALL is still an addressable site. Keep the raw
+        // transfer and its no-return marker without consuming any of
+        // the argument budget for returning calls in other handlers.
+        const auto kind=insn.no_return ? BodyRowKind::Assembly : BodyRowKind::Statement;
+        calls.rows.push_back({.rva=ip,.kind=kind,.op=&insn,.text={}});
     }
     if (calls.rows.empty()) return;
     observe_unwind_calls(image,cleanup,calls,roots);

@@ -441,6 +441,24 @@ def check(exe, root):
         path.write_bytes(wide)
         rejected,=call_pages(exe,path,root,"--session",f"explain call:{pc:x} 1")
         assert "error" in rejected,rejected
+    # A direct call into a rethrow/resume thunk ends this pad. It
+    # remains addressable, but never adds a fall-through or a second
+    # row to the compact normal view. Exercise the wide lookup too.
+    for padding,slot,name in ((0,0x2148,"__cxa_rethrow"), (4200,0x22c0,"_Unwind_Resume"),
+                              (22000,0x2148,"__cxa_rethrow")):
+        wide,pc=wide_cleanup(padding,count=3)
+        wide[0x2b0:0x2b6]=b"\xff\x25"+struct.pack("<i",slot-0x10b6)
+        path.write_bytes(wide)
+        main,refs,chosen,exact,inside,again=call_pages(exe,path,root,"--session-compact",
+            "explain entry 64","xref call:10b0 1","explain call:@1 1",f"explain call:{pc:x} 1",
+            f"explain call:{pc+1:x} 1","explain entry 64")
+        assert main==again and pc not in targets(main) and "error" in inside,(main,inside)
+        assert targets(refs)==targets(chosen)==[pc] and chosen==exact,(refs,chosen,exact)
+        assert name+" [noreturn]" in text(chosen) and not chosen["limited"],chosen
+        if not padding:
+            page,full,again=call_pages(exe,path,root,"--session",
+                f"explain call:{pc:x} 1","explain entry 100",f"explain call:{pc:x} 1")
+            assert page==again and targets(full).count(pc)==1 and name in text(page),(page,full)
     # The broad entry graph is shared by origin and guards. A reached
     # local setter is still valid after more than 512 incoming pads.
     wide,pc=wide_cleanup(4200,520,True)
