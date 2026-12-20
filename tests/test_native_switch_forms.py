@@ -391,6 +391,31 @@ def run(exe, root):
     view = check(data, jump, cases=(0x1020, 0x1050))
     assert view.count("switch (") == 2 and "+0x1060" in view, view
 
+    # A signed upper check and a distinct unsigned switch guard can
+    # share CMP flags. Both outgoing edges remain in the parent body.
+    data, jump = relative(before="7f 5b")
+    view = check(data, jump, cases=targets[:2])
+    assert "default:+0x1040" in view and "i32(ecx) > 1" in view and "eax=96" in view, view
+    check(*relative(before="7f 5b", after="89 d1"), valid=False)
+    check(*relative(before="7f 5b 85 c0"), valid=False)
+
+    # Loop setup after a separate entry block. A retry targets the
+    # block with the reload, never the interior of the reload or the table.
+    for branch, delta, valid in (("eb 02", 0xf5, True), ("75 09", 0xf5, False),
+                                 ("eb 02", 0xf6, False)):
+        code = bytes.fromhex(branch+" cc cc 488d35 f50f0000 4889cb 0fb60a 83f901 77")
+        code += bytes([delta])+bytes.fromhex("4863048e 4801f0 ffe0")
+        data = fixture(code)
+        struct.pack_into("<ii", data, 0x400, 0x1048-0x2000, 0x1050-0x2000)
+        if delta == 0xf6:
+            path.write_bytes(data)
+            output = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                             input=b"explain entry 64\nxref 1050\n", timeout=20)
+            body, edges = map(json.loads, output.splitlines())
+            assert "switch (" not in str(body["lines"]) and not edges["lines"], (body, edges)
+        else:
+            check(data, 0x101d, valid=valid, cases=targets[:2] if valid else ())
+
     # Clang can check the loop input and switch with consecutive JA
     # instructions. Only the first JA supplies the default, even when
     # the second targets a different continuation.

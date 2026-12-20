@@ -294,6 +294,17 @@ int compare_for(Window w,int guard,bool allow_sub=false) {
         switch (w[i].m) {
         case ZYDIS_MNEMONIC_CMP: return i;
         case ZYDIS_MNEMONIC_SUB: return allow_sub && reg(w[i].a) ? i : -1;
+        case ZYDIS_MNEMONIC_JNLE: {
+            // CMP x,N; JG other; JA default. The first branch
+            // preserves flags and cannot remove an in-range index
+            // when N is nonnegative in the comparison width.
+            if (i!=guard-1 || !i || !upper_guard(w[guard].m)) return -1;
+            const auto &cmp=w[i-1];
+            if (cmp.m!=ZYDIS_MNEMONIC_CMP || !reg(cmp.a) || !cmp.a.size ||
+                cmp.b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+                (cmp.b.imm.value.u&(UINT64_C(1)<<(cmp.a.size-1)))) return -1;
+            break;
+        }
         case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVSX:
         case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_NOP: break;
         default: return -1;
@@ -1629,10 +1640,20 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         // The default may retry an outer loop between the hoisted LEA
         // and the selector check. It must enter on a real instruction,
         // before every selector dependency, and preserve the same base.
-        if (!relative32 || !same_base || remap || computed || *otherwise>=selector_begin ||
-            selector_begin-start>switch_entry_window) return {};
-        const auto lea=entry_base(image,start,selector_begin,base,*otherwise);
-        if (!lea || lea->ip!=first) return {};
+        if (!relative32 || !same_base || remap || computed || *otherwise>=selector_begin) return {};
+        const auto lea=selector_begin-start<=switch_entry_window ?
+            entry_base(image,start,selector_begin,base,*otherwise) : std::optional<Instruction>{};
+        if (!lea || lea->ip!=first) {
+            // The loop can begin well after the prologue. The local
+            // LEA and an independent entry walk must agree at the load.
+            // Keep the table provisional until closure includes every
+            // case and every re-entry into the loop.
+            if (!local_address(base_write) || w[base_write].ip!=first ||
+                !nonvolatile_gpr(base,image.sysv_abi()) ||
+                !std::ranges::any_of(w,[&](const auto &op){return op.ip==*otherwise;})) return {};
+            const auto checked=switch_base(image,start,end,v.ip,ZydisRegisterGetId(base),known);
+            if (!checked || *checked!=*table_base) return {};
+        }
     }
     auto readable=[&](std::int64_t at,unsigned size) {
         return at>=0 && at+size<=image.pe.image_size && (at>=after || at+size<=first) &&
@@ -1931,7 +1952,8 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
             // hoisted LEA or a zero-extending write from the dispatch.
             // Only follow its fall-through and retain alternate-entry checks.
             const auto m=ins.mnemonic;
-            const bool earlier=guard && (before_guard(m,ops) || range_branch(m));
+            const bool signed_split=guard && m==ZYDIS_MNEMONIC_JNLE && upper_guard(decoded[i+1].m);
+            const bool earlier=signed_split || (guard && (before_guard(m,ops) || range_branch(m)));
             // A separate equality test may split two consumers of an
             // already masked selector. Only follow the fall-through here.
             // The taken side needs a proof over its actual predecessors.
@@ -1977,7 +1999,7 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
             // prior branch can otherwise create a spurious alternate entry.
             // A suffix starting at the second JA would appear to be a
             // detached proof and hide the first JA's real default edge.
-            const bool repeated=earlier && upper_guard(m) && decoded[i+1].m==m;
+            const bool repeated=signed_split || (earlier && upper_guard(m) && decoded[i+1].m==m);
             if ((earlier || packed) && !extended && !repeated) {
                 const Window local{decoded.data()+first,ips.size()-first};
                 auto local_proof=prove(local);
