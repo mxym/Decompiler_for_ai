@@ -494,7 +494,8 @@ NativeAnswer handler_page(const native::ExceptionPaths &paths,std::uint32_t at,s
     if (unmapped) answer.scope+="; actions without PC ranges omitted";
     return answer;
 }
-std::string exception_label(const native::ExceptionPaths &paths,std::uint32_t at,std::uint32_t entry) {
+std::string exception_label(const native::ExceptionPaths &paths,std::uint32_t at,
+                            std::uint32_t entry,std::optional<std::uint32_t> row_pc={}) {
     const auto &items=paths.paths;
     if (items.empty()) {
         if (!paths.gnu_roots) return {};
@@ -523,6 +524,10 @@ std::string exception_label(const native::ExceptionPaths &paths,std::uint32_t at
         if (more) result+=", ...";
     } else {
         const bool scoped=!specific && at!=entry && std::any_of(items.begin(),items.end(),mapped);
+        // A folded row can start at an earlier setup instruction.
+        // Keep the interval whenever the row crosses its boundary.
+        // Full requests and handlers always keep the protected ranges.
+        const bool point=row_pc && scoped && paths.gnu_roots;
         unsigned matches=0;
         bool unmapped=false;
         for (const auto &p:items) {
@@ -537,10 +542,12 @@ std::string exception_label(const native::ExceptionPaths &paths,std::uint32_t at
             if (resume) result+="resume after ";
             result+=p.kind+" +0x"+native::hex_rva(p.entry);
             if (p.filter) result+=" via +0x"+native::hex_rva(p.filter);
-            if (p.end) result+=" for [+0x"+native::hex_rva(p.begin)+",+0x"+native::hex_rva(p.end)+")";
+            if (p.end && (!point || !protects(p,*row_pc)))
+                result+=" for [+0x"+native::hex_rva(p.begin)+",+0x"+native::hex_rva(p.end)+")";
             else if (!p.ranges.empty()) result+=" ("+std::to_string(p.ranges.size())+" ranges)";
         }
-        if (!matches) result="normal flow; +0x"+native::hex_rva(at)+" outside listed EH ranges";
+        if (!matches) result=(point && *row_pc==at) ? "normal flow; outside listed EH ranges" :
+                                   "normal flow; +0x"+native::hex_rva(at)+" outside listed EH ranges";
         if (matches>2) result+=" and "+std::to_string(matches-2)+" more";
         if (unmapped) result+="; actions without PC ranges";
         if (!specific && at!=entry && !scoped) result+="; protected PCs unknown";
@@ -1402,7 +1409,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                              [](unsigned char c) { return c < 32 || c == 127; }))
                 member_scope += " (" + std::string(member_name) + ")";
         }
-        auto annotate = [&](NativeAnswer &result,HandlerSite eh={},std::string_view subject={}) {
+        auto annotate = [&](NativeAnswer &result,HandlerSite eh={},std::string_view subject={},bool point=false) {
             if (!result.error.empty()) return;
             if (image.project) image.project->annotate(result,subject.empty() ? std::nullopt : image.resolve(subject));
             if ((image.symbols && image.symbols->limited()) || (image.coff && image.coff->limited())) {
@@ -1416,7 +1423,10 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     if (const auto owner=image.runtime_piece(*at); owner && owner->handler==handler) {
                         const auto &paths=exceptions.get(*owner);
                         const auto root=eh.checked ? std::nullopt : FunctionLocations{image,flow,gpu}.exception_root(*owner,paths,*at);
-                        label=exception_label(paths,root.value_or(*at),owner->entry);
+                        std::optional<std::uint32_t> row;
+                        if (point && !root && result.lines.size()==1)
+                            row=result.selected_call ? result.selected_call->rva : result.lines.front().rva;
+                        label=exception_label(paths,root.value_or(*at),owner->entry,row);
                     }
                 }
                 result.scope+=label.empty() ? "exception paths not traversed (handler +0x"+native::hex_rva(handler)+")" : label;
@@ -1661,7 +1671,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             auto subject=request.location.substr(0,request.location.find(','));
             if (eh.handler && !request.from.empty()) subject=request.from;
             else if (eh.handler && subject.ends_with(']')) subject=subject.substr(0,subject.rfind('['));
-            annotate(result,eh,subject);
+            annotate(result,eh,subject,call_selector && request.terse_blocks && request.limit==1 && !request.skip);
             return result;
         });
     };

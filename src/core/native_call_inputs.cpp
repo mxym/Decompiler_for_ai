@@ -1192,7 +1192,8 @@ struct Probe {
     StackMask consumed_outgoing=0,merged_outgoing=0;
     StackMask self_supplied=~StackMask{},self_union=0;
     std::array<std::uint8_t,4> exposed_reads{};
-    unsigned require_home=0;
+    unsigned require_home=0,scratch_homes=0;
+    U32 non_scratch_writes=0;
     std::array<std::uint8_t,4> scalar_reads{};
     unsigned scalar_vectors=0,pending_vectors=0,typed_vectors=0;
     StackScalars stack_scalars;
@@ -2153,7 +2154,14 @@ struct Probe {
                 }
             }
         }
-        if (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) s.scalar_homes&=~bits;
+        if (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
+            s.scalar_homes&=~bits;
+            // A partial overwrite must not turn an entry copy into a
+            // scratch slot. Keep this exclusion across incoming paths.
+            if (scalar_source || !aligned_home || (op.size!=32 && op.size!=64) ||
+                op.actions!=ZYDIS_OPERAND_ACTION_WRITE || (move && move->source.origin))
+                non_scratch_writes|=bits;
+        }
         if ((op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) && (s.home_origins&bits)) {
             input_conflict=true;
             return false;
@@ -3125,6 +3133,16 @@ struct Probe {
                     if (!held && (typed_vectors&(1u<<index)) &&
                         ((s.scalar_homes>>(8*index))&255u)==(scalar_reads[index]==32 ? 15u : 255u))
                         continue;
+                    // The compiler can reuse a home as scratch storage.
+                    // Distinguish an untouched slot or complete scalar
+                    // stores from a surviving or exposed entry copy.
+                    if (!held && !depth && !layout && !extended && !tail && !leaf_only && !shared_lifetime) {
+                        const auto cell=(s.home>>(8*index))&255u;
+                        if (!cell || cell==15 || cell==255) {
+                            scratch_homes|=1u<<index;
+                            continue;
+                        }
+                    }
                     if (held!=255 && held!=15) {input_conflict=true; break;}
                     require_home|=1u<<index;
                 }
@@ -4039,6 +4057,15 @@ struct Probe {
             const bool tentative=partial && !layout && !extended && !depth && !unix_abi &&
                 stack_bytes && observed==15 && !scalar_vectors && !pending_vectors;
             if ((partial && !tentative) || reads[win[i]]<exposed_reads[i]) require_home|=1u<<i;
+        }
+        // Passing a home address is never itself evidence of an
+        // argument. Require a separate observed use at that ordinal,
+        // before consulting callers for any missing definitions.
+        if (scratch_homes) {
+            if ((!scalar_vectors && !stack_bytes) || (scratch_homes&~(observed|typed_vectors)) ||
+                require_home || !normal_exit) input_conflict=true;
+            for (unsigned i=0;i<4;++i)
+                if ((scratch_homes&(1u<<i)) && (non_scratch_writes&(255u<<(8*i)))) input_conflict=true;
         }
         if (require_home) {
             // An escaped home can be overwritten by the helper. Its

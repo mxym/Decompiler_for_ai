@@ -2440,7 +2440,9 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     struct Preparation {
         unsigned used=0,covered=0,changed_pointers=0;
         unsigned stack_needed=0,vectors_needed=0;
-        unsigned settled_gpr=0,partial_gpr=0;
+        // A complete reaching write can settle a partial update. Only
+        // an independent final assignment can rule out a competing XMM.
+        unsigned settled_gpr=0,partial_gpr=0,assigned_gpr=0;
         PreparedArguments::Path sources;
         bool stack_read=false,stack_write=false,stack_address=false;
         bool spill_blocked=false,hidden_writes=false;
@@ -2450,7 +2452,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     // Win64 uses one ordinal for both banks. A vector consumed by
     // this caller can be scratch when a complete GPR write and an
     // independent callee read agree on the same integer position.
-    const bool mixed=trial && trial->vectors && !trial->stack[0] && !layout.encoded && layout.resolved &&
+    const bool mixed=trial && trial->vectors && !layout.encoded && layout.resolved &&
                      !sysv && !padded_extent && !code.windowed;
     unsigned stack_count=0;
     while (stack_count<layout.stack.size() && layout.stack[stack_count]) ++stack_count;
@@ -2481,7 +2483,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     // covers a shorter one, never the other way around.
     struct Visit {
         U32 ip;
-        unsigned used,covered,pointers,settled,flags,overlap;
+        unsigned used,covered,pointers,settled,assigned,flags,overlap;
         bool operator==(const Visit &) const = default;
     };
     struct Check { Visit visit; unsigned left; };
@@ -2490,8 +2492,9 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     const auto redundant=[&](U32 ip,const Preparation &f,unsigned left) {
         const unsigned flags=unsigned(f.stack_read) | unsigned(f.stack_address)<<1 |
             unsigned(f.hidden_writes)<<2 | unsigned(f.spill_blocked)<<3;
-        const unsigned watched=pointers | (stack_count && body ? bit(ZYDIS_REGISTER_RBP) : 0);
-        const Visit here{ip,f.used,f.covered,f.changed_pointers&watched,f.settled_gpr,flags,f.first_overlap};
+        const unsigned watched=mixed ? ~0u : pointers | (stack_count && body ? bit(ZYDIS_REGISTER_RBP) : 0);
+        const Visit here{ip,f.used,f.covered,f.changed_pointers&watched,f.settled_gpr,f.assigned_gpr,
+                         flags,f.first_overlap};
         for (unsigned i=0;i<visits;++i) {
             auto &prior=checked[i];
             if (prior.visit!=here) continue;
@@ -2625,7 +2628,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                             const auto reg=full(v.reg.value);
                             const auto i=static_cast<unsigned>(std::ranges::find(args,reg)-args.begin());
                             if (i<layout.count && !(flow.changed_pointers&bit(reg)) &&
-                                (v.size>=32 || v.size>=layout.bits[i])) flow.settled_gpr|=1u<<i;
+                                (v.size>=32 || v.size>=layout.bits[i])) flow.assigned_gpr|=1u<<i;
                         }
                         if (trial && trial->peers && stack_count && !position) {
                             // A final partial register update needs a
@@ -2796,7 +2799,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             // position. Reading that register for local work does not
             // stop the same value from reaching the call in that slot.
             const unsigned consumed=mixed && !flow.hidden_writes ?
-                ((flow.settled_gpr&~(layout.vectors|layout.required))<<16)&flow.used : 0;
+                ((flow.assigned_gpr&~(layout.vectors|layout.required))<<16)&flow.used : 0;
             const auto excluded=flow.covered|((layout.alternatives || layout.caller_trial) ? consumed : flow.used);
             if (const auto suspect=candidates&~excluded) {
                 if (!layout.closed_stack || layout.corroborate || layout.encoded || layout.caller_trial ||

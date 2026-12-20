@@ -584,6 +584,26 @@ def check(exe, root):
             assert "except +" not in answer["scope"]
         assert "filter +0x1080" in batch["functions"][0]["answer"]["scope"], batch
 
+    # The exact call row already identifies the protected PC. The
+    # ordinary view and larger pages keep both interval boundaries.
+    path.write_bytes(shared_pads(2))
+    one, caller, page, detail = run(exe, path, ["explain call:100d 1", "explain caller:10a0,1 1",
+                                                "explain call:100d 2", "handlers 100d"], mode="--session-compact")
+    full, = run(exe, path, ["explain call:100d 1"])
+    assert targets(one) == targets(caller) == [0x100d] and targets(detail) == [0x1018], (one, caller, detail)
+    assert one["scope"].endswith("normal flow; EH landing pad +0x1018"), one
+    assert caller.get("scope_ref") == "prev" and caller["call"]["rva"] == 0x100d, caller
+    assert page["scope"] == full["scope"] == one["scope"] + " for [+0x100d,+0x1012)", page
+    assert one["lines"] == full["lines"] and one["next_skip"] == full["next_skip"], one
+    outside = shared_pads(1)
+    outside[0x450] = 0x12
+    path.write_bytes(outside)
+    off, = run(exe, path, ["explain call:100d 1"], mode="--session-compact")
+    assert off["scope"].endswith("normal flow; outside listed EH ranges"), off
+    path.write_bytes(invoice())
+    filters, = run(exe, path, ["explain call:100d 1"], mode="--session-compact")
+    assert "filter +0x1080 for [+0x100d," in filters["scope"], filters
+
     # A summary projected from the metadata cannot substitute for a
     # requested handler analysis. Switching views in either order must
     # keep every interval, including aliases of the same landing pad.

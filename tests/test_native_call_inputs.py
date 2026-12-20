@@ -642,6 +642,34 @@ def check_scalar_trials(exe, path):
             rows = views(callee.replace("c3 cc", stop + " cc"), [double, copy], focus=focus)
             assert not any("sub_1000(" in row for row in rows), rows
 
+    # An aligned scratch pointer can occupy the same offset as a
+    # register home. The actual input is read independently by the
+    # target. No read, a partial store or an overlapping address fails.
+    local = "4883ec28 488d4c2448 ff1500010000 4883c428 c3"
+    calc = "f30f2cc3 0301 03c2 4401c0 03442428 "
+    setup = fifth + "4889d9 ba04000000 41b803000000 f30f101f "
+    for init, valid in (("", True), ("c7442420 07000000 ", True),
+                        ("48c7442420 07000000 ", True), ("c6442420 07 ", False)):
+        for reads, args in ((leaf, fifth + regs), (calc, setup)):
+            row, = views(init + reads + local, [args])
+            assert ("sub_1000(" in row) == valid, (init, row)
+    for body in (leaf.replace("4401c8", "") + local, leaf + local.replace("2448", "2449"),
+                 leaf + local.replace("2448", "2450")):
+        row, = views(body, [fifth + regs])
+        assert "sub_1000(" not in row, (body, row)
+
+    # XMM1 is scratch for an XMM3 computation when EDX is independently
+    # prepared and consumed at the same ordinal, even with a fifth slot.
+    mixed = fifth + "f30f100b f30f101f f30f58d9 4889d9 ba04000000 41b803000000 "
+    for focus in (False, True):
+        row, = views(calc + local, [mixed], focus=focus)
+        assert "sub_1000(" in row and "xmm3.f32" in row, row
+        for bad in (mixed.replace("f30f58d9", ""), mixed.replace("ba04000000", ""),
+                    mixed + "41b904000000", mixed + "01fa", mixed + "b215",
+                    mixed.replace("f30f58d9", "f30f58d9 f30f100b")):
+            row, = views(calc + local, [bad], focus=focus)
+            assert "sub_1000(" not in row, row
+
     # A known stack position at a partially analysed target still needs
     # a reaching store on every path and evidence from independent bodies.
     assert "sub_1000(" not in views(leaf + tail, [fifth + regs])[0]
