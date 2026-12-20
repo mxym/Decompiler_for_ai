@@ -411,10 +411,14 @@ struct FunctionBody {
     std::vector<BodyRow> alternatives;
     struct ProjectedCall { std::uint32_t site,previous,input,test; };
     std::vector<ProjectedCall> projected_e8_sites;
-    // Only folded calls with a separately proven frame address need
-    // the argument expressions consumed by the compact row.
-    struct FrameSetup { std::uint32_t site; std::array<std::string,6> inputs; };
-    std::vector<FrameSetup> frame_setups;
+    // Replaying a compact call must preserve all expressions consumed
+    // by the original fold. Only full copies can use an entry origin.
+    struct ProjectedSetup {
+        std::uint32_t site;
+        unsigned copies;
+        std::array<std::string,6> inputs;
+    };
+    std::vector<ProjectedSetup> projected_setups;
     // Physical incoming values that reach a call unchanged. These
     // are local to the decoded body and never establish its prototype.
     struct CallOrigins {

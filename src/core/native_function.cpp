@@ -4157,8 +4157,18 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
                    row.kind==BodyRowKind::FlagCondition ||
                    (compact && row.kind==BodyRowKind::ShortAssembly && row.compact_exit())) {
             row.text = render_condition(image, code, row, compact);
-            if (compact && row.has_action())
-                row.text+=render_row(image,code,body,body.compact_at(row.inline_action-1),true);
+            if (compact && row.has_action()) {
+                auto &action=body.compact_at(row.inline_action-1);
+                if (focus && (action.kind==BodyRowKind::CallSetup || action.kind==BodyRowKind::ForwardCall)) {
+                    // Both rows are cached separately. Neither shared
+                    // spelling may depend on the selected machine site.
+                    auto local=action;
+                    local.text.clear();
+                    render_row(image,code,body,local,true,focus);
+                    focus->inline_call=std::move(local.text);
+                    row.text+=focus->inline_call;
+                } else row.text+=render_row(image,code,body,action,true);
+            }
         } else if (compact && row.kind==BodyRowKind::Statement && row.compact_exit() &&
                    row.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP && row.inline_action) {
             row.text=render_row(image,code,body,body.compact_at(row.inline_action-1),true);
@@ -5365,9 +5375,9 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 if (prepared.remove_rows) {
                     if (projected_at!=UINT32_MAX) {
                         const auto known=code.known_calls.find(projected_at);
-                        if (known!=code.known_calls.end() && known->second.literals &&
-                            known->second.literals->stack_addresses)
-                            body.frame_setups.push_back({projected_at,std::move(prepared.values)});
+                        if (known!=code.known_calls.end() &&
+                            (known->second.wide || (known->second.literals && known->second.literals->stack_addresses)))
+                            body.projected_setups.push_back({projected_at,prepared.copies,std::move(prepared.values)});
                     }
                     if (index.empty()) {
                         index.resize(size);
@@ -5696,10 +5706,11 @@ std::string focused_call_text(const Image &image,const FunctionCode &code,Functi
         if (!value.empty() && call.compact_label) value.insert(0,"L"+hex_rva(call.rva)+": ");
         return value;
     };
-    const auto setup=std::ranges::find(body.frame_setups,site,&FunctionBody::FrameSetup::site);
+    const auto setup=std::ranges::find(body.projected_setups,site,&FunctionBody::ProjectedSetup::site);
     std::span<const std::string> inputs;
-    if (setup!=body.frame_setups.end()) inputs=setup->inputs;
+    if (setup!=body.projected_setups.end()) inputs=setup->inputs;
     if (render(nullptr,inputs)!=row.text) return {};
+    if (setup!=body.projected_setups.end()) focus.projected_copies=setup->copies;
     return render(&focus,inputs);
 }
 
@@ -5834,8 +5845,13 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         auto &row = row_at(i);
         if (row.saved_input || (mode==NativeMode::Explain && row.has_action() &&
             body.compact_at(row.inline_action-1).saved_input)) saved();
-        if (selected && (row.kind==BodyRowKind::ForwardCall || row.kind==BodyRowKind::CallSetup ||
-                         row.projected_calls))
+        const auto &input=selected && row.has_action() ? body.compact_at(row.inline_action-1) : row;
+        bool direct_input=input.kind==BodyRowKind::ForwardCall || input.kind==BodyRowKind::CallSetup;
+        if (direct_input && &input!=&row) {
+            const auto at=code.ops.find(format.call_site);
+            direct_input=at!=code.ops.end() && input.op==&at->second;
+        }
+        if (selected && (direct_input || row.projected_calls))
             focus.origins=focused_origins(image,code,body,format.call_site);
         if (format.require_call && !skip && limit==1 && !image.project && row.projected_calls) {
             auto operand=predicate_operand(image,code,body,row,format.call_site,focus);
@@ -5860,8 +5876,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             const auto site=code.known_calls.find(format.call_site);
             return site!=code.known_calls.end() && site->second.literals && site->second.literals->stack_addresses;
         }());
-        const bool decorate=(row.kind==BodyRowKind::CallSetup && row.late_preview) ||
-            (detail && (row.kind==BodyRowKind::ForwardCall || row.kind==BodyRowKind::CallSetup));
+        const bool decorate=(row.kind==BodyRowKind::CallSetup && row.late_preview) || (detail && direct_input);
         if (decorate) {
             decorated=row;
             if (row.late_preview) decorated.preview_input=row.late_preview;
@@ -5900,7 +5915,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         else if (brief_calls && action.op && action.op->direct && action.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
             // An inline guard and its action can have different cache
             // histories. Use the actual action, never parse the condition.
-            const auto &call=(&action==&row) ? text : render_row(image,code,body,action,true);
+            const auto &call=(&action==&row) ? text : !focus.inline_call.empty() ? focus.inline_call :
+                render_row(image,code,body,action,true);
             if (call.starts_with("call +0x") && text.ends_with(call)) {
                 if (text.size()>call.size()) append(std::string_view(text).substr(0,text.size()-call.size()));
                 calls.append(line.text,call,*action.op->direct);

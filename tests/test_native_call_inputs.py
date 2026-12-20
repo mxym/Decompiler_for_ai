@@ -189,7 +189,7 @@ def check_frame_addresses(exe, path):
                 page["scope"] = scope
             scope = page.get("scope")
         assert whole == again and focused == cold, (whole, focused, again, cold)
-        assert text(focused).endswith("mem64[rsp+32]=0; sub_1000(rcx,rsp+40,rsp+32)"), focused
+        assert text(focused).endswith("mem64[rsp+32]=0; sub_1000(entry.rcx,rsp+40,rsp+32)"), focused
         assert ("r8=rsp+32;" in text(focused)) == live, focused
         if not live:
             assert "rdx=rsp+40;" not in text(focused), focused
@@ -2324,6 +2324,18 @@ def check_focused_origins(exe, path):
         assert select(mode=mode)[0] == "sub_1000(entry.rcx)"
         line, body, _ = select("48 89 d1", mode=mode, reverse=True)
         assert line == "sub_1000(entry.rdx)" and "sub_1000(rdx)" in body, (line, body)
+    # The selected address can belong to an action folded into a guard,
+    # or to a call whose register setup moved past an unrelated write.
+    line, body, _ = select("85 db 74 08 48 89 d1", reverse=True)
+    assert line == "if (ebx) sub_1000(entry.rdx)" and "if (ebx) sub_1000(rdx)" in body
+    assert select("85 db 74 08 48 89 d9")[0] == "if (ebx) sub_1000(rbx)"
+    assert select("85 db 74 08 48 8b 0a")[0] == "if (ebx) sub_1000(mem64[rdx])"
+    line, body, _ = select("48 89 d1 89 77 10", reverse=True)
+    assert line == "sub_1000(entry.rdx)" and "[rdi+16]=esi\nsub_1000(rdx)" in body
+    assert select("48 89 d1 89 77 10 b1 00")[0] == "cl=0; sub_1000(rcx)"
+    # Replaying the projected RAX copy must not hide its proven address.
+    line, _, _ = select("48 8d 44 24 20 90 48 89 c1 89 77 10", reverse=True)
+    assert line == "sub_1000(rsp+32)"
     assert select("48 89 d1 85 c0 74 03 48 89 d1")[0] == "sub_1000(entry.rdx)"
     assert select("48 89 d1 48 89 01")[0] == "sub_1000(entry.rdx)"
     for setup in (

@@ -2983,9 +2983,10 @@ static std::string call_literal(const FunctionCode::KnownCall &site,unsigned ind
 const FunctionBody::CallOrigins *focused_origins(const Image &image,const FunctionCode &code,
                                                  FunctionBody &body,U32 site) {
     if (image.project || code.inferred || code.fragment || !code.bound || code.overlap ||
-        code.windowed || code.resume_rva || !code.partial.empty() || !code.jumps.empty() ||
+        code.windowed || code.resume_rva || !code.jumps.empty() ||
         body.split_entry || code.ops.empty() || code.ops.size()>4096 ||
         (site<=body.origins_through && body.call_origins.empty())) return {};
+    if (!code.local_branches_known() && !padded_call_extent(image,code,code.ops.begin()->first)) return {};
     const auto range=image.function_range(site);
     if (!range || range->first!=code.ops.begin()->first || range->second!=*code.bound ||
         image.go_code(range->first) || (!image.sysv_abi() && image.vectorcall_entry(range->first))) return {};
@@ -3288,6 +3289,8 @@ CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &cod
                             if (row.late_preview && m==ZYDIS_MNEMONIC_LEA)
                                 if (const auto addr=xref::static_address(image,row.rva,op.ins,op.ops[1]))
                                     expression.append(" /* ").append(image.literal(*addr)).append(" */");
+                            if (width==64 && dst.size==64 && literal.empty() && register_copy(op))
+                                result.copies|=1u<<index;
                             result.values[index]=std::move(expression);
                             result.remove_rows|=1u<<i;
                         }
@@ -3394,6 +3397,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     }
     // Up to six GPRs and one additional explicit assignment.
     std::array<std::string,7> values;
+    unsigned sequenced=0;
     for (unsigned i=0;i<setup_count;++i,++begin) {
         const auto &[at,op]=*begin;
         const auto &dst=op.ops[0];
@@ -3496,6 +3500,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             const auto reg=full(dst.reg.value);
             const auto args=slots(image);
             const auto slot=static_cast<unsigned>(std::find(args.begin(),args.end(),reg)-args.begin());
+            if (physical) sequenced|=1u<<slot;
             if (!physical) index=slot;
             const auto width=observed ? physical_width(*observed,slot) : 0u;
             if (observed && observed->incomplete && slot<observed->count) {
@@ -3560,6 +3565,12 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             else if (show_frame_addresses && observed && observed->literals &&
                 (observed->literals->stack_addresses&(1u<<i)) && !inputs[i].starts_with("rsp+"))
                 joined+=call_literal(*observed,i,true);
+            else if (focus && (focus->projected_copies&(1u<<i))) {
+                if (const auto n=incoming(i)) {
+                    joined+="entry.";
+                    joined+=ZydisRegisterGetString(slots(image)[n-1]);
+                } else joined+=inputs[i];
+            }
             else joined+=inputs[i];
             continue;
         }
@@ -3586,7 +3597,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 }
             }
             const auto *reg=ZydisRegisterGetString(physical_register(slots(image)[i],bits));
-            if (focus && bits==64 && literal.empty() && !physical) {
+            if (focus && bits==64 && literal.empty() && !site.incomplete && !(sequenced&(1u<<i))) {
                 if (const auto n=incoming(i)) {
                     joined+="entry.";
                     joined+=ZydisRegisterGetString(slots(image)[n-1]);
