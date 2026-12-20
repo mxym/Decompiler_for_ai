@@ -99,9 +99,9 @@ struct CallPeers {
     // Two distinct owners establish the same scalar classes. A bit
     // copy of matching width can then supply a value at another site.
     bool scalar_repeated=false,scalar_longer=false;
-    // One closed caller with all stack positions in this trial. This
-    // cannot count as another owner for a second CALL in the same body.
-    std::uint32_t stack_owner=0;
+    // A closed caller matching the requested stack or scalar group.
+    // It may appear in both windows and can count only once.
+    std::uint32_t matching_owner=0;
     bool supports_stack(unsigned n) const {
         return n && n<=WinStackWidths{}.size() && (stack_repeated&(1u<<(n-1))) && !(stack_seen>>n);
     }
@@ -110,4 +110,5 @@ struct CallPeers {
     }
 };
 CallPeers win64_call_peers(const Image &image,std::uint32_t target,const WinCallTrial *trial=nullptr);
+CallPeers win64_trial_peers(const Image &image,std::uint32_t target,const WinCallTrial &trial,std::uint32_t entry);
 } // namespace dfa::native

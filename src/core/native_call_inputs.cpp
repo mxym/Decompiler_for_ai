@@ -730,6 +730,9 @@ struct InputProbe {
     bool reads_stack_only=false;
     // Volatile low 128-bit lanes left intact by the complete body.
     unsigned untouched_xmm=0;
+    // A read of memory through an unchanged argument in the entry block
+    // survives a later open edge, independently of the layout.
+    unsigned entry_deref=0;
 };
 
 // A verified import is a fact about this image, independent of which
@@ -1007,6 +1010,9 @@ struct Probe {
         std::uint32_t home=0;
         std::uint32_t home_origins=0;
         std::uint32_t home_exposed=0;
+        // A scalar was stored to its own argument home on this path.
+        // This classifies an address. Never reload a value from this mask.
+        std::uint32_t scalar_homes=0;
         unsigned char scratch=0;
         bool frame_escaped=false;
         bool after_self_call=false;
@@ -1168,6 +1174,7 @@ struct Probe {
     bool local_cutoff=false;
     bool refine=false,can_refine=false,local_tables=false,exhausted=false,unknown_jump=false;
     unsigned forwarded32=0,forwarded64=0;
+    unsigned entry_deref=0,passed_deref=0;
     unsigned displaced=0;
     bool needs_cleanups=false,cleanup_unwinds=false;
     bool padded_fallthrough=false;
@@ -1916,7 +1923,7 @@ struct Probe {
 
     bool memory(State &s,const Operand &op,unsigned width,bool address,const Spill *stored=nullptr,HomeMove *move=nullptr,
                 bool atomic=false,bool scalar_access=false,std::uint64_t index_limit=UINT64_MAX,
-                bool update=false,bool compare=false,Reg block=ZYDIS_REGISTER_NONE) {
+                bool update=false,bool compare=false,Reg block=ZYDIS_REGISTER_NONE,U32 scalar_source=0) {
         if (!read(s,op.mem.base,width) || !read(s,op.mem.index,width)) return false;
         const auto frame=stack_base(s,op.mem.base);
         const auto index=stack_base(s,op.mem.index);
@@ -1928,6 +1935,10 @@ struct Probe {
         }
         if (frame==no_stack) {
             const auto reg=gpr_number(op.mem.base);
+            if (depth==1 && !address && width==64 && reg>=0 && queued==1 &&
+                (op.actions&ZYDIS_OPERAND_ACTION_READ) && op.mem.segment!=ZYDIS_REGISTER_FS &&
+                op.mem.segment!=ZYDIS_REGISTER_GS && s.values[reg].origin==reg+1 &&
+                s.values[reg].bytes==255) entry_deref|=1u<<reg;
             if (!address && (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
                 frame_only=false;
                 if (s.frame_escaped) expose_home(s);
@@ -2072,6 +2083,7 @@ struct Probe {
                 }
             }
         }
+        if (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) s.scalar_homes&=~bits;
         if ((op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) && (s.home_origins&bits)) {
             input_conflict=true;
             return false;
@@ -2080,6 +2092,10 @@ struct Probe {
             s.home|=bits;
             s.home_origins&=~bits;
             s.home_exposed&=~bits;
+            if (aligned_home && scalar_source) {
+                const auto low=op.size==32 ? 1u : 0x101u;
+                if ((scalar_source&(low*255u))==(low<<slot)) s.scalar_homes|=bits;
+            }
             // The conventional copy to an argument's own Win64 home
             // transports the value. The store alone cannot prove use.
             if (move && aligned_home && move->source.origin==win[slot]+1) {
@@ -2563,10 +2579,15 @@ struct Probe {
                     (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND ||
                      m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_INC ||
                      m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_NOT);
+                U32 scalar_source=0;
+                if (scalar_store && !unix_abi && width==64 && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX) {
+                    const auto id=xmm_id(ops[1].reg.value);
+                    if (id>=0 && id<16) scalar_source=s.xmm_origins[id]|(s.vector&vector_parts(ins,ops,1,false));
+                }
                 if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
                             (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,scalar || scalar_stack_read || fixed_read,
                             index<0 ? UINT64_MAX : ~zeros.registers[index],update || scalar_store,
-                            m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST,block)) return false;
+                            m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST,block,scalar_source)) return false;
             } else if (!clear && !borrow && !mask_constant && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                        (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
                 const auto reg=gpr_number(op.reg.value);
@@ -3020,14 +3041,17 @@ struct Probe {
             if (passes_home) {
                 defer(s);
                 if (depth || layout || extended || tail || leaf_only || shared_lifetime) input_conflict=true;
-                // Only the base of a complete, naturally aligned GPR
-                // home may require an additional caller-side check.
+                // A same-slot scalar store proves the XMM use directly.
+                // A GPR home still needs the extra caller-side check.
                 for (auto reg:slots) {
                     const auto address=s.stack[reg];
                     if (address==no_stack || address<8) continue;
                     if (address>=40 || address%8) {input_conflict=true; break;}
                     const unsigned index=(address-8)/8;
                     const auto held=((s.home_origins|s.home_exposed)>>(8*index))&255u;
+                    if (!held && (typed_vectors&(1u<<index)) &&
+                        ((s.scalar_homes>>(8*index))&255u)==(scalar_reads[index]==32 ? 15u : 255u))
+                        continue;
                     if (held!=255 && held!=15) {input_conflict=true; break;}
                     require_home|=1u<<index;
                 }
@@ -3121,6 +3145,8 @@ struct Probe {
                 for (auto reg:slots) {
                     if (child.unused&(1u<<reg)) continue;
                     const auto v=s.values[reg];
+                    if (!tail && !passes_home && (child.entry_deref&(1u<<reg)) &&
+                        v.origin==reg+1 && v.bytes==255) passed_deref|=1u<<reg;
                     if (!v.origin || v.origin==reg+1 || !(initial_args&(1u<<(v.origin-1)))) continue;
                     if (v.bytes==255) forwarded64|=1u<<(v.origin-1);
                     if (v.bytes==15) forwarded32|=1u<<(v.origin-1);
@@ -3759,6 +3785,9 @@ struct Probe {
             else if (missing&(1u<<i)) {
                 const auto reg=1u<<win[i];
                 if ((forwarded64|forwarded32)&reg) width=(forwarded64&reg) ? 64u : 32u;
+                else if ((passed_deref&reg) && !partial && !stack_bytes && scalar_vectors &&
+                         !(scalar_vectors&~typed_vectors) && !indirect_return_storage && !written_slots)
+                    width=64;
                 else {
                     if ((!stack_bytes && !(open_float && std::has_single_bit(missing))) ||
                         !(frontier&reg) || leaf_only) return {};
@@ -4253,6 +4282,14 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     Probe probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
                 inferred_leaf,shared,possible_handler);
     auto result=probe.run();
+    // Even an anonymous leaf with an indirect exit may have a definite
+    // memory read before any branch. Pass only that positive witness,
+    // never its open register bank or the suffix of its stack.
+    if (probe.entry_deref && !image.sysv_abi() && !shared && !layout && !result.inputs.resolved &&
+        !probe.input_conflict && !probe.inconsistent_decode && !probe.exhausted &&
+        probe.normal_exit && (inferred_leaf || !possible_handler) &&
+        image.readonly_section(target,n,true))
+        result.entry_deref=probe.entry_deref&probe.initial_args;
     if (depth==1 && probe.deferred_scalar && !layout && !shared && !probe.inconsistent_decode &&
         !probe.stack_bytes && !result.inputs.resolved) {
         // Keep late checks of an XMM helper out of the caller's shared

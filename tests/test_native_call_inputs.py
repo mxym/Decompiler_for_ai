@@ -3161,6 +3161,113 @@ def check_forwarding(exe, path):
         assert ("Bill::quote(rsp+32)" in view) == valid, view
 
 
+def check_remote_trials(exe, path):
+    # The two callers can be far from the target and from one another.
+    # One owner seen in two overlapping windows still counts only once.
+    near = "4889d9 41b803000000 f20f100f"
+    bad = near+" 41b907000000"
+    wide = "4889d9 ba04000000 41b803000000 41b902000000 c7442420 07000000"
+    mixed = "f20f2cc1 0301 4401c0 85c0 7401 c3 cc"
+    stack = "8b442428 0301 03c2 4401c0 4401c8 85d2 7406 ff2500010000 c3"
+
+    def check(code, callers, expect, double=False):
+        bodies = [bytes.fromhex(code)]
+        where = []
+        pos = 0x1000+(len(bodies[0])+15)//16*16
+        for start, setup in callers:
+            if start > pos:
+                bodies.append(b"\xc3"+b"\xcc"*(start-pos-1))
+            prefix = bytes.fromhex("4881ec08010000")
+            for _ in range(2 if double else 1):
+                prefix += bytes.fromhex(setup)
+                pc = start+len(prefix)
+                where.append(pc)
+                prefix += direct(0xe8, pc, 0x1000)
+            bodies.append(prefix+bytes.fromhex("4881c408010000 c3"))
+            pos = start+(len(bodies[-1])+15)//16*16
+        data, _ = program(bodies)
+        struct.pack_into("<I", data, 0x98+16, callers[0][0])
+        path.write_bytes(data)
+        queries = [f"explain call:rva:{pc:x} 1" for pc in where]
+        result = run(exe, path, queries + queries[::-1], mode="--session-compact")
+        rows = [text(x) for x in result]
+        assert rows == rows[::-1], rows
+        assert all(("sub_1000(" in row) == expect for row in rows), rows
+
+    for code, group, longer in ((mixed, near, bad), (stack, wide, wide+" c7442428 03000000")):
+        check(code, [(0x62100, group), (0x64100, group)], True)
+        check(code, [(0x62100, group)], False, True)
+        check(code, [(0x40100, group), (0x42100, group)], True)
+        check(code, [(0x40100, group)], False, True)
+        check(code, [(0x40100, group), (0x42100, longer)], False)
+        check(code, [(0x30100, longer), (0x62100, group), (0x64100, group)], False)
+        check(code, [(0x62100, group), (0x64100, group), (0x66100, longer)], False)
+    check(mixed, [(0x61100, near+" 48898424e8000000"), (0x65100, near)], True)
+
+
+def check_indirect_child(exe, path):
+    # The leaf either returns or jumps indirectly. The parent takes
+    # an unchanged first parameter and prepares its own second input.
+    for before, read, write, valid in (
+        ("", "8b01", "f20f100b 4889f9", True),
+        ("", "8b02", "f20f100b 4889f9", False),
+        ("", "4889d1 8b01", "f20f100b 4889f9", False),
+        ("4889d9", "8b01", "f20f100b 4889f9", False),
+        ("", "8b01", "f30f100b 4889f9", False),
+        ("", "8b01", "f20f100b", False),
+    ):
+        start = bytes.fromhex("4883ec38 f20f114c2420 488d542420 " + before)
+        parent = start + direct(0xe8, 0x1000+len(start), 0x1020) + bytes.fromhex("4883c438 c3")
+        child = bytes.fromhex(read+" 85c0 7402 ff22 c3")
+        setup = bytes.fromhex("4883ec28 " + write)
+        caller = setup + direct(0xe8, 0x1030+len(setup), 0x1000) + bytes.fromhex("4883c428 c3")
+        data, entries = program([parent, child, caller])
+        assert entries == [0x1000, 0x1020, 0x1030]
+        struct.pack_into("<I", data, 0x98+16, 0x1030)
+        data[0x40c:0x418] = data[0x418:0x424]
+        struct.pack_into("<I", data, 0x98+140, 24)
+        path.write_bytes(data)
+        view, = run(exe, path, ["explain entry"], mode="--session-compact")
+        assert ("sub_1000(rdi,xmm1.f64)" in text(view)) == valid, view
+
+
+def check_scalar_home_slot(exe, path):
+    # Only the low bytes stored in the original Win64 home qualify.
+    def ask(save, suffix="", use="488d542438", setup="f20f100b 4889f9", before=""):
+        body = bytes.fromhex("4883ec28 8b01 " + before + " " + save + " " + suffix + " " + use +
+                            " ff15 01010000 4883c428 c3")
+        entry = 0x1000 + (len(body)+15)//16*16
+        return pe_call(exe, path, [body], setup, slots=(0x1000, entry))
+    store = "f20f114c2438"
+    assert "sub_1000(rdi,xmm1.f64)" in ask(store)
+    assert "sub_1000(rdi,xmm1.f32)" in ask("f30f114c2438", setup="f30f100b 4889f9")
+    for v in [ask(store, suffix="c644243a 01"), ask(store, use="488d542439"),
+              ask("f20f114c2430", use="488d542430"), ask(store, setup="f30f100b 4889f9"),
+              ask(store, before="85c0 7406"), ask("0f57c9 "+store)]:
+        assert "sub_1000(" not in v, v
+
+
+def check_scalar_scratch(exe, path):
+    def ask(prefix):
+        leaf = bytes.fromhex("f30f2cc1 0301 4883ec28 ff1500010000 4883c428 c3")
+        return pe_call(exe, path, [leaf], prefix, slots=(0x1000, 0x1020))
+    before = "f30f100b "
+    pointer = "4889f9 "
+    # Consume XMM0 locally before setting RCX, or consume RDX
+    # as the address of the final typed load for XMM1.
+    for x in ("0f57c0 "+before+"0f2fc1 "+pointer,
+              "f30f1003 "+before+"f30f58c8 "+pointer,
+              "4889f2 f30f100a "+pointer):
+        view = ask(x)
+        assert "sub_1000(rdi,xmm1.f32)" in view, view
+    for x in ("4889f2 f30f100b "+pointer,
+              before+"f30f1003 "+pointer, before+"0f57c0 0f2fc1 ",
+              "0f57c0 "+before+"0f2fc1 660f7ec1 ",
+              "4889f2 f30f100a ba00000000 "+pointer):
+        view = ask(x)
+        assert "sub_1000(" not in view, view
+
+
 def check_nested_scalar(exe, path):
     def call(prefix="", child="f30f2cc1 01c8 c3", prepare="f30f100b b906000000"):
         start = bytes.fromhex("4883ec28 " + prefix)
@@ -4552,6 +4659,10 @@ if __name__ == "__main__":
         check_cleanup_inputs(exe, root / "cleanup.dll")
         check_forwarding(exe, root / "forwarding.dll")
         check_focused_origins(exe, root / "origins.dll")
+        check_remote_trials(exe, root / "remote-trials.dll")
+        check_indirect_child(exe, root / "indirect-child.dll")
+        check_scalar_home_slot(exe, root / "scalar-home-slot.dll")
+        check_scalar_scratch(exe, root / "scalar-scratch.dll")
         check_nested_scalar(exe, root / "nested-scalars.dll")
         check_scalar_preservation(exe, root / "preserved-lanes.dll")
         check_after_chained_rows(exe, root / "after-chain.dll")

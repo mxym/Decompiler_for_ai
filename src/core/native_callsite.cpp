@@ -2200,6 +2200,12 @@ public:
         return present;
     }
 
+    static bool direct_definition(const FunctionOp &op) {
+        const auto m=op.ins.mnemonic;
+        return zero(op) || m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX ||
+               m==ZYDIS_MNEMONIC_MOVSXD || m==ZYDIS_MNEMONIC_LEA;
+    }
+
     // Find explicit local assignments of the requested register slots.
     // This proves only which physical values reach the CALL. A remote
     // landing or a conditional, hidden or short write ends the proof.
@@ -2221,9 +2227,7 @@ public:
                 if (index>=shape.count || !(need&(1u<<index))) continue;
                 if (j || (v.size<32 && !low_register(v)) || (v.size!=32 && v.size<shape.bits[index]) ||
                     (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return false;
-                if (!zero(op) && op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && op.ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX &&
-                    op.ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX && op.ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD &&
-                    op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA) return false;
+                if (!direct_definition(op)) return false;
                 need&=~(1u<<index);
             }
         }
@@ -2263,7 +2267,7 @@ public:
             if (!peers) {
                 if (!lookups) return false;
                 --lookups;
-                peers=win64_call_peers(image,*call->second.direct,&trial);
+                peers=win64_trial_peers(image,*call->second.direct,trial,entry);
             }
             const auto count=static_cast<unsigned>(std::ranges::count_if(candidate.stack,
                 [](auto width){return width!=0;}));
@@ -2275,7 +2279,7 @@ public:
                     // The current site can be outside the bounded peer scan.
                     // Count it once, using the verified outgoing writes above
                     // plus four local register assignments in a closed body.
-                    if (!peers->stack_owner || peers->stack_owner==entry || peers->stack_seen>>count ||
+                    if (!peers->matching_owner || peers->matching_owner==entry || peers->stack_seen>>count ||
                         candidate.required || candidate.vectors || bit_copy || !code.bound || code.inferred ||
                         code.windowed || code.overlap || code.fragment || !code.partial.empty() ||
                         !code.jumps.empty() || (!code.switches.empty() && !code.switch_edges_closed) ||
@@ -2391,6 +2395,11 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
         unsigned first_overlap=48;
         bool conflict() const { return stack_needed || vectors_needed || partial_gpr || (stack_write && !stack_address); }
     };
+    // Win64 uses one ordinal for both banks. A vector consumed by
+    // this caller can be scratch when a complete GPR write and an
+    // independent callee read agree on the same integer position.
+    const bool mixed=trial && trial->vectors && !trial->stack[0] && !layout.encoded && layout.resolved &&
+                     !sysv && !padded_extent && !code.windowed;
     unsigned stack_count=0;
     while (stack_count<layout.stack.size() && layout.stack[stack_count]) ++stack_count;
     const auto first=sysv ? 0 : 32+8*int(stack_count);
@@ -2553,9 +2562,19 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                 const auto &v=op.ops[n];
                 if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
                     const auto position=lane(v.reg.value);
-                    if (!zero(op) && (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) read|=position;
+                    if (!zero(op) && (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
+                        if (!mixed || !(position>>16) ||
+                            xmm_use_lanes(op.ins,op.ops,std::countr_zero(position)-16)!=15) read|=position;
+                    }
                     if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
                         if (facts) flow.sources.written(*facts,layout.stack,image,ip,op,n);
+                        if (mixed && !n && !position && direct_definition(op) &&
+                            !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) && (v.size>=32 || low_register(v))) {
+                            const auto reg=full(v.reg.value);
+                            const auto i=static_cast<unsigned>(std::ranges::find(args,reg)-args.begin());
+                            if (i<layout.count && !(flow.changed_pointers&bit(reg)) &&
+                                (v.size>=32 || v.size>=layout.bits[i])) flow.settled_gpr|=1u<<i;
+                        }
                         if (trial && trial->peers && stack_count && !position) {
                             // A final partial register update needs a
                             // reaching definition for the remaining bytes.
@@ -2594,6 +2613,14 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                                 // across all paths, including signed zero.
                                 if (facts) flow.sources.floating(*facts,FunctionCode::KnownCall::xmm_base+id,
                                     image,ip,op,layout.bits[id],effect);
+                                // A typed load can consume the opposing GPR
+                                // as its address. A later setter still vetoes.
+                                if (mixed && !flow.hidden_writes && op.ins.address_width==64 &&
+                                    op.ins.operand_count_visible==2 && op.ops[1].size==layout.bits[id] &&
+                                    xmm_load_copy(op.ins,op.ops) && xmm_argument_write(op.ins,effect,layout.bits[id],true) &&
+                                    op.ops[1].mem.base==args[id] && op.ops[1].mem.index==ZYDIS_REGISTER_NONE &&
+                                    op.ops[1].mem.segment!=ZYDIS_REGISTER_FS && op.ops[1].mem.segment!=ZYDIS_REGISTER_GS)
+                                    flow.covered|=bit(args[id]);
                                 flow.vectors_needed&=~(1u<<id);
                             }
                         }
@@ -2716,7 +2743,9 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             // An encoded prefix may still have an alternative ABI
             // position. Reading that register for local work does not
             // stop the same value from reaching the call in that slot.
-            const auto excluded=flow.covered|((layout.alternatives || layout.caller_trial) ? 0u : flow.used);
+            const unsigned consumed=mixed && !flow.hidden_writes ?
+                ((flow.settled_gpr&~(layout.vectors|layout.required))<<16)&flow.used : 0;
+            const auto excluded=flow.covered|((layout.alternatives || layout.caller_trial) ? consumed : flow.used);
             if (const auto suspect=candidates&~excluded) {
                 if (!layout.closed_stack || layout.corroborate || layout.encoded || layout.caller_trial ||
                     !layout.resolved || layout.vectors || layout.stack[0] ||

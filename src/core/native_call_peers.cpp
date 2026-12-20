@@ -285,7 +285,14 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.base!=ZYDIS_REGISTER_RSP ||
             dst.mem.index!=ZYDIS_REGISTER_NONE || ins.operand_count_visible!=2) break;
         const auto off=dst.mem.disp.value;
-        if (off<32 || off>=stack_end) break;
+        if (off<32) break;
+        if (off>=stack_end) {
+            // Spills beyond the entire tracked area do not occupy
+            // a scalar register. Do not skip the first extra slot.
+            if (!slots && trial.vectors && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                (dst.size==32 || dst.size==64) && !(off%8)) continue;
+            break;
+        }
         if (off>=group_end) {
             if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops)) break;
             // Older scratch registers cannot corroborate the group.
@@ -443,14 +450,16 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers
 // Sample a bounded neighborhood only for ambiguous outer calls. Raw E8
 // matches select small runtime functions for the existing flow decoder.
 // Neither a byte match nor a previous interactive query is evidence.
-CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallTrial *trial) {
+constexpr U32 peer_radius=256*1024,peer_tile=64*1024;
+CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallTrial *trial,U32 tile=0) {
     CallPeers result;
-    const auto *section=image.readonly_section(target,1,true);
+    const auto anchor=tile ? tile : target;
+    const auto *section=image.readonly_section(anchor,1,true);
     if (!section || !(section->characteristics&0x20000000u)) return {};
-    constexpr U32 radius=256*1024;
-    const auto start=std::max(section->rva,target-std::min(radius,target));
+    const U32 before=tile ? peer_tile/2 : peer_radius,after=tile ? 3*peer_tile/2 : peer_radius;
+    const auto start=std::max(section->rva,anchor-std::min(before,anchor));
     auto bytes=image.at(start,true);
-    bytes=bytes.first(std::min<std::size_t>(bytes.size(),target-start+radius));
+    bytes=bytes.first(std::min<std::size_t>(bytes.size(),anchor-start+after));
     if (bytes.size()<5 || !image.contiguous_code(start,bytes.size())) return {};
     const auto *p=bytes.data(),*limit=p+bytes.size()-4;
     // A single function can have dozens of repeated calls. Decode
@@ -510,7 +519,8 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallT
             observe(image,*listing,pc,target,group,guarded,ordinary,trial);
             result.stack_seen|=group.stack_seen;
             result.stack_repeated|=prior_stack&group.stack_repeated;
-            if (group.stack_repeated&expected) result.stack_owner=last;
+            if ((group.stack_repeated&expected) || (!expected && group.scalar_repeated))
+                result.matching_owner=last;
             result.scalar_repeated|=prior_scalar && group.scalar_repeated;
             result.scalar_longer|=group.scalar_longer;
             repeated|=prior&group.counts;
@@ -532,8 +542,10 @@ struct Image::CallPeerCache {
     std::array<std::atomic<std::uint64_t>,1u<<bits> cells{};
     // The unqualified register summary cannot answer a width- and
     // class-specific stack query, even for the same target.
-    struct Detail {U32 target=0; WinCallTrial trial; CallPeers result;};
+    struct Detail {U32 target=0; WinCallTrial trial; CallPeers result; U32 tile=0;};
     std::array<Detail,512> details{};
+    static constexpr unsigned remote_bits=8;
+    std::array<Detail,1u<<remote_bits> remote{};
     std::mutex mutex;
     PeerBodies bodies;
 };
@@ -564,5 +576,56 @@ CallPeers win64_call_peers(const Image &image,U32 target,const WinCallTrial *tri
     word.store((std::uint64_t(target)<<32)|result.counts|(result.fresh<<5)|(result.wide<<10)|
                (result.repeated<<15),std::memory_order_relaxed);
     return result;
+}
+
+// A distant caller can be in a different code section or near a cluster
+// of related functions. Bound the extra read to its 64 KiB tile plus
+// a half tile on each side. Always retain conflicting groups already
+// found near the target. A runtime entry can count only once.
+CallPeers win64_trial_peers(const Image &image,U32 target,const WinCallTrial &trial,U32 entry) {
+    auto result=win64_call_peers(image,target,&trial);
+    if (!target || !entry || image.sysv_abi()) return result;
+    const unsigned count=static_cast<unsigned>(std::find(trial.stack.begin(),trial.stack.end(),0)-trial.stack.begin());
+    if (count) {
+        if (result.supports_stack(count) || (result.stack_seen>>count)) return result;
+    } else if (!trial.vectors || result.scalar_repeated || result.scalar_longer || result.stack_seen) return result;
+    // Most calls and their immediate neighbors were covered by the
+    // target query already. Avoid even the section lookup there.
+    const auto distance=std::max(target,entry)-std::min(target,entry);
+    if (distance<=peer_radius-peer_tile*3/2 &&
+        image.contiguous_code(std::min(target,entry),distance+1)) return result;
+    const auto *section=image.readonly_section(entry,1,true);
+    if (!section || entry<section->rva) return result;
+    const U32 tile=entry-(entry-section->rva)%peer_tile;
+    if (!tile) return result;
+    const auto start=std::max(section->rva,tile-std::min(tile,peer_tile/2));
+    if (start>=target-std::min(target,peer_radius) &&
+        std::uint64_t(tile)+peer_tile*3/2<=std::uint64_t(target)+peer_radius &&
+        image.contiguous_code(std::min(target,entry),std::size_t(distance)+1)) return result;
+    auto &cache=*image.call_peers;
+    const auto key=target^(target>>12)^(tile/peer_tile);
+    const auto index=(key*2654435761u)>>(32-Image::CallPeerCache::remote_bits);
+    auto &slot=cache.remote[index];
+    const auto merge=[&](const CallPeers &next) {
+        const bool distinct=next.matching_owner && result.matching_owner && next.matching_owner!=result.matching_owner;
+        result.stack_seen|=next.stack_seen;
+        result.scalar_longer|=next.scalar_longer;
+        if (count) {
+            result.stack_repeated|=next.stack_repeated;
+            if (distinct) result.stack_repeated|=1u<<(count-1);
+        } else result.scalar_repeated|=next.scalar_repeated || distinct;
+        if (!result.matching_owner) result.matching_owner=next.matching_owner;
+        return result;
+    };
+    {
+        std::lock_guard lock(cache.mutex);
+        if (slot.tile==tile && slot.target==target && slot.trial==trial) return merge(slot.result);
+    }
+    const auto next=nearby(image,target,cache.bodies,&trial,tile);
+    {
+        std::lock_guard lock(cache.mutex);
+        slot={target,trial,next,tile};
+    }
+    return merge(next);
 }
 } // namespace dfa::native
