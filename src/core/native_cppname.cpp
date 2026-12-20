@@ -350,7 +350,7 @@ InputEncoding msvc_scalar_inputs(View raw) {
     EncodedInputs layout;
     if (fn->method) layout.bits[layout.count++]=64;
     if (types.tail=="XZ") return {layout};
-    std::array<Hint,8> backrefs{};
+    std::array<Hint,10> backrefs{};
     unsigned remembered=0;
     while (layout.count<layout.bits.size() && !types.tail.empty()) {
         const char c=types.tail.front();
@@ -364,7 +364,7 @@ InputEncoding msvc_scalar_inputs(View raw) {
             const auto size=types.tail.size();
             if (!types.type(&hint,true) || !hint.bits)
                 return layout.floating || layout.count>=4 ? InputEncoding{{},true} : InputEncoding{};
-            if (size-types.tail.size()>1) backrefs[remembered++]=hint;
+            if (size-types.tail.size()>1 && remembered<backrefs.size()) backrefs[remembered++]=hint;
         }
         if (hint.kind==Hint::Kind::Float) {
             if (hint.bits!=32 && hint.bits!=64) return {{},true};

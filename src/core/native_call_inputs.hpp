@@ -6,6 +6,7 @@
 
 namespace dfa::native {
 struct Image;
+using WinStackWidths=std::array<std::uint8_t,8>;
 
 // Verify both the caller's fixed allocation and the helper's register
 // effects. This does not establish a general memory or flags contract.
@@ -18,7 +19,7 @@ struct CallInputs {
     std::array<unsigned,6> bits{};
     // Contiguous incoming Win64 scalars after the register bank. These
     // are widths, not values. Check the matching stores at every caller.
-    std::array<std::uint8_t,4> stack{};
+    WinStackWidths stack{};
     // Win64 uses a single ordinal for the GPR and XMM banks. A set
     // bit selects the low scalar in XMM<i> instead of the GPR at i.
     std::uint8_t vectors=0;
@@ -50,7 +51,7 @@ struct CallInputs {
 };
 
 struct EncodedInputs {
-    std::array<unsigned,8> bits{};
+    std::array<unsigned,4+WinStackWidths{}.size()> bits{};
     unsigned count=0;
     unsigned floating=0;
     bool extended_win64() const { return count>4 || floating; }

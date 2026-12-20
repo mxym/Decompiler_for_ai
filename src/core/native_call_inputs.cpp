@@ -17,6 +17,9 @@
 namespace dfa::native {
 namespace {
 using U32=std::uint32_t;
+using StackMask=std::uint64_t;
+constexpr int stack_span=8*static_cast<int>(WinStackWidths{}.size());
+static_assert(stack_span==sizeof(StackMask)*8);
 using Reg=ZydisRegister;
 using Operand=ZydisDecodedOperand;
 using View=std::string_view;
@@ -626,7 +629,7 @@ InputEncoding input_encoding(const Image &image,U32 target,View name) {
     if (!image.sysv_abi() && image.vectorcall_entry(target)) return {{},true};
     if (image.is_macho() && name.starts_with("__Z")) name.remove_prefix(1);
     if (name.starts_with("_Z"))
-        return itanium_inputs(name,image.sysv_abi(),image.sysv_abi() ? 6u : 8u);
+        return itanium_inputs(name,image.sysv_abi(),image.sysv_abi() ? 6u : static_cast<unsigned>(EncodedInputs{}.bits.size()));
     if (name.starts_with('?') && !image.sysv_abi()) return msvc_scalar_inputs(name);
     return {};
 }
@@ -655,7 +658,7 @@ struct InputProbe {
     bool returning_prefix=false;
     // Bytes read or overwritten beyond the four Win64 home slots.
     // Only a caller that supplied these bytes can reuse this summary.
-    U32 stack_bytes=0;
+    StackMask stack_bytes=0;
 };
 
 // A verified import is a fact about this image, independent of which
@@ -884,7 +887,7 @@ struct Probe {
         unsigned narrow_values=0;
         // Entry object whose pre-existing field is still in RAX.
         unsigned field_result=0;
-        U32 outgoing=0;
+        StackMask outgoing=0;
     };
 
     std::array<unsigned,16> reads{};
@@ -893,7 +896,9 @@ struct Probe {
     unsigned nonvolatile=0;
     unsigned frontier=0;
     unsigned surviving_inputs=0;
-    U32 stack_bytes=0;
+    StackMask stack_bytes=0;
+    StackMask consumed_outgoing=0,merged_outgoing=0;
+    std::array<std::uint8_t,4> exposed_reads{};
     std::array<std::uint8_t,4> scalar_reads{};
     unsigned scalar_vectors=0,pending_vectors=0;
     bool has_lane_copies=false;
@@ -1114,10 +1119,16 @@ struct Probe {
         if (static_cast<const AbiState &>(old)!=s || old.values!=s.values) {
             if (!refine || layout || unix_abi || !covered_state(old,s)) return false;
         }
-        // Outgoing bytes must exist on every path. Intersect before
-        // visiting a join. Revisit an already processed join only if
-        // its prior guarantees became weaker.
-        if (i<next_path) return !(old.outgoing&~s.outgoing) && !(old.flags&~s.flags);
+        // Intersect writes before visiting a join. On a back edge, a
+        // difference in private spills need not replay the whole loop.
+        // Only a non-tail child can consume outgoing bytes. Remember
+        // every assumption so a later child can invalidate this pass.
+        if (i<next_path) {
+            const auto weaker=old.outgoing&~s.outgoing;
+            if ((old.flags&~s.flags) || (weaker && (depth || (weaker&consumed_outgoing)))) return false;
+            merged_outgoing|=weaker;
+            return true;
+        }
         old.outgoing&=s.outgoing;
         old.flags&=s.flags;
         return true;
@@ -1407,7 +1418,7 @@ struct Probe {
             if (s.saved_count)
                 for (const auto &slot:s.saved)
                     if (slot && slot.at<end && at<slot.at+8) return false;
-            if ((op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) && end>s.stack[4]+32 && at<s.stack[4]+64)
+            if ((op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) && end>s.stack[4]+32 && at<s.stack[4]+32+stack_span)
                 s.outgoing=0;
             return true;
         }
@@ -1423,8 +1434,8 @@ struct Probe {
             // They precede the child's entry RSP by one return address.
             if (!unix_abi && scalar_access && (op.actions&ZYDIS_OPERAND_ACTION_WRITE) &&
                 op.mem.base==ZYDIS_REGISTER_RSP && op.mem.disp.value>=32 &&
-                op.mem.disp.value+op.size/8<=64 && op.size && op.size<=64 && op.size%8==0)
-                s.outgoing|=((1u<<(op.size/8))-1u)<<(op.mem.disp.value-32);
+                op.mem.disp.value+op.size/8<=32+stack_span && op.size && op.size<=64 && op.size%8==0)
+                s.outgoing|=((StackMask{1}<<(op.size/8))-1u)<<(op.mem.disp.value-32);
             if (op.actions&ZYDIS_OPERAND_ACTION_WRITE) write_saved(s,at,end,stored ? *stored : Spill{});
             return true;
         }
@@ -1433,16 +1444,16 @@ struct Probe {
         // helper, but check each caller path against it separately.
         // A pointer-sized reload would need stack alias propagation.
         if (!unix_abi && depth && !layout && scalar_access && op.mem.base==ZYDIS_REGISTER_RSP &&
-            at>=40 && end<=72 && op.size && op.size<=32 && op.size%8==0) {
-            stack_bytes|=((1u<<(op.size/8))-1u)<<(at-40);
+            at>=40 && end<=40+stack_span && op.size && op.size<=32 && op.size%8==0) {
+            stack_bytes|=((StackMask{1}<<(op.size/8))-1u)<<(at-40);
             return true;
         }
         // At the root we can describe the physical slot itself, including
         // a pointer-width load. Do not forward it into a nested alias proof.
         if (!unix_abi && !depth && !layout && scalar_access && op.mem.base==ZYDIS_REGISTER_RSP &&
-            op.actions==ZYDIS_OPERAND_ACTION_READ && at>=40 && end<=72 && at%8==0 &&
+            op.actions==ZYDIS_OPERAND_ACTION_READ && at>=40 && end<=40+stack_span && at%8==0 &&
             op.size>=8 && op.size<=64 && std::has_single_bit(unsigned(op.size))) {
-            stack_bytes|=((1u<<(op.size/8))-1u)<<(at-40);
+            stack_bytes|=((StackMask{1}<<(op.size/8))-1u)<<(at-40);
             return true;
         }
         if (at<8 || end>(unix_abi ? 8 : 40) || !op.size || op.size%8) {
@@ -1460,13 +1471,16 @@ struct Probe {
             }
             if (s.home_exposed&bits) {
                 defer(s);
-                // Another call might have changed this home. The reload
-                // is not an observed use of the entry value. A declaration
-                // can still describe its slot if the caller supplies it.
-                // Preserve a possible pointer alias for the return check.
-                if (move && layout && !shared_lifetime && !depth && aligned_home &&
-                    (op.size==32 || op.size==64) && (s.home_exposed&bits)==bits) {
-                    if (op.size==64) move->possible_alias=static_cast<std::uint16_t>(1u<<win[slot]);
+                // An escaped home no longer proves a use of the original
+                // register. An anonymous body must establish that input
+                // independently. Keep possible pointer aliases for stores
+                // and returns without assigning any value to the reload.
+                if (move && !shared_lifetime && !depth && aligned_home &&
+                    (s.home_exposed&bits)==bits && op.actions==ZYDIS_OPERAND_ACTION_READ &&
+                    (layout ? (op.size==32 || op.size==64) : scalar_access)) {
+                    if (!layout) exposed_reads[slot]=std::max(exposed_reads[slot],std::uint8_t(op.size));
+                    if (op.size==64)
+                        move->possible_alias=static_cast<std::uint16_t>(layout ? 1u<<win[slot] : initial_args);
                 } else input_conflict=true;
             }
             const auto carried=s.home_origins&bits;
@@ -1607,7 +1621,7 @@ struct Probe {
             (fixed_width::low(width)&~zeros.registers[0]) || zeros.repeat>-start/(width/8)) return false;
         const auto end=start+zeros.repeat*(width/8);
         write_saved(s,start,end,{});
-        if (end>s.stack[4]+32 && start<s.stack[4]+64) s.outgoing=0;
+        if (end>s.stack[4]+32 && start<s.stack[4]+32+stack_span) s.outgoing=0;
         s.stack[7]=end;
         s.stack[1]=no_stack;
         s.values[1]=s.values[7]={};
@@ -1843,7 +1857,8 @@ struct Probe {
                      (m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD ||
                       m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_ADD ||
                       m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR ||
-                      m==ZYDIS_MNEMONIC_XOR))) &&
+                      m==ZYDIS_MNEMONIC_XOR ||
+                      (!depth && !layout && !indexed && i==1 && ins.meta.category==ZYDIS_CATEGORY_CMOV)))) &&
                     (ops[1-i].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ||
                      (ops[1-i].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(ops[1-i].reg.value)>=0));
                 const auto index=indexed && scalar ? gpr_number(op.mem.index) : -1;
@@ -2111,7 +2126,14 @@ struct Probe {
         if (tail && s.stack[4]) return false;
         if (!tail && ((s.stack[4]+8)%16 || (!unix_abi && s.stack[4]>-32))) return false;
         if (dest.type==ZYDIS_OPERAND_TYPE_REGISTER && !read(s,dest.reg.value,64)) return false;
-        if (dest.type==ZYDIS_OPERAND_TYPE_MEMORY && !memory(s,dest,64,false)) return false;
+        if (dest.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            // A near CALL consumes the complete function pointer even
+            // when the indirect callee's prototype remains unknown.
+            const bool stack_target=!tail && !depth && !unix_abi && !layout &&
+                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && dest.size==64 &&
+                dest.mem.base==ZYDIS_REGISTER_RSP && dest.mem.index==ZYDIS_REGISTER_NONE;
+            if (!memory(s,dest,64,false,nullptr,nullptr,false,stack_target)) return false;
+        }
         InputProbe child;
         unsigned unchanged_self=0;
         if (!unix_abi && dest.type==ZYDIS_OPERAND_TYPE_MEMORY)
@@ -2152,7 +2174,7 @@ struct Probe {
             else if (tail || (child.stack_bytes&~s.outgoing)) {
                 input_conflict=true;
                 return false;
-            }
+            } else consumed_outgoing|=child.stack_bytes;
         }
         s.outgoing=0;
         // Compose the guarantee across a chain of local helpers. Any
@@ -2707,7 +2729,8 @@ struct Probe {
         result.unresolved=0;
         result.vectors=static_cast<std::uint8_t>(scalar_vectors);
         unsigned total=result.count;
-        for (unsigned i=0,used=stack_bytes;used;++i,used>>=8) {
+        auto used=stack_bytes;
+        for (unsigned i=0;used;++i,used>>=8) {
             if (!(used&255)) return fallback;
             result.stack[i]=static_cast<std::uint8_t>(8*std::bit_width(used&255));
             ++total;
@@ -2773,6 +2796,10 @@ struct Probe {
             incomplete=uncertain_flow=rejected_flow=true;
             frontier|=initial_args;
         }
+        if (merged_outgoing&consumed_outgoing) {
+            incomplete=uncertain_flow=rejected_flow=true;
+            return summary();
+        }
         if (!dispatches.empty()) {
             // A later branch can bypass a table guard. Do not certify
             // inputs until the entire graph has been visited and checked.
@@ -2792,6 +2819,13 @@ struct Probe {
                 result.count=i+1;
                 observed|=1u<<i;
             } else if (frontier&(1u<<reg)) result.unresolved|=1u<<i;
+        }
+        // An interrupted proof may use the ordinary bounded retry. Do
+        // not certify even a prefix from an unverified home reload.
+        for (unsigned i=0;i<exposed_reads.size();++i) {
+            if (!exposed_reads[i]) continue;
+            if (exhausted && uncertain_flow && !rejected_flow && !unknown_jump) return summary(result);
+            if (uncertain_flow || unknown_jump || reads[win[i]]<exposed_reads[i]) input_conflict=true;
         }
         if (!depth && !unix_abi && (stack_bytes || extended || scalar_vectors || pending_vectors))
             return summary(scalar_layout(result,observed));
@@ -3104,8 +3138,9 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
         !probe.indirect_return_storage && !inferred_leaf &&
         std::all_of(result.inputs.bits.begin(),result.inputs.bits.begin()+result.inputs.count,
                     [](unsigned width){return width!=0;});
+    const bool verify_outgoing=(probe.merged_outgoing&probe.consumed_outgoing)!=0;
     const bool missed=!result.inputs.resolved &&
-        (probe.can_refine || (layout && probe.exhausted) || retry_prefix || forwarded_gap);
+        (probe.can_refine || (layout && probe.exhausted) || retry_prefix || forwarded_gap || verify_outgoing);
     if (!depth && !image.sysv_abi() && (finish_prefix || missed) &&
         !probe.input_conflict && !probe.inconsistent_decode && !probe.return_storage) {
         Budget extra{budget.nested};
@@ -3123,6 +3158,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
                                               layout ? &*layout : nullptr,inferred_leaf,shared,possible_handler);
         extended->refine=true;
         extended->remaining=960;
+        if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
         const auto more=extended->run();
         if (finish_prefix) {
             if (extended->inconsistent_decode) return {};
@@ -3198,19 +3234,24 @@ CallInputs call_inputs(const Image &image,U32 target) {
         CallInputs result;
         result.count=memo&7;
         if (result.count==win_scalar_layout && !image.sysv_abi()) {
-            // Scalar layouts have no unresolved or required slots. The
-            // register classes and stack suffix fit in the same cache cell.
+            // Only contiguous layouts use this tag. Decode nonzero digits
+            // so no count or per-position padding is needed.
             result.count=0;
-            result.vectors=(memo>>13)&15;
-            result.closed_stack=(memo>>28)&1;
-            result.resolved=(memo>>29)&1;
-            auto widths=(memo>>3)&1023,stack=(memo>>17)&1023;
-            for (unsigned i=0;i<4;++i,widths/=5,stack/=5) {
-                if (widths%5) {
-                    result.count=i+1;
-                    result.bits[i]=4u<<(widths%5);
-                }
-                result.stack[i]=stack%5 ? static_cast<std::uint8_t>(4u<<(stack%5)) : 0;
+            result.resolved=(memo>>31)&1;
+            auto regs=static_cast<unsigned>((memo>>3)&2047);
+            auto stack=static_cast<unsigned>((memo>>14)&131071);
+            for (unsigned i=0;regs;++i) {
+                const auto kind=--regs%6;
+                if (kind>=4) result.vectors|=1u<<i;
+                result.bits[i]=8u<<(kind>=4 ? kind-2 : kind);
+                ++result.count;
+                regs/=6;
+            }
+            result.closed_stack=stack==1;
+            if (stack) --stack;
+            for (unsigned i=0;stack;++i) {
+                result.stack[i]=static_cast<std::uint8_t>(8u<<(--stack%4));
+                stack/=4;
             }
             return result;
         }
@@ -3248,22 +3289,27 @@ CallInputs call_inputs(const Image &image,U32 target) {
     }
     Budget budget{image.sysv_abi() ? nullptr : &image.input_summaries->nested};
     auto result=inspect(image,target,budget,0).inputs;
+    if (result.stack[0] || result.vectors) {
+        // GPR 8/16/32/64 and XMM 32/64 occupy 1..6. Four such digits
+        // fit in 11 bits (1554). Eight stack widths in 1..4 fit in
+        // 17 bits (87380). Reserve 0/1 for open/closed empty stacks.
+        unsigned regs=0,stack=0;
+        for (unsigned i=result.count;i;--i) {
+            const auto width=std::countr_zero(result.bits[i-1])-2;
+            regs=6*regs+width+((result.vectors&(1u<<(i-1))) ? 2u : 0u);
+        }
+        for (auto it=result.stack.rbegin();it!=result.stack.rend();++it)
+            if (*it) stack=4*stack+(std::countr_zero(*it)-2);
+        if (stack || result.closed_stack) ++stack;
+        word.store((std::uint64_t(target)<<32)|win_scalar_layout|(regs<<3)|(stack<<14)|
+                   (unsigned(result.resolved)<<31),std::memory_order_relaxed);
+        return result;
+    }
     // Six base-five digits encode a gap or one of four physical widths.
     // Keep the target and the result in a single atomic cache entry.
     unsigned widths=0;
     for (unsigned i=result.count;i;--i)
         widths=5*widths+(result.bits[i-1] ? std::countr_zero(result.bits[i-1])-2 : 0);
-    if (result.stack[0] || result.vectors) {
-        unsigned stack=0;
-        for (unsigned i=4;i;--i) {
-            const auto bits=result.stack[i-1];
-            stack=5*stack+(bits ? std::countr_zero(bits)-2 : 0);
-        }
-        word.store((std::uint64_t(target)<<32)|win_scalar_layout|(widths<<3)|(unsigned(result.vectors)<<13)|(stack<<17)|
-                   (unsigned(result.closed_stack)<<28)|(unsigned(result.resolved)<<29),
-                   std::memory_order_relaxed);
-        return result;
-    }
     if (result.closed_stack) widths|=win_closed_stack;
     // An encoded layout has no unresolved integer slots. Share that field
     // with its alternative-layout flag.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_image.hpp"
+#include "native_call_inputs.hpp"
 #include "native_decode.hpp"
 #include "native_switch.hpp"
 #include "native_flow.hpp"
@@ -237,7 +238,7 @@ struct FunctionCode {
         std::uint8_t inputs=0,prepared=0;
         std::uint8_t bytes=0,words=0;
         std::uint8_t entry_read32=0;
-        std::array<std::uint8_t,4> stack{};
+        WinStackWidths stack{};
         std::uint8_t vectors=0;
         std::shared_ptr<const Literals> literals;
     };

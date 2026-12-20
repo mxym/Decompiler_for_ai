@@ -414,6 +414,36 @@ def check_stack_arguments(exe, path):
     framed = inspect("4883ec28 8b442450", fifth, prefix + " 4883c428")
     assert "sub_1000(" in framed and "mem32[rsp+32]=7" in framed, framed
 
+    # CMOV reads the memory source even on a false condition. A near
+    # indirect CALL reads a pointer, independently of the target's ABI.
+    conditional = prefix + " 0f45442428"
+    callback = prefix + " 4883ec28 ff542450 31c0 4883c428"
+    pointer = "48 895c2420 "
+    for stores, body, expected in ((fifth, conditional, "mem32[rsp+32]=7"),
+                                   (pointer, callback, "mem64[rsp+32]=rbx")):
+        result = inspect("31c0", stores, body)
+        assert "sub_1000(" in result and expected in result, result
+    for stores, body in (("6689442420 ", conditional), (fifth, callback),
+                         (pointer, callback.replace("ff542450", "ff544450")),
+                         (pointer, callback.replace("ff542450", "65ff542450"))):
+        result = inspect("31c0", stores, body)
+        assert "sub_1000(" not in result, result
+
+    # R9 is saved in its home. Passing a local address to opaque code
+    # may change the saved bytes. A reload cannot prove the input or
+    # widen it, and returning the pointer could echo a destination.
+    def escaped(save="44894c2420", read="4401c8", load="8b442448"):
+        before = save + " 8b442428 " + prefix.removesuffix("44 01 c8") + read
+        after = "4883ec28 488d4c2420 ff1500010000 " + load + " 4883c428"
+        return inspect(before, fifth, after)
+
+    for result in (escaped(), escaped("4c894c2420", "4d85c9", "488b442448")):
+        assert "sub_1000(" in result and "mem32[rsp+32]=7" in result, result
+    for result in (escaped(read=""), escaped(read="4584c9"),
+                   escaped("4c894c2420", "4401c8", "488b442448"),
+                   escaped("4c894c2420", "4d85c9 488901", "488b442448")):
+        assert "sub_1000(" not in result, result
+
     for stores in ("", sixth, fifth + sixth, "6689442420 ", "85d2 7408 " + fifth,
                    fifth + "c6442421 00 ", fifth + "488903 ", fifth + "ffd0 ",
                    fifth + "4883ec10 4883c410 "):
@@ -425,6 +455,50 @@ def check_stack_arguments(exe, path):
         assert "sub_1000(" not in result, result
 
 
+def check_wide_stack(exe, path):
+    # Two distinct caller bodies hit the same target summary. Exercise
+    # all stack widths and both ends of the packed register class range.
+    def pair(widths, missing=None, vectors=False):
+        read = {8: "0fb64424", 16: "0fb74424", 32: "8b4424", 64: "488b4424"}
+        loads = "".join(f"{read[w]}{40+8*i:02x}" for i, w in enumerate(widths))
+        stores = "".join(f"48895c24{32+8*i:02x}" for i in range(len(widths)) if i != missing)
+        if vectors:
+            inputs = "f20f58c1 f20f58c2 f20f58c3"
+            setup = "f20f1003 f20f100b f20f1013 f20f101b"
+        else:
+            inputs = "0301 f30f2cc1 4401c0 f20f2cc3"
+            setup = "4889d9 f30f100b 41b803000000 f20f101b"
+        bodies = [bytes.fromhex(loads + inputs + " c3")]
+        before = bytes.fromhex("4883ec78 " + stores + setup)
+        for _ in range(2):
+            entry = program(bodies + [b"\xc3"])[1][-1]
+            bodies.append(before + direct(0xe8, entry + len(before), 0x1000) + bytes.fromhex("4883c478 c3"))
+        data, entries = program(bodies)
+        struct.pack_into("<I", data, 0x98 + 16, entries[1])
+        path.write_bytes(data)
+        first, second = run(exe, path, [f"explain {ip:x}" for ip in entries[1:]])
+        assert text(first) == text(second), (first, second)
+        return text(first)
+
+    mixed = [8, 16, 32, 64] * 2
+    for widths, vectors, args in ((mixed, False, "rcx,xmm1.f32,3,xmm3.f64"),
+                                  ([64] * 8, True, "xmm0.f64,xmm1.f64,xmm2.f64,xmm3.f64")):
+        result = pair(widths, vectors=vectors)
+        suffix = "".join(f",mem{w}[rsp+{32+8*i}]" for i, w in enumerate(widths))
+        assert f"sub_1000({args}{suffix})" in result, result
+    for result in (pair(mixed, 4), pair(mixed, 7), pair(mixed + [32])):
+        assert "sub_1000(" not in result, result
+
+    # More parameter types than there are single-digit MSVC references.
+    loads = "".join(f"48034424{40+8*i:02x}" for i in range(8))
+    leaf = bytes.fromhex("488b01 480302 490300 490301 " + loads + " c3")
+    setup = "".join(f"48895c24{32+8*i:02x}" for i in range(8)) + "4889d9 4889f2"
+    for count in (11, 12, 13):
+        name = "?blend@@YA_J" + "PEAH" * count + "@Z"
+        result = pe_call(exe, path, [leaf], setup, (name,), (0x1070, 0x1000), frame=0x68)
+        assert ("blend(" in result) == (count == 12), result
+
+
 def check_stack_forwarding(exe, path):
     # Four register inputs plus a fifth dword. The wrapper supplies
     # the stack value and can also replace trailing register inputs.
@@ -433,10 +507,10 @@ def check_stack_forwarding(exe, path):
     sixth = bytes.fromhex("c7 44 24 28 09000000")
     setup = "48 89 d9 ba 04000000 41 b8 03000000 41 b9 02000000"
 
-    def check(child, stores, valid, args=setup, tail=False):
+    def check(child, stores, valid, args=setup, tail=False, frame=0x38):
         dest = 0x1000 + (len(child) + 15) // 16 * 16
-        before = bytes.fromhex("48 83 ec 38") + stores
-        wrapper = before + direct(0xe8, dest + len(before), 0x1000) + bytes.fromhex("48 83 c4 38 c3")
+        before = bytes.fromhex(f"48 83 ec {frame:02x}") + stores
+        wrapper = before + direct(0xe8, dest + len(before), 0x1000) + bytes.fromhex(f"48 83 c4 {frame:02x} c3")
         if tail:
             wrapper = direct(0xe9, dest, 0x1000)
         entry = dest + (len(wrapper) + 15) // 16 * 16
@@ -459,6 +533,12 @@ def check_stack_forwarding(exe, path):
                    fifth + bytes.fromhex("ff 15 20000000"), fifth + bytes.fromhex("48 83 ec 10 48 83 c4 10")):
         check(leaf, stores, False)
     check(leaf, b"", False, tail=True)
+    wide = leaf[:-1] + b"".join(bytes.fromhex(f"034424{40+8*i:02x}") for i in range(1, 8)) + b"\xc3"
+    stores = b"\x31\xc0" + b"".join(bytes.fromhex(f"894424{32+8*i:02x}") for i in range(8))
+    check(wide, stores, True, frame=0x68)
+    check(wide, stores[:-4], False, frame=0x68)
+    check(wide, stores[:-4] + bytes.fromhex("85d2 7404") + stores[-4:], False, frame=0x68)
+    check(wide, stores + bytes.fromhex("4883ec10 4883c410"), False, frame=0x68)
     check(b"\x48" + leaf, fifth, False)  # pointer-sized reload
     check(bytes.fromhex("0f b6 44 24 28") + leaf[4:], bytes.fromhex("88 54 24 20"), True)
     folded = leaf[:4] + bytes.fromhex("03 44 24 30") + leaf[4:]
@@ -2085,6 +2165,7 @@ if __name__ == "__main__":
         check_carried_temporary(exe, root / "temporaries.dll")
         check_private_spill(exe, root / "spill.dll")
         check_stack_arguments(exe, root / "physical-stack.dll")
+        check_wide_stack(exe, root / "wide-stack.dll")
         check_stack_forwarding(exe, root / "stack-forward.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_explained_assembly(exe, root / "explained-assembly.dll")
