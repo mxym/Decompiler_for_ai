@@ -495,6 +495,15 @@ std::optional<std::uint32_t> shared_epilogue(const Image &image,const FunctionCo
                                               std::span<const RestoreRange> restores);
 std::string dispatch_update(const Image &image,const FunctionCode &code,const BodyRow &load,const BodyRow &use);
 std::string compact_operation(const Image &image,const FunctionCode &code,FunctionBody &body,BodyRow row);
+// A Win64 frame pointer established after the complete fixed allocation.
+// The saves and bias must also agree with the function's unwind codes.
+struct Win64PointerFrame {
+    std::array<ZydisRegister,8> saved{};
+    std::uint32_t body=0;
+    unsigned count=0,bytes=0,bias=0;
+};
+std::optional<Win64PointerFrame> checked_pointer_frame(const Image &,std::uint32_t start,
+                                                       std::uint32_t end,const FunctionCode *code=nullptr);
 // Every unresolved register exit restores a verified Win64 frame.
 bool restored_register_exits(const Image &image,const FunctionCode &code);
 // A verified teardown also allows nearby physical writes in a point query.

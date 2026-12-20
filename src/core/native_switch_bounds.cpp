@@ -1105,7 +1105,18 @@ struct Frame {
         if (image.go_code(start)) return {};
         if (image.sysv_abi()) return sysv(image,start,end);
         const auto layout=image.fixed_stack_allocation(jump);
-        if (!layout || layout->begin!=start || layout->end!=end) return primary(image,start,end,jump);
+        if (!layout || layout->begin!=start || layout->end!=end) {
+            if (const auto pointer=checked_pointer_frame(image,start,end)) {
+                f.saved=pointer->saved;
+                f.count=pointer->count;
+                f.bytes=pointer->bytes;
+                f.begin=start;
+                f.body=pointer->body;
+                f.primary_frame=true;
+                return f;
+            }
+            return primary(image,start,end,jump);
+        }
         using Op=Image::FrameOp;
         std::array<Op,19> proof;
         unsigned used=0;
@@ -1249,7 +1260,8 @@ bool cold_path(const Image &image,NoReturnCalls &exits,std::int64_t target,bool 
     if (image.at(ip,true).empty()) return false;
     if (restored && owner && ip==owner->entry && ip==owner->begin) return true;
     if (restored && !owner && !image.sysv_abi() &&
-        (tail_adapter(image,ip,caller) || win64_leaf_exit(image,ip))) return true;
+        (!ordinary_import_thunk_name(image,ip).empty() ||
+         tail_adapter(image,ip,caller) || win64_leaf_exit(image,ip))) return true;
     const auto end=owner ? owner->end : image.pe.image_size;
     bool constants=true;
     for (unsigned n=0;n<4 && ip<end;++n) {

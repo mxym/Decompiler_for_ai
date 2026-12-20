@@ -1,6 +1,7 @@
 #include "native_function.hpp"
 #include "native_decode.hpp"
 #include "native_leaf_slots.hpp"
+#include "native_xmm.hpp"
 #include <algorithm>
 #include <array>
 #include <set>
@@ -1101,6 +1102,77 @@ void bind_fixed_locals(const Image &image,const Locals &locals,FunctionCode &cod
 }
 
 } // namespace
+
+std::optional<Win64PointerFrame> checked_pointer_frame(const Image &image,U32 begin,U32 end,
+                                                       const FunctionCode *code) {
+    if (image.sysv_abi() || begin>=end) return {};
+    Win64PointerFrame frame;
+    using Op=Image::FrameOp;
+    std::array<Op,20> proof;
+    unsigned count=0,offset=0,bytes=0,saved=0,base=0;
+    bool established=false;
+    // A call query already has the operations and their entry marks.
+    // The independent switch proof can run before that map exists.
+    auto at=code ? code->ops.begin() : decltype(code->ops.begin()){};
+    FunctionOp raw;
+    while (count<proof.size() && offset<end-begin) {
+        const auto ip=begin+offset;
+        const FunctionOp *picked=&raw;
+        if (code) {
+            if (at==code->ops.end() || at->first!=ip) break;
+            picked=&at->second;
+            ++at;
+        } else if (!intel_decoder().read(image.at(ip,true),raw.ins,raw.ops)) break;
+        const auto &op=*picked;
+        if (established && !xmm_store_copy(op.ins,op.ops)) break;
+        if (op.ins.length>end-ip || op.non_branch_entry || op.remote_label || op.incoming ||
+            op.names || (op.ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return {};
+        offset+=op.ins.length;
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        if (established) {
+            if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.size!=128 || !frame_slot(dst,op.ins.address_width) ||
+                dst.mem.base!=ZYDIS_REGISTER_RBP || src.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                src.reg.value<ZYDIS_REGISTER_XMM6 || src.reg.value>ZYDIS_REGISTER_XMM15) return {};
+            const auto slot=dst.mem.disp.value+base;
+            const auto reg=static_cast<unsigned>(xmm_id(src.reg.value));
+            if (slot<0 || (slot&15) || slot+16>bytes || (saved&(1u<<(16+reg)))) return {};
+            for (unsigned i=frame.count+2;i<count;++i)
+                if (proof[i].value==static_cast<unsigned>(slot)) return {};
+            saved|=1u<<(16+reg);
+            proof[count++]={Op::SaveXmm,offset,reg,static_cast<unsigned>(slot)};
+        } else if (!bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH &&
+            dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==64 && win64_nonvolatile_gpr(dst.reg.value)) {
+            const unsigned reg=gpr_number(dst.reg.value);
+            if (frame.count>=frame.saved.size() || (saved&(1u<<reg))) return {};
+            frame.saved[frame.count++]=dst.reg.value;
+            saved|=1u<<reg;
+            proof[count++]={Op::Push,offset,reg,0};
+        } else if (!bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_SUB &&
+                   dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RSP &&
+                   src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && src.imm.value.u<=INT32_MAX &&
+                   src.imm.value.u && (saved&(1u<<5))) {
+            bytes=static_cast<unsigned>(src.imm.value.u);
+            proof[count++]={Op::Allocate,offset,0,bytes};
+        } else if (bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA &&
+                   dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RBP &&
+                   src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.mem.base==ZYDIS_REGISTER_RSP &&
+                   src.mem.index==ZYDIS_REGISTER_NONE && op.ins.address_width==64 &&
+                   src.mem.disp.value>0 && src.mem.disp.value<=240 && !(src.mem.disp.value&15) &&
+                   src.mem.disp.value<=bytes) {
+            base=static_cast<unsigned>(src.mem.disp.value);
+            if ((bytes+8*frame.count)%16!=8) return {};
+            proof[count++]={Op::SetFrame,offset,5,base};
+            established=true;
+        } else return {};
+    }
+    if (!established) return {};
+    const auto ops=std::span(proof).first(count);
+    if (!image.matches_frame(begin,end,ops) && !image.matches_cleanup_frame(begin,end,ops)) return {};
+    frame.body=begin+offset;
+    frame.bytes=bytes;
+    frame.bias=base;
+    return frame;
+}
 
 static bool verified_exits(const Image &image,const FunctionCode &code,FramePurpose purpose) {
     if (image.sysv_abi() || !code.bound || code.inferred || code.fragment || code.windowed ||

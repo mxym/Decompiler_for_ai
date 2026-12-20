@@ -2314,51 +2314,8 @@ public:
 unsigned biased_frame_size(const Image &image,const FunctionCode &code,U32 base) {
     if (!base || base>240 || (base&15) || image.sysv_abi() || code.inferred ||
         code.windowed || !code.bound || code.ops.empty()) return 0;
-    using Op=Image::FrameOp;
-    std::array<Op,20> proof;
-    const auto begin=code.ops.begin()->first;
-    unsigned count=0,offset=0,bytes=0,saved=0;
-    bool established=false;
-    for (const auto &[ip,op]:code.ops) {
-        if (established && !xmm_store_copy(op.ins,op.ops)) break;
-        if (count>=proof.size() || ip!=begin+offset || op.non_branch_entry || op.remote_label ||
-            op.incoming || op.names || (op.ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return 0;
-        offset+=op.ins.length;
-        const auto &dst=op.ops[0],&src=op.ops[1];
-        if (established) {
-            if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.size!=128 || !frame_slot(dst,op.ins.address_width) ||
-                dst.mem.base!=ZYDIS_REGISTER_RBP || src.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                src.reg.value<ZYDIS_REGISTER_XMM6 || src.reg.value>ZYDIS_REGISTER_XMM15) return 0;
-            const auto slot=dst.mem.disp.value+base;
-            const auto reg=static_cast<unsigned>(xmm_id(src.reg.value));
-            if (slot<0 || (slot&15) || slot+16>bytes || (saved&(1u<<(16+reg)))) return 0;
-            saved|=1u<<(16+reg);
-            proof[count++]={Op::SaveXmm,offset,reg,static_cast<unsigned>(slot)};
-        } else if (!bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH &&
-            dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==64 && win64_nonvolatile_gpr(dst.reg.value)) {
-            const unsigned reg=gpr_number(dst.reg.value);
-            if (saved&(1u<<reg)) return 0;
-            saved|=1u<<reg;
-            proof[count++]={Op::Push,offset,reg,0};
-        } else if (!bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_SUB &&
-                   dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RSP &&
-                   src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && src.imm.value.u<=INT32_MAX &&
-                   src.imm.value.u>=base && (saved&(1u<<5))) {
-            bytes=static_cast<unsigned>(src.imm.value.u);
-            proof[count++]={Op::Allocate,offset,0,bytes};
-        } else if (bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA &&
-                   dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RBP &&
-                   src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.mem.base==ZYDIS_REGISTER_RSP &&
-                   src.mem.index==ZYDIS_REGISTER_NONE && op.ins.address_width==64 && src.mem.disp.value==base) {
-            if ((bytes+8*(count-1))%16!=8) return 0;
-            proof[count++]={Op::SetFrame,offset,5,base};
-            established=true;
-        } else return 0;
-    }
-    if (!established) return 0;
-    const auto ops=std::span(proof).first(count);
-    return (image.matches_frame(begin,*code.bound,ops) ||
-            image.matches_cleanup_frame(begin,*code.bound,ops)) ? bytes : 0;
+    const auto frame=checked_pointer_frame(image,code.ops.begin()->first,*code.bound,&code);
+    return frame && frame->bias==base ? frame->bytes : 0;
 }
 
 bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::span<const Reg> args,unsigned &budget,

@@ -409,7 +409,7 @@ def guard_tables(exe, root):
 def restored_tables(exe, root):
     path = root / "exit.dll"
 
-    def check(prefix, info, restore, exact, before="", dest=0x1080, leaf=""):
+    def check(prefix, info, restore, exact, before="", dest=0x1080, leaf="", imported=None):
         data = fixture()
         struct.pack_into("<II", data, 0x98 + 136, 0x20e0, 24)
         struct.pack_into("<6I", data, 0x4e0, 0x1000, 0x1080, 0x2080, 0x1080, 0x10a0, 0x20a0)
@@ -424,6 +424,12 @@ def restored_tables(exe, root):
         emit(data, 0x20, "83 f8 02 77 3b 49 63 04 80 4c 01 c0 ff e0")
         for at in (0x40, 0x48, 0x50):
             emit(data, at, "eb %02x" % (0x60 - at - 2))
+        if imported:
+            from test_native_call_inputs import add_crt_import
+            add_crt_import(data, "ucrtbase.dll", "strlen",
+                           delayed=imported == "delayed")
+            slot = 0x2168 if imported == "missing" else 0x2160
+            leaf = "ff25 " + struct.pack("<i", slot - 0x10a6).hex()
         if leaf:
             dest = 0x10a0
             emit(data, 0xa0, leaf)
@@ -461,6 +467,21 @@ def restored_tables(exe, root):
     check("", empty, "", True)
     check("", empty, "", False, before="48 89 cc")
     check("", empty, "", False, before="50")
+
+    # A frame pointer after SUB and nonvolatile XMM saves must match
+    # their concrete instructions, including the bias of each slot.
+    frame = "55 4883ec30 488d6c2420"
+    info = "01 0a 03 25 0a03 0552 0150 0000"
+    restore = "4883c430 5d"
+    check(frame, info, restore, True)
+    check(frame, info.replace("25", "15"), restore, False)
+    check(frame, info, "4883c430 5b", False)
+    check(frame, info, restore, False, before="50")
+    spill = "01 0e 05 25 0e68 0200 0a03 0552 0150 0000"
+    check(frame + " 0f297500", spill, "0f287500 " + restore, True)
+    check(frame + " 0f2975f0", spill, "0f2875f0 " + restore, False)
+    for kind in ("ordinary", "delayed", "missing"):
+        check(frame, info, restore, kind == "ordinary", imported=kind)
 
     # Without a runtime record the external function must have a closed
     # local graph. A single unverified arm invalidates the exit proof.
