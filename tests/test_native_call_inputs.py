@@ -549,6 +549,15 @@ def check_stack_arguments(exe, path):
 
     simple = inspect()
     assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in simple and simple.count("rsp+32")==1, simple
+    # Known frame coordinates, both IMUL encodings, and reuse after the first read.
+    for load in ("55 4889e5 8b4530 5d", "55 4889e5 6b4530 03 5d",
+                 "8b01 0faf442428", "6b442428 03", "8b442428 f30f11642428"):
+        result = inspect(load)
+        assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in result, result
+    for load in ("65 488b442428", "64 8b442428", "0f10442428 8b442428",
+                 "55 4889e5 8b4537 5d", "f30f11642428 8b442428"):
+        result = inspect(load)
+        assert "call +0x1000" in result and "sub_1000(" not in result, result
     for load, stores, expected in (
         ("48 8b442428", "48 895c2420 ", "mem64[rsp+32]=rbx"),
         ("0fb6442428", "88442420 ", ",al)"),
@@ -1915,6 +1924,21 @@ def check_mixed_scalars(exe, path):
     assert "sub_1000(xmm0.f32,xmm1.f32)" in result, result
     result = view("f20f2cc1 01c8 c3", double + first)
     assert "sub_1000(6,xmm1.f64)" in result, result
+    # Legacy scalar conversion preserves the high lane. Reading that lane still
+    # needs an input. Integer comparisons with identical operands yield constants.
+    for code in ("f20f2ac9 f20f2cc1", "660f76c9 89c8", "660f66c9 89c8"):
+        result = view(code + " c3", first)
+        assert "sub_1000(6)" in result, result
+    for code in ("f20f2ac9 0f110a f20f2cc1", "660f76ca 89c8", "0f5ec9 89c8"):
+        result = view(code + " c3", first)
+        assert "call +0x1000" in result and "sub_1000(" not in result, result
+    # A register MOVQ transports bits. Only a consumer can establish the scalar type.
+    for code in ("f30f7ee1 f20f2cc4 03c1", "f30f7ec9 f20f2cc1 03c1"):
+        result = view(code + " c3", double + first)
+        assert "sub_1000(6,xmm1.f64)" in result, result
+    for code in ("f30f7ee1 89c8", "f30f7ee1 0f59e4 f20f2cc4 03c1"):
+        result = view(code + " c3", double + first)
+        assert "call +0x1000" in result and "sub_1000(" not in result, result
     # Follow an entire register assignment until the used lane is known.
     # An unrelated packed operation must not be interpreted as a scalar.
     for code in ("0f28d1 f30f2cc2 01c8 c3", "440f28d1 f3410f2cc2 01c8 c3",

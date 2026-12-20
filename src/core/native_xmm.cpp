@@ -262,6 +262,10 @@ std::optional<unsigned> xmm_lane_transfer(const ZydisDecodedInstruction &ins,con
         ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[0].size!=128 || xmm_id(ops[0].reg.value)<0) return {};
     const auto spec=shape(ins.mnemonic,ins.meta.category);
     if (spec.form==Copy || spec.form==Xor || (spec.form==Packed && !spec.low)) return sources;
+    // MOVQ between XMM registers copies just the low pair. Leave the
+    // scalar class pending until a later consumer actually uses it.
+    if (spec.form==Low && spec.low==3 && operand==1 && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        xmm_id(ops[1].reg.value)>=0) return sources&0xffffu;
     if (spec.form!=UnpackLow && spec.form!=UnpackHigh && spec.form!=ShufflePair &&
         spec.form!=ShuffleDword) return {};
     unsigned result=0;

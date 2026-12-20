@@ -1385,9 +1385,13 @@ struct Probe {
         const auto reg=ops[i].reg.value;
         if (reg<ZYDIS_REGISTER_XMM0 || reg>ZYDIS_REGISTER_XMM15) return false;
         const auto m=ins.mnemonic;
-        // Legacy scalar register moves read their destination solely to
-        // preserve the high lanes. The write pass retains those origins.
-        if (!i && (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD)) return true;
+        // A legacy unary conversion, square root or scalar move can
+        // preserve the upper lanes without consuming a destination input.
+        // The write pass retains their origins for an actual later use.
+        if (!i && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && xmm_scalar_result_bits(ins)) {
+            const auto effect=xmm_write(ins,ops,15);
+            if (effect.known && !effect.inputs[0]) return true;
+        }
         if ((m==ZYDIS_MNEMONIC_MOVLPS || m==ZYDIS_MNEMONIC_MOVLPD ||
              m==ZYDIS_MNEMONIC_VMOVLPS || m==ZYDIS_MNEMONIC_VMOVLPD) &&
             i==1 && ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
@@ -1428,6 +1432,26 @@ struct Probe {
         const auto n=ins.operand_count_visible;
         return n>=2 && ops[n-1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
             ops[n-2].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[n-1].reg.value==ops[n-2].reg.value;
+    }
+    // Equal integer operands make an all-ones or all-zero mask. Never
+    // apply this to floating comparisons (NaNs), or to masked writes.
+    static bool constant_mask(const Ins &ins,const Operand *v) {
+        if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) return false;
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_PCMPEQB:case ZYDIS_MNEMONIC_PCMPEQW:
+        case ZYDIS_MNEMONIC_PCMPEQD:case ZYDIS_MNEMONIC_PCMPEQQ:
+        case ZYDIS_MNEMONIC_VPCMPEQB:case ZYDIS_MNEMONIC_VPCMPEQW:
+        case ZYDIS_MNEMONIC_VPCMPEQD:case ZYDIS_MNEMONIC_VPCMPEQQ:
+        case ZYDIS_MNEMONIC_PCMPGTB:case ZYDIS_MNEMONIC_PCMPGTW:
+        case ZYDIS_MNEMONIC_PCMPGTD:case ZYDIS_MNEMONIC_PCMPGTQ:
+        case ZYDIS_MNEMONIC_VPCMPGTB:case ZYDIS_MNEMONIC_VPCMPGTW:
+        case ZYDIS_MNEMONIC_VPCMPGTD:case ZYDIS_MNEMONIC_VPCMPGTQ:break;
+        default:return false;
+        }
+        const auto n=ins.operand_count_visible;
+        return (n==2 || n==3) && v[n-1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            v[n-2].type==ZYDIS_OPERAND_TYPE_REGISTER && v[n-1].reg.value==v[n-2].reg.value &&
+            xmm_id(v[n-1].reg.value)>=0;
     }
     static bool counter_branch(const Ins &ins) {
         switch (ins.mnemonic) {
@@ -1527,6 +1551,8 @@ struct Probe {
         if (!read(s,op.mem.base,width) || !read(s,op.mem.index,width)) return false;
         const auto frame=stack_base(s,op.mem.base);
         const auto index=stack_base(s,op.mem.index);
+        if (frame!=no_stack && !address &&
+            (op.mem.segment==ZYDIS_REGISTER_FS || op.mem.segment==ZYDIS_REGISTER_GS)) return false;
         if (!unix_abi && index!=no_stack && index>=8) {
             input_conflict=true;
             return false;
@@ -1603,7 +1629,8 @@ struct Probe {
         // incoming position. Later reads of a local spill do not. Keep
         // byte coverage on each path, including across loop back edges.
         if (scalar_stack() && (scalar_access || update) && !atomic &&
-            op.mem.base==ZYDIS_REGISTER_RSP && width==64 && at>=40 && end<=40+stack_span &&
+            (op.mem.base==ZYDIS_REGISTER_RSP || op.mem.base==ZYDIS_REGISTER_RBP) &&
+            width==64 && at>=40 && end<=40+stack_span &&
             op.size>=8 && op.size<=64 && std::has_single_bit(unsigned(op.size)) &&
             at%8+op.size/8<=8 && (update || op.actions==ZYDIS_OPERAND_ACTION_READ ||
                 op.actions==ZYDIS_OPERAND_ACTION_WRITE)) {
@@ -1928,6 +1955,7 @@ struct Probe {
         }
 
         const bool clear=zero(ins,ops);
+        const bool mask_constant=(s.vector || has_lane_copies) && constant_mask(ins,ops);
         // SBB r,r consumes CF, checked by flags() above. It does not
         // consume the old register or necessarily produce zero.
         const bool borrow=m==ZYDIS_MNEMONIC_SBB && ins.operand_count_visible==2 &&
@@ -2015,25 +2043,33 @@ struct Probe {
                 // Include folded integer loads, never read-modify-write
                 // destinations or bit strings with an implicit byte offset.
                 const bool indexed=op.mem.index!=ZYDIS_REGISTER_NONE;
-                const bool scalar=!unix_abi && (op.mem.base==ZYDIS_REGISTER_RSP || indexed) &&
-                    ins.operand_count_visible==2 && i<2 && ins.address_width==64 &&
+                const bool frame_base=op.mem.base==ZYDIS_REGISTER_RSP || op.mem.base==ZYDIS_REGISTER_RBP;
+                const bool multiply=m==ZYDIS_MNEMONIC_IMUL && i==1 &&
+                    (ins.operand_count_visible==2 || (ins.operand_count_visible==3 &&
+                     ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE));
+                const bool scalar=!unix_abi && (frame_base || indexed) &&
+                    (ins.operand_count_visible==2 || multiply) && i<2 && ins.address_width==64 &&
                     (m==ZYDIS_MNEMONIC_MOV || (op.actions==ZYDIS_OPERAND_ACTION_READ &&
                      (m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD ||
                       m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_ADD ||
                       m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR ||
-                      m==ZYDIS_MNEMONIC_XOR ||
+                      m==ZYDIS_MNEMONIC_XOR || multiply ||
                       (scalar_stack() && !indexed && i==1 && ins.meta.category==ZYDIS_CATEGORY_CMOV)))) &&
                     (ops[1-i].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ||
                      (ops[1-i].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(ops[1-i].reg.value)>=0));
                 const auto index=indexed && scalar ? gpr_number(op.mem.index) : -1;
                 const bool scalar_stack_read=!unix_abi && !depth && !layout && !indexed &&
-                    op.mem.base==ZYDIS_REGISTER_RSP && width==64 && (op.size==32 || op.size==64) &&
+                    frame_base && width==64 && (op.size==32 || op.size==64) &&
                     op.actions==ZYDIS_OPERAND_ACTION_READ && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX &&
                     i && i+1==ins.operand_count_visible && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     xmm_id(ops[0].reg.value)>=0 && (xmm_scalar_result_bits(ins) || scalar_compare_width(m));
                 // A two-address arithmetic update consumes the old
                 // bytes before replacing them. Never use this path as
                 // a definition of an outgoing argument to a child.
+                const bool scalar_store=!i && !indexed && frame_base && !layout && !depth &&
+                    (op.size==32 || op.size==64) && op.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                    (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD ||
+                     m==ZYDIS_MNEMONIC_VMOVSS || m==ZYDIS_MNEMONIC_VMOVSD) && xmm_store_copy(ins,ops);
                 const bool update=!i && !indexed && scalar_stack() &&
                     op.actions==(ZYDIS_OPERAND_ACTION_READ|ZYDIS_OPERAND_ACTION_WRITE) &&
                     (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND ||
@@ -2041,8 +2077,8 @@ struct Probe {
                      m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_NOT);
                 if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
                             (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,scalar || scalar_stack_read,
-                            index<0 ? UINT64_MAX : ~zeros.registers[index],update)) return false;
-            } else if (!clear && !borrow && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                            index<0 ? UINT64_MAX : ~zeros.registers[index],update || scalar_store)) return false;
+            } else if (!clear && !borrow && !mask_constant && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                        (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
                 const auto reg=gpr_number(op.reg.value);
                 if (!unix_abi && reg>=0 && s.stack[reg]!=no_stack && s.stack[reg]>=8 &&
@@ -2205,7 +2241,7 @@ struct Probe {
                     const auto x=xmm_id(op.reg.value);
                     if (x>=0 && x<16) {
                         auto &origin=s.xmm_origins[x];
-                        if (origin && !i && !carried_lanes) {
+                        if (origin && !i && !carried_lanes && !mask_constant) {
                             const auto effect=xmm_write(ins,ops,15);
                             if (!effect.known || effect.masked) return false;
                             for (unsigned j=0;j<4;++j)
