@@ -14,6 +14,46 @@ def slot_type(site, index):
     return site.get("stack_types", {}).get(str(8 * index), site["params"][index])
 
 
+def audit_operands(rows, site):
+    """Audit explicit Win64 operands separately from target and arity.
+
+    A narrow load can be the only part used by the callee. Source type
+    differences are review candidates, never score adjustments.
+    """
+    for i in range(len(site["params"])):
+        kind, size = slot_type(site, i)
+        issues = set()
+        visible = False
+        for _, args, _ in rows:
+            if i >= len(args):
+                continue
+            value = args[i].strip()
+            if i < 4:
+                reg = re.fullmatch(r"xmm(\d+)\.f(32|64)(?:=.*)?", value)
+                literal = re.fullmatch(r"f(32|64)\([^()]+\)", value)
+                if not (reg or literal):
+                    continue
+                visible = True
+                if reg and int(reg[1]) != i:
+                    issues.add("xmm_position")
+                if kind != "float":
+                    issues.add("xmm_type")
+                elif size and int(reg[2] if reg else literal[1]) != size * 8:
+                    issues.add("xmm_precision")
+            else:
+                loc = re.fullmatch(r"mem(8|16|32|64)\[rsp\+(\d+)\](?:=.*)?", value)
+                literal = re.fullmatch(r"u(8|16|32|64)\([^()]+\)", value)
+                if not (loc or literal):
+                    continue
+                visible = True
+                if loc and int(loc[2]) != i * 8:
+                    issues.add("stack_position")
+                if size and int((loc or literal)[1]) < size * 8:
+                    issues.add("stack_narrow")
+        if visible:
+            yield i, sorted(issues)
+
+
 def extra_values(site):
     """Return exact bits for a recorded register or outgoing RSP slot."""
     if site["stratum"] not in ("stack", "float"):

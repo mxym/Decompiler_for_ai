@@ -142,7 +142,11 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
     const auto info=image.at(row.unwind);
     // Dynamic, chained and machine frames require a different coordinate system.
     const bool empty=pushes_only && proof.empty();
-    if (info.size()<4 || (info[0]&7)!=1 || (info[0]>>3)>3 || info[3] || (!info[1])!=(cold || empty) ||
+    // Accept a frame register only as an explicit final proof of
+    // MOV RBP,RSP. No other caller can opt into dynamic coordinates.
+    const bool rbp=check==FrameCheck::Ordinary && !proof.empty() && proof.back().kind==Op::SetFrame;
+    if (info.size()<4 || (info[0]&7)!=1 || (info[0]>>3)>3 || info[3]!=(rbp ? 5 : 0) ||
+        (!info[1])!=(cold || empty) ||
         (empty && (site!=row.begin || info[0]!=1 || info[2])) ||
         !unwind_info(image,row).valid) return {};
     if (proof.empty()) {
@@ -182,6 +186,10 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         if ((!end)!=cold || end>previous || (end==previous && proof.empty() && !coalesced)) return {};
         previous=end;
         previous_save=save;
+        if (op==3) { // SET_FPREG
+            if (!rbp || arg || !match(Op::SetFrame,end,5,0)) return {};
+            continue;
+        }
         if (op==0) { // PUSH_NONVOL
             if (!match(Op::Push,end,arg,0)) return {};
             continue;

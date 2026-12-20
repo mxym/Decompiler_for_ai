@@ -883,6 +883,7 @@ struct Probe {
         std::uint32_t home=0;
         std::uint32_t home_origins=0;
         std::uint32_t home_exposed=0;
+        unsigned char scratch=0;
         bool frame_escaped=false;
         bool after_self_call=false;
         bool unknown_direction=false;
@@ -939,6 +940,7 @@ struct Probe {
     std::array<std::uint8_t,4> exposed_reads{};
     std::array<std::uint8_t,4> scalar_reads{};
     unsigned scalar_vectors=0,pending_vectors=0,typed_vectors=0;
+    int scratch_at=no_stack;
     bool has_lane_copies=false;
     unsigned remaining=480,revisited=0;
     bool incomplete=false;
@@ -1604,9 +1606,48 @@ struct Probe {
             (!shared_lifetime && layout->optional_object && layout->count==slots.size()));
     }
 
+    // A generic vector load can fetch padding or dead lanes. Count
+    // adjacent slots only for a complete, unchanged copy into the
+    // outgoing argument area. Across a call only the low 128 bits of
+    // XMM6..XMM15 survive in the Win64 ABI.
+    bool forwards_slots(const State &s,Reg source,unsigned width) const {
+        const int reg=xmm_id(source);
+        unsigned at=s.off;
+        for (unsigned steps=0;steps<24 && at<bytes.size();++steps) {
+            Ins ins;
+            Operand ops[ZYDIS_MAX_OPERAND_COUNT];
+            if (!intel_decoder().read_data_selected(bytes.subspan(at),ins,ops)) return false;
+            at+=ins.length;
+            if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+                if (width!=128 || reg<6 || reg>15) return false;
+                continue;
+            }
+            if (ins.meta.category==ZYDIS_CATEGORY_RET || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+                ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL ||
+                (width>128 && ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER) ||
+                restores_vector_state(ins.mnemonic)) return false;
+            if (ins.operand_count_visible==2 && ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                ops[0].size==width && ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value==source &&
+                xmm_full_copy(ins) && xmm_store_copy(ins,ops)) {
+                const auto &slot=ops[0];
+                const auto offset=slot.mem.disp.value;
+                if (frame_slot(slot,ins.address_width) && slot.mem.base==ZYDIS_REGISTER_RSP &&
+                    offset>=32 && !(offset%8) && offset+width/8<=32+stack_span &&
+                    s.stack[4]+offset+width/8<=0) return true;
+            }
+            for (unsigned i=0;i<ins.operand_count;++i) {
+                const auto &v=ops[i];
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                    (gpr_number(v.reg.value)==4 || xmm_id(v.reg.value)==reg)) return false;
+            }
+        }
+        return false;
+    }
+
     bool memory(State &s,const Operand &op,unsigned width,bool address,const Spill *stored=nullptr,HomeMove *move=nullptr,
                 bool atomic=false,bool scalar_access=false,std::uint64_t index_limit=UINT64_MAX,
-                bool update=false,bool compare=false) {
+                bool update=false,bool compare=false,Reg block=ZYDIS_REGISTER_NONE) {
         if (!read(s,op.mem.base,width) || !read(s,op.mem.index,width)) return false;
         const auto frame=stack_base(s,op.mem.base);
         const auto index=stack_base(s,op.mem.index);
@@ -1668,11 +1709,21 @@ struct Probe {
         if (end<=0) {
             // Track actual writes in the current outgoing area only.
             // They precede the child's entry RSP by one return address.
-            if (!unix_abi && scalar_access && (op.actions&ZYDIS_OPERAND_ACTION_WRITE) &&
-                op.mem.base==ZYDIS_REGISTER_RSP && op.mem.disp.value>=32 &&
-                op.mem.disp.value+op.size/8<=32+stack_span && op.size && op.size<=64 && op.size%8==0)
-                s.outgoing|=((StackMask{1}<<(op.size/8))-1u)<<(op.mem.disp.value-32);
+            if (!unix_abi && (scalar_access || block!=ZYDIS_REGISTER_NONE) &&
+                (op.actions&ZYDIS_OPERAND_ACTION_WRITE) && op.mem.base==ZYDIS_REGISTER_RSP &&
+                op.mem.disp.value>=32 && op.mem.disp.value+op.size/8<=32+stack_span &&
+                op.size && !(op.size%8) && (op.size<=64 || !(op.mem.disp.value%8)))
+                s.outgoing|=fixed_width::low(op.size/8)<<(op.mem.disp.value-32);
             return !(op.actions&ZYDIS_OPERAND_ACTION_WRITE) || write_saved(s,at,end,stored ? *stored : Spill{});
+        }
+        if (block!=ZYDIS_REGISTER_NONE && !depth && !layout && !extended && !shared_lifetime &&
+            !s.frame_escaped && at>=40 && !(at%8) && end<=40+stack_span &&
+            op.actions==ZYDIS_OPERAND_ACTION_READ) {
+            const auto mask=fixed_width::low(op.size/8)<<(at-40);
+            if (!(s.replaced&mask) && forwards_slots(s,block,op.size)) {
+                stack_bytes|=mask;
+                return true;
+            }
         }
         // In a nested helper a scalar stack parameter can be supplied
         // locally by the wrapper. Keep a union over all paths in this
@@ -1989,6 +2040,94 @@ struct Probe {
         return UpperUse::Unknown;
     }
 
+    // Some Win64 prologues reserve eight bytes by pushing an arbitrary
+    // volatile register. Verify the allocation and the preceding saves,
+    // then track the surviving entry bytes until they are overwritten.
+    bool pushed_allocation(State &s) {
+        if (leaf_only || unix_abi || s.frame_escaped || s.off>21 ||
+            s.scratch || !s.off || s.off>bytes.size()) return false;
+        using Op=Image::FrameOp;
+        std::array<Op,10> proof;
+        unsigned count=0,seen=0;
+        unsigned off=0;
+        while (off<s.off) {
+            Ins ins;
+            Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+            if (!intel_decoder().read(bytes.subspan(off,s.off-off),ins,ops)) return false;
+            const bool start=!off;
+            off+=ins.length;
+            if (start && ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64) continue;
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || ins.operand_width!=64 ||
+                ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+            if (off==s.off) {
+                if (ops[0].reg.value!=ZYDIS_REGISTER_RAX || s.stack[4]!=-8*int(count)) return false;
+                proof[count++]={Op::Allocate,off,0,8};
+                break;
+            }
+            const auto id=gpr_number(ops[0].reg.value);
+            if (id<0 || id==4 || !(nonvolatile&(1u<<id)) || (seen&(1u<<id)) || count>=8) return false;
+            seen|=1u<<id;
+            proof[count++]={Op::Push,off,static_cast<unsigned>(id),0};
+        }
+        if (seen&(1u<<5)) {
+            Ins ins;
+            Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+            if (off<bytes.size() && intel_decoder().read(bytes.subspan(off),ins,ops) &&
+                ins.mnemonic==ZYDIS_MNEMONIC_MOV && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                ops[0].reg.value==ZYDIS_REGISTER_RBP && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                ops[1].reg.value==ZYDIS_REGISTER_RSP)
+                proof[count++]={Op::SetFrame,off+ins.length,5,0};
+        }
+        if (!image.matches_frame(base,base+extent,std::span(proof).first(count))) return false;
+        scratch_at=s.stack[4]-8;
+        s.scratch=255;
+        return true;
+    }
+
+    // Account for implicit loads and for all aliases of the slot.
+    // A discarded POP is safe only immediately before returning.
+    bool scratch_use(State &s,const Ins &ins,const Operand *ops) const {
+        const auto m=ins.mnemonic;
+        if (ins.meta.category==ZYDIS_CATEGORY_RET || address_hint(ins)) return true;
+        if (m==ZYDIS_MNEMONIC_POP) {
+            if (ins.operand_width!=64 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+            if (s.stack[4]>=scratch_at+8) return true;
+            const auto id=gpr_number(ops[0].reg.value);
+            return s.stack[4]==scratch_at && id>0 && id!=4 && !(nonvolatile&(1u<<id)) &&
+                s.off<bytes.size() && bytes[s.off]==0xc3;
+        }
+        if (m==ZYDIS_MNEMONIC_PUSH || m==ZYDIS_MNEMONIC_LEAVE || ins.meta.category==ZYDIS_CATEGORY_CALL)
+            return false;
+        if (ins.operand_count_visible==2 && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            if (m==ZYDIS_MNEMONIC_MOV && ops[0].reg.value==ZYDIS_REGISTER_RBP &&
+                ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value==ZYDIS_REGISTER_RSP) return true;
+            if (m==ZYDIS_MNEMONIC_ADD && ops[0].reg.value==ZYDIS_REGISTER_RSP &&
+                ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.u==8) return true;
+        }
+        for (unsigned i=0;i<ins.operand_count;++i) {
+            const auto &op=ops[i];
+            if (op.type==ZYDIS_OPERAND_TYPE_REGISTER && stack_base(s,op.reg.value)!=no_stack &&
+                ((op.actions&ZYDIS_OPERAND_ACTION_MASK_READ) || op.size<32 ||
+                 (op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE))) return false;
+            if (op.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
+            if (stack_base(s,op.mem.index)!=no_stack) return false;
+            const auto base_at=stack_base(s,op.mem.base);
+            if (base_at==no_stack) continue;
+            if (op.mem.index!=ZYDIS_REGISTER_NONE || m==ZYDIS_MNEMONIC_LEA ||
+                m==ZYDIS_MNEMONIC_BT || m==ZYDIS_MNEMONIC_BTS || m==ZYDIS_MNEMONIC_BTC ||
+                m==ZYDIS_MNEMONIC_BTR || !op.size || op.size%8) return false;
+            const auto start=base_at+op.mem.disp.value-scratch_at;
+            if (start>=8 || start+op.size/8<=0) continue;
+            if (start<0 || start+op.size/8>8) return false;
+            const auto mask=((1u<<(op.size/8))-1u)<<start;
+            if (!(mask&s.scratch)) continue;
+            if (i || op.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+                (m!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops))) return false;
+            s.scratch=static_cast<unsigned char>(s.scratch&~mask);
+        }
+        return true;
+    }
+
     bool update(State &s,const Ins &ins,const Operand *ops,ZeroBits &zeros) {
         const auto m=ins.mnemonic;
         if (!flags(s,ins)) return false;
@@ -2121,6 +2260,20 @@ struct Probe {
                     (ops[1-i].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ||
                      (ops[1-i].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(ops[1-i].reg.value)>=0));
                 const auto index=indexed && scalar ? gpr_number(op.mem.index) : -1;
+                // A nested helper has a distinct outgoing frame and
+                // no caller-side validation for a wider scalar trial.
+                const bool plain_slot=!unix_abi && !depth && !indexed && frame_base && width==64 &&
+                    !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK);
+                const bool fixed_read=plain_slot && op.actions==ZYDIS_OPERAND_ACTION_READ &&
+                    ((!i && ins.operand_count_visible==1 && (m==ZYDIS_MNEMONIC_DIV ||
+                        m==ZYDIS_MNEMONIC_IDIV || m==ZYDIS_MNEMONIC_MUL || m==ZYDIS_MNEMONIC_IMUL)) ||
+                     (i==1 && ins.operand_count_visible==2 && (m==ZYDIS_MNEMONIC_BSF ||
+                        m==ZYDIS_MNEMONIC_BSR || m==ZYDIS_MNEMONIC_TZCNT || m==ZYDIS_MNEMONIC_LZCNT ||
+                        m==ZYDIS_MNEMONIC_POPCNT || (op.size<=64 && xmm_load_copy(ins,ops)))));
+                Reg block=ZYDIS_REGISTER_NONE;
+                if (plain_slot && i<2 && op.size>=128 && op.size<=512 && !(op.size%64) &&
+                    ins.operand_count_visible==2 && ops[1-i].size==op.size && xmm_full_copy(ins) &&
+                    (i ? xmm_load_copy(ins,ops) : xmm_store_copy(ins,ops))) block=ops[1-i].reg.value;
                 const bool scalar_stack_read=!unix_abi && !depth && !layout && !indexed &&
                     frame_base && width==64 && (op.size==32 || op.size==64) &&
                     op.actions==ZYDIS_OPERAND_ACTION_READ && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX &&
@@ -2139,9 +2292,9 @@ struct Probe {
                      m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_INC ||
                      m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_NOT);
                 if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
-                            (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,scalar || scalar_stack_read,
+                            (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,scalar || scalar_stack_read || fixed_read,
                             index<0 ? UINT64_MAX : ~zeros.registers[index],update || scalar_store,
-                            m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST)) return false;
+                            m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST,block)) return false;
             } else if (!clear && !borrow && !mask_constant && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                        (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
                 const auto reg=gpr_number(op.reg.value);
@@ -2152,6 +2305,8 @@ struct Probe {
                     input_conflict=true;
                     return false;
                 }
+                if (!i && reg==0 && m==ZYDIS_MNEMONIC_PUSH && op.size==64 &&
+                    s.values[0].origin==1 && pushed_allocation(s)) continue;
                 // A conventional save of an untouched nonvolatile register
                 // does not make it a function input.
                 if (reg>=0 && op.size==64 && (nonvolatile&(1u<<reg)) && s.values[reg].origin==reg+1 &&
@@ -2442,6 +2597,10 @@ struct Probe {
     }
     bool transfer(State &s,const Ins &ins,Operand *ops,bool tail,Continuation *next=nullptr) {
         const auto &dest=ops[0];
+        if (s.scratch) {
+            input_conflict=true;
+            return false;
+        }
         if (tail && s.stack[4]) return false;
         if (!tail && ((s.stack[4]+8)%16 || (!unix_abi && s.stack[4]>-32))) return false;
         if (dest.type==ZYDIS_OPERAND_TYPE_REGISTER && !read(s,dest.reg.value,64)) return false;
@@ -2830,6 +2989,10 @@ struct Probe {
                 (unix_abi || !thread_load(s,ins,ops))) return false;
             if ((ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) && (unix_abi || !atomic_update(s,ins,ops))) return false;
             s.off+=ins.length;
+            if (s.scratch && !scratch_use(s,ins,ops)) {
+                input_conflict=true;
+                return false;
+            }
             const auto category=ins.meta.category;
             // A loop over an argument's home often ends at another
             // address in the same frame. Compare exact coordinates only

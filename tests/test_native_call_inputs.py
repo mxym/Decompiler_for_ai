@@ -831,6 +831,32 @@ def check_stack_arguments(exe, path):
 
     simple = inspect()
     assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in simple and simple.count("rsp+32")==1, simple
+    # Exact scalar memory reads, including instructions with implicit
+    # dividend registers. No variable-length bit string operation.
+    for load in ("0fbd442428", "0fbc442428", "f30fb8442428", "8bc2 31d2 f7742428",
+                 "8bc2 99 f77c2428", "660f6e442428 660f7ec0"):
+        row = inspect(load)
+        assert "sub_1000(" in row, (load, row)
+
+    # An incoming vector is a pair of physical slots only if all
+    # lanes survive to an entire copy and the caller sets both.
+    block = "4883ec38 0f10442460 "
+    dest = "0f11442420 4883c438 31c0 "
+    both = "48895c2420 4889742428 "
+    row = inspect(block + dest, both)
+    assert "sub_1000(" in row, row
+    for gap in ("0f57c0 ", "660fefc0 ", "85c9 7401 90 ", "f30f10c1 "):
+        bad = inspect(block + gap + dest, both)
+        assert "sub_1000(" not in bad, (gap, bad)
+    for source, target, prep in (
+            (block, dest, fifth + sixth),
+            (block, dest, "48895c2420 "),
+            (block, "f30f11442420 4883c438 31c0 ", both),
+            ("4883ec38 0f10442464 ", dest, both),
+            ("4883ec38 894c2460 0f10442460 ", dest, both)):
+        bad = inspect(source + target, prep)
+        assert "sub_1000(" not in bad, bad
+
     # Known frame coordinates, both IMUL encodings, and reuse after the first read.
     for load in ("55 4889e5 8b4530 5d", "55 4889e5 6b4530 03 5d",
                  "8b01 0faf442428", "6b442428 03", "8b442428 f30f11642428"):
@@ -2006,6 +2032,49 @@ def check_repeated_call_window(exe, path):
         focused, raw, again = run(exe, path, [query, "asm @1 1", query], mode="--session-compact")
         assert text(focused) == text(again) == line, (focused, again)
         assert focused["lines"][0]["rva"] == raw["lines"][0]["rva"] == site, (focused, raw)
+
+
+def check_pushed_allocation(exe, path):
+    # Separate runtime extents and unwind records. The pushed RAX is
+    # an allocation only when its original bytes never supply a read.
+    def check(code, unwind="01010100 0102 0000", valid=True, many=False):
+        target = bytes.fromhex(code)
+        entry = 0x1000 + ((len(target) + 15) & ~15)
+        caller = bytes.fromhex("4883ec38 b907000000")
+        if many:
+            caller += bytes.fromhex("ba02000000 41b803000000 41b904000000 c7442420 05000000")
+        caller += direct(0xe8, entry + len(caller), 0x1000) + bytes.fromhex("4883c438 c3")
+        data, addresses = program([target, caller])
+        assert addresses == [0x1000, entry]
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        if unwind:
+            info = bytes.fromhex(unwind)
+            header = 0x98 + 240 + 40
+            table = struct.unpack_from("<I", data, header + 20)[0]
+            length = len(data) - table
+            struct.pack_into("<I", data, header + 8, length + len(info))
+            struct.pack_into("<I", data, header + 16, length + len(info))
+            struct.pack_into("<I", data, table + 8, 0x2000 + length)
+            data += info
+        path.write_bytes(data)
+        a, _, b = run(exe, path, ["explain entry", "explain 1000", "explain entry"])
+        assert a == b and ("sub_1000(" in text(a)) == valid, (code, unwind, a)
+        if many and valid:
+            assert ",u32(5))" in text(a) or "mem32[rsp+32]=5" in text(a), a
+
+    body = "50 894c2404 8b442404 59 c3"
+    check(body)
+    check("50 894c2403 8b442403 4883c408 c3")
+    check("50 894c2404 8b442404 03c2 4401c0 4401c8 03442430 59 c3", many=True)
+    check("55 50 4889e5 894d04 8b4504 4883c408 5d c3", "01050305 0503 0202 0150 0000")
+    check("53 50 894c2404 8b442404 4883c408 5b c3", "01020200 0202 0130")
+    for info in ("", "01010100 0112 0000", "01010100 0100 0000", "01010100 0202 0000"):
+        check(body, info, valid=False)
+    for unsafe in ("50 894c2404 488b0424 59 c3", "50 894c2404 8b442404 58 c3",
+                   "50 894c2404 8b442404 59 01c8 c3", "50 894c2404 488d0424 59 c3",
+                   "50 85c9 7404 894c2404 8b442404 59 c3", "50 894c2404 8b442403 59 c3",
+                   "50 4889e2 894c2404 8b02 59 c3"):
+        check(unsafe, valid=False)
 
 
 def check_stack_probe(exe, path):
@@ -3821,6 +3890,7 @@ if __name__ == "__main__":
         check_focused_literals(exe, root / "focused-literals.dll")
         check_padded_writes(exe, root / "padded-writes.dll")
         check_frame_slots(exe, root / "frame-slots.dll")
+        check_pushed_allocation(exe, root / "pushed-allocation.dll")
         check_stack_probe(exe, root / "stack-probe.dll")
         check_joined_inputs(exe, root / "joins.dll")
         check_long_joins(exe, root / "long-joins.dll")

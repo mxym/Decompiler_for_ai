@@ -11,12 +11,26 @@ from ground_truth import DWARFExprParser, operand_evidence, stack_types
 from measure_call_lookup import (frame_queries, in_group, origin_literal, register_literal, register_score,
                                  score_stack, stack_query)
 from measure_call_values import extra_direct, measure_extra, target_scores, values, vector_origin
-from operand_values import explicit_bits, extra_values, stack_origin
+from operand_values import explicit_bits, extra_values, stack_origin, audit_operands
 
 from score import arguments, call_status, display_integer, display_key, index_record, score, visible_forms
 
 
 class VisibleCallTests(unittest.TestCase):
+    def test_operand_audit_separate_from_arity(self):
+        site = {"params": [("integer", 8), ("float", 4), ("integer", 8), ("integer", 8),
+                           ("integer", 8), ("integer", 4)]}
+        args = ["rcx", "xmm0.f64", "r8", "r9", "mem32[rsp+40]", "mem32[rsp+32]=1"]
+        rows = [(0x1000, args, "")] * 2
+        self.assertEqual(list(audit_operands(rows, site)), [
+            (1, ["xmm_position", "xmm_precision"]), (4, ["stack_narrow", "stack_position"]),
+            (5, ["stack_position"])])
+        args[1], args[4], args[5] = "f32(1)", "u32(17)", "xmm3.f32"
+        site["stack_types"] = {"32": ("integer", 4)}
+        self.assertEqual(list(audit_operands(rows, site)), [(1, []), (4, [])])
+        args[0] = "xmm0.f64"
+        self.assertEqual(dict(audit_operands(rows, site))[0], ["xmm_type"])
+
     def test_last_register_writer(self):
         decoder = Cs(CS_ARCH_X86, CS_MODE_64)
         decoder.detail = True

@@ -12,6 +12,7 @@ import capstone as cs
 import tiktoken
 
 from ground_truth import call_target
+from operand_values import audit_operands
 from run_modules import digest, load, pe_layout, save, section
 from score import call_status, constant_results, get_records, index_record
 from switch_reference import tables
@@ -183,7 +184,7 @@ def score_image(directory, root, sample, encoder, detail=None, dfa_root=None):
         rate(scores, "literal_hits", sum(len(x & y) for x, y in zip(searches, observed)), sum(map(len, searches)))
         scores["extra_hits"] = sum(len(y - x) for x, y in zip(searches, observed))
         counts = defaultdict(Counter)
-        statuses, values = Counter(), Counter()
+        statuses, values, operand_checks = Counter(), Counter(), Counter()
         by_target = defaultdict(list)
         indexed = {entry: index_record(records[entry], tool) for entry in {r["caller"] for r in sites.values()}}
         good[tool], expressions[tool] = set(), {}
@@ -196,6 +197,13 @@ def score_image(directory, root, sample, encoder, detail=None, dfa_root=None):
                                  "visible_differs_from_source_count", "physical_evidence",
                                  "snapshot", "raw_transfer")
             counts["target"][located] += 1
+            if tool == "dfa" and group in ("stack", "float") and status == "correct":
+                for i, issues in audit_operands(visible, row):
+                    operand_checks["checked"] += 1
+                    operand_checks.update(issues)
+                    if issues and detail is not None:
+                        detail.append([name, tool, "operand", f"arg{i+1} " + " ".join(issues),
+                                       entry, pc, row["target"]])
             if group == "integer" and row["strict_registers"]:
                 group = "strict"
                 statuses[status] += 1
@@ -219,6 +227,8 @@ def score_image(directory, root, sample, encoder, detail=None, dfa_root=None):
         rate(scores, "constant", values["correct"], values.total())
         scores["constant_errors"] = values["wrong"] + values["wrong_slot"] + values["conflicting_display"]
         scores["strict_status"] = dict(statuses)
+        if tool == "dfa":
+            scores["operand_checks"] = dict(operand_checks)
         scores["strict_target_mean"] = mean(map(mean, by_target.values())) if by_target else None
         scores["strict_zero_targets"] = sum(not any(values) for values in by_target.values())
         scores["strict_targets"] = len(by_target)
@@ -291,6 +301,7 @@ def aggregate(rows):
                     "assembly_only", "extra_switch_edges", "strict_zero_targets", "strict_targets"):
             data[key] = sum(s[key] for s in scores)
         if tool == "dfa":
+            data["operand_checks"] = dict(sum((Counter(s.get("operand_checks", {})) for s in scores), Counter()))
             for key in ("exact_slot_order", "definite_slot_order"):
                 data[key] = sum(s[key] for s in scores)
         data["strict_status"] = dict(sum((Counter(s["strict_status"]) for s in scores), Counter()))

@@ -101,7 +101,7 @@ struct Image {
     struct StackAllocation { std::uint32_t begin, body, end, bytes, probe_call=0; };
     std::optional<StackAllocation> fixed_stack_allocation(std::uint32_t call) const;
     struct FrameOp {
-        enum Kind { Push, Allocate, Save, SaveXmm } kind;
+        enum Kind { Push, Allocate, Save, SaveXmm, SetFrame } kind;
         unsigned end, reg, value; // Instruction end, register id, byte count or slot relative to the final RSP.
     };
     bool matches_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const;
