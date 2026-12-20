@@ -71,6 +71,8 @@ struct SwitchFacts {
     bool exits_only(std::span<const std::uint32_t> targets) const;
 };
 // Only a candidate until switch_coverage checks the entire recovered graph.
+bool possible_spill_loop(const Image &image,std::uint32_t start,std::uint32_t end,std::uint32_t jump,
+                         const SwitchTable &table,const std::map<std::uint32_t,SwitchTable> *known);
 std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,unsigned base,const std::map<std::uint32_t,SwitchTable> *known=nullptr);
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,

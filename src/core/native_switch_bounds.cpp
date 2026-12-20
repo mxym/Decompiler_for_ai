@@ -6,6 +6,7 @@
 #include "native_xmm.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <type_traits>
 
@@ -95,7 +96,9 @@ std::uint64_t mask(unsigned width) { return width==64 ? UINT64_MAX : (UINT64_C(1
 // store. A missing definition on just one incoming edge kills the spill.
 struct Spill {
     std::int32_t at=0; // Only negative offsets within the current frame.
-    unsigned width=0;
+    std::uint8_t width=0;
+    bool saved_index=false;
+    std::uint16_t copies=0;
     std::uint32_t minimum=0,maximum=UINT32_MAX,rva=unknown_rva;
 };
 
@@ -164,6 +167,7 @@ struct ExtendedState : State {
         }
         const auto keep=static_cast<std::uint16_t>(~(1u<<reg));
         if (copies[reg]) for (auto &group:copies) group&=keep;
+        for (auto &slot:slots) slot.copies&=keep;
         copies[reg]=0;
         selector&=keep;
         values[reg]={};
@@ -175,6 +179,7 @@ struct ExtendedState : State {
         for (unsigned i=0;i<copies.size();++i)
             if (group&(1u<<i)) copies[i]=static_cast<std::uint16_t>(group & ~(1u<<i));
         if (selector&(1u<<src)) selector|=static_cast<std::uint16_t>(1u<<dst);
+        for (auto &slot:slots) if (slot.copies&(1u<<src)) slot.copies|=static_cast<std::uint16_t>(1u<<dst);
     }
     Values domain(unsigned reg) const {
         if (lower[reg]==regs[reg].low_maximum) return {{lower[reg]},1};
@@ -234,6 +239,8 @@ struct ExtendedState : State {
         for (auto &slot:slots) if (slot.at) {
             const auto *added=other.find(slot.at,slot.width);
             if (!added || slot.rva!=added->rva) { slot={}; changed=true; continue; }
+            if (slot.saved_index && !added->saved_index) { slot.saved_index=false; changed=true; }
+            if (slot.copies&~added->copies) { slot.copies&=added->copies; changed=true; }
             combine(slot.minimum,added->minimum);
             if (added->maximum>slot.maximum) {
                 if (widen(back_edges,added->maximum,rows)) slot={};
@@ -253,7 +260,12 @@ struct ExtendedState : State {
         if (!frame_slot(v,width)) return unknown;
         return coordinate(v.mem.base,v.mem.disp.value);
     }
-    void store(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,unsigned i) {
+    // Only the isolated SpillTrial walk can set saved_index. The normal
+    // closure drops every possible alias, even after a successful trial.
+    void possible_alias() {
+        for (auto &slot:slots) if (!slot.saved_index) slot={};
+    }
+    void store(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,unsigned i,int trial) {
         const auto at=location(v[i],ins.address_width);
         const auto bits=v[i].size;
         // Reject unknown aliases, implicit writes and instructions whose
@@ -261,6 +273,9 @@ struct ExtendedState : State {
         const auto cat=ins.meta.category;
         const bool simple=ins.mnemonic==ZYDIS_MNEMONIC_MOV || cat==ZYDIS_CATEGORY_BINARY ||
             cat==ZYDIS_CATEGORY_LOGICAL || cat==ZYDIS_CATEGORY_SETCC || xmm_store_copy(ins,v);
+        if (at==unknown && simple && !i && !bit_string_index(ins,v) && !frame_slot(v[i],ins.address_width)) {
+            possible_alias(); return;
+        }
         if (at==unknown || !bits || bits%8 || i || !simple || bit_string_index(ins,v)) {
             slots={}; return;
         }
@@ -268,7 +283,7 @@ struct ExtendedState : State {
         for (auto &slot:slots)
             if (slot.at && at<std::int64_t(slot.at)+slot.width/8 && slot.at<end) slot={};
         if (sp==unknown || at<sp || end>0 || bits>64 || !(v[0].actions & ZYDIS_OPERAND_ACTION_WRITE)) return;
-        Spill next{at,bits};
+        Spill next{at,static_cast<std::uint8_t>(bits)};
         if (cat==ZYDIS_CATEGORY_SETCC) next.maximum=1;
         else if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.operand_count_visible!=2) return;
         else if (v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
@@ -284,6 +299,8 @@ struct ExtendedState : State {
                     limit=std::min<std::uint64_t>(limit,compare.narrow);
                 if (limit>UINT32_MAX || limit>mask(bits)) return;
                 next.maximum=static_cast<std::uint32_t>(limit);
+                next.saved_index=src==trial && bits>=32 && limit<256;
+                if (bits>=32) next.copies=static_cast<std::uint16_t>(aliases(src));
                 if (value.upper(bits)<=mask(bits)) next.minimum=lower[src];
                 if (!next.minimum && next.maximum==mask(bits)) return;
             }
@@ -296,10 +313,24 @@ struct ExtendedState : State {
 // and no ABI fallback). An RSP change or a write outside fixed image
 // data, including through an argument pointer, fails that check.
 struct CallProofs {
+    int trial=-1;
     struct Preserved { bool slots=false,base=false; };
     std::map<std::uint32_t,Preserved> sites;
     std::map<std::uint64_t,bool> addresses;
-    unsigned loop_bases=0;
+    unsigned loop_bases=0,selectors=0;
+    std::map<std::uint32_t,unsigned> helpers;
+    bool keeps_selector(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,unsigned reg) {
+        if (!(selectors&(1u<<reg)) || !ins.raw.imm[0].is_relative || !ins.raw.imm[0].value.s ||
+            ins.operand_width!=64 || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+        const auto target=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
+        if (target<0 || target>=image.pe.image_size) return false;
+        const auto key=static_cast<std::uint32_t>(target);
+        if (const auto it=helpers.find(key);it!=helpers.end()) return it->second&(1u<<reg);
+        if (helpers.size()>=16) return false;
+        const auto kept=direct_selector_untouched(image,ip,ins);
+        helpers.emplace(key,kept);
+        return kept&(1u<<reg);
+    }
     // Optimizers may keep an invariant table base in a volatile register
     // across a private leaf. Check that exact register without ABI fallback.
     bool keeps_address(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,unsigned reg) {
@@ -337,7 +368,8 @@ void stack_effect(ExtendedState &s,const Image &image,std::uint32_t ip,const Zyd
         for (auto &slot:s.slots) if (slot.at && slot.at<s.sp+reserved) slot={};
         const bool live=std::any_of(s.slots.begin(),s.slots.end(),[](auto &slot) {return slot.at;});
         const auto kept=s.bp!=unknown || (live && !s.exposed) ? calls.check(image,ip,ins) : CallProofs::Preserved{};
-        if (s.exposed || s.sp%16!=-8 || !kept.slots) s.slots={};
+        if (s.sp%16!=-8) s.slots={};
+        else if (s.exposed || !kept.slots) s.possible_alias();
         if (!kept.base) s.bp=unknown;
         return;
     }
@@ -351,7 +383,7 @@ void stack_effect(ExtendedState &s,const Image &image,std::uint32_t ip,const Zyd
         const auto &op=v[i];
         if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
             if (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) {
-                if (!push) s.store(ins,v,i);
+                if (!push) s.store(ins,v,i,calls.trial);
             } else if (m==ZYDIS_MNEMONIC_LEA && !frame_dst &&
                        (s.coordinate(op.mem.base)!=unknown || s.coordinate(op.mem.index)!=unknown)) s.exposed=true;
             continue;
@@ -643,6 +675,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
         for (unsigned i=0;i<s.regs.size();++i) {
             if (!all && nonvolatile_gpr(ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,i),image.sysv_abi())) continue;
             if (!all && s.regs[i].rva!=unknown_rva && calls.keeps_address(image,ip,ins,i)) continue;
+            if (!all && s.regs[i].maximum<=UINT32_MAX && calls.keeps_selector(image,ip,ins,i)) continue;
             s.regs[i]={};
             s.extended32&=~(1u<<i);
             if constexpr (extended) s.forget(i);
@@ -676,8 +709,15 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
         if (result>=0) {
             minimum=interval(s,ins,v,value);
             values=translated(s,ins,v,result);
-            if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[0].size>=32 && v[1].size==v[0].size)
+            if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[0].size>=32 && v[1].size==v[0].size) {
                 copy=number(v[1]);
+                if (v[1].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                    // A guard may still compare a surviving copy of the
+                    // spilled dword. Reconnect only unmodified aliases.
+                    if (const auto *slot=s.reload(v[1],ins.address_width))
+                        if (const unsigned live=slot->copies&~(1u<<result)) copy=std::countr_zero(live);
+                }
+            }
             if (values.count>0) {
                 minimum=std::max(minimum,values.items[0]);
                 value.constrain(values.items[values.size()-1],32);
@@ -1137,7 +1177,7 @@ struct SwitchFacts::Workspace {
 
 namespace {
 using Tables = std::map<std::uint32_t,SwitchTable>;
-enum class Goal { Base, Probe, Bound, Closure };
+enum class Goal { Base, Probe, Bound, Closure, SpillTrial };
 struct Query {
     Goal goal;
     std::uint32_t load,jump;
@@ -1272,10 +1312,18 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     if constexpr (std::is_same_v<S,ExtendedState>) { entry.sp=0; entry.exposed=false; }
     enqueue(start,entry);
     CallProofs calls;
+    if (goal==Goal::SpillTrial) calls.trial=static_cast<int>(index);
     // Check only loop bases identified on the initial path. A call before
     // the first dispatch cannot supply a new volatile table address.
-    if (closing) for (const auto &[ip,t]:*known)
-        if (t.loop && t.loop->base<16) calls.loop_bases|=1u<<t.loop->base;
+    if (closing) {
+        for (const auto &[ip,t]:*known) if (t.loop) {
+            if (t.loop->base<16) calls.loop_bases|=1u<<t.loop->base;
+            if (t.loop->index<16) calls.selectors|=1u<<t.loop->index;
+        }
+    } else if (goal!=Goal::Base) {
+        calls.selectors=1u<<index;
+        if (checked>=0 && checked<16) calls.selectors|=1u<<checked;
+    }
     bool candidate=false,conditional=false;
     NoReturnCalls exits(image);
     std::vector<std::uint32_t> joins;
@@ -1595,7 +1643,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         }
         snapshot->complete=true;
     }
-    return SwitchBound{address,static_cast<std::uint32_t>(regs[index].maximum),partial,taken_entry};
+    return SwitchBound{address,static_cast<std::uint32_t>(regs[index].maximum),partial || goal==Goal::SpillTrial,taken_entry};
 }
 
 std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint32_t end,
@@ -1696,6 +1744,17 @@ std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,
     return {};
 }
 
+bool possible_spill_loop(const Image &image,std::uint32_t start,std::uint32_t end,std::uint32_t jump,
+                         const SwitchTable &table,const Tables *known) {
+    if (!table.loop || table.targets.empty() || table.targets.size()>256 ||
+        image.is_elf() || end<=start || end-start>16384) return false;
+    const auto &loop=*table.loop;
+    bool retry=false;
+    const auto trial=walk_once<ExtendedState>(image,start,end,known,
+        {Goal::SpillTrial,loop.load,jump,loop.index,loop.base,table.targets},retry);
+    return trial && trial->base==loop.address && trial->maximum<table.targets.size();
+}
+
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
     const Tables *known,bool probe,int checked,SwitchFacts *facts) {
@@ -1741,8 +1800,17 @@ bool switch_coverage(const Image &image,Tables &tables,std::string &partial,
     const bool padded=partial=="extent ends at fall-through";
     if ((partial.empty() || partial=="interrupt transfer" || padded) &&
         closed_tables(image,tables,first,last,padded)) {
+        // A conditional prefix can establish the hoisted base again
+        // on all known edges, but cannot close the rest of the graph.
+        const bool subset=std::any_of(tables.begin(),tables.end(),[](const auto &entry) {
+            return entry.second.prefix && !entry.second.checked_local_domain();
+        });
         for (auto &[ip,table]:tables) {
-            if (table.prefix) continue;
+            if (table.prefix) {
+                if (table.loop) table.alternate_entry=0;
+                continue;
+            }
+            if (subset) continue;
             table.alternate_entry=0;
             table.partial_paths=false;
         }

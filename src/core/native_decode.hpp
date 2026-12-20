@@ -66,6 +66,8 @@ bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecode
                            bool allow_abi=false);
 // No writes on any reachable path. GPRs in low bits, XMM0..15 in high bits.
 unsigned direct_leaf_untouched(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call);
+// Same write check with one extra level of direct helpers and local switches.
+unsigned direct_selector_untouched(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call);
 // A Win64 leaf whose stores cannot reach private caller slots above shadow space.
 bool win64_private_inputs_safe(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call);
 // A leaf that defines RAX once without changing any input registers.

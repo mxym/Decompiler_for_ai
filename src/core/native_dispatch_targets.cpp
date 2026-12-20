@@ -2,6 +2,7 @@
 #include "native_callback_lanes.hpp"
 #include "native_function.hpp"
 #include "native_xref_decode.hpp"
+#include <bitset>
 #include <map>
 
 namespace dfa::native {
@@ -61,7 +62,7 @@ using View=std::string_view;
 // Only read the relocation directory, never search every data page for
 // pointer-sized integers. An initializer query only needs a single page.
 template<class Visit>
-bool relocations(const Image &image,std::uint32_t wanted,Visit visit) {
+bool relocation_entries(const Image &image,std::uint32_t first,std::uint32_t last,Visit visit) {
     const auto &dir=image.xref_dirs.relocations;
     if (image.symbols || !dir.present || dir.size>(4u<<20)) return false;
     auto bytes=image.at(dir.rva);
@@ -72,16 +73,29 @@ bool relocations(const Image &image,std::uint32_t wanted,Visit visit) {
         const auto page=load_word<std::uint32_t>(bytes.data());
         const auto size=load_word<std::uint32_t>(bytes.data()+4);
         if ((page&4095) || size<8 || size>bytes.size() || (size&3)) return false;
-        if (!wanted || page==(wanted&~4095u)) {
+        if (page>=first && page<=last) {
             for (unsigned i=8;i<size;i+=2) {
                 const auto entry=load_word<std::uint16_t>(bytes.data()+i);
-                if ((entry>>12)==10) visit(page+(entry&4095));
-                if ((entry>>12)==4) i+=2;
+                const auto type=entry>>12;
+                if (type && !visit(page+(entry&4095),type)) return false;
+                if (type==4) {
+                    if (i+4>size) return false;
+                    i+=2;
+                }
             }
         }
         bytes=bytes.subspan(size);
     }
     return true;
+}
+
+template<class Visit>
+bool relocations(const Image &image,std::uint32_t wanted,Visit visit) {
+    return relocation_entries(image,wanted&~4095u,wanted ? wanted&~4095u : UINT32_MAX,
+        [&](std::uint32_t ip,unsigned type) {
+            if (type==10) visit(ip);
+            return true;
+        });
 }
 
 // Preserve the full namespace when comparing encoded names. Unsupported
@@ -2341,6 +2355,25 @@ std::string relative_targets(const Image &image,FilePointers &slots,FunctionRegi
     return text;
 }
 } // namespace
+
+bool relocated_pointer_run(const Image &image,std::uint32_t first,unsigned count) {
+    if (first<16 || (first&7) || count<2 || count>256 ||
+        std::uint64_t(first)+(count+1)*8>image.pe.image_size) return false;
+    // Require exactly one DIR64 per pointer. Reject a run cut out of
+    // another array, partial overlap, or another fixup in a boundary word.
+    const auto end=first+count*8;
+    std::bitset<256> seen;
+    const bool valid=relocation_entries(image,(first-15)&~4095u,(end+7)&~4095u,
+        [&](std::uint32_t ip,unsigned type) {
+            if (ip<first-15 || ip>=end+8) return true;
+            if (ip<first || ip>=end || (ip&7) || type!=10) return false;
+            const auto n=(ip-first)/8;
+            if (seen.test(n)) return false;
+            seen.set(n);
+            return true;
+        });
+    return valid && seen.count()==count;
+}
 
 bool valid_arm(const Image &image,FunctionRegions::Span function,std::span<const FlowInstruction> ops,std::uint32_t ip) {
     if (ip<function.first || ip>=function.second) return false;

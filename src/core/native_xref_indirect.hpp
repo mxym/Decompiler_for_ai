@@ -12,6 +12,8 @@ template<class T> inline T load_word(const std::uint8_t *p) {
     return value;
 }
 
+bool relocated_pointer_run(const Image &image,std::uint32_t first,unsigned count);
+
 // Read an initial pointer only from an unambiguous, read-only data section.
 // Loader-written slots can initially contain addresses inside this same image.
 class FilePointers {

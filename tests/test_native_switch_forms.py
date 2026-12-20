@@ -1224,14 +1224,18 @@ def run(exe, root):
         valid = high == "83 e1 04"
         check(data, 0x1016, valid=valid, cases=packed if valid else ())
 
-    # A Win64 call preserves RSI, including any proven zero upper half.
-    # A 64-bit source or a volatile register cannot carry that proof.
-    for copy, cmp, load, valid in (
-            ("41 8b f0", "83 fe", "49 63 04 b0", True),
-            ("49 8b f0", "83 fe", "49 63 04 b0", False),
-            ("41 8b c0", "83 f8", "49 63 04 80", False)):
+    # The ABI preserves RSI. For RAX a bare RET is a direct proof, but
+    # any path writing the register must invalidate the incoming value.
+    for copy, cmp, load, helper, valid in (
+            ("41 8b f0", "83 fe", "49 63 04 b0", "c3", True),
+            ("49 8b f0", "83 fe", "49 63 04 b0", "c3", False),
+            ("41 8b c0", "83 f8", "49 63 04 80", "c3", True),
+            ("49 8b c0", "83 f8", "49 63 04 80", "c3", False),
+            ("41 8b c0", "83 f8", "49 63 04 80", "48 89 c8 c3", False),
+            ("41 8b c0", "83 f8", "49 63 04 80", "85 c9 74 03 48 89 c8 c3", False)):
         data, jump = relative(prefix=copy + " e8 88 00 00 00", compare=cmp, after="", load=load)
-        data[0x290] = 0xc3
+        code = bytes.fromhex(helper)
+        data[0x290:0x290+len(code)] = code
         check(data, jump, valid=valid)
 
     # A back edge skips the LEA, but reloads the selector and checks AL

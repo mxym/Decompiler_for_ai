@@ -77,6 +77,124 @@ def copied_selector(exe, root):
     inspect(invalid, "none")
 
 
+def saved_selector(helper="test", spill="", change=""):
+    data = fixture()
+    struct.pack_into("<II", data, 0x98 + 136, 0x20d0, 36)
+    for n, (a, b) in enumerate(((0, 0x80), (0x80, 0xe0), (0xe0, 0xf0))):
+        struct.pack_into("<III", data, 0x4d0 + 12*n, 0x1000+a, 0x1000+b, 0)
+    # Compare EBX but address with R10; both are copies of the same input.
+    emit(data, 0, "48 83 ec 38 41 89 ca 89 cb 4c 8d 3d f0 0f 00 00 "
+         "e8 6b 00 00 00 83 fb 02 77 46 4b 63 04 97 4c 01 f8 ff e0")
+    for at in (0x30, 0x40, 0x50, 0x60):
+        emit(data, at, f"b8 {at:02x} 00 00 00 48 83 c4 38 c3")
+    struct.pack_into("<iii", data, 0x400, *(at-0x2000 for at in (0x1030, 0x103a if spill else 0x1040, 0x1050)))
+    if spill:
+        raw = "4c 89 54 24 28 45 31 d2 " + spill + " 4c 8b 54 24 28"
+        emit(data, 0x3a, raw + f" eb {0x110-0x3c-len(bytes.fromhex(raw)):02x}")
+    if helper == "test":
+        emit(data, 0x80, "4d 0f a3 c1 72 01 c3 " + (change or "c3"))
+    else:
+        # Helper with both a nested leaf and an independent jump table.
+        emit(data, 0x80, "48 83 ec 28 e8 57 00 00 00 83 fa 01 77 22 "
+             "4c 8d 05 8b 0f 00 00 89 d0 49 63 04 80 4c 01 c0 ff e0")
+        emit(data, 0xb0, "48 83 c4 28 c3")
+        emit(data, 0xc0, (change if helper == "table" else "") + " 48 83 c4 28 c3")
+        emit(data, 0xe0, (change if helper == "child" else "") + " c3")
+        struct.pack_into("<ii", data, 0x420, 0x10b0-0x2020, 0x10c0-0x2020)
+    return data
+
+
+def masked_slots(change=""):
+    data = fixture()
+    # Mask permits 16 values. Only 10 slot addresses have DIR64 evidence.
+    emit(data, 0, "4c 8d 25 f9 0f 00 00 89 c8 83 e0 0f 41 ff 24 c4")
+    emit(data, 0x20, "89 d0 83 e0 0f 49 8b 04 c4 ff e0")
+    for n in range(9):
+        emit(data, 0x30+8*n, f"b8 {n:02x} 00 00 00 c3")
+    targets = [0x1020]+[0x1030+8*n for n in range(9)]
+    fixups = [0xa000+8*i for i in range(10)]
+    struct.pack_into("<10Q", data, 0x400, *(0x140000000+x for x in targets))
+    if change == "missing":
+        fixups[3] = 0
+    elif change == "duplicate":
+        fixups += [fixups[1], 0]
+    elif change == "continued":
+        fixups += [0xa050, 0]
+    elif change == "gap":
+        struct.pack_into("<Q", data, 0x400+8*5, 0)
+    elif change == "later":
+        struct.pack_into("<Q", data, 0x400+8*12, 0x140001050)
+        fixups += [0xa060, 0]
+    elif change == "other":
+        struct.pack_into("<Q", data, 0x400+8*7, 0x140001090)
+        emit(data, 0x90, "c3")
+    elif change == "writable":
+        struct.pack_into("<I", data, 0x98+240+40+36, 0xc0000040)
+    elif change == "clobber":
+        emit(data, 0x20, "45 31 e4 89 d0 83 e0 0f 49 8b 04 c4 ff e0")
+    size = 8+2*len(fixups)
+    struct.pack_into("<II", data, 0x98+152, 0x20a0, size)
+    struct.pack_into("<II", data, 0x4a0, 0x2000, size)
+    struct.pack_into(f"<{len(fixups)}H", data, 0x4a8, *fixups)
+    return data
+
+
+def selector_calls(exe, root):
+    path = root / "helper.exe"
+    for args, expected in (
+            ({}, "full"), ({"helper": "table"}, "full"),
+            ({"change": "45 31 d2 c3"}, "none"),
+            ({"helper": "table", "change": "45 31 d2"}, "none"),
+            ({"helper": "table", "change": "eb d3"}, "none"),  # bypass the nested guard
+            ({"helper": "child", "change": "41 b2 00"}, "none"),
+            ({"helper": "child", "change": "ff d0"}, "none"),
+            ({"spill": "90"}, "full"),
+            ({"spill": "89 01"}, "path"),  # unknown alias
+            ({"spill": "89 4c 24 28"}, "none"),  # definite overlap
+            ({"spill": "31 db"}, "none")):       # guard copy no longer live
+        path.write_bytes(saved_selector(**args))
+        raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            input=b"xref 1050 8\nfunction-asm entry 64\nexplain entry 64\nexplain 1021[*] 8\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        refs, listing, text, rows = map(json.loads, raw.splitlines())
+        assert [r["rva"] for r in refs["lines"]] == ([0x1021] if expected == "full" else []), (args, refs)
+        assert ("partial" in listing["scope"]) == (expected != "full"), (args, listing)
+        assert any(r["rva"] == 0x1050 for r in listing["lines"]) == (expected != "none"), (args, listing)
+        assert ("switch (" in str(text["lines"])) == (expected == "full"), (args, text)
+        assert ("possible targets" in str(text["lines"])) == (expected == "path"), (args, text)
+        # An explicit mapping request can independently inspect the
+        # physical slots even when the switch failed the path proof.
+        if expected == "none":
+            assert "error" in rows or "assumes table base" in rows["scope"], (args, rows)
+        else:
+            assert len(rows["lines"]) == 3 and ("possible" in rows["scope"]) == (expected == "path"), (args, rows)
+
+
+def pointer_prefixes(exe, root):
+    path = root / "masked.exe"
+    for change in ("", "clobber", "missing", "duplicate", "continued", "gap", "other", "writable", "later"):
+        path.write_bytes(masked_slots(change))
+        raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+            input=b"explain entry 64\ndecompile entry 64\nexplain 100c[*] 16\nexplain 1029[*] 16\n"
+                  b"explain 100c[10] 1\nexplain entry 64\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        brief, full, first, second, unused, again = map(json.loads, raw.splitlines())
+        visible = change in ("", "clobber")
+        assert len(first.get("lines", ())) == (10 if visible else 0), (change, first)
+        assert len(second.get("lines", ())) == (0 if change else 10), (change, second)
+        assert "error" in unused, (change, unused)
+        if not visible:
+            continue
+        assert "selector range unproven" in first.get("scope", ""), first
+        assert "switch (" not in str(brief["lines"]), brief
+        if not change:
+            assert first["lines"] == second["lines"], (first, second)
+            assert str(brief["lines"]).count("0:+0x1020") == 1, brief
+            assert "at +0x1029 = +0x100c[*]" in str(brief["lines"]), brief
+            assert str(full["lines"]).count("0:+0x1020") == 2, full
+            assert brief["lines"] == again["lines"], again
+
+
 def retry_default(exe, root):
     # Hoist the table, test an outer exit, then retry that exit on JA.
     # The selector load can use memory or a zero-extended register.
@@ -84,6 +202,7 @@ def retry_default(exe, root):
     for guard, index in (("83 3b 01", "8b 03"), ("83 f9 01", "89 c8")):
         for branch, case, valid in (
                 ("f6", "31 c0 c3", True),
+                ("f6", "retry", True),              # case 0 is the default itself
                 ("f6", "eb d8", True),              # retry from a case too
                 ("f6", "45 31 c0 eb d5", False),    # case clobbers the hoisted base
                 ("f6", "eb e2", False),             # bypass the check on a back edge
@@ -92,9 +211,11 @@ def retry_default(exe, root):
             data = fixture()
             emit(data, 0, "4c 8d 05 f9 0f 00 00 48 89 d3 45 85 c9 74 70 "
                  f"{guard} 77 {branch} {index} 49 63 04 80 4c 01 c0 ff e0")
-            emit(data, 0x30, case)
+            first = 0x100a if case == "retry" else 0x1030
+            if case != "retry":
+                emit(data, 0x30, case)
             emit(data, 0x40, "b8 07 00 00 00 c3")
-            struct.pack_into("<ii", data, 0x400, 0x1030-0x2000, 0x1040-0x2000)
+            struct.pack_into("<ii", data, 0x400, first-0x2000, 0x1040-0x2000)
             path.write_bytes(data)
             raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
                 input=b"xref 1040 32\nfunction-asm entry 64\nexplain entry 64\nxref 1040 32\n",
@@ -113,7 +234,7 @@ def retry_default(exe, root):
             if valid:
                 assert "default:+0x100a" in str(view["lines"]), view
                 assert "partial" not in listing["scope"], listing
-                assert {0x100a, 0x1030, 0x1040} <= {r["rva"] for r in listing["lines"]}
+                assert {0x100a, first, 0x1040} <= {r["rva"] for r in listing["lines"]}
 
 
 def sibling_tables(exe, root):
@@ -148,6 +269,8 @@ def sibling_tables(exe, root):
 
 def run(exe, root):
     sibling_tables(exe, root)
+    selector_calls(exe, root)
+    pointer_prefixes(exe, root)
     copied_selector(exe, root)
     retry_default(exe, root)
     path = root / "loops.exe"

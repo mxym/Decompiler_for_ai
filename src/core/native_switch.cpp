@@ -1172,7 +1172,8 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     } else {
         if (pointers) {
             if (!masked || remap ||
-                (index.mask==255 && (!fixed || !known || known->size()<2)) ||
+                (index.mask==255 && (fixed ? !known || known->size()<2 :
+                    view!=SwitchView::Cases || !image.xref_dirs.relocations.present)) ||
                 (index.definition>=0 && w[index.definition].m==ZYDIS_MNEMONIC_MOV &&
                  w[index.definition].b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) return {};
             selector_ip=v.ip;
@@ -1216,6 +1217,24 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     } else if (shared_origin) table_base=shared_origin;
     else if (computed && !remap) table_base=computed->base;
     else table_base=base_at(mem.mem.base,load);
+    const SwitchTable *prior_slots=nullptr;
+    if (!table_base && pointers && !fixed && guard<0 && !remap && view==SwitchView::Cases &&
+        known && !known->empty() && known->size()<=32 && !image.is_elf() &&
+        nonvolatile_gpr(mem.mem.base,image.sysv_abi())) {
+        // A threaded dispatch often reloads the opcode and reuses the
+        // original table register. A matching register name alone is
+        // insufficient: reach this particular load with the same base.
+        const unsigned reg=ZydisRegisterGetId(mem.mem.base);
+        for (const auto &[ip,t]:*known) if (t.prefix && t.loop && t.loop->base==reg &&
+                t.pointer_slots<count && t.pointer_slots==t.targets.size() &&
+                std::int64_t(t.loop->address)+mem.mem.disp.value==t.pointer_base) {
+            const auto at=switch_base(image,start,end,v.ip,reg,known);
+            if (!at || *at!=t.loop->address) return {};
+            table_base=*at;
+            prior_slots=&t;
+            break;
+        }
+    }
     // Clang may branch directly from a hoisted LEA to a masked loop
     // header. Check the entire pre-dispatch graph and then repeat the
     // proof with the case edges below. Never substitute a one-path base.
@@ -1236,7 +1255,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     const auto anchor=pointers ? std::optional<std::int64_t>{0} : same_base ? table_base : base_at(base,add);
     if (!anchor || (scheduled_update && !same_base && *anchor!=*table_base)) return {};
     const auto origin=*anchor+displacement,table=*table_base+mem.mem.disp.value;
-    const bool prefix=pointers && guard<0 && count==256;
+    const bool prefix=pointers && fixed && guard<0 && count==256;
     if (prefix) {
         if (!fixed || !known || table<0 || table>=image.pe.image_size) return {};
         count=pointer_prefix(image,static_cast<std::uint32_t>(table),*known);
@@ -1288,7 +1307,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     out.prefix=prefix;
     out.table_load=v.ip;
     out.remap_load=remap ? bound_ip : 0;
-    out.partial_paths=prefix || needs_base_proof || needs_bound_proof || shared_origin.has_value() || retry_default;
+    out.partial_paths=out.prefix || needs_base_proof || needs_bound_proof || shared_origin.has_value() || retry_default;
     // For a nonlocal selector, check both the base and the whole
     // index again after adding back edges from the newly found arms.
     if (shared_origin && view==SwitchView::Cases)
@@ -1321,13 +1340,36 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
             auto delta=table_delta(bytes.data()+width*slot_for(i),width,signed_delta);
             if (pointers) {
                 const auto rva=image.from_va(static_cast<std::uint64_t>(delta));
-                if (!rva || !*rva) return {};
+                if (!rva || !*rva) {
+                    // A mask bounds the opcode, not the length of a pointer
+                    // array. Only retain a shorter run as conditional slots.
+                    // A later local label could mean a hole in a larger table.
+                    if (view!=SwitchView::Cases || fixed || guard>=0 || remap || computed || width!=8 ||
+                        selector_begin>=v.ip || *table_base<0 || *table_base>=image.pe.image_size) return {};
+                    if (prior_slots ? prior_slots->pointer_slots!=i :
+                        !xref::relocated_pointer_run(image,static_cast<std::uint32_t>(table),i)) return {};
+                    for (unsigned j=i+1;j<count;++j) {
+                        const auto later=image.from_va(xref::load_word<std::uint64_t>(bytes.data()+8*j));
+                        if (later && *later>=start && *later<end) return {};
+                    }
+                    slots=count=i;
+                    out.prefix=out.partial_paths=true;
+                    out.loop=SwitchTable::Loop{selector_begin,v.ip,static_cast<std::uint32_t>(*table_base),
+                        static_cast<unsigned>(ZydisRegisterGetId(mem.mem.index)),
+                        static_cast<unsigned>(ZydisRegisterGetId(mem.mem.base))};
+                    break;
+                }
                 delta=*rva;
             }
             // Validate before addition, since a full-width offset can overflow.
             if (delta < -origin || delta>=image.pe.image_size-origin) return {};
             const auto dest=origin+delta;
-            if (overlaps_data(dest,dest+1) || (dest>=first && dest<after)) return {};
+            // Sparse cases often retry at the same loop header as the
+            // out-of-range arm. That label already passed entry_base().
+            // A repeated table may also enter its own local selector
+            // from the first instruction, never past that instruction.
+            if (overlaps_data(dest,dest+1) || (dest>=first && dest<after &&
+                !(retry_default && dest==*otherwise) && !(prior_slots && dest==first && first<v.ip))) return {};
             const auto ip=static_cast<std::uint32_t>(dest);
             if (view==SwitchView::Cases) {
                 if (!i || out.targets.back()!=ip) {
@@ -1395,6 +1437,15 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         if (pointers && !local) return {};
         if (!verify_slots) break;
         const auto closed=bounds(out.targets);
+        // All incoming paths before the first dispatch already agreed on
+        // the table. A back edge may reload the saved selector across a
+        // possible alias. Retain only the initial paths in the local view.
+        // Full closure and reverse references never use the spill trial.
+        if (!closed && !computed->partial && separate && relative32 && view==SwitchView::Cases &&
+            possible_spill_loop(image,start,end,w[jump].ip,out,known)) {
+            out.partial_paths=true;
+            break;
+        }
         if (!closed || closed->base!=computed->base) return {};
         if (closed->partial && (split_guard || masked_loop || (remap && !shared_origin) || (!same_base && !fixed))) return {};
         if (proposed && *proposed && closed->maximum!=computed->maximum) return {};
@@ -1413,6 +1464,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         if (!readable(table,width*slots)) return {};
     }
     if (pointers) {
+        if (!fixed && guard<0 && count==256) return {};
         out.pointer_base=static_cast<std::uint32_t>(table);
         out.pointer_slots=slots;
     }

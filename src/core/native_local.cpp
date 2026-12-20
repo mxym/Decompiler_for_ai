@@ -3,12 +3,14 @@
 #include "native_decode.hpp"
 #include "native_flow.hpp"
 #include "native_function.hpp"
+#include "native_switch.hpp"
 #include "native_xref_decode.hpp"
 extern "C" {
 #include "Zydis.h"
 }
 #include <array>
 #include <bit>
+#include <bitset>
 
 
 namespace dfa::native {
@@ -2212,7 +2214,12 @@ namespace {
 // The entry depth must agree on every edge into the instruction.
 // This summary never proves a stack value, memory purity or termination.
 static constexpr unsigned leaf_byte_limit=1024;
-static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &image,DirectBody body) {
+struct HelperFlow {
+    std::bitset<leaf_byte_limit> entries,protected_bytes;
+    unsigned calls=0,tables=0;
+};
+static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &image,DirectBody body,
+                                          HelperFlow *flow=nullptr) {
     using Leaf=OriginCache::Data::Leaf;
     const Leaf unknown{body.start};
     if (!body.size || body.size>leaf_byte_limit) return unknown;
@@ -2248,9 +2255,45 @@ static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &i
             continue;
         }
         const auto cat=op.ins.meta.category;
+        if (flow && cat==ZYDIS_CATEGORY_CALL) {
+            if (++flow->calls>4 || depth<(image.sysv_abi() ? 0 : 32) || depth%16!=8 ||
+                !op.ins.raw.imm[0].is_relative || !op.ins.raw.imm[0].value.s ||
+                op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || op.ins.operand_width!=64) return unknown;
+            const auto kept=direct_leaf_untouched(image,body.start+off,op.ins);
+            if (!kept || !enqueue(end,depth)) return unknown;
+            changed|=~kept;
+            stores=true;
+            continue;
+        }
         if (cat==ZYDIS_CATEGORY_COND_BR || op.ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
             const auto &rel=op.ins.raw.imm[0];
-            if (!rel.is_relative || !enqueue(std::int64_t(end)+rel.value.s,depth)) return unknown;
+            if (!rel.is_relative) {
+                if (!flow || op.ins.mnemonic!=ZYDIS_MNEMONIC_JMP || ++flow->tables>4) return unknown;
+                const auto table=switch_at(image,body.start+off,body.start,body.start+static_cast<unsigned>(body.size),
+                    [&](std::uint32_t at) {
+                        for (unsigned n=1;n<=std::min(15u,at-body.start);++n) {
+                            const auto mark=state[at-body.start-n];
+                            if (!mark) break;
+                            if (mark!=interior) return n;
+                        }
+                        return 0u;
+                    });
+                if (!table || table->possible() || table->prefix || table->targets.empty() ||
+                    table->targets.size()>256 || table->proof_start<body.start || table->proof_start>body.start+off)
+                    return unknown;
+                // An edge into a guard or table load can invalidate an
+                // otherwise complete local switch. Check late edges too.
+                for (auto b=table->proof_start-body.start+1;b<=off;++b) flow->protected_bytes.set(b);
+                for (auto target:table->targets) {
+                    const auto dest=std::int64_t(target)-body.start;
+                    if (!enqueue(dest,depth)) return unknown;
+                    flow->entries.set(static_cast<unsigned>(dest));
+                }
+                continue;
+            }
+            const auto dest=std::int64_t(end)+rel.value.s;
+            if (!enqueue(dest,depth)) return unknown;
+            if (flow) flow->entries.set(static_cast<unsigned>(dest));
             if (cat==ZYDIS_CATEGORY_COND_BR) {
                 if (predicate(op.ins.mnemonic).empty() || !enqueue(end,depth)) return unknown;
             }
@@ -2269,7 +2312,8 @@ static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &i
         const bool fill=op.ins.address_width==64 && (op.ins.attributes&ZYDIS_ATTRIB_HAS_REP) &&
             (m==ZYDIS_MNEMONIC_STOSB || m==ZYDIS_MNEMONIC_STOSW ||
              m==ZYDIS_MNEMONIC_STOSD || m==ZYDIS_MNEMONIC_STOSQ);
-        if (restores_vector_state(m) || (!tracked_leaf_op(op.ins,false) && !fill)) return unknown;
+        if (restores_vector_state(m) || (!tracked_leaf_op(op.ins,false) && m!=ZYDIS_MNEMONIC_BT && !fill))
+            return unknown;
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL) changed|=0xffff0000u;
         for (unsigned j=0;j<op.ins.operand_count;++j) {
             const auto &v=op.op[j];
@@ -2298,6 +2342,7 @@ static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &i
         }
         if (!enqueue(end,depth)) return unknown;
     }
+    if (flow && (flow->entries&flow->protected_bytes).any()) return unknown;
     if (!returns || (stores && (stack_address || !image.readonly_section(body.start,body.size,true)))) return unknown;
     return {body.start,~changed,stores};
 }
@@ -2325,6 +2370,20 @@ unsigned direct_leaf_untouched(const Image &image,std::uint32_t ip,const ZydisDe
     const auto body=direct_body(image,ip,call,leaf_byte_limit);
     if (!body || !image.readonly_section(body->start,body->size,true)) return 0;
     return leaf_writes(decoder,image,*body).untouched;
+}
+
+unsigned direct_selector_untouched(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call) {
+    // Reading a helper's own table can ask for another selector proof.
+    // Only the outer walk is allowed to expand a nested dispatch.
+    static thread_local bool active=false;
+    if (active) return 0;
+    static const Decoder decoder;
+    const auto body=direct_body(image,ip,call,leaf_byte_limit);
+    if (!body || image.go_code(body->start) || !image.readonly_section(body->start,body->size,true)) return 0;
+    struct Guard { ~Guard() { active=false; } } guard;
+    active=true;
+    HelperFlow flow;
+    return leaf_writes(decoder,image,*body,&flow).untouched;
 }
 
 // Replay the existing register and stack tracer with a different choice at

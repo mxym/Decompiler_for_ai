@@ -4937,6 +4937,10 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
     };
     unsigned copies=0;
     std::size_t kept=0;
+    // In a threaded interpreter the same mapping can occur at dozens of
+    // jumps. Keep the first full listing. Later jumps retain their own
+    // selector and address, and remain independently addressable by slot.
+    std::vector<std::uint32_t> listed;
     for (std::size_t i=0;i<size;) {
         auto id=id_at(i);
         const auto &first=body.compact_at(id);
@@ -4944,10 +4948,41 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
         if (first.kind==BodyRowKind::SwitchPage && i+1<size &&
             body.compact_at(id_at(i+1)).kind==BodyRowKind::SwitchPage) {
             auto &row=body.compact_at(id);
-            row.compact_count=switch_group(code.switches.at(first.rva),size-i,
-                [&](unsigned j)->const BodyRow & {return body.compact_at(id_at(i+j));});
-            n=row.compact_count;
-            if (n>1) row.text.clear();
+            const auto &table=code.switches.at(first.rva);
+            auto at=[&](unsigned j)->const BodyRow & {return body.compact_at(id_at(i+j));};
+            if (!first.first_case && table.pointer_slots && !table.otherwise && !table.case_pages.empty() &&
+                table.case_pages.size()<size-i && code.switches.size()>1) {
+                const auto same=std::find_if(listed.begin(),listed.end(),[&](auto ip) {
+                    const auto &other=code.switches.at(ip);
+                    return table.pointer_base==other.pointer_base && table.prefix==other.prefix &&
+                           table.possible()==other.possible() && table.targets==other.targets;
+                });
+                if (same==listed.end()) {
+                    if (listed.size()<16) listed.push_back(first.rva);
+                } else {
+                    unsigned pages=1;
+                    for (auto offset:table.case_pages) {
+                        const auto &next=at(pages);
+                        if (next.kind!=BodyRowKind::SwitchPage || next.rva!=first.rva || next.first_case!=offset ||
+                            next.indented!=first.indented || next.compact_label) break;
+                        ++pages;
+                    }
+                    if (pages==table.case_pages.size()+1) {
+                        auto text=std::string(table.prefix ? "known slots " : table.possible() ? "possible table " : "switch ")+
+                            table.selector+" at +0x"+hex_rva(first.rva)+" = +0x"+hex_rva(*same)+"[*]";
+                        if (first.compact_label) text.insert(0,"L"+hex_rva(first.rva)+": ");
+                        id=body.rows.size()+body.alternatives.size();
+                        body.alternatives.push_back({.rva=first.rva,.kind=BodyRowKind::Text,
+                            .compact_label=first.compact_label,.indented=first.indented,.op=nullptr,.text=std::move(text)});
+                        n=pages;
+                    }
+                }
+            }
+            if (n==1) {
+                row.compact_count=switch_group(table,size-i,at);
+                n=row.compact_count;
+                if (n>1) row.text.clear();
+            }
         } else if (!i && size>=3 && first.kind==BodyRowKind::Stack) {
             const auto entry=body.split_entry ? body.split_entry : code.ops.begin()->first;
             if (const auto bytes=enter_size(code,entry,first,body.compact_at(id_at(1)),body.compact_at(id_at(2)))) {
