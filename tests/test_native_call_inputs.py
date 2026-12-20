@@ -480,10 +480,21 @@ def check_fresh_setup(exe, path):
     # the second destination or through the implicit RDX:RAX pair.
     for step, valid in (("48 98", True), ("0f 57 f6", True), ("83 43 08 01", True),
                         ("48 0f a3 e8", True), ("48 87 d8", True), ("48 87 da", False),
+                        ("48 c1 e3 05", True), ("48 d3 eb", True), ("0f bd c3", True),
+                        ("48 0f ad f3", True), ("f3 0f b8 c3", True), ("48 d3 ea", False),
+                        ("49 0f ad f8", False), ("0f bd d3", False), ("41 c1 c0 03", False),
+                        ("c1 64 24 20 01", False),
                         ("41 87 d8", False), ("66 0f ef db", False), ("48 f7 e7", False),
                         ("83 44 24 28 01", False), ("48 83 45 00 01", False)):
         view = pe_call(exe, path, [leaf], call.hex() + step + copy.hex())
         assert ("sub_1000(7)" in view) == valid, (step, view)
+
+    # D3 and SHRD use CL. Neither a one-bit nor an immediate shift does.
+    for shift, expected in (("d3 e0", "sub_1000(5)"), ("0f ad d0", "sub_1000(5,edx)"),
+                            ("d1 e0", ""), ("0f ac d0 05", "")):
+        body = bytes.fromhex("b8 01000000 " + shift + " c3")
+        view = pe_call(exe, path, [body], "b9 05000000", slots=(0x1000, 0x1010))
+        assert (expected in view if expected else "sub_1000(" not in view), (shift, view)
 
     # An unrelated indirect transfer leaves the caller open. Explicit
     # writes establish only the register at this call, never a literal
@@ -1423,6 +1434,32 @@ def check_window_literals(exe, path):
         assert "r8d=39" not in view(True, late=late)
     for op in ("41 b0 04", "45 0f 44 c1", "ff d3", "45 87 c1"):
         assert "r8d=39" not in view(between=op)
+
+
+def check_late_calls(exe, path):
+    # Earlier successes in the same function must not displace a later
+    # verified call. A known target still needs each site's own checks.
+    entry = 0x1010
+    leaf = bytes.fromhex("48 89 c8 48 01 d0 c3")
+    caller = bytearray.fromhex("48 83 ec 38")
+    sites = []
+    for i in range(302):
+        if i == 299:
+            caller += bytes.fromhex("41 b8 07000000")
+        if i == 300:
+            caller += bytes.fromhex("c7 44 24 20 02000000")
+        caller += bytes.fromhex("48 89 da 48 89 f1")
+        sites.append(entry + len(caller))
+        caller += direct(0xe8, sites[-1], 0x1000)
+    caller += bytes.fromhex("48 83 c4 38 c3")
+    data, _ = program([leaf, caller])
+    struct.pack_into("<I", data, 0x98 + 16, entry)
+    path.write_bytes(data)
+    queries = [f"explain call:rva:{sites[i]:x} 1" for i in (301, 300, 299, 256, 255, 301)]
+    rows = [text(v) for v in run(exe, path, queries, mode="--session-compact")]
+    assert rows[0] == rows[3] == rows[4] == rows[5] == "sub_1000(rcx=rsi,rdx=rbx)", rows
+    assert "mem32[rsp+32]=2" in rows[1] and "r8d=7" in rows[2], rows
+    assert all("sub_1000(" not in v for v in rows[1:3]), rows
 
 
 def check_repeated_call_window(exe, path):
@@ -3264,6 +3301,7 @@ if __name__ == "__main__":
         check_wide_stack(exe, root / "wide-stack.dll")
         check_stack_forwarding(exe, root / "stack-forward.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
+        check_late_calls(exe, root / "late-calls.dll")
         check_explained_assembly(exe, root / "explained-assembly.dll")
         check_local_buffers(exe, root / "buffers.dll")
         check_reconverging_values(exe, root / "diamonds.dll")

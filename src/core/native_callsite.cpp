@@ -2455,6 +2455,12 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
     // follow it. Count failed attempts toward the overall work bound.
     unsigned other_budget=observed_site_limit*branch_preparation_budget;
     unsigned checks=96,literal_checks=96,metadata_checks=4,sites=observed_site_limit;
+    // When the full analysis allowance is spent, reuse a closed target
+    // layout already checked in this function. Charge the local caller
+    // check to the same remaining instruction budget. No new targets,
+    // peer lookups or global constant queries on this path.
+    const bool reuse_layout=!image.sysv_abi() && code.bound && !code.inferred && !code.fragment &&
+        !code.windowed && code.partial.empty() && !unwind && !code.resume_rva;
     const bool window_inputs=code.window_incoming && !image.sysv_abi() && !code.overlap;
     unsigned peer_checks=24;
     std::optional<bool> padded_extent,restored_exits;
@@ -2486,7 +2492,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         return !declaration->name.empty() && declaration->count==input.count && declaration->widths==input.bits;
     };
     for (auto &row:body.rows) {
-        if (!sites && !code.windowed) break;
+        if (!sites && !code.windowed && (!reuse_layout || !other_budget)) break;
         const bool setup=row.kind==BodyRowKind::CallSetup;
         if (row.region!=RegionForm::None ||
             (!setup && row.kind!=BodyRowKind::Statement && row.kind!=BodyRowKind::ShortAssembly) ||
@@ -2509,8 +2515,16 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // Large switch bodies can have thousands of calls to one target.
         // Beyond the normal budget only reuse a layout already checked
         // here. A verified window can still report its direct writes.
-        if (!sites && ((setup && !window_inputs) || saved==layouts.end() ||
-            !saved->second.input.caller_trial)) continue;
+        const bool reused=!sites && reuse_layout;
+        if (!sites) {
+            if (saved==layouts.end()) continue;
+            const auto &prior_layout=saved->second.input;
+            if (reused) {
+                if (!prior_layout.resolved || !prior_layout.count || prior_layout.required ||
+                    prior_layout.unresolved || prior_layout.alternatives || prior_layout.bounded_body ||
+                    prior_layout.encoded || prior_layout.corroborate || prior_layout.caller_trial) continue;
+            } else if ((setup && !window_inputs) || !prior_layout.caller_trial) continue;
+        }
         if (saved==layouts.end()) {
             if (layouts.size()>=48) continue;
             auto input=call_inputs(image,*op.direct);
@@ -2521,7 +2535,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         if (recursive && (!input.resolved || input.unresolved || !input.count ||
             (!input.encoded && (input.bounded_body || input.required || !code.partial.empty())))) continue;
         if (input.count>args.size() || (!input.count && !(input.encoded && input.resolved))) continue;
-        if (!setup && !dwarf && !pdb && !input.vectors && definitions.forwards_extra(call,input,*op.direct))
+        if (!reused && !setup && !dwarf && !pdb && !input.vectors && definitions.forwards_extra(call,input,*op.direct))
             input.bits[input.count++]=64;
         auto site=prior==code.known_calls.end() ? FunctionCode::KnownCall{} : prior->second;
         site.count=input.count;
@@ -2544,7 +2558,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
              (input.encoded && (input.required&~site.prepared))))) &&
             definitions.fresh_setup(call,input,*op.direct,peer_checks,saved->second.peer_support,roots,
                                     local_gap || (input.caller_trial && restored_exits.value_or(false)));
-        if (!sites && !fresh && !window_inputs) continue;
+        if (!sites && !reused && !fresh && !window_inputs) continue;
         if (fresh) site.prepared|=input.required;
         const auto missing=input.required&~site.prepared;
         const auto used=args.first(input.count);
@@ -2722,11 +2736,11 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // Direct writes in a straight line require no predecessor search.
         // A grouped setup can have a separate setter before its first
         // row. Preserve that row. A literal never closes a partial layout.
-        const bool local_only=window_literals || !literal_checks;
+        const bool local_only=window_literals || reused || !literal_checks;
         const auto nearby=local_only && candidates && (window_literals || !open_caller) ?
             nearby_call_literals(image,code,call,used,candidates) :
             FunctionCode::KnownCall::Literals{};
-        if (!sites && !fresh && !nearby.mask) continue;
+        if (!sites && !reused && !fresh && !nearby.mask) continue;
         for (unsigned i=0;i<input.count && candidates && ((!local_only && literal_checks) || nearby.mask);++i) {
             const auto mask=1u<<i;
             if (!(candidates&mask)) continue;

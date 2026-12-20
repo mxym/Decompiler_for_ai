@@ -242,9 +242,7 @@ bool split_exits(const Image &image,const FunctionCode &code,std::uint32_t entry
             const auto target=code.ops.find(*op.direct);
             if (target==code.ops.end() || op.destination!=&target->second ||
                 (m==ZYDIS_MNEMONIC_JMP && target->second.ins.mnemonic==ZYDIS_MNEMONIC_POP)) return false;
-        } else if (!visible_data(ins) && !((m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR ||
-                                            m==ZYDIS_MNEMONIC_SAR) && ins.operand_count_visible==2 &&
-                                           op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) return false;
+        } else if (!visible_data(ins)) return false;
         for (unsigned i=0;i<ins.operand_count_visible;++i)
             if (op.ops[i].type==ZYDIS_OPERAND_TYPE_MEMORY && m!=ZYDIS_MNEMONIC_LEA) return false;
     }

@@ -60,6 +60,15 @@ ZYAN_INLINE ZyanBool ZydisDfaVisibleData(const ZydisDecodedInstruction* ins) {
     case ZYDIS_MNEMONIC_UCOMISS: case ZYDIS_MNEMONIC_UCOMISD:
         return ZYAN_TRUE;
     case ZYDIS_MNEMONIC_IMUL: return ins->operand_count_visible>=2;
+    /* The count (including CL or the implicit one) must be in the
+       selected operands. Only FLAGS may be left out of these forms. */
+    case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR:
+    case ZYDIS_MNEMONIC_ROL: case ZYDIS_MNEMONIC_ROR:
+    case ZYDIS_MNEMONIC_BSF: case ZYDIS_MNEMONIC_BSR: case ZYDIS_MNEMONIC_TZCNT:
+    case ZYDIS_MNEMONIC_LZCNT: case ZYDIS_MNEMONIC_POPCNT:
+        return ins->operand_count_visible==2;
+    case ZYDIS_MNEMONIC_SHLD: case ZYDIS_MNEMONIC_SHRD:
+        return ins->operand_count_visible==3;
     default: return ZYAN_FALSE;
     }
 }
