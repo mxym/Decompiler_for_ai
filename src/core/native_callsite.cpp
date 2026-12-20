@@ -2030,7 +2030,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     while (stack_count<layout.stack.size() && layout.stack[stack_count]) ++stack_count;
     const auto first=sysv ? 0 : 32+8*int(stack_count);
     std::optional<PreparedArguments> facts;
-    if (site && (stack_count || layout.vectors) && !site->incomplete) facts.emplace();
+    if (site && (stack_count || (layout.vectors && !site->incomplete))) facts.emplace();
     std::array<std::optional<Reload>,3> reloads;
     std::optional<unsigned> carried;
     const bool spills=stack && layout.closed_stack && !layout.bounded_body && !layout.caller_trial &&
@@ -2505,6 +2505,13 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                 }
             } else site.stack=input.stack;
         }
+        // A shifted declaration can be corroborated for individual
+        // registers even when the stack setup remains incomplete.
+        if (site.incomplete && input.corroborate && input.stack[0] && !site.stack[0]) {
+            auto trial=input;
+            trial.required=site.inputs&~site.prepared&~site.vectors;
+            site.prepared|=definitions.prepared(call,trial,args);
+        }
         if (input.vectors && site.incomplete) continue;
         if (!site.inputs && (site.incomplete || setup)) continue;
         const auto leading=setup ? (row.entry_inputs>>update_shift)&3u : 0u;
@@ -2654,6 +2661,15 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             if (widths[i]==16) site.words|=1u<<i;
             if (widths[i]==8) site.bytes|=1u<<i;
         }
+        // Keep actual loads, stores and register views at machine width.
+        // A promoted constant can use the declared width losslessly.
+        if (site.prepared_values && !site.incomplete)
+            for (unsigned i=0;i<site.stack.size() && site.stack[i];++i) {
+                const auto width=input.promoted_stack[i];
+                const auto &v=(*site.prepared_values)[i];
+                if (width && v.kind==PreparedArguments::Value::Number && !(v.value>>width))
+                    site.stack[i]=width;
+            }
         if (literals.mask) site.literals=std::make_shared<FunctionCode::KnownCall::Literals>(literals);
         code.known_calls.insert_or_assign(call->first,std::move(site));
         if (sites) --sites;
@@ -3376,23 +3392,30 @@ static std::string scalar_argument(std::uint64_t value,unsigned bits) {
 static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned slot) {
     using Value=FunctionCode::KnownCall::PreparedValue;
     const auto bits=site.stack[slot];
-    if (site.prepared_values && !site.incomplete) {
+    const auto location=[&] {
+        return "mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*slot)+"]";
+    };
+    if (site.prepared_values) {
         const auto [kind,value]=(*site.prepared_values)[slot];
+        // A partial list identifies each physical location explicitly.
+        // Never replace it with an unlabelled positional expression.
+        if (site.incomplete && kind!=Value::Number && kind!=Value::Address) return location();
         switch (kind) {
         case Value::Number: {
             const auto mask=bits<64 ? (std::uint64_t{1}<<bits)-1 : UINT64_MAX;
             const auto literal=value<1000 ? std::to_string(value) :
                 mask-value<999 ? "-"+std::to_string(mask-value+1) : "0x"+hex_rva(value);
+            if (site.incomplete) return location()+"="+literal;
             return "u"+std::to_string(bits)+"("+literal+")";
         }
         case Value::Register: return ZydisRegisterGetString(physical_register(static_cast<Reg>(value),bits));
         case Value::Vector: return xmm_part({static_cast<unsigned>(value),bits==32 ? 1u : 3u});
         case Value::Scalar: return scalar_argument(value,bits);
-        case Value::Address: return "rsp+"+std::to_string(value);
+        case Value::Address: return (site.incomplete ? location()+"=" : "")+"rsp+"+std::to_string(value);
         default: break;
         }
     }
-    return "mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*slot)+"]";
+    return location();
 }
 
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
@@ -3424,6 +3447,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     const bool physical=observed && (observed->incomplete || observed->sequence_setup);
     if (physical && expression && !observed->incomplete) return {};
     unsigned visible_inputs=observed ? observed->inputs : 0;
+    unsigned shown_stack=0;
     unsigned evidenced_inputs=0;
     if (observed && observed->incomplete) {
         // A partial register list adds detail only when it conveys a
@@ -3515,6 +3539,14 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                         if (input.front()=='[') input.insert(0,"mem"+std::to_string(dst.size));
                     }
                 }
+            }
+            if (observed && observed->incomplete && observed->stack[0] &&
+                frame_slot(dst,op.ins.address_width) && dst.mem.base==ZYDIS_REGISTER_RSP &&
+                dst.mem.disp.value>=32 && dst.mem.disp.value%8==0) {
+                const auto slot=(dst.mem.disp.value-32)/8;
+                if (slot<static_cast<int>(observed->stack.size()) && dst.size==observed->stack[slot] &&
+                    input==stack_argument(*observed,static_cast<unsigned>(slot)))
+                    shown_stack|=1u<<slot;
             }
         }
         // Do not split projected results or tip an otherwise unnamed
@@ -3650,6 +3682,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     }
     if (observed && observed->stack[0]) {
         for (unsigned i=0;i<observed->stack.size() && observed->stack[i];++i) {
+            if (shown_stack&(1u<<i)) continue;
             if (!joined.empty()) joined+=",";
             if (!i && !values[4].empty()) joined+=values[4];
             else joined+=stack_argument(*observed,i);

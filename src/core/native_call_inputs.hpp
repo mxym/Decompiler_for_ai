@@ -20,6 +20,9 @@ struct CallInputs {
     // Contiguous incoming Win64 scalars after the register bank. These
     // are widths, not values. Check the matching stores at every caller.
     WinStackWidths stack{};
+    // A named narrow integer may actually be passed in a dword. Keep
+    // the physical width for validation until the value is known.
+    WinStackWidths promoted_stack{};
     // Win64 uses a single ordinal for the GPR and XMM banks. A set
     // bit selects the low scalar in XMM<i> instead of the GPR at i.
     std::uint8_t vectors=0;

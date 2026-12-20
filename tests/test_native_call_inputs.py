@@ -506,7 +506,7 @@ def check_stack_arguments(exe, path):
 
     simple = inspect()
     assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in simple and simple.count("rsp+32")==1, simple
-    for load, stores, text in (
+    for load, stores, expected in (
         ("48 8b442428", "48 895c2420 ", "mem64[rsp+32]=rbx"),
         ("0fb6442428", "88442420 ", ",al)"),
         ("0fb7442428", "6689442420 ", ",ax)"),
@@ -526,9 +526,73 @@ def check_stack_arguments(exe, path):
         ("488b442428", "0f13442420 ", ",mem64[rsp+32])"),
     ):
         result = inspect(load, stores)
-        assert "sub_1000(" in result and text in result.split("sub_1000(")[1], result
+        assert "sub_1000(" in result and expected in result.split("sub_1000(")[1], result
     framed = inspect("4883ec28 8b442450", fifth, prefix + " 4883c428")
     assert "sub_1000(" in framed and "mem32[rsp+32]=7" in framed, framed
+
+    # Four explicit scalar arguments can occupy either four registers
+    # or the three remaining after a receiver plus one stack slot.
+    def named(types="iiii", read="8b442428", use=prefix, stores=fifth, regs=setup,
+              name="_ZN6Canvas6insertE"):
+        body = bytes.fromhex(f"{read} {use} c3")
+        return pe_call(exe, path, [body], stores + regs, (name + types,), (0x1040, 0x1000), frame=0x48)
+
+    skip_r9 = prefix.replace("44 01 c8", "")
+    for result in (named(), named(use=skip_r9), named(read="8b442428 89442428")):
+        assert "Canvas::insert(rbx,edx=4,3,2,mem32[rsp+32]=7)" in result, result
+    result = named(read="", use="8bc1 03c2 4401c0 4401c8", stores="")
+    assert "Canvas::insert(u32(rbx),edx=4,3,2)" in result, result
+    # The boolean is on the stack. R9 is still a pointer.
+    result = named("iPiPib", "0fb6442428", "0301 03c2 410300 410301",
+                   "88442420 ", "4889d9 ba04000000 4989f8 4989d9")
+    assert "Canvas::insert(rbx,edx=4,rdi,rbx,al)" in result and "r9b" not in result, result
+    for result in (named(stores=""), named(stores=fifth + sixth), named(read="89d0"),
+                   named(read="89442428 8b442428"), named(read="8b442428 8b442430", stores=fifth + sixth),
+                   named("iii"), named("iiiy"), named(name="_Z6insert"),
+                   named(use=prefix.replace("03 01", "01 c8")), named(use=prefix + " 488911 4889c8"),
+                   named(use=skip_r9, regs=setup.replace("41 b9 02000000", "")),
+                   named(use=skip_r9, regs=setup.replace("41 b9 02000000", "41b1 02"))):
+        assert "insert(" not in result, result
+
+    # One open exit keeps the physical slot and its independently
+    # proved value. No positional invocation or guessed branch value.
+    for stores, suffix in (("31c0 4889442420 90 ", "=0]"),
+                           ("488d442438 4889442420 90 ", "=rsp+56]"),
+                           ("85d2 7407 b807000000 eb05 b809000000 4889442420 90 ", "]")):
+        result = named("iiiy", "488b442428", prefix + " 85d2 7402 0f0b", stores, setup + " 90")
+        assert "insert(" not in result and "mem64[rsp+32]" + suffix in result, result
+    result = named(use=prefix + " 85d2 7402 0f0b")
+    assert result.count("mem32[rsp+32]=7") == 1 and "insert(" not in result, result
+
+    # A declaration cannot shorten the required write or truncate a
+    # nonzero high part. A direct store retains its physical width.
+    for stores, suffix in (("c7442420 01000000 90 ", "u8(1))"),
+                           ("c7442420 01000000 ", "mem32[rsp+32]=1)"),
+                           ("c7442420 01010000 90 ", "u32(257))")):
+        result = named("iiib", stores=stores)
+        assert "Canvas::insert(" in result and suffix in result, result
+    result = named("iiib", stores="c6442420 01 90 ")
+    assert "insert(" not in result, result
+
+    # Both callers hit the same per-target cache entry. Warming it
+    # must not waive a caller definition or erase a promoted width.
+    data = coff([("_ZN6Canvas6insertEiiib", 0x90)])
+    struct.pack_into("<I", data, 0x98 + 140, 36)
+    for index, offset in enumerate((0, 0x40, 0x90)):
+        if offset == 0x90:
+            raw = bytes.fromhex("8b442428 " + skip_r9 + " c3")
+        else:
+            regs = setup if not index else setup.replace("41 b9 02000000", "")
+            raw = bytes.fromhex("4883ec48 c7442420 01000000 90 " + regs)
+            raw += direct(0xe8, 0x1000 + offset + len(raw), 0x1090) + bytes.fromhex("4883c448 c3")
+        data[0x200+offset:0x200+offset+len(raw)] = raw
+        struct.pack_into("<III", data, 0x400+12*index, 0x1000+offset, 0x1000+offset+len(raw), 0)
+    path.write_bytes(data)
+    queries = ["explain 1000", "explain 1040"]
+    first, other = map(text, run(exe, path, queries))
+    cold, warm = map(text, run(exe, path, queries[::-1]))
+    assert first == warm and other == cold, (first, warm, other, cold)
+    assert "Canvas::insert(" in first and "u8(1)" in first and "insert(" not in other, (first, other)
 
     # CMOV reads the memory source even on a false condition. A near
     # indirect CALL reads a pointer, independently of the target's ABI.

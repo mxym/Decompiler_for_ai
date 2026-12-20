@@ -1513,6 +1513,14 @@ struct Probe {
         bool homed=false;
     };
 
+    // An ordinary nested Itanium name with four explicit arguments
+    // may also take an object pointer. Keep the four-register alternative
+    // until the body actually reads an incoming stack argument.
+    bool scalar_stack() const {
+        return !unix_abi && !depth && (!layout ||
+            (!shared_lifetime && layout->optional_object && layout->count==slots.size()));
+    }
+
     bool memory(State &s,const Operand &op,unsigned width,bool address,const Spill *stored=nullptr,HomeMove *move=nullptr,
                 bool atomic=false,bool scalar_access=false,std::uint64_t index_limit=UINT64_MAX,
                 bool update=false) {
@@ -1594,7 +1602,7 @@ struct Probe {
         // At the root, reads before an overwrite establish an
         // incoming position. Later reads of a local spill do not. Keep
         // byte coverage on each path, including across loop back edges.
-        if (!unix_abi && !depth && !layout && (scalar_access || update) && !atomic &&
+        if (scalar_stack() && (scalar_access || update) && !atomic &&
             op.mem.base==ZYDIS_REGISTER_RSP && width==64 && at>=40 && end<=40+stack_span &&
             op.size>=8 && op.size<=64 && std::has_single_bit(unsigned(op.size)) &&
             at%8+op.size/8<=8 && (update || op.actions==ZYDIS_OPERAND_ACTION_READ ||
@@ -2014,7 +2022,7 @@ struct Probe {
                       m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_ADD ||
                       m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR ||
                       m==ZYDIS_MNEMONIC_XOR ||
-                      (!depth && !layout && !indexed && i==1 && ins.meta.category==ZYDIS_CATEGORY_CMOV)))) &&
+                      (scalar_stack() && !indexed && i==1 && ins.meta.category==ZYDIS_CATEGORY_CMOV)))) &&
                     (ops[1-i].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ||
                      (ops[1-i].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(ops[1-i].reg.value)>=0));
                 const auto index=indexed && scalar ? gpr_number(op.mem.index) : -1;
@@ -2026,7 +2034,7 @@ struct Probe {
                 // A two-address arithmetic update consumes the old
                 // bytes before replacing them. Never use this path as
                 // a definition of an outgoing argument to a child.
-                const bool update=!i && !depth && !unix_abi && !layout && !indexed &&
+                const bool update=!i && !indexed && scalar_stack() &&
                     op.actions==(ZYDIS_OPERAND_ACTION_READ|ZYDIS_OPERAND_ACTION_WRITE) &&
                     (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND ||
                      m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_INC ||
@@ -2939,15 +2947,23 @@ struct Probe {
 
     CallInputs scalar_layout(const CallInputs &integer,unsigned observed) const {
         if (pending_vectors&~scalar_vectors) return {};
+        const auto *declaration=extended ? extended : layout;
         // Keep an unencoded integer prefix available as partial evidence.
         // A mixed declaration cannot be shortened into a GPR-only call.
         const auto fallback=extended || scalar_vectors ? CallInputs{} : integer;
-        const auto positions=observed|scalar_vectors;
-        if (layout || !positions || (observed&scalar_vectors) || (positions&(positions+1)) ||
-            (stack_bytes && positions!=15) || uncertain_flow || !normal_exit || unknown_jump ||
-            open_tail || direct_tail || bounded_callee || self_call || stack_argument_address ||
-            return_storage || indirect_return_storage || (high_reads&~low_reads)) return fallback;
-        if (scalar_vectors && (input_conflict || (!extended && (integer.unresolved&scalar_vectors)))) return {};
+        if (layout && (!scalar_stack() || !stack_bytes || input_conflict ||
+                       integer.bits[0]!=64 || high_reads)) return fallback;
+        // An open exit or a possible return pointer leaves only physical
+        // evidence. A missing register needs a caller-side definition
+        // matching the shifted declaration even for that display.
+        const bool partial=return_storage || indirect_return_storage || open_tail || direct_tail ||
+                           bounded_callee || uncertain_flow;
+        if (partial && !layout) return fallback;
+        const auto positions=layout && std::popcount(observed)>=3 ? 15u : observed|scalar_vectors;
+        if (!positions || (observed&scalar_vectors) || (positions&(positions+1)) ||
+            (stack_bytes && positions!=15) || !normal_exit || unknown_jump || self_call ||
+            stack_argument_address || (high_reads&~low_reads)) return fallback;
+        if (scalar_vectors && (input_conflict || (!declaration && (integer.unresolved&scalar_vectors)))) return {};
         auto result=integer;
         result.count=std::bit_width(positions);
         result.unresolved=0;
@@ -2962,22 +2978,30 @@ struct Probe {
         // Ordinary nested names need not distinguish a static method from
         // a nonstatic one. Select the shift by the actual positions, then
         // require agreement on the class and width of every scalar.
-        const unsigned object=extended && extended->optional_object && total==extended->count+1;
-        if (extended && (extended->count+object!=total ||
-            (((extended->floating<<object)&15)!=scalar_vectors))) return {};
+        const unsigned object=declaration && declaration->optional_object && total==declaration->count+1;
+        if (declaration && (declaration->count+object!=total ||
+            (((declaration->floating<<object)&15)!=scalar_vectors))) return fallback;
         for (unsigned i=0;i<total;++i) {
-            const auto declared=!extended ? 0u : (object && !i ? 64u : extended->bits[i-object]);
+            const auto declared=!declaration ? 0u : (object && !i ? 64u : declaration->bits[i-object]);
             if (scalar_vectors&(1u<<i)) {
                 const auto bits=scalar_reads[i] ? scalar_reads[i] : declared;
                 if (!bits || (declared && declared!=bits)) return {};
                 result.bits[i]=bits;
             } else {
                 const auto bits=i<4 ? result.bits[i] : result.stack[i-4];
+                if (!bits && !declared) return fallback;
                 if (declared && ((bits>declared && !(declared<32 && bits==32)) ||
-                                 (i>=4 && bits<declared))) return {};
+                                 (i>=4 && bits<declared))) return fallback;
+                if (i>=4 && declared && bits>declared)
+                    result.promoted_stack[i-4]=static_cast<std::uint8_t>(declared);
+                if (layout && i<4 && bits<declared) {
+                    result.bits[i]=declared;
+                    result.required|=1u<<i;
+                }
             }
         }
-        result.resolved=!input_conflict;
+        result.resolved=!input_conflict && !partial;
+        result.corroborate=layout!=nullptr;
         return result;
     }
 
@@ -3511,13 +3535,14 @@ CallInputs call_inputs(const Image &image,U32 target) {
     constexpr unsigned bounded_marker=63,win_trial=16;
     // Four Win64 base-five digits fit in ten bits. The full fourteen
     // bits are needed by System V and remain unchanged there.
-    constexpr unsigned win_closed_stack=1u<<13,win_scalar_layout=5;
+    constexpr unsigned win_closed_stack=1u<<13,win_scalar_layout=5,win_declared_stack=6;
     if ((memo>>32)==target) {
         CallInputs result;
         result.count=memo&7;
-        if (result.count==win_scalar_layout && !image.sysv_abi()) {
+        if ((result.count==win_scalar_layout || result.count==win_declared_stack) && !image.sysv_abi()) {
             // Only contiguous layouts use this tag. Decode nonzero digits
             // so no count or per-position padding is needed.
+            const bool declared=result.count==win_declared_stack;
             result.count=0;
             result.resolved=(memo>>31)&1;
             auto regs=static_cast<unsigned>((memo>>3)&2047);
@@ -3529,11 +3554,20 @@ CallInputs call_inputs(const Image &image,U32 target) {
                 ++result.count;
                 regs/=6;
             }
-            result.closed_stack=stack==1;
-            if (stack) --stack;
+            if (declared) {
+                result.corroborate=stack&1;
+                result.required=(stack>>1)&15;
+                stack>>=5;
+            } else {
+                result.closed_stack=stack==1;
+                if (stack) --stack;
+            }
+            const auto radix=declared ? 6u : 4u;
             for (unsigned i=0;stack;++i) {
-                result.stack[i]=static_cast<std::uint8_t>(8u<<(--stack%4));
-                stack/=4;
+                const auto kind=--stack%radix;
+                result.stack[i]=static_cast<std::uint8_t>(kind<4 ? 8u<<kind : 32u);
+                if (kind>=4) result.promoted_stack[i]=static_cast<std::uint8_t>(8u<<(kind-4));
+                stack/=radix;
             }
             return result;
         }
@@ -3580,10 +3614,25 @@ CallInputs call_inputs(const Image &image,U32 target) {
             const auto width=std::countr_zero(result.bits[i-1])-2;
             regs=6*regs+width+((result.vectors&(1u<<(i-1))) ? 2u : 0u);
         }
-        for (auto it=result.stack.rbegin();it!=result.stack.rend();++it)
-            if (*it) stack=4*stack+(std::countr_zero(*it)-2);
-        if (stack || result.closed_stack) ++stack;
-        word.store((std::uint64_t(target)<<32)|win_scalar_layout|(regs<<3)|(stack<<14)|
+        // The alternate Win64 tag carries four required-definition
+        // bits and the corroboration flag. Digits 5/6 describe a dword
+        // observed for an 8/16-bit declaration. Never cache a lossy
+        // summary if an unusually long promoted layout cannot fit.
+        const bool declared=result.corroborate || result.required ||
+            std::ranges::any_of(result.promoted_stack,[](auto width){return width!=0;});
+        for (unsigned i=result.stack.size();i;--i) {
+            const auto bits=result.stack[i-1];
+            if (!bits) continue;
+            const auto narrow=result.promoted_stack[i-1];
+            const auto kind=narrow ? (narrow==8 ? 5u : 6u) : unsigned(std::countr_zero(bits)-2);
+            stack=(declared ? 6u : 4u)*stack+kind;
+        }
+        if (declared) {
+            if (!stack || stack>=4096 || result.required>=16) return result;
+            stack=(stack<<5)|(result.required<<1)|unsigned(result.corroborate);
+        } else if (stack || result.closed_stack) ++stack;
+        const auto tag=declared ? win_declared_stack : win_scalar_layout;
+        word.store((std::uint64_t(target)<<32)|tag|(regs<<3)|(stack<<14)|
                    (unsigned(result.resolved)<<31),std::memory_order_relaxed);
         return result;
     }
