@@ -26,6 +26,11 @@ std::string focused_call_copies(const Image &,const FunctionCode &,std::uint32_t
                                std::span<const BodyRow *const>);
 std::string focused_call_literals(const Image &,const FunctionCode &,std::uint32_t,std::uint32_t,
                                  std::span<const BodyRow *const>);
+struct FocusedCall {
+    const FunctionBody::CallOrigins *origins=nullptr;
+    bool saved=false;
+};
+const FunctionBody::CallOrigins *focused_origins(const Image &,const FunctionCode &,FunctionBody &,std::uint32_t);
 struct CallArgumentValues {
     std::array<std::string,6> values;
     unsigned remove_rows=0;
@@ -36,5 +41,5 @@ CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &cod
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression=false,
                              std::span<const std::string> inputs={},bool show_inferred_inputs=true,
-                             bool show_frame_addresses=false);
+                             FocusedCall *focus=nullptr);
 } // namespace dfa::native

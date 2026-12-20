@@ -1876,6 +1876,23 @@ def check_dispatch_inputs(exe, path):
         answer = text(run(exe, path, ["explain entry"])[0])
         assert ("sub_1080(rsp+32)" in answer) == valid, (valid, answer)
 
+    # A single dissenting switch arm invalidates an otherwise exact
+    # consensus, even when the call is also a shared jump target.
+    data = fixture(code)
+    struct.pack_into("<4i", data, 0x400, *(x-0x2000 for x in (0x1048, 0x1050, 0x1058, 0x1060)))
+    for offset in range(0x48, 0x68, 8):
+        data[0x200+offset:0x205+offset] = direct(0xe9, 0x1000+offset, 0x1070)
+    data[0x270:0x276] = direct(0xe8, 0x1070, dest) + b"\xc3"
+    data[0x280:0x283] = bytes.fromhex("8b 01 c3")
+    struct.pack_into("<II", data, 0x98+136, 0x20e0, 24)
+    struct.pack_into("<III", data, 0x4ec, dest, dest+3, 0)
+    for conflict in (False, True):
+        if conflict:
+            data[0x258:0x260] = bytes.fromhex("4c 89 c1") + direct(0xe9, 0x105b, 0x1070)
+        path.write_bytes(data)
+        line, = run(exe, path, ["explain call:rva:1070 1"], mode="--session-compact")
+        assert ("sub_1080(rcx)" if conflict else "sub_1080(entry.rcx)") in text(line), line
+
 
 def check_elf(exe, path):
     data = elf(0)
@@ -2232,6 +2249,74 @@ def add_crt_import(data, module, symbol, *, writable=False, delayed=False):
     assert len(module.encode()) < 48
     struct.pack_into("<48s", data, file + 0x170, module.encode())
     struct.pack_into("<64s", data, file + 0x1a2, symbol.encode())
+
+
+def check_focused_origins(exe, path):
+    # A one-line selection has no surrounding assignments. Publish only
+    # the 64-bit value common to all incoming paths at the actual CALL.
+    def select(setup="", *, mode="--session-compact", delayed=None, reverse=False):
+        head = bytes.fromhex("48 83 ec 28")
+        if delayed is not None:
+            head += bytes.fromhex("48 89 d3")
+            head += b"\xff\x15" + struct.pack("<i", 0x2160 - 0x1010 - len(head) - 6)
+        head += bytes.fromhex(setup)
+        pc = 0x1010 + len(head)
+        caller = head + direct(0xe8, pc, 0x1000) + bytes.fromhex("48 83 c4 28 c3")
+        data, entries = program([bytes.fromhex("8b 01 c3"), caller])
+        assert entries == [0x1000, 0x1010]
+        struct.pack_into("<I", data, 0x98 + 16, entries[1])
+        if delayed is not None:
+            add_crt_import(data, "ucrtbase.dll", "malloc", delayed=delayed)
+        path.write_bytes(data)
+        query = f"explain call:rva:{pc:x} 1"
+        commands = [query, "explain entry 64", f"asm rva:{pc:x} 1"]
+        first, body, raw, again, repeat = run(exe, path, commands + commands[:2], mode=mode)
+        assert first["lines"] == again["lines"] and body["lines"] == repeat["lines"]
+        assert raw["lines"][0]["rva"] == pc and text(raw).startswith("call ")
+        if reverse:
+            old, after = run(exe, path, [commands[1], query], mode=mode)
+            assert body["lines"] == old["lines"] and first["lines"] == after["lines"]
+        return text(first), text(body), first.get("scope", "")
+
+    for mode in ("--session", "--session-compact"):
+        assert select(mode=mode)[0] == "sub_1000(entry.rcx)"
+        line, body, _ = select("48 89 d1", mode=mode, reverse=True)
+        assert line == "sub_1000(entry.rdx)" and "sub_1000(rdx)" in body, (line, body)
+    assert select("48 89 d1 85 c0 74 03 48 89 d1")[0] == "sub_1000(entry.rdx)"
+    assert select("48 89 d1 48 89 01")[0] == "sub_1000(entry.rdx)"
+    for setup in (
+        "48 89 d1 85 c0 74 03 4c 89 c1",  # RDX or R8
+        "48 89 d1 48 01 c1 75 fb",        # loop-carried update
+        "48 89 d1 b1 00",                 # CL
+        "89 d1",                          # zero-extended low half
+        "48 99 48 89 d1",                 # CQO implicitly replaces RDX
+        "48 89 d3 ff d0 48 89 d9",        # no trusted call boundary
+    ):
+        line = select(setup)[0]
+        assert "sub_1000(" in line and "entry." not in line, (setup, line)
+    line, body, scope = select("48 89 d9", delayed=False)
+    assert line == "sub_1000(entry.rdx)" and "callee-save" in scope and "sub_1000(rbx)" in body
+    for setup, delayed in (("48 89 d9", True), ("48 89 d1", False)):
+        line, _, scope = select(setup, delayed=delayed)
+        assert "entry." not in line and "callee-save" not in scope, (line, scope)
+
+    # The sixth SysV integer input is R9. Only one of these two joins
+    # has the same origin on both incoming edges.
+    data = elf(0)
+    leaf = bytes.fromhex("8b 07 c3")
+    for row in (0x430, 0x530):
+        struct.pack_into("<Q", data, row + 16, len(leaf))
+    data[0x220:0x220 + len(leaf)] = leaf
+    for move, expected in (("4c 89 cf", "entry.r9"), ("48 89 d7", "rdi")):
+        setup = bytes.fromhex("48 83 ec 08 4c 89 cf 85 c0 74 03 " + move)
+        pc = 0x1050 + len(setup)
+        caller = setup + direct(0xe8, pc, 0x1020) + bytes.fromhex("48 83 c4 08 c3")
+        data[0x250:0x250 + len(caller)] = caller
+        struct.pack_into("<Q", data, 0x700 + 64 + 32, 0x50 + len(caller))
+        struct.pack_into("<QQ", data, 0x448 + 8, 0x1050, len(caller))
+        path.write_bytes(data)
+        line, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+        assert text(line) == f"add_tax({expected})", line
 
 
 def check_byte_import(exe, path):
@@ -2746,6 +2831,7 @@ if __name__ == "__main__":
         check_scalar_constants(exe, root / "scalar-constants.dll")
         check_cleanup_inputs(exe, root / "cleanup.dll")
         check_forwarding(exe, root / "forwarding.dll")
+        check_focused_origins(exe, root / "origins.dll")
         check_dispatch_inputs(exe, root / "dispatch.dll")
         check_elf(exe, root / "invoice.so")
         check_elf_entry_prefix(exe, root / "entry-prefix.so")

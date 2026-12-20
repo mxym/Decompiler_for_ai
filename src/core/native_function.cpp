@@ -4075,7 +4075,7 @@ std::optional<std::pair<std::int32_t,std::int32_t>> entry_move_list(
 constexpr unsigned switch_rows=4, switch_runs=8;
 static_assert(switch_rows*switch_runs<=32); // render_row's alias mask
 const std::string &render_row(const Image &image, const FunctionCode &code, FunctionBody &body, BodyRow &row,
-                              bool compact,bool show_frame_addresses=false) {
+                              bool compact,FocusedCall *focus=nullptr) {
     if (row.kind==BodyRowKind::SwitchPage) {
         const auto &table=code.switches.at(row.rva);
         const bool group=compact && !table.possible();
@@ -4206,7 +4206,7 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
         } else if (row.kind==BodyRowKind::MoveList) {
             row.text=move_list(image,code,row);
         } else if (row.kind==BodyRowKind::CallSetup || row.kind==BodyRowKind::ForwardCall) {
-            row.text=render_call_site(image,code,row,compact,statement,update_expression,false,{},true,show_frame_addresses);
+            row.text=render_call_site(image,code,row,compact,statement,update_expression,false,{},true,focus);
         } else if (row.kind==BodyRowKind::FloatReturn) {
             row.text="return xmm0.f"+std::to_string(code.return_hint.floating_bits())+(compact ? "" : ";");
         } else if (row.kind==BodyRowKind::ReturnValue || (compact && row.kind==BodyRowKind::Statement && row.result_bits)) {
@@ -4262,7 +4262,7 @@ bool direct_page_call(const Image &image,const FunctionCode &code,const Function
 enum class Projection { Statement, Predicate, Operand };
 std::string projected_call(const Image &image,const FunctionCode &code,const BodyRow &call,const BodyRow &use,
                            Projection kind,std::span<const std::string> inputs={},
-                           std::uint32_t *projected_at=nullptr,bool show_frame_addresses=false) {
+                           std::uint32_t *projected_at=nullptr,FocusedCall *focus=nullptr) {
     using Kind=BodyRowKind;
     const bool expression=kind!=Projection::Statement;
     const auto &op=*call.op;
@@ -4312,7 +4312,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     if ((!inferred && call.count>3) || (inferred && !site->second.incomplete && !code.partial.empty())) return {};
     if (bound && ((!inferred && site->second.result_bits!=source.size) ||
         (call.kind!=Kind::CallSetup && call.kind!=Kind::ForwardCall))) return {};
-    auto value=render_call_site(image,code,call,true,statement,update_expression,true,inputs,true,show_frame_addresses);
+    auto value=render_call_site(image,code,call,true,statement,update_expression,true,inputs,true,focus);
     std::string evidence;
     if (inferred && value.ends_with(" */")) {
         const auto comment=value.rfind(site->second.incomplete ? " /* in " : " /* +0x");
@@ -4324,7 +4324,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     const auto open=bound ? value.find('(') : 4;
     // A one-row replay keeps the projection already chosen for the
     // whole body. A longer frame address must not split off its use.
-    const bool replay=show_frame_addresses && kind==Projection::Statement;
+    const bool replay=focus && kind==Projection::Statement;
     if (open==value.npos || (!replay && value.size()+evidence.size()>(expression ? 88u : 56u)) ||
         !value.ends_with(')') || (!bound && !value.starts_with("call(")) ||
         (!inferred && value.find_first_of("();{}",open+1)!=value.size()-1)) return {};
@@ -5654,7 +5654,7 @@ std::optional<std::size_t> direct_call_row(const Image &image,const FunctionCode
 // short-circuit condition. A one-row selection can recover the requested
 // value from the original input and comparison without parsing that text.
 std::string predicate_operand(const Image &image,const FunctionCode &code,FunctionBody &body,
-                              const BodyRow &row,std::uint32_t site) {
+                              const BodyRow &row,std::uint32_t site,FocusedCall &focus) {
     auto i=row.projected_calls;
     if (!i || !body.projected_e8_sites[i-1].previous) return {};
     const auto size=body.rows.size()+body.alternatives.size();
@@ -5666,8 +5666,10 @@ std::string predicate_operand(const Image &image,const FunctionCode &code,Functi
                 auto gate=test;
                 gate.inline_action=0;
                 gate.structure(RegionForm::If);
-                auto value=projected_call(image,code,input,gate,Projection::Operand,{},nullptr,true);
-                return value.empty() ? projected_call(image,code,input,gate,Projection::Operand) : value;
+                auto value=projected_call(image,code,input,gate,Projection::Operand,{},nullptr,&focus);
+                if (!value.empty()) return value;
+                focus.saved=false;
+                return projected_call(image,code,input,gate,Projection::Operand);
             }
         }
         i=item.previous;
@@ -5677,8 +5679,8 @@ std::string predicate_operand(const Image &image,const FunctionCode &code,Functi
 
 // Recover a compact call that consumed setup rows. Only replay when
 // its ordinary spelling matches the saved statement in full.
-std::string frame_call(const Image &image,const FunctionCode &code,FunctionBody &body,
-                       const BodyRow &row,std::uint32_t site) {
+std::string focused_call_text(const Image &image,const FunctionCode &code,FunctionBody &body,
+                       const BodyRow &row,std::uint32_t site,FocusedCall &focus) {
     if (row.kind!=BodyRowKind::Text || !row.projected_calls) return {};
     const auto &item=body.projected_e8_sites[row.projected_calls-1];
     const auto size=body.rows.size()+body.alternatives.size();
@@ -5686,18 +5688,18 @@ std::string frame_call(const Image &image,const FunctionCode &code,FunctionBody 
         (item.test!=UINT32_MAX && item.test>=size)) return {};
     const auto &call=body.compact_at(item.input);
     if (!call.op || (call.kind!=BodyRowKind::ForwardCall && call.kind!=BodyRowKind::CallSetup)) return {};
-    const auto render=[&](bool addresses,std::span<const std::string> inputs) {
+    const auto render=[&](FocusedCall *active,std::span<const std::string> inputs) {
         auto value=item.test==UINT32_MAX ?
-            render_call_site(image,code,call,true,statement,update_expression,false,inputs,true,addresses) :
-            projected_call(image,code,call,body.compact_at(item.test),Projection::Statement,inputs,nullptr,addresses);
+            render_call_site(image,code,call,true,statement,update_expression,false,inputs,true,active) :
+            projected_call(image,code,call,body.compact_at(item.test),Projection::Statement,inputs,nullptr,active);
         if (!value.empty() && call.compact_label) value.insert(0,"L"+hex_rva(call.rva)+": ");
         return value;
     };
     const auto setup=std::ranges::find(body.frame_setups,site,&FunctionBody::FrameSetup::site);
     std::span<const std::string> inputs;
     if (setup!=body.frame_setups.end()) inputs=setup->inputs;
-    if (render(false,inputs)!=row.text) return {};
-    return render(true,inputs);
+    if (render(nullptr,inputs)!=row.text) return {};
+    return render(&focus,inputs);
 }
 
 NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBody &body, std::string scope,
@@ -5820,21 +5822,27 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     PageCalls calls;
     BodyRow decorated{};
     const bool brief_calls=mode==NativeMode::Explain && !image.project && code.transfers.empty();
-    bool saved_input=code.saved_bases;
-    if (saved_input) answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
+    bool saved_input=false;
+    auto saved=[&] {
+        if (!saved_input) answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
+        saved_input=true;
+    };
+    if (code.saved_bases) saved();
     for (auto i = first; i < end; ++i) {
         auto &row = row_at(i);
-        if (!saved_input && (row.saved_input || (mode==NativeMode::Explain && row.has_action() &&
-            body.compact_at(row.inline_action-1).saved_input))) {
-            answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
-            saved_input=true;
-        }
+        if (row.saved_input || (mode==NativeMode::Explain && row.has_action() &&
+            body.compact_at(row.inline_action-1).saved_input)) saved();
+        FocusedCall focus;
+        if (selected && (row.kind==BodyRowKind::ForwardCall || row.kind==BodyRowKind::CallSetup ||
+                         row.projected_calls))
+            focus.origins=focused_origins(image,code,body,format.call_site);
         if (format.require_call && !skip && limit==1 && !image.project && row.projected_calls) {
-            auto operand=predicate_operand(image,code,body,row,format.call_site);
+            auto operand=predicate_operand(image,code,body,row,format.call_site,focus);
             if (!operand.empty()) {
                 line.rva=format.call_site;
                 line.text=std::move(operand);
                 if (single) describe(line.text,false);
+                if (focus.saved) saved();
                 answer.scope+="; predicate operand";
                 return answer;
             }
@@ -5845,22 +5853,23 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             line.text.append(mode==NativeMode::Explain ? row.indented-unsigned(body.dedent) : 2u*row.indented,' ');
         // Keep new string evidence out of call projection, condition folding,
         // view choice and the shared cache. Only decorate a surviving row.
-        // A selected call has no preceding LEA in view. Keep the frame
-        // expression local to that one reply and out of the row cache.
-        const bool frames=selected && [&]{
+        // A single call has no preceding setup in view. Keep any
+        // incoming-register or frame proof out of the shared row cache.
+        const bool detail=focus.origins || (selected && [&] {
             const auto site=code.known_calls.find(format.call_site);
             return site!=code.known_calls.end() && site->second.literals && site->second.literals->stack_addresses;
-        }();
+        }());
         const bool decorate=(row.kind==BodyRowKind::CallSetup && row.late_preview) ||
-            (frames && (row.kind==BodyRowKind::ForwardCall || row.kind==BodyRowKind::CallSetup));
+            (detail && (row.kind==BodyRowKind::ForwardCall || row.kind==BodyRowKind::CallSetup));
         if (decorate) {
             decorated=row;
             if (row.late_preview) decorated.preview_input=row.late_preview;
             decorated.text.clear();
         }
-        const auto &original=render_row(image,code,body,decorate ? decorated : row,mode==NativeMode::Explain,frames);
+        const auto &original=render_row(image,code,body,decorate ? decorated : row,mode==NativeMode::Explain,detail ? &focus : nullptr);
         std::string projected_move;
-        if (frames) projected_move=frame_call(image,code,body,row,format.call_site);
+        if (detail) projected_move=focused_call_text(image,code,body,row,format.call_site,focus);
+        if (focus.saved && (decorate || !projected_move.empty())) saved();
         if (brief_calls && !format.terse && row.kind==BodyRowKind::MoveList &&
             !row.has_action() && row.region==RegionForm::None && !row.compact_label && !row.compact_exit())
             if (const auto slots=entry_move_list(code,body,row))

@@ -409,6 +409,14 @@ struct FunctionBody {
     // the argument expressions consumed by the compact row.
     struct FrameSetup { std::uint32_t site; std::array<std::string,6> inputs; };
     std::vector<FrameSetup> frame_setups;
+    // Physical incoming values that reach a call unchanged. These
+    // are local to the decoded body and never establish its prototype.
+    struct CallOrigins {
+        std::uint32_t ip;
+        std::array<std::uint8_t,6> inputs{};
+    };
+    std::vector<CallOrigins> call_origins;
+    std::uint32_t origins_through=0;
     void project_call(BodyRow &row,std::uint32_t site,std::size_t input=UINT32_MAX,std::size_t test=UINT32_MAX) {
         if (site==UINT32_MAX || projected_e8_sites.size()>=4096) return;
         projected_e8_sites.push_back({site,row.projected_calls,static_cast<unsigned>(input),static_cast<unsigned>(test)});
