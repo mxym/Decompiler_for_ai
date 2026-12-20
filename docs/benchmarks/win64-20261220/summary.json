@@ -1,0 +1,489 @@
+{
+  "totals": {
+    "entries": 23764,
+    "code_entries": 22744,
+    "sites": 58819,
+    "common_bodies": 22285,
+    "verified_bodies": 2235,
+    "verified_calls": 12232,
+    "timed": 22231,
+    "files": 54,
+    "projects": 50
+  },
+  "tools": {
+    "dfa": {
+      "body": {
+        "matched": 22744,
+        "count": 22744,
+        "macro": 1.0,
+        "projects": 50
+      },
+      "instruction_size": {
+        "matched": 24980,
+        "count": 24980,
+        "macro": 1.0,
+        "projects": 50
+      },
+      "jcc": {
+        "matched": 235178,
+        "count": 235301,
+        "macro": 0.9993051711143149,
+        "projects": 50
+      },
+      "switch": {
+        "matched": 348,
+        "count": 349,
+        "macro": 0.9998114630467572,
+        "projects": 39
+      },
+      "switch_edges": {
+        "matched": 3701,
+        "count": 3706,
+        "macro": 0.9998982498982499,
+        "projects": 39
+      },
+      "calls": {
+        "matched": 58402,
+        "count": 58819,
+        "macro": 0.9896156629257313,
+        "projects": 50
+      },
+      "xref": {
+        "matched": 58804,
+        "count": 58819,
+        "macro": 0.9995864931040273,
+        "projects": 50
+      },
+      "search": {
+        "matched": 1020,
+        "count": 1020,
+        "macro": 1.0,
+        "projects": 50
+      },
+      "literal_hits": {
+        "matched": 1947,
+        "count": 1947,
+        "macro": 1.0,
+        "projects": 50
+      },
+      "strict": {
+        "matched": 16886,
+        "count": 25163,
+        "macro": 0.6902342218308343,
+        "projects": 50
+      },
+      "strict_with_values": {
+        "matched": 16825,
+        "count": 25163,
+        "macro": 0.6884943444099738,
+        "projects": 50
+      },
+      "constant": {
+        "matched": 7474,
+        "count": 11429,
+        "macro": 0.6653791517752321,
+        "projects": 47
+      },
+      "stack": {
+        "matched": 1534,
+        "count": 5360,
+        "macro": 0.30788668719304346,
+        "projects": 45
+      },
+      "float": {
+        "matched": 624,
+        "count": 1323,
+        "macro": 0.4237564247710805,
+        "projects": 30
+      },
+      "zero": {
+        "matched": 224,
+        "count": 1039,
+        "macro": 0.03927068723702665,
+        "projects": 23
+      },
+      "target": {
+        "matched": 57487,
+        "count": 58819,
+        "macro": 0.979166897580248,
+        "projects": 50
+      },
+      "version": "dfa 0.2.0",
+      "launcher_sha256": "6cbd8e932f434b995518ee003c4f434b4d73dbd46087d56ec008eb6aa9e82e07",
+      "first_ms": 40.0,
+      "body_ms_p50": 0.18255000000000002,
+      "body_ms_p95": 1.1050499999999999,
+      "common_body_tokens": 17786292,
+      "verified_body_tokens": 1806077,
+      "verified_call_tokens": 153894,
+      "first_ms_p95": 63,
+      "longest_body_ms": 38.8256,
+      "over_1s": 0,
+      "constant_errors": 0,
+      "calls_invalid": 0,
+      "xref_invalid": 0,
+      "different_size": 0,
+      "extra_hits": 0,
+      "assembly_only": 1141,
+      "extra_switch_edges": 0,
+      "strict_zero_targets": 1518,
+      "strict_targets": 4531,
+      "exact_slot_order": 348,
+      "definite_slot_order": 346,
+      "strict_status": {
+        "snapshot": 4811,
+        "correct": 16886,
+        "physical_evidence": 1047,
+        "raw_transfer": 1915,
+        "no_visible_call": 504
+      },
+      "strict_target_mean": 0.6215182780028555
+    },
+    "ida": {
+      "body": {
+        "matched": 22621,
+        "count": 22744,
+        "macro": 0.9953663701662862,
+        "projects": 50
+      },
+      "instruction_size": {
+        "matched": 24942,
+        "count": 24980,
+        "macro": 0.998419892477776,
+        "projects": 50
+      },
+      "jcc": {
+        "matched": 235294,
+        "count": 235301,
+        "macro": 0.9999616943107837,
+        "projects": 50
+      },
+      "switch": {
+        "matched": 349,
+        "count": 349,
+        "macro": 1.0,
+        "projects": 39
+      },
+      "switch_edges": {
+        "matched": 3706,
+        "count": 3706,
+        "macro": 1.0,
+        "projects": 39
+      },
+      "calls": {
+        "matched": 58818,
+        "count": 58819,
+        "macro": 0.9999932409597837,
+        "projects": 50
+      },
+      "xref": {
+        "matched": 58819,
+        "count": 58819,
+        "macro": 1.0,
+        "projects": 50
+      },
+      "search": {
+        "matched": 1020,
+        "count": 1020,
+        "macro": 1.0,
+        "projects": 50
+      },
+      "literal_hits": {
+        "matched": 1947,
+        "count": 1947,
+        "macro": 1.0,
+        "projects": 50
+      },
+      "strict": {
+        "matched": 22457,
+        "count": 25163,
+        "macro": 0.8583741029129173,
+        "projects": 50
+      },
+      "strict_with_values": {
+        "matched": 22342,
+        "count": 25163,
+        "macro": 0.8558631023431076,
+        "projects": 50
+      },
+      "constant": {
+        "matched": 10900,
+        "count": 11429,
+        "macro": 0.9178994595791541,
+        "projects": 47
+      },
+      "stack": {
+        "matched": 4649,
+        "count": 5360,
+        "macro": 0.8621540225640405,
+        "projects": 45
+      },
+      "float": {
+        "matched": 845,
+        "count": 1323,
+        "macro": 0.7202870450207455,
+        "projects": 30
+      },
+      "zero": {
+        "matched": 681,
+        "count": 1039,
+        "macro": 0.7073825679551264,
+        "projects": 23
+      },
+      "target": {
+        "matched": 57067,
+        "count": 58819,
+        "macro": 0.9660371116417814,
+        "projects": 50
+      },
+      "version": "9.2/9.2.0.250908",
+      "launcher_sha256": "8f8fba5efacde9de33311816d8128e88b948ba6302b56a20f4d20f7709b0dfb3",
+      "first_ms": 2682.5,
+      "body_ms_p50": 6.053375,
+      "body_ms_p95": 95.63115,
+      "common_body_tokens": 22599725,
+      "verified_body_tokens": 2376323,
+      "verified_call_tokens": 199440,
+      "first_ms_p95": 4575,
+      "longest_body_ms": 90086.1859,
+      "over_1s": 143,
+      "constant_errors": 0,
+      "calls_invalid": 0,
+      "xref_invalid": 0,
+      "different_size": 0,
+      "extra_hits": 0,
+      "assembly_only": 0,
+      "extra_switch_edges": 0,
+      "strict_zero_targets": 465,
+      "strict_targets": 4531,
+      "strict_status": {
+        "over_arity": 1545,
+        "correct": 22457,
+        "ir_only": 40,
+        "under_arity": 512,
+        "no_visible_call": 467,
+        "failed": 141,
+        "conflicting_display": 1
+      },
+      "strict_target_mean": 0.8852567031597893
+    },
+    "ghidra": {
+      "body": {
+        "matched": 22400,
+        "count": 22744,
+        "macro": 0.98542075560298,
+        "projects": 50
+      },
+      "instruction_size": {
+        "matched": 24909,
+        "count": 24980,
+        "macro": 0.9969923780218729,
+        "projects": 50
+      },
+      "jcc": {
+        "matched": 234847,
+        "count": 235301,
+        "macro": 0.9977622897791273,
+        "projects": 50
+      },
+      "switch": {
+        "matched": 333,
+        "count": 349,
+        "macro": 0.9369984917043741,
+        "projects": 39
+      },
+      "switch_edges": {
+        "matched": 3614,
+        "count": 3706,
+        "macro": 0.9431937638099528,
+        "projects": 39
+      },
+      "calls": {
+        "matched": 56734,
+        "count": 58819,
+        "macro": 0.9777663317090494,
+        "projects": 50
+      },
+      "xref": {
+        "matched": 56852,
+        "count": 58819,
+        "macro": 0.9790708753111533,
+        "projects": 50
+      },
+      "search": {
+        "matched": 1020,
+        "count": 1020,
+        "macro": 1.0,
+        "projects": 50
+      },
+      "literal_hits": {
+        "matched": 1947,
+        "count": 1947,
+        "macro": 1.0,
+        "projects": 50
+      },
+      "strict": {
+        "matched": 20072,
+        "count": 25163,
+        "macro": 0.8686379950792924,
+        "projects": 50
+      },
+      "strict_with_values": {
+        "matched": 18713,
+        "count": 25163,
+        "macro": 0.8250734172247457,
+        "projects": 50
+      },
+      "constant": {
+        "matched": 8190,
+        "count": 11429,
+        "macro": 0.7681896892166433,
+        "projects": 47
+      },
+      "stack": {
+        "matched": 4767,
+        "count": 5360,
+        "macro": 0.9026482320745054,
+        "projects": 45
+      },
+      "float": {
+        "matched": 1163,
+        "count": 1323,
+        "macro": 0.7858512594569784,
+        "projects": 30
+      },
+      "zero": {
+        "matched": 911,
+        "count": 1039,
+        "macro": 0.9542598327315966,
+        "projects": 23
+      },
+      "target": {
+        "matched": 56481,
+        "count": 58819,
+        "macro": 0.9737042099766768,
+        "projects": 50
+      },
+      "version": "12.1",
+      "launcher_sha256": "2cd9fd5f4b97b1f8bbe7730f750de6ea3ae2f240ecd4bac5fc81dab85775ecc2",
+      "first_ms": 22568.5,
+      "body_ms_p50": 3.9175249999999995,
+      "body_ms_p95": 45.0144,
+      "common_body_tokens": 27890580,
+      "verified_body_tokens": 2576138,
+      "verified_call_tokens": 206537,
+      "first_ms_p95": 51556,
+      "longest_body_ms": 13885.7419,
+      "over_1s": 62,
+      "constant_errors": 1,
+      "calls_invalid": 0,
+      "xref_invalid": 0,
+      "different_size": 1,
+      "extra_hits": 0,
+      "assembly_only": 0,
+      "extra_switch_edges": 0,
+      "strict_zero_targets": 582,
+      "strict_targets": 4531,
+      "strict_status": {
+        "correct": 20072,
+        "over_arity": 3277,
+        "failed": 99,
+        "under_arity": 189,
+        "unidentified": 30,
+        "no_visible_call": 1494,
+        "ir_only": 2
+      },
+      "strict_target_mean": 0.8632546035194183
+    }
+  },
+  "manifest_sha256": "08230fc56e969f1185856967fc76967397cb38b93491d7bd0271d5f3d0f8ccd2",
+  "only": null,
+  "followup": {
+    "all": {
+      "calls": 417,
+      "calls_resolved": 402,
+      "calls_eh": 402,
+      "xref": 15,
+      "xref_resolved": 0,
+      "xref_eh": 0
+    },
+    "files": {
+      "benchmark-o1": {
+        "calls": 174,
+        "calls_resolved": 174,
+        "calls_eh": 174
+      },
+      "box2d": {
+        "calls": 1,
+        "calls_resolved": 1,
+        "calls_eh": 1
+      },
+      "clang-openjpeg": {
+        "calls": 8,
+        "calls_resolved": 0,
+        "calls_eh": 0,
+        "xref": 8,
+        "xref_resolved": 0,
+        "xref_eh": 0
+      },
+      "clang-quickjs": {
+        "calls": 6,
+        "calls_resolved": 0,
+        "calls_eh": 0,
+        "xref": 6,
+        "xref_resolved": 0,
+        "xref_eh": 0
+      },
+      "clipper2": {
+        "calls": 46,
+        "calls_resolved": 46,
+        "calls_eh": 46
+      },
+      "gcc-bzip2": {
+        "calls": 1,
+        "calls_resolved": 0,
+        "calls_eh": 0,
+        "xref": 1,
+        "xref_resolved": 0,
+        "xref_eh": 0
+      },
+      "gcc-charls": {
+        "calls": 10,
+        "calls_resolved": 10,
+        "calls_eh": 10
+      },
+      "gcc-poly2tri": {
+        "calls": 2,
+        "calls_resolved": 2,
+        "calls_eh": 2
+      },
+      "jsoncpp": {
+        "calls": 2,
+        "calls_resolved": 2,
+        "calls_eh": 2
+      },
+      "msdf": {
+        "calls": 51,
+        "calls_resolved": 51,
+        "calls_eh": 51
+      },
+      "muparser": {
+        "calls": 11,
+        "calls_resolved": 11,
+        "calls_eh": 11
+      },
+      "nav": {
+        "calls": 2,
+        "calls_resolved": 2,
+        "calls_eh": 2
+      },
+      "yaml-cpp": {
+        "calls": 103,
+        "calls_resolved": 103,
+        "calls_eh": 103
+      }
+    }
+  },
+  "source_commit": "db136c83daf5e040398bf347cc1d2fe9ca9d2bc2",
+  "published_manifest_sha256": "45bc09af5a41b32c01522687a003613f1951b883a0db8c7653216a1b53a26f4c"
+}

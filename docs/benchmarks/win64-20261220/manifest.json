@@ -1,0 +1,326 @@
+[
+  {
+    "name": "tinyxml2",
+    "family": "tinyxml2",
+    "sha256": "1e3c8a3e389968d3b5709bb0a82e1cbf7f9b104cd762aa6ac09f226bae840bd1",
+    "truth_sha256": "84d68fad4417b2b81b239b4f63c608c2073d9715815a6656acca4cf4be2c5b21"
+  },
+  {
+    "name": "pugixml",
+    "family": "pugixml",
+    "sha256": "1d7da0a1f8de63f127bfd3ee705145bf1d4408fa964ff3a3c863b89fe5c2b89b",
+    "truth_sha256": "2ac2a092335d6d04bc15f17a19262dd762584baf827d57e37760c7d9458a9c2d"
+  },
+  {
+    "name": "imgui",
+    "family": "imgui",
+    "sha256": "4d7ba296ba5228b27ad45175bced647fb74b5fb5486abb0ae7acc056b6848164",
+    "truth_sha256": "a5e0fdcdba8d84a9bc10b47861ec49dbaeb4caa1ff185e4d626ce9181b02b6a8"
+  },
+  {
+    "name": "lua",
+    "family": "lua",
+    "sha256": "dac1f39e33988e8cfd2bbb631c84398069bebb42ebad33f3e519d7f5a57ff991",
+    "truth_sha256": "5a3bd9650ce113da5f3fb8359019457718a67d3ad567c31420bbe9929591a2ab"
+  },
+  {
+    "name": "clang-zlib",
+    "family": "zlib",
+    "sha256": "4140d1e4d7998a60be545d5fbfe62d336e2aeff4b25e640c6be3fd709e90ea03",
+    "truth_sha256": "41493e77ba0b7389cf2f67aaeee68c1ae0ee8465d8dbb132ed1fb7fb15cf414a"
+  },
+  {
+    "name": "gcc-zlib",
+    "family": "zlib",
+    "sha256": "4759321ed5aadc944495139ee305a812da74b3e02737bdf0693cf43923d65bc3",
+    "truth_sha256": "f94c17b5283fbf2718976e7398c2b2295fe2f4c89cdd56c4ed2af027643c11c5"
+  },
+  {
+    "name": "clang-vorbis",
+    "family": "vorbis",
+    "sha256": "13aa5b7889c2b588e60dca7667d3b1b72963b8681afc929826d89b09806620ec",
+    "truth_sha256": "df107b619333a7526522161419c83a3902b56cdb00ff33abbbcdfd6ac935ea9c"
+  },
+  {
+    "name": "gcc-vorbis",
+    "family": "vorbis",
+    "sha256": "786359e627ae150bcbe648b179f11c6fa6e16052d7f19086fc2183491bccdbbf",
+    "truth_sha256": "f26084376d0a7678e344946160ea59948a1cbd50baf8fa2e831146cd4980201c"
+  },
+  {
+    "name": "clang-openjpeg",
+    "family": "openjpeg",
+    "sha256": "002872e98c50e49e36fa1bc2e9a96a6453db78db3c75dd4b875119359b97d8eb",
+    "truth_sha256": "86797ff5d4f03be6b84b34ce66e008dd744a658cb6c1df85befeeb10af87847b"
+  },
+  {
+    "name": "gcc-openjpeg",
+    "family": "openjpeg",
+    "sha256": "eeaa125c00d230629da9fdc038063af8935e1d69c33f83b114793f5aa076ecc6",
+    "truth_sha256": "c7d9f3c98e0180922c05b4588ad1b18db8962192aec846e52a9e643790565bf7"
+  },
+  {
+    "name": "gcc-quickjs",
+    "family": "quickjs",
+    "sha256": "f31e28f58fdc69db6d90580b52b47247c400aca4dc5eb27cca357e9bafa0c916",
+    "truth_sha256": "bb82cc9302fd782c20b30f283afae30c460f17691256808af800e0422d10832c"
+  },
+  {
+    "name": "clang-quickjs",
+    "family": "quickjs",
+    "sha256": "c4b550fd7519334b9710f2f2ee4f4771cc8d20daa73540da15ed460e851bfdb3",
+    "truth_sha256": "3bb389b007d66f7a1ff86831d4fa915e6441b508e880f16028acf901190bd823"
+  },
+  {
+    "name": "box2d",
+    "family": "box2d",
+    "sha256": "a02266d411bff4b4f822a4136b0af6d9e56d704b33617c1c6f78d282bd7d9911",
+    "truth_sha256": "98b6e7ac491fd1cf448e881f729b0ba19c6717fb8d57bb2d533600c7c81ff2bf"
+  },
+  {
+    "name": "double-conversion",
+    "family": "double-conversion",
+    "sha256": "a565fc80b8568084d04d56f220f9a10fa473cc01c1071abf9f852c2acfb4af36",
+    "truth_sha256": "14a157a1ac5fac5b3ae892b74cf2be1365c2fd22a390070c34f3e86b24564d7a"
+  },
+  {
+    "name": "fmt",
+    "family": "fmt",
+    "sha256": "2c1ceb7f085272cceb34b5483de6e493db7aecbe8105e8465f339a314af90148",
+    "truth_sha256": "c15ed45561e1652f17d534f3b4531d51bf4828d6c0b80505f074d47cf5992645"
+  },
+  {
+    "name": "jsoncpp",
+    "family": "jsoncpp",
+    "sha256": "aeed5f767720a8596332fb95b477acfdc67f59af8c51ec45719d4e5d624b851e",
+    "truth_sha256": "f82e6203c54182571893e299e860ea8aef89b22aa3e0d124c3221fd3cf224839"
+  },
+  {
+    "name": "yaml-cpp",
+    "family": "yaml-cpp",
+    "sha256": "d0d772952d4caaefb6592537e8622eb6e8cbfa0f54654cbbc47c00613a80809d",
+    "truth_sha256": "5e608b77830dcca0ccb7af477ae2161320c933e2f47b59a40519a7d7d17b8cbf"
+  },
+  {
+    "name": "cmark-gfm",
+    "family": "cmark-gfm",
+    "sha256": "72864fcfe676c611bc2d487ed9bdeeb5a9aae974f09143aa7047bd8f21d8f64d",
+    "truth_sha256": "ebbff3993661b7827043646a2dd3083047c1cfa3a804f2a9e44e9ca825c537ce"
+  },
+  {
+    "name": "kissfft-float",
+    "family": "kissfft-float",
+    "sha256": "96ab4241c1edd0c82b4eb28c9267fa14a79bb277ea5baa20d2defc5897461188",
+    "truth_sha256": "625bcb4d9ab40c793a241c81152f727fd7d09fe2bbb226044db25e18d7f26d8d"
+  },
+  {
+    "name": "lz4",
+    "family": "lz4",
+    "sha256": "dce084fdd8d39c3cd7af987a5bec526b2c065edb29c24e6a2a821c912b2bf3a8",
+    "truth_sha256": "1123311dfb7d10b25f1b2d27fb976d9e34448d64f8768b2ad5b7d35688aab05b"
+  },
+  {
+    "name": "sfml-network",
+    "family": "sfml-network",
+    "sha256": "1028554b220d5ad77dc786438c14ac0ac17ec6a087b4a0550cc9f5d1328b03d2",
+    "truth_sha256": "dd21f98649649c3e8efa773ddaa5161a3d1e2114624a20364f1fa21361e4732b"
+  },
+  {
+    "name": "benchmark-o1",
+    "family": "benchmark",
+    "sha256": "b90231cb0e185d24b25a9ff84681683740d2fb2dac81bb51a9428a9d44d95de6",
+    "truth_sha256": "5312ea66af91de35e9e078e7a1ecb29783ec14f6aab4380e70544527703f5e69"
+  },
+  {
+    "name": "civetweb-o1",
+    "family": "civetweb",
+    "sha256": "1b96e85ff474d04f1fb1cc1d12f09ad9315ab8bc9b9ef370a3ed8dff0ad25dea",
+    "truth_sha256": "dd260d16d07c06550e3edbd4cf09c73f2d0c86d5f04a9d10faad231a103b6c10"
+  },
+  {
+    "name": "mimalloc-o3",
+    "family": "mimalloc",
+    "sha256": "15e5153893713fe9152350f638b7ecf4e0b2872533138a9d4e95658a721911be",
+    "truth_sha256": "06b182b439984ad2d9bac13428cc5226989a683c86a3d97ff415c0deb4ba3c80"
+  },
+  {
+    "name": "sndfile-o1",
+    "family": "sndfile",
+    "sha256": "b913e123543b662bfee39bb9687fa6c6b0cda4bd3e8e68fa28b76f1a40977463",
+    "truth_sha256": "b1418c0f9058df2f0d3b02ec3e728338c624fa59c4965b3cce23621fb29fd0c1"
+  },
+  {
+    "name": "nav",
+    "family": "nav",
+    "sha256": "46e83f04867782cf7bad8a714cbe54c35f2cc89d466f5fb1c88fb038fbbdee65",
+    "truth_sha256": "c8f3276cf69b96b61ab8e806e59fc0baeb9532ce5a08b903834c60884c72e5ff"
+  },
+  {
+    "name": "tess",
+    "family": "tess",
+    "sha256": "89e8a77e2fe928321534995c82fc78c43adced9ed15b49d32c2512aebb25df84",
+    "truth_sha256": "1aeca5b297e11bcc320049873355892426836eb370a33bbed8e6359b67ee910a"
+  },
+  {
+    "name": "mesh",
+    "family": "mesh",
+    "sha256": "45063bf9b298383657f16f074d078b040eb97e13e62d9f6956858be93b5d039e",
+    "truth_sha256": "1be97db8d7bed0da59aa3b8fe18ab9fd3f2a15ca6f791f0a5d4d34c33ef33fca"
+  },
+  {
+    "name": "wren",
+    "family": "wren",
+    "sha256": "dc1966bd4bacc89ff6603dda61db8c9464395e2b9aabdb3255094b68c4eae26b",
+    "truth_sha256": "9ff36d6e0a788296c4561eba0bcc2409fe0184cd1726cd5a009e7e60e7aaa4d5"
+  },
+  {
+    "name": "libyaml",
+    "family": "libyaml",
+    "sha256": "c975ea1b2ba22ecd7afc33173b182aaa8b6e51cf6e82dd31a1e9efbb49cd3214",
+    "truth_sha256": "6c0dc6b8b0b0cb488243cde8f58d9e959cc5405f106de5c5a22fcd3b40f71a61"
+  },
+  {
+    "name": "nanovg",
+    "family": "nanovg",
+    "sha256": "dc4f8a20230a2c0b77e774287515370c0d13925ff19d502844bc5bd6a9d1bb3c",
+    "truth_sha256": "c89d05bca4944fea13fb79ecb456d0e45e7f4075d6a6b511593f9cbc330c69ba"
+  },
+  {
+    "name": "msdf",
+    "family": "msdf",
+    "sha256": "f917be43c5672b6d1f721593a80fb0d8b6a7ada4931ea0971d8c75a7b2830607",
+    "truth_sha256": "856f5c154314ec67e37ec984a2bee8c4fdf9841175f23b7fa026dba0c3663993"
+  },
+  {
+    "name": "yoga",
+    "family": "yoga",
+    "sha256": "84ada73e262664a6254bcf30a1a51916038ecb5c35a8f801f20505bd1ee7612c",
+    "truth_sha256": "36dd02ed84803d1d9104cfc536b627cc91c0452701ae1170d64b4418631893ba"
+  },
+  {
+    "name": "webp",
+    "family": "webp",
+    "sha256": "403936eeb2a13931c8928ec9d3cbc5462e5a0bf732b6c27863dbe349a465188e",
+    "truth_sha256": "ba4141fe75cf079eb6acd784ea095b412b68e511aa63656036b8572391ba3ee0"
+  },
+  {
+    "name": "lodepng",
+    "family": "lodepng",
+    "sha256": "45aaf18ff760f5da5cdce307633f91ff7867f9c6d06c25efc15e9e5989e8c150",
+    "truth_sha256": "5049fe5e7f8977b8f79667a79adc6016ddd0b5caaa8f116de30731d082c486d1"
+  },
+  {
+    "name": "ufbx",
+    "family": "ufbx",
+    "sha256": "0cd54ed971d77463eb935e3363034cb65df86a0566e8b83e86cf8a50ebf7f38c",
+    "truth_sha256": "c5dc4fa2e6079d0bbbbde4534706d1b67f17d337a89ca87ca1204b5182edeb3f"
+  },
+  {
+    "name": "qhull",
+    "family": "qhull",
+    "sha256": "b31e50e2cba9a866f07d4d6d123dd4382d4f123e87d39e3feb3afe53dce5f546",
+    "truth_sha256": "d5289c1f12a0c6e0a5d5e5fbac0684f7c7bcbe5f6b8def353af10c6a6a31560a"
+  },
+  {
+    "name": "muparser",
+    "family": "muparser",
+    "sha256": "236b787f44135961dccdac40739e5e61ed9c3e95beb79a8e51007d011c5dd61c",
+    "truth_sha256": "4ea04deb9482178ec9f793bca2da3ff852b1b685849d63164b554db39f4d6650"
+  },
+  {
+    "name": "clipper2",
+    "family": "clipper2",
+    "sha256": "06ea79f65a33bcbe98c31b622a0d5cd2c7d551b7c924d4d2ff706cc376cfbd96",
+    "truth_sha256": "76a31816de3ef98b37c2aef415b24cdf44cd3b2437802ecd4503b960db2b633f"
+  },
+  {
+    "name": "snappy",
+    "family": "snappy",
+    "sha256": "48b8fd7f285958c6e5110e7720d9d2f8c8f203b4323dd25c472a57a18e3c974c",
+    "truth_sha256": "9b0acb62bc03ba29c960953122dd6c6316b2c277938f4ea2a453be6a5b3d69f0"
+  },
+  {
+    "name": "clang-cgltf",
+    "family": "cgltf",
+    "sha256": "59c4614bca4955c3379620944703a229a3eabdd8d8073756cdc9496f5eea60e3",
+    "truth_sha256": "bd54a2275087bbebad3a657eb05640fab6b6a89eb8c0b4f3483c05c15879e160"
+  },
+  {
+    "name": "gcc-glfw",
+    "family": "glfw",
+    "sha256": "5e610f65c68227eae9d383e01f7de60d874caedde51a18ecec3dd3cd22e54834",
+    "truth_sha256": "3f363a6498fb3fefcba9c03cc656756d4ed00fa1c8c74bb56a7eaa4a2a6946a6"
+  },
+  {
+    "name": "clang-nanosvg",
+    "family": "nanosvg",
+    "sha256": "e8967e30b344468065df9218549acf6b8cbd19d733b4f2c3c3f952379383489b",
+    "truth_sha256": "5abe89168ac3123e1aa88052ca16a91e55e29ed4039be9517ab1fcf172424a30"
+  },
+  {
+    "name": "gcc-poly2tri",
+    "family": "poly2tri",
+    "sha256": "8ee4b015e3f07ad5a42381b81b412ccd57109d7552fefb7a9238375784fdcb6d",
+    "truth_sha256": "8de397a5ec123f9772cd4953581e509b2ca767cde698b51ed3cdd2d9bf61b7b5"
+  },
+  {
+    "name": "clang-stb",
+    "family": "stb",
+    "sha256": "a2af9d6dd47972d0a3c43a635bcc2081af635165ccff699e20769b50e3ea44f7",
+    "truth_sha256": "f0257664e529461fb4acc15bec4425a9e479c89fd5e51c3baadf351e13f4ad14"
+  },
+  {
+    "name": "gcc-webm",
+    "family": "webm",
+    "sha256": "ca11540408027b3fb9212fd743876a22b32fc1d7c469293f568b0ad5712175c5",
+    "truth_sha256": "0d23e9346a76f3f10b9ea02868676fe2bf28fe79d47b2a0da0d2a5864265a7eb"
+  },
+  {
+    "name": "clang-tinygltf",
+    "family": "tinygltf",
+    "sha256": "7a0605b649f8bc876f83b0eed77ac4c4ad20cfb1cd3653500ad33efbaf1baa16",
+    "truth_sha256": "5fa8c718fd1b3221fb64340a862f136b3823e2ce9c18a07ac03e74c0394d122b"
+  },
+  {
+    "name": "gcc-charls",
+    "family": "charls",
+    "sha256": "1ff53d8bce81f486e2e6ef960840302e2fc3e754a5dd9336f9492978b116604e",
+    "truth_sha256": "902fe3b614bfab860e908ed1653903c8e3072aa32d9c653925ebbdb0b40cf27c"
+  },
+  {
+    "name": "clang-expat",
+    "family": "expat",
+    "sha256": "a20f8fa3ef2ffc4c000ad17b93e34f36c76a604b341deec67315a5e3cdd23dcd",
+    "truth_sha256": "5d9d6c78aac5be792f0d66192dc60ca8134b28f96b18ab82b3ba1987892b4580"
+  },
+  {
+    "name": "gcc-simdjson",
+    "family": "simdjson",
+    "sha256": "1fa5a95d0be310f8e97e36de6ca5e16e8c4d8703df0b24b2397aa7a9e6f3e97a",
+    "truth_sha256": "dec3e0d1ac94754f2ecb0a43bc26bc1948efff193b08375f3c5254dca66a6ae5"
+  },
+  {
+    "name": "clang-treesitter",
+    "family": "treesitter",
+    "sha256": "4929aaa8ac180fe95680a7e7a369448eb8eebc8bd5d4abaaeadfdb6f61977903",
+    "truth_sha256": "0d51cc245adee72f359e79698bed0996af4e7671dab62b984432b65045dad8bf"
+  },
+  {
+    "name": "gcc-bzip2",
+    "family": "bzip2",
+    "sha256": "f6ca1509103701aae6f7324f7d6034e49dada5409f7b8c9632f95298f54c1ac9",
+    "truth_sha256": "a71c86cfc05aa5aa0f18f3f5e254e15ed084cda6a81904a89110dcd4d48cfa84"
+  },
+  {
+    "name": "clang-yyjson",
+    "family": "yyjson",
+    "sha256": "e7a8f0bd11277bc6be48d3a93c39937976fd50d5f9277202cce457e00ad69494",
+    "truth_sha256": "9098f0873633ecb3d48810ec275203f3ccaffec1bd1269a7245ce28a59db23f6"
+  },
+  {
+    "name": "gcc-jansson",
+    "family": "jansson",
+    "sha256": "dbf8cac305142696a68bc5c9183cf96533dd7aefeff8392607f3136a52c292e9",
+    "truth_sha256": "c56b64989426f2a42295d8c35f840c3bc23efbce7063fc21b309fa25c6e404cb"
+  }
+]

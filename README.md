@@ -84,6 +84,8 @@ python tests/test_native_xref_oversize.py build/dfa
 
 ## 覆盖范围
 
+[50 个 Win64 项目上的 DFA、IDA 与 Ghidra 对比](docs/devlog/2026-12-20-native-module-comparison.md)记录了首次响应、正文 token、调用实参和控制流覆盖率。可用[批量脚本](tools/native_call_benchmark/README.md)复测。
+
 没有项目文件也能直接查询。若程序内有可用的 DWARF，或 PE 同目录有匹配的 PDB，dfa 会尝试恢复函数签名、参数名和字段名。缺少字段名时仍可显示已经核实的对象基址、字节偏移和读写宽度。见[项目文件和类型来源](docs/CLI.md#项目文件)。
 
 xref 从入口、异常表、导出、TLS 回调和 Guard CF 表开始遍历，也能收录 MinGW 异常落地块里的引用。文件内容足以确定的间接目标会进入索引，未解析转移和不完整的元数据会标在 `scope`。JSON 的 `limited` 表示还有下一页。大索引按段压缩。完整索引超过 256 MiB 缓存配额时，会保存全局范围目录，并按查询保存能放入配额的地址区域。

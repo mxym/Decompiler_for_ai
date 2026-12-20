@@ -6,20 +6,21 @@ from pathlib import Path
 import subprocess
 
 
-def run_ida(executable, output, images):
+def run_ida(executable, output, images, *, modules=False):
     script = Path(__file__).with_name("export_ida_calls.py").resolve()
     for image in images:
         database = output / (image.stem + ".i64")
         log = output / (image.stem + ".ida.log")
         if database.exists():
             raise FileExistsError(database)
+        extra = " modules" if modules else ""
         command = [str(executable), "-A", "-c", f"-L{log}", f"-o{database}",
-                   f'-S"{script}" "{output}" ms', str(image)]
+                   f'-S"{script}" "{output}" ms{extra}', str(image)]
         subprocess.run(command, check=True)
         check_records(output, image.stem, "ida")
 
 
-def run_ghidra(executable, output, images):
+def run_ghidra(executable, output, images, *, modules=False):
     scripts = Path(__file__).resolve().parent
     project = output / "ghidra"
     project.mkdir(exist_ok=True)
@@ -29,7 +30,7 @@ def run_ghidra(executable, output, images):
     command = [str(executable), str(project), "calls", "-import", *map(str, images),
                "-processor", "x86:LE:64:default", "-cspec", "windows",
                "-scriptPath", str(scripts), "-postScript", "ExportGhidraCalls.java", str(output),
-               "-analysisTimeoutPerFile", "300", "-log", str(log)]
+               *(["modules"] if modules else []), "-analysisTimeoutPerFile", "300", "-log", str(log)]
     with (output / "ghidra.stdout.log").open("wb") as stdout:
         subprocess.run(command, check=True, stdout=stdout, stderr=subprocess.STDOUT)
     for image in images:

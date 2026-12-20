@@ -37,6 +37,64 @@ python -m unittest discover -s "$bench"
 
 Pass `--unique-export-names` to `export_dfa_calls.py` and save a separate JSONL to attribute calls whose ordinary display identifies a target by export name alone. This option takes exact names from the analyzed PE, requires both the name and its address to be unique, and verifies attribution using the paged body and the machine E8. Apply the same extraction rule to both versions of a comparison. Keep the original extraction rules and results when publishing a revised score.
 
+## 批量比较 / Module benchmark
+
+见 [50 个项目的实测及评分口径](../../docs/devlog/2026-12-20-native-module-comparison.md)。生成上述 DLL 和 `.truth.json` 后，把成对的文件放在同一目录。每个 DLL 文件名唯一。可选的 `families.json` 把同一项目的不同构建映射到相同的项目名，例如 `{"gcc-zlib":"zlib","clang-zlib":"zlib"}`。未指定的文件各算一个项目。
+
+Place each stripped DLL next to its corresponding `.truth.json` produced above. The optional family map groups multiple builds of the same project by file stem. Use a new output directory for each tool build or configuration. The scripts use the installed tools and their active headless configuration. They do not run the input programs.
+
+```powershell
+$bench = 'tools/native_call_benchmark'
+$data = 'out/win64'
+$manifest = "$data/source/manifest.json"
+$dfa = 'build/Release/dfa.exe'
+$idat = 'path/to/idat.exe'
+$gh = 'path/to/analyzeHeadless.bat'
+python -m pip install tiktoken==0.12.0
+# Once for a new input set. Omit --families for one build per project.
+python "$bench/run_modules.py" prepare "$data/source" --families "$data/families.json"
+python "$bench/run_modules.py" ida $idat $manifest "$data/measure"
+python "$bench/run_modules.py" ghidra $gh $manifest "$data/measure"
+python "$bench/run_modules.py" dfa $dfa $manifest "$data/measure"
+python "$bench/score_modules.py" $manifest "$data/measure" "$data/report" --check-gaps $dfa
+python "$bench/measure_session.py" $dfa $manifest "$data/session.json"
+```
+
+DFA 改动后可以直接复用两个参考工具的记录。两条命令均可追加相同的 `--only tinyxml2 pugixml` 先查子集。完整复测时省略它。采集过程按文件校验并跳过已完成项。发现残缺目录会报告错误，保留现场供检查。若工具、插件、设置或采集逻辑发生变化，请重新采集受影响的工具。启动文件的哈希不能识别所有插件或 JVM 的变化。
+
+After a DFA change, reuse the two reference captures. Append the same `--only tinyxml2 pugixml` to both commands to request a subset. Complete captures are verified and reused. Partial directories are reported as errors. Recollect after changing the tool, plugins, settings or capture code. A launcher hash alone cannot identify a plugin or JVM change.
+
+```powershell
+python "$bench/run_modules.py" dfa $dfa $manifest "$data/candidate"
+python "$bench/score_modules.py" $manifest "$data/measure" "$data/candidate-report" --dfa-captures "$data/candidate" --check-gaps $dfa
+```
+
+- `summary.json` 记录总量、项目等权均值、每个文件的结果和可选的补查。每组仅统计有合格样本的项目，缺失整份采集会中止评分。补查不改变原分数。
+- `per_image.csv` 每个文件、每个工具一行。分母为零表示该文件无相应测试点。`differences.csv` 保留调用、引用、分支、跳表和实参未匹配处的 RVA。
+- `measure_session.py` 逐文件、逐类命令启动 DFA 精简会话，统计首屏请求和 JSON 回复的总 token。用 `measure_call_values.py` 另测指定调用点的常量追问。
+- 对照样本的编译器记录只用于校验、选取问题或评分。请将工具输出、数据库、日志、原文件及调试信息留在本地。
+
+The report includes pooled counts, project means, per-image CSV rows and RVA-level discrepancies. An optional second query by known PC never changes the initial list score. Session costs count commands and first replies, including JSON. Keep raw decompiler output, logs, databases and binaries local.
+
+### 附加测试 / Additional measurements
+
+以下大文件测试只增加未映射的尾部数据，需预留足够空间放置副本和数据库。入口必须来自被测 DLL。示例地址仅适用于随报告记录的 TinyXML-2 构建。字段样本以两个独立翻译单元编译，使用 Win64 GCC 和面向 Windows 的 Clang。
+
+The scaling test appends unmapped bytes. Budget space for each copy and database. Supply an entry RVA from the specific DLL. The example address belongs to the measured TinyXML-2 build. For the field test use Win64 GCC and Clang without LTO.
+
+```powershell
+python "$bench/measure_open.py" "$data/source/tinyxml2.dll" 9ee0 "$data/scale" --dfa $dfa --ida $idat --ghidra $gh --extra-mib 0 512 2048
+$fields = "$data/fields"
+python tools/bench_native_win_fields.py generate $fields
+gcc -shared -O2 -s -o "$fields/gcc-ledger.dll" "$fields/ledger.c" "$fields/adjust.c"
+clang -shared -O2 -s -o "$fields/clang-ledger.dll" "$fields/ledger.c" "$fields/adjust.c"
+$dlls = @("$fields/gcc-ledger.dll", "$fields/clang-ledger.dll")
+python "$bench/measure_fields.py" prepare $fields @dlls
+python "$bench/run_reference.py" ida $idat $fields @dlls
+python "$bench/run_reference.py" ghidra $gh $fields @dlls
+python "$bench/measure_fields.py" score $fields @dlls --dfa $dfa
+```
+
 ## 调用点分页 / Call navigation
 
 `export_dfa_calls.py` 默认用普通会话，追加 `--session-compact` 可单独导出精简正文。两种会话共用评分器。以下命令另测从调用列表到目标正文页的开销，可重复传入 `--pair`。
