@@ -4,12 +4,20 @@ from collections import Counter
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
 from export_dfa_calls import CallAnchors, get_function, named_export_forms, same_row, unique_export_targets
-from measure_call_lookup import origin_literal
+from measure_call_lookup import in_group, origin_literal
 
 from score import arguments, call_status, display_integer, display_key, score, visible_forms
 
 
 class VisibleCallTests(unittest.TestCase):
+    def test_lookup_groups(self):
+        for group in ("strict", "stack"):
+            self.assertFalse(in_group(None, group))
+            self.assertFalse(in_group(dict(stratum="integer", strict_registers=False), group))
+            self.assertFalse(in_group(dict(stratum="variadic"), group))
+            self.assertEqual(in_group(dict(stratum="integer", strict_registers=True), group), group == "strict")
+            self.assertEqual(in_group(dict(stratum="stack", strict_registers=False), group), group == "stack")
+
     def test_origin_slot(self):
         site = dict(params=[["integer", 8]] * 2, expected_registers=[2, 1],
                     registers={"1": {"constant": 0xffffffff}})

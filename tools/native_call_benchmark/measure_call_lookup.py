@@ -46,6 +46,10 @@ def strict(site):
     return bool(site and site["stratum"] == "integer" and site["strict_registers"])
 
 
+def in_group(site, group):
+    return strict(site) if group == "strict" else bool(site and site["stratum"] == group)
+
+
 def matches(answer, target, names):
     """A repeated target on a page cannot be attributed by text alone."""
     hits = []
@@ -61,14 +65,14 @@ def matches(answer, target, names):
     return hits
 
 
-def measure(executable, binary, truth, encoder, route, rank=1, slot=1):
+def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="strict"):
     data = json.loads(truth.read_bytes())
     if sha256(binary.read_bytes()).hexdigest() != data["binary_sha256"]:
         raise ValueError(f"Wrong binary for {truth}")
     anchors = CallAnchors(binary, unique_names=True)
     sites = data["sites"]
     # No caller or instruction address goes into discovery or selection.
-    targets = sorted({s["target"] for s in sites.values() if strict(s)})
+    targets = sorted({s["target"] for s in sites.values() if in_group(s, group)})
     results = []
     with subprocess.Popen([executable, binary, "--session-compact", "--gpu=off"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
@@ -117,18 +121,21 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1):
             row["verified"] = True
             site = sites.get(str(pc))
             row["strict"] = strict(site) and site["target"] == target
+            row["in_group"] = in_group(site, group) and site["target"] == target
             hits = matches(text, target, anchors.export_names)
             row["status"] = "ambiguous" if hits else "unmatched"
             if len(hits) == 1:
                 row["status"] = hits[0][0]
-            if row["strict"]:
+            if row["in_group"]:
                 visible = [hits[0][1]] if len(hits) == 1 and hits[0][1] is not None else []
                 if visible:
                     record = ("ok", {}, {pc: visible}, {}, {})
                     row["status"], _ = call_status(record, pc, site, "dfa")
                 row["constants"] = list(constant_results(visible, site))
-                row["has_slot"] = slot <= len(site["expected_registers"]) and slot <= len(site["params"])
-                row["origin_literal"] = origin_literal(site, slot, sources, scope, row["truncated"])
+                row["has_slot"] = (slot <= len(site["expected_registers"]) and slot <= len(site["params"])
+                                   and site["params"][slot - 1][0] == "integer")
+                if row["has_slot"]:
+                    row["origin_literal"] = origin_literal(site, slot, sources, scope, row["truncated"])
         proc.stdin.close()
         if proc.wait(timeout=60):
             raise RuntimeError(f"Session failed on {binary}")
@@ -154,6 +161,7 @@ def main():
     cli = ArgumentParser(description=__doc__)
     cli.add_argument("executable", type=Path)
     cli.add_argument("--route", choices=("page", "row"), default="row")
+    cli.add_argument("--group", choices=("strict", "stack"), default="strict")
     cli.add_argument("--rank", type=int, default=1, help="One-based index in the xref reply")
     cli.add_argument("--slot", type=int, choices=range(1, 5), default=1, help="Win64 integer register position")
     cli.add_argument("--pair", nargs=2, action="append", type=Path, required=True, metavar=("DLL", "TRUTH"))
@@ -165,16 +173,18 @@ def main():
     encoder = tiktoken.get_encoding("o200k_base")
     rows = []
     for binary, truth in args.pair:
-        rows.extend(measure(args.executable.resolve(), binary, truth, encoder, args.route, args.rank, args.slot))
+        rows.extend(measure(args.executable.resolve(), binary, truth, encoder, args.route, args.rank, args.slot,
+                            args.group))
     if not rows:
-        raise ValueError("No strict integer targets")
+        raise ValueError(f"No targets in group {args.group}")
     if args.out:
         with args.out.open("w", encoding="utf-8") as out:
             for row in rows:
                 print(json.dumps(row), file=out)
-    print(json.dumps(dict(route=args.route, rank=args.rank, slot=args.slot, all=summary(rows),
-                          strict=summary([r for r in rows if r.get("strict")]),
-                          strict_slot=summary([r for r in rows if r.get("has_slot")]))))
+    result = dict(route=args.route, rank=args.rank, slot=args.slot, all=summary(rows))
+    result[args.group] = summary([r for r in rows if r.get("in_group")])
+    result[args.group + "_slot"] = summary([r for r in rows if r.get("has_slot")])
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

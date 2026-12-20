@@ -239,6 +239,14 @@ struct FunctionCode {
         std::uint8_t bytes=0,words=0;
         std::uint8_t entry_read32=0;
         WinStackWidths stack{};
+        struct StackValue {
+            enum Kind : std::uint8_t { Missing,Number,Register,Vector,Address };
+            Kind kind=Missing;
+            std::uint64_t value=0;
+            bool operator==(const StackValue &) const=default;
+        };
+        using StackValues=std::array<StackValue,WinStackWidths{}.size()>;
+        std::shared_ptr<const StackValues> stack_values;
         std::uint8_t vectors=0;
         std::shared_ptr<const Literals> literals;
     };

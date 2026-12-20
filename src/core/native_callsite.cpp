@@ -1107,6 +1107,94 @@ constexpr unsigned preparation_budget=24;
 constexpr unsigned branch_preparation_budget=64;
 constexpr unsigned observed_site_limit=256;
 
+// Collect values while proving that each stack slot has a reaching
+// store on every path. A store proves the slot even if the paths
+// disagree on its value or its source register is no longer live.
+struct StackArguments {
+    using Value=FunctionCode::KnownCall::StackValue;
+    using Values=FunctionCode::KnownCall::StackValues;
+    Values values{};
+    unsigned seen=0;
+
+    void record(unsigned i,Value value) {
+        const unsigned flag=1u<<i;
+        if (!(seen&flag)) values[i]=value;
+        else if (values[i]!=value) values[i]={};
+        seen|=flag;
+    }
+    static Value number(std::uint64_t value,unsigned bits) {
+        if (bits<64) value&=(std::uint64_t{1}<<bits)-1;
+        return {Value::Number,value};
+    }
+
+    struct Path {
+        unsigned changed_xmm=0;
+        unsigned pending=0,stable=0;
+        std::array<std::uint16_t,WinStackWidths{}.size()> source{};
+
+        void store(StackArguments &out,const FunctionOp &op,unsigned slot,unsigned width,
+                   unsigned changed,bool hidden) {
+            if (op.names || op.ins.operand_count_visible!=2) return out.record(slot,{});
+            const auto &src=op.ops[1];
+            if (src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) return out.record(slot,number(src.imm.value.u,width));
+            if (src.type!=ZYDIS_OPERAND_TYPE_REGISTER) return out.record(slot,{});
+            const auto reg=bit(src.reg.value);
+            if (reg && (src.size>=32 || low_register(src))) {
+                source[slot]=static_cast<std::uint16_t>(reg);
+                pending|=1u<<slot;
+                if (!hidden && !(reg&changed)) stable|=1u<<slot;
+                return;
+            }
+            const auto lane=xmm_id(src.reg.value);
+            // The compact lane names describe scalar floats. A MOVQ
+            // or a store of two packed floats does not establish one.
+            const auto m=op.ins.mnemonic;
+            const bool scalar=(width==32 && (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_VMOVSS)) ||
+                (width==64 && (m==ZYDIS_MNEMONIC_MOVSD || m==ZYDIS_MNEMONIC_VMOVSD));
+            if (!hidden && scalar && lane>=0 && !(changed_xmm&(1u<<lane)))
+                return out.record(slot,{Value::Vector,static_cast<unsigned>(lane)});
+            out.record(slot,{});
+        }
+        void commit(StackArguments &out,unsigned i,Value v={}) {
+            if (v.kind==Value::Missing && (stable&(1u<<i)))
+                v={Value::Register,static_cast<unsigned>(ZYDIS_REGISTER_RAX+std::countr_zero(source[i]))};
+            out.record(i,v);
+            pending&=~(1u<<i);
+        }
+        void finish(StackArguments &out) {
+            while (pending) commit(out,std::countr_zero(pending));
+        }
+        void written(StackArguments &out,const WinStackWidths &widths,const FunctionOp &op,unsigned j) {
+            const auto &dst=op.ops[j];
+            const auto lane=xmm_id(dst.reg.value);
+            if (lane>=0) changed_xmm|=1u<<lane;
+            if (!pending) return;
+            const auto reg=bit(dst.reg.value);
+            // A scratch register can hold a different value at the call.
+            // Inspect only its closest definition before the store.
+            for (auto mask=pending;reg && mask;mask&=mask-1) {
+                const unsigned i=std::countr_zero(mask);
+                if (source[i]!=reg) continue;
+                Value v{};
+                if (!j && !op.names && op.ins.operand_count_visible==2 &&
+                    !(dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                    (dst.size>=32 || (dst.size>=widths[i] && low_register(dst)))) {
+                    const auto &src=op.ops[1];
+                    if (zero(op)) v=number(0,widths[i]);
+                    else if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                        v=number(dst.size==32 ? U32(src.imm.value.u) : src.imm.value.u,widths[i]);
+                    else if (op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && dst.size==64 && widths[i]==64 &&
+                             op.ins.address_width==64 && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                             src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
+                             src.mem.disp.value>=0)
+                        v={Value::Address,static_cast<std::uint64_t>(src.mem.disp.value)};
+                }
+                commit(out,i,v);
+            }
+        }
+    };
+};
+
 // A symbol may encode a slot the callee never reads. Require fresh
 // preparation on every incoming path before using such a slot. This is
 // separate from the callee's direct evidence of a physical register read.
@@ -1689,14 +1777,15 @@ public:
     }
 
     bool other_preparation(Iter at,const CallInputs &inputs,std::span<const Reg> args,unsigned &budget,
-                           bool padded_extent=false,bool follow_branches=false);
+                           bool padded_extent=false,bool follow_branches=false,
+                           FunctionCode::KnownCall *site=nullptr);
 };
 
 // A fresh write to another ABI register or the first outgoing stack
 // slot can establish a layout conflict. Retain the physical sequence
 // when a stack store initializes a temporary passed through a register.
 bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::span<const Reg> args,unsigned &budget,
-                                        bool padded_extent,bool follow_branches) {
+                                        bool padded_extent,bool follow_branches,FunctionCode::KnownCall *site) {
     const bool sysv=image.sysv_abi();
     const auto al=sysv && !layout.encoded ? bit(ZYDIS_REGISTER_RAX) : 0u;
     unsigned extra=al,pointers=0;
@@ -1722,6 +1811,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     struct Preparation {
         unsigned used=0,covered=0,changed_pointers=0;
         unsigned stack_needed=0,vectors_needed=0;
+        StackArguments::Path sources;
         bool stack_read=false,stack_write=false,stack_address=false;
         bool spill_blocked=false,upper_written=false,hidden_writes=false;
         bool conflict() const { return stack_needed || vectors_needed || (stack_write && !stack_address); }
@@ -1729,6 +1819,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     unsigned stack_count=0;
     while (stack_count<layout.stack.size() && layout.stack[stack_count]) ++stack_count;
     const auto first=sysv ? 0 : 32+8*int(stack_count);
+    std::optional<StackArguments> facts;
+    if (site && stack_count && !site->incomplete) facts.emplace();
     std::optional<Reload> reload;
     std::optional<unsigned> carried;
     const bool spills=stack && layout.closed_stack && !layout.bounded_body && !layout.caller_trial &&
@@ -1751,13 +1843,17 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                     if (!visible_data(from->second.ins)) {
                         branch.changed_pointers=pointers;
                         branch.hidden_writes=true;
+                        if (facts) branch.sources.finish(*facts);
                     }
                     if (self(self,from,left,branch)) return true;
                     n+=e->count;
                 }
                 if (n!=current.incoming) return true;
             }
-            if (!fallthrough(pos)) return !current.incoming && flow.conflict();
+            if (!fallthrough(pos)) {
+                if (current.incoming) return false;
+                break;
+            }
             const auto &[ip,op]=*--pos;
             const auto kind=op.as_flow(ip,image.pe.subsystem).flow;
             if (kind==Flow::Call) break;
@@ -1765,6 +1861,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                 if (!visible_data(op.ins)) {
                     flow.changed_pointers=pointers;
                     flow.hidden_writes=true;
+                    if (facts) flow.sources.finish(*facts);
                 }
                 continue;
             }
@@ -1772,6 +1869,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             if (op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(op.ins.mnemonic)) {
                 if (flow.vectors_needed) return true;
                 flow.hidden_writes=true;
+                if (facts) flow.sources.finish(*facts);
             }
             if (stack && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && op.ins.operand_count_visible==2 &&
                 op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64 &&
@@ -1783,6 +1881,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                 flow.changed_pointers=pointers;
                 flow.spill_blocked=true;
                 flow.hidden_writes=true;
+                if (facts) flow.sources.finish(*facts);
                 if ((padded_extent && stack) || flow.stack_needed || flow.vectors_needed) {
                     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
                     const auto operands=data_operands(image,ip,op,scratch);
@@ -1802,6 +1901,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                     const auto position=lane(v.reg.value);
                     if (!zero(op) && (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) read|=position;
                     if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
+                        if (facts) flow.sources.written(*facts,layout.stack,op,n);
                         if (flow.vectors_needed) {
                             const auto id=xmm_id(v.reg.value);
                             if (id>=0 && id<4 && (flow.vectors_needed&(1u<<id))) {
@@ -1836,6 +1936,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                         flow.spill_blocked|=write;
                         continue;
                     }
+                    if (write && flow.stack_needed && (!v.size || op.ins.mnemonic==ZYDIS_MNEMONIC_BTS ||
+                        op.ins.mnemonic==ZYDIS_MNEMONIC_BTC || op.ins.mnemonic==ZYDIS_MNEMONIC_BTR)) return true;
                     const auto offset=v.mem.disp.value;
                     if (write && flow.stack_needed && offset<first && offset+v.size/8>32) {
                         // The closest reaching write must cover the complete
@@ -1846,6 +1948,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                             if (n || (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV &&
                                 (v.size!=layout.stack[slot] || !xmm_store_copy(op.ins,op.ops))) ||
                                 v.actions!=ZYDIS_OPERAND_ACTION_WRITE || v.size<layout.stack[slot]) return true;
+                            if (facts) flow.sources.store(*facts,op,slot,layout.stack[slot],
+                                                          flow.changed_pointers,flow.hidden_writes);
                             flow.stack_needed&=~(1u<<slot);
                         }
                     }
@@ -1905,12 +2009,16 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                 break;
             }
         }
+        if (facts) flow.sources.finish(*facts);
         return flow.conflict();
     };
     Preparation initial;
     initial.stack_needed=(1u<<stack_count)-1;
     initial.vectors_needed=layout.vectors;
-    return scan(scan,at,stack_count || layout.vectors ? 16 : 10,initial);
+    if (scan(scan,at,stack_count || layout.vectors ? 16 : 10,initial)) return true;
+    if (facts && std::ranges::any_of(facts->values,[](const auto &v) {return v.kind!=StackArguments::Value::Missing;}))
+        site->stack_values=std::make_shared<StackArguments::Values>(facts->values);
+    return false;
 }
 
 // The bounded target proof cannot see every callee stack access. Require
@@ -2151,7 +2259,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         if ((!site.incomplete || partial_stack) && !fresh && (!input.encoded || input.corroborate)) {
             const bool follow_branches=image.sysv_abi() ?
                 code.partial.empty() && input.encoded && input.count<args.size() : !code.windowed && !code.fragment;
-            if (definitions.other_preparation(call,input,args,other_budget,tail,follow_branches))
+            if (definitions.other_preparation(call,input,args,other_budget,tail,follow_branches,&site))
                 site.incomplete=true;
             else site.stack=input.stack;
         }
@@ -2834,6 +2942,27 @@ const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &pro
     return &copy;
 }
 
+static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned slot) {
+    using Value=FunctionCode::KnownCall::StackValue;
+    const auto bits=site.stack[slot];
+    if (site.stack_values && !site.incomplete) {
+        const auto [kind,value]=(*site.stack_values)[slot];
+        switch (kind) {
+        case Value::Number: {
+            const auto mask=bits<64 ? (std::uint64_t{1}<<bits)-1 : UINT64_MAX;
+            const auto literal=value<1000 ? std::to_string(value) :
+                mask-value<999 ? "-"+std::to_string(mask-value+1) : "0x"+hex_rva(value);
+            return "u"+std::to_string(bits)+"("+literal+")";
+        }
+        case Value::Register: return ZydisRegisterGetString(physical_register(static_cast<Reg>(value),bits));
+        case Value::Vector: return xmm_part({static_cast<unsigned>(value),bits==32 ? 1u : 3u});
+        case Value::Address: return "rsp+"+std::to_string(value);
+        default: break;
+        }
+    }
+    return "mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*slot)+"]";
+}
+
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression,
                              std::span<const std::string> inputs,bool show_inferred_inputs) {
@@ -2995,7 +3124,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         for (unsigned i=0;i<observed->stack.size() && observed->stack[i];++i) {
             if (!joined.empty()) joined+=",";
             if (!i && !values[4].empty()) joined+=values[4];
-            else joined+="mem"+std::to_string(observed->stack[i])+"[rsp+"+std::to_string(32+8*i)+"]";
+            else joined+=stack_argument(*observed,i);
         }
     }
     std::string text;

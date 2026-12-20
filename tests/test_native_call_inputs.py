@@ -46,7 +46,7 @@ def pe_call(exe, path, bodies, setup="", names=(), slots=(0x1000, 0x1020),
             first = 0x200 + dest - 0x1000 - len(alignment)
             data[first:first + len(alignment)] = alignment
     path.write_bytes(data)
-    commands = [f"explain {entry:x}", f"function-asm {entry:x}", f"explain {entry:x}"]
+    commands = [f"explain {entry:x}", f"function-asm {entry:x} 48", f"explain {entry:x}"]
     first, asm, repeat = run(exe, path, commands)
     assert first == repeat
     assert any(line["rva"] == entry + len(allocate) for line in asm["lines"])
@@ -402,12 +402,22 @@ def check_stack_arguments(exe, path):
     assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in simple and simple.count("rsp+32")==1, simple
     for load, stores, text in (
         ("48 8b442428", "48 895c2420 ", "mem64[rsp+32]=rbx"),
-        ("0fb6442428", "88442420 ", "mem8[rsp+32]"),
-        ("0fb7442428", "6689442420 ", "mem16[rsp+32]"),
-        ("8b442428 03442430", fifth + sixth, "mem32[rsp+32],mem32[rsp+40]"),
+        ("0fb6442428", "88442420 ", ",al)"),
+        ("0fb7442428", "6689442420 ", ",ax)"),
+        ("8b442428 03442430", fifth + sixth, ",u32(7),u32(9))"),
         ("8b442428 03442430 03442438 03442440",
-         fifth + sixth + "c7442430 05000000 c7442438 01000000 ", "mem32[rsp+48],mem32[rsp+56]"),
-        ("8b442428", "85d2 740a " + fifth + "eb08 " + fifth, "mem32[rsp+32]"),
+         fifth + sixth + "c7442430 05000000 c7442438 01000000 ", ",u32(7),u32(9),u32(5),u32(1))"),
+        ("8b442428", "85d2 740a " + fifth + "eb08 " + fifth, ",u32(7))"),
+        ("8b442428", "85d2 740a " + fifth + "eb08 c7442420 01000000 ", ",mem32[rsp+32])"),
+        ("8b442428", "85d2 7407 b807000000 eb05 b807000000 89442420 31c0 ", ",u32(7))"),
+        ("8b442428", "85d2 7407 b807000000 eb05 b809000000 89442420 31c0 ", ",mem32[rsp+32])"),
+        ("8b442428", "85d2 7406 89442420 eb04 89442420 908bdb ", ",eax)"),
+        ("8b442428", "85d2 7408 89442420 b400 eb04 89442420 90 ", ",mem32[rsp+32])"),
+        ("8b442428", "f30f11442420 c5f877 ", ",xmm0.f32)"),
+        ("8b442428", "f30f11442420 c5fc77 ", ",mem32[rsp+32])"),
+        ("8b442428", "f30f11442420 0fae0b ", ",mem32[rsp+32])"),
+        ("8b442428", "660f7e442420 ", ",mem32[rsp+32])"),
+        ("488b442428", "0f13442420 ", ",mem64[rsp+32])"),
     ):
         result = inspect(load, stores)
         assert "sub_1000(" in result and text in result.split("sub_1000(")[1], result
@@ -444,7 +454,23 @@ def check_stack_arguments(exe, path):
                    escaped("4c894c2420", "4d85c9 488901", "488b442448")):
         assert "sub_1000(" not in result, result
 
+    # The value at a store can differ from the current register. Keep
+    # the original writes even when their values fit in the argument list.
+    for stores, suffix in (
+        ("4889442420 48895c2428", ",rax,rbx)"),
+        ("4889442420 b4ff 48895c2428", ",mem64[rsp+32],rbx)"),
+        ("4889442420 480f45c3 48895c2428", ",mem64[rsp+32],rbx)"),
+        ("488d442438 4889442420 488d442440 4889442428 31c0", ",rsp+56,rsp+64)"),
+        ("48c7442420 ffffffff 48c7442428 08000000", ",u64(-1),u64(8))"),
+        ("48895c2428 4889442420 7402 31c0", ",mem64[rsp+32],rbx)"),
+    ):
+        result = inspect("488b442428 4803442430", stores + " ")
+        assert "sub_1000(" in result and suffix in result.split("sub_1000(")[1], result
+        assert "rsp+32" in result and "rsp+40" in result, result
+
+    # A bit-string operation can write outside its explicit operand.
     for stores in ("", sixth, fifth + sixth, "6689442420 ", "85d2 7408 " + fifth,
+                   "89442420 0fbb442408 ", "89442420 0fab442408 ", "89442420 0fb3442408 ",
                    fifth + "c6442421 00 ", fifth + "488903 ", fifth + "ffd0 ",
                    fifth + "4883ec10 4883c410 "):
         result = inspect(stores=stores)
@@ -484,7 +510,8 @@ def check_wide_stack(exe, path):
     for widths, vectors, args in ((mixed, False, "rcx,xmm1.f32,3,xmm3.f64"),
                                   ([64] * 8, True, "xmm0.f64,xmm1.f64,xmm2.f64,xmm3.f64")):
         result = pair(widths, vectors=vectors)
-        suffix = "".join(f",mem{w}[rsp+{32+8*i}]" for i, w in enumerate(widths))
+        registers = {8: "bl", 16: "bx", 32: "ebx", 64: "rbx"}
+        suffix = "".join("," + registers[w] for w in widths)
         assert f"sub_1000({args}{suffix})" in result, result
     for result in (pair(mixed, 4), pair(mixed, 7), pair(mixed + [32])):
         assert "sub_1000(" not in result, result
@@ -1305,7 +1332,7 @@ def check_mixed_scalars(exe, path):
     prep = "f30f11442420 4889d9 ba03000000 41b802000000 41b901000000"
     for name in ("_Z5blendPijjjf", "?blend@@YAIPEAHIIIM@Z"):
         result = view(stack, prep, name)
-        assert "blend(rbx,edx=3,2,1,mem32[rsp+32])" in result, result
+        assert "blend(rbx,edx=3,2,1,xmm0.f32)" in result, result
     for name in ("_Z5blendPijjjd", "_Z5blendPijjjjj"):
         result = view(stack, prep, name)
         assert "blend(" not in result, result

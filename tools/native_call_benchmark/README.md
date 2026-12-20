@@ -69,7 +69,11 @@ The script selects strict integer calls by DWARF site and a target unique in the
 
 Use `--rank 2 --slot 2` to ask about RDX at the second xref. Rank and slot are independent. Each run pays for its full xref request. If the requested row is missing, the benchmark records that outcome without choosing another site. The first four Win64 integer positions use RCX, RDX, R8 and R9.
 
-The query never uses the compiler's call-site address to select or retry a result. `verified` checks the E8 destination from the binary and a CALL at that PC in the assembly reply. `source_nonempty` counts origin replies with at least one line. It does not prove the final value. Only selected hits with independent strict site records are scored for arity, slot order and known constants. A repeated target on a page is ambiguous. This measures a reader's ability to attribute one answer from that reply, separately from the full-function benchmark.
+可选 `--group stack` 只按超过四个标量参数的目标取样，仍对第一条引用执行同样的请求。结果中 `stack` 只统计有这类编译器记录的选中点，`stack_slot` 还要求所查位置为整数。参数数目按源声明比较，栈槽的实际内容需另查写入指令。
+
+Use `--group stack` to sample targets with more than four scalar parameters. The query sequence stays fixed. The `stack` summary scores selected hits with matching compiler records. The `stack_slot` subset requires an integer parameter at the requested position. Arity follows the source declaration. Validate actual stack values separately against the stores.
+
+The query never uses the compiler's call-site address to select or retry a result. `verified` checks the E8 destination from the binary and a CALL at that PC in the assembly reply. `source_nonempty` counts origin replies with at least one line. It does not prove the final value. Arity, slot order and known register constants are scored only for selected hits with independent compiler records in the requested group. A repeated target on a page is ambiguous. This measures a reader's ability to attribute one answer from that reply, separately from the full-function benchmark.
 
 `strict_slot` further requires the requested integer position to exist. `origin_constants` separately compares a single literal move or self-zeroing instruction on a known predecessor path to a compiler-recorded constant at that position. Compare at parameter width, applying zero extension on 32-bit writes. Exclude unknown constants and report partial paths, multiple source rows and unsupported expressions as unresolved.
 
