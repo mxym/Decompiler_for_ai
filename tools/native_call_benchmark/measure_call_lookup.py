@@ -14,6 +14,7 @@ from time import perf_counter_ns
 from export_dfa_calls import CallAnchors, body, named_export_forms
 from frame_arguments import FrameEvidence, frame_slots, score_frame, snapshots
 from ground_truth import call_target
+from operand_values import extra_values, slot_type, stack_origin, visible_operands
 from score import arguments, call_status, constant_results, visible_forms
 
 
@@ -102,8 +103,8 @@ def session(executable, binary, encoder):
             raise RuntimeError(f"Session failed on {binary}")
 
 
-def read_origin(ask, row, pc, slot):
-    source = ask(f"origin rva:{pc:x},{SLOTS[slot][0]}")
+def read_operand(ask, row, pc, operand):
+    source = ask(f"origin rva:{pc:x},{operand}")
     scope = source.get("scope")
     lines = list(source.get("lines", []))
     while source.get("limited") and len(row["ns"]) < 258:
@@ -112,6 +113,47 @@ def read_origin(ask, row, pc, slot):
     row["source_rows"] = row.get("source_rows", 0) + len(lines)
     row["truncated"] = row.get("truncated", False) or bool(source.get("limited"))
     return scope, lines
+
+
+def read_origin(ask, row, pc, slot):
+    return read_operand(ask, row, pc, SLOTS[slot][0])
+
+
+def stack_query(ask, row, answer, names, width):
+    """Only the requested position, width and public response may guide the follow-up."""
+    i = row["slot"] - 1
+    row["bits"] = width
+    hits = matches(answer, row["target"], names)
+    lines = body(answer)
+    if len(hits) == len(lines) == 1:
+        shown = visible_operands(hits[0][1], lines[0]).get(i)
+        if shown:
+            source, bits, value = shown
+            if bits == width or (bits > width and source == "physical"):
+                return source, value % (1 << width), True
+    operand = f"mem{width}[rsp+{8*i}]"
+    scope, lines = read_operand(ask, row, row["pc"], operand)
+    reply = dict(scope=scope or "", lines=lines, limited=row["truncated"])
+    return "origin", *stack_origin(reply, operand, width)
+
+
+def score_stack(row, site, result):
+    i = row["slot"] - 1
+    row["has_slot"] = i < len(site["params"]) and slot_type(site, i)[1] * 8 == row["bits"]
+    if not row["has_slot"]:
+        return
+    source, value, definite = result
+    expected = extra_values(site).get(i)
+    row["stack_source"] = source
+    if expected is None:
+        status = "no_reference"
+    elif value is None or (source == "expression" and row["status"] != "correct"):
+        status = "unresolved"
+    elif value != expected:
+        status = "wrong"
+    else:
+        status = "correct" if definite else "path"
+    row["stack_value"] = status
 
 
 def frame_queries(ask, row, pc, text, names):
@@ -123,8 +165,13 @@ def frame_queries(ask, row, pc, text, names):
     return shown, sources
 
 
-def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="strict"):
+def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="strict", bits=None):
     data = json.loads(truth.read_bytes())
+    stacked = route != "frame" and slot > len(SLOTS)
+    if stacked and (group != "stack" or bits not in (8, 16, 32, 64)):
+        raise ValueError("Stack positions require --group stack and an explicit --bits width")
+    if stacked and any("stack_at_rsp" not in s or "stack_types" not in s for s in data["sites"].values()):
+        raise ValueError(f"Regenerate {truth} with stack locations")
     if sha256(binary.read_bytes()).hexdigest() != data["binary_sha256"]:
         raise ValueError(f"Wrong binary for {truth}")
     anchors = CallAnchors(binary, unique_names=True)
@@ -150,6 +197,8 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="st
             text = ask(f"explain @{rank}" if route == "page" else f"explain call:@{rank} 1")
             if frames:
                 shown, trails = frame_queries(ask, row, pc, text, anchors.export_names)
+            elif stacked:
+                stack = stack_query(ask, row, text, anchors.export_names, bits)
             else:
                 scope, sources = read_origin(ask, row, pc, slot - 1)
             assembly = ask(f"asm rva:{pc:x} 1")
@@ -177,6 +226,9 @@ def measure(executable, binary, truth, encoder, route, rank=1, slot=1, group="st
                 if frames:
                     reference = frames.for_call(site["caller"], pc)
                     row["frames"] = score_frame(reference, shown, trails)
+                    continue
+                if stacked:
+                    score_stack(row, site, stack)
                     continue
                 row["has_slot"] = (slot <= len(site["expected_registers"]) and slot <= len(site["params"])
                                    and site["params"][slot - 1][0] == "integer")
@@ -206,18 +258,24 @@ def main():
     cli.add_argument("--route", choices=("page", "row", "frame"), default="row")
     cli.add_argument("--group", choices=("strict", "stack"), default="strict")
     cli.add_argument("--rank", type=int, default=1, help="One-based index in the xref reply")
-    cli.add_argument("--slot", type=int, choices=range(1, 5), default=1, help="Win64 integer register position")
+    cli.add_argument("--slot", type=int, choices=range(1, 13), default=1, help="Win64 argument position")
+    cli.add_argument("--bits", type=int, choices=(8, 16, 32, 64), help="Physical width for positions 5 to 12")
     cli.add_argument("--pair", nargs=2, action="append", type=Path, required=True, metavar=("DLL", "TRUTH"))
     cli.add_argument("--out", type=Path, help="Write per-target metrics as JSONL")
     args = cli.parse_args()
     if args.rank < 1:
         cli.error("--rank must be positive")
+    if args.slot > 4 and args.route != "frame":
+        if args.group != "stack" or not args.bits:
+            cli.error("Positions 5 to 12 require --group stack and --bits")
+    elif args.bits:
+        cli.error("--bits applies only to stack positions on the row and page routes")
     import tiktoken
     encoder = tiktoken.get_encoding("o200k_base")
     rows = []
     for binary, truth in args.pair:
         rows.extend(measure(args.executable.resolve(), binary, truth, encoder, args.route, args.rank, args.slot,
-                            args.group))
+                            args.group, args.bits))
     if not rows:
         raise ValueError(f"No targets in group {args.group}")
     if args.out:
@@ -230,6 +288,10 @@ def main():
         result["frames"] = Counter(v for r in rows for v in r.get("frames", {}).values())
     else:
         result[args.group + "_slot"] = summary([r for r in rows if r.get("has_slot")])
+        if args.bits:
+            result["bits"] = args.bits
+            result["stack_values"] = Counter(r["stack_source"] + "_" + r["stack_value"]
+                                             for r in rows if "stack_value" in r)
     print(json.dumps(result))
 
 

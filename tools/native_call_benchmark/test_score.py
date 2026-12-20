@@ -8,9 +8,9 @@ from elftools.dwarf.structs import DWARFStructs
 from export_dfa_calls import CallAnchors, get_function, named_export_forms, same_row, unique_export_targets
 from frame_arguments import frame_setters, score_frame
 from ground_truth import DWARFExprParser, operand_evidence, stack_types
-from measure_call_lookup import frame_queries, in_group, origin_literal
-from measure_call_values import (explicit_bits, extra_direct, extra_values, measure_extra,
-                                 stack_origin, target_scores, values, vector_origin)
+from measure_call_lookup import frame_queries, in_group, origin_literal, score_stack, stack_query
+from measure_call_values import extra_direct, measure_extra, target_scores, values, vector_origin
+from operand_values import explicit_bits, extra_values, stack_origin
 
 from score import arguments, call_status, display_integer, display_key, index_record, score, visible_forms
 
@@ -96,6 +96,41 @@ class VisibleCallTests(unittest.TestCase):
         self.assertEqual(metrics["xmm"]["direct"], 0.5)
         self.assertEqual(metrics["xmm"]["correct"], 1)
         self.assertEqual(metrics["stack_float"]["correct"], 0.5)
+
+    def test_selected_stack_position(self):
+        def answer(line):
+            return {"lines": [{"text": line}]}
+
+        site = dict(stratum="stack", params=[["integer", 4]] * 5 + [["integer", 8]],
+                    registers={}, stack_at_rsp={"32": {"constant": 7}, "40": {"constant": -1}})
+        row = dict(pc=0x2100, target=0x92, slot=5, status="correct", ns=[])
+        result = stack_query(self.fail, row, answer("sub_92(a,b,c,d,u32(7))"), {}, 32)
+        self.assertEqual(result, ("expression", 7, True))
+        score_stack(row, site, result)
+        self.assertEqual(row["stack_value"], "correct")
+        row["status"] = "under_arity"
+        score_stack(row, site, result)
+        self.assertEqual(row["stack_value"], "unresolved")
+        result = stack_query(self.fail, row, answer("call +0x92 [mem64[rsp+32]=0x100000009]"), {}, 32)
+        self.assertEqual(result, ("physical", 9, True))
+        score_stack(row, site, result)
+        self.assertEqual(row["stack_value"], "wrong")
+
+        def ask(command):
+            self.assertEqual(command, "origin rva:2100,mem64[rsp+40]")
+            return dict(answer("u64(-1)"), scope="mem64[rsp+40]; known predecessor path; branch")
+
+        row["slot"] = 6
+        for line in ("sub_92(a,b,c,d,u64(7),u32(8))", "call +0x92 [mem64[rsp+32]=9]",
+                     "call +0x92 [mem64[rsp+40]=1,mem64[rsp+40]=2]", "call +0x91 [mem64[rsp+40]=1]"):
+            result = stack_query(ask, row, answer(line), {}, 64)
+            self.assertEqual(result, ("origin", (1 << 64) - 1, False))
+            score_stack(row, site, result)
+            self.assertEqual(row["stack_value"], "path")
+        score_stack(row, dict(site, stack_at_rsp={}), result)
+        self.assertEqual(row["stack_value"], "no_reference")
+        score_stack(row, dict(site, stack_types={"40": ["integer", 4]}), result)
+        self.assertFalse(row["has_slot"])
 
     def test_concrete_stack_width_and_origin(self):
         def formal(location):

@@ -77,6 +77,10 @@ In `--route frame`, follow visible full-register copies only when the row omits 
 
 Use `--group stack` to sample targets with more than four scalar parameters. The query sequence stays fixed. The `stack` summary scores selected hits with matching compiler records. The `stack_slot` subset requires an integer parameter at the requested position. Arity follows the source declaration. Validate actual stack values separately against the stores.
 
+用 `--route row --group stack --slot 5 --bits 32 --rank 2` 可以查第二条引用的第五个参数。位置 5 到 12 对应调用时 RSP+32 到 RSP+88，宽度事先指定为 8、16、32 或 64 位。唯一调用行已给出该位置、宽度和常量时省去追问，否则查对应的 `origin` 并读完续页。所有请求完成后才按编译记录评分。此时 `stack_slot` 包含宽度吻合的标量，`stack_values` 区分表达式、物理赋值和追问结果。缺少独立常量的记录与只证实一条路径的回答均不计作确定匹配。需要含 `stack_at_rsp` 和 `stack_types` 的真值文件。
+
+For positions 5 to 12, set `--group stack` and choose `--bits` before discovery. For example, `--slot 6 --bits 64` asks for the bits at RSP+40. A single unambiguous value avoids the follow-up. The benchmark still checks the physical CALL. The `stack_slot` subset now includes matching-width scalars. `stack_values` reports expression, physical store and origin outcomes separately. Neither `path` nor `no_reference` counts as a definitive match.
+
 ### 已知常量的实际查询成本
 
 `python tools/native_call_benchmark/measure_call_values.py DFA --pair DLL TRUTH --out values.jsonl`
