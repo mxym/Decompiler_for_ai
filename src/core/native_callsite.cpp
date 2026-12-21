@@ -2512,9 +2512,10 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     // call's allowance or extend a pending argument across a loop.
     unsigned extra_paths=follow_branches && (stack_count || layout.vectors) ? branch_preparation_budget*2 : 0;
     const auto scan=[&](auto &self,Iter pos,unsigned left,Preparation flow) -> bool {
-        // Once the usual lookback ends, follow only still-unproved
-        // positions. The per-branch and per-function work bounds remain.
-        while ((left || flow.stack_needed || flow.vectors_needed) && pos!=code.ops.begin()) {
+        // A partial or conditional GPR write still needs an earlier full
+        // definition on each path, just like an outstanding scalar or slot.
+        // Keep the same per-branch and per-function work bounds.
+        while ((left || flow.stack_needed || flow.vectors_needed || flow.partial_gpr) && pos!=code.ops.begin()) {
             if (work) {
                 if (!budget) return true;
                 --work;

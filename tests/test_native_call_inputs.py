@@ -4044,6 +4044,33 @@ def check_stack_replay(exe, path):
     assert "sub_1000(" not in view(padding=3900, branch=True)
 
 
+def check_pending_register(exe, path):
+    # One argument is assigned in pieces. The full write can precede
+    # the normal lookback even though the last write is close to CALL.
+    # The indirect exit requires independent support from a second caller.
+    leaf = bytes.fromhex("8b 44 24 28 03 01 03 c2 44 01 c0 44 01 c8 85 d2 74 06 ff 25 00 01 00 00 c3")
+    rest = "48 89 d9 41 b8 03000000 41 b9 02000000 c7442420 07000000"
+
+    prefix = bytes.fromhex("48 83 ec 38 ba 04000000 " + rest)
+    peer = prefix + direct(0xe8, 0x1020 + len(prefix), 0x1000) + bytes.fromhex("48 83 c4 38 c3")
+    entry = 0x1020 + (len(peer) + 15) // 16 * 16
+
+    def inspect(early, late):
+        code = early + "90 " * 14 + "85 c0 " + late + rest
+        return pe_call(exe, path, [leaf, peer], code, slots=(0x1000, entry), frame=0x38)
+
+    # Both arms commit a full EDX. A missing setter, a write of only
+    # DL, a preceding call or a still unproved loop must remain open.
+    for late in ("0f 45 d0 ", "b2 03 "):
+        for early in ("89 f2 ", "85 ff 74 04 89 f2 eb 02 89 da "):
+            row = inspect(early, late)
+            assert "sub_1000(" in row and "rsp+32" in row, row
+        for early in ("", "85 ff 74 02 89 f2 ", "85 ff 74 04 89 f2 eb 02 b2 04 ",
+                      "89 f2 ff d3 ", "85 ff 74 fc "):
+            row = inspect(early, late)
+            assert "sub_1000(" not in row, row
+
+
 def check_stack_joins(exe, path):
     setup = "c7442420 07000000 4889d9 ba 04000000 41b8 03000000 41b9 02000000"
 
@@ -5162,6 +5189,7 @@ if __name__ == "__main__":
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_stack_replay(exe, root / "stack-replay.dll")
+        check_pending_register(exe, root / "pending-register.dll")
         check_stack_joins(exe, root / "stack-joins.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
         check_packed_preparation(exe, root / "scalar-producers.dll")
