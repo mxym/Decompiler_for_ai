@@ -1356,11 +1356,12 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     // signed-offset table base in a register set before the branch.
     const bool split_byte=relative32 && same_base && !remap && guard<0 && copied_byte &&
         base_write<0 && w.front().ip>start;
-    // In a size-optimized loop a taken JBE can enter a detached JA
-    // without a local CMP. Derive both the index and table base at the
-    // load from actual predecessors. The JA alone proves no default.
+    // A detached JA or a bit test followed by JAE can fall straight
+    // through to the indexed load. With or without a scheduled instruction,
+    // derive the range and base from actual predecessors at the load.
+    // The branch alone proves neither the range nor a default.
     const bool split_guard=relative32 && guard==0 && w.front().ip>start && !remap && same_base &&
-        upper_guard(w.front().m) && index.definition<0 && index.mask && load>1 &&
+        upper_guard(w.front().m) && index.definition<0 && index.mask && load>=1 &&
         (base_write<0 || table_address(w[base_write]));
     // A state variable may live in a frame slot instead of a register.
     // The load's operand width alone cannot establish a smaller table.

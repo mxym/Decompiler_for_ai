@@ -536,6 +536,44 @@ def separated_cases(exe, root):
             assert text.index(product) < text.index("xmm6") < text.index("switch ("), view
 
 
+def filtered_index(exe, root):
+    # A flag-only test precedes a branch immediately followed by MOVSXD.
+    # The earlier CMP must bound the full index on every incoming path.
+    def check(at=0, patch="", valid=True):
+        data = fixture()
+        emit(data, 0, "48 8d 3d f9 0f 00 00 e8 94000000 48 83 f8 01 77 3e 48 0f a3 c3 73 38 "
+             "48 63 04 87 48 01 f8 ff e0")
+        emit(data, 0x30, "31 c0 c3")
+        emit(data, 0x40, "e8 6b000000 c3")
+        emit(data, 0x50, "b8 02000000 c3")
+        emit(data, 0xa0, "48 8b 01 c3")
+        emit(data, 0xb0, "8b c1 c3")
+        struct.pack_into("<ii", data, 0x400, 0x1030 - 0x2000, 0x1040 - 0x2000)
+        emit(data, at, patch)
+        path = root / ("filter-" + patch.replace(" ", "") + ".exe")
+        path.write_bytes(data)
+        output = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+            input=b"explain 101f[*] 8\nxref call:10b0\nexplain call:1040 1\nfunction-asm entry 128\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        table, refs, call, listing = map(json.loads, output.splitlines())
+        assert table.get("scope", "").startswith("switch;") == valid, table
+        assert ("partial:" not in listing["scope"]) == valid, listing
+        if valid:
+            assert [r["rva"] for r in table["lines"]] == [0x1030, 0x1040], table
+            assert [r["rva"] for r in refs.get("lines", [])] == [0x1040], refs
+            assert "error" not in call, call
+            assert any(r["rva"] == 0x1040 for r in listing["lines"]), listing
+
+    check()
+    check(0x30, "48 8b 02 48 83 f8 01 76 d9 c3")
+    # No comparison, missing branch, comparison of EAX only, then back
+    # edges with an out-of-range index, a new base or an unchecked load.
+    for at, patch in ((12, "90 90 90 90"), (0x10, "90 90"), (12, "90 83 f8 01"),
+                      (0x30, "b8 02000000 eb db"), (0x30, "31 ff eb de"),
+                      (0x30, "48 8b 02 eb dd")):
+        check(at, patch, False)
+
+
 def guarded_tables(exe, root):
     path = root / "guarded.exe"
 
@@ -781,6 +819,7 @@ def run(exe, root):
     separated_cases(exe, root)
     restored_tables(exe, root)
     guard_tables(exe, root)
+    filtered_index(exe, root)
     guarded_tables(exe, root)
     sibling_tables(exe, root)
     selector_calls(exe, root)
