@@ -4603,7 +4603,13 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
                 if (probe.scalar_reads[i] && (!(trial.vectors&(1u<<i)) || trial.bits[i]!=probe.scalar_reads[i]))
                     compatible=false;
             }
-            if (compatible) result.inputs.trial=trial;
+            if (compatible) {
+                result.inputs.trial=trial;
+                // The refined walk can reach a later stack read after
+                // the original ran out of helper work. Keep its exact
+                // byte mask with the trial for the next consistency check.
+                result.stack_bytes|=more.stack_bytes;
+            }
         }
         if (stack_replay) {
             // scalar_layout already requires a contiguous positional
@@ -4864,8 +4870,16 @@ CallInputs call_inputs(const Image &image,U32 target) {
         for (unsigned i=0;i<result.stack.size();++i)
             if (result.stack[i] && result.stack[i]!=more.stack[i]) fits=false;
         if (fits) result=more;
-        else if (retry.cycles || more.trial!=result.trial || (initial.stack_bytes&~candidate.stack_bytes))
-            result.trial={};
+        else if (retry.cycles || (initial.stack_bytes&~candidate.stack_bytes)) result.trial={};
+        else if (more.trial!=result.trial) {
+            // A shared helper may consume an argument only on one
+            // pass. Keep identical physical layouts only, with the
+            // stricter combined demand for fresh caller assignments.
+            auto trial=more.trial;
+            trial.required=result.trial.required;
+            if (!trial.stack[0] || trial!=result.trial) result.trial={};
+            else result.trial.required|=more.trial.required;
+        }
     }
     if (budget.constant_test) result=check_constant_paths(image,target,budget,initial,result);
     if (budget.stack_tail && !budget.cycles && !result.resolved && !result.encoded &&

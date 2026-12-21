@@ -1459,6 +1459,61 @@ def check_shared_suffix(exe, path):
         assert not any("sub_1020(" in line for line in lines), (stores, lines)
 
 
+def check_repeated_stack_setup(exe, path):
+    # The ordinary and deduplicated walks see the same slots. The
+    # ordinary walk spends its helper allowance before the last call
+    # and needs a fresh R9D. Keep that requirement on the merged trial.
+    def view(last, *, late=False, read="58", store=True, peer=True):
+        opaque = bytes.fromhex("4883ec28 ffd0 4883c428 c3")
+        helpers = [bytes.fromhex("4883ec28 85c9 ffd3 4883c428 c3")]
+        if late:
+            # After coalescing the repeated helper, four distinct
+            # callees use the remaining instruction allowance before
+            # the second stack read. The refined walk reaches it.
+            helpers = [b"\x90"*400 + b"\xc3"] * 4
+        offsets = program([opaque, *helpers, b"\xc3"])[1]
+        base = offsets[-1]
+        save = "4585c9 8b442450" if late else "4489cb"
+        body = bytearray.fromhex("53 4883ec20 " + save + " 4885c9 4885d2 4d85c0 31c9 31d2 4531c0 4531c9")
+        for _ in range(8):
+            body += direct(0xe8, base+len(body), offsets[0])
+        if not late:
+            body += bytes.fromhex("89d9")
+        for target in offsets[1:-1]:
+            body += direct(0xe8, base+len(body), target)
+        body += bytes.fromhex("8b4424" + (read if late else "50") + " 4883c420 5b ff2500010000")
+
+        def sender(pc, arg4, sixth):
+            setup = "4883ec38 c7442420 07000000 "
+            if late and sixth:
+                setup += "c7442428 09000000 "
+            before = bytes.fromhex(setup + "4889d9 4889f2 4989f8 " + arg4)
+            return before + direct(0xe8, pc+len(before), base) + bytes.fromhex("4883c438 c3")
+
+        entry = base + (len(body)+15)//16*16
+        first = sender(entry, last, store)
+        other = entry + (len(first)+15)//16*16
+        second = sender(other, "41b902000000", True) if peer else b"\xc3"
+        data, starts = program([opaque, *helpers, body, first, second])
+        assert starts[-3:] == [base, entry, other]
+        struct.pack_into("<I", data, 0x98+16, entry)
+        path.write_bytes(data)
+        a, _, b = run(exe, path, ["explain entry", f"explain {other:x}", "explain entry"],
+                      mode="--session-compact")
+        assert text(a) == text(b), (a, b)
+        return f"sub_{base:x}(" in text(a)
+
+    full = "41b902000000"
+    assert view(full)
+    for bad in ("", "41b1ff", full+" 41b101", full+" c7442428 01000000"):
+        assert not view(bad), bad
+    assert not view(full, peer=False)
+    assert view(full, late=True)
+    assert not view(full, late=True, read="60")
+    assert not view(full, late=True, store=False)
+    assert not view(full, late=True, peer=False)
+
+
 def check_late_helpers(exe, path):
     def wrap(last, repeated=False, gap=""):
         # Only the last target can consume the saved second argument.
@@ -1982,9 +2037,18 @@ def check_msvc_stack_peer(exe, path):
         return prefix + direct(0xe8, at+len(prefix), 0x1080) + end
 
     caller = sender(0x10a0, prep)
-    for valid, cleanup, group in [(True, 0x1050, prep), (False, 0x1010, prep),
-                                  (False, 0x1051, prep), (False, 0, prep), (False, 0x1050, prep[8:])]:
+
+    def check(valid, cleanup, group=prep, thunk=None):
         data = cpp_invoice(3)
+        if thunk:
+            data[0x2f0:0x2f0+len(thunk)] = thunk
+            # Give the import thunk a separate destructor import.
+            struct.pack_into("<I", data, 0x500, 0x21c0)
+            struct.pack_into("<I", data, 0x50c, 0x218c)
+            struct.pack_into("<18s", data, 0x58c, b"VCRUNTIME140.dll")
+            for off in (0x5c0, 0x540):
+                struct.pack_into("<3Q", data, off, 0x2170, 0x21a0, 0)
+            struct.pack_into("<H14s", data, 0x5a0, 0, b"DisposeObject")
         peer = sender(0x1000, group)
         data[0x200:0x241] = peer.ljust(65, b"\xcc")
         data[0x280:0x280+len(leaf)] = leaf
@@ -2003,6 +2067,22 @@ def check_msvc_stack_peer(exe, path):
         commands = ["explain entry", "explain 1000", "explain entry"]
         first, peer, again = run(exe, path, commands, mode="--session-compact")
         assert text(first) == text(again) and ("sub_1080(" in text(first)) == valid, (cleanup, first, peer)
+
+    check(True, 0x1050)
+    check(False, 0x1010)
+    check(False, 0x1051)
+    check(False, 0)
+    check(False, 0x1050, prep[8:])
+
+    # A linker stub can be outside .pdata. Require an exact runtime
+    # entry or immutable imported jump. Never follow an arbitrary cell.
+    check(True, 0x10f0, thunk=direct(0xe9, 0x10f0, 0x1050))
+    for dest in (0x1000, 0x1010, 0x1051, 0x10e0, 0x10f0):
+        check(False, 0x10f0, thunk=direct(0xe9, 0x10f0, dest))
+    check(False, 0x10f0, thunk=direct(0xe8, 0x10f0, 0x1050))
+    for slot in (0x2148, 0x2149, 0x2150, 0x2138):
+        jump = b"\xff\x25" + struct.pack("<i", slot-0x10f6)
+        check(slot == 0x2148, 0x10f0, thunk=jump)
 
 
 def check_peer_entries(exe, path):
@@ -5025,6 +5105,7 @@ if __name__ == "__main__":
         check_biased_frame(exe, root / "biased-frame.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_late_helpers(exe, root / "late-helpers.dll")
+        check_repeated_stack_setup(exe, root / "repeated-stack-setup.dll")
         check_late_calls(exe, root / "late-calls.dll")
         check_explained_assembly(exe, root / "explained-assembly.dll")
         check_local_buffers(exe, root / "buffers.dll")

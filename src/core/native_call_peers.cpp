@@ -49,6 +49,32 @@ struct PeerBody {
     }
 };
 
+// A cleanup may name an import or an incremental-link thunk with no
+// .pdata row. Admit only one complete, immutable transfer outside all
+// runtime ranges. A direct hop must end at a separate runtime entry.
+bool separate_cleanup(const Image &image,const Image::RuntimePiece &owner,U32 pc) {
+    const auto disjoint=[&](const Image::RuntimePiece &row,U32 at) {
+        return row.entry==at && row.begin==at && row.entry_end==row.end &&
+               (row.end<=owner.begin || owner.end<=row.begin);
+    };
+    if (const auto row=image.runtime_piece(pc)) return disjoint(*row,pc);
+    const auto bytes=image.at(pc,true);
+    if (bytes.size()<5) return false;
+    const bool direct=bytes[0]==0xe9;
+    const unsigned n=direct ? 5 : 6;
+    if (bytes.size()<n || !image.readonly_section(pc,n,true) || !image.loader_unchanged(pc,n)) return false;
+    if (!direct && (bytes[0]!=0xff || bytes[1]!=0x25)) return false;
+    for (unsigned i=1;i<n;++i) if (image.runtime_piece(pc+i)) return false;
+    if (!direct) return !ordinary_import_thunk_name(image,pc).empty();
+    std::int32_t displacement;
+    std::memcpy(&displacement,bytes.data()+1,4);
+    const auto dest=std::int64_t(pc)+n+displacement;
+    if (dest<=0 || dest>=image.pe.image_size) return false;
+    const auto target=static_cast<U32>(dest);
+    const auto row=image.runtime_piece(target);
+    return row && disjoint(*row,target);
+}
+
 struct PeerBodies {
     static constexpr unsigned bits=7;
     using Body=std::shared_ptr<const PeerBody>;
@@ -71,10 +97,7 @@ struct PeerBodies {
                 for (const auto &p:paths.paths) {
                     if (!p.entry || p.filter || !p.continuations.empty() ||
                         (p.entry>=owner.begin && p.entry<owner.end)) return {};
-                    const auto cleanup=image.runtime_piece(p.entry);
-                    if (!cleanup || cleanup->entry!=p.entry || cleanup->begin!=p.entry ||
-                        cleanup->entry_end!=cleanup->end ||
-                        !(cleanup->end<=owner.begin || owner.end<=cleanup->begin)) return {};
+                    if (!separate_cleanup(image,owner,p.entry)) return {};
                 }
             }
         }
