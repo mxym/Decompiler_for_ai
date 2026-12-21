@@ -512,6 +512,8 @@ std::optional<Win64PointerFrame> checked_pointer_frame(const Image &,std::uint32
 bool restored_register_exits(const Image &image,const FunctionCode &code);
 // A verified teardown also allows nearby physical writes in a point query.
 bool restored_caller_writes(const Image &image,const FunctionCode &code);
+// Check a GNU cleanup's parent against its own unwind metadata.
+bool restored_cleanup_writes(const Image &image,const FunctionCode &code);
 bool frame_tail(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
 bool flags_live_before(const FunctionOp &op);
 bool frame_flags_used(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);

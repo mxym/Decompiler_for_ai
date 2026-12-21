@@ -6711,7 +6711,8 @@ static bool separate_cleanup(const FunctionCode &code,const ExceptionPaths &path
 // order or that all of the calls run when any one operation throws.
 static void collect_unwind_calls(const Image &image,std::span<const FlowInstruction> normal,
                                  std::uint32_t end,bool complete,const ExceptionPaths &paths,
-                                 std::vector<NativeLine> &lines,bool terse) {
+                                 std::vector<NativeLine> &lines,bool terse,
+                                 const FunctionCode *caller=nullptr) {
     if (normal.empty() || image.project || !paths.gnu_roots || paths.paths.empty()) return;
     const auto begin=normal.front().ip;
     if (normal.back().ip>=end || normal.back().length>end-normal.back().ip) return;
@@ -6774,7 +6775,10 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
     // Keep every declared landing pad as a barrier, including ranges
     // without an ordinary returning CALL in the main walk.
     std::vector<std::uint32_t> entries;
-    if (!terse && complete && !image.sysv_abi()) {
+    // A checked teardown can authorize local pad assignments without
+    // assuming that the normal indirect exit has a known destination.
+    if (!terse && !image.sysv_abi() &&
+        (complete || (caller && restored_cleanup_writes(image,*caller)))) {
         entries.reserve(paths.paths.size());
         for (const auto &path:paths.paths) entries.push_back(path.entry);
         std::sort(entries.begin(),entries.end());
@@ -6968,7 +6972,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             std::vector<FlowInstruction> normal;
             normal.reserve(code.ops.size());
             for (const auto &[ip,op]:code.ops) normal.push_back(op.as_flow(ip,image.pe.subsystem));
-            collect_unwind_calls(image,normal,*code.bound,code.partial.empty(),*exception_paths,lines,terse);
+            collect_unwind_calls(image,normal,*code.bound,code.partial.empty(),*exception_paths,lines,terse,&code);
         }
         return *calls;
     };

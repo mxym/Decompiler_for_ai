@@ -3344,12 +3344,13 @@ def check_cleanup_inputs(exe, path):
     # A point request can show a landing pad's own writes. A later
     # entry, a path skipping one write or an overlapping byte clobber
     # must not inherit the earlier value from a neighboring block.
-    for setup, offset, expected in (("31c9 31d2", 0, ("ecx=0", "edx=0")),
-                                    ("31c9 31d2", 2, ("edx=0",)),
-                                    ("31c9 31d2", 4, ()),
-                                    ("7402 31c9 31d2", 0, ("edx=0",)),
-                                    ("31c9 31d2 b632", 0, ("ecx=0",))):
+    def check_prior(setup, offset, expected, tail="", save=0x30):
         data = gnu_invoice()
+        if tail:
+            body = bytes.fromhex(tail)
+            data[0x23b:0x23b+len(body)] = body
+            struct.pack_into("<I", data, 0x404, 0x103b+len(body))
+            data[0x447] = save
         leaf = bytes.fromhex("4883ec28 85c9 85d2 7406 ff1520000000 4883c428 c3")
         data[0x250:0x250+len(leaf)] = leaf
         struct.pack_into("<I", data, 0x410, 0x1050+len(leaf))
@@ -3361,10 +3362,29 @@ def check_cleanup_inputs(exe, path):
         data[0x218:0x218+len(pad)] = pad
         path.write_bytes(data)
         query = f"explain call:rva:{pc:x} 1"
-        first, _, repeat = run(exe, path, [query, "explain 1000", query], mode="--session-compact")
+        first, normal, repeat = run(exe, path, [query, "explain 1000", query], mode="--session-compact")
         assert first == repeat and text(first).startswith("EH "), first
+        if tail:
+            assert "unresolved indirect jump" in normal["scope"], normal
         seen = tuple(v for v in ("ecx=0", "edx=0") if v in text(first))
         assert seen == expected, (setup, offset, first)
+
+    for setup, offset, expected in (("31c9 31d2", 0, ("ecx=0", "edx=0")),
+                                    ("31c9 31d2", 2, ("edx=0",)),
+                                    ("31c9 31d2", 4, ()),
+                                    ("7402 31c9 31d2", 0, ("edx=0",)),
+                                    ("31c9 31d2 b632", 0, ("ecx=0",))):
+        check_prior(setup, offset, expected)
+
+    # The normal exit keeps its unknown target. Only recover constants
+    # in the pad after independently checking the complete teardown.
+    both = ("ecx=0", "edx=0")
+    check_prior("31c9 31d2", 0, both, "4883c430 5b ffe0")
+    check_prior("31c9 31d2", 0, both, "4883c430 5b ff20")
+    check_prior("31c9 31d2", 2, ("edx=0",), "4883c430 5b ffe0")
+    check_prior("31c9 31d2", 0, (), "4883c430 5b ffe0", save=0x60)
+    for tail in ("4883c430 5e ffe0", "4883c428 5b ffe0", "4883c430 5b ff24c8", "ffe0"):
+        check_prior("31c9 31d2", 0, (), tail)
 
     def view(*, saved_input=False, short_range=False, wrong_module=False, returns=False, branch=False,
              second=False, cut_start=False):

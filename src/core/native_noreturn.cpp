@@ -1,6 +1,7 @@
 #include "native_noreturn.hpp"
 #include "native_decode.hpp"
 #include "native_unwind.hpp"
+#include "native_switch.hpp"
 #include "native_function.hpp"
 #include "native_xref_step.hpp"
 #include <bitset>
@@ -38,6 +39,9 @@ std::string_view libstdcpp_throw_abi(std::string_view name) {
 
 namespace {
 constexpr unsigned wrapper_extent=512;
+// The larger bound only applies after the cheap terminal pattern
+// filter. Keep the common straight-line and trap probes unchanged.
+constexpr unsigned branching_extent=4096;
 
 // A tail match selects candidates only. No trap is accepted without a
 // separate walk starting at the runtime entry and decoding every edge.
@@ -571,7 +575,7 @@ NoReturnCalls::Stop NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
     for (unsigned i=0;i<chain.size();++i) {
         chain[i]=entry;
         std::optional<std::uint32_t> next;
-        if (!closed_member(entry,i!=0,next,effect)) return Stop::None;
+        if (!closed_member<false>(entry,i!=0,next,effect)) return Stop::None;
         if (!next) return !i && effect==Stop::None ? Stop::Exit : effect;
         for (unsigned j=0;j<=i;++j) if (chain[j]==*next) return effect;
         entry=*next;
@@ -579,11 +583,26 @@ NoReturnCalls::Stop NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
     return Stop::None;
 }
 
+// Keep the larger proof local to the retry of a provisional jump table.
+// Do not promote it to an image-wide property or walk another callee.
+bool NoReturnCalls::ends_switch_arm(std::uint32_t target) {
+    if (image.is_elf() || image.sysv_abi()) return false;
+    if (!slots) slots=&image.nonreturning_imports();
+    Stop effect=Stop::None;
+    std::optional<std::uint32_t> next;
+    // As with closed_wrapper, a closed cycle also has no normal return.
+    return closed_member<true>(target,false,next,effect) && !next && effect!=Stop::Unwind;
+}
+
+template<bool dispatch>
 bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
                                   std::optional<std::uint32_t> &next,Stop &effect) const {
     const auto range=image.runtime_piece(entry);
-    if (!range || range->begin!=entry || range->end-entry>wrapper_extent) return false;
+    constexpr unsigned limit=dispatch ? branching_extent : wrapper_extent;
+    if (!range || range->begin!=entry || range->end-entry>limit) return false;
     const auto size=range->end-entry;
+    if (dispatch && (range->handler_data || range->entry!=entry ||
+        range->entry_end!=range->end || !range->win64_unwind)) return false;
     const auto code=code_at(entry);
     if (code.size()<size || !image.contiguous_code(entry,size) || !candidate_tail(entry,code.first(size))) return false;
     // A compiler can split a cold arm into a separate runtime row. Only
@@ -609,9 +628,11 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
     const auto record=[&](Stop stop) {
         if (stop==Stop::Unwind || effect==Stop::None) effect=stop;
     };
-    std::bitset<wrapper_extent> starts, occupied;
+    std::bitset<limit> starts, occupied;
     std::array<unsigned,96> pending;
-    unsigned top=1, fuel=96;
+    unsigned top=1, fuel=dispatch ? 512 : 96;
+    std::bitset<limit> entries,guards;
+    unsigned dispatches=0;
     pending[0]=0;
     while (top) {
         auto off=pending[--top];
@@ -639,6 +660,7 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
                     const auto dest=std::int64_t(entry)+after+step.displacement;
                     if (dest<0 || dest>=image.pe.image_size) return false;
                     const auto target=static_cast<std::uint32_t>(dest);
+                    if (dispatch && target>=entry && target<range->end) entries.set(target-entry);
                     if (!call && target>=entry && target<range->end) {
                         if (jump) { off=target-entry; continue; }
                         if (top==pending.size()) return false;
@@ -660,12 +682,39 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
                     if (cond) return false;
                     const auto stop=through_slot(entry+off,jump);
                     if (stop!=Stop::None) { record(stop); break; }
-                    if (jump) return false;
+                    if (jump) {
+                        if (!dispatch || dispatches>=4) return false;
+                        // Use only already decoded, adjacent instructions.
+                        // The local switch probe cannot call back into
+                        // another function's return analysis.
+                        const auto previous=[&](std::uint32_t ip) {
+                            auto pos=ip-entry;
+                            while (pos && ip-entry-pos<15 && occupied[pos-1]) {
+                                if (starts[--pos]) return ip-entry-pos;
+                            }
+                            return 0u;
+                        };
+                        const auto table=switch_at(image,entry+off,entry,range->end,previous,SwitchView::Local);
+                        if (!table || table->possible() || table->prefix || table->roots_only ||
+                            !table->other_local.empty() || table->proof_start<entry ||
+                            table->proof_start>=entry+off || table->targets.empty() ||
+                            table->targets.size()>pending.size()-top) return false;
+                        ++dispatches;
+                        for (auto j=table->proof_start-entry+1;j<=off;++j) guards.set(j);
+                        for (auto target:table->targets) {
+                            if (target<entry || target>=range->end) return false;
+                            entries.set(target-entry);
+                            pending[top++]=target-entry;
+                        }
+                        break;
+                    }
                 }
             }
             off=after;
         }
     }
+    // An edge discovered after dispatch can also bypass the guard.
+    if (dispatch && dispatches && (entries&guards).any()) return false;
     // No stack coordinates cross a wrapper boundary. Validate the
     // standalone unwind record and the actual allocation even if the
     // compiler reports several home saves at the offset of the SUB.

@@ -890,11 +890,11 @@ struct FixedFrame {
     unsigned saved,allocation;
     bool calls;
 };
-enum class FramePurpose { Locals, RegisterExits, CallWrites };
+enum class FramePurpose { Locals, RegisterExits, CallWrites, CleanupWrites };
 std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &code,
                                         const Locals &locals,bool pdb,FramePurpose purpose) {
     const bool register_exits=purpose!=FramePurpose::Locals;
-    const bool local_writes=purpose==FramePurpose::CallWrites;
+    const bool local_writes=purpose==FramePurpose::CallWrites || purpose==FramePurpose::CleanupWrites;
     if (!code.jumps.empty() || !code.switches.empty() || code.ops.empty()) return {};
     const auto shadow=image.sysv_abi() ? 0u : 32u;
     unsigned saved=0,allocation=0,remaining=0;
@@ -994,7 +994,10 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
                             std::ranges::any_of(std::span(proof).first(saved/8),[](const auto &p) {return p.reg==5;}))
                             proof[count++]={Op::SetFrame,next+lea.ins.length-entry,5,static_cast<unsigned>(base.mem.disp.value)};
                     }
-                    if (!image.matches_frame(entry,end,std::span(proof).first(count))) {
+                    const auto ops=std::span(proof).first(count);
+                    if (purpose==FramePurpose::CleanupWrites) {
+                        if (!image.matches_cleanup_frame(entry,end,ops)) return {};
+                    } else if (!image.matches_frame(entry,end,ops)) {
                         if (!local_writes) return {};
                         // Reuse the full prologue check for vector spills.
                         // It checks the last decoded op against the extent.
@@ -1202,6 +1205,10 @@ static bool verified_exits(const Image &image,const FunctionCode &code,FramePurp
 
 bool restored_register_exits(const Image &image,const FunctionCode &code) {
     return verified_exits(image,code,FramePurpose::RegisterExits);
+}
+
+bool restored_cleanup_writes(const Image &image,const FunctionCode &code) {
+    return verified_exits(image,code,FramePurpose::CleanupWrites);
 }
 
 bool restored_caller_writes(const Image &image,const FunctionCode &code) {

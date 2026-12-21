@@ -50,6 +50,7 @@ class NoReturnCalls {
     Stop thunk(std::uint32_t target) const;
     bool candidate_tail(std::uint32_t entry,std::span<const std::uint8_t> code) const;
     Stop closed_wrapper(std::uint32_t entry) const;
+    template<bool dispatch>
     bool closed_member(std::uint32_t entry,bool nested,std::optional<std::uint32_t> &next,Stop &effect) const;
     Stop wrapper(std::uint32_t entry, unsigned depth) const;
 public:
@@ -57,6 +58,7 @@ public:
     bool stops(std::uint32_t ip, std::optional<std::uint32_t> direct);
     struct BranchExit {std::uint32_t slot=0; bool stack=false;};
     BranchExit branch_exit(std::uint32_t target,unsigned &budget);
+    bool ends_switch_arm(std::uint32_t target);
     bool ends_cold_arm(std::uint32_t ip, std::uint32_t direct);
     bool same_frame_exit_tail(std::uint32_t entry, const struct FlowInstruction &tail);
 };

@@ -1198,7 +1198,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         const auto p=producer(w,before,r);
         std::optional<Instruction> hoisted;
         if (p.definition<0) {
-            if (w[jump].ip-start>switch_entry_window) return {};
+            if (view==SwitchView::Local || w[jump].ip-start>switch_entry_window) return {};
             hoisted=entry_base(image,start,w[p.before].ip,p.reg);
             if (!hoisted) return {};
         }
@@ -1242,6 +1242,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
             if (!remap && rva_table && guard>=0 && upper_guard(w[guard].m) &&
                 base==mem.mem.base && writer(w,add,base)<0 &&
                 (m.base==base || (m.scale==1 && m.index==base))) {
+                if (view==SwitchView::Local) return {};
                 shared_origin=switch_base(image,start,end,lookup.ip,ZydisRegisterGetId(base),known);
                 remap=shared_origin;
                 selector=m.base==base ? m.index : m.base;
@@ -1304,6 +1305,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     const bool copied_byte=masked && index.mask==255 && load && w[load-1].m==ZYDIS_MNEMONIC_MOVZX &&
         reg(w[load-1].b,8) && parent(w[load-1].a.reg.value)==mem.mem.index;
     auto bounds=[&](std::span<const std::uint32_t> targets,bool probe=false,int checked=-1) {
+        if (view==SwitchView::Local) return std::optional<SwitchBound>{};
         const unsigned subscript=ZydisRegisterGetId(selector_reg);
         const unsigned origin=fixed && !remap ? fixed_switch_base : ZydisRegisterGetId(selector_base);
         for (const auto &q:queries) {
@@ -1614,6 +1616,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     const bool needs_base_proof=!table_base && (relative32 || rva_table) && same_base && !remap && guard>=0;
     bool carried=false;
     if (needs_base_proof) {
+        if (view==SwitchView::Local) return {};
         // A loop-invariant LEA may be in a different block, even behind
         // another switch. The local CMP/extension proof covers the index.
         // Keep the base provisional until all case back edges are known.
@@ -1637,6 +1640,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (origin<0 || origin>=image.pe.image_size) return {};
     const bool retry_default=otherwise && *otherwise>first && *otherwise<after;
     if (retry_default) {
+        if (view==SwitchView::Local) return {};
         // The default may retry an outer loop between the hoisted LEA
         // and the selector check. It must enter on a real instruction,
         // before every selector dependency, and preserve the same base.
@@ -1671,6 +1675,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         std::memcpy(&slot,mapping.data()+2*i,2);
         return slot;
     };
+    if (view==SwitchView::Local && count>256) return {};
     unsigned slots=count;
     if (remap) {
         if (!readable(*remap,stride*count)) return {};
@@ -1825,6 +1830,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         }
         if (pointers && !local) return {};
         if (!verify_slots) break;
+        if (view==SwitchView::Local) return {};
         const auto closed=bounds(out.targets);
         // All incoming paths before the first dispatch already agreed on
         // the table. A back edge may reload the saved selector across a
@@ -1876,7 +1882,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         out=std::move(pending);
     }
     if (out.roots_only && (starts.empty() || starts.front()<start || starts.back()>=end)) return {};
-    if (view==SwitchView::Destinations) out.targets=std::move(starts);
+    if (view!=SwitchView::Cases) out.targets=std::move(starts);
     else group_aliases(out,starts);
     return out;
 }
@@ -2022,6 +2028,7 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     const auto local=sequence.subspan(first);
     if (local.empty()) return {};
     if (frame_slot(local.back().a,local.back().address_width)) {
+        if (view==SwitchView::Local) return {};
         if ((!known && view!=SwitchView::Destinations) ||
             !spilled_jump(local,decoded[ips.size()-1].a)) return {};
         return relative_roots(image,local,ips,{start,end},known);
@@ -2033,6 +2040,7 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     // without assigning the unrelated branch as the switch default.
     if (!result && independent && ips.size()-independent>=5)
         result=prove(sequence.subspan(independent));
+    if (view==SwitchView::Local) return result;
     if (!result && (known || view==SwitchView::Destinations))
         result=relative_roots(image,local,ips,{start,end},known);
     if (!result) return adjacent_table(image,sequence.subspan(first),ips,{start,end},view,known);

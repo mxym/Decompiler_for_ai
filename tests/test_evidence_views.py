@@ -297,6 +297,62 @@ def check_wrappers_and_comparisons(path, query, session):
         assert known in str(answer) and missing not in str(answer),answer
 
 
+def check_dispatch_exit(path, session):
+    # A loop back edge crosses a helper that could clobber the
+    # hoisted R8 table base if any of its local cases can return.
+    def build(nops=0, outcome="closed", writable=False):
+        base, table = 0x1060, 0x2040
+        caller = bytearray.fromhex(
+            "53 4883ec20 4c8d05 2c100000 85d2 7440 0fb602 3c01 7739 "
+            "0fb6c0 49630480 4c01c0 ffe0")
+        caller = caller.ljust(0x48, b"\xcc") + bytes.fromhex("e8 13000000 eb bd cc 4883c420 5b c3")
+        body = bytearray.fromhex("83f9 01 77 2b 89c9 488d15")
+        body += struct.pack("<i", table - base - len(body) - 4)
+        body += bytes.fromhex("4863048a 4801d0 ffe0")
+        body = body.ljust(0x20, b"\xcc")
+        body += bytes.fromhex("cd29")
+        body = body.ljust(0x28, b"\xcc")
+        if outcome == "return":
+            body += b"\xc3"
+        elif outcome == "bypass":
+            body += bytes.fromhex("eb db")
+        elif outcome == "unknown":
+            body += bytes.fromhex("ffe3")
+        else:
+            body += bytes.fromhex("cd29")
+        body = body.ljust(0x30, b"\xcc") + b"\x90" * nops + bytes.fromhex("cd29")
+        data, starts = program([caller, body])
+        assert starts[1] == base
+        off = len(data) - 24
+        data.extend(bytes(0x60 - 24))
+        section = 0x98 + 240 + 40
+        struct.pack_into("<I", data, section+8, 0x60)
+        struct.pack_into("<I", data, section+16, 0x60)
+        struct.pack_into("<I", data, off+8, 0x2018)
+        data[off+24:off+32] = bytes.fromhex("01 05 02 00 05 32 01 30")
+        struct.pack_into("<ii", data, off+0x38, 0x1048-0x2038, 0x1050-0x2038)
+        if writable:
+            struct.pack_into("<I", data, section+36, 0xc0000040)
+        struct.pack_into("<I", data, off+20, 0x2030)
+        data[off+0x30] = 1
+        dest = base+0x28 if outcome != "outside" else 0x1005
+        struct.pack_into("<ii", data, off+0x40, base+0x20-table, dest-table)
+        if outcome == "truncated":
+            struct.pack_into("<I", data, section+8, 0x44)
+        return data
+
+    for pad in (0, 480):
+        for outcome in ("closed", "return", "bypass", "unknown", "outside", "writable", "truncated"):
+            path.write_bytes(build(pad, outcome, outcome == "writable"))
+            first, _, again = session("explain entry 64\nexplain 1060\nexplain entry 64\n", "--gpu=off")
+            assert first == again, (pad, outcome, first, again)
+            assert ("partial:" not in first["scope"]) == (outcome == "closed"), (pad, outcome, first)
+    # Stay conservative when the instruction budget runs out.
+    path.write_bytes(build(640))
+    answer, = session("explain entry 64\n", "--gpu=off")
+    assert "partial:" in answer["scope"], answer
+
+
 def check(exe, root):
     path = root / "views.exe"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
@@ -386,6 +442,8 @@ def check(exe, root):
             stops = targets[j] == 0x1000
             assert len(reply["lines"]) == (1 if stops else 3), reply
             assert ("noreturn" in reply["lines"][0]["text"]) == stops, reply
+
+    check_dispatch_exit(path, session)
 
     # Windows fast-fail has no normal successor. A separate branch reaches
     # the live CALL. Both call instructions remain visible in a linear view.

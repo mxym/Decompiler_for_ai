@@ -1526,6 +1526,11 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     }
     bool candidate=false,conditional=false;
     NoReturnCalls exits(image);
+    // Revisited blocks must get a consistent answer. Keep both positive
+    // and negative probes bounded even in loops with many different calls.
+    struct Arm { std::uint32_t target; bool stops; };
+    std::array<Arm,32> arms;
+    unsigned arm_count=0;
     std::vector<std::uint32_t> joins;
     auto require_join=[&](std::uint32_t join) {
         if (!closing || join<start || join>=end) { partial=true; return; }
@@ -1820,6 +1825,15 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                 if (adjacent) terminal=exits.ends_cold_arm(ip,*target);
             }
             if (terminal || exits.stops(ip,target)) continue;
+            if constexpr (std::is_same_v<S,ExtendedState>) {
+                if (closing && target && !image.is_elf()) {
+                    unsigned i=0;
+                    while (i<arm_count && arms[i].target!=*target) ++i;
+                    if (i==arm_count && i<arms.size())
+                        arms[arm_count++]={*target,exits.ends_switch_arm(*target)};
+                    if (i<arm_count && arms[i].stops) continue;
+                }
+            }
         }
         // The interrupt remains a separate diagnostic. A possible resume
         // inside this runtime row must also preserve the dispatch proof.
