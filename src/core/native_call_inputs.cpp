@@ -2282,7 +2282,17 @@ struct Probe {
             else s.replaced_homes&=~(1u<<slot);
             if (!complete || atomic || ((s.scalar_homes>>(slot*8))&255u)!=(bits>>offset))
                 s.scalar_homes&=~bits;
-            if (!complete) non_scratch_writes|=bits;
+            if (!complete) {
+                // An existing scratch dword can be overwritten by a
+                // float from a different ordinal. This is not a spill
+                // of the entry register belonging to this address.
+                const auto lane=scalar_source&255u;
+                const bool replacement=!depth && !layout && !extended && !shared_lifetime && !atomic &&
+                    op.actions==ZYDIS_OPERAND_ACTION_WRITE && aligned_home && op.size==32 &&
+                    std::has_single_bit(lane) && lane<16 && lane!=(1u<<slot) && (s.home&bits)==bits &&
+                    !((s.home_origins|s.home_exposed)&bits);
+                if (!replacement) non_scratch_writes|=bits;
+            }
         }
         if ((op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) && (s.home_origins&bits)) {
             input_conflict=true;
@@ -2655,18 +2665,41 @@ struct Probe {
         return false;
     }
 
-    // A local buffer may be selected against an ordinary pointer.
-    // Preserve the private coordinate on one path only. Do not turn
-    // a saved entry pointer or an earlier call result into a fresh
-    // pointer, and do not combine two different frame coordinates.
     bool select_buffer(const State &s,const Operand &from,int dst) {
+        const auto src=from.type==ZYDIS_OPERAND_TYPE_REGISTER ? gpr_number(from.reg.value) : -1;
+        if (typed_vectors && s.stack[dst]>=8 && src>=0 && s.stack[src]>=8) {
+            // A floating clamp may select one of two scalar temporaries.
+            // Check both addresses independently, including the width
+            // and all later uses of the selected pointer on each arm.
+            const auto local=[&](int reg) {
+                if (reg==4 || s.values[reg].origin || s.call_results[reg] || s.aliases[reg]) return false;
+                const int at=s.stack[reg];
+                if (at<8 || at>=40 || at%8 || saved_at(s,at)) return false;
+                const auto cell=(s.home>>(at-8))&255u;
+                const auto invalid=s.home_origins|s.home_exposed|non_scratch_writes;
+                return (cell==15 || cell==255) && !(invalid&(255u<<(at-8)));
+            };
+            if (depth || unix_abi || layout || extended || shared_lifetime || leaf_only ||
+                !local(dst) || !local(src)) {
+                input_conflict=true;
+                return false;
+            }
+            State taken=s;
+            taken.stack[dst]=s.stack[src];
+            if (schedule(taken)) return true;
+            input_conflict=true;
+            return false;
+        }
+        // A private buffer may be selected against an ordinary pointer.
+        // Preserve the private coordinate on one path only. Do not turn
+        // a saved entry pointer or an earlier call result into a fresh
+        // pointer, and do not combine two different frame coordinates.
         if (depth || unix_abi || layout || extended || shared_lifetime || leaf_only ||
             dst==4 || s.stack[dst]<s.stack[4] || s.stack[dst]>=0 ||
             s.values[dst].origin || s.call_results[dst] || s.aliases[dst]) return false;
         if (from.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-            const auto id=gpr_number(from.reg.value);
-            if (id<0 || s.values[id].origin || s.call_results[id] ||
-                s.aliases[id] || s.stack[id]!=no_stack) return false;
+            if (src<0 || s.values[src].origin || s.call_results[src] ||
+                s.aliases[src] || s.stack[src]!=no_stack) return false;
         } else if (from.type==ZYDIS_OPERAND_TYPE_MEMORY && from.mem.index==ZYDIS_REGISTER_NONE) {
             const auto frame=stack_base(s,from.mem.base);
             const auto at=std::int64_t(frame)+from.mem.disp.value;
@@ -2874,6 +2907,9 @@ struct Probe {
                 const auto reg=gpr_number(op.reg.value);
                 if (!unix_abi && reg>=0 && s.stack[reg]!=no_stack && s.stack[reg]>=8 &&
                     m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST && !(move_to_home && i==1) &&
+                    !(typed_vectors && ins.meta.category==ZYDIS_CATEGORY_CMOV && op.size==64 && dst>=0 &&
+                      s.stack[dst]>=8 && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                      stack_base(s,ops[1].reg.value)>=8) &&
                     !(i==0 && op.size==64 && (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
                       ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) {
                     input_conflict=true;

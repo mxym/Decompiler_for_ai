@@ -949,6 +949,28 @@ def check_scalar_trials(exe, path):
                     dict(group=bank.replace("f20f", "f30f"))):
         assert "sample(" not in low_scratch(**changes), changes
 
+    # CMOV can select either scalar temporary. A load wider than either
+    # initialisation, an alias or an escaping result must stay unresolved.
+    def selected(first="89442430", other="89442440", load="f30f1000", post="31c0"):
+        body = "4883ec28 f30f2cc1 0301 " + first + " " + other
+        body += " 488d442430 488d4c2440 85c0 480f42c1 " + load + " " + post + " 4883c428 c3"
+        return views(body, ["4889d9 f30f100f"])[0]
+
+    assert "sub_1000(rcx,xmm1.f32)" in selected()
+    for changes in (dict(first=""), dict(other=""), dict(other="88442440"), dict(other="89442441"),
+                    dict(first="48894c2430"), dict(other="48894c2440"), dict(post=""),
+                    dict(first="4889442430", load="f20f1000"), dict(other="4889442440", load="f20f1000")):
+        assert "sub_1000(" not in selected(**changes), changes
+
+    # An earlier dword output in RDX's home can be overwritten by the
+    # saved XMM2 value. Neither that address nor the store proves RDX.
+    for read, init, valid in (("85d2", "89442438", True), ("", "89442438", False),
+                              ("85d2", "88442438", False), ("85d2", "", False)):
+        body = "4883ec28 8b01 " + read + " 0f28f2 " + init + " 4c8d4c2438 ff1500010000 "
+        body += "f30f11742438 89442440 488d442438 488d4c2440 85c0 480f42c1 f30f1000 31c0 4883c428 c3"
+        row, = views(body, ["4889d9 ba04000000 f30f1017"])
+        assert ("sub_1000(rcx,4,xmm2.f32)" in row) == valid, row
+
     # XMM1 is scratch for an XMM3 computation when EDX is independently
     # prepared and consumed at the same ordinal, even with a fifth slot.
     mixed = fifth + "f30f100b f30f101f f30f58d9 4889d9 ba04000000 41b803000000 "
