@@ -17,74 +17,7 @@ using Ins=ZydisDecodedInstruction;
 using fixed_width::literal_barrier;
 using fixed_width::byte_shift;
 
-// A bound is attached to one CFG edge. Retain its original width. A
-// comparison of EDX constrains RDX only after a known upper-half write.
-// Adjacent comparisons on the same unchanged lane can intersect even
-// when their signed ranges straddle zero or the upper half is unknown.
-struct Bound {
-    U64 first,last,bias,known=0,value=0;
-    unsigned width,shift;
-
-    // A flipped sign bit puts a signed comparison in unsigned order.
-    // Use the low nibble of Jcc, inverted on the fall-through edge.
-    Bound(unsigned cc,unsigned bits,unsigned offset,U64 rhs,const Bound *pending,bool bit_test=false)
-        : first(0),last(fixed_width::low(bits)),bias(cc>=12 ? U64{1}<<(bits-1) : 0),
-          width(bits),shift(offset) {
-        if (bit_test) {
-            if (cc==4) known=rhs;
-            if (cc==5 && std::has_single_bit(rhs)) known=value=rhs;
-        } else {
-            const auto limit=rhs^bias;
-            switch (cc) {
-            case 2: case 12: // below, less
-                if (limit) last=limit-1;
-                break;
-            case 3: case 13: first=limit; break; // at least
-            case 4: first=last=limit; break;     // equal
-            case 6: case 14: last=limit; break;  // at most
-            case 7: case 15: // above, greater
-                if (limit<last) first=limit+1;
-                break;
-            }
-        }
-        if (!pending || pending->width!=width || pending->shift!=shift) return;
-        if (!((pending->value^value)&pending->known&known)) {
-            known|=pending->known;
-            value|=pending->value;
-        }
-        if (pending->bias==bias) {
-            first=std::max(first,pending->first);
-            last=std::min(last,pending->last);
-        } else if (bit_test) {
-            first=pending->first;
-            last=pending->last;
-            bias=pending->bias;
-        }
-    }
-
-    Value apply(Value x) const {
-        if (first>last) return {};
-        const auto mask=fixed_width::low(width);
-        auto part=x.slice(width,shift);
-        if (known) {
-            part=part.constrain(known,value);
-            if (part.empty()) return {};
-        }
-        const auto lo=first^bias,hi=last^bias;
-        if (lo<=hi) part=part.range(lo,hi);
-        else {
-            // The negative and non-negative halves can each be empty
-            // after a bit test. Both have a known sign if reachable.
-            const auto neg=part.range(lo,mask),pos=part.range(0,hi);
-            part=neg.empty() ? pos : pos.empty() ? neg : neg.join(pos);
-        }
-        if (part.empty()) return {};
-        if (width==64) return part;
-        x=x.constrain((part.known&mask)<<shift,part.value<<shift);
-        if (!shift) x=x.restrict_low(width,part.lo,part.hi);
-        return x;
-    }
-};
+using fixed_width::Bound;
 
 // Demand-driven variant of the width-limited integer folding used by
 // Ghidra's OpBehavior. Work back from an actual address, within one

@@ -105,14 +105,16 @@ inline U32 produced(ZydisMnemonic m,unsigned width,Facts a,Facts b,bool same) {
     }
 }
 
-// Query only the operands of the last flag writer, inside its own basic
-// block. The same instruction limit covers both operands and all copies.
+// Query only the operands of the last flag writer. The same instruction
+// limit covers both operands, their copies and one verified predecessor.
 struct Values {
     static constexpr unsigned limit=16;
     const Image &image;
     std::span<const FlowInstruction> code;
     OriginCache &cache;
     const FlowInstruction *edge=nullptr;
+    unsigned via_cc=16;
+    bool via_taken=false;
     unsigned remaining=limit,definitions=0,stack_left=2*limit;
     unsigned earlier=8;
     U32 described=UINT32_MAX;
@@ -256,6 +258,77 @@ struct Values {
         return (state&predicate)!=0;
     }
 
+    // A fresh CMP or TEST discards the incoming flags. A known incoming
+    // edge can still constrain the *operands* of this second comparison.
+    // Reuse the bound from constant propagation only for an unchanged
+    // register lane. Two reads from the same address need not be equal.
+    std::optional<bool> retest(ZydisMnemonic m,const ZydisDecodedOperand *v,
+                               const auto &decide,std::string &evidence) const {
+        if (via_cc>=16 || !edge || edge==code.data() ||
+            (m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) ||
+            v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
+        const auto &prev=edge[-1];
+        ZydisDecodedInstruction cmp;
+        ZydisDecodedOperand p[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (prev.flow!=Flow::Next || !intel_decoder().read(image.at(prev.ip,true),cmp,p) ||
+            (cmp.mnemonic!=ZYDIS_MNEMONIC_CMP && cmp.mnemonic!=ZYDIS_MNEMONIC_TEST) ||
+            cmp.operand_count_visible!=2 || p[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            p[0].reg.value!=v[0].reg.value) return {};
+        const auto left=gpr_number(v[0].reg.value);
+        const auto right=v[1].type==ZYDIS_OPERAND_TYPE_REGISTER ? gpr_number(v[1].reg.value) : -1;
+        if (left<0 || (right<0 && v[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)) return {};
+        const bool pair=right>=0 && v[1].reg.value!=v[0].reg.value;
+        const bool test=cmp.mnemonic==ZYDIS_MNEMONIC_TEST;
+        const bool self=p[1].type==ZYDIS_OPERAND_TYPE_REGISTER && p[1].reg.value==p[0].reg.value;
+        if (pair) {
+            if (m!=cmp.mnemonic || p[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                p[1].reg.value!=v[1].reg.value) return {};
+        } else if (!(test && self) && p[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+        for (auto it=edge+1;it!=code.data()+code.size();++it) {
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+            if (it->flow!=Flow::Next || !intel_decoder().read_data(image.at(it->ip,true),ins,args) ||
+                fixed_width::literal_barrier(ins,image.pe.subsystem)) return {};
+            for (unsigned i=0;i<ins.operand_count;++i) {
+                const auto &dst=args[i];
+                if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                const auto id=gpr_number(dst.reg.value);
+                if (id==left || (pair && id==right)) return {};
+            }
+        }
+        auto states=xref::conditions::condition_set(via_cc);
+        if (!pair) {
+            const unsigned width=v[0].size;
+            const auto mask=fixed_width::low(width);
+            const auto rhs=self ? mask : p[1].imm.value.u&mask;
+            const bool same=right>=0;
+            const auto arg=same ? mask : v[1].imm.value.u&mask;
+            if (m!=cmp.mnemonic || rhs!=arg || (same && m!=ZYDIS_MNEMONIC_TEST)) states=UINT32_MAX;
+            // TEST reg,reg has exactly the flags of CMP reg,0.
+            const bool bits=test && rhs!=mask;
+            const auto value=test && !bits ? 0 : rhs;
+            auto a=Facts{}.slice(width);
+            // TEST clears CF and OF. Its unsigned and signed branches
+            // can constrain ZF or the sign bit alone.
+            auto cc=via_cc;
+            if (test && (cc==6 || cc==7)) cc-=2;
+            if (test && (cc==8 || cc==9 || cc==12 || cc==13)) {
+                const auto sign=rhs&(U64{1}<<(width-1));
+                if (sign) a=a.constrain(sign,(cc&1) ? 0 : sign);
+            } else if (cc==5 && !bits && !value) a=a.range(1,mask);
+            else if (cc==5 && !bits && value==mask) a=a.range(0,mask-1);
+            else if (!bits || cc==4 || cc==5)
+                a=fixed_width::Bound(cc,width,0,value,nullptr,bits).apply(a).slice(width);
+            if (test && cc==5 && rhs && m==ZYDIS_MNEMONIC_TEST && (arg&rhs)==rhs)
+                states&=~xref::conditions::zf;
+            states&=produced(m,width,a,same ? a : Facts::exact(arg),same);
+        }
+        const auto outcome=decide(states);
+        if (outcome) evidence=" via +0x"+hex_rva(edge->ip)+(via_taken ? " taken" : " fall-through")+
+                              " after +0x"+hex_rva(prev.ip);
+        return outcome;
+    }
+
     std::optional<bool> fixed(U32 at,U32 predicate,ZyanU32 supplied,std::string &evidence) {
         while (!code.empty() && code.back().ip>at) code=code.first(code.size()-1);
         if (code.size()<2 || code.back().ip!=at) return {};
@@ -270,10 +343,13 @@ struct Values {
             args[0].reg.value==args[1].reg.value;
         code=code.first(code.size()-1);
         if (code.size()>limit) code=code.last(limit);
-        const auto verdict=[&](Facts a,Facts b) -> std::optional<bool> {
-            const auto states=xref::conditions::forget(produced(ins.mnemonic,width,a,b,same),~supplied);
+        const auto decide=[&](U32 states) -> std::optional<bool> {
+            states=xref::conditions::forget(states,~supplied);
             if (!states || ((states&predicate) && (states&~predicate))) return {};
             return (states&predicate)!=0;
+        };
+        const auto verdict=[&](Facts a,Facts b) {
+            return decide(produced(ins.mnemonic,width,a,b,same));
         };
         const auto evaluate=[&](Facts &a,Facts &b) -> std::optional<bool> {
             const auto pos=static_cast<unsigned>(code.size());
@@ -307,6 +383,7 @@ struct Values {
         Facts a,b;
         const auto result=evaluate(a,b);
         if (!result) {
+            if (auto outcome=retest(ins.mnemonic,args,decide,evidence)) return outcome;
             // A known threshold or mask still explains the comparison
             // when the other operand is variable. An immediate is visible.
             if (a.full()!=b.full() && args[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE &&

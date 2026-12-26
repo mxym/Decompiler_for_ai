@@ -1180,24 +1180,30 @@ struct BranchDecision {
 // A direct Jcc or JMP preserves both the GPRs and vector lanes. Only
 // bridge an edge when every path to this block has to pass through it.
 // Keep the edge in the bounded prefix as a barrier for stack history.
-static const Op *extend_branch_inputs(const Graph &g,const Image &image,unsigned block,std::uint32_t entry,
-                                      std::uint32_t writer,std::span<const Op> &code,
-                                      std::array<Op,branch::Values::limit+1> &joined) {
+static void extend_branch_inputs(const Graph &g,unsigned block,std::uint32_t entry,
+                                 std::uint32_t writer,branch::Values &inputs,
+                                 std::array<Op,branch::Values::limit+1> &joined) {
+    auto &code=inputs.code;
     if (code.empty() || code.size()+2>joined.size() || code.front().ip==entry || g.external(block) ||
-        writer<code.front().ip || writer>code.back().ip) return nullptr;
+        writer<code.front().ip || writer>code.back().ip) return;
     const auto pred=g.predecessors(block);
-    if (pred.size()!=1 || pred[0]==block) return nullptr;
+    if (pred.size()!=1 || pred[0]==block) return;
     const auto &parent=g.blocks[pred[0]];
     const auto &tail=g.code.ops[parent.last];
-    if (parent.first==parent.last || (tail.flow!=Flow::Jump && tail.flow!=Flow::Conditional)) return nullptr;
+    if (parent.first==parent.last || (tail.flow!=Flow::Jump && tail.flow!=Flow::Conditional)) return;
     ZydisDecodedInstruction ins;
-    if (!intel_decoder().read(image.at(tail.ip,true),ins,nullptr) ||
-        !(xref::conditions::flag_branch(ins) || (ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.raw.imm[0].is_relative))) return nullptr;
+    if (!intel_decoder().read(inputs.image.at(tail.ip,true),ins,nullptr)) return;
+    if (xref::conditions::flag_branch(ins)) {
+        if (parent.taken!=parent.fall && (parent.taken==block || parent.fall==block)) {
+            inputs.via_taken=parent.taken==block;
+            inputs.via_cc=(ins.opcode&15)^!inputs.via_taken;
+        }
+    } else if (ins.mnemonic!=ZYDIS_MNEMONIC_JMP || !ins.raw.imm[0].is_relative) return;
     const auto length=std::min<std::size_t>({joined.size()-code.size(),9,parent.last-parent.first+1});
     std::copy_n(g.code.ops.begin()+parent.last+1-length,length,joined.begin());
     std::copy(code.begin(),code.end(),joined.begin()+length);
     code=std::span(joined).first(length+code.size());
-    return &joined[length-1];
+    inputs.edge=&joined[length-1];
 }
 
 // Follow only flags still needed at the branch. At a join the same block
@@ -1283,8 +1289,8 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
             const auto first=g.blocks[block].first;
             std::span<const Op> code=std::span(g.code.ops).subspan(first,use-first);
             std::array<Op,branch::Values::limit+1> joined;
-            const auto edge=extend_branch_inputs(g,image,block,entry,writer.line.rva,code,joined);
-            branch::Values values{image,code,g.origin,edge};
+            branch::Values values{image,code,g.origin};
+            extend_branch_inputs(g,block,entry,writer.line.rva,values,joined);
             if (branch::integer_writer(writer.mnemonic))
                 decision.taken=values.fixed(writer.line.rva,predicate,writer.mask,decision.evidence);
             else if (scalar_compare_width(writer.mnemonic) && !flags.unresolved && writer.mask==flags.required)
