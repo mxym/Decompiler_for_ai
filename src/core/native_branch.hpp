@@ -258,6 +258,53 @@ struct Values {
         return (state&predicate)!=0;
     }
 
+    // A register copy can make two unknown inputs equal. The latest
+    // definition encountered by either backwards walk is a candidate.
+    // Check both aliases through the whole suffix, even if one walk
+    // ran out of budget. Only bytes inside the original copy match.
+    bool copied(const ZydisDecodedOperand *v,std::string &evidence) {
+        if (!definitions || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[0].size!=v[1].size) return false;
+        const auto &op=code[std::bit_width(definitions)-1];
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand a[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(image.at(op.ip,true),ins,a) ||
+            (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX &&
+             ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD) ||
+            ins.operand_count_visible!=2 || a[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            a[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+        const auto dst=gpr_number(a[0].reg.value),src=gpr_number(a[1].reg.value);
+        if (dst<0 || src<0 || src==dst) return false;
+        auto matches=[&](ZydisRegister x,ZydisRegister y) {
+            using fixed_width::byte_shift;
+            if (gpr_number(x)!=dst || gpr_number(y)!=src || byte_shift(x)<byte_shift(a[0].reg.value)) return false;
+            const auto start=byte_shift(x)-byte_shift(a[0].reg.value);
+            return start+v[0].size<=a[1].size && byte_shift(y)==byte_shift(a[1].reg.value)+start;
+        };
+        const auto x=v[0].reg.value,y=v[1].reg.value;
+        if ((!matches(x,y) && !matches(y,x)) || !unchanged(&op+1,dst,src)) return false;
+        described=op.ip;
+        evidence=" from +0x"+hex_rva(op.ip)+" "+format_flow_instruction(image,op.ip,op.length,{});
+        return true;
+    }
+
+    bool unchanged(const FlowInstruction *first,int left,int right) const {
+        for (auto it=first;it!=code.data()+code.size();++it) {
+            if (it==edge) continue;
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+            if (it->flow!=Flow::Next || !intel_decoder().read_data(image.at(it->ip,true),ins,args) ||
+                fixed_width::literal_barrier(ins,image.pe.subsystem)) return false;
+            for (unsigned i=0;i<ins.operand_count;++i) {
+                const auto &dst=args[i];
+                if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                const auto id=gpr_number(dst.reg.value);
+                if (id==left || (right>=0 && id==right)) return false;
+            }
+        }
+        return true;
+    }
+
     // A fresh CMP or TEST discards the incoming flags. A known incoming
     // edge can still constrain the *operands* of this second comparison.
     // Reuse the bound from constant propagation only for an unchanged
@@ -284,18 +331,7 @@ struct Values {
             if (m!=cmp.mnemonic || p[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
                 p[1].reg.value!=v[1].reg.value) return {};
         } else if (!(test && self) && p[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
-        for (auto it=edge+1;it!=code.data()+code.size();++it) {
-            ZydisDecodedInstruction ins;
-            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-            if (it->flow!=Flow::Next || !intel_decoder().read_data(image.at(it->ip,true),ins,args) ||
-                fixed_width::literal_barrier(ins,image.pe.subsystem)) return {};
-            for (unsigned i=0;i<ins.operand_count;++i) {
-                const auto &dst=args[i];
-                if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                const auto id=gpr_number(dst.reg.value);
-                if (id==left || (pair && id==right)) return {};
-            }
-        }
+        if (!unchanged(edge+1,left,right)) return {};
         auto states=xref::conditions::condition_set(via_cc);
         if (!pair) {
             const unsigned width=v[0].size;
@@ -383,6 +419,11 @@ struct Values {
         Facts a,b;
         const auto result=evaluate(a,b);
         if (!result) {
+            if (!same && (ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_SUB ||
+                ins.mnemonic==ZYDIS_MNEMONIC_XOR)) {
+                const auto equal=decide(xref::conditions::known_flags(width,0,0,false));
+                if (equal && copied(args,evidence)) return equal;
+            }
             if (auto outcome=retest(ins.mnemonic,args,decide,evidence)) return outcome;
             // A known threshold or mask still explains the comparison
             // when the other operand is variable. An immediate is visible.
