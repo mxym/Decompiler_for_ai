@@ -10,13 +10,49 @@ from frame_arguments import frame_setters, literal_setters, score_frame
 from ground_truth import DWARFExprParser, operand_evidence, stack_types
 from measure_call_lookup import (frame_queries, in_group, origin_literal, register_literal, register_score,
                                  score_stack, stack_query)
-from measure_call_values import extra_direct, measure_extra, target_scores, values, vector_origin
+from measure_call_values import (extra_direct, measure_extra, measure_sources, source_references,
+                                 target_scores, values, vector_origin)
 from operand_values import explicit_bits, extra_values, stack_origin, audit_operands
 
 from score import arguments, call_status, display_integer, display_key, index_record, score, visible_forms
 
 
 class VisibleCallTests(unittest.TestCase):
+    def test_source_tasks(self):
+        site = {"stratum": "stack", "params": [("integer", 8), ("float", 4),
+                                               ("integer", 4), ("integer", 8), ("integer", 8)],
+                "registers": {"2": {"register": 3}, "1": {"register": 6},
+                              "8": {"register": 8}, "9": {"address": 0x140002000}}}
+        self.assertEqual(source_references(site, "register"), {0: "rbx"})
+        self.assertEqual(source_references(site, "address"), {3: 0x140002000})
+        site["registers"]["8"] = {"address": 0x140002000}
+        self.assertEqual(source_references(site, "address"), {3: 0x140002000})
+        site["stratum"] = "variadic"
+        self.assertFalse(source_references(site, "register"))
+
+    def test_source_costs(self):
+        def ask(line, kind, reference):
+            row = {"slots": [], "pc": 0x1234, "target": 0x1100}
+            commands = []
+            answer = {"lines": [{"rva": row["pc"], "text": line}]}
+            measure_sources(lambda _, cmd: commands.append(cmd), row, answer, {}, kind, reference, 0x140000000)
+            return row["slots"], commands
+
+        refs = {0: "rbx", 1: "r12", 2: "r14", 3: "rdi"}
+        self.assertEqual(ask("sub_1100(rbx,u32(r12d),r8,entry.rcx)", "register", refs),
+                         ([[1, "direct", "match"], [2, "direct", "match"], [3, "origin", "requested"],
+                           [4, "direct", "expression"]], ["origin rva:1234,r8"]))
+        self.assertEqual(ask("call +0x1100 [in cl=r14b] [prior rdx=r12@+0x1230]", "register",
+                             {0: "rbx", 1: "r12"}),
+                         ([[1, "direct", "different"], [2, "direct", "match"]], []))
+        self.assertEqual(ask("call +0x1100 [in rdx=image+0x3000] [prior rdx=image+0x4000@+0x122a]",
+                             "address", {1: 0x140003000}),
+                         ([[2, "origin", "requested"]], ["origin rva:1234,rdx"]))
+        self.assertEqual(ask("call +0x1100 [prior rdx=image+0x4000@+0x122a]", "address", {1: 0x140004000}),
+                         ([[2, "direct", "match"]], []))
+        self.assertEqual(ask("sub_1100([image+0x4000])", "address", {0: 0x140004000}),
+                         ([[1, "origin", "requested"]], ["origin rva:1234,rcx"]))
+
     def test_operand_audit_separate_from_arity(self):
         site = {"params": [("integer", 8), ("float", 4), ("integer", 8), ("integer", 8),
                            ("integer", 8), ("integer", 4)]}

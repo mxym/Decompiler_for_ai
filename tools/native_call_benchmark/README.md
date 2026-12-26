@@ -155,6 +155,10 @@ Add `--follow-store` to count a register lookup when the stack origin contains j
 
 `python tools/native_call_benchmark/measure_call_values.py DFA --pair DLL TRUTH --out values.jsonl`
 
+同一命令加 `--source register` 或 `--source address`，在整数、浮点和栈传参三类调用中，选取 Win64 前四个位置里编译器记录了不同于传参位置的源寄存器，或记录了具体地址的 64 位整数位置。寄存器模式按同一通用寄存器的别名计分，地址模式将 `image+0xRVA` 换算成数值。位置缺失、歧义、只见原传参寄存器或地址没有具体数值时，每个缺口追问一次 `origin`。单看首答用 `first_tokens`，总量包含实际追问。`origin_requested` 只计成本，`direct_different` 也可能是等值副本。
+
+Use `--source register` or `--source address` to measure first-row evidence at integer positions in the first four Win64 slots. A compiler-recorded source must be a different register from the ABI location or a concrete address in a 64-bit slot. Register aliases count as the same GPR. Address matches compare numeric values after relocation. Each missing or ambiguous slot, unchanged ABI register or unavailable address costs one actual `origin` request. Compare `first_tokens` with the total including follow-ups. `origin_requested` measures cost only. A `direct_different` register may hold an equivalent copy.
+
 按严格整数调用记录挑选编译器给出常量的位置。每个地址先取一行 `explain call:rva:PC 1`，同一调用的各个位置共用这一行。只有没有明确数值的位置才继续请求 `origin`。按参数位宽与编译记录核对，显示的错误值直接计错。把有序参数、物理寄存器、追加查询和无法判定分别计数。每个调用点的成本包含实际请求和原始回复，计时包含会话通信，不含启动和评分。已知地址的任务不包含 xref。
 
 For strict integer calls, sample operands with compiler-recorded constants. Read one focused row per address, then request `origin` only for positions without a definite value. Score ordered expressions, physical writes and follow-ups separately. Incorrect visible values count as wrong without a retry. Costs include the actual requests and wire replies. Timings include session communication and exclude startup and scoring. This task starts at a known call address.

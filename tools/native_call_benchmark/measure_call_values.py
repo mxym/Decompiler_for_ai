@@ -8,11 +8,70 @@ from pathlib import Path
 import re
 
 from export_dfa_calls import CallAnchors, body
-from ground_truth import call_target
+from ground_truth import INTEGER_REGISTERS, call_target
 from measure_call_lookup import SLOTS, matches, origin_literal, session, strict
-from frame_arguments import snapshots
+from frame_arguments import enclosing, snapshots
 from operand_values import FLOAT, extra_values, float_bits, slot_type, stack_origin, visible_operands
 from score import REGISTER_SLOT, WRITTEN_SLOT, call_status, display_integer
+
+
+def physical_inputs(line):
+    by_slot = {}
+    for item in snapshots(line):
+        match = WRITTEN_SLOT.match(item)
+        index = REGISTER_SLOT.get(match["reg"]) if match else None
+        if index is not None:
+            by_slot[index] = None if index in by_slot else item
+    return by_slot
+
+
+# DWARF register numbers on x86-64, independent of the Win64 argument order.
+GPRS = ("rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp") + tuple(f"r{i}" for i in range(8, 16))
+
+
+def source_references(site, kind):
+    if site["stratum"] not in ("integer", "stack", "float"):
+        return {}
+    positions = {}
+    for i, (group, size) in enumerate(site["params"][:4]):
+        if group != "integer":
+            continue
+        reg = INTEGER_REGISTERS[i]
+        value = site["registers"].get(str(reg), {}).get(kind)
+        if kind == "address" and value is not None and size == 8:
+            positions[i] = value
+        elif kind == "register" and value in range(len(GPRS)) and value != reg:
+            positions[i] = GPRS[value]
+    return positions
+
+
+def measure_sources(request, row, answer, names, kind, expected, image_base):
+    """Measure first-row evidence and charge one real origin query per missing location."""
+    hits = matches(answer, row["target"], names)
+    lines = body(answer)
+    fields = {}
+    if len(hits) == 1 and len(lines) == 1:
+        form = hits[0][1]
+        fields = dict(enumerate(form[1][:4])) if form else physical_inputs(lines[0])
+    for i, reference in expected.items():
+        reg = SLOTS[i][0]
+        value = fields.get(i) or ""
+        if kind == "register":
+            missing = not value or enclosing(value) == reg
+            rhs = value.rsplit("=", 1)[-1]
+            got = enclosing(rhs[4:-1] if rhs.startswith("u32(") and rhs.endswith(")") else rhs)
+        else:
+            addr = re.fullmatch(rf"(?:{reg}=)?image\+0x([0-9a-fA-F]+)", value)
+            missing = not addr
+            got = image_base + int(addr[1], 16) if addr else None
+        if missing:
+            request(row, f"origin rva:{row['pc']:x},{reg}")
+            row["slots"].append([i + 1, "origin", "requested"])
+        else:
+            # Another register can hold the same value. Report syntactic
+            # agreement separately from semantic correctness.
+            status = "match" if got == reference else "expression" if got is None else "different"
+            row["slots"].append([i + 1, "direct", status])
 
 
 def values(answer, pc, site, names):
@@ -29,12 +88,7 @@ def values(answer, pc, site, names):
             return {}
         by_slot = dict(enumerate(expression[1]))
     else:
-        by_slot = {}
-        for item in snapshots(lines[0]):
-            match = WRITTEN_SLOT.match(item)
-            index = REGISTER_SLOT.get(match["reg"]) if match else None
-            if index is not None:
-                by_slot[index] = None if index in by_slot else item
+        by_slot = physical_inputs(lines[0])
     results = {}
     for i, (kind, width) in enumerate(site["params"][:4]):
         if kind != "integer" or not by_slot.get(i):
@@ -127,7 +181,7 @@ def target_scores(rows):
             for group, counts in groups.items()}
 
 
-def measure(executable, binary, truth, encoder, extra=False, follow_stack=False):
+def measure(executable, binary, truth, encoder, extra=False, follow_stack=False, source_kind=None):
     data = json.loads(truth.read_bytes())
     if sha256(binary.read_bytes()).hexdigest() != data["binary_sha256"]:
         raise ValueError(f"Wrong binary for {truth}")
@@ -137,11 +191,16 @@ def measure(executable, binary, truth, encoder, extra=False, follow_stack=False)
     results = []
     with session(executable, binary, encoder) as request:
         for key, site in sorted(data["sites"].items(), key=lambda pair: int(pair[0])):
-            if not extra and not strict(site):
+            if source_kind:
+                todo = source_references(site, source_kind)
+            elif extra:
+                todo = extra_values(site)
+            elif strict(site):
+                todo = {i: site["registers"][str(reg)]["constant"]
+                        for i, reg in enumerate(site["expected_registers"])
+                        if "constant" in site["registers"][str(reg)]}
+            else:
                 continue
-            todo = extra_values(site) if extra else {i: site["registers"][str(reg)]["constant"]
-                    for i, reg in enumerate(site["expected_registers"])
-                    if "constant" in site["registers"][str(reg)]}
             if not todo:
                 continue
             pc = int(key)
@@ -149,6 +208,11 @@ def measure(executable, binary, truth, encoder, extra=False, follow_stack=False)
                 raise ValueError(f"Wrong call target for {binary} at {pc:x}")
             row = dict(file=binary.name, pc=pc, target=site["target"], tokens=[], ns=[], errors=[], slots=[])
             answer = request(row, f"explain call:rva:{pc:x} 1")
+            if source_kind:
+                measure_sources(request, row, answer, anchors.export_names, source_kind, todo,
+                                anchors.pe.OPTIONAL_HEADER.ImageBase)
+                results.append(row)
+                continue
             if extra:
                 measure_extra(request, row, answer, site, anchors.export_names, todo, follow_stack)
                 results.append(row)
@@ -184,8 +248,11 @@ def main():
     cli = ArgumentParser(description=__doc__)
     cli.add_argument("executable", type=Path)
     cli.add_argument("--pair", nargs=2, action="append", type=Path, required=True, metavar=("DLL", "TRUTH"))
-    cli.add_argument("--extra", action="store_true",
-                     help="Measure recorded Win64 XMM and stack constants from extended truth files")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--extra", action="store_true",
+                      help="Measure recorded Win64 XMM and stack constants from extended truth files")
+    mode.add_argument("--source", choices=("register", "address"),
+                      help="Measure first-row sources and the actual cost of asking for missing origins")
     cli.add_argument("--follow-stack", action="store_true",
                      help="With --extra, ask about missing values using physical stack operands")
     cli.add_argument("--out", type=Path, help="Write per-call metrics as JSONL")
@@ -196,7 +263,8 @@ def main():
     encoder = tiktoken.get_encoding("o200k_base")
     rows = []
     for binary, truth in args.pair:
-        rows.extend(measure(args.executable.resolve(), binary, truth, encoder, args.extra, args.follow_stack))
+        rows.extend(measure(args.executable.resolve(), binary, truth, encoder, args.extra, args.follow_stack,
+                            args.source))
     if not rows:
         raise ValueError("No compiler-known Win64 values for the selected group")
     if args.out:
@@ -204,6 +272,9 @@ def main():
             for row in rows:
                 print(json.dumps(row), file=out)
     report = summary(rows)
+    if args.source:
+        report["source"] = args.source
+        report["first_tokens"] = sum(row["tokens"][0] for row in rows)
     if args.extra:
         report["groups"] = target_scores(rows)
     print(json.dumps(report))
