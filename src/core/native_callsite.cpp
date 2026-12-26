@@ -4007,16 +4007,10 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // Stacked stores can have been compacted into text, or a group of
     // writes. Their instruction addresses survive in the decoded code.
     if (stack && !recursive && !landing) writes.slots=(1u<<writes.stack.size())-1;
-    if ((listing || code.windowed) && !recursive && !landing) writes.vectors=wanted;
-    for (auto r:earlier) {
-        if (recursive || !wanted) break;
-        if (!separate(*r) || !r->op->ins.operand_count_visible) continue;
-        const auto &dst=r->op->ops[0];
-        if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-            const auto id=xmm_id(dst.reg.value);
-            if (id>=0 && id<4) writes.vectors|=wanted&(1u<<id);
-        }
-    }
+    // A scalar load can precede the eight visible rows while integer
+    // stores prepare aggregate inputs. Look up its physical assignment
+    // in the same short instruction window as the stack writes.
+    if (!recursive && !landing) writes.vectors=wanted;
     const auto literals=nearby_call_literals(image,code,at,slots(image),recursive ? 0 : wanted|observed,&writes);
     // Most calls need no frame pass. If a store through RBP may
     // alias a stack preparation, retry only the stack walk with a
@@ -4096,8 +4090,9 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
                 add(writes.gpr[i],ZydisRegisterGetString(op->ops[0].reg.value),call_number(literals.values[i]));
         }
         const auto pc=writes.xmm[i];
-        if (unused&(1u<<i)) continue;
-        if (!prior(pc)) continue;
+        if (!pc || (unused&(1u<<i))) continue;
+        const bool before_rows=!earlier.empty() && pc<row_start && pc<earlier.front()->rva;
+        if (!before_rows && !prior(pc)) continue;
         const auto source=nearby_xmm_literal(image,code,code.ops.find(pc));
         if (!source.value) continue;
         if (source.bits==128) add(pc,"xmm"+std::to_string(i),"0");

@@ -2264,6 +2264,17 @@ def check_focused_literals(exe, path):
             assert "[prior " not in selected(later, zero)
         assert "[prior " not in selected(prefix=zero, body="8b01 894104 c3")
 
+    # Scalar arguments can precede the visible rows even when the
+    # incoming assignment is within sixteen decoded instructions.
+    spaced = "8b0b " * 14
+    zero = "660fefc9"
+    assert "[prior xmm1=0@+0x1014]" in selected(spaced, zero)
+    assert "[prior " not in selected(spaced + "90", zero)
+    assert "[prior " not in selected(spaced, zero, skip=True)
+    assert "[prior " not in selected(spaced, zero, body="8b01 894104 c3")
+    for changed in ("ff d3", "f30f100b", "0f58c1", "0fae09"):
+        assert "xmm1=0" not in selected(changed + " " + "8b0b " * 12, zero)
+
 
 def check_frame_slots(exe, path):
     # All fixtures have the same direct callee with no usable layout.
@@ -3234,6 +3245,9 @@ def check_copied_store_literals(exe, path):
     for prefix, bits, value in (("f3", 32, 1.25), ("f2", 64, -0.0)):
         code = prefix + "0f1025 04100000 0f28cc"
         assert f"xmm1.f{bits}={value}@+0x101c" in selected(code, value)[0]
+        spaced = prefix + "0f100d 04100000 " + "8b0b " * 14
+        assert f"xmm1.f{bits}={value}@+0x1014" in selected(spaced, value)[0]
+        assert "xmm1" not in selected(spaced, value, reloc=True)[0]
         for case in (dict(writable=True), dict(reloc=True), dict(number=float("nan"))):
             assert "xmm1" not in selected(code, **case)[0]
     for prefix in ("85db 7404 660fefe4", "660fefe4 0f58e0", "660fefe4 0fae09",

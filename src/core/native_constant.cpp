@@ -675,14 +675,11 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
             group&=setup.permitted;
             if (!(group&(group+1))) break;
             writes->slots&=(std::bit_ceil(group+1)-1)&~group;
+            writes->vectors=0;
             frame.pending=0;
         }
         if (n>=16 && (!setup.active || !writes->slots)) break;
-        if (n==12) {
-            if (!setup.active && !frame.pending) break;
-            requested=0;
-            writes->vectors=0;
-        }
+        if (n==12) requested=0;
         if (!requested && !setup.active && !frame.pending && (!writes || !writes->vectors)) break;
         const auto &[next,use]=*at;
         if (next<=landing || use.incoming || use.non_branch_entry || use.remote_label) break;
