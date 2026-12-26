@@ -9,6 +9,41 @@ from test_native_origin_joins import session, text
 from test_native_query import program
 
 
+def check_frame_suffix(exe, path):
+    # More than 64 predecessor blocks. A short local history cannot
+    # decide whether a later RBP store aliases the outgoing RSP slot.
+    diamonds = "85c9740190 " * 36
+    base = "488d6c2428 "
+    put = "c7442420 78563412 "
+    slot = "c745f8 07000000 "
+    left = "85c97407 " + base + "eb05 "
+    cases = [
+        (base + diamonds + put + "894d00", ["u32(0x12345678)"]),
+        (base + diamonds + slot, ["u32(7)"]),
+        (left + base + diamonds + slot, ["u32(7)"]),
+        (left + "488d6c2420 " + diamonds + put + "894d00", []),
+        (base + diamonds + put + "884dfb", []),
+        (base + diamonds + put + "8902", []),
+        (base + diamonds + "4889cd " + diamonds + slot, []),
+        (base + diamonds + "85c97409 " + slot + "eb07 c745f8 09000000", ["u32(7)", "u32(9)"]),
+        (base + diamonds + "85c97409 " + slot + "eb07 c745f4 09000000", []),
+    ]
+    image, entries = program([bytes.fromhex(code+" c3") for code, _ in cases])
+    path.write_bytes(image)
+    queries = [f"origin rva:{ip+len(bytes.fromhex(code)):x},mem32[rsp+32]"
+               for ip, (code, _) in zip(entries, cases)]
+    for compact in (False, True):
+        pages = session(exe, path, *queries, *reversed(queries), compact=compact)
+        scope = ""
+        for (_, expected), answer in zip(cases + cases[::-1], pages):
+            assert text(answer)==expected, answer
+            if answer.get("scope_ref")=="prev":
+                assert compact and scope, answer
+            else:
+                scope = answer["scope"]
+            assert ("stack value unresolved" in scope)==(not expected), answer
+
+
 def check_stack_operand(exe, path):
     # Read at the selected PC, including a PC which itself changes the slot.
     frame = "4883ec38 "
@@ -668,6 +703,7 @@ def check_vector_spill_gpr_slices(exe, path):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
+        check_frame_suffix(exe, Path(tmp)/"frame-suffix.dll")
         check_stack_operand(exe, Path(tmp)/"operands-stack.dll")
         check_stack_writers(exe, Path(tmp)/"joined-writers.dll")
         check_store_producers(exe, Path(tmp)/"store-producers.dll")

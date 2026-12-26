@@ -2196,7 +2196,7 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
     unsigned remaining=768;
     if (!source && walk && entry_known && !g.code.overlapping && !g.code.resume) {
         source=stack_predecessors(g,image,entry,ip,*read,remaining);
-        if (!source && g.code.apx) source=frame_spill(g,image,entry,ip,path,*read);
+        if (!source) source=frame_spill(g,image,entry,ip,path,*read);
     }
     if (!source) {
         result.scope+="; stack value unresolved";

@@ -394,6 +394,12 @@ struct StackRegisters {
                 next=get(frame,dst.reg.value).shifted(op.ins.mnemonic==ZYDIS_MNEMONIC_ADD ? delta : -delta);
                 break;
             }
+            if (dst.reg.value==ZYDIS_REGISTER_RSP && src.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                const auto amount=get(frame,src.reg.value);
+                if (amount.kind==StackValue::Number && amount.low==amount.high)
+                    next=get(frame,dst.reg.value).shifted(op.ins.mnemonic==ZYDIS_MNEMONIC_ADD ? amount.low : -amount.low);
+                break;
+            }
             if (op.ins.mnemonic==ZYDIS_MNEMONIC_ADD) break;
             [[fallthrough]];
         case ZYDIS_MNEMONIC_XOR:
@@ -562,6 +568,24 @@ struct StackHistory {
                 else {frame.sp-=8; w={frame.sp,8,-1};}
                 return w;
             }
+            // A concrete allocation size may survive a Win64 page probe.
+            // Require the actual incoming value and verify the entire helper.
+            // A similar-looking ordinary call kills the value as usual.
+            if (allow_abi && !verified_calls && !image.sysv_abi() && op.ins.raw.imm[0].is_relative &&
+                op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && op.ins.operand_width==64 &&
+                !image.go_code(ip) && regs.values[0].kind==StackValue::Number &&
+                regs.values[0].low==regs.values[0].high && regs.values[0].low>0) {
+                const auto target=std::int64_t(ip)+op.ins.length+op.ins.raw.imm[0].value.s;
+                bool saves_only=false;
+                if (target>=0 && target<image.pe.image_size &&
+                    verified_probe_body(image,static_cast<std::uint32_t>(target),&saves_only)) {
+                    const auto amount=regs.values[0];
+                    regs={};
+                    regs.values[0]=amount;
+                    if (saves_only && frame.sp!=Frame::unknown) return {frame.sp-24,24,-1};
+                    return {0,-1};
+                }
+            }
             regs={};
             if (verified_calls) {frame.bp=Frame::unknown; return w;}
             const auto effect=allow_abi ? frame_effect(decoder,image,ip,op.ins,frame) : FrameEffect{};
@@ -658,10 +682,10 @@ struct StackHistory {
         for (std::size_t i=0;i<path.size();++i) {
             before[i]=state.frame;
             writes[i]=advance(decoder,image,path[i],state,allow_abi,vector_stores,&before[i].memory);
-            if (finish && state.frame.sp==Frame::unknown) {
-                // The query only needs the current RSP. A dynamic stack
-                // allocation blocks older aliases but leaves subsequent
-                // spills in a common coordinate system.
+            if (state.frame.sp==Frame::unknown && (finish || (allow_abi && state.frame.bp==Frame::unknown))) {
+                // A dynamic allocation blocks older aliases but leaves
+                // subsequent spills in a common coordinate system. Keep
+                // an intact frame pointer when a query can still use it.
                 writes[i].bytes=-1;
                 state={};
                 state.frame.entry_coordinates=false;
@@ -1261,7 +1285,7 @@ void missing_input(NativeAnswer &out,std::uint32_t use,std::string text,unsigned
 bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::uint32_t ip,
                  std::span<const std::uint32_t> prior,bool reaches_entry,unsigned limit,
                  std::string_view label,ZydisRegister r,OriginScan arm,OriginScan *parent_scan,
-                 const char *physical_name=nullptr) {
+                 const char *physical_name=nullptr,bool show_missing=true) {
     if (parent_scan) {
         arm.context=parent_scan->context;
         arm.join_call_inputs=parent_scan->join_call_inputs;
@@ -1314,7 +1338,7 @@ bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::u
     }
     record_assumptions(image,out,parent_scan,arm.assumptions);
     if (arm.partial_comparison) partial_input(out,parent_scan);
-    if (value.lines.empty() && !forward && !arm.entry_stack)
+    if (show_missing && value.lines.empty() && !forward && !arm.entry_stack)
         missing_input(out,ip,std::string(label)+name+" (source unresolved)",limit,parent_scan);
     for (auto &row : value.lines) {
         row.text.insert(0,label);
@@ -1887,8 +1911,8 @@ class XmmTrace {
         const auto coordinate=candidate ? stack->before[pos].memory : Frame::unknown;
         if (coordinate!=Frame::unknown || frame_slot(v,op.ins.address_width)) {
             const auto &frame=stack->before[pos];
-            if (frame.assumes_call_frame) record_assumptions(image,out,&scan,{.call_frame=true});
             if (coordinate!=Frame::unknown) {
+                if (frame.assumes_call_frame) record_assumptions(image,out,&scan,{.call_frame=true});
                 if (stack_source(pos,coordinate,lanes,text)) return;
                 if (lanes&(lanes-1)) {
                     bool complete=true;
@@ -1918,7 +1942,17 @@ class XmmTrace {
                     return;
                 }
             }
-            unknown("stack value unresolved");
+            // A compiler may keep an object pointer in RBP. A proven
+            // frame slot, including one recovered across a join, wins.
+            // Otherwise trace the base as it stood at the load.
+            if (coordinate==Frame::unknown && v.mem.base==ZYDIS_REGISTER_RBP) {
+                const bool missing=trace_input(out,image,entry,path[pos],path.first(pos),reaches_entry,
+                                               limit,"base: ",v.mem.base,OriginScan{},&scan,nullptr,false);
+                // The address can reach us through a different block than
+                // the load. Its definition alone cannot close a stack read.
+                if (missing || !reaches_entry || !frame.entry_coordinates || frame.sp==Frame::unknown)
+                    unknown("memory value unresolved");
+            } else unknown("stack value unresolved");
         } else if (v.mem.segment!=ZYDIS_REGISTER_FS && v.mem.segment!=ZYDIS_REGISTER_GS) {
             for (auto reg:{v.mem.base,v.mem.index})
                 if (reg>=ZYDIS_REGISTER_RAX && reg<=ZYDIS_REGISTER_R15)

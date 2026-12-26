@@ -894,7 +894,7 @@ bool limit_stack_helper(std::span<const std::uint8_t> code,unsigned &length) {
     return true;
 }
 
-bool preserving_stack_helper(const Image &image,U32 target,std::size_t bound=96) {
+bool preserving_stack_helper(const Image &image,U32 target,std::size_t bound=96,bool *saves_only=nullptr) {
     auto code=image.at(target,true);
     code=code.first(std::min({code.size(),bound,std::size_t(96)}));
     std::array<bool,96> starts{},destinations{};
@@ -925,6 +925,7 @@ bool preserving_stack_helper(const Image &image,U32 target,std::size_t bound=96)
             continue;
         }
         if (!saved && m==ZYDIS_MNEMONIC_SUB) {
+            if (saves_only) *saves_only=false;
             unsigned length=0;
             return limit_stack_helper(code,length) && image.contiguous_code(target,length) &&
                 image.readonly_section(target,length,true);
@@ -5294,8 +5295,9 @@ CallInputs check_constant_paths(const Image &image,U32 target,Budget &budget,
 
 } // namespace
 
-bool verified_probe_body(const Image &image,std::uint32_t target) {
-    return preserving_stack_helper(image,target);
+bool verified_probe_body(const Image &image,std::uint32_t target,bool *saves_only) {
+    if (saves_only) *saves_only=true;
+    return preserving_stack_helper(image,target,96,saves_only);
 }
 
 bool preserved_probe_call(const Image &image,U32 ip,U32 target,unsigned length) {

@@ -58,6 +58,59 @@ def check_xmm(path, query, session):
     end=install("f2 0f 10 44 24 28")
     assert "Win64 arg5 slot" in str(source(end,"xmm0.f64"))
 
+    # RBP may point into an argument. A write after the load must
+    # not change the base at the read, even on a one-line page.
+    for load,reg in (("f3 0f 10 45 08","xmm0.f32"),("f2 0f 10 45 08","xmm0.f64"),
+                     ("f2 48 0f 2a 45 08","xmm0.f64")):
+        end=install("48 89 cd "+load+" 48 89 d5")
+        arg=source(end,reg)
+        assert sites(arg)==[0x1003,0x1000] and "base: mov rbp, rcx" in str(arg),arg
+        assert "Win64 arg1" in str(arg) and "stack value unresolved" not in str(arg),arg
+        first,second=session(f"origin {end:x},{reg} 1\nnext\n")
+        assert first["lines"]+second["lines"]==arg["lines"]
+    # Real frame pointers still need the reaching write, or an
+    # unresolved slot if the last write was narrower than the load.
+    for store,known in (("f2 0f 11 4c 24 08",True),("f3 0f 11 4c 24 08",False)):
+        end=install("48 89 e5 "+store+" f2 0f 10 45 08")
+        arg=source(end,"xmm0.f64")
+        assert "base: mov rbp" not in str(arg),arg
+        assert "stack store:" in str(arg) and ("stack value unresolved" in str(arg))!=known,arg
+        assert ("entry xmm1.f64" in str(arg))==known and ("entry xmm1.f32" in str(arg))!=known,arg
+    # A pointer from a predecessor does not prove the bytes behind it.
+    end=install("48 8d 6c 24 18 85 d2 74 01 90 f3 0f 10 45 00")
+    branch=source(end,"xmm0.f32")
+    assert "unresolved" in branch["scope"] and "stack store:" not in str(branch),branch
+
+    # A dynamic SUB invalidates pre-allocation coordinates. Local writes
+    # after the adjustment still have an exact relation to a new base.
+    end=install("48 29 c4 48 8d 6c 24 18 f2 0f 11 54 24 20 f2 0f 10 45 08")
+    local=source(end,"xmm0.f64")
+    assert sites(local)==[0x100e,0x1008] and "entry xmm2.f64" in str(local),local
+    end=install("48 29 c4 48 8d 6c 24 18 f2 0f 10 45 10")
+    dynamic=source(end,"xmm0.f64")
+    assert "arg5" not in str(dynamic) and "unresolved" in dynamic["scope"],dynamic
+
+    # RAX contains the allocation size. The caller reaches the same
+    # incoming slot after both PUSHes and the page walk. A helper that
+    # fails to restore RAX or mutates the page does not prove the slot.
+    probe=bytes.fromhex("51 50 48 3d 00100000 48 8d 4c 24 18 72 19 48 81 e9 00100000 "
+                        "48 83 09 00 48 2d 00100000 48 3d 00100000 77 e7 "
+                        "48 29 c1 48 83 09 00 58 59 c3")
+    for extra,size in (("",0x1020),("56",0x1018)):
+        head=bytes.fromhex("55 b8")+struct.pack("<I",size)+bytes.fromhex(extra)
+        head+=b"\xe8"+struct.pack("<i",0x1000-(0x1040+len(head)+5))
+        head+=bytes.fromhex("48 29 c4 48 8d ac 24 80000000 f2 0f 10 85 d00f0000")
+        tail=bytes.fromhex("48 81 c4")+struct.pack("<I",size)+bytes.fromhex(("5e" if extra else "")+" 5d c3")
+        for which,byte in ((0,0),(-3,0x5a),(25,1),(14,0x1a)):
+            helper=bytearray(probe)
+            if which: helper[which]=byte
+            data,entries=program([bytes(helper),head+tail])
+            assert entries==[0x1000,0x1040]
+            path.write_bytes(data)
+            value=source(0x1040+len(head),"xmm0.f64")
+            assert ("Win64 arg5 slot" in str(value))==(which==0),value
+            assert ("unresolved" in value["scope"])==(which!=0),value
+
     end=install("85 c9 74 06 f2 0f 10 c1 eb 04 f2 0f 10 c2")
     whole=source(end,"xmm0.f64")
     assert {0x1004,0x100a}.issubset(sites(whole)) and "unresolved" not in whole["scope"],whole
