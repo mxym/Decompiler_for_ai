@@ -161,11 +161,18 @@ struct BaseRelation {
     Step step=Step::Unseen;
     Step scan(const Image &image,std::span<const FlowInstruction> code,OriginCache &cache);
 };
+// An explicit query may retain a narrower low part or the predicate
+// behind a stored boolean. Inference callers require the full value.
+struct StackPortion {
+    unsigned bits=0;
+    bool predicate=false;
+    std::optional<NativeLine> flags;
+};
 // Explicit origin requests use RSP. A branch can supply an RBP-relative
 // displacement only when the path establishes its frame coordinates.
 std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const std::uint32_t> path,
     const OriginScan::StackRead &read,OriginCache &cache,ZydisRegister base=ZYDIS_REGISTER_RSP,
-    std::int64_t initial_bp=INT64_MIN);
+    std::int64_t initial_bp=INT64_MIN,StackPortion *portion=nullptr);
 // Block 0 contains the read. The other blocks form its predecessor closure.
 std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,std::span<const StackBlock> blocks,
                                         unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache);

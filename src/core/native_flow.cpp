@@ -684,7 +684,7 @@ struct Graph {
     // They participate only in the separate graph for secondary entries.
     std::vector<std::uint32_t> entries;
     std::optional<bool> padded_exit;
-    // Allocated only for a failed stack lookup in an extended listing.
+    // Allocated only on a failed lookup requiring an earlier frame.
     // Each entry describes one complete block, never a predecessor path.
     mutable std::vector<BaseRelation> frame_relations;
     bool external(unsigned block) const {
@@ -1197,6 +1197,7 @@ struct BranchDecision {
     std::uint32_t via=missing;
     bool predicate=false;
     bool via_taken=false;
+    bool complete_flags=false;
     std::string evidence;
     std::string basis() const {
         return via==missing ? evidence : " via +0x"+hex_rva(via)+(via_taken ? " taken" : " fall-through");
@@ -1356,6 +1357,7 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
         }
         if (!decision.taken && !decision.evidence.empty()) out.lines.back().text+=" ;"+decision.evidence;
     }
+    if (choice) choice->complete_flags=!flags.unresolved && !bounded && !out.limited && !flags.writers.empty();
     out.scope=flags.writers.size()==1 ? "flag producer on a known predecessor path" : "flag sources on known predecessor paths";
     if (flags.unresolved || bounded) out.scope+=bounded ? "; partial: flag search budget" : "; additional flag sources unresolved";
     return out;
@@ -2099,8 +2101,6 @@ public:
 // reaching this suffix. A back edge includes the entire starting block.
 static std::optional<StackOrigin> frame_suffix(const Graph &g,const Image &image,std::uint32_t entry,
         std::span<const std::uint32_t> path,const OriginScan::StackRead &read,unsigned &remaining) {
-    constexpr unsigned capacity=256;
-    if (g.blocks.size()>capacity) return {};
     const auto ops=std::span(g.code.ops);
     unsigned first=missing;
     for (auto n=path.size();n;--n) {
@@ -2111,37 +2111,44 @@ static std::optional<StackOrigin> frame_suffix(const Graph &g,const Image &image
         first=static_cast<unsigned>(pos-ops.begin());
     }
     if (first==missing || path.front()==entry) return {};
-    if (g.frame_relations.empty()) g.frame_relations.resize(g.blocks.size());
+    // Bound work by the relevant predecessors. A large, unrelated
+    // successor region should neither block this query nor grow its cache.
+    if (g.frame_relations.empty() && g.blocks.size()<=4096) g.frame_relations.resize(g.blocks.size());
     BaseRelation base;
-    std::array<bool,capacity> seen{};
-    std::array<unsigned,capacity> todo;
-    unsigned count=0,edges=1024;
-    auto check=[&](unsigned id,unsigned end) {
+    std::unordered_map<unsigned,std::int64_t> seen;
+    std::vector<unsigned> todo;
+    unsigned edges=1024;
+    auto check=[&](unsigned id,unsigned end,std::int64_t adjustment) {
         const auto begin=g.blocks[id].first;
         if (end-begin>remaining) return false;
         remaining-=end-begin;
         BaseRelation prefix;
-        auto &part=end==g.blocks[id].last+1 ? g.frame_relations[id] : prefix;
+        auto &part=!g.frame_relations.empty() && end==g.blocks[id].last+1 ? g.frame_relations[id] : prefix;
         if (part.step==BaseRelation::Step::Unseen)
             part.step=part.scan(image,ops.subspan(begin,end-begin),g.origin);
         if (part.step==BaseRelation::Step::Unknown) return false;
         base.assumes_call_frame|=part.assumes_call_frame;
+        const auto delta=adjustment+part.offset;
         if (part.step==BaseRelation::Step::Established) {
-            if (base.offset!=INT64_MIN && base.offset!=part.offset) return false;
-            base.offset=part.offset;
+            if (base.offset!=INT64_MIN && base.offset!=delta) return false;
+            base.offset=delta;
             return true;
         }
         if (ops[begin].ip==entry || g.predecessors(id).empty()) return false;
         for (auto pred:g.predecessors(id)) {
             if (!edges) return false;
             --edges;
-            if (!seen[pred]) { seen[pred]=true; todo[count++]=pred; }
+            const auto [it,fresh]=seen.try_emplace(pred,delta);
+            if (fresh) todo.push_back(pred);
+            else if (it->second!=delta) return false;
         }
         return true;
     };
-    if (!check(g.owner[first],first)) return {};
-    for (unsigned n=0;n<count;++n)
-        if (!check(todo[n],g.blocks[todo[n]].last+1)) return {};
+    if (!check(g.owner[first],first,0)) return {};
+    for (std::size_t n=0;n<todo.size();++n) {
+        const auto id=todo[n];
+        if (!check(id,g.blocks[id].last+1,seen.at(id))) return {};
+    }
     if (base.offset==INT64_MIN) return {};
     auto origin=stack_path_origin(image,path,read,g.origin,ZYDIS_REGISTER_RSP,base.offset);
     if (origin) origin->assumes_call_frame=base.assumes_call_frame;
@@ -2192,7 +2199,8 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
         return result;
     }
     result.scope=name;
-    auto source=stack_path_origin(image,path,*read,g.origin);
+    StackPortion portion;
+    auto source=stack_path_origin(image,path,*read,g.origin,ZYDIS_REGISTER_RSP,INT64_MIN,&portion);
     unsigned remaining=768;
     if (!source && walk && entry_known && !g.code.overlapping && !g.code.resume) {
         source=stack_predecessors(g,image,entry,ip,*read,remaining);
@@ -2204,6 +2212,10 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
     }
     if (source->stores.size()>1) result.scope+="; "+std::to_string(source->stores.size())+" possible stores";
     else result.scope+="; known predecessor path";
+    if (portion.bits && portion.bits<read->bits) {
+        source->stores.front().line.text.insert(0,"low"+std::to_string(portion.bits)+": ");
+        result.scope+="; upper bits unresolved";
+    }
     OriginAssumptions assumptions{.call_frame=source->assumes_call_frame};
     if (!source->incoming.empty()) result.lines.push_back({entry,"entry"+source->incoming});
     std::vector<NativeLine> inputs;
@@ -2211,7 +2223,26 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
     const auto use=!walk || !entry_known || !g.entries.empty() ? StoreUse::BlockOnly :
                    source->stores.size()==1 ? StoreUse::Requested : StoreUse::Linked;
     for (auto &store:source->stores) {
-        if (!store.literal && (g.code.overlapping || g.code.resume ||
+        if (portion.predicate) {
+            if (portion.flags && !g.code.overlapping && !g.code.resume) {
+                portion.flags->text.insert(0,"flags: ");
+                inputs.push_back(std::move(*portion.flags));
+            } else if (use!=StoreUse::BlockOnly && !g.code.overlapping && !g.code.resume) {
+                // A SETcc can consume different flag producers on the
+                // incoming edges, or different bits from separate writers.
+                const auto at=std::ranges::lower_bound(g.code.ops,store.line.rva,{},&Op::ip);
+                if (at!=g.code.ops.end() && at->ip==store.line.rva) {
+                    const unsigned pos=static_cast<unsigned>(at-g.code.ops.begin());
+                    BranchDecision proof;
+                    auto flags=branch_writers(g,image,g.owner[pos],pos,entry,4,&proof);
+                    unresolved=!proof.complete_flags;
+                    for (auto &line:flags.lines) {
+                        line.text.insert(0,"flags: ");
+                        inputs.push_back(std::move(line));
+                    }
+                } else unresolved=true;
+            } else unresolved=true;
+        } else if (!store.literal && (g.code.overlapping || g.code.resume ||
             !store_input(g,image,entry,store,remaining,assumptions,inputs,use))) unresolved=true;
         result.lines.push_back(std::move(store.line));
     }

@@ -20,6 +20,13 @@ def check_frame_suffix(exe, path):
     cases = [
         (base + diamonds + put + "894d00", ["u32(0x12345678)"]),
         (base + diamonds + slot, ["u32(7)"]),
+        # The same frame can precede the remaining saves and SUB.
+        # Confirm the total on every route, including a very long prefix.
+        ("4889e5 53 4883ec20 " + diamonds*4 + slot, ["u32(7)"]),
+        ("4889e5 85c9740353eb0152 4883ec20 " + diamonds + slot, ["u32(7)"]),
+        ("4889e5 85c9740153 4883ec20 " + diamonds + slot, []),
+        ("4889e5 53 5d 4883ec28 " + diamonds + slot, []),
+        ("4889e5 53 4829c4 " + diamonds + slot, []),
         (left + base + diamonds + slot, ["u32(7)"]),
         (left + "488d6c2420 " + diamonds + put + "894d00", []),
         (base + diamonds + put + "884dfb", []),
@@ -42,6 +49,61 @@ def check_frame_suffix(exe, path):
             else:
                 scope = answer["scope"]
             assert ("stack value unresolved" in scope)==(not expected), answer
+
+
+def check_stack_portions(exe, path):
+    # The low half of a stack slot is not zero-extended by a dword
+    # store. The explicit source view can still retain that half.
+    for store, width, value in (("c6442420 0b", 8, "11"), ("66c7442420 0700", 16, "7"),
+                                ("c7442420 00000000", 32, "0"), ("31c0 89442420", 32, "0")):
+        head = bytes.fromhex(store)
+        ip = 0x1000+len(head)
+        tail = bytes.fromhex("48837c242000 7401 c3 c3")
+        path.write_bytes(program([head+tail])[0])
+        for compact in (True, False):
+            whole, narrow, branch = session(exe, path, f"origin {ip:x},mem64[rsp+32]",
+                f"origin {ip:x},mem{width}[rsp+32]", f"branch {ip+6:x}", compact=compact)
+            assert text(whole)==[f"low{width}: "+text(narrow)[0]], whole
+            assert text(narrow)[0].startswith(f"u{width}({value})"), narrow
+            assert "upper bits unresolved" in whole["scope"] and "u64(" not in str(whole),whole
+            assert "always taken" not in str(branch) and "never taken" not in str(branch),branch
+
+    # SETcc always writes one byte. Its flag producer is the instruction
+    # before the SETcc, not a later flag clobber. Preserve unrelated slots.
+    for op, mnemonic in (("94","setz"), ("95","setnz"), ("9f","setnle")):
+        data = bytes.fromhex("c7442428 07000000 85c9 0f"+op+"442420 31d2 c3")
+        path.write_bytes(program([data])[0])
+        at = 0x1000+len(data)-1
+        ask = f"origin {at:x},mem8[rsp+32]"
+        one, wide, near, page, after = session(exe, path, ask, f"origin {at:x},mem64[rsp+32]",
+            f"origin {at:x},mem32[rsp+40]", ask+" 1", "next", compact=True)
+        assert [v["rva"] for v in one["lines"]]==[0x100a,0x1008], one
+        assert text(one)[0].startswith(mnemonic+" ") and "test ecx, ecx" in text(one)[1],one
+        assert text(wide)==["low8: "+text(one)[0],text(one)[1]],wide
+        assert "upper bits unresolved" in wide["scope"] and "unresolved" not in one["scope"],one
+        assert text(near)==["u32(7)"],near
+        assert page["lines"]+after["lines"]==one["lines"],after
+
+    # Either input can reach SETZ. An intervening call on one arm
+    # breaks only that arm's evidence. No unique predicate is implied.
+    for second, complete in (("85d2", True), ("ffd0", False)):
+        data=bytes.fromhex("85c9 7404 85c0 eb02 "+second+" 0f94442420 c3")
+        path.write_bytes(program([data])[0])
+        ask="origin 100f,mem8[rsp+32]"
+        both, page, after=session(exe,path,ask,ask+(" 2" if complete else " 1"),"next",compact=True)
+        assert [r["rva"] for r in both["lines"]]==([0x100a,0x1004,0x1008] if complete else [0x100a,0x1004]),both
+        assert all(s.startswith("flags: ") for s in text(both)[1:]),both
+        assert ("earlier source unresolved" in both["scope"])!=complete,both
+        assert page["lines"]+after["lines"]==both["lines"],after
+
+    # A call, an unknown alias, or a write to the middle of the slot
+    # must never be interpreted as a definite low part.
+    for code in ("c7442420 00000000 ff d0", "c7442420 00000000 8901",
+                 "c7442420 00000000 c6442421 0a", "488d442420 0f944001"):
+        raw=bytes.fromhex(code)
+        path.write_bytes(program([raw+b"\xc3"])[0])
+        result,=session(exe,path,f"origin {0x1000+len(raw):x},mem64[rsp+32]")
+        assert not result["lines"] and "stack value unresolved" in result["scope"],result
 
 
 def check_stack_operand(exe, path):
@@ -99,7 +161,11 @@ def check_stack_operand(exe, path):
             assert text(results[name]) == [f"u32({value})"], (name, results[name])
         for name, value in (("copy", "0x4030201"), ("vector", "0"), ("far", "0")):
             assert text(results[name])[0].startswith(f"u32({value}) ; from +0x"), (name, results[name])
-        for name in ("unknown", "callee", "later", "bypass", "incoming", "high", "old_frame", "old_alias"):
+        # An AH write covers the low *memory* byte, not the whole dword.
+        high = results["high"]
+        assert text(high)==[f"low8: u8(171) ; from +0x{high['lines'][0]['rva']-5:x}"], high
+        assert "upper bits unresolved" in high["scope"] and "u32(" not in str(high), high
+        for name in ("unknown", "callee", "later", "bypass", "incoming", "old_frame", "old_alias"):
             assert not text(results[name]) and "stack value unresolved" in results[name]["scope"], results[name]
         for name in ("partial", "conditional", "vector_changed"):
             assert not any(line.startswith("u32(") for line in text(results[name])), results[name]
@@ -703,6 +769,7 @@ def check_vector_spill_gpr_slices(exe, path):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
+        check_stack_portions(exe, Path(tmp)/"portions.dll")
         check_frame_suffix(exe, Path(tmp)/"frame-suffix.dll")
         check_stack_operand(exe, Path(tmp)/"operands-stack.dll")
         check_stack_writers(exe, Path(tmp)/"joined-writers.dll")

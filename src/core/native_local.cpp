@@ -446,8 +446,9 @@ struct LeafWrites {
     bool prove(const Decoder &,const Image &,std::uint32_t,const ZydisDecodedInstruction &);
 };
 
-bool fixed_memory_update(ZydisMnemonic m) {
-    switch (m) {
+bool fixed_memory_update(const ZydisDecodedInstruction &ins) {
+    if (ins.meta.category==ZYDIS_CATEGORY_SETCC) return true;
+    switch (ins.mnemonic) {
     case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_SBB:
     case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_NOT:
     case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_NEG:
@@ -633,7 +634,7 @@ struct StackHistory {
                 const bool copy=m==ZYDIS_MNEMONIC_MOV || xmm_store_copy(op.ins,op.op);
                 // A register-indexed bit string or scatter can write
                 // beyond the nominal operand. Keep the full alias barrier.
-                if ((!copy && !fixed_memory_update(m)) || n!=mem || !v.size || v.size%8 || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM)
+                if ((!copy && !fixed_memory_update(op.ins)) || n!=mem || !v.size || v.size%8 || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM)
                     w.bytes=-1;
                 else if (address.kind!=StackValue::Offset) {
                     if (!fixed_data_write(image,ip,op,v)) w.bytes=-1;
@@ -697,6 +698,7 @@ struct StackHistory {
         int index=-1;
         std::int64_t argument=0;
         bool reached_start=false;
+        int blocking=-1;
     };
     // Win64 home space has an address but no implicit argument value. A
     // callee can pass the coordinate outwards to look for an actual store.
@@ -726,7 +728,7 @@ struct StackHistory {
                 (w.source>=0 || (vector_slice && bits==64 && w.vector_slice &&
                                   (start==w.address || start==w.address+8))))
                 return {static_cast<int>(pos),0};
-            return {};
+            return {.blocking=static_cast<int>(pos)};
         }
         if (reaches_entry) return {-1,argument_slot(start,bits),true};
         return {-1,0,true};
@@ -901,7 +903,7 @@ std::optional<std::int64_t> fixed_sp_change(const Instruction &op,ZydisRegister 
 bool local_frame_write(const Instruction &op,const ZydisDecodedOperand &v,std::int64_t sp) {
     return sp<0 && frame_slot(v,op.ins.address_width) && v.mem.base==ZYDIS_REGISTER_RSP &&
         v.size && !(v.size%8) && v.mem.disp.value>=0 && v.mem.disp.value+v.size/8<=-sp &&
-        (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV || fixed_memory_update(op.ins.mnemonic) || xmm_store_copy(op.ins,op.op));
+        (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV || fixed_memory_update(op.ins) || xmm_store_copy(op.ins,op.op));
 }
 
 // A small leaf may branch around a register write, or use two distinct
@@ -2559,6 +2561,7 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
 // overwrite memory. No value or register alias is imported from here.
 BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowInstruction> code,OriginCache &cache) {
     const Decoder decoder(&cache);
+    offset=0;
     for (auto it=code.rbegin();it!=code.rend();++it) {
         Instruction op;
         if (!decoder.read(image,it->ip,op)) {
@@ -2577,6 +2580,12 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
             assumes_call_frame=true;
             continue;
         }
+        // RBP can be established before nonvolatile saves and a fixed
+        // allocation. Work backwards in coordinates at the block end.
+        if (const auto change=fixed_sp_change(op,ZYDIS_REGISTER_RBP)) {
+            offset-=*change;
+            continue;
+        }
         for (unsigned i=0;i<ins.operand_count;++i) {
             const auto &dst=op.op[i];
             if (writes(dst,ZYDIS_REGISTER_RSP)) return Step::Unknown;
@@ -2591,7 +2600,7 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
                      src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE)
                 delta=src.mem.disp.value;
             else return Step::Unknown;
-            offset=delta;
+            offset+=delta;
             return Step::Established;
         }
     }
@@ -2599,15 +2608,41 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
 }
 
 std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const std::uint32_t> path,
-        const OriginScan::StackRead &read,OriginCache &cache,ZydisRegister base,std::int64_t initial_bp) {
+        const OriginScan::StackRead &request,OriginCache &cache,ZydisRegister base,std::int64_t initial_bp,
+        StackPortion *portion) {
+    auto read=request;
     if (!read.rsp_offset || !read.bits || read.bits>64 || path.empty() || path.size()>128) return {};
     const Decoder decoder(&cache);
     Frame finish;
     const StackHistory history(decoder,image,path,false,true,&finish,initial_bp);
     if (finish.value(base)==Frame::unknown) return {};
     const auto start=finish.value(base)+*read.rsp_offset;
-    const auto index=history.find(static_cast<unsigned>(path.size()),start,read.bits,false).index;
-    if (index<0) return {};
+    const auto def=history.find(static_cast<unsigned>(path.size()),start,read.bits,false);
+    int index=def.index;
+    if (index<0) {
+        if (!portion || def.blocking<0) return {};
+        // Only the last overlapping write is known to survive. Do not
+        // extend a memory store as if it had zeroed a register's high bits.
+        index=def.blocking;
+        const auto &part=history.writes[index];
+        if (part.address!=start || (part.bytes!=1 && part.bytes!=2 && part.bytes!=4) ||
+            part.bytes*8>read.bits) return {};
+        if (part.source<0) {
+            Instruction op;
+            const auto ip=path[index];
+            if (part.bytes!=1 || !decoder.read(image,ip,op) ||
+                op.ins.meta.category!=ZYDIS_CATEGORY_SETCC || op.ins.operand_count_visible!=1 ||
+                op.op[0].type!=ZYDIS_OPERAND_TYPE_MEMORY || op.op[0].size!=8 ||
+                op.op[0].actions!=ZYDIS_OPERAND_ACTION_WRITE) return {};
+            portion->bits=8;
+            portion->predicate=true;
+            portion->flags=flag_producer(image,op.ins,path.first(index));
+            StackOrigin result;
+            result.stores.push_back({{ip,decoder.format(op,image.pe.image_base+ip)},ZYDIS_REGISTER_NONE,{}});
+            return result;
+        }
+        read.bits=static_cast<unsigned>(part.bytes)*8;
+    }
     const auto &write=history.writes[index];
     auto store=describe_store(decoder,image,path[index],write,start,read);
     if (!store) return {};
@@ -2642,6 +2677,7 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
         store->literal->value&=fixed_width::low(read.bits);
         store->line.text=stack_bits(store->literal->value,read.bits)+" ; from +0x"+hex_rva(store->literal->ip);
     }
+    if (portion && read.bits<request.bits) portion->bits=read.bits;
     StackOrigin result;
     result.stores.push_back(std::move(*store));
     return result;
