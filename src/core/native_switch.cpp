@@ -1583,7 +1583,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                 // In a large function with several tables the local CMP
                 // already gives the exact extent. Probe one incoming path
                 // here, then close all pending bounds together at the end.
-                needs_bound_proof=!shifted && repeated && !separate;
+                needs_bound_proof=!shifted && repeated && !separate && !scheduled_update;
                 computed=bounds({},needs_bound_proof);
                 // A path which bypasses the base definition must not hide
                 // an independently checked copy on another path. Only the
@@ -1652,9 +1652,13 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         count=static_cast<unsigned>(index.mask)+1;
         selector=ZydisRegisterGetString(selector_reg);
     }
-    // Require the explicit comparison to prove the complete index.
-    // Detached and inferred bounds retain their original proof windows.
-    if (scheduled_update && (!otherwise || computed)) return {};
+    // An independent update can follow a direct range guard even if the
+    // proof of zero high bits is in a predecessor. The same register
+    // must reach the indexed load unchanged, with the full checked range.
+    const bool scheduled_bound=scheduled_update && computed.has_value();
+    if (scheduled_update && !otherwise) return {};
+    if (scheduled_bound && (!relative32 || !same_base || remap || !same_selector ||
+        computed->maximum+1!=count)) return {};
     const auto selector_begin=first;
     first=std::min(first,remap_begin);
     std::optional<std::int64_t> table_base;
@@ -1811,7 +1815,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (view==SwitchView::Cases && selector_copy && !computed && !hoisted)
         out.loop=SwitchTable::Loop{selector_copy,v.ip,static_cast<std::uint32_t>(*anchor),
             static_cast<unsigned>(ZydisRegisterGetId(mem.mem.index)),static_cast<unsigned>(ZydisRegisterGetId(base)),true};
-    else if ((view==SwitchView::Cases || retry_default || separate || carried || incoming) &&
+    else if ((view==SwitchView::Cases || retry_default || separate || carried || incoming || scheduled_bound) &&
         width==4 && !remap && same_base && (computed || same_selector || hoisted))
         out.loop=SwitchTable::Loop{hoisted && !computed && !same_selector ? selector_begin : v.ip,v.ip,
             static_cast<std::uint32_t>(*anchor),
@@ -1981,7 +1985,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     }
     // A sibling dispatch can be the sole missing edge. Require both
     // table reads to close together before showing either count.
-    if (incoming && out.partial_paths && !closing) {
+    if ((incoming || scheduled_bound) && out.partial_paths && !closing) {
         if (!out.loop || !closed_switch_loop(image,start,w[jump].ip,out)) return {};
         out.partial_paths=false;
     }

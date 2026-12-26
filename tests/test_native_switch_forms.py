@@ -298,6 +298,24 @@ def run(exe, root):
         struct.pack_into("<ii", data, 0x400, 0x1048 - 0x2000 - bias, 0x1050 - 0x2000 - bias)
         return data, 0x1000 + len(code) - (3 if combine.endswith("41 ff e0") else 2)
 
+    # The comparison checks ESI while an earlier block proves that
+    # RSI has no high bits. Independent updates can straddle the load.
+    def scheduled(prefix="41 0f b6 f6 ff ce eb 01 cc", before="", after="45 31 ed"):
+        code = bytearray.fromhex(prefix + " 83 fe 01")
+        code += bytes([0x77, 0x40 - len(code) - 2]) + bytes.fromhex("48 8d 3d")
+        code += struct.pack("<i", 0x1000 - len(code) - 4)
+        code += bytes.fromhex(before + " 4c 63 14 b7 49 01 fa " + after + " 41 ff e2")
+        data = fixture(code)
+        struct.pack_into("<3i", data, 0x400, *(ip - 0x2000 for ip in targets[:3]))
+        return data, 0x1000 + len(code) - 3
+
+    for before, after in (("", "45 31 ed"), ("45 31 ed", ""), ("", "41 ff c5"), ("", "41 ff cd")):
+        check(*scheduled(before=before, after=after), cases=targets[:2])
+    for prefix in ("85 d2 74 05 89 ce eb 01 cc", "48 89 ce eb 01 cc"):
+        check(*scheduled(prefix), valid=False)
+    for before, after in (("31 ff", ""), ("40 30 f6", ""), ("44 89 c6", "45 31 ed"), ("", "45 31 d2")):
+        check(*scheduled(before=before, after=after), valid=False)
+
     # A bit scan of a nonzero mask picks one of four groups. The fifth
     # offset would be plausible if a zero mask could enter TZCNT.
     groups = (0x1048, 0x1050, 0x1060, 0x1050)
