@@ -585,7 +585,10 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
             frame.pending=0;
         }
         if (n>=16 && (!setup.active || !writes->slots)) break;
-        if (n==12) requested=0;
+        // A stack setup may already visit an earlier integer setter.
+        // Keep tracking GPRs during that walk, without extending the
+        // instruction window or changing layout and path-only queries.
+        if (n>=12 && (n>=24 || code.windowed || !setup.active)) requested=0;
         if (!requested && !setup.active && !frame.pending && (!writes || !writes->vectors)) break;
         const auto &[next,use]=*at;
         if (next<=landing || use.incoming || use.non_branch_entry || use.remote_label) break;

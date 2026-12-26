@@ -2613,6 +2613,15 @@ def check_submitted_inputs(exe, root):
     seed = "41b8 0c000000 "
     row, _ = select(seed + copies)
     assert row == "call +0x1000 [prior r8d=12@+0x1004]", row
+    # A long run of stack stores already keeps the local scan alive.
+    # Pick up its earlier integer setter without crossing a clobber,
+    # a newer use as scratch, or the end of the physical setup walk.
+    stores = "c7442428 01000000 c7442420 02000000 8b09"
+    for n, footer in ((14, "8b09"), (20, stores)):
+        assert "prior r8d=12@+0x1004" in select(seed+"90 "*n+footer)[0]
+        assert "r8d=12" not in select(seed+"90 "*(n+1)+footer)[0]
+    for between in ("41b0 03", "4489c0", "45 0f 44 c1", "ffd3"):
+        assert "r8d=12" not in select(seed+between+" 90 "*14+stores)[0], between
     row, _ = select("660fefc9" + copies)
     assert "prior xmm1=0@+0x1004" in row and "sub_1000(" not in row, row
     for changed in ("41b0 01", "450f44c1", "4c8903", "ffd3"):
