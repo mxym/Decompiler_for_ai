@@ -2810,6 +2810,59 @@ def check_peer_setups(exe, path):
         assert first == repeat and ("sub_1010(rcx)" in text(first)) == valid, (group, peer, first)
 
 
+def check_forwarded_stack_peers(exe, path):
+    # An unresolved exit leaves the target's observed prefix open. Two
+    # wrappers preserve the integer bank and forward two incoming slots.
+    tail = "4803442430 0301 03c2 4401c0 4401c8 85d2 7406 ff2500010000 c3"
+    sixth = "4c8b542478 4c89542428"
+    group = "8b442470 89442420 " + sixth
+    unwind = "01040100 04820000"
+
+    def check(valid, *groups, read="8b442428", suffix=tail, bits=32, peer=unwind):
+        parts = [bytes.fromhex(read + " " + suffix)]
+        calls = []
+        for body in groups:
+            start = 0x1000 + sum((len(p)+15)//16*16 for p in parts)
+            prefix = bytes.fromhex("4883ec48 " + body)
+            pc = start + len(prefix)
+            calls.append(f"explain call:rva:{pc:x} 1")
+            parts.append(prefix + direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c448 c3"))
+        data, entries = program(parts)
+        append_unwind(data, ["01000000", unwind] + [peer]*(len(groups)-1))
+        struct.pack_into("<I", data, 0x98+16, entries[1])
+        path.write_bytes(data)
+        replies = run(exe, path, calls + ["explain entry", calls[0]], mode="--session-compact")
+        line = text(replies[0])
+        assert line == text(replies[-1]) and ("sub_1000(" in line) == valid, (groups, replies)
+        assert ("sub_1000(" in text(replies[-2])) == valid, replies
+        if valid:
+            first = entries[1] + 8 + int(bits in (16, 64))
+            second = first + 9 + int(bits in (16, 64))
+            assert line == ("sub_1000(entry.rcx,entry.edx,entry.r8d,entry.r9d,"
+                            f"mem{bits}[rsp+32]=entry.slot5.u{bits}@+0x{first:x},"
+                            f"mem64[rsp+40]=entry.slot6.u64@+0x{second:x})"), replies
+
+    for width, load, copy in ((8, "0fb6442428", "8a442470 88442420"),
+                              (16, "0fb7442428", "668b442470 6689442420"),
+                              (32, "8b442428", "8b442470 89442420"),
+                              (64, "488b442428", "488b442470 4889442420")):
+        check(True, copy + " " + sixth, sixth + " " + copy, read=load, bits=width)
+    check(True, group, group + " 4889d9 ba04000000 41b803000000 41b902000000")
+    check(False, group)
+    check(False, group, group, peer="01040100 04620000")
+    check(False, group, group, suffix=tail.replace("4401c8", ""))
+    check(False, "8a442470 88442420 " + sixth, "8a642470 88442420 " + sixth, read="0fb6442428")
+    for wrong in ("8b442478 89442420", "8b442470 6689442420", "8b442470 b001 89442420",
+                  "c7442470 01000000 8b442470 89442420", "7404 8b442470 89442420"):
+        check(False, group, wrong + " " + sixth)
+    check(False, group, group + " b101")
+    check(False, group, group + " 89442430")
+    # A third caller forwarding a longer group keeps the suffix open.
+    check(False, group, group, group + " 488b842480000000 4889442430")
+    check(False, group, group, group + " c7442430 01000000")
+    check(False, group, group, group + " c7442430 01000000 89442438")
+
+
 def check_msvc_stack_peer(exe, path):
     from test_native_seh import cpp_invoice
 
@@ -7267,6 +7320,7 @@ if __name__ == "__main__":
         check_reconverging_values(exe, root / "diamonds.dll")
         check_anonymous_recursion(exe, root / "anonymous.dll")
         check_peer_setups(exe, root / "peers.dll")
+        check_forwarded_stack_peers(exe, root / "forwarded-stack-peers.dll")
         check_msvc_stack_peer(exe, root / "msvc-stack-peer.dll")
         check_peer_entries(exe, root / "peer-entries.dll")
         check_mixed_call_budget(exe, root / "mixed-budget.dll")

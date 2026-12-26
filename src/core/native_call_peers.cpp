@@ -2,6 +2,7 @@
 #include "native_call_predecessors.hpp"
 #include "native_exception.hpp"
 #include "native_function.hpp"
+#include "native_local.hpp"
 #include "native_xmm.hpp"
 
 #include <algorithm>
@@ -317,6 +318,68 @@ bool first_slot_save(const Image &image,const PeerBody &code,Position call,const
     return false;
 }
 
+// A wrapper can leave the whole integer bank unchanged. Require each
+// outgoing slot to be a same-width copy of the corresponding incoming
+// slot. This is corroboration only for positions the target already
+// consumed, never a setter for an unobserved register.
+bool forwarded_group(const Image &image,const PeerBody &code,Position call,const WinCallTrial &trial,unsigned slots) {
+    if (code.dispatch || call-code.ops.begin()>32 || trial.required || trial.vectors ||
+        std::ranges::find(trial.bits,0)!=trial.bits.end()) return false;
+    const auto owner=image.runtime_piece(call->ip);
+    if (!owner || owner->handler_flags) return false;
+    const auto frame=image.fixed_stack_allocation(call->ip);
+    if (!frame || frame->begin!=code.ops.front().ip || frame->probe_call || frame->bytes<32+8*slots) return false;
+    // Index by physical register to kill aliases on every write. The
+    // store must still read the exact slice loaded (e.g. AL vs AH).
+    struct Copy {ZydisRegister reg; unsigned mask;};
+    std::array<Copy,16> copies{};
+    unsigned written=0;
+    OriginCache cache;
+    for (auto it=code.ops.begin();it!=call;++it) {
+        if (it->ip+it->length!=std::next(it)->ip || it->flow!=Flow::Next) return false;
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(image.at(it->ip,true),ins,ops) || ins.length!=it->length ||
+            ins.address_width!=64 || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+        // The fixed frame checker limits the prologue instructions.
+        // A MOV within that prologue can still replace an input.
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV) {
+            if (it->ip<frame->body || ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+            return false;
+        }
+        const auto &dst=ops[0],&src=ops[1];
+        if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto reg=gpr_number(dst.reg.value);
+            if (reg<0 || reg==4 || slot(dst.reg.value)) return false;
+            copies[reg]={};
+            if (it->ip<frame->body || src.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+                !frame_slot(src,ins.address_width) || src.mem.base!=ZYDIS_REGISTER_RSP ||
+                src.mem.disp.value<std::int64_t(frame->bytes)+40) continue;
+            const auto row=static_cast<unsigned>(it-code.ops.begin());
+            const StackBlock block{std::span(code.ops).first(row+1)};
+            unsigned remaining=row+1;
+            const auto from=stack_origin(image,frame->begin,{&block,1},row,{0,src.size,0},remaining,cache);
+            if (!from || from->incoming.empty() || !from->stores.empty() || from->assumes_call_frame) continue;
+            const auto offset=from->incoming_address-40;
+            if (offset<0 || offset>=8*slots || offset%8) continue;
+            if (trial.stack[offset/8]==src.size) copies[reg]={dst.reg.value,1u<<(offset/8)};
+        } else {
+            if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || !frame_slot(dst,ins.address_width) ||
+                dst.mem.base!=ZYDIS_REGISTER_RSP) return false;
+            const auto off=dst.mem.disp.value;
+            if (it->ip<frame->body || off>=32+8*slots) continue;
+            if (off<32 || off%8 || src.type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+            const auto reg=gpr_number(src.reg.value);
+            const auto bit=1u<<((off-32)/8);
+            if (reg<0 || copies[reg].reg!=src.reg.value || copies[reg].mask!=bit || (written&bit)) return false;
+            written|=bit;
+        }
+    }
+    return written==(1u<<slots)-1 && std::none_of(call,code.ops.end(),[&](const auto &op) {
+        return (op.flow==Flow::Jump || op.flow==Flow::Conditional) && op.target==frame->begin;
+    });
+}
+
 // Count independently prepared stack ranges. Only the nearest writes to
 // one RSP epoch count. A store seen on another path, behind a call, or
 // through a possibly aliasing address cannot fill a gap in this group.
@@ -572,7 +635,17 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         written&=(1u<<std::countr_zero(addressed))-1;
         widths=false;
     }
-    if (!written || (written&(written+1)) || std::popcount(integer|vectors)<2) return;
+    if (!written || (written&(written+1))) return;
+    if (std::popcount(integer|vectors)<2) {
+        // Verify only the slots read by the target. An adjacent extra
+        // write in this group is a veto, even if it stores a constant.
+        if (slots && written>=expected_stack && !integer && !vectors && !needs_integer && widths &&
+            start==code.ops.front().ip && forwarded_group(image,code,call,trial,static_cast<unsigned>(slots))) {
+            out.stack_seen|=std::bit_floor(written);
+            if (written==expected_stack) out.stack_repeated|=std::bit_floor(written);
+        }
+        return;
+    }
     // Even a longer interrupted group must be supported by all four
     // registers. Partial setups can contain unrelated adjacent spills.
     if (split_integer && integer!=15) return;
