@@ -821,6 +821,27 @@ struct Budget {
     // summaries and out of every ordinary prototype decision.
     WinCallTrial context;
     std::uint16_t context_floating=0;
+    // Order retries by positive evidence. A missing position in one
+    // pass cannot disprove a read in another. Incompatible banks must
+    // not be merged, even when both give the same argument count.
+    static bool covers(const WinCallTrial &upper,const WinCallTrial &lower) {
+        if (lower.vectors&~upper.vectors) return false;
+        for (unsigned i=0;i<lower.bits.size();++i) {
+            if (!lower.bits[i] || (lower.required&(1u<<i))) continue;
+            const bool read_after_copy=(lower.relayed&~upper.relayed)&(1u<<i);
+            if ((upper.required&(1u<<i)) || (!read_after_copy && lower.bits[i]>upper.bits[i]) ||
+                ((upper.vectors^lower.vectors)&(1u<<i))) return false;
+        }
+        for (unsigned i=0;i<lower.stack.size();++i)
+            if (lower.stack[i]>upper.stack[i]) return false;
+        return true;
+    }
+    void include(const WinCallTrial &trial,std::uint16_t floating,bool independent=true) {
+        if (independent && (!context || covers(trial,context))) {
+            context=trial;
+            context_floating=floating;
+        } else if (!covers(context,trial)) context={};
+    }
     unsigned probes=0;
     std::array<std::uint64_t,target_limit> unresolved{};
     void remember(U32 target,const InputProbe &result,unsigned independent_level=0) {
@@ -1291,6 +1312,7 @@ struct Probe {
     bool local_cutoff=false;
     bool refine=false,can_refine=false,local_tables=false,exhausted=false,unknown_jump=false;
     unsigned forwarded32=0,forwarded64=0;
+    std::array<std::uint8_t,4> passed_homes{};
     // A same-position restore can support a fresh caller setup, but
     // an earlier conditional write leaves the saved origin uncertain.
     unsigned restored_inputs=0,conditional_inputs=0;
@@ -3574,6 +3596,8 @@ struct Probe {
                         }
                     }
                     if (held!=255 && held!=15) {input_conflict=true; break;}
+                    if (((s.home_origins>>(8*index))&255u)==held)
+                        passed_homes[index]=std::max(passed_homes[index],std::uint8_t(held==255 ? 64 : 32));
                     require_home|=1u<<index;
                 }
             }
@@ -4680,13 +4704,22 @@ struct Probe {
             if (StackMask::bytes(8*i,trial.stack[i]/8)&~stack_bytes) return {};
         unsigned seen=scalar_vectors;
         for (unsigned i=0;i<4;++i) {
-            const auto bits=reads[win[i]];
+            const auto reg=1u<<win[i];
+            auto bits=reads[win[i]];
             const bool vector=scalar_vectors&(1u<<i);
+            // An untouched bank at an opaque call is not an input.
+            // A copy moved to another ABI position, or a pointer to
+            // the actual entry copy, is a positive physical witness.
+            if (!bits && !(conditional_inputs&reg)) {
+                bits=(forwarded64&reg) ? 64u : (forwarded32&reg) ? 32u : 0u;
+                bits=std::max(bits,unsigned(passed_homes[i]));
+                if (bits) trial.relayed|=1u<<i;
+            }
             if (vector && (bits || !scalar_reads[i])) return {};
             if (bits) seen|=1u<<i;
             trial.bits[i]=static_cast<std::uint8_t>(vector ? scalar_reads[i] : bits);
         }
-        if (!seen || (require_home&~seen)) return {};
+        if (!(seen&~trial.relayed) || (require_home&~seen)) return {};
         const auto count=stack_bytes ? 4u : unsigned(std::bit_width(seen));
         const auto missing=((1u<<count)-1)&~seen;
         // The next observed position fixes the ordinal of a single
@@ -4699,6 +4732,26 @@ struct Probe {
         trial.vectors=static_cast<std::uint8_t>(scalar_vectors);
         trial.site_only=true;
         return trial;
+    }
+
+    void revise_context(Budget &work,bool independent=true) const {
+        const auto trial=physical_candidate();
+        if (trial) {
+            const auto floating=trial.stack[0] ? static_cast<std::uint16_t>(stack_scalars.mask(trial.stack)) : 0;
+            work.include(trial,floating,independent);
+        } else if (work.context) {
+            // Even an incomplete replay can contradict the prior bank.
+            auto &prior=work.context;
+            if (inconsistent_decode || stack_argument_address || (scalar_vectors&~prior.vectors) ||
+                std::max(stack_bytes.slots(),unsigned(std::bit_width(written_slots)))>
+                    std::ranges::count_if(prior.stack,[](auto bits){return bits!=0;})) prior={};
+            for (unsigned i=0;prior && i<4;++i) {
+                const auto id=win[i];
+                const auto used=reads[id] || ((forwarded32|forwarded64)&(1u<<id)) || (require_home&(1u<<i));
+                if ((used && (!prior.bits[i] || (prior.vectors&(1u<<i)))) ||
+                    reads[id]>prior.bits[i] || scalar_reads[i]>prior.bits[i]) prior={};
+            }
+        }
     }
 
     InputProbe run() {
@@ -5299,11 +5352,8 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     auto result=probe.run();
     if (!depth && !image.sysv_abi() && !result.inputs.resolved && !result.inputs.encoded &&
         !result.inputs.trial && !result.inputs.caller_trial && piece && piece->win64_unwind &&
-        piece->entry_end==piece->end) {
-        budget.context=probe.physical_candidate();
-        if (budget.context.stack[0])
-            budget.context_floating=static_cast<std::uint16_t>(probe.stack_scalars.mask(budget.context.stack));
-    }
+        piece->entry_end==piece->end)
+        probe.revise_context(budget);
     result.deferred_stop=probe.deferred_stop && !probe.input_conflict && !probe.inconsistent_decode &&
         !probe.displaced && !probe.return_storage && !probe.indirect_return_storage && !probe.unknown_jump &&
         (!depth || probe.normal_exit);
@@ -5542,6 +5592,9 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             image.readonly_section(target,extent,true);
         if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
         const auto more=extended->run();
+        if (piece && piece->win64_unwind && piece->entry_end==piece->end && !result.inputs.resolved &&
+            !result.inputs.trial && !result.inputs.encoded && !result.inputs.caller_trial)
+            extended->revise_context(budget,!extra.cycles);
         if (return_replay) {
             if (!more.inputs.trial || extra.cycles || extended->uncertain_flow || extended->exhausted ||
                 extended->unknown_jump || extended->bounded_callee || extended->self_call ||
@@ -5895,6 +5948,8 @@ CallInputs call_inputs(const Image &image,U32 target) {
         retry.check_child_stop=child_stop;
         const auto candidate=inspect(image,target,retry,0);
         const auto &more=candidate.inputs;
+        if (budget.context && retry.context)
+            budget.include(retry.context,retry.context_floating,!retry.cycles);
         // The retry can confirm both a forwarded read and a returned
         // pointer alias. Preserve them together as physical evidence,
         // without replacing an existing caller trial.

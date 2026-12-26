@@ -27,6 +27,9 @@ struct WinCallTrial {
     // A verified local setup is mandatory. Other callers cannot
     // certify this observation or change an ABI result convention.
     bool site_only=false;
+    // Explicitly re-routed incoming values (including an addressed
+    // copy of a register). Each must also arrive at this call.
+    std::uint8_t relayed=0;
     bool open() const {return peers || site_only;}
     bool operator==(const WinCallTrial &) const = default;
     explicit operator bool() const {return bits[0]!=0;}

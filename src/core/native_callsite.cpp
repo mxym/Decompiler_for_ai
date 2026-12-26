@@ -2587,23 +2587,32 @@ public:
         const bool integer=!candidate.vectors && !candidate.stack[0];
         const unsigned required=integer ? (1u<<candidate.count)-1 : candidate.required;
         // The local and forwarding checks may prove different positions.
-        const auto local=local_definitions(call,candidate,required,true);
-        const bool full=local==required;
-        if (!full && !integer && (prepared(call,candidate,regs)|local)!=required) return false;
+        const auto local=local_definitions(call,candidate,required|trial.relayed,true);
+        const bool full=(local&required)==required;
+        if (!full && !integer && (required&~(prepared(call,candidate,regs)|local))) return false;
         const auto count=static_cast<unsigned>(std::ranges::count_if(candidate.stack,
             [](auto width){return width!=0;}));
         // A physical caller can corroborate the observed prefix without
         // another function nearby. Demand a fresh last register for an
         // integer prefix, or a real setup in addition to the stack stores.
         // Pure forwarding, mixed bit copies and recursion still need peers.
+        const auto relay=[&] {
+            if (!trial.relayed) return true;
+            if (integer && !local) return false;
+            remaining=96;
+            for (unsigned i=0;i<candidate.count;++i)
+                if ((trial.relayed&~local&(1u<<i)) &&
+                    !before(call,regs[i],bytes(candidate.bits[i]),true,10)) return false;
+            return true;
+        };
         const bool local_only=trial.open() && !trial.recursive && !trial.typed_setup &&
             !padded && call->second.direct && *call->second.direct!=entry &&
-            (!integer || (local&(1u<<(candidate.count-1)))) &&
+            (!integer || ((local|trial.relayed)&(1u<<(candidate.count-1)))) &&
             (!trial.site_only || !(candidate.required&~local)) &&
             outgoing_area(call,count) &&
             (!caller_frame->probe_call || full) &&
             (!count || candidate.vectors || local_definitions(call,candidate,15,true)) &&
-            (!integer || !out.unresolved || !next_argument_used(call,candidate.count));
+            (!integer || !out.unresolved || !next_argument_used(call,candidate.count)) && relay();
         if (!local_only && (trial.site_only || (integer && !full))) return false;
         FunctionCode::KnownCall evidence;
         // The same ordinal may still be live in the integer bank

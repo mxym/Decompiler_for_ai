@@ -2819,14 +2819,15 @@ def check_local_layout(exe, path):
     bank = "4889d9 ba04000000 41b803000000 41b902000000"
     pair = "4889d9 ba04000000"
 
-    def inspect(body, setup, unwind="01040100 04620000", start="4883ec38", end="4883c438 c3"):
+    def inspect(body, setup, unwind="01040100 04620000", start="4883ec38", end="4883c438 c3",
+                callee="01000000"):
         child = bytes.fromhex(body)
         entry = 0x1000 + (len(child)+15)//16*16
         code = bytes.fromhex(start + " " + setup)
         pc = entry + len(code)
         data, _ = program([child, code + direct(0xe8, pc, 0x1000) + bytes.fromhex(end)])
         struct.pack_into("<I", data, 0x98+16, entry)
-        append_unwind(data, ["01000000", unwind])
+        append_unwind(data, [callee, unwind])
         path.write_bytes(data)
         q = f"explain call:rva:{pc:x} 1"
         first, whole, repeat = run(exe, path, [q, "explain entry", q], mode="--session-compact")
@@ -2852,6 +2853,22 @@ def check_local_layout(exe, path):
     assert inspect(writer, pair) == "sub_1000(rbx,edx=4)"
     assert inspect(gap, pair + " 41b803000000") == "sub_1000(rbx,edx=4,3)"
     assert inspect("4889c8 f30f1109 c3", "4889d9 f30f100b").startswith("sub_1000(rbx,xmm1.f32)")
+    # Save R8 in its own home and pass that address together with two
+    # re-routed registers. A caller may supply only the receiver and
+    # forward the three untouched incoming values.
+    relay = "4c89442418 4883ec38 488b01 4889d1 4d89c8 488d542450 ff5010 4883c438 c3"
+    frame = "01090100 09620000"
+    assert inspect(relay, "4889d9", callee=frame) == "sub_1000(rbx,entry.rdx,entry.r8,entry.r9)"
+    assert inspect(relay, pair, callee=frame) == "sub_1000(rbx,edx=4,entry.r8,entry.r9)"
+    assert inspect(relay.replace("4d89c8", "4d31c0"), "4889d9", callee=frame) == (
+        "sub_1000(rbx,entry.rdx,entry.r8)")
+    # The caller clobbered volatile registers, or the saved value and
+    # address disagree. Neither can justify forwarding all four inputs.
+    for body, setup in ((relay, "ff5010 4889d9"), (relay.replace("2450", "2448"), "4889d9"),
+                        (relay.replace("2418", "2410"), "4889d9")):
+        row = inspect(body, setup, callee=frame)
+        assert "sub_1000(" not in row, row
+
     # An extra byte in the next slot, a live address used locally, or
     # an assignment before the last few moves defeats a short prefix.
     for case in ((writer, ""), (writer, bank), (gap, "4889d9 41b803000000"),
