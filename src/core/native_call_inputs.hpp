@@ -68,6 +68,9 @@ struct CallInputs {
     // A suffix of untouched Win64 registers only reaches an opaque call.
     // The prefix still needs independent evidence at this particular site.
     bool caller_trial=false;
+    // A terminal path with no live entry arguments still requires
+    // the caller to rule out any explicit preparation.
+    bool empty_trial=false;
     WinCallTrial trial{};
 };
 

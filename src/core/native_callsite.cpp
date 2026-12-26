@@ -2392,6 +2392,80 @@ public:
         return true;
     }
 
+    // No consumed arguments is weaker than a declared empty list.
+    // Trace each predecessor to a previous call or the function entry.
+    // Only computations already consumed by the caller before a branch
+    // can explain a write in the integer bank. An assignment afterwards
+    // or a short or conditional write still conflicts with the trial.
+    bool empty_setup(Iter at,unsigned &budget) {
+        unsigned left=32;
+        const auto scan=[&](auto &self,Iter pos,unsigned used,bool guarded) -> bool {
+            for (;;) {
+                if (!left || !budget) return false;
+                --left;
+                --budget;
+                const auto &[ip,current]=*pos;
+                if (current.non_branch_entry || current.remote_label) return false;
+                if (current.incoming) {
+                    unsigned seen=0;
+                    for (auto edge=edges_into(ip);edge!=edges.end() && edge->to==ip;++edge) {
+                        const auto src=code.ops.find(edge->from);
+                        if (src==code.ops.end() || !src->second.direct || !visible_data(src->second.ins) ||
+                            !self(self,src,used,guarded || src->second.ins.meta.category==ZYDIS_CATEGORY_COND_BR))
+                            return false;
+                        seen+=edge->count;
+                    }
+                    if (seen!=current.incoming) return false;
+                }
+                if (!fallthrough(pos)) return current.incoming || ip==entry;
+                const auto &[before,op]=*--pos;
+                const auto kind=op.as_flow(before,image.pe.subsystem).flow;
+                if (kind==Flow::Call) return pos!=at && !op.no_return && !op.linked() &&
+                    (!op.direct || *op.direct!=before+op.ins.length);
+                const auto m=op.ins.mnemonic;
+                if (address_hint(op.ins) || m==ZYDIS_MNEMONIC_VZEROUPPER) continue;
+                if (!visible_data(op.ins)) return false;
+                if (kind==Flow::Conditional && op.direct) {
+                    guarded=true;
+                    continue;
+                }
+                if (kind!=Flow::Next) return false;
+                if (m==ZYDIS_MNEMONIC_SUB && op.ins.operand_count_visible==2 &&
+                    op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].reg.value==ZYDIS_REGISTER_RSP)
+                    return private_frame(pos).has_value();
+                if (!guarded) {
+                    if (!scratch_step(op)) return false;
+                    continue;
+                }
+                unsigned reads=0,writes=0;
+                for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
+                    const auto &v=op.ops[i];
+                    // The value of a pure comparison or copy can still
+                    // pass unchanged. Only count computation or addressing.
+                    if (v.type==ZYDIS_OPERAND_TYPE_MEMORY ||
+                        ((v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && v.size>=32 && !zero(op) &&
+                         m!=ZYDIS_MNEMONIC_TEST && m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_MOV))
+                        reads|=inputs(v);
+                    if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                    if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+                    const auto reg=full(v.reg.value);
+                    const auto lane=xmm_id(v.reg.value);
+                    if (reg==ZYDIS_REGISTER_RSP || (lane>=0 && lane<4)) return false;
+                    const unsigned mask=bit(reg);
+                    writes|=mask;
+                    if (std::ranges::find(win,reg)==std::end(win)) continue;
+                    if (v.size<32 || (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) || zero(op) ||
+                        (m==ZYDIS_MNEMONIC_MOV && op.ins.operand_count_visible==2 &&
+                         op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) return false;
+                    const auto flags=op.ins.cpu_flags;
+                    if (!(used&mask) && !(flags && (flags->modified&op.live_flags_after))) return false;
+                }
+                used=(used&~writes)|reads;
+            }
+        };
+        return scan(scan,at,0,false);
+    }
+
     bool other_preparation(Iter at,const CallInputs &inputs,std::span<const Reg> args,unsigned &budget,
                            bool padded_extent=false,bool follow_branches=false,
                            FunctionCode::KnownCall *site=nullptr,const WinCallTrial *trial=nullptr,
@@ -2990,7 +3064,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
     const bool reuse_layout=!image.sysv_abi() && code.bound && !code.inferred && !code.fragment &&
         !code.windowed && code.partial.empty() && !unwind && !code.resume_rva;
     const bool window_inputs=code.window_incoming && !image.sysv_abi() && !code.overlap;
-    unsigned peer_checks=24,scalar_imports=32,import_work=1024;
+    unsigned peer_checks=24,scalar_imports=32,import_work=1024,empty_work=1024;
     std::optional<bool> padded_extent,restored_exits;
     const auto verified_tail=[&] {
         if (!padded_extent) padded_extent=padded_call_extent(image,code,entry);
@@ -3073,6 +3147,16 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         const bool recursive_trial=recursive && input.trial.recursive && code.partial.empty() &&
             !code.overlap && code.jumps.empty() && (code.switches.empty() || code.switch_edges_closed) &&
             !op.non_branch_entry && (!op.incoming || !input.trial.peers);
+        if (input.empty_trial && code.bound && !code.inferred && !code.fragment && !code.windowed &&
+            !unwind && !code.resume_rva && code.local_branches_known() &&
+            !setup && op.direct && !recursive && !dwarf && !pdb &&
+            !input.count && !input.trial && prior==code.known_calls.end() &&
+            definitions.empty_setup(call,empty_work)) {
+            site.observed=true;
+            code.known_calls.emplace(call->first,std::move(site));
+            row.kind=BodyRowKind::ForwardCall;
+            continue;
+        }
         const bool confirmed=op.direct && input.trial && (!recursive || recursive_trial) && !unwind && !dwarf && !pdb &&
             definitions.confirm_scalar(call,input.trial,input,site,trial_work,trial_lookups,
                                        saved->second.trial_support,padded_inputs);

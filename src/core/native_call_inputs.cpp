@@ -1244,6 +1244,7 @@ struct Probe {
     unsigned entry_deref=0,passed_deref=0;
     unsigned displaced=0;
     bool needs_cleanups=false,cleanup_unwinds=false;
+    bool terminal_import=false,tail_transfer=false;
     bool padded_fallthrough=false;
     const ExceptionPaths *cleanups=nullptr;
 
@@ -3012,6 +3013,7 @@ struct Probe {
         return {};
     }
     bool transfer(State &s,const Ins &ins,Operand *ops,bool tail,Continuation *next=nullptr) {
+        tail_transfer|=tail;
         const auto &dest=ops[0];
         if (s.scratch) {
             input_conflict=true;
@@ -3283,6 +3285,7 @@ struct Probe {
         if (s.exceptional && tail && child.end==CallEnd::Returns) return false;
         if (cleanups && !schedule_cleanup(s,base+s.off-ins.length,base+s.off,tail)) return false;
         if (child.end!=CallEnd::Returns) {
+            terminal_import|=child.inputs.encoded && child.end!=CallEnd::Resumes;
             // An exception can still enter local handlers with saved values.
             // Leave that path open; only the machine fall-through is absent.
             const bool resume=child.end==CallEnd::Resumes;
@@ -3936,6 +3939,21 @@ struct Probe {
         return std::ranges::none_of(dispatches,[](const auto &p){return p.second.possible();});
     }
 
+    // An opaque call may follow a fixed external call that has already
+    // clobbered the volatile banks. It cannot on its own establish an
+    // empty layout. Require a known terminal import, a closed graph and
+    // no live argument reaching any transfer or cleanup.
+    bool empty_terminal() const {
+        return terminal_import && exit_seen && !normal_exit && !tail_transfer && !self_call &&
+            !uncertain_flow && !inconsistent_decode && !input_conflict && !exhausted &&
+            !bounded_callee && !padded_fallthrough && !stack_bytes && !written_slots &&
+            !stack_argument_address && !shared_stack && !return_storage && !indirect_return_storage &&
+            !frontier && !scalar_vectors && !pending_vectors && !deferred_vectors && !has_lane_copies &&
+            !require_home && !scratch_homes && !stored_inputs && !returned_inputs &&
+            (!possible_handler || (cleanups && cleanup_unwinds)) &&
+            std::ranges::none_of(reads,[](unsigned n){return n!=0;});
+    }
+
     InputProbe run() {
         const auto summary=[&](CallInputs inputs={}) {
             // Opaque callees make the input frontier incomplete, but a
@@ -4328,6 +4346,71 @@ U32 forwarding_entry(U32 target,std::span<const std::uint8_t> code,bool bounded)
     return static_cast<U32>(dest);
 }
 
+// A small wrapper can assign a fixed argument and delegate to a
+// non-returning helper. Check the helper with only those incoming
+// values removed. Never carry an open signature or a no-return fact
+// into ordinary interprocedural analysis.
+bool empty_terminal_wrapper(const Image &image,U32 target,std::span<const std::uint8_t> code) {
+    if (code.size()<10 || code.size()>48 || code.back()!=0xcc ||
+        code[0]!=0x48 || code[1]!=0x83 || code[2]!=0xec || code[3]!=40) return false;
+    constexpr Image::FrameOp frame[]{ {Image::FrameOp::Allocate,4,0,40} };
+    if (!image.matches_frame(target,target+static_cast<U32>(code.size()),frame)) return false;
+    unsigned supplied=0,off=4;
+    while (off<code.size()) {
+        Ins ins;
+        Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(code.subspan(off),ins,ops)) return false;
+        off+=ins.length;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
+            if (ins.length!=5 || !ins.raw.imm[0].is_relative || !supplied || off==code.size() ||
+                !std::ranges::all_of(code.subspan(off),[](auto b){return b==0xcc || b==0x90;})) return false;
+            const auto ip=std::int64_t(target)+off+ins.raw.imm[0].value.s;
+            if (ip<=0 || ip>=image.pe.image_size) return false;
+            const auto dest=static_cast<U32>(ip);
+            const auto piece=image.runtime_piece(dest);
+            if (!piece || !piece->win64_unwind || piece->entry!=dest || piece->begin!=dest ||
+                piece->end!=piece->entry_end || piece->end<=dest || piece->end-dest>256 ||
+                (piece->end>target && dest<target+code.size()) ||
+                (image.has_entry() && dest==image.pe.entry_rva) || image.go_code(dest) ||
+                image.vectorcall_entry(dest)) return false;
+            const auto bytes=image.at(dest,true);
+            const auto n=piece->end-dest;
+            if (bytes.size()<n || !image.readonly_section(dest,n,true) ||
+                !image.loader_unchanged(dest,n) || !image.contiguous_code(dest,n)) return false;
+            const auto name=linkage_name(image,dest);
+            if (!name || !name->primary.empty() || !name->alternate.empty()) return false;
+            ExceptionPaths paths;
+            const bool handler=piece->handler_flags || piece->handler || piece->handler_data;
+            if (handler) {
+                paths=ExceptionRootScan(image).get(*piece,false);
+                if (!paths.gnu_roots || !paths.cleanup_only || paths.paths.empty() || paths.paths.size()>8)
+                    return false;
+            }
+            Budget work{nullptr};
+            work.targets=0;
+            work.active[0]=dest;
+            auto check=std::make_unique<Probe>(image,bytes.first(n),dest,n,work,0,nullptr,false,false,handler);
+            check->remaining=128;
+            check->silent_work=check->late_work=0;
+            if (handler) check->cleanups=&paths;
+            for (auto reg:Probe::win) if (supplied&(1u<<reg)) check->paths[0].values[reg]={};
+            check->run();
+            return !work.cycles && check->empty_terminal();
+        }
+        if (!visible_data(ins) || ins.operand_count_visible!=2 || ins.address_width!=64 ||
+            (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            ops[0].size<32) return false;
+        const auto reg=gpr_number(ops[0].reg.value);
+        if (reg<0 || std::ranges::find(Probe::win,reg)==std::end(Probe::win)) return false;
+        const bool address=ins.mnemonic==ZYDIS_MNEMONIC_LEA && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            ops[1].mem.base==ZYDIS_REGISTER_RIP && ops[1].mem.index==ZYDIS_REGISTER_NONE;
+        if (!address && (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE))
+            return false;
+        supplied|=1u<<reg;
+    }
+    return false;
+}
+
 InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,bool *skipped,U32 *forward) {
     if (depth>=budget.active.size() ||
         std::find(budget.active.begin(),budget.active.begin()+depth,target)!=budget.active.begin()+depth ||
@@ -4403,6 +4486,12 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     Probe probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
                 inferred_leaf,shared,possible_handler);
     auto result=probe.run();
+    if (!depth && !image.sysv_abi() && !layout && !shared && raw->primary.empty() && piece && !possible_handler &&
+        !result.inputs.count && !result.inputs.trial && !probe.input_conflict && !probe.inconsistent_decode &&
+        !probe.normal_exit && !probe.exhausted && !budget.cycles && n==extent && n<=256 &&
+        image.readonly_section(target,n,true) && image.loader_unchanged(target,n) &&
+        (probe.empty_terminal() || (probe.rejected_flow && empty_terminal_wrapper(image,target,bytes.first(n)))))
+        result.inputs.empty_trial=true;
     // Even an anonymous leaf with an indirect exit may have a definite
     // memory read before any branch. Pass only that positive witness,
     // never its open register bank or the suffix of its stack.
@@ -4833,7 +4922,8 @@ CallInputs call_inputs(const Image &image,U32 target) {
             result.bounded_body=true;
             result.unresolved=0;
         } else if (!image.sysv_abi() && (result.unresolved&win_trial)) {
-            result.caller_trial=true;
+            result.caller_trial=result.count!=0;
+            result.empty_trial=!result.count;
             result.unresolved&=~win_trial;
         }
         auto widths=(memo>>3)&0x3fff;
@@ -4966,7 +5056,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
     // An encoded layout has no unresolved integer slots. Share that field
     // with its alternative-layout flag.
     const auto missing=result.encoded ? unsigned(result.alternatives) :
-        result.bounded_body ? bounded_marker : result.unresolved|(result.caller_trial ? win_trial : 0u);
+        result.bounded_body ? bounded_marker : result.unresolved|((result.caller_trial || result.empty_trial) ? win_trial : 0u);
     // The spare count tag is private to this process-local memo. It is
     // emitted only for unencoded, unclosed and strictly observed widths.
     const bool prefix=result.entry_read32!=0;

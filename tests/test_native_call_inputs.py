@@ -4678,6 +4678,89 @@ def check_import_budget(exe, path):
             assert ("sub_1000(3)" in view) == valid, (count, module, symbol, view)
 
 
+def check_empty_terminal(exe, path):
+    def inspect(setup="", helper="", *, supply="b9 03000000", through=True, symbol="exit",
+                module="ucrtbase.dll", padding="cc", unwind=True, writable=False):
+        frame = bytes.fromhex("4883ec28")
+        child = frame + bytes.fromhex(helper)
+        child += b"\xff\x15" + struct.pack("<i", 0x2160 - 0x1000 - len(child) - 6) + b"\xcc"
+        wrapper = frame + bytes.fromhex(supply)
+        caller = frame + bytes.fromhex("8b03 83c001 83c002 83c003 83c004 " + setup)
+        _, middle, entry = program([child, wrapper + bytes(5) + bytes.fromhex(padding), caller])[1]
+        wrapper += direct(0xe8, middle + len(wrapper), 0x1000) + bytes.fromhex(padding)
+        target = middle if through else 0x1000
+        pc = entry + len(caller)
+        caller += direct(0xe8, pc, target) + bytes.fromhex("4883c428 c3")
+        data, _ = program([child, wrapper, caller])
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        add_crt_import(data, module, symbol, writable=writable)
+        data[0x480:0x488] = bytes.fromhex("01 04 01 00 04 42 00 00")
+        for i in range(3):
+            if i or unwind:
+                struct.pack_into("<I", data, 0x408 + 12*i, 0x2080)
+        path.write_bytes(data)
+        point = f"explain call:rva:{pc:x} 1"
+        body = f"explain {entry:x}"
+        first, full, repeat = run(exe, path, [point, body, point], mode="--session-compact")
+        assert text(first) == text(repeat), (first, repeat)
+        shown = f"sub_{target:x}()"
+        assert (shown in text(first)) == (shown in text(full)), (first, full)
+        return shown in text(full), text(full)
+
+    for opts in ({}, dict(through=False, symbol="abort"), dict(through=False, helper="31c9"),
+                 dict(supply="488d0d 13000000"), dict(setup="4889c2 48c1ea3d 7501 90")):
+        valid, view = inspect(**opts)
+        assert valid, (opts, view)
+    for opts in (dict(supply="ba 07000000"), dict(supply="b1 03"), dict(supply="4889d9"),
+                 dict(through=False), dict(helper="488b442430"), dict(helper="85d2"),
+                 dict(helper="f30f58c1"), dict(helper="488b442450"), dict(unwind=False),
+                 dict(symbol="strlen"), dict(module="other.dll"), dict(writable=True),
+                 dict(padding="c3cc"), dict(through=False, symbol="abort", helper="ffd0")):
+        valid, view = inspect(**opts)
+        assert not valid, (opts, view)
+    for setup in ("4889d9", "b2 02", "41b1 07", "0f57db", "4889442420", "48894530",
+                  "85c07402 31c9", "85c07402 0fa2", "0fa2", "b901000000 85c9 7401 90",
+                  "85c0 4889d9 7401 90", "85c0 7401 90 4889d9", "85c0 75fc",
+                  "4889d9 4885c9 7401 90", "4889d9 4889c8 85c0 7401 90", "53 4883ec20"):
+        valid, view = inspect(setup)
+        assert not valid, (setup, view)
+
+    # Only a verified cleanup may consume the protected call's exception.
+    # A nonvolatile copy of an outer argument is still live on that edge.
+    for save, pad, action, valid in (("4889cb", "4889d9", 0, True),
+                                    ("4889d3", "4889d9", 0, False),
+                                    ("4889cb", "488b4c2460", 0, False),
+                                    ("4889cb", "4889d9", 1, False)):
+        data = gnu_invoice()
+        # A fixed import consumes RCX supplied by the wrapper. The next
+        # opaque call is protected, followed by a known unwind.
+        def indirect(at, slot):
+            return b"\xff\x15" + struct.pack("<i", slot - at - 6)
+
+        data[0x702:0x71e] = b"__cxa_allocate_exception".ljust(28, b"\0")
+        head = bytes.fromhex("53 4883ec30 " + save) + indirect(0x1008, 0x2150)
+        head += bytes.fromhex("ffd0") + indirect(0x1010, 0x2148)
+        cleanup = bytes.fromhex(pad)
+        cleanup += indirect(0x1016 + len(cleanup), 0x22c0)
+        wrapper = bytes.fromhex("4883ec28 b908000000") + direct(0xe8, 0x1059, 0x1000) + b"\xcc"
+        caller = bytes.fromhex("4883ec28 8b03 83c001 83c002 83c003 83c004")
+        caller += direct(0xe8, 0x1080 + len(caller), 0x1050) + bytes.fromhex("4883c428 c3")
+        for i, (rva, body, unwind) in enumerate(((0x1000, head + cleanup, 0x2040),
+                                                 (0x1050, wrapper, 0x20c0),
+                                                 (0x1080, caller, 0x20c0))):
+            at = rva - 0xe00
+            data[at:at + len(body)] = body
+            struct.pack_into("<III", data, 0x400 + 12*i, rva, rva + len(body), unwind)
+        struct.pack_into("<I", data, 0x98 + 16, 0x1080)
+        struct.pack_into("<I", data, 0x98 + 140, 36)
+        data[0x440:0x448] = bytes.fromhex("19 05 02 00 05 52 01 30")
+        data[0x44c:0x454] = bytes((255, 255, 1, 4, 14, 2, 22, action))
+        data[0x4c0:0x4c8] = bytes.fromhex("01 04 01 00 04 42 00 00")
+        path.write_bytes(data)
+        view = text(run(exe, path, ["explain entry"], mode="--session-compact")[0])
+        assert ("sub_1050()" in view) == valid, (save, pad, action, view)
+
+
 def check_import_extent(exe, path):
     def inspect(symbol="_assert", module="ucrtbase.dll", end="90", gap="90", neighbor="",
                 unwind=True, thunk=False, normal=True, extra="", **options):
@@ -5284,6 +5367,7 @@ if __name__ == "__main__":
         check_declared_scalar_cache(exe, root / "math-cache.dll")
         check_byte_import(exe, root / "byte-import.dll")
         check_import_budget(exe, root / "import-budget.dll")
+        check_empty_terminal(exe, root / "empty-terminal.dll")
         check_import_extent(exe, root / "import-extent.dll")
         check_local_setup_before_gap(exe, root / "local-setup.dll")
         check_restored_register_exit(exe, root / "register-exit.dll")
