@@ -806,7 +806,14 @@ struct FunctionLocations {
         std::vector<std::uint32_t> direct;
         if (index && !image.symbols && owner.win64_unwind)
             direct=index->external_entries(image,owner.begin,owner.end);
-        if (mode==NativeMode::Explain && direct.empty()) return {};
+        const auto conditional=[&]() -> std::optional<NativeAnswer> {
+            // A single PE runtime range establishes the byte extent
+            // even when the function has no unwind program.
+            if (image.symbols || !session || !image.pe.pe64 || image.pe.machine!=0x8664 ||
+                image.go_code(owner.entry)) return {};
+            return session->conditional_local(primary,at,mode,reg,limit,skip,terse);
+        };
+        if (mode==NativeMode::Explain && direct.empty()) return conditional();
         auto roots=direct;
         if (paths && trusted_entries(*paths)) {
             const auto add=[&](auto ip) {
@@ -820,10 +827,11 @@ struct FunctionLocations {
             std::sort(roots.begin(),roots.end());
             roots.erase(std::unique(roots.begin(),roots.end()),roots.end());
         }
-        if (roots.empty()) return {};
+        if (roots.empty()) return conditional();
         std::uint32_t sole=0;
         auto result=session->secondary_local(primary,roots,at,mode,reg,limit,skip,sole,direct,terse);
-        if (!result || !result->error.empty()) return result;
+        if (!result) return conditional();
+        if (!result->error.empty()) return result;
         if (mode==NativeMode::Explain && sole && sole<=at) {
             auto page=native::explain_function(image,sole,owner.end,mode,limit,skip,nullptr,true,nullptr,
                                                {false,terse,at,{},true});

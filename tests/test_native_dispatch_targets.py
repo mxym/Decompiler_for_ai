@@ -212,7 +212,119 @@ def writer_image(code, reference=False):
     return data+names
 
 
+def check_slot_queries(exe, root):
+    # The selector has no upper bound. No primary edge or reverse
+    # reference can be derived from these physical rows.
+    base = program(raw("488d15 39100000 4863048a 4801d0 ffe0"))
+    struct.pack_into("<iii", base, 0x440, 0x1020 - 0x2040, 0x1030 - 0x2040, 0)
+    base[0x220:0x22f] = raw("b9 2a000000 85d2 7405 e8 52000000 c3")
+    base[0x230] = 0xc3
+    path = root / "slot-query.exe"
+    at = "explain call:rva:1029 1"
+
+    def run_slot(data, *commands):
+        path.write_bytes(data)
+        text = ("\n".join(commands) + "\n").encode()
+        lines = subprocess.check_output([exe, path, "--gpu=off", session], input=text, timeout=20)
+        pages = list(map(json.loads, lines.splitlines()))
+        for i, reply in enumerate(pages):
+            if reply.pop("scope_ref", None) == "prev":
+                assert i and "scope" in pages[i-1], pages
+                reply["scope"] = pages[i-1]["scope"]
+        return pages
+
+    for session in ("--session", "--session-compact"):
+        for trap in (False, True):
+            data = bytearray(base)
+            if trap:
+                data[0x230:0x232] = raw("cc c3")
+            page, rest, source, guards, before, calls, again, after = run_slot(
+                data, at, "next", "origin 1029,ecx", "guards 1029", "xref call:1080",
+                "calls entry", at, "xref call:1080")
+            for reply in (page, rest, source, guards, again):
+                assert "conditional slot +0x100e[0]" in reply.get("scope", ""), reply
+                assert "selector range unproven" in reply["scope"], reply
+            assert page["limited"] and page["lines"] == again["lines"], page
+            assert "+0x1080" in str(page["lines"]) and rest["lines"] != page["lines"], rest
+            assert source["lines"][0]["rva"] == 0x1020 and "0x2A" in str(source["lines"]), source
+            assert guards["lines"][0]["rva"] == 0x1027, guards
+            assert not before["lines"] and not after["lines"] and not calls["lines"]
+
+        data = bytearray(base)
+        data[0x230:0x237] = raw("b9 2b000000 eb ee")
+        source, page, calls = run_slot(data, "origin 1029,ecx", at, "calls entry")
+        assert {row["rva"] for row in source["lines"]} == {0x1020, 0x1030}, source
+        for item in (source, page):
+            assert "+0x100e[0..1]" in item["scope"], item
+        assert page["lines"] == [{"rva": 0x1029, "text": "call +0x1080"}] and not calls["lines"], page
+
+        data = bytearray(base)
+        indices = (0x1020, 0x1030, 0x1020, 0x1020, 0x1020, 0x1030, 0x1020)
+        struct.pack_into("<8i", data, 0x440, *(ip - 0x2040 for ip in indices), 0)
+        branch, page = run_slot(data, "branch 1027", at)
+        assert [row["rva"] for row in branch["lines"]] == [0x1027, 0x1025], branch
+        for item in (branch, page):
+            assert "+0x100e[0,2..4,6]" in item["scope"], item
+
+        # The higher-address table is loaded first. Reading its first
+        # word relative to the other base would point into the E8.
+        data = program(raw("85d2 7410 488d15 3d100000 4863048a 4801d0 ffe0 "
+                           "488d15 25100000 4863048a 4801d0 ffe0"))
+        struct.pack_into("<iiii", data, 0x440, 0x1030-0x2040, 0x1048-0x2040, 0x1044-0x2048, 0)
+        data[0x230:0x23f] = raw("b9 2a000000 85d2 7405 e8 42000000 c3")
+        data[0x244] = data[0x248] = 0xc3
+        page, calls = run_slot(data, "explain call:rva:1039 1", "calls entry")
+        assert "+0x1022[0]" in page.get("scope", "") and "+0x1080" in str(page["lines"]), page
+        assert not calls["lines"], calls
+
+        # The encoded table still has row 0. Some partial selector
+        # writes make that row impossible, others leave it available.
+        for prefix, possible in (("b1 01", False), ("b1 00", True), ("b5 01", False),
+                                 ("83 c9 01", False), ("83 e1 fe", True),
+                                 ("0f b6 08 83 c1 02", False), ("0f b6 08 83 e9 02", True),
+                                 ("b1 01 83 e9 01", True)):
+            data = bytearray(base)
+            start = raw(prefix)
+            head = (start + raw("488d15") + struct.pack("<i", 0x1039-len(start)) +
+                    raw("4863048a 4801d0 ffe0"))
+            data[0x200:0x200+len(head)] = head
+            page, slots = run_slot(data, at, f"explain {0x100e+len(start):x}[*] 4")
+            assert bool(page.get("lines")) == possible, (prefix, page)
+            assert slots["lines"][0]["rva"] == 0x1020, (prefix, slots)
+
+        # Following another unverified selector would need two
+        # conditions. The first one by itself does not reach the call.
+        data = bytearray(base)
+        data[0x220:0x230] = raw("488d15 39100000 4863048a 4801d0 ffe0")
+        struct.pack_into("<iii", data, 0x460, 0x1038-0x2060, 0x1040-0x2060, 0)
+        data[0x238:0x23f] = raw("90 e8 42000000 c3")
+        data[0x240] = 0xc3
+        page, calls = run_slot(data, "explain call:rva:1039 1", "calls entry")
+        assert "error" in page and not calls["lines"], (page, calls)
+
+        for failure in ("return", "immediate", "overlap", "writable", "trap", "decode", "root"):
+            data = bytearray(base)
+            if failure == "return":
+                data[0x220] = 0xc3
+            elif failure == "immediate":
+                data[0x227:0x232] = raw("48 b8 e8 52000000 000000 c3")
+            elif failure == "overlap":
+                struct.pack_into("<i", data, 0x444, 0x102b - 0x2040)
+            elif failure == "writable":
+                struct.pack_into("<I", data, 0x98+240+40+36, 0xc0000040)
+            elif failure == "decode":
+                data[0x225:0x229] = raw("f0 90 90 90")
+            elif failure == "root":
+                struct.pack_into("<i", data, 0x440, 0x1029 - 0x2040)
+            else:
+                data[0x225:0x229] = raw("cc 90 90 90")
+            page, calls = run_slot(data, at, "calls entry")
+            assert "error" in page and not calls["lines"], (failure, page, calls)
+
+
 def run(exe, root):
+    check_slot_queries(exe, root)
+
     def check(name, data, want=None, reject=None, *extra):
         path = root / (name + ".exe")
         path.write_bytes(data)

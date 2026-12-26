@@ -2237,6 +2237,7 @@ std::string normalized_input(const Image &image,FunctionRegions::Span function,c
     auto source=index;
     unsigned width=64;
     std::uint64_t first=0,last=targets.size()-1;
+    bool contiguous=true;
     auto start=info.load;
     for (unsigned steps=0;steps<12 && it!=ops.begin();++steps) {
         ZydisDecodedInstruction ins;
@@ -2248,9 +2249,32 @@ std::string normalized_input(const Image &image,FunctionRegions::Span function,c
                        parent(op.reg.value)==wanted;
             })) continue;
         if (ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-            parent(v[0].reg.value)!=wanted || (v[0].size!=32 && v[0].size!=64)) break;
+            parent(v[0].reg.value)!=wanted) break;
+        // Constant low parts, zero extension and bit masks can make a
+        // physical row impossible even when the full selector is unknown.
+        // Carry the closest such constraint backwards through additions
+        // only. Higher bits cannot affect a low dword addition.
+        if (preview && !preview->test_mask && width>=32 && (v[0].actions&ZYDIS_OPERAND_ACTION_WRITE)) {
+            const bool high=v[0].reg.value>=ZYDIS_REGISTER_AH && v[0].reg.value<=ZYDIS_REGISTER_BH;
+            const auto bits=high ? 0xff00u : v[0].size==8 ? 0xffu : v[0].size==16 ? 0xffffu : UINT32_MAX;
+            std::uint32_t mask=0,value=0;
+            if (v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                const auto imm=std::uint32_t(v[1].imm.value.u)<<(high ? 8 : 0);
+                if (ins.mnemonic==ZYDIS_MNEMONIC_MOV) {mask=bits; value=imm&mask;}
+                if (ins.mnemonic==ZYDIS_MNEMONIC_AND) mask=bits&~imm;
+                if (ins.mnemonic==ZYDIS_MNEMONIC_OR) value=mask=bits&imm;
+            } else if (ins.mnemonic==ZYDIS_MNEMONIC_MOVZX && (v[1].size==8 || v[1].size==16)) {
+                mask=bits&~((1u<<v[1].size)-1);
+            }
+            if (mask && !std::ranges::any_of(targets,[&](auto ip){return ip>it->ip && ip<=info.load;})) {
+                preview->test_mask=mask;
+                preview->test_value=value;
+                preview->test_bias=static_cast<std::uint32_t>(first);
+            }
+        }
+        if (v[0].size!=32 && v[0].size!=64) break;
         width=std::min<unsigned>(width,v[0].size);
-        if (!first && ins.mnemonic==ZYDIS_MNEMONIC_CMOVZ && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
+        if (contiguous && !first && ins.mnemonic==ZYDIS_MNEMONIC_CMOVZ && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
             return remapped_input(image,function,paths,ops.begin(),it,info.load,targets,wanted,v[1].reg.value,width,preview);
         if (width<32 || !(v[0].actions&ZYDIS_OPERAND_ACTION_WRITE)) break;
         const auto mask=width==64 ? UINT64_MAX : std::uint64_t(UINT32_MAX);
@@ -2281,11 +2305,11 @@ std::string normalized_input(const Image &image,FunctionRegions::Span function,c
         start=it->ip;
         first=(first+adjustment)&mask;
         last=(last+adjustment)&mask;
-        if (last<first) return {}; // No single contiguous input interval.
+        if (last<first) contiguous=false; // Keep checking necessary bits across wraparound.
     }
     // Candidate rows have intentionally not been added to predecessors.
     // Reject a candidate that could itself bypass part of this calculation.
-    if (!first || std::any_of(targets.begin(),targets.end(),[&](auto ip){return ip>start && ip<=info.load;}))
+    if (!contiguous || !first || std::any_of(targets.begin(),targets.end(),[&](auto ip){return ip>start && ip<=info.load;}))
         return {};
     if (preview) {
         preview->input=ZydisRegisterGetString(source);

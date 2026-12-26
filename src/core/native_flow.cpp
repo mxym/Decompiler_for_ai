@@ -2091,6 +2091,7 @@ struct FlowSession::State {
     std::list<FunctionView> functions;
     // A handler graph never replaces or certifies the normal listing.
     std::unique_ptr<FunctionView> handlers;
+    bool table_view=false;
     // Projections serve calls, assembly and local predecessor walks.
     // Keep them separate from complete listings used to certify
     // reachability, select cases and replay full bodies.
@@ -3323,12 +3324,14 @@ static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowR
 
 std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::span<const std::uint32_t> entries,
                       std::uint32_t target,NativeMode mode,std::string_view reg,unsigned limit,unsigned skip,
-                      std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries,bool compact) {
+                      std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries,bool compact,
+                      std::vector<std::uint32_t> *slot_roots) {
     if (!range.end || entries.empty() || entries.size()>4096 || !std::is_sorted(entries.begin(),entries.end()) ||
         entries.front()<=range.start || entries.back()>=*range.end) return {};
     const auto &image=state->image;
     auto &saved=state->handlers;
-    if (!saved || saved->range!=range || !std::ranges::equal(saved->graph->entries,entries)) {
+    if (!saved || saved->range!=range || state->table_view!=bool(slot_roots) ||
+        !std::ranges::equal(saved->graph->entries,entries)) {
         // Decode all roots in a common address space to catch overlapping
         // instructions, including edges from a higher-address handler.
         const auto bytes=extent(image,range,0);
@@ -3336,13 +3339,35 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
         // small operand walk before a single handler is even visited.
         // Bound the compact listing by the existing per-view byte cap.
         constexpr std::size_t max_bytes=2u*1024*1024;
+        // A conditional table query only certifies paths composed of
+        // ordinary branches after the selected slot. Inferring a second
+        // transfer here would silently add another selector condition.
         auto listing=discover(image,range,bytes,{},max_bytes/sizeof(Op),image.contiguous_code(range.start,bytes.size()),
-                              true,false,TransferView::Edges,nullptr,entries);
+                              !slot_roots,false,TransferView::Edges,nullptr,entries);
         if (listing.ops.empty() || listing.overlapping || listing.resume ||
-            (!listing.partial.empty() && listing.partial!="unresolved indirect jump" &&
-             listing.partial!="table bounds proven on known paths only" &&
-             !padded_flow_exit(image,range,listing)) ||
             !listing.call_entries.empty() || listing_bytes(listing)>max_bytes) return {};
+        if (slot_roots) {
+            // A sibling can stop at an indirect jump or a trap. Keep
+            // decode errors and truncated paths out of this view.
+            for (std::string_view rest=listing.partial;!rest.empty();) {
+                const auto comma=rest.find(", ");
+                const auto reason=rest.substr(0,comma);
+                if (reason!="unresolved indirect jump" && reason!="interrupt transfer") return {};
+                if (comma==rest.npos) break;
+                rest.remove_prefix(comma+2);
+            }
+            // This reduced graph omits the primary graph's indirect
+            // successors. Do not reinterpret any of their instructions.
+            const auto &primary=state->function_for(range).code.ops;
+            auto known=primary.begin();
+            for (const auto &op:listing.ops) {
+                while (known!=primary.end() && known->ip<op.ip && op.ip-known->ip>=known->length) ++known;
+                if (known==primary.end()) break;
+                if (op.ip!=known->ip && (known->ip<op.ip || known->ip-op.ip<op.length)) return {};
+            }
+        } else if (!listing.partial.empty() && listing.partial!="unresolved indirect jump" &&
+                   listing.partial!="table bounds proven on known paths only" &&
+                   !padded_flow_exit(image,range,listing)) return {};
         auto view=std::make_unique<FunctionView>();
         view->range=range;
         view->code=std::move(listing);
@@ -3350,6 +3375,7 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
         for (auto ip:entries) if (view->graph->block_at(ip)==missing) return {};
         view->graph->entries.assign(entries.begin(),entries.end());
         saved=std::move(view);
+        state->table_view=slot_roots!=nullptr;
     }
     auto &graph=*saved->graph;
     const bool conditional=graph.code.partial=="table bounds proven on known paths only";
@@ -3367,9 +3393,19 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
         const auto block=pending[i];
         const auto ip=graph.code.ops[graph.blocks[block].first].ip;
         if (ip==range.start) return {};
+        if (slot_roots) {
+            // An unrelated slot can terminate at a trap. No selected
+            // path may depend on resuming execution past an interrupt.
+            for (auto n=graph.blocks[block].first;n<=graph.blocks[block].last;++n) {
+                const auto &op=graph.code.ops[n];
+                if (block==dest && op.ip==target) break;
+                if (op.interrupt) return {};
+            }
+        }
         if (graph.external(block)) {
             ++count;
             sole_entry=ip;
+            if (slot_roots) slot_roots->push_back(ip);
             if (std::ranges::binary_search(direct_entries,ip)) from_jump=true;
         }
         for (auto pred:graph.predecessors(block)) {
@@ -3383,7 +3419,7 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
     if (mode==NativeMode::Explain) {
         // Only an actual incoming branch can extend normal CALL coverage.
         // A landing pad alone requires the separate protected-call proof.
-        if (!from_jump) return {};
+        if (!from_jump && !slot_roots) return {};
         // With several independent roots there may be no unique setup
         // or next body row. Keep only the jointly verified direct CALL.
         const auto &ops=graph.code.ops;
@@ -3398,6 +3434,94 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
     }
     if (mode==NativeMode::Guards) return guard_evidence(image,graph,state->mode,range,target,limit,skip,compact);
     return local_evidence(image,graph,range,target,mode,reg,limit,false);
+}
+
+// A requested instruction may live in a table arm that the primary
+// graph deliberately excludes. Check the already advertised physical
+// slots in a separate multi-entry graph. These roots never become
+// unqualified edges, verified owners, or parents of a later xref.
+std::optional<NativeAnswer> FlowSession::conditional_local(FlowRange range,std::uint32_t target,NativeMode mode,
+                        std::string_view reg,unsigned limit,unsigned skip,bool compact) {
+    if (!range.end || target<=range.start || target>=*range.end) return {};
+    const auto &image=state->image;
+    const auto &code=state->function_for(range).code;
+    if (code.conditional_tables.empty() || code.overlapping || code.resume || reached(code,target)) return {};
+    if (mode==NativeMode::Explain) {
+        const auto bytes=image.at(target,true);
+        if (bytes.size()<5 || bytes[0]!=0xe8) return {};
+    }
+    struct ArmSlot {std::uint32_t ip,jump,index;};
+    std::vector<ArmSlot> choices;
+    std::vector<std::uint32_t> entries;
+    xref::FilePointers pointers(image);
+    // Two adjacent tables may both consist of in-function displacements.
+    // Stop automatic discovery at the next known base even if it was
+    // loaded earlier in the code. Explicit [index] queries still evaluate
+    // the encoded expression independently.
+    std::vector<std::uint32_t> bases;
+    for (const auto &[jump,table]:code.conditional_tables)
+        if (table.base && !table.conditional_base) bases.push_back(table.base);
+    for (const auto &[jump,table]:code.switches)
+        if (table.pointer_base) bases.push_back(table.pointer_base);
+    std::sort(bases.begin(),bases.end());
+    unsigned left=xref::relative_preview;
+    for (const auto &[jump,table]:code.conditional_tables) {
+        if (!table.base || table.conditional_base || table.function.first!=range.start || table.function.second!=*range.end) continue;
+        const auto next=std::upper_bound(bases.begin(),bases.end(),table.base);
+        const auto count=next==bases.end() ? table.preview.count : std::min<unsigned>(table.preview.count,(*next-table.base)/4);
+        if (count>left) return {};
+        left-=count;
+        for (std::uint32_t i=0;i<count;++i) {
+            if (!table.preview.candidate(i)) continue;
+            const auto ip=xref::conditional_target(image,pointers,table.function,table.base,code.ops,i);
+            if (!ip || *ip<=range.start || *ip>=*range.end || reached(code,*ip)) continue;
+            entries.push_back(*ip);
+            choices.push_back({*ip,jump,i});
+        }
+    }
+    if (entries.empty()) return {};
+    std::sort(entries.begin(),entries.end());
+    entries.erase(std::unique(entries.begin(),entries.end()),entries.end());
+    std::vector<std::uint32_t> roots;
+    std::uint32_t sole=0;
+    auto out=secondary_local(range,entries,target,mode,reg,limit,skip,sole,{},compact,&roots);
+    if (!out || !out->error.empty() || roots.empty()) return {};
+    // A physical word can evaluate to the requested byte without any
+    // instruction leading there. Such a slot alone cannot certify its
+    // own starting boundary. It remains available via explicit [index].
+    if (roots.size()==1 && roots.front()==target) return {};
+    if (mode==NativeMode::Explain && roots.size()==1 && roots[0]<target) {
+        auto page=explain_function(image,roots[0],range.end,mode,limit,skip,nullptr,true,nullptr,
+                                   {false,compact,target,{},true});
+        if (page.error.empty()) out=std::move(page);
+    }
+    std::sort(roots.begin(),roots.end());
+    if (!out->scope.empty()) out->scope+="; ";
+    out->scope+="conditional slot ";
+    std::erase_if(choices,[&](const auto &slot) {
+        return !std::binary_search(roots.begin(),roots.end(),slot.ip);
+    });
+    // The map and each table are traversed in display order. Preserve
+    // sparse indices, including any holes caused by remapping.
+    unsigned runs=0;
+    for (std::size_t i=0;i<choices.size();) {
+        if (runs==4) {out->scope+=", ..."; break;}
+        if (runs++) out->scope+=", ";
+        const auto jump=choices[i].jump;
+        out->scope+="+0x"+hex_rva(jump)+"[";
+        do {
+            const auto first=choices[i++].index;
+            while (i<choices.size() && choices[i].jump==jump && choices[i].index==choices[i-1].index+1) ++i;
+            out->scope+=std::to_string(first);
+            if (first!=choices[i-1].index) out->scope+=".."+std::to_string(choices[i-1].index);
+            if (i==choices.size() || choices[i].jump!=jump || runs==4) break;
+            out->scope+=',';
+            ++runs;
+        } while (true);
+        out->scope+=']';
+    }
+    out->scope+="; selector range unproven";
+    return out;
 }
 
 static void case_indices(std::string &text,const SwitchTable &table,const auto &selected) {

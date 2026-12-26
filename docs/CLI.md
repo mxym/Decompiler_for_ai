@@ -51,6 +51,8 @@ PE 的可执行节可能只在内存中占有地址。DFA 区分原始大小为�
 
 已知调用指令地址时可直接用 `explain call:rva:38eab`，无需先列出调用。地址指向调用方里的 E8 指令，或指向 Win64 下经核实的 RIP 相对导入表 CALL。后一种形式只用于显式地址选页。`next` 继续下一页，显式偏移按整个函数的正文计。指定 `call:` 后不能同时指定 FROM 或分支下标。无法核对指令或所在行时返回错误。普通 `explain rva:38eab` 仍从所属函数开头或相应片段起读。
 
+Win64 普通路径到不了指定地址时，`explain call:`、`origin`、`guards` 和 `branch` 还会检查只读跳表的候选分支。例如 `conditional slot +0x100e[0..3]; selector range unproven` 表示从这几项出发沿直接分支可以到达该位置，下标是否可取仍未知。多个入口共用同一条调用时，正文可只返回该条 CALL。这些候选路径不会增加 `calls` 或 `xref` 的确定引用。
+
 只知道被调函数地址时，`explain caller:rva:1040,2 1` 从 `xref call:rva:1040` 的结果中选第二处，只取一行正文。首次可能需要建立索引。JSON 的 `call` 给出原指令和实际 RVA，`lines` 保留正文坐标，两者在折叠表达式中可以不同。`@1` 仍指第一行正文，`next` 续读正文。没有第 N 处时返回空行列表并保留索引的 `coverage`。若只有原指令能核实，仍可读取 `call`。N 从 1 开始，只对直接调用计数。
 
 只追来源或条件时可省去正文。会话中 `origin caller:rva:1040,2,rdx` 查询第 2 处直接调用前 RDX 的来源，`origin caller:rva:1040,mem32[rsp+32]` 查询第 1 处调用前的栈值，`guards caller:rva:1040,2` 查询到达第 2 处的条件。这些是具体指令处的值，参数的实际位置取决于 ABI 和被调函数。返回的 `call` 和 `coverage` 与 `explain caller:` 相同。`@1` 指第一行证据，`next` 继续当前调用点的证据页。

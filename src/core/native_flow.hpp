@@ -81,6 +81,12 @@ struct CallCases {
 struct DispatchPreview {
     std::uint32_t count=0;
     int remapped=-1,replacement=-1;
+    // Necessary bits for automatic discovery, independent of the
+    // explicitly requested physical expression at any raw index.
+    std::uint32_t test_mask=0,test_value=0,test_bias=0;
+    bool candidate(std::uint32_t i) const {
+        return (remapped<0 || i!=unsigned(remapped)) && ((i+test_bias)&test_mask)==test_value;
+    }
     std::uint64_t bias=0;
     const char *input=nullptr; // static Zydis register name
     DispatchMappings mappings;
@@ -118,7 +124,10 @@ public:
     // entries in one runtime range. They inherit no normal-entry state.
     std::optional<NativeAnswer> secondary_local(FlowRange range,std::span<const std::uint32_t> entries,
                        std::uint32_t target,NativeMode mode,std::string_view reg,unsigned limit,unsigned skip,
-                       std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries,bool compact=false);
+                       std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries,bool compact=false,
+                       std::vector<std::uint32_t> *slot_roots=nullptr);
+    std::optional<NativeAnswer> conditional_local(FlowRange range,std::uint32_t target,NativeMode mode,
+                       std::string_view reg,unsigned limit,unsigned skip,bool compact);
 
 private:
     struct State;
