@@ -1458,7 +1458,7 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
 enum class JoinKind { Operands, Stack, Direct };
 std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsigned join,std::uint32_t entry,
                                         std::uint32_t use,std::string_view reg,std::span<const std::uint32_t> tail,
-                                        bool known_entry,unsigned limit,JoinKind kind) {
+                                        bool known_entry,unsigned limit,JoinKind kind,bool follow_xmm=false) {
     const bool direct=kind==JoinKind::Direct;
     const auto pred=g.predecessors(join);
     const auto entry_block=g.block_at(entry);
@@ -1481,6 +1481,7 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
         // Compare the original roles on every path. Combining two operands
         // beforehand can hide the only row identifying a predecessor.
         scan.context.separate_inputs=true;
+        scan.follow_xmm=follow_xmm;
         auto source=local_query(image,NativeMode::Origin,entry,use,reg,UINT32_MAX,code,known_entry && !direct,&scan);
         if (!source.error.empty() || (direct && source.lines.empty())) return {};
         unresolved|=scan.uncertain || !scan.pending.empty() || !scan.xmm_pending.empty();
@@ -1528,7 +1529,7 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
 // Trace each still-live vector lane over its incoming edges. Revisiting the
 // same block and lanes adds no evidence, including around loop back edges.
 void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
-                      std::span<const XmmPart> live,bool known_entry,NativeAnswer &out,OriginScan::JoinedInputs *inputs) {
+                      std::span<const XmmPart> live,bool known_entry,NativeAnswer &out,const OriginScan &query) {
     struct Work { unsigned block; XmmPart part; };
     std::vector<Work> todo;
     std::unordered_map<unsigned,unsigned> visited;
@@ -1544,7 +1545,8 @@ void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uin
     auto scan=[&](XmmPart part,std::span<const std::uint32_t> path,bool at_entry) {
         OriginScan source(g.origin);
         source.xmm_lanes=part.lanes;
-        source.joined=inputs;
+        source.joined=query.joined;
+        source.xmm_bits=query.xmm_bits;
         attachments.clear();
         source.attachments=&attachments;
         const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+part.id);
@@ -4135,12 +4137,16 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
     }
     OriginScan source(g.origin);
     StackOrigin fields;
-    if (mode==NativeMode::Origin && !vector && !g.code.overlapping && !g.code.resume)
+    if (mode==NativeMode::Origin && !vector && !g.code.overlapping && !g.code.resume) {
         source.stack_fields=&fields;
+        source.follow_xmm=function_entry && !image.sysv_abi() && !image.go_code(range.start);
+    }
     VectorInputs inputs(g,image,range.start);
-    if (vector && mode==NativeMode::Origin && function_entry && join && walk && g.entries.empty() &&
-        !g.code.overlapping && !g.code.resume && !image.go_code(range.start))
-        source.joined=&inputs;
+    if (mode==NativeMode::Origin && function_entry && join && walk && g.entries.empty() &&
+        !g.code.overlapping && !g.code.resume && !image.go_code(range.start)) {
+        if (vector) source.joined=&inputs;
+        else if (source.follow_xmm) source.xmm_joined=&inputs;
+    }
     source.report_vector_stack_slice=mode==NativeMode::Origin && !join && reached && function_entry &&
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume;
     source.expand_returns=true;
@@ -4163,7 +4169,8 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
     }
     if (join && walk && (source.needs_stack_path || source.needs_operand_paths || !source.xmm_pending.empty())) {
         if (auto paths=joined_paths(g,image,block,range.start,target,reg,std::span(history).subspan(begin),
-                                    function_entry,limit,source.needs_stack_path ? JoinKind::Stack : JoinKind::Operands)) {
+                                    function_entry,limit,source.needs_stack_path ? JoinKind::Stack : JoinKind::Operands,
+                                    source.follow_xmm)) {
             result=std::move(*paths);
             source.pending={};
             source.xmm_pending.clear();
@@ -4172,7 +4179,7 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
     }
     if (!source.xmm_pending.empty()) {
         if (join && walk)
-            xmm_predecessors(g,image,block,range.start,source.xmm_pending,function_entry,result,source.joined);
+            xmm_predecessors(g,image,block,range.start,source.xmm_pending,function_entry,result,source);
         else if (!begin) result.scope+=repeats.empty() ? "; partial: 128-instruction history" : "; partial: local history budget";
     }
     if (vector) {

@@ -1945,6 +1945,11 @@ class XmmTrace {
     std::vector<Spill> spills;
     std::optional<StackHistory> stack;
 
+    std::string part_name(XmmPart part) const {
+        if (scan.xmm_bits && (part.lanes==1 || part.lanes==3))
+            return "xmm"+std::to_string(part.id)+(part.lanes==1 ? ".lo32" : ".lo64");
+        return xmm_part(part);
+    }
     void need(unsigned id,unsigned lanes) {
         live[id]|=lanes;
         if (live[id]) active|=std::uint32_t{1}<<id;
@@ -1995,8 +2000,8 @@ class XmmTrace {
         if (!write.affected) return;
         consume(id,write.affected);
         if (write.affected!=15 && (wanted==15 || (write.affected!=1 && write.affected!=3)))
-            text+=" ; "+xmm_part({id,write.affected});
-        if (write.zero) text+=" ; "+xmm_part({id,write.zero})+" = 0";
+            text+=" ; "+part_name({id,write.affected});
+        if (write.zero) text+=" ; "+part_name({id,write.zero})+" = 0";
         const auto row=out.lines.size();
         emit(ip,{});
         bool slot=false;
@@ -2195,12 +2200,14 @@ class XmmTrace {
             if (!(defined|unproved)) continue;
             consume(id,defined|unproved);
             if (text.empty()) text=decoder.format(op,image.pe.image_base+path[pos]);
-            text+=" ; "+xmm_part({id,defined|unproved})+" after call";
-            if (id==0 && defined && !(defined&~3u)) text+=image.sysv_abi() ? " (SysV FP return register)" : " (Win64 FP return register)";
+            text+=" ; "+part_name({id,defined|unproved})+" after call";
+            if (!scan.xmm_bits && id==0 && defined && !(defined&~3u))
+                text+=image.sysv_abi() ? " (SysV FP return register)" : " (Win64 FP return register)";
             if (unproved) unknown("callee result unresolved");
             if (id==0 && effect==CallEffect::DefinedReturn && site.ret && !scan.first_write_only) {
                 OriginScan source(&scan);
                 source.xmm_lanes=defined;
+                source.xmm_bits=scan.xmm_bits;
                 source.callee_entry=true;
                 source.operand_inputs=&integer_inputs;
                 source.xmm_stack_inputs=&vector_slots;
@@ -2290,8 +2297,8 @@ class XmmTrace {
         consume(id,write.affected);
         auto text=decoder.format(op,image.pe.image_base+path[pos]);
         if (write.affected!=15 && (wanted==15 || (write.affected!=1 && write.affected!=3)))
-            text+=" ; "+xmm_part({id,write.affected});
-        if (write.zero) text+=" ; "+xmm_part({id,write.zero})+" = 0";
+            text+=" ; "+part_name({id,write.affected});
+        if (write.zero) text+=" ; "+part_name({id,write.zero})+" = 0";
         if (!write.known) {emit(path[pos],std::move(text));unknown("vector inputs unresolved");return;}
         if (write.masked) unknown("mask value unresolved");
         const auto row=out.lines.size();
@@ -2314,7 +2321,7 @@ public:
              bool reaches_entry,unsigned limit,OriginScan &scan)
         :decoder(decoder),image(image),entry(entry),path(path),reaches_entry(reaches_entry),limit(limit),scan(scan) {}
     NativeAnswer run(XmmPart part,std::string scope) {
-        out.scope=xmm_part(part)+"; "+scope;
+        out.scope=part_name(part)+"; "+scope;
         need(part.id,part.lanes);
         for (unsigned pos=static_cast<unsigned>(path.size());pos && (active || !spills.empty());) {
             --pos;
@@ -2354,7 +2361,8 @@ public:
             const unsigned id=std::countr_zero(active);
             if (!reaches_entry) {scan.xmm_pending.push_back({id,live[id]});continue;}
             if (!incoming.empty()) incoming+=", ";
-            incoming+=xmm_part({id,live[id]});
+            incoming+=part_name({id,live[id]});
+            if (scan.xmm_bits) continue;
             if (image.sysv_abi()) {
                 if (id<8 && sysv_function(image,entry)) incoming+=" (SysV vector arg"+std::to_string(id+1)+")";
             } else if (id<4 && (live[id]&1) && !image.go_code(entry) && !image.vectorcall_entry(entry)) {
@@ -4243,6 +4251,33 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 text += " (partial register write)";
             const bool supplies_base=next_is_base;
             evidence(previous,std::move(text));
+            // Continue on the prefix ending at the transfer, before any
+            // later reuse of the XMM register. The remaining lanes belong
+            // to this same history's entry, so its predecessor walk can
+            // complete them without sampling the register at the GPR use.
+            if (origin && origin->follow_xmm && !supplies_base && !n &&
+                (width==32 || width==64) && (op.size==32 || op.size==64) &&
+                op.actions==ZYDIS_OPERAND_ACTION_WRITE && item.ins.operand_count_visible==2 &&
+                item.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER && item.op[1].actions==ZYDIS_OPERAND_ACTION_READ &&
+                item.op[1].reg.value>=ZYDIS_REGISTER_XMM0 && item.op[1].reg.value<=ZYDIS_REGISTER_XMM31) {
+                const auto id=unsigned(item.op[1].reg.value-ZYDIS_REGISTER_XMM0);
+                const auto lanes=xmm_use_lanes(item.ins,item.op,id);
+                const bool copy=m==ZYDIS_MNEMONIC_MOVD || m==ZYDIS_MNEMONIC_VMOVD ||
+                                m==ZYDIS_MNEMONIC_MOVQ || m==ZYDIS_MNEMONIC_VMOVQ;
+                if ((lanes==1 || lanes==3) && (copy || xmm_numeric_source_bits(item.ins))) {
+                    origin->xmm_bits=copy;
+                    origin->joined=origin->xmm_joined;
+                    XmmTrace input(decoder,image,begin,history.first(pos),reaches_entry,
+                                   limit-static_cast<unsigned>(out.lines.size()),*origin);
+                    // A narrow read of MOVQ only needs a dword. Either
+                    // integer width of CVT(T)SD2SI consumes both lanes.
+                    auto source=input.run({id,copy && width==32 ? 1u : lanes},std::move(out.scope));
+                    out.scope=std::move(source.scope);
+                    out.limited=source.limited;
+                    for (auto &line:source.lines) out.lines.push_back(std::move(line));
+                    return out;
+                }
+            }
             // Trace the exact physical scalar input of the selected integer writer.
             // This is a bit-width handoff, not evaluation of the FP conversion.
             if (origin && origin->expand_operands && !origin->first_write_only &&

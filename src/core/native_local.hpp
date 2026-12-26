@@ -119,6 +119,10 @@ struct OriginScan {
     std::string_view pending;
     std::vector<XmmPart> xmm_pending;
     unsigned xmm_lanes=0;
+    // Only an explicit register query can switch from a GPR to the
+    // vector source of a transfer. Nested operands do not inherit it.
+    bool follow_xmm=false, xmm_bits=false;
+    JoinedInputs *xmm_joined=nullptr;
     bool pending_base = false;
     // Leading full GPR definitions remain evidence even when an earlier
     // input, memory value or the other operand cannot be established.

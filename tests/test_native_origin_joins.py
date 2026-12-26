@@ -339,6 +339,38 @@ def check_history(exe, path):
     assert "exception entry" in guards["scope"] and "normal flow" in shared["scope"]
 
 
+def check_xmm_transfers(exe, path):
+    # Ask at the integer use. A later XMM overwrite must not replace
+    # the original input, or a partial GPR overwrite reopen that input.
+    cases = (
+        ("660f6ec1 660f7ec2 0f57c0", "rdx"),
+        ("660f6ec1 f30f2dc0", "eax"),
+        ("660f6ec1 c4e1fb2cc0", "rax"),
+        ("660f6ec1 660f7ec2 b207", "edx"),
+        ("85d27406 660f6ec1 eb04 660f6ec2 660f7ec0", "eax"),
+        ("66480f7ec8", "rax"),
+        ("ffd0 660f7ec0", "eax"),
+        ("660f6ec1 f30f2c01", "eax"),
+    )
+    bodies = [bytes.fromhex(code+" c3") for code, _ in cases]
+    data, starts = program(bodies)
+    path.write_bytes(data)
+    cmds = [f"origin {pc+len(body)-1:x},{reg}" for pc, body, (_, reg) in zip(starts, bodies, cases)]
+    for compact in (False, True):
+        copy, single, double, partial, arms, entry, call, memory = session(exe, path, *cmds, compact=compact)
+        assert text(copy) == ["movd edx, xmm0", "movd xmm0, ecx", "value: entry ecx (Win64 arg1)"], copy
+        assert copy["scope"].startswith("xmm0.lo32;") and single["scope"].startswith("xmm0.f32;")
+        assert text(single)[1:] == text(copy)[1:]
+        assert double["scope"].startswith("xmm0.f64;") and "xmm0[32..63] = 0" in str(double), double
+        assert len(text(partial)) == 1 and "partial register write" in str(partial), partial
+        assert text(arms)[0] == "movd eax, xmm0" and "entry ecx" in str(arms) and "entry edx" in str(arms), arms
+        assert text(entry) == ["movq rax, xmm1", "entry xmm1.lo64"], entry
+        assert "callee result unresolved" in call["scope"] and "xmm0.lo32 after call" in str(call), call
+        assert text(memory) == ["cvttss2si eax, [rcx]"], memory
+        first, last = session(exe, path, cmds[0]+" 2", "next", compact=compact)
+        assert first["lines"]+last["lines"] == copy["lines"] and not last["limited"]
+
+
 def check_cvtt_sources(exe, directory):
     # Generate small SysV ELF images using the existing fixture helper.
     # No assembler, compiler, installed library, or target execution required.
@@ -410,5 +442,6 @@ if __name__ == "__main__":
         check_partial_paths(exe, Path(tmp)/"partial.dll")
         check_leaf_loops(exe, Path(tmp)/"leaf.dll")
         check_history(exe, Path(tmp)/"history.dll")
+        check_xmm_transfers(exe, Path(tmp)/"xmm.dll")
         check_cvtt_sources(exe, Path(tmp))
     print("[PASS] saved inputs and shared evidence across origin joins")
