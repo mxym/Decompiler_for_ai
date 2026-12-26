@@ -2,6 +2,10 @@
 #include "native_function.hpp"
 
 namespace dfa::native {
+// The peer walk accepts only a complete body within this instruction budget.
+inline constexpr unsigned peer_instruction_limit=4096;
+void remember_peer_overflow(const Image &image,FlowRange range);
+
 // Only the sorted addresses belong to the immutable listing. Each calls
 // page gets fresh operand, traversal and root caches for its own evidence.
 struct CallPredecessors {

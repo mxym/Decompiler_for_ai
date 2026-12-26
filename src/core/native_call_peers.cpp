@@ -1,4 +1,5 @@
 #include "native_call_inputs.hpp"
+#include "native_call_predecessors.hpp"
 #include "native_exception.hpp"
 #include "native_function.hpp"
 #include "native_xmm.hpp"
@@ -80,8 +81,12 @@ bool separate_cleanup(const Image &image,const Image::RuntimePiece &owner,U32 pc
 
 struct PeerBodies {
     using Body=std::shared_ptr<const PeerBody>;
+    static constexpr unsigned extended_bytes=24*1024;
+    static std::uint64_t range_key(const Image::RuntimePiece &owner) {
+        return (std::uint64_t(owner.begin)<<32)|owner.end;
+    }
     struct Slot {
-        U32 key;
+        std::uint64_t key;
         Body body;
         std::size_t bytes() const {
             if (!body) return 0;
@@ -90,11 +95,11 @@ struct PeerBodies {
         }
     };
     // Interleaved targets revisit the same peer after many other owners.
-    // Use the full entry key so a colliding small caller cannot evict a
+    // Use the exact range so a colliding small caller cannot evict a
     // costly control-flow walk. Bound both payload and negative entries.
     static constexpr std::size_t capacity=4096,budget=16u<<20;
     std::list<Slot> recent;
-    std::unordered_map<U32,decltype(recent)::iterator> entries;
+    std::unordered_map<std::uint64_t,decltype(recent)::iterator> entries;
     std::size_t retained=0;
     std::mutex mutex;
 
@@ -132,7 +137,7 @@ struct PeerBodies {
     }
 
     Body get(const Image &image,const Image::RuntimePiece &owner,ExceptionRootScan &exceptions) {
-        const auto key=owner.begin;
+        const auto key=range_key(owner);
         {
             std::lock_guard lock(mutex);
             const auto hit=entries.find(key);
@@ -141,11 +146,14 @@ struct PeerBodies {
                 return hit->second->body;
             }
         }
-        Slot fresh{key,decode(image,owner,exceptions)};
+        return remember({key,decode(image,owner,exceptions)});
+    }
+
+    Body remember(Slot fresh) {
         const auto cost=fresh.bytes();
         if (cost>budget) return fresh.body;
         std::lock_guard lock(mutex);
-        const auto [hit,added]=entries.try_emplace(key);
+        const auto [hit,added]=entries.try_emplace(fresh.key);
         if (!added) return hit->second->body;
         retained+=cost;
         recent.push_front(std::move(fresh));
@@ -729,7 +737,7 @@ PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCa
     // Expensive owners do not displace the existing set of small peers.
     // Each is visited once in this scan. Cache hits cost the same
     // allowance so that the query order cannot change the evidence.
-    unsigned extended=6,extra_sites=24,extra_bytes=24*1024;
+    unsigned extended=6,extra_sites=24,extra_bytes=PeerBodies::extended_bytes;
     unsigned guarded=0,prior=0,repeated=0,prior_stack=0;
     bool prior_scalar=false,prior_plain=false;
     PeerEvidence group;
@@ -813,10 +821,25 @@ struct Image::CallPeerCache {
     PeerBodies bodies;
 };
 
+static auto &peer_cache(const Image &image) {
+    std::call_once(image.peers_once,[&]{image.call_peers=std::make_shared<Image::CallPeerCache>();});
+    return *image.call_peers;
+}
+
+void remember_peer_overflow(const Image &image,FlowRange range) {
+    // Exception roots, fragments and chained ranges can have a different
+    // traversal order. A range over the byte allowance is never visited.
+    if (!range.end || *range.end-range.start>PeerBodies::extended_bytes || image.symbols || image.sysv_abi()) return;
+    const auto owner=image.runtime_piece(range.start);
+    if (!owner || owner->begin!=range.start || owner->end!=*range.end || owner->handler_flags ||
+        owner->entry!=owner->begin || owner->entry_end!=owner->end ||
+        !image.readonly_section(range.start,*range.end-range.start,true)) return;
+    peer_cache(image).bodies.remember({PeerBodies::range_key(*owner),{}});
+}
+
 static PeerEvidence cached_peers(const Image &image,U32 target,const WinCallTrial *trial) {
     if (!target || image.sysv_abi()) return {};
-    std::call_once(image.peers_once,[&]{image.call_peers=std::make_shared<Image::CallPeerCache>();});
-    auto &cache=*image.call_peers;
+    auto &cache=peer_cache(image);
     const auto index=((target^(target>>12))*2654435761u)>>(32-Image::CallPeerCache::bits);
     auto &word=cache.cells[index];
     if (trial) {

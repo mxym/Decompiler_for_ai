@@ -285,6 +285,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     };
     bool indirect=false, reached_entry=false;
     std::size_t proof_work=0;
+    std::size_t first_walk=0;
     SwitchFacts facts(SwitchFacts::Scope::Function);
     std::vector<std::uint32_t> deferred;
     auto resolve_switch = [&](std::uint32_t jump) {
@@ -389,6 +390,10 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 } else issue("extent ends at fall-through");
             }
         }
+        // Up to the first retry the CPU peer walk takes exactly the
+        // same edges. Afterwards the budget can change switch retries
+        // and the edges-only view can supply different transfer facts.
+        if (todo.empty() && !first_walk) first_walk=code.ops.size();
         if (todo.empty() && code.ops.size()<budget && !deferred.empty()) std::erase_if(deferred,resolve_switch);
         if (todo.empty() && indirect && recover_switches && !overlap && !code.resume) {
             order();
@@ -432,6 +437,10 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         return code;
     }
     if (code.ops.size()>4096) {
+        if (first_walk>peer_instruction_limit && !code.switches.empty() && recover_switches &&
+            view==TransferView::Full && !cleanups && entries.empty() && hints.empty() &&
+            !overlap && !code.apx && !code.resume && code.partial.empty())
+            remember_peer_overflow(image,r);
         for (auto it=code.labels.begin(); it!=code.labels.end();) {
             const auto first=it;
             do { ++it; } while (it!=code.labels.end() && *it==*first);
@@ -4478,7 +4487,7 @@ NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned
 
 FlowListing peer_listing(const Image &image,FlowRange range,const ExceptionPaths *cleanups) {
     const auto bytes=extent(image,range,0);
-    return discover(image,range,bytes,{},4096,image.contiguous_code(range.start,bytes.size()),
+    return discover(image,range,bytes,{},peer_instruction_limit,image.contiguous_code(range.start,bytes.size()),
                     true,false,TransferView::Edges,cleanups);
 }
 

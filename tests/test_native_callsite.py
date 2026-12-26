@@ -2262,8 +2262,7 @@ def check_msvc_returns(exe, root):
     assert "MSVC export" not in override["scope"], override
 
 
-def check_switch_returns(exe, root):
-    path = root/"discounts.dll"
+def price_switch():
     body = bytearray(b"\xcc"*0x58)
     body[:0x18] = bytes.fromhex("4c 8d 05 49 00 00 00 0f b6 02 83 f8 01 77 21 49 63 04 80 4c 01 c0 ff e0")
     body[0x18:0x1f] = bytes.fromhex("b8 0b000000 eb 09")
@@ -2271,6 +2270,12 @@ def check_switch_returns(exe, root):
     body[0x28] = 0xc3
     body[0x30:0x36] = bytes.fromhex("b8 21000000 c3")
     struct.pack_into("<ii", body, 0x50, 0x18-0x50, 0x20-0x50)
+    return body
+
+
+def check_switch_returns(exe, root):
+    path = root/"discounts.dll"
+    body = price_switch()
     for opcode, covered in ((0xb8, True), (0xba, False)):
         # MOV EDX on one arm cannot prove a shared EAX result. In
         # particular the table lookup left a dispatch address in RAX.
@@ -2600,6 +2605,27 @@ def check_stack_peer_proof(exe, root):
     check(0x50000, False, conflict=0x40000)
     check(0x50000, False, conflict=0x52000)
     check(0x1c000, True, target=0x80000, entry=0x1000)  # tile clipped at section start
+
+    # The 4096-op peer budget includes the switch arms. A full listing
+    # must not promote a larger owner to stack evidence. Dead padding
+    # at exactly the limit must not disqualify a complete owner either.
+    first, second = (start + len(normal) for start in (0x1020, 0x1050))
+    small = normal + relative_call(first, 0x1000) + drop
+    large = normal + relative_call(second, 0x1000) + drop[:-1]
+    for count, valid in ((4074, True), (4075, False)):
+        peer = large + bytes.fromhex("83c001") * count + price_switch() + b"\x90"*256
+        data, offsets = program([leaf, small, peer])
+        assert offsets == [0x1000, 0x1020, 0x1050]
+        struct.pack_into("<I", data, 0x98+16, offsets[1])
+        path.write_bytes(data)
+        point = f"explain call:rva:{first:x} 1"
+        other = f"explain call:rva:{second:x} 1"
+        listing = "function-asm rva:1050 2 4095"
+        end, before, own, after = run(exe, path, [listing, point, other, point])
+        cold, warm, repeat = run(exe, path, [point, listing, other])
+        assert len(end["lines"]) == (1 if valid else 2) and end == warm, end
+        assert before == after == cold and own == repeat
+        assert ("sub_1000(" in text(before)) == valid and "mem32[rsp+32]=7" in text(before), before
 
 
 def check_deferred_layouts(exe, root):
