@@ -695,6 +695,8 @@ InputEncoding input_encoding(const Image &image,U32 target,View name) {
     return {};
 }
 
+enum class HelperRax : std::uint8_t { Unknown, Unchanged, Narrow };
+
 // Transient effects for callers examined by this probe. The masks refer to
 // entry GPRs whose addresses may be written through or returned in RAX.
 struct InputProbe {
@@ -740,6 +742,9 @@ struct InputProbe {
     bool writes_first_cell=false;
     // Volatile low 128-bit lanes left intact by the complete body.
     unsigned untouched_xmm=0;
+    // Restricted to ordinary returns. This is neither an input layout
+    // nor a promise that the helper has no other effects.
+    HelperRax rax=HelperRax::Unknown;
     // A read of memory through an unchanged argument in the entry block
     // survives a later open edge, independently of the layout.
     unsigned entry_deref=0;
@@ -1259,6 +1264,8 @@ struct Probe {
     unsigned indirect_return_storage=0;
     unsigned field_exits=0;
     bool narrow_exit=false;
+    bool changed_rax=false,wide_exit=false,derived_width=false;
+    U32 rax_tail=0,rax_branch=0;
     bool literal_exit=false;
     bool independent_scalar_exit=false;
     bool unchanged_rax_exit=false;
@@ -3123,7 +3130,10 @@ struct Probe {
             const auto &op=ops[i];
             if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
             const auto id=gpr_number(op.reg.value);
-            if (id==0) s.field_result=!i ? field : 0u;
+            if (id==0) {
+                changed_rax=true;
+                s.field_result=!i ? field : 0u;
+            }
             if (id==1) {
                 zeros.repeat=-1;
                 if (!i && op.size>=32 && op.actions==ZYDIS_OPERAND_ACTION_WRITE) {
@@ -3466,6 +3476,18 @@ struct Probe {
         // opaque call or any write on any arm removes the guarantee.
         untouched&=child.untouched;
         untouched_xmm&=child.untouched_xmm;
+        // A final jump to code with no normal return cannot change
+        // RAX on the returning arm. Track at most one such destination.
+        // Still process the jump's inputs and all possible aliases.
+        if (depth==1 && !unix_abi && !changed_rax) {
+            const auto to=tail && dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative ?
+                std::int64_t(base)+s.off+dest.imm.value.s : 0;
+            if (to<=0 || to>=UINT32_MAX || (rax_tail && rax_tail!=to)) changed_rax=true;
+            else {
+                rax_tail=static_cast<U32>(to);
+                rax_branch=base+s.off-ins.length;
+            }
+        }
         unsigned home_aliases=0;
         if (!unix_abi) {
             U32 exposed=~0u;
@@ -3703,6 +3725,13 @@ struct Probe {
         unsigned spare=0;
         if (child.untouched && child_inputs.resolved && !child_inputs.unresolved)
             for (unsigned i=child_inputs.count;i<slots.size();++i) spare|=1u<<slots[i];
+        // Preserve just the known zero upper half, never a value, a
+        // pointer alias or a new candidate input. In particular AL by
+        // itself does not give this evidence before the call.
+        const bool narrow=!depth && !layout && !extended && !shared_lifetime && !leaf_only &&
+            !s.after_self_call && !child_return &&
+            (child.rax==HelperRax::Narrow || (child.rax==HelperRax::Unchanged && (s.narrow_values&1u) &&
+             !s.values[0].origin && !s.call_results[0] && !s.aliases[0]));
         s.field_result=0;
         s.preserved&=child.untouched&spare;
         for (unsigned reg=0;reg<16;++reg) if ((initial_args|1u|(3u<<10))&(1u<<reg)) {
@@ -3726,8 +3755,11 @@ struct Probe {
         // return or on the outer query. In an anonymous helper, keep all
         // possible input aliases but let otherwise identical paths join.
         const auto result_tag=depth && !layout ? 0u : 1u;
-        s.call_results[0]=unix_abi ? 1 : static_cast<std::uint16_t>(result_tag|candidates);
-        s.copies=unix_abi || !(candidates|child_return) ? 0 : 1;
+        if (narrow) {
+            s.narrow_values|=1u;
+            derived_width=true;
+        } else s.call_results[0]=unix_abi ? 1 : static_cast<std::uint16_t>(result_tag|candidates);
+        s.copies=narrow || unix_abi || !(candidates|child_return) ? 0 : 1;
         s.aliases[0]=static_cast<std::uint16_t>(child_return);
         return true;
     }
@@ -3898,6 +3930,16 @@ struct Probe {
             if (category==ZYDIS_CATEGORY_RET || category==ZYDIS_CATEGORY_COND_BR ||
                 category==ZYDIS_CATEGORY_UNCOND_BR || category==ZYDIS_CATEGORY_CALL)
                 entry_prefix=cutoff_prefix=false;
+            // A full-width shift or mask can also force the upper
+            // dword to zero. Use the local bits at the transfer only,
+            // without splitting states at unrelated control-flow joins.
+            if ((category==ZYDIS_CATEGORY_RET || category==ZYDIS_CATEGORY_CALL) &&
+                !depth && !unix_abi && !layout && !extended && !(s.narrow_values&1u) && !(s.facts.literal&1u) &&
+                (zeros.registers[0]>>32)==UINT32_MAX && !s.values[0].origin &&
+                !s.call_results[0] && !s.aliases[0]) {
+                s.narrow_values|=1u;
+                derived_width=true;
+            }
             if (category==ZYDIS_CATEGORY_RET) {
                 if (s.exceptional || ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_count_visible ||
                     ins.operand_width!=64 || s.stack[4]) return false;
@@ -3944,6 +3986,7 @@ struct Probe {
                 if ((s.facts.literal&1u) && !returned && !s.call_results[0] && !v.origin &&
                     !s.stored && !s.forwarded_stores && !s.passed_addresses)
                     literal_exit=true;
+                wide_exit|=!(s.narrow_values&1u) || returned || s.call_results[0];
                 if (s.narrow_values&1u) {
                     narrow_exit=true;
                     // Keep the return and the absence of an escaped
@@ -4502,6 +4545,23 @@ struct Probe {
             std::ranges::none_of(reads,[](unsigned n){return n!=0;});
     }
 
+    HelperRax helper_rax() const {
+        // Unlike narrow_exit (one witness), transferring a width
+        // to the caller requires every normal return. Refined joins
+        // may have kept just one witness to cover several states.
+        if (depth!=1 || unix_abi || layout || shared_lifetime || possible_handler ||
+            !normal_exit || unknown_jump || inconsistent_decode || bounded_callee ||
+            stack_argument_address || return_storage || indirect_return_storage || returned_inputs ||
+            (!changed_rax && stored_inputs) ||
+            extent!=bytes.size() || (changed_rax && (refine || wide_exit || tail_transfer)) ||
+            !image.readonly_section(base,extent,true) || !image.loader_unchanged(base,extent))
+            return HelperRax::Unknown;
+        if (changed_rax) return HelperRax::Narrow;
+        if (tail_transfer && (!rax_tail || !NoReturnCalls(image).stops(rax_branch,rax_tail)))
+            return HelperRax::Unknown;
+        return HelperRax::Unchanged;
+    }
+
     InputProbe run() {
         const auto summary=[&](CallInputs inputs={}) {
             // Opaque callees make the input frontier incomplete, but a
@@ -4570,7 +4630,7 @@ struct Probe {
                 first_cell_only && !frame_only && (kept&(1u<<win[0])) && returning &&
                     inputs.resolved && inputs.count==1 && !inputs.vectors && !stack_bytes &&
                     !inputs.required && !inputs.unresolved && !inputs.encoded,
-                vectors};
+                vectors,complete ? helper_rax() : HelperRax::Unknown};
         };
         while (next_path<queued) {
             if (walk(path(next_path++))) continue;
@@ -5263,6 +5323,14 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         (typed || interrupted) && !(probe.scalar_vectors&~probe.typed_vectors) && !probe.indirect_return_storage &&
         !probe.stack_argument_address && !probe.rejected_flow && !probe.self_call &&
         !probe.direct_tail && !probe.open_tail;
+    // A call result that might alias a destination is not a confirmed
+    // echo. Finish the body once to look for an independent return. The
+    // original risk must survive the replay and pass scalar_trial there.
+    const bool return_replay=replayable && !layout && !missed && !result.inputs.trial &&
+        !result.inputs.caller_trial && probe.indirect_return_storage && probe.normal_exit &&
+        !probe.returned_inputs && !probe.return_entry_pointer && !probe.rejected_flow &&
+        !probe.stack_argument_address && !probe.self_call && !probe.direct_tail && !probe.open_tail &&
+        (probe.stack_bytes || (typed && !(probe.scalar_vectors&~probe.typed_vectors)));
     // A register jump in the short window may be a local switch with
     // cases beyond that window. Only replay a single mapped runtime
     // function within the existing cap. No larger nested probes.
@@ -5270,7 +5338,8 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         !result.inputs.resolved && !probe.indirect_return_storage && !probe.stack_argument_address &&
         extent<=Probe::retry_limit && bytes.size()>=extent && piece && piece->entry_end==piece->end &&
         image.readonly_section(target,extent,true) && image.contiguous_code(target,extent);
-    if (!depth && !image.sysv_abi() && (finish_prefix || missed || stack_replay || scalar_replay || table_replay) &&
+    if (!depth && !image.sysv_abi() &&
+        (finish_prefix || missed || stack_replay || scalar_replay || table_replay || return_replay) &&
         !probe.input_conflict && !probe.inconsistent_decode && !probe.return_storage) {
         Budget extra{budget.nested};
         extra.coalesce=budget.coalesce;
@@ -5285,11 +5354,12 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             if (!extra.count) return result;
             extra.inherited=extra.count;
         }
-        // A prefix that consumed all live integers can exhaust the
-        // same loop as an entirely open bank. Use the normal full
-        // worklist for its one replay inside a complete runtime frame.
-        const bool whole=replay || stack_replay || scalar_replay || table_replay ||
-            (finish_prefix && !possible_handler && image.readonly_section(target,extent,true));
+        // Complete a prefix in a read-only runtime frame. Learning
+        // a return width must not shorten an existing retry, even in
+        // the presence of a handler. Later paths may still use a slot.
+        const bool whole=replay || stack_replay || scalar_replay || table_replay || return_replay ||
+            (finish_prefix && ((!possible_handler && image.readonly_section(target,extent,true)) ||
+                               (observed && probe.derived_width)));
         auto extended=std::make_unique<Probe>(image,bytes.first(whole ? extent : n),target,extent,extra,0,
                                               layout ? &*layout : nullptr,inferred_leaf,shared,possible_handler);
         extended->refine=true;
@@ -5309,6 +5379,18 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             image.readonly_section(target,extent,true);
         if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
         const auto more=extended->run();
+        if (return_replay) {
+            if (!more.inputs.trial || extra.cycles || extended->uncertain_flow || extended->exhausted ||
+                extended->unknown_jump || extended->bounded_callee || extended->self_call ||
+                extended->open_tail || extended->direct_tail || !extended->normal_exit ||
+                extended->returned_inputs || extended->return_entry_pointer ||
+                (probe.indirect_return_storage&~extended->indirect_return_storage)) return result;
+            // A read of the upper dword alone still cannot corroborate
+            // a qword, even if the later arm proves a scalar return.
+            const auto &widths=more.inputs.trial.stack;
+            for (unsigned i=0;i<widths.size() && widths[i];++i)
+                if (StackMask::bytes(8*i,widths[i]/8)&~more.stack_bytes) return result;
+        }
         if (table_replay) {
             // A computed exit, missing arm or late edge into a guard
             // cannot supply a layout. Keep a prior caller-only trial if
@@ -5363,6 +5445,10 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
                 result.stack_bytes|=more.stack_bytes;
             }
         }
+        // Keep the physical observations and the caller checks. A
+        // second pass over a possible result buffer cannot certify
+        // a signature for the benefit of a nested inspection.
+        if (return_replay) return result;
         if (stack_replay || scalar_replay || table_replay) {
             // scalar_layout already requires a contiguous positional
             // layout, a real return and closed transfers. Every earlier

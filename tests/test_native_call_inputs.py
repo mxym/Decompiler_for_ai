@@ -3911,6 +3911,77 @@ def check_separate_returns(exe, path):
         assert ("sub_1010(" in out) == (i < 2), (test, out)
 
 
+def check_helper_return_width(exe, path):
+    # The callee writes through RCX and may return an opaque result.
+    # Its other arm computes a status before a direct helper call.
+    # Only a full EAX definition survives as independent evidence.
+    def view(helper, *, status="31c0 85d2 0f94c0", other="ff1500010000", after="",
+             mixed=False, terminal="b905000000 cd29", handler=False):
+        last = "f30f2cc3" if mixed else "4401c8"
+        front = bytes.fromhex("53 4883ec20 8b442450 0301 03c2 4401c0 " + last + " 8901 85d2")
+        branch, value, post = map(bytes.fromhex, (other, status, after))
+        front += bytes((0x74, len(branch)+2)) + branch + bytes((0xeb, len(value)+5+len(post))) + value
+        wrapper = front + direct(0xe8, 0x1020+len(front), 0x1000) + post + bytes.fromhex("4883c420 5bc3")
+        setup = bytes.fromhex("4883ec48 c7442420 07000000 4889d9 ba04000000 41b803000000 " +
+                              ("f30f101f" if mixed else "41b902000000"))
+        entry = 0x1020 + (len(wrapper)+15)//16*16
+        pc = entry + len(setup)
+        caller = setup + direct(0xe8, pc, 0x1020) + bytes.fromhex("4883c448 c3")
+        data, entries = program([helper, bytes.fromhex(terminal), wrapper, caller])
+        assert entries == [0x1000, 0x1010, 0x1020, entry]
+        append_unwind(data, ("09000000 10100000" if handler else "01000000", "01000000"))
+        struct.pack_into("<I", data, 0x98+16, entry)
+        path.write_bytes(data)
+        command = f"explain call:rva:{pc:x} 1"
+        first, _, _, last = run(exe, path, [command, "explain 1000", "explain 1020", command],
+                                mode="--session-compact")
+        assert text(first) == text(last)
+        return text(first)
+
+    guarded = bytes.fromhex("85c9 7401 c3") + direct(0xe9, 0x1005, 0x1010)
+    integer = "sub_1020(rbx,edx=4,3,2,mem32[rsp+32]=7)"
+    assert integer in view(guarded)
+    assert "sub_1020(rcx,4,3,xmm3.f32,mem32[rsp+32]=7)" in view(guarded, mixed=True)
+    assert integer in view(bytes.fromhex("85c9 7401 90 c3"))
+    for kwargs in (dict(status="488b01 85d2 0f94c0"), dict(other="4889c8"), dict(after="488b01"),
+                   dict(handler=True), dict(terminal="4889c8 c3"), dict(terminal="ff e2"),
+                   dict(terminal="b905000000 cc")):
+        assert "sub_1020(" not in view(guarded, **kwargs), kwargs
+    # AH has an implicit writer. A conditional assignment and a write
+    # on just one path also invalidate the preservation guarantee.
+    for body in ("9f c3", "31c0 480f45c1 c3", "85c9 7402 b001 c3", "85c9 7402 31c0 c3"):
+        assert "sub_1020(" not in view(bytes.fromhex(body)), body
+    # A helper that produces a fresh zero-extended value on every RET
+    # need not preserve the caller's RAX. One wide path defeats it.
+    for final, valid in (("8b01", True), ("488b01", False), ("4889c8", False)):
+        body = bytes.fromhex("85c9 7403 31c0 c3 " + final + " c3")
+        assert (integer in view(body, status="488b01")) == valid, final
+    # An update through the first input does not change the width
+    # of a separately returned status. The original alias still vetoes.
+    assert integer in view(bytes.fromhex("ff01 8b01 c3"), status="488b01")
+    assert "sub_1020(" not in view(bytes.fromhex("ff01 4889c8 c3"))
+    for op, valid in (("48c1e820", True), ("48c1e81f", False), ("48c1f820", False),
+                      ("4825 ffff0000", True), ("4883e0ff", False), ("480fb6c2", True)):
+        assert (integer in view(guarded, status="488b01 " + op)) == valid, op
+
+    # An early narrow return must not shorten the existing retry.
+    # With every register position already accounted for, only the
+    # other arm exposes the fifth argument beyond the first cutoff.
+    start = bytes.fromhex("4883ec28 0f57c0 0f57c9 0f57d2 0f57db 8b01 03c2 4401c0 4401c8 85c0 740a")
+    short = direct(0xe8, 0x1010+len(start), 0x1000) + bytes.fromhex("4883c428 c3")
+    wrapper = start + short + b"\x90"*1100 + bytes.fromhex("03442450 4883c428 c3")
+    entry = 0x1010 + (len(wrapper)+15)//16*16
+    setup = bytes.fromhex("4883ec48 c7442420 07000000 4889d9 ba04000000 41b803000000 41b902000000")
+    caller = setup + direct(0xe8, entry+len(setup), 0x1010) + bytes.fromhex("4883c448 c3")
+    data, entries = program([bytes.fromhex("ff01 8b01 c3"), wrapper, caller])
+    assert entries == [0x1000, 0x1010, entry]
+    append_unwind(data, ("01000000", "01000000"))
+    struct.pack_into("<I", data, 0x98+16, entry)
+    path.write_bytes(data)
+    result, = run(exe, path, [f"explain {entry:x}"])
+    assert "sub_1010(rbx,edx=4,3,2,mem32[rsp+32]=7)" in text(result), result
+
+
 def check_home_cursor(exe, path):
     # The loop visits exactly the eight bytes spilled from RDX. Reading
     # one byte past the home or walking away from the boundary must fail.
@@ -5465,6 +5536,33 @@ def check_stack_replay(exe, path):
     assert "sub_1000(" not in view(padding=3900, branch=True)
 
 
+def check_possible_result_replay(exe, path):
+    # The short walk sees a store through RCX and an opaque return.
+    # The later arm must supply independent evidence while preserving
+    # every input. The caller still has to prepare the entire bank.
+    def view(suffix="31c0", padding=1200, stack=True, vector=False, sixth=False):
+        start = "4883ec28 " + ("8b442450 0301 " if stack else "8b01 ")
+        start += ("f30f2cc1 " if vector else "03c2 ") + "4401c0 4401c8 85c0"
+        possible = bytes.fromhex("8901 ff15 00010000 4883c428 c3")
+        body = bytes.fromhex(start) + bytes((0x74, len(possible))) + possible
+        body += b"\x90"*padding + bytes.fromhex(suffix + " 4883c428 c3")
+        setup = ("c7442420 07000000 " if stack else "") + ("c7442428 08000000 " if sixth else "")
+        setup += "4889d9 " + ("f30f100b " if vector else "ba04000000 ") + "41b803000000 41b902000000"
+        entry = 0x1000 + (len(body)+15)//16*16
+        return pe_call(exe, path, [body], setup, slots=(0x1000, entry), frame=0x48)
+
+    assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in view(padding=2090)
+    assert "sub_1000(rcx,xmm1.f32,3,2,u32(7))" in view(vector=True)
+    assert "sub_1000(rcx,xmm1.f32,3,2)" in view(vector=True, stack=False)
+    assert "3,2,u32(7),u32(8))" in view("03442458", sixth=True)
+    # Missing sixth setup, a direct echo, an unknown pointer, an
+    # open jump or trap, and a mixed scalar conflict.
+    for suffix in ("03442458", "4889c8", "8901 4889c8", "488b01", "ffe3", "0f0b"):
+        assert "sub_1000(" not in view(suffix), suffix
+    assert "sub_1000(" not in view("f20f2cc1", vector=True)
+    assert "sub_1000(" not in view(padding=3900)
+
+
 def check_pending_register(exe, path):
     # One argument is assigned in pieces. The full write can precede
     # the normal lookback even though the last write is close to CALL.
@@ -6796,6 +6894,7 @@ if __name__ == "__main__":
         check_partial_sources(exe, root / "partial-sources.dll")
         check_spilled_results(exe, root / "spilled-results.dll")
         check_separate_returns(exe, root / "separate-returns.dll")
+        check_helper_return_width(exe, root / "helper-return-width.dll")
         check_home_cursor(exe, root / "cursor.dll")
         check_nested_lifetime_inputs(exe, root / "base.dll")
         check_string_count_literals(exe, root / "string-count-literals.dll")
@@ -6834,6 +6933,7 @@ if __name__ == "__main__":
         check_bounded_peer(exe, root / "bounded-peer.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_stack_replay(exe, root / "stack-replay.dll")
+        check_possible_result_replay(exe, root / "possible-result-replay.dll")
         check_pending_register(exe, root / "pending-register.dll")
         check_stack_joins(exe, root / "stack-joins.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
