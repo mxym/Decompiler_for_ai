@@ -3,6 +3,7 @@
 #include "dfa/mapped_file.hpp"
 #include "gpu_device.hpp"
 #include "search_parallel.hpp"
+#include "search_literals.hpp"
 #include <array>
 #include <map>
 #include <memory>
@@ -29,6 +30,7 @@ private:
     GpuMode mode;
     bool ignore_case, active = false, failed = false, words_dirty = true;
     std::array<std::optional<Pattern>, 2> patterns;
+    search_detail::LiteralQuery literal;
     std::array<std::size_t, 2> next{};
     std::size_t cursor = 0, lookahead = 0, delivery_end = 0;
     std::size_t file_offset = 0, dense_end = 0, found_base = 0, found_end = 0, found_pos = 0;

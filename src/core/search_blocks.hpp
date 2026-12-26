@@ -177,18 +177,18 @@ class BlockIndex {
     bool loaded() const { return !runs.empty(); }
     bool has_blocks() const { return loaded() || captured_count!=0; }
 
-    bool prepare_literals(std::size_t first,std::size_t last,std::size_t budget) {
+    bool prepare_literals(std::size_t first,std::size_t last,std::size_t budget,bool pairs) {
         literals.collect();
-        return last<=size_ && !literals.complete(size_) && literals.admit(first,last,budget);
+        return last<=size_ && !literals.complete(size_,pairs) && literals.admit(first,last,budget);
     }
     enum class Capture { Local, Mapped, DiskWindow };
     void observe_again(std::span<const std::uint8_t> bytes,std::size_t origin,std::size_t first,
-                       std::size_t end,ParallelSearch *workers,Capture access) {
+                       std::size_t end,ParallelSearch *workers,Capture access,bool pairs) {
         // Direct I/O will discard these bytes in the next window. Use
         // the bits immediately, before matching or uploading the window.
         literals.observe(bytes,origin,first,end,size_,[&](auto pos) {
             return access==Capture::DiskWindow || loaded() || known(pos/step);
-        },workers,access==Capture::Mapped);
+        },workers,access==Capture::Mapped,pairs);
     }
 
     static BlockMask query_mask(const Pattern &pattern) {

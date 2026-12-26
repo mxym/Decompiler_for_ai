@@ -10,6 +10,13 @@ struct LiteralQuery {
     static constexpr std::size_t prefix=32;
     std::array<std::uint32_t,prefix-3> hashes{};
     std::size_t count=0;
+    struct Pairs {
+        std::array<std::uint16_t,2*prefix-1> keys{};
+        std::size_t count=0;
+    };
+    Pairs narrow,wide;
+    bool byte_pairs() const { return narrow.count && wide.count; }
+    bool active() const { return count || byte_pairs(); }
 
     LiteralQuery()=default;
     explicit LiteralQuery(std::string_view word) {
@@ -19,6 +26,11 @@ struct LiteralQuery {
         const auto *p=reinterpret_cast<const std::uint8_t *>(word.data());
         for (std::size_t i=0;i+4<=n;++i) hashes[count++]=LiteralBits::narrow(p+i);
     }
+    LiteralQuery(std::string_view word,const Pattern &utf8,const Pattern &utf16) : LiteralQuery(word) {
+        if (count || std::ranges::all_of(word,[](unsigned char c){return c<128;})) return;
+        narrow.count=utf8.fixed_pairs(narrow.keys);
+        wide.count=utf16.fixed_pairs(wide.keys);
+    }
 };
 
 // Extra bits are private to the open mapping. A saved byte mask, a
@@ -27,18 +39,24 @@ class LiteralIndex {
     struct Block {
         std::unique_ptr<std::uint64_t[]> data;
         unsigned words=0;
-        void build(std::span<const std::uint8_t> bytes) noexcept {
+        void build(std::span<const std::uint8_t> bytes,bool pairs) noexcept {
             LiteralBits scratch;
-            std::size_t pos=0;
+            if (pairs) scratch.pairs(bytes);
+            else {
+                std::size_t pos=0;
 #if defined(DFA_SEARCH_TARGET_AVX2)
-            if (has_search_avx2()) pos=avx2_literal_bits(bytes.data(),bytes.size(),scratch);
+                if (has_search_avx2()) pos=avx2_literal_bits(bytes.data(),bytes.size(),scratch);
 #endif
-            scratch.scalar(bytes.subspan(pos));
+                scratch.scalar(bytes.subspan(pos));
+            }
             // Fold rather than truncate. All the bits of every gram
             // survive, at a resolution chosen from this block's density.
             unsigned used=0;
             for (auto v:scratch.bits) used+=std::popcount(v);
-            const unsigned n=used<2500 ? 128 : used<14600 ? 256 : 1024;
+            unsigned n=1024;
+            if (used<2500) n=128;
+            else if (used<(pairs ? 9000 : 14600)) n=256;
+            else if (pairs && used<17000) n=512;
             auto copy=std::unique_ptr<std::uint64_t[]>(new (std::nothrow) std::uint64_t[n]);
             if (!copy) return;
             for (unsigned i=0;i<n;++i) {
@@ -51,10 +69,18 @@ class LiteralIndex {
         }
         bool includes(const LiteralQuery &key) const {
             if (!words) return true;
+            auto present=[&](std::uint32_t k) { return data[(k>>6)&(words-1)]&(UINT64_C(1)<<(k&63)); };
+            if (key.byte_pairs()) {
+                // One encoding can be absent even when the other occurs.
+                // Reject a start range only after excluding both.
+                const auto possible=[&](const LiteralQuery::Pairs &pairs) {
+                    return std::ranges::all_of(std::span(pairs.keys).first(pairs.count),present);
+                };
+                return possible(key.narrow) || possible(key.wide);
+            }
             for (std::size_t i=0;i<key.count;++i) {
                 const auto h=key.hashes[i];
-                if (!(data[(h>>6)&(words-1)]&(UINT64_C(1)<<(h&63)))) return false;
-                if (!(data[(h>>22)&(words-1)]&(UINT64_C(1)<<((h>>16)&63)))) return false;
+                if (!present(h) || !present(h>>16)) return false;
             }
             return true;
         }
@@ -64,6 +90,7 @@ class LiteralIndex {
         std::array<Block,blocks> items;
         std::size_t bytes=sizeof(Page);
         unsigned count=0;
+        bool pairs=false;
         std::uint64_t pending=0;  // Owned by the query thread.
         std::atomic<std::uint64_t> ready{0};
         bool busy(unsigned i) const { return (pending>>i)&1; }
@@ -77,7 +104,7 @@ class LiteralIndex {
         std::uint64_t mask;
         void build(unsigned i) const noexcept {
             const auto offset=(base+i)*step;
-            page->items[i].build(data.subspan(offset-origin,std::min(step+overlap,total-offset)));
+            page->items[i].build(data.subspan(offset-origin,std::min(step+overlap,total-offset)),page->pairs);
         }
     };
     struct Background {
@@ -126,9 +153,12 @@ class LiteralIndex {
             return true;
         }
     };
-    std::map<std::size_t,Page> pages;
+    // ASCII character grams and raw byte pairs have different meanings.
+    // Share the budget and worker queue, never their coverage or masks.
+    std::array<std::map<std::size_t,Page>,2> indexes;
     std::unique_ptr<Background> background;
-    std::size_t used=0,stored=0,outstanding=0;
+    std::size_t used=0,outstanding=0;
+    std::array<std::size_t,2> stored{};
     std::size_t allowance=0;
     static constexpr std::size_t reserve=sizeof(Page)+sizeof(LiteralBits)*blocks;
     void publish(Page &page,std::uint64_t mask) {
@@ -136,18 +166,18 @@ class LiteralIndex {
             const auto cost=page.items[std::countr_zero(mask)].words*sizeof(std::uint64_t);
             used+=cost;
             page.bytes+=cost;
-            if (cost) { ++stored; ++page.count; }
+            if (cost) { ++stored[page.pairs]; ++page.count; }
         }
     }
 public:
     static constexpr std::size_t step=256u<<10,span=blocks*step,overlap=2*LiteralQuery::prefix-1;
-    bool complete(std::size_t total) const { return total && stored==1+(total-1)/step; }
+    bool complete(std::size_t total,bool pairs=false) const { return total && stored[pairs]==1+(total-1)/step; }
     std::size_t bytes() const { return used; }
     // Publish completed masks between requests. A query already in
     // progress sees a fixed set of candidates, including on search-next.
     void collect() {
         if (!outstanding) return;
-        for (auto &[base,page]:pages) {
+        for (auto &pages:indexes) for (auto &[base,page]:pages) {
             if (!page.pending) continue;
             const auto done=page.ready.exchange(0,std::memory_order_acquire);
             page.pending&=~done;
@@ -162,18 +192,19 @@ public:
         if (first>=last) return false;
         allowance=budget;
         if (used+reserve<=allowance) return true;
-        for (auto it=pages.begin();it!=pages.end();) {
+        for (auto &pages:indexes) for (auto it=pages.begin();it!=pages.end();) {
             if (it->second.pending || (it->first>=first/span && it->first<=(last-1)/span)) { ++it; continue; }
             used-=it->second.bytes;
-            stored-=it->second.count;
+            stored[it->second.pairs]-=it->second.count;
             it=pages.erase(it);
         }
         return used+reserve<=allowance;
     }
     template<class Known>
     void observe(std::span<const std::uint8_t> bytes,std::size_t origin,std::size_t first,std::size_t end,
-                 std::size_t total,Known known,ParallelSearch *workers,bool defer=false) {
+                 std::size_t total,Known known,ParallelSearch *workers,bool defer=false,bool pairs=false) {
         if (first>=end || end>bytes.size() || origin>=total || bytes.size()>total-origin) return;
+        auto &pages=indexes[pairs];
         auto at=(origin+first)/step;
         if (at*step<origin) ++at;
         const auto visible=origin+bytes.size(),finish=origin+end;
@@ -196,6 +227,7 @@ public:
             if (!count) continue;
             if (it==pages.end()) {
                 it=pages.try_emplace(group).first;
+                it->second.pairs=pairs;
                 used+=sizeof(Page);
             }
             auto &page=it->second;
@@ -217,7 +249,8 @@ public:
     }
     template<class Include>
     void select(const LiteralQuery &key,std::size_t first,std::size_t last,Include include) const {
-        if (!key.count || pages.empty()) return include(first,last);
+        const auto &pages=indexes[key.byte_pairs()];
+        if (!key.active() || pages.empty()) return include(first,last);
         auto start=first;
         for (auto it=pages.lower_bound(first/span);it!=pages.end() && it->first*span<last;++it) {
             auto pos=std::max(first,it->first*span);

@@ -121,9 +121,11 @@ void SessionSearch::observe(std::span<const std::uint8_t> bytes,std::size_t base
         try {
             auto *jobs=!defer && parallel && end-first>=2*search_detail::LiteralIndex::step ? &pool() : nullptr;
             using Capture=search_detail::BlockIndex::Capture;
-            if (mapped) block_index->observe_again(data,file_offset,first,end,jobs,defer ? Capture::Mapped : Capture::Local);
+            if (mapped) block_index->observe_again(data,file_offset,first,end,jobs,
+                                                    defer ? Capture::Mapped : Capture::Local,literal.byte_pairs());
             else block_index->observe_again(bytes,file_offset+base,first-base,end-base,jobs,
-                                              access==ReadMode::Disk && parallel ? Capture::DiskWindow : Capture::Local);
+                                              access==ReadMode::Disk && parallel ? Capture::DiskWindow : Capture::Local,
+                                              literal.byte_pairs());
         } catch (const std::bad_alloc &) { learning_literals=false; }
         catch (const std::system_error &) { learning_literals=false; }
     }
@@ -233,11 +235,6 @@ bool SessionSearch::scan_disk(NativeAnswer &out, unsigned limit, gpu::Device *de
     auto resume_at = source_offset + cursor;
     std::array<search_detail::BlockMask,2> masks;
     std::size_t mask_count=0;
-    search_detail::LiteralQuery literal;
-    if (learning_literals) {
-        const auto bytes=patterns[0]->keys();
-        literal=search_detail::LiteralQuery({reinterpret_cast<const char *>(bytes.data()),bytes.size()});
-    }
     if (learning || learning_literals)
         for (const auto &p:patterns) if (p->size()) masks[mask_count++]=block_index->query_mask(*p);
     std::size_t candidate_starts = 0;
@@ -587,19 +584,20 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
         learning=!allocated && block_index && !block_index->loaded() &&
             data.size()>=search_detail::BlockIndex::min_file;
         learning_literals=false;
+        literal={};
         if (allocated && word.find_first_not_of('\0') != std::string_view::npos) {
             filtered = true;
             search_detail::SparseView{*allocated,source_offset}.candidates(candidates,data.size(),lookahead);
         } else if (!allocated && block_index) {
-            const search_detail::LiteralQuery literal(word);
+            literal=search_detail::LiteralQuery(word,*patterns[0],*patterns[1]);
             // Revisit mapped blocks only after another search reached them.
             // Direct disk windows can use the new masks in this same scan.
             bool direct=false;
 #ifdef _WIN32
             direct=source && access==ReadMode::Disk && lookahead<=read_size;
 #endif
-            learning_literals=literal.count && (direct || (query_id>1 && block_index->has_blocks())) &&
-                block_index->prepare_literals(file_offset,file_offset+data.size(),literal_budget(access));
+            learning_literals=literal.active() && (direct || (query_id>1 && block_index->has_blocks())) &&
+                block_index->prepare_literals(file_offset,file_offset+data.size(),literal_budget(access),literal.byte_pairs());
             std::array<search_detail::BlockMask, 2> masks;
             std::size_t count = 0;
             for (const auto &pattern : patterns)

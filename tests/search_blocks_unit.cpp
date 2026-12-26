@@ -5,6 +5,44 @@
 #include <random>
 
 namespace {
+bool check_byte_pairs() {
+    using namespace dfa::search_detail;
+    const std::string word="Ab\xc5\x81\xe4\x85\xa1[X]";
+    const Pattern utf8(word,true,false),utf16(word,true,true);
+    const LiteralQuery key(word,utf8,utf16);
+    if (!key.byte_pairs()) return false;
+    const std::array<std::uint8_t,14> wide{'a',0,'B',0,0x41,1,0x61,0x41,'[',0,'x',0,']',0};
+    constexpr auto step=LiteralIndex::step;
+    std::vector<std::uint8_t> data(5*step+73,0);
+    const auto a=step-1,b=3*step-3;
+    std::copy(word.begin(),word.end(),data.begin()+a);
+    data[a]='a';
+    std::copy(wide.begin(),wide.end(),data.begin()+b);
+    LiteralIndex index;
+    const auto selects=[&](std::size_t at,const LiteralQuery &query) {
+        bool result=false;
+        index.select(query,0,data.size(),[&](auto lo,auto hi){result|=lo<=at && at<hi;});
+        return result;
+    };
+    if (!index.admit(0,data.size(),2u<<20)) return false;
+    auto any=[](auto){return true;};
+    const LiteralQuery absent("a-different-word");
+    // The ASCII index cannot reject Unicode. A partial second pass must
+    // not reject an unseen block or either of the unaligned encodings.
+    index.observe(data,0,0,data.size(),data.size(),any,nullptr);
+    if (!index.complete(data.size()) || index.complete(data.size(),true) ||
+        !selects(4*step,key) || selects(4*step,absent)) return false;
+    ParallelSearch workers;
+    index.observe(data,0,0,data.size(),data.size(),[](auto at){return at!=4*step;},&workers,false,true);
+    if (index.complete(data.size(),true) || !selects(a,key) || !selects(b,key) ||
+        !selects(4*step,key) || selects(5*step,key) || selects(4*step,absent)) return false;
+    index.observe(data,0,4*step,data.size(),data.size(),any,nullptr,false,true);
+    if (!index.complete(data.size(),true) || selects(4*step,key)) return false;
+    if (index.admit(LiteralIndex::span,2*LiteralIndex::span,0)) return false;
+    return !index.bytes() && !index.complete(data.size()) && !index.complete(data.size(),true) &&
+           selects(4*step,key) && selects(4*step,absent);
+}
+
 bool check_literals() {
     using namespace dfa::search_detail;
     std::mt19937 random(314);
@@ -81,7 +119,7 @@ bool check_literals() {
 
 int main() {
     using namespace dfa::search_detail;
-    if (!check_literals()) {
+    if (!check_literals() || !check_byte_pairs()) {
         std::fputs("literal mask mismatch or incomplete block exclusion\n",stderr);
         return 1;
     }

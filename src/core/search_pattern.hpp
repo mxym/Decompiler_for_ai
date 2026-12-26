@@ -96,6 +96,16 @@ class Pattern {
             anchor_ = best;
     }
     std::span<const std::uint8_t> keys() const { return bytes_; }
+    // Byte pairs unaffected by ASCII case folding. A byte spelling an
+    // uppercase letter inside a non-ASCII UTF-16 unit is still exact.
+    std::size_t fixed_pairs(std::span<std::uint16_t> out) const {
+        std::size_t count=0;
+        const auto end=std::min(size(),out.size()+1);
+        for (std::size_t i=1;i<end;++i)
+            if (!fold_mask_[i-1] && !fold_mask_[i])
+                out[count++]=static_cast<std::uint16_t>(exact_[i-1] | (unsigned(exact_[i])<<8));
+        return count;
+    }
     void append_gpu_word(std::vector<std::uint16_t> &out) const {
         for (std::size_t i = 0; i < size(); ++i)
             out.push_back(exact_[i] | (std::uint16_t(fold_mask_[i] != 0) << 8));

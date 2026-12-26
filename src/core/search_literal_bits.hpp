@@ -30,6 +30,12 @@ struct LiteralBits {
         bits[h>>22]|=UINT64_C(1)<<((h>>16)&63);
     }
     static bool printable(unsigned c) { return c>=32 && c<=126; }
+    void pairs(std::span<const std::uint8_t> data) {
+        for (std::size_t i=1;i<data.size();++i) {
+            const auto key=data[i-1] | (unsigned(data[i])<<8);
+            bits[key>>6]|=UINT64_C(1)<<(key&63);
+        }
+    }
     void scalar(std::span<const std::uint8_t> data) {
         unsigned chars=0,pairs=0;
         for (std::size_t i=0;i<data.size();++i) {
