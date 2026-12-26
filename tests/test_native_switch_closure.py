@@ -280,6 +280,40 @@ def retry_default(exe, root):
                 assert {0x100a, first, 0x1040} <= {r["rva"] for r in listing["lines"]}
 
 
+def rva_retry(exe, root):
+    # The default retries above the selector reload, below the image-base LEA.
+    # R8 is volatile. A helper on the back edge can destroy this address.
+    path = root / "rva-retry.exe"
+    for branch, arm, helper, valid in (
+            ("f6", "31 c0 c3", "c3", True),
+            ("f6", "eb dc", "c3", True),
+            ("f6", "e8 7b000000 eb d7", "89 c8 c3", True),
+            ("f6", "e8 7b000000 eb d7", "45 31 c0 c3", False),
+            ("f6", "45 31 c0 eb d9", "c3", False),
+            ("f6", "eb e6", "c3", False),
+            ("f7", "31 c0 c3", "c3", False)):
+        data = fixture()
+        emit(data, 0, "48 8d 52 04 4c 8d 05 f5 ef ff ff 48 89 d3 45 85 c9 74 6c "
+             f"83 3b 01 77 {branch} 8b 03 41 8b 8c 80 00 20 00 00 49 03 c8 ff e1")
+        emit(data, 0x30, arm)
+        emit(data, 0x40, "b8 07000000 c3")
+        emit(data, 0xb0, helper)
+        struct.pack_into("<II", data, 0x400, 0x1030, 0x1040)
+        path.write_bytes(data)
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            input=b"xref 1040\nfunction-asm entry 64\nexplain entry 64\nexplain 1025[*] 8\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        refs, listing, view, table = map(json.loads, result.splitlines())
+        hits = [r["rva"] for r in refs["lines"] if r["text"] == "indirect-jump"]
+        assert hits == ([0x1025] if valid else []), (branch, arm, helper, refs)
+        assert ("partial" not in listing["scope"]) == valid, listing
+        assert ("switch (" in str(view["lines"])) == valid, view
+        if valid:
+            assert "default:+0x100e" in str(view["lines"]), view
+            assert table["scope"] == "switch; 2 slots", table
+            assert {0x100e, 0x1030, 0x1040} <= {r["rva"] for r in listing["lines"]}
+
+
 def sibling_tables(exe, root):
     # Separate incoming bounds, separate table bases. All five dispatches
     # normally end at the same two terminal instructions. The third table
@@ -983,6 +1017,7 @@ def run(exe, root):
     local_case_calls(exe, root)
     copied_selector(exe, root)
     retry_default(exe, root)
+    rva_retry(exe, root)
     path = root / "loops.exe"
 
     def check(data, valid=True, interrupt=False, padded=False):

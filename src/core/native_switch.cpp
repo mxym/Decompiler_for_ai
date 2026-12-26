@@ -1694,7 +1694,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         // The default may retry an outer loop between the hoisted LEA
         // and the selector check. It must enter on a real instruction,
         // before every selector dependency, and preserve the same base.
-        if (!relative32 || !same_base || remap || computed || *otherwise>=selector_begin) return {};
+        if ((!relative32 && !rva_table) || !same_base || remap || computed || *otherwise>=selector_begin) return {};
         const auto lea=selector_begin-start<=switch_entry_window ?
             entry_base(image,start,selector_begin,base,*otherwise) : std::optional<Instruction>{};
         if (!lea || lea->ip!=first) {
@@ -1703,7 +1703,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
             // Keep the table provisional until closure includes every
             // case and every re-entry into the loop.
             if (!local_address(base_write) || w[base_write].ip!=first ||
-                !nonvolatile_gpr(base,image.sysv_abi()) ||
+                (!rva_table && !nonvolatile_gpr(base,image.sysv_abi())) ||
                 !std::ranges::any_of(w,[&](const auto &op){return op.ip==*otherwise;})) return {};
             const auto checked=switch_base(image,start,end,v.ip,ZydisRegisterGetId(base),known);
             if (!checked || *checked!=*table_base) return {};
