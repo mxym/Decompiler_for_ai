@@ -2893,6 +2893,23 @@ def check_submitted_inputs(exe, root):
         row, _ = select(code+save, read)
         assert "mem64[rsp+32]=rax@+" in row, row
 
+    # The caller reserved 56 bytes. A load from +96 reads the incoming
+    # fifth slot. Only writes before the load can destroy that origin.
+    for code, source in (("488b442460", "5.u64@+0x1019"), ("488b442468", "6.u64@+0x1019"),
+                         ("4889e5 488b4560", "5.u64@+0x101b"),
+                         ("488b442460 c6442460 01", "5.u64@+0x101e")):
+        row, full = select(code+save, read)
+        assert row.endswith("[prior mem64[rsp+32]=entry.slot"+source+"]") and "entry.slot" not in full, row
+    for setup, bits, target in (("8a442460 88442420", 8, byte), ("668b442460 6689442420", 16, word),
+                                ("8b442460 89442420", 32, read)):
+        row, _ = select(setup+" 31c0 8b09", target)
+        assert f"mem{bits}[rsp+32]=entry.slot5.u{bits}@+" in row, row
+    for code in ("488b442458", "488b442461", "488b4560", "4889442460 488b442460",
+                 "894c2464 488b442460", "488d5c2460 8913 488b442460", "ffd3 488b442460",
+                 "85ff 7402 89d0 488b442460", "488b442460 4889d8"):
+        assert "entry.slot" not in select(code+save, read)[0], code
+    assert "entry.slot" not in select("0fb6442460 89442420 31c0 8b09", read)[0]
+
     # Look at the entry copy before the store even if it is lost by
     # the time the call executes. A jump can skip the whole call.
     for setup, expected in (("48894c2420 31c9", "64[rsp+32]=entry.rcx@+0x1014"),

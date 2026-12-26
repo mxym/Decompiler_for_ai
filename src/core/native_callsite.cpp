@@ -4023,14 +4023,8 @@ bool CallDefinitions::scalar_preserved(Iter at,unsigned id,bool &saved) {
 // A frame coordinate alone does not prove the incoming bytes. Check
 // the complete straight-line prefix for reaching writes and aliases,
 // including writes through a previously copied stack address.
-int CallDefinitions::scalar_entry_slot(Iter at,unsigned bits) const {
-    const auto &op=at->second;
-    const auto *v=op.ops;
-    if (!xmm_load_copy(op.ins,v) || v[1].size!=bits || xmm_scalar_result_bits(op.ins)!=bits ||
-        (v[1].mem.base!=ZYDIS_REGISTER_RSP && v[1].mem.base!=ZYDIS_REGISTER_RBP) ||
-        v[1].mem.index!=ZYDIS_REGISTER_NONE || op.ins.address_width!=64 ||
-        (op.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) || (v[0].actions&ZYDIS_OPERAND_ACTION_CONDWRITE))
-        return -1;
+static int loaded_entry_slot(const Image &image,const FunctionCode &code,U32 entry,
+                             decltype(FunctionCode::ops)::const_iterator at,unsigned bits,bool vector) {
     std::array<FlowInstruction,64> path;
     unsigned n=0;
     U32 next=entry;
@@ -4046,11 +4040,22 @@ int CallDefinitions::scalar_entry_slot(Iter at,unsigned bits) const {
     OriginCache cache;
     unsigned remaining=n;
     const StackBlock block{std::span(path).first(n)};
-    const auto from=stack_origin(image,entry,{&block,1},n-1,{0,bits,0,{},true},remaining,cache);
+    const auto from=stack_origin(image,entry,{&block,1},n-1,{0,bits,0,{},vector},remaining,cache);
     if (!from || from->incoming.empty() || !from->stores.empty() || from->assumes_call_frame) return -1;
     const auto offset=from->incoming_address;
     if (offset<40 || offset%8 || offset>=40+8*std::int64_t(WinStackWidths{}.size())) return -1;
     return static_cast<int>(offset/8);
+}
+
+int CallDefinitions::scalar_entry_slot(Iter at,unsigned bits) const {
+    const auto &op=at->second;
+    const auto *v=op.ops;
+    if (!xmm_load_copy(op.ins,v) || v[1].size!=bits || xmm_scalar_result_bits(op.ins)!=bits ||
+        (v[1].mem.base!=ZYDIS_REGISTER_RSP && v[1].mem.base!=ZYDIS_REGISTER_RBP) ||
+        v[1].mem.index!=ZYDIS_REGISTER_NONE || op.ins.address_width!=64 ||
+        (op.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) || (v[0].actions&ZYDIS_OPERAND_ACTION_CONDWRITE))
+        return -1;
+    return loaded_entry_slot(image,code,entry,at,bits,true);
 }
 
 // Ask only about the low element the callee actually uses. At each
@@ -4394,6 +4399,15 @@ static bool stored_load_current(const ZydisDecodedOperand &src,auto load,auto st
     return true;
 }
 
+static bool stored_entry_known(const Image &image,const FunctionCode &code,U32 entry) {
+    if (!code.bound || code.windowed || code.overlap || code.apx || code.fragment ||
+        code.resume_rva || code.inferred || !code.partial.empty() || !code.jumps.empty() ||
+        code.separate_cleanup || image.sysv_abi() || !windows_user_subsystem(image.pe.subsystem)) return false;
+    const auto range=image.function_range(entry);
+    return range && range->first==entry && range->second==*code.bound &&
+           !image.go_code(entry) && !image.vectorcall_entry(entry);
+}
+
 // Express a scratch register in terms of the address or bytes still valid
 // at the store. Register names denote their values at that point only.
 static std::string stored_memory_source(const Image &image,const FunctionCode &code,
@@ -4428,8 +4442,17 @@ static std::string stored_memory_source(const Image &image,const FunctionCode &c
         if (!bit(src.mem.base) || (changed&bit(src.mem.base))) break;
         const bool load=ins.mnemonic==ZYDIS_MNEMONIC_MOV;
         if (load) {
-            if (dst.size!=src.size || src.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
-                !stored_load_current(src,at,store)) break;
+            if (dst.size!=src.size || src.mem.type!=ZYDIS_MEMOP_TYPE_MEM) break;
+            // An exact MOV preserves the bytes read from a caller input.
+            // A later overwrite may invalidate the local address, but
+            // cannot change those bytes in the transfer register.
+            const auto entry=code.ops.begin()->first;
+            if (frame_slot(src,ins.address_width) && ip-entry<64*15 &&
+                stored_entry_known(image,code,entry)) {
+                const auto slot=loaded_entry_slot(image,code,entry,at,src.size,false);
+                if (slot>=5) return "entry.slot"+std::to_string(slot)+".u"+std::to_string(src.size);
+            }
+            if (!stored_load_current(src,at,store)) break;
         } else if (ins.mnemonic!=ZYDIS_MNEMONIC_LEA || dst.size!=64 || !src.mem.disp.value) break;
         std::string address=ZydisRegisterGetString(src.mem.base);
         const auto offset=src.mem.disp.value;
@@ -4446,12 +4469,7 @@ static std::string stored_memory_source(const Image &image,const FunctionCode &c
 static std::string stored_entry_source(const Image &image,const FunctionCode &code,
                                        decltype(FunctionCode::ops)::const_iterator store,Reg reg) {
     const auto entry=code.ops.begin()->first;
-    if (store->first-entry>192 || !code.bound || code.windowed || code.overlap || code.apx ||
-        code.fragment || code.resume_rva || code.inferred || !code.partial.empty() || !code.jumps.empty() ||
-        code.separate_cleanup || image.sysv_abi() || fixed_width::byte_shift(reg)) return {};
-    const auto range=image.function_range(entry);
-    if (!range || range->first!=entry || range->second!=*code.bound ||
-        image.go_code(entry) || image.vectorcall_entry(entry)) return {};
+    if (store->first-entry>192 || fixed_width::byte_shift(reg) || !stored_entry_known(image,code,entry)) return {};
     Copies state;
     for (unsigned i=0;i<std::size(win);++i) state.regs[win[i]-ZYDIS_REGISTER_RAX]=i+1;
     unsigned left=24;
