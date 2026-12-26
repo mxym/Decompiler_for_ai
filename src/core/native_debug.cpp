@@ -136,6 +136,7 @@ struct Sections {
         }
     }
     void pe(const Image &image) {
+        if (image.dump) return;
         // GNU PE links long section names through the COFF string table.
         const auto file=image.bytes;
         const auto coff=slice(file,field<U32>(file,0x3c),24);

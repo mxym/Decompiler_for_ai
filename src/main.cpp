@@ -4,6 +4,7 @@
 #include "dfa/mapped_file.hpp"
 #include "dfa/path_utf8.hpp"
 #include "dfa/pe.hpp"
+#include "dfa/minidump.hpp"
 #include "dfa/search.hpp"
 #include <stdexcept>
 
@@ -11,7 +12,7 @@ namespace dfa::cli {
 namespace {
 using Mode = NativeMode;
 struct Options {
-    std::filesystem::path path, project;
+    std::filesystem::path path, project, snapshot;
     Mode mode = Mode::None;
     std::string address, from;
     std::uint32_t limit = default_native_limit, skip = 0;
@@ -28,6 +29,8 @@ void help() {
         "dfa " DFA_VERSION " | static decompiler for AI\n"
         "dfa FILE [--explain=ADDR | --asm=ADDR | --function-asm=ADDR | --decompile=ADDR]\n"
         "dfa FILE --xref=TARGET [--native-limit=1..4096] [--native-skip=N] [--json]\n"
+        "dfa DUMP.dmp [--module=NAME|0xBASE]    Select a captured module (default first)\n"
+        "dfa DUMP.dmp --dump-image=OUT.dmp      Save only that module's captured bytes\n"
         "dfa FILE --calls=FUNCTION               Reachable calls made by one function\n"
         "dfa FILE --explain=call:ADDR            Body page containing this direct call instruction\n"
         "dfa FILE --explain=caller:ADDR[,N]      Nth direct call to ADDR and its body page (default 1)\n"
@@ -43,6 +46,7 @@ void help() {
         "                                  explain, decompile, branch, origin, guards accept FROM after SKIP\n"
         "                                  next (continue the last page) | search TEXT | search-in REGION TEXT | search-next\n"
         "                                  xref TARGET [LIMIT [SKIP]] & (background) | wait (read its result)\n"
+        "dfa FILE --search=TEXT --search-in=SECTION|START..END  Hex file offsets\n"
         "dfa FILE|DIR --search=TEXT [--search=TEXT] [--search-index] [--search-limit=N]\n"
         "dfa ZIP --zip-list [--zip-skip=N] [--zip-limit=N]\n"
         "dfa ZIP --zip-member=N --explain=entry [--zip-member-bytes=N]\n"
@@ -86,6 +90,8 @@ Options parse(const std::vector<std::string> &args) {
         else if (arg == "--json") o.json = true;
         else if (arg == "--json-errors") continue;
         else if (arg == "--header") o.header = true;
+        else if (key == "--dump-image" && !value.empty() && o.snapshot.empty()) o.snapshot=path_from_utf8(value);
+        else if (key == "--module" && !value.empty() && o.search.module.empty()) o.search.module = value;
         else if (arg == "--header-first") o.header_first = true;
         else if (key == "--project" && !value.empty() && o.project.empty()) o.project = path_from_utf8(value);
         else if (arg == "--report-lang=zh" || arg == "--report-lang=en") o.zh = value == "zh";
@@ -120,6 +126,7 @@ Options parse(const std::vector<std::string> &args) {
             if (o.search.needle.empty()) o.search.needle = value;
             else o.search.extra_needles.emplace_back(value);
         }
+        else if (key == "--search-in" && !value.empty() && o.search.region.empty()) o.search.region = value;
         else if (arg == "--search-ignore-case") o.search.ignore_case = true;
         else if (arg == "--search-index") o.search.build_index = true;
         else if (key == "--search-limit") o.search.max_matches = u64();
@@ -133,12 +140,18 @@ Options parse(const std::vector<std::string> &args) {
         else throw std::invalid_argument("unknown or incomplete option: " + std::string(arg));
     }
     if (o.path.empty()) throw std::invalid_argument("expected an input file or search directory");
+    if (!o.snapshot.empty() && (o.mode!=Mode::None || o.header || o.header_first || o.list || o.extract ||
+        !o.search.needle.empty() || o.search.zip_member || !o.project.empty()))
+        throw std::invalid_argument("--dump-image reads one Windows minidump, optionally with --module");
+    if (!o.search.module.empty() && (o.list || o.extract || (o.header_first && o.search.zip_member)))
+        throw std::invalid_argument("--module requires a minidump query");
     if (!o.project.empty() && (o.header || o.extract || o.list || !o.search.needle.empty()))
         throw std::invalid_argument("--project requires a native query or session");
     if ((o.zip_skip || o.zip_limit) && !o.list) throw std::invalid_argument("ZIP pagination requires --zip-list");
     if (o.budget_set && !o.search.zip_member) throw std::invalid_argument("--zip-member-bytes requires --zip-member");
     if (!o.search.needle.empty() && (o.mode != Mode::None || o.extract || o.extraction.recursive || o.list || o.header))
         throw std::invalid_argument("--search cannot be combined with another action");
+    if (!o.search.region.empty() && o.search.needle.empty()) throw std::invalid_argument("--search-in requires --search");
     if (o.search.needle.empty() && (((o.search.build_index || o.search.ignore_case) && o.mode != Mode::Session) || o.search.max_matches))
         throw std::invalid_argument("search options require --search");
     if (o.list && (o.mode != Mode::None || o.extract || o.search.zip_member || o.header || o.header_first))
@@ -162,6 +175,10 @@ int search(const Options &o, bool json_errors) {
     const auto s = search_tree_streaming(o.path, o.search);
     if (!s.error.empty()) throw std::runtime_error(s.error);
     if (!s.files) throw std::runtime_error("no readable regular input files found");
+    if (s.partial) {
+        if (json_errors) std::cerr << "{\"warning\":\"partial_search\",\"reason\":\"incomplete image\"}\n";
+        else std::cerr << (o.zh ? "仅搜索了可用的镜像字节\n" : "partial search (available image bytes only)\n");
+    }
     if (s.unreadable) {
         const auto path = path_utf8(s.first_unreadable);
         if (json_errors)
@@ -209,6 +226,17 @@ void group_field_condition(std::vector<NativeLine> &lines) {
 }
 
 int run(Options o, bool json_errors) {
+    if (!o.snapshot.empty()) {
+        MappedFile input(o.path);
+        if (!input.valid()) throw std::runtime_error(input.error());
+        if (!minidump_file(input.bytes())) throw std::runtime_error("--dump-image requires a Windows minidump input");
+        const auto module=read_dump_module(input.bytes(),o.search.module);
+        write_dump_module(o.snapshot,input.bytes(),module);
+        if (o.json) std::cout << "{\"module\":\"" << cli_json_escape(module.name)
+                              << "\",\"captured_bytes\":" << module.captured << "}\n";
+        else std::cout << module.name << "  " << module.captured << (o.zh ? " 字节\n" : " bytes\n");
+        return 0;
+    }
     if (o.list) {
         const auto page = list_zip_members(o.path, o.zip_skip.value_or(0), o.zip_limit.value_or(32));
         if (!page.error.empty()) throw std::runtime_error(page.error);
@@ -225,7 +253,7 @@ int run(Options o, bool json_errors) {
         MappedFile input(o.path);
         if (!input.valid()) throw std::runtime_error(input.error());
         if (o.header || o.header_first) {
-            print_header(input.bytes(), o.json, o.zh);
+            print_header(input.bytes(), o.json, o.zh, o.search.module);
             if (o.header) return 0;
         }
         if (o.mode == Mode::None && !o.search.zip_member) {
@@ -235,7 +263,8 @@ int run(Options o, bool json_errors) {
                 if (!error.empty()) throw std::runtime_error(error);
                 return 0;
             }
-            if (o.project.empty() && format != "PE64-x86-64" &&
+            if (o.project.empty() && o.search.module.empty() && !minidump_file(input.bytes()) &&
+                format != "PE64-x86-64" &&
                 !((format=="ELF" || format=="Mach-O") && has_native_entry(input.bytes()))) {
                 if (!o.header_first) print_header(input.bytes(), o.json, o.zh);
                 return 0;
@@ -270,7 +299,7 @@ int run(Options o, bool json_errors) {
         }
         return stream ? read_native_addresses(lookup, o.mode, o.limit, o.skip, o.from, o.compact,o.overview)
                       : lookup({o.mode, o.address, o.limit, o.skip, o.from,!o.json,o.overview});
-    }, o.search.zip_member_bytes, o.gpu, o.search.ignore_case,o.project);
+    }, o.search.zip_member_bytes, o.gpu, o.search.ignore_case,o.project,o.search.module);
     if (!answer.error.empty()) throw std::runtime_error(answer.error);
     if (stream || o.all_rows) return 0;
     if (o.json) write_native_json(answer, o.mode, o.limit, o.skip);
@@ -319,7 +348,8 @@ int main(int argc, char **argv) {
     try {
         auto options = parse(args);
         input = dfa::path_utf8(options.path);
-        if (!options.search.needle.empty()) stage = "search";
+        if (!options.snapshot.empty()) stage = "dump_image";
+        else if (!options.search.needle.empty()) stage = "search";
         else if (options.list) stage = "zip_list";
         else if (options.extract) stage = "extract";
         else if (options.header) stage = "header";

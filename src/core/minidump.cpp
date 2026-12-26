@@ -1,0 +1,233 @@
+#include "dfa/minidump.hpp"
+#include "dfa/zip_name.hpp"
+#include <algorithm>
+#include <charconv>
+#include <cstring>
+#include <stdexcept>
+
+namespace dfa {
+namespace {
+using U16 = std::uint16_t;
+using U32 = std::uint32_t;
+using U64 = std::uint64_t;
+using Bytes = std::span<const std::uint8_t>;
+
+Bytes slice(Bytes data, U64 offset, U64 count) {
+    if (offset > data.size() || count > data.size()-offset)
+        throw std::runtime_error("truncated minidump record");
+    return data.subspan(static_cast<std::size_t>(offset), static_cast<std::size_t>(count));
+}
+
+template<class T = U32> T field(Bytes data, std::size_t offset) {
+    T value;
+    std::memcpy(&value, slice(data, offset, sizeof(value)).data(), sizeof(value));
+    return value;
+}
+
+struct Streams {
+    Bytes modules, memory, memory64;
+    explicit Streams(Bytes data) {
+        if (!minidump_file(data) || data.size()<32 || field<U16>(data,4)!=0xa793)
+            throw std::runtime_error("invalid Windows minidump header");
+        const auto n=field(data,8);
+        if (n>65536) throw std::runtime_error("too many minidump streams");
+        const auto directory=slice(data,field(data,12),12ull*n);
+        for (std::size_t i=0;i<directory.size();i+=12) {
+            const auto kind=field(directory,i);
+            auto *dest=kind==4 ? &modules : kind==5 ? &memory : kind==9 ? &memory64 : nullptr;
+            if (!dest) continue;
+            if (dest->data()) throw std::runtime_error("duplicate minidump stream");
+            *dest=slice(data,field(directory,i+8),field(directory,i+4));
+        }
+        if (modules.empty()) throw std::runtime_error("minidump has no module list");
+    }
+};
+
+std::string basename(Bytes data,U32 at) {
+    const auto n=field(data,at);
+    if ((n&1) || n>65536) throw std::runtime_error("invalid minidump module name");
+    const auto name=slice(data,U64(at)+4,n);
+    std::size_t start=n;
+    while (start) {
+        const auto c=field<U16>(name,start-2);
+        if (c=='/' || c=='\\') break;
+        start-=2;
+    }
+    if (n-start>2048) throw std::runtime_error("minidump module name too long");
+    std::string out;
+    for (std::size_t i=start;i<n;i+=2) {
+        U32 cp=field<U16>(name,i);
+        if (cp>=0xd800 && cp<=0xdbff && i+2<n) {
+            const auto lo=field<U16>(name,i+2);
+            if (lo>=0xdc00 && lo<=0xdfff) {
+                cp=0x10000+((cp-0xd800)<<10)+(lo-0xdc00);
+                i+=2;
+            }
+        }
+        if (cp<32 || cp==127 || (cp>=0xd800 && cp<=0xdfff))
+            throw std::runtime_error("invalid minidump module name");
+        zip_detail::append_utf8_cp(out,cp);
+    }
+    return out;
+}
+
+DumpModule select_module(Bytes data,Bytes list,std::string_view selector) {
+    DumpModule result;
+    result.total=field(list,0);
+    constexpr U32 stride=108; // MINIDUMP_MODULE uses four-byte packing.
+    if (!result.total || result.total>65536 || result.total>(list.size()-4)/stride)
+        throw std::runtime_error("invalid minidump module count");
+    const bool by_base=selector.starts_with("0x") || selector.starts_with("0X");
+    U64 base=0;
+    if (by_base) {
+        const auto *end=selector.data()+selector.size();
+        auto [pos,ec]=std::from_chars(selector.data()+2,end,base,16);
+        if (ec!=std::errc{} || pos!=end) throw std::runtime_error("expected --module=NAME or --module=0xBASE");
+    }
+    const auto lower=[](char c){ return c>='A' && c<='Z' ? c+32 : c; };
+    for (U32 i=0;i<result.total;++i) {
+        const auto item=list.subspan(4+stride*i,stride);
+        const auto addr=field<U64>(item,0);
+        if (by_base && addr!=base) continue;
+        const auto at=field(item,20);
+        auto name=at ? basename(data,at) : std::string{};
+        if (!selector.empty() && !by_base &&
+            (name.empty() || !std::ranges::equal(selector,name,{},lower,lower))) continue;
+        if (result.size) throw std::runtime_error("ambiguous minidump module, select by --module=0xBASE");
+        result.name=std::move(name);
+        result.base=addr;
+        result.index=i;
+        result.size=field(item,8);
+        if (!result.size || addr>UINT64_MAX-result.size) throw std::runtime_error("invalid minidump module extent");
+        if (selector.empty()) break;
+    }
+    if (!result.size) throw std::runtime_error("module not found in minidump");
+    return result;
+}
+
+void collect_ranges(Bytes data,Bytes list,bool large,DumpModule &module) {
+    if (list.empty()) return;
+    const auto count=large ? field<U64>(list,0) : field(list,0);
+    U64 file=large ? field<U64>(list,8) : 0;
+    list=list.subspan(large ? 16 : 4);
+    if (count>list.size()/16) throw std::runtime_error("truncated minidump memory list");
+    const auto end=module.base+module.size;
+    for (U64 i=0;i<count;++i,list=list.subspan(16)) {
+        const auto address=field<U64>(list,0);
+        const auto size=large ? field<U64>(list,8) : field(list,8);
+        if (!large) file=field(list,12);
+        if (size>UINT64_MAX-address || size>UINT64_MAX-file)
+            throw std::runtime_error("invalid minidump range");
+        const auto lo=std::max(address,module.base),hi=std::min(address+size,end);
+        if (lo<hi) {
+            const auto offset=file+(lo-address);
+            slice(data,offset,hi-lo);
+            if (module.ranges.size()>=1048576) throw std::runtime_error("too many ranges in one module");
+            module.ranges.push_back({static_cast<U32>(lo-module.base),static_cast<U32>(hi-lo),offset});
+        }
+        file+=size;
+    }
+}
+
+// Coalesce contiguous bytes without allocating the virtual image. Holes and
+// noncontiguous file storage remain boundaries for instruction decoding.
+void normalize(DumpModule &module) {
+    auto &ranges=module.ranges;
+    std::ranges::sort(ranges,{},&DumpRange::rva);
+    std::size_t written=0;
+    for (auto range:ranges) {
+        if (written) {
+            auto &prev=ranges[written-1];
+            const auto delta=range.rva-prev.rva;
+            if (delta<=prev.size && range.offset==prev.offset+delta) {
+                prev.size=std::max(prev.size,delta+range.size);
+                continue;
+            }
+            if (delta<prev.size) throw std::runtime_error("overlapping minidump memory ranges");
+        }
+        ranges[written++]=range;
+    }
+    ranges.resize(written);
+    for (const auto &range:ranges) module.captured+=range.size;
+}
+} // namespace
+
+DumpModule read_dump_module(Bytes data,std::string_view selector) {
+    const Streams streams(data);
+    auto result=select_module(data,streams.modules,selector);
+    // Full memory dumps may have a second list of thread stack fragments.
+    // Prefer the full stream and never incorporate another module.
+    collect_ranges(data,streams.memory64,true,result);
+    if (result.ranges.empty()) collect_ranges(data,streams.memory,false,result);
+    normalize(result);
+    return result;
+}
+
+PeInfo read_dump_layout(Bytes data,const DumpModule &module,PeDirectoryInfo *imports,PeXrefDirectories *xref) {
+    const auto &ranges=module.ranges;
+    const auto unavailable=[&](std::string error) {
+        // ModuleListStream is enough to translate explicit byte addresses
+        // even when no headers exist to identify an instruction set.
+        PeInfo result;
+        result.image_base=module.base;
+        result.image_size=module.size;
+        result.error=std::move(error);
+        return result;
+    };
+    if (ranges.empty() || ranges.front().rva) return unavailable("PE headers not captured for selected module");
+    auto header=slice(data,ranges.front().offset,ranges.front().size);
+    std::vector<std::uint8_t> joined;
+    auto pe=read_pe_layout(header,imports,xref);
+    if (!pe.valid && ranges.size()>1 && header.size()<(4u<<20)) {
+        // A MemoryListStream can store the header pages out of order.
+        std::size_t length=header.size();
+        for (std::size_t i=1;i<ranges.size() && ranges[i].rva==length;++i) {
+            length+=std::min<std::size_t>(ranges[i].size,(4u<<20)-length);
+            if (length==(4u<<20)) break;
+        }
+        if (length>header.size()) {
+            joined.resize(length);
+            for (const auto &part:ranges) {
+                if (part.rva>=length) break;
+                const auto n=std::min<std::size_t>(part.size,length-part.rva);
+                std::memcpy(joined.data()+part.rva,slice(data,part.offset,n).data(),n);
+            }
+            pe=read_pe_layout(joined,imports,xref);
+        }
+    }
+    if (!pe.valid) return unavailable("incomplete minidump PE headers ("+pe.error+")");
+    if (pe.image_size!=module.size) throw std::runtime_error("minidump and PE image sizes disagree");
+    pe.image_base=module.base;
+    pe.overlay_size=pe.overlay_offset=0;
+    auto sections=std::move(pe.sections);
+    pe.sections.clear();
+    std::ranges::sort(sections,{},&PeSection::rva);
+    std::size_t index=0;
+    U32 prior=0;
+    for (std::size_t id=0;id<sections.size();++id) {
+        const auto &section=sections[id];
+        const auto size=section.virtual_bytes();
+        if (!size) continue;
+        if (section.rva<prior || section.rva>pe.image_size || size>pe.image_size-section.rva)
+            throw std::runtime_error("ambiguous PE section in minidump");
+        const auto end=section.rva+size;
+        prior=end;
+        auto at=section.rva;
+        while (at<end) {
+            while (index<ranges.size() && ranges[index].rva+ranges[index].size<=at) ++index;
+            const auto *range=index<ranges.size() ? &ranges[index] : nullptr;
+            const bool present=range && range->rva<=at;
+            const auto next=range ? std::min(end,present ? range->rva+range->size : range->rva) : end;
+            auto &s=pe.sections.emplace_back(section);
+            s.rva=at;
+            s.vsize=next-at;
+            s.raw_size=present ? s.vsize : 0;
+            s.raw_offset=present ? range->offset+(at-range->rva) : 0;
+            s.missing_raw_pointer=false;
+            s.dump_section=static_cast<U16>(id+1);
+            at=next;
+        }
+    }
+    return pe;
+}
+} // namespace dfa

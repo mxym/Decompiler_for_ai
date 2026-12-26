@@ -33,7 +33,7 @@ struct NativeAnswer {
     bool partial_xref = false;
     struct Hit { std::uint64_t offset; std::string_view encoding; bool mapped = false; };
     std::vector<Hit> hits;
-    bool native_hits = false;
+    bool native_hits = false, partial_search = false;
     std::string requested_address;
     std::vector<NativeAnswer> functions;
     std::optional<std::uint32_t> resume_rva;
@@ -88,7 +88,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                                   NativeMode mode, const SessionVisitor &visitor,
                                   std::uint64_t inflate_limit = UINT64_C(512) << 20,
                                   GpuMode gpu = GpuMode::Auto, bool search_ignore_case = false,
-                                  const std::filesystem::path &project = {});
+                                  const std::filesystem::path &project = {}, std::string_view module = {});
 using NativeLookup = std::function<NativeAnswer(std::string_view)>;
 using NativeVisitor = std::function<NativeAnswer(const NativeLookup &)>;
 NativeAnswer visit_native_queries(const std::filesystem::path &path, std::optional<std::uint32_t> member,

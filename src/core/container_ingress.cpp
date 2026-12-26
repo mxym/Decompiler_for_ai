@@ -1,4 +1,5 @@
 #include "dfa/container_ingress.hpp"
+#include "exclusive_file.hpp"
 #include "dfa/zip_name.hpp"
 #include "dfa/zip_directory.hpp"
 #include "dfa/path_utf8.hpp"
@@ -21,12 +22,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#include <share.h>
-#include <sys/stat.h>
-#endif
 
 namespace dfa {
 namespace {
@@ -509,23 +504,6 @@ bool open_inspected_zip(mz_zip_archive& zip, std::span<const std::uint8_t> data,
         return false;
     }
     return true;
-}
-
-FILE* create_exclusive_file(const std::filesystem::path& path) {
-#ifdef _WIN32
-    int fd = -1;
-    if (_wsopen_s(&fd, path.c_str(), _O_WRONLY | _O_BINARY | _O_CREAT | _O_EXCL,
-                  _SH_DENYRW, _S_IREAD | _S_IWRITE) != 0) return nullptr;
-    auto* file = _fdopen(fd, "wb");
-    if (!file) {
-        _close(fd);
-        std::error_code ignored;
-        std::filesystem::remove(path, ignored);
-    }
-    return file;
-#else
-    return std::fopen(path.c_str(), "wbx");
-#endif
 }
 
 struct ZipStreamTarget {

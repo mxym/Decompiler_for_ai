@@ -175,7 +175,9 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
                           << std::hex << hit.offset << std::dec << '"';
             std::cout << '}';
         }
-        std::cout << "],\"limited\":" << (answer.limited ? "true" : "false") << end;
+        std::cout << "],\"limited\":" << (answer.limited ? "true" : "false");
+        if (answer.partial_search) std::cout << ",\"partial\":true";
+        std::cout << end;
         return;
     }
     std::cout << "{\"lines\":[";

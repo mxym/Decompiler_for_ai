@@ -1,6 +1,7 @@
 #include "archive_cli.hpp"
 #include "cli_output.hpp"
 #include "dfa/pe.hpp"
+#include "dfa/minidump.hpp"
 #include "dfa/zip_name.hpp"
 #include "dfa/preflight.hpp"
 #include <sstream>
@@ -65,10 +66,14 @@ static void pe_metadata(std::span<const std::uint8_t> data,const PeInfo &pe,bool
     if (!json && count>4) std::cout << "  +" << count-4;
 }
 
-void print_header(std::span<const std::uint8_t> data, bool json, bool chinese) {
+void print_header(std::span<const std::uint8_t> data, bool json, bool chinese, std::string_view module) {
+    const bool dump=minidump_file(data);
+    if (!dump && !module.empty()) throw std::invalid_argument("--module requires a Windows minidump");
+    const auto selected=dump ? read_dump_module(data,module) : DumpModule{};
     const auto hint = dfa::probe_preflight_header(data.first(std::min(data.size(),dfa::kPreflightPrefixBytes)),data.size());
-    const auto pe = data.size() >= 2 && data[0]=='M' && data[1]=='Z' ? dfa::read_pe_layout(data) : dfa::PeInfo{};
-    const auto format = pe.valid ? std::string("PE") : hint.type_hint.empty() ? std::string("unknown") : std::string(hint.type_hint);
+    const auto pe = dump ? read_dump_layout(data,selected) :
+                    data.size() >= 2 && data[0]=='M' && data[1]=='Z' ? dfa::read_pe_layout(data) : dfa::PeInfo{};
+    const auto format = dump ? std::string("MDMP") : pe.valid ? std::string("PE") : hint.type_hint.empty() ? std::string("unknown") : std::string(hint.type_hint);
     const bool weak_hint = !pe.valid && !hint.type_hint.empty() &&
         (hint.confidence=="low" || (hint.format==dfa::PreflightFormat::Wasm &&
          (data.size()<8 || data[4]!=1 || data[5] || data[6] || data[7])));
@@ -115,6 +120,12 @@ void print_header(std::span<const std::uint8_t> data, bool json, bool chinese) {
         std::cout << "{\"format\":\"" << cli_json_escape(format) << "\",\"bytes\":" << data.size();
         if (weak_hint)
             std::cout << ",\"confidence\":\"low\"";
+        if (dump) {
+            std::cout << ",\"module\":\"" << cli_json_escape(selected.name) << "\",\"modules\":" << selected.total
+                      << ",\"image_base\":" << selected.base << ",\"image_size\":" << selected.size
+                      << ",\"captured_bytes\":" << selected.captured;
+            if (!pe.valid) std::cout << ",\"missing\":\"" << cli_json_escape(pe.error) << '"';
+        }
         if (!machine.empty()) std::cout << ",\"machine\":\"" << cli_json_escape(machine) << "\"";
         if (!address_kind.empty()) std::cout << ",\"" << address_kind << "\":" << entry;
         pe_metadata(data,pe,json,chinese);
@@ -122,6 +133,12 @@ void print_header(std::span<const std::uint8_t> data, bool json, bool chinese) {
     } else {
         std::cout << (chinese ? header_label_zh(format) : std::string_view(format)) << "  " << data.size() << (chinese ? " 字节" : " bytes");
         if (weak_hint) std::cout << (chinese ? "（候选）" : " (candidate)");
+        if (dump) {
+            std::cout << "  " << selected.name << "  0x" << std::hex << selected.base << std::dec
+                      << "  " << selected.captured << '/' << selected.size << (chinese ? " 字节已采集" : " captured");
+            if (selected.total>1) std::cout << "  #" << selected.index+1 << '/' << selected.total;
+            if (!pe.valid) std::cout << "  " << pe.error;
+        }
         if (!machine.empty()) std::cout << "  " << machine;
         if (!address_kind.empty()) std::cout << "  " << (chinese ? header_label_zh(address_kind) : address_kind)
                                              << " 0x" << std::hex << entry << std::dec;

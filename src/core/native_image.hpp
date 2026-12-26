@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dfa/pe.hpp"
+#include "dfa/minidump.hpp"
 #include "native_elf.hpp"
 #include "native_macho.hpp"
 #include "native_pdb.hpp"
@@ -39,6 +40,7 @@ struct Image {
     PeDirectoryInfo import_directory;
     PeXrefDirectories xref_dirs;
     PeInfo pe;
+    std::unique_ptr<DumpModule> dump;
     std::unique_ptr<NativeSymbols> symbols;
     std::unique_ptr<NativeSymbols> coff;
     std::unique_ptr<const Project> project;
@@ -165,8 +167,12 @@ struct Image {
     mutable std::shared_ptr<const DispatchCatalog> dispatch_catalog;
     const NoReturnImports &nonreturning_imports() const;
 
-    explicit Image(std::span<const std::uint8_t> data) : bytes(data) {
-        if (elf_magic(data)) symbols=load_elf(data,pe);
+    explicit Image(std::span<const std::uint8_t> data, std::string_view module={}) : bytes(data) {
+        if (minidump_file(data)) {
+            dump=std::make_unique<DumpModule>(read_dump_module(data,module));
+            pe=read_dump_layout(data,*dump,&import_directory,&xref_dirs);
+        } else if (!module.empty()) pe.error="--module requires a Windows minidump";
+        else if (elf_magic(data)) symbols=load_elf(data,pe);
         else if (macho_magic(data)) symbols=load_macho(data,pe);
         else {
             pe=read_pe_layout(data,&import_directory,&xref_dirs);
@@ -177,10 +183,10 @@ struct Image {
     std::span<const std::uint8_t> at(std::uint32_t rva, bool executable = false) const {
         if (rva >= pe.image_size)
             return {};
-        // ELF and Mach-O loaders reject virtual overlaps and sort mappings.
+        // ELF, Mach-O and dump loaders reject overlaps and sort mappings.
         // PE keeps its original first-matching section semantics.
         std::span<const PeSection> mappings(pe.sections);
-        if (symbols && mappings.size()>8) {
+        if ((symbols || dump) && mappings.size()>8) {
             const auto it=std::upper_bound(mappings.begin(),mappings.end(),rva,
                                            [](auto value,const auto &s){return value<s.rva;});
             if (it==mappings.begin()) return {};

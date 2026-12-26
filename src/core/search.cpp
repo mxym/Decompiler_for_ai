@@ -1,4 +1,6 @@
 #include "dfa/search.hpp"
+#include "dfa/minidump.hpp"
+#include "search_selection.hpp"
 #include "search_parallel.hpp"
 #include "search_gpu_batch.hpp"
 #include "search_blocks.hpp"
@@ -745,7 +747,30 @@ struct FileSearch {
         }
     }
 
-    bool run(std::optional<std::size_t> length) {
+    bool selected(std::span<const std::uint8_t> data) {
+        const auto view=search_detail::search_selection(data,options.region,options.module);
+        if (!view.error.empty()) {
+            stats.error=view.error;
+            return false;
+        }
+        stats.partial|=view.partial;
+        for (const auto &[offset,length]:view.ranges) {
+            if (length) window(data.subspan(offset,length),offset,0,length);
+            stats.bytes+=length;
+            if (stats.limit_reached) break;
+        }
+        ++stats.files;
+        return true;
+    }
+
+    bool run(std::optional<std::size_t> length, bool single=true) {
+        const bool restricted=!options.region.empty() || !options.module.empty();
+        if (stored && (restricted || minidump_file(stored->bytes))) return selected(stored->bytes);
+        if (!stored && (restricted || (single && length && *length>=search_detail::BlockIndex::min_file))) {
+            MappedFile source(path);
+            if (restricted) return source.valid() && selected(source.bytes());
+            if (source.valid() && minidump_file(source.bytes())) return selected(source.bytes());
+        }
         if (length && *length >= search_detail::BlockIndex::min_file) {
             if (!indexed(*length) && !stream(*length)) return false;
         } else if (stored) {
@@ -754,6 +779,7 @@ struct FileSearch {
             MappedFile source(path);
             if (!source.valid() || (length && *length!=source.size())) return false;
             length=source.size();
+            if (single && minidump_file(source.bytes())) return selected(source.bytes());
             window(source.bytes(),0,0,*length);
         }
         ++stats.files;
@@ -1040,13 +1066,20 @@ SearchStats search_tree_streaming(const std::filesystem::path&root,const SearchO
                 const auto length=view ? view->bytes.size() : std::filesystem::file_size(source,ec);
                 FileSearch scan(source,root,o,plan,st,view,crc,name);
                 if (ec || length>std::numeric_limits<std::size_t>::max() || !scan.run(static_cast<std::size_t>(length)))
-                    result.error="could not read the selected ZIP member";
+                    result.error=st.error.empty() ? "could not read the selected ZIP member" : st.error;
                 return result;
             }).error;
         return st;
     }
-    if(std::filesystem::is_regular_file(root,ec))add_candidate(files,root);
-    else if(std::filesystem::is_directory(root,ec)) collect_candidates(root,o,files,st);
+    const bool single=std::filesystem::is_regular_file(root,ec);
+    if(single) add_candidate(files,root);
+    else if(std::filesystem::is_directory(root,ec)) {
+        if (!o.region.empty() || !o.module.empty()) {
+            st.error="section and module searches require one input file";
+            return st;
+        }
+        collect_candidates(root,o,files,st);
+    }
     std::sort(files.begin(),files.end(),[](const Candidate &a,const Candidate &b) {
         if (a.rank!=b.rank) return a.rank<b.rank;
         if (a.size_known!=b.size_known) return a.size_known;
@@ -1057,7 +1090,7 @@ SearchStats search_tree_streaming(const std::filesystem::path&root,const SearchO
     for(const auto&f:files){
         FileSearch scan(f.path, f.path, o, plan, st);
         if ((f.size_known && f.size>std::numeric_limits<std::size_t>::max()) ||
-            !scan.run(f.size_known ? std::optional{static_cast<std::size_t>(f.size)} : std::nullopt))
+            !scan.run(f.size_known ? std::optional{static_cast<std::size_t>(f.size)} : std::nullopt,single))
             record_unreadable(st,f.path);
         if (st.limit_reached) break;
     }

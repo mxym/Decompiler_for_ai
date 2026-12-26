@@ -8,6 +8,9 @@ PE 的可执行节可能只在内存中占有地址。DFA 区分原始大小为�
 | --- | --- |
 | `--header` | 格式、文件字节数、架构和入口。PE 给出 RVA、可验证的 CodeView 路径 `pdb_path` 和缺少文件字节的可执行区间 `unbacked_code`。ELF 给出虚拟地址，Mach-O 的 LC_MAIN 给出文件偏移 |
 | `--header-first` | 先输出文件头，再输出查询结果 |
+| `--module=名称或0x基址` | 选择 Windows 转储中的模块，见[运行时镜像](#运行时镜像) |
+| `--dump-image=文件` | 从转储另存所选模块的快照 |
+| `--search=文本 --search-in=区域` | 只在指定节或左闭右开的十六进制文件偏移范围内搜索 |
 | `--explain=RVA` | 自动选择汇编或伪 C。直接调用会尽量显示可继续查询的符号名。加 `--from=指令地址` 可查看函数内的局部正文。直接打开有入口的程序时默认解释入口 |
 | `--explain=call:地址` | 已知相对 CALL 或 Win64 常规导入表调用的位置时，直接打开包含该调用的正文页 |
 | `--explain=caller:地址[,N]` | 已知被调函数地址时，取第 N 处直接 CALL 的原指令和正文。默认取第一处 |
@@ -254,6 +257,36 @@ dfa sample.exe --xref=dec:4128 --native-skip=128 --native-limit=8 --json
 xref 只沿受支持的静态入口遍历。缺少异常表、遇到解码中断、元数据不全或间接目标未解析时，`coverage` 为 `partial`。间接调用和尾跳会跨基本块追踪寄存器、条件移动和栈槽。对有无符号下标检查的只读回调表，可列出通过寄存器或表项直接调用、尾跳的目标。已确认的目标会保留。遇到未知输入或达到回溯预算时，该调用点仍计入未解析数。绝对内存操作数直接定位，地址立即数按指令字段和 PE 重定位确认。每 4,194,304 条引用单独排序和压缩，跨段查询仍按来源 RVA 和类别排序。指令起点位图的常驻页预算为 128 MiB，压缩引用段的常驻预算另为 128 MiB。输入映射、收集中的引用和排序缓冲会额外占用内存。
 
 同一函数的冷分支可能位于主入口之前。对已确认属于同一函数的代码段，伪代码从主入口展开，`function-asm` 按指令地址排列。两种视图的第一页可能从不同地址开始。
+
+## 运行时镜像
+
+Windows 转储可以直接用作输入。省略 `--module` 时使用模块表的第一项，`--header` 显示所选名称、实际加载基址、模块数量和已采集字节数。模块名按文件名匹配，同名时用加载基址指定。普通文件分析不会启动程序。
+
+```powershell
+dfa app.dmp --header
+dfa app.dmp --module=ledger.dll --decompile=rva:1710
+dfa app.dmp --module=0x7ff612340000 --bytes=va:7ff612341710
+dfa app.dmp --module=ledger.dll --search=invoice --search-in=.bss
+dfa app.dmp --module=ledger.dll --dump-image=ledger-only.dmp
+dfa ledger-only.dmp --session-compact
+```
+
+`--dump-image` 从现有转储另存一个模块的快照。输出文件必须不存在。快照只含模块名、地址和已采集的模块内存范围，可以直接交给 DFA。其文件偏移会改变，模块 RVA 和加载基址不变。不要将快照当成可启动的 PE 或带线程信息的完整崩溃报告。
+
+* 支持 Windows Minidump 的内存列表和 64 位内存列表。代码与符号查询要求转储包含 PE 头及对应的页面。缺少头时仍可用明确的 RVA、VA 读已采集字节。
+* `off:` 始终指当前输入文件中的实际偏移。`--search` 和会话 `search` 默认只查所选模块的已采集部分。`--search-in=节名` 和 `search-in 节名 文本` 进一步限制区域。指定十六进制文件区间时直接在该区间查询。
+* 缺页不会自动补零，搜索也不会跨缺页拼接字符串。搜索没有覆盖完整镜像时，单次命令在标准错误中说明，会话返回 `partial`。快照只反映采集当时的状态。
+* 原始转储和模块数据都可能包含私有信息。测试程序在 Windows 上可自行链接 `dfa_core`，在数据稳定且不会并发改变页面权限的位置调用下列接口。它只采集当前可执行映像中可读的已提交页，跳过保护页。该接口不接收其他进程的标识。
+
+```cpp
+#include <dfa/minidump.hpp>
+
+void save_diagnostics() {
+    dfa::capture_current_image(L"ledger.dmp");
+}
+```
+
+直接集成到 C++20 程序时，也可只编译 `src/core/dump_writer.cpp`，将仓库的 `include` 目录加入头文件路径。目标已存在、读不到自身映像或写入失败时接口抛出异常。
 
 ## 格式和地址
 

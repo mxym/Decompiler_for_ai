@@ -7,7 +7,7 @@
 #include <vector>
 namespace dfa {
 struct SearchOptions {
-    std::string needle;
+    std::string needle, module, region;
     std::vector<std::string> extra_needles;
     std::optional<std::uint32_t> zip_member;
     std::uint64_t zip_member_bytes=UINT64_C(512) << 20;
@@ -23,7 +23,7 @@ struct SearchOptions {
 };
 struct SearchStats {
     std::uint64_t files=0, bytes=0, matches=0, unreadable=0;
-    bool limit_reached=false;
+    bool limit_reached=false, partial=false;
     std::filesystem::path first_unreadable;
     std::string error;
 };

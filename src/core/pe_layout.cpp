@@ -106,10 +106,12 @@ std::optional<PeCodeView> read_pe_codeview(std::span<const std::uint8_t> data, c
         const auto size = word<std::uint32_t>(p + 16);
         if (size < 25 || size > 65536) continue;
         const auto rva = word<std::uint32_t>(p + 20), offset = word<std::uint32_t>(p + 24);
+        const bool dump = !pe.sections.empty() && pe.sections.front().dump_section;
+        if (dump && !rva) continue;
         const auto cv = rva ? mapped(rva, size) : part(offset, size);
         if (cv.empty()) return {};
         if (std::memcmp(cv.data(), "RSDS", 4)) continue;
-        if (offset && cv.data() != part(offset, size).data()) return {};
+        if (!dump && offset && cv.data() != part(offset, size).data()) return {};
         const auto guid = cv.subspan(4, 16);
         const auto age = word<std::uint32_t>(cv.data() + 20);
         const auto path = cv.subspan(24);

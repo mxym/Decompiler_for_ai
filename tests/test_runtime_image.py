@@ -1,0 +1,233 @@
+"""Windows dump module mapping. Test code consists of static fixture bytes."""
+import json
+import os
+from pathlib import Path
+from struct import pack, pack_into
+import subprocess
+import sys
+import tempfile
+
+from test_native_query import image
+
+BASE = 0x7ff612340000
+SECOND = 0x7ffaabcd0000
+
+
+def dump(modules, spans, *, large=True):
+    # Intentionally put a heap record before the image. No part of its
+    # contents should become a candidate for an image or section search.
+    buf = bytearray(32 + 2 * 12)
+    pack_into("<4sIII", buf, 0, b"MDMP", 0xa793, 2, 32)
+    table = len(buf)
+    pack_into("<III", buf, 32, 4, 4 + 108*len(modules), table)
+    buf += pack("<I", len(modules)) + bytes(108*len(modules))
+    for i, (addr, name) in enumerate(modules):
+        pack_into("<QIIII", buf, table+4+108*i, addr, 0x3000, 0, 0, len(buf))
+        raw = name.encode("utf-16le")
+        buf += pack("<I", len(raw)) + raw + bytes(2)
+        buf += bytes(-len(buf)%4)
+    mem = len(buf)
+    count = len(spans)
+    size = (16 if large else 4) + count*16
+    pack_into("<III", buf, 44, 9 if large else 5, size, mem)
+    buf += pack("<QQ", count, mem+size) if large else pack("<I", count)
+    file = mem + size
+    for start, data in spans:
+        buf += pack("<QQ", start, len(data)) if large else pack("<QII", start, len(data), file)
+        file += len(data)
+    buf += b"".join(data for _, data in spans)
+    return buf
+
+
+def fixture(large=True, split=True, duplicate=False, header=True):
+    headers = image()[:0x200]
+    pack_into("<II", headers, 0x98+240+16, 0, 0)
+    first = b"\xe8\x1b\0\0\0\xc3" + b" A"
+    second = b"B" + bytes.fromhex("41 b8 03000000 c3")
+    code = b"\xb8\x2a\0\0\0\xc3"
+    other = b"\xb8\x15\0\0\0\xc3"
+    spans = [(0x10000, b"invoice heap\0")]
+    if header:
+        spans += [(BASE, headers[:0x80]), (BASE+0x80, headers[0x80:])]
+    spans += [(BASE+0x1000, first), (BASE+(0x1010 if split else 0x1008), second),
+              (BASE+0x1020, code), (BASE+0x2000, b"invoice print\0"),
+              (BASE+0x2080, "invoice note".encode("utf-16le")),
+              (SECOND, headers), (SECOND+0x1000, other), (SECOND+0x2000, b"invoice DLL\0")]
+    if not large:
+        spans = list(reversed(spans))
+    name = "\u5de5\u5177.exe"
+    return dump([(BASE, "D:\\project\\" + name),
+                 (SECOND, name if duplicate else "Totals.DLL")], spans, large=large)
+
+
+def check(exe, root):
+    src = root / "test.dmp"
+    env = dict(os.environ, DFA_CACHE=str(root / "index"))
+
+    def run(*args, data=None, code=0):
+        p = subprocess.run([exe, src, *args], capture_output=True, env=env, input=data, timeout=30)
+        assert p.returncode == code, (args, p)
+        return p
+
+    def query(*args):
+        return json.loads(run(*args, "--json").stdout)
+
+    def session(*commands, module="", limit=1):
+        opts = ["--module="+module] if module else []
+        data = ("\n".join(commands)+"\n").encode()
+        p = run(*opts, "--gpu=off", "--session-compact", f"--native-limit={limit}", data=data)
+        rows = list(map(json.loads, p.stdout.splitlines()))
+        assert len(rows) == len(commands), rows
+        return rows
+
+    for large in (True, False):
+        data = fixture(large=large)
+        src.write_bytes(data)
+        label = query("--header")
+        assert label["format"] == "MDMP" and label["entry_rva"] == 0x1000, label
+        assert label["module"] == "\u5de5\u5177.exe" and label["image_base"] == BASE, label
+        assert label["modules"] == 2 and 0x200 < label["captured_bytes"] < 0x400
+        assert label["unbacked_code"][0]["rva"] == 0x1008
+        assert query("--header", "--module=totals.dll")["image_base"] == SECOND
+        assert query("--header", "--module=0x%x" % SECOND)["module"] == "Totals.DLL"
+        assert query("--header", "--module="+label["module"]) == label
+        assert "not found" in run("--header", "--module=missing", code=3).stderr.decode()
+
+        args = (f"--bytes=va:{BASE + 0x1020:x}", "--native-limit=6")
+        assert query(*args)["bytes"] == "b8 2a 00 00 00 c3"
+        assert query("--bytes=entry", "--module=totals.dll")["bytes"].startswith("b8 15")
+        assert "call" in query("--asm=entry")["lines"][0]["text"]
+        assert "42" in str(query("--explain=1020"))
+        assert "+0x1020" in str(query("--calls=entry"))
+        assert any(line["rva"] == 0x1000 for line in query("--xref=1020")["lines"])
+        assert not query("--xref=1020", "--module=totals.dll")["lines"]
+        for opt in ("--bytes=1008", "--asm=100a", "--decompile=100f"):
+            assert "not captured" in run(opt, code=3).stderr.decode()
+        full = query("--linear-asm=.text", "--native-limit=all")
+        assert "not captured" in full["scope"]
+        assert {0x1000, 0x1010, 0x1020} <= {x["rva"] for x in full["lines"]}
+        page = query("--linear-asm=.text", "--native-limit=1")
+        got = page["lines"]
+        while page["limited"]:
+            assert len(got) <= len(full["lines"])
+            page = query("--linear-asm="+page["next_address"], "--native-limit=1")
+            got.extend(page["lines"])
+        assert got == full["lines"]
+        hits = list(map(json.loads, run("--search=invoice", "--json").stdout.splitlines()))
+        assert len(hits) == 2 and any(hit["encoding"] == "utf16le" for hit in hits), hits
+        assert all("heap" not in h["context"] and "DLL" not in h["context"] for h in hits), hits
+        selected = run("--search=invoice", "--json", "--search-in=.rdata").stdout
+        assert list(map(json.loads, selected.splitlines())) == hits
+        a, b, gap = session("search invoice", "search-next", "search-in .text AB")
+        assert a.get("partial") and a["limited"] and b.get("partial"), (a, b)
+        assert [h["offset"] for p in (a, b) for h in p["hits"]] == [h["offset"] for h in hits]
+        assert not gap["hits"] and gap.get("partial"), gap
+        one, = session("search invoice", module="totals.dll")
+        assert one["hits"][0]["offset"] == data.index(b"invoice DLL"), one
+        run("--search=AB", "--search-in=.text", code=1)
+        run("--search=heap", code=1)
+        # The exported file is again a minidump. It cannot contain the
+        # extra heap range or a path from the original module list.
+        dest = root / ("ledger64.dmp" if large else "ledger.dmp")
+        arg = "--dump-image="+str(dest)
+        written = query(arg)
+        assert written == {"module": label["module"], "captured_bytes": label["captured_bytes"]}, written
+        before = dest.read_bytes()
+        assert before.startswith(b"MDMP") and b"heap" not in before and b"invoice DLL" not in before
+        assert "project".encode("utf-16le") not in before
+        assert b"new path" in run(arg, code=3).stderr and before == dest.read_bytes()
+        run(arg, "--header", code=2)
+        raw = subprocess.check_output([exe, dest, "--header", "--json"])
+        saved = json.loads(raw)
+        assert saved["modules"] == 1 and saved["image_base"] == BASE
+        assert saved["unbacked_code"] == label["unbacked_code"]
+        assert json.loads(subprocess.check_output([exe, dest, "--decompile=1020", "--json"])) == query("--decompile=1020")
+
+    src.write_bytes(fixture(split=False))
+    pair = query("--search=AB", "--search-in=.text")
+    assert pair["needle"] == "AB", pair
+    src.write_bytes(fixture(header=False))
+    assert "not captured" in query("--header")["missing"]
+    assert b"not captured" in run("--decompile=entry", code=3).stderr
+    assert query("--bytes=rva:1020")["bytes"] == "b8 2a 00 00 00 c3"
+    assert query("--bytes=va:%x" % (BASE+0x1020))["bytes"] == "b8 2a 00 00 00 c3"
+    assert b"not captured" in run("--bytes=entry", code=3).stderr
+    assert query("--bytes=entry", "--module=totals.dll")["bytes"].startswith("b8 15")
+
+    src.write_bytes(fixture(duplicate=True))
+    assert b"ambiguous" in run("--module=\u5de5\u5177.exe", "--header", code=3).stderr
+    assert query("--module=0x%x" % SECOND, "--bytes=entry")["bytes"].startswith("b8 15")
+    # A truncated last record can affect just one module. The earlier
+    # captured bytes must stay usable and the short record must fail.
+    src.write_bytes(fixture()[:-30])
+    assert query("--header")["image_base"] == BASE
+    run("--header", "--module=totals.dll", code=3)
+    small = image()[:0x200]
+    for buf in (b"MDMP", fixture()[:41], fixture()[:100], fixture()[:-550],
+                dump([(BASE, "a")], [(BASE, small), (BASE+4, small)])):
+        src.write_bytes(buf)
+        p = run("--header", "--json-errors", code=3)
+        assert not p.stdout and json.loads(p.stderr)["error"]["message"], p
+
+    # A selection of many short records can fill an entire reply.
+    # A keyword cannot match across adjacent file bytes with a VA gap.
+    header = image()[:0x200]
+    data = dump([(BASE, "slices.exe")], [(BASE, header)] + [
+        (BASE+0x2000+6*i, b"tok") for i in range(37)])
+    src.write_bytes(data)
+    first, tail, again = session("search-in .rdata tok", "search-next", "search-in .rdata tok", limit=32)
+    assert len(first["hits"]) == 32 and first["limited"] and not tail["limited"], (first, tail)
+    assert first == again and first["partial"] and tail["partial"]
+    expected = list(range(len(data)-111, len(data), 3))
+    assert [h["offset"] for h in first["hits"] + tail["hits"]] == expected
+    pages = session("search tok", *(["search-next"] * 36))
+    assert [p["hits"][0]["offset"] for p in pages] == expected and not pages[-1]["limited"], pages
+    miss, = session("search kt")
+    assert not miss["hits"] and miss["partial"] and not miss["limited"], miss
+
+    # Memory64 offsets can be larger than 4 GiB even for tiny modules.
+    from test_search_ranges import sparse
+    from struct import unpack_from
+    huge = fixture()
+    table, = unpack_from("<I", huge, 52)
+    start, = unpack_from("<Q", huge, table+8)
+    shift = (1 << 32) + 4096
+    pack_into("<Q", huge, table+8, start+shift)
+    with src.open("wb") as out:
+        check_large = sparse(out)
+        if check_large:
+            out.write(huge[:start])
+            out.seek(start+shift)
+            out.write(huge[start:])
+    if check_large:
+        assert query("--bytes=1020")["bytes"] == "b8 2a 00 00 00 c3"
+        assert query("--search=print")["offset"] == shift+huge.index(b"print")
+        assert "42" in str(query("--decompile=1020"))
+
+    # Both partly truncated bytes and virtual tails must be marked on
+    # positive and empty results. Ordinary zero bytes remain searchable.
+    for truncate in (False, True):
+        data = image()
+        if truncate:
+            data = data[:0x410]
+        else:
+            pack_into("<I", data, 0x98+240+40+16, 16)
+        src.write_bytes(data)
+        found, missing = session("search-in .rdata hello", "search-in .rdata invoice")
+        assert found["hits"] and found.get("partial") and missing.get("partial") and not missing["hits"]
+        assert b"partial" in run("--search=hello", "--search-in=.rdata").stderr
+        assert b"partial" in run("--search=invoice", "--search-in=.rdata", code=1).stderr
+
+    src.write_bytes(image())
+    assert b"minidump" in run("--asm=entry", "--module=x", code=3).stderr
+    assert query("--search=hello", "--search-in=.rdata")["offset"] == 0x400
+    assert query("--search=hello", "--search-in=400..405")["offset"] == 0x400
+    run("--search=hello", "--search-in=400..404", code=1)
+    run("--search=hello", "--search-in=.text", code=1)
+    run("--search-in=.rdata", code=2)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(sys.argv[1]).resolve(), Path(tmp))
+    print("[PASS] runtime module mapping and selected searches")

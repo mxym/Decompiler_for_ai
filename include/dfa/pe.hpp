@@ -13,6 +13,8 @@ struct PeSection {
     std::uint64_t raw_offset = 0;
     std::uint32_t raw_size = 0, characteristics = 0;
     bool missing_raw_pointer = false;
+    // A dump can split one logical PE section into several captured runs.
+    std::uint16_t dump_section = 0;
     std::uint32_t virtual_bytes() const { return vsize ? vsize : raw_size; }
     std::uint32_t file_bytes(std::uint64_t size) const {
         if (raw_offset >= size) return 0;
@@ -21,6 +23,7 @@ struct PeSection {
         return n > available ? static_cast<std::uint32_t>(available) : n;
     }
     std::string_view missing_reason(std::uint32_t offset) const {
+        if (dump_section) return "not captured";
         if (missing_raw_pointer) return "raw_offset=0";
         if (!raw_size) return "raw_size=0";
         return offset >= raw_size ? "virtual tail" : "truncated section";

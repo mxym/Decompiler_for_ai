@@ -92,6 +92,8 @@ add_library(dfa_core STATIC
     src/core/native_xref_scratch.cpp
     src/core/native_xref_visited.cpp
     src/core/pe_layout.cpp
+    src/core/minidump.cpp
+    src/core/dump_writer.cpp
     src/core/preflight.cpp
     src/core/v8_code_cache.cpp
     src/core/search.cpp
@@ -168,10 +170,16 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
             target_link_options(dfa_search_disk_unit PRIVATE -static)
         endif()
         add_test(NAME search_disk_unit COMMAND dfa_search_disk_unit test-search-io)
+        add_executable(dfa_current_image_unit tests/current_image_unit.cpp)
+        target_link_libraries(dfa_current_image_unit PRIVATE dfa_core)
+        if(MINGW)
+            target_link_options(dfa_current_image_unit PRIVATE -static)
+        endif()
+        add_test(NAME current_image_unit COMMAND dfa_current_image_unit current-image-test.dmp)
     endif()
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        foreach(suite native_query evidence_views search_ranges zip_list standalone native_elf native_elf_exits native_elf_split native_macho
+        foreach(suite native_query runtime_image evidence_views search_ranges zip_list standalone native_elf native_elf_exits native_elf_split native_macho
                       native_project native_debug native_fields native_large_fields native_pdb native_coff native_go native_callsite native_call_inputs native_stride
                       native_alternatives native_paths native_rejoin native_dispatch native_predicates native_loaded_conditions
                       native_frame native_spills native_returns native_exit native_notes

@@ -1,0 +1,21 @@
+#pragma once
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace dfa {
+namespace native { struct Image; }
+namespace search_detail {
+struct SearchSelection {
+    using Range=std::pair<std::size_t,std::size_t>; // file offset, size
+    std::vector<Range> ranges;
+    std::string error;
+    bool partial=false;
+};
+SearchSelection search_selection(const native::Image &image,std::string_view where);
+SearchSelection search_selection(std::span<const std::uint8_t> data,std::string_view where,std::string_view module);
+} // namespace search_detail
+} // namespace dfa
