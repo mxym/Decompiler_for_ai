@@ -2300,7 +2300,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
         pos=g.blocks[id].last+1;
     }
     OriginScan scan(g.origin);
-    if (store.vector_bits) scan.xmm_lanes=store.vector_bits==32 ? 1u : 3u;
+    scan.xmm_lanes=store.vector_lanes;
     scan.expand_select=false;
     scan.expand_operands=false;
     scan.join_call_inputs=false;
@@ -2339,7 +2339,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
             // This is the complete set of possible last writers of
             // the stored GPR. Its address is not a unique value. Keep
             // alternatives separate from links in a linear copy chain.
-            if (use!=StoreUse::Requested || !rows.empty() || store.vector_bits ||
+            if (use!=StoreUse::Requested || !rows.empty() || store.vector_lanes ||
                 defs.lines.size()>4 || defs.incoming) break;
             store.line.text+=" ; "+std::to_string(defs.lines.size())+" possible inputs";
             for (auto &row:defs.lines) {
@@ -2543,7 +2543,8 @@ static std::optional<BaseRelation> frame_relation_before(const Graph &g,const Im
 // outside the value history. Prove just its base relation on all paths
 // reaching this suffix. A back edge includes the entire starting block.
 static std::optional<StackOrigin> frame_suffix(const Graph &g,const Image &image,std::uint32_t entry,
-        std::span<const std::uint32_t> path,const OriginScan::StackRead &read,unsigned &remaining) {
+        std::span<const std::uint32_t> path,const OriginScan::StackRead &read,unsigned &remaining,
+        StackPortion *portion=nullptr) {
     const auto ops=std::span(g.code.ops);
     unsigned first=missing;
     for (auto n=path.size();n;--n) {
@@ -2556,17 +2557,23 @@ static std::optional<StackOrigin> frame_suffix(const Graph &g,const Image &image
     if (first==missing || path.front()==entry) return {};
     const auto base=frame_relation_before(g,image,entry,first,remaining);
     if (!base) return {};
-    auto origin=stack_path_origin(image,path,read,g.origin,base->offset);
+    auto origin=stack_path_origin(image,path,read,g.origin,base->offset,portion);
     if (origin) origin->assumes_call_frame=base->assumes_call_frame;
     return origin;
 }
 
 static std::optional<StackOrigin> frame_spill(const Graph &g,const Image &image,std::uint32_t entry,
-        std::uint32_t ip,std::span<const std::uint32_t> path,const OriginScan::StackRead &read) {
+        std::uint32_t ip,std::span<const std::uint32_t> path,const OriginScan::StackRead &read,StackPortion &portion) {
     if (!g.entries.empty() || !g.code.call_entries.empty() || !g.code.partial.empty() ||
         g.code.switch_limited || image.go_code(entry)) return {};
     unsigned remaining=4096;
-    if (auto local=frame_suffix(g,image,entry,path,read,remaining)) return local;
+    // A proven frame may predate the last call. Only use its coordinates
+    // to combine complete writes on the common, call-free suffix.
+    StackPortion suffix;
+    if (auto local=frame_suffix(g,image,entry,path,read,remaining,&suffix);local && !suffix.bits) {
+        portion=std::move(suffix);
+        return local;
+    }
     // At a join, every incoming arm must supply the whole requested
     // range. Do not report a single arm when its sibling is unknown.
     const auto first=path.empty() ? ip : path.front();
@@ -2591,6 +2598,31 @@ static std::optional<StackOrigin> frame_spill(const Graph &g,const Image &image,
     }
     std::ranges::sort(result.stores,{},[](const auto &store){return store.line.rva;});
     return result;
+}
+
+// Each disjoint field can have several possible register inputs of its
+// own. Keep them beside the corresponding write, sharing the same work
+// budget for the whole word. Apply pagination after building the proof.
+static void append_stack_fields(const Graph &g,const Image &image,std::uint32_t entry,StackOrigin &fields,
+                                NativeAnswer &out,unsigned limit,bool entry_known,bool walk) {
+    const auto use=!walk || !entry_known || !g.entries.empty() ? StoreUse::BlockOnly : StoreUse::Requested;
+    OriginAssumptions assumptions{.call_frame=fields.assumes_call_frame};
+    StackWork work;
+    std::vector<NativeLine> inputs;
+    bool unresolved=false;
+    for (auto &store:fields.stores) {
+        if (!store.literal && (g.code.overlapping || g.code.resume ||
+            !store_input(g,image,entry,store,work,assumptions,inputs,use))) unresolved=true;
+        out.lines.push_back(std::move(store.line));
+        for (auto &row:inputs) out.lines.push_back(std::move(row));
+        inputs.clear();
+    }
+    if (unresolved) out.scope+="; earlier source unresolved";
+    assumptions.note(out,image);
+    if (out.lines.size()>limit) {
+        out.lines.resize(limit);
+        out.limited=true;
+    }
 }
 
 // An explicit frame operand is read before the selected instruction.
@@ -2630,11 +2662,16 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
             }
         }
         if (!source) source=stack_predecessors(g,image,entry,ip,*read,work);
-        if (!source && read->base==ZYDIS_REGISTER_RSP) source=frame_spill(g,image,entry,ip,path,*read);
+        if (!source && read->base==ZYDIS_REGISTER_RSP) source=frame_spill(g,image,entry,ip,path,*read,portion);
         if (source) source->assumes_call_frame|=assumed;
     }
     if (!source) {
         result.scope+="; stack value unresolved";
+        return result;
+    }
+    if (portion.split) {
+        result.scope+="; parts on known predecessor path";
+        append_stack_fields(g,image,entry,*source,result,limit,entry_known,walk);
         return result;
     }
     if (source->stores.size()>1) result.scope+="; "+std::to_string(source->stores.size())+" possible stores";
@@ -4022,6 +4059,9 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
         return result;
     }
     OriginScan source(g.origin);
+    StackOrigin fields;
+    if (mode==NativeMode::Origin && !vector && !g.code.overlapping && !g.code.resume)
+        source.stack_fields=&fields;
     VectorInputs inputs(g,image,range.start);
     if (vector && mode==NativeMode::Origin && function_entry && join && walk && g.entries.empty() &&
         !g.code.overlapping && !g.code.resume && !image.go_code(range.start))
@@ -4034,6 +4074,12 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume;
     auto result=local_query(image,mode,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);
+    if (!fields.stores.empty()) {
+        result.scope+="; stack read parts";
+        append_stack_fields(g,image,range.start,fields,result,limit,function_entry,walk);
+        annotate(result);
+        return result;
+    }
     if (!walk && function_entry && result.error.empty() && result.lines.empty() && !reached && begin) {
         if (auto path=incoming_path(image,g,range,block,target,reg,limit,history,begin)) {
             annotate(*path);

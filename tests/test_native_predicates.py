@@ -260,7 +260,11 @@ def check_stack_branches(exe, root):
         f"origin {starts[-3]+10:x},mem64[rsp+8]"])
     assert text(byte)==f"u8(4) ; from +0x{starts[10]:x}"
     assert text(high)==f"u64(0) ; from +0x{starts[11]:x}"
-    assert "u64(" not in text(changed) and "unresolved" in changed["scope"]
+    # MOVAPS replaced the zero vector with an input. Its upper half
+    # is traceable but its value cannot settle the branch above.
+    assert "u64(" not in text(changed) and "xorps" not in text(changed), changed
+    assert "store bits 64..127" in text(changed) and "entry xmm1[64..127]" in text(changed), changed
+    assert [line["rva"] for line in changed["lines"]]==[starts[-3]+6,starts[-3]+3,starts[-3]], changed
 
 
 def check_entry_reads(exe, root):

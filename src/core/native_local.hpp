@@ -57,6 +57,7 @@ struct OriginCache {
     OriginCache();
     ~OriginCache();
 };
+struct StackOrigin;
 struct OriginScan {
     struct Context {
         OriginCache *cache=nullptr;
@@ -94,6 +95,9 @@ struct OriginScan {
     struct Attachment {unsigned first,count; std::uint32_t use;};
     std::vector<Attachment> *attachments=nullptr;
     bool report_vector_stack_slice=false;
+    // Explicit register queries can attach the fields of a complete
+    // stack read. Nested operand and inference scans do not inherit it.
+    StackOrigin *stack_fields=nullptr;
     struct StackInput {
         std::int64_t offset;
         unsigned bits;
@@ -146,7 +150,7 @@ struct StackOrigin {
         NativeLine line;
         ZydisRegister reg;
         std::optional<Literal> literal;
-        unsigned vector_bits=0;
+        unsigned vector_lanes=0; // 32-bit lanes of the register at the store.
         std::string_view extended{};
     };
     // A large graph can still have a short proof. Starting with the
@@ -174,6 +178,7 @@ struct BaseRelation {
 struct StackPortion {
     unsigned bits=0;
     bool predicate=false;
+    bool split=false; // Disjoint parts on one path, never alternative stores.
     std::optional<NativeLine> flags;
 };
 // An RBP-relative displacement is usable only when the path establishes

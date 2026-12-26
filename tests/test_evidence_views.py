@@ -1478,7 +1478,13 @@ def check(exe, root):
     indexed=at_return("b8 0c 00 00 00 41 b8 08 00 00 00 85 d2 41 0f 44 c0 8b 04 01","eax")
     assert "base: entry rcx (Win64 arg1)" in str(indexed) and "if true:" in str(indexed) and "if false:" in str(indexed),indexed
     assert "zero-extended bits" in str(at_return("66 89 54 24 08 0f b6 44 24 08","ah"))
-    for obstruction in ("c6 44 24 09 00","89 02","ff d0","0f ab 4c 24 10","48 83 e4 f0"):
+    # The patched byte no longer comes from RCX. Keep its two
+    # surviving ranges separate and do not claim a full copy.
+    patched=at_return("48 89 4c 24 08 c6 44 24 09 00 48 8b 44 24 08")
+    assert [row["rva"] for row in patched["lines"]]==[0x100a,0x1000,0x1005,0x1000],patched
+    assert "store bits 0..7" in patched["lines"][1]["text"] and patched["lines"][2]["text"]=="bits 8..15: u8(0)",patched
+    assert "store bits 16..63" in patched["lines"][3]["text"] and "stack store:" not in str(patched),patched
+    for obstruction in ("89 02","ff d0","0f ab 4c 24 10","48 83 e4 f0"):
         blocked=at_return("48 89 4c 24 08 "+obstruction+" 48 8b 44 24 08")
         assert "Win64 arg" not in str(blocked) and "stack store:" not in str(blocked),blocked
     untouched=at_return("48 8b 44 24 08")

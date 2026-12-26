@@ -2633,10 +2633,12 @@ std::string stack_bits(std::uint64_t value,unsigned bits) {
 // An implicit, partial or conditional replacement ends the search too.
 std::optional<StackOrigin::Store::Literal> stored_literal(
         const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,
-        ZydisRegister reg,unsigned bits,unsigned byte=0,unsigned lanes=0,unsigned extended=32) {
+        ZydisRegister reg,unsigned bits,unsigned byte=0,unsigned lanes=0,unsigned extended=32,
+        bool field=false) {
     // The caller already bounded the known predecessor history to 128.
     StoredLiteral source{reg,bits};
     const auto requested_lanes=lanes;
+    std::optional<std::uint32_t> upper_zero;
     while (!path.empty()) {
         const auto ip=path.back();
         path=path.first(path.size()-1);
@@ -2728,10 +2730,20 @@ std::optional<StackOrigin::Store::Literal> stored_literal(
             }
             continue;
         }
+        // A 32-bit copy can define the entire requested high field even
+        // when its low input is dynamic. Prefer any existing exact proof
+        // and keep this writer only as a fallback for explicit queries.
+        if (field && byte>=4 && !upper_zero && op.ins.operand_count_visible==2 &&
+            (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV || op.ins.mnemonic==ZYDIS_MNEMONIC_MOVZX ||
+             op.ins.mnemonic==ZYDIS_MNEMONIC_MOVSX || op.ins.mnemonic==ZYDIS_MNEMONIC_LEA) &&
+            op.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.op[0].size==32 &&
+            op.op[0].actions==ZYDIS_OPERAND_ACTION_WRITE && gpr_number(source.reg)>=0 &&
+            gpr_number(op.op[0].reg.value)==gpr_number(source.reg)) upper_zero=ip;
         if (source.trace(image,ip,op.ins,{op.op,op.ins.operand_count})) continue;
         if (source.value) return StackOrigin::Store::Literal{ip,*source.value>>(byte*8)};
         break;
     }
+    if (upper_zero) return StackOrigin::Store::Literal{*upper_zero,0};
     return {};
 }
 
@@ -2762,7 +2774,7 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
             if (read.offset) text=stack_bits(value,read.bits);
         } else if (move.vector<32 && read.offset && !byte && (read.bits==32 || read.bits==64)) {
             store.reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+move.vector);
-            store.vector_bits=read.bits;
+            store.vector_lanes=read.bits==32 ? 1u : 3u;
         } else if (move.source<16) {
             store.reg=register_part(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+move.source),read.bits,byte);
         } else if (move.source<32 && !byte) store.extended=apx_gpr_name(move.source,read.bits);
@@ -2770,8 +2782,9 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
         // half even if neither incoming register has a known definition.
         if (effects.stack_next<32) {
             text+=" ; from ";
-            text+=apx_gpr_name(move.source,byte ? 64 : read.bits);
-            if (byte) text+="["+std::to_string(byte*8)+".."+std::to_string(byte*8+read.bits-1)+"]";
+            const bool slice=byte || !std::has_single_bit(read.bits);
+            text+=apx_gpr_name(move.source,slice ? 64 : read.bits);
+            if (slice) text+="["+std::to_string(byte*8)+".."+std::to_string(byte*8+read.bits-1)+"]";
         }
         if (!read.offset) text.insert(0,"stack store: ");
         store.line.text=std::move(text);
@@ -2781,7 +2794,7 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
     const bool imm=v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
     if (!imm && v.type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
     auto reg=imm ? ZYDIS_REGISTER_NONE : register_part(v.reg.value,read.bits,byte);
-    unsigned vector_bits=0;
+    unsigned vector_lanes=0;
     std::string text;
     std::optional<StackOrigin::Store::Literal> literal;
     if (imm) {
@@ -2794,12 +2807,12 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
         if ((read.offset || read.vector_load) && !imm && !byte && (read.bits==32 || read.bits==64) &&
             xmm_id(v.reg.value)>=0 && stack_vector_source(op)==w.source) {
             reg=v.reg.value;
-            vector_bits=read.bits;
+            vector_lanes=read.bits==32 ? 1u : 3u;
         }
         text=decoder.format(op,image.pe.image_base+ip);
         if (!read.offset) text.insert(0,"stack store: ");
     }
-    return StackOrigin::Store{{ip,std::move(text)},reg,literal,vector_bits};
+    return StackOrigin::Store{{ip,std::move(text)},reg,literal,vector_lanes};
 }
 } // namespace
 
@@ -2846,7 +2859,18 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
             else if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && stack_address_operand(op,src) &&
                      src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE)
                 delta=src.mem.disp.value;
-            else return Step::Unknown;
+            else if ((ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.size==64) ||
+                     (ins.mnemonic==ZYDIS_MNEMONIC_LEA && stack_address_operand(op,src) &&
+                      src.mem.index==ZYDIS_REGISTER_NONE)) {
+                // The prologue can save RSP in a scratch register before
+                // pushing nonvolatile registers. Reuse only the frame
+                // difference proved inside this block, through this MOV/LEA.
+                StackHistory::State state;
+                for (const auto &item:code.first(it.base()-code.begin()))
+                    StackHistory::advance(decoder,image,item.ip,state,false,false);
+                if (state.frame.sp==Frame::unknown || state.frame.bp==Frame::unknown) return Step::Unknown;
+                delta=state.frame.bp-state.frame.sp;
+            } else return Step::Unknown;
             offset+=delta;
             return Step::Established;
         }
@@ -2854,9 +2878,10 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
     return Step::Earlier;
 }
 
+struct StoreView { bool split=false,fields=false; };
 static std::optional<StackOrigin::Store> path_store(const Decoder &decoder,const Image &image,
         std::span<const std::uint32_t> path,const StackHistory::Write &write,int index,
-        std::int64_t start,const OriginScan::StackRead &read,bool split=false) {
+        std::int64_t start,const OriginScan::StackRead &read,StoreView view={}) {
     auto store=describe_store(decoder,image,path[index],write,start,read);
     if (!store) return {};
     if (store->reg!=ZYDIS_REGISTER_NONE)
@@ -2864,13 +2889,22 @@ static std::optional<StackOrigin::Store> path_store(const Decoder &decoder,const
     else if (!store->extended.empty())
         store->literal=stored_literal(decoder,image,path.first(index),ZYDIS_REGISTER_NONE,read.bits,0,0,
                                       extended_part(store->extended).id);
-    if (!store->literal && write.source>=0 &&
-        ((store->reg==ZYDIS_REGISTER_NONE && store->extended.empty()) || read.bits<32 ||
-         (split && store->vector_bits))) {
+    const bool unnamed=store->reg==ZYDIS_REGISTER_NONE && store->extended.empty();
+    if (!store->literal && write.source>=0 && (unnamed || read.bits<32 || (view.split && store->vector_lanes))) {
         // A whole register can prove a range with no name. A split
         // read can also use part of a wider immutable vector load.
         Instruction op;
         auto byte=unsigned(start-write.address);
+        // A high dword of a GPR has no standalone register name. After
+        // literal evaluation, trace its container at the store, retaining
+        // the exact bit interval. For an XMM, request only touched lanes.
+        auto container=[&](ZydisRegister reg) {
+            if (!view.fields || !unnamed || store->literal) return;
+            if (reg>=ZYDIS_REGISTER_XMM0 && reg<=ZYDIS_REGISTER_XMM31 && byte*8+read.bits<=128) {
+                store->vector_lanes=(1u<<((byte*8+read.bits+31)/32))-(1u<<(byte/4));
+                store->reg=reg;
+            } else if (gpr_number(reg)>=0) store->reg=reg;
+        };
         if (!decoder.read(image,path[index],op)) {
             ApxWrites effects;
             if (!decode_apx_data(image.at(path[index],true),0,nullptr,&effects).length) return {};
@@ -2879,9 +2913,13 @@ static std::optional<StackOrigin::Store> path_store(const Decoder &decoder,const
             if (move.vector<32) {
                 const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+move.vector);
                 store->literal=stored_literal(decoder,image,path.first(index),reg,move.bits,byte);
+                container(reg);
             } else if (move.source<32) {
                 const auto reg=move.source<16 ? static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+move.source) : ZYDIS_REGISTER_NONE;
-                store->literal=stored_literal(decoder,image,path.first(index),reg,move.bits,byte,0,move.source<16 ? 32 : move.source);
+                store->literal=stored_literal(decoder,image,path.first(index),reg,move.bits,byte,0,
+                                              move.source<16 ? 32 : move.source,view.fields);
+                if (move.source<16) container(register_part(reg,move.bits));
+                else if (view.fields && unnamed && !store->literal) store->extended=apx_gpr_name(move.source,move.bits);
             } else return {};
         } else if (const auto &src=op.op[write.source];
                    src.type==ZYDIS_OPERAND_TYPE_REGISTER && byte*8+read.bits<=src.size) {
@@ -2890,17 +2928,51 @@ static std::optional<StackOrigin::Store> path_store(const Decoder &decoder,const
                 store->literal=stored_literal(decoder,image,path.first(index),src.reg.value,op.op[0].size,byte);
             } else if (write.vector_slice && src.size==128 && xmm_id(src.reg.value)>=0) {
                 const auto first=byte/4,last=(byte*8+read.bits+31)/32;
-                store->literal=stored_literal(decoder,image,path.first(index),src.reg.value,split ? read.bits : src.size,byte,
+                store->literal=stored_literal(decoder,image,path.first(index),src.reg.value,view.split ? read.bits : src.size,byte,
                                               (1u<<last)-(1u<<first));
             } else if (src.size<=64 && gpr_number(src.reg.value)>=0)
-                store->literal=stored_literal(decoder,image,path.first(index),src.reg.value,src.size,byte);
+                store->literal=stored_literal(decoder,image,path.first(index),src.reg.value,src.size,byte,0,32,view.fields);
+            container(src.reg.value);
         }
     }
     if (store->literal && store->literal->ip!=path[index]) {
         store->literal->value&=fixed_width::low(read.bits);
         store->line.text=stack_bits(store->literal->value,read.bits)+" ; from +0x"+hex_rva(store->literal->ip);
+    } else if (view.fields && !store->literal && write.bytes>read.bits/8 && (view.split || unnamed) &&
+               !(write.source==0 && write.bytes==16)) { // PUSH2 already names its selected source slice.
+        const auto offset=(start-write.address)*8;
+        store->line.text+=" ; store bits "+std::to_string(offset)+".."+std::to_string(offset+read.bits-1);
     }
     return store;
+}
+
+struct StorePart { int pos; unsigned mask; std::uint32_t source; };
+
+// The requested word has no single literal. Describe each contiguous
+// range of live bytes at its own writer. An intervening patch can leave
+// two disjoint ranges of one store, with different source bit offsets.
+static std::vector<StackOrigin::Store> store_fields(const Decoder &decoder,const Image &image,
+        std::span<const std::uint32_t> path,const StackHistory &history,std::span<const StorePart> parts,
+        std::int64_t start,unsigned bits) {
+    std::vector<StackOrigin::Store> fields;
+    for (unsigned first=0;first<bits/8;) {
+        const auto at=std::ranges::find_if(parts,[&](const auto &part){return part.mask&(1u<<first);});
+        if (at==parts.end()) return {};
+        const unsigned bytes=std::countr_one(at->mask>>first);
+        const unsigned width=bytes*8;
+        const OriginScan::StackRead read{0,width,0,static_cast<std::int32_t>(first)};
+        auto write=history.writes[at->pos];
+        if (write.vector_source) write.source=write.vector_source;
+        auto field=path_store(decoder,image,path,write,at->pos,start+first,read,{.split=true,.fields=true});
+        if (!field) return {};
+        auto &text=field->line.text;
+        if (!first) text.insert(0,"low"+std::to_string(width)+": ");
+        else if (first*8+width==bits) text.insert(0,"high"+std::to_string(width)+": ");
+        else text.insert(0,"bits "+std::to_string(first*8)+".."+std::to_string(first*8+width-1)+": ");
+        fields.push_back(std::move(*field));
+        first+=bytes;
+    }
+    return fields;
 }
 
 // A wide read may cover several independent stores, or an older store
@@ -2908,11 +2980,10 @@ static std::optional<StackOrigin::Store> path_store(const Decoder &decoder,const
 // still-needed bytes. No write from another predecessor can fill a hole.
 static std::optional<StackOrigin::Store> assembled_store(const Decoder &decoder,const Image &image,
         std::span<const std::uint32_t> path,const StackHistory &history,int last,
-        std::int64_t start,unsigned bits) {
+        std::int64_t start,unsigned bits,std::vector<StackOrigin::Store> *fields=nullptr) {
     if (bits<16 || bits>64 || bits%8) return {};
     unsigned needed=(1u<<(bits/8))-1;
-    struct Part { int pos; unsigned mask; std::uint32_t source; };
-    std::array<Part,8> parts;
+    std::array<StorePart,8> parts;
     unsigned count=0;
     for (int pos=last;pos>=0 && needed;--pos) {
         const auto &write=history.writes[pos];
@@ -2947,8 +3018,11 @@ static std::optional<StackOrigin::Store> assembled_store(const Decoder &decoder,
         const OriginScan::StackRead read{0,8u*(std::bit_width(part.mask)-first),0,first};
         auto write=history.writes[part.pos];
         if (write.vector_source) write.source=write.vector_source;
-        const auto store=path_store(decoder,image,path,write,part.pos,start+first,read,true);
-        if (!store || !store->literal) return {};
+        const auto store=path_store(decoder,image,path,write,part.pos,start+first,read,{.split=true,.fields=fields!=nullptr});
+        if (!store || !store->literal) {
+            if (fields) *fields=store_fields(decoder,image,path,history,std::span(parts).first(count),start,bits);
+            return {};
+        }
         part.source=store->literal->ip;
         const auto word=store->literal->value<<(8*first);
         for (auto left=part.mask;left;left&=left-1)
@@ -2981,9 +3055,13 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
     if (index<0) {
         if (!portion || def.blocking<0) return {};
         index=def.blocking;
-        if (auto whole=assembled_store(decoder,image,path,history,index,start,read.bits)) {
-            StackOrigin result;
+        StackOrigin result;
+        if (auto whole=assembled_store(decoder,image,path,history,index,start,read.bits,&result.stores)) {
             result.stores.push_back(std::move(*whole));
+            return result;
+        }
+        if (!result.stores.empty()) {
+            portion->split=true;
             return result;
         }
         // If the other bytes are unknown, retain the last low part only.
@@ -3001,13 +3079,12 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
             portion->bits=8;
             portion->predicate=true;
             portion->flags=flag_producer(image,op.ins,path.first(index));
-            StackOrigin result;
             result.stores.push_back({{ip,decoder.format(op,image.pe.image_base+ip)},ZYDIS_REGISTER_NONE,{}});
             return result;
         }
         read.bits=static_cast<unsigned>(part.bytes)*8;
     }
-    auto store=path_store(decoder,image,path,history.writes[index],index,start,read);
+    auto store=path_store(decoder,image,path,history.writes[index],index,start,read,{.fields=portion!=nullptr});
     if (!store) return {};
     if (portion && read.bits<request.bits) portion->bits=read.bits;
     StackOrigin result;
@@ -3730,8 +3807,9 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
     };
     auto split_load=[&](unsigned pos,const StackHistory::Definition &def,std::int64_t start,unsigned bits) {
         if (def.blocking<0 || !origin || origin->callee_entry || origin->first_write_only) return false;
-        auto whole=assembled_store(decoder,image,history.first(pos),*stack,def.blocking,start,bits);
-        if (!whole) return false;
+        auto *fields=origin->stack_fields ? &origin->stack_fields->stores : nullptr;
+        auto whole=assembled_store(decoder,image,history.first(pos),*stack,def.blocking,start,bits,fields);
+        if (!whole) return fields && !fields->empty();
         whole->line.text.insert(0,"stack value: ");
         append_input(out,std::move(whole->line),limit);
         return true;

@@ -29,7 +29,11 @@ def check_frame_suffix(exe, path):
         ("4889e5 53 4829c4 " + diamonds + slot, []),
         (left + base + diamonds + slot, ["u32(7)"]),
         (left + "488d6c2420 " + diamonds + put + "894d00", []),
-        (base + diamonds + put + "884dfb", []),
+        (base + diamonds + put + "884dfb", ["low24: u24(0x345678)", "high8: mov [rbp-0x05], cl"]),
+        # Save RSP in RAX before PUSH, use it to establish RBP. A
+        # replacement of that alias makes the relation unprovable.
+        ("4889e0 53 488d6820 " + diamonds + put + "884dfb", ["low24: u24(0x345678)", "high8: mov [rbp-0x05], cl"]),
+        ("4889e0 53 4889c8 488d6820 " + diamonds + put + "884dfb", []),
         (base + diamonds + put + "8902", []),
         (base + diamonds + "4889cd " + diamonds + slot, []),
         (base + diamonds + "85c97409 " + slot + "eb07 c745f8 09000000", ["u32(7)", "u32(9)"]),
@@ -465,6 +469,90 @@ def check_stack_parts(exe, path):
                 assert "u64(" not in str(answer), (kind, stores, answer)
             else:
                 assert f"u64({expected:#x}) ; stores " in str(answer) and "from +0x1004" in str(answer), answer
+
+
+def check_stack_fields(exe, path):
+    # Every field is a contributing write. Its own input can still
+    # have more than one definition on the way to the store.
+    cases = [
+        ("894c2420 89542424", ("low32:", "entry ecx", "high32:", "entry edx")),
+        ("89542424 894c2420", ("low32:", "entry ecx", "high32:", "entry edx")),
+        ("488d542420 890a 44894204", ("low32: mov [rdx], ecx", "high32: mov [rdx+0x04], r8d")),
+        ("488d6c2428 894df8 89542424", ("low32: mov [rbp-0x08], ecx", "high32: mov [rsp+0x24], edx")),
+        ("894c2420 31c9 894c2424", ("low32:", "entry ecx", "high32: u32(0) ; from ")),
+        # Writing EDX clears the high dword even for a dynamic input.
+        # Writing DX alone proves nothing about the high dword.
+        ("89ca 4889542420 894c2420", ("low32:", "entry ecx", "high32: u32(0) ; from ")),
+        ("8b5104 4889542420 894c2420", ("low32:", "entry ecx", "high32: u32(0) ; from ")),
+        ("488b5104 6689ca 4889542420 894c2420", ("low32:", "high32: mov ", "store bits 32..63")),
+        ("f30f104904 f30f114c2420 f30f105108 f30f11542424",
+         ("low32: movss", "input: movss xmm1", "[rcx+0x04]", "high32: movss", "input: movss xmm2", "[rcx+0x08]")),
+        ("85c97407 b801000000 eb05 b802000000 89442420 89542424",
+         ("low32:", "2 possible inputs", "input: mov eax, 0x01", "input: mov eax, 0x02", "high32:", "entry edx")),
+        # A register MOVSS keeps the old upper lanes. A load clears them.
+        ("0f104110 f30f10c1 0f11442420 894c2420", ("low32:", "high32:", "store bits 32..63", "xmm0[32..63]")),
+        ("0f104110 f30f1001 0f11442420 894c2420", ("low32:", "high32: u32(0)")),
+        ("0f11442418 894c2420", ("low32:", "high32:", "store bits 96..127", "entry xmm0[96..127]")),
+        ("d548894c2420 89542420", ("low32:", "entry edx", "high32:", "r17", "store bits 32..63")),
+        # The source register is reused before the read. The two
+        # surviving pieces belong to the same earlier physical store.
+        ("4889542420 31d2 c6442423 55",
+         ("low24:", "store bits 0..23", "entry rdx", "bits 24..31: u8(85)", "high32:", "store bits 32..63", "entry rdx")),
+        ("48c7442420 ffffffff 884c2423", ("low24: u24(0xffffff)", "bits 24..31:", "entry cl", "high32: u32(0xffffffff)")),
+    ]
+    heads = [bytes.fromhex("4883ec38 "+code) for code, _ in cases]
+    body, starts = program([head+bytes.fromhex("488b442420 4883c438 c3") for head in heads])
+    path.write_bytes(body)
+    for start, head, (code, expected) in zip(starts, heads, cases):
+        ip = start+len(head)
+        mem = f"origin {ip:x},mem64[rsp+32]"
+        reg = f"origin {ip+5:x},rax"
+        for compact in (False,True):
+            a,b,first,second,again = session(exe,path,mem,reg,mem+" 1","next",mem,compact=compact)
+            assert a["lines"]==b["lines"][1:]==again["lines"], (code,a,b)
+            assert b["lines"][0]["rva"]==ip and "mov rax" in text(b)[0], b
+            assert first["limited"] and first["lines"]+second["lines"]==a["lines"][:2], (a,first,second)
+            assert "parts on known predecessor path" in a["scope"] and "stack read parts" in b["scope"], (a,b)
+            assert "possible stores" not in str(a) and "u64(" not in str(a), a
+            rest = "\n".join(text(a))
+            for item in expected:
+                _, match, rest = rest.partition(item)
+                assert match, (code,item,a)
+            if "low24:" in expected:
+                assert [row["rva"] for row in a["lines"]]==[start+4,start+11,start+4], a
+            if "2 possible inputs" in expected:
+                assert "earlier source unresolved" in a["scope"], a
+
+    # MOVSXD crosses two stores. Both labels refer to the source
+    # dword, separate from the destination's sign extension.
+    path.write_bytes(program([bytes.fromhex("4883ec38 894c2420 89542424 4863442422 4883c438 c3")])[0])
+    a,b,c = session(exe,path,"origin 1011,rax","origin 100c,mem32[rsp+34]","origin 100c,mem16[rsp+34]")
+    assert text(a)[0].startswith("movsxd rax") and a["lines"][1:]==b["lines"], (a,b)
+    assert text(b)==["low16: "+text(c)[0],"high16: mov [rsp+0x24], edx ; store bits 0..15 ; entry dx (Win64 arg2)"], b
+    assert "store bits 16..31 ; entry ecx" in text(c)[0], c
+
+    # A patched PUSH2P has two separate source registers. Offsets
+    # inside the second source restart at its low bit.
+    for off, reg in ((0, "rdx"), (8, "rax")):
+        body=bytes.fromhex(f"62f4fc18fff2 c64424{off+3:02x}ab 488b4424{off:02x} 4883c410 c3")
+        path.write_bytes(program([body])[0])
+        a,b=session(exe,path,f"origin 100b,mem64[rsp+{off}]","origin 1010,rax")
+        assert a["lines"]==b["lines"][1:] and len(a["lines"])==3, (a,b)
+        lo, patch, hi=text(a)
+        assert f"from {reg}[0..23]" in lo and f"from {reg}[32..63]" in hi, a
+        assert patch=="bits 24..31: u8(171)" and "store bits" not in str(a), a
+
+    # Holes, masked stores, partial paths, aliases and intervening
+    # calls cannot yield an exhaustive set of contributors.
+    for code in ("66894c2420 89542424", "62f17e0911442408 89542424",
+                 "85c97406 894c2420 eb04 89542424", "85c97404 894c2420 89542424",
+                 "894c2420 8902 89542424", "894c2420 ffd0 89542424"):
+        head=bytes.fromhex("4883ec38 "+code)
+        ip=0x1000+len(head)
+        path.write_bytes(program([head+bytes.fromhex("488b442420 4883c438 c3")])[0])
+        a,b=session(exe,path,f"origin {ip:x},mem64[rsp+32]",f"origin {ip+5:x},rax")
+        assert not a["lines"] and "stack value unresolved" in a["scope"], (code,a)
+        assert "stack read parts" not in b["scope"] and "high32:" not in str(b), (code,b)
 
 
 def check_stack_operand(exe, path):
@@ -1196,6 +1284,7 @@ if __name__ == "__main__":
         check_frame_operands(exe, Path(tmp)/"frame-operands.dll")
         check_stack_portions(exe, Path(tmp)/"portions.dll")
         check_stack_parts(exe, Path(tmp)/"parts.dll")
+        check_stack_fields(exe, Path(tmp)/"fields.dll")
         check_frame_suffix(exe, Path(tmp)/"frame-suffix.dll")
         check_stack_operand(exe, Path(tmp)/"operands-stack.dll")
         check_stack_writers(exe, Path(tmp)/"joined-writers.dll")
