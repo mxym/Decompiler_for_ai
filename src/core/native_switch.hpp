@@ -76,6 +76,9 @@ struct SwitchBound {
     std::uint32_t taken_entry=0;
     // The extended walk excludes no index from zero through maximum.
     bool dense=false;
+    // An incoming guard narrows the full register. The resulting interval
+    // starts at one, so slot zero can only be used as an alias.
+    bool guarded_nonzero=false;
 };
 // A whole-function walk can also establish bounds at sibling loads.
 // Keep only converged facts, scoped to the current function and table set.

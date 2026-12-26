@@ -2351,14 +2351,15 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         snapshot->complete=true;
     }
     const auto limit=static_cast<std::uint32_t>(regs[index].maximum);
-    bool dense=false;
+    bool dense=false,guarded_nonzero=false;
     if constexpr (std::is_same_v<S,ExtendedState>) {
         const auto &state=points[id].state;
         const auto &domain=state.values[index];
         dense=limit>0 && limit<=255 && !state.lower[index] &&
             (!domain.count || (domain.count>0 ? domain.size()==limit+1 : domain.items[0]>limit));
+        guarded_nonzero=taken_entry && limit>=2 && limit<=255 && state.lower[index]==1 && !domain.count;
     }
-    return SwitchBound{address,limit,partial || calls.used_trial || goal==Goal::SpillTrial,taken_entry,dense};
+    return SwitchBound{address,limit,partial || calls.used_trial || goal==Goal::SpillTrial,taken_entry,dense,guarded_nonzero};
 }
 
 std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint32_t end,
@@ -2387,9 +2388,11 @@ std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint
     auto result=walk_once<State>(image,start,end,known,fast,retry);
     if (retry) {
         const auto extra=walk_once<ExtendedState>(image,start,end,known,query.targets.size()<=256 ? query : fast,retry);
-        if (extra && (!result || (extra->base==result->base && (!extra->partial || result->partial) &&
-            (extra->maximum<result->maximum || (extra->maximum==result->maximum && result->partial)))))
-            return extra;
+        if (!result) return extra;
+        if (extra && extra->base==result->base && (!extra->partial || result->partial)) {
+            if (extra->maximum<result->maximum) return extra;
+            if (extra->maximum==result->maximum && (result->partial || extra->guarded_nonzero)) return extra;
+        }
     }
     return result;
 }
@@ -2425,7 +2428,7 @@ bool nested_loop(const Image &image,Tables &tables,std::uint32_t start,std::uint
                  std::vector<std::uint32_t> &missing) {
     // A second dispatch may be reachable only through this loop's cases.
     // Keep both tables private until a fresh walk proves the complete graph.
-    // A small function may have two siblings in different arms. Limit
+    // A small function may have several siblings in different arms. Limit
     // larger rows to one such discovery and never recurse through xrefs.
     if (missing.empty() || image.symbols || image.go_code(start)) return false;
     const auto fn=image.function_range(jump);
@@ -2434,7 +2437,7 @@ bool nested_loop(const Image &image,Tables &tables,std::uint32_t start,std::uint
         return !t.prefix && !t.roots_only && t.other_local.empty() && t.targets.size()<=1024;
     };
     if (!eligible(tables.begin()->second)) return false;
-    const unsigned limit=fn->second-start<=16384 ? 3 : 2;
+    const unsigned limit=fn->second-start<=16384 ? 4 : 2;
     while (!missing.empty() && tables.size()<limit) {
         auto next=read_switch(image,missing,start,fn->second,SwitchView::Closure,&tables);
         if (!next || !eligible(*next)) return false;

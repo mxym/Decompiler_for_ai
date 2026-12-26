@@ -123,6 +123,46 @@ def narrow_copies(exe, root):
             assert "default:" not in str(body["lines"]), body
 
 
+def guarded_nonzero_selector(exe, root):
+    # The outer JBE narrows R10 itself. A later word comparison reads
+    # a copy. Slot zero and the first admissible index share its target.
+    path = root / "nonzero-selector.exe"
+    for memory in (False, True):
+        for wide, zero, one, default, arm, valid in (
+                ("49 83 fa 03", 0x40, 0x40, 0x40, "c3", True),
+                ("49 83 fa 03", 0x58, 0x40, 0x40, "c3", False),
+                ("49 83 fa 03", 0x40, 0x48, 0x40, "c3", False),
+                ("49 83 fa 03", 0x40, 0x40, 0x48, "c3", False),
+                ("49 83 fb 03", 0x40, 0x40, 0x40, "c3", False),
+                ("49 83 fa 03", 0x40, 0x40, 0x40, "41 ba 04 00 00 00 eb d8", False)):
+            data = fixture()
+            emit(data, 0, "44 0f b7 d1")
+            emit(data, 4, "66 44 89 54 24 20 eb 04" if memory else "44 89 d2 eb 07")
+            emit(data, 0x10, "45 85 d2 74 4b " + wide + " 76 05 c3")
+            guard = "66 83 7c 24 20 03" if memory else "66 83 fa 03"
+            after = 0x22 + len(bytes.fromhex(guard))
+            emit(data, 0x20, guard + f" 77 {default-after:02x} 4c 8d 05")
+            struct.pack_into("<i", data, 0x203 + after, 0x1000 - after - 7)
+            emit(data, after + 7, "4b 63 04 90 4c 01 c0 ff e0")
+            jump = 0x1000 + after + 14
+            emit(data, 0x40, arm)
+            for at in (0x48, 0x50, 0x58, 0x60):
+                emit(data, at, "c3")
+            struct.pack_into("<4i", data, 0x400, zero-0x1000, one-0x1000, 0x48-0x1000, 0x50-0x1000)
+            path.write_bytes(data)
+            cmds = f"function-asm entry 1\nexplain {jump:x}[*] 4\nxref 1050\nxref 1058\nexplain entry 64\n"
+            raw = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=cmds.encode(),
+                env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+            listing, cases, refs, absent, body = map(json.loads, raw.splitlines())
+            assert (cases.get("scope") == "switch; 4 slots") == valid, cases
+            assert not any(r["rva"] == jump for r in absent["lines"]), absent
+            if valid:
+                assert "partial" not in listing["scope"], listing
+                assert [r["rva"] for r in refs["lines"] if r["text"] == "indirect-jump"] == [jump], refs
+                assert [r["rva"] for r in cases["lines"]] == [0x1040, 0x1040, 0x1048, 0x1050], cases
+                assert "default:" not in str(body["lines"]), body
+
+
 def saved_selector(helper="test", spill="", change=""):
     data = fixture()
     struct.pack_into("<II", data, 0x98 + 136, 0x20d0, 36)
@@ -1272,6 +1312,7 @@ def run(exe, root):
     local_case_calls(exe, root)
     copied_selector(exe, root)
     narrow_copies(exe, root)
+    guarded_nonzero_selector(exe, root)
     retry_default(exe, root)
     rva_retry(exe, root)
     nested_retry(exe, root)
