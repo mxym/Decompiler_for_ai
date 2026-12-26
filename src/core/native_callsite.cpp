@@ -1562,6 +1562,9 @@ class CallDefinitions {
     std::optional<std::vector<const FunctionOp *>> vector_saves;
     bool scalar_preserved(Iter at,unsigned id,bool &saved);
     int scalar_entry_slot(Iter at,unsigned bits) const;
+    enum class Walk { Continue,Found,Unknown };
+    template<bool Vector,class Step,class Incoming>
+    bool sources_before(Iter start,Reg initial,Step step,Incoming incoming);
 
     bool prologue_save(const FunctionOp &op) {
         if (op.ins.operand_count_visible!=2 || op.ops[0].size!=128 ||
@@ -1977,6 +1980,7 @@ public:
                     const CallWindow *window=nullptr)
         : image(image),code(code),entry(entry),body(body),window(window) {}
     std::string scalar_source(Iter call,unsigned slot,unsigned bits,bool &saved);
+    U32 stack_writer(Iter store,bool &saved);
     struct Spills {
         std::array<const FunctionOp *,4> saves{};
         unsigned count=0;
@@ -4822,17 +4826,14 @@ int CallDefinitions::scalar_entry_slot(Iter at,unsigned bits) const {
     return loaded_entry_slot(image,code,entry,at,bits,true);
 }
 
-// Ask only about the low element the callee actually uses. At each
-// join all inputs must lead to the same entry location or the same
-// literal bits, even if they copied the value at distinct addresses.
-std::string CallDefinitions::scalar_source(Iter call,unsigned slot,unsigned bits,bool &saved) {
-    std::optional<std::uint64_t> value;
-    // XMM0..3 use their register numbers. The first stack slot is 5.
-    int origin=-1;
+// Trace only the requested value. A join is keyed by both the block
+// and the register still needed there. Different copies on the way to
+// the same definition can therefore converge, including on back edges.
+template<bool Vector,class Step,class Incoming>
+bool CallDefinitions::sources_before(Iter start,Reg initial,Step step,Incoming incoming) {
     std::map<U32,unsigned> visited;
-    using Step=std::pair<Iter,Reg>;
-    std::vector<Step> pending{{call,static_cast<Reg>(ZYDIS_REGISTER_XMM0+slot)}};
-    unsigned budget=2048,probes=96;
+    std::vector<std::pair<Iter,Reg>> pending{{start,initial}};
+    unsigned budget=2048;
     while (!pending.empty()) {
         auto [at,reg]=pending.back();
         pending.pop_back();
@@ -4841,7 +4842,7 @@ std::string CallDefinitions::scalar_source(Iter call,unsigned slot,unsigned bits
             --budget;
             const auto &[ip,op]=*at;
             if (op.non_branch_entry || op.remote_label) return {};
-            const int id=xmm_id(reg);
+            const int id=Vector ? xmm_id(reg) : gpr_number(reg);
             if (id<0 || id>=16) return {};
             if (op.incoming) {
                 auto &seen=visited[ip];
@@ -4852,51 +4853,124 @@ std::string CallDefinitions::scalar_source(Iter call,unsigned slot,unsigned bits
                     const auto from=code.ops.find(e->from);
                     if (from==code.ops.end() || pending.size()>=budget ||
                         from->second.ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN) return {};
+                    // LOOP can write RCX on the taken edge.
+                    if constexpr (!Vector) {
+                        const auto &jump=from->second.ins;
+                        if (jump.mnemonic!=ZYDIS_MNEMONIC_JMP && !flag_branch(jump)) return false;
+                    }
                     pending.emplace_back(from,reg);
                     count+=e->count;
                 }
                 if (count!=op.incoming) return {};
             }
             if (ip==entry) {
-                if (id>=4 || value || (origin>=0 && origin!=id)) return {};
-                origin=id;
+                if (!incoming(id)) return false;
                 break;
             }
             if (!fallthrough(at)) {
-                if (!op.incoming) return {};
+                if (!op.incoming) return false;
                 break;
             }
-            const auto &[pc,prior]=*--at;
-            const auto &ins=prior.ins;
-            if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
-                if (!probes || !scalar_preserved(at,id,saved)) return {};
-                --probes;
-                continue;
-            }
-            if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(ins.mnemonic) ||
-                ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN || (ins.meta.category!=ZYDIS_CATEGORY_COND_BR &&
-                fixed_width::literal_barrier(ins,image.pe.subsystem))) return {};
-            ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
-            const auto operands=data_operands(image,pc,prior,all);
-            if (!operands.data()) return {};
-            StoredLiteral source{reg,bits};
-            if (source.trace(image,pc,ins,operands)) {
-                if (source.reg!=reg && prior.names) return {};
-                reg=source.reg;
-                continue;
-            }
-            if (prior.names) return {};
-            if (!source.value) {
-                const auto incoming=scalar_entry_slot(at,bits);
-                if (incoming<0 || value || (origin>=0 && origin!=incoming)) return {};
-                origin=incoming;
-                break;
-            }
-            if (origin>=0 || (value && value!=source.value)) return {};
-            value=source.value;
-            break;
+            const auto result=step(--at,reg,id);
+            if (result==Walk::Unknown) return false;
+            if (result==Walk::Found) break;
         }
     }
+    return true;
+}
+
+static bool submitted_expression(const FunctionOp &op) {
+    if (physical_input_expression(op)) return true;
+    const auto &ins=op.ins;
+    return ins.mnemonic==ZYDIS_MNEMONIC_LEA && ins.operand_count_visible==2 && !op.names &&
+           ins.address_width==64 && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+           !(ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) &&
+           op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64 &&
+           op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[1].mem.base==ZYDIS_REGISTER_RIP;
+}
+
+U32 CallDefinitions::stack_writer(Iter store,bool &saved) {
+    const auto &src=store->second.ops[1];
+    if (!bit(src.reg.value) || fixed_width::byte_shift(src.reg.value)) return {};
+    U32 writer=0;
+    unsigned probes=96;
+    const auto step=[&](Iter at,Reg &reg,int) {
+        const auto &[ip,op]=*at;
+        const auto &ins=op.ins;
+        const auto kind=ins.meta.category;
+        if (kind==ZYDIS_CATEGORY_CALL) {
+            if (!nonvolatile_gpr(reg,false) || !probes ||
+                !(focused_preserved(image,ip,op,bit(reg),probes)&bit(reg))) return Walk::Unknown;
+            saved=true;
+            return Walk::Continue;
+        }
+        if (kind==ZYDIS_CATEGORY_INTERRUPT || kind==ZYDIS_CATEGORY_SYSCALL || kind==ZYDIS_CATEGORY_SYSTEM ||
+            ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN) return Walk::Unknown;
+        if (register_copy(op) && full(op.ops[0].reg.value)==reg) {
+            if (op.names || op.ops[0].size<src.size) return Walk::Unknown;
+            reg=full(op.ops[1].reg.value);
+            return Walk::Continue;
+        }
+        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
+        const auto operands=data_operands(image,ip,op,all);
+        if (!operands.data()) return Walk::Unknown;
+        for (const auto &v:operands) {
+            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
+                full(v.reg.value)!=reg) continue;
+            if (&v!=operands.data() || !submitted_expression(op) || op.ops[0].size!=src.size ||
+                (writer && writer!=ip)) return Walk::Unknown;
+            writer=ip;
+            return Walk::Found;
+        }
+        return Walk::Continue;
+    };
+    return sources_before<false>(store,full(src.reg.value),step,[](int){return false;}) ? writer : 0;
+}
+
+// A scalar needs only the low element. Multiple setters can agree on
+// an incoming location or literal even when their addresses differ.
+std::string CallDefinitions::scalar_source(Iter call,unsigned slot,unsigned bits,bool &saved) {
+    std::optional<std::uint64_t> value;
+    // XMM0..3 use their register numbers. The first stack slot is 5.
+    int origin=-1;
+    unsigned probes=96;
+    const auto incoming=[&](int id) {
+        if (id>=4 || value || (origin>=0 && origin!=id)) return false;
+        origin=id;
+        return true;
+    };
+    const auto step=[&](Iter at,Reg &reg,int id) {
+        const auto &[pc,prior]=*at;
+        const auto &ins=prior.ins;
+        if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+            if (!probes || !scalar_preserved(at,id,saved)) return Walk::Unknown;
+            --probes;
+            return Walk::Continue;
+        }
+        if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(ins.mnemonic) ||
+            ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN || (ins.meta.category!=ZYDIS_CATEGORY_COND_BR &&
+            fixed_width::literal_barrier(ins,image.pe.subsystem))) return Walk::Unknown;
+        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
+        const auto operands=data_operands(image,pc,prior,all);
+        if (!operands.data()) return Walk::Unknown;
+        StoredLiteral source{reg,bits};
+        if (source.trace(image,pc,ins,operands)) {
+            if (source.reg!=reg && prior.names) return Walk::Unknown;
+            reg=source.reg;
+            return Walk::Continue;
+        }
+        if (prior.names) return Walk::Unknown;
+        if (!source.value) {
+            const auto stack_slot=scalar_entry_slot(at,bits);
+            if (stack_slot<0 || value || (origin>=0 && origin!=stack_slot)) return Walk::Unknown;
+            origin=stack_slot;
+            return Walk::Found;
+        }
+        if (origin>=0 || (value && value!=source.value)) return Walk::Unknown;
+        value=source.value;
+        return Walk::Found;
+    };
+    if (!sources_before<true>(call,static_cast<Reg>(ZYDIS_REGISTER_XMM0+slot),step,incoming)) return {};
     if (origin>=5) return "entry.slot"+std::to_string(origin)+".f"+std::to_string(bits);
     if (origin>=0) return "entry."+xmm_part({static_cast<unsigned>(origin),bits==32 ? 1u : 3u});
     return value ? scalar_argument(*value,bits) : std::string{};
@@ -5383,21 +5457,18 @@ static std::string stored_entry_source(const Image &image,const FunctionCode &co
     return std::string("entry.")+ZydisRegisterGetString(physical_register(win[slot-1],bits));
 }
 
-static std::string joined_store_entry(const Image &image,const FunctionCode &code,
-                                      decltype(FunctionCode::ops)::const_iterator store,FocusedCall *focus) {
+static FunctionBody::StoreOrigin *stored_source(const Image &image,const FunctionCode &code,
+        decltype(FunctionCode::ops)::const_iterator store,FocusedCall *focus) {
     if (!focus || !focus->caller || code.automatic_types || image.project) return {};
     auto &body=*focus->caller;
     if (body.split_entry || code.ops.size()>4096 || !code.local_branches_known() ||
         !stored_entry_known(image,code,code.ops.begin()->first)) return {};
     if (!body.store_origins) focused_copies(image,code,body,true);
-    const auto &stores=*body.store_origins;
+    auto &stores=*body.store_origins;
     const auto at=std::ranges::lower_bound(stores,store->first,{},&FunctionBody::StoreOrigin::ip);
-    if (at==stores.end() || at->ip!=store->first || !at->copy) return {};
-    const auto bits=store->second.ops[1].size;
-    const auto slot=at->copy&Copies::slot;
-    if (!slot || (bits>32 && (at->copy&Copies::narrow))) return {};
-    if (at->copy&Copies::saved) focus->saved=true;
-    return std::string("entry.")+ZydisRegisterGetString(physical_register(win[slot-1],bits));
+    if (at==stores.end() || at->ip!=store->first ||
+        (store->second.ops[1].size>32 && (at->copy&Copies::narrow))) return {};
+    return &*at;
 }
 
 // Name the source at the store, even if the caller subsequently reuses
@@ -5417,7 +5488,12 @@ static std::string stack_store_source(const Image &image,const FunctionCode &cod
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && gpr_number(reg)>=0 && v[0].size==v[1].size) {
         if (auto source=stored_operand(image,code,store,live);!source.empty()) return source;
         if (auto source=stored_entry_source(image,code,store,reg);!source.empty()) return source;
-        if (auto source=joined_store_entry(image,code,store,focus);!source.empty()) return source;
+        if (const auto *value=stored_source(image,code,store,focus)) {
+            if (const auto slot=value->copy&Copies::slot) {
+                if (value->copy&Copies::saved) focus->saved=true;
+                return std::string("entry.")+ZydisRegisterGetString(physical_register(win[slot-1],v[1].size));
+            }
+        }
         if (live) return {};
         return ZydisRegisterGetString(reg);
     }
@@ -5925,14 +6001,62 @@ static std::string scalar_argument(std::uint64_t value,unsigned bits) {
 // A complete positional argument already fixes the slot. The width
 // and lifetime of an entry register are explicit in its name. Keep
 // the location and PC for wider stores, physical lists and earlier reads.
-static bool positional_entry(const FunctionCode::KnownCall &site,unsigned slot,unsigned bits,
-                             std::string_view source) {
-    return !site.incomplete && slot<site.stack.size() && bits==site.stack[slot] &&
-           !(site.stack_floating&(1u<<slot)) && source.starts_with("entry.") && !source.starts_with("entry.slot");
+static std::string positional_source(const Image &image,const FunctionCode &code,
+        const FunctionCode::KnownCall &site,unsigned slot,decltype(FunctionCode::ops)::const_iterator store,
+        FocusedCall *focus,RenderStatement statement,const std::string &source) {
+    const auto &op=store->second;
+    const auto bits=op.ops[0].size;
+    if (site.incomplete || slot>=site.stack.size() || bits!=site.stack[slot] ||
+        (site.stack_floating&(1u<<slot)) || op.names || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+        op.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
+    if (source.starts_with("entry.") && !source.starts_with("entry.slot")) return source;
+    if (!statement || (!source.empty() && source!=ZydisRegisterGetString(op.ops[1].reg.value))) return {};
+    auto *value=stored_source(image,code,store,focus);
+    if (!value) return {};
+    if (!value->writer) {
+        bool saved=false;
+        CallDefinitions paths(image,code,code.ops.begin()->first);
+        const auto pc=paths.stack_writer(store,saved);
+        value->writer=pc ? pc : UINT32_MAX;
+        value->writer_saved=pc && saved;
+    }
+    if (value->writer==UINT32_MAX) return {};
+    const auto at=code.ops.find(value->writer);
+    if (at==code.ops.end()) return {};
+    const auto &def=at->second;
+    if (def.ops[0].size!=bits || !submitted_expression(def)) return {};
+    const auto &src=def.ops[1];
+    if (def.ins.mnemonic==ZYDIS_MNEMONIC_LEA && src.mem.base==ZYDIS_REGISTER_RIP) {
+        if (!image.loader_unchanged(at->first,def.ins.length)) return {};
+        const auto addr=xref::static_address(image,at->first,def.ins,src);
+        if (!addr) return {};
+        focus->saved|=value->writer_saved;
+        return "image+0x"+hex_rva(*addr);
+    }
+    const auto entry=code.ops.begin()->first;
+    if (def.ins.mnemonic==ZYDIS_MNEMONIC_MOV && at->first-entry<64*15 &&
+        frame_slot(src,def.ins.address_width)) {
+        const auto n=loaded_entry_slot(image,code,entry,at,bits,false);
+        if (n>=5) {
+            focus->saved|=value->writer_saved;
+            return "entry.slot"+std::to_string(n)+".u"+std::to_string(bits);
+        }
+    }
+    // This is a historical load or address. Its PC refers to the
+    // original definition, never to the later stack write or the CALL.
+    auto rhs=statement(image,at->first,def,true,false);
+    const auto eq=rhs.find('=');
+    if (eq==rhs.npos || std::string_view(rhs).substr(0,eq)!=ZydisRegisterGetString(def.ops[0].reg.value)) return {};
+    rhs.erase(0,eq+1);
+    if (def.ins.mnemonic!=ZYDIS_MNEMONIC_LEA || bits!=64)
+        rhs="u"+std::to_string(bits)+"("+rhs+")";
+    focus->saved|=value->writer_saved;
+    return rhs+"@+0x"+hex_rva(at->first);
 }
 
 static std::string stack_argument(const Image &image,const FunctionCode::KnownCall &site,unsigned slot,
-                                  const FunctionCode *focus=nullptr,FocusedCall *detail=nullptr) {
+                                  const FunctionCode *focus=nullptr,FocusedCall *detail=nullptr,
+                                  RenderStatement statement=nullptr) {
     using Value=FunctionCode::KnownCall::PreparedValue;
     auto bits=site.stack[slot];
     const auto location=[&] {
@@ -5945,7 +6069,10 @@ static std::string stack_argument(const Image &image,const FunctionCode::KnownCa
             const auto at=focus->ops.find(writer);
             if (at!=focus->ops.end()) {
                 const auto source=stack_store_source(image,*focus,at,kind==Value::Register,detail);
-                if (detail && positional_entry(site,slot,at->second.ops[0].size,source)) return source;
+                if (detail) {
+                    auto input=positional_source(image,*focus,site,slot,at,detail,statement,source);
+                    if (!input.empty()) return input;
+                }
                 if (!source.empty()) return location()+"="+source+"@+0x"+hex_rva(writer);
             }
         }
@@ -6261,10 +6388,13 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                         source=stack_store_source(image,code,begin,at==row.rva,focus);
                         const auto slot=(dst.mem.disp.value-32)/8;
                         if (selected && slot<static_cast<int>(values.size()-4) &&
-                            (physical ? position==5+slot : !slot) &&
-                            positional_entry(*observed,static_cast<unsigned>(slot),dst.size,source)) {
-                            values[4+slot]=std::move(source);
-                            continue;
+                            (physical ? position==5+slot : !slot)) {
+                            auto item=positional_source(image,code,*observed,static_cast<unsigned>(slot),
+                                                        begin,focus,statement,source);
+                            if (!item.empty()) {
+                                values[4+slot]=std::move(item);
+                                continue;
+                            }
                         }
                         if (!source.empty()) source+="@+0x"+hex_rva(at);
                     }
@@ -6505,7 +6635,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (!joined.empty()) joined+=",";
             if (i<values.size()-4 && !values[4+i].empty()) joined+=values[4+i];
             else if (const auto scalar=selected ? focus->scalar(4+i) : std::string_view{}; !scalar.empty()) joined+=scalar;
-            else joined+=stack_argument(image,*observed,i,focus ? &code : nullptr,selected ? focus : nullptr);
+            else joined+=stack_argument(image,*observed,i,focus ? &code : nullptr,selected ? focus : nullptr,statement);
         }
     }
     std::string text;

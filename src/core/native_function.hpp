@@ -505,7 +505,9 @@ struct FunctionBody {
     // by the time a focused query reaches the CALL.
     struct StoreOrigin {
         std::uint32_t ip;
+        std::uint32_t writer=0; // zero until queried, UINT32_MAX if no common definition
         std::uint8_t copy=0;
+        bool writer_saved=false;
     };
     std::optional<std::vector<StoreOrigin>> store_origins;
     struct CallFrames {

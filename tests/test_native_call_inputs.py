@@ -5052,8 +5052,12 @@ def check_stack_load_literals(exe, path):
         store = 0x1014 + len(bytes.fromhex(code))
         assert ",mem64[rsp+32])" in body and f",mem64[rsp+32]=rax@+0x{store:x})" in row, (body, row)
 
-    unknown(load, writable=True)
-    unknown(load, reloc=True)
+    # Writable and relocated contents are not numeric constants. The
+    # address of the original load remains available on the focused row.
+    for options in (dict(writable=True), dict(reloc=True)):
+        body, row = selected(load, **options)
+        assert ",mem64[rsp+32])" in body and row.endswith(",u64([image+0x2020])@+0x1014)"), (body, row)
+        assert "0x1234567890abcdef" not in row, row
     for code in (load + " b400", "85db 7407 488b05 01100000", "4889f8 31ff"):
         unknown(code)
 
@@ -6851,6 +6855,34 @@ def check_focused_stack_entries(exe, path):
     assert line.endswith(",entry.r8d)") and "callee-save" in scope, (line, scope)
     line, scope = inspect("4d89c5", delayed=True)
     assert "entry." not in line and "callee-save" not in scope, (line, scope)
+
+
+    # A historical read names the load itself. The same instruction
+    # can run again with a different base, or the bytes can change.
+    load = "448b6e0c"
+    expected = ",u32([rsi+12])@+0x1024)"
+    for tail in ("85ff 7403 4889de", "c7460c03000000", "4883c604 85c0 75f4", "4d89eb 4d89dd"):
+        assert inspect(load + " " + tail)[0].endswith(expected), tail
+    assert inspect(load + " 85ff 7403 4889de", "41b501")[0].endswith(expected)
+    line, scope = inspect(load, delayed=False)
+    assert line.endswith(expected) and "callee-save" in scope, (line, scope)
+    line, scope = inspect(load, delayed=True)
+    assert "rsi+12" not in line and "callee-save" not in scope, (line, scope)
+    # A second load with identical syntax can observe different data.
+    for tail in ("85ff 7404 " + load, "85ff 7403 4d89cd", "41b501", "41ffc5", "4d0f45e8"):
+        line, _ = inspect(load + " " + tail)
+        assert "rsi+12" not in line and "r13d" in line, (tail, line)
+    for prefix, value in (("488b4608 4989c5", "u64([rsi+8])@+0x1024"),
+                          ("4c8d6e0c 85ff 7403 4889de", "rsi+12@+0x1024"),
+                          ("4c8d2dd5ffffff 85ff 7403 4889de", "image+0x1000"),
+                          ("4c8b6c2460 85ff 7403 4889de", "entry.slot5.u64")):
+        line, _ = inspect(prefix, wide=True, store64=True)
+        assert line.endswith("," + value + ")"), line
+    line, _ = inspect("488b4608 4189c5", wide=True, store64=True)
+    assert "rsi+8" not in line, line
+    for opcode, rhs in (("440fb66e08", "u8"), ("440fbe6e08", "i8")):
+        line, _ = inspect(opcode + " 85ff 7403 4889de")
+        assert line.endswith(",u32(" + rhs + "([rsi+8]))@+0x1024)"), line
 
 
 def check_focused_origins(exe, path):

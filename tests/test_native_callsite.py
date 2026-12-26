@@ -3143,9 +3143,9 @@ def check_submitted_inputs(exe, root):
         row, _ = select(code+save, read)
         assert "mem64[rsp+32]=rax@+" in row, row
     args = " 4989d9 4989f0 4c89e2 4c89e9"
-    # The live register already names the argument at the call.
+    # Preserve both the loaded width and the zero-extended store width.
     row, _ = select("0fb7442430 89442420 8b09"+args, "8b442428 01c8 01d0 4401c0 4401c8 c3")
-    assert row.endswith(",eax)") and "mem32[" not in row, row
+    assert row.endswith(",u32(u16([rsp+48]))@+0x1014)") and "mem32[" not in row, row
     row, _ = select("488d45e0"+save+args, "488b442428 01c8 01d0 4401c0 4401c8 c3")
     assert row.endswith("mem64[rsp+32]=rbp-32@+0x1018)"), row
 
@@ -3241,7 +3241,9 @@ def check_submitted_inputs(exe, root):
         assert row.endswith("mem32[rsp+32]="+value+")") and ",eax)" in full, (row, full)
     row, full = select("89d0 89442420"+live, leaf)
     assert row.endswith(",entry.edx)") and ",eax)" in full, (row, full)
-    for setup in ("8b442430 884c2431 89442420", "8b442430 85ff 7406 89442420 eb04 89442420",
+    row, _ = select("8b442430 884c2431 89442420"+live, leaf)
+    assert row.endswith(",u32([rsp+48])@+0x1014)"), row
+    for setup in ("8b442430 85ff 7406 89442420 eb04 89442420",
                   "85ff 7405 8b4708 eb03 8b470c 89442420"):
         row, _ = select(setup+live, leaf)
         assert row.endswith(",eax)"), row
@@ -3254,7 +3256,10 @@ def check_submitted_inputs(exe, root):
             assert row.count("mem32[rsp+32]") == 1 and f"={source}@+0x1018" in row, row
             assert "mem32[rsp+32]=eax" in full and "@+0x1018" not in full, full
         row, _ = select("8b442430 884c2431 89442420 4889d1", target)
-        assert "mem32[rsp+32]=eax" in row, row
+        if target == leaf:
+            assert row.endswith(",u32([rsp+48])@+0x1014)"), row
+        else:
+            assert "mem32[rsp+32]=eax" in row, row
 
     # No incoming register or scalar remains to trigger a fresh rendering
     # after this indirect call. The stack assignment alone is sufficient.
