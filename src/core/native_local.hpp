@@ -97,6 +97,9 @@ struct OriginScan {
     std::vector<XmmPart> xmm_pending;
     unsigned xmm_lanes=0;
     bool pending_base = false;
+    // Leading full GPR definitions remain evidence even when an earlier
+    // input, memory value or the other operand cannot be established.
+    unsigned defined_prefix = 0;
     bool first_write_only = false;
     bool possible_return = false;
     bool expand_select = true;

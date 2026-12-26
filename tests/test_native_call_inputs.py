@@ -2647,8 +2647,22 @@ def check_focused_literals(exe, path):
     assert "mem32[rsp+32]=0@" in selected("90 " * 10, fifth)
     assert "mem32[rsp+32]=0@" not in selected("90 " * 18, fifth)
 
-    # The recent higher slot warrants completing this specific gap.
-    # Never extend a complete group, skip a barrier or cross a join.
+    # Flag branches have one fallthrough. Facts from a different
+    # register block stay out, as do slots reachable without the store.
+    guarded = selected("7407", "31d2 85c9 " + fifth)
+    assert "mem32[rsp+32]=0@" in guarded and "edx=0@" not in guarded, guarded
+    assert "mem32[rsp+32]=" not in selected("85c9 7407", fifth)
+    assert "mem32[rsp+32]=" not in selected("7407", fifth, skip=True)
+    assert "mem32[rsp+32]=" not in selected("e207", fifth)
+    assert "mem32[rsp+32]=" not in selected("7407", "85c9 " + fifth + "880424 8903")
+    # The register is reused after the store. Only the bits computed
+    # before the store, including wraparound, may become its value.
+    row = selected("89442420 31c0", "b8feffffff 83c005")
+    assert "mem32[rsp+32]=3@" in row, row
+    assert "mem32[rsp+32]=" not in selected("89442420", "b8feffffff 83c005", skip=True)
+
+    # A higher slot can justify completing a gap. An isolated low
+    # slot cannot justify unrelated higher stores in earlier code.
     gap = "90 " * 17
     row = selected(gap + sixth, fifth)
     assert "mem32[rsp+32]=0@+0x1014" in row and "mem32[rsp+40]=9@" in row, row
@@ -2658,6 +2672,22 @@ def check_focused_literals(exe, path):
     assert "mem32[rsp+32]=0@" not in selected(gap + sixth + "8b442428", fifth)
     assert "mem32[rsp+40]=9@" not in selected(gap + fifth, sixth)
     assert "mem32[rsp+40]=9@" not in selected(2 * gap + sixth, fifth)
+
+    # Continue an actual run of outgoing slots across the short window.
+    seventh = "c7442430 0b000000 "
+    recent = "90 " * 13 + sixth + fifth
+    row = selected("90 " + recent, seventh)
+    assert "mem32[rsp+48]=11@" in row, row
+    for stop in ("ff d3 ", "4883ec08 ", "488903 ", "488d442430 "):
+        assert "mem32[rsp+48]=11@" not in selected(stop + recent, seventh)
+    assert "mem32[rsp+48]=11@" not in selected("90 " + recent, seventh, skip=True)
+
+    # A long setup can exceed the per-callee signature storage. Retain
+    # observed assignments above that limit with their true coordinates.
+    large = b"".join(b"\xc7\x84\x24" + struct.pack("<II", 32 + i*8, i+1)
+                     for i in reversed(range(19)))
+    row = selected(large.hex(), "4881ec a0000000", after="4881c4 a0000000")
+    assert "mem32[rsp+176]=19@" in row and "mem32[rsp+32]=1@" in row, row
 
     # An isolated byte cannot seed an argument group. A following byte
     # or word can retain its own width if its whole slot is disjoint.

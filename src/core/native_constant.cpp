@@ -1,3 +1,4 @@
+#include "native_conditions.hpp"
 #include "native_field_index.hpp"
 #include "native_local.hpp"
 #include "native_value_bits.hpp"
@@ -333,7 +334,13 @@ std::optional<U64> stored_register(const Image &image,const FunctionCode &code,I
         (copy.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(copy.ins,v))) return {};
     const auto reg=v[1].reg.value;
     if (gpr_number(reg)<0 && xmm_id(reg)<0) return {};
-    return nearby_source(image,code,store,{reg,v[0].size}).value;
+    auto value=nearby_source(image,code,store,{reg,v[0].size}).value;
+    if (value || gpr_number(reg)<0 || !code.operand_names.empty()) return value;
+    // Arithmetic between the original literal and this save may change
+    // the low bits. Evaluate the source at the store, before any reuse.
+    Constants arithmetic{image,code.ops.begin(),true};
+    const auto bits=arithmetic.before(store,reg).slice(v[0].size,byte_shift(reg));
+    return bits.full() ? std::optional{bits.value} : std::nullopt;
 }
 
 namespace {
@@ -348,7 +355,7 @@ struct StackSetup {
     unsigned narrow=0;
 
     void exclude_from(std::int64_t start) {
-        if (start>=32 && start<32+8*std::int64_t(WinStackWidths{}.size()))
+        if (start>=32 && start<32+8*std::int64_t(CallWrites::store_count))
             permitted&=(1u<<((start-32)/8))-1;
     }
 
@@ -487,10 +494,16 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
         if (write && start>=32 && start<32+8*std::int64_t(writes.stack.size()) && start%8==0 &&
             v.size>=32 && v.size<=64 && v.actions==ZYDIS_OPERAND_ACTION_WRITE)
             setup.initialized|=1u<<((start-32)/8);
-        for (auto mask=writes.slots|setup.narrow;mask;mask&=mask-1) {
+        // Test only overlapping slots. A frame local far outside the
+        // setup doesn't need a loop over the entire tracking window.
+        const auto end=start+int((v.size+7)/8);
+        if (end<=32 || start>=32+8*std::int64_t(CallWrites::store_count)) continue;
+        const unsigned first=start<=32 ? 0 : unsigned((start-32)/8);
+        const unsigned last=std::min(CallWrites::store_count,unsigned((end-32+7)/8));
+        const auto touched=(1u<<last)-(1u<<first);
+        for (auto mask=(writes.slots|setup.narrow)&touched;mask;mask&=mask-1) {
             const auto i=std::countr_zero(mask);
             const auto at=32+8*i;
-            if (start>=at+8 || start<=at-int((v.size+7)/8)) continue;
             // An earlier access to the same eight-byte region can make
             // a short store part of a local object or an existing save.
             if (setup.narrow&(1u<<i)) {
@@ -533,18 +546,25 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
     // The preceding call is a barrier. Across a window each instruction
     // can therefore be inspected by at most one of these local scans.
-    for (unsigned n=0;n<32 && at!=begin;++n) {
-        if (n==16) {
-            // Long preparations can write the first slot last in this
-            // backwards walk. Only complete holes below an observed slot,
-            // never extend the group or search earlier for other inputs.
+    unsigned seen=0;
+    ZyanU32 guard_flags=0;
+    for (unsigned n=0;n<48 && at!=begin;++n) {
+        if (n==16 || n==32) {
+            // Continue an active run of adjacent stores. A single slot
+            // never justifies fishing for higher locals. With a sparse
+            // setup, fill only holes below an already observed write.
             if (!setup.active || !writes->slots) break;
             unsigned group=0;
             for (unsigned i=0;i<writes->stack.size();++i)
                 if (writes->stack[i]) group|=1u<<i;
             group&=setup.permitted;
-            if (!(group&(group+1))) break;
-            writes->slots&=(std::bit_ceil(group+1)-1)&~group;
+            const unsigned run=group&~(seen|setup.narrow);
+            if (!(run&(run>>1))) {
+                if (n==32 || !(group&(group+1))) break;
+                writes->slots&=std::bit_ceil(group+1)-1;
+            }
+            writes->slots&=setup.permitted&~group;
+            seen=group;
             writes->vectors=0;
             frame.pending=0;
         }
@@ -554,7 +574,23 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
         const auto &[next,use]=*at;
         if (next<=landing || use.incoming || use.non_branch_entry || use.remote_label) break;
         const auto &[pc,op]=*--at;
-        if (std::uint64_t(pc)+op.ins.length!=next || literal_barrier(op.ins,image.pe.subsystem)) break;
+        if (std::uint64_t(pc)+op.ins.length!=next) break;
+        if (literal_barrier(op.ins,image.pe.subsystem)) {
+            // A direct Jcc doesn't change stack bytes. Only its unique
+            // fallthrough is in this walk. Keep registers and frames
+            // scoped to the original block, and stop at every join.
+            if (guard_flags || !setup.active || !writes->slots || !code.partial.empty() || code.windowed ||
+                !op.direct || !op.destination || !xref::conditions::flag_branch(op.ins) ||
+                !op.ins.cpu_flags || !op.ins.cpu_flags->tested) break;
+            requested=frame.pending=writes->vectors=0;
+            guard_flags=op.ins.cpu_flags->tested;
+            continue;
+        }
+        // Only collect stores scheduled between this guard's flag
+        // producer and its branch. Earlier writes often initialize
+        // local objects used by either arm of the condition.
+        if (const auto *f=op.ins.cpu_flags; guard_flags && f &&
+            (guard_flags&(f->modified|f->set_0|f->set_1|f->undefined))) break;
         const auto operands=data_operands(image,pc,op,scratch);
         if (!operands.data()) break;
         if (frame.pending) frame.step(*writes,op,pc,operands);

@@ -4623,7 +4623,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             const auto eq=brief ? input.find('=') : input.find(" = ");
             if (eq!=input.npos) {
                 if (!brief) input.replace(eq,3,"=");
-                if (!expression && !image.project && !code.automatic_types && !image.sysv_abi() &&
+                if ((!expression || focus) && !image.project && !code.automatic_types && !image.sysv_abi() &&
                     op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     (input.starts_with("mem") || input.starts_with("[rsp+")) &&
                     std::string_view(input).substr(eq+1)==ZydisRegisterGetString(op.ops[1].reg.value)) {

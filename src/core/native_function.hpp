@@ -306,7 +306,10 @@ std::optional<std::uint64_t> stored_register(const Image &image,const FunctionCo
     decltype(FunctionCode::ops)::const_iterator store,bool verified_local=false);
 struct CallWrites {
     std::array<std::uint32_t,4> gpr{},xmm{};
-    std::array<std::uint32_t,WinStackWidths{}.size()> stack{};
+    // Local physical stores have their own budget. They don't grow
+    // the saved per-callee input layout or imply an argument count.
+    static constexpr unsigned store_count=24;
+    std::array<std::uint32_t,store_count> stack{};
     // Only the selected call needs the final RSP-relative values.
     // Record the instruction assigning the actual argument register,
     // which need not be the LEA if the address travelled through MOVs.

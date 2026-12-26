@@ -5850,15 +5850,20 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             answer.outline_rows=0;
             answer.preview_body_rows.reset();
             answer.selected_page_skip=static_cast<std::uint32_t>(first);
-            if (!row_at(focused_row).has_action()) {
-                if (image.sysv_abi() && row_at(focused_row).region==RegionForm::None) {
-                    std::array<const BodyRow *,8> earlier;
-                    const auto n=std::min(first,earlier.size());
-                    for (std::size_t k=0;k<n;++k) earlier[k]=&row_at(first-n+k);
-                    prior_call_copies=focused_call_copies(image,code,format.call_site,std::span(earlier).first(n));
-                } else if (selected && !image.sysv_abi())
+            const auto &row=row_at(focused_row);
+            if (!row.has_action() && image.sysv_abi() && row.region==RegionForm::None) {
+                std::array<const BodyRow *,8> earlier;
+                const auto n=std::min(first,earlier.size());
+                for (std::size_t k=0;k<n;++k) earlier[k]=&row_at(first-n+k);
+                prior_call_copies=focused_call_copies(image,code,format.call_site,std::span(earlier).first(n));
+            } else if (selected && !image.sysv_abi()) {
+                // A guard may contain a call of its own. Attach earlier
+                // writes only to the selected action, before both rows.
+                const auto &action=row.has_action() ? body.compact_at(row.inline_action-1) : row;
+                const auto site=code.ops.find(format.call_site);
+                if (!row.has_action() || (site!=code.ops.end() && action.op==&site->second))
                     prior_literals=focused_call_literals(image,neighbours ? *neighbours : code,body,
-                                                         format.call_site,row_at(focused_row).rva,focus);
+                                                         format.call_site,std::min(row.rva,action.rva),focus);
             }
         }
     }

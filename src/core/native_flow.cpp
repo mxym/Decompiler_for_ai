@@ -1813,11 +1813,16 @@ static std::string entry_read_note(const Graph &g,const Image &image,FlowRange r
     return result;
 }
 
+enum class StoreUse { Linked, Nested, Requested, BlockOnly };
+
 // Resolve the register at the store. The prefix may itself end in a
 // stack load, e.g. a copy from an argument home into a local variable.
 bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrigin::Store &store,
-                 unsigned &remaining,OriginAssumptions &assumptions,std::vector<NativeLine> &inputs,bool nested=false) {
+                 unsigned &remaining,OriginAssumptions &assumptions,std::vector<NativeLine> &inputs,
+                 StoreUse use=StoreUse::Linked) {
     if (store.literal) return true;
+    const bool block_only=use==StoreUse::BlockOnly;
+    const bool show_prefix=block_only || use==StoreUse::Requested;
     if (store.reg==ZYDIS_REGISTER_NONE || !remaining) return false;
     const auto ip=store.line.rva;
     const auto reg=ZydisRegisterGetString(store.reg);
@@ -1838,7 +1843,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
             history[--begin]=ops[--pos].ip;
             --remaining;
         }
-        if (pos!=first) break;
+        if (pos!=first || block_only) break;
         const auto pred=g.predecessors(id);
         if (ops[first].ip==entry) {reached=pred.empty(); break;}
         if (pred.size()!=1) break;
@@ -1851,8 +1856,18 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
     scan.expand_operands=false;
     scan.join_call_inputs=false;
     auto source=local_query(image,NativeMode::Origin,entry,ip,reg,3,std::span(history).subspan(begin),reached,&scan);
-    if (source.limited || !source.error.empty() || scan.needs_operand_paths) return false;
+    if (!source.error.empty()) return false;
     auto &rows=source.lines;
+    // A store can have a definite producer even if that producer reads
+    // untracked memory or has more than one input. Keep only complete
+    // writes, never a conditional update or part of a wider register.
+    if (source.limited || scan.needs_operand_paths || (scan.uncertain && !scan.stack_read && !scan.possible_return)) {
+        if (!show_prefix || !scan.defined_prefix || scan.defined_prefix>rows.size()) return false;
+        rows.resize(scan.defined_prefix);
+        scan.uncertain=true;
+        scan.stack_read.reset();
+        scan.possible_return=false;
+    }
     if (scan.possible_return) {
         if (rows.size()!=1) return false;
         // The call precedes this save, but it need not define the register.
@@ -1865,9 +1880,24 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
     // The linear prefix can end at a join even when a single definition
     // dominates every incoming arm. Continue at that instruction, not
     // at the later store, and share the same work and display limits.
-    while (!scan.stack_read && !scan.uncertain && !scan.pending.empty() && !reached && remaining && begin) {
+    while (!block_only && !scan.stack_read && !scan.uncertain && !scan.pending.empty() && !reached && remaining && begin) {
         auto defs=reaching_definitions(g,image,id,pos,entry,scan.pending,true,remaining);
-        if (defs.unknown || defs.bounded || defs.lines.size()!=1) break;
+        if (defs.unknown || defs.bounded || defs.lines.empty()) break;
+        if (defs.lines.size()>1) {
+            // This is the complete set of possible last writers of
+            // the stored GPR. Its address is not a unique value. Keep
+            // alternatives separate from links in a linear copy chain.
+            if (use!=StoreUse::Requested || !rows.empty() || store.vector_bits ||
+                defs.lines.size()>4 || defs.incoming) break;
+            store.line.text+=" ; "+std::to_string(defs.lines.size())+" possible inputs";
+            for (auto &row:defs.lines) {
+                row.text.insert(0,"input: ");
+                inputs.push_back(std::move(row));
+            }
+            assumptions.merge(scan.assumptions);
+            assumptions.merge(defs.assumptions);
+            return false;
+        }
         if (defs.incoming) {
             auto &line=rows.empty() ? store.line : rows.back();
             line.text+=(scan.pending_base ? " ; base: " : " ; ")+defs.lines.front().text;
@@ -1890,7 +1920,8 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
         const std::array path{writer};
         auto one=local_query(image,NativeMode::Origin,entry,writer,scan.pending,1,path,false,&prior);
         if (!one.error.empty() || one.limited || one.lines.size()!=1 || one.lines.front().rva!=writer ||
-            prior.possible_return || prior.needs_operand_paths || (prior.uncertain && !prior.stack_read)) break;
+            prior.possible_return || prior.needs_operand_paths ||
+            (prior.uncertain && !prior.stack_read && (!show_prefix || !prior.defined_prefix))) break;
         if (scan.pending_base) one.lines.front().text.insert(0,"base: ");
         rows.push_back(std::move(one.lines.front()));
         prior.assumptions.merge(defs.assumptions);
@@ -1898,7 +1929,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
         if (prior.stack_read) prior.stack_read->row=static_cast<unsigned>(rows.size()-1);
         scan=std::move(prior);
     }
-    if (rows.empty() || (scan.uncertain && !scan.stack_read)) return false;
+    if (rows.empty()) return false;
     assumptions.merge(scan.assumptions);
     if (rows.size()==1 && rows.front().text.starts_with("entry ")) {
         store.line.text+=" ; "+rows.front().text;
@@ -1906,7 +1937,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
     }
     bool complete=!scan.uncertain && scan.pending.empty() && scan.xmm_pending.empty() && !scan.needs_stack_path;
     std::vector<NativeLine> earlier;
-    if (!nested && scan.stack_read && scan.stack_read->row+1==rows.size() && remaining) {
+    if (!block_only && use!=StoreUse::Nested && scan.stack_read && scan.stack_read->row+1==rows.size() && remaining) {
         auto prior=stack_predecessors(g,image,entry,rows.back().rva,*scan.stack_read,remaining);
         if (prior && !prior->incoming.empty()) {
             rows.back().text+=prior->incoming;
@@ -1916,7 +1947,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
             auto &copy=prior->stores.front();
             rows.back().text+=" ; stack from +0x"+hex_rva(copy.line.rva);
             assumptions.call_frame|=prior->assumes_call_frame;
-            complete=store_input(g,image,entry,copy,remaining,assumptions,earlier,true);
+            complete=store_input(g,image,entry,copy,remaining,assumptions,earlier,StoreUse::Nested);
             earlier.insert(earlier.begin(),std::move(copy.line));
         }
     }
@@ -1956,9 +1987,11 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
     if (!source->incoming.empty()) result.lines.push_back({entry,"entry"+source->incoming});
     std::vector<NativeLine> inputs;
     bool unresolved=false;
+    const auto use=!walk || !entry_known || !g.entries.empty() ? StoreUse::BlockOnly :
+                   source->stores.size()==1 ? StoreUse::Requested : StoreUse::Linked;
     for (auto &store:source->stores) {
-        if (!store.literal && (!walk || !entry_known || !g.entries.empty() ||
-            !store_input(g,image,entry,store,remaining,assumptions,inputs))) unresolved=true;
+        if (!store.literal && (g.code.overlapping || g.code.resume ||
+            !store_input(g,image,entry,store,remaining,assumptions,inputs,use))) unresolved=true;
         result.lines.push_back(std::move(store.line));
     }
     for (auto &row:inputs) {

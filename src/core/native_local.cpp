@@ -3155,6 +3155,9 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 return out;
             }
             if (origin && origin->first_write_only) return out;
+            if (origin && !n && !origin->uncertain && (op.size>=width || op.size==32) &&
+                item.ins.operand_count_visible && !origin->expand_operands)
+                origin->defined_prefix=static_cast<unsigned>(out.lines.size());
             if (item.ins.meta.category==ZYDIS_CATEGORY_SETCC) {
                 if (auto flags=flag_producer(image,item.ins,history.first(pos))) {
                     const auto compare=flags->rva;

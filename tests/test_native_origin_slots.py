@@ -125,6 +125,47 @@ def check_stack_operand(exe, path):
     assert raw["lines"][0]["rva"] == stack["lines"][0]["rva"] == 0x1016
 
 
+def check_store_producers(exe, path):
+    # The defining operation survives even if one of its inputs is
+    # unresolved. A volatile value, partial write or possible alternative
+    # must never look like a full producer of the queried stack bytes.
+    cases = {
+        "memory": ("8b442430", "mov eax, [rsp+0x30]"),
+        "sum": ("01d0", "add eax, edx"),
+        "scaled": ("8b449110", "mov eax, [rcx+rdx*4+0x10]"),
+        "incomplete_graph": ("8b442430", "mov eax, [rsp+0x30]"),
+        "overwritten_low": ("8b442430 b004", None),
+        "conditional": ("8b442430 85c9 0f45c2", None),
+        "volatile": ("8b442430 ffd1", None),
+        "other_block": ("8b442430 85d2 7406", None),
+    }
+    prefixes = [bytes.fromhex("4883ec38 " + code + " 89442420") for code, _ in cases.values()]
+    data, starts = program([prefix + bytes.fromhex("ffd3 " + (
+        "ffe2" if name in ("incomplete_graph", "other_block") else "4883c438 c3"))
+        for name, prefix in zip(cases, prefixes)])
+    path.write_bytes(data)
+    for compact in (False, True):
+        for (name, (_, expected)), first, prefix in zip(cases.items(), starts, prefixes):
+            ip = first + len(prefix)
+            query = f"origin {ip:x},mem32[rsp+32]"
+            answer, = session(exe, path, query, compact=compact)
+            assert "earlier source unresolved" in answer["scope"], (name, answer)
+            if name == "volatile":
+                assert text(answer)[0].endswith(f" ; after +0x{ip-6:x}"), answer
+                assert "input:" not in str(answer) and "[rsp+0x30]" not in str(answer), answer
+                continue
+            if not expected:
+                assert text(answer) == ["mov [rsp+0x20], eax"], (name, answer)
+                continue
+            assert text(answer) == [f"mov [rsp+0x20], eax ; from +0x{first+4:x}",
+                                    "input: " + expected], (name, answer)
+            assert [row["rva"] for row in answer["lines"]] == [ip-4, first+4]
+            if name == "incomplete_graph":
+                assert "partial:" in answer["scope"], answer
+            first_row, rest = session(exe, path, query + " 1", "next", compact=compact)
+            assert first_row["limited"] and first_row["lines"] + rest["lines"] == answer["lines"]
+
+
 def check_stack_writers(exe, path):
     # Each query starts immediately before a CALL. The path to the
     # store crosses a join, and its source can cross a different join.
@@ -155,8 +196,15 @@ def check_stack_writers(exe, path):
         assert "stack from" in str(results["reload"]) and "entry rdx" not in str(results["reload"])
         assert "entry rdx" in str(results["replace"]) and "entry rcx" not in str(results["replace"])
         assert "mov ebx, 0x25" in str(results["constant"])
-        for name in ("conflict", "partial", "conditional", "changed_loop"):
+        for name in ("partial", "conditional"):
             assert text(results[name]) == ["mov [rsp+0x20], rbx"], results[name]
+        for name, other in (("conflict", "r8"), ("changed_loop", "rdx")):
+            answer = results[name]
+            assert text(answer) == ["mov [rsp+0x20], rbx ; 2 possible inputs",
+                                    "input: mov rbx, rcx", f"input: mov rbx, {other}"], answer
+            one, two, three = session(exe, path, queries[name] + " 1", "next", "next", compact=compact)
+            assert "earlier source unresolved" in one["scope"], one
+            assert one["lines"] + two["lines"] + three["lines"] == answer["lines"] and not three["limited"]
         one, two, last, repeat = session(exe, path, queries["alias"] + " 1", "next", "next",
                                          queries["alias"], compact=compact)
         assert one["next_skip"] == 1 and two["next_skip"] == 2 and not last["limited"]
@@ -551,6 +599,7 @@ if __name__ == "__main__":
         exe = Path(sys.argv[1]).resolve()
         check_stack_operand(exe, Path(tmp)/"operands-stack.dll")
         check_stack_writers(exe, Path(tmp)/"joined-writers.dll")
+        check_store_producers(exe, Path(tmp)/"store-producers.dll")
         check_joins(exe, Path(tmp)/"joins.dll")
         check_helpers(exe, Path(tmp)/"helper.bin")
         check_reuse(exe, Path(tmp)/"reuse.dll")
