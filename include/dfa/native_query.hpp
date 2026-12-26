@@ -93,7 +93,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                                   NativeMode mode, const SessionVisitor &visitor,
                                   std::uint64_t inflate_limit = UINT64_C(512) << 20,
                                   GpuMode gpu = GpuMode::Auto, bool search_ignore_case = false,
-                                  const std::filesystem::path &project = {}, std::string_view module = {});
+                                  const std::filesystem::path &project = {}, std::string_view module = {},
+                                  std::string_view initial_location = {});
 using NativeLookup = std::function<NativeAnswer(std::string_view)>;
 using NativeVisitor = std::function<NativeAnswer(const NativeLookup &)>;
 NativeAnswer visit_native_queries(const std::filesystem::path &path, std::optional<std::uint32_t> member,

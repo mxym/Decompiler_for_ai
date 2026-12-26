@@ -25,7 +25,11 @@ struct DumpModulePage {
 };
 // Read just the module table. Skipped entries and memory payloads are not examined.
 DumpModulePage dump_module_page(std::span<const std::uint8_t> data,std::uint32_t skip,std::uint32_t limit);
-// Select by basename or load address. With no selector use the first
+// An explicit module wins. A one-shot query can also identify the module
+// by the VA of its first operand. The returned view borrows its arguments.
+std::string_view dump_query_selector(std::span<const std::uint8_t> data,std::string_view module,
+                                     std::string_view location);
+// Select by basename, load address or va:ADDRESS. With no selector use the first
 // recorded image. Range offsets always refer to the original dump file.
 DumpModule read_dump_module(std::span<const std::uint8_t> data, std::string_view selector = {});
 PeInfo read_dump_layout(std::span<const std::uint8_t> data, const DumpModule &module,

@@ -52,7 +52,7 @@ guards 186a 3
 | UTF-8、UTF-16LE 字符串及其文件偏移 | `--search=TEXT --search-index --json` |
 | 连续换词，或只搜指定段 | 会话内用 `search TEXT` 或 `search-in .rdata TEXT`，先返回第一批命中。`limited` 为真时用 `search-next` 继续 |
 | 哪些分支能走到一个指令地址 | `--guards=RVA`，返回分支方向及可核对的比较指令 |
-| Windows 转储中已采集的代码和数据 | `dfa app.dmp --header` 查看首个模块，`--header=modules` 列出基址，`--module=名称` 切换模块。当前源码支持[另存模块快照和自有程序取样](docs/CLI.md#运行时镜像) |
+| Windows 转储中已采集的代码和数据 | `dfa app.dmp --header` 查看首个模块，`--header=modules` 列出基址，`--explain=va:地址` 自动选择所属模块。当前源码支持[另存模块快照和自有程序取样](docs/CLI.md#运行时镜像) |
 | 头部里的 PDB 和文件内的路径 | `--header` 只读元数据，`--header=paths` 额外扫描绝对路径字符串 |
 | ZIP 内某个程序 | `--zip-list --json`，随后用 `--zip-member=N --explain=entry` |
 | 展开普通 ZIP 并静态分析子文件 | `--extract --recursive --json` |

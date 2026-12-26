@@ -95,26 +95,34 @@ DumpModule select_module(Bytes data,Bytes list,std::string_view selector) {
     DumpModule result;
     const auto count=module_count(list);
     const bool by_base=selector.starts_with("0x") || selector.starts_with("0X");
-    U64 base=0;
-    if (by_base) {
-        const auto *end=selector.data()+selector.size();
-        auto [pos,ec]=std::from_chars(selector.data()+2,end,base,16);
-        if (ec!=std::errc{} || pos!=end) throw std::runtime_error("expected --module=NAME or --module=0xBASE");
+    const bool by_va=selector.starts_with("va:");
+    U64 value=0;
+    if (by_base || by_va) {
+        auto number=by_va ? selector.substr(3) : selector;
+        const bool decimal=number.starts_with("dec:");
+        if (decimal) number.remove_prefix(4);
+        else if (number.starts_with("0x") || number.starts_with("0X")) number.remove_prefix(2);
+        const auto *end=number.data()+number.size();
+        auto [pos,ec]=std::from_chars(number.data(),end,value,decimal ? 10 : 16);
+        if (ec!=std::errc{} || pos!=end)
+            throw std::runtime_error("expected --module=NAME, --module=0xBASE or --module=va:ADDRESS");
     }
     const auto lower=[](char c){ return c>='A' && c<='Z' ? c+32 : c; };
     for (U32 i=0;i<count;++i) {
         const auto item=list.subspan(4+stride*i,stride);
         const auto addr=field<U64>(item,0);
-        if (by_base && addr!=base) continue;
+        if (by_base && addr!=value) continue;
+        if (by_va && (value<addr || value-addr>=field(item,8))) continue;
         const auto at=field(item,20);
         auto name=at ? basename(data,at) : std::string{};
-        if (!selector.empty() && !by_base &&
+        if (!selector.empty() && !by_base && !by_va &&
             (name.empty() || !std::ranges::equal(selector,name,{},lower,lower))) continue;
         if (result.size) throw std::runtime_error("ambiguous minidump module, select by --module=0xBASE");
         result=module_record(item,count,i,std::move(name));
         if (selector.empty()) break;
     }
-    if (!result.size) throw std::runtime_error("module not found in minidump");
+    if (!result.size) throw std::runtime_error(by_va ? "VA outside recorded minidump modules" :
+                                                     "module not found in minidump");
     return result;
 }
 
@@ -175,6 +183,15 @@ void normalize(DumpModule &module) {
     }
 }
 } // namespace
+
+std::string_view dump_query_selector(Bytes data,std::string_view module,std::string_view location) {
+    if (!module.empty() || location.empty() || !minidump_file(data)) return module;
+    if (location.starts_with("call:")) location.remove_prefix(5);
+    else if (location.starts_with("caller:")) location.remove_prefix(7);
+    if (!location.starts_with("va:")) return {};
+    // Ignore a range endpoint, caller ordinal and any operand selector.
+    return location.substr(0,location.find_first_of(".,["));
+}
 
 DumpModulePage dump_module_page(Bytes data,U32 skip,U32 limit) {
     const auto list=Streams(data).modules;

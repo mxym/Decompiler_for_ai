@@ -30,7 +30,7 @@ void help() {
         "dfa FILE [--explain=ADDR | --asm=ADDR | --function-asm=ADDR | --decompile=ADDR]\n"
         "dfa FILE --xref=TARGET [--native-limit=1..4096] [--native-skip=N] [--json]\n"
         "dfa FILE --header[=paths|modules]       Header, embedded paths or dump module list\n"
-        "dfa DUMP.dmp [--module=NAME|0xBASE]    Select a captured module (default first)\n"
+        "dfa DUMP.dmp [--module=NAME|0xBASE|va:ADDRESS]  Select a module (point VA or first)\n"
         "dfa DUMP.dmp --dump-image=OUT.dmp      Save only that module's captured bytes\n"
         "dfa FILE --calls=FUNCTION               Reachable calls made by one function\n"
         "dfa FILE --explain=call:ADDR            Body page containing this direct call instruction\n"
@@ -264,7 +264,8 @@ int run(Options o, bool json_errors) {
         if (!input.valid()) throw std::runtime_error(input.error());
         if (o.header || o.header_first) {
             if (o.modules) print_modules(input.bytes(),o.json,o.limit,o.skip);
-            else print_header(input.bytes(),o.json,o.zh,o.search.module,o.paths ? o.limit : 0,o.skip);
+            else print_header(input.bytes(),o.json,o.zh,dump_query_selector(input.bytes(),o.search.module,o.address),
+                              o.paths ? o.limit : 0,o.skip);
             if (o.header) return 0;
         }
         if (o.mode == Mode::None && !o.search.zip_member) {
@@ -310,7 +311,7 @@ int run(Options o, bool json_errors) {
         }
         return stream ? read_native_addresses(lookup, o.mode, o.limit, o.skip, o.from, o.compact,o.overview)
                       : lookup({o.mode, o.address, o.limit, o.skip, o.from,!o.json,o.overview});
-    }, o.search.zip_member_bytes, o.gpu, o.search.ignore_case,o.project,o.search.module);
+    }, o.search.zip_member_bytes, o.gpu, o.search.ignore_case,o.project,o.search.module,o.address);
     if (!answer.error.empty()) throw std::runtime_error(answer.error);
     if (stream || o.all_rows) return 0;
     if (o.json) write_native_json(answer, o.mode, o.limit, o.skip);

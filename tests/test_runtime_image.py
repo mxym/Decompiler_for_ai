@@ -113,6 +113,33 @@ def check(exe, root):
         assert query("--header", "--module=0x%x" % SECOND)["module"] == "Totals.DLL"
         assert query("--header", "--module="+label["module"]) == label
         assert "not found" in run("--header", "--module=missing", code=3).stderr.decode()
+        # Both modules contain code at +1000. The second one returns
+        # 21, the first calls a function. A cursor is a new CLI process.
+        va = f"va:{SECOND+0x1000:x}"
+        selector = "--module="+va
+        assert query("--header", selector)["image_base"] == SECOND
+        assert query("--header", f"--module=va:dec:{SECOND+0x2fff}")["image_base"] == SECOND
+        assert b"outside" in run("--header", f"--module=va:{SECOND+0x3000:x}", code=3).stderr
+        assert b"outside" in run("--bytes=va:10000", code=3).stderr
+        run("--bytes="+va, f"--module=0x{BASE:x}", code=3)
+        run("--header", "--module=va:0x", code=3)
+        assert b"not captured" in run(f"--bytes=va:{SECOND+0x1200:x}", code=3).stderr
+        header, reply = map(json.loads,run("--header-first", "--explain="+va, "--json").stdout.splitlines())
+        assert header["image_base"] == SECOND and "21" in str(reply["lines"])
+        assert query("--decompile="+va) == query("--decompile=1000", selector)
+        assert query("--origin="+f"va:0x{SECOND+0x1005:x},eax") == query("--origin=1005,eax", selector)
+        assert query("--xref=call:"+va) == query("--xref=call:1000", selector)
+        for flag in ("--bytes=", "--asm=", "--linear-asm="):
+            page = query(flag+va, "--native-limit=1")
+            assert page["next_address"].startswith("va:"), page
+            more = query(flag+page["next_address"])
+            if flag == "--bytes=":
+                assert page["bytes"]+" "+more["bytes"] == "b8 15 00 00 00 c3"
+            else:
+                assert page["lines"]+more["lines"] == query(flag+"1000", selector)["lines"]
+        one, two = session("bytes entry", "search invoice", module=va)
+        assert one["bytes"] == "b8" and two["hits"][0]["offset"] == data.index(b"invoice DLL")
+        assert query("--search=invoice", selector) == query("--search=invoice", "--module=totals.dll")
 
         args = (f"--bytes=va:{BASE + 0x1020:x}", "--native-limit=6")
         assert query(*args)["bytes"] == "b8 2a 00 00 00 c3"
@@ -244,6 +271,13 @@ def check(exe, root):
     assert b"ambiguous" in run("--module=\u5de5\u5177.exe", "--header", code=3).stderr
     assert [m["image_base"] for m in query("--header=modules")["items"]] == [BASE, SECOND]
     assert query("--module=0x%x" % SECOND, "--bytes=entry")["bytes"].startswith("b8 15")
+    assert query(f"--bytes=va:{SECOND+0x1000:x}")["bytes"].startswith("b8 15")
+    # Partially overlapping module extents have no unique owner.
+    src.write_bytes(dump([(BASE, "one"), (BASE+0x2000, "two")],
+                         [(BASE+0x2000, b"shared"), (BASE+0x4000, b"unique")]))
+    assert b"ambiguous" in run(f"--bytes=va:{BASE+0x2000:x}", code=3).stderr
+    assert query(f"--module=0x{BASE:x}", f"--bytes=va:{BASE+0x2000:x}")["bytes"] == b"shared".hex(" ")
+    assert query(f"--bytes=va:{BASE+0x4000:x}")["bytes"] == b"unique".hex(" ")
     # A truncated last record can affect just one module. The earlier
     # captured bytes must stay usable and the short record must fail.
     src.write_bytes(fixture()[:-30])

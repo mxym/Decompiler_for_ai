@@ -10,7 +10,7 @@ PE 的可执行节可能只在内存中占有地址。DFA 区分原始大小为�
 | `--header=paths` | 额外汇总绝对路径字符串。默认 12 条，用 `--native-limit` 和 `--native-skip` 翻页 |
 | `--header=modules` | 列出 Windows 转储里的模块名和加载基址，按模块表顺序分页 |
 | `--header-first` | 先输出文件头，再输出查询结果 |
-| `--module=名称或0x基址` | 选择 Windows 转储中的模块，见[运行时镜像](#运行时镜像) |
+| `--module=名称或0x基址或va:地址` | 选择 Windows 转储中的模块，见[运行时镜像](#运行时镜像) |
 | `--dump-image=文件` | 从转储另存所选模块的快照 |
 | `--search=文本 --search-in=区域` | 只在指定节或左闭右开的十六进制文件偏移范围内搜索 |
 | `--explain=RVA` | 自动选择汇编或伪 C。直接调用会尽量显示可继续查询的符号名。加 `--from=指令地址` 可查看函数内的局部正文。直接打开有入口的程序时默认解释入口 |
@@ -299,13 +299,16 @@ xref 只沿受支持的静态入口遍历。缺少异常表、遇到解码中断
 
 ## 运行时镜像
 
-Windows 转储可以直接用作输入。省略 `--module` 时使用模块表的第一项，`--header` 显示所选名称、实际加载基址、模块数量和已采集字节数。模块名按文件名匹配，同名时用加载基址指定。普通文件分析不会启动程序。
+Windows 转储可以直接用作输入。单次查询以 `va:` 给出目标地址时，DFA 按模块表选择包含该地址的唯一模块。指定 `--module` 时以它为准，可以给文件名、加载基址或模块内任意 VA。同名或地址重叠时用加载基址指定。其他情况默认选择模块表的第一项。普通文件分析不会启动程序。
+
+`--header` 显示模块名称、加载基址、模块数量和采集字节数。用 `--module=va:地址` 还能为搜索、另存和整个会话指定模块。会话内不会自动换模块，避免 RVA 和 `@1` 等引用混淆。
 
 ```powershell
 dfa app.dmp --header
 dfa app.dmp --header=modules --native-limit=20 --json
 dfa app.dmp --module=ledger.dll --decompile=rva:1710
-dfa app.dmp --module=0x7ff612340000 --bytes=va:7ff612341710
+dfa app.dmp --bytes=va:7ff612341710
+dfa app.dmp --module=va:7ff612341710 --session-compact
 dfa app.dmp --module=ledger.dll --search=invoice --search-in=.bss
 dfa app.dmp --module=ledger.dll --dump-image=ledger-only.dmp
 dfa ledger-only.dmp --session-compact

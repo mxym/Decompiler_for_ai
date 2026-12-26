@@ -510,6 +510,14 @@ std::optional<std::uint32_t> mapped_end(const native::Image &image, std::string_
     return n && *n==end ? std::optional{end} : std::nullopt;
 }
 
+// A bare RVA would reopen the first module on the next CLI invocation.
+// Keep the original coordinate system across a VA-selected dump page.
+static std::string page_address(const native::Image &image,std::string_view selection,std::uint64_t pos) {
+    if (image.dump && selection.starts_with("va:"))
+        return "va:0x"+native::hex_rva(image.dump->base+pos);
+    return "0x"+native::hex_rva(pos);
+}
+
 NativeAnswer linear_assembly(const native::Image &image, std::string_view selection, std::uint32_t limit) {
     using Range = std::pair<std::uint32_t, std::uint32_t>;
     std::vector<Range> ranges;
@@ -590,9 +598,9 @@ NativeAnswer linear_assembly(const native::Image &image, std::string_view select
         const auto window=image.physical_at(start);
         assembly_span(image,window.first(std::min<std::size_t>(hi-start,window.size())),start,limit,true,answer,hi);
         if (answer.next_rva) {
-            const auto addr = "0x" + native::hex_rva(*answer.next_rva);
+            const auto addr=page_address(image,selection,*answer.next_rva);
             answer.next_address = all ? "all@" + addr :
-                selected_id && ranges.size()>1 ? "section@"+addr : addr+"..0x"+native::hex_rva(hi);
+                selected_id && ranges.size()>1 ? "section@"+addr : addr+".."+page_address(image,selection,hi);
             break;
         }
     }
@@ -666,8 +674,8 @@ NativeAnswer raw_bytes(const native::Image &image, std::string_view selection, s
     }
     if (*start + count < stop) {
         answer.limited = true;
-        const std::string prefix = file ? "off:0x" : "0x";
-        answer.next_address = prefix + native::hex_rva(*start + count) + ".." + prefix + native::hex_rva(stop);
+        if (file) answer.next_address="off:0x"+native::hex_rva(*start+count)+"..off:0x"+native::hex_rva(stop);
+        else answer.next_address=page_address(image,head,*start+count)+".."+page_address(image,head,stop);
     }
     return answer;
 }
@@ -1386,6 +1394,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             return selection_error("+0x"+native::hex_rva(start)+" is non-executable data");
         if (bytes.empty()) return selection_error("address has no file-backed executable bytes");
         assembly_span(image,bytes,start,limit,false,answer,image.available_end(start,bytes.size()));
+        if (image.dump && answer.next_rva && address.starts_with("va:"))
+            answer.next_address=page_address(image,address,*answer.next_rva);
         locations.qualify(answer,known);
         if (start!=*rva) {
             if (!answer.scope.empty()) answer.scope+="; ";
@@ -1756,10 +1766,10 @@ bool has_native_entry(std::span<const std::uint8_t> bytes) {
 NativeAnswer visit_native_session(const std::filesystem::path &path, std::optional<std::uint32_t> member,
                                   NativeMode mode, const SessionVisitor &visitor, std::uint64_t inflate_limit,
                                   GpuMode gpu, bool search_ignore_case,const std::filesystem::path &project,
-                                  std::string_view module) {
+                                  std::string_view module,std::string_view initial_location) {
     auto visit_bytes = [&](std::span<const std::uint8_t> bytes, const std::filesystem::path &selected,std::uint32_t crc,
                            std::string_view member_name,const MappedFile *mapping) {
-        native::Image image(bytes,module);
+        native::Image image(bytes,dump_query_selector(bytes,module,initial_location));
         if (!member && !image.dump) image.input_path=&selected;
         if (!module.empty() && !image.dump) return selection_error(image.pe.error);
         if (image.dump && mode==NativeMode::Ghidra)
@@ -2193,17 +2203,23 @@ NativeAnswer visit_native_queries(const std::filesystem::path &path, std::option
     });
 }
 
+static NativeAnswer query_point(const std::filesystem::path &path,std::optional<std::uint32_t> member,
+                                NativeMode mode,std::string_view location,std::uint32_t limit,
+                                std::string_view from,std::uint32_t skip) {
+    return visit_native_session(path,member,mode,[&](const SessionLookup &lookup) {
+        return lookup({mode,location,limit,skip,from});
+    },UINT64_C(512)<<20,GpuMode::Auto,false,{},{},location);
+}
+
 NativeAnswer query_native_file(const std::filesystem::path &path, NativeMode mode, const std::string &location,
                                std::uint32_t limit, const std::string &from, std::uint32_t skip) {
-    return visit_native_queries(path, {}, mode, limit, from, skip,
-                                [&](const NativeLookup &lookup) { return lookup(location); });
+    return query_point(path, {}, mode, location, limit, from, skip);
 }
 namespace native {
 NativeAnswer query_zip_member(const std::filesystem::path &path, std::uint32_t member, NativeMode mode,
                               const std::string &location, std::uint32_t limit, const std::string &from,
                               std::uint32_t skip) {
-    return visit_native_queries(path, member, mode, limit, from, skip,
-                                [&](const NativeLookup &lookup) { return lookup(location); });
+    return query_point(path, member, mode, location, limit, from, skip);
 }
 } // namespace native
 } // namespace dfa
