@@ -96,6 +96,30 @@ def dispatch_cases():
 FIXED = re.compile(r"(?:arg([1-4])|\*\[entry_rsp\+0x([0-9a-f]+)\])\+0x([0-9a-f]+) (read/write|read|write)(\d+)\b")
 
 
+def fixed_field(text):
+    match = FIXED.match(text)
+    if not match:
+        return None
+    arg, slot, offset, action, width = match.groups()
+    if slot:
+        arg, remainder = divmod(int(slot, 16), 8)
+        if remainder or arg < 5:
+            raise ValueError(f"Invalid Win64 field base in {text}")
+    return int(arg), int(offset, 16), int(width), action
+
+
+def fixed_fields(text):
+    """A selected base contributes two possible field accesses."""
+    sources = [text]
+    selected = re.fullmatch(r"\([^?]+ \? (arg[1-4]\+0x[\da-f]+) : (arg[1-4]\+0x[\da-f]+)\) (.+)", text)
+    if selected:
+        sources = [selected[k] + " " + selected[3] for k in (1, 2)]
+    for source in sources:
+        field = fixed_field(source)
+        if field:
+            yield field
+
+
 def measure(exe, image, details, dispatch=False, stack=False):
     samples = list(dispatch_cases() if dispatch else cases(stack))
     commands = "".join(f"fields {name} 4096\n" for name, _, _ in samples)
@@ -112,19 +136,15 @@ def measure(exe, image, details, dispatch=False, stack=False):
         found, conditional = set(), set()
         other = []
         for line in row["lines"]:
-            match = FIXED.match(line["text"])
-            if not match:
+            fields = list(fixed_fields(line["text"]))
+            if not fields:
                 other.append(line["text"])
                 continue
-            arg, slot, offset, action, width = match.groups()
-            if slot:
-                arg, remainder = divmod(int(slot, 16), 8)
-                if remainder or arg < 5:
-                    raise RuntimeError((image, name, line))
             qualified = "(if saved args intact)" in line["text"] or "(first pass)" in line["text"]
             dest = conditional if qualified else found
-            for part in action.split("/"):
-                dest.add((int(arg), int(offset, 16), int(width), part))
+            for arg, offset, width, action in fields:
+                for part in action.split("/"):
+                    dest.add((arg, offset, width, part))
         conditional -= found
         missing = expected - found - conditional
         extra = (found | conditional) - expected

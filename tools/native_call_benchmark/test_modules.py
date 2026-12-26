@@ -74,6 +74,14 @@ class ModuleTests(unittest.TestCase):
         self.assertEqual(c_fields("int f(longlong *param_1) { param_1[2] += 1; }"), expected)
         self.assertEqual(dfa_fields({"lines": [{"text": "arg1+0x10 read/write64"}]}), expected)
         self.assertEqual(c_fields("int f(int a1, int a2) { a1 = 0; return *(_DWORD *)(a1 + 8); }"), set())
+        self.assertEqual(dfa_fields({"lines": [{"text": "*[entry_rsp+0x28]+0x18 read32"},
+                                               {"text": "*[entry_rsp+0x40]+0x20 write8 (first pass)"}]}),
+                         {(5, 24, 32, "read")})
+        self.assertEqual(dfa_fields({"lines": [{"text": "(CF ? arg2+0x8 : arg3+0x4) write32"}]}),
+                         {(2, 8, 32, "write"), (3, 4, 32, "write")})
+        for slot in ("20", "29"):
+            with self.assertRaises(ValueError):
+                dfa_fields({"lines": [{"text": f"*[entry_rsp+0x{slot}]+0x4 read32"}]})
         with self.assertRaises(ValueError):
             dfa_fields({"limited": True})
 

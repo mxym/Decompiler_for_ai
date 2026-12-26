@@ -14,7 +14,7 @@ from run_modules import digest, save
 from score import get_records, without_comments
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bench_native_win_fields import FIXED, cases
+from bench_native_win_fields import cases, fixed_fields
 
 
 # Only direct positions, including one explicit conditional argument copy.
@@ -88,15 +88,8 @@ def dfa_fields(reply):
         text = line["text"]
         if "(if saved args intact)" in text or "(first pass)" in text:
             continue
-        sources = [text]
-        selected = re.fullmatch(r"\([^?]+ \? (arg[1-4]\+0x[\da-f]+) : (arg[1-4]\+0x[\da-f]+)\) (.+)", text)
-        if selected:
-            sources = [selected[k] + " " + selected[3] for k in (1, 2)]
-        for source in sources:
-            m = FIXED.match(source)
-            if m:
-                slot, offset, access, bits = m.groups()
-                result.update((int(slot), int(offset, 16), int(bits), part) for part in access.split("/"))
+        for slot, offset, bits, access in fixed_fields(text):
+            result.update((slot, offset, bits, part) for part in access.split("/"))
     return result
 
 
