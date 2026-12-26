@@ -180,6 +180,80 @@ struct LocalPredecessors : CallPredecessors {
         };
     }
 };
+
+// For JMP [base+index*scale+disp] the effective address is already
+// visible. Only name the base if all incoming paths agree on its entry
+// register or the exact load. Never treat that fact as a destination.
+std::string indexed_jump_base(const Image &image,const xref::TransferPaths &paths,
+                              std::uint32_t entry,std::uint32_t site,ZydisRegister base) {
+    if (image.is_elf() || image.go_code(site) || base==ZYDIS_REGISTER_NONE) return {};
+    const auto owner=image.function_range(site);
+    if (!owner || owner->first!=entry) return {};
+    struct Copy {
+        std::uint32_t ip;
+        ZydisRegister reg;
+        bool operator==(const Copy &) const = default;
+    };
+    std::array<Copy,64> work{{{site,base}}};
+    unsigned end=1;
+    bool abi=false;
+    std::optional<Copy> source;
+    auto agree=[&](Copy value) {
+        if (source && *source!=value) return false;
+        source=value;
+        return true;
+    };
+    for (unsigned i=0;i<end;++i) {
+        const auto [at,reg]=work[i];
+        bool found=paths.root(at);
+        if (found && (at!=entry || (reg!=ZYDIS_REGISTER_RCX && reg!=ZYDIS_REGISTER_RDX &&
+            reg!=ZYDIS_REGISTER_R8 && reg!=ZYDIS_REGISTER_R9) ||
+            !agree({entry,reg}))) return {};
+        bool valid=true;
+        auto step=[&](std::uint32_t before) {
+            if (!valid) return;
+            found=true;
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
+            if (before<entry || before>=at || !intel_decoder().read_data(image.at(before,true),ins,v)) {
+                valid=false; return;
+            }
+            const auto kind=ins.meta.category;
+            if (kind==ZYDIS_CATEGORY_CALL) {
+                if (!win64_nonvolatile_gpr(reg)) { valid=false; return; }
+                abi=true;
+            } else if (kind==ZYDIS_CATEGORY_INTERRUPT || kind==ZYDIS_CATEGORY_SYSCALL ||
+                       kind==ZYDIS_CATEGORY_SYSTEM || kind==ZYDIS_CATEGORY_SYSRET || kind==ZYDIS_CATEGORY_RET) {
+                valid=false; return;
+            }
+            auto prior=reg;
+            for (unsigned j=0;j<ins.operand_count;++j) {
+                if (v[j].type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v[j].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
+                    gpr_number(v[j].reg.value)!=gpr_number(reg)) continue;
+                if (j || ins.mnemonic!=ZYDIS_MNEMONIC_MOV || v[0].size!=64) { valid=false; return; }
+                if (xref::indexed_pointer(ins,v[1])) {
+                    valid=agree({before,ZYDIS_REGISTER_NONE});
+                    return;
+                }
+                if (v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                    ZydisRegisterGetClass(v[1].reg.value)!=ZYDIS_REGCLASS_GPR64) { valid=false; return; }
+                prior=v[1].reg.value;
+            }
+            const Copy next{before,prior};
+            if (std::find(work.begin(),work.begin()+end,next)!=work.begin()+end) return;
+            if (end==work.size()) { valid=false; return; }
+            work[end++]=next;
+        };
+        if (const auto len=paths.previous(at)) step(at-len);
+        if (!paths.predecessors(at,step) || !found || !valid) return {};
+    }
+    if (!source) return {};
+    auto text=std::string(" ; ")+ZydisRegisterGetString(base);
+    if (source->reg==ZYDIS_REGISTER_NONE) text+=" loaded @+0x"+hex_rva(source->ip);
+    else text+=std::string("=entry.")+ZydisRegisterGetString(source->reg);
+    if (abi) text+=" (ABI)";
+    return text;
+}
 } // namespace
 
 std::uint64_t conditional_successor_rows(const Image &image,std::span<const FlowInstruction> arm,
@@ -450,6 +524,11 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                     field_candidate=!jump && evidence && image.xref_dirs.exports.present && ops.size()<=512;
                     result=paths.resolve(image,slots,op.ip,source,evidence ? &origin : nullptr,
                                          regions.initial.first,evidence ? &info : nullptr);
+                    if (render && jump && source.table && v.mem.index!=ZYDIS_REGISTER_NONE &&
+                        origin.empty() && result.values.empty() && result.imports.empty()) {
+                        auto note=indexed_jump_base(image,paths,regions.initial.first,op.ip,v.mem.base);
+                        if (!note.empty()) notes[op.ip]=std::move(note);
+                    }
                 }
             }
             info.site=op.ip;

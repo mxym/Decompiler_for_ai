@@ -103,6 +103,8 @@ def run(exe, root):
                 assert (f"+0x{addr:x}" in shown) == (addr in expected), (name, page)
             if condition:
                 assert condition in text, (name, page)
+            elif condition is False:
+                assert " ; rax=entry." not in text and " ; rax loaded @" not in text, (name, page)
             if via is False:
                 assert " @+0x" not in text, (name, page)
             elif via:
@@ -132,6 +134,23 @@ def run(exe, root):
     ):
         check("indexed-"+name, program(code+raw("ff e0")), 0x1000+len(code), set(), via=via, partial=True)
     check("indexed-call", program(indexed+raw("ff d0 c3")), 0x1005, set(), call=True, via=False)
+    # An indexed memory jump exposes the address itself. Its base may
+    # survive in an entry register or come from one shared earlier load.
+    for name, prefix, condition in (
+        ("copy", "48 89 c8 48 89 d1", "rax=entry.rcx"),
+        ("join", "48 89 c8 45 85 c0 74 03 48 89 c8", "rax=entry.rcx"),
+        ("saved", "48 89 cb ff d2 48 89 d8", "rax=entry.rcx (ABI)"),
+        ("load", "48 8b 44 d1 18 45 85 c0 74 02 31 d2", "rax loaded @+0x1000"),
+        ("different", "48 89 c8 45 85 c0 74 03 48 89 d0", False),
+        ("two-loads", "48 8b 44 d1 18 45 85 c0 74 05 48 8b 44 d1 18", False),
+        ("partial", "48 89 c8 b4 00", False),
+        ("dword", "89 c8", False),
+        ("volatile", "48 89 c8 ff d2", False),
+        ("loop", "48 89 c8 85 d2 75 fc", False),
+    ):
+        code = raw(prefix)
+        check("array-"+name, program(code+raw("ff 64 d0 18")), 0x1000+len(code), set(),
+              condition=condition, partial=True)
     # Compilers often combine two pointer writes into a single vector
     # store. The selected lane, including its last full-width definition,
     # must agree in the function graph and the independent xref pass.
