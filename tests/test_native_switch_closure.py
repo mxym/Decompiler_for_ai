@@ -614,6 +614,30 @@ def guarded_tables(exe, root):
         emit(data, 0x20, copy + " 49 63 04 80 4c 01 c0 ff e0")
         check(data, valid)
 
+    # The in-range branch reloads a field after skipping the other
+    # path. A different address, partial check or unchecked back edge
+    # must not establish a complete table or an unconditional call.
+    for cmp, branch, read, retry, valid in (
+            ("83 79 f0 02", "76", "8b 41 f0", "c3", True),
+            ("83 79 f0 03", "72", "48 8d 72 08 8b 41 f0", "eb c5", True),
+            ("66 83 79 f0 02", "76", "0f b7 41 f0", "c3", True),
+            ("80 79 f0 02", "76", "0f b6 41 f0", "c3", True),
+            ("83 79 f0 02", "7e", "8b 41 f0", "c3", False),
+            ("83 79 f0 02", "76", "8b 41 f4", "c3", False),
+            ("83 79 f0 02", "76", "8b 42 f0", "c3", False),
+            ("83 79 f0 02", "76", "b1 03 8b 41 f0", "c3", False),
+            ("83 79 f0 02", "76", "89 02 8b 41 f0", "c3", False),
+            ("83 79 f0 02", "76", "e8 53000000 8b 41 f0", "c3", False),
+            ("83 79 f0 02", "76", "45 31 c0 8b 41 f0", "c3", False),
+            ("66 83 79 f0 02", "76", "8b 41 f0", "c3", False),
+            ("83 79 f0 02", "76", "8b 41 f0", "eb de", False)):
+        data = sample("")
+        delta = 0x20-9-len(bytes.fromhex(cmp))
+        emit(data, 0, f"4c 8d 05 f9 0f 00 00 {cmp} {branch} {delta:02x} c3")
+        emit(data, 0x20, read + " 49 63 04 80 4c 01 c0 ff e0")
+        emit(data, 0x40, retry)
+        check(data, valid)
+
     # Direct helper with more than one return. Even a conditional byte
     # write into the table base invalidates the preserved register.
     for leaf, valid in (("c3", True), ("41 b0 01 c3", False), ("45 31 c0 c3", False),

@@ -562,7 +562,7 @@ void group_aliases(SwitchTable &table,std::span<const std::uint32_t> starts) {
 struct BoundQuery {
     std::uint32_t load,jump;
     unsigned index,base;
-    bool probe;
+    bool probe,field;
     int checked;
     std::vector<std::uint32_t> rows;
     std::optional<SwitchBound> result;
@@ -1304,22 +1304,6 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     const auto bound_ip=w[selector_load].ip;
     const bool copied_byte=masked && index.mask==255 && load && w[load-1].m==ZYDIS_MNEMONIC_MOVZX &&
         reg(w[load-1].b,8) && parent(w[load-1].a.reg.value)==mem.mem.index;
-    auto bounds=[&](std::span<const std::uint32_t> targets,bool probe=false,int checked=-1) {
-        if (view==SwitchView::Local) return std::optional<SwitchBound>{};
-        const unsigned subscript=ZydisRegisterGetId(selector_reg);
-        const unsigned origin=fixed && !remap ? fixed_switch_base : ZydisRegisterGetId(selector_base);
-        for (const auto &q:queries) {
-            if (q.load==bound_ip && q.jump==w[jump].ip && q.index==subscript && q.base==origin && q.probe==probe &&
-                q.checked==checked && std::equal(q.rows.begin(),q.rows.end(),targets.begin(),targets.end())) return q.result;
-        }
-        // The shared snapshot contains maxima and bases, not the taken
-        // edge witnessing a bound on a detached byte copy.
-        auto result=switch_bound(image,start,end,bound_ip,w[jump].ip,subscript,origin,targets,known,probe,checked,
-                                 relative32 && same_base && !remap && !copied_byte ? facts : nullptr);
-        if (targets.size()<=256)
-            queries.push_back({bound_ip,w[jump].ip,subscript,origin,probe,checked,{targets.begin(),targets.end()},result});
-        return result;
-    };
     // A taken JB/JBE may enter an isolated table block. Its fall-through
     // can contain a complete epilogue or an unrelated path. Follow the
     // actual incoming edges, including earlier switches, without treating
@@ -1374,6 +1358,35 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         parent(copy->a.reg.value)==mem.mem.index &&
         (reload ? base_write<0 || table_address(w[base_write]) :
          base_write<0 && index.mask==UINT32_MAX && copy->m==ZYDIS_MNEMONIC_MOV && reg(copy->b,32));
+    // A JBE in a predecessor may guard a field that is reloaded only
+    // on the in-range edge. Require a converged bound at the table read,
+    // including paths entering after the comparison or on a case retry.
+    const bool split_field=relative32 && same_base && !remap && guard<0 && w.front().ip>start &&
+        (base_write<0 || local_address(base_write)) && index.definition>=0 && !state_loop && [&] {
+            const auto &read=w[index.definition];
+            return (read.m==ZYDIS_MNEMONIC_MOV || read.m==ZYDIS_MNEMONIC_MOVZX) &&
+                read.a.size>=32 && read.b.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                read.b.mem.index==ZYDIS_REGISTER_NONE && read.address_width==64 &&
+                ZydisRegisterGetClass(read.b.mem.base)==ZYDIS_REGCLASS_GPR64;
+        }();
+    auto bounds=[&](std::span<const std::uint32_t> targets,bool probe=false,int checked=-1) {
+        if (view==SwitchView::Local) return std::optional<SwitchBound>{};
+        const unsigned subscript=ZydisRegisterGetId(selector_reg);
+        const unsigned origin=fixed && !remap ? fixed_switch_base : ZydisRegisterGetId(selector_base);
+        for (const auto &q:queries) {
+            if (q.load==bound_ip && q.jump==w[jump].ip && q.index==subscript && q.base==origin &&
+                q.probe==probe && q.field==split_field && q.checked==checked &&
+                std::equal(q.rows.begin(),q.rows.end(),targets.begin(),targets.end())) return q.result;
+        }
+        // The shared snapshot contains maxima and bases, not the taken
+        // edge witnessing a bound on a detached byte copy.
+        auto result=switch_bound(image,start,end,bound_ip,w[jump].ip,subscript,origin,targets,known,probe,checked,
+                                 relative32 && same_base && !remap && !copied_byte ? facts : nullptr,split_field);
+        if (targets.size()<=256)
+            queries.push_back({bound_ip,w[jump].ip,subscript,origin,probe,split_field,checked,
+                               {targets.begin(),targets.end()},result});
+        return result;
+    };
     // Two independent comparisons may check the original value before
     // converting it to a zero-based subscript. The last CMP by itself
     // cannot justify subtracting a positive bias without underflow.
@@ -1405,9 +1418,12 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         computed=bounds({},needs_bound_proof);
     if (split_byte && computed && (!computed->maximum || computed->maximum>=255 ||
         computed->taken_entry!=w[load-1].ip)) computed.reset();
-    if (!computed && incoming) {
+    if (!computed && (incoming || split_field)) {
         computed=bounds({});
-        if (!computed || computed->partial || !computed->dense) return {};
+        if (!computed || computed->partial || !computed->dense || computed->maximum>=index.mask) {
+            if (!masked) return {};
+            computed.reset();
+        }
     }
     // Keep a single known value and full-byte dispatch on their existing
     // transfer paths. A byte alone does not prove a narrower switch.
@@ -1427,7 +1443,8 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (state_loop && !masked && (!computed || computed->maximum>255)) return {};
     bool same_selector=false,separate=false;
     if (computed) {
-        if (detached || incoming || ((reload || normalized || split_guard) && base_write>=0)) first=std::min(first,w[base_write].ip);
+        if (base_write>=0 && (detached || incoming || split_field || reload || normalized || split_guard))
+            first=std::min(first,w[base_write].ip);
         if (remap && computed->base+w[selector_load].b.mem.disp.value!=*remap) return {};
         count=computed->maximum+1;
         selector=ZydisRegisterGetString(selector_reg);
@@ -1843,7 +1860,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
             break;
         }
         if (!closed || closed->base!=computed->base) return {};
-        if (incoming && (closed->partial || !closed->dense)) return {};
+        if ((incoming || split_field) && (closed->partial || !closed->dense)) return {};
         if (closed->partial && (split_guard || masked_loop || (remap && !shared_origin) || (!same_base && !fixed))) return {};
         if (proposed && *proposed && closed->maximum!=computed->maximum) return {};
         if (closed->maximum<count) {

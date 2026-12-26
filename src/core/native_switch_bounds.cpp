@@ -229,8 +229,58 @@ struct SavedCondition {
     }
 };
 
+// A taken range check can branch to a separate block that reloads
+// the same field. Hold one memory operand only until that read. No
+// store, call, address change or second branch may intervene.
+struct MemoryGuard {
+    std::int32_t displacement=0;
+    std::uint16_t maximum=0;
+    std::uint8_t width=0;
+    bool checked=false;
+    ZydisRegister base=ZYDIS_REGISTER_NONE,segment=ZYDIS_REGISTER_NONE;
+    bool operator==(const MemoryGuard &) const = default;
+
+    static bool field(const ZydisDecodedOperand &op,unsigned address_width) {
+        return address_width==64 && op.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            op.mem.type==ZYDIS_MEMOP_TYPE_MEM && op.mem.index==ZYDIS_REGISTER_NONE &&
+            (op.mem.segment==ZYDIS_REGISTER_DS || op.mem.segment==ZYDIS_REGISTER_SS) &&
+            ZydisRegisterGetClass(op.mem.base)==ZYDIS_REGCLASS_GPR64;
+    }
+    void compare(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
+        *this={};
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_CMP || ins.operand_count_visible!=2 ||
+            !field(v[0],ins.address_width) || v[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return;
+        const auto limit=v[1].imm.value.u&mask(v[0].size);
+        if (limit>UINT16_MAX) return;
+        *this={static_cast<std::int32_t>(v[0].mem.disp.value),static_cast<std::uint16_t>(limit),
+               static_cast<std::uint8_t>(v[0].size),false,v[0].mem.base,v[0].mem.segment};
+    }
+    void refine(ZydisMnemonic branch,bool taken) {
+        if (!width) return;
+        const bool inclusive=branch==(taken ? ZYDIS_MNEMONIC_JBE : ZYDIS_MNEMONIC_JNBE);
+        const bool exclusive=branch==(taken ? ZYDIS_MNEMONIC_JB : ZYDIS_MNEMONIC_JNB);
+        if (checked || (!inclusive && !(exclusive && maximum))) { *this={}; return; }
+        checked=true;
+        maximum-=exclusive;
+    }
+    void apply(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,Value &value) {
+        if (!width || ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.mnemonic==ZYDIS_MNEMONIC_NOP) return;
+        if (ins.operand_count_visible==2 && number(v[0])>=0) {
+            const auto m=ins.mnemonic;
+            if (checked && (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX) &&
+                v[0].size>=32 && field(v[1],ins.address_width) && v[1].size==width &&
+                v[1].mem.base==base && v[1].mem.segment==segment && v[1].mem.disp.value==displacement)
+                value.constrain(maximum,64);
+            else if ((m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_LEA) && number(v[0])!=number(base))
+                return;
+        }
+        *this={};
+    }
+};
+
 struct ExtendedState : State {
     SavedCondition condition;
+    MemoryGuard memory;
     static constexpr auto unknown=INT32_MIN;
     std::array<std::uint32_t,16> lower{};
     std::array<Values,16> values{};
@@ -306,6 +356,7 @@ struct ExtendedState : State {
     bool merge(const ExtendedState &other,unsigned back_edges,unsigned rows,const WidenLimits &limits) {
         bool changed=false;
         if (condition.byte>=0 && condition!=other.condition) { condition={}; changed=true; }
+        if (memory.width && memory!=other.memory) { memory={}; changed=true; }
         if ((outcomes|other.outcomes)!=outcomes) { outcomes|=other.outcomes; changed=true; }
         if ((selector&other.selector)!=selector) { selector&=other.selector; changed=true; }
         for (unsigned i=0;i<regs.size();++i) {
@@ -712,6 +763,7 @@ Values translated(const ExtendedState &s,const ZydisDecodedInstruction &ins,
 }
 
 void compare_inputs(ExtendedState &s,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
+    s.memory.compare(ins,v);
     const bool test=ins.mnemonic==ZYDIS_MNEMONIC_TEST;
     s.outcomes=test ? 3 : 7;
     s.compare={};
@@ -762,6 +814,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
     if constexpr (extended) stack_effect(s,image,ip,ins,v,calls);
     if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
         s.compare={};
+        if constexpr (extended) s.memory={};
         const bool all=image.go_code(ip);
         for (unsigned i=0;i<s.regs.size();++i) {
             if (!all && nonvolatile_gpr(ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,i),image.sysv_abi())) continue;
@@ -782,7 +835,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
         value.maximum=(value.maximum&~UINT64_C(255))+1;
         value.low_maximum=(value.low_maximum&~255u)+1;
         value.rva=unknown_rva;
-        if constexpr (extended) s.forget(reg);
+        if constexpr (extended) { s.memory={}; s.forget(reg); }
         if (s.compare.reg==reg) s.compare={};
         return;
     }
@@ -794,6 +847,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
     Values values;
     int copy=-1;
     if constexpr (extended) {
+        s.memory.apply(ins,v,value);
         if (ins.mnemonic==ZYDIS_MNEMONIC_DEC || ins.mnemonic==ZYDIS_MNEMONIC_INC) {
             result=number(v[0]);
             if (v[0].size==32) value.constrain(UINT32_MAX,64);
@@ -927,6 +981,7 @@ bool constrain_comparison(ExtendedState &s,Compare &cmp,unsigned outcomes) {
 }
 
 bool refine(ExtendedState &s,ZydisMnemonic branch,bool taken) {
+    s.memory.refine(branch,taken);
     auto &cmp=s.compare;
     // A signed lower guard against a nonnegative constant excludes the
     // entire negative half. An upper guard alone cannot do that.
@@ -1368,7 +1423,7 @@ struct SwitchFacts::Workspace {
 
 namespace {
 using Tables = std::map<std::uint32_t,SwitchTable>;
-enum class Goal { Base, CarriedBase, Probe, Bound, Closure, SpillTrial };
+enum class Goal { Base, CarriedBase, Probe, Bound, Field, Closure, SpillTrial };
 struct Query {
     Goal goal;
     std::uint32_t load,jump;
@@ -1481,6 +1536,16 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             ((base==fixed_switch_base || taken.compare.width==8) && copied_bound(image,ip,load,index,before,taken)))
             taken_entry=std::max(taken_entry,ip);
     };
+    // Repeated field checks in a dispatch loop can have long shared
+    // suffixes. Visit their predecessors in address order so forward
+    // branches merge before replay. Keep breadth-first iteration for
+    // state machines, whose arms can expose one new state at a time.
+    const bool by_address=goal==Goal::Field;
+    auto later=[&](auto x,auto y) { return points[x].ip>points[y].ip; };
+    auto schedule=[&](unsigned id) {
+        work.push_back(id);
+        if (by_address) std::push_heap(work.begin(),work.end(),later);
+    };
     WidenLimits limits{};
     auto enqueue=[&](std::uint32_t ip,const S &state,bool backward=false) {
         const auto at=offset(ip);
@@ -1490,7 +1555,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             if (rejoined || points.size()>=65536) { partial=true; return; }
             id=static_cast<int>(points.size());
             points.emplace_back(state,ip,true);
-            work.push_back(id);
+            schedule(id);
         } else {
             auto &p=points[id];
             const unsigned rows=ordered ? static_cast<unsigned>(targets.size()) : 0;
@@ -1498,7 +1563,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             p.revisits+=backward;
             if (!p.queued) {
                 p.queued=true;
-                work.push_back(id);
+                schedule(id);
             }
         }
     };
@@ -1549,9 +1614,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         else if (restored && tails.size()<32) tails.push_back(static_cast<std::uint32_t>(target));
     };
     unsigned fuel=std::clamp(2u*(end-start),16384u,192u*1024);
-    // Visit converging branches together. Depth first traversal can spend
-    // the whole budget on a growing counter before reaching its other input.
-    for (std::size_t cursor=0;;++cursor) {
+    for (std::size_t cursor=0;;) {
         if (cursor==work.size()) {
             if (rejoined || joins.empty()) break;
             // Cold returns and breakpoint continuations may only rejoin a
@@ -1568,7 +1631,9 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         }
         if (!fuel--) return {};
         if (closing && partial) { retry=conditional; return {}; }
-        auto &point=points[work[cursor]];
+        if (by_address) std::pop_heap(work.begin(),work.end(),later);
+        auto &point=points[by_address ? work.back() : work[cursor++]];
+        if (by_address) work.pop_back();
         const auto ip=point.ip;
         const auto at=offset(ip);
         point.queued=false;
@@ -2026,7 +2091,11 @@ bool possible_spill_loop(const Image &image,std::uint32_t start,std::uint32_t en
 
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
-    const Tables *known,bool probe,int checked,SwitchFacts *facts) {
+    const Tables *known,bool probe,int checked,SwitchFacts *facts,bool field) {
+    if (field) {
+        bool retry=false;
+        return walk_once<ExtendedState>(image,start,end,known,{Goal::Field,load,jump,index,base,targets},retry);
+    }
     if (checked>=0) {
         if (!probe || checked>=16 || base>=16 || !targets.empty() || end-start>16*1024) return {};
         // Use only direct predecessors here, independent of other proposed
