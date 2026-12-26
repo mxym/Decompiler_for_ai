@@ -2913,6 +2913,19 @@ def check_local_layout(exe, path):
         row = inspect(body, setup, callee=frame)
         assert "sub_1000(" not in row, row
 
+    # Save an argument across a call that clobbers it and restore it
+    # before a second call. A surviving register, a conditional copy or
+    # an intervening overwrite must not supply a restored position.
+    def restored(save, reload, caller=pair):
+        body = "56 4883ec20 8b01 " + save + " ff1500010000 " + reload
+        return inspect(body + " ff1510010000 4883c420 5e c3", caller, callee="01050200 05320160")
+
+    for save, reload in (("89d6", "89f2"), ("4889d6", "4889f2"), ("4889d6", "89f2")):
+        assert restored(save, reload) == "sub_1000(rbx,edx=4)"
+    for reload in ("89f2 31d2", "89f2 b200", "89f2 85c0 0f45d0", "4889f2", "90"):
+        assert "sub_1000(" not in restored("89d6", reload), reload
+    assert "sub_1000(" not in restored("4889d6", "4889f2", "ff5010 4889d9")
+
     # An extra byte in the next slot, a live address used locally, or
     # an assignment before the last few moves defeats a short prefix.
     for case in ((writer, ""), (writer, bank), (gap, "4889d9 41b803000000"),

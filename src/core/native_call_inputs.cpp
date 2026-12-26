@@ -1328,7 +1328,7 @@ struct Probe {
     std::array<std::uint8_t,4> passed_homes{};
     // A same-position restore can support a fresh caller setup, but
     // an earlier conditional write leaves the saved origin uncertain.
-    unsigned restored_inputs=0,conditional_inputs=0;
+    unsigned restored_inputs=0,restored_wide=0,conditional_inputs=0;
     unsigned entry_deref=0,passed_deref=0;
     unsigned displaced=0;
     bool needs_cleanups=false,cleanup_unwinds=false;
@@ -3750,7 +3750,10 @@ struct Probe {
                         v.origin==reg+1 && v.bytes==255) passed_deref|=1u<<reg;
                     if (!v.origin || !(initial_args&(1u<<(v.origin-1)))) continue;
                     if (v.origin==reg+1) {
-                        if (!tail && !passes_home) restored_inputs|=reloaded&~excluded&(1u<<reg);
+                        if (!tail && !passes_home && (reloaded&~excluded&(1u<<reg))) {
+                            restored_inputs|=1u<<reg;
+                            if (v.bytes==255) restored_wide|=1u<<reg;
+                        }
                         continue;
                     }
                     if (v.bytes==255) forwarded64|=1u<<(v.origin-1);
@@ -4724,7 +4727,10 @@ struct Probe {
             // A copy moved to another ABI position, or a pointer to
             // the actual entry copy, is a positive physical witness.
             if (!bits && !(conditional_inputs&reg)) {
-                bits=(forwarded64&reg) ? 64u : (forwarded32&reg) ? 32u : 0u;
+                // A copy back to the original slot is evidence only
+                // after the incoming value there was actually lost.
+                bits=((forwarded64|restored_wide)&reg) ? 64u :
+                     ((forwarded32|restored_inputs)&reg) ? 32u : 0u;
                 bits=std::max(bits,unsigned(passed_homes[i]));
                 if (bits) trial.relayed|=1u<<i;
             }
@@ -5108,7 +5114,7 @@ struct Probe {
             result.count && result.unresolved && !leaf_only) {
             unsigned suffix=0;
             for (unsigned i=result.count;i<slots.size();++i) suffix|=1u<<slots[i];
-            result.caller_trial=!(displaced&suffix);
+            result.caller_trial=!((displaced|restored_inputs)&suffix);
         }
         if (!depth && unix_abi && !layout && !shared_lifetime && !result.resolved &&
             !result.required && normal_exit && !storage_risk && !input_conflict)
