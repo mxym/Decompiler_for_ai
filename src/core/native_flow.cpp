@@ -3047,10 +3047,34 @@ CallCases FlowSession::call_cases(FlowRange range,std::uint32_t at,std::optional
     return cases;
 }
 
+// Follow an explicit [*] or [index] request through the same entry proof
+// as a focused query. Keep the resulting preview in the auxiliary listing.
+// It must neither identify primary edges nor depend on a previous request.
+FlowListing &FlowSession::case_listing(FlowRange range,std::uint32_t at,std::string *via) {
+    auto &primary=state->function_for(range).code;
+    if (!range.end || primary.conditional_tables.empty() || reached(primary,at)) return primary;
+    auto proof=conditional_local(range,at,std::nullopt,{},0,0,false);
+    if (!proof || !state->table_view || !state->handlers || state->handlers->range!=range) return primary;
+    auto &listing=state->handlers->code;
+    const auto &ops=listing.ops;
+    const auto site=std::lower_bound(ops.begin(),ops.end(),at,[](const Op &op,auto ip){return op.ip<ip;});
+    if (site==ops.end() || site->ip!=at || site->flow!=Flow::IndirectJump) return primary;
+    if (!listing.conditional_tables.contains(at)) {
+        const FunctionRegions::Span span{range.start,*range.end};
+        auto tables=relative_arm_tables(state->image,span,ops,state->handlers->graph->entries,std::span(&at,1));
+        if (tables.empty()) return primary;
+        auto &table=tables.front();
+        listing.conditional_tables.emplace(at,ConditionalTable{table.base,std::move(table.preview),span,false,{}});
+    }
+    if (via) *via=std::move(proof->scope);
+    return listing;
+}
+
 // Enumerate raw indices on request. Keep the ordinary view compact and
 // never turn a conditional table prefix into verified successors.
 std::optional<NativeAnswer> FlowSession::table_cases(FlowRange range,std::uint32_t at,unsigned limit,unsigned skip) {
-    const auto &code=state->function_for(range).code;
+    std::string via;
+    const auto &code=case_listing(range,at,&via);
     const auto *table=switch_by_address(code.switches,at);
     const auto conditional=code.conditional_tables.find(at);
     const auto *slots=conditional==code.conditional_tables.end() ? nullptr : &conditional->second;
@@ -3063,7 +3087,7 @@ std::optional<NativeAnswer> FlowSession::table_cases(FlowRange range,std::uint32
             table->possible() ? "possible switch, other paths unresolved" : "switch";
     } else if (slots && slots->preview.count) {
         count=slots->preview.count;
-        out.scope="conditional table, selector range unproven";
+        out.scope=via.empty() ? "conditional table, selector range unproven" : "conditional table";
         if (count==xref::relative_preview) out.scope+="; preview";
         if (slots->conditional_base) out.scope+="; assumes table base +0x"+hex_rva(slots->base);
     } else if (bytes!=code.byte_tables.end()) {
@@ -3074,6 +3098,7 @@ std::optional<NativeAnswer> FlowSession::table_cases(FlowRange range,std::uint32
         out.scope=code.partial.empty() ? "known indices" : "known indices, other paths unresolved";
     } else return {};
     out.scope+="; "+std::to_string(count)+" slots";
+    if (!via.empty()) out.scope+="; via "+via;
     const auto first=std::min<std::size_t>(count,skip);
     const auto end=first+std::min<std::size_t>(limit,count-first);
     out.limited=end<count;
@@ -3100,7 +3125,7 @@ std::optional<NativeAnswer> FlowSession::table_cases(FlowRange range,std::uint32
 }
 
 std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,std::uint32_t at,std::uint32_t index) {
-    auto &code=state->function_for(range).code;
+    auto &code=case_listing(range,at);
     const auto *table=switch_by_address(code.switches,at);
     if (!table) {
         const auto conditional=code.conditional_tables.find(at);
@@ -3471,8 +3496,54 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
 static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowRange range,
                                    std::uint32_t target,unsigned limit,unsigned skip,bool compact);
 
+struct ExternalRoots {
+    std::uint32_t sole;
+    bool from_jump;
+};
+
+static std::optional<ExternalRoots> external_roots(const Graph &graph,FlowRange range,std::uint32_t target,
+        std::span<const std::uint32_t> direct_entries,std::vector<std::uint32_t> *slot_roots) {
+    const auto dest=graph.block_at(target);
+    if (dest==missing) return {};
+    // Preserve the protected range/filter for a unique root. The first
+    // encountered pad may itself have another incoming handler path.
+    std::vector<unsigned> pending{dest};
+    std::vector<bool> seen(graph.blocks.size());
+    seen[dest]=true;
+    unsigned count=0;
+    std::uint32_t sole_entry=0;
+    bool from_jump=false;
+    for (std::size_t i=0;i<pending.size();++i) {
+        const auto block=pending[i];
+        const auto ip=graph.code.ops[graph.blocks[block].first].ip;
+        if (ip==range.start) return {};
+        if (slot_roots) {
+            // An unrelated slot can terminate at a trap. No selected
+            // path may depend on resuming execution past an interrupt.
+            for (auto n=graph.blocks[block].first;n<=graph.blocks[block].last;++n) {
+                const auto &op=graph.code.ops[n];
+                if (block==dest && op.ip==target) break;
+                if (op.interrupt) return {};
+            }
+        }
+        if (graph.external(block)) {
+            ++count;
+            sole_entry=ip;
+            if (slot_roots) slot_roots->push_back(ip);
+            if (std::ranges::binary_search(direct_entries,ip)) from_jump=true;
+        }
+        for (auto pred:graph.predecessors(block)) {
+            if (seen[pred]) continue;
+            seen[pred]=true;
+            pending.push_back(pred);
+        }
+    }
+    if (!count) return {};
+    return ExternalRoots{count==1 ? sole_entry : 0,from_jump};
+}
+
 std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::span<const std::uint32_t> entries,
-                      std::uint32_t target,NativeMode mode,std::string_view reg,unsigned limit,unsigned skip,
+                      std::uint32_t target,std::optional<NativeMode> mode,std::string_view reg,unsigned limit,unsigned skip,
                       std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries,bool compact,
                       std::vector<std::uint32_t> *slot_roots) {
     if (!range.end || entries.empty() || entries.size()>4096 || !std::is_sorted(entries.begin(),entries.end()) ||
@@ -3529,46 +3600,14 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
     auto &graph=*saved->graph;
     const bool conditional=graph.code.partial=="table bounds proven on known paths only";
     if (conditional && mode==NativeMode::Explain) return {};
-    const auto dest=graph.block_at(target);
-    if (dest==missing) return {};
-    // Preserve the protected range/filter for a unique root. The first
-    // encountered pad may itself have another incoming handler path.
-    std::vector<unsigned> pending{dest};
-    std::vector<bool> seen(graph.blocks.size());
-    seen[dest]=true;
-    unsigned count=0;
-    bool from_jump=false;
-    for (std::size_t i=0;i<pending.size();++i) {
-        const auto block=pending[i];
-        const auto ip=graph.code.ops[graph.blocks[block].first].ip;
-        if (ip==range.start) return {};
-        if (slot_roots) {
-            // An unrelated slot can terminate at a trap. No selected
-            // path may depend on resuming execution past an interrupt.
-            for (auto n=graph.blocks[block].first;n<=graph.blocks[block].last;++n) {
-                const auto &op=graph.code.ops[n];
-                if (block==dest && op.ip==target) break;
-                if (op.interrupt) return {};
-            }
-        }
-        if (graph.external(block)) {
-            ++count;
-            sole_entry=ip;
-            if (slot_roots) slot_roots->push_back(ip);
-            if (std::ranges::binary_search(direct_entries,ip)) from_jump=true;
-        }
-        for (auto pred:graph.predecessors(block)) {
-            if (seen[pred]) continue;
-            seen[pred]=true;
-            pending.push_back(pred);
-        }
-    }
-    if (!count) return {};
-    if (count!=1 || graph.code.partial=="unresolved indirect jump" || conditional) sole_entry=0;
+    const auto roots=external_roots(graph,range,target,direct_entries,slot_roots);
+    if (!roots) return {};
+    if (!mode) return NativeAnswer{};
+    sole_entry=graph.code.partial=="unresolved indirect jump" || conditional ? 0 : roots->sole;
     if (mode==NativeMode::Explain) {
         // Only an actual incoming branch can extend normal CALL coverage.
         // A landing pad alone requires the separate protected-call proof.
-        if (!from_jump && !slot_roots) return {};
+        if (!roots->from_jump && !slot_roots) return {};
         // With several independent roots there may be no unique setup
         // or next body row. Keep only the jointly verified direct CALL.
         const auto &ops=graph.code.ops;
@@ -3582,14 +3621,38 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
         return out;
     }
     if (mode==NativeMode::Guards) return guard_evidence(image,graph,state->mode,range,target,limit,skip,compact);
-    return local_evidence(image,graph,range,target,mode,reg,limit,false);
+    return local_evidence(image,graph,range,target,*mode,reg,limit,false);
+}
+
+// A repeated register is a constraint only when neither straight-line
+// segment can replace it. A different register or a branch leaves the
+// relation unknown. The resulting route always remains conditional.
+static bool unchanged_index(const Image &image,std::span<const Op> ops,std::uint32_t start,
+                            std::uint32_t end,int reg) {
+    if (!start || start>end || end-start>192 || reg<0 || reg>=16) return false;
+    const auto root=ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,static_cast<ZyanU8>(reg));
+    auto it=std::lower_bound(ops.begin(),ops.end(),start,[](const Op &op,auto ip){return op.ip<ip;});
+    while (start<end) {
+        if (it==ops.end() || it->ip!=start || it->flow!=Flow::Next || it->interrupt) return false;
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+        if (!intel_decoder().read_data(image.at(start,true),ins,args) || ins.length!=it->length) return false;
+        for (unsigned i=0;i<ins.operand_count;++i) {
+            const auto &op=args[i];
+            if (op.type==ZYDIS_OPERAND_TYPE_REGISTER && (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,op.reg.value)==root) return false;
+        }
+        start+=it->length;
+        ++it;
+    }
+    return start==end;
 }
 
 // A requested instruction may live in a table arm that the primary
 // graph deliberately excludes. Check the already advertised physical
 // slots in a separate multi-entry graph. These roots never become
 // unqualified edges, verified owners, or parents of a later xref.
-std::optional<NativeAnswer> FlowSession::conditional_local(FlowRange range,std::uint32_t target,NativeMode mode,
+std::optional<NativeAnswer> FlowSession::conditional_local(FlowRange range,std::uint32_t target,std::optional<NativeMode> mode,
                         std::string_view reg,unsigned limit,unsigned skip,bool compact) {
     if (!range.end || target<=range.start || target>=*range.end) return {};
     const auto &image=state->image;
@@ -3599,7 +3662,11 @@ std::optional<NativeAnswer> FlowSession::conditional_local(FlowRange range,std::
         const auto bytes=image.at(target,true);
         if (bytes.size()<5 || bytes[0]!=0xe8) return {};
     }
-    struct ArmSlot {std::uint32_t ip,jump,index;};
+    struct ArmSlot {
+        std::uint32_t ip,jump,index,load;
+        int selector;
+        unsigned via=missing;
+    };
     std::vector<ArmSlot> choices;
     std::vector<std::uint32_t> entries;
     xref::FilePointers pointers(image);
@@ -3613,11 +3680,14 @@ std::optional<NativeAnswer> FlowSession::conditional_local(FlowRange range,std::
     for (const auto &[jump,table]:code.switches)
         if (table.pointer_base) bases.push_back(table.pointer_base);
     std::sort(bases.begin(),bases.end());
+    auto preview_count=[&](std::uint32_t base,const DispatchPreview &preview) {
+        const auto next=std::upper_bound(bases.begin(),bases.end(),base);
+        return next==bases.end() ? preview.count : std::min<unsigned>(preview.count,(*next-base)/4);
+    };
     unsigned left=xref::relative_preview;
     for (const auto &[jump,table]:code.conditional_tables) {
         if (!table.base || table.conditional_base || table.function.first!=range.start || table.function.second!=*range.end) continue;
-        const auto next=std::upper_bound(bases.begin(),bases.end(),table.base);
-        const auto count=next==bases.end() ? table.preview.count : std::min<unsigned>(table.preview.count,(*next-table.base)/4);
+        const auto count=preview_count(table.base,table.preview);
         if (count>left) return {};
         left-=count;
         for (std::uint32_t i=0;i<count;++i) {
@@ -3625,7 +3695,7 @@ std::optional<NativeAnswer> FlowSession::conditional_local(FlowRange range,std::
             const auto ip=xref::conditional_target(image,pointers,table.function,table.base,code.ops,i);
             if (!ip || *ip<=range.start || *ip>=*range.end || reached(code,*ip)) continue;
             entries.push_back(*ip);
-            choices.push_back({*ip,jump,i});
+            choices.push_back({*ip,jump,i,table.preview.index_load,table.preview.selector});
         }
     }
     if (entries.empty()) return {};
@@ -3634,18 +3704,108 @@ std::optional<NativeAnswer> FlowSession::conditional_local(FlowRange range,std::
     std::vector<std::uint32_t> roots;
     std::uint32_t sole=0;
     auto out=secondary_local(range,entries,target,mode,reg,limit,skip,sole,{},compact,&roots);
+    // Only failed point queries can spend more work on another table.
+    // Each new slot carries a witness from the previous layer. Never add
+    // these conditional edges to the primary graph or xref index.
+    unsigned first=0,work=32768,probes=32,levels=0;
+    while (!out && left && probes && levels++<4 && state->table_view && state->handlers &&
+           state->handlers->range==range && state->handlers->graph->entries==entries) {
+        const auto &graph=*state->handlers->graph;
+        const auto &ops=graph.code.ops;
+        if (ops.size()>work || graph.block_at(target)!=missing) return {};
+        work-=static_cast<unsigned>(ops.size());
+        std::vector<std::uint32_t> sites;
+        std::vector<std::vector<unsigned>> sources;
+        for (const auto &op:ops) {
+            if (op.flow!=Flow::IndirectJump || reached(code,op.ip) ||
+                std::ranges::any_of(choices,[&](const auto &s){return s.jump==op.ip;})) continue;
+            if (!probes) return {};
+            --probes;
+            std::vector<std::uint32_t> via;
+            if (!external_roots(graph,range,op.ip,{},&via)) continue;
+            std::sort(via.begin(),via.end());
+            std::vector<unsigned> incoming;
+            for (unsigned i=first;i<choices.size();++i) {
+                const auto at=choices[i].ip;
+                if (at!=op.ip && std::binary_search(via.begin(),via.end(),at)) incoming.push_back(i);
+            }
+            if (incoming.empty()) continue;
+            sites.push_back(op.ip);
+            sources.push_back(std::move(incoming));
+        }
+        if (sites.empty()) return {};
+        auto tables=relative_arm_tables(image,{range.start,*range.end},ops,entries,sites);
+        if (tables.empty()) return {};
+        for (const auto &table:tables) bases.push_back(table.base);
+        std::sort(bases.begin(),bases.end());
+        first=static_cast<unsigned>(choices.size());
+        for (const auto &table:tables) {
+            const auto count=preview_count(table.base,table.preview);
+            if (count>left) return {};
+            left-=count;
+            const auto site=std::lower_bound(sites.begin(),sites.end(),table.jump);
+            if (site==sites.end() || *site!=table.jump) return {};
+            // Prefer the same physical index when possible. If the same
+            // selector survives both straight-line segments, require it.
+            std::array<unsigned,xref::relative_preview> same;
+            same.fill(missing);
+            unsigned other=missing;
+            for (auto id:sources[site-sites.begin()]) {
+                const auto &parent=choices[id];
+                same[parent.index]=id;
+                if (other==missing && (parent.selector!=table.preview.selector ||
+                    !unchanged_index(image,ops,parent.load,parent.jump,parent.selector) ||
+                    !unchanged_index(image,ops,parent.ip,table.preview.index_load,parent.selector)))
+                    other=id;
+            }
+            for (std::uint32_t i=0;i<count;++i) {
+                const auto via=same[i]==missing ? other : same[i];
+                if (via==missing || !table.preview.candidate(i)) continue;
+                const auto ip=xref::conditional_target(image,pointers,{range.start,*range.end},table.base,ops,i);
+                if (!ip || *ip<=range.start || *ip>=*range.end || reached(code,*ip) || reached(graph.code,*ip)) continue;
+                entries.push_back(*ip);
+                choices.push_back({*ip,table.jump,i,table.preview.index_load,table.preview.selector,via});
+            }
+        }
+        if (first==choices.size()) return {};
+        // Decode all roots together to catch overlaps between levels.
+        std::sort(entries.begin(),entries.end());
+        entries.erase(std::unique(entries.begin(),entries.end()),entries.end());
+        roots.clear();
+        out=secondary_local(range,entries,target,mode,reg,limit,skip,sole,{},compact,&roots);
+    }
     if (!out || !out->error.empty() || roots.empty()) return {};
     // A physical word can evaluate to the requested byte without any
     // instruction leading there. Such a slot alone cannot certify its
     // own starting boundary. It remains available via explicit [index].
     if (roots.size()==1 && roots.front()==target) return {};
     if (mode==NativeMode::Explain && roots.size()==1 && roots[0]<target) {
-        auto page=explain_function(image,roots[0],range.end,mode,limit,skip,nullptr,true,nullptr,
+        auto page=explain_function(image,roots[0],range.end,*mode,limit,skip,nullptr,true,nullptr,
                                    {false,compact,target,{},true});
         if (page.error.empty()) out=std::move(page);
     }
     std::sort(roots.begin(),roots.end());
     if (!out->scope.empty()) out->scope+="; ";
+    if (first) {
+        // One physically connected route suffices to locate the instruction.
+        // The report must not imply the selectors are independent or that
+        // this is the only route. Follow strictly earlier parent indices.
+        auto found=std::find_if(choices.begin()+first,choices.end(),[&](const ArmSlot &s) {
+            return s.ip!=target && std::binary_search(roots.begin(),roots.end(),s.ip);
+        });
+        if (found==choices.end()) return {};
+        std::vector<unsigned> chain;
+        for (auto id=static_cast<unsigned>(found-choices.begin());id!=missing;id=choices[id].via)
+            chain.push_back(id);
+        out->scope+="conditional slot path ";
+        for (auto it=chain.rbegin();it!=chain.rend();++it) {
+            if (it!=chain.rbegin()) out->scope+=" -> ";
+            const auto &s=choices[*it];
+            out->scope+="+0x"+hex_rva(s.jump)+"["+std::to_string(s.index)+"]";
+        }
+        out->scope+="; selector ranges unproven";
+        return out;
+    }
     out->scope+="conditional slot ";
     std::erase_if(choices,[&](const auto &slot) {
         return !std::binary_search(roots.begin(),roots.end(),slot.ip);

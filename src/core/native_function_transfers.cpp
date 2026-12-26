@@ -443,6 +443,45 @@ void append_conditional_jump(std::string &scope,std::uint32_t site) {
     if (site) scope+="; conditional slots +0x"+hex_rva(site)+"[*]";
 }
 
+// A speculative arm is a separate entry. A nested transfer may use a
+// table built inside that arm, but must not inherit a base through the
+// unresolved dispatch that led here. Do not install any control-flow edges.
+std::vector<RelativeArmTable> relative_arm_tables(const Image &image,FunctionRegions::Span function,
+        std::span<const FlowInstruction> ops,std::span<const std::uint32_t> entries,
+        std::span<const std::uint32_t> sites) {
+    if (ops.empty() || sites.empty()) return {};
+    LocalPredecessors index(function.first,ops,{},{},entries);
+    auto paths=index.paths(image,ops);
+    xref::TransferDecode decoded;
+    paths.decoded=&decoded;
+    xref::FilePointers slots(image);
+    std::vector<RelativeArmTable> found;
+    for (auto ip:sites) {
+        decoded.next_site();
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(image.at(ip,true),ins,args) || ins.operand_count_visible!=1 ||
+            ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || args[0].size!=64) continue;
+        const auto &v=args[0];
+        xref::PointerSource source;
+        if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(v.reg.value)==ZYDIS_REGCLASS_GPR64)
+            source.reg=ZydisRegisterGetId(v.reg.value);
+        else if (frame_slot(v,ins.address_width))
+            source={ZydisRegisterGetId(v.mem.base),true,false,v.mem.disp.value};
+        else continue;
+        xref::DispatchInput info;
+        std::string origin;
+        paths.resolve(image,slots,ip,source,&origin,function.first,&info);
+        if (!info.relative || info.conditional_base || info.spill || info.index<0 || origin.empty() ||
+            origin.ends_with(" (ABI)")) continue;
+        info.site=ip;
+        DispatchPreview preview;
+        xref::dispatch_evidence(image,slots,function,info,ops,&preview,paths);
+        if (preview.count) found.push_back({ip,info.relative,std::move(preview)});
+    }
+    return found;
+}
+
 TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
                              TransferNotes &notes,std::vector<std::uint32_t> &destinations,ByteTables *bytes,

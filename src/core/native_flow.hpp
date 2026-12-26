@@ -81,6 +81,8 @@ struct CallCases {
 struct DispatchPreview {
     std::uint32_t count=0;
     int remapped=-1,replacement=-1;
+    std::uint32_t index_load=0;
+    int selector=-1;
     // Necessary bits for automatic discovery, independent of the
     // explicitly requested physical expression at any raw index.
     std::uint32_t test_mask=0,test_value=0,test_bias=0;
@@ -123,13 +125,14 @@ public:
     // The supplied handlers or external branch targets are independent
     // entries in one runtime range. They inherit no normal-entry state.
     std::optional<NativeAnswer> secondary_local(FlowRange range,std::span<const std::uint32_t> entries,
-                       std::uint32_t target,NativeMode mode,std::string_view reg,unsigned limit,unsigned skip,
+                       std::uint32_t target,std::optional<NativeMode> mode,std::string_view reg,unsigned limit,unsigned skip,
                        std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries,bool compact=false,
                        std::vector<std::uint32_t> *slot_roots=nullptr);
-    std::optional<NativeAnswer> conditional_local(FlowRange range,std::uint32_t target,NativeMode mode,
+    std::optional<NativeAnswer> conditional_local(FlowRange range,std::uint32_t target,std::optional<NativeMode> mode,
                        std::string_view reg,unsigned limit,unsigned skip,bool compact);
 
 private:
+    FlowListing &case_listing(FlowRange range,std::uint32_t at,std::string *via=nullptr);
     struct State;
     std::unique_ptr<State> state;
 };

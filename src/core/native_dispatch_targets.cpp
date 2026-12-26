@@ -2380,7 +2380,11 @@ std::string relative_targets(const Image &image,FilePointers &slots,FunctionRegi
     }
     text+=normalized_input(image,function,info,ops,paths,targets,reg,output);
     if (count==relative_preview) text+=" (preview)";
-    if (output) output->count=count;
+    if (output) {
+        output->count=count;
+        output->index_load=info.load;
+        output->selector=info.index;
+    }
     return text;
 }
 } // namespace

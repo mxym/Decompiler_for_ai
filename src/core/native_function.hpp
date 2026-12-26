@@ -82,6 +82,14 @@ std::vector<CallbackBinding> callback_bindings(const Image &image,FlowSession &f
 TransferNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
                              std::span<const std::uint32_t> sites,CallCases *cases=nullptr);
 enum class TransferView { Full, Edges };
+struct RelativeArmTable {
+    std::uint32_t jump,base;
+    DispatchPreview preview;
+};
+std::vector<RelativeArmTable> relative_arm_tables(const Image &image,FunctionRegions::Span function,
+        std::span<const FlowInstruction> ops,std::span<const std::uint32_t> entries,
+        std::span<const std::uint32_t> sites);
+
 struct TransferSummary {
     bool complete;
     std::uint32_t conditional_jump=0;

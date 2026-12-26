@@ -55,7 +55,7 @@ PE 的可执行节可能只在内存中占有地址。DFA 区分原始大小为�
 
 已知调用指令地址时可直接用 `explain call:rva:38eab`，无需先列出调用。地址指向调用方里的 E8 指令，或指向 Win64 下经核实的 RIP 相对导入表 CALL。后一种形式只用于显式地址选页。`next` 继续下一页，显式偏移按整个函数的正文计。指定 `call:` 后不能同时指定 FROM 或分支下标。无法核对指令或所在行时返回错误。普通 `explain rva:38eab` 仍从所属函数开头或相应片段起读。
 
-Win64 普通路径到不了指定地址时，`explain call:`、`origin`、`guards` 和 `branch` 还会检查只读跳表的候选分支。例如 `conditional slot +0x100e[0..3]; selector range unproven` 表示从这几项出发沿直接分支可以到达该位置，下标是否可取仍未知。多个入口共用同一条调用时，正文可只返回该条 CALL。这些候选路径不会增加 `calls` 或 `xref` 的确定引用。
+Win64 普通路径到不了指定地址时，`explain call:`、`origin`、`guards` 和 `branch` 还会检查只读跳表的候选分支。例如 `conditional slot +0x100e[0..3]; selector range unproven` 表示从这几项出发沿直接分支可以到达该位置，下标是否可取仍未知。多个入口共用同一条调用时，正文可只返回该条 CALL。连续经过多张表时，`conditional slot path +0x100e[0] -> +0x102e[0]` 给出一条按顺序可核对的候选路径，各级下标在同一次运行中能否同时成立仍需证据。可直接查后一级的 `explain 102e[*]` 或 `explain 102e[0]`。这些候选路径不会增加 `calls` 或 `xref` 的确定引用。
 
 只知道被调函数地址时，`explain caller:rva:1040,2 1` 从 `xref call:rva:1040` 的结果中选第二处，只取一行正文。首次可能需要建立索引。JSON 的 `call` 给出原指令和实际 RVA，`lines` 保留正文坐标，两者在折叠表达式中可以不同。`@1` 仍指第一行正文，`next` 续读正文。没有第 N 处时返回空行列表并保留索引的 `coverage`。若只有原指令能核实，仍可读取 `call`。N 从 1 开始，只对直接调用计数。
 

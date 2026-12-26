@@ -292,15 +292,75 @@ def check_slot_queries(exe, root):
             assert bool(page.get("lines")) == possible, (prefix, page)
             assert slots["lines"][0]["rva"] == 0x1020, (prefix, slots)
 
-        # Following another unverified selector would need two
-        # conditions. The first one by itself does not reach the call.
+        # Both unbounded tables must appear in the conditional path. A
+        # chain is never an unconditional call edge or reverse reference.
         data = bytearray(base)
         data[0x220:0x230] = raw("488d15 39100000 4863048a 4801d0 ffe0")
         struct.pack_into("<iii", data, 0x460, 0x1038-0x2060, 0x1040-0x2060, 0)
         data[0x238:0x23f] = raw("90 e8 42000000 c3")
         data[0x240] = 0xc3
-        page, calls = run_slot(data, "explain call:rva:1039 1", "calls entry")
-        assert "error" in page and not calls["lines"], (page, calls)
+        nested = "explain call:rva:1039 1"
+        before, page, calls, after, again = run_slot(
+            data, "xref call:1080", nested, "calls entry", "xref call:1080", nested)
+        assert "conditional slot path +0x100e[0] -> +0x102e[0]" in page.get("scope", ""), page
+        assert "selector ranges unproven" in page["scope"] and page["lines"] == again["lines"], again
+        assert "1080" in str(page["lines"]) and not calls["lines"], calls
+        assert before["lines"] == after["lines"] == [], after
+        for fault in ("index", "entry", "overlap", "trap", "unrelated", "self"):
+            broken = bytearray(data)
+            if fault == "index":
+                # RCX is unchanged. Row 0 cannot lead to row 1 here.
+                struct.pack_into("<ii", broken, 0x460, 0x1040-0x2060, 0x1038-0x2060)
+            if fault == "entry":
+                struct.pack_into("<i", broken, 0x460, 0x1039-0x2060)
+            if fault == "overlap":
+                struct.pack_into("<i", broken, 0x444, 0x103b-0x2040)
+            if fault == "trap":
+                broken[0x238] = 0xcc
+            if fault == "unrelated":
+                broken[0x220] = 0xc3
+            if fault == "self":
+                struct.pack_into("<i", broken, 0x460, 0x1020-0x2060)
+            page, calls = run_slot(broken, nested, "calls entry")
+            assert "error" in page and not calls["lines"], (fault, page, calls)
+
+        # Same register name, new independent index. A third table
+        # dispatches on the new RCX. The immediately preceding writes are
+        # usable for both register and stack origins in the selected arm.
+        longer = bytearray(base)
+        struct.pack_into("<I", longer, 0x4e4, 0x107c)
+        def arm(ip, table, prefix=""):
+            head = raw(prefix) + raw("488d15")
+            code = head + struct.pack("<i", table-ip-len(head)-4) + raw("4863048a 4801d0 ffe0")
+            longer[ip-0xe00:ip-0xe00+len(code)] = code
+        arm(0x1020, 0x2060, "4489c1")
+        arm(0x1040, 0x2080)
+        longer[0x238] = 0xc3
+        longer[0x258] = 0xc3
+        struct.pack_into("<ii", longer, 0x440, 0x1020-0x2040, 0)
+        struct.pack_into("<iii", longer, 0x460, 0x1038-0x2060, 0x1040-0x2060, 0)
+        struct.pack_into("<iii", longer, 0x480, 0x1058-0x2080, 0x1060-0x2080, 0)
+        tail = raw("b92a000000 894c2420 85d2 7405 e8 0e000000 c3")
+        longer[0x260:0x260+len(tail)] = tail
+        multi = "explain call:106d 1"
+        page, source, store, condition, calls, again = run_slot(
+            longer, multi, "origin 106d,ecx", "origin 106d,mem32[rsp+32]", "guards 106d", "calls entry", multi)
+        assert page["lines"] == again["lines"] and not calls["lines"], (page, calls)
+        for item in (page, source, store, condition):
+            assert "+0x100e[0] -> +0x1031[1] -> +0x104e[1]" in item.get("scope", ""), item
+        assert source["lines"][0]["rva"] == 0x1060 and "0x2A" in str(source["lines"]), source
+        assert store["lines"][0]["rva"] == 0x1065, store
+        assert condition["lines"][0]["rva"] == 0x106b, condition
+        # Query the downstream table first, including pagination. Do not
+        # depend on warm-up from asking about a contained instruction.
+        listing = "explain 104e[*] 1"
+        head, rest, fragment, repeated, again = run_slot(
+            longer, listing, "next", "explain 104e[1] 1", multi, listing)
+        assert head["limited"] and head["lines"] == again["lines"], (head, again)
+        assert [r["rva"] for v in (head, rest) for r in v["lines"]] == [0x1058, 0x1060]
+        assert "+0x100e[0] -> +0x1031[1]" in head["scope"], head
+        assert fragment["lines"][0]["rva"] == 0x1060 and "conditional" in fragment["scope"], fragment
+        assert page["lines"] == repeated["lines"] and page["scope"] == repeated["scope"], repeated
 
         for failure in ("return", "immediate", "overlap", "writable", "trap", "decode", "root"):
             data = bytearray(base)
