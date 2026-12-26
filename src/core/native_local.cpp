@@ -1905,6 +1905,10 @@ class XmmTrace {
                     return true;
                 }
                 if (move.source>=32) return false;
+                if (effects.stack_next<32) {
+                    formatted+=" ; from ";
+                    formatted+=apx_gpr_name(move.source,length*8);
+                }
                 emit(ip,"stack store: "+formatted);
                 physical_integer(def.index,move.source,length*8,"value: ");
                 return true;
@@ -2582,6 +2586,13 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
         } else if (move.source<16) {
             store.reg=register_part(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+move.source),read.bits,byte);
         } else if (move.source<32 && !byte) store.extended=apx_gpr_name(move.source,read.bits);
+        // The same PUSH2 address supplies two slots. Name the selected
+        // half even if neither incoming register has a known definition.
+        if (effects.stack_next<32) {
+            text+=" ; from ";
+            text+=apx_gpr_name(move.source,byte ? 64 : read.bits);
+            if (byte) text+="["+std::to_string(byte*8)+".."+std::to_string(byte*8+read.bits-1)+"]";
+        }
         if (!read.rsp_offset) text.insert(0,"stack store: ");
         store.line.text=std::move(text);
         return store;
@@ -3364,6 +3375,8 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 const bool partial=bits<width && bits<32 && !effects.zero_upper;
                 if (effects.conditional) text+=" (conditional write)";
                 else if (partial) text+=" (partial register write)";
+                if (effects.stack_adjust==16 && id!=4)
+                    text+=id==effects.stack_next ? " ; slot [rsp+8]" : " ; slot [rsp]";
                 evidence(previous,std::move(text));
                 if (effects.conditional || partial) {
                     if (origin) origin->uncertain=true;

@@ -361,7 +361,8 @@ def run(exe, root):
         "55 31c0 62f4fc18fff2 62f4ec188fc0 5d c3",
         "origin 1009,rax", "origin 1009,rsp", "origin 100f,rdx", "origin 100f,rax")
     assert before["lines"][0]["rva"] == 0x1001 and sp["lines"][0]["rva"] == 0x1003
-    assert pop1["lines"][0] == pop2["lines"][0] == {"rva": 0x1009, "text": "pop2p rdx, rax"}
+    assert pop1["lines"][0] == {"rva": 0x1009, "text": "pop2p rdx, rax ; slot [rsp]"}
+    assert pop2["lines"][0] == {"rva": 0x1009, "text": "pop2p rdx, rax ; slot [rsp+8]"}
     assert "entry rdx" in pop1["lines"][1]["text"] and pop2["lines"][-1]["rva"] == 0x1001
 
     # PUSH2 saves its second operand at the lower address. POP2 reads
@@ -376,6 +377,11 @@ def run(exe, root):
     assert not cross["lines"] and "unresolved" in str(cross)
     assert integer["lines"][-1]["rva"] == top["lines"][-1]["rva"] == 0x1006
     assert vector["lines"][-1]["rva"] == next_slot["lines"][-1]["rva"] == 0x1001
+    # Even with unknown incoming values the two slots are distinguishable.
+    lo, hi, byte = query("55 62fc7c10fff1 c3", "origin 1007,mem64[rsp]", "origin 1007,mem64[rsp+8]",
+                         "origin 1007,mem8[rsp+9]")
+    assert "from r17" in str(lo) and "from r16" in str(hi) and "r16[8..15]" in str(byte)
+    assert "u64(" not in str(lo) + str(hi)
     for write, expected in (("c744240478563412", (None, 0x1001)), ("48c744240801000000", (0x1006, 0x1013)),
                             ("48890a", (None, None))):
         code = pair + write + " 62fc6c108fc3"
