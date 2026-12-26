@@ -130,7 +130,8 @@ inline unsigned scalar_compare_width(ZydisMnemonic m) {
     default: return 0;
     }
 }
-std::string float_branch_condition(const Image &image, std::uint32_t ip, ZydisMnemonic branch);
+using FloatOperands=std::array<std::optional<std::uint64_t>,2>;
+std::string float_branch_condition(const Image &image,std::uint32_t ip,ZydisMnemonic branch,const FloatOperands &values);
 inline bool undefined_opcode(ZydisMnemonic mnemonic) {
     return mnemonic == ZYDIS_MNEMONIC_UD0 || mnemonic == ZYDIS_MNEMONIC_UD1 || mnemonic == ZYDIS_MNEMONIC_UD2;
 }

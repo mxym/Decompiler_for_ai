@@ -1194,6 +1194,7 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
     bool prove=flag_branch(ins) && g.code.partial.empty() && !g.code.overlapping &&
         !g.code.resume && !g.code.switch_limited && g.code.call_entries.empty();
     BranchDecision decision;
+    FloatOperands scalars{};
     std::uint32_t possible=0;
     struct Visit { unsigned block; ZyanU32 flags; std::uint32_t states; };
     std::vector<Visit> work,seen;
@@ -1253,11 +1254,12 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
         if (!taken || taken==possible) decision.taken=taken!=0;
         else if (flags.writers.size()==1 && decision.via==missing) {
             const auto &writer=flags.writers.front();
-            if (branch::integer_writer(writer.mnemonic)) {
-                const auto first=g.blocks[block].first;
-                branch::Values values{image,std::span(g.code.ops).subspan(first,use-first)};
+            const auto first=g.blocks[block].first;
+            branch::Values values{image,std::span(g.code.ops).subspan(first,use-first)};
+            if (branch::integer_writer(writer.mnemonic))
                 decision.taken=values.fixed(writer.line.rva,predicate,writer.mask,decision.evidence);
-            }
+            else if (scalar_compare_width(writer.mnemonic) && !flags.unresolved && writer.mask==flags.required)
+                decision.taken=values.floating(writer.line.rva,predicate,scalars,decision.evidence);
         }
         if (decision.taken) {
             if (choice) *choice=decision;
@@ -1268,7 +1270,7 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
         std::sort(flags.writers.begin(),flags.writers.end(),[](const auto &a,const auto &b){return a.line.rva<b.line.rva;});
     for (const auto &writer:flags.writers) {
         if (out.lines.size()==limit) { out.limited=true; break; }
-        out.lines.push_back(flags.describe(image,writer));
+        out.lines.push_back(flags.describe(image,writer,scalars));
         if (flags.writers.size()==1 && !flags.unresolved && !bounded &&
             (writer.mnemonic==ZYDIS_MNEMONIC_CMP || writer.mnemonic==ZYDIS_MNEMONIC_TEST)) {
             const auto first=g.blocks[block].first;

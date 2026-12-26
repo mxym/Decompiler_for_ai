@@ -2008,7 +2008,7 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,st
     return pending & ~changed;
 }
 
-NativeLine BranchFlags::describe(const Image &image,const Writer &writer) const {
+NativeLine BranchFlags::describe(const Image &image,const Writer &writer,const FloatOperands &values) const {
     auto line=writer.line;
     if (writer.mask!=required) {
         std::string names;
@@ -2021,7 +2021,7 @@ NativeLine BranchFlags::describe(const Image &image,const Writer &writer) const 
         if (!names.empty()) line.text=names+": "+line.text;
     } else if (writers.size()==1 && !unresolved) {
         if (scalar_compare_width(writer.mnemonic)) {
-            const auto cond=float_branch_condition(image,line.rva,consumer);
+            const auto cond=float_branch_condition(image,line.rva,consumer,values);
             if (!cond.empty()) line.text+=" ; taken when "+cond;
         } else if (writer.mnemonic==ZYDIS_MNEMONIC_MUL || writer.mnemonic==ZYDIS_MNEMONIC_IMUL) {
             const bool overflow=consumer==ZYDIS_MNEMONIC_JO || consumer==ZYDIS_MNEMONIC_JB;

@@ -1,11 +1,12 @@
 """Static x86-64 predicates and vector expressions. The fixtures are never executed."""
 from pathlib import Path
 import re
+import struct
 import sys
 import tempfile
 
 from test_native_callsite import run, text
-from test_native_query import program
+from test_native_query import image as pe_image, program
 
 
 def views(exe, path, bodies):
@@ -424,6 +425,76 @@ def check_float(exe, root):
             assert body.count("[rcx]") == 1, body
 
 
+def check_float_branches(exe, root):
+    path = root/"thresholds.dll"
+    cases = [
+        ("0f 57 c9 0f 2e c1 77", "xmm0.f32 > 0", None),
+        ("c5 f0 57 c9 c5 f8 2e c1 74", "!islessgreater(xmm0.f32, 0)", None),
+        ("0f 57 c9 0f 2e c1 7a", "isnan(xmm0.f32)", None),
+        ("0f 57 c0 66 0f 2e 01 7b", "!isnan(f64[rcx])", None),
+        ("0f 57 c0 0f 2e c1 76", "!(0 > xmm1.f32)", None),
+        ("0f 57 c9 66 0f ef c0 66 0f 2e c1 7a", "isnan(0)", False),
+        ("0f 57 c9 0f 2e c9 7b", "!isnan(0)", True),
+        ("0f 57 c9 0f 28 d1 0f 28 cb 0f 2e c2 77", "xmm0.f32 > 0", None),
+        ("0f 57 c9 0f 28 d1 0f 28 cb 0f 2e c1 77", "xmm0.f32 > xmm1.f32", None),
+        ("0f 57 c9 66 0f 2e c1 0f 28 ca 77", "xmm0.f64 > 0", None),
+        ("0f 57 c9 f3 0f 10 cb 66 0f 2e c1 77", "xmm0.f64 > xmm1.f64", None),
+        ("0f 57 c9 e8 00000000 0f 2e c1 77", "xmm0.f32 > xmm1.f32", None),
+        ("85 d2 74 03 0f 57 c9 0f 2e c1 77", "xmm0.f32 > xmm1.f32", None),
+    ]
+    bodies = [bytes.fromhex(code+" 01 c3 c3") for code,_,_ in cases]
+    data,starts = program(bodies)
+    path.write_bytes(data)
+    sites = [ip+len(body)-4 for ip,body in zip(starts,bodies)]
+    rows = run(exe,path,[q for ip in sites for q in (f"branch {ip:x}",f"guards {ip+3:x} 1")])
+    for (_,expr,want),branch,guard in zip(cases,rows[::2],rows[1::2]):
+        for row,y,n in ((branch,"always taken","never taken"),(guard,"fixed edge","impossible edge")):
+            assert "taken when "+expr in text(row) and "comis" in text(row), row
+            assert (y in text(row))==(want is True) and (n in text(row))==(want is False), row
+
+    def scalars(pairs, *, writable=False, reloc=False):
+        data = pe_image()
+        # A zero and a scalar constant. Keep the original memory operand
+        # even when its value can replace a term in the condition.
+        commands = []
+        for i,(raw,direct) in enumerate(pairs):
+            entry = 0x1000+32*i
+            code = bytes.fromhex("0f 57 c9 66 0f 2e 0d" if direct else "f2 0f 10 05")
+            code += struct.pack("<i",0x2000+8*i-entry-len(code)-4)
+            if not direct:
+                code += bytes.fromhex("0f 57 c9 66 0f 2e c1")
+            ip = entry+len(code)
+            code += bytes.fromhex("77 01 c3 c3")
+            pos = 0x200+32*i
+            data[pos:pos+len(code)] = code
+            struct.pack_into("<Q",data,0x400+8*i,raw)
+            struct.pack_into("<III",data,0x480+12*i,entry,entry+len(code),0)
+            cmds = [f"branch {ip:x}",f"guards {ip+3:x}"]
+            commands.extend([*cmds,f"function-asm {entry:x}",*cmds])
+        struct.pack_into("<II",data,0x98+136,0x2080,12*len(pairs))
+        if writable:
+            struct.pack_into("<I",data,0x98+240+40+36,0xc0000040)
+        if reloc:
+            struct.pack_into("<II",data,0x98+152,0x20c0,12)
+            struct.pack_into("<IIHH",data,0x4c0,0x2000,12,0xa000,0xa008)
+        path.write_bytes(data)
+        answers = run(exe,path,commands)
+        assert answers[::5]==answers[3::5] and answers[1::5]==answers[4::5]
+        return [text(row) for row in answers[::5]]
+
+    two = 0x4004000000000000
+    pairs = [(two,False),(two,True)]
+    uncertain = [1,0x8000000000000001,0x7ff0000000000000,0x7ff8000000000000]
+    moved,direct,zero,*others = scalars(pairs+[(bits,False) for bits in [1<<63,*uncertain]])
+    assert "always taken" in moved and "2.5 > 0" in moved
+    assert "never taken" in direct and "0 > 2.5" in direct
+    assert "never taken" in zero and "-0.0 > 0" in zero
+    assert all("xmm0.f64 > 0" in row and " taken from " not in row for row in others)
+    for flags in ({"writable":True},{"reloc":True}):
+        moved,direct = scalars(pairs,**flags)
+        assert "xmm0.f64 > 0" in moved and "0 > f64[image+0x2008]" in direct
+
+
 def check_order(exe, root):
     cases = [
         "3b 05 42000000 8d 72 01 75 02 89 02 c3",   # RIP from the original comparison
@@ -736,7 +807,7 @@ if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         for check in (check_fixed_branches, check_branch_values, check_entry_reads, check_choices, check_sparse, check_loop_steps,
-                      check_float, check_order, check_paired_tests,
+                      check_float, check_float_branches, check_order, check_paired_tests,
                       check_results, check_latches, check_observers, check_selections,
                       check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views):
             check(exe, Path(folder))

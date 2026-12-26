@@ -5,6 +5,7 @@
 #include "native_function.hpp"
 #include "native_local.hpp"
 #include "native_value_bits.hpp"
+#include "native_xref_decode.hpp"
 
 namespace dfa::native::branch {
 using Facts=fixed_width::Facts;
@@ -158,6 +159,61 @@ struct Values {
         if (v.type==ZYDIS_OPERAND_TYPE_REGISTER)
             return before(pos,v.reg.value).slice(width,fixed_width::byte_shift(v.reg.value));
         return Facts{}.slice(width);
+    }
+
+    // Keep the decoded compare in the answer, but use a proven scalar
+    // in its condition. Trace both low lanes in the same backwards pass.
+    std::optional<bool> floating(U32 at,U32 predicate,FloatOperands &values,std::string &evidence) {
+        using namespace xref::conditions;
+        while (!code.empty() && code.back().ip>at) code=code.first(code.size()-1);
+        if (code.empty() || code.back().ip!=at) return {};
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+        if (!intel_decoder().read(image.at(at,true),ins,args) || ins.operand_count_visible!=2) return {};
+        const auto bits=scalar_compare_width(ins.mnemonic);
+        if (!bits) return {};
+        std::array<StoredLiteral,2> sources{};
+        std::array<U32,2> found{at,at};
+        unsigned pending=0;
+        for (unsigned i=0;i<2;++i) {
+            const auto &op=args[i];
+            if (op.type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(op.reg.value)>=0) {
+                sources[i]={op.reg.value,bits};
+                pending|=1u<<i;
+            } else if (op.size==bits) {
+                if (auto ptr=xref::static_address(image,at,ins,op)) values[i]=image.fixed_float_bits(*ptr,bits);
+            }
+        }
+        for (auto pos=code.size()-1;pos && pending && remaining;--remaining) {
+            const auto &op=code[--pos];
+            if (op.flow!=Flow::Next || !intel_decoder().read_data(image.at(op.ip,true),ins,args) ||
+                ins.length!=op.length || fixed_width::literal_barrier(ins,image.pe.subsystem) ||
+                ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(ins.mnemonic)) break;
+            for (unsigned i=0;i<2;++i) {
+                if (!(pending&(1u<<i)) ||
+                    sources[i].trace(image,op.ip,ins,std::span(args).first(ins.operand_count))) continue;
+                pending^=1u<<i;
+                values[i]=sources[i].value;
+                found[i]=op.ip;
+            }
+        }
+        const auto sign=U64{1}<<(bits-1),fraction=fixed_width::low(bits==32 ? 23 : 52);
+        const auto exponent=(sign-1)&~fraction;
+        // Denormals can be treated as zero by MXCSR. Nonfinite data may
+        // be a NaN, including a signalling NaN. Leave those operands raw.
+        for (auto &raw:values)
+            if (raw && ((*raw&exponent)==exponent || (!(*raw&exponent) && (*raw&fraction)))) raw.reset();
+        if (!values[0] || !values[1]) return {};
+        // Ordered finite comparisons. Use the bit order with signed zeros
+        // coalesced, independent of the host floating-point environment.
+        const auto key=[&](U64 raw) {return raw&sign ? sign-(raw&(sign-1)) : sign+raw;};
+        const auto a=key(*values[0]),b=key(*values[1]);
+        const auto state=~(of|sf|pf)&(a<b ? cf : ~cf)&(a==b ? zf : ~zf);
+        for (unsigned i=0;i<2;++i) {
+            if (found[i]==at || (i && found[i]==found[0])) continue;
+            evidence+=(evidence.empty() ? " from +0x" : ",+0x")+hex_rva(found[i]);
+        }
+        return (state&predicate)!=0;
     }
 
     std::optional<bool> fixed(U32 at,U32 predicate,ZyanU32 supplied,std::string &evidence) {

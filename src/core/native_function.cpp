@@ -1324,9 +1324,13 @@ bool branch_comparison(const FunctionOp &op,ZydisMnemonic j) {
 }
 
 std::string float_condition(const Image &image, std::uint32_t ip, const FunctionOp &op, unsigned outcomes,
-                            unsigned bits=0) {
+                            unsigned bits=0,const FloatOperands &values={}) {
     if (!bits) bits=scalar_compare_width(op.ins.mnemonic);
-    const auto a = scalar_value(image,ip,op,op.ops[0],bits), b = scalar_value(image,ip,op,op.ops[1],bits);
+    const auto scalar=[&](unsigned i) {
+        if (values[i]) return Image::float_text(*values[i],bits);
+        return scalar_value(image,ip,op,op.ops[i],bits);
+    };
+    const auto a=scalar(0),b=scalar(1);
     // Unordered sets ZF, PF and CF. Each memory operand is evaluated once.
     switch (outcomes) {
     case 1: return a + " < " + b;
@@ -1336,6 +1340,8 @@ std::string float_condition(const Image &image, std::uint32_t ip, const Function
     case 5: return "islessgreater(" + a + ", " + b + ")";
     case 6: return a + " >= " + b;
     case 7: case 8:
+        if (values[0].has_value()!=values[1].has_value())
+            return std::string(outcomes==7 ? "!isnan(" : "isnan(")+(values[0] ? b : a)+")";
         return std::string(outcomes==7 ? "!" : "") +
             (a == b ? "isnan(" + a + ")" : "isunordered(" + a + ", " + b + ")");
     case 9: return "!(" + a + " >= " + b + ")";
@@ -6389,11 +6395,11 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
     return answer;
 }
 
-std::string float_branch_condition(const Image &image, std::uint32_t ip, ZydisMnemonic branch) {
+std::string float_branch_condition(const Image &image,std::uint32_t ip,ZydisMnemonic branch,const FloatOperands &values) {
     FunctionOp op;
     if (!float_outcomes(branch) || !intel_decoder().read(image.at(ip,true),op.ins,op.ops) ||
         !scalar_compare_width(op.ins.mnemonic)) return {};
-    return float_condition(image,ip,op,float_outcomes(branch));
+    return float_condition(image,ip,op,float_outcomes(branch),0,values);
 }
 
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
