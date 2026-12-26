@@ -155,6 +155,18 @@ def check_continuous_search(binary, path):
     assert query(binary, path, [field], selected, "--gpu=off") == fields
     assert query(binary, path, words, "--search-index", "--gpu=off") == hits
     assert query(binary, path, words, "--gpu=off") == hits
+    # A complete negative sweep may prepare the very next search. Keep
+    # both clipped edges and the unaligned wide starts eligible.
+    region = selected.split("=", 1)[1]
+    commands = [f"search-in {region} ledger-night", f"search-in {region} {field.upper()}",
+                *(["search-next"]*4), f"search-in {region} receipt", *(["search-next"]*3)]
+    output = subprocess.check_output([binary, path, "--gpu=off", "--session-compact",
+                                      "--search-ignore-case", "--native-limit=1"],
+                                     input=("\n".join(commands)+"\n").encode(), timeout=30)
+    replies = list(map(json.loads, output.splitlines()))
+    assert len(replies) == len(commands) and not replies[0]["hits"], replies
+    assert [h["offset"] for row in replies[1:6] for h in row["hits"]] == starts, replies
+    assert [h["offset"] for row in replies[6:] for h in row["hits"]] == [h["offset"] for h in chosen], replies
     check_gapped_capture(binary, path)
 
 

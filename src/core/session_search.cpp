@@ -111,11 +111,20 @@ bool SessionSearch::scan_bytes(NativeAnswer &out, std::span<const std::uint8_t> 
 
 void SessionSearch::observe(std::span<const std::uint8_t> bytes,std::size_t base,std::size_t first,std::size_t end,bool parallel) {
     if ((!learning && !learning_literals) || first>=end) return;
+    // Publish complete file blocks before offering them to the literal
+    // workers. This lets a long mapped sweep prepare the next lookup
+    // without waiting for a second pass through the same pages.
+    if (learning) {
+        const bool batch=parallel && end-first>=2*block_index->step;
+        block_index->observe(bytes,file_offset+base,first-base,end-base,batch ? &pool() : nullptr);
+        if (block_index->loaded()) learning=false;
+    }
     if (learning_literals) {
         // A mapped window can expose its overlap without a second read.
         // With a streamed source use only bytes present in this buffer.
         const bool mapped=access==ReadMode::Parallel || access==ReadMode::Local;
         const bool defer=source && access==ReadMode::Parallel;
+        if (defer && query_id==1 && end<tile_size) return;
         try {
             auto *jobs=!defer && parallel && end-first>=2*search_detail::LiteralIndex::step ? &pool() : nullptr;
             using Capture=search_detail::BlockIndex::Capture;
@@ -127,10 +136,6 @@ void SessionSearch::observe(std::span<const std::uint8_t> bytes,std::size_t base
         } catch (const std::bad_alloc &) { learning_literals=false; }
         catch (const std::system_error &) { learning_literals=false; }
     }
-    if (!learning) return;
-    const bool batch=parallel && end-first>=2*block_index->step;
-    block_index->observe(bytes,file_offset+base,first-base,end-base,batch ? &pool() : nullptr);
-    if (block_index->loaded()) learning=false;
 }
 
 std::span<const std::uint8_t> SessionSearch::read_window(std::size_t at, std::size_t length) {
@@ -595,13 +600,16 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
             search_detail::SparseView{*allocated,source_offset}.candidates(candidates,data.size(),lookahead);
         } else if (!allocated && block_index) {
             literal=search_detail::LiteralQuery(word,*patterns[0],*patterns[1]);
-            // Revisit mapped blocks only after another search reached them.
-            // Streamed windows are only available during the current read.
+            // Small mappings wait for a second query. For a large mapping
+            // queue only completed blocks as the foreground moves on.
+            // Streamed windows are available only during the current read.
             bool streaming=source && access==ReadMode::Buffered;
 #ifdef _WIN32
             streaming|=source && access==ReadMode::Disk && lookahead<=read_size;
 #endif
-            learning_literals=literal.active() && (streaming || (query_id>1 && block_index->has_blocks()));
+            const bool sweep=source && access==ReadMode::Parallel &&
+                data.size()>=search_detail::ParallelSearch::window_size;
+            learning_literals=literal.active() && (streaming || sweep || (query_id>1 && block_index->has_blocks()));
             if (learning_literals) {
                 const auto budget=literal_budget(access);
                 learning_literals=budget>occupied &&
