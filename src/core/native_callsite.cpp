@@ -3001,8 +3001,11 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
         for (unsigned i=0;i<stack_count;++i) {
             auto &v=facts->values[i];
             const auto pc=facts->stores[i];
-            if (v.kind==Value::Missing && facts->store_bits[i] && pc && pc!=UINT32_MAX)
-                v={Value::Store,pc,facts->store_bits[i]};
+            if (facts->store_bits[i] && pc && pc!=UINT32_MAX &&
+                (v.kind==Value::Missing || v.kind==Value::Register)) {
+                if (v.kind==Value::Missing) v={Value::Store,0,facts->store_bits[i]};
+                v.writer=pc;
+            }
             // Never widen a numeric fact. At joins the low bytes may
             // agree while the rest of an otherwise equal-size store differs.
             if (facts->store_bits[i]>layout.stack[i] &&
@@ -4473,7 +4476,7 @@ static std::string stored_entry_source(const Image &image,const FunctionCode &co
 // Name the source at the store, even if the caller subsequently reuses
 // it. A vector copy describes low bits without implying a float type.
 static std::string stack_store_source(const Image &image,const FunctionCode &code,
-                                     decltype(FunctionCode::ops)::const_iterator store) {
+                                     decltype(FunctionCode::ops)::const_iterator store,bool live=false) {
     const auto &op=store->second;
     const auto *v=op.ops;
     if (op.names || op.ins.operand_count_visible!=2 || v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
@@ -4482,6 +4485,7 @@ static std::string stack_store_source(const Image &image,const FunctionCode &cod
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && gpr_number(reg)>=0 && v[0].size==v[1].size) {
         if (auto source=stored_memory_source(image,code,store,reg);!source.empty()) return source;
         if (auto source=stored_entry_source(image,code,store,reg);!source.empty()) return source;
+        if (live) return {};
         return ZydisRegisterGetString(reg);
     }
     if (xmm_store_copy(op.ins,v) && (v[0].size==32 || v[0].size==64))
@@ -4906,13 +4910,13 @@ static std::string stack_argument(const Image &image,const FunctionCode::KnownCa
         return "mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*slot)+"]";
     };
     if (site.prepared_values) {
-        const auto [kind,written,raw]=(*site.prepared_values)[slot];
+        const auto [kind,written,writer,raw]=(*site.prepared_values)[slot];
         if (focus && written) bits=written;
-        if (focus && kind==Value::Store) {
-            const auto at=focus->ops.find(static_cast<U32>(raw));
+        if (focus && writer) {
+            const auto at=focus->ops.find(writer);
             if (at!=focus->ops.end()) {
-                const auto source=stack_store_source(image,*focus,at);
-                if (!source.empty()) return location()+"="+source+"@+0x"+hex_rva(raw);
+                const auto source=stack_store_source(image,*focus,at,kind==Value::Register);
+                if (!source.empty()) return location()+"="+source+"@+0x"+hex_rva(writer);
             }
         }
         // A partial list identifies each physical location explicitly.

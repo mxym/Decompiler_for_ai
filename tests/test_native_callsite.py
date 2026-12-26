@@ -2831,6 +2831,19 @@ def check_submitted_inputs(exe, root):
         row, _ = select("85db "+split+reuse, leaf)
         assert row.endswith("mem32[rsp+32])"), row
 
+    # With EAX still live, a body can already name the register. Expand
+    # its source once at the selected call and keep the original store PC.
+    live = " 8b09 4989d9 4989f0 4c89e2 4c89e9"
+    for setup, value in (("8b442430 89442420", "[rsp+48]@+0x1018"),
+                         ("8b4708 89442420 4889df", "[rdi+8]@+0x1017"),
+                         ("89d0 89442420", "entry.edx@+0x1016")):
+        row, full = select(setup+live, leaf)
+        assert row.endswith("mem32[rsp+32]="+value+")") and ",eax)" in full, (row, full)
+    for setup in ("8b442430 884c2431 89442420", "8b442430 85ff 7406 89442420 eb04 89442420",
+                  "85ff 7405 8b4708 eb03 8b470c 89442420"):
+        row, _ = select(setup+live, leaf)
+        assert row.endswith(",eax)"), row
+
     # EDX can forward the low bytes of the caller's ECX. One path
     # through a 32-bit move prevents reusing the whole entry register.
     tail = " 8b03 b907000000"

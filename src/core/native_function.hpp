@@ -265,12 +265,15 @@ struct FunctionCode {
         std::uint8_t entry_read32=0;
         WinStackWidths stack{};
         struct PreparedValue {
-            // Store holds the unique reaching instruction RVA when the
-            // source register itself no longer names the submitted bits.
+            // Store retains a writer when the register no longer
+            // names the submitted bits at the call.
             enum Kind : std::uint8_t { Missing,Number,Register,Vector,Address,Scalar,Store };
             Kind kind=Missing;
             // A physical write may cover more bytes than the callee read.
             std::uint8_t write_bits=0;
+            // Even for a live Register, the source bytes are only
+            // proved at this unique reaching store.
+            std::uint32_t writer=0;
             std::uint64_t value=0;
             PreparedValue()=default;
             PreparedValue(Kind k,std::uint64_t v,std::uint8_t width=0):kind(k),write_bits(width),value(v) {}

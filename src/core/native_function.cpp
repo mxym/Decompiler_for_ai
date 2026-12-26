@@ -5934,7 +5934,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             // A focused stack constant has a physical store width even
             // when this call has no frame addresses or incoming copies.
             return info.prepared_values && std::ranges::any_of(*info.prepared_values,
-                       [](const auto &value){return value.write_bits!=0;});
+                       [](const auto &value){return value.write_bits || value.writer;});
         }());
         const bool decorate=(row.kind==BodyRowKind::CallSetup && row.late_preview) || (detail && direct_input);
         if (decorate) {
