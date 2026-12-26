@@ -650,9 +650,9 @@ struct FileSearch {
 
     // The foreground owns the first interval, on either device. Workers
     // prove empty blocks or locate the earliest possible ordered restart.
-    template<class Foreground>
-    void parallel_many(std::span<const std::uint8_t> bytes,std::size_t base,std::size_t split,
-                       std::size_t end,Foreground foreground) {
+    template<class Foreground,class Commit>
+    void parallel_blocks(std::span<const std::uint8_t> bytes,std::size_t split,
+                         std::size_t end,Foreground foreground,Commit commit) {
         if (!plan.workers) plan.workers.emplace();
         std::array<std::size_t,gpu_window_size/block_size> first;
         const auto blocks=1+(end-split-1)/block_size;
@@ -663,8 +663,16 @@ struct FileSearch {
         },foreground);
         for (std::size_t i=0;i<blocks && !stats.limit_reached;++i) {
             const auto stop=finish(split+i*block_size);
-            if (first[i]<stop) cpu_window(bytes,base,first[i],stop);
+            if (first[i]<stop) commit(first[i],stop);
         }
+    }
+
+    template<class Foreground>
+    void parallel_many(std::span<const std::uint8_t> bytes,std::size_t base,std::size_t split,
+                       std::size_t end,Foreground foreground) {
+        parallel_blocks(bytes,split,end,foreground,[&](auto lo,auto hi) {
+            cpu_window(bytes,base,lo,hi);
+        });
     }
 
     template<class Work>
@@ -798,6 +806,27 @@ struct FileSearch {
         }
     }
 
+    // Keep one sequential read in flight on the already-open file. A
+    // large selection need not fault every page into this process.
+    template<class Visit>
+    bool selected_pipeline(const MappedFile &source,std::size_t offset,std::size_t length,
+                           std::size_t &done,Visit visit) {
+        const auto ahead=plan.max_size-1+options.context;
+        if (length<search_detail::ParallelSearch::window_size || ahead>cpu_window_size ||
+            options.context>block_size) return false;
+        std::size_t at=offset;
+        auto read=[&](std::uint8_t *out,std::size_t n) {
+            if (!source.read_at(at,{out,n})) return false;
+            at+=n;
+            return true;
+        };
+        auto commit=[&](auto block,std::size_t base,std::size_t first,std::size_t end) {
+            visit(block,base,first,end);
+            done=base+end;
+        };
+        return pipeline(length,ahead,read,commit);
+    }
+
     void selected_range(std::span<const std::uint8_t> bytes,std::size_t offset,const MappedFile *source) {
         if (source && bytes.size()>=search_detail::BlockIndex::min_file && !plan.matches_zeroes) {
             if (auto allocated=source->allocated_ranges(offset,offset+bytes.size())) {
@@ -813,27 +842,16 @@ struct FileSearch {
                 return;
             }
         }
-        const auto ahead=plan.max_size-1+options.context;
         std::size_t done=0;
-        if (source && bytes.size()>=search_detail::ParallelSearch::window_size &&
-            ahead<=cpu_window_size && options.context<=block_size) {
-            // Keep one sequential read in flight on the already-open file.
-            // A large selection need not fault every page into this process.
-            std::size_t at=offset;
-            auto read=[&](std::uint8_t *out,std::size_t n) {
-                if (!source->read_at(at,{out,n})) return false;
-                at+=n;
-                return true;
-            };
+        if (source) {
             // Keep the device decision for the range. A tile boundary
             // should not trigger a fresh OpenCL startup on a CPU scan.
             bool allow_gpu=options.gpu==GpuMode::On || plan.terms.size()!=2;
             auto visit=[&](auto block,std::size_t base,std::size_t first,std::size_t end) {
                 window(block,offset+base,first,end,allow_gpu);
                 allow_gpu=options.gpu==GpuMode::On || plan.gpu_patterns.has_value();
-                done=base+end;
             };
-            if (pipeline(bytes.size(),ahead,read,visit)) return;
+            if (selected_pipeline(*source,offset,bytes.size(),done,visit)) return;
         }
         // A failed read can fall back to the mapping. Only the ordered
         // visitor advances done, so the delivered prefix is never replayed.
@@ -859,11 +877,55 @@ struct FileSearch {
         return true;
     }
 
-    void captured_windows(const search_detail::SearchSelection &view,std::span<const std::uint8_t> data) {
+    // Back-to-back records can be read together even when their RVAs have
+    // holes. Locate a candidate in the file stream, then clip both the
+    // comparison and its context to the original isolated run. A candidate
+    // crossing a gap cannot suppress a real match in the next run.
+    bool ordered_capture(const search_detail::SearchSelection &view,const MappedFile &source,std::size_t length) {
+        const auto offset=view.ranges.front().first;
+        const auto &[last,size]=view.ranges.back();
+        if (length<search_detail::ParallelSearch::window_size || offset+length!=last+size ||
+            source.allocated_ranges(offset,offset+length)) return false;
+        auto visit=[&](std::span<const std::uint8_t> bytes,std::size_t base,std::size_t first,std::size_t end) {
+            stats.bytes+=end-first;
+            if (excludes_repeated(bytes,first,end)) return;
+            const auto start=offset+base;
+            const auto commit=[&](std::size_t pos,std::size_t stop) {
+                auto i=std::partition_point(view.ranges.begin(),view.ranges.end(),[&](auto r) {
+                    return r.first+r.second<=start+pos;
+                });
+                for (;pos<stop && !stats.limit_reached;++i) {
+                    const auto lo=std::max(start,i->first),hi=i->first+i->second;
+                    const auto part=bytes.subspan(lo-start,std::min(hi,start+bytes.size())-lo);
+                    const auto rva=view.rvas[i-view.ranges.begin()]+(lo-i->first);
+                    const auto next_pos=std::min(stop,hi-start);
+                    cpu_window(part,rva,start+pos-lo,start+next_pos-lo);
+                    pos=next_pos;
+                }
+            };
+            while (first<end && !stats.limit_reached) {
+                const auto stop=first+std::min(end-first,gpu_window_size);
+                if (stop-first<=block_size || search_detail::search_workers()==1)
+                    commit(first_many(bytes,first,stop),stop);
+                else
+                    parallel_blocks(bytes,first,stop,[]{return false;},commit);
+                first=stop;
+            }
+        };
+        std::size_t done=0;
+        if (selected_pipeline(source,offset,length,done,visit)) return true;
+        if (!done) return false;
+        visit(source.bytes().subspan(offset,length),0,done,length);
+        return true;
+    }
+
+    void captured_windows(const search_detail::SearchSelection &view,std::span<const std::uint8_t> data,
+                          const MappedFile *source) {
         search_detail::CapturedWindow block;
         const auto ahead=plan.max_size-1+options.context;
         search_detail::CapturedPlan spans(view);
         const bool pack=options.gpu==GpuMode::On;
+        if (!pack && source && view.ordered_runs && ordered_capture(view,*source,spans.total)) return;
         const bool serial=ahead>spans.step || (!pack && search_detail::search_workers()==1) ||
             (spans.chunks.size()<16 && view.ranges.size()<=64);
         const auto matches=[&](const search_detail::CapturedWindow &part) {
@@ -933,7 +995,7 @@ struct FileSearch {
         stats.partial|=view.partial;
         if (!view.rvas.empty()) {
             captured=&view;
-            captured_windows(view,data);
+            captured_windows(view,data,source);
             captured=nullptr;
             ++stats.files;
             return true;

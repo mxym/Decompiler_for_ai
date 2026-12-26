@@ -155,6 +155,47 @@ def check_continuous_search(binary, path):
     assert query(binary, path, [field], selected, "--gpu=off") == fields
     assert query(binary, path, words, "--search-index", "--gpu=off") == hits
     assert query(binary, path, words, "--gpu=off") == hits
+    check_gapped_capture(binary, path)
+
+
+def check_gapped_capture(binary, path):
+    # Reuse the large file above as Memory64List backing data. Records are
+    # contiguous on disk, disjoint in memory and offset from read boundaries.
+    from test_native_query import image
+    from test_runtime_image import BASE, dump
+    count, size = 256, (512 << 10) + 31
+    stride = size + 4096
+    extent = 0x2000 + count*stride
+    header = image()[:0x200]
+    struct.pack_into("<I", header, 0x98+56, extent)
+    struct.pack_into("<IIII", header, 0x98+240+40+8, extent-0x2000, 0x2000, 0, 0)
+    records = [(BASE+0x2000+i*stride, b"") for i in range(count)]
+    prefix = dump([(BASE, "Receipts.exe")], [(BASE, header), *records])
+    struct.pack_into("<I", prefix, 32+24+4+8, extent)
+    table, = struct.unpack_from("<I", prefix, 52)
+    for i in range(count):
+        struct.pack_into("<Q", prefix, table+16+16*(i+1)+8, size)
+    lo, field = len(prefix), "week-total"
+    starts = [(128 << 10)-2, (1 << 20)-3, (3 << 20)-3, count*size-len(field)]
+    with path.open("r+b") as out:
+        out.write(prefix)
+        for index, at in enumerate(starts):
+            out.seek(lo+at)
+            out.write(field.encode("utf-16le" if index == 2 else "ascii"))
+        # The first physical "xyxyxy" crosses an RVA gap. Its overlapping
+        # successor is entirely in the next record and must survive.
+        out.seek(lo+size-2)
+        out.write(b"xyxyxyxy")
+        out.seek(lo+2*size-3)
+        out.write(b"joined")
+    batch = [field, "xyxyxy", "joined", "billed", "sold", "credit", "debit", "card"]
+    selected = "--search-in=.rdata"
+    rows = query(binary, path, batch, selected, "--gpu=off")
+    assert [h["offset"]-lo for h in rows] == [starts[0], size, *starts[1:]], rows
+    assert rows[1]["context"].startswith("xyxyxy") and rows[-1]["context"].endswith(field)
+    assert rows[3]["encoding"] == "utf16le"
+    assert query(binary, path, batch, selected, "--search-limit=2") == rows[:2]
+    assert query(binary, path, ["xyxyxy"], selected, "--gpu=off") == rows[1:2]
 
 
 def check_periodic_index(binary, tmp, cache):
