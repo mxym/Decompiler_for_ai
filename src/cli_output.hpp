@@ -92,6 +92,37 @@ inline void compact_import_calls(std::span<dfa::NativeLine> lines) {
     }
 }
 
+// Only inherit an adjacent field's complete call-site suffix on this
+// page. Keep each field RVA separate, even for identical accesses.
+inline void compact_field_sites(std::span<dfa::NativeLine> lines) {
+    std::string_view previous;
+    for (auto &line:lines) {
+        const std::string_view text=line.text;
+        const auto at=text.rfind(" via +0x");
+        if (at==text.npos) {
+            previous={};
+            continue;
+        }
+        const auto suffix=text.substr(at);
+        if (suffix==previous) {
+            line.text.replace(at,suffix.size()," via prev");
+            continue;
+        }
+        previous={};
+        std::uint32_t site;
+        const auto end=text.data()+text.size();
+        const auto [p,ec]=std::from_chars(text.data()+at+8,end,site,16);
+        if (ec!=std::errc{}) continue;
+        if (p!=end) {
+            if (end-p<3 || p[0]!=' ' || p[1]!='x') continue;
+            unsigned count;
+            const auto [last,error]=std::from_chars(p+2,end,count);
+            if (error!=std::errc{} || last!=end || count<2) continue;
+        }
+        previous=suffix;
+    }
+}
+
 inline void write_native_lines(std::span<const dfa::NativeLine> lines, bool json, bool address=false, bool comma=false) {
     if (lines.empty()) return;
     constexpr std::size_t chunk=64u<<10;
@@ -631,6 +662,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
             result.error = "address line too long";
         }
         if (compact && request.mode==dfa::NativeMode::Calls) compact_import_calls(result.lines);
+        if (compact && request.mode==dfa::NativeMode::Fields) compact_field_sites(result.lines);
         write_native_json(result, request.mode, request.limit, request.skip, mode==dfa::NativeMode::Session, compact ? &prior_scope : nullptr);
         if (mode == dfa::NativeMode::Session && result.error.empty()) previous.remember(result,request.mode,request.selected_reader,compact,fragment_anchor);
         std::cout.flush();

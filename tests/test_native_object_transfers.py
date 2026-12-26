@@ -146,10 +146,22 @@ def check_stack_transfers(exe, root):
     pe.write(path)
     for mode in ("--session", "--session-compact"):
         answer, = session(exe, path, [f"fields {combo:x}"], mode=mode)
+        address = f"+0x{sites[0]:x}"
+        second_site = "prev" if mode == "--session-compact" else address
         assert [(row["rva"], row["text"]) for row in answer["lines"]] == [
-            (indexed, f"arg1[rdx*4]+0x0 read32 via +0x{sites[0]:x}"),
-            (indexed+5, f"arg1[rdx*4]+0x0 read32 via +0x{sites[0]:x}"),
+            (indexed, f"arg1[rdx*4]+0x0 read32 via {address}"),
+            (indexed+5, f"arg1[rdx*4]+0x0 read32 via {second_site}"),
             (fifth+5, f"arg1+0x4 read32 via +0x{sites[1]:x}")], answer
+        # A page must always include its first full site. An inherited
+        # site must never redirect @2 to the first field's instruction.
+        asm, small, tail = session(exe, path, [f"fields {combo:x}", "asm @2 1",
+                                                f"fields {combo:x} 1", "next"], mode=mode)[1:]
+        assert asm["lines"][0]["rva"] == indexed+5, asm
+        assert small["lines"][0]["text"].endswith("via "+address), small
+        expected = {"rva": indexed+5, "text": f"arg1[rdx*4]+0x0 read32 via {address}"}
+        if mode == "--session":
+            expected["at"] = f"0x{indexed+5:x}"
+        assert tail["lines"] == [expected], tail
         entries = list(cases) + list(reversed(cases))
         rows = session(exe, path, [f"fields {ip:x} 64" for ip in entries], mode=mode)
         for ip, row in zip(entries, rows):
