@@ -99,6 +99,26 @@ def run(exe, root):
     check(*compressed(guard=prior.replace("f8", "fa"), copy=""), valid=False)
     check(*compressed(guard=prior, copy="48 89 d0"), valid=False)
     check(*compressed(guard=prior, copy="", extra="45 31 c0"), valid=False)
+    # Scheduled byte and word clears are still writes to the enclosing
+    # register. They cannot supply the missing high half of an index.
+    for clear in ("40 30 ff", "45 30 ed", "66 31 db", "30 ff 40 30 f6"):
+        check(*compressed(copy=clear + " 48 63 c1"), cases=cases)
+    for clear in ("30 c0", "30 e4", "66 31 c0", "45 30 c0"):
+        check(*compressed(extra=clear), valid=False)
+    check(*compressed(copy="30 c9 48 63 c1"), valid=False)
+    # Two predecessors meet at CMP after the image-base LEA. The
+    # second can retain or rebuild R8, but must still run the guard.
+    for branch, partial in (("eb d9", False), ("4c 8d 05 c9 ef ff ff eb d2", False),
+                            ("4c 8d 05 ca ef ff ff eb d2", True), ("45 30 c0 eb d6", True),
+                            ("eb de", True)):
+        code = bytes.fromhex("4c 8d 05 f9 ef ff ff 85 d2 74 25 83 f9 05 77 30 89 c8 40 30 ff "
+                             "41 0f b6 84 00 40 20 00 00 41 8b 8c 80 00 20 00 00 49 03 c8 ff e1")
+        data = fixture(code)
+        alt = bytes.fromhex(branch)
+        data[0x230:0x230+len(alt)] = alt
+        struct.pack_into("<4I", data, 0x400, *targets)
+        struct.pack_into("<6B", data, 0x440, *mapping)
+        check(data, 0x1029, cases=cases, partial=partial)
     # A returning interrupt could overwrite the upper half and retry.
     # Only the Windows user-mode fast-fail path ends unconditionally.
     for subsystem, stop, valid in ((2, "cd 29", True), (3, "cd 29", True),
@@ -378,10 +398,14 @@ def run(exe, root):
     for combine in ("31 d2 4c 01 c0 ff e0", "4c 01 c0 48 31 c9 ff e0",
                     "4c 01 c0 48 89 c2 31 c0 ff e2", "49 01 c0 31 c0 41 ff e0"):
         check(*relative(combine=combine), cases=targets[:2])
+    for spill in ("0f 11 44 24 08", "0f 29 45 e0", "f3 0f 7f 44 24 10", "66 0f 7f 45 e0"):
+        check(*relative(combine=spill+" 4c 01 c0 ff e0"), cases=targets[:2])
+    check(*spilled(after="0f 11 44 24 08 " + restore), valid=False)
     # These writes replace the compare flags, base, offset or destination.
     check(*relative(before="31 d2"), valid=False)
     for combine in ("45 31 c0 4c 01 c0 ff e0", "31 c0 4c 01 c0 ff e0",
-                    "4c 01 c0 31 c0 ff e0", "4c 01 c0 31 d2 31 c0 ff e0"):
+                    "4c 01 c0 31 c0 ff e0", "4c 01 c0 31 d2 31 c0 ff e0",
+                    "45 30 c0 4c 01 c0 ff e0", "30 e4 4c 01 c0 ff e0", "4c 01 c0 30 c0 ff e0"):
         check(*relative(combine=combine), valid=False)
     # Comparing ECX leaves the high half of RCX unknown. A bypass of
     # the compare can only justify a partial switch at this entry.

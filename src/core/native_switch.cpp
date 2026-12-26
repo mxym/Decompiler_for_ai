@@ -61,6 +61,14 @@ bool scheduled_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperan
         return reg(ops[0],32) || reg(ops[0],64);
     default: break;
     }
+    // A vector spill does not change a GPR. Keep its full memory write
+    // in the window so a reloaded memory selector still checks aliases.
+    if (ins.operand_count_visible==2 && ins.operand_count==2 && ops[0].size==128 &&
+        frame_slot(ops[0],ins.address_width) && ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE &&
+        reg(ops[1],128) && ZydisRegisterGetClass(ops[1].reg.value)==ZYDIS_REGCLASS_XMM &&
+        ops[1].actions==ZYDIS_OPERAND_ACTION_READ)
+        return ins.mnemonic==ZYDIS_MNEMONIC_MOVUPS || ins.mnemonic==ZYDIS_MNEMONIC_MOVAPS ||
+               ins.mnemonic==ZYDIS_MNEMONIC_MOVDQU || ins.mnemonic==ZYDIS_MNEMONIC_MOVDQA;
     if (!ins.operand_count_visible || ins.operand_count!=ins.operand_count_visible ||
         !reg(ops[0]) || !(ops[0].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return false;
     const auto cls=ZydisRegisterGetClass(ops[0].reg.value);
@@ -1226,6 +1234,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     auto selector_reg=mem.mem.index;
     std::optional<std::int64_t> remap;
     std::optional<std::uint32_t> shared_origin;
+    auto remap_begin=v.ip;
     unsigned stride=0;
     // MSVC compresses sparse switches with an unsigned byte/word lookup.
     // The check applies to the original selector, before this lookup.
@@ -1235,6 +1244,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
             index.mask==low(lookup.b.size) && indexed_load(lookup)) {
             const auto &m=lookup.b.mem;
             auto selector=m.index;
+            const auto before_origin=first;
             remap=base_at(m.base,index.definition);
             if (!remap && m.scale==1) {
                 remap=base_at(m.index,index.definition);
@@ -1253,6 +1263,10 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                 selector=m.base==base ? m.index : m.base;
             }
             if (remap) {
+                // Keep the address definition separate from the first
+                // instruction needed to prove the actual selector.
+                remap_begin=first;
+                first=before_origin;
                 *remap+=m.disp.value;
                 stride=m.scale;
                 selector_ip=lookup.ip;
@@ -1629,6 +1643,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     // Detached and inferred bounds retain their original proof windows.
     if (scheduled_update && (!otherwise || computed)) return {};
     const auto selector_begin=first;
+    first=std::min(first,remap_begin);
     std::optional<std::int64_t> table_base;
     if (fixed) {
         table_base=image.from_va(static_cast<std::uint64_t>(mem.mem.disp.value));
@@ -1749,6 +1764,15 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     // index again after adding back edges from the newly found arms.
     if (shared_origin && view==SwitchView::Cases)
         out.loop=SwitchTable::Loop{computed ? bound_ip : selector_begin,bound_ip,*shared_origin,
+            static_cast<unsigned>(ZydisRegisterGetId(selector_reg)),static_cast<unsigned>(ZydisRegisterGetId(base))};
+    // An alternate path can skip an image-base LEA while still
+    // executing the entire selector proof. Recheck its value at the
+    // first read and require the very same definition for both tables.
+    if (view==SwitchView::Cases && remap && !shared_origin && !computed && rva_table && otherwise &&
+        first<selector_begin && same_base && selector_base==base && writer(w,load,base)==base_write &&
+        (base_write<0 || (local_address(base_write) && w[base_write].ip==first)) &&
+        *table_base>=0 && *table_base<image.pe.image_size && *table_base+w[selector_load].b.mem.disp.value==*remap)
+        out.loop=SwitchTable::Loop{selector_begin,bound_ip,static_cast<std::uint32_t>(*table_base),
             static_cast<unsigned>(ZydisRegisterGetId(selector_reg)),static_cast<unsigned>(ZydisRegisterGetId(base))};
     const bool hoisted=needs_base_proof || (first<selector_begin && selector_begin<v.ip);
     if ((view==SwitchView::Cases || retry_default || separate || carried) &&
@@ -2018,8 +2042,10 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
             // Truncating it at a CMOV makes the next LEA look detached
             // and a mere upper bound look like a dense set of cases.
             const bool counter=(m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC) && reg(ops[0],32);
+            // Keep a byte or word clear as a partial write to the
+            // enclosing register. It never proves zero high bits.
             const bool update=!guard && reg(decoded[ips.size()-1].a,64) && (counter ||
-                (m==ZYDIS_MNEMONIC_XOR && reg(ops[0]) && ops[0].size>=32 &&
+                (m==ZYDIS_MNEMONIC_XOR && reg(ops[0]) &&
                  reg(ops[1]) && ops[0].reg.value==ops[1].reg.value));
             const bool scheduled=update || (!guard && (scheduled_write(ins,ops) || ins.meta.category==ZYDIS_CATEGORY_CMOV));
             const bool packed=!guard && reg(ops[0]) && ops[0].size>=32 &&
