@@ -174,8 +174,15 @@ void collect_candidates(const std::filesystem::path &root, const SearchOptions &
         if (cache_root.empty()) return false;
         const auto name = lower(path_utf8(path.filename()));
         if (name != "dfa-xrefs-v1" && name != "dfa-members-v1") return false;
+        const auto target=cache_root/name;
         std::error_code ec;
-        return std::filesystem::equivalent(path, cache_root / name, ec);
+        if (path==target || std::filesystem::equivalent(path,target,ec)) return true;
+        // A volume without stable file IDs may not establish equivalence
+        // even for the same directory reached by relative and absolute paths.
+        const auto here=std::filesystem::canonical(path,ec);
+        if (ec) return false;
+        const auto configured=std::filesystem::canonical(target,ec);
+        return !ec && here==configured;
     };
     using Directory = std::pair<std::filesystem::path, std::uint32_t>;
     std::vector<Directory> pending{{root, 0}};

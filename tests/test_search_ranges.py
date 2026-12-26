@@ -23,6 +23,23 @@ def sparse(file):
         None, 0, None, 0, ctypes.byref(returned), None))
 
 
+def check_saved_index(path, created, budget):
+    # Windows search indexes require a file version independent of timestamps.
+    # Detect the volume capability separately from whether DFA wrote a file.
+    if os.name == "nt":
+        kernel = ctypes.windll.kernel32
+        root = ctypes.create_unicode_buffer(32768)
+        flags = ctypes.c_ulong()
+        assert kernel.GetVolumePathNameW(str(path), root, len(root))
+        assert kernel.GetVolumeInformationW(root.value, None, 0, None, None, ctypes.byref(flags), None, 0)
+        if not flags.value & 0x02000000:  # FILE_SUPPORTS_USN_JOURNAL
+            assert not created, created
+            return None
+    saved, = created
+    assert saved.stat().st_size < budget
+    return saved
+
+
 def query(binary, path, words, *flags):
     proc = subprocess.run([binary, path, *("--search=" + w for w in words), *flags, "--json"],
                           check=True, capture_output=True, timeout=60)
@@ -119,8 +136,7 @@ def check_periodic_index(binary, tmp, cache):
     assert [(r["offset"], r["encoding"]) for r in expected] == [(hits[0][0], "utf16le"), (hits[1][0], "utf8")]
     initial = set(cache.rglob("*.qix"))
     assert query(binary, path, words, "--search-index") == expected
-    saved, = set(cache.rglob("*.qix")) - initial
-    assert saved.stat().st_size < 512
+    check_saved_index(path, set(cache.rglob("*.qix")) - initial, 512)
     assert query(binary, path, words) == expected
 
 
@@ -185,8 +201,7 @@ def check_session_filter(binary,tmp,cache):
     # prefix, the incomplete edge blocks and the unseen end of the file.
     pages=run("search-in 81..880083 missing-order-number\nsearch omitted-tail\nsearch 海外单据\n")
     assert pages[1]["hits"]==[{"offset":len(data)-15,"encoding":"ascii"}] and not pages[2]["hits"]
-    saved,=set(cache.rglob("*.qix"))-before
-    assert saved.stat().st_size<8192
+    check_saved_index(path, set(cache.rglob("*.qix")) - before, 8192)
     for word,at,encoding in needles:
         assert session_hits(binary,path,[word],"--gpu=off")==[[{"offset":at,"encoding":encoding}]]
 
@@ -357,8 +372,7 @@ def main():
             assert outputs[0] == outputs[1]  # includes context from either side of a hole
         expected_rows = query(binary,dense,words,"--search-ignore-case")
         assert query(binary,dense,words,"--search-ignore-case","--search-index") == expected_rows
-        saved, = cache.rglob("*.qix")
-        assert saved.stat().st_size < 8192
+        saved = check_saved_index(dense, set(cache.rglob("*.qix")), 8192)
         assert query(binary,dense,words,"--search-ignore-case") == expected_rows
         # A sparse scan may skip holes. A subsequent word must still find the other allocated extent.
         assert query(binary, holes, ["Control11Test"], "--search-index")[0]["offset"] == length - 13
@@ -409,6 +423,12 @@ def main():
         blocks=(dense.stat().st_size+(256<<10)-1)//(256<<10)
         payload=b"\xff"*(64*blocks)
         legacy=b"ARSBLK01"+struct.pack("<I",zlib.crc32(payload))+payload
+        if saved is None:
+            # No disk cache key on this volume. Keep a foreign index in
+            # the cache directory to check isolation and directory traversal.
+            print("[INFO] No USN journal support, checked that no index was published")
+            saved=cache/"dfa-xrefs-v1"/"foreign.qix"
+            saved.parent.mkdir(parents=True,exist_ok=True)
         saved.write_bytes(legacy)
         assert query(binary,dense,words,"--search-index","--search-ignore-case")==expected_rows
         assert session_hits(binary, dense, ["Control02Test"], "--search-ignore-case") == [
@@ -465,7 +485,14 @@ def main():
         magic=index_file.read_bytes()[:8].decode("ascii")
         assert query(binary,index_file,[magic])[0]["offset"]==0
         gone=subprocess.run([binary,Path(tmp),"--search="+magic,"--json"],capture_output=True)
-        assert gone.returncode==1 and not gone.stdout
+        assert gone.returncode==1 and not gone.stdout, (gone.returncode, gone.stdout[:512], gone.stderr[:512])
+        # Only the configured directory is private. Preserve ordinary input
+        # directories with the same name, including from a relative root.
+        unrelated = Path(tmp)/"project"/"dfa-xrefs-v1"/"sample.txt"
+        unrelated.parent.mkdir(parents=True)
+        unrelated.write_text(magic, encoding="ascii")
+        listed = subprocess.check_output([binary, ".", "--search="+magic, "--json"], cwd=tmp)
+        assert Path(json.loads(listed)["file"]).name == unrelated.name, listed
         current=Path(tmp)/"current.txt"
         replacement=Path(tmp)/"updated.txt"
         for path,marker in ((current,b"OldLabel"),(replacement,b"NewLabel")):
