@@ -44,6 +44,7 @@ void local_call_entries(FunctionCode &code,std::span<const std::uint32_t> entrie
         code.has_targets=true;
         ++it->second.incoming;
         it->second.non_branch_entry=true;
+        it->second.indirect_entry=true;
         note_switch_entry(code.switches,target,true);
     }
 }
@@ -6290,6 +6291,7 @@ static std::unique_ptr<FunctionCode> call_neighbours(const Image &image,const Fu
         if (const auto ix=window.ops.find(item.ip);ix!=window.ops.end()) {
             op.incoming=std::max(op.incoming,ix->second.incoming);
             op.non_branch_entry=ix->second.non_branch_entry;
+            op.indirect_entry=ix->second.indirect_entry;
             op.names=ix->second.names;
             op.remote_label=ix->second.remote_label;
         }

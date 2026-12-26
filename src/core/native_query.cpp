@@ -1375,6 +1375,7 @@ struct FunctionHistory {
             op.incoming=old.incoming;
             op.no_return=old.no_return;
             op.non_branch_entry=old.non_branch_entry;
+            op.indirect_entry=old.indirect_entry;
             if (!code.has_targets)
                 code.has_targets=op.non_branch_entry || (op.direct && *op.direct>=range.start && *op.direct<*range.end);
         }

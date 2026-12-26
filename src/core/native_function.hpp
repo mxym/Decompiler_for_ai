@@ -164,6 +164,8 @@ struct FunctionOp {
     bool inline_guard : 1 = false;
     bool no_return : 1 = false;
     bool non_branch_entry : 1 = false;
+    // Only these roots have no direct CALL operand to replay.
+    bool indirect_entry : 1 = false;
     bool index_checked : 1 = false;
     bool fixed_index : 1 = false;
     bool exit_stack : 1 = false;

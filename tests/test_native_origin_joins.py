@@ -303,6 +303,48 @@ def check_leaf_loops(exe, path):
         assert ("additional sources unresolved" not in joined["scope"]) == preserved, (code, joined)
 
 
+def check_call_entries(exe, path):
+    # The taken arm clears EAX. The other path CALLs the branch itself,
+    # bypassing XOR and arriving with different flags. An indirect entry
+    # identified through LEA has the same effect. If both enter at XOR,
+    # the local producer remains unconditional.
+    for branch in ("7401", "7501"):
+        for prefix, separate in (
+                ("85d2 7406 e8 03000000 c3", True),
+                ("85d2 740a 488d0505000000 ffd0 c3", True),
+                ("85d2 7406 e8 01000000 c3", False),
+                ("85d2 740a 488d0503000000 ffd0 c3", False),
+                ("85d2 7406 e8 f7ffffff c3", False),  # ordinary recursion
+                ("e8 00000000 58", False)):  # CALL to next instruction, POP
+            body = bytes.fromhex(prefix + " 31c0 " + branch + " c3 c3")
+            pc = 0x1000 + len(body) - 4
+            path.write_bytes(program([body])[0])
+            commands = (f"branch {pc:x}", f"guards {pc+3:x}", f"origin {pc:x},eax")
+            flag, guards, source = after_body(exe, path, "explain entry", *commands)
+            assert "xor eax, eax" in text(flag) and "xor eax, eax" in text(source)
+            assert ("additional flag sources" in flag["scope"]) == separate, (prefix, flag)
+            assert ("additional sources" in source["scope"]) == separate, (prefix, source)
+            edge = next(line["text"] for line in guards["lines"] if line["rva"] == pc)
+            if separate:
+                assert "always taken" not in str(flag) and "never taken" not in str(flag), flag
+                assert "fixed edge" not in edge and "impossible edge" not in edge, guards
+                assert "other flag sources" in edge, edge
+            else:
+                assert ("always taken" if branch == "7401" else "never taken") in text(flag)[0], flag
+                assert ("fixed edge" if branch == "7401" else "impossible edge") in edge, guards
+
+    # Neither a condition on the predecessor, nor a constant used by
+    # a local TEST, can constrain the path from the internal CALL.
+    for middle in ("85c9 7503", "31c0 eb00 85c0"):
+        code = "85d2 7406 e8 05000000 c3 " + middle + " 7401 c3 c3"
+        body = bytes.fromhex(code)
+        pc = 0x1000 + len(body) - 4
+        path.write_bytes(program([body])[0])
+        flag, guards = after_body(exe, path, "decompile entry", f"branch {pc:x}", f"guards {pc+3:x}")
+        assert "always taken" not in str(flag) and "never taken" not in str(flag), flag
+        assert "fixed edge" not in str(guards) and "impossible edge" not in str(guards), guards
+
+
 def check_history(exe, path):
     # Three independent guards precede the read. Interleave eight
     # different functions, then replace the oldest body and graph.
@@ -441,6 +483,7 @@ if __name__ == "__main__":
         check_edges(exe, Path(tmp)/"transfers.bin")
         check_partial_paths(exe, Path(tmp)/"partial.dll")
         check_leaf_loops(exe, Path(tmp)/"leaf.dll")
+        check_call_entries(exe, Path(tmp)/"entries.dll")
         check_history(exe, Path(tmp)/"history.dll")
         check_xmm_transfers(exe, Path(tmp)/"xmm.dll")
         check_cvtt_sources(exe, Path(tmp))
