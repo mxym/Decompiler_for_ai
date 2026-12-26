@@ -717,14 +717,15 @@ struct FileSearch {
         });
     }
 
-    void window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
+    void window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end,
+                bool allow_gpu=true) {
         while (begin<end) {
             const auto stop=begin+std::min(end-begin,gpu_window_size);
             if (!excludes_repeated(bytes,begin,stop)) break;
             begin=stop;
         }
         if (begin==end) return;
-        if (gpu_dispatch(end-begin,[&] {
+        if (allow_gpu && gpu_dispatch(end-begin,[&] {
             while (begin < end) {
                 const auto length = std::min(gpu_window_size, end - begin);
                 const auto stop = begin + length;
@@ -812,7 +813,31 @@ struct FileSearch {
                 return;
             }
         }
-        mapped_window(bytes,offset,0,bytes.size());
+        const auto ahead=plan.max_size-1+options.context;
+        std::size_t done=0;
+        if (source && bytes.size()>=search_detail::ParallelSearch::window_size &&
+            ahead<=cpu_window_size && options.context<=block_size) {
+            // Keep one sequential read in flight on the already-open file.
+            // A large selection need not fault every page into this process.
+            std::size_t at=offset;
+            auto read=[&](std::uint8_t *out,std::size_t n) {
+                if (!source->read_at(at,{out,n})) return false;
+                at+=n;
+                return true;
+            };
+            // Keep the device decision for the range. A tile boundary
+            // should not trigger a fresh OpenCL startup on a CPU scan.
+            bool allow_gpu=options.gpu==GpuMode::On || plan.terms.size()!=2;
+            auto visit=[&](auto block,std::size_t base,std::size_t first,std::size_t end) {
+                window(block,offset+base,first,end,allow_gpu);
+                allow_gpu=options.gpu==GpuMode::On || plan.gpu_patterns.has_value();
+                done=base+end;
+            };
+            if (pipeline(bytes.size(),ahead,read,visit)) return;
+        }
+        // A failed read can fall back to the mapping. Only the ordered
+        // visitor advances done, so the delivered prefix is never replayed.
+        mapped_window(bytes,offset,done,bytes.size());
     }
 
     struct PackedPart { std::size_t offset,base,size,lo,hi; };
@@ -1039,7 +1064,16 @@ struct FileSearch {
         const auto context=options.context;
         std::vector<std::uint8_t> front(tile+context+ahead),back(front.size());
         std::size_t base=0,begin=0,end=cpu_window_size,loaded=end+ahead;
-        if (!read(front.data(),loaded)) return false;
+        if (options.max_matches && !options.build_index) {
+            // Give an early hit a chance to end the lookup before starting
+            // a second read. Retain the overlap in the original buffer.
+            constexpr auto probe=128u<<10;
+            if (!read(front.data(),probe+ahead)) return false;
+            visit(std::span<const std::uint8_t>(front.data(),probe+ahead),0,0,probe);
+            if (stats.limit_reached) return true;
+            begin=probe;
+            if (!read(front.data()+probe+ahead,loaded-probe-ahead)) return false;
+        } else if (!read(front.data(),loaded)) return false;
         search_detail::NextRead job(read);
         for (;;) {
             const auto upper=end+std::min(tile,length-end);

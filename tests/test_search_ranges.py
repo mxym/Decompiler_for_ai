@@ -114,6 +114,8 @@ def check_continuous_search(binary, path):
     mib = 1 << 20
     words = ["Receipt", "Receipt-AB", "ABAB", "領収書", "Stock-count", "Deposit", "Catalog", "Invoice"]
     small = words[:3]
+    field = "daily-balance"
+    starts = [mib-3+d-1 for d in (128 << 10, mib, 3*mib, 7*mib)]
     with path.open("wb") as out:
         block = b"." * mib
         for _ in range(129):
@@ -127,6 +129,10 @@ def check_continuous_search(binary, path):
                 (127 * mib, "領収書", "utf-16le")]:
             out.seek(boundary - 3)
             out.write(text.encode(encoding))
+        for index, at in enumerate(starts):
+            codec = "utf-16le" if index%2 else "ascii"
+            out.seek(at-len("week ".encode(codec)))
+            out.write(("week "+field+" written").encode(codec))
     hits = query(binary, path, words, "--gpu=off")
     expected = [(mib-3, 0), (mib-3, 1), (mib+(1<<18)-3, 2), (mib+(1<<18)+1, 2),
                 (3*mib-3, 0), (3*mib-3, 1), (5*mib-3, 3), (127*mib-3, 3),
@@ -139,6 +145,14 @@ def check_continuous_search(binary, path):
     assert [h["offset"] for h in chosen] == [mib-3, 3*mib-3, 129*mib], chosen
     assert chosen[0]["context"].startswith("Receipt-AB") and chosen[-1]["context"].endswith("Receipt")
     assert query(binary, path, ["Receipt"], selected, "--search-limit=1") == chosen[:1]
+    # The selected stream starts at an odd offset. Carry the same suffix
+    # across the initial capped probe and subsequent reads, with no replay.
+    batch = [field, *words[4:]]
+    fields = query(binary, path, batch, selected, "--gpu=off", "--search-limit=4")
+    assert [h["offset"] for h in fields] == starts, fields
+    assert [h["encoding"] for h in fields] == ["ascii", "utf16le"]*2
+    assert all("week "+field+" written" in h["context"] for h in fields), fields
+    assert query(binary, path, [field], selected, "--gpu=off") == fields
     assert query(binary, path, words, "--search-index", "--gpu=off") == hits
     assert query(binary, path, words, "--gpu=off") == hits
 
