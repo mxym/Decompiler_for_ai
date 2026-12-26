@@ -239,15 +239,16 @@ def check_stack_branches(exe, root):
     path.write_bytes(data)
     sites = [ip+len(body)-4 for ip,body in zip(starts,bodies)]
     queries = [q for ip in sites for q in (f"branch {ip:x}",f"guards {ip+3:x} 1")]
-    rows = run(exe,path,queries)
-    reverse = run(exe,path,queries[::-1],mode="--session-compact")
-    assert [text(row) for row in rows]==[text(row) for row in reverse[::-1]]
-    for (_,want,detail),branch,guard in zip(cases,rows[::2],rows[1::2]):
-        for row,y,n in ((branch,"always taken","never taken"),(guard,"fixed edge","impossible edge")):
-            assert (y in text(row))==(want is True) and (n in text(row))==(want is False),row
-            assert detail in text(row) and text(row).count("movzx")<=1,row
-            if not detail:
-                assert not re.search(r" ; (?:mem\d+|eax)=",text(row)),row
+    for mode in ("--session","--session-compact"):
+        rows = run(exe,path,queries,mode=mode)
+        reverse = run(exe,path,queries[::-1],mode=mode)
+        assert [text(row) for row in rows]==[text(row) for row in reverse[::-1]]
+        for (_,want,detail),branch,guard in zip(cases,rows[::2],rows[1::2]):
+            for row,y,n in ((branch,"always taken","never taken"),(guard,"fixed edge","impossible edge")):
+                assert (y in text(row))==(want is True) and (n in text(row))==(want is False),row
+                assert detail in text(row) and text(row).count("movzx")<=1,row
+                if not detail:
+                    assert not re.search(r" ; (?:mem\d+|eax)=",text(row)),row
     # The same byte slices are available to an explicit origin request.
     byte,high,changed = run(exe,path,[
         f"origin {starts[10]+9:x},mem8[rsp+10]",
