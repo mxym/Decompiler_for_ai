@@ -1473,6 +1473,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (state_loop && masked && computed && computed->maximum==UINT8_MAX) computed.reset();
     if (state_loop && !masked && (!computed || computed->maximum>255)) return {};
     bool same_selector=false,separate=false,narrow_copy=false;
+    std::uint32_t selector_copy=0;
     if (computed) {
         if (base_write>=0 && (detached || incoming || split_field || reload || normalized || split_guard))
             first=std::min(first,w[base_write].ip);
@@ -1528,12 +1529,18 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
             const int last_write=writer(w,load,mem.mem.index);
             same_selector=parent(cmp.a.reg.value)==mem.mem.index && last_write<compare;
             if (checked_index(w,compare,index,count,first)) {
-                // An alternate guard can also supply this same index
-                // already extended, bypassing a MOVZX in the local path.
-                // Require a full-width proof on every entry to the load.
-                if (last_write>guard && parent(cmp.a.reg.value)==mem.mem.index) {
+                // An alternate guard may supply the same subscript at
+                // an extension or copy. Recheck the full width and the
+                // base on every path at the actual load. Only the local
+                // same-register MOVZX proof permits skipping that copy.
+                if (last_write>guard) {
                     const auto &ext=w[last_write];
-                    same_selector=ext.m==ZYDIS_MNEMONIC_MOVZX && reg(ext.b) && ext.b.reg.value==cmp.a.reg.value;
+                    if ((ext.m==ZYDIS_MNEMONIC_MOVZX || ext.m==ZYDIS_MNEMONIC_MOVSXD ||
+                         ext.m==ZYDIS_MNEMONIC_MOV) && reg(ext.b) && ext.b.reg.value==cmp.a.reg.value &&
+                        reg(ext.a) && ext.a.size>=32) {
+                        if (ext.m==ZYDIS_MNEMONIC_MOVZX && parent(cmp.a.reg.value)==mem.mem.index) same_selector=true;
+                        else if (!remap && same_base && width==4) selector_copy=ext.ip;
+                    }
                 }
                 // An explicit extension after CMP may already establish
                 // the full index. Do not depend on an earlier producer if
@@ -1777,7 +1784,10 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         out.loop=SwitchTable::Loop{selector_begin,bound_ip,static_cast<std::uint32_t>(*table_base),
             static_cast<unsigned>(ZydisRegisterGetId(selector_reg)),static_cast<unsigned>(ZydisRegisterGetId(base))};
     const bool hoisted=needs_base_proof || (first<selector_begin && selector_begin<v.ip);
-    if ((view==SwitchView::Cases || retry_default || separate || carried) &&
+    if (view==SwitchView::Cases && selector_copy && !computed && !hoisted)
+        out.loop=SwitchTable::Loop{selector_copy,v.ip,static_cast<std::uint32_t>(*anchor),
+            static_cast<unsigned>(ZydisRegisterGetId(mem.mem.index)),static_cast<unsigned>(ZydisRegisterGetId(base)),true};
+    else if ((view==SwitchView::Cases || retry_default || separate || carried) &&
         width==4 && !remap && same_base && (computed || same_selector || hoisted))
         out.loop=SwitchTable::Loop{hoisted && !computed && !same_selector ? selector_begin : v.ip,v.ip,
             static_cast<std::uint32_t>(*anchor),

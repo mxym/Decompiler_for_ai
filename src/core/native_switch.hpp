@@ -37,8 +37,13 @@ struct SwitchTable {
     std::vector<Destination> aliases;
     // A branch may skip a hoisted LEA if the local selector proof still
     // executes, or enter after a separate guard on the same selector.
-    // header == load requests a fresh full-width bound as well as the base.
-    struct Loop { std::uint32_t header, load, address; unsigned index, base; };
+    // If the selector is copied after the guard, every path must still
+    // execute that copy. Recheck the actual subscript at the later load.
+    struct Loop {
+        std::uint32_t header,load,address;
+        unsigned index,base;
+        bool copied=false;
+    };
     std::optional<Loop> loop;
     template<class Visit> void each_transfer(Visit visit) const {
         if (aliases.empty()) {

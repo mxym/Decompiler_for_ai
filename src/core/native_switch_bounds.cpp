@@ -979,6 +979,17 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
         if (s.compare.reg==reg) s.compare={};
         return;
     }
+    if (ins.mnemonic==ZYDIS_MNEMONIC_CDQE) {
+        // The implicit EAX source is unchanged. A prior unsigned check
+        // proves all of RAX only when it also excludes the sign bit.
+        const auto bound=s.regs[0].low_maximum;
+        s.regs[0]={};
+        s.extended32|=1;
+        s.narrow(0,bound);
+        if constexpr (extended) s.forget(0);
+        else if (s.compare.reg==0) s.compare={};
+        return;
+    }
     const auto dst=ins.operand_count_visible>=2 && ((v[0].actions & ZYDIS_OPERAND_ACTION_WRITE) ||
         ins.meta.category==ZYDIS_CATEGORY_CMOV) ? number(v[0]) : -1;
     auto value=dst>=0 ? assigned(s,image,ip,ins,v) : Value{};
@@ -1026,7 +1037,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
                 if (src>=0 && (s.extended32&(1u<<src))) extended_value=true;
             }
         }
-        if (extended_value || (ins.mnemonic==ZYDIS_MNEMONIC_CDQE && reg==0)) s.extended32|=1u<<reg;
+        if (extended_value) s.extended32|=1u<<reg;
         else s.extended32&=~(1u<<reg);
         s.regs[reg]=written ? value : Value{};
         if constexpr (extended) {
@@ -2208,7 +2219,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             if (loop.base!=fixed_switch_base && regs[loop.base].rva!=loop.address) { retry=candidate; return {}; }
             // For entries before the local guard, read_switch has already
             // checked the selector (including guarded memory reloads).
-            if (loop.header==loop.load && regs[loop.index].maximum>=table.targets.size()) {
+            if ((loop.header==loop.load || loop.copied) && regs[loop.index].maximum>=table.targets.size()) {
                 retry=candidate; return {};
             }
         }

@@ -1147,7 +1147,48 @@ def relative_inputs(exe, root):
     check("83 7c 24 28 02 88 4c 24 29 77 74 8b 44 24 28", valid=False)
 
 
+def alternate_copies(exe, root):
+    # Both guards can lead to the same copy. Its source, destination,
+    # width and subsequent table base must be checked at the shared read.
+    path = root / "entry-copy.exe"
+    for cmp, copy in (("f9", "89 c8"), ("f8", "48 98"), ("f8", "48 63 c0"),
+                      ("f9", "48 63 c1"), ("f8", "89 c0")):
+        for change in ("same", "smaller", "constant", "larger", "wrong", "skip", "base", "negative"):
+            data = fixture()
+            emit(data, 0, "89 c8 85 d2 74 2a 83 "+cmp+" 02 77 55 "+copy)
+            base = 0xb+len(bytes.fromhex(copy))
+            disp = struct.pack("<i", 0x1000-base-7).hex()
+            emit(data, base, "4c 8d 05 "+disp+" 49 63 04 80 4c 01 c0 ff e0")
+            site = 0x1000+base+14
+            to = {"skip": base, "base": base+7}.get(change, 0xb)
+            operand = "fe" if change=="wrong" else cmp
+            limit = {"larger": 3, "smaller": 1}.get(change, 2)
+            if change=="constant":
+                emit(data, 0x30, "31 c0 31 c9 eb d5")
+            elif change=="negative":
+                emit(data, 0x30, "b8 ff ff ff ff 89 c1 eb d2")
+            else:
+                emit(data, 0x30, f"83 {operand} {limit:02x} 76 {(to-0x35)&255:02x} c3")
+            for addr in (0x40, 0x48, 0x50, 0x58, 0x60):
+                emit(data, addr, f"b8 {addr:02x} 00 00 00 c3")
+            labels = [0x1040, 0x1048, 0x1050]
+            struct.pack_into("<iiii", data, 0x400, *(v-0x2000 for v in labels+[0x1058]))
+            path.write_bytes(data)
+            commands = f"explain entry 100\nexplain {site:x}[*] 20\nxref 1050\nxref 1058\n"
+            out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(),
+                                          env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+            view, table, refs, extra = map(json.loads, out.splitlines())
+            valid = change in ("same", "smaller", "constant")
+            assert ("unresolved indirect jump" in view["scope"]) != valid, (copy, change, view)
+            assert table["scope"].startswith("switch;") == valid, (copy, change, table)
+            if valid:
+                assert [v["rva"] for v in table["lines"]]==labels, (copy, change, table)
+                assert any(v["rva"]==site and v["text"]=="indirect-jump" for v in refs["lines"]), refs
+            assert not extra["lines"], (copy, change, extra)
+
+
 def run(exe, root):
+    alternate_copies(exe, root)
     byte_roots(exe, root)
     relative_inputs(exe, root)
     separated_cases(exe, root)
