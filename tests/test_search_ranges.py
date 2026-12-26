@@ -83,6 +83,31 @@ def check_sparse_rewrite(binary, path):
             assert [hit["offset"] for hit in hits] == [at]
 
 
+def check_many_prefixes(binary, path):
+    # Lots of different UTF-8 and UTF-16 prefixes, including a byte which
+    # resembles an ASCII letter inside a non-ASCII UTF-16 code unit.
+    batch = ["\u0141Bill", "Ledger", *(chr(0x4e00+i)+"\u53f7" for i in range(48))]
+    for short in ("", "!", "~!", "Q~!"):
+        words = batch+([short] if short else [])
+        data = bytearray(b"\x13" * 65539)
+        marks = [(31, 0, "utf16le"), (64, 1, "ascii"), (127, 2, "utf8"),
+                 (1023, 49, "utf16le"), (4095, 48, "utf8")]
+        if short:
+            marks += [(8191, 50, "ascii"), (16384, 50, "utf16le"), (len(data)-len(short), 50, "ascii")]
+        for at, index, encoding in marks:
+            word = words[index].lower() if index == 1 else words[index]
+            raw = word.encode("utf-16le" if encoding == "utf16le" else "utf-8")
+            data[at:at+len(raw)] = raw
+        if len(short) == 1:
+            marks.insert(-2, (16384, 50, "ascii"))
+        data[511:521] = "\u0161Bill".encode("utf-16le")
+        path.write_bytes(bytes(13)+data+bytes(2))
+        rows = query(binary, path, words, "--gpu=off", "--search-ignore-case",
+                     f"--search-in=d..{13+len(data):x}")
+        got = [(h["offset"]-13, words.index(h["needle"]), h["encoding"]) for h in rows]
+        assert got == marks, got
+
+
 def check_continuous_search(binary, path):
     # Cross the CPU prefix, worker boundaries, sequential read windows and
     # the last partial window. The same match can satisfy several patterns.
@@ -357,6 +382,7 @@ def main():
         dense, holes = [Path(tmp) / name for name in ("dense.bin", "sparse.bin")]
         cache = Path(tmp) / "filters"
         os.environ["DFA_CACHE"] = str(cache)
+        check_many_prefixes(binary, Path(tmp) / "prefixes.bin")
         check_sparse_rewrite(binary, Path(tmp) / "rewrite.bin")
         words = ["ĀB", "测Anchor", *(f"Control{i:02d}Test" for i in range(12))]
         length = 16 * (1 << 20) + 93

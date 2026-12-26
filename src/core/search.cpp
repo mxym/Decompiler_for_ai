@@ -256,6 +256,7 @@ class SearchPlan {
     std::optional<search_detail::ManyPatterns> many;
 #if defined(DFA_SEARCH_TARGET_AVX2)
     std::optional<search_detail::GramFilter> filter;
+    std::optional<search_detail::PrefixFilter> head_filter;
     std::array<search_detail::SearchAnchors,2> breaks{};
     unsigned break_count=0;
 
@@ -345,7 +346,10 @@ class SearchPlan {
             }
         }
 #if defined(DFA_SEARCH_TARGET_AVX2)
-        if (search_detail::has_search_avx2() && many->groups.size() <= 33) {
+        if (search_detail::has_search_avx2() && terms.size()<=256 &&
+            (many->groups.size()>33 || (prefix<4 && terms.size()>=32))) {
+            head_filter=search_detail::pattern_filter(patterns(),ignore_case);
+        } else if (search_detail::has_search_avx2() && many->groups.size() <= 33) {
             filter.emplace();
             unsigned index = 0;
             auto mark = [&](unsigned byte, auto &low, auto &high,unsigned bit) {
@@ -464,8 +468,18 @@ struct FileSearch {
         };
         auto pos = begin;
 #if defined(DFA_SEARCH_TARGET_AVX2)
-        if (plan.filter && pos<last) {
-            while (auto mask = search_detail::avx2_gram_candidates(tails, pos, last, *plan.filter)) {
+        if ((plan.filter || plan.head_filter) && pos<last) {
+            // The scalar tail handles the last one to three starts when
+            // fewer than four bytes are available for a prefix probe.
+            const auto heads=bytes.size()>=4 ? bytes.size()-3 : 0;
+            const auto finish=plan.head_filter ? std::min(last,heads) : last;
+            const auto candidates=[&] {
+                if (plan.head_filter) return search_detail::avx2_prefix_candidates(bytes.data(),pos,finish,*plan.head_filter);
+                return search_detail::avx2_gram_candidates(tails,pos,finish,*plan.filter);
+            };
+            while (pos<finish) {
+                auto mask=candidates();
+                if (!mask) break;
                 if (std::popcount(mask) >= 8)
                     break; // Dense candidates favor the scalar shift table for this block.
                 while (mask) {

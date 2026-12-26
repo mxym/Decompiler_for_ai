@@ -107,36 +107,53 @@ avx2_pair_candidates(const std::uint8_t *data, std::size_t &pos, std::size_t end
     }
     return 0;
 }
+#if !defined(_MSC_VER)
+#define DFA_BLOCK_AVX2 __attribute__((target("avx2")))
+#else
+#define DFA_BLOCK_AVX2
+#endif
 // A bit denotes a group of byte pairs. A matching pair must have a bit
 // in common across all four nibbles. False positives are checked by the caller.
-#if !defined(_MSC_VER)
-__attribute__((target("avx2")))
-#endif
-unsigned avx2_gram_candidates(const std::uint8_t *tails, std::size_t &pos, std::size_t end, const GramFilter &f) {
-    const auto al = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(f.a_low.data())));
-    const auto ah = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(f.a_high.data())));
-    const auto bl = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(f.b_low.data())));
-    const auto bh = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(f.b_high.data())));
+struct GramMasks { __m256i al,ah,bl,bh; };
+DFA_BLOCK_AVX2 static inline GramMasks load_masks(const GramFilter &f) {
+    return {
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(f.a_low.data()))),
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(f.a_high.data()))),
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(f.b_low.data()))),
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(f.b_high.data())))};
+}
+DFA_BLOCK_AVX2 static inline __m256i gram_matches(const std::uint8_t *p,const GramMasks &m) {
     const auto nibble = _mm256_set1_epi8(15);
+    const auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
+    const auto y = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + 1));
+    const auto a = _mm256_and_si256(_mm256_shuffle_epi8(m.al, _mm256_and_si256(x, nibble)),
+                                    _mm256_shuffle_epi8(m.ah, _mm256_and_si256(_mm256_srli_epi16(x, 4), nibble)));
+    const auto b = _mm256_and_si256(_mm256_shuffle_epi8(m.bl, _mm256_and_si256(y, nibble)),
+                                    _mm256_shuffle_epi8(m.bh, _mm256_and_si256(_mm256_srli_epi16(y, 4), nibble)));
+    return _mm256_and_si256(a,b);
+}
+DFA_BLOCK_AVX2 unsigned avx2_gram_candidates(const std::uint8_t *tails,std::size_t &pos,std::size_t end,
+                                              const GramFilter &f) {
+    const auto masks=load_masks(f);
     for (; end - pos >= 32; pos += 32) {
-        const auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(tails + pos));
-        const auto y = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(tails + pos + 1));
-        const auto a = _mm256_and_si256(_mm256_shuffle_epi8(al, _mm256_and_si256(x, nibble)),
-                                        _mm256_shuffle_epi8(ah, _mm256_and_si256(_mm256_srli_epi16(x, 4), nibble)));
-        const auto b = _mm256_and_si256(_mm256_shuffle_epi8(bl, _mm256_and_si256(y, nibble)),
-                                        _mm256_shuffle_epi8(bh, _mm256_and_si256(_mm256_srli_epi16(y, 4), nibble)));
-        const auto empty = _mm256_cmpeq_epi8(_mm256_and_si256(a, b), _mm256_setzero_si256());
+        const auto empty = _mm256_cmpeq_epi8(gram_matches(tails+pos,masks), _mm256_setzero_si256());
         const unsigned candidates = ~static_cast<unsigned>(_mm256_movemask_epi8(empty));
         if (candidates)
             return candidates;
     }
     return 0;
 }
-#if !defined(_MSC_VER)
-#define DFA_BLOCK_AVX2 __attribute__((target("avx2")))
-#else
-#define DFA_BLOCK_AVX2
-#endif
+DFA_BLOCK_AVX2 unsigned avx2_prefix_candidates(const std::uint8_t *bytes,std::size_t &pos,std::size_t end,
+                                               const PrefixFilter &f) {
+    const auto a=load_masks(f.first),b=load_masks(f.second);
+    for (;end-pos>=32;pos+=32) {
+        const auto hits=_mm256_and_si256(gram_matches(bytes+pos,a),gram_matches(bytes+pos+2,b));
+        const auto empty=_mm256_cmpeq_epi8(hits,_mm256_setzero_si256());
+        const unsigned candidates=~static_cast<unsigned>(_mm256_movemask_epi8(empty));
+        if (candidates) return candidates;
+    }
+    return 0;
+}
 DFA_BLOCK_AVX2 static inline __m256i fold_vector(__m256i v) {
     const auto upper = _mm256_and_si256(_mm256_cmpgt_epi8(v,_mm256_set1_epi8('A'-1)),
                                         _mm256_cmpgt_epi8(_mm256_set1_epi8('Z'+1),v));
