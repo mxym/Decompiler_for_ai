@@ -748,6 +748,10 @@ struct InputProbe {
     // A read of memory through an unchanged argument in the entry block
     // survives a later open edge, independently of the layout.
     unsigned entry_deref=0;
+    // Positive reads in a helper whose input layout remains open. Only
+    // use these when a caller explicitly forwards an incoming XMM lane.
+    std::array<std::uint8_t,4> helper_bits{};
+    std::uint8_t helper_vectors=0;
 };
 
 // A verified import is a fact about this image, independent of which
@@ -2144,7 +2148,8 @@ struct Probe {
     FrameIndices frame_indices;
     bool memory(State &s,U32 ip,const Operand &op,unsigned width,bool address,const Spill *stored=nullptr,HomeMove *move=nullptr,
                 bool atomic=false,bool scalar_access=false,std::uint64_t index_limit=UINT64_MAX,
-                bool update=false,bool compare=false,Reg block=ZYDIS_REGISTER_NONE,U32 scalar_source=0) {
+                bool update=false,bool compare=false,Reg block=ZYDIS_REGISTER_NONE,U32 scalar_source=0,
+                bool scalar_load=false) {
         if (!read(s,op.mem.base,width) || !read(s,op.mem.index,width)) return false;
         const auto frame=stack_base(s,op.mem.base);
         const auto index=stack_base(s,op.mem.index);
@@ -2250,6 +2255,16 @@ struct Probe {
         // locally by the wrapper. Keep a union over all paths in this
         // helper, but check each caller path against it separately.
         // A pointer-sized reload would need stack alias propagation.
+        if (scalar_load && depth==1 && !atomic && at>=40 && end<=40+stack_span && !(at%8)) {
+            // A floating load can precede the first XMM register
+            // use. Only the separate scalar pass may read this slot.
+            // Never use it to close an alias set or a helper layout.
+            if (scalar_helper) {
+                stack_bytes|=StackMask::bytes(at-40,op.size/8);
+                return true;
+            }
+            deferred_scalar=true;
+        }
         if (!unix_abi && depth && !layout && scalar_access && op.mem.base==ZYDIS_REGISTER_RSP &&
             at>=40 && end<=40+stack_span && op.size && op.size<=32 && op.size%8==0) {
             stack_bytes|=StackMask::bytes(at-40,op.size/8);
@@ -2952,7 +2967,7 @@ struct Probe {
                 if (plain_slot && i<2 && op.size>=128 && op.size<=512 && !(op.size%64) &&
                     ins.operand_count_visible==2 && ops[1-i].size==op.size && xmm_full_copy(ins) &&
                     (i ? xmm_load_copy(ins,ops) : xmm_store_copy(ins,ops))) block=ops[1-i].reg.value;
-                const bool scalar_stack_read=!unix_abi && !depth && !layout &&
+                const bool scalar_stack_read=!unix_abi && depth<=1 && !layout &&
                     frame_base && width==64 && (op.size==32 || op.size==64) &&
                     op.actions==ZYDIS_OPERAND_ACTION_READ && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX &&
                     i && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -2988,9 +3003,10 @@ struct Probe {
                 const auto index=indexed && (scalar || indexed_local) ? gpr_number(op.mem.index) : -1;
                 if (!memory(s,base+s.off-ins.length,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
                             (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,
-                            scalar || scalar_stack_read || fixed_read || lane || indexed_local,
+                            scalar || scalar_store || (!depth && scalar_stack_read) || fixed_read || lane || indexed_local,
                             index<0 ? UINT64_MAX : ~zeros.registers[index],update || scalar_store,
-                            m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST,block,scalar_source)) return false;
+                            m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST,block,scalar_source,
+                            scalar_stack_read && !indexed)) return false;
             } else if (!clear && !borrow && !mask_constant && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                        (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
                 const auto reg=gpr_number(op.reg.value);
@@ -3577,6 +3593,42 @@ struct Probe {
                 !consume_scalar(source,bits==32 ? 1u : 3u,true)) {
                 input_conflict=true;
                 return false;
+            }
+        }
+        // A wrapper can move a scalar into a different outgoing
+        // position, including when the helper has its own stack bank.
+        // Do not interpret an untouched XMM or an untyped copy alone
+        // as a read. Leave the helper's unresolved slots and all
+        // possible return aliases intact.
+        if (child.helper_vectors && !depth && !tail && !layout && !extended &&
+            !shared_lifetime && has_lane_copies && !unix_abi) {
+            bool used=false;
+            for (unsigned i=0;i<4;++i) {
+                if (!(child.helper_vectors&(1u<<i))) continue;
+                const auto source=s.xmm_origins[i];
+                if (!(source&15)) continue;
+                if (!consume_scalar(source,child.helper_bits[i]==32 ? 1u : 3u,true)) {
+                    input_conflict=true;
+                    return false;
+                }
+                used=true;
+            }
+            // A qword fed to an XMM load can also be a spilled input
+            // address. The scalar walk does not track a pointer moved
+            // back from XMM, so do not use it across such a spill.
+            if (used && child.stack_bytes) {
+                const auto start=s.stack[4]+32;
+                const auto end=start+int(8*child.stack_bytes.slots());
+                for (const auto &slot:std::span(s.saved).first(s.saved_count))
+                    if (slot.at<end && start<slot.at+8) {
+                        input_conflict=true;
+                        return false;
+                    }
+            }
+            if (used) for (unsigned i=0;i<4;++i) {
+                if (child.helper_vectors&(1u<<i)) continue;
+                const auto width=child.helper_bits[i];
+                if (width && !observe(s.values[slots[i]],register_bytes(ZYDIS_REGISTER_NONE,width))) return false;
             }
         }
         // A nested transfer has no call-site proof for a bounded layout.
@@ -4562,6 +4614,25 @@ struct Probe {
         return HelperRax::Unchanged;
     }
 
+    void retain_scalar_uses(InputProbe &prior) const {
+        if (!typed_vectors || possible_handler || inconsistent_decode || input_conflict ||
+            !normal_exit || uncertain_flow || unknown_jump || direct_tail || open_tail || self_call ||
+            stack_argument_address || stack_overwrite || stored_inputs || return_storage ||
+            indirect_return_storage || returned_inputs || (high_reads&~low_reads) ||
+            ((pending_vectors|scalar_vectors)&~typed_vectors) ||
+            (prior.stack_bytes&~stack_bytes) || (stack_bytes && (incomplete || !frame_only))) return;
+        for (unsigned i=0;i<4;++i)
+            if ((typed_vectors&(1u<<i)) && (reads[slots[i]] || prior.inputs.bits[i])) return;
+        // With stack inputs, require an entirely closed walk. The
+        // caller must supply every byte before using these reads.
+        // Keep GPR reads in the same bank, even if they occur
+        // after the first floating operation in the helper.
+        prior.stack_bytes|=stack_bytes;
+        prior.helper_vectors=static_cast<std::uint8_t>(typed_vectors);
+        for (unsigned i=0;i<4;++i)
+            prior.helper_bits[i]=static_cast<std::uint8_t>((typed_vectors&(1u<<i)) ? scalar_reads[i] : reads[slots[i]]);
+    }
+
     InputProbe run() {
         const auto summary=[&](CallInputs inputs={}) {
             // Opaque callees make the input frontier incomplete, but a
@@ -5161,7 +5232,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         image.readonly_section(target,n,true))
         result.entry_deref=probe.entry_deref&probe.initial_args;
     if (depth==1 && probe.deferred_scalar && !layout && !shared && !probe.inconsistent_decode &&
-        !probe.stack_bytes && !result.inputs.resolved) {
+        !result.inputs.resolved && (!probe.stack_bytes || !possible_handler)) {
         // Keep late checks of an XMM helper out of the caller's shared
         // instruction budget. Only a complete, independently proved
         // register bank may replace the original partial observations.
@@ -5175,12 +5246,13 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         auto candidate=retry->run();
         const auto &more=candidate.inputs;
         bool compatible=more.resolved && more.vectors && !more.unresolved && !more.required &&
-            !candidate.stack_bytes && !local.cycles && !local.dependencies;
+            !candidate.stack_bytes && !probe.stack_bytes && !local.cycles && !local.dependencies;
         for (unsigned i=0;i<result.inputs.count && compatible;++i) {
             const auto width=result.inputs.bits[i];
             if (width && ((more.vectors&(1u<<i)) || more.bits[i]!=width)) compatible=false;
         }
         if (compatible) result=candidate;
+        else if (!local.cycles) retry->retain_scalar_uses(result);
     }
     if (forward && !*forward && !depth && probe.stack_tail && probe.stack_tail!=UINT32_MAX &&
         !layout && !shared && !possible_handler && !probe.self_call && !probe.unknown_jump &&

@@ -4111,6 +4111,51 @@ def check_helper_return_width(exe, path):
     assert "sub_1010(rbx,edx=4,3,2,mem32[rsp+32]=7)" in text(result), result
 
 
+def check_forwarded_scalar_reads(exe, path):
+    # The wrapper sends its fourth input to the helper's fifth slot
+    # and moves its third input to XMM3. RDX is first read after the
+    # floating operation. Neither slot number is a source declaration.
+    def view(load="f20f104530", use="f20f58d8", store="f20f115c2420", move="0f28da", end="",
+             set_r8="41b807000000", single=False, handler=False):
+        helper = bytes.fromhex("55 4889e5 " + load + use + " 8b01 0302 4401c0 " + end + " 5dc3")
+        target = 0x1000 + (len(helper)+15)//16*16
+        assert target == 0x1020
+        wrapper = bytes.fromhex("4883ec38 8b01 " + store + move + set_r8)
+        wrapper += direct(0xe8, target+len(wrapper), 0x1000) + bytes.fromhex("4883c438 c3")
+        entry = target + (len(wrapper)+15)//16*16
+        setup = bytes.fromhex("4883ec38 4889d9 4889f2 " + ("f30f1013 f30f101e" if single else "f20f1013 f20f101e"))
+        caller = setup + direct(0xe8, entry+len(setup), target) + bytes.fromhex("4883c438 c3")
+        data, entries = program([helper, wrapper, caller])
+        assert entries == [0x1000, target, entry]
+        append_unwind(data, ("09000000 10100000" if handler else "01000000", "01000000"))
+        struct.pack_into("<I", data, 0x98+16, entry)
+        path.write_bytes(data)
+        cmd = f"explain {entry:x}"
+        first, _, _, repeat = run(exe, path, [cmd, f"explain {target:x}", "explain 1000", cmd])
+        assert first == repeat
+        return text(first)
+
+    assert "sub_1020(rcx,rdx,xmm2.f64,xmm3.f64)" in view()
+    assert "sub_1020(rcx,rdx,xmm2.f64,xmm3.f64)" in view(load="660f2edb f20f104530")
+    assert "sub_1020(rcx,rdx,xmm2.f32,xmm3.f32)" in view(
+        load="f30f104530", use="f30f58d8", store="f30f115c2420", single=True)
+    # A later opaque call can leave the register suffix open without
+    # erasing a preceding scalar comparison in the helper.
+    assert "sub_1020(rcx,rdx,xmm2.f32,xmm3.f32)" in view(
+        load="", use="0f2edb", end="4883ec20 ff15 00010000 4883c420", store="f30f58db", single=True)
+    # Missing or conditional setup, a partial slot, a pointer load,
+    # a copy alone, a killed value, conflicting banks or precisions,
+    # a write through an input, an echo or an open edge.
+    for kwargs in (dict(store=""), dict(store="85c0 7406 f20f115c2420"), dict(store="f30f115c2420"),
+                   dict(load="f20f104538"), dict(load="488b4530", use="660f2edb"), dict(use="0f28c3"),
+                   dict(move="0f28da 660fefdb"), dict(set_r8=""), dict(use="660f2ed8 0f2ed8"),
+                   dict(end="ff01"), dict(end="4889c8"), dict(end="ffe0"), dict(handler=True)):
+        assert "sub_1020(" not in view(**kwargs), kwargs
+    # MOVQ can return the input address or use it as a write target.
+    assert "sub_1020(" not in view(use="660f2ed8", store="f20f58db 48894c2420", end="66480f7ec0")
+    assert "sub_1020(" not in view(use="660f2ed8", end="66480f7ec0 440100")
+
+
 def check_home_cursor(exe, path):
     # The loop visits exactly the eight bytes spilled from RDX. Reading
     # one byte past the home or walking away from the boundary must fail.
@@ -7027,6 +7072,7 @@ if __name__ == "__main__":
         check_spilled_results(exe, root / "spilled-results.dll")
         check_separate_returns(exe, root / "separate-returns.dll")
         check_helper_return_width(exe, root / "helper-return-width.dll")
+        check_forwarded_scalar_reads(exe, root / "forwarded-scalar-reads.dll")
         check_home_cursor(exe, root / "cursor.dll")
         check_nested_lifetime_inputs(exe, root / "base.dll")
         check_string_count_literals(exe, root / "string-count-literals.dll")
