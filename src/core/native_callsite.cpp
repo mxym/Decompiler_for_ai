@@ -5218,7 +5218,9 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                     else if (focus && (!physical || position || !observed->stack[0]) &&
                              frame_slot(dst,op.ins.address_width) && dst.mem.base==ZYDIS_REGISTER_RSP &&
                              dst.mem.disp.value>=32 && !(dst.mem.disp.value%8) && bit(op.ops[1].reg.value)) {
-                        source=stack_store_source(image,code,begin,true);
+                        // A grouped row can start before this store. Keep
+                        // its own PC so the register can be queried there.
+                        source=stack_store_source(image,code,begin,at==row.rva);
                         if (!source.empty()) source+="@+0x"+hex_rva(at);
                     }
                     if (!source.empty()) {

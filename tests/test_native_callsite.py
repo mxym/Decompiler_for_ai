@@ -1575,7 +1575,7 @@ def check_ordered_arguments(exe, root):
         return text(row)
 
     row = inspect(stores + addresses)
-    assert "[rsp+40]=rdi; sub_1000(rcx=rsi,rdx=rsi+32,r8=rsi+64,r9=rsi+96,mem64[rsp+32]=r13,rdi)" in row, row
+    assert "[rsp+40]=rdi; sub_1000(rcx=rsi,rdx=rsi+32,r8=rsi+64,r9=rsi+96,mem64[rsp+32]=r13@+0x1029,rdi)" in row, row
     row = inspect(stores + "488b4d00 488b5508 4c8b4510 4c8b4d18")
     assert "sub_1000(rcx=[rbp],rdx=[rbp+8],r8=[rbp+16],r9=[rbp+24],r13,rdi)" in row, row
     reverse = inspect(stores + "488b5508 488b4d00 4c8b4510 4c8b4d18")
@@ -1672,8 +1672,11 @@ def check_ordered_inputs(exe, root):
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
         row, full_view, body, repeat = run(exe, path, [ask, "decompile entry", "explain entry", ask])
-        assert text(row) == text(repeat) and text(row) in text(body)
-        assert f"[[rsp+32]=rdi,r9=rbx,r8=rsi,{rhs},rdx=r12,rcx=r13]" in text(row)
+        expected = f"call +0x1000 [[rsp+32]=rdi,r9=rbx,r8=rsi,{rhs},rdx=r12,rcx=r13]"
+        assert expected in text(body), body
+        if rhs == "[rsp+40]=eax":
+            expected = expected.replace(rhs, f"mem32[rsp+40]=eax@+0x{pc - 10:x}")
+        assert text(row) == text(repeat) == expected, row
         assert "mem32[rsp+40] = eax" in text(full_view)
 
     # Full SysV output uses the same evaluation order with different ABI slots.
@@ -2966,6 +2969,13 @@ def check_submitted_inputs(exe, root):
     row, full = select("ffd3 488d05 e3ffffff 4889442420 41b902000000", read)
     assert row == "call +0x1000 [mem64[rsp+32]=image+0x1000@+0x101d,r9d=2]", row
     assert "mem64[rsp+32]=rax" in full and "@+0x101d" not in full, full
+
+    # If only EAX is known, the selected row's address already identifies
+    # its first instruction. A later store needs a separate origin point.
+    row, _ = select("89442420 4889d1", leaf)
+    assert row.endswith("mem32[rsp+32]=eax)"), row
+    row, full = select("4989d9 89442420 4889d1", leaf)
+    assert row.endswith("mem32[rsp+32]=eax@+0x1017)") and "@+0x1017" not in full, row
 
     # EDX can forward the low bytes of the caller's ECX. One path
     # through a 32-bit move prevents reusing the whole entry register.
