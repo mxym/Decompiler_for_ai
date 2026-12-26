@@ -2361,6 +2361,50 @@ def check_gnu_unwind_inputs(exe, root):
         assert "sub_1000(" not in text(answer), (options, answer)
 
 
+def check_deferred_layouts(exe, root):
+    path = root / "large-dispatch.dll"
+    # Separate the setup from each call. The last target reads only R8D,
+    # so a larger number of probes cannot establish a contiguous layout.
+    helpers = [bytes.fromhex("8b 41 08 c3") for _ in range(60)]
+    helpers.append(bytes.fromhex("44 89 c0 c3"))
+    *entries, start = program(helpers+[b"\xc3"])[1]
+
+    def make(count, tail):
+        code = bytearray.fromhex("53 48 83 ec 20")
+        def call(target):
+            code.extend(bytes.fromhex("48 8d 4b 10 90"))
+            site = start+len(code)
+            code.extend(relative_call(site, target))
+            return site
+
+        for target in entries[:48]:
+            call(target)
+        for i in range(count):
+            call(entries[48+i%12])
+        missing = call(entries[-1])
+        late = call(entries[-2])
+        repeat = call(entries[1])
+        code.extend(bytes.fromhex("48 83 c4 20 5b "+tail))
+        data, layout = program(helpers+[code])
+        assert layout[-1] == start
+        path.write_bytes(data)
+        return late, repeat, missing
+
+    # An unresolved tail disables reuse after the site budget. Earlier
+    # layouts must still work after a long sequence of fresh targets.
+    for count, tail in ((10, "c3"), (248, "ff e0")):
+        late, repeat, missing = make(count, tail)
+        queries = [f"explain call:{site:x} 1" for site in (late, repeat, missing)]
+        queries.extend((f"explain caller:{entries[-2]:x} 1", f"explain call:{late:x} 1"))
+        extra, known, hole, caller, again = run(exe, path, queries)
+        assert text(extra) == text(again)
+        assert text(known) == "sub_1010(rcx)", known
+        assert "sub_13c0(" not in text(hole), hole
+        assert text(caller) == "sub_13b0(rcx)", caller
+        if tail == "c3":
+            assert text(extra) == text(caller), extra
+
+
 def check_physical_literal_budget(exe, root):
     path = root / "physical-literals.dll"
     compact=0x1000
@@ -2567,6 +2611,7 @@ if __name__ == "__main__":
         check_imported_conditions(Path(sys.argv[1]).resolve(), Path(tmp))
         check_cpp_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_gnu_unwind_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_deferred_layouts(Path(sys.argv[1]).resolve(), Path(tmp))
         check_physical_literal_budget(Path(sys.argv[1]).resolve(), Path(tmp))
         check_masked_entry_bits(Path(sys.argv[1]).resolve(), Path(tmp))
         check_lifetime_aliases(Path(sys.argv[1]).resolve(), Path(tmp))

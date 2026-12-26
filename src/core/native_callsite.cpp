@@ -3131,8 +3131,20 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // physical input display even if its result is unused or unknown.
         return !declaration->name.empty() && declaration->count==input.count && declaration->widths==input.bits;
     };
-    for (auto &row:body.rows) {
+    // A recovered switch can introduce dozens of distinct targets.
+    // First finish every call to layouts already admitted. Use only
+    // the remaining site and preparation budgets for deferred rows,
+    // so fresh targets never displace later uses of known helpers.
+    constexpr auto target_limit=48u;
+    const bool defer=!image.sysv_abi() && code.bound && !code.inferred && !code.fragment &&
+        !code.windowed && !unwind;
+    std::vector<BodyRow *> deferred;
+    const auto rows=body.rows.size();
+    for (std::size_t i=0;i<rows+deferred.size();++i) {
+        const bool late=i>=rows;
+        if (late && !sites) break;
         if (!sites && !code.windowed && (!reuse_layout || (!other_budget && !trial_work))) break;
+        auto &row=late ? *deferred[i-rows] : body.rows[i];
         const bool setup=row.kind==BodyRowKind::CallSetup;
         if (row.region!=RegionForm::None ||
             (!setup && row.kind!=BodyRowKind::Statement && row.kind!=BodyRowKind::ShortAssembly) ||
@@ -3162,7 +3174,11 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         if (op.direct) {
             saved=layouts.find(*op.direct);
             if (saved==layouts.end()) {
-                if (layouts.size()>=48 || (!sites && !reused)) continue;
+                if (layouts.size()>=target_limit && !late) {
+                    if (defer && sites && deferred.size()<observed_site_limit) deferred.push_back(&row);
+                    continue;
+                }
+                if (layouts.size()>=2*target_limit || (!sites && !reused)) continue;
                 input=call_inputs(image,*op.direct);
                 if ((input.count || input.resolved) && !allows(*op.direct,input)) input={};
                 saved=layouts.emplace(*op.direct,Layout{input,{},{},{}}).first;
