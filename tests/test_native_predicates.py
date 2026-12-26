@@ -186,6 +186,10 @@ def check_branch_values(exe, root):
             assert text(full) == text(brief), (full, brief)
         else:
             assert "fixed edge" not in text(brief) and "impossible edge" not in text(brief)
+            # Compact predicates may replace the CMP but must still
+            # carry a register threshold learned from earlier writes.
+            detail = cases[i//2][2].split(" ; ")[-1]
+            assert detail in text(brief), brief
     for (_,want,detail),branch,guard in zip(cases,rows[::2],rows[1::2]):
         for row,yes,no in ((branch,"always taken","never taken"), (guard,"fixed edge","impossible edge")):
             assert (yes in text(row)) == (want is True) and (no in text(row)) == (want is False), row
