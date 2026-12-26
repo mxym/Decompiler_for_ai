@@ -4859,8 +4859,20 @@ struct Probe {
         if (self_call && (!independent_return || uncertain_flow || input_conflict || unknown_jump ||
             open_tail || return_storage || indirect_return_storage || return_entry_pointer ||
             (uncertain_return && !narrow_exit))) return summary(result);
-        if (return_storage && (!layout || layout->unknown_return))
+        if (return_storage && (!layout || layout->unknown_return)) {
+            // An echoed destination prevents an ordered call. It does
+            // not undo actual register reads. Keep only 64-bit reads
+            // from an unbroken bank, for physical display at a caller
+            // that can prove these registers still hold entry values.
+            if (!depth && !unix_abi && !layout && !extended && !shared_lifetime &&
+                !leaf_only && !self_call && normal_exit && !input_conflict && !uncertain_flow &&
+                !inconsistent_decode && !unknown_jump && !open_tail && !direct_tail &&
+                !stack_argument_address && !high_reads && !result.unresolved &&
+                observed==(1u<<result.count)-1)
+                for (unsigned i=0;i<result.count;++i)
+                    if (result.bits[i]==64) result.entry_reads|=1u<<i;
             return depth ? summary() : summary(result);
+        }
         const bool high_only=(high_reads&~low_reads)!=0;
         const bool contiguous=observed==(1u<<result.count)-1;
         const bool closed_body=!incomplete && exit_seen && contiguous && (!high_only || layout);
@@ -4974,7 +4986,7 @@ struct Probe {
             !result.required && normal_exit && !storage_risk && !input_conflict)
             for (unsigned i=0;i<result.count;++i)
                 if (result.bits[i]==32 && ((entry_read32|(local_cutoff ? cutoff_read32 : 0))&(1u<<slots[i])))
-                    result.entry_read32|=1u<<i;
+                    result.entry_reads|=1u<<i;
         // A complete observed register bank can survive an unfinished
         // control-flow walk. Keep it conditional on a complete local
         // assignment group and the same shape at independent callers.
@@ -5765,7 +5777,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
         const bool prefix=result.count==7;
         if (prefix) {
             result.count=0;
-            result.entry_read32=(memo>>17)&63;
+            result.entry_reads=(memo>>17)&63;
         } else result.required=(memo>>17)&63;
         result.unresolved=(memo>>23)&63;
         result.resolved=(memo>>29)&1;
@@ -5814,7 +5826,12 @@ CallInputs call_inputs(const Image &image,U32 target) {
         retry.check_child_stop=child_stop;
         const auto candidate=inspect(image,target,retry,0);
         const auto &more=candidate.inputs;
-        bool fits=!retry.cycles && (more.resolved || more.caller_trial) && !more.bounded_body &&
+        // The retry can confirm both a forwarded read and a returned
+        // pointer alias. Preserve them together as physical evidence,
+        // without replacing an existing caller trial.
+        const bool physical=more.entry_reads && !result.trial && !result.empty_trial &&
+            !budget.stack_tail && !forward && more.count==result.count;
+        bool fits=!retry.cycles && (more.resolved || more.caller_trial || physical) && !more.bounded_body &&
             !more.encoded && !more.required && !more.vectors && more.count>=result.count &&
             (!child_stop || (more.resolved && more.count==result.count && !more.unresolved &&
                             !more.stack[0] && !more.trial)) &&
@@ -5937,9 +5954,9 @@ CallInputs call_inputs(const Image &image,U32 target) {
         result.bounded_body ? bounded_marker : result.unresolved|((result.caller_trial || result.empty_trial) ? win_trial : 0u);
     // The spare count tag is private to this process-local memo. It is
     // emitted only for unencoded, unclosed and strictly observed widths.
-    const bool prefix=result.entry_read32!=0;
+    const bool prefix=result.entry_reads!=0;
     const auto value=(std::uint64_t(target)<<32)|(prefix ? 7 : result.count)|(widths<<3)|
-        ((prefix ? result.entry_read32 : result.required)<<17)|
+        ((prefix ? result.entry_reads : result.required)<<17)|
         (missing<<23)|(unsigned(result.resolved)<<29)|(unsigned(result.encoded)<<30)|
         (unsigned(result.corroborate)<<31);
     word.store(value,std::memory_order_relaxed);

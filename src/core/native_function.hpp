@@ -262,7 +262,7 @@ struct FunctionCode {
         bool incomplete=false,sequence_setup=false;
         std::uint8_t inputs=0,prepared=0;
         std::uint8_t bytes=0,words=0;
-        std::uint8_t entry_read32=0;
+        std::uint8_t entry_reads=0;
         WinStackWidths stack{};
         struct PreparedValue {
             // Store retains a writer when the register no longer

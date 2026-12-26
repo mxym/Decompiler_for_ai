@@ -6943,6 +6943,21 @@ def check_return_storage(exe, path):
 
 
 def check_return_storage_display(exe, path):
+    # Writing through RCX and returning that same pointer keeps the
+    # logical positions open. Expose only independently read registers
+    # whose entry values actually reach the call.
+    def entry_inputs(setup="", body="488911 4889c8 c3"):
+        shown = pe_call(exe, path, [bytes.fromhex(body)], setup, slots=(0x1000, 0x1010))
+        assert "sub_1000(" not in shown, shown
+        return next(line for line in shown.splitlines() if "call +0x1000" in line)
+
+    assert entry_inputs() == "call +0x1000 [in rcx=entry.rcx,rdx=entry.rdx]"
+    assert entry_inputs(body="488909 4889c8 c3") == "call +0x1000 [in rcx=entry.rcx]"
+    assert entry_inputs("31c9 90") == "call +0x1000 [in rcx=0,rdx=entry.rdx]"
+    assert entry_inputs("b101 90") == "call +0x1000 [in rdx=entry.rdx]"
+    for barrier in ("85c0 7402 31d2 90", "ff1500020000 90"):
+        assert "entry." not in entry_inputs(barrier)
+
     setup = bytes.fromhex(
         "48 83 ec 58 c7 44 24 38 07000000 48 8d 4c 24 28 ba 07000000 48 85 c9 74 01 90"
     )

@@ -3431,7 +3431,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             input.bits[input.count++]=64;
         site.count=input.count;
         site.vectors=input.vectors;
-        site.entry_read32=0;
+        site.entry_reads=0;
         site.negative_literals=0;
         site.observed=true;
         if (!confirmed) site.prepared=definitions.prepared(call,input,args);
@@ -3673,8 +3673,10 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             src.size=static_cast<ZyanU16>(input.encoded || (assigned&mask) ? widths[i] : 64u);
             src.reg.value=physical_register(args[i],src.size);
             bool unchanged_entry=false;
-            const bool prefix=(input.entry_read32&mask) && site.incomplete &&
-                widths[i]==32 && !open_caller && !op.incoming && !op.non_branch_entry &&
+            const bool prefix=(input.entry_reads&mask) && site.incomplete &&
+                (image.sysv_abi() ? widths[i]==32 :
+                    widths[i]==64 && !setup && !code.inferred && !unwind && !op.remote_label) &&
+                !open_caller && !op.incoming && !op.non_branch_entry &&
                 code.bound && !code.ops.empty() && code.ops.begin()->first==entry;
             unsigned offset=0;
             const bool address=widths[i]==64 && !site.incomplete && !site.sequence_setup &&
@@ -3683,7 +3685,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                 std::optional{nearby.values[i]&(src.size<64 ? (std::uint64_t{1}<<src.size)-1 : UINT64_MAX)} :
                 register_literal(image,code,call->first,src,straight_line,prefix ? &unchanged_entry : nullptr,
                                  address ? &offset : nullptr);
-            if (unchanged_entry) site.entry_read32|=mask;
+            if (unchanged_entry) site.entry_reads|=mask;
             if (n) {
                 literals.values[i]=*n;
                 literals.mask|=mask;
@@ -5318,7 +5320,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         // the same callee already appeared in linear display order.
         if (!row.repeated_call || (setup_count && begin->second.incoming && !image.sysv_abi()))
             evidenced_inputs|=observed->bytes|observed->words;
-        if (!expression) evidenced_inputs|=observed->entry_read32;
+        if (!expression) evidenced_inputs|=observed->entry_reads;
     }
     const auto positions=physical && !observed->incomplete && !image.sysv_abi() &&
         !chain && !leading && setup_count ?
@@ -5664,7 +5666,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             }
             joined+=reg;
             if (!literal.empty()) joined+="="+literal;
-            else if (!expression && (site.entry_read32&(1u<<i))) joined+=std::string("=entry.")+reg;
+            else if (!expression && (site.entry_reads&(1u<<i))) joined+=std::string("=entry.")+reg;
         } else joined+=values[i];
     }
     if (observed && observed->stack[0]) {
