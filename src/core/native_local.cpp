@@ -2089,21 +2089,22 @@ std::string stack_bits(std::uint64_t value,unsigned bits) {
     return "u"+std::to_string(bits)+"("+(value<1000 ? std::to_string(value) : "0x"+hex_rva(value))+")";
 }
 
-// Fold just a direct definition on the selected store's own history.
+// Follow exact copies on the selected store's own history.
 // An implicit, partial or conditional replacement ends the search too.
 std::optional<std::pair<std::uint32_t,std::uint64_t>> stored_literal(
         const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,
         ZydisRegister reg,unsigned bits) {
     // The caller already bounded the known predecessor history to 128.
+    StoredLiteral source{reg,bits};
     while (!path.empty()) {
         const auto ip=path.back();
         path=path.first(path.size()-1);
         Instruction op;
         if (!decoder.read(image,ip,op) || opaque(op.ins) || op.ins.meta.category==ZYDIS_CATEGORY_CALL ||
             op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(op.ins.mnemonic)) break;
-        const auto def=stored_definition(image,ip,op.ins,{op.op,op.ins.operand_count},reg,bits);
-        if (def.value) return std::pair{ip,*def.value};
-        if (def.written) break;
+        if (source.trace(image,ip,op.ins,{op.op,op.ins.operand_count})) continue;
+        if (source.value) return std::pair{ip,*source.value};
+        break;
     }
     return {};
 }

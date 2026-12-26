@@ -364,36 +364,82 @@ std::optional<std::uint64_t> register_literal(const Image &image,const FunctionC
     return {};
 }
 
-// Shared by physical stack queries and call rows. The nearest write
-// must stop both searches, even when only one byte or lane changed.
-StoredDefinition stored_definition(const Image &image,std::uint32_t ip,const Ins &ins,
-                                   std::span<const ZydisDecodedOperand> operands,Reg reg,unsigned bits) {
+// A copy changes the source of the earlier part of the walk. In
+// particular, overwriting that source *after* the copy is harmless.
+bool StoredLiteral::trace(const Image &image,std::uint32_t ip,const Ins &ins,
+                          std::span<const ZydisDecodedOperand> operands) {
     const auto vector=xmm_id(reg);
     const auto root=gpr_number(reg);
     for (const auto &dst:operands) {
         if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
         if (vector>=0 ? xmm_id(dst.reg.value)!=vector : gpr_number(dst.reg.value)!=root) continue;
-        StoredDefinition result{true,{}};
         if (&dst!=operands.data() || ins.operand_count_visible<2 ||
-            (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return result;
+            (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return false;
         const auto &src=operands[1];
         if (vector>=0) {
-            const auto need=bits==32 ? 1u : 3u;
+            const auto scalar=xmm_scalar_result_bits(ins);
+            if (bits==128 && scalar) bits=scalar;
+            const auto need=bits==32 ? 1u : bits==64 ? 3u : 15u;
             const auto effect=xmm_write(ins,operands.data(),need);
-            if (!effect.known || effect.masked || effect.affected!=need) return result;
-            if (effect.zero==need) result.value=0;
-            else if (xmm_load_copy(ins,operands.data()) && src.size==bits && xmm_scalar_result_bits(ins)==bits)
-                if (const auto addr=xref::static_address(image,ip,ins,src)) result.value=image.fixed_word(*addr,bits);
+            if (!effect.known || effect.masked || effect.affected!=need) return false;
+            if (effect.zero==need) value=0;
+            else if (xmm_load_copy(ins,operands.data()) && src.size==bits && scalar==bits) {
+                if (const auto addr=xref::static_address(image,ip,ins,src)) value=image.fixed_word(*addr,bits);
+            } else {
+                const auto m=ins.mnemonic;
+                const auto last=ins.operand_count_visible-1;
+                const auto &from=operands[last];
+                if ((xmm_full_copy(ins) || (scalar==bits &&
+                    (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_VMOVSS ||
+                     m==ZYDIS_MNEMONIC_MOVSD || m==ZYDIS_MNEMONIC_VMOVSD ||
+                     m==ZYDIS_MNEMONIC_MOVQ || m==ZYDIS_MNEMONIC_VMOVQ))) &&
+                    from.type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(from.reg.value)>=0 &&
+                    effect.inputs[last]==need) {
+                    reg=from.reg.value;
+                    return true;
+                }
+            }
         } else {
-            result.value=direct_gpr_literal(ins,operands.data());
-            if (!result.value && ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.size==dst.size)
-                if (const auto addr=xref::static_address(image,ip,ins,src)) result.value=image.fixed_word(*addr,src.size);
-            if (result.value) *result.value>>=byte_shift(reg);
+            value=direct_gpr_literal(ins,operands.data());
+            if (!value && ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.size==dst.size) {
+                if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(src.reg.value)>=0 &&
+                    (dst.size==32 || dst.size==64) && !byte_shift(reg)) {
+                    // A dword destination cleared its high half. Retain
+                    // that truncation through subsequent qword copies.
+                    bits=std::min<unsigned>(bits,dst.size);
+                    reg=src.reg.value;
+                    return true;
+                }
+                if (const auto addr=xref::static_address(image,ip,ins,src)) value=image.fixed_word(*addr,src.size);
+            }
+            if (value) *value=(*value>>byte_shift(reg))&fixed_width::low(bits);
         }
-        if (result.value) *result.value&=fixed_width::low(bits);
-        return result;
+        return false;
     }
-    return {};
+    return true;
+}
+
+static StoredLiteral nearby_source(const Image &image,const FunctionCode &code,Iter at,StoredLiteral source) {
+    ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
+    for (unsigned n=0;n<16 && at!=code.ops.begin();++n) {
+        const auto &[next,use]=*at;
+        if (use.incoming || use.non_branch_entry || use.remote_label) break;
+        const auto &[ip,op]=*--at;
+        if (std::uint64_t(ip)+op.ins.length!=next || op.names || literal_barrier(op.ins,image.pe.subsystem) ||
+            op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(op.ins.mnemonic)) break;
+        const auto operands=data_operands(image,ip,op,scratch);
+        if (!operands.data() || !source.trace(image,ip,op.ins,operands)) break;
+    }
+    return source;
+}
+
+StoredLiteral nearby_xmm_literal(const Image &image,const FunctionCode &code,Iter assignment) {
+    const auto &[ip,op]=*assignment;
+    if (op.ins.operand_count_visible<2 || op.names || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        xmm_id(op.ops[0].reg.value)<0) return {ZYDIS_REGISTER_NONE,0};
+    StoredLiteral source{op.ops[0].reg.value,128};
+    if (!source.trace(image,ip,op.ins,{op.ops,op.ins.operand_count_visible})) return source;
+    return nearby_source(image,code,assignment,source);
 }
 
 std::optional<U64> stored_register(const Image &image,const FunctionCode &code,Iter store,bool verified_local) {
@@ -406,19 +452,7 @@ std::optional<U64> stored_register(const Image &image,const FunctionCode &code,I
         (copy.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(copy.ins,v))) return {};
     const auto reg=v[1].reg.value;
     if (gpr_number(reg)<0 && xmm_id(reg)<0) return {};
-    ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
-    for (unsigned n=0;n<16 && store!=code.ops.begin();++n) {
-        const auto &[next,use]=*store;
-        if (use.incoming || use.non_branch_entry || use.remote_label) break;
-        const auto &[ip,op]=*--store;
-        if (std::uint64_t(ip)+op.ins.length!=next || op.names || literal_barrier(op.ins,image.pe.subsystem) ||
-            op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(op.ins.mnemonic)) break;
-        const auto operands=data_operands(image,ip,op,scratch);
-        if (!operands.data()) break;
-        const auto def=stored_definition(image,ip,op.ins,operands,reg,v[0].size);
-        if (def.written) return def.value;
-    }
-    return {};
+    return nearby_source(image,code,store,{reg,v[0].size}).value;
 }
 
 namespace {
@@ -524,6 +558,7 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
                   std::span<const ZydisDecodedOperand> operands) {
     const auto &ins=op.ins;
     if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(ins.mnemonic)) writes.vectors=0;
+    bool duplicate=false;
     for (const auto &v:operands) {
         const bool write=v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
         if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
@@ -535,9 +570,12 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
             if (!writes.vectors) continue;
             const auto id=xmm_id(v.reg.value);
             if (id<0 || id>=4 || !(writes.vectors&(1u<<id))) continue;
-            // Stop at a use too. Without a verified layout a consumed
-            // temporary adds noise to the selected call's input evidence.
-            if (write && &v==operands.data() && !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) writes.xmm[id]=pc;
+            // A full copy between two selected positions leaves the
+            // same value in both. Any other use can be a temporary.
+            if (write && &v==operands.data() && !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) {
+                writes.xmm[id]=pc;
+                duplicate=ins.operand_count_visible==2 && xmm_full_copy(ins);
+            } else if (!write && duplicate && &v==operands.data()+1) continue;
             writes.vectors&=~(1u<<id);
         }
         if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;

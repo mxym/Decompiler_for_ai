@@ -3124,6 +3124,66 @@ def check_thread_loads(exe, path):
         assert ("sub_1000(" in out) == (i < 2), (op, out)
 
 
+def check_copied_store_literals(exe, path):
+    # A call without a signature can show the physical assignment and
+    # the exact bits in its outgoing slot. Keep the instruction boundary
+    # at the last assignment, even if the literal came from another register.
+    def selected(code, number=1.25, writable=False, reloc=False):
+        caller = bytes.fromhex("4883ec38 " + code + " 8b09")
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")
+        data, _ = program([bytes.fromhex("ff25 80000000"), caller])
+        struct.pack_into("<I", data, 0x98 + 16, 0x1010)
+        sh = 0x98 + 240 + 40
+        data.extend(bytes(0x440 - len(data)))
+        for offset in (8, 16):
+            struct.pack_into("<I", data, sh + offset, 0x40)
+        struct.pack_into("<I", data, sh + 36, 0xc0000040 if writable else 0x40000040)
+        struct.pack_into("<" + ("d" if code.startswith("f2") else "f"), data, 0x420, number)
+        if reloc:
+            struct.pack_into("<II", data, 0x98 + 112 + 5 * 8, 0x2030, 12)
+            struct.pack_into("<IIHH", data, 0x430, 0x2000, 12, 0xa020, 0)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        origin = f"origin rva:{pc:x},mem64[rsp+32]"
+        body, row, value, again, repeat = run(exe, path, ["explain entry", ask, origin, ask, "explain entry"],
+                                              mode="--session-compact")
+        assert text(row) == text(again) and text(body) == text(repeat)
+        assert "[prior " not in text(body) and "sub_1000(" not in text(row)
+        return text(row), text(value)
+
+    row, _ = selected("660fefd2 660f28ca")
+    assert "xmm1=0@+0x1018,xmm2=0@+0x1014" in row
+    row, _ = selected("660fefd2 660f28ca 0f58d0")
+    assert "xmm1=0@+0x1018" in row and "xmm2=0" not in row
+    for move in ("0f28cc", "c5f828cc", "660f6fcc"):
+        assert "xmm1=0@+0x1018" in selected("660fefe4 " + move + " 0f58e0")[0]
+    for move in ("f30f10cc", "c5ea10cc"):
+        assert "xmm1.f32=0@+0x1018" in selected("660fefe4 " + move)[0]
+    for prefix, bits, value in (("f3", 32, 1.25), ("f2", 64, -0.0)):
+        code = prefix + "0f1025 04100000 0f28cc"
+        assert f"xmm1.f{bits}={value}@+0x101c" in selected(code, value)[0]
+        for case in (dict(writable=True), dict(reloc=True), dict(number=float("nan"))):
+            assert "xmm1" not in selected(code, **case)[0]
+    for prefix in ("85db 7404 660fefe4", "660fefe4 0f58e0", "660fefe4 0fae09",
+                   "660fefe4 c5fc77", "660fefe4 ffd3"):
+        assert "xmm1=0" not in selected(prefix + " 0f28cc")[0]
+    row, value = selected("660fefe4 0f28cc 0f58e0 f20f114c2420")
+    assert "mem64[rsp+32]=0@+0x101e" in row and "u64(0) ; from +0x1014" in value, (row, value)
+    # A low single-precision copy cannot prove the upper half of a double.
+    row, value = selected("660fefe4 f30f10cc f20f114c2420")
+    assert "mem64[rsp+32]=0" not in row and "u64(0)" not in value
+
+    wide = "48b8 78563412 11223344 "
+    for move, literal in (("4889c7", "0x4433221112345678"), ("89c7", "0x12345678")):
+        row, value = selected(wide + move + " 31c0 48897c2420")
+        assert f"mem64[rsp+32]={literal}@" in row and f"u64({literal}) ; from +0x1014" in value
+    for change in ("b400", "0f44c3", "f7e3", "ffd3"):
+        row, value = selected(wide + change + " 4889c7 48897c2420")
+        assert "mem64[rsp+32]=" not in row and "u64(0x4433221112345678)" not in value
+
+
+
 def check_scalar_constants(exe, path):
     def selected(kind, number, writable=False, reloc=False, setup=""):
         prefix = "f3" if kind == "f" else "f2"
@@ -5169,6 +5229,7 @@ if __name__ == "__main__":
         check_packed_scalar_math(exe, root / "packed-math.dll")
         check_mixed_scalars(exe, root / "scalars.dll")
         check_packed_scalars(exe, root / "packed-scalars.dll")
+        check_copied_store_literals(exe, root / "copied-store-literals.dll")
         check_scalar_constants(exe, root / "scalar-constants.dll")
         check_early_literals(exe, root / "early-literals.dll")
         check_cleanup_inputs(exe, root / "cleanup.dll")

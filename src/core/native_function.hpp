@@ -288,12 +288,20 @@ struct FunctionCode {
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
                                                const ZydisDecodedOperand &src,bool straight_line=false,
                                                bool *unchanged_entry=nullptr,unsigned *stack_offset=nullptr);
-struct StoredDefinition {
-    bool written=false;
-    std::optional<std::uint64_t> value;
+// Follow the low bits of a stored register back through pure copies.
+// A full vector query starts at 128 bits. Only an actual scalar move
+// may select a narrower floating view for a prior physical assignment.
+struct StoredLiteral {
+    ZydisRegister reg;
+    unsigned bits;
+    std::optional<std::uint64_t> value{};
+    // True if an earlier definition is still needed. A blocked walk
+    // stops with no value, even on an implicit or conditional write.
+    bool trace(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
+               std::span<const ZydisDecodedOperand> operands);
 };
-StoredDefinition stored_definition(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
-    std::span<const ZydisDecodedOperand> operands,ZydisRegister reg,unsigned bits);
+StoredLiteral nearby_xmm_literal(const Image &image,const FunctionCode &code,
+    decltype(FunctionCode::ops)::const_iterator assignment);
 std::optional<std::uint64_t> stored_register(const Image &image,const FunctionCode &code,
     decltype(FunctionCode::ops)::const_iterator store,bool verified_local=false);
 struct CallWrites {

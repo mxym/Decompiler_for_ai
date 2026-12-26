@@ -3992,19 +3992,12 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         }
         const auto pc=writes.xmm[i];
         if (unused&(1u<<i)) continue;
-        const auto *op=prior(pc);
-        if (!op) continue;
-        const auto bits=xmm_scalar_result_bits(op->ins);
-        if (!bits) {
-            const auto effect=xmm_write(op->ins,op->ops,15);
-            if (effect.known && !effect.masked && effect.zero==15)
-                add(pc,"xmm"+std::to_string(i),"0");
-            continue;
-        }
-        const auto lanes=bits==32 ? 1u : 3u;
-        const auto v=PreparedArguments::scalar(image,pc,*op,bits,xmm_write(op->ins,op->ops,lanes));
-        if (v.kind==PreparedArguments::Value::Scalar)
-            add(pc,xmm_part({i,lanes}),Image::float_text(v.value,bits));
+        if (!prior(pc)) continue;
+        const auto source=nearby_xmm_literal(image,code,code.ops.find(pc));
+        if (!source.value) continue;
+        if (source.bits==128) add(pc,"xmm"+std::to_string(i),"0");
+        else if (auto text=Image::float_text(*source.value,source.bits);!text.empty())
+            add(pc,xmm_part({i,source.bits==32 ? 1u : 3u}),std::move(text));
     }
     for (unsigned i=0;i<writes.stack.size();++i) {
         if (!writes.stack[i] || writes.stack[i]>=row_start) continue;
