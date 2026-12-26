@@ -223,8 +223,9 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
     // earlier setup of that extra slot can still veto the trial.
     const auto slots=std::find(trial.stack.begin(),trial.stack.end(),0)-trial.stack.begin();
     const auto group_end=slots ? 40+8*static_cast<int>(slots) : stack_end;
+    const unsigned expected_stack=(1u<<slots)-1;
     unsigned stack_gpr=0,stack_xmm=0,needs_integer=0,addressed=0,stored_gpr=0;
-    bool widths=true,older=false;
+    bool widths=true,older=false,interrupted=false;
     const auto label=std::upper_bound(code.labels.begin(),code.labels.end(),it->ip);
     const auto start=label==code.labels.begin() ? 0u : *std::prev(label);
     for (unsigned steps=0;steps<32 && it!=code.ops.begin() && it->ip>start;++steps) {
@@ -247,6 +248,17 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             continue;
         }
         if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        // A complete group must not grow across an instruction we
+        // would otherwise stop at. For an incomplete integer setup,
+        // VZEROUPPER leaves the low XMM lanes and GPRs untouched.
+        // Sign-extension of AX/EAX cannot set an argument register.
+        const bool pending=slots && !trial.vectors &&
+            ((written&expected_stack)!=expected_stack || std::popcount(integer)<2 || (trial.required&~integer));
+        if (pending && (ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER ||
+            (!(stored_gpr&1) && (ins.mnemonic==ZYDIS_MNEMONIC_CDQE || ins.mnemonic==ZYDIS_MNEMONIC_CWDE)))) {
+            interrupted=true;
+            continue;
+        }
         if (!ins.operand_count_visible || ins.mnemonic==ZYDIS_MNEMONIC_PUSH ||
             ins.mnemonic==ZYDIS_MNEMONIC_POP || ins.mnemonic==ZYDIS_MNEMONIC_XCHG) break;
         const auto &dst=ops[0];
@@ -266,6 +278,19 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             const auto gpr=gpr_number(dst.reg.value);
             if (gpr>=0) {
                 const auto source=1u<<gpr;
+                // A register that is overwritten closer to the call,
+                // or outside the argument bank, cannot be a new setter.
+                // Keep looking for independent writes to the other slots.
+                if (!older && !clear && pending && !(reg&~integer) && !(stored_gpr&source) &&
+                    dst.actions==(ZYDIS_OPERAND_ACTION_READ|ZYDIS_OPERAND_ACTION_WRITE)) {
+                    switch (ins.mnemonic) {
+                    case ZYDIS_MNEMONIC_ADD:case ZYDIS_MNEMONIC_SUB:case ZYDIS_MNEMONIC_AND:
+                    case ZYDIS_MNEMONIC_OR:case ZYDIS_MNEMONIC_XOR:case ZYDIS_MNEMONIC_SHL:
+                    case ZYDIS_MNEMONIC_SHR:case ZYDIS_MNEMONIC_SAR:
+                    case ZYDIS_MNEMONIC_INC:case ZYDIS_MNEMONIC_DEC:interrupted=true;continue;
+                    default:break;
+                    }
+                }
                 if (((reg&~integer) || (stored_gpr&source)) && ins.mnemonic==ZYDIS_MNEMONIC_LEA &&
                     dst.size==64 && ops[1].mem.base==ZYDIS_REGISTER_RSP &&
                     ops[1].mem.index==ZYDIS_REGISTER_NONE) {
@@ -341,6 +366,11 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             // a scalar register. Do not skip the first extra slot.
             if (!slots && trial.vectors && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
                 (dst.size==32 || dst.size==64) && !(off%8)) continue;
+            if (pending && off>=group_end && !written &&
+                (ins.mnemonic==ZYDIS_MNEMONIC_MOV || xmm_store_copy(ins,ops))) {
+                interrupted=true;
+                continue;
+            }
             break;
         }
         if (off>=group_end) {
@@ -406,7 +436,11 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
     out.stack_seen|=highest;
     // Only a compatible, full-width group can corroborate an
     // otherwise unobserved register. Keep longer groups as vetoes.
-    if (widths && vectors==trial.vectors && !((trial.required|needs_integer)&~integer))
+    // If we crossed unrelated work, require every argument register
+    // to be set independently. Two neighbouring stores alone could
+    // come from a shorter, private convention.
+    if (widths && (!interrupted || integer==15) &&
+        vectors==trial.vectors && !((trial.required|needs_integer)&~integer))
         out.stack_repeated|=highest;
 }
 

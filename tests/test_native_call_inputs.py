@@ -1530,6 +1530,41 @@ def check_stack_lanes(exe, path):
         assert "sub_1000(" not in row, (replacement, row)
 
 
+def check_peer_arithmetic(exe, path):
+    leaf = bytes.fromhex("8b442428 0301 03c2 4401c0 4401c8 85d2 7406 ff2500010000 c3")
+    fifth = "c7442420 07000000 "
+    regs = "4889d9 ba04000000 41b803000000 41b902000000 "
+
+    def first(peer):
+        parts = [leaf]
+        commands = []
+        for setup in (fifth + regs, peer):
+            entry = 0x1000 + sum((len(b) + 15) // 16 * 16 for b in parts)
+            put = bytes.fromhex("4881ec88010000 " + setup)
+            pc = entry + len(put)
+            parts.append(put + direct(0xe8, pc, 0x1000) + bytes.fromhex("4881c488010000 c3"))
+            commands.append(f"explain call:rva:{pc:x} 1")
+        data, entries = program(parts)
+        struct.pack_into("<I", data, 0x98 + 16, entries[1])
+        path.write_bytes(data)
+        a, b = run(exe, path, commands, mode="--session-compact")
+        repeat = run(exe, path, commands[::-1], mode="--session-compact")
+        assert [text(b), text(a)] == [text(r) for r in repeat]
+        return "sub_1000(" in text(a)
+
+    # Scratch operations may separate a slot from the register
+    # assignments. A register modified after its setter is different.
+    for scratch in ("4801d8", "4883c601", "83ca01", "4898", "c5f877",
+                    "4889b42460010000"):
+        assert first(fifth + scratch + regs), scratch
+    for other in (fifth + regs + "83ca01", fifth + "4898 " + regs.rsplit(" ", 2)[0],
+                  fifth + "4831c0 48f7e3 " + regs, fifth + "488903 " + regs,
+                  fifth + "4883ec10 4883c410 " + regs, fifth + "f30f101b " + regs,
+                  regs + "488d442420 4883c008 4889442420 ",
+                  "c744242809000000 " + fifth + "4898 " + regs):
+        assert not first(other), other
+
+
 def check_repeated_stack_setup(exe, path):
     # The ordinary and deduplicated walks see the same slots. The
     # ordinary walk spends its helper allowance before the last call
@@ -5485,6 +5520,7 @@ if __name__ == "__main__":
         check_shared_suffix(exe, root / "shared-suffix.dll")
         check_tail_replacement(exe, root / "tail-replacement.dll")
         check_stack_lanes(exe, root / "stack-lanes.dll")
+        check_peer_arithmetic(exe, root / "peer-arithmetic.dll")
         check_biased_frame(exe, root / "biased-frame.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_late_helpers(exe, root / "late-helpers.dll")
