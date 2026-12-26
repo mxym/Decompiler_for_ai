@@ -400,6 +400,16 @@ bool StoredLiteral::trace(const Image &image,std::uint32_t ip,const Ins &ins,
                 }
             }
         } else {
+            if (dst.size<32 && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                ins.operand_count_visible==2 && !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) {
+                const auto offset=byte_shift(reg),start=byte_shift(dst.reg.value);
+                if (offset<start || offset+bits>start+dst.size) return false;
+                if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                    value=(src.imm.value.u>>(offset-start))&fixed_width::low(bits);
+                else if ((ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
+                         src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==dst.reg.value) value=0;
+                return false;
+            }
             value=direct_gpr_literal(ins,operands.data());
             if (!value && ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.size==dst.size) {
                 if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(src.reg.value)>=0 &&
@@ -447,7 +457,8 @@ std::optional<U64> stored_register(const Image &image,const FunctionCode &code,I
     const auto *v=copy.ops;
     if (code.overlap || code.fragment || code.resume_rva ||
         (!verified_local && ((code.windowed && !code.window_incoming) || !code.partial.empty())) || copy.names || copy.ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
-        v[0].actions!=ZYDIS_OPERAND_ACTION_WRITE || (v[0].size!=32 && v[0].size!=64) ||
+        v[0].actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+        (v[0].size!=8 && v[0].size!=16 && v[0].size!=32 && v[0].size!=64) ||
         v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
         (copy.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(copy.ins,v))) return {};
     const auto reg=v[1].reg.value;
@@ -464,6 +475,7 @@ struct StackSetup {
     bool active=false;
     unsigned permitted=~0u;
     bool changed_base=false;
+    unsigned narrow=0;
 
     void exclude_from(std::int64_t start) {
         if (start>=32 && start<32+8*std::int64_t(WinStackWidths{}.size()))
@@ -471,7 +483,8 @@ struct StackSetup {
     }
 
     void finish(CallWrites &writes) const {
-        for (unsigned i=std::countr_one(initialized&permitted);i<writes.stack.size();++i) writes.stack[i]=0;
+        const auto slots=writes.stack[0] ? initialized : initialized&~narrow;
+        for (unsigned i=std::countr_one(slots&permitted);i<writes.stack.size();++i) writes.stack[i]=0;
     }
 };
 
@@ -604,12 +617,26 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
         if (write && start>=32 && start<32+8*std::int64_t(writes.stack.size()) && start%8==0 &&
             v.size>=32 && v.size<=64 && v.actions==ZYDIS_OPERAND_ACTION_WRITE)
             setup.initialized|=1u<<((start-32)/8);
-        for (auto mask=writes.slots;mask;mask&=mask-1) {
+        for (auto mask=writes.slots|setup.narrow;mask;mask&=mask-1) {
             const auto i=std::countr_zero(mask);
             const auto at=32+8*i;
             if (start>=at+8 || start<=at-int((v.size+7)/8)) continue;
-            if (start==at && (v.size==32 || v.size==64) && &v==operands.data() &&
-                ins.operand_count_visible==2 && v.actions==ZYDIS_OPERAND_ACTION_WRITE) writes.stack[i]=pc;
+            // An earlier access to the same eight-byte region can make
+            // a short store part of a local object or an existing save.
+            if (setup.narrow&(1u<<i)) {
+                setup.exclude_from(at);
+                continue;
+            }
+            if (start==at && &v==operands.data() && ins.operand_count_visible==2 &&
+                v.actions==ZYDIS_OPERAND_ACTION_WRITE) {
+                // Only a full first slot can anchor the group. Retain
+                // the actual byte or word width for subsequent stores.
+                if (i && (v.size==8 || v.size==16)) {
+                    setup.narrow|=1u<<i;
+                    setup.initialized|=1u<<i;
+                    writes.stack[i]=pc;
+                } else if (v.size==32 || v.size==64) writes.stack[i]=pc;
+            }
             writes.slots&=~(1u<<i);
         }
     }
@@ -636,7 +663,21 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
     // The preceding call is a barrier. Across a window each instruction
     // can therefore be inspected by at most one of these local scans.
-    for (unsigned n=0;n<16 && at!=begin;++n) {
+    for (unsigned n=0;n<32 && at!=begin;++n) {
+        if (n==16) {
+            // Long preparations can write the first slot last in this
+            // backwards walk. Only complete holes below an observed slot,
+            // never extend the group or search earlier for other inputs.
+            if (!setup.active || !writes->slots) break;
+            unsigned group=0;
+            for (unsigned i=0;i<writes->stack.size();++i)
+                if (writes->stack[i]) group|=1u<<i;
+            group&=setup.permitted;
+            if (!(group&(group+1))) break;
+            writes->slots&=(std::bit_ceil(group+1)-1)&~group;
+            frame.pending=0;
+        }
+        if (n>=16 && (!setup.active || !writes->slots)) break;
         if (n==12) {
             if (!setup.active && !frame.pending) break;
             requested=0;

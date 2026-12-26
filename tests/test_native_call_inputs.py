@@ -2231,6 +2231,30 @@ def check_focused_literals(exe, path):
     assert "mem32[rsp+32]=0@" not in selected("0f28e5 f30f11642420", "0f57e4")
     assert "mem32[rsp+32]=0@" in selected("90 " * 10, fifth)
     assert "mem32[rsp+32]=0@" not in selected("90 " * 18, fifth)
+
+    # The recent higher slot warrants completing this specific gap.
+    # Never extend a complete group, skip a barrier or cross a join.
+    gap = "90 " * 17
+    row = selected(gap + sixth, fifth)
+    assert "mem32[rsp+32]=0@+0x1014" in row and "mem32[rsp+40]=9@" in row, row
+    for middle in ("ff d3 ", "48 83 ec 08 ", "48 89 03 ", "48 8d 4c 24 20 "):
+        assert "mem32[rsp+40]=9@" not in selected(middle + gap + sixth, fifth)
+    assert "mem32[rsp+40]=9@" not in selected(gap + sixth, fifth, skip=True)
+    assert "mem32[rsp+32]=0@" not in selected(gap + sixth + "8b442428", fifth)
+    assert "mem32[rsp+40]=9@" not in selected(gap + fifth, sixth)
+    assert "mem32[rsp+40]=9@" not in selected(2 * gap + sixth, fifth)
+
+    # An isolated byte cannot seed an argument group. A following byte
+    # or word can retain its own width if its whole slot is disjoint.
+    for setup, width, n in (("c6442428 07", 8, 7), ("66c7442428 0701", 16, 263),
+                            ("b407 88642428", 8, 7), ("66b8 0201 88642428", 8, 1),
+                            ("30c0 88442428", 8, 0), ("66b8 0201 6689442428", 16, 258)):
+        row = selected(setup, fifth)
+        assert f"mem{width}[rsp+40]={n}@" in row and "mem32[rsp+40]" not in row, row
+    assert "mem8[rsp+40]" not in selected("c6442420 02 c6442428 07", fifth)
+    for setup in ("b407 88442428", "b007 88642428", "b007 6689442428", "c6442429 01 c6442428 07",
+                  "c6442428 07 c6442429 01", "89442428 c6442428 07", "488d442428 c6442428 07"):
+        assert "[rsp+40]=" not in selected(setup, fifth), setup
     for store, width in (("89442420", 32), ("4889442420", 64)):
         row, _ = view(store, "31c0")
         assert f"[mem{width}[rsp+32]=0,ecx=4]" in row and "[prior " not in row, row
