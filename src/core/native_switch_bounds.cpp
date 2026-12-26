@@ -1875,6 +1875,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         if (!decoded) return {};
         const auto &ins=decoded->ins;
         const auto &ops=decoded->ops;
+        const bool fastfail=windows_fastfail(ins,image.pe.subsystem);
         if constexpr (std::is_same_v<S,State>) {
             if (ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
                 (branch_mask(ins.mnemonic) || signed_order(ins.mnemonic)!=ZYDIS_MNEMONIC_INVALID)) {
@@ -1912,7 +1913,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                 } else if (ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR && !ins.raw.imm[0].is_relative &&
                            snapshot->unknown.size()<limit && (!known || !known->contains(ip)))
                     snapshot->unknown.push_back(ip);
-                else if (snapshot->exits.size()<limit && (ins.meta.category==ZYDIS_CATEGORY_RET ||
+                else if (snapshot->exits.size()<limit && (fastfail || ins.meta.category==ZYDIS_CATEGORY_RET ||
                          ins.mnemonic==ZYDIS_MNEMONIC_HLT || undefined_opcode(ins.mnemonic)))
                     snapshot->exits.push_back(ip);
             }
@@ -1951,7 +1952,9 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
              ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible)) return {};
         if (frame.body) s.restoring=frame.advance(s.restoring,ip,ins,ops);
         if (local_pairs && !s.restoring && cat!=ZYDIS_CATEGORY_RET) return {};
-        if (cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET || ins.mnemonic==ZYDIS_MNEMONIC_HLT ||
+        // The Windows user-mode fast-fail path has no continuation.
+        // Keep the separate resume check for INT3 and reject other INTs.
+        if (fastfail || cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET || ins.mnemonic==ZYDIS_MNEMONIC_HLT ||
             undefined_opcode(ins.mnemonic)) continue;
         if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
             if (!ins.raw.imm[0].is_relative) {

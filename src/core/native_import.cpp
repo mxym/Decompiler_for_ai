@@ -838,7 +838,9 @@ const NoReturnImports &Image::nonreturning_imports() const {
             if (range.delayed) continue;
             std::string dll(identifier(at(range.name)));
             for (char &c : dll) if (c>='A' && c<='Z') c=static_cast<char>(c+'a'-'A');
-            const bool crt=dll=="msvcrt.dll" || dll=="ucrtbase.dll" || dll=="ucrtbased.dll" ||
+            const bool ucrt=dll=="ucrtbase.dll" || dll=="ucrtbased.dll" ||
+                dll=="api-ms-win-crt-runtime-l1-1-0.dll";
+            const bool crt=ucrt || dll=="msvcrt.dll" ||
                 (dll.starts_with("api-ms-win-crt-runtime-l1-") && dll.ends_with(".dll"));
             const bool win=dll=="kernel32.dll" || dll=="kernelbase.dll";
             const bool rtl=dll=="ntdll.dll";
@@ -856,6 +858,7 @@ const NoReturnImports &Image::nonreturning_imports() const {
                 const auto name=identifier(record.subspan(2));
                 if ((crt && (name=="exit" || name=="_exit" || name=="_Exit" || name=="abort" || name=="quick_exit" ||
                              name=="_invoke_watson" || name=="_invalid_parameter_noinfo_noreturn")) ||
+                    (ucrt && name=="terminate") ||
                     (ssp && name=="__stack_chk_fail") ||
                     pe_cxx_terminates(runtime,name) ||
                     (win && (name=="ExitProcess" || name=="ExitThread")) ||

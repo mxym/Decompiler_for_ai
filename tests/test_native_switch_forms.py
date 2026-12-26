@@ -99,6 +99,14 @@ def run(exe, root):
     check(*compressed(guard=prior.replace("f8", "fa"), copy=""), valid=False)
     check(*compressed(guard=prior, copy="48 89 d0"), valid=False)
     check(*compressed(guard=prior, copy="", extra="45 31 c0"), valid=False)
+    # A returning interrupt could overwrite the upper half and retry.
+    # Only the Windows user-mode fast-fail path ends unconditionally.
+    for subsystem, stop, valid in ((2, "cd 29", True), (3, "cd 29", True),
+                                    (1, "cd 29", False), (10, "cd 29", False), (3, "cd 2d", False)):
+        data, jump = compressed(guard=prior, copy="")
+        struct.pack_into("<H", data, 0x98+68, subsystem)
+        data[0x240:0x247] = bytes.fromhex(stop+" 48 89 d0 eb bf")
+        check(data, jump, valid=valid, cases=cases if valid else ())
     # The sign extension is implicit in CBW/CWDE/CDQE. Only the
     # checked nonnegative interval may use the low source bits as
     # the complete index. CBW alone leaves the upper 48 bits of RAX.
