@@ -4,6 +4,7 @@
 #include "native_conditions.hpp"
 #include "native_decode.hpp"
 #include "native_dominance.hpp"
+#include "native_entry_reads.hpp"
 #include "native_exception.hpp"
 #include "native_field_listing.hpp"
 #include "native_dispatch_targets.hpp"
@@ -1687,6 +1688,69 @@ std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,
     return stack_origin(image,entry,std::span(blocks).first(size),load,read,remaining,g.origin);
 }
 
+// A query at the entry itself normally has no guarding edges. Give that
+// query a bounded register-read summary only when all paths close locally.
+static std::string entry_read_note(const Graph &g,const Image &image,FlowRange range) {
+    const auto &code=g.code;
+    if (code.ops.empty() || code.ops.size()>256 || g.blocks.size()>64 || !g.entries.empty() ||
+        !code.partial.empty() || code.overlapping || code.resume || code.switch_limited ||
+        !code.call_entries.empty() || code.ops.front().ip!=range.start) return {};
+    if (range.end) {
+        const auto piece=image.runtime_piece(range.start);
+        if (!piece || piece->entry!=range.start || piece->begin!=range.start ||
+            piece->entry_end!=*range.end || piece->end!=*range.end || piece->handler || piece->handler_flags) return {};
+    } else if (image.preceding_export(range.start)!=range.start) return {};
+    if (image.go_code(range.start) || (!image.sysv_abi() && image.vectorcall_entry(range.start)) ||
+        (image.is_elf() && image.has_entry() && image.pe.entry_rva==range.start)) return {};
+
+    EntryReads reads(image.sysv_abi());
+    std::array<EntryReads::Live,64> inputs{};
+    inputs[0]=reads.initial();
+    std::uint64_t seen=1,pending=1;
+    bool returned=false;
+    unsigned left=512;
+    while (pending) {
+        const auto id=std::countr_zero(pending);
+        pending&=pending-1;
+        const auto &block=g.blocks[id];
+        auto live=inputs[id];
+        for (unsigned i=block.first;i<=block.last;++i)
+            if (!left-- || !reads.inspect(image,code.ops[i],live)) return {};
+        const auto flow=code.ops[block.last].flow;
+        if (flow==Flow::Stop) { returned=true; continue; }
+        auto enqueue=[&](unsigned target) {
+            if (target==missing) return false;
+            auto &in=inputs[target];
+            const auto before=in;
+            for (unsigned i=0;i<in.size();++i) in[i]|=live[i];
+            const auto bit=UINT64_C(1)<<target;
+            if (!(seen&bit) || before!=in) pending|=bit;
+            seen|=bit;
+            return true;
+        };
+        if (flow==Flow::Conditional) {
+            BranchDecision decision;
+            branch_writers(g,image,id,block.last,range.start,1,&decision);
+            if (decision.taken!=false && !enqueue(block.taken)) return {};
+            if (decision.taken!=true && !enqueue(block.fall)) return {};
+        } else if (!enqueue(flow==Flow::Jump ? block.taken : block.fall)) return {};
+    }
+    if (!returned) return {};
+    auto result=reads.note();
+    // Use the same frame coordinates and alias checks as an origin query.
+    // A missing stack witness says nothing about other stack arguments.
+    unsigned remaining=256,reported=0;
+    for (unsigned i=0;i<reads.loads && remaining && reported<3;++i) {
+        const auto [ip,bits]=reads.stack[i];
+        const auto origin=stack_predecessors(g,image,range.start,ip,{0,bits,0},remaining);
+        if (!origin || origin->incoming.empty() || origin->assumes_call_frame ||
+            result.find(origin->incoming+"@")!=std::string::npos) continue;
+        result+=origin->incoming+"@+0x"+hex_rva(ip);
+        ++reported;
+    }
+    return result;
+}
+
 // Resolve the register at the store. The prefix may itself end in a
 // stack load, e.g. a copy from an argument home into a local variable.
 bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrigin::Store &store,
@@ -3282,6 +3346,8 @@ static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowR
     }
     auto &result = g.reverse(dest,gpu);
     auto &choices = result.choices;
+    if (target==range.start && choices.empty() && !skip)
+        out.scope+=entry_read_note(g,image,range);
     const auto first = std::min<std::size_t>(skip, choices.size());
     const auto last = first + std::min<std::size_t>(limit, choices.size() - first);
     if (first<last) result.order_through(last);

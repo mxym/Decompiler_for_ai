@@ -513,6 +513,8 @@ def check(exe, root):
         assert [line["rva"] for line in entry["lines"]] == [0x1000, 0x1005, 0x100c], entry
         assert "add_tax" in entry["lines"][0]["text"]
         tax = query("--asm=add_tax")
+        assert "SysV entry arg regs read: rdi@+0x1020" in query("--guards=add_tax")["scope"]
+        assert "entry arg regs" not in query("--guards=invoice")["scope"]
         assert tax == query(f"--asm=va:{base+0x1020:x}") == query("--asm=off:220") == query("--asm=rva:1020")
         assert tax["lines"][-1] == {"rva": 0x1023, "text": "ret"}
         assert query("--function-asm=1022")["lines"] == tax["lines"]

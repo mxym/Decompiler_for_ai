@@ -129,6 +129,67 @@ def check_branch_values(exe, root):
     assert "movzx" in text(run(exe,path,[f"function-asm {starts[-1]:x}"])[0])
 
 
+def check_entry_reads(exe, root):
+    # The names refer to incoming register bytes, irrespective of how
+    # many arguments a source declaration might have. A spill counts.
+    path = root/"input-reads.dll"
+    cases = [
+        ("89 d0 c3", [("rdx",0)]),
+        ("44 89 c8 c3", [("r9",0)]),
+        ("31 c9 89 c8 c3", []),
+        ("b1 01 0f b6 c1 c3", []),
+        ("b1 01 0f b6 c5 c3", [("rcx",2)]),
+        ("89 4c 24 08 c3", [("rcx",0)]),
+        ("8b 42 04 c3", [("rdx",0)]),
+        ("d3 e0 c3", [("rcx",0)]),
+        ("f3 a4 c3", [("rcx",0)]),
+        ("0f 1f 41 00 c3", []),
+        ("31 c0 75 01 c3 89 d0 c3", []),
+        ("69 c1 00000000 85 c0 75 01 c3 89 d0 c3", [("rcx",0)]),
+        ("85 c9 74 02 31 d2 89 d0 c3", [("rcx",0),("rdx",6)]),
+        ("85 c9 74 03 89 d0 c3 44 89 c0 c3", [("rcx",0),("rdx",4),("r8",7)]),
+        ("f3 0f 10 c1 f3 0f 58 c2 c3", [("xmm1",0),("xmm2",4)]),
+        ("f3 0f 10 c1 f2 0f 58 c2 c3", [("xmm0",4),("xmm1",0),("xmm2",4)]),
+        ("66 0f ef c0 f2 0f 58 c1 c2 0000", [("xmm1",4)]),
+        ("e8 00000000 c3", None),
+        ("85 c9 74 05 e8 00000000 c3", None),
+        ("ff e1", None), ("eb fe", None), ("c2 0800", None),
+    ]
+    stack = [
+        ("8b 44 24 28 c3", (5,0)),
+        ("48 83 ec 28 8b 44 24 58 48 83 c4 28 c3", (6,4)),
+        ("55 48 89 e5 f2 0f 10 45 30 5d c3", (5,4)),
+        ("8b 44 24 20 c3", None),  # home space
+        ("89 44 24 28 8b 44 24 28 c3", None),
+        ("88 44 24 29 8b 44 24 28 c3", None),
+        ("89 02 8b 44 24 28 c3", None),  # possible alias
+        ("8d 44 24 28 c3", None),
+        ("31 c0 75 01 c3 8b 44 24 28 c3", None),
+    ]
+    blob, starts = program([bytes.fromhex(code) for code,_ in cases+stack])
+    path.write_bytes(blob)
+    queries = [f"guards {ip:x}" for ip in starts]
+    rows = run(exe,path,queries)
+    reverse = run(exe,path,queries[::-1],mode="--session-compact")
+    assert [row["scope"] for row in rows] == [row["scope"] for row in reverse[::-1]]
+    prefix = "Win64 entry arg regs read: "
+    for ip,(_,want),row in zip(starts,cases,rows):
+        if want is None:
+            assert prefix not in row["scope"], row
+            continue
+        fields = ",".join(f"{reg}@+0x{ip+offset:x}" for reg,offset in want)
+        assert row["scope"].endswith(prefix+(fields or "none")) and not row["lines"], row
+    for ip,(_,want),row in zip(starts[len(cases):],stack,rows[len(cases):]):
+        assert prefix in row["scope"], row
+        if want:
+            slot,offset = want
+            assert f"arg{slot} slot@+0x{ip+offset:x}" in row["scope"], row
+        else:
+            assert " slot@" not in row["scope"], row
+    interior,plain,entry = run(exe,path,["guards 1002","explain 1000","guards 1000"])
+    assert prefix not in str(interior) and prefix not in str(plain) and entry==rows[0]
+
+
 def check_paired_tests(exe, root):
     path = root/"order-pairs.dll"
     prefix = "31 c0 45 31 c0 39 d1 "
@@ -656,7 +717,7 @@ def check_views(exe, root):
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
-        for check in (check_fixed_branches, check_branch_values, check_choices, check_sparse, check_loop_steps,
+        for check in (check_fixed_branches, check_branch_values, check_entry_reads, check_choices, check_sparse, check_loop_steps,
                       check_float, check_order, check_paired_tests,
                       check_results, check_latches, check_observers, check_selections,
                       check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views):
