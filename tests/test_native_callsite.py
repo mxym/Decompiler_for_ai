@@ -2773,12 +2773,31 @@ def check_submitted_inputs(exe, root):
     row, _ = select("488d45e0"+save+args, "488b442428 01c8 01d0 4401c0 4401c8 c3")
     assert row.endswith("mem64[rsp+32]=rbp-32@+0x1018)"), row
 
+    # A value loaded from a frame slot has brackets. The destination
+    # supplies the exact width. Keep RAX if that source may have changed
+    # before the store, including writes to just its first or last byte.
+    for code, source in (("488b442430", "[rsp+48]@+0x1019"), ("488b45e0", "[rbp-32]@+0x1018"),
+                         ("488b442430 48894c2428", "[rsp+48]@+0x101e"),
+                         ("488b442430 884c2438", "[rsp+48]@+0x101d")):
+        row, _ = select(code+save, read)
+        assert row.endswith("[prior mem64[rsp+32]="+source+"]"), row
+    for setup, bits, target in (("8a442430 88442420", 8, byte), ("668b442430 6689442420", 16, word),
+                                ("8b442430 89442420", 32, read)):
+        row, _ = select(setup+" 31c0 8b09", target)
+        assert f"mem{bits}[rsp+32]=[rsp+48]@+" in row, row
+    for code in ("8b442430", "488b442420", "65488b442430", "488b440c30", "488b45e0 488be9",
+                 "488b442430 48894c242c", "488b442430 884c2430", "488b442430 884c2437",
+                 "488b442430 894b20", "488b442430 66894dd0", "488b442430 aa", "488b442430 ffd3"):
+        row, _ = select(code+save, read)
+        assert "mem64[rsp+32]=rax@+" in row, row
+
     # A closed layout can name an earlier register even after its
     # reuse. Different values *before* one store do not erase that
     # source, but two possible stores cannot share an address.
     leaf = "8b442428 01c8 01d0 4401c0 4401c8 c3"
     reuse = " 31c0 31db 8b09 4989d9 4989f0 4c89e2 4c89e9"
     for write, source in (("89442420", "eax@+0x1014"),
+                          ("8b442430 89442420", "[rsp+48]@+0x1018"),
                           ("85db 7404 89f8 eb02 89f0 89442420", "eax@+0x101e"),
                           ("f30f11742420 0f57f6", "xmm6.lo32@+0x1014"),
                           ("660f7e742420 0f57f6", "xmm6.lo32@+0x1014")):

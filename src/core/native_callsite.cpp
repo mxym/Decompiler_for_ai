@@ -4369,13 +4369,36 @@ static StackReads read_stack_prefix(const Image &image,U32 target) {
     return result;
 }
 
-// Express a scratch register in terms of the address still valid at
-// the store. RBP names the register here, not an assumed frame offset.
+// The backward walk has already checked all register and hidden writes.
+// Between the load and the transfer only simple stores at disjoint
+// offsets from the same unchanged register can be ruled out as aliases.
+static bool frame_load_current(const ZydisDecodedOperand &src,auto load,auto store) {
+    const auto overlaps=[&](const ZydisDecodedOperand &v) {
+        return src.mem.disp.value<v.mem.disp.value+v.size/8 &&
+               v.mem.disp.value<src.mem.disp.value+src.size/8;
+    };
+    const auto &target=store->second.ops[0];
+    if (target.mem.base==src.mem.base && overlaps(target)) return false;
+    while (++load!=store) {
+        const auto &op=load->second;
+        for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
+            const auto &v=op.ops[i];
+            if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            if (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || !frame_slot(v,op.ins.address_width) ||
+                v.mem.base!=src.mem.base || overlaps(v)) return false;
+        }
+    }
+    return true;
+}
+
+// Express a scratch register in terms of the address or bytes still valid
+// at the store. RBP names the register here, not an assumed frame offset.
 static std::string stored_frame_source(const Image &image,const FunctionCode &code,
-                                      decltype(FunctionCode::ops)::const_iterator at,Reg reg) {
+                                      decltype(FunctionCode::ops)::const_iterator store,Reg reg) {
     if (!code.local_branches_known() || code.overlap || code.fragment || code.resume_rva ||
         (code.windowed && !code.window_incoming) || code.apx) return {};
     unsigned changed=0;
+    auto at=store;
     for (unsigned n=0;n<12 && at!=code.ops.begin();++n) {
         const auto &[next,use]=*at;
         if (use.incoming || use.non_branch_entry || use.remote_label) break;
@@ -4393,15 +4416,20 @@ static std::string stored_frame_source(const Image &image,const FunctionCode &co
         const auto &dst=op.ops[0],&src=op.ops[1];
         if (ins.operand_count_visible!=2 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
             dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.reg.value!=reg ||
-            ins.mnemonic!=ZYDIS_MNEMONIC_LEA || dst.size!=64 || ins.address_width!=64 ||
+            ins.address_width!=64 ||
             src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.mem.index!=ZYDIS_REGISTER_NONE ||
             (src.mem.base!=ZYDIS_REGISTER_RSP && src.mem.base!=ZYDIS_REGISTER_RBP) ||
             (changed&bit(src.mem.base))) break;
+        const bool load=ins.mnemonic==ZYDIS_MNEMONIC_MOV;
+        if (load) {
+            if (dst.size!=src.size || !frame_slot(src,ins.address_width) ||
+                !frame_load_current(src,at,store)) break;
+        } else if (ins.mnemonic!=ZYDIS_MNEMONIC_LEA || dst.size!=64) break;
         std::string address=ZydisRegisterGetString(src.mem.base);
         const auto offset=src.mem.disp.value;
         if (offset>0) address+='+';
         if (offset) address+=std::to_string(offset);
-        return address;
+        return load ? "["+address+"]" : address;
     }
     return {};
 }
@@ -4413,11 +4441,10 @@ static std::string stack_store_source(const Image &image,const FunctionCode &cod
     const auto &op=store->second;
     const auto *v=op.ops;
     if (op.names || op.ins.operand_count_visible!=2 || v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-        v[0].actions!=ZYDIS_OPERAND_ACTION_WRITE) return {};
+        v[0].type!=ZYDIS_OPERAND_TYPE_MEMORY || v[0].actions!=ZYDIS_OPERAND_ACTION_WRITE) return {};
     const auto reg=v[1].reg.value;
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && gpr_number(reg)>=0 && v[0].size==v[1].size) {
-        if (v[1].size==64)
-            if (auto frame=stored_frame_source(image,code,store,reg);!frame.empty()) return frame;
+        if (auto frame=stored_frame_source(image,code,store,reg);!frame.empty()) return frame;
         return ZydisRegisterGetString(reg);
     }
     if (xmm_store_copy(op.ins,v) && (v[0].size==32 || v[0].size==64))
