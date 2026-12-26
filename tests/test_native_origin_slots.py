@@ -593,6 +593,67 @@ def check_stack_fields(exe, path):
         assert "stack read parts" not in b["scope"] and "high32:" not in str(b), (code,b)
 
 
+def check_stack_updates(exe, path):
+    clear="48c7442420 00000000 "
+    ones="48c7442420 ffffffff "
+    cases=[
+        # Reuse the earlier bytes of a vector spill and a byte store.
+        ("660fefc0 0f11442420 c6442424 ab 83642424 0f", 0xb00000000),
+        # Sign extension of the encoded imm8 and imm32.
+        (clear+"48834c2420 80", 0xffffffffffffff80),
+        (clear+"4881742420 01000080", 0xffffffff80000001),
+        # A later ordinary store replaces one byte of the earlier AND.
+        (ones+"83642424 0f 80742424 03 c6442425 aa", 0xaa0cffffffff),
+        (ones+"804c2420 7f 4883642420 0f", 15),
+        (ones+"4883642420 0f 804c2420 7f", 127),
+        (clear+"66814c2421 3412", 0x123400),
+        # Missing or dynamic prior bytes, a register mask, lock,
+        # carry propagation, aliases and calls stay unresolved.
+        ("4883642420 0f", None),
+        ("4889542420 4883642420 01", None),
+        (clear+"48214c2420", None),
+        (ones+"f04883642420 0f", None),
+        (clear+"4883442420 03", None),
+        (clear+"8902 48834c2420 40", None),
+        (clear+"ffd0 48834c2420 40", None),
+        (clear+"804c2420 7f "*8, None),
+    ]
+    heads=[bytes.fromhex("4883ec38 "+code) for code,_ in cases]
+    data,starts=program([head+bytes.fromhex("488b442420 4883c438 c3") for head in heads])
+    path.write_bytes(data)
+    commands=[]
+    for start,head in zip(starts,heads):
+        pc=start+len(head)
+        commands.extend([f"origin {pc:x},mem64[rsp+32]",f"origin {pc+5:x},rax"])
+    for compact in (False, True):
+        answers=session(exe,path,*commands,compact=compact)
+        for (code,value),direct,loaded in zip(cases,answers[::2],answers[1::2],strict=True):
+            if value is None:
+                assert not direct["lines"] and len(loaded["lines"])==1, (code,direct,loaded)
+                continue
+            word=str(value) if value<1000 else hex(value)
+            assert len(text(direct))==1 and text(direct)[0].startswith(f"u64({word}) ; stores "), (code,direct)
+            row=direct["lines"][0]
+            assert loaded["lines"][1:]==[dict(row,text="stack value: "+row["text"])], loaded
+        assert "and dword ptr [rsp+0x24]" in text(answers[0])[0], answers[0]
+    # Read only the second byte of a previously updated word.
+    pc=starts[6]+len(heads[6])
+    byte,=session(exe,path,f"origin {pc:x},mem8[rsp+34]")
+    assert text(byte)[0].startswith("u8(18) ; stores ") and "or word ptr" in text(byte)[0], byte
+
+    # Only the high bytes selected by the mask are fully determined.
+    # A later XOR must still be applied to those bytes in order.
+    for change,expected in (("83642420 0f",0),("834c2420 80",0xffff),("83642420 0f 80742422 01",1)):
+        head=bytes.fromhex("4883ec38 "+change)
+        pc=0x1000+len(head)
+        path.write_bytes(program([head+bytes.fromhex("0fb7442422 4883c438 c3")])[0])
+        high,low,whole,reg=session(exe,path,f"origin {pc:x},mem16[rsp+34]",f"origin {pc:x},mem16[rsp+32]",
+                                   f"origin {pc:x},mem32[rsp+32]",f"origin {pc+5:x},eax")
+        value=str(expected) if expected<1000 else hex(expected)
+        assert text(high)[0].startswith(f"u16({value}) ; stores ") and text(reg)[1]=="stack value: "+text(high)[0], (high,reg)
+        assert not low["lines"] and not whole["lines"], (low,whole)
+
+
 def check_shared_fields(exe, path):
     def proof(code):
         head=bytes.fromhex("4883ec38 "+code)
@@ -1358,6 +1419,7 @@ if __name__ == "__main__":
         check_stack_parts(exe, Path(tmp)/"parts.dll")
         check_stack_fields(exe, Path(tmp)/"fields.dll")
         check_stack_call_roots(exe, Path(tmp)/"call-roots.dll")
+        check_stack_updates(exe, Path(tmp)/"updates.dll")
         check_shared_fields(exe, Path(tmp)/"shared-fields.dll")
         check_frame_suffix(exe, Path(tmp)/"frame-suffix.dll")
         check_stack_operand(exe, Path(tmp)/"operands-stack.dll")

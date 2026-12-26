@@ -2946,7 +2946,18 @@ static std::optional<StackOrigin::Store> path_store(const Decoder &decoder,const
     return store;
 }
 
-struct StorePart { int pos; unsigned mask; std::uint32_t source; };
+struct StorePart { int pos; unsigned mask; std::uint32_t source; bool update=false; };
+
+// These operations act independently on each byte. A range of
+// possible destination addresses cannot stand for a definite write.
+static bool stack_bit_update(const Instruction &op,const StackHistory::Write &write) {
+    const auto m=op.ins.mnemonic;
+    return (m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR) &&
+        !(op.ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) && op.ins.operand_count_visible==2 &&
+        op.op[0].type==ZYDIS_OPERAND_TYPE_MEMORY && op.op[0].actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+        write.bytes>0 && write.bytes<=8 && op.op[0].size==8*write.bytes &&
+        op.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
+}
 
 // The requested word has no single literal. Describe each contiguous
 // range of live bytes at its own writer. An intervening patch can leave
@@ -2981,10 +2992,12 @@ static std::vector<StackOrigin::Store> store_fields(const Decoder &decoder,const
 static std::optional<StackOrigin::Store> assembled_store(const Decoder &decoder,const Image &image,
         std::span<const std::uint32_t> path,const StackHistory &history,int last,
         std::int64_t start,unsigned bits,std::vector<StackOrigin::Store> *fields=nullptr) {
-    if (bits<16 || bits>64 || bits%8) return {};
+    if (!bits || bits>64 || bits%8) return {};
     unsigned needed=(1u<<(bits/8))-1;
     std::array<StorePart,8> parts;
     unsigned count=0;
+    bool updates=false;
+    Instruction op;
     for (int pos=last;pos>=0 && needed;--pos) {
         const auto &write=history.writes[pos];
         if (write.bytes<0) return {};
@@ -2995,14 +3008,27 @@ static std::optional<StackOrigin::Store> assembled_store(const Decoder &decoder,
             if (write.overlaps(start+byte,start+byte+1)) take|=1u<<byte;
         }
         if (!take) continue;
-        if (write.source<0 && !write.vector_source) return {};
+        if (count==parts.size()) return {};
+        if (write.source<0 && !write.vector_source) {
+            // Keep input bytes live unless the mask determines all
+            // eight bits of that byte independently of the old value.
+            if (!fields || !decoder.read(image,path[pos],op) || !stack_bit_update(op,write)) return {};
+            parts[count++]={pos,take,0,true};
+            updates=true;
+            for (auto left=take;left;left&=left-1) {
+                const auto i=std::countr_zero(left);
+                const auto byte=(op.op[1].imm.value.u>>(8*(start+i-write.address)))&255;
+                if ((op.ins.mnemonic==ZYDIS_MNEMONIC_AND && !byte) ||
+                    (op.ins.mnemonic==ZYDIS_MNEMONIC_OR && byte==255)) needed&=~(1u<<i);
+            }
+            continue;
+        }
         parts[count++]={pos,take,0};
         needed&=~take;
     }
-    if (needed || count<2) return {};
+    if (needed || (count<2 && !updates)) return {};
     // A register query can span verified callees. Require the same
     // call-free suffix for a reload and a direct memory query.
-    Instruction op;
     for (const auto pc:path.subspan(parts[count-1].pos+1)) {
         if (decoder.read(image,pc,op)) {
             if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) return {};
@@ -3012,6 +3038,7 @@ static std::optional<StackOrigin::Store> assembled_store(const Decoder &decoder,
     // store (common at call sites) takes the original partial path.
     std::uint64_t value=0;
     for (auto &part:std::span(parts).first(count)) {
+        if (part.update) continue;
         const auto first=std::countr_zero(part.mask);
         // Resolve every piece as a direct memory read, even when
         // the original query asked for the destination register.
@@ -3020,7 +3047,8 @@ static std::optional<StackOrigin::Store> assembled_store(const Decoder &decoder,
         if (write.vector_source) write.source=write.vector_source;
         const auto store=path_store(decoder,image,path,write,part.pos,start+first,read,{.split=true,.fields=fields!=nullptr});
         if (!store || !store->literal) {
-            if (fields) *fields=store_fields(decoder,image,path,history,std::span(parts).first(count),start,bits);
+            if (fields && !updates)
+                *fields=store_fields(decoder,image,path,history,std::span(parts).first(count),start,bits);
             return {};
         }
         part.source=store->literal->ip;
@@ -3028,14 +3056,29 @@ static std::optional<StackOrigin::Store> assembled_store(const Decoder &decoder,
         for (auto left=part.mask;left;left&=left-1)
             value|=word & (UINT64_C(255)<<(8*std::countr_zero(left)));
     }
-    auto text=stack_bits(value,bits)+" ; stores ";
+    std::string stores;
     while (count) {
         const auto &part=parts[--count];
         const auto ip=path[part.pos];
-        text+="+0x"+hex_rva(ip);
-        if (part.source!=ip) text+=" from +0x"+hex_rva(part.source);
-        if (count) text+=",";
+        stores+="+0x"+hex_rva(ip);
+        if (part.update) {
+            if (!decoder.read(image,ip,op)) return {};
+            // Replay in execution order, excluding bytes overwritten
+            // by later stores. The read may start inside the operand.
+            for (auto left=part.mask;left;left&=left-1) {
+                const auto i=std::countr_zero(left);
+                const auto offset=start+i-history.writes[part.pos].address;
+                const auto mask=UINT64_C(255)<<(8*i);
+                const auto operand=((op.op[1].imm.value.u>>(8*offset))&255)<<(8*i);
+                if (op.ins.mnemonic==ZYDIS_MNEMONIC_AND) value&=operand|~mask;
+                else if (op.ins.mnemonic==ZYDIS_MNEMONIC_OR) value|=operand;
+                else value^=operand;
+            }
+            stores+=" ("+decoder.format(op,image.pe.image_base+ip)+")";
+        } else if (part.source!=ip) stores+=" from +0x"+hex_rva(part.source);
+        if (count) stores+=",";
     }
+    auto text=stack_bits(value,bits)+" ; stores "+stores;
     const auto ip=path[parts.front().pos];
     return StackOrigin::Store{{ip,std::move(text)},ZYDIS_REGISTER_NONE,StackOrigin::Store::Literal{ip,value}};
 }
