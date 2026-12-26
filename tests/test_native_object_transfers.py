@@ -218,6 +218,59 @@ def check_scalar_fields(exe, root):
             assert got == expected, (hex(ip), expected, got)
 
 
+def check_field_comparisons(exe, root):
+    """Keep the actual comparison width, bit pattern and operand order."""
+    path = root/"checked_items.dll"
+    pe = Orders()
+    cases = {}
+    negative = []
+
+    def sample(code, text, first=0):
+        ip = pe.add(code+" c3")
+        cases[ip] = [(ip+first, text.format(*(f"{ip+i:x}" for i in range(40))))]
+
+    field = "arg1+0x4 read"
+    sample("80 79 04 80", field+"8; cmp 0x80")
+    sample("66 83 79 04 80", field+"16; cmp 0xff80")
+    sample("83 79 04 ff", field+"32; cmp 0xffffffff")
+    sample("48 81 79 04 00 00 00 80", field+"64; cmp 0xffffffff80000000")
+    sample("8b 41 04 89 c2 31 c0 83 fa 07", field+"32; cmp 0x7@+{7}")
+    sample("8a 41 04 0f b6 d0 81 fa ff 00 00 00", field+"8; cmp 0xff@+{6} (zext32)")
+    sample("48 0f be 41 04 48 83 f8 f8",
+           field+"8 sign-extended to 64; cmp 0xfffffffffffffff8@+{5} (sext64)")
+    sample("0f b7 41 04 0f b7 c0 48 3d 00 80 00 00",
+           field+"16 zero-extended to 32; cmp 0x8000@+{7} (zext64)")
+    sample("ba 23 00 00 00 3b 51 04", field+"32; cmp 0x23 (left) value@+{0}", 5)
+    sample("31 d2 39 51 04", field+"32; cmp 0x0 value@+{0}", 2)
+    sample("ba ff ff ff ff 48 39 51 04", field+"64; cmp 0xffffffff value@+{0}", 5)
+    sample("48 c7 c2 ff ff ff ff 48 39 51 04", field+"64; cmp 0xffffffffffffffff value@+{0}", 7)
+    sample("66 ba 09 80 66 39 51 04", field+"16; cmp 0x8009 value@+{0}", 4)
+    sample("8b 41 04 8b 51 04 83 fa 07", field+"32; cmp 0x7@+{6} load@+{3}")
+    sample("8b 41 04 83 f8 01 83 f8 01 83 f8 02 83 f8 03 83 f8 04 83 f8 05",
+           field+"32; cmp 0x1@+{3} 0x2@+{9} 0x3@+{12} 0x4@+{15} ...")
+    sample("8b 41 04 83 f8 01 74 03 83 f8 05", field+"32; cmp 0x1@+{3} 0x5@+{8}")
+    sample("8b 41 04 "+"90 "*11+"83 f8 09", field+"32; cmp 0x9@+{14}")
+    for code in (
+        "8b 41 04 b0 07 83 f8 02", "8b 41 04 66 83 f8 01", "0f b6 41 04 80 fc 09",
+        "8b 51 04 99 83 fa 07", "8b 41 04 0f 45 c2 83 f8 05", "0f be 41 04 48 83 f8 01",
+        "8b 41 04 85 d2 74 02 31 c0 83 f8 07", "8b 41 04 e8 ff ff 01 00 83 f8 02",
+        "8b 41 04 "+"90 "*12+"83 f8 09", "8b 41 04 3b 42 04", "8b 41 04 83 c0 01 83 f8 03",
+        "ba 01 00 00 00 b6 20 39 51 04", "83 79 04 01 0f b7 41 05", "8b 49 04 e2 03 83 f9 07",
+    ):
+        negative.append(pe.add(code+" c3"))
+    inner = pe.add("48 8b 44 24 28 48 8b 40 10 83 78 04 05 c3")
+    outer, _ = pe.caller("48 89 54 24 20", inner, wide=True)
+    cases[outer] = [(inner+5, "arg2+0x10 read64 ptr"), (inner+9, "*(arg2+0x10)+0x4 read32; cmp 0x5")]
+    pe.write(path)
+    for mode in ("--session", "--session-compact"):
+        rows = session(exe, path, [f"fields {ip:x}" for ip in [*cases, *negative]], mode=mode)
+        for (ip, expected), row in zip(cases.items(), rows):
+            got = [(v["rva"], v["text"]) for v in row["lines"]]
+            assert got == expected, (hex(ip), expected, got)
+        for ip, row in zip(negative, rows[len(cases):]):
+            assert row["lines"] and "; cmp " not in str(row), (hex(ip), row)
+
+
 def check(exe, root):
     path = root/"orders.dll"
     pe = Orders()
@@ -351,4 +404,5 @@ if __name__ == "__main__":
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_stack_transfers(Path(sys.argv[1]).resolve(), Path(tmp))
         check_scalar_fields(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_field_comparisons(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] explicit Win64 object transfers, aliases and paging")

@@ -24,33 +24,37 @@ unsigned slot(Reg r) {
     return id>=0 ? unsigned(id) : 16;
 }
 
-// Only a direct memory operation witnesses a mask on this storage.
-// Do not follow a register value, infer a bit-field or widen a partial
-// access. The encoded immediate may be shorter than the memory operand.
-std::optional<std::uint64_t> memory_mask(const FunctionOp &op) {
+// Group-1 immediates and TEST use the width of the compared value,
+// including sign extension of imm8 and r/m64,imm32 encodings.
+std::optional<std::uint64_t> integer_literal(const FunctionOp &op) {
     const auto &ins=op.ins;
-    const auto m=ins.mnemonic;
-    const bool test=m==ZYDIS_MNEMONIC_TEST;
-    if (!test && m!=ZYDIS_MNEMONIC_AND && m!=ZYDIS_MNEMONIC_OR && m!=ZYDIS_MNEMONIC_XOR) return {};
-    const auto &dst=op.ops[0];
     if (ins.operand_count_visible!=2 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
-        op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || dst.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
-        dst.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
-        dst.mem.index!=ZYDIS_REGISTER_NONE ||
-        dst.actions!=(test ? ZYDIS_OPERAND_ACTION_READ : ZYDIS_OPERAND_ACTION_READWRITE)) return {};
+        op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
     for (unsigned i=0;i<ins.raw.prefix_count;++i) {
         const auto p=ins.raw.prefixes[i].value;
         if (p!=0x66 && (p<0x40 || p>0x4f)) return {}; // e.g. LOCK, segment overrides
     }
     const auto &imm=ins.raw.imm[0];
-    const unsigned bits=dst.size,from=imm.size;
+    const unsigned bits=op.ops[0].size,from=imm.size;
     if ((bits!=8 && bits!=16 && bits!=32 && bits!=64) ||
-        (from!=(bits==64 ? 32 : bits) && (test || from!=8))) return {};
+        (from!=(bits==64 ? 32 : bits) && (ins.mnemonic==ZYDIS_MNEMONIC_TEST || from!=8))) return {};
     const auto encoded=UINT64_MAX>>(64-from);
-    auto mask=(imm.is_signed ? static_cast<std::uint64_t>(imm.value.s) : imm.value.u) & encoded;
-    // Group-1 imm8 and all r/m64 imm32 forms sign-extend, including TEST.
-    if (from<bits && mask>>(from-1)) mask|=~encoded;
-    return mask & (UINT64_MAX>>(64-bits));
+    auto value=(imm.is_signed ? static_cast<std::uint64_t>(imm.value.s) : imm.value.u) & encoded;
+    if (from<bits && value>>(from-1)) value|=~encoded;
+    return value & (UINT64_MAX>>(64-bits));
+}
+
+// Only a direct memory operation witnesses a mask on this storage.
+// Do not follow a register value, infer a bit-field or widen a partial access.
+std::optional<std::uint64_t> memory_mask(const FunctionOp &op) {
+    const auto m=op.ins.mnemonic;
+    const bool test=m==ZYDIS_MNEMONIC_TEST;
+    if (!test && m!=ZYDIS_MNEMONIC_AND && m!=ZYDIS_MNEMONIC_OR && m!=ZYDIS_MNEMONIC_XOR) return {};
+    const auto &dst=op.ops[0];
+    if (op.ins.operand_count_visible!=2 || dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        dst.mem.index!=ZYDIS_REGISTER_NONE ||
+        dst.actions!=(test ? ZYDIS_OPERAND_ACTION_READ : ZYDIS_OPERAND_ACTION_READWRITE)) return {};
+    return integer_literal(op);
 }
 
 // Only C6/C7 MOV memory destinations. Report the actual written bits,
@@ -544,6 +548,156 @@ bool unknown_effect(const ZydisDecodedInstruction &ins) {
     default: return false;
     }
 }
+
+// Start at CMP to limit backward scans to actual comparison operands.
+// Keep the entire loaded value, allowing a wider comparison only after
+// proving how every additional bit was supplied.
+class FieldComparisons {
+    enum class Extend { None, Zero, Sign };
+    struct Source {
+        enum Kind { Unknown, Memory, Literal } kind=Unknown;
+        U32 ip=0;
+        std::uint64_t value=0;
+        Extend extension=Extend::None;
+    };
+    struct Check {
+        U32 load,site,definition;
+        std::uint64_t value;
+        unsigned bits;
+        Extend extension;
+        bool left;
+    };
+    std::multimap<U32,Check> loads;
+    std::map<unsigned,std::vector<Check>> fields;
+    unsigned budget=4096;
+
+    static unsigned low(const ZydisDecodedOperand &v) {
+        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            (v.reg.value>=ZYDIS_REGISTER_AH && v.reg.value<=ZYDIS_REGISTER_BH)) return 16;
+        return slot(v.reg.value);
+    }
+    Source origin(const Image &image,const FunctionCode &code,U32 site,unsigned bits,const ZydisDecodedOperand &arg) {
+        if (arg.type==ZYDIS_OPERAND_TYPE_MEMORY && arg.mem.index==ZYDIS_REGISTER_NONE)
+            return {Source::Memory,site};
+        auto reg=low(arg);
+        if (reg>=16 || reg==slot(ZYDIS_REGISTER_RSP)) return {};
+        unsigned width=bits;
+        auto extension=Extend::None;
+        // A narrow definition must account for every remaining bit.
+        // Keep only one kind of extension across the whole copy chain.
+        const auto extend=[&](unsigned from,Extend how) {
+            if (from>=width) return true;
+            if (extension!=Extend::None && extension!=how) return false;
+            extension=how;
+            width=from;
+            return true;
+        };
+        auto it=code.ops.find(site);
+        for (unsigned n=0;n<12 && budget && it!=code.ops.begin();++n) {
+            --budget;
+            if (it->second.incoming || it->second.non_branch_entry || it->second.remote_label) return {};
+            const auto next=it->first;
+            const auto &[ip,op]=*--it;
+            const auto &ins=op.ins;
+            // Consecutive enum checks often branch to an early return.
+            // The fall-through retains this definition up to the first
+            // join. Implicit writes, including LOOP's counter, still kill it.
+            if (ip+ins.length!=next || !falls(image,op) || unknown_effect(ins) ||
+                ins.meta.category==ZYDIS_CATEGORY_CALL ||
+                (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE && ins.meta.category!=ZYDIS_CATEGORY_COND_BR) ||
+                op.non_branch_entry || op.remote_label) return {};
+            ZydisDecodedOperand tmp[ZYDIS_MAX_OPERAND_COUNT];
+            const auto all=data_operands(image,ip,op,tmp);
+            if (!all.data()) return {};
+            for (unsigned i=0;i<all.size();++i) {
+                const auto &v=all[i];
+                if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
+                    slot(v.reg.value)!=reg) continue;
+                if (i || low(v)!=reg || ins.operand_count_visible!=2) return {};
+                if (v.size<width && (v.size!=32 || !extend(32,Extend::Zero))) return {};
+                const auto m=ins.mnemonic;
+                const auto &src=op.ops[1];
+                auto literal=direct_gpr_literal(ins,op.ops);
+                if (!literal && m==ZYDIS_MNEMONIC_MOV && v.size<32 && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                    literal=src.imm.value.u;
+                if (literal) {
+                    const auto mask=UINT64_MAX>>(64-width);
+                    auto value=*literal&mask;
+                    if (extension==Extend::Sign && (value>>(width-1))) value|=~mask;
+                    return {Source::Literal,ip,value&(UINT64_MAX>>(64-bits))};
+                }
+                if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX &&
+                    m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD) return {};
+                if (src.size<width && (m==ZYDIS_MNEMONIC_MOV ||
+                    !extend(src.size,m==ZYDIS_MNEMONIC_MOVZX ? Extend::Zero : Extend::Sign))) return {};
+                if (src.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                    if (src.size!=width || src.mem.index!=ZYDIS_REGISTER_NONE) return {};
+                    return {Source::Memory,ip,0,extension};
+                }
+                reg=low(src);
+                if (reg>=16 || reg==slot(ZYDIS_REGISTER_RSP)) return {};
+                break;
+            }
+        }
+        return {};
+    }
+    void add(unsigned id,Check check) {
+        auto &out=fields[id];
+        if (out.size()<=4 && std::ranges::none_of(out,[&](const Check &seen) {
+            return seen.value==check.value && seen.bits==check.bits &&
+                   seen.extension==check.extension && seen.left==check.left;
+        })) out.push_back(check);
+    }
+public:
+    void observe(const Image &image,const FunctionCode &code,U32 site,const FunctionOp &op) {
+        const auto &a=op.ops[0],&b=op.ops[1];
+        if (!budget || op.ins.operand_count_visible!=2 ||
+            (a.type!=ZYDIS_OPERAND_TYPE_REGISTER && b.type!=ZYDIS_OPERAND_TYPE_REGISTER)) return;
+        const auto bits=a.size;
+        if (bits!=8 && bits!=16 && bits!=32 && bits!=64) return;
+        const auto first=origin(image,code,site,bits,a);
+        if (first.kind==Source::Unknown) return;
+        Source second;
+        if (b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            if (first.kind!=Source::Memory) return;
+            const auto value=integer_literal(op);
+            if (!value) return;
+            second={Source::Literal,site,*value};
+        } else second=origin(image,code,site,bits,b);
+        if (second.kind==Source::Unknown || first.kind==second.kind) return;
+        const bool left=first.kind==Source::Literal;
+        const auto &load=left ? second : first;
+        const auto &constant=left ? first : second;
+        loads.emplace(load.ip,Check{load.ip,site,constant.ip,constant.value,bits,load.extension,left});
+    }
+    void record(unsigned id,U32 ip,const FunctionOp &op,unsigned operand) {
+        if (!operand && op.ins.mnemonic==ZYDIS_MNEMONIC_CMP && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            if (const auto value=integer_literal(op)) add(id,{ip,ip,ip,*value,op.ops[0].size,Extend::None,false});
+        } else if (!loads.empty()) {
+            const auto [first,last]=loads.equal_range(ip);
+            for (auto it=first;it!=last;++it) add(id,it->second);
+        }
+    }
+    void append(std::string &text,unsigned id,const Field &field) const {
+        if (fields.empty() || field.pointer || field.overlap || field.storage || !field.label.empty()) return;
+        const auto hit=fields.find(id);
+        if (hit==fields.end()) return;
+        text+="; cmp";
+        unsigned shown=0;
+        for (const auto &[load,site,definition,value,bits,extension,left]:hit->second) {
+            if (shown++==4) { text+=" ..."; break; }
+            text+=" 0x"+hex_rva(value);
+            if (site!=field.first_read) text+="@+"+hex_rva(site);
+            if (left) text+=" (left)";
+            if (extension!=Extend::None) {
+                text+=extension==Extend::Zero ? " (zext" : " (sext";
+                text+=std::to_string(bits)+")";
+            }
+            if (load!=site && load!=field.first_read) text+=" load@+"+hex_rva(load);
+            if (definition!=site) text+=" value@+"+hex_rva(definition);
+        }
+    }
+};
 
 // MOVSS, MOVSD, MOVD and MOVQ can all be plain bit copies. Look for an
 // actual numeric consumer of precisely the loaded low lanes. Stop at a
@@ -2821,6 +2975,9 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     std::vector<Field> fields;
     MaskedMoves masked;
     Stores stores;
+    FieldComparisons comparisons;
+    const bool show_checks=!go && !listing && !replay && !fn && !image.project &&
+        !code.automatic_types && source.empty() && code.partial.empty();
     const bool untyped_body=!via && !go && !image.project && !fn && source.empty() && code.bound &&
         !code.inferred && !code.windowed && !code.resume_rva && code.partial.empty() &&
         code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
@@ -2944,6 +3101,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     if (!initial && !listing) for (const auto &[ip,op]:code.ops) {
         if (choices && (op.non_branch_entry || op.remote_label || unknown_effect(op.ins))) choices=false;
         if (!sysv && !go) input_slots.observe(op);
+        if (show_checks && op.ins.mnemonic==ZYDIS_MNEMONIC_CMP)
+            comparisons.observe(image,code,ip,op);
         if (show_stores) {
             const auto kind=op.ins.meta.category;
             const bool branch=kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR;
@@ -3421,6 +3580,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             if (reads) {
                 field.first_read=std::min(field.first_read,ip);
                 if (!named) {
+                    if (show_checks && v.mem.index==ZYDIS_REGISTER_NONE && (path.root || path.parent!=Missing))
+                        comparisons.record(pos->second,ip,op,i);
                     const bool direct=!via && direct_input;
                     const bool numeric=direct || (!go && !fn && !image.project && source.empty() &&
                         v.mem.index==ZYDIS_REGISTER_NONE && (path.root || path.parent!=Missing));
@@ -3801,6 +3962,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (retry_site) text+=" (lock cmpxchg: stores source if equal, old otherwise)";
         if (field.bits>=128) masked.append(text,id,field);
         if (show_stores) stores.append(text,id,field);
+        if (show_checks) comparisons.append(text,id,field);
         output.push_back({field.ip,std::move(text)});
     }
     if (indexed_rows || listing || !order.empty())
