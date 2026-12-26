@@ -975,9 +975,8 @@ bool preserving_stack_helper(const Image &image,U32 target,std::size_t bound=96,
 }
 
 // One bit per Win64 stack position, doubles in the high half.
-// Track low-lane identity only inside a single walk. Incoming bytes
-// must reach a numeric use before any overwrite or call. The evidence
-// changes spelling only, never the number or width of arguments.
+// Incoming bytes must reach a numeric low-lane use before any clobber.
+// This changes spelling only, never the number or width of arguments.
 struct StackScalars {
     U32 load=0,numeric=0,conflict=0;
     void address(unsigned slot,unsigned bits,bool whole) {
@@ -990,8 +989,16 @@ struct StackScalars {
         else conflict|=(pos|(pos>>16))&0xffff;
     }
     struct Local {
-        U32 live=0;
-        std::array<U32,16> lanes{};
+        unsigned live=0;
+        // Each live lane holds just one bit index in the masks above.
+        std::array<std::uint8_t,16> lanes{};
+        void intersect(const Local &other) {
+            live&=other.live;
+            for (auto bits=live;bits;bits&=bits-1) {
+                const auto id=std::countr_zero(bits);
+                if (lanes[id]!=other.lanes[id]) live&=~(1u<<id);
+            }
+        }
     };
     void consume(Local &local,const Ins &ins,const Operand *ops) {
         if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) {
@@ -1016,7 +1023,7 @@ struct StackScalars {
             if (id<0 || id>=16 || !(local.live&(1u<<id))) continue;
             if (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) written|=1u<<id;
             if (!(op.actions&ZYDIS_OPERAND_ACTION_READ) || i>=ins.operand_count_visible) continue;
-            const auto value=local.lanes[id];
+            const auto value=1u<<local.lanes[id];
             if (width && xmm_use_lanes(ins,ops,id)==(width==32 ? 1u : 3u)) use(value,width);
             else if (dest>=0 && i+1==ins.operand_count_visible &&
                      (xmm_full_copy(ins) || (move && xmm_scalar_result_bits(ins)==(value>>16 ? 64 : 32))))
@@ -1024,7 +1031,7 @@ struct StackScalars {
         }
         local.live&=~written;
         if (copy && dest>=0 && dest<16 && ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE) {
-            local.lanes[dest]=copy;
+            local.lanes[dest]=static_cast<std::uint8_t>(std::countr_zero(copy));
             local.live|=1u<<dest;
         }
     }
@@ -1190,6 +1197,9 @@ struct Probe {
     };
     struct State : AbiState {
         BranchFacts facts;
+        // No extra paths for formatting. A queued join keeps only
+        // origins shared by all predecessors seen before its visit.
+        StackScalars::Local stack_values;
         std::array<Value,16> values{};
         unsigned flags=ZYDIS_CPUFLAG_DF;
         unsigned narrow_values=0;
@@ -1595,7 +1605,9 @@ struct Probe {
                 const auto flags=old.flags&s.flags;
                 const auto weaker=s.facts.lost(old.facts);
                 const auto literal=old.facts.literal;
+                auto values=old.stack_values;
                 old=s;
+                old.stack_values.intersect(values);
                 old.facts.retain(~weaker);
                 old.facts.literal&=literal;
                 old.outgoing=outgoing;
@@ -1613,6 +1625,7 @@ struct Probe {
             merged_outgoing|=weaker;
             return true;
         }
+        old.stack_values.intersect(s.stack_values);
         old.facts.retain(~lost);
         old.facts.literal&=s.facts.literal;
         old.outgoing&=s.outgoing;
@@ -3737,7 +3750,7 @@ struct Probe {
 
     bool walk(State s) {
         Continuation next;
-        StackScalars::Local stack_values;
+        auto &stack_values=s.stack_values;
         ZeroBits zeros;
         std::optional<bool> frame_equal;
         bool testing_result=false;
@@ -3788,7 +3801,8 @@ struct Probe {
                 return false;
             }
             const auto category=ins.meta.category;
-            if (category==ZYDIS_CATEGORY_CALL) stack_values.live=0;
+            // As for register inputs, Win64 preserves XMM6..XMM15.
+            if (category==ZYDIS_CATEGORY_CALL) stack_values.live&=~0x3fu;
             // A loop over an argument's home often ends at another
             // address in the same frame. Compare exact coordinates only
             // for the immediately following JE/JNE on this linear path.
@@ -5173,6 +5187,10 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             }
             if (compatible) {
                 result.inputs.trial=trial;
+                // A later path can reach the first numeric use or
+                // expose a conflict. Keep the replay's types with its
+                // exact widths instead of combining two observations.
+                if (trial.stack[0]) result.inputs.stack_floating=more.inputs.stack_floating;
                 // Finishing a loop can still leave an opaque helper.
                 // A mixed bank needs its peers until the full layout
                 // is established independently by the replay.
@@ -5510,6 +5528,8 @@ CallInputs call_inputs(const Image &image,U32 target) {
             if (same) result=inputs;
         }
     }
+    // A second consistency check can withdraw an earlier trial.
+    if (!result.trial.stack[0] && !result.stack[0]) result.stack_floating=0;
     // Keep the single-word encoding and hot cache unchanged for
     // the common case. Longer layouts and declared scalar imports
     // need the full record. The compact scalar tag has no encoded bit.

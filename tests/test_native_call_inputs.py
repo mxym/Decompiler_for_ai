@@ -4700,6 +4700,39 @@ def check_stack_scalar_types(exe, path):
     assert one == two and "mem32[rsp+32]=0x3f800000" in text(one)
     assert "f32(1)" in text(body) and "0x3f800000" in text(asm).lower()
 
+    # The load reaches a numeric use in the queued arm, or across a
+    # join. A clobber on one incoming edge removes the common origin.
+    for arm in ("85c0 7401 c3 ", "85c0 7401 90 "):
+        assert "f32(1)" in show(read + arm + math)
+    for arm in ("85c0 7403 0f57c9 ", "85c0 7401 90 0f57c9 "):
+        assert "0x3f800000" in show(read + arm + math)
+
+    # A real helper overwrites XMM1. Only the nonvolatile low lane
+    # survives, and restoring the saved register before use kills it.
+    setup = prep + "c7442420 0000803f"
+    for reg, restore, numeric in ((6, False, True), (6, True, False), (1, False, False)):
+        save = "4883ec38 0f29742420 "
+        load = "f30f10742460" if reg == 6 else "f30f104c2460"
+        add = "0f57c0 f30f58c6 " if reg == 6 else "0f57c0 f30f58c1 "
+        pop = "0f28742420 "
+        head = bytes.fromhex(first + save + load)
+        code = head + direct(0xe8, 0x1000 + len(head), 0x1030)
+        code += bytes.fromhex((pop + add if restore else add + pop) + "4883c438 c3")
+        helper = bytes.fromhex("0f57c9 31c0 c3")
+        result = pe_call(exe, path, [code, helper], setup, slots=(0x1000, 0x1040), frame=0x38)
+        assert ("f32(1)" if numeric else "0x3f800000") in result, result
+
+    # Only the longer pass sees the numeric use or the conflicting
+    # integer use. The open arm requires another caller for the trial.
+    for early, late, numeric in (("", mem, True), (mem, "03442428", False)):
+        code = bytes.fromhex(first + early) + b"\x90" * 500 + bytes.fromhex(late + " 85d2 7402 0f0b c3")
+        at = 0x1000 + (len(code) + 15) // 16 * 16
+        peer = bytes.fromhex("4883ec38 " + setup)
+        peer += direct(0xe8, at + len(peer), 0x1000) + bytes.fromhex("4883c438 c3")
+        entry = at + (len(peer) + 15) // 16 * 16
+        result = pe_call(exe, path, [code, peer], setup, slots=(0x1000, entry), frame=0x38)
+        assert "sub_1000(" in result and ("f32(1)" if numeric else "0x3f800000") in result, result
+
 
 def check_nested_scalar(exe, path):
     def call(prefix="", child="f30f2cc1 01c8 c3", prepare="f30f100b b906000000"):
