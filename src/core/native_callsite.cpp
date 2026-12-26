@@ -4464,8 +4464,11 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (!brief) input.pop_back();
         }
         if (stack && compact) {
-            if (const auto eq=input.find(" = ");eq!=input.npos) {
-                input.replace(eq,3,"=");
+            // The ordered snapshot already uses the compact assignment.
+            // Keep its store in place and prove the RHS at that store.
+            const auto eq=brief ? input.find('=') : input.find(" = ");
+            if (eq!=input.npos) {
+                if (!brief) input.replace(eq,3,"=");
                 if (!expression && !image.project && !code.automatic_types && !image.sysv_abi() &&
                     op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     (input.starts_with("mem") || input.starts_with("[rsp+")) &&

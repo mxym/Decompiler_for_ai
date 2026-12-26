@@ -1652,6 +1652,22 @@ def check_ordered_inputs(exe, root):
         assert raw["lines"][-1]["rva"] == entry+4+len(bytes.fromhex(cases[name])), raw
         assert text(raw).splitlines()[-1].startswith("call ")
 
+    # A snapshot can contain more than one stack write. The second
+    # store has its own source and must keep its place in the sequence.
+    for lead, rhs in (("31c0", "mem32[rsp+40]=0"), ("b82a000000", "mem32[rsp+40]=42"),
+                      ("85db 7402 31c0", "[rsp+40]=eax"), ("31c0 b430", "[rsp+40]=eax")):
+        caller = bytes.fromhex("4883ec38 " + lead + " 48897c2420 4989d9 4989f0 89442428 4c89e2 4c89e9")
+        pc = 0x1010 + len(caller)
+        caller += b"\xe8" + struct.pack("<i", 0x1000 - pc - 5) + bytes.fromhex("4883c438 c3")
+        data, _ = program([bytes.fromhex("ff25 80000000"), caller])
+        struct.pack_into("<I", data, 0x98 + 16, 0x1010)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        row, full_view, body, repeat = run(exe, path, [ask, "decompile entry", "explain entry", ask])
+        assert text(row) == text(repeat) and text(row) in text(body)
+        assert f"[[rsp+32]=rdi,r9=rbx,r8=rsi,{rhs},rdx=r12,rcx=r13]" in text(row)
+        assert "mem32[rsp+40] = eax" in text(full_view)
+
     # Full SysV output uses the same evaluation order with different ABI slots.
     path = root/"ledger.so"
     data = elf()
