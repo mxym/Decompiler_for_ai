@@ -2397,6 +2397,36 @@ def check_helper_budget(exe, path):
         view = pe_call(exe, path, helpers + [body], "ff d0 48 89 d9", slots=(dest, entry))
         assert (f"sub_{dest:x}(rbx)" in view) == valid, (tail, view)
 
+    # The shared work limit interrupts the wrapper before it uses
+    # the second register saved in EDI or XMM6. Only the wrapper's
+    # later instructions can establish that input and the stack read.
+    def interrupted(head, tail, setup):
+        body = bytes.fromhex(head)
+        for helper in targets[:-1]:
+            body += direct(0xe8, dest + len(body), helper)
+        body += bytes.fromhex(tail)
+        entry = dest + (len(body) + 15) // 16 * 16
+        return pe_call(exe, path, helpers + [body], setup, slots=(dest, entry), frame=0x38)
+
+    head = "57 4883ec20 89d7 8b01 4401c0 4401c8 31c9 31d2 4531c0 4531c9"
+    end = " 4883c420 5f c3"
+    regs = "4889d9 ba04000000 41b803000000 41b902000000"
+    stack = regs + " c7442420 07000000"
+    assert f"sub_{dest:x}(rbx,edx=4,3,2)" in interrupted(head, "03c7" + end, regs)
+    row = interrupted(head, "03c7 03442450" + end, stack)
+    assert f"sub_{dest:x}(rbx,edx=4,3,2,mem32[rsp+32]=7)" in row, row
+    for use in ("31ff 03c7 03442450", "03442450", "03c7 03442458",
+                "03c7 03442450 03442458", "03c7 488b442450"):
+        assert f"sub_{dest:x}(" not in interrupted(head, use + end, stack)
+
+    head = "4883ec38 0f29742420 660f28f1 8b01 31c9 31d2 4531c0 4531c9"
+    end = " 0f28742420 4883c438 c3"
+    setup = "4889d9 f20f100f"
+    row = interrupted(head, "f20f2cc6" + end, setup)
+    assert f"sub_{dest:x}(rcx,xmm1.f64)" in row, row
+    for use in ("", "660f7ef0", "0f57f6 f20f2cc6", "f30f2cc6", "f30f2cc6 f20f2cc6"):
+        assert f"sub_{dest:x}(" not in interrupted(head, use + end, setup)
+
     # The second input is copied aside, then forwarded in RCX only
     # after several distinct callees. Its final consumer must read it.
     read = bytes.fromhex("8b 01 c3")

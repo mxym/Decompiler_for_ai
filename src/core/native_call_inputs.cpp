@@ -5134,11 +5134,19 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     const bool verify_outgoing=(probe.merged_outgoing&probe.consumed_outgoing)!=0;
     const bool missed=!result.inputs.resolved &&
         (probe.can_refine || (layout && probe.exhausted) || retry_prefix || forwarded_gap || verify_outgoing);
-    // A typed XMM input can interrupt the integer prefix. Permit
-    // one whole-body replay if no existing retry covers this bank.
+    // A helper can spend the last instruction before the outer body
+    // uses a saved XMM input or fills a gap in its GPR prefix. This
+    // permits the same single replay as a typed XMM bank, never an
+    // extra pass or a replacement for an existing caller trial.
+    const auto pending=probe.pending_vectors&~probe.scalar_vectors;
+    const bool typed=probe.scalar_vectors && !pending;
+    // Keep path exhaustion separate. Let the existing retry for
+    // repeated helpers finish first when it has a register prefix.
+    const bool interrupted=helper_cutoff && probe.queued<probe.paths.size() &&
+        !result.inputs.trial && !result.inputs.caller_trial && (!budget.repeated || !result.inputs.count) &&
+        (pending || result.inputs.count>=2);
     const bool scalar_replay=replayable && !layout && !probe.stack_bytes && !missed && !finish_prefix &&
-        probe.scalar_vectors && !(probe.scalar_vectors&~probe.typed_vectors) &&
-        !(probe.pending_vectors&~probe.scalar_vectors) && !probe.indirect_return_storage &&
+        (typed || interrupted) && !(probe.scalar_vectors&~probe.typed_vectors) && !probe.indirect_return_storage &&
         !probe.stack_argument_address && !probe.rejected_flow && !probe.self_call &&
         !probe.direct_tail && !probe.open_tail;
     if (!depth && !image.sysv_abi() && (finish_prefix || missed || stack_replay || scalar_replay) &&
@@ -5169,6 +5177,15 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         }
         if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
         const auto more=extended->run();
+        if (scalar_replay && !typed) {
+            // A copy alone is no scalar proof. Require an actual typed
+            // use on replay. An integer-only gap needs a closed layout.
+            const auto &input=more.inputs;
+            if (extended->input_conflict || extended->inconsistent_decode || extra.cycles ||
+                (pending&~extended->typed_vectors) ||
+                (!input.stack[0] && !input.vectors && !input.trial.stack[0] && !input.trial.vectors &&
+                 (!input.resolved || input.bounded_body || input.trial))) return result;
+        }
         budget.constant_test|=extra.constant_test;
         budget.repeated|=extra.repeated;
         // A retry supersedes the original tentative layout even when
