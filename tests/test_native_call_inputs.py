@@ -614,7 +614,18 @@ def check_nested_inputs(exe, path):
         path.write_bytes(data)
         queries = [f"explain call:rva:{site:x} 1" for site in sites]
         rows = run(exe, path, queries, mode="--session-compact")
-        assert rows[0]["lines"][0]["text"] == rows[1]["lines"][0]["text"]
+        # The same setup at two addresses must have the same evidence.
+        # Its MOVSS/MOVSD positions, when displayed, belong to each caller.
+        expected = text(rows[0])
+        if second in ("f30f100f", "f20f100f"):
+            bits = 32 if second.startswith("f3") else 64
+            start = len(front) + 3  # after MOV RCX,RBX
+            prefix = f"xmm1.lo{bits}=[rdi]@+0x"
+            a, b = (prefix + f"{entry + start:x}" for entry in entries[2:])
+            if prefix in expected:
+                assert a in expected and b not in expected, rows
+                expected = expected.replace(a, b)
+        assert text(rows[1]) == expected, rows
         return text(rows[0])
 
     # A helper gets the address of RCX's saved qword. Updating that

@@ -12,6 +12,7 @@
 #include "native_leaf_slots.hpp"
 #include "native_use.hpp"
 #include "native_xref_decode.hpp"
+#include "native_xmm.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -6418,6 +6419,45 @@ std::string float_branch_condition(const Image &image,std::uint32_t ip,ZydisMnem
         if (!*selected) outcomes^=15u;
     }
     return float_condition(image,ip,op,outcomes,0,values);
+}
+
+// A physical write on a point query. Name just the low part for
+// scalar moves, without assigning a source-level type to the slot.
+std::string focused_vector_write(const Image &image,std::uint32_t ip,const FunctionOp &op) {
+    const auto &ins=op.ins;
+    if (op.names || ins.operand_count_visible<2 || !xmm_operand(op.ops[0]) ||
+        (ins.attributes&special_prefix) || (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+          ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_VEX)) return {};
+    const auto dst=reg(op.ops[0].reg.value);
+    const auto &src=op.ops[ins.operand_count_visible-1];
+    if (xmm_full_copy(ins)) {
+        if (ins.operand_count_visible!=2 || !xmm_operand(src) || src.reg.value==op.ops[0].reg.value) return {};
+        return dst+"="+reg(src.reg.value);
+    }
+    const auto bits=xmm_scalar_result_bits(ins);
+    const auto need=bits==32 ? 1u : 3u;
+    const bool raw=ins.mnemonic==ZYDIS_MNEMONIC_MOVD || ins.mnemonic==ZYDIS_MNEMONIC_VMOVD ||
+                   ins.mnemonic==ZYDIS_MNEMONIC_MOVQ || ins.mnemonic==ZYDIS_MNEMONIC_VMOVQ;
+    if (!bits || !xmm_argument_write(ins,xmm_write(ins,op.ops,need),bits,!raw)) return {};
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_MOVD: case ZYDIS_MNEMONIC_VMOVD:
+    case ZYDIS_MNEMONIC_MOVQ: case ZYDIS_MNEMONIC_VMOVQ:
+    case ZYDIS_MNEMONIC_MOVSS: case ZYDIS_MNEMONIC_MOVSD:
+    case ZYDIS_MNEMONIC_VMOVSS: case ZYDIS_MNEMONIC_VMOVSD: {
+        const auto lane=".lo"+std::to_string(bits);
+        if (xmm_operand(src)) {
+            if (src.reg.value==op.ops[0].reg.value) return {};
+            return dst+lane+"="+reg(src.reg.value)+lane;
+        }
+        if (src.size!=bits || (src.type!=ZYDIS_OPERAND_TYPE_MEMORY &&
+            (!raw || src.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(src.reg.value)<0))) return {};
+        const auto rhs=value(image,ip,op,src,bits);
+        return rhs.empty() ? std::string{} : dst+lane+"="+rhs;
+    }
+    default:
+        // Keep exact arithmetic, conversion and rounding semantics.
+        return instruction_text(intel_decoder().formatter,image,ip,op,true);
+    }
 }
 
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,

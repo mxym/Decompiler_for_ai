@@ -2622,6 +2622,54 @@ def check_submitted_inputs(exe, root):
         row, _ = select(setup + copies, dest=dest)
         assert "prior r8d=" not in row, row
 
+    # Only the caller write and the low-part read are known here.
+    # A subsequent indirect call keeps the rest of the layout open.
+    load = "f3 0f 10 4f 04 "
+    use = "f3 0f 11 4b 08 ff d2 c3"
+    for setup, expected, register in (
+            (load, "xmm1.lo32=[rdi+4]", "xmm1.lo32"),
+            ("c5 fb 10 4f 08", "xmm1.lo64=[rdi+8]", "xmm1.lo64"),
+            ("0f 28 ce", "xmm1=xmm6", "xmm1"),
+            ("6641 0f 6e cb", "xmm1.lo32=r11d", "xmm1.lo32"),
+            ("6649 0f 6e cd", "xmm1.lo64=r13", "xmm1.lo64"),
+            ("66 0f3a 0a ce 03", "roundss xmm1, xmm6, 3", "xmm1.lo32"),
+            ("c4 e3 51 0b ce 0b", "vroundsd xmm1, xmm5, xmm6, 11", "xmm1.lo64"),
+            ("f3 0f 58 ce", "addss xmm1, xmm6", "xmm1.lo32"),
+            ("f3 0f 5a ce", "cvtss2sd xmm1, xmm6", "xmm1.lo64")):
+        selected, _ = select(setup + copies, use)
+        assert f"[prior {expected}@+0x1014]" in selected and "sub_1000(" not in selected, selected
+        pc = 0x1014 + len(bytes.fromhex(setup + copies))
+        raw_query = f"origin rva:{pc:x},{register}"
+        a, b = run(exe, path, [raw_query, raw_query.replace(".lo", ".f")], mode="--session-compact")
+        assert a["lines"] == b["lines"] and a["lines"][0]["rva"] == 0x1014, (a, b)
+    last, _ = select(load + "f3 0f 10 4f 08" + copies, use)
+    assert "xmm1.lo32=[rdi+8]@+0x1019" in last and "rdi+4" not in last, last
+    for change in ("0f 28 f1", "ff d3"):
+        assert "prior xmm1" not in select(load + change + copies, use)[0]
+    assert "prior xmm1" not in select("85 c0 74 05 " + load + copies, use)[0]
+    for inner in ("f3 0f 10 ce "+use, "66 0f ef c9 "+use, "ff d2 "+use,
+                  "85 c0 74 01 c3 66 0f ef c9 "+use, "85 c0 74 01 "+use,
+                  "f3 0f 11 53 08 ff d2 c3"):
+        assert "prior xmm1" not in select(load + copies, inner)[0]
+    # The second arm still observes the submitted value after the
+    # first returns or overwrites it. It does not prove a full ABI.
+    for prefix in ("85 c0 74 05 ", "85 c0 74 01 c3 ", "85 c0 74 04 660fefc9 "):
+        selected, _ = select(load + copies, prefix + use)
+        assert "xmm1.lo32=[rdi+4]" in selected and "sub_1000(" not in selected, selected
+
+    # The immediate in ROUND is a mode. The rounded value comes
+    # from XMM6. High lanes come from the old destination for legacy
+    # encodings and from the separate first source for VEX.
+    for prefix, lane, high in (("660f28cf 660f28f3 660f3a0ace03", 32, 32),
+                               ("660f28ef 660f28f3 c4e3510bce0b", 64, 64)):
+        code = bytes.fromhex(prefix)
+        data, _ = program([code + b"\xc3"])
+        path.write_bytes(data)
+        cmd = f"origin rva:{0x1000+len(code):x},xmm1"
+        low, full = run(exe, path, [cmd+f".lo{lane}", cmd+".u128"], mode="--session-compact")
+        assert f"entry xmm3.f{lane}" in text(low) and "xmm7" not in text(low), low
+        assert f"xmm7[{high}..127]" in text(full), full
+
     # The callee only reads the low byte. The focused call retains
     # the submitted width even when the stored register is overwritten.
     leaf = "0fb6442428 0301 01d0 4401c0 4401c8 c3"

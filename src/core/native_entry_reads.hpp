@@ -41,6 +41,10 @@ struct EntryReads {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
         if (!intel_decoder().read_data(image.at(op.ip,true),ins,v) || ins.length!=op.length) return false;
+        return inspect(image,op,live,ins,v);
+    }
+    bool inspect(const Image &image,const FlowInstruction &op,Live &live,
+                 const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
         const auto m=ins.mnemonic;
         if (op.flow==Flow::Stop)
             return m==ZYDIS_MNEMONIC_RET && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&

@@ -2742,7 +2742,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
     auto wanted = mode == NativeMode::Origin && !vector ? gpr(reg) : ZYDIS_REGISTER_NONE;
     if (mode == NativeMode::Origin && wanted == ZYDIS_REGISTER_NONE && !vector) {
         if (stack_operand(reg)) out.scope=std::string(reg)+"; stack value unresolved";
-        else out.error = "expected a lowercase GPR, xmm0..xmm31[.f32|.f64|.u128] or mem32[rsp+offset]";
+        else out.error = "expected a lowercase GPR, xmm0..xmm31[.f32|.f64|.lo32|.lo64|.u128] or mem32[rsp+offset]";
         return out;
     }
     // The flow graph supplies the predecessor path. Nested operand queries

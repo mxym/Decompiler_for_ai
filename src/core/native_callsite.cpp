@@ -1,6 +1,7 @@
 #include "native_callsite.hpp"
 #include "native_call_inputs.hpp"
 #include "native_decode.hpp"
+#include "native_entry_reads.hpp"
 #include "native_stride.hpp"
 #include "native_use.hpp"
 #include "native_xref_decode.hpp"
@@ -3995,6 +3996,70 @@ const FunctionBody::CallOrigins *focused_origins(const Image &image,const Functi
     return at!=body.call_origins.end() && at->ip==site ? &*at : nullptr;
 }
 
+// A copy or spill is already a read of this physical location. Stop
+// each path on a low-lane overwrite, transfer out or unsupported effect.
+// Only one such read is needed to make a caller-side write useful. It
+// neither establishes an arity nor requires every path to read the slot.
+static unsigned read_vector_prefix(const Image &image,U32 target,unsigned wanted) {
+    const auto range=image.function_range(target);
+    if (!range || range->first!=target || range->second<=target) return 0;
+    auto bytes=image.at(target,true);
+    constexpr unsigned limit=48,window=2048;
+    const auto size=std::min<std::size_t>({bytes.size(),range->second-target,window});
+    if (!size || !image.readonly_section(target,size,true)) return 0;
+    bytes=bytes.first(size);
+    struct Path { unsigned off,mask; };
+    std::array<Path,limit+1> todo;
+    todo[0]={0,wanted};
+    // Bits 0..3 are live inputs already visited at this instruction.
+    // Mark interiors separately to reject conflicting branch boundaries.
+    constexpr std::uint8_t interior=0x80,branch_target=0x40;
+    std::array<std::uint8_t,window> marks{};
+    unsigned used=0,queued=1,budget=limit;
+    while (queued && budget && used!=wanted) {
+        auto [off,mask]=todo[--queued];
+        EntryReads inputs(false);
+        while (off<size && budget) {
+            if (marks[off]==interior) return 0;
+            mask&=~(used|marks[off]);
+            if (!mask) break;
+            --budget;
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
+            if (!intel_decoder().read_data_selected(bytes.subspan(off),ins,v)) break;
+            const auto next=off+ins.length;
+            if (!(marks[off]&15u)) {
+                for (unsigned j=off+1;j<next;++j) {
+                    if (marks[j]) return 0;
+                    marks[j]=interior;
+                }
+            }
+            marks[off]|=static_cast<std::uint8_t>(mask);
+            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) {
+                if (!ins.raw.imm[0].is_relative || ins.address_width!=64 || ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN ||
+                    ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) break;
+                const auto dest=std::int64_t(next)+ins.raw.imm[0].value.s;
+                if (dest>=0 && std::uint64_t(dest)<size) {
+                    if (marks[dest]==interior) return 0;
+                    marks[dest]|=branch_target;
+                    todo[queued++]={static_cast<unsigned>(dest),mask};
+                }
+                if (ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) break;
+            } else {
+                EntryReads::Live live{};
+                for (unsigned i=0;i<4;++i) live[16+i]=(mask>>i)&1u;
+                if (!inputs.inspect(image,{target+off,UINT32_MAX,ins.length},live,ins,v)) break;
+                for (unsigned i=0;i<4;++i) if (mask&(1u<<i)) {
+                    if (inputs.observed[16+i]!=UINT32_MAX) used|=1u<<i;
+                    if (!live[16+i]) mask&=~(1u<<i);
+                }
+            }
+            off=next;
+        }
+    }
+    return used;
+}
+
 // A one-line request can omit a separate XOR whose flags must survive,
 // or a setter before a stack spill. Keep those instructions in the body.
 // Label the physical write separately from proven arguments.
@@ -4116,10 +4181,14 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         return op.names ? nullptr : &op;
     };
     std::string out;
-    const auto add=[&](U32 pc,std::string key,std::string value) {
+    const auto write=[&](U32 pc,std::string text) {
         out+=out.empty() ? " [prior " : ",";
-        out+=key+"="+value+"@+0x"+hex_rva(pc);
+        out+=text+"@+0x"+hex_rva(pc);
     };
+    const auto add=[&](U32 pc,std::string key,std::string value) {
+        write(pc,key+"="+value);
+    };
+    unsigned pending_vectors=0;
     for (unsigned i=0;i<writes.gpr.size();++i) {
         if (writes.frame[i] && (wanted&(1u<<i)) && writes.assigned[i] && writes.assigned[i]<row_start)
             add(writes.assigned[i],ZydisRegisterGetString(slots(image)[i]),"rsp+"+std::to_string(writes.frame[i]));
@@ -4146,10 +4215,21 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         if (!pc || (unused&(1u<<i))) continue;
         if (!prior(pc)) continue;
         const auto source=nearby_xmm_literal(image,code,code.ops.find(pc));
-        if (!source.value) continue;
+        if (!source.value) {
+            pending_vectors|=1u<<i;
+            continue;
+        }
         if (source.bits==128) add(pc,"xmm"+std::to_string(i),"0");
         else if (auto text=Image::float_text(*source.value,source.bits);!text.empty())
             add(pc,xmm_part({i,source.bits==32 ? 1u : 3u}),std::move(text));
+    }
+    if (pending_vectors) {
+        const auto used=read_vector_prefix(image,*at->second.direct,pending_vectors);
+        for (unsigned i=0;i<writes.xmm.size();++i) if (used&(1u<<i)) {
+            const auto pc=writes.xmm[i];
+            auto text=focused_vector_write(image,pc,code.ops.find(pc)->second);
+            if (!text.empty()) write(pc,std::move(text));
+        }
     }
     for (unsigned i=0;i<writes.stack.size();++i) {
         if (!writes.stack[i] || writes.stack[i]>=row_start) continue;

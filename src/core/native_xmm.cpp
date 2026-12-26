@@ -10,6 +10,9 @@ std::optional<XmmPart> xmm_query(std::string_view name) {
     if (name.ends_with(".f32") || name.ends_with(".f64")) {
         lanes=name.ends_with(".f32") ? 1 : 3;
         name.remove_suffix(4);
+    } else if (name.ends_with(".lo32") || name.ends_with(".lo64")) {
+        lanes=name.ends_with(".lo32") ? 1 : 3;
+        name.remove_suffix(5);
     } else if (name.ends_with(".u128")) {
         lanes=15;
         name.remove_suffix(5);
@@ -42,7 +45,7 @@ std::string xmm_part(XmmPart part) {
     return name+"]";
 }
 namespace {
-enum Form { Unknown, Copy, Low, ScalarMove, Binary, Unary, Fma, CompareMask, Packed, Xor, LowHalf, HighHalf, HighToLow, LowToHigh,
+enum Form { Unknown, Copy, Low, ScalarMove, Binary, Unary, Fma, CompareMask, Round, Packed, Xor, LowHalf, HighHalf, HighToLow, LowToHigh,
             ShuffleDword, ShufflePair, UnpackLow, UnpackHigh, WidenFloat, NarrowFloat, IntToFloat };
 struct Shape { Form form=Unknown; unsigned low=0,source=0; };
 Shape shape(ZydisMnemonic m,ZydisInstructionCategory cat) {
@@ -51,6 +54,7 @@ Shape shape(ZydisMnemonic m,ZydisInstructionCategory cat) {
     case ZYDIS_MNEMONIC_##stem##SD: case ZYDIS_MNEMONIC_V##stem##SD: return {form,3,3};
     SCALAR(MOV,ScalarMove)
     SCALAR(CMP,CompareMask)
+    SCALAR(ROUND,Round)
     SCALAR(ADD,Binary) SCALAR(SUB,Binary) SCALAR(MUL,Binary) SCALAR(DIV,Binary)
     SCALAR(MAX,Binary) SCALAR(MIN,Binary) SCALAR(SQRT,Unary)
     SCALAR(CVTSI2,Unary)
@@ -129,16 +133,17 @@ XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
     switch (spec.form) {
     case Copy: copy(last,wanted,wanted); break;
     case Low: copy(last,low,low); w.zero=upper; break;
-    case CompareMask: {
-        // The final operand is a predicate, not the source lane. Legacy
-        // CMPSS/CMPSD preserve the other lanes of their destination.
+    case CompareMask: case Round: {
+        // The immediate controls the operation. Legacy instructions
+        // preserve upper lanes, VEX takes them from the first source.
+        // Only the comparison also reads that source's low element.
         if ((n!=3 && n!=4) || v[last].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) {
             w.known=false;
             break;
         }
         copy(arg[n-3],upper,upper);
         if (low) {
-            w.inputs[arg[n-3]]|=spec.low;
+            if (spec.form==CompareMask) w.inputs[arg[n-3]]|=spec.low;
             w.inputs[arg[n-2]]|=spec.low;
         }
         break;
@@ -232,7 +237,7 @@ unsigned xmm_use_lanes(const ZydisDecodedInstruction &ins,const ZydisDecodedOper
         for (unsigned i=0;i<ins.operand_count_visible;++i)
             if (v[i].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(v[i].reg.value)==int(id) &&
                 (v[i].actions&ZYDIS_OPERAND_ACTION_MASK_READ)) return bits ? (bits==32 ? 1 : 3) : spec.low;
-    } else if (spec.form==Binary || spec.form==Unary || spec.form==Fma || spec.form==CompareMask) {
+    } else if (spec.form==Binary || spec.form==Unary || spec.form==Fma || spec.form==CompareMask || spec.form==Round) {
         const auto read=xmm_write(ins,v,spec.low);
         for (unsigned i=0;i<ins.operand_count_visible;++i)
             if (read.inputs[i] && v[i].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(v[i].reg.value)==int(id))
@@ -259,14 +264,14 @@ unsigned xmm_numeric_source_bits(const ZydisDecodedInstruction &ins) {
     }
     const auto spec=shape(ins.mnemonic,ins.meta.category);
     switch (spec.form) {
-    case Binary: case Fma: case Unary: case CompareMask: return spec.source==1 ? 32 : 64;
+    case Binary: case Fma: case Unary: case CompareMask: case Round: return spec.source==1 ? 32 : 64;
     default: return scalar_compare_width(ins.mnemonic);
     }
 }
 unsigned xmm_scalar_result_bits(const ZydisDecodedInstruction &ins) {
     const auto spec=shape(ins.mnemonic,ins.meta.category);
     switch (spec.form) {
-    case ScalarMove: case Binary: case Unary: case Fma: case Low:
+    case ScalarMove: case Binary: case Unary: case Fma: case Round: case Low:
         return spec.low==1 ? 32 : 64;
     default:return 0;
     }
@@ -281,7 +286,7 @@ bool xmm_argument_write(const ZydisDecodedInstruction &ins,const XmmWrite &effec
     case Low:
         if (require_type) return false;
         [[fallthrough]];
-    case ScalarMove: case Binary: case Unary: case Fma:
+    case ScalarMove: case Binary: case Unary: case Fma: case Round:
         return spec.low==need;
     default: break;
     }
