@@ -302,6 +302,64 @@ def check_rsp_copies(exe, root):
             assert got == want, (hex(ip), want, row)
 
 
+def check_assignments(exe, root):
+    """A store may preserve the low bits of an input or a literal."""
+    path = root/"assigned_values.dll"
+    pe = Orders()
+    cases = {}
+
+    def case(instructions, value="", bits=32, position=0, proof=0):
+        ip = pe.add(instructions+" c3", proof)
+        expected = f"arg1+0x4 write{bits}"
+        if value:
+            expected += "; store "+value.format(*(f"{ip+i:x}" for i in range(40)))
+        cases[ip] = (ip+position, expected)
+
+    case("89 51 04", "arg2")
+    case("44 88 49 04", "arg4", 8)
+    case("44 89 c0 66 89 41 04", "arg3", 16, 3)
+    case("48 89 d0 45 85 c0 74 03 48 89 d0 89 41 04", "arg2", position=11)
+    case("48 8b 44 24 28 89 41 04", "*[entry_rsp+0x28]", position=5)
+    case("8b 44 24 30 89 41 04", "*[entry_rsp+0x30] load@+{0}", position=4)
+    case("89 54 24 10 8b 44 24 10 89 41 04", "arg2", position=8)
+    case("c6 41 04 ff", "0xff", 8)
+    case("66 c7 41 04 34 80", "0x8034", 16)
+    case("48 c7 41 04 00 00 00 80", "0xffffffff80000000", 64)
+    case("48 c7 c2 00 00 00 80 48 89 51 04", "0xffffffff80000000 value@+{0}", 64, 7)
+    case("ba ff ff ff ff 48 89 51 04", "0xffffffff value@+{0}", 64, 5)
+    case("b8 78 56 34 12 89 c2 66 89 51 04", "0x5678 value@+{0}", 16, 7)
+    case("31 c0 48 89 41 04", "0x0 value@+{0}", 64, 2)
+    case("f3 0f 11 49 04", "entry.xmm1")
+    case("c5 f2 10 d3 f3 0f 11 51 04", "entry.xmm3", position=4)
+    case("0f 28 d1 f2 0f 11 51 04", "entry.xmm1", 64, 3)
+    case("f2 0f 10 44 24 28 f2 0f 11 41 04", "*[entry_rsp+0x28] load@+{0}", 64, 6)
+    case("0f 57 c9 f3 0f 11 49 04", "0x0 value@+{0}", position=3)
+    case("c5 ed ef ca f2 0f 11 49 04", "0x0 value@+{0}", 64, 4)
+    case("89 51 04", proof=None)
+    case("88 71 04", bits=8)  # DH is not the low byte of the second input.
+    case("89 d0 48 89 41 04", bits=64, position=2)
+    case("48 8d 42 08 48 89 41 04", bits=64, position=4)
+    case("89 51 04 89 51 04")
+    for prefix in (
+        "b2 00", "b6 00", "99", "0f 45 d0", "83 c2 01", "85 c0 74 02 31 d2",
+        "89 54 24 10 c6 44 24 13 01 8b 54 24 10",
+        "89 54 24 10 41 89 00 8b 54 24 10",
+        "89 55 10 8b 55 10", "8b 54 24 18", "8b 54 24 29", "65 8b 54 24 28",
+        "8b 94 24 08 02 00 00", "85 c0 74 05 c6 44 24 29 01 8b 54 24 28",
+        "ba 02 00 00 00 "+"90 "*24,
+    ):
+        case(prefix+" 89 51 04", position=len(bytes.fromhex(prefix)))
+    for prefix in ("f3 0f 59 c9", "0f 57 c8", "c5 fc 77",
+                   "0f ae 0c 24", "85 c0 74 03 0f 57 c9", "f3 0f 10 4c 24 08"):
+        case(prefix+" f3 0f 11 49 04", position=len(bytes.fromhex(prefix)))
+    pe.write(path)
+    for mode in ("--session", "--session-compact"):
+        rows = session(exe, path, [f"fields {ip:x}" for ip in cases], mode=mode)
+        for (ip, want), row in zip(cases.items(), rows):
+            got = [(r["rva"], r["text"]) for r in row["lines"] if r["rva"] == want[0]]
+            assert got == [want], (hex(ip), want, row)
+
+
 def check_scalar_fields(exe, root):
     """A float hint requires the loaded bits to reach a numeric operand."""
     path = root/"scalar_fields.dll"
@@ -544,6 +602,7 @@ if __name__ == "__main__":
         check_stack_transfers(Path(sys.argv[1]).resolve(), Path(tmp))
         check_returned_objects(Path(sys.argv[1]).resolve(), Path(tmp))
         check_rsp_copies(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_assignments(Path(sys.argv[1]).resolve(), Path(tmp))
         check_scalar_fields(Path(sys.argv[1]).resolve(), Path(tmp))
         check_field_comparisons(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] explicit Win64 object transfers, aliases and paging")

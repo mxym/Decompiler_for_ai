@@ -4,6 +4,7 @@
 #include "native_decode.hpp"
 #include "native_field_index.hpp"
 #include "native_field_listing.hpp"
+#include "native_field_writes.hpp"
 #include "native_slot_writes.hpp"
 #include "native_stride.hpp"
 #include "native_xmm.hpp"
@@ -177,6 +178,7 @@ struct Field {
     Reg compress_mask=ZYDIS_REGISTER_NONE;
     View choices{};
     ReadUses uses{};
+    unsigned stored_input=0;
 };
 // Keys are existing fields (root, displacement and width), not printed
 // register names. Keep one physical example per distinct immediate. These
@@ -2192,6 +2194,44 @@ bool win_transfer_caller(const Image &image,U32 entry,const FunctionCode &code) 
     return owner && owner->win64_unwind && owner->entry==entry && owner->begin==entry &&
            owner->entry_end==*code.bound;
 }
+
+class FieldAssignments {
+    std::optional<bool> eligible;
+    unsigned budget=4096;
+public:
+    void append(const Image &image,U32 entry,const FunctionCode &code,const Field &field,
+                std::string &text,std::span<const Path> paths) {
+        if (field.write!=1 || field.pointer || field.overlap || field.storage || !field.label.empty() ||
+            (field.bits!=8 && field.bits!=16 && field.bits!=32 && field.bits!=64)) return;
+        const auto &op=code.ops.at(field.first_write);
+        const auto immediate=immediate_store(op);
+        if (!immediate && !WinFieldWrite::supported(op)) return;
+        if (!eligible) {
+            eligible=win_transfer_caller(image,entry,code) ||
+                (code.inferred && !code.bound && code.ops.size()<=64 && windows_user_subsystem(image.pe.subsystem) &&
+                 (!image.has_entry() || entry!=image.pe.entry_rva) &&
+                 std::ranges::binary_search(image.executable_exports(),entry) && closed_leaf(image,code));
+        }
+        if (!*eligible) return;
+        if (immediate) text+="; store 0x"+hex_rva(*immediate);
+        else if (field.stored_input) text+="; store "+paths[field.stored_input].address();
+        else {
+            const auto source=WinFieldWrite::source(image,code,field.first_write,field.bits,budget,
+                [&](const FunctionOp &op){return falls(image,op) && !unknown_effect(op.ins);});
+            switch (source.kind) {
+            case WinFieldWrite::Gpr: text+="; store arg"+std::to_string(source.value); break;
+            case WinFieldWrite::Vector: text+="; store entry.xmm"+std::to_string(source.value); break;
+            case WinFieldWrite::Stack:
+                text+="; store *[entry_rsp+0x"+hex_rva(source.value)+"] load@+"+hex_rva(source.site);
+                break;
+            case WinFieldWrite::Literal:
+                text+="; store 0x"+hex_rva(source.value)+" value@+"+hex_rva(source.site);
+                break;
+            default: break;
+            }
+        }
+    }
+};
 bool win_transfer_target(const Image &image,U32 target,U32 limit) {
     const auto piece=image.runtime_piece(target);
     return piece && piece->win64_unwind && piece->entry==target && piece->begin==target &&
@@ -3090,10 +3130,13 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     MaskedMoves masked;
     Stores stores;
     FieldComparisons comparisons;
+    FieldAssignments assignments;
     const bool show_checks=!go && !listing && !replay && !fn && !image.project &&
         !code.automatic_types && source.empty() && code.partial.empty();
     const bool untyped_body=!via && !go && !image.project && !fn && source.empty() && code.bound &&
         !code.inferred && !code.windowed && !code.resume_rva && code.partial.empty() &&
+        code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
+    const bool show_values=show_checks && !via && !sysv && !code.windowed && !code.resume_rva &&
         code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
     const auto owner=untyped_body && sysv && image.is_elf() && !replay && !listing &&
         !code.back_edge && code.ops.size()<=128 ? image.function_home(entry) : std::nullopt;
@@ -3709,6 +3752,15 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             }
             if (writes) {
                 field.first_write=std::min(field.first_write,ip);
+                // Reuse exact input identities at the store, including
+                // register joins or stack reloads established by the CFG.
+                if (show_values && !i && m==ZYDIS_MNEMONIC_MOV && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    slot(op.ops[1].reg.value)<16 && WinFieldWrite::low(op.ops[1].reg.value)) {
+                    const auto value=state[slot(op.ops[1].reg.value)];
+                    if (value.path && !value.offset && !value.load && paths[value.path].root &&
+                        (value.path<=inputs.size() || paths[value.path].entry_slot))
+                        field.stored_input=value.path;
+                }
                 if (show_stores && !i && !named && direct_input &&
                     !ptr.load && !ptr.offset && v.mem.base!=ZYDIS_REGISTER_RBP && v.mem.base!=ZYDIS_REGISTER_RSP)
                     stores.add(pos->second,ip,op);
@@ -4085,6 +4137,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (retry_site) text+=" (lock cmpxchg: stores source if equal, old otherwise)";
         if (field.bits>=128) masked.append(text,id,field);
         if (show_stores) stores.append(text,id,field);
+        if (show_values) assignments.append(image,entry,code,field,text,paths);
         if (show_checks) comparisons.append(text,id,field);
         output.push_back({field.ip,std::move(text)});
     }

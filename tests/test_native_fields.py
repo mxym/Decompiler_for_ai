@@ -809,16 +809,17 @@ def check_bound_helpers(exe, root):
     store = reload + "89 50 04 "
     use = reload + "8b 40 10 c3"
     write4, read16 = "arg1+0x4 write32", "arg1+0x10 read32 (if saved args intact)"
+    assigned = write4 + "; store arg2"
     cases = [
-        (save + store + use, [write4, read16]),
-        (save + store + reload + "8b 40 04 c3", [write4, "arg1+0x4 read32 (if saved args intact)"]),
-        (save + "85 d2 74 08 " + store + use, [write4, read16]),
-        (save + store + "c6 44 24 10 00 " + use, [write4, read16]),
+        (save + store + use, [assigned, read16]),
+        (save + store + reload + "8b 40 04 c3", [assigned, "arg1+0x4 read32 (if saved args intact)"]),
+        (save + "85 d2 74 08 " + store + use, [assigned, read16]),
+        (save + store + "c6 44 24 10 00 " + use, [assigned, read16]),
         (save + store + "ff ca 75 f4 c3", [write4 + " (if saved args intact)"]),
     ]
     for stop in ("c6 44 24 0f 00 ", "85 d2 74 05 c6 44 24 08 00 ", "48 8d 54 24 08 ",
                  "45 89 13 ", "48 83 ec 08 48 83 c4 08 "):
-        cases.append((save + store + stop + use, [write4]))
+        cases.append((save + store + stop + use, [assigned]))
     bodies = [b"\xc3"] + [bytes.fromhex(b) for b, _ in cases]
     addresses = write(bodies, range(1, len(bodies)))[1:]
 

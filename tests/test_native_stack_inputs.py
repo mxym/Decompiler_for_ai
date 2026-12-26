@@ -38,7 +38,7 @@ def check_entry_pointers(exe, root):
     case(fifth + use, proof=None)
     child = case(fifth + "48 8b 40 10 48 8d 40 18 " + use,
                  p + "+0x10 read64 ptr", f"*({p}+0x10)+0x1c read32")
-    case(fifth + "89 50 04 89 48 08 c3", p + "+0x4 write32", p + "+0x8 write32")
+    case(fifth + "89 50 04 89 48 08 c3", p + "+0x4 write32; store arg2", p + "+0x8 write32; store arg1")
     case(fifth + "0f b7 40 04 c3", p + "+0x4 read16 zero-extended to 32")
     case(fifth + "f3 0f 58 40 04 c3", p + "+0x4 read32 f32 input to addss")
     case("48 8b 84 24 00 02 00 00 " + use, "*[entry_rsp+0x200]" + read)
@@ -49,8 +49,8 @@ def check_entry_pointers(exe, root):
     case(fifth + "48 89 44 24 30 " + sixth + use, p + read)
     case(fifth + "8b 40 04 ff c9 75 f4 c3", p + read)
     case(fifth + "8b 40 04 c6 44 24 2f 00 ff c9 75 ef c3")
-    case("89 51 18 " + fifth + use, "arg1+0x18 write32", p + read + " (if saved args intact)")
-    case("89 51 18 c6 44 24 2f 00 " + fifth + use, "arg1+0x18 write32")
+    case("89 51 18 " + fifth + use, "arg1+0x18 write32; store arg2", p + read + " (if saved args intact)")
+    case("89 51 18 c6 44 24 2f 00 " + fifth + use, "arg1+0x18 write32; store arg2")
     for code in ("c6 44 24 2f 00 " + fifth, "89 54 24 28 " + fifth,
                  "85 c9 74 05 c6 44 24 28 00 " + fifth, "48 8d 4c 24 28 " + fifth,
                  "41 89 12 " + fifth, "65 " + fifth, "67 " + fifth,
