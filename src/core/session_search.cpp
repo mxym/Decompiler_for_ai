@@ -120,10 +120,10 @@ void SessionSearch::observe(std::span<const std::uint8_t> bytes,std::size_t base
             auto *jobs=!defer && parallel && end-first>=2*search_detail::LiteralIndex::step ? &pool() : nullptr;
             using Capture=search_detail::BlockIndex::Capture;
             if (mapped) block_index->observe_again(data,file_offset,first,end,jobs,
-                                                    defer ? Capture::Mapped : Capture::Local,literal.byte_pairs());
+                                                    defer ? Capture::Mapped : Capture::Local,literal.kind);
             else block_index->observe_again(bytes,file_offset+base,first-base,end-base,jobs,
                                               parallel ? Capture::Streamed : Capture::Local,
-                                              literal.byte_pairs());
+                                              literal.kind);
         } catch (const std::bad_alloc &) { learning_literals=false; }
         catch (const std::system_error &) { learning_literals=false; }
     }
@@ -605,7 +605,7 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
             if (learning_literals) {
                 const auto budget=literal_budget(access);
                 learning_literals=budget>occupied &&
-                    block_index->prepare_literals(file_offset,file_offset+data.size(),budget-occupied,literal.byte_pairs());
+                    block_index->prepare_literals(file_offset,file_offset+data.size(),budget-occupied,literal.kind);
             }
             std::array<search_detail::BlockMask, 2> masks;
             std::size_t count = 0;

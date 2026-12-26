@@ -178,18 +178,18 @@ class BlockIndex {
     bool has_blocks() const { return loaded() || captured_count!=0; }
     std::size_t literal_bytes() const { return literals.bytes(); }
 
-    bool prepare_literals(std::size_t first,std::size_t last,std::size_t budget,bool pairs) {
+    bool prepare_literals(std::size_t first,std::size_t last,std::size_t budget,LiteralKind kind) {
         literals.collect();
-        return last<=size_ && !literals.complete(size_,pairs) && literals.admit(first,last,budget);
+        return last<=size_ && !literals.complete(size_,kind) && literals.admit(first,last,budget);
     }
     enum class Capture { Local, Mapped, Streamed };
     void observe_again(std::span<const std::uint8_t> bytes,std::size_t origin,std::size_t first,
-                       std::size_t end,ParallelSearch *workers,Capture access,bool pairs) {
+                       std::size_t end,ParallelSearch *workers,Capture access,LiteralKind kind) {
         // A streamed window is about to be reused. Learn directly from
         // the bytes already in memory, without rereading them next time.
         literals.observe(bytes,origin,first,end,size_,[&](auto pos) {
             return access==Capture::Streamed || loaded() || known(pos/step);
-        },workers,access==Capture::Mapped,pairs);
+        },workers,access==Capture::Mapped,kind);
     }
 
     static BlockMask query_mask(const Pattern &pattern) {

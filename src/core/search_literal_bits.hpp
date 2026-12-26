@@ -6,7 +6,7 @@
 #include <span>
 
 namespace dfa::search_detail {
-// Hash four consecutive printable characters. OR also folds a few
+// Hash consecutive printable characters. OR also folds a few
 // punctuation pairs. Collisions only cost an extra exact comparison.
 struct LiteralBits {
     std::array<std::uint64_t,1024> bits{};
@@ -16,14 +16,18 @@ struct LiteralBits {
         const auto z=(y^(y>>13))*UINT32_C(0x85ebca6b);
         return (z&0xffff0000u)|static_cast<std::uint16_t>(y^(y>>16));
     }
-    static std::uint32_t narrow(const std::uint8_t *p) {
+    template<unsigned N=4> static std::uint32_t narrow(const std::uint8_t *p) {
+        static_assert(N==3 || N==4);
+        if constexpr (N==3) return hash(p[0]|(unsigned(p[1])<<8)|(unsigned(p[2])<<16));
         std::uint32_t head;
         if constexpr (std::endian::native==std::endian::little) std::memcpy(&head,p,sizeof(head));
         else head=p[0]|(unsigned(p[1])<<8)|(unsigned(p[2])<<16)|(unsigned(p[3])<<24);
         return hash(head);
     }
-    static std::uint32_t wide(const std::uint8_t *p) {
-        return hash(p[0]|(unsigned(p[2])<<8)|(unsigned(p[4])<<16)|(unsigned(p[6])<<24));
+    template<unsigned N=4> static std::uint32_t wide(const std::uint8_t *p) {
+        auto head=p[0]|(unsigned(p[2])<<8)|(unsigned(p[4])<<16);
+        if constexpr (N==4) head|=unsigned(p[6])<<24;
+        return hash(head);
     }
     void mark(std::uint32_t h) {
         bits[(h>>6)&1023]|=UINT64_C(1)<<(h&63);
@@ -36,16 +40,17 @@ struct LiteralBits {
             bits[key>>6]|=UINT64_C(1)<<(key&63);
         }
     }
-    void scalar(std::span<const std::uint8_t> data) {
+    template<unsigned N=4> void scalar(std::span<const std::uint8_t> data) {
+        constexpr auto letters=(1u<<N)-1,units=((1u<<(2*N))-1)/3;
         unsigned chars=0,pairs=0;
         for (std::size_t i=0;i<data.size();++i) {
             chars=(chars<<1)|unsigned(printable(data[i]));
             pairs=(pairs<<1)|unsigned(!data[i] && (chars&2));
-            if ((chars&15)==15) mark(narrow(data.data()+i-3));
-            if ((pairs&85)==85) mark(wide(data.data()+i-7));
+            if ((chars&letters)==letters) mark(narrow<N>(data.data()+i-(N-1)));
+            if ((pairs&units)==units) mark(wide<N>(data.data()+i-(2*N-1)));
         }
     }
 };
 // Returns the first start still needing the scalar tail.
-std::size_t avx2_literal_bits(const std::uint8_t *data,std::size_t size,LiteralBits &out);
+std::size_t avx2_literal_bits(const std::uint8_t *data,std::size_t size,LiteralBits &out,bool triples=false);
 } // namespace dfa::search_detail

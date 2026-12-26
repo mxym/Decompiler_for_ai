@@ -268,12 +268,25 @@ def check_hot_literals(binary, tmp):
         data[at:at+len(raw)] = raw
     # The low/high bytes of non-ASCII code units can look like letters.
     # They stay exact even in a folded session. Exercise both lookahead
-    # boundaries and the transition between two types of learned filters.
+    # boundaries and the transition between different learned filters.
     mixed = "Re\u0141\u4161\U0001f331费率-"+("新"*32)
     mixed_points = [(21*step-1, "utf8"), (32*step-1, "utf16le"), (72*step-63, "utf16le")]
     for at, encoding in mixed_points:
         raw = ("rE"+mixed[2:]).encode("utf-16le" if encoding=="utf16le" else "utf8")
         data[at:at+len(raw)] = raw
+    # Three-letter labels may also occur by chance in random data. Use
+    # ordinary byte searches for the complete expected page sequence.
+    data[35*step-1:35*step+2] = b"SkU"
+    data[49*step-3:49*step+3] = "sKU".encode("utf-16le")
+    folded = data.lower()
+    labels = []
+    for raw, encoding in ((b"sku", "ascii"), ("sku".encode("utf-16le"), "utf16le")):
+        at = 0
+        while (at := folded.find(raw, at)) != -1:
+            labels.append((at, encoding))
+            at += len(raw)
+    del folded
+    labels.sort()
     path = tmp/"literals.bin"
     path.write_bytes(data)
     # Build on repeated visits, change both endpoints and drain all pages
@@ -302,6 +315,11 @@ def check_hot_literals(binary, tmp):
             assert not query_pages("search "+mixed.replace("\u0141","\u0161"))
             assert not query_pages("search "+mixed.replace("\u4161","\u6161"))
             assert query_pages(f"search-in {21*step:x}..{72*step:x} {mixed}")==mixed_points[1:2]
+            for code in ("QTY", "VAT", "PDB"):
+                query_pages("search "+code)
+            assert query_pages("search SKU")==labels
+            assert query_pages(f"search-in {35*step:x}..{49*step:x} sKu")==[
+                (pos, enc) for pos, enc in labels if 35*step <= pos and pos+(3 if enc=="ascii" else 6) <= 49*step]
             assert query_pages("search "+marker)==points
             assert not query_pages("search "+marker[:-1]+"!")
             assert len(query_pages("search "+alias))==48

@@ -233,7 +233,7 @@ struct CapturedSearch {
             if (learn && begin<revisited) {
                 try {
                     index.literals.observe_capture(data,index.layout,origin,plan.total,begin*plan.step,
-                                                   std::min(revisited*plan.step,plan.total),literal.byte_pairs());
+                                                   std::min(revisited*plan.step,plan.total),literal.kind);
                 } catch (const std::bad_alloc &) { learn=false; }
                 catch (const std::system_error &) { learn=false; }
             }

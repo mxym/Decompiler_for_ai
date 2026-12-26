@@ -31,9 +31,9 @@ bool check_capture_slice() {
     // Do not publish a clipped first block, or a last block missing one
     // byte of overlap. The real match crosses a record and a block.
     const auto origin=step+13,length=5*step+62-origin;
-    index.observe_capture(data,layout,origin,length,0,length,false,false);
+    index.observe_capture(data,layout,origin,length,0,length,key.kind,false);
     if (selected()!=0b1110111 || index.complete(data.size())) return false;
-    index.observe_capture(data,layout,0,data.size(),0,data.size(),false,false);
+    index.observe_capture(data,layout,0,data.size(),0,data.size(),key.kind,false);
     return selected()==0b0000100 && index.complete(data.size());
 }
 
@@ -50,6 +50,10 @@ bool check_byte_pairs() {
     std::copy(word.begin(),word.end(),data.begin()+a);
     data[a]='a';
     std::copy(wide.begin(),wide.end(),data.begin()+b);
+    const auto c=2*step-1,d=4*step-3;
+    const LiteralQuery short_word("SKU");
+    data[c]='S'; data[c+1]='k'; data[c+2]='u';
+    data[d]='s'; data[d+2]='K'; data[d+4]='U';
     LiteralIndex index;
     const auto selects=[&](std::size_t at,const LiteralQuery &query) {
         bool result=false;
@@ -62,23 +66,27 @@ bool check_byte_pairs() {
     // The ASCII index cannot reject Unicode. A partial second pass must
     // not reject an unseen block or either of the unaligned encodings.
     index.observe(data,0,0,data.size(),data.size(),any,nullptr);
-    if (!index.complete(data.size()) || index.complete(data.size(),true) ||
+    if (!index.complete(data.size()) || index.complete(data.size(),key.kind) ||
         !selects(4*step,key) || selects(4*step,absent)) return false;
     ParallelSearch workers;
-    index.observe(data,0,0,data.size(),data.size(),[](auto at){return at!=4*step;},&workers,false,true);
-    if (index.complete(data.size(),true) || !selects(a,key) || !selects(b,key) ||
+    index.observe(data,0,0,data.size(),data.size(),[](auto at){return at!=4*step;},&workers,false,key.kind);
+    if (index.complete(data.size(),key.kind) || !selects(a,key) || !selects(b,key) ||
         !selects(4*step,key) || selects(5*step,key) || selects(4*step,absent)) return false;
-    index.observe(data,0,4*step,data.size(),data.size(),any,nullptr,false,true);
-    if (!index.complete(data.size(),true) || selects(4*step,key) || selects(0,key)) return false;
+    index.observe(data,0,4*step,data.size(),data.size(),any,nullptr,false,key.kind);
+    if (!index.complete(data.size(),key.kind) || selects(4*step,key) || selects(0,key)) return false;
+    if (!selects(0,short_word) || index.complete(data.size(),short_word.kind)) return false;
+    index.observe(data,0,0,data.size(),data.size(),any,nullptr,false,short_word.kind);
+    if (!index.complete(data.size(),short_word.kind) || !selects(c,short_word) ||
+        !selects(d,short_word) || selects(0,short_word) || !selects(b,key)) return false;
     // The first match is in the final quarter of the first coarse block.
     // Widening the selection must keep the smaller grid until eviction.
     if (!index.admit(0,4*LiteralIndex::span,2u<<20) || selects(0,key) || !selects(a,key)) return false;
     if (index.admit(LiteralIndex::span,2*LiteralIndex::span,0)) return false;
-    if (index.bytes() || index.complete(data.size()) || index.complete(data.size(),true) ||
+    if (index.bytes() || index.complete(data.size()) || index.complete(data.size(),key.kind) ||
         !selects(4*step,key) || !selects(4*step,absent)) return false;
     if (!index.admit(0,4*LiteralIndex::span,2u<<20)) return false;
-    index.observe(data,0,0,data.size(),data.size(),any,nullptr,false,true);
-    return index.complete(data.size(),true) && selects(0,key) && selects(a,key) && selects(b,key);
+    index.observe(data,0,0,data.size(),data.size(),any,nullptr,false,key.kind);
+    return index.complete(data.size(),key.kind) && selects(0,key) && selects(a,key) && selects(b,key);
 }
 
 bool check_literals() {
@@ -92,19 +100,22 @@ bool check_literals() {
             buf[shift+96+2*i]=buf[shift+i];
             buf[shift+97+2*i]=0;
         }
-        for (unsigned n=0;n<=buf.size();n+=3) {
+        for (unsigned n=0;n<=buf.size();n+=3) for (bool triples:{false,true}) {
             auto data=std::span(buf).first(n);
             LiteralBits reference,fast;
-            reference.scalar(data);
+            if (triples) reference.scalar<3>(data);
+            else reference.scalar(data);
             std::size_t pos=0;
 #if defined(DFA_SEARCH_TARGET_AVX2)
-            if (has_search_avx2()) pos=avx2_literal_bits(data.data(),data.size(),fast);
+            if (has_search_avx2()) pos=avx2_literal_bits(data.data(),data.size(),fast,triples);
 #endif
-            fast.scalar(data.subspan(pos));
+            if (triples) fast.scalar<3>(data.subspan(pos));
+            else fast.scalar(data.subspan(pos));
             if (fast.bits!=reference.bits) return false;
         }
     }
-    if (LiteralQuery("Abcd").count!=1 || LiteralQuery("abc").count ||
+    if (LiteralQuery("Abcd").count!=1 || LiteralQuery("abc").kind!=LiteralKind::Triples ||
+        !LiteralQuery("abc").active() || LiteralQuery("ab").active() ||
         LiteralQuery("abcd\x01").count || LiteralQuery("abc\xc3\xa9").count)
         return false;
     constexpr auto step=LiteralIndex::step;

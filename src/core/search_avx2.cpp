@@ -224,7 +224,8 @@ DFA_BLOCK_AVX2 void avx2_complete_mask(const std::uint8_t *data,std::size_t pos,
 }
 // Two masks per vector find both ASCII and unaligned UTF-16LE runs.
 // The upper vector supplies lookahead for starts in the lower one.
-DFA_BLOCK_AVX2 std::size_t avx2_literal_bits(const std::uint8_t *data,std::size_t size,LiteralBits &out) {
+template<unsigned N>
+DFA_BLOCK_AVX2 static std::size_t printable_bits(const std::uint8_t *data,std::size_t size,LiteralBits &out) {
     std::uint64_t ascii=0,zero=0;
     std::size_t pos=0;
     for (;size-pos>=32;pos+=32) {
@@ -236,14 +237,17 @@ DFA_BLOCK_AVX2 std::size_t avx2_literal_bits(const std::uint8_t *data,std::size_
         if (!pos) continue;
         const auto *p=data+pos-32;
         const auto a=ascii&(ascii>>1);
-        for (auto mask=unsigned(a&(a>>2));mask;mask&=mask-1)
-            out.mark(LiteralBits::narrow(p+std::countr_zero(mask)));
+        for (auto mask=unsigned(a&((N==3 ? ascii : a)>>2));mask;mask&=mask-1)
+            out.mark(LiteralBits::narrow<N>(p+std::countr_zero(mask)));
         const auto pairs=ascii&(zero>>1);
         const auto b=pairs&(pairs>>2);
-        for (auto mask=unsigned(b&(b>>4));mask;mask&=mask-1)
-            out.mark(LiteralBits::wide(p+std::countr_zero(mask)));
+        for (auto mask=unsigned(b&((N==3 ? pairs : b)>>4));mask;mask&=mask-1)
+            out.mark(LiteralBits::wide<N>(p+std::countr_zero(mask)));
     }
     return pos ? pos-32 : 0;
+}
+DFA_BLOCK_AVX2 std::size_t avx2_literal_bits(const std::uint8_t *data,std::size_t size,LiteralBits &out,bool triples) {
+    return triples ? printable_bits<3>(data,size,out) : printable_bits<4>(data,size,out);
 }
 #undef DFA_BLOCK_AVX2
 } // namespace dfa::search_detail
