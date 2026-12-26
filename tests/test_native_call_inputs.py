@@ -4748,6 +4748,42 @@ def check_stack_scalar_types(exe, path):
     assert one == two and "mem32[rsp+32]=0x3f800000" in text(one)
     assert "f32(1)" in text(body) and "0x3f800000" in text(asm).lower()
 
+    # MOVSS/MOVSD can put a live XMM source on the stack. The focused
+    # argument may use its earlier value only while this name stays valid.
+    def carried(width=32, number=None, helper="89c8 c3", after="90", numeric=True, repeat=False, **attrs):
+        prefix = "f3" if width == 32 else "f2"
+        use = "0f58442428" if numeric else "0f10442428"
+        if repeat:
+            use += " " + prefix + "0f58442430"
+            after = prefix + "0f11742428 " + after
+        callee = bytes.fromhex(first + "0f57c0 " + prefix + use + " c3")
+        source = "0f28f2" if number is None else prefix + "0f1035 ec0f0000"
+        head = bytes.fromhex("4883ec38 " + source)
+        head += direct(0xe8, 0x1030 + len(head), 0x1020)
+        head += bytes.fromhex(prep + prefix + "0f11742420 " + after)
+        pc = 0x1030 + len(head)
+        caller = head + direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")
+        data, starts = program([callee, bytes.fromhex(helper), caller])
+        assert starts == [0x1000, 0x1020, 0x1030]
+        struct.pack_into("<I", data, 0x98 + 16, starts[-1])
+        if number is not None:
+            set_call_literal(data, "f" if width == 32 else "d", number, offset=0x28, **attrs)
+        path.write_bytes(data)
+        focus = f"explain call:rva:{pc:x} 1"
+        one, body, two = run(exe, path, [focus, "explain entry 64", focus], mode="--session-compact")
+        assert one["lines"] == two["lines"] and "entry.xmm" not in text(body)
+        return text(one)
+
+    for width in (32, 64):
+        assert carried(width) == f"sub_1000(rcx,4,3,2,entry.xmm2.f{width})"
+        assert carried(width, 1.25, repeat=True) == f"sub_1000(rcx,4,3,2,f{width}(1.25),f{width}(1.25))"
+        for number in (1.25, -0.0):
+            assert carried(width, number) == f"sub_1000(rcx,4,3,2,f{width}({number}))"
+        for opts in (dict(helper="0f57f6 c3"), dict(numeric=False), dict(writable=True), dict(reloc=True)):
+            assert carried(width, 1.25, **opts) == f"sub_1000(rcx,4,3,2,xmm6.f{width})"
+        assert carried(width, 1.25, after="0f57f6") == (
+            f"sub_1000(rcx,4,3,2,mem{width}[rsp+32]=xmm6.lo{width}@+0x1055)")
+
     # The load reaches a numeric use in the queued arm, or across a
     # join. A clobber on one incoming edge removes the common origin.
     for arm in ("85c0 7401 c3 ", "85c0 7401 90 "):

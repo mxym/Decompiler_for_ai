@@ -34,9 +34,16 @@ struct FocusedCall {
     // register width independently of the bytes consumed by the target.
     std::array<std::uint64_t,4> constants{};
     unsigned present=0,dwords=0;
-    // The selected callee has already established the scalar widths.
-    std::array<std::string,4> scalars{};
-    unsigned saved_scalars=0;
+    // Register positions followed by stack slots, all with a known width.
+    struct Scalar { unsigned positions; std::string value; bool saved; };
+    std::vector<Scalar> scalars;
+    std::string_view scalar(unsigned position) {
+        for (const auto &s:scalars) if (s.positions&(1u<<position)) {
+            saved|=s.saved;
+            return s.value;
+        }
+        return {};
+    }
     unsigned projected_copies=0;
     std::uint32_t site=0;
     std::string inline_call;

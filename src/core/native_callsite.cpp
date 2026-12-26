@@ -4082,7 +4082,7 @@ std::string CallDefinitions::scalar_source(Iter call,unsigned slot,unsigned bits
 }
 
 static void focused_scalars(const Image &image,const FunctionCode &code,const FunctionBody &body,
-                            unsigned lanes,unsigned doubles,FocusedCall &focus) {
+                            unsigned lanes,unsigned doubles,const FunctionCode::KnownCall *stack,FocusedCall &focus) {
     if (!code.bound || code.windowed || code.overlap || code.fragment || code.resume_rva ||
         !code.jumps.empty() || body.split_entry || code.ops.size()>8192 || !code.partial.empty() ||
         !windows_user_subsystem(image.pe.subsystem)) return;
@@ -4090,13 +4090,25 @@ static void focused_scalars(const Image &image,const FunctionCode &code,const Fu
     const auto range=image.function_range(entry);
     if (!range || range->first!=entry || range->second!=*code.bound ||
         image.go_code(entry) || image.vectorcall_entry(entry)) return;
+    // Multiple stack slots can share the same live register. Trace
+    // it just once per width, including a register argument if present.
+    std::array<unsigned,32> positions{};
+    for (unsigned i=0;i<4;++i) if (lanes&(1u<<i))
+        positions[i+((doubles&(1u<<i)) ? 16 : 0)]|=1u<<i;
+    // A Vector fact leaves this exact source register live until CALL
+    // on every path. A Store fact can refer to an overwritten register.
+    if (stack) for (unsigned i=0;i<stack->stack.size() && stack->stack[i];++i) {
+        const auto &v=(*stack->prepared_values)[i];
+        if (v.kind==FunctionCode::KnownCall::PreparedValue::Vector && (stack->stack_floating&(1u<<i)) &&
+            v.value<16 && (stack->stack[i]==32 || stack->stack[i]==64))
+            positions[v.value+(stack->stack[i]==64 ? 16 : 0)]|=1u<<(4+i);
+    }
     CallDefinitions paths(image,code,entry);
     const auto call=code.ops.find(focus.site);
-    for (unsigned i=0;i<4;++i) if (lanes&(1u<<i)) {
-        const auto bits=(doubles&(1u<<i)) ? 64u : 32u;
+    for (unsigned i=0;i<positions.size();++i) if (positions[i]) {
         bool saved=false;
-        focus.scalars[i]=paths.scalar_source(call,i,bits,saved);
-        if (saved) focus.saved_scalars|=1u<<i;
+        auto text=paths.scalar_source(call,i%16,i<16 ? 32 : 64,saved);
+        if (!text.empty()) focus.scalars.push_back({positions[i],std::move(text),saved});
     }
 }
 
@@ -4360,6 +4372,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         return local_register_writes(image,code,at,row_start);
     }
     unsigned wanted=15,wide=0,observed=0,lanes=0,doubles=0;
+    const FunctionCode::KnownCall *stack_scalars=nullptr;
     bool stack=true;
     if (const auto found=code.known_calls.find(call);found!=code.known_calls.end()) {
         const auto &site=found->second;
@@ -4377,17 +4390,23 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         // its prior setter on the focused row unless the expression
         // already supplies the scalar value.
         if (!site.incomplete && !recursive && !listing && !landing) {
+            using Call=FunctionCode::KnownCall;
+            if (site.prepared_values && site.stack_floating)
+                for (unsigned i=0;i<site.stack.size() && site.stack[i];++i)
+                    if ((site.stack_floating&(1u<<i)) && (*site.prepared_values)[i].kind==Call::PreparedValue::Vector) {
+                        stack_scalars=&site;
+                        break;
+                    }
             lanes=site.inputs&site.vectors;
             doubles=site.wide&lanes;
             if (lanes && site.prepared_values) {
-                using Call=FunctionCode::KnownCall;
                 for (unsigned i=0;i<4;++i)
                     if ((*site.prepared_values)[Call::xmm_base+i].kind==Call::PreparedValue::Scalar)
                         lanes&=~(1u<<i);
             }
         }
     }
-    if (!wide && !wanted && !observed && !stack && !lanes) return {};
+    if (!wide && !wanted && !observed && !stack && !lanes && !stack_scalars) return {};
     CallWrites writes;
     // Cleanup calls have their own incoming state. Check only physical
     // GPR writes since the last possible entry, with no inherited frame.
@@ -4502,8 +4521,9 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         else if (auto text=Image::float_text(*source.value,source.bits);!text.empty())
             add(pc,xmm_part({i,source.bits==32 ? 1u : 3u}),std::move(text));
     }
+    if ((pending_vectors&lanes) || stack_scalars)
+        focused_scalars(image,code,body,pending_vectors&lanes,doubles,stack_scalars,focus);
     if (pending_vectors) {
-        if (pending_vectors&lanes) focused_scalars(image,code,body,pending_vectors&lanes,doubles,focus);
         const auto used=lanes ? lanes&pending_vectors :
             read_entry_prefix<true>(image,*at->second.direct,pending_vectors);
         for (unsigned i=0;i<writes.xmm.size();++i) if (used&(1u<<i)) {
@@ -5129,12 +5149,9 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                     continue;
                 }
             }
-            if (selected && !observed->incomplete && i<4 && !focus->scalars[i].empty()) {
-                joined+=focus->scalars[i];
-                if (focus->saved_scalars&(1u<<i)) focus->saved=true;
-                continue;
-            }
-            joined+=xmm_part({i,bits==32 ? 1u : 3u});
+            const auto scalar=selected && i<4 ? focus->scalar(i) : std::string_view{};
+            if (!scalar.empty()) joined+=scalar;
+            else joined+=xmm_part({i,bits==32 ? 1u : 3u});
             continue;
         }
         if (i<inputs.size() && !inputs[i].empty()) {
@@ -5197,6 +5214,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (shown_stack&(1u<<i)) continue;
             if (!joined.empty()) joined+=",";
             if (i<values.size()-4 && !values[4+i].empty()) joined+=values[4+i];
+            else if (const auto scalar=selected ? focus->scalar(4+i) : std::string_view{}; !scalar.empty()) joined+=scalar;
             else joined+=stack_argument(*observed,i,focus ? &code : nullptr);
         }
     }
