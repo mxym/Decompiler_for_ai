@@ -5214,11 +5214,16 @@ U32 forwarding_entry(U32 target,std::span<const std::uint8_t> code,bool bounded)
 // values removed. Never carry an open signature or a no-return fact
 // into ordinary interprocedural analysis.
 bool empty_terminal_wrapper(const Image &image,U32 target,std::span<const std::uint8_t> code) {
-    if (code.size()<10 || code.size()>48 || code.back()!=0xcc ||
-        code[0]!=0x48 || code[1]!=0x83 || code[2]!=0xec || code[3]!=40) return false;
-    constexpr Image::FrameOp frame[]{ {Image::FrameOp::Allocate,4,0,40} };
-    if (!image.matches_frame(target,target+static_cast<U32>(code.size()),frame)) return false;
-    unsigned supplied=0,off=4;
+    if (code.size()<10 || code.size()>64 || code.back()!=0xcc) return false;
+    const auto end=target+static_cast<U32>(code.size());
+    unsigned supplied=0,off=0;
+    if (const auto frame=image.fixed_stack_allocation(end-1)) {
+        if (frame->begin!=target || frame->end!=end || frame->bytes<32 || frame->probe_call) return false;
+        off=frame->body-target;
+    } else if (const auto frame=checked_pointer_frame(image,target,end)) {
+        if (frame->bytes<32 || frame->probe_call) return false;
+        off=frame->body-target;
+    } else return false;
     while (off<code.size()) {
         Ins ins;
         Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
@@ -5241,7 +5246,13 @@ bool empty_terminal_wrapper(const Image &image,U32 target,std::span<const std::u
             if (bytes.size()<n || !image.readonly_section(dest,n,true) ||
                 !image.loader_unchanged(dest,n) || !image.contiguous_code(dest,n)) return false;
             const auto name=linkage_name(image,dest);
-            if (!name || !name->primary.empty() || !name->alternate.empty()) return false;
+            if (!name || !name->alternate.empty()) return false;
+            if (!name->primary.empty()) {
+                const auto encoded=input_encoding(image,dest,name->primary);
+                if (encoded.incompatible || !encoded.layout || encoded.layout->extended_win64()) return false;
+                for (unsigned i=0;i<encoded.layout->count;++i)
+                    if (!(supplied&(1u<<Probe::win[i]))) return false;
+            }
             ExceptionPaths paths;
             const bool handler=piece->handler_flags || piece->handler || piece->handler_data;
             if (handler) {
@@ -5357,13 +5368,28 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     result.deferred_stop=probe.deferred_stop && !probe.input_conflict && !probe.inconsistent_decode &&
         !probe.displaced && !probe.return_storage && !probe.indirect_return_storage && !probe.unknown_jump &&
         (!depth || probe.normal_exit);
-    if (!depth && !image.sysv_abi() && !layout && !shared && raw->primary.empty() && piece && !possible_handler &&
-        !result.inputs.count && !result.inputs.trial && !probe.input_conflict && !probe.inconsistent_decode &&
-        !probe.normal_exit && !probe.exhausted && !budget.cycles && n==extent && n<=256 &&
-        image.readonly_section(target,n,true) && image.loader_unchanged(target,n) &&
-        (probe.empty_terminal() || ((probe.rejected_flow || probe.exit_seen) &&
-                                    empty_terminal_wrapper(image,target,bytes.first(n)))))
-        result.inputs.empty_trial=true;
+    if (!depth && !image.sysv_abi() && !shared && (raw->primary.empty() || (layout && !layout->count)) &&
+        piece && !possible_handler && !result.inputs.count && !result.inputs.trial && !probe.input_conflict &&
+        !probe.inconsistent_decode && !probe.exhausted && !budget.cycles && n==extent &&
+        image.readonly_section(target,n,true) && image.loader_unchanged(target,n)) {
+        if (!probe.normal_exit && n<=256 && (probe.empty_terminal() ||
+            ((probe.rejected_flow || probe.exit_seen) && empty_terminal_wrapper(image,target,bytes.first(n)))))
+            result.inputs.empty_trial=true;
+        // A nested C++ name can describe either a free function or a
+        // method. No consumed entry position supports an empty list
+        // only at an independently checked caller. Keep any implicit
+        // receiver possible for all other sites and for nested probes.
+        else if (probe.physical_ready && probe.normal_exit && !probe.uncertain_flow && !probe.unknown_jump && !probe.direct_tail &&
+            !probe.open_tail && !probe.return_storage && !probe.indirect_return_storage &&
+            !probe.self_call && !probe.stack_argument_address && !probe.stack_bytes && !probe.written_slots &&
+            !probe.pending_vectors && !probe.scalar_vectors && !probe.require_home && !probe.scratch_homes &&
+            !probe.reused_homes && !probe.padded_fallthrough && !probe.stored_inputs && !probe.returned_inputs &&
+            !(probe.frontier&(1u<<Probe::win[0])) && !probe.displaced &&
+            std::ranges::none_of(Probe::win,[&](auto reg){return probe.reads[reg];})) {
+            result.inputs.empty_trial=true;
+            result.inputs.closed_stack=true;
+        }
+    }
     // Even an anonymous leaf with an indirect exit may have a definite
     // memory read before any branch. Pass only that positive witness,
     // never its open register bank or the suffix of its stack.

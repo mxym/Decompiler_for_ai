@@ -2820,7 +2820,7 @@ def check_local_layout(exe, path):
     pair = "4889d9 ba04000000"
 
     def inspect(body, setup, unwind="01040100 04620000", start="4883ec38", end="4883c438 c3",
-                callee="01000000"):
+                callee="01000000", symbol=None):
         child = bytes.fromhex(body)
         entry = 0x1000 + (len(child)+15)//16*16
         code = bytes.fromhex(start + " " + setup)
@@ -2828,6 +2828,10 @@ def check_local_layout(exe, path):
         data, _ = program([child, code + direct(0xe8, pc, 0x1000) + bytes.fromhex(end)])
         struct.pack_into("<I", data, 0x98+16, entry)
         append_unwind(data, [callee, unwind])
+        if symbol:
+            struct.pack_into("<II", data, 0x8c, len(data), 1)
+            data.extend(struct.pack("<IIIhHBB", 0, 4, 0, 1, 0x20, 2, 0))
+            data.extend(struct.pack("<I", len(symbol)+5) + symbol + b"\0")
         path.write_bytes(data)
         q = f"explain call:rva:{pc:x} 1"
         first, whole, repeat = run(exe, path, [q, "explain entry", q], mode="--session-compact")
@@ -2841,6 +2845,14 @@ def check_local_layout(exe, path):
     assert inspect(integer, "ba04000000") == "sub_1000(entry.rcx,edx=4)"
     assert inspect("8b01 85c0 7406 ff2500010000 c3", "4889d9") == "sub_1000(rbx)"
     assert inspect("b825000000 c3", "") == "sub_1000()"
+    # The same C++ spelling can denote a static or instance member.
+    # An untouched receiver and an explicitly supplied one differ.
+    name = b"_ZN4demo4pingEv"
+    assert "demo::ping()" in inspect("b803000000 c3", "", symbol=name)
+    assert "demo::ping()" not in inspect("b803000000 c3", "4889d9", symbol=name)
+    assert "demo::ping()" not in inspect("b803000000 c3", "31c9", symbol=name)
+    assert "demo::ping(rbx)" in inspect("8b01 c3", "4889d9", symbol=name)
+    assert "demo::ping()" not in inspect("85d2 7401 90 c3", "", symbol=name)
     # The extra byte backs the object passed through R10 in the first
     # case. A pointer to an adjacent object cannot explain that write.
     assert inspect(integer, "4c8d542420 c64424202c 4c89d1 ba04000000") == "sub_1000(rsp+32,edx=4)"
@@ -6732,7 +6744,9 @@ def check_empty_terminal(exe, path):
         return shown in text(full), text(full)
 
     for opts in ({}, dict(through=False, symbol="abort"), dict(through=False, helper="31c9"),
-                 dict(supply="488d0d 13000000"), dict(setup="4889c2 48c1ea3d 7501 90")):
+                 dict(supply="488d0d 13000000"), dict(setup="4889c2 48c1ea3d 7501 90"),
+                 # Only the taken edge enters a verified no-input terminal.
+                 dict(setup="488b4b18 4885c9 7405 4883c428 c3")):
         valid, view = inspect(**opts)
         assert valid, (opts, view)
     for opts in (dict(supply="ba 07000000"), dict(supply="b1 03"), dict(supply="4889d9"),
@@ -6745,7 +6759,9 @@ def check_empty_terminal(exe, path):
     for setup in ("4889d9", "b2 02", "41b1 07", "0f57db", "4889442420", "48894530",
                   "85c07402 31c9", "85c07402 0fa2", "0fa2", "b901000000 85c9 7401 90",
                   "85c0 4889d9 7401 90", "85c0 7401 90 4889d9", "85c0 75fc",
-                  "4889d9 4885c9 7401 90", "4889d9 4889c8 85c0 7401 90", "53 4883ec20"):
+                  "4889d9 4885c9 7401 90", "4889d9 4889c8 85c0 7401 90", "53 4883ec20",
+                  "488b4b18 4885c9 7405 4883c428 c3 4889d9",
+                  "4889d9 85c0 7402 eb00"):
         valid, view = inspect(setup)
         assert not valid, (setup, view)
 

@@ -2663,8 +2663,34 @@ public:
     // Only computations already consumed by the caller before a branch
     // can explain a write in the integer bank. An assignment afterwards
     // or a short or conditional write still conflicts with the trial.
-    bool empty_setup(Iter at,unsigned &budget) {
+    bool empty_setup(Iter at,unsigned &budget,bool terminal=false) {
         unsigned left=32;
+        // On a dedicated edge into a verified terminal routine, a setup
+        // for the continuing arm is not part of the terminal block.
+        const auto separate=[&](Iter test,U32 path) {
+            if (!terminal || !test->second.direct || !flag_branch(test->second.ins))
+                return false;
+            const auto fall=test->first+test->second.ins.length;
+            if (path!=fall && path!=*test->second.direct) return false;
+            const auto other=path==fall ? *test->second.direct : fall;
+            auto it=code.ops.find(other);
+            for (unsigned i=0;i<40 && it!=code.ops.end() && budget;++i) {
+                if (it==test || it==at || it->first==path) return false;
+                --budget;
+                const auto &[pc,op]=*it;
+                const auto flow=op.as_flow(pc,image.pe.subsystem).flow;
+                if (flow==Flow::Call)
+                    return !op.linked() && (!op.direct || *op.direct!=pc+op.ins.length);
+                if (op.ins.mnemonic==ZYDIS_MNEMONIC_RET) return true;
+                if (flow==Flow::Conditional || flow==Flow::Next) {
+                    const auto next=pc+op.ins.length;
+                    if (++it==code.ops.end() || it->first!=next) return false;
+                } else if (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.direct)
+                    it=code.ops.find(*op.direct);
+                else return false;
+            }
+            return false;
+        };
         const auto scan=[&](auto &self,Iter pos,unsigned used,bool guarded) -> bool {
             for (;;) {
                 if (!left || !budget) return false;
@@ -2677,7 +2703,8 @@ public:
                     for (auto edge=edges_into(ip);edge!=edges.end() && edge->to==ip;++edge) {
                         const auto src=code.ops.find(edge->from);
                         if (src==code.ops.end() || !src->second.direct || !visible_data(src->second.ins) ||
-                            !self(self,src,used,guarded || src->second.ins.meta.category==ZYDIS_CATEGORY_COND_BR))
+                            (!separate(src,ip) && !self(self,src,used,guarded ||
+                                src->second.ins.meta.category==ZYDIS_CATEGORY_COND_BR)))
                             return false;
                         seen+=edge->count;
                     }
@@ -2692,6 +2719,7 @@ public:
                 if (address_hint(op.ins) || m==ZYDIS_MNEMONIC_VZEROUPPER) continue;
                 if (!visible_data(op.ins)) return false;
                 if (kind==Flow::Conditional && op.direct) {
+                    if (separate(pos,ip)) return true;
                     guarded=true;
                     continue;
                 }
@@ -3500,7 +3528,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             !unwind && !code.resume_rva && code.local_branches_known() &&
             !setup && op.direct && !recursive && !dwarf && !pdb &&
             !input.count && !input.trial && prior==code.known_calls.end() &&
-            definitions.empty_setup(call,empty_work)) {
+            definitions.empty_setup(call,empty_work,input.empty_trial && !input.closed_stack)) {
             site.observed=true;
             code.known_calls.emplace(call->first,std::move(site));
             row.kind=BodyRowKind::ForwardCall;
