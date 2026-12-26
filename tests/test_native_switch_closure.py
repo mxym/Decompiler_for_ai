@@ -435,6 +435,35 @@ def rva_retry(exe, root):
             assert {0x100e, 0x1030, 0x1040} <= {r["rva"] for r in listing["lines"]}
 
 
+def hoisted_rva_retry(exe, root):
+    # A retry skips the original range comparison and enters at
+    # MOVSXD. The image register is defined before the guard block.
+    path = root / "hoisted-rva.exe"
+    for arm, resume, valid in (
+            ("b9 01000000", 0x25, True),
+            ("48 c7 c1 02000000", 0x25, True),
+            ("b9 03000000", 0x25, False),
+            ("b9 ffffffff", 0x25, False),
+            ("31 f6 b9 01000000", 0x25, False),
+            ("b9 01000000", 0x28, False)):
+        data = fixture()
+        emit(data, 0, "48 8d 35 f9 ef ff ff 44 89 c7 eb 14")
+        emit(data, 0x20, "83 f9 02 77 3b 48 63 c9 8b 94 8e 00 20 00 00 48 01 f2 ff e2")
+        emit(data, 0x40, arm + " eb %02x" % ((resume - 0x42 - len(bytes.fromhex(arm))) & 255))
+        for at in (0x50, 0x58, 0x60):
+            emit(data, at, "c3")
+        struct.pack_into("<III", data, 0x400, 0x1040, 0x1050, 0x1058)
+        path.write_bytes(data)
+        raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            input=b"function-asm entry 1\nexplain 1032[*] 4\nxref 1050\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        listing, cases, refs = map(json.loads, raw.splitlines())
+        assert (cases.get("scope") == "switch; 3 slots") == valid, cases
+        assert ("partial" not in listing["scope"]) == valid, listing
+        # The first visit remains valid even on a failed retry.
+        assert [r["rva"] for r in refs["lines"] if r["text"] == "indirect-jump"] == [0x1032], refs
+
+
 def nested_retry(exe, root):
     # Only the first case reaches the second dispatch. The inner table
     # may use its own guard and LEA, or share the outer base in R8.
@@ -1369,6 +1398,7 @@ def run(exe, root):
     frame_guarded_selector(exe, root)
     retry_default(exe, root)
     rva_retry(exe, root)
+    hoisted_rva_retry(exe, root)
     nested_retry(exe, root)
     copied_siblings(exe, root)
     path = root / "loops.exe"

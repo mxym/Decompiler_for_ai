@@ -1851,7 +1851,11 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
             out.loop=SwitchTable::Loop{w[ext].ip,bound_ip,0,static_cast<unsigned>(ZydisRegisterGetId(selector_reg)),
                 static_cast<unsigned>(ZydisRegisterGetId(base)),true};
     }
-    if (view==SwitchView::Cases && selector_copy && !computed && !hoisted)
+    // A hoisted PE image base can also survive a retry that enters
+    // at the sign extension. Verify both the resulting full register
+    // and the image address at the actual read on every path.
+    if (view==SwitchView::Cases && selector_copy && !computed &&
+        (!hoisted || (rva_table && otherwise && *anchor==0)))
         out.loop=SwitchTable::Loop{selector_copy,v.ip,static_cast<std::uint32_t>(*anchor),
             static_cast<unsigned>(ZydisRegisterGetId(mem.mem.index)),static_cast<unsigned>(ZydisRegisterGetId(base)),true};
     else if ((view==SwitchView::Cases || retry_default || separate || carried || incoming || scheduled_bound) &&
