@@ -163,6 +163,87 @@ def check_stack_transfers(exe, root):
         assert all(line["rva"] >= helpers_end for line in other["lines"])
 
 
+def check_returned_objects(exe, root):
+    """The returned address has to survive to a caller-side memory operand."""
+    path = root/"returned_objects.dll"
+    pe = Orders()
+    identity = pe.add("48 89 d0 c3")
+    member = pe.add("48 8d 42 08 c3")
+    child = pe.add("48 8b 42 18 c3")
+    shifted = pe.add("48 83 c2 10 48 8b 42 08 48 83 e8 04 c3")
+    home = "48 89 54 24 10 "
+    reload = "48 8b 44 24 10 c3"
+    saved = pe.add(home+reload)
+    fifth = pe.add("48 8b 44 24 28 c3")
+    local = pe.add("48 83 ec 58 48 8b 84 24 80 00 00 00 48 83 c4 58 c3", 20)
+    invalid = [pe.add(body) for body in (
+        "48 89 d0 48 0f 45 c1 c3", "85 c9 74 04 48 89 d0 c3 48 89 c8 c3",
+        "48 89 d0 41 89 08 c3", "48 89 d0 b4 00 c3", "89 d0 c3", "48 8d 04 ca c3",
+        "65 48 8b 42 18 c3", "67 48 8b 42 18 c3", "48 8b 42 18 48 8b 40 08 c3",
+        home+"c6 44 24 17 00 "+reload, "48 8b 44 24 10 c3", "48 8b 44 24 29 c3",
+        "48 89 d0 48 8d 61 08 c3", "48 89 d0 c2 08 00", "48 89 d0 cc",
+    )]
+    invalid.append(pe.add("48 89 d0 c3", None))
+    read = "8b 48 04 "
+    actual = "arg2+0x4 read32"
+    loaded = "*(arg2+0x18)"
+    expected = {}
+
+    def case(target, want="", after=read, before="", start=0, ptr=0, base=0, valid=True):
+        entry, (site,) = pe.caller(before, target, after, wide=True, valid=valid)
+        suffix = f" rax@+0x{site:x}"
+        if ptr:
+            suffix += f" ptr@+0x{ptr:x}"
+        if base:
+            suffix += f" base@+0x{entry+base:x}"
+        rows = []
+        if want:
+            rows.append((site+5+start, want+suffix))
+        expected[entry] = rows
+        return entry, site
+
+    case(identity, actual)
+    case(saved, actual)
+    case(member, "arg2+0xc read32")
+    case(member, "arg1+0x14 read32", before="48 8d 51 08")
+    case(child, loaded+"+0x4 read32", ptr=child)
+    case(shifted, loaded+"+0x0 read32", ptr=shifted+4)
+    case(member, loaded+"+0xc read32", before="48 8b 52 18", base=4)
+    case(child, "*("+loaded+"+0x18)+0x4 read32", before="48 8b 52 18", base=4, ptr=child)
+    case(identity, actual, "48 85 c0 74 03 "+read, start=5)
+    case(identity, actual, "48 89 44 24 38 48 85 c0 74 08 48 8b 44 24 38 "+read, start=15)
+    case(identity, actual, "49 89 c2 31 c0 41 8b 4a 04", start=5)
+    store = "48 89 54 24 20 "
+    for target in (fifth, local):
+        case(target, actual, before=store)
+        case(target, "*[entry_rsp+0x28]+0x4 read32", before="48 8b 94 24 80 00 00 00 "+store)
+    for target in invalid:
+        case(target, before=store)
+    for before in ("", "48 89 54 24 28", "89 54 24 20", store+"c6 44 24 27 00",
+                   "85 c9 74 05 "+store, store+"41 89 08"):
+        case(fifth, before=before)
+    for before in ("48 8b 52 18 41 89 08", "48 8b 52 18 ff d0", "b2 00", "48 0f 45 d1"):
+        case(identity, before=before)
+    for after in ("", "48 85 c0", "48 8d 48 04", "ff d1 "+read, "b0 00 "+read,
+                  "89 c0 "+read, "48 89 44 24 38 c6 44 24 39 00 48 8b 44 24 38 "+read):
+        case(identity, after=after)
+    case(identity, valid=False)
+    shown, (site,) = pe.caller(child, read+"89 48 04 48 89 48 08", wide=True)
+    pe.write(path)
+    for mode in ("--session", "--session-compact"):
+        rows = session(exe, path, [f"fields {ip:x} 64" for ip in expected], mode=mode)
+        for (ip, want), row in zip(expected.items(), rows):
+            found = [(r["rva"], r["text"]) for r in row["lines"] if " rax@+" in r["text"]]
+            assert found == want, (hex(ip), want, row)
+        cmds = [f"explain {shown:x}", f"fields {shown:x} 1", "next", "asm @1 1", f"explain {shown:x}"]
+        before, first, second, raw, after = session(exe, path, cmds, mode=mode)
+        suffix = f" rax@+0x{site:x} ptr@+0x{child:x}"
+        assert before == after and first["limited"] and " rax@+" not in str(after)
+        assert first["lines"][0]["text"] == f"{loaded}+0x4 read/write32 write@+{site+8:x}"+suffix, first
+        assert second["lines"][0]["text"] == loaded+"+0x8 write64"+suffix, second
+        assert raw["lines"][0]["rva"] == second["lines"][0]["rva"] == site+11
+
+
 def check_scalar_fields(exe, root):
     """A float hint requires the loaded bits to reach a numeric operand."""
     path = root/"scalar_fields.dll"
@@ -403,6 +484,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_stack_transfers(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_returned_objects(Path(sys.argv[1]).resolve(), Path(tmp))
         check_scalar_fields(Path(sys.argv[1]).resolve(), Path(tmp))
         check_field_comparisons(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] explicit Win64 object transfers, aliases and paging")

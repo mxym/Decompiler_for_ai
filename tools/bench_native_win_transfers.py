@@ -22,11 +22,27 @@ def formals(slot, obj):
     return ", ".join([f"U n{i}" for i in range(1, slot)] + [obj])
 
 
-def examples():
+def examples(returns=False):
     for a in POSITIONS:
         root = f"arg{a}" if a <= 4 else f"*[entry_rsp+0x{a*8:x}]"
         child = "*("+root+"+0x18)"
         for b in POSITIONS:
+            if returns:
+                for kind, fn, arg, base, offset in (
+                    ("member", "member", "v", root, 8),
+                    ("loaded", "selected", "v", child, 0),
+                    ("guarded", "selected", "v", child, 0),
+                    ("identity", "identity", "&v->extra", root, 32),
+                    ("choice", "either", "v", "", 0),
+                ):
+                    name = f"return_{kind}_{a}_{b}"
+                    args = ", ".join([str(i*13) for i in range(1, b)] + [arg])
+                    guard = "if (!p) return 0; " if kind == "guarded" else ""
+                    body = (f"EXPORT {name}({formals(a, 'Order *v')}) {{ Cost *p = {fn}{b}({args}); "
+                            f"{guard}U fee=p->fee; p->total=fee; return fee; }}")
+                    want = {f"{base}+0x{offset+4:x} read32", f"{base}+0x{offset+8:x} write64"} if base else set()
+                    yield name, a, b, body, want
+                continue
             for kind, expr, lead, ptr, displacement in (
                 ("embedded", "&v->base", "", root, 8),
                 ("checked", "&v->extra", "if (!v->id) return 0; ", root, 32),
@@ -40,37 +56,56 @@ def examples():
                 yield name, a, b, body, want
 
 
-def generate(dest):
+def generate(dest, returns=False):
     dest.mkdir(parents=True, exist_ok=True)
     if any(dest.iterdir()):
         raise RuntimeError("generate needs an empty directory")
-    signatures = [f"EXPORT add{b}({formals(b,'Cost *p')})" for b in POSITIONS]
-    helpers = [s + " { volatile U copy[16]; copy[7]=p->fee; p->total=copy[7]; return copy[7]; }" for s in signatures]
-    (dest/"costs.cpp").write_text(HEADER + "\n".join(helpers)+"\n", encoding="ascii")
-    rows = [s+";" for s in signatures] + [ex[3] for ex in examples()]
-    (dest/"wrappers.cpp").write_text(HEADER+"\n".join(rows)+"\n", encoding="ascii")
+    header = HEADER
+    if returns:
+        header += '#define GET extern "C" __declspec(dllexport) __declspec(noinline) Cost*\n'
+        definitions = [(f"GET {kind}{b}({formals(b, arg)})", stmt) for b in POSITIONS for kind, arg, stmt in (
+            ("member", "Order *v", "return &v->base;"),
+            ("selected", "Order *v", "return v->current;"),
+            ("identity", "Cost *v", "return v;"),
+            ("either", "Order *v", "return v->id ? &v->base : &v->extra;"),
+        )]
+    else:
+        definitions = [(f"EXPORT add{b}({formals(b,'Cost *p')})",
+                        "volatile U copy[16]; copy[7]=p->fee; p->total=copy[7]; return copy[7];")
+                       for b in POSITIONS]
+    helpers = [s + " { " + stmt + " }" for s, stmt in definitions]
+    (dest/"costs.cpp").write_text(header + "\n".join(helpers)+"\n", encoding="ascii")
+    rows = [s+";" for s, _ in definitions] + [ex[3] for ex in examples(returns)]
+    (dest/"wrappers.cpp").write_text(header+"\n".join(rows)+"\n", encoding="ascii")
 
 
-def check(exe, image, details=False):
-    samples = list(examples())
-    queries = [f"function-asm export:add{b} 64" for b in POSITIONS]
-    queries.extend(f"fields {n} 64" for n, *_ in samples)
+def check(exe, image, details=False, returns=False):
+    samples = list(examples(returns))
+    locations = [n for n, *_ in samples] if returns else [f"add{b}" for b in POSITIONS]
+    queries = [f"function-asm export:{n} 64" for n in locations]
+    queries.extend(f"fields export:{n} 64" for n, *_ in samples)
     replies = subprocess.check_output([exe, image, "--session", "--gpu=off"],
                                       input=("\n".join(queries)+"\n").encode(), timeout=60).splitlines()
     rows = list(map(json.loads, replies))
     if len(rows) != len(queries) or any("error" in row or row["limited"] for row in rows):
         raise RuntimeError(f"{image}: missing, failed or truncated query")
-    # A local observation of the same offset cannot answer this question.
-    addresses = {b: {line["rva"] for line in row["lines"]} for b, row in zip(POSITIONS, rows)}
+    # Check the side of the CALL that actually dereferences the object.
+    addresses = {n: {line["rva"] for line in row["lines"]} for n, row in zip(locations, rows)}
     result = Counter()
-    for (name, a, b, _, want), row in zip(samples, rows[len(POSITIONS):]):
-        found = {line["text"].split(" via ")[0] for line in row["lines"]
-                 if line["rva"] in addresses[b] and " (if " not in line["text"]}
+    for (name, a, b, _, want), row in zip(samples, rows[len(locations):]):
+        actual = addresses[name if returns else f"add{b}"]
+        found = {line["text"].split(" rax@+" if returns else " via ")[0] for line in row["lines"]
+                 if line["rva"] in actual and (returns or " (if " not in line["text"])}
+        if not want:
+            result.update(controls=1, extra=len(found))
+            if details and found:
+                print(image.name, name, "ambiguous source", sorted(found))
+            continue
         result.update(tasks=1, matched=len(found & want), missed=len(want-found), extra=len(found-want))
         if want == found:
             shape = ("stack" if a > 4 else "reg") + "_to_" + ("stack" if b > 4 else "reg")
             result[shape] += 1
-            result[name.split("_")[0]] += 1
+            result[name.split("_")[int(returns)]] += 1
             result["complete"] += 1
         elif details:
             print(image.name, name, "missing", sorted(want-found), "other", sorted(found-want))
@@ -81,18 +116,21 @@ def check(exe, image, details=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    actions.add_parser("generate").add_argument("directory", type=Path)
+    create = actions.add_parser("generate")
+    create.add_argument("directory", type=Path)
     score = actions.add_parser("check")
     score.add_argument("exe", type=Path)
     score.add_argument("images", type=Path, nargs="+")
     score.add_argument("--details", action="store_true")
+    for action in (create, score):
+        action.add_argument("--returns", action="store_true", help="check returned addresses in the caller")
     args = parser.parse_args()
     if args.action == "generate":
-        generate(args.directory)
+        generate(args.directory, args.returns)
         return
     total = Counter()
     for image in args.images:
-        total.update(check(args.exe.resolve(), image, args.details))
+        total.update(check(args.exe.resolve(), image, args.details, args.returns))
     print("total", dict(total))
     if total["extra"]:
         raise SystemExit(1)
