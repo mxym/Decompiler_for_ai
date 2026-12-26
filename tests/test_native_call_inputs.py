@@ -2841,6 +2841,8 @@ def check_local_layout(exe, path):
         return text(first)
 
     assert inspect(full, slot + bank) == "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)"
+    for local in ("c744242c09000000 ", "c744242c09000000 8b44242c ", "c744242c09000000 8b442428 "):
+        assert inspect(full, local + slot + bank) == "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)"
     assert inspect(integer, pair) == "sub_1000(rbx,edx=4)"
     assert inspect(integer, "ba04000000") == "sub_1000(entry.rcx,edx=4)"
     assert inspect("8b01 85c0 7406 ff2500010000 c3", "4889d9") == "sub_1000(rbx)"
@@ -2889,6 +2891,11 @@ def check_local_layout(exe, path):
                  (integer, "4c8d442440 498900 " + pair),
                  (integer, "4c8d542428 c64424202c 4c89d1 ba04000000"),
                  (integer, "41b808000000 " + "90 " * 16 + pair),
+                 (integer, "41b808000000 448903 85c0 7401 90 " + pair),
+                 (integer, "85c0 7409 41b808000000 448903 " + pair),
+                 (integer, "f30f1013 f30f115304 85c0 7401 90 " + pair),
+                 (full, "c744242809000000 8b442428 " + slot + bank),
+                 (full, "c644242901 8b442428 " + slot + bank),
                  (integer, "4d89c4 " + pair), ("b825000000 c3", "31c9")):
         row = inspect(*case)
         assert "sub_1000(" not in row, (case, row)

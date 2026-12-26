@@ -2567,6 +2567,12 @@ public:
         return false;
     }
 
+    struct CompetingInputs {
+        bool bit_copy=false;
+        bool stack_reload=false;
+        unsigned next=0;
+    };
+
     bool confirm_scalar(Iter call,const WinCallTrial &trial,CallInputs &out,FunctionCode::KnownCall &site,
                         unsigned &work,unsigned &lookups,std::optional<CallPeers> &peers,bool padded) {
         if (!trial || !work || code.inferred || code.fragment || code.overlap || (!code.partial.empty() && !padded) ||
@@ -2620,11 +2626,16 @@ public:
         // A competing GPR setter rules out this interpretation, even
         // if another instruction also reads the register as scratch.
         candidate.alternatives=candidate.vectors!=0;
-        bool bit_copy=false;
-        if (other_preparation(call,candidate,regs,work,padded,!code.windowed,&evidence,&trial,&bit_copy)) return false;
+        CompetingInputs conflict;
+        if (other_preparation(call,candidate,regs,work,padded,!code.windowed,&evidence,&trial,&conflict)) return false;
         candidate.alternatives=false;
-        if (trial.site_only && bit_copy) return false;
-        if ((trial.peers && !local_only) || bit_copy) {
+        if (trial.site_only && conflict.bit_copy) return false;
+        // A local read does not dispose of a live argument. The callee
+        // can exclude the next register itself, or distinct caller
+        // frames must corroborate the same shorter layout.
+        const bool open_next=conflict.next && (out.count<candidate.count || (conflict.next>>16) ||
+            (out.unresolved&(1u<<candidate.count)));
+        if ((trial.peers && !local_only) || conflict.bit_copy || conflict.stack_reload || open_next) {
             if (!peers) {
                 if (!lookups) return false;
                 --lookups;
@@ -2640,7 +2651,7 @@ public:
                     // assignments. Every gap in the callee needs an exact
                     // local setter, even after a joined definition.
                     if (!peers->matching_owner || peers->matching_owner==entry || peers->stack_seen>>count ||
-                        candidate.vectors || bit_copy || !code.bound || code.inferred ||
+                        candidate.vectors || conflict.bit_copy || !code.bound || code.inferred ||
                         code.windowed || code.overlap || code.fragment || !code.partial.empty() ||
                         !code.jumps.empty() || (!code.switches.empty() && !code.switch_edges_closed)) return false;
                     const auto owner=image.runtime_piece(call->first);
@@ -2763,7 +2774,7 @@ public:
     bool other_preparation(Iter at,const CallInputs &inputs,std::span<const Reg> args,unsigned &budget,
                            bool padded_extent=false,bool follow_branches=false,
                            FunctionCode::KnownCall *site=nullptr,const WinCallTrial *trial=nullptr,
-                           bool *bit_copy=nullptr);
+                           CompetingInputs *conflict=nullptr);
 };
 
 // A fresh write to another ABI register or the first outgoing stack
@@ -2803,7 +2814,7 @@ static bool scalar_sign_toggle(const Image &image,U32 ip,const FunctionOp &op,co
 
 bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::span<const Reg> args,unsigned &budget,
                                         bool padded_extent,bool follow_branches,FunctionCode::KnownCall *site,const WinCallTrial *trial,
-                                        bool *bit_copy) {
+                                        CompetingInputs *conflict) {
     const bool sysv=image.sysv_abi();
     const auto al=sysv && !layout.encoded ? bit(ZYDIS_REGISTER_RAX) : 0u;
     unsigned extra=al,pointers=0;
@@ -2833,7 +2844,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
         // an independent final assignment can rule out a competing XMM.
         unsigned settled_gpr=0,partial_gpr=0,assigned_gpr=0;
         PreparedArguments::Path sources;
-        bool stack_read=false,stack_write=false,stack_address=false;
+        unsigned stack_read=0;
+        bool stack_write=false,stack_address=false;
         bool spill_blocked=false,hidden_writes=false;
         unsigned first_overlap=48;
         bool conflict() const { return stack_needed || vectors_needed || partial_gpr || (stack_write && !stack_address); }
@@ -2846,6 +2858,11 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     unsigned stack_count=0;
     while (stack_count<layout.stack.size() && layout.stack[stack_count]) ++stack_count;
     const auto first=sysv ? 0 : 32+8*int(stack_count);
+    // A local read of the next position does not kill its value. Carry
+    // this distinction through the same predecessor walk as the setters.
+    const bool open=trial && trial->open() && !sysv;
+    const unsigned next=open && layout.count<args.size() ?
+        bit(args[layout.count]) | (1u<<(16+layout.count)) : 0u;
     std::optional<PreparedArguments> facts;
     std::optional<U32> frame_base,allocation;
     // Normalize aliases only for a verified stack prefix. For a
@@ -2879,7 +2896,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     std::array<Check,12> checked;
     unsigned visits=0;
     const auto redundant=[&](U32 ip,const Preparation &f,unsigned left) {
-        const unsigned flags=unsigned(f.stack_read) | unsigned(f.stack_address)<<1 |
+        const unsigned flags=f.stack_read<<4 | unsigned(f.stack_address)<<1 |
             unsigned(f.hidden_writes)<<2 | unsigned(f.spill_blocked)<<3;
         const unsigned watched=mixed ? ~0u : pointers | (stack_count && body ? bit(ZYDIS_REGISTER_RBP) : 0);
         const Visit here{ip,f.used,f.covered,f.changed_pointers&watched,f.settled_gpr,f.assigned_gpr,
@@ -3057,8 +3074,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                                 // and require two independent typed callers.
                                 if (trial && (trial->typed_setup&(1u<<id)) &&
                                     !xmm_argument_write(op.ins,effect,layout.bits[id],true)) {
-                                    if (!bit_copy) return true;
-                                    *bit_copy=true;
+                                    if (!conflict) return true;
+                                    conflict->bit_copy=true;
                                 }
                                 // The path check has already found this
                                 // lane's reaching write. Merge exact bits
@@ -3191,12 +3208,25 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                         continue;
                     // An 8- or 16-bit store in the next slot is still a
                     // competing preparation for an open layout.
-                    } else if (offset!=first || (v.size<32 && !(trial && trial->open()))) continue;
+                    } else if (open && layout.count==args.size()) {
+                        if (!v.size || offset>=first+8 || offset+v.size/8<=first) continue;
+                        // A right-justified value starts at the low byte.
+                        // An adjacent local can share the upper bytes
+                        // unless a reload spans the start of the slot.
+                        if (offset>first && (!write || offset-first>=flow.stack_read)) continue;
+                    } else if (offset!=first || (v.size<32 && !open)) continue;
                     if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
                         if (padded_extent) return true;
+                        if (open && layout.count==args.size() && flow.stack_read) {
+                            if (!conflict) return true;
+                            conflict->stack_reload=true;
+                        }
                         flow.stack_write|=!flow.stack_read;
                     }
-                    flow.stack_read|=(v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)!=0;
+                    if ((v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && offset<=first) {
+                        const auto bytes=static_cast<unsigned>(offset+v.size/8-first);
+                        flow.stack_read=std::max(flow.stack_read,bytes);
+                    }
                 }
             }
             // Walking backwards, these uses precede the final XMM
@@ -3225,6 +3255,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             const unsigned consumed=mixed && !flow.hidden_writes ?
                 ((flow.assigned_gpr&~(layout.vectors|layout.required))<<16)&flow.used : 0;
             auto excluded=flow.covered|((layout.alternatives || layout.caller_trial) ? consumed : flow.used);
+            if (conflict) conflict->next|=next&candidates&flow.used&~flow.covered;
             // The integer setter can precede the consumed XMM scratch.
             // Ask for it only on an actual conflict, never across a join.
             if (mixed && !flow.hidden_writes && layout.alternatives) {
