@@ -552,6 +552,16 @@ def check_fresh_setup(exe, path):
         assert ("subtotal(" in view) == valid and "subtotal(8)" not in view, (setup, view)
 
 
+def append_unwind(data, descriptors):
+    section = 0x98 + 240 + 40
+    rva, size, raw = struct.unpack_from("<III", data, section + 12)
+    for i, descriptor in enumerate(descriptors):
+        struct.pack_into("<I", data, raw + 12*i + 8, rva + size)
+        data += bytes.fromhex(descriptor)
+        size = len(data) - raw
+    struct.pack_into("<III", data, section + 8, size, rva, size)
+
+
 def check_nested_inputs(exe, path):
     front = bytes.fromhex("48 83 ec 28")
     end = bytes.fromhex("48 83 c4 28 c3")
@@ -604,13 +614,7 @@ def check_nested_inputs(exe, path):
         data, entries = program(parts)
         struct.pack_into("<I", data, 0x98 + 16, entries[2])
         if unwind:
-            section = 0x98 + 240 + 40
-            rva, size, raw = struct.unpack_from("<III", data, section + 12)
-            for i, descriptor in enumerate(unwind):
-                struct.pack_into("<I", data, raw + 12*i + 8, rva + size)
-                data += bytes.fromhex(descriptor)
-                size = len(data) - raw
-            struct.pack_into("<III", data, section + 8, size, rva, size)
+            append_unwind(data, unwind)
         path.write_bytes(data)
         queries = [f"explain call:rva:{site:x} 1" for site in sites]
         rows = run(exe, path, queries, mode="--session-compact")
@@ -707,7 +711,7 @@ def check_scalar_trials(exe, path):
 
     # Each caller has its own PE range. A different encounter order
     # must not change a callee trial or the evidence for this site.
-    def views(code, setups, focus=False):
+    def views(code, setups, focus=False, name=None):
         parts = [bytes.fromhex(code)]
         sites = []
         for setup in setups:
@@ -718,6 +722,12 @@ def check_scalar_trials(exe, path):
             parts.append(caller + bytes.fromhex("4883c448 c3"))
         data, entries = program(parts)
         struct.pack_into("<I", data, 0x98 + 16, entries[1])
+        if name:
+            append_unwind(data, ("01000000",))
+            symbols = coff([(name, 0)])
+            start, count = struct.unpack_from("<II", symbols, 0x8c)
+            struct.pack_into("<II", data, 0x8c, len(data), count)
+            data += symbols[start:]
         path.write_bytes(data)
         commands = [f"explain {entry:x} 128" for entry in entries[1:]]
         if focus:
@@ -746,6 +756,26 @@ def check_scalar_trials(exe, path):
         for stop in ("cc", "ffe0"):
             rows = views(callee.replace("c3 cc", stop + " cc"), [double, copy], focus=focus)
             assert not any("sub_1000(" in row for row in rows), rows
+
+    # The declaration agrees with the bounded prefix. It cannot
+    # introduce a trailing position or choose a different precision.
+    body = "f30f2cc1 85c9 7503 31c0 c3 "
+    long_path = "90" * 2100 + "c3"
+    setup = "b906000000 f30f100f"
+    for name in ("_Z5blendif", "_ZN4Draw5blendEif"):
+        rows = views(body + long_path, [setup] * 2, focus=True, name=name)
+        assert all("blend(6,xmm1.f32)" in row for row in rows), rows
+    for code, group, name in (
+        (body + long_path, [setup], "_Z5blendif"),
+        (body + long_path, [setup] * 2, "_Z5blendid"),
+        (body + long_path, [setup] * 2, "_Z5blendiff"),
+        (body + long_path, [setup.replace("f30f", "f20f")] * 2, "_Z5blendif"),
+        (body + "0f", [setup] * 2, "_Z5blendif"),
+        (body + "ffe0", [setup] * 2, "_Z5blendif"),
+        (body.replace("7503 31c0", "7504 4889c8") + long_path, [setup] * 2, "_Z5blendif"),
+    ):
+        rows = views(code, group, focus=True, name=name)
+        assert not any("blend(" in row for row in rows), rows
 
     # A fifth input fixes the first four physical positions even if
     # optimization removes an interior load. A wrapper can also pass
@@ -3997,6 +4027,15 @@ def check_packed_scalars(exe, path):
     for code in ("660f6cca", "660f15ca", "660f14c9", "0f14ca", "0f28ca"):
         row = view(code + " 0f1109", "f20f100b f20f1013")
         assert "sub_1000(" not in row, (code, row)
+    # One low scalar can fill either or both words of the stored
+    # pair. A separate typed source is still necessary.
+    for code in ("0fc6c9e0 0f1309", "0f57d2 0f14d1 0f1311", "0f57d2 0f14ca 0f1309",
+                 "c5e857d2 c5f014ca c5f81309"):
+        assert "sub_1000(rbx,xmm1.f32)" in view(code, "f30f100b"), code
+        for wrong in ("f20f100b", "0f28cb", "f30f100b ba04000000"):
+            assert "sub_1000(" not in view(code, wrong), (code, wrong)
+    for code in ("0fc6c9e4 0f1309", "0fc6c9e1 0f1309", "0fc6c9e0 0f1109"):
+        assert "sub_1000(" not in view(code, "f30f100b"), code
 
 
 def check_packed_scalar_math(exe, path):
@@ -4026,6 +4065,22 @@ def check_packed_scalar_math(exe, path):
     for setup in ("660f14c9 0f59c9", "0fc6c900 660f59c9"):
         row = call(setup + " 0f1109", one)
         assert "sub_1000(" not in row, row
+    # Packed conversion through integers retains unverified upper
+    # words. Only the low scalar consumed separately is established.
+    for read, pair, use, bits in (
+        ("f20f2cd1", "660fe6c1 f30fe6c0", "f20f5cc8", 64),
+        ("f30f2cd1", "f30f5bc1 0f5bc0", "f30f5cc8", 32),
+        ("f20f2cd1", "c5f9e6c1 c5fae6c0", "f20f5cc8", 64),
+        ("f30f2cd1", "c5fa5bc1 c5f85bc0", "f30f5cc8", 32),
+    ):
+        double = "f20f100b"
+        args, wrong = (one, double) if bits == 32 else (double, one)
+        row = call(read + pair + use + " 8b01", args)
+        assert f"sub_1000(rbx,xmm1.f{bits})" in row, row
+        assert "sub_1000(" not in call(read + pair + use + " 8b01", wrong)
+        assert "sub_1000(" not in call(pair + use + " 8b01", args)
+        for wide in ("0f1101", "0f1701", "0fc6c0ff " + use):
+            assert "sub_1000(" not in call(read + pair + wide + " 8b01", args)
     # MOVQ to memory covers a whole double but carries no type.
     # Require the caller to supply the width and class.
     for setup in ("f30f7e0b", "f20f100b", one):

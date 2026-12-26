@@ -1758,24 +1758,25 @@ struct Probe {
         scalar_vectors|=inputs;
         return true;
     }
+    static constexpr unsigned unverified_word=0xc0u;
     bool packed_arithmetic(unsigned sources,unsigned bits,unsigned &carried) {
         // Distinguish a scalar replicated by SHUFPS / UNPCKLPD
         // from a packed argument. Every incoming element must be
         // made entirely of the low scalar at its original position.
         unsigned inputs=0;
         const auto tag=bits==64 ? 32u : 16u;
-        constexpr auto displaced=0x80u, unverified=0xc0u;
+        constexpr auto displaced=0x80u;
         const unsigned step=bits==64 ? 16 : 8;
         for (unsigned shift=0;shift<32;shift+=step) {
             const auto part=(sources>>shift)&255u;
             if (bits==64 && ((sources>>(shift+8))&255u)!=part) return false;
             if (!part) continue;
-            if (shift>=16 && bits==32 && (part==unverified || (part==displaced && inputs &&
+            if (shift>=16 && bits==32 && (part==unverified_word || (part==displaced && inputs &&
                 (sources&0x1010)==0x1010))) {
                 // UNPCKLPS may leave untrusted words above the low
                 // pair. Their arithmetic results stay untrusted all
                 // the way to a discard or a conflicting wide use.
-                carried|=unverified<<shift;
+                carried|=unverified_word<<shift;
                 continue;
             }
             if ((part&0x70)!=tag || !std::has_single_bit(part&15)) return false;
@@ -1800,6 +1801,34 @@ struct Probe {
         const auto reg=ops[i].reg.value;
         if (reg<ZYDIS_REGISTER_XMM0 || reg>ZYDIS_REGISTER_XMM15) return false;
         const auto m=ins.mnemonic;
+        // Compilers sometimes truncate a scalar with a packed conversion
+        // and convert the integer lane back. Admit only a previously
+        // consumed low scalar. Keep every unrelated word unverified so a
+        // subsequent wide use cannot pass as a scalar operation.
+        if (i==1 && !depth && ins.operand_count_visible==2 && ops[0].size==128 &&
+            ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(ops[0].reg.value)>=0) {
+            constexpr auto second=unverified_word<<8;
+            constexpr auto upper_pair=unverified_word*0x01010000u;
+            constexpr auto upper_three=upper_pair|second;
+            unsigned unknown=0;
+            const auto low=sources&15u;
+            if (std::has_single_bit(low) && (typed_vectors&low) && sources==low*0x01010101u) {
+                const auto bits=scalar_reads[std::countr_zero(low)];
+                if (bits==64 && (m==ZYDIS_MNEMONIC_CVTTPD2DQ || m==ZYDIS_MNEMONIC_VCVTTPD2DQ))
+                    unknown=second;
+                if (bits==32 && (m==ZYDIS_MNEMONIC_CVTTPS2DQ || m==ZYDIS_MNEMONIC_VCVTTPS2DQ))
+                    unknown=upper_three;
+            }
+            if (sources==second && (m==ZYDIS_MNEMONIC_CVTDQ2PD || m==ZYDIS_MNEMONIC_VCVTDQ2PD))
+                unknown=upper_pair;
+            if (sources==upper_three && (m==ZYDIS_MNEMONIC_CVTDQ2PS || m==ZYDIS_MNEMONIC_VCVTDQ2PS))
+                unknown=sources;
+            if (unknown) {
+                has_lane_copies=true;
+                carried|=unknown;
+                return true;
+            }
+        }
         // A legacy unary conversion, square root or scalar move can
         // preserve the upper lanes without consuming a destination input.
         // The write pass retains their origins for an actual later use.
@@ -1816,6 +1845,15 @@ struct Probe {
             // Only the low pair reaches this store. An independent low
             // float may share the pair with locally produced data.
             if (!(sources&65535)) return true;
+            // An unpack can put that scalar in the second word, or a
+            // shuffle can duplicate it. Neither makes a second input.
+            // The copy checks the word size but still needs a typed
+            // consumer, a declaration or a typed caller definition.
+            constexpr unsigned tag=16u,displaced=128u;
+            const auto first=sources&255u,second=(sources>>8)&255u;
+            if ((!first || (first&~15u)==tag) && (!second || (second&~15u)==(displaced|tag)) &&
+                std::has_single_bit((first|second)&15u))
+                return consume_scalar((first|second)&15u,1,false);
             if (sources&0xffc0) return false;
             for (auto mask=sources&15;mask;mask&=mask-1)
                 if (scalar_reads[std::countr_zero(mask)]!=32) return false;
@@ -4124,9 +4162,15 @@ struct Probe {
         // the selected site still needs its own precision checks.
         const bool open_float=partial && !stack_bytes && (uncertain_flow || bounded_callee);
         if (partial && (leaf_only || (!stack_bytes && (!normal_exit || unknown_jump || self_call)))) return {};
+        // A bounded named body needs the same independent XMM reads
+        // as an anonymous one. The declaration may check their ordinals
+        // and widths, but cannot supply a missing observation.
+        const bool named_float=open_float && extended && exhausted && !rejected_flow &&
+            !possible_handler && !open_tail && !direct_tail && !require_home && !scratch_homes &&
+            (independent_scalar_exit || unchanged_rax_exit);
         if (open_float && (!scalar_vectors || (scalar_vectors&~typed_vectors) ||
-            (indirect_return_storage && !partial_result) ||
-            extended || layout || !observed || written_slots)) return {};
+            (indirect_return_storage && !partial_result) || (extended && !named_float) ||
+            layout || !observed || written_slots)) return {};
         auto occupied=observed|scalar_vectors;
         // A named scalar can be unused (for example, only its type
         // distinguishes overloads). Allow a trailing scalar only if the
@@ -4164,7 +4208,7 @@ struct Probe {
         const unsigned receiver=decl && decl->optional_object && total==decl->count+1;
         if (named_gap) candidate.vectors|=static_cast<std::uint8_t>((decl->floating<<receiver)&missing);
         if (decl && (decl->count+receiver!=total || ((decl->floating<<receiver)&15)!=candidate.vectors)) return {};
-        const bool require_bank=shared_lifetime || partial_result;
+        const bool require_bank=shared_lifetime || partial_result || named_float;
         candidate.required=static_cast<std::uint8_t>(require_bank ? observed : missing&~candidate.vectors);
         for (unsigned i=0;i<total;++i) {
             const auto declared=decl ? (receiver && !i ? 64u : decl->bits[i-receiver]) : 0u;
