@@ -3278,6 +3278,34 @@ def check_call_group_history(exe, path):
         assert text(body).count("ebp=eax") == 129
 
 
+def check_open_copies(exe, path):
+    # A possible returned object keeps the layout open. Quote only the
+    # observed part of each input register, preserving clobbers and joins.
+    for store, move, clobber, inputs in (
+            ("488911", "4c89e2", "", "rcx=rbx,rdx=r12"),
+            ("8911", "4c89e2", "", "rcx=rbx,edx=r12d"),
+            ("668911", "4c89e2", "", "rcx=rbx,dx=r12w"),
+            ("8811", "4c89e2", "", "rcx=rbx,dl=r12b"),
+            ("488911", "4489e2", "", "rcx=rbx,rdx=u32(r12d)"),
+            ("488911", "4c89e2", "41b401", "rcx=rbx"),
+            ("488911", "4c89e2", "4d0f45e7", "rcx=rbx"),
+            ("488911", "4c89e2", "b504", "rdx=r12"),
+            ("488911", "4c89e2", "85c0 7402", "")):
+        target = bytes.fromhex(store + " 4889c8 c3")
+        caller = bytearray.fromhex("4883ec28 4889d9 " + move + " " + clobber + " 89c5")
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c428 c3")
+        data, starts = program([target, caller])
+        assert starts == [0x1000, 0x1010]
+        struct.pack_into("<I", data, 0x98 + 16, 0x1010)
+        path.write_bytes(data)
+        one = f"explain call:rva:{pc:x} 1"
+        a, b, again = run(exe, path, [one, "explain entry 24", one], mode="--session-compact")
+        expected = "call +0x1000" + (f" [in {inputs}]" if inputs else "")
+        assert text(a) == text(again) == expected, (store, move, clobber, a)
+        assert "sub_1000(" not in text(b) and "rcx=rbx" in text(b), b
+
+
 def check_selected_copies(exe, path):
     # The full function needs the RCX assignment after the call. The
     # selected row can still answer a question about its actual value.
@@ -7127,6 +7155,7 @@ if __name__ == "__main__":
         check_repeated_call_window(exe, root / "repeated.dll")
         check_call_group_history(exe, root / "group-history.dll")
         check_selected_copies(exe, root / "selected-copies.dll")
+        check_open_copies(exe, root / "open-copies.dll")
         check_cross_calls(exe, root / "cross-calls.dll")
         check_peer_save(exe, root / "peer-save.dll")
         check_window_literals(exe, root / "window-literals.dll")

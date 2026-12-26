@@ -4785,9 +4785,9 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         // A positional XMM operand still names only a location. Keep
         // its prior setter on the focused row unless the expression
         // already supplies the scalar value.
+        if (!recursive && !listing && !landing && code.partial.empty() && !code.apx && !code.overlap && !code.resume_rva)
+            copies=site.inputs&~(site.vectors|site.entry_reads|(site.literals ? site.literals->mask : 0u))&15u;
         if (!site.incomplete && !recursive && !listing && !landing) {
-            if (code.partial.empty() && !code.apx && !code.overlap && !code.resume_rva)
-                copies=site.inputs&~(site.vectors|(site.literals ? site.literals->mask : 0u))&15u;
             using Call=FunctionCode::KnownCall;
             if (site.prepared_values && site.stack_floating)
                 for (unsigned i=0;i<site.stack.size() && site.stack[i];++i)
@@ -5313,7 +5313,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         // A partial register list adds detail only when it conveys a
         // value, a distinct width, or a proved caller-side definition.
         evidenced_inputs=(observed->literals ? observed->literals->mask : 0u)|observed->prepared;
-        evidenced_inputs|=frame|constants;
+        evidenced_inputs|=frame|constants|(selected ? focus->copied : 0);
         if (observed->stack[0]) evidenced_inputs|=observed->inputs;
         // A jump into this setup can skip the earlier call entirely.
         // Keep a missing byte/word input on the shared setup, even when
@@ -5653,10 +5653,15 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                     continue;
                 }
             }
-            if (selected && (focus->copied&(1u<<i)) && !(sequenced&(1u<<i)) &&
-                !site.incomplete && literal.empty()) {
+            if (selected && (focus->copied&(1u<<i)) && !(sequenced&(1u<<i)) && literal.empty()) {
                 const auto source=focus->sources[i];
                 const auto root=full(source);
+                // An open layout can only name the observed register.
+                // Keep the consumed width even if MOV defined more bits.
+                if (site.incomplete) {
+                    joined+=reg;
+                    joined+="=";
+                }
                 if (bits==64 && root!=source) {
                     joined+="u32(";
                     joined+=ZydisRegisterGetString(source);
