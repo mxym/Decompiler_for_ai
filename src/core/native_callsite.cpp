@@ -4504,7 +4504,11 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         evidenced_inputs=(observed->literals ? observed->literals->mask : 0u)|observed->prepared;
         evidenced_inputs|=frame|constants;
         if (observed->stack[0]) evidenced_inputs|=observed->inputs;
-        if (!row.repeated_call) evidenced_inputs|=observed->bytes|observed->words;
+        // A jump into this setup can skip the earlier call entirely.
+        // Keep a missing byte/word input on the shared setup, even when
+        // the same callee already appeared in linear display order.
+        if (!row.repeated_call || (setup_count && begin->second.incoming && !image.sysv_abi()))
+            evidenced_inputs|=observed->bytes|observed->words;
         if (!expression) evidenced_inputs|=observed->entry_read32;
     }
     const auto positions=physical && !observed->incomplete && !image.sysv_abi() &&

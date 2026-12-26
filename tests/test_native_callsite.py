@@ -860,6 +860,14 @@ def check_observed_inputs(exe, root):
     assert "call +0x1010 [ecx=9]" in gap and "[in edx]" not in gap and "sub_1010(" not in gap, gap
     narrow_gap, _ = inspect("b9 09000000", body="0f b6 c2 c3", name="")
     assert "[in dl]" in narrow_gap and "sub_1010(" not in narrow_gap, narrow_gap
+    # A shared setup can be reached without executing the first call
+    # to this callee. Keep its distinct low-width read at the join.
+    for load, reg in (("0f b6 c2", "dl"), ("0f b7 c2", "dx"), ("89 d0", "")):
+        for prefix in ("", "45 85 c0 74 0a "):
+            body, _ = inspect(prefix+"b9 07000000", body=load+" c3", name="", after="b9 09000000")
+            suffix = f" [in {reg}]" if prefix and reg else ""
+            assert any(line.endswith("call +0x1010 [ecx=9]"+suffix) for line in body.splitlines()), body
+            assert "sub_1010(" not in body, body
     wider_read, _ = inspect("41 b0 01", body="44 89 c0 c3", name="")
     assert "[r8b=1] [in r8d]" in wider_read, wider_read
     # Dword assignments already establish the enclosing register, even
