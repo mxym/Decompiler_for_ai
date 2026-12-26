@@ -118,7 +118,7 @@ def check_import_writes(exe, path):
 def check_callee_footprints(exe, path):
     # Load the same saved dword after each helper. Only a complete bound
     # disjoint from that dword lets the old write survive the call.
-    def check(helper, known, *, pointer="488d4c2430", child=None, slot=32):
+    def check(helper, known, *, pointer="488d4c2430", child=None, slot=32, symbol=None):
         prefix = bytes.fromhex(f"4883ec68 c74424{slot:02x} 78563412 " + pointer)
         tail = bytes.fromhex(f"8b5424{slot:02x} 4883c468 c3")
         caller = prefix + bytes.fromhex("e800000000") + tail
@@ -129,8 +129,13 @@ def check_callee_footprints(exe, path):
         ip = offsets[0]+len(prefix)+5
         struct.pack_into("<i", image, 512+len(prefix)+1, offsets[1]-ip)
         if child:
-            at = offsets[1]+bodies[1].index(bytes.fromhex("e800000000"))
+            at = offsets[1]+bodies[1].index(bytes(4))-1
             struct.pack_into("<i", image, 512+at+1-offsets[0], offsets[2]-at-5)
+        if symbol:
+            from test_native_call_inputs import add_crt_import
+            addr = offsets[-1]+bodies[-1].index(bytes(4))
+            struct.pack_into("<i", image, 512+addr-offsets[0], 0x2160-addr-4)
+            add_crt_import(image,"ucrtbase.dll",symbol)
         path.write_bytes(image)
         commands = [f"origin {ip:x},mem32[rsp+{slot}]", f"origin {ip+4:x},edx"]
         direct, via, again = session(exe, path, *commands, commands[0], compact=True)
@@ -139,6 +144,8 @@ def check_callee_footprints(exe, path):
             assert any(x["rva"]==offsets[0]+4 for x in answer["lines"]) == known, (helper, pointer, answer)
         if known:
             assert text(direct)==["u32(0x12345678)"], (helper, direct)
+            if symbol:
+                assert "assumes Win64 call frame" in direct["scope"], direct
 
     # The callee writes through an actual caller-frame pointer. A
     # one-byte overlap blocks the query, as does a second unknown write.
@@ -153,6 +160,12 @@ def check_callee_footprints(exe, path):
     # The two arms can return at different addresses. They must agree
     # on stack depth. Home stores end immediately before the fifth slot.
     check("85c9 7401 c3 89442424 c3", True)
+    # Only the locations written matter. Bit scans may have a result
+    # unknown to the caller, yet leave the stack argument intact.
+    check("85d2 7404 f30fbcd2 0fbdc1 c3", True)
+    check("85d2 7404 f30fbd02 0fbcc1 c3", True)
+    check("85d2 7404 f30fbce2 c3", False)  # TZCNT ESP,EDX
+    check("85d2 7404 f30fbcd2 480fab0c24 c3", False)  # BTS [RSP],RCX
     check("85c9 7401 c3 89442424 c3", False, slot=28)
     check("85c9 7401 c3 89442428 c3", False)
     check("85c9 7401 c3 4883ec08 c3", False)
@@ -166,6 +179,37 @@ def check_callee_footprints(exe, path):
     check(nested, True, child="85c9 7401 c3 89442424 c3")
     check(nested, False, child="85c9 7401 c3 8902 c3")
     check(nested, False, child="85c9 7401 c3 89442450 c3")
+    sibling = "85c9 7401 c3 e900000000"
+    check(sibling, True, child="89442424 c3")
+    check(sibling, False, child="89442424 c3", slot=31)
+    check(sibling, False, child="89442428 c3")
+    check("4883ec28 e900000000", False, child="c3")
+    indirect = "85d2 7401 c3 4883ec28 ff1500000000 4883c428 c3"
+    check(indirect, True, symbol="memcmp")
+    check(indirect, False, symbol="memcpy")
+    check("4883ec18 ff1500000000 4883c418 c3", False, symbol="strlen")
+    check(sibling, True, child="ff2500000000", symbol="strlen")
+    check(sibling, False, child="ff2500000000", symbol="strlen", slot=31)
+    check(sibling, False, child="ff2500000000", symbol="memmove")
+
+
+def check_switch_footprint(exe, path):
+    from test_native_switch_forms import fixture
+    code = bytes.fromhex("83f901 773b 89c9 488d15 f20f0000 4863048a 4801d0 ffe0")
+    data = fixture(code)
+    struct.pack_into("<ii", data, 0x400, 0x1048-0x2000, 0x1050-0x2000)
+    caller = bytes.fromhex("4883ec38 c7442420 78563412 e8 6fffffff 8b542420 4883c438 c3")
+    data[0x280:0x280+len(caller)] = caller
+    struct.pack_into("<I", data, 0x98+140, 24)
+    struct.pack_into("<III", data, 0x4ec, 0x1080, 0x1080+len(caller), 0)
+    for at, patch in ((0, b""), (0x250, bytes.fromhex("89442428 c3")),
+                      (0x404, struct.pack("<i", 0x1150-0x2000)),
+                      (0x240, bytes.fromhex("ebc3"))):  # default bypasses CMP
+        case = data.copy()
+        case[at:at+len(patch)] = patch
+        path.write_bytes(case)
+        answer, = session(exe, path, "origin 1091,mem32[rsp+32]", compact=True)
+        assert (text(answer)==["u32(0x12345678)"]) == (not patch), (at, answer)
 
 
 def check_frame_operands(exe, path):
@@ -999,6 +1043,7 @@ if __name__ == "__main__":
         exe = Path(sys.argv[1]).resolve()
         check_import_writes(exe, Path(tmp)/"imports.dll")
         check_callee_footprints(exe, Path(tmp)/"footprints.dll")
+        check_switch_footprint(exe, Path(tmp)/"table.dll")
         check_frame_operands(exe, Path(tmp)/"frame-operands.dll")
         check_stack_portions(exe, Path(tmp)/"portions.dll")
         check_frame_suffix(exe, Path(tmp)/"frame-suffix.dll")
