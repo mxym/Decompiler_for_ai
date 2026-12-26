@@ -621,6 +621,10 @@ def check_nested_inputs(exe, path):
         # The same setup at two addresses must have the same evidence.
         # Its MOVSS/MOVSD positions, when displayed, belong to each caller.
         expected = text(rows[0])
+        if "rcx=rbx@" in expected:
+            a, b = (f"rcx=rbx@+0x{entry + len(front):x}" for entry in entries[2:])
+            assert a in expected and b not in expected, rows
+            expected = expected.replace(a, b)
         if second in ("f30f100f", "f20f100f"):
             bits = 32 if second.startswith("f3") else 64
             start = len(front) + 3  # after MOV RCX,RBX
@@ -3286,6 +3290,30 @@ def check_call_group_history(exe, path):
         else:
             assert text(a) == "sub_1000(r12)" and text(body).count("sub_1000(r12)") == 129
         assert text(body).count("ebp=eax") == 129
+
+
+def check_prior_copies(exe, path):
+    # RCX is read on one arm only. A MOV is useful evidence, but
+    # does not establish the number of arguments or a read on all paths.
+    def show(target="85c0 7403 488b01 c3", move="4889d9", after=""):
+        caller = bytearray.fromhex("4883ec28 " + move + " " + after + " 89c5")
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("0301 4883c428 c3")
+        data, starts = program([bytes.fromhex(target), caller])
+        assert starts == [0x1000, 0x1010]
+        struct.pack_into("<I", data, 0x98+16, 0x1010)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        a, body, b = run(exe, path, [ask, "explain entry 32", ask], mode="--session-compact")
+        assert a["lines"] == b["lines"] and "[prior " not in text(body)
+        return text(a)
+
+    assert show() == "call +0x1000 [prior rcx=rbx@+0x1014]"
+    assert show(move="89d9") == "call +0x1000 [prior ecx=ebx@+0x1014]"
+    for target in ("c3", "85c0 7403 488b02 c3", "85c0 7405 31c9 488b01 c3"):
+        assert "[prior " not in show(target), target
+    for changed in ("b701", "b501", "480f45df", "85ff 7402"):
+        assert "[prior " not in show(after=changed), changed
 
 
 def check_selected_image_inputs(exe, path):
@@ -7248,6 +7276,7 @@ if __name__ == "__main__":
         check_open_copies(exe, root / "open-copies.dll")
         check_selected_flag_bytes(exe, root / "flag-bytes.dll")
         check_selected_image_inputs(exe, root / "image-inputs.dll")
+        check_prior_copies(exe, root / "prior-copies.dll")
         check_cross_calls(exe, root / "cross-calls.dll")
         check_peer_save(exe, root / "peer-save.dll")
         check_window_literals(exe, root / "window-literals.dll")

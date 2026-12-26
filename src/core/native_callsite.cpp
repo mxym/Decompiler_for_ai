@@ -4813,6 +4813,8 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         if (recursive || landing || listing) return {};
         return local_register_writes(image,code,at,row_start);
     }
+    const bool local_inputs=row_start<=call && !recursive && !listing && !landing && !code.apx && !code.overlap &&
+        !code.resume_rva && !code.switch_limited && code.breakpoints!=FunctionCode::Breakpoints::Rejoined;
     unsigned wanted=15,wide=0,observed=0,lanes=0,doubles=0,copies=0;
     const FunctionCode::KnownCall *stack_scalars=nullptr;
     bool stack=true;
@@ -4831,7 +4833,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         // A positional XMM operand still names only a location. Keep
         // its prior setter on the focused row unless the expression
         // already supplies the scalar value.
-        if (!recursive && !listing && !landing && code.partial.empty() && !code.apx && !code.overlap && !code.resume_rva)
+        if (local_inputs)
             copies=site.inputs&~(site.vectors|site.entry_reads|(site.literals ? site.literals->mask : 0u))&15u;
         if (!site.incomplete && !recursive && !listing && !landing) {
             using Call=FunctionCode::KnownCall;
@@ -4852,7 +4854,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     }
     if (!wide && !wanted && !observed && !stack && !lanes && !stack_scalars && !copies) return {};
     CallWrites writes;
-    writes.requested_copies=copies;
+    writes.requested_copies=copies|(local_inputs ? wanted : 0);
     // Cleanup calls have their own incoming state. Check only physical
     // GPR writes since the last possible entry, with no inherited frame.
     writes.landing=landing;
@@ -4894,9 +4896,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // Quote only an address, never the contents at that address.
     const auto local_address=[&](unsigned i)->std::optional<U32> {
         const auto pc=writes.assigned[i];
-        if (!pc || pc>=row_start || writes.frame[i] || recursive || listing || landing ||
-            code.apx || code.overlap || code.resume_rva || code.switch_limited ||
-            code.breakpoints==FunctionCode::Breakpoints::Rejoined) return {};
+        if (!local_inputs || !pc || pc>=row_start || writes.frame[i]) return {};
         const auto &op=code.ops.find(pc)->second;
         if (op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA || op.ins.address_width!=64 ||
             op.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || op.ops[1].mem.base!=ZYDIS_REGISTER_RIP ||
@@ -4910,9 +4910,16 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
             focus.image_rva[i]=*addr;
         }
     }
+    unsigned prior_copies=0;
     for (auto mask=writes.copied;mask;mask&=mask-1) {
         const auto i=std::countr_zero(mask);
         if (writes.assigned[i]>=row_start) continue;
+        // The callee can confirm a physical read without proving
+        // a signature. Keep such MOVs out of the argument list.
+        if (wanted&(1u<<i)) {
+            if (!writes.frame[i] && !(literals.mask&(1u<<i))) prior_copies|=1u<<i;
+            continue;
+        }
         const auto &v=code.ops.find(writes.assigned[i])->second.ops[1];
         focus.copied|=1u<<i;
         focus.sources[i]=v.reg.value;
@@ -4957,8 +4964,14 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     const auto add=[&](U32 pc,std::string key,std::string value) {
         write(pc,key+"="+value);
     };
+    if (prior_copies) prior_copies=read_entry_prefix<false>(image,*at->second.direct,prior_copies);
     unsigned pending_vectors=0;
     for (unsigned i=0;i<writes.gpr.size();++i) {
+        if (prior_copies&(1u<<i)) {
+            const auto &op=code.ops.find(writes.assigned[i])->second;
+            add(writes.assigned[i],ZydisRegisterGetString(op.ops[0].reg.value),
+                ZydisRegisterGetString(op.ops[1].reg.value));
+        }
         if (wanted&(1u<<i))
             if (const auto addr=local_address(i))
                 add(writes.assigned[i],ZydisRegisterGetString(slots(image)[i]),"image+0x"+hex_rva(*addr));

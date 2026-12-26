@@ -5929,9 +5929,19 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 const auto site=code.ops.find(format.call_site);
                 if (site!=code.ops.end() && !site->second.direct && action.op==&site->second)
                     prior_literals=import_register_literals(image,code,site,std::min(row.rva,action.rva));
-                else if (!row.has_action() || (site!=code.ops.end() && action.op==&site->second))
+                else if (!row.has_action() || (site!=code.ops.end() && action.op==&site->second)) {
+                    // A loop condition can be anchored after the call it
+                    // folds. Do not repeat its own setup as prior writes.
+                    auto start=std::min(row.rva,action.rva);
+                    for (auto i=row.projected_calls;i && start>format.call_site;) {
+                        const auto &item=body.projected_e8_sites[i-1];
+                        if (item.site==format.call_site && item.input<body.rows.size()+body.alternatives.size())
+                            start=std::min(start,body.compact_at(item.input).rva);
+                        i=item.previous;
+                    }
                     prior_literals=focused_call_literals(image,neighbours ? *neighbours : code,body,
-                                                         format.call_site,std::min(row.rva,action.rva),focus);
+                                                         format.call_site,start,focus);
+                }
             }
         }
     }
