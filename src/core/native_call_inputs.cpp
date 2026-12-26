@@ -1211,7 +1211,7 @@ struct Probe {
     std::array<unsigned,16> reads{};
     unsigned initial_args=0;
     // Shared by all additional no-read proofs in one outer pass.
-    unsigned silent_work=192;
+    unsigned silent_work=512;
     unsigned late_work=128,late_targets=4;
     unsigned untouched=0,untouched_xmm=0;
     unsigned nonvolatile=0;
@@ -1414,7 +1414,14 @@ struct Probe {
         return dead_in({bytes,0,0},off,left,forks,watch,lanes,0);
     }
 
-    struct InputWindow { std::span<const std::uint8_t> data; U32 start; unsigned depth; };
+    struct SilentJoin {std::uint16_t key=0,unused=0;};
+    using SilentJoins=std::array<SilentJoin,64>;
+    struct InputWindow {
+        std::span<const std::uint8_t> data;
+        U32 start;
+        unsigned depth;
+        SilentJoins *joins=nullptr;
+    };
     // A call to an incompletely analysed helper is not in itself a
     // read. For still-live Win64 argument slots check every local
     // path to a full overwrite or a return. A subsequent call must
@@ -1430,7 +1437,10 @@ struct Probe {
         const auto code=image.at(target,true);
         if (code.size()<n || !image.readonly_section(target,n,true) ||
             !image.contiguous_code(target,n)) return 0;
-        return dead_in({code.first(n),target,levels},0,left,6,0,0,wanted)&wanted;
+        // A confirmed suffix can be shared by several branch arms.
+        // Use a fresh table for each helper and recursion level.
+        SilentJoins joins{};
+        return dead_in({code.first(n),target,levels,&joins},0,left,12,0,0,wanted)&wanted;
     }
 
     unsigned dead_in(const InputWindow &window,unsigned off,unsigned &left,unsigned forks,
@@ -1439,9 +1449,14 @@ struct Probe {
             const int i=gpr_number(reg);
             return i<0 ? 0u : 1u<<i;
         };
+        const auto first=off;
         unsigned read=watch ? ~watch : 1u<<4,dead=0;
         while (left && off<window.data.size()) {
-            if (wanted && !(wanted&~(read|dead))) break;
+            if (wanted) {
+                const auto known=(*window.joins)[off%window.joins->size()];
+                if (known.key==off+1) dead|=known.unused&wanted&~read;
+                if (!(wanted&~(read|dead))) break;
+            }
             --left;
             Ins ins;
             Operand ops[ZYDIS_MAX_OPERAND_COUNT];
@@ -1471,7 +1486,12 @@ struct Probe {
                 if (!visible_data(ins) || ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN || ins.operand_count_visible!=1 ||
                     ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[0].imm.is_relative) break;
                 const auto dest=std::int64_t(off)+ops[0].imm.value.s;
-                if (dest<off || static_cast<std::uint64_t>(dest)>=window.data.size()) {
+                // A helper may branch back to a shared epilogue.
+                // Follow it only for the requested input bank. Forks
+                // and back edges consume the same remaining work, and
+                // a cycle without an overwrite proves nothing.
+                if (dest<off && !wanted) break;
+                if (static_cast<std::uint64_t>(dest)>=window.data.size()) {
                     // A direct tail transfer has no local continuation.
                     // The destination must start a different runtime function.
                     const auto target=std::int64_t(window.start)+dest;
@@ -1524,6 +1544,13 @@ struct Probe {
             }
             dead|=written&~read;
             if (watch && ((read|dead)&watch)) break;
+        }
+        // Publish only proved, requested bits. No provisional entry
+        // for a branch still on the recursion stack or an open cycle.
+        if (dead&wanted) {
+            auto &known=(*window.joins)[first%window.joins->size()];
+            if (known.key!=first+1) known={static_cast<std::uint16_t>(first+1),0};
+            known.unused|=static_cast<std::uint16_t>(dead&wanted);
         }
         return dead;
     }
@@ -3562,7 +3589,7 @@ struct Probe {
                 }
                 pending&=~(excluded|frontier);
                 if (pending && target>0 && target<=UINT32_MAX)
-                    excluded|=silent_inputs(static_cast<U32>(target),silent_work,2,pending);
+                    excluded|=silent_inputs(static_cast<U32>(target),silent_work,4,pending);
             }
             defer(s,excluded);
             if (!depth && !unix_abi && !layout) {

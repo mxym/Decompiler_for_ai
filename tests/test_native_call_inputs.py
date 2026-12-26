@@ -2362,6 +2362,20 @@ def check_helper_budget(exe, path):
     both = "85 c9 74 05 45 31 c9 eb 03 45 31 c9"
     prefix = "wrapper(rcx,rdx,r8d)"
     assert prefix in nested(kill, both)
+    # The second arm can rejoin an earlier block that overwrites R9.
+    # A backward edge alone does not rule out a read on either side.
+    shared = "85 c0 75 05 45 31 c9 eb 02 eb f9"
+    assert prefix in nested(kill, shared)
+    assert prefix not in nested(kill, shared, unwind=False)
+    assert prefix not in nested(kill, "85 c0 75 05 45 31 c9 eb 05 45 89 ca eb f6")
+    assert prefix not in nested(kill, shared.replace("45 31 c9", "41 b1 03"))
+    assert prefix not in nested(kill, shared.replace("eb f9", "eb fe"))
+    # The two edges of each diamond share the next test. Reusing a
+    # completed suffix must not promote one good arm over an open one.
+    joins = "85 c0 74 01 90 " * 10
+    assert prefix in nested(kill, joins + "45 31 c9")
+    for last in ("45 89 ca 45 31 c9", "85 c0 74 03 45 89 ca 45 31 c9", "85 c0 74 02 eb fe 45 31 c9"):
+        assert prefix not in nested(kill, joins + last), last
     assert prefix in nested(kill, "", jump=True)
     assert prefix not in nested(kill, both, unwind=False)
     assert prefix not in nested("41 b1 00 ff e0", both)
