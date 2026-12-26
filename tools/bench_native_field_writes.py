@@ -6,6 +6,7 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
+import struct
 import subprocess
 
 
@@ -102,8 +103,23 @@ def copies():
                 yield name, f"STORE {name}({', '.join(args)}) {{ {statement} }}", write, read, kind
 
 
-def check(exe, image, details, copy):
-    samples = list(copies() if copy else examples())
+def constants():
+    for a in SLOTS:
+        args = [f"U n{i}" for i in range(1, a)] + ["Bill *p"]
+        for key, typ, field, bits, offset, _ in VALUES[4:]:
+            member = field.split(".")[-1].split(">")[-1]
+            for which, prefix in (("member", "fees."), ("pointer", "current->")):
+                dest = prefix+member
+                for kind, number in (("cost", 1.5), ("credit", -137.25), ("negzero", -0.0), ("mutable", None)):
+                    name = f"{kind}_{which}_{key}_{a}"
+                    literal = "shared_"+key if number is None else str(number)+("f" if typ == "float" else "")
+                    body = f"STORE {name}({', '.join(args)}) {{ p->{dest}={literal}; }}"
+                    value = None if number is None else hex(int.from_bytes(
+                        struct.pack("<f" if bits == 32 else "<d", number), "little"))
+                    yield name, body, location(input_name(a), dest, offset, bits), value, key
+
+
+def check(exe, image, details, copy, samples):
     commands = "".join(f"fields export:{name} 64\n" for name, *_ in samples)
     replies = subprocess.check_output([exe, image, "--session-compact", "--gpu=off"],
                                       input=commands.encode("ascii"), timeout=60).splitlines()
@@ -145,16 +161,21 @@ def main():
     score.add_argument("images", type=Path, nargs="+")
     score.add_argument("--details", action="store_true")
     for action in (create, score):
-        action.add_argument("--copies", action="store_true", help="check field-to-field copies")
+        mode = action.add_mutually_exclusive_group()
+        mode.add_argument("--copies", action="store_true", help="check field-to-field copies")
+        mode.add_argument("--constants", action="store_true", help="check fixed and writable scalar data")
     args = parser.parse_args()
+    samples = list(copies() if args.copies else constants() if args.constants else examples())
     if args.action == "generate":
         with args.source.open("x", encoding="ascii") as out:
-            samples = copies() if args.copies else examples()
-            out.write(HEADER+"\n".join(body for _, body, *_ in samples)+"\n")
+            out.write(HEADER)
+            if args.constants:
+                out.write("volatile float shared_f32=1.5f;\nvolatile double shared_f64=-137.25;\n")
+            out.write("\n".join(body for _, body, *_ in samples)+"\n")
         return
     total = Counter()
     for image in args.images:
-        total.update(check(args.exe.resolve(), image, args.details, args.copies))
+        total.update(check(args.exe.resolve(), image, args.details, args.copies, samples))
     print("total", dict(total))
     if total["extra"]:
         raise SystemExit(1)

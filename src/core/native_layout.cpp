@@ -2251,7 +2251,27 @@ class FieldAssignments {
     std::optional<bool> eligible;
     std::map<U32,const Field *> reads;
     bool indexed=false;
-    unsigned budget=4096;
+    unsigned budget=4096,data_budget=32;
+
+    // WinFieldWrite already verified a same-width copy. Resolve only
+    // RIP-relative words that survive mapping and loader adjustments.
+    void fixed_value(const Image &image,U32 ip,const FunctionOp &op,unsigned bits,std::string &text) {
+        if (!data_budget || (bits!=32 && bits!=64) || op.ins.address_width!=64 || op.ops[1].size!=bits) return;
+        const auto address=xref::static_address(image,ip,op.ins,op.ops[1]);
+        if (!address) return;
+        --data_budget;
+        const auto word=image.fixed_word(*address,bits);
+        if (!word) return;
+        text+="; store 0x"+hex_rva(*word)+" load@+"+hex_rva(ip)+" data@+"+hex_rva(*address);
+        // MOVSS and MOVSD are bit copies. Offer an interpretation,
+        // without assigning a floating-point type to the destination.
+        const auto m=op.ins.mnemonic;
+        if (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_VMOVSS ||
+            m==ZYDIS_MNEMONIC_MOVSD || m==ZYDIS_MNEMONIC_VMOVSD) {
+            const auto value=Image::float_text(*word,bits);
+            if (!value.empty()) text+=" (as f"+std::to_string(bits)+" "+value+")";
+        }
+    }
 public:
     void append(const Image &image,U32 entry,const FunctionCode &code,const Field &field,
                 std::string &text,std::span<const Path> paths,std::span<const Field> fields,bool via) {
@@ -2285,6 +2305,12 @@ public:
                 text+="; store 0x"+hex_rva(source.value)+" value@+"+hex_rva(source.site);
                 break;
             case WinFieldWrite::Memory: {
+                const auto &load=code.ops.at(source.site);
+                if (load.ins.operand_count_visible==2 && load.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                    load.ops[1].mem.base==ZYDIS_REGISTER_RIP) {
+                    fixed_value(image,source.site,load,field.bits,text);
+                    break;
+                }
                 if (!indexed) {
                     for (const auto &f:fields)
                         if (f.read==1 && !f.storage && !f.overlap && f.label.empty())

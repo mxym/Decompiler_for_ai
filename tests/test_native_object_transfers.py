@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from test_native_callsite import run as session
+from test_native_export_loop import exported as exported_image
 from test_native_query import program
 
 
@@ -360,6 +361,49 @@ def check_assignments(exe, root):
             assert got == [want], (hex(ip), want, row)
 
 
+def check_fixed_values(exe, root):
+    """Only give a fixed scalar when all bytes are present and stable."""
+    path = root/"rates.dll"
+    word = 0x3fc00000
+    load, store = "f3 0f 10 05", "f3 0f 11 41 04"
+    tag = " (as f32 1.5)"
+
+    def fixture(first=load, last=store, value=word, address=0x2080):
+        op = bytes.fromhex(first)
+        code = op+struct.pack("<i", address-0x1004-len(op))+bytes.fromhex(last+" c3")
+        data = exported_image(code)
+        struct.pack_into("<Q", data, 0x480, value)
+        return data
+
+    def check(data, value=None, width=32, suffix=""):
+        path.write_bytes(data)
+        row, = session(exe, path, ["fields 1000"])
+        want = f"arg1+0x4 write{width}"
+        if value is not None:
+            want += f"; store 0x{value:x} load@+1000 data@+2080"+suffix
+        assert [r["text"] for r in row["lines"]] == [want], (want, row)
+
+    check(fixture(), word, suffix=tag)
+    check(fixture("c5 fa 10 05", "c5 fa 11 41 04"), word, suffix=tag)
+    check(fixture("f2 0f 10 05", "f2 0f 11 41 04", 1 << 63), 1 << 63, 64, " (as f64 -0.0)")
+    check(fixture(value=0x7f800000), 0x7f800000)  # non-finite, keep exact bits
+    check(fixture("8b 05", "89 41 04", word), word)  # integer load, no float hint
+    check(fixture("48 8b 05", "48 89 41 04", 0x123456789abcdef0), 0x123456789abcdef0, 64)
+    check(fixture(first="65 "+load))
+    check(fixture(last="f3 0f 58 c0 "+store))
+    check(fixture(address=0x20fe))
+    mutable = fixture()
+    struct.pack_into("<I", mutable, 0x98+240+40+36, 0xc0000040)
+    check(mutable)
+    iat = fixture()
+    struct.pack_into("<II", iat, 0x98+112+12*8, 0x2080, 8)
+    check(iat)
+    relocated = fixture()
+    struct.pack_into("<II", relocated, 0x98+112+5*8, 0x20c0, 12)
+    struct.pack_into("<IIHH", relocated, 0x4c0, 0x2000, 12, 0xa080, 0)
+    check(relocated)
+
+
 def check_field_copies(exe, root):
     """Bind a scalar copy to the precise field read, including delegated copies."""
     path = root/"copied_values.dll"
@@ -687,6 +731,7 @@ if __name__ == "__main__":
         check_returned_objects(Path(sys.argv[1]).resolve(), Path(tmp))
         check_rsp_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_assignments(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_fixed_values(Path(sys.argv[1]).resolve(), Path(tmp))
         check_field_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_scalar_fields(Path(sys.argv[1]).resolve(), Path(tmp))
         check_field_comparisons(Path(sys.argv[1]).resolve(), Path(tmp))
