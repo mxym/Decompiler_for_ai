@@ -1537,8 +1537,18 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                 if ((!fixed && (width!=4 || !same_base)) || cmp.a.size>32 || high_byte(cmp.a.reg.value)) return {};
                 // A two-level lookup must prove the first subscript and
                 // a common base, before MOVZX overwrites the selector.
-                if (remap && (!shared_origin || selector_base!=base || !rva_table ||
-                              writer(w,selector_load,selector_base)!=writer(w,load,base))) return {};
+                if (remap) {
+                    if (selector_base!=base || !rva_table || base_write!=writer(w,load,base)) return {};
+                    if (!shared_origin) {
+                        // A local LEA can follow a comparison whose
+                        // high-bit proof is in an earlier block. Check
+                        // its actual address again at the first lookup.
+                        if (!local_address(base_write)) return {};
+                        const auto origin=base_at(base,selector_load);
+                        if (!origin || *origin<0 || *origin>=image.pe.image_size) return {};
+                        shared_origin=static_cast<std::uint32_t>(*origin);
+                    }
+                }
                 const auto check=value_before(w,compare,cmp.a.reg.value,low(cmp.a.size),first);
                 const auto subscript=value_before(w,selector_load,selector_reg,low(cmp.a.size),first);
                 separate=check!=subscript;

@@ -85,6 +85,20 @@ def run(exe, root):
         data, jump = compressed(lookup, width)
         view = check(data, jump, cases=cases)
         assert "ecx at +0x1000" in view and "default:+0x1040" in view, view
+    # A predecessor cleared the high bits. A local LEA supplies the
+    # same origin for the remap, RVA table and final addition.
+    prior = "89 c8 eb 02 cc cc 83 f8 05 77 35"
+    for lookup, width in (("41 0f b6 84 00", 1), ("42 0f b6 84 00", 1), ("41 0f b7 84 40", 2)):
+        check(*compressed(lookup, width, guard=prior, copy=""), cases=cases)
+    data, jump = compressed(guard=prior, copy="")
+    data[0x260:0x264] = bytes.fromhex("89 d0 eb a2")
+    check(data, jump, cases=cases)
+    data[0x260:0x265] = bytes.fromhex("48 89 d0 eb a1")
+    check(data, jump, valid=False)
+    check(*compressed(guard="85 d2 74 02 89 c8 83 f8 05 77 35", copy=""), cases=cases, partial=True)
+    check(*compressed(guard=prior.replace("f8", "fa"), copy=""), valid=False)
+    check(*compressed(guard=prior, copy="48 89 d0"), valid=False)
+    check(*compressed(guard=prior, copy="", extra="45 31 c0"), valid=False)
     # The sign extension is implicit in CBW/CWDE/CDQE. Only the
     # checked nonnegative interval may use the low source bits as
     # the complete index. CBW alone leaves the upper 48 bits of RAX.
