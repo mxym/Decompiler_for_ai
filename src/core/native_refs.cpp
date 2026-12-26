@@ -488,11 +488,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             const auto n=previous_start(dest+ins.length,dest);
             if (n && n<ins.length) return false;
         }
-        // A new successor normally changes the graph. Previously reached
-        // terminal instructions have no outgoing state, and this jump
-        // still contributes the same partial-coverage condition.
-        if (!table->partial_paths || !table->other_local.empty() || !facts.exits_only(table->targets))
-            facts.clear_walk();
+        facts.adding(*table);
         // Keep provisional tables in the bounded owner graph for sibling
         // proofs. Their labels have no unconditional jump in the index.
         // Leave this site eligible for independent register resolution.

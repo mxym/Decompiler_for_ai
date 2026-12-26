@@ -489,6 +489,20 @@ def sibling_tables(exe, root):
             assert [r["rva"] for r in answer["lines"] if r["text"] == "indirect-jump"] == expected, answer
         assert [r["rva"] for r in other["lines"]] == ([0x10ae] if bypass else []), other
 
+        # A sibling can invalidate a previous bound. Exercise discovery
+        # through both the full body and the compact control-flow listing.
+        for first in (b"function-asm entry 1\nexplain entry 64\n",
+                      b"explain entry 64\nfunction-asm entry 1\n"):
+            got = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                input=first+b"explain 109e[*] 5\nexplain 10ae[*] 5\n", timeout=20)
+            left, right, second, third = map(json.loads, got.splitlines())
+            for view in (left, right):
+                assert ("partial" in view["scope"]) == bypass, view
+            assert ("selector range unproven" in second["scope"]) == bypass, second
+            assert [v["rva"] for v in second["lines"]] == [0x1054, 0x1056]*2, second
+            assert [v["rva"] for v in third["lines"]] == [
+                0x1054, 0x1056, 0x1060 if bypass else 0x1054, 0x1056], third
+
 
 def cold_frame(flavor="ok"):
     data = fixture()

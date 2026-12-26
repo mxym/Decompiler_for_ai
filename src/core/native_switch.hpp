@@ -82,7 +82,10 @@ struct SwitchFacts {
     struct Workspace;
     std::unique_ptr<Workspace> work;
     std::uint32_t version=0;
-    SwitchFacts();
+    enum class Scope { Index, Function };
+    Scope scope;
+    explicit SwitchFacts(Scope scope=Scope::Index);
+    void adding(const SwitchTable &table);
     ~SwitchFacts();
     void clear_walk();
     bool exits_only(std::span<const std::uint32_t> targets) const;

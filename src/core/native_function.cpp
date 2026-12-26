@@ -100,13 +100,15 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
     std::vector<std::uint32_t> call_entries;
     bool indirect=false;
     std::size_t proof_work=0;
+    SwitchFacts facts(SwitchFacts::Scope::Function);
     auto resolve_switch = [&](Iterator jump) {
         auto prev=jump;
         const auto span=regions.locate(jump->first);
         auto table=switch_at(image,jump->first,span.first,span.second,[&](auto ip) {
             return prev==code.ops.begin() ? 0u : ip-(--prev)->first;
-        },SwitchView::Cases,&code.switches);
+        },SwitchView::Cases,&code.switches,span==regions.initial ? &facts : nullptr);
         if (!table) return false;
+        if (!table->roots_only) facts.adding(*table);
         code.has_targets=true;
         table->each_transfer([&](auto target,unsigned){pending.push_back(target);});
         // Keep provisional roots out of the switch graph. They are

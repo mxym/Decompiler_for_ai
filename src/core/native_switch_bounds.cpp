@@ -2415,8 +2415,16 @@ bool switch_call_writes(const Image &image,const std::map<std::uint32_t,SwitchTa
     return walk(image,start,end,&tables,query).has_value();
 }
 
-SwitchFacts::SwitchFacts()=default;
+SwitchFacts::SwitchFacts(Scope s) : scope(s) {}
 SwitchFacts::~SwitchFacts()=default;
+
+void SwitchFacts::adding(const SwitchTable &table) {
+    // A sibling normally changes the graph. Already visited terminal
+    // instructions add no outgoing state to a still-partial walk.
+    if (!table.partial_paths || !table.other_local.empty() || !exits_only(table.targets))
+        clear_walk();
+    ++version;
+}
 
 void SwitchFacts::clear_walk() {
     if (work) {
@@ -2492,7 +2500,9 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
         if (targets.empty()) {
             // Collisions evict only. Compare the entire request before
             // skipping work. A new set of slots always needs a fresh proof.
-            constexpr unsigned bits=14;
+            // A temporary function walk needs only its own deferred
+            // jumps. Reserve the larger table for image-wide indexing.
+            const unsigned bits=facts->scope==SwitchFacts::Scope::Function ? 6 : 14;
             const auto id=(jump*0x9e3779b9u) >> (32-bits);
             auto &misses=query.facts->misses;
             const SwitchFacts::Workspace::Miss key{facts->version,start,end,load,jump,index,base};

@@ -274,6 +274,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     };
     bool indirect=false, reached_entry=false;
     std::size_t proof_work=0;
+    SwitchFacts facts(SwitchFacts::Scope::Function);
     std::vector<std::uint32_t> deferred;
     auto resolve_switch = [&](std::uint32_t jump) {
         const auto span=regions.locate(jump);
@@ -282,8 +283,9 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             for (unsigned n=1;n<=std::min(ip-span.first,15u);++n)
                 if ((local ? visited.status(ip-r.start-n) : remote.status(ip-n))==1) return n;
             return 0u;
-        },SwitchView::Cases,&code.switches);
+        },SwitchView::Cases,&code.switches,local ? &facts : nullptr);
         if (!table) return false;
+        if (!table->roots_only) facts.adding(*table);
         table->each_transfer([&](auto target,unsigned) {
             code.labels.push_back(target);
             todo.push_back(target);

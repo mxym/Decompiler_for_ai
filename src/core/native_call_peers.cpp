@@ -7,7 +7,9 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <list>
 #include <mutex>
+#include <unordered_map>
 
 namespace dfa::native {
 namespace {
@@ -38,8 +40,9 @@ bool closed(const FlowListing &code) {
 
 // One owner often prepares calls to several different targets. Keep
 // the graph needed for proof, not the switch tables or rendered text.
-// A slot may also remember that the graph could not be closed. Both
-// decisions are independent of the target and of the query order.
+// Remember unclosed graphs too. Proving a large caller has an open
+// exit can cost more than the other callers in the entire search.
+// Neither decision depends on the target or the query order.
 struct PeerBody {
     std::vector<FlowInstruction> ops;
     std::vector<U32> labels,linked;
@@ -76,10 +79,23 @@ bool separate_cleanup(const Image &image,const Image::RuntimePiece &owner,U32 pc
 }
 
 struct PeerBodies {
-    static constexpr unsigned bits=7;
     using Body=std::shared_ptr<const PeerBody>;
-    struct Slot {U32 key=0; Body body;};
-    std::array<Slot,1u<<bits> entries{};
+    struct Slot {
+        U32 key;
+        Body body;
+        std::size_t bytes() const {
+            if (!body) return 0;
+            return sizeof(PeerBody)+sizeof(FlowInstruction)*body->ops.capacity()+
+                   sizeof(U32)*(body->labels.capacity()+body->linked.capacity());
+        }
+    };
+    // Interleaved targets revisit the same peer after many other owners.
+    // Use the full entry key so a colliding small caller cannot evict a
+    // costly control-flow walk. Bound both payload and negative entries.
+    static constexpr std::size_t capacity=4096,budget=16u<<20;
+    std::list<Slot> recent;
+    std::unordered_map<U32,decltype(recent)::iterator> entries;
+    std::size_t retained=0;
     std::mutex mutex;
 
     static Body decode(const Image &image,const Image::RuntimePiece &owner,ExceptionRootScan &exceptions) {
@@ -117,18 +133,29 @@ struct PeerBodies {
 
     Body get(const Image &image,const Image::RuntimePiece &owner,ExceptionRootScan &exceptions) {
         const auto key=owner.begin;
-        auto &slot=entries[((key^(key>>12))*2654435761u)>>(32-bits)];
         {
             std::lock_guard lock(mutex);
-            if (slot.key==key && key) return slot.body;
+            const auto hit=entries.find(key);
+            if (hit!=entries.end()) {
+                recent.splice(recent.begin(),recent,hit->second);
+                return hit->second->body;
+            }
         }
-        auto body=decode(image,owner,exceptions);
-        Slot fresh{key,body};
-        {
-            std::lock_guard lock(mutex);
-            std::swap(fresh,slot);
+        Slot fresh{key,decode(image,owner,exceptions)};
+        const auto cost=fresh.bytes();
+        if (cost>budget) return fresh.body;
+        std::lock_guard lock(mutex);
+        const auto [hit,added]=entries.try_emplace(key);
+        if (!added) return hit->second->body;
+        retained+=cost;
+        recent.push_front(std::move(fresh));
+        hit->second=recent.begin();
+        while (retained>budget || entries.size()>capacity) {
+            retained-=recent.back().bytes();
+            entries.erase(recent.back().key);
+            recent.pop_back();
         }
-        return body;
+        return recent.front().body;
     }
 };
 
