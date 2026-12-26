@@ -1477,6 +1477,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (state_loop && masked && computed && computed->maximum==UINT8_MAX) computed.reset();
     if (state_loop && !masked && (!computed || computed->maximum>255)) return {};
     bool same_selector=false,separate=false,narrow_copy=false;
+    int stack_reader=-1;
     std::uint32_t selector_copy=0;
     if (computed) {
         if (base_write>=0 && (detached || incoming || split_field || reload || normalized || split_guard))
@@ -1555,6 +1556,15 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                     const auto local=value_before(suffix,load-compare,mem.mem.index,UINT64_MAX,begin);
                     if (checked_index(suffix,0,local,count,begin)) first=cmp.ip;
                 }
+            } else if (relative32 && same_base && !remap && upper_guard(branch.m) &&
+                       cmp.a.size>=32 && index.definition>guard && w[index.definition].m==ZYDIS_MNEMONIC_MOV &&
+                       reg(w[index.definition].a,32) && frame_slot(w[index.definition].b,w[index.definition].address_width)) {
+                // An argument can be read twice through the same stack
+                // slot. Check the surviving copy on every path to the load.
+                stack_reader=ZydisRegisterGetId(cmp.a.reg.value);
+                computed=bounds({},false,stack_reader);
+                if (!computed || computed->partial || !computed->dense || computed->maximum+1!=count) return {};
+                separate=true;
             } else {
                 // The upper bits may have been cleared before a call, or
                 // by different writes on the initial path and a back edge.
@@ -1949,18 +1959,19 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         if (pointers && !local) return {};
         if (!verify_slots) break;
         if (view==SwitchView::Local) return {};
-        const auto closed=bounds(out.targets);
+        const auto closed=bounds(out.targets,false,stack_reader);
         // All incoming paths before the first dispatch already agreed on
         // the table. A back edge may reload the saved selector across a
         // possible alias. Retain only the initial paths in the local view.
         // Full closure and reverse jump edges never use the spill trial.
-        if (!closed && !computed->partial && separate && !paired && relative32 &&
+        if (!closed && !computed->partial && separate && !paired && stack_reader<0 && relative32 &&
             possible_spill_loop(image,start,end,w[jump].ip,out,known)) {
             out.partial_paths=true;
             break;
         }
         if (!closed || closed->base!=computed->base) return {};
         if (narrow_copy && !closed->dense) return {};
+        if (stack_reader>=0 && (closed->partial || !closed->dense)) return {};
         if ((incoming || split_field) && (!closed->dense || (closed->partial && !incoming))) return {};
         if (closed->partial && (split_guard || masked_loop || (remap && !shared_origin) || (!same_base && !fixed))) return {};
         if (proposed && *proposed && closed->maximum!=computed->maximum) return {};

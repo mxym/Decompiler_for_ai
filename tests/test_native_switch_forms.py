@@ -388,6 +388,32 @@ def run(exe, root):
         assert [r["rva"] for r in refs["lines"]] == ([left, right] if valid else []), refs
         assert not unused["lines"], unused
 
+    # Check a dword argument through one register and reload it through
+    # another. Equality depends on the entry-relative slot, not the
+    # spelling of the displacement or the order of independent stores.
+    def reread(between="", after="8b 44 24 28", first="44 8b 4c 24 28", guard="49 83 f9 01"):
+        code = bytearray.fromhex(" ".join((first, between, guard)))
+        code += bytes([0x77, 0x40 - len(code) - 2]) + bytes.fromhex(after + " 48 8d 0d")
+        code += struct.pack("<i", 0x1000 - len(code) - 4)
+        code += bytes.fromhex("48 63 04 81 48 01 c8 ff e0")
+        data = fixture(code)
+        struct.pack_into("<3i", data, 0x400, *(ip - 0x2000 for ip in targets[:3]))
+        return data, 0x1000 + len(code) - 2
+
+    check(*reread(guard="41 83 f9 01"), cases=targets[:2])
+    for store in ("", "89 44 24 24", "89 44 24 2c", "85 d2 74 04 89 44 24 24"):
+        check(*reread(store), cases=targets[:2])
+    for adjust, load in (("48 83 ec 20", "8b 44 24 48"), ("48 8d 6c 24 10", "8b 45 18"), ("53", "8b 44 24 30")):
+        check(*reread(adjust, load), cases=targets[:2])
+    for store in ("41 b1 00", "89 44 24 25", "88 44 24 2b", "89 01", "48 83 ec 20",
+                  "0f ab 54 24 08", "85 d2 74 02 89 01"):
+        check(*reread(store), valid=False)
+    for load in ("8b 44 24 2c", "48 8b 44 24 28", "41 b1 00 8b 44 24 28", "65 8b 44 24 28"):
+        check(*reread(after=load), valid=False)
+    check(*reread(first="85 d2 74 05 44 8b 4c 24 28"), valid=False)
+    check(*reread(guard="49 83 f8 01"), valid=False)
+    check(*reread("ff d3", first="44 8b 64 24 28", guard="49 83 fc 01"), valid=False)
+
     # Clang -O0 saves the selector before SUB destroys it. The checked
     # register need not be the register reloaded on the in-range edge.
     save, restore = "48 89 4c 24 08", "48 8b 4c 24 08"

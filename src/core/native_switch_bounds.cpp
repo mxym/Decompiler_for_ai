@@ -288,6 +288,13 @@ struct ExtendedState : State {
         std::uint32_t amount=0;
         bool operator==(const Difference &) const = default;
     } difference;
+    // A checked register still contains a dword read above entry RSP.
+    // This records equality with memory, never a value supplied by the caller.
+    struct StackRead {
+        std::int32_t at=0;
+        int reg=-1;
+        bool operator==(const StackRead &) const = default;
+    } input;
     static constexpr auto unknown=INT32_MIN;
     // Track one narrow value and its exact zero extension. Once both
     // copies reside in the frame, registers no longer witness identity.
@@ -363,6 +370,7 @@ struct ExtendedState : State {
 
     unsigned aliases(unsigned reg) const { return copies[reg] | (1u<<reg); }
     void forget(unsigned reg) {
+        if (input.reg==static_cast<int>(reg)) input={};
         if (difference.source==static_cast<int>(reg) || difference.destination==static_cast<int>(reg))
             difference={};
         if (extension.source==static_cast<int>(reg) || extension.destination==static_cast<int>(reg))
@@ -433,6 +441,7 @@ struct ExtendedState : State {
         if (condition.byte>=0 && condition!=other.condition) { condition={}; changed=true; }
         if (memory.width && memory!=other.memory) { memory={}; changed=true; }
         if (difference.amount && difference!=other.difference) { difference={}; changed=true; }
+        if (input.at && input!=other.input) { input={}; changed=true; }
         if ((outcomes|other.outcomes)!=outcomes) { outcomes|=other.outcomes; changed=true; }
         if ((selector&other.selector)!=selector) { selector&=other.selector; changed=true; }
         if (nonzero64&~other.nonzero64) { nonzero64&=other.nonzero64; changed=true; }
@@ -545,10 +554,13 @@ struct ExtendedState : State {
         const auto cat=ins.meta.category;
         const bool simple=ins.mnemonic==ZYDIS_MNEMONIC_MOV || cat==ZYDIS_CATEGORY_BINARY ||
             cat==ZYDIS_CATEGORY_LOGICAL || cat==ZYDIS_CATEGORY_SETCC || xmm_store_copy(ins,v);
-        if (at==unknown && simple && !i && !bit_string_index(ins,v) && !frame_slot(v[i],ins.address_width)) {
+        const bool direct=!i && simple && !bit_string_index(ins,v);
+        if (input.at && (at==unknown || !bits || bits%8 || !direct ||
+            (at<std::int64_t(input.at)+4 && input.at<std::int64_t(at)+bits/8))) input={};
+        if (at==unknown && direct && !frame_slot(v[i],ins.address_width)) {
             possible_alias(); return;
         }
-        if (at==unknown || !bits || bits%8 || i || !simple || bit_string_index(ins,v)) {
+        if (at==unknown || !bits || bits%8 || !direct) {
             slots={}; return;
         }
         const auto end=std::int64_t(at)+bits/8;
@@ -594,6 +606,7 @@ struct LocalSpills {
 // data, including through an argument pointer, fails that check.
 struct CallProofs {
     int trial=-1;
+    int reader=-1;
     bool pairs=false,trial_pairs=false,used_trial=false;
     LocalSpills *local=nullptr;
     struct Preserved { bool slots=false,base=false; };
@@ -642,6 +655,7 @@ void stack_effect(ExtendedState &s,const Image &image,std::uint32_t ip,const Zyd
     const auto m=ins.mnemonic;
     const auto unknown=ExtendedState::unknown;
     if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+        s.input={};
         const bool normal=ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_width==64 &&
             !(ins.raw.imm[0].is_relative && !ins.raw.imm[0].value.s);
         if (!normal || image.go_code(ip)) { s.sp=s.bp=unknown; s.slots={}; s.pair={}; return; }
@@ -704,6 +718,7 @@ void stack_effect(ExtendedState &s,const Image &image,std::uint32_t ip,const Zyd
     }
     s.bp=next_bp;
     s.sp=next_sp>0 ? unknown : next_sp;
+    if (s.sp==unknown) s.input={};
     for (auto &slot:s.slots) if (s.sp==unknown || slot.at<s.sp) slot={};
 }
 
@@ -1032,6 +1047,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
     unsigned minimum=0;
     Values values;
     int copy=-1;
+    std::int32_t read=0;
     if constexpr (extended) {
         const bool paired=calls.pairs && s.paired_read(ins,v);
         if (paired && s.pair.possible) calls.used_trial=true;
@@ -1046,6 +1062,15 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
             if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[0].size>=32 && v[1].size==v[0].size) {
                 copy=number(v[1]);
                 if (v[1].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                    if (calls.reader>=0 && v[1].size==32) {
+                        read=s.location(v[1],ins.address_width);
+                        if (read>=8 && read==s.input.at && s.input.reg==s.compare.reg) {
+                            copy=s.input.reg;
+                            value.constrain(s.regs[copy].low_maximum,64);
+                            minimum=s.lower[copy];
+                            values=s.values[copy];
+                        }
+                    }
                     // A guard may still compare a surviving copy of the
                     // spilled dword. Reconnect only unmodified aliases.
                     if (const auto *slot=s.reload(v[1],ins.address_width))
@@ -1084,6 +1109,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
             if (written) {
                 s.lower[reg]=minimum;
                 s.values[reg]=values;
+                if (reg==calls.reader && read>=8) s.input={read,reg};
                 if (copy>=0) s.copy(reg,copy);
                 if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && v[0].size==32 && ins.address_width==64 &&
                     v[1].mem.index==ZYDIS_REGISTER_NONE && v[1].mem.disp.value<0) {
@@ -1790,7 +1816,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes,local_pairs,missing]=query;
     auto *snapshot=!facts || !targets.empty() ? nullptr :
                    std::is_same_v<S,State> ? &facts->basic : &facts->extended;
-    const bool copied=checked>=0;
+    const bool copied=checked>=0 && goal==Goal::Probe;
     const bool closing=goal==Goal::Closure;
     const bool base_only=goal==Goal::Base || goal==Goal::CarriedBase;
     const bool probing=base_only || goal==Goal::Probe;
@@ -1901,6 +1927,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     if constexpr (std::is_same_v<S,ExtendedState>) { entry.sp=0; entry.exposed=false; }
     enqueue(start,entry);
     CallProofs calls;
+    if (goal==Goal::Bound) calls.reader=checked;
     calls.pairs=goal==Goal::Field || closing;
     calls.local=local_pairs;
     calls.trial_pairs=goal==Goal::Field && !targets.empty();
@@ -1971,6 +1998,8 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             // Merging may lose the base or weaken a bound, never recover it.
             const auto address=base_rva(s.regs);
             if constexpr (std::is_same_v<S,ExtendedState>) {
+                if (calls.reader>=0 && (s.compare.reg!=checked || s.compare.width<32 ||
+                    !(s.aliases(index)&(1u<<checked)))) return {};
                 if (copied) {
                     if (address==unknown_rva) continue;
                     if (s.compare.reg!=checked || s.compare.width!=32 || !(s.aliases(index)&(1u<<checked)))
@@ -2513,10 +2542,13 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
         return walk_once<ExtendedState>(image,start,end,known,{Goal::Field,load,jump,index,base,targets},retry);
     }
     if (checked>=0) {
-        if (!probe || checked>=16 || base>=16 || !targets.empty() || end-start>16*1024) return {};
+        if (checked>=16 || base>=16 || end-start>16*1024) return {};
+        bool retry=false;
+        if (!probe) return walk_once<ExtendedState>(image,start,end,known,
+            {Goal::Bound,load,jump,index,base,targets,true,checked},retry);
+        if (!targets.empty()) return {};
         // Use only direct predecessors here, independent of other proposed
         // tables. The caller must keep the result provisional.
-        bool retry=false;
         return walk_once<ExtendedState>(image,start,end,nullptr,
             {Goal::Probe,load,jump,index,base,{},true,checked},retry);
     }
