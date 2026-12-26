@@ -1176,6 +1176,30 @@ bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::u
     }
     if (parent_scan && !reaches_entry && ((!arm.pending.empty() && !forward) || arm.needs_stack_path || arm.needs_operand_paths))
         parent_scan->needs_operand_paths = true;
+    // Preserve the path-aware join above when it can close all operands.
+    // Otherwise recover the actual input at this read, not at the later
+    // vector consumer (which may have clobbered the base or index).
+    std::string linked_role;
+    unsigned alternatives=0;
+    if (parent_scan && parent_scan->joined && !reaches_entry && !capture && !arm.uncertain &&
+        !arm.needs_stack_path && !arm.needs_operand_paths && arm.pending==name &&
+        !arm.pending_base && !value.limited && value.error.empty() && value.lines.empty() &&
+        out.lines.size()<limit && parent(r)!=ZYDIS_REGISTER_RSP &&
+        (alternatives=parent_scan->joined->definitions(ip,name,limit-static_cast<unsigned>(out.lines.size()),
+                                                       value.lines,arm.assumptions))!=0) {
+        arm.pending={};
+        constexpr std::string_view tag="; reaching definitions at control-flow join";
+        if (out.scope.find(tag)==out.scope.npos) out.scope+=tag;
+        if (parent_scan->attachments)
+            parent_scan->attachments->push_back({static_cast<unsigned>(out.lines.size()),
+                static_cast<unsigned>(value.lines.size()),ip});
+        // A page may end partway through the set. Mark the number of
+        // alternatives even when only its first write is displayed.
+        if (alternatives>1 && label.ends_with(": ")) {
+            linked_role=std::string(label.substr(0,label.size()-2))+"("+std::to_string(alternatives)+"): ";
+            label=linked_role;
+        }
+    }
     record_assumptions(image,out,parent_scan,arm.assumptions);
     if (arm.partial_comparison) partial_input(out,parent_scan);
     if (value.lines.empty() && !forward && !arm.entry_stack)
@@ -1701,6 +1725,23 @@ class XmmTrace {
                     if (auto arg=stack->argument_slot(coordinate+first*4,bytes*8))
                         text+=StackHistory::argument_text(image,entry,arg,coordinate+first*4,false);
             } else if (!reaches_entry) scan.needs_stack_path=true;
+            // The local slice may start at a join, or inside a block visited
+            // while tracing a live XMM lane. Use only one contiguous demand.
+            if (scan.joined && !reaches_entry && bytes<=8 && std::popcount(lanes)==int(last-first) &&
+                out.lines.size()<limit) {
+                OriginAssumptions assumptions;
+                bool incomplete=false;
+                OriginScan::StackRead read{0,bytes*8,first*4,{},true};
+                const auto start=static_cast<unsigned>(out.lines.size());
+                if (scan.joined->stack(path[pos],read,limit-static_cast<unsigned>(out.lines.size()),
+                                       text,out.lines,assumptions,incomplete)) {
+                    if (scan.attachments && out.lines.size()>start)
+                        scan.attachments->push_back({start,static_cast<unsigned>(out.lines.size())-start,path[pos]});
+                    record_assumptions(image,out,&scan,assumptions);
+                    if (incomplete) unknown("earlier source unresolved");
+                    return;
+                }
+            }
             unknown("stack value unresolved");
         } else if (v.mem.segment!=ZYDIS_REGISTER_FS && v.mem.segment!=ZYDIS_REGISTER_GS) {
             for (auto reg:{v.mem.base,v.mem.index})
@@ -2204,7 +2245,7 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
     if (read.rsp_offset && imm) {
         text=stack_bits(literal->value,read.bits);
     } else {
-        if (read.rsp_offset && !byte && (read.bits==32 || read.bits==64) &&
+        if ((read.rsp_offset || read.vector_load) && !imm && !byte && (read.bits==32 || read.bits==64) &&
             xmm_id(v.reg.value)>=0 && xmm_store_copy(op.ins,op.op)) {
             reg=v.reg.value;
             vector_bits=read.bits;
@@ -2300,8 +2341,8 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
                     if (!nodes[i].children) break;
                 }
             }
-            writes[nodes[i].start+n]=StackHistory::advance(decoder,image,code[n].ip,state,true,read.rsp_offset.has_value(),
-                                                            here && !read.rsp_offset ? &slot : nullptr);
+            writes[nodes[i].start+n]=StackHistory::advance(decoder,image,code[n].ip,state,true,
+                read.rsp_offset.has_value() || read.vector_load,here && !read.rsp_offset ? &slot : nullptr);
             if (state.frame.sp==Frame::unknown || !state.frame.entry_coordinates) return {};
         }
         for (auto children=nodes[i].children;children;children&=children-1) {

@@ -543,6 +543,77 @@ def check_immediate_store_lanes(exe, path):
                 assert row["text"].endswith(tail), origin
 
 
+def check_joined_vector_operands(exe, path):
+    # Two diamonds prevent the short per-arm replay from reducing this to
+    # one linear history. The read, the saved pointer and the eventual use
+    # are distinct coordinates, including when a later write kills the GPR.
+    joins = " 4585c9 7401 90 4585c0 7401 90 "
+    frame = "4883ec38 "
+    finish = " 4883c438"
+    spill = "f30f114c2420 "
+    load = " f30f10442420"
+    cases = {
+        "pointer": "4889cb" + joins + "f30f104310 4831db",
+        "index": "4889cb 4c89c2" + joins + "f30f10449310 4831db 4831d2",
+        "integer": "4189d3" + joins + "f3410f2ac3 4531db",
+        "alternatives": "85d2 7405 4889cb eb03 4c89c3" + joins + "f30f1003",
+        "missing": "85d2 7403 4889cb" + joins + "f30f1003",
+        "partial": "4889cb" + joins + "85d2 7402 b301" + joins + "f30f1003",
+        "call": "4989cb" + joins + "ffd0 f3410f1003",
+        "split": "4889cb" + joins + "85d2 7406 f30f1003 eb04 f30f1001",
+        "reload": frame + spill + joins + load + " 8902" + finish,
+        "alias": frame + spill + joins + "8902" + load + finish,
+        "overlap": frame + spill + joins + "85d2 7404 88542421" + load + finish,
+        "mixed": frame + "85d2 740a c7442420 00123456 eb06 " + spill + joins + load + finish,
+        "arg": joins + "f30f10442428",
+        "loop": frame + spill + joins + "85d2 7406 f30f11542420 85c9 75f2" + load + finish,
+        "frame": frame + "488d6c2420 " + spill + joins + "f30f104500" + finish,
+    }
+    bodies = [bytes.fromhex(code+" c3") for code in cases.values()]
+    data, starts = program(bodies)
+    path.write_bytes(data)
+    entry = dict(zip(cases, starts))
+    commands = {name: f"origin {ip+len(body)-1:x},xmm0.f32"
+                for name, ip, body in zip(cases, starts, bodies)}
+    for compact in (False, True):
+        answers = session(exe, path, *commands.values(), compact=compact)
+        assert all(not item["limited"] for item in answers)
+        for index, item in enumerate(answers):
+            if "scope_ref" in item:
+                item["scope"] = answers[index-1]["scope"]
+        result = dict(zip(cases, answers))
+        for name, reg, arg in (("pointer", "rbx", "rcx"), ("integer", "r11d", "edx")):
+            value = result[name]
+            assert "unresolved" not in value["scope"] and len(value["lines"]) == 2, value
+            assert value["lines"][1]["rva"] == entry[name] and f"mov {reg}, {arg}" in text(value)[1], value
+        value = result["index"]
+        assert "base: mov rbx, rcx" in text(value)[1] and "index: mov rdx, r8" in text(value)[2], value
+        value = result["alternatives"]
+        assert [z["rva"]-entry["alternatives"] for z in value["lines"][1:]] == [4, 9], value
+        assert all(z.startswith("base(2): ") for z in text(value)[1:]), value
+        first, last = session(exe, path, commands["alternatives"]+" 2",
+                              commands["alternatives"]+" 1 2", compact=compact)
+        assert first["limited"] and not last["limited"], (first, last)
+        assert first["lines"]+last["lines"] == value["lines"], (first, last)
+        for name in ("missing", "partial", "call"):
+            value = result[name]
+            assert "Win64 arg1" not in str(value) and "unresolved" in value["scope"], value
+        split = text(result["split"])
+        assert len(split) == 4 and "ptr [rbx]" in split[0] and "mov rbx, rcx" in split[1], split
+        assert "ptr [rcx]" in split[2] and "base: entry rcx" in split[3], split
+        for name in ("reload", "frame"):
+            value = result[name]
+            assert "stack from" in text(value)[0] and "entry xmm1.f32" in text(value)[1], value
+        for name in ("alias", "overlap"):
+            value = result[name]
+            assert "stack value unresolved" in value["scope"] and "stack from" not in str(value), value
+        for name in ("mixed", "loop"):
+            value = result[name]
+            assert "possible stores" in text(value)[0], value
+            assert str(value).count("stack store:") == 2, value
+        assert "Win64 arg5 slot" in text(result["arg"])[0], result["arg"]
+
+
 def check_lane_selection(exe, path):
     # A whole-vector request needs both loads. The low scalar or pair
     # can depend on just one input, including one of the upper lanes.
@@ -608,5 +679,6 @@ if __name__ == "__main__":
         check_vector_across_leaf(exe, Path(tmp)/"vector-through-leaf.dll")
         check_immediate_store_lanes(exe, Path(tmp)/"immediate-lanes.dll")
         check_vector_spill_gpr_slices(exe, Path(tmp)/"vector-spill.dll")
+        check_joined_vector_operands(exe, Path(tmp)/"joined-vector.dll")
         check_lane_selection(exe, Path(tmp)/"lanes.dll")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")

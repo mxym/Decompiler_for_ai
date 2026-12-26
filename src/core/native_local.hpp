@@ -72,8 +72,26 @@ struct OriginScan {
         // Explicit memory queries read at the point just before an
         // instruction. Ordinary reads still use its decoded memory operand.
         std::optional<std::int32_t> rsp_offset{};
+        bool vector_load=false;
     };
     std::optional<StackRead> stack_read;
+    // Optional continuation for an explicit query in its own flow graph.
+    // A nested callee or a speculative predecessor path must never inherit it.
+    struct JoinedInputs {
+        // Returns the number of possible immediate writes. Subsequent
+        // rows are supporting evidence only. Zero leaves rows unchanged.
+        virtual unsigned definitions(std::uint32_t use,std::string_view reg,unsigned room,
+                                     std::vector<NativeLine> &rows,OriginAssumptions &assumptions)=0;
+        virtual bool stack(std::uint32_t use,const StackRead &read,unsigned room,std::string &note,
+                           std::vector<NativeLine> &rows,OriginAssumptions &assumptions,bool &unknown)=0;
+    protected:
+        ~JoinedInputs()=default;
+    };
+    JoinedInputs *joined=nullptr;
+    // The predecessor walk sorts independent observations by address.
+    // Carry the display order of a producer group with its consumer.
+    struct Attachment {unsigned first,count; std::uint32_t use;};
+    std::vector<Attachment> *attachments=nullptr;
     bool report_vector_stack_slice=false;
     struct StackInput {
         std::int64_t offset;
