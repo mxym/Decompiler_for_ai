@@ -457,6 +457,14 @@ def check_fragmented_search(src, session, run):
     for pos, encoding in positions:
         word = label.encode(encoding)
         data[pos:pos+len(word)] = word
+    # After a hole, translate a worker bound back through multiple file
+    # records. The first word starts just before a 64 KiB filter boundary.
+    detail = "月度合计"
+    detail_marks = [(11*mib+page+(64 << 10)-len(header)-2, "utf-8"),
+                    (15*mib+page+(128 << 10)-len(header)+1, "utf-16le")]
+    for pos, encoding in detail_marks:
+        word = detail.encode(encoding)
+        data[pos:pos+len(word)] = word
     pages = list(reversed([i for i in range(0, size, page) if i != hole]))
     payload = dump([(BASE, "journal.exe")], [(BASE, header), (BASE+0x2000+size, b"-outside")] + [
         (BASE+0x2000+i, data[i:i+page]) for i in pages])
@@ -492,6 +500,9 @@ def check_fragmented_search(src, session, run):
     assert not any(row["hits"] for row in both[:len(repeated)])
     actual = [(h["offset"], h["encoding"]) for row in both[len(repeated):] for h in row["hits"]]
     assert actual == [(offsets[pos-pos%page]+pos%page, enc.replace("-", "")) for pos, enc in positions]*2, actual
+    check = session(*repeated, "search-in .rdata "+detail, "search-next", "search-next")[len(repeated):]
+    assert [(h["offset"], h["encoding"]) for row in check for h in row["hits"]] == [
+        (offsets[pos-pos%page]+pos%page, enc.replace("-", "")) for pos, enc in detail_marks], check
     batch = run("--search="+tag, "--search=skip-gap", "--search-in=.rdata", "--json", "--gpu=off")
     assert [(h["offset"], h["encoding"]) for h in map(json.loads, batch.stdout.splitlines())] == want
     words = [tag, "skip-gap", "pick-list-17", "pick-list", "missing", "overdue", "pending", "cancelled"]

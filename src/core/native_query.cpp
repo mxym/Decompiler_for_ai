@@ -153,11 +153,7 @@ bool CapturedWindow::read(const SearchSelection &view,std::span<const std::uint8
         bytes=buffer;
         starts=std::min(bytes.size(),step);
     }
-    skip+=starts;
-    while (index<view.ranges.size() && skip>=view.ranges[index].second) {
-        skip-=view.ranges[index].second;
-        ++index;
-    }
+    advance(view,starts);
     return true;
 }
 
@@ -265,12 +261,19 @@ struct CapturedSearch {
 
     // Selection chunks can straddle module filter boundaries. A single
     // surviving start anywhere in a chunk is enough to retain the chunk.
-    std::uint64_t eligible(std::size_t begin,std::size_t end) const {
-        if (!literal.active() || !index.literals.bytes()) return UINT64_MAX;
+    std::uint64_t eligible(std::size_t begin,std::size_t end,std::span<CapturedPlan::Starts> bounds) const {
         const auto start=origin+begin*plan.step,finish=origin+std::min(end*plan.step,plan.total);
         std::uint64_t mask=0;
         index.literals.select(literal,start,finish,[&](auto lo,auto hi) {
             const auto first=(lo-start)/plan.step,last=(hi-1-start)/plan.step;
+            // The module's mask grid need not line up with this section.
+            // Keep only the outer bounds in a worker chunk. Any interior
+            // gap is harmless and the exact comparison still has its halo.
+            if (!bounds.empty()) for (auto i=first;i<=last;++i) {
+                const auto base=start+i*plan.step;
+                if (!(mask&(UINT64_C(1)<<i))) bounds[i].lo=std::max(lo,base)-base;
+                bounds[i].hi=std::min(hi-base,plan.step);
+            }
             mask|=(UINT64_MAX<<first)&(UINT64_MAX>>(63-last));
         });
         return mask;
@@ -286,6 +289,9 @@ struct CapturedSearch {
             return visit_pair(bytes,0,0,starts,{&narrow,&wide},empty,fold,
                               [](unsigned,std::size_t){return true;});
         };
+        const bool filtered=literal.active() && index.literals.bytes();
+        std::array<CapturedPlan::Starts,CapturedPlan::batch> starts;
+        const auto bounds=std::span(starts).first(filtered && !device ? plan.batch : 0u);
         for (auto begin=chunk;begin<plan.chunks.size();) {
             if (prior) {
                 const auto through=prior->through(origin+begin*plan.step);
@@ -294,9 +300,9 @@ struct CapturedSearch {
             }
             const auto count=device ? ((begin ? 4u : 1u)<<20)/plan.step : plan.batch;
             const auto end=device && begin<device->end ? device->end : std::min(begin+count,plan.chunks.size());
-            const auto allow=eligible(begin,end);
+            const auto allow=filtered ? eligible(begin,end,bounds) : UINT64_MAX;
             const auto mask=device ? device->candidates(index.layout,data,origin,plan.total,begin,end,ahead,allow) :
-                plan.candidates(index.pool,view,data,ahead,begin,true,matches,allow);
+                plan.candidates(index.pool,view,data,ahead,begin,true,matches,allow,bounds);
             const auto stop=mask ? begin+std::countr_zero(mask) : end;
             // A large CPU sweep can prepare the next query while the
             // foreground advances. Leave early answers and device-only

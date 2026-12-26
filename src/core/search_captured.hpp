@@ -51,12 +51,13 @@ struct CapturedPlan {
         }
     }
 
+    struct Starts { std::size_t lo,hi; };
     // A worker can report an overlapping hit. The ordered scanner will
     // decide whether to keep it after committing the preceding starts.
     template<class Test>
     std::uint64_t candidates(std::optional<ParallelSearch> &pool,const SearchSelection &view,std::span<const std::uint8_t> data,
                              std::size_t ahead,std::size_t begin,bool first_only,Test test,
-                             std::uint64_t eligible=UINT64_MAX) const {
+                             std::uint64_t eligible=UINT64_MAX,std::span<const Starts> bounds={}) const {
         if (!eligible) return 0;
         if (!pool) pool.emplace();
         std::atomic_uint64_t found=0;
@@ -68,17 +69,19 @@ struct CapturedPlan {
             // offsets and lengths in the selection survive between jobs.
             static thread_local CapturedWindow scratch;
             const auto &chunk=chunks[begin+i];
+            const auto [lo,hi]=bounds.empty() ? Starts{0,chunk.size} : bounds[i];
             // An isolated page need not start a fresh matcher. A negative
             // probe of the whole byte stream rules out every contained run.
             // Recheck positives below, since they can cross virtual holes.
             if (consecutive) {
-                const auto pos=(begin+i)*step;
-                const auto n=chunk.size+std::min(ahead,total-pos-chunk.size);
-                if (!test(data.subspan(view.ranges.front().first+pos,n),chunk.size)) return;
+                const auto pos=(begin+i)*step+lo;
+                const auto n=hi-lo+std::min(ahead,total-pos-(hi-lo));
+                if (!test(data.subspan(view.ranges.front().first+pos,n),hi-lo)) return;
             }
             chunk.seek(scratch,view);
+            if (lo) scratch.advance(view,lo);
             try {
-                for (auto left=chunk.size;left;) {
+                for (auto left=hi-lo;left;) {
                     if (!scratch.read(view,data,ahead,left) || test(scratch.bytes,scratch.starts)) break;
                     left-=scratch.starts;
                     if (!left) return;

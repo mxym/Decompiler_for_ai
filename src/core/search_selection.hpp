@@ -26,6 +26,13 @@ struct CapturedWindow {
     std::size_t index=0,skip=0,base=0,starts=0;
     std::span<const std::uint8_t> bytes;
     std::vector<std::uint8_t> buffer;
+    void advance(const SearchSelection &view,std::size_t count) {
+        skip+=count;
+        while (index<view.ranges.size() && skip>=view.ranges[index].second) {
+            skip-=view.ranges[index].second;
+            ++index;
+        }
+    }
     bool read(const SearchSelection &view,std::span<const std::uint8_t> data,std::size_t ahead,
               std::size_t step=1u<<20);
 };
