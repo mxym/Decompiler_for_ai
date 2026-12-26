@@ -335,6 +335,24 @@ def run(exe, root):
     # No established R20 base. The same instruction may now alias the slot.
     page, = query(saved + " 62e97f297f2424 c3", "origin 1018,mem64[rsp+32]")
     assert "unresolved" in str(page) and "u64(" not in str(page), page
+
+    # The same rule applies to ordinary x87, shift, SSE, VEX and EVEX
+    # stores. Each second encoding moves the write one byte into the slot.
+    ordinary = "49baffefcdab78563412 4c89542420 "
+    for beside, overlap in (("db7c2416", "db7c2417"), ("d264241f", "d2642420"),
+                            ("c4e379177c241c01", "c4e379177c241d01"),
+                            ("c4e3f9165c241801", "c4e3f9165c241901"),
+                            ("660f17542428", "660f17542427"),
+                            ("62e17f297f0c24", "62e17f297f8c2401000000"),
+                            ("c4e2758e1424", "c4e2758e542401")):
+        for op in (beside, overlap):
+            code = ordinary + op
+            at = 0x1000 + len(bytes.fromhex(code))
+            page, = query(code + " c3", f"origin {at:x},mem64[rsp+32]")
+            assert ("u64(0x12345678abcdefff)" in str(page)) == (op == beside), (op, page)
+    # An indexed BTC can reach a different word than its base suggests.
+    page, = query(ordinary + "480fbb1424 c3", "origin 1014,mem64[rsp+32]")
+    assert "unresolved" in str(page) and "u64(" not in str(page), page
     # An NDD result goes to R19. R20 is an input.
     src, dst = query("d55889d4 62fce41083c410 c3", "origin 100b,r20", "origin 100b,r19")
     assert src["lines"][0]["rva"] == 0x1000 and dst["lines"][0]["rva"] == 0x1004
