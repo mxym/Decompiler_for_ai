@@ -4008,15 +4008,24 @@ struct Probe {
             extended->floating&(1u<<(extended->count-1)) : 0u;
         occupied|=trailing;
         const auto count=stack_bytes ? 4u : static_cast<unsigned>(std::bit_width(occupied));
-        if (!occupied) return {};
+        // Reading an incoming stack argument fixes the ordinal of
+        // every preceding position. A wrapper may pass all four GPRs
+        // on to opaque calls. An optimized callee may also leave holes
+        // between its own reads. Keep these as physical trials only:
+        // every gap needs a fresh local setter and a matching peer.
+        const bool stack_group=stack_bytes && !layout && !extended && !partial && !written_slots &&
+            !stack_overwrite && !require_home && !scratch_homes && !indirect_return_storage;
+        const bool forwarded_bank=!occupied && stack_group && integer.unresolved==15;
+        if (!occupied && !forwarded_bank) return {};
         const auto missing=((1u<<count)-1)&~occupied;
+        const bool caller_gap=stack_group && std::popcount(occupied)>=2 && (missing&~integer.unresolved);
         // A contiguous stack suffix can disambiguate a named receiver
         // shift, including when a register is only forwarded or unused.
         // Every hole still requires a fresh definition in the right bank.
         const bool named_gap=missing && extended && stack_bytes && !partial && std::popcount(occupied)>=2;
-        if (missing && !named_gap && (layout || extended || (missing&~integer.unresolved))) return {};
+        if (missing && !named_gap && !caller_gap && (layout || extended || (missing&~integer.unresolved))) return {};
         WinCallTrial candidate;
-        candidate.peers=(partial && stack_bytes) || open_float;
+        candidate.peers=(partial && stack_bytes) || open_float || caller_gap || forwarded_bank;
         candidate.vectors=static_cast<std::uint8_t>(scalar_vectors|trailing);
         if (!extended) candidate.typed_setup=static_cast<std::uint8_t>(scalar_vectors&~typed_vectors);
         if (!stack_bytes.layout(candidate.stack)) return {};
@@ -4044,7 +4053,7 @@ struct Probe {
                     width=64;
                 else {
                     if ((!stack_bytes && !(open_float && std::has_single_bit(missing))) ||
-                        !(frontier&reg) || leaf_only) return {};
+                        (!(frontier&reg) && !caller_gap) || leaf_only) return {};
                     candidate.peers=true;
                     width=64;
                 }

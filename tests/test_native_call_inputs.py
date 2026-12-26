@@ -642,6 +642,32 @@ def check_scalar_trials(exe, path):
             rows = views(callee.replace("c3 cc", stop + " cc"), [double, copy], focus=focus)
             assert not any("sub_1000(" in row for row in rows), rows
 
+    # A fifth input fixes the first four physical positions even if
+    # optimization removes an interior load. A wrapper can also pass
+    # the entire bank on unchanged, with no register reads of its own.
+    # The current call and another body must supply every gap.
+    unread = "8b442428 0301 4401c0 4401c8 c3"
+    wrapper = "4883ec38 8b442460 89442420 ff1500010000 4883c438 c3"
+    two_gaps = "8b442428 0301 4401c8 c3"
+    mixed = "8b442428 0301 4401c8 f30f2cca 01c8 c3"
+    for body, setup in ((unread, regs), (wrapper, regs), (two_gaps, regs),
+                        (mixed, regs.replace("41b803000000", "f30f1017"))):
+        complete = fifth + setup
+        for focus in (True, False):
+            pair = views(body, [complete, complete], focus=focus)
+            assert all("sub_1000(" in row for row in pair), pair
+            if body == mixed:
+                assert all("xmm2.f32" in row for row in pair), pair
+        assert "sub_1000(" not in views(body, [complete])[0]
+        for other in (setup, sixth + complete, complete.replace("ba04000000", ""),
+                      complete.replace("ba04000000", "66ba0400"),
+                      complete.replace("ba04000000", "f30f1007")):
+            pair = views(body, [complete, other], focus=True)
+            assert not any("sub_1000(" in row for row in pair), (body, other, pair)
+        skipped = complete.replace("ba04000000", "85c97405 ba04000000")
+        rows = views(body, [complete, complete, skipped], focus=True)
+        assert "sub_1000(" in rows[0] and "sub_1000(" not in rows[-1], rows
+
     # An aligned scratch pointer can occupy the same offset as a
     # register home. The actual input is read independently by the
     # target. No read, a partial store or an overlapping address fails.
