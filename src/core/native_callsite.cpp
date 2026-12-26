@@ -4392,7 +4392,8 @@ static bool stored_load_current(const ZydisDecodedOperand &src,auto load,auto st
         for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
             const auto &v=op.ops[i];
             if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-            if (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || !frame_slot(v,op.ins.address_width) ||
+            if ((op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(op.ins,op.ops)) ||
+                !frame_slot(v,op.ins.address_width) ||
                 v.mem.base!=src.mem.base || overlaps(v)) return false;
         }
     }

@@ -2871,6 +2871,9 @@ def check_submitted_inputs(exe, root):
     # before the store, including writes to just its first or last byte.
     for code, source in (("488b442430", "[rsp+48]@+0x1019"), ("488b45e0", "[rbp-32]@+0x1018"),
                          ("488b442430 48894c2428", "[rsp+48]@+0x101e"),
+                         ("488b442430 f20f11442428", "[rsp+48]@+0x101f"),
+                         ("488b442430 f30f11442438", "[rsp+48]@+0x101f"),
+                         ("488b442430 0f29442440", "[rsp+48]@+0x101e"),
                          ("488b442430 884c2438", "[rsp+48]@+0x101d")):
         row, _ = select(code+save, read)
         assert row.endswith("[prior mem64[rsp+32]="+source+"]"), row
@@ -2880,6 +2883,7 @@ def check_submitted_inputs(exe, root):
         assert f"mem{bits}[rsp+32]=[rsp+48]@+" in row, row
     for code in ("8b442430", "488b442420", "65488b442430", "488b440c30", "488b45e0 488be9",
                  "488b442430 48894c242c", "488b442430 884c2430", "488b442430 884c2437",
+                 "488b442430 f30f1144242d", "488b442430 0f11442428", "488b442430 f30f114528",
                  "488b442430 894b20", "488b442430 66894dd0", "488b442430 aa", "488b442430 ffd3"):
         row, _ = select(code+save, read)
         assert "mem64[rsp+32]=rax@+" in row, row
