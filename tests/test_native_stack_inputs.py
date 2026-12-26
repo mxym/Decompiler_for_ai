@@ -8,6 +8,7 @@ from test_native_callsite import run, text
 from native_leaf_slots import check as check_leaf_slots
 from native_leaf_swaps import check as check_leaf_swaps
 from test_native_elf import image as elf_image
+from test_native_export_loop import exported as exported_image
 from test_native_object_transfers import Orders
 from test_native_query import image, program
 
@@ -82,6 +83,75 @@ def check_entry_pointers(exe, root):
         assert b["lines"][0]["rva"] == asm["lines"][0]["rva"] == child+13
     typed, = run(exe, path, [f"fields {child:x}"], f"{child:x} u32 leaf(u32 k, u32 x, u32 y, u32 z, u64 n)\n")
     assert not typed["lines"], typed
+
+
+def check_exported_inputs(exe, root):
+    """Close a leaf's early exit before using untyped stack and home slots."""
+    path = root/"leaf_inputs.dll"
+    fifth = "48 8b 44 24 28 "
+    p = "*[entry_rsp+0x28]"
+    expected = p + "+0x4 read32"
+
+    def write(body, tail="", writable=False):
+        # A second export limits the first body, before a private helper.
+        data = exported_image(bytes.fromhex(body), other=0x1040, writable=writable)
+        data[0x240] = 0xc3
+        helper = bytes.fromhex(tail)
+        data[0x280:0x280+len(helper)] = helper
+        path.write_bytes(data)
+
+    for jump in ("75 74", "74 05 e9 6f 00 00 00", "0f 85 70 00 00 00"):
+        early = fifth + "8b 48 04 85 d2 " + jump + " 89 c8 c3"
+        write(early, "85 c9 74 02 ff c1 89 c8 c3")
+        query, asm, again = run(exe, path, ["fields 1000", "function-asm 1000", "fields 1000"])
+        assert query == again and text(query) == expected, (jump, query, again)
+        assert query["lines"][0]["rva"] == 0x1005 and "0x1080" in text(asm)
+    # No stores, calls, stack changes, indirect transfers or edges back
+    # into the caller are admitted by the separate exit check.
+    for tail in ("48 89 11 c3", "e8 bb ff ff ff c3", "48 83 ec 08 48 83 c4 08 c3",
+                 "ff e1", "e9 83 ff ff ff", "89 cb c3", "c2 08 00", "eb fe", "cc"):
+        write(early, tail)
+        row, = run(exe, path, ["fields 1000"])
+        assert not row["lines"], (tail, row)
+    write(early, "8d 41 01 c3", writable=True)
+    assert not run(exe, path, ["fields 1000"])[0]["lines"]
+
+    # Reverse their order. A previous helper must close before this export.
+    body = bytes.fromhex(fifth+"8b 48 04 85 d2 0f 85 b0 ff ff ff 89 c8 c3")
+    for helper, want in (("8d 41 01 c3", expected), ("e9 40 00 00 00", "")):
+        data = exported_image(bytes.fromhex(helper), other=0x1040)
+        data[0x240:0x240+len(body)] = body
+        path.write_bytes(data)
+        row, = run(exe, path, ["fields 1040"])
+        assert text(row) == want, (helper, row)
+
+    save, load = "48 89 4c 24 08 ", "48 8b 44 24 08 "
+    store, read = "89 51 10 ", "8b 40 04 c3"
+    put = "arg1+0x10 write32; store arg2"
+    intact = " (if saved args intact)"
+    cases = (
+        (store+fifth+read, [put, expected+intact]),
+        (save+store+load+read, [put, "arg1+0x4 read32"+intact]),
+        (save+"85 d2 74 03 "+store+load+read, [put, "arg1+0x4 read32"+intact]),
+        (save+load+"89 50 04 ff ca 75 f4 c3", ["arg1+0x4 write32"+intact]),
+        (fifth+"89 50 04 ff ca 75 f4 c3", [p+"+0x4 write32"+intact]),
+        (store+load+read, [put]),  # no preceding save
+        (save+"85 d2 74 05 48 89 54 24 08 "+load+read, []),  # different inputs
+        (store+"c6 44 24 2f 00 "+fifth+read, [put]),
+        (save+store+"c6 44 24 0f 00 "+load+read, [put]),
+        (save+store+"48 8d 4c 24 08 "+load+read, [put]),
+        (save+store+"48 83 ec 08 48 83 c4 08 "+load+read, ["arg1+0x10 write32"]),
+    )
+    for body, want in cases:
+        write(body)
+        row, = run(exe, path, ["fields 1000"])
+        assert [v["text"] for v in row["lines"]] == want, (body, want, row)
+    write(save+store+load+read)
+    for mode in ("--session", "--session-compact"):
+        before, head, next_page, after = run(
+            exe, path, ["explain 1000", "fields 1000 1", "next", "explain 1000"], mode=mode)
+        assert before == after and intact not in text(before)
+        assert [text(head), text(next_page)] == cases[1][1], (head, next_page)
 
 
 def check_pointer_fields(exe, root):
@@ -258,6 +328,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_entry_pointers(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_exported_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_pointer_fields(Path(sys.argv[1]).resolve(), Path(tmp))
         check_leaf_slots(Path(sys.argv[1]).resolve(), Path(tmp))
         check_leaf_swaps(Path(sys.argv[1]).resolve(), Path(tmp))

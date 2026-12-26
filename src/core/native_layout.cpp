@@ -827,8 +827,9 @@ bool scalar_read(const Image &image,U32 ip,const FunctionOp &load,Iter at,Iter e
 
 // In the absence of unwind metadata, check the instructions actually
 // reachable from the export. A case graph must already have been closed.
-bool closed_leaf(const Image &image,const FunctionCode &code) {
+bool closed_leaf(const Image &image,const FunctionCode &code,bool allow_tail=false) {
     bool returns=false;
+    unsigned tails=0;
     for (const auto &[ip,op]:code.ops) {
         const auto &ins=op.ins;
         const auto cat=ins.meta.category;
@@ -840,7 +841,15 @@ bool closed_leaf(const Image &image,const FunctionCode &code) {
         }
         if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
             if (op.direct) {
-                if (!code.ops.contains(*op.direct)) return false;
+                if (!code.ops.contains(*op.direct)) {
+                    // A conditional return may jump to a separate leaf.
+                    // Its verified graph starts at the target. For an
+                    // earlier target inferred_length stops at our export.
+                    const auto &[last,tail]=*code.ops.rbegin();
+                    if (!allow_tail || ++tails>4 || !ins.raw.imm[0].is_relative ||
+                        (*op.direct>=code.ops.begin()->first && *op.direct<std::uint64_t(last)+tail.ins.length) ||
+                        !win64_leaf_exit(image,*op.direct)) return false;
+                }
             } else if (!code.switch_edges_closed || !code.switches.contains(ip)) return false;
         } else if (!falls(image,op)) return false;
         ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
@@ -1658,7 +1667,7 @@ class WinInputSlots {
     std::vector<Site> sites;
     I64 sp=0,bp=absent;
     unsigned allocation=0;
-    bool tried=false,used=false,with_unwind=false,possible=false;
+    bool tried=false,used=false,with_unwind=false,can_retry=false,possible=false;
     unsigned aliased=0,candidates=0,copies=0;
     bool copied=false,copy_load=false;
     const bool assume_homes,entry_slots,allow_copy;
@@ -1990,11 +1999,8 @@ class WinInputSlots {
     // entry. Require a declared or observed input and a closed set of
     // direct edges, ordinary returns and an unchanged stack coordinate.
     bool exported_leaf(const Image &image,U32 entry,const FunctionCode &code) const {
-        if ((origins.empty() && !(entry_slots && largest_sp>=40)) ||
-            !code.inferred || code.bound || code.ops.size()>64 ||
-            !code.jumps.empty() || !code.switches.empty() ||
-            !std::ranges::binary_search(image.executable_exports(),entry)) return false;
-        return closed_leaf(image,code);
+        if ((origins.empty() && !(entry_slots && largest_sp>=8)) || !leaf_candidate(image,entry,code)) return false;
+        return closed_leaf(image,code,entry_slots);
     }
     bool analyze(const Image &image,U32 entry,FunctionCode &code,const LoopInputs *first) {
         if (code.ops.size()>8192 || !code.partial.empty() ||
@@ -2031,7 +2037,10 @@ class WinInputSlots {
             with_unwind=owner->win64_unwind;
             if (entry_slots && !with_unwind) initial.incoming=0;
         }
-        if ((assume_homes || copied) && !with_unwind) return false;
+        // The stack-neutral export check above also proves a fixed
+        // coordinate for a replay. Never infer unsaved home contents.
+        can_retry=with_unwind || (entry_slots && code.inferred);
+        if ((copied && !with_unwind) || (assume_homes && !can_retry)) return false;
         if (!with_unwind || assume_homes) first=nullptr;
         // A stack read can also be a saved register or an incoming scalar.
         // With no initial spill, skip building a graph if the first run
@@ -2105,6 +2114,11 @@ class WinInputSlots {
     }
 public:
     static constexpr auto &arguments=WinSlotWrites::arguments;
+    static bool leaf_candidate(const Image &image,U32 entry,const FunctionCode &code) {
+        return code.inferred && !code.bound && code.ops.size()<=64 &&
+               code.jumps.empty() && code.switches.empty() &&
+               std::ranges::binary_search(image.executable_exports(),entry);
+    }
     WinInputSlots(const State &entry,bool assume,bool physical,bool transferred) :
         assume_homes(assume),entry_slots(physical),allow_copy(physical || transferred) {
         for (unsigned i=0;i<4;++i) {
@@ -2179,11 +2193,11 @@ public:
             // This is only a cost filter. The replay checks every path
             // again, including actual overwrites and address escapes. A
             // loop may have lost all its inputs on the ordinary pass.
-            if (with_unwind && ((aliased&(1u<<index(at))) || (entry_slots && (clobbered&slot_bit(at)))))
+            if (can_retry && ((aliased&(1u<<index(at))) || (entry_slots && (clobbered&slot_bit(at)))))
                 possible=true;
             return {};
         }
-        if (code.inferred && id<=4) return {};
+        if (code.inferred && !entry_slots && id<=4) return {};
         // No declaration is needed to identify a physical entry-RSP
         // value. Make a root lazily. Only an actual dereference will
         // produce a row. This does not imply a source parameter number.
@@ -2196,7 +2210,7 @@ public:
             }
         }
         // A conditional read by itself cannot justify expanding callees.
-        if (it->op->ins.mnemonic==ZYDIS_MNEMONIC_MOV && (!entry_slots || id<=4)) used=true;
+        if (it->op->ins.mnemonic==ZYDIS_MNEMONIC_MOV && (!entry_slots || (id<=4 && !code.inferred))) used=true;
         return id<=4 ? inputs[id-1] : origins[id-1];
     }
     bool recovered() const { return used; }
@@ -3130,15 +3144,17 @@ std::size_t Project::bind(const Image &image,U32 entry,FunctionCode &code,const 
     // An untyped project is only bound on an explicit fields query.
     // Keep ordinary bodies and typed rendering on the normal single pass.
     ConditionalFields extra;
-    extra.homes=!image.sysv_abi() && !code.inferred && code.partial.empty();
+    extra.homes=!image.sysv_abi() && code.partial.empty() &&
+        (!code.inferred || (!via && WinInputSlots::leaf_candidate(image,entry,code)));
     // One-hop forwarding starts from the caller's proven inputs. The
     // first pass may describe their uses, never create another transfer.
     extra.dispatch=!image.sysv_abi() && (!via || !via->depth) && code.back_edge && code.ops.size()<=8192 &&
-        (!code.switches.empty() || (code.partial.empty() && advances_pointer(code)));
+        (!code.switches.empty() || (code.partial.empty() && advances_pointer(code))) &&
+        (!code.inferred || (!via && exported_loop(image,entry,code)));
     const bool roots=!via || !via->depth ||
         std::ranges::any_of(via->inputs,[](const FieldCall::Input &v) {return v.argument!=0;});
     const bool check=roots && !code.resume_rva && !code.overlap && !code.windowed && !code.fragment &&
-        ((code.bound && !code.inferred) || (code.inferred && extra.dispatch && !via && exported_loop(image,entry,code))) &&
+        ((code.bound && !code.inferred) || (code.inferred && (extra.homes || extra.dispatch))) &&
         (!image.sysv_abi() ? code.ops.size()<=8192 && (extra.homes || extra.dispatch) :
                        image.is_elf() && code.ops.size()<=12288 &&
                        (code.partial.empty() || code.switch_edges_closed)) &&
@@ -3342,7 +3358,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     else if (!listing && code.back_edge) choices=false;
     JoinedBases joined;
     auto *bases=choices ? &joined : nullptr;
-    const bool select_fields=extra && !replay && !listing && (extra->homes || choices);
+    const bool select_fields=extra && !replay && !listing && ((!code.inferred && extra->homes) || choices);
 
     struct Array { Reg base,index; unsigned path,stride; };
     std::vector<Array> arrays;
