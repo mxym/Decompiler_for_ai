@@ -3112,6 +3112,21 @@ struct Probe {
                         }
                     }
                 }
+                // A local whose address is live can be an output slot.
+                // Its pre-call spill alone cannot establish a forwarded
+                // input through an otherwise unresolved helper.
+                if (depth && !unix_abi && !layout && i==1 && reg>=0 && m==ZYDIS_MNEMONIC_MOV &&
+                    s.values[reg].origin==reg+1 && !reads[reg] && (initial_args&(1u<<reg)) &&
+                    ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && frame_slot(ops[0],ins.address_width) &&
+                    ops[0].mem.base==ZYDIS_REGISTER_RSP && s.stack[4]!=no_stack &&
+                    ops[0].mem.disp.value>=32) {
+                    const auto offset=ops[0].mem.disp.value+s.stack[4];
+                    if (offset<0 && offset!=no_stack && std::ranges::find(s.stack,offset)!=s.stack.end()) {
+                        frontier|=1u<<reg;
+                        incomplete=true;
+                        continue;
+                    }
+                }
                 if (!read(s,op.reg.value,op.size)) return false;
                 // A conditional use can inform the legacy aggregate, but
                 // cannot certify a use on the initial straight-line path.
