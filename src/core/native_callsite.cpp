@@ -1490,6 +1490,7 @@ class CallDefinitions {
     std::vector<std::pair<U32,unsigned>> leaf_masks,entry_uses;
     std::optional<std::vector<const FunctionOp *>> vector_saves;
     bool scalar_preserved(Iter at,unsigned id,bool &saved);
+    int scalar_entry_slot(Iter at,unsigned bits) const;
 
     bool prologue_save(const FunctionOp &op) {
         if (op.ins.operand_count_visible!=2 || op.ops[0].size!=128 ||
@@ -4010,11 +4011,45 @@ bool CallDefinitions::scalar_preserved(Iter at,unsigned id,bool &saved) {
     return true;
 }
 
+// A frame coordinate alone does not prove the incoming bytes. Check
+// the complete straight-line prefix for reaching writes and aliases,
+// including writes through a previously copied stack address.
+int CallDefinitions::scalar_entry_slot(Iter at,unsigned bits) const {
+    const auto &op=at->second;
+    const auto *v=op.ops;
+    if (!xmm_load_copy(op.ins,v) || v[1].size!=bits || xmm_scalar_result_bits(op.ins)!=bits ||
+        (v[1].mem.base!=ZYDIS_REGISTER_RSP && v[1].mem.base!=ZYDIS_REGISTER_RBP) ||
+        v[1].mem.index!=ZYDIS_REGISTER_NONE || op.ins.address_width!=64 ||
+        (op.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) || (v[0].actions&ZYDIS_OPERAND_ACTION_CONDWRITE))
+        return -1;
+    std::array<FlowInstruction,64> path;
+    unsigned n=0;
+    U32 next=entry;
+    for (auto it=code.ops.begin();; ++it) {
+        if (it==code.ops.end() || n==path.size()) return -1;
+        const auto &[pc,step]=*it;
+        if (pc!=next || step.incoming || step.non_branch_entry || step.remote_label ||
+            fixed_width::literal_barrier(step.ins,image.pe.subsystem)) return -1;
+        path[n++]={pc,UINT32_MAX,step.ins.length};
+        if (it==at) break;
+        next+=step.ins.length;
+    }
+    OriginCache cache;
+    unsigned remaining=n;
+    const StackBlock block{std::span(path).first(n)};
+    const auto from=stack_origin(image,entry,{&block,1},n-1,{0,bits,0,{},true},remaining,cache);
+    if (!from || from->incoming.empty() || !from->stores.empty() || from->assumes_call_frame) return -1;
+    const auto offset=from->incoming_address;
+    if (offset<40 || offset%8 || offset>=40+8*std::int64_t(WinStackWidths{}.size())) return -1;
+    return static_cast<int>(offset/8);
+}
+
 // Ask only about the low element the callee actually uses. At each
-// join all inputs must lead to the same entry register or the same
+// join all inputs must lead to the same entry location or the same
 // literal bits, even if they copied the value at distinct addresses.
 std::string CallDefinitions::scalar_source(Iter call,unsigned slot,unsigned bits,bool &saved) {
     std::optional<std::uint64_t> value;
+    // XMM0..3 use their register numbers. The first stack slot is 5.
     int origin=-1;
     std::map<U32,unsigned> visited;
     using Step=std::pair<Iter,Reg>;
@@ -4072,11 +4107,19 @@ std::string CallDefinitions::scalar_source(Iter call,unsigned slot,unsigned bits
                 reg=source.reg;
                 continue;
             }
-            if (!source.value || prior.names || origin>=0 || (value && value!=source.value)) return {};
+            if (prior.names) return {};
+            if (!source.value) {
+                const auto incoming=scalar_entry_slot(at,bits);
+                if (incoming<0 || value || (origin>=0 && origin!=incoming)) return {};
+                origin=incoming;
+                break;
+            }
+            if (origin>=0 || (value && value!=source.value)) return {};
             value=source.value;
             break;
         }
     }
+    if (origin>=5) return "entry.slot"+std::to_string(origin)+".f"+std::to_string(bits);
     if (origin>=0) return "entry."+xmm_part({static_cast<unsigned>(origin),bits==32 ? 1u : 3u});
     return value ? scalar_argument(*value,bits) : std::string{};
 }

@@ -4750,7 +4750,8 @@ def check_stack_scalar_types(exe, path):
 
     # MOVSS/MOVSD can put a live XMM source on the stack. The focused
     # argument may use its earlier value only while this name stays valid.
-    def carried(width=32, number=None, helper="89c8 c3", after="90", numeric=True, repeat=False, **attrs):
+    def carried(width=32, number=None, helper="89c8 c3", after="90", numeric=True, repeat=False,
+                incoming=False, **attrs):
         prefix = "f3" if width == 32 else "f2"
         use = "0f58442428" if numeric else "0f10442428"
         if repeat:
@@ -4758,6 +4759,8 @@ def check_stack_scalar_types(exe, path):
             after = prefix + "0f11742428 " + after
         callee = bytes.fromhex(first + "0f57c0 " + prefix + use + " c3")
         source = "0f28f2" if number is None else prefix + "0f1035 ec0f0000"
+        if incoming:
+            source = prefix + "0f10742460"
         head = bytes.fromhex("4883ec38 " + source)
         head += direct(0xe8, 0x1030 + len(head), 0x1020)
         head += bytes.fromhex(prep + prefix + "0f11742420 " + after)
@@ -4776,6 +4779,7 @@ def check_stack_scalar_types(exe, path):
 
     for width in (32, 64):
         assert carried(width) == f"sub_1000(rcx,4,3,2,entry.xmm2.f{width})"
+        assert carried(width, incoming=True) == f"sub_1000(rcx,4,3,2,entry.slot5.f{width})"
         assert carried(width, 1.25, repeat=True) == f"sub_1000(rcx,4,3,2,f{width}(1.25),f{width}(1.25))"
         for number in (1.25, -0.0):
             assert carried(width, number) == f"sub_1000(rcx,4,3,2,f{width}({number}))"
@@ -4859,6 +4863,25 @@ def check_focused_scalar_sources(exe, path):
     for write in ("0f28f3", "0f57f6", "c5fc77"):
         assert selected(f"0f28f2 85db 7403 {write} 0f28ce") == (
             "sub_1000(rbx,xmm1.f32) [prior xmm1=xmm6@+0x101e]")
+
+    # The incoming slot must still hold its original value. Neither
+    # shadow space nor an address taken before a byte write suffices.
+    for prefix, width in (("f3", 32), ("f2", 64)):
+        body = prefix + "0f2cc1 0301 c3"
+        entry = f"sub_1000(rbx,entry.slot5.f{width})"
+        load = prefix + "0f10742460 0f28ce"
+        assert selected(prefix + "0f104c2460", body) == (
+            entry + f" [prior xmm1.lo{width}=[rsp+96]@+0x1014]")
+        assert selected(load, body) == entry + " [prior xmm1=xmm6@+0x101a]"
+        assert selected("4889e5 " + prefix + "0f107560 0f28ce", body).startswith(entry)
+        assert selected("488d542458 8802 " + load, body).startswith(entry)
+        same = prefix + "0f10742460 " + prefix + "0f107c2460 85db 7403 0f28f7 0f28ce"
+        assert selected(same, body).startswith(entry)
+        for setup in ("88442461 " + load, "488d542460 8802 " + load, "8807 " + load, "ffd3 " + load,
+                      same.replace("7c2460", "7c2468"),
+                      "85db 7401 90 " + load, prefix + "0f10742458 0f28ce",
+                      prefix + "0f10742464 0f28ce"):
+            assert selected(setup, body).startswith(f"sub_1000(rbx,xmm1.f{width}) [prior xmm1=xmm6@")
 
     def carried(width=32, value=None, helper="89c8 c3", before="", copy="0f28ce",
                 writable=False, reloc=False, unwind=False):
