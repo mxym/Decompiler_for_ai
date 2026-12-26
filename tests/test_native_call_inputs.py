@@ -3169,6 +3169,16 @@ def check_padded_writes(exe, path):
     for option in (dict(gap="cc"), dict(neighbor="eb f0"), dict(arm="ffe0")):
         assert "[prior " not in selected(fifth, **option), option
 
+    # A branch on the other arm can end in verified NOP padding.
+    # That adds no new entry between the address setter and this call.
+    lea = "488d15e1ffffff"
+    assert "[prior rdx=image+0x1000@+0x1018]" in selected(lea)
+    assert "[in rdx=image+0x1000]" in selected(lea, body="8b01 480302 85c9 7402 0f0b c3")
+    for option in (dict(gap="cc"), dict(neighbor="eb f0"), dict(arm="ffe0")):
+        assert "image+" not in selected(lea, **option)
+    for prep in (lea + " b201", "85c0 7407 488d15ddffffff"):
+        assert "image+" not in selected(prep)
+
     # The target consumes a register but a different exit is open.
     # Keep the actual write width in the local physical snapshot once.
     partial = "8b01 03c2 4401c0 85c9 7402 0f0b c3"

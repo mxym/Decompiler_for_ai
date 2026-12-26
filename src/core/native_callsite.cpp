@@ -4895,7 +4895,8 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     const auto local_address=[&](unsigned i)->std::optional<U32> {
         const auto pc=writes.assigned[i];
         if (!pc || pc>=row_start || writes.frame[i] || recursive || listing || landing ||
-            !code.partial.empty() || code.apx || code.overlap || code.resume_rva) return {};
+            code.apx || code.overlap || code.resume_rva || code.switch_limited ||
+            code.breakpoints==FunctionCode::Breakpoints::Rejoined) return {};
         const auto &op=code.ops.find(pc)->second;
         if (op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA || op.ins.address_width!=64 ||
             op.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || op.ops[1].mem.base!=ZYDIS_REGISTER_RIP ||
