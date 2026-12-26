@@ -739,6 +739,25 @@ def check_scalar_trials(exe, path):
     assert "sub_1000(" not in literal_return(literal, "8901 4889c8")
     assert "sub_1000(" not in literal_return(literal, "8901 89442450 4c8d442418 ff1500020000")
 
+    # EDX is read directly. The full RDX value also moves to R9
+    # before a helper gets a frame address. Its later 64-bit home
+    # reload cannot prove either an extra input or a wider type.
+    home_read = ("4889542410 8b01 03c2 4401c0 4883ec28 4989d1 "
+                 "31d2 488d4c2420 ff1500010000 488b542438 4883c428 c3")
+    three = "4889d9 4889f2 41b803000000 "
+    rows = views(home_read, [three] * 2, focus=True)
+    assert all("sub_1000(rbx,rdx=rsi,3)" in row for row in rows), rows
+    for body in (home_read.replace("03c2", ""), home_read.replace("4989d1", "4189d1"),
+                 home_read.replace("4989d1", "4989d1 41b101"),
+                 home_read.replace("4989d1", "4989d1 4d0f44c8")):
+        rows = views(body, [three] * 2, focus=True)
+        assert not any("sub_1000(" in row for row in rows), (body, rows)
+    for group in ([three], [three, three + "41b901000000"],
+                  [three, three.replace("4889f2", "6689f2")],
+                  [three, three.replace("4889f2", "f30f1007")], [three, three, fifth + three]):
+        rows = views(home_read, group, focus=True)
+        assert not any("sub_1000(" in row for row in rows), rows
+
     # An aligned scratch pointer can occupy the same offset as a
     # register home. The actual input is read independently by the
     # target. No read, a partial store or an overlapping address fails.

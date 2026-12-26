@@ -4017,6 +4017,30 @@ struct Probe {
         return result;
     }
 
+    // A read after passing a frame address may see a helper's write.
+    // For a register-only trial, every position must already have an
+    // independent consumer. A wider reload needs the original full
+    // register separately forwarded before it can supply that width.
+    WinCallTrial home_trial(const CallInputs &integer,unsigned observed) const {
+        if (depth || unix_abi || layout || extended || !normal_exit || input_conflict ||
+            uncertain_flow || bounded_callee || self_call || unknown_jump || padded_fallthrough ||
+            open_tail || direct_tail || return_storage || indirect_return_storage ||
+            leaf_only || stack_argument_address || shared_lifetime || written_slots ||
+            scalar_vectors || pending_vectors || (high_reads&~low_reads) || integer.unresolved ||
+            integer.count<2 || observed!=(1u<<integer.count)-1 || (require_home&~observed)) return {};
+        WinCallTrial trial;
+        for (unsigned i=0;i<integer.count;++i) {
+            auto width=integer.bits[i];
+            if (exposed_reads[i]>width) {
+                if (exposed_reads[i]!=64 || !(forwarded64&~conditional_inputs&(1u<<win[i]))) return {};
+                width=64;
+            }
+            trial.bits[i]=static_cast<std::uint8_t>(width);
+        }
+        trial.peers=true;
+        return trial;
+    }
+
     // An open child or a tail transfer cannot erase a physical input
     // already read on a verified path. Retain a trial separately from
     // the normal summary. Never pass it to nested probes as a signature.
@@ -4313,6 +4337,10 @@ struct Probe {
                 if ((scratch_homes&(1u<<i)) && (non_scratch_writes&(255u<<(8*i)))) input_conflict=true;
         }
         if (require_home) {
+            if (!stack_bytes) {
+                result.trial=home_trial(result,observed);
+                if (result.trial) return summary(result);
+            }
             // An escaped home can be overwritten by the helper. Its
             // reload cannot create a callee read. A separate stack
             // argument establishes the ordinal, while the caller and
