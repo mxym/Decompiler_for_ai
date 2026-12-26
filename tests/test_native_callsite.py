@@ -2683,6 +2683,53 @@ def check_prepared_live_call_navigation(exe, root):
                 assert f"sub_{callee:x}(9)" not in text(first_page),first_page
 
 
+def check_forwarded_slot_aliases(exe, root):
+    # Check the byte on each side of both ends of the loaded range.
+    # RSP+112 is an incoming stack slot after reserving 72 bytes. RSP+64
+    # is local. Only the former keeps its name after a later overwrite.
+    path = root / "forwarded.dll"
+    writes = ((1, "884c24", "884e"), (2, "66894c24", "66894e"), (4, "894c24", "894e"),
+              (8, "48894c24", "48894e"), (4, "f30f114424", "f30f1146"),
+              (8, "f20f114424", "f20f1146"), (16, "0f114424", "0f1146"))
+    for n, load, store, reg, read in ((1, "8a4424", "88442420", "al", "0fb6442428"),
+                                      (2, "668b4424", "6689442420", "ax", "0fb7442428"),
+                                      (4, "8b4424", "89442420", "eax", "8b442428"),
+                                      (8, "488b4424", "4889442420", "rax", "488b442428")):
+        bodies = [bytes.fromhex(read + " ffd2 c3")]
+        start = 0x1010
+        commands, expected = [], []
+        for width, direct, alias in writes:
+            for d in sorted({-width, 1-width, n-1, n}):
+                overlaps = d < n and d+width > 0
+                for offset, before, copied in ((112, True, False), (112, True, True),
+                                                (112, False, False), (112, False, True), (64, False, False)):
+                    if copied:
+                        # LEA RBX, [RSP+offset], then write through a copy in RSI.
+                        write = f"488d5c24{offset:02x} 4889de {alias}{d & 255:02x}"
+                    else:
+                        write = f"{direct}{offset+d:02x}"
+                    get = f"{load}{offset:02x}"
+                    setup = write+get if before else get+write
+                    code = bytes.fromhex("4883ec48 " + setup)
+                    writer = start + len(code)
+                    code += bytes.fromhex(store + " 31c0 8b09")
+                    pc = start + len(code)
+                    code += relative_call(pc, 0x1000) + bytes.fromhex("4883c448 c3")
+                    bodies.append(code)
+                    start += (len(code)+15)//16*16
+                    if offset == 112:
+                        source = "[rsp+112]" if before and overlaps else f"entry.slot5.u{n*8}"
+                    else:
+                        source = reg if overlaps else "[rsp+64]"
+                    commands.append(f"explain call:rva:{pc:x} 1")
+                    expected.append(f"mem{n*8}[rsp+32]={source}@+0x{writer:x}")
+        data, entries = program(bodies)
+        struct.pack_into("<I", data, 0x98+16, entries[1])
+        path.write_bytes(data)
+        for row, want in zip(run(exe, path, commands, mode="--session-compact"), expected, strict=True):
+            assert want in text(row), (want, row)
+
+
 def check_submitted_inputs(exe, root):
     path = root / "submit.dll"
 
@@ -3027,6 +3074,7 @@ def check_submitted_inputs(exe, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        check_forwarded_slot_aliases(Path(sys.argv[1]).resolve(), Path(tmp))
         check_submitted_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_prepared_live_call_navigation(Path(sys.argv[1]).resolve(), Path(tmp))
         check(Path(sys.argv[1]).resolve(), Path(tmp))
