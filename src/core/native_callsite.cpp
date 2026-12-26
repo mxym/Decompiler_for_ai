@@ -5438,7 +5438,8 @@ CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &cod
     return result;
 }
 
-const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &producer,const BodyRow &call) {
+const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &producer,const BodyRow &call,
+                                  bool selected) {
     if (call.entry_inputs || call.preview_input || !call.op->direct || call.op->linked() ||
         call.region!=RegionForm::None || call.compact_exit() ||
         !call.count || call.count>7 || call.op->ins.mnemonic!=ZYDIS_MNEMONIC_CALL) return nullptr;
@@ -5458,7 +5459,8 @@ const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &pro
             (inputs(src)&modified) || (load && op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA &&
             src.type==ZYDIS_OPERAND_TYPE_MEMORY)) return nullptr;
     }
-    if (++it==code.ops.end() || &it->second!=call.op || code.known_calls.contains(it->first)) return nullptr;
+    if (++it==code.ops.end() || &it->second!=call.op || (!selected && code.known_calls.contains(it->first)))
+        return nullptr;
     return &copy;
 }
 
@@ -5869,6 +5871,16 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 } else if (focus && observed && (observed->negative_literals&(1u<<slot)) && input.starts_with("-")) {
                     input="u"+std::to_string(bits)+"("+input+")";
                 }
+            }
+            if (!i && selected && focus->argument_source && !physical && !origin && dst.size==width &&
+                !(frame&(1u<<slot)) && !(observed->literals && (observed->literals->mask&(1u<<slot)))) {
+                const auto &prior=*focus->argument_source;
+                input=statement(image,prior.rva,*prior.op,true,false);
+                // An ABI register on the left would otherwise look
+                // like a label for a different position in the call.
+                if (!omit || std::ranges::find(args,full(op.ops[1].reg.value))!=args.end())
+                    input=std::string(ZydisRegisterGetString(dst.reg.value))+"="+input;
+                focus->saved|=prior.saved_input;
             }
             if (observed && !physical) if (auto literal=call_literal(*observed,slot,show_frame_addresses);!literal.empty()) {
                 input=omit ? std::move(literal) : std::string(ZydisRegisterGetString(op.ops[0].reg.value))+"="+literal;

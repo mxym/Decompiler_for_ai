@@ -4481,6 +4481,15 @@ bool chained_move(const BodyRow &first,const BodyRow &second) {
            full_register(dst.reg.value)!=ZYDIS_REGISTER_RSP;
 }
 
+bool chained_call_input(const FunctionCode &code,const BodyRow &prior,const BodyRow &call,bool selected=false) {
+    if (prior.kind!=BodyRowKind::Statement || prior.op->ins.operand_count_visible!=2 ||
+        code.transfers.contains(prior.rva) || code.transfers.contains(call.rva) ||
+        (selected && prior.op->ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY)) return false;
+    const auto *copy=call_input_copy(code,*prior.op,call,selected);
+    return copy && chained_move(prior,{.rva=call.rva,.kind=BodyRowKind::Statement,
+                                       .indented=call.indented,.op=copy,.text={}});
+}
+
 // A break at the top of a loop is the inverse of its entry test. If it
 // follows a private load or call, keep that operation in the test itself.
 // A continue still evaluates the operation before making the decision.
@@ -5382,23 +5391,18 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
             // when the callee can read the temporary as a private input.
             if (kept && first.kind==BodyRowKind::CallSetup && !first.compact_label && first.compact_count==1) {
                 const auto &prior=body.compact_at(id_at(kept-1));
-                if (prior.kind==BodyRowKind::Statement && prior.op->ins.operand_count_visible==2 &&
-                    !code.transfers.contains(prior.rva) && !code.transfers.contains(first.rva)) {
-                    if (const auto *copy=call_input_copy(code,*prior.op,first);
-                        copy && chained_move(prior,{.rva=first.rva,.kind=BodyRowKind::Statement,
-                                                   .indented=first.indented,.op=copy,.text={}})) {
-                        auto chain=first;
-                        chain.rva=prior.rva;
-                        if (prior.late_preview && !chain.late_preview) chain.late_preview=1;
-                        chain.compact_label=prior.compact_label;
-                        chain.saved_input|=prior.saved_input;
-                        chain.compact_count=2;
-                        ++chain.count;
-                        chain.text.clear();
-                        --kept;
-                        id=body.rows.size()+body.alternatives.size();
-                        body.alternatives.push_back(std::move(chain));
-                    }
+                if (chained_call_input(code,prior,first)) {
+                    auto chain=first;
+                    chain.rva=prior.rva;
+                    if (prior.late_preview && !chain.late_preview) chain.late_preview=1;
+                    chain.compact_label=prior.compact_label;
+                    chain.saved_input|=prior.saved_input;
+                    chain.compact_count=2;
+                    ++chain.count;
+                    chain.text.clear();
+                    --kept;
+                    id=body.rows.size()+body.alternatives.size();
+                    body.alternatives.push_back(std::move(chain));
                 }
             }
             const auto &call=body.compact_at(id);
@@ -5985,7 +5989,15 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         // view choice and the shared cache. Only decorate a surviving row.
         // A single call has no preceding setup in view. Keep any
         // incoming-register or frame proof out of the shared row cache.
-        const bool detail=focus.origins || focus.addresses || focus.present || (selected && [&] {
+        // A positional call has already consumed the copy. On a page
+        // containing only that call, keep the load or address which
+        // defined its source. Never add a second read to a full body.
+        if (selected && i && focus.site==format.call_site && direct_input && &input==&row &&
+            row.kind==BodyRowKind::CallSetup && row.compact_count==1 && !row.compact_label) {
+            const auto &prior=row_at(i-1);
+            if (chained_call_input(code,prior,row,true)) focus.argument_source=&prior;
+        }
+        const bool detail=focus.argument_source || focus.origins || focus.addresses || focus.present || (selected && [&] {
             if (focus.grouped_store || !focus.scalars.empty() || focus.copied || focus.image_addresses) return true;
             const auto site=code.known_calls.find(format.call_site);
             if (site==code.known_calls.end()) return false;

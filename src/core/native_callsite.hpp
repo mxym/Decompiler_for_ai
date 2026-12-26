@@ -18,7 +18,8 @@ void observe_unwind_calls(const Image &,FunctionCode &,FunctionBody &,std::span<
 bool ordered_call_setup(const BodyRow &row);
 // Return the first copy only if its producer is independent of all the
 // remaining physical assignments in this untyped call snapshot.
-const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &producer,const BodyRow &call);
+const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &producer,const BodyRow &call,
+                                  bool selected=false);
 using RenderStatement=std::string(*)(const Image &,std::uint32_t,const FunctionOp &,bool,bool);
 using RenderUpdate=std::string(*)(const Image &,const FunctionCode &,const BodyRow &,bool);
 // Re-display only physically reaching moves that were on the preceding
@@ -49,6 +50,7 @@ struct FocusedCall {
         }
         return {};
     }
+    const BodyRow *argument_source=nullptr;
     unsigned projected_copies=0;
     std::uint32_t site=0;
     std::string inline_call;

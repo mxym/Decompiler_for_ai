@@ -2844,6 +2844,13 @@ def check_local_layout(exe, path):
     for local in ("c744242c09000000 ", "c744242c09000000 8b44242c ", "c744242c09000000 8b442428 "):
         assert inspect(full, local + slot + bank) == "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)"
     assert inspect(integer, pair) == "sub_1000(rbx,edx=4)"
+    # The one-row query starts with a copy. Bring its adjacent
+    # definition forward only when the address survives every setup.
+    assert inspect(integer, "488d9fa0000000 " + pair) == "sub_1000(rbx=rdi+160,edx=4)"
+    assert inspect(integer, "488b5f30 " + pair) == "sub_1000(rbx=[rdi+48],edx=4)"
+    assert inspect(integer, "4c8b4f30 4c89c9 ba04000000") == "sub_1000(rcx=r9=[rdi+48],edx=4)"
+    for setup in ("488b5a28", "488b5b08", "488d5f20 90", "85c0 7404 488b5f30"):
+        assert "rbx=" not in inspect(integer, setup + " " + pair), setup
     assert inspect(integer, "ba04000000") == "sub_1000(entry.rcx,edx=4)"
     assert inspect("8b01 85c0 7406 ff2500010000 c3", "4889d9") == "sub_1000(rbx)"
     assert inspect("b825000000 c3", "") == "sub_1000()"
