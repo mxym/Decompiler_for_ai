@@ -228,7 +228,7 @@ struct CapturedSearch {
                 const auto rva=block.base+pos;
                 const auto offset=view.offset(rva);
                 const bool mapped=out.native_hits && (view.unique_offsets ?
-                    !image.at(static_cast<std::uint32_t>(rva)).empty() : image.from_offset(offset).has_value());
+                    !image.physical_at(static_cast<std::uint32_t>(rva)).empty() : image.from_offset(offset).has_value());
                 out.hits.push_back({offset,k ? std::string_view("utf16le") : encoding,mapped});
                 next[k]=rva+(k ? wide : narrow).size();
                 return false;
@@ -1755,10 +1755,10 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (!cache) {
                 // Coverage counters are stored alongside the edges. Invalidate
                 // older indexes even when a stronger proof keeps every target.
-                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v38-elf-go-switch" :
-                                    image.is_elf() ? "refs-v37-elf-switch" :
-                                    image.coff && image.coff->has_go_section ? "refs-v61-pe-go-switch" :
-                                    image.symbols ? "refs-v35-native-switch" : "refs-v61-switch";
+                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v39-elf-go-switch" :
+                                    image.is_elf() ? "refs-v38-elf-switch" :
+                                    image.coff && image.coff->has_go_section ? "refs-v62-pe-go-switch" :
+                                    image.symbols ? "refs-v36-native-switch" : "refs-v62-switch";
                 if (image.dump) purpose+=(image.windows ? ":dump-runs:" : ":dump:")+std::to_string(image.dump->base);
                 else if (std::ranges::any_of(image.pe.sections,&PeSection::missing_raw_pointer))
                     purpose+=":missing-raw";
