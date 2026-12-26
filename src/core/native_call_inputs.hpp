@@ -24,6 +24,10 @@ struct WinCallTrial {
     WinStackWidths stack{};
     std::uint8_t vectors=0,required=0,typed_setup=0;
     bool peers=false,recursive=false;
+    // A verified local setup is mandatory. Other callers cannot
+    // certify this observation or change an ABI result convention.
+    bool site_only=false;
+    bool open() const {return peers || site_only;}
     bool operator==(const WinCallTrial &) const = default;
     explicit operator bool() const {return bits[0]!=0;}
 };

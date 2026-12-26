@@ -817,6 +817,10 @@ struct Budget {
     bool constant_test=false,use_constants=false;
     bool check_child_stop=false;
     U32 stack_tail=0;
+    // A physical observation at the root. Keep this out of child
+    // summaries and out of every ordinary prototype decision.
+    WinCallTrial context;
+    std::uint16_t context_floating=0;
     unsigned probes=0;
     std::array<std::uint64_t,target_limit> unresolved{};
     void remember(U32 target,const InputProbe &result,unsigned independent_level=0) {
@@ -1275,6 +1279,7 @@ struct Probe {
     bool unchanged_rax_exit=false;
     bool partial_rax_exit=false;
     bool input_conflict=false;
+    bool physical_ready=false;
     unsigned high_reads=0;
     unsigned low_reads=0;
     bool deferred_vectors=false;
@@ -4658,6 +4663,44 @@ struct Probe {
             prior.helper_bits[i]=static_cast<std::uint8_t>((typed_vectors&(1u<<i)) ? scalar_reads[i] : reads[slots[i]]);
     }
 
+    // A function can return its destination pointer or leave a branch
+    // unresolved while still proving specific entry reads. Preserve the
+    // ABI positions for a caller with a real frame and matching writes.
+    // Do not infer an object/return type or satisfy a nested query here.
+    WinCallTrial physical_candidate() const {
+        if (!physical_ready || depth || unix_abi || layout || extended || shared_lifetime || leaf_only ||
+            (high_reads&~low_reads) || stack_argument_address || reused_homes || scratch_homes ||
+            (pending_vectors&~scalar_vectors) || (scalar_vectors&~typed_vectors) ||
+            (!normal_exit && !exhausted && !open_tail && !direct_tail) ||
+            addressed_slots || padded_fallthrough || stack_overwrite ||
+            (written_slots && std::bit_width(written_slots)>stack_bytes.slots())) return {};
+        WinCallTrial trial;
+        if (!stack_bytes.layout(trial.stack)) return {};
+        for (unsigned i=0;i<stack_bytes.slots();++i)
+            if (StackMask::bytes(8*i,trial.stack[i]/8)&~stack_bytes) return {};
+        unsigned seen=scalar_vectors;
+        for (unsigned i=0;i<4;++i) {
+            const auto bits=reads[win[i]];
+            const bool vector=scalar_vectors&(1u<<i);
+            if (vector && (bits || !scalar_reads[i])) return {};
+            if (bits) seen|=1u<<i;
+            trial.bits[i]=static_cast<std::uint8_t>(vector ? scalar_reads[i] : bits);
+        }
+        if (!seen || (require_home&~seen)) return {};
+        const auto count=stack_bytes ? 4u : unsigned(std::bit_width(seen));
+        const auto missing=((1u<<count)-1)&~seen;
+        // The next observed position fixes the ordinal of a single
+        // missing slot, but only a caller can supply its value.
+        if (missing) {
+            if (!std::has_single_bit(missing)) return {};
+            trial.bits[std::countr_zero(missing)]=64;
+        }
+        trial.required=static_cast<std::uint8_t>(missing);
+        trial.vectors=static_cast<std::uint8_t>(scalar_vectors);
+        trial.site_only=true;
+        return trial;
+    }
+
     InputProbe run() {
         const auto summary=[&](CallInputs inputs={}) {
             // Opaque callees make the input frontier incomplete, but a
@@ -4773,6 +4816,10 @@ struct Probe {
             if (uncertain_flow || input_conflict || unknown_jump || inconsistent_decode || !normal_exit) return {};
             if (!closed_dispatches()) return {};
         }
+        // Only use independently decoded reads. An inconsistent path,
+        // an unverified dispatch or a conflict while decoding must
+        // invalidate even the caller-only interpretation.
+        physical_ready=!input_conflict && !inconsistent_decode;
         CallInputs result;
         unsigned observed=0;
         for (unsigned i=0;i<slots.size();++i) {
@@ -5250,6 +5297,13 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     Probe probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
                 inferred_leaf,shared,possible_handler);
     auto result=probe.run();
+    if (!depth && !image.sysv_abi() && !result.inputs.resolved && !result.inputs.encoded &&
+        !result.inputs.trial && !result.inputs.caller_trial && piece && piece->win64_unwind &&
+        piece->entry_end==piece->end) {
+        budget.context=probe.physical_candidate();
+        if (budget.context.stack[0])
+            budget.context_floating=static_cast<std::uint16_t>(probe.stack_scalars.mask(budget.context.stack));
+    }
     result.deferred_stop=probe.deferred_stop && !probe.input_conflict && !probe.inconsistent_decode &&
         !probe.displaced && !probe.return_storage && !probe.indirect_return_storage && !probe.unknown_jump &&
         (!depth || probe.normal_exit);
@@ -5912,6 +5966,22 @@ CallInputs call_inputs(const Image &image,U32 target) {
             for (unsigned i=0;i<result.count;++i)
                 if (result.bits[i] && result.bits[i]!=inputs.bits[i]) same=false;
             if (same) result=inputs;
+        }
+    }
+    if (budget.context && !result.resolved && !result.encoded && !result.trial &&
+        !result.empty_trial && !result.caller_trial && !forward && !budget.cycles) {
+        const auto &context=budget.context;
+        // A later retry can widen a read or discover another position.
+        // Never conceal the additional evidence behind the old prefix.
+        bool fits=result.count<=4 && !(result.vectors&~context.vectors);
+        for (unsigned i=0;fits && i<result.count;++i)
+            if (result.bits[i] && (result.bits[i]>context.bits[i] ||
+                ((context.vectors^result.vectors)&(1u<<i)))) fits=false;
+        for (unsigned i=0;fits && i<result.stack.size();++i)
+            if (result.stack[i]>context.stack[i]) fits=false;
+        if (fits) {
+            result.trial=context;
+            result.stack_floating=budget.context_floating;
         }
     }
     // A second consistency check can withdraw an earlier trial.

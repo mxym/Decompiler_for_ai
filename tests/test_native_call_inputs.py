@@ -2844,9 +2844,18 @@ def check_local_layout(exe, path):
     # case. A pointer to an adjacent object cannot explain that write.
     assert inspect(integer, "4c8d542420 c64424202c 4c89d1 ba04000000") == "sub_1000(rsp+32,edx=4)"
 
+    # A destination returned in RAX might be an implicit result buffer.
+    # Match the machine operands here, but not at another caller with
+    # no assignments. A gap needs a distinct, local register write.
+    writer = "488911 4889c8 c3"
+    gap = "4889c8 448901 c3"
+    assert inspect(writer, pair) == "sub_1000(rbx,edx=4)"
+    assert inspect(gap, pair + " 41b803000000") == "sub_1000(rbx,edx=4,3)"
+    assert inspect("4889c8 f30f1109 c3", "4889d9 f30f100b").startswith("sub_1000(rbx,xmm1.f32)")
     # An extra byte in the next slot, a live address used locally, or
     # an assignment before the last few moves defeats a short prefix.
-    for case in ((full, slot), (full, bank), (full, slot + bank, "01040100 04420000"),
+    for case in ((writer, ""), (writer, bank), (gap, "4889d9 41b803000000"),
+                 (full, slot), (full, bank), (full, slot + bank, "01040100 04420000"),
                  (full, slot + "c644242801 " + bank), (integer, "c644242001 " + pair),
                  (integer, "4c8d442440 498900 " + pair),
                  (integer, "4c8d542428 c64424202c 4c89d1 ba04000000"),

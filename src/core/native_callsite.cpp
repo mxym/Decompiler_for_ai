@@ -2596,14 +2596,15 @@ public:
         // another function nearby. Demand a fresh last register for an
         // integer prefix, or a real setup in addition to the stack stores.
         // Pure forwarding, mixed bit copies and recursion still need peers.
-        const bool local_only=trial.peers && !trial.recursive && !trial.typed_setup &&
+        const bool local_only=trial.open() && !trial.recursive && !trial.typed_setup &&
             !padded && call->second.direct && *call->second.direct!=entry &&
             (!integer || (local&(1u<<(candidate.count-1)))) &&
+            (!trial.site_only || !(candidate.required&~local)) &&
             outgoing_area(call,count) &&
             (!caller_frame->probe_call || full) &&
             (!count || candidate.vectors || local_definitions(call,candidate,15,true)) &&
             (!integer || !out.unresolved || !next_argument_used(call,candidate.count));
-        if (integer && !full && !local_only) return false;
+        if (!local_only && (trial.site_only || (integer && !full))) return false;
         FunctionCode::KnownCall evidence;
         // The same ordinal may still be live in the integer bank
         // when an XMM argument is forwarded through an opaque helper.
@@ -2613,6 +2614,7 @@ public:
         bool bit_copy=false;
         if (other_preparation(call,candidate,regs,work,padded,!code.windowed,&evidence,&trial,&bit_copy)) return false;
         candidate.alternatives=false;
+        if (trial.site_only && bit_copy) return false;
         if ((trial.peers && !local_only) || bit_copy) {
             if (!peers) {
                 if (!lookups) return false;
@@ -2985,7 +2987,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                             if (i<layout.count && !(flow.changed_pointers&bit(reg)) &&
                                 (v.size>=32 || v.size>=layout.bits[i])) flow.assigned_gpr|=1u<<i;
                         }
-                        if (trial && trial->peers && stack_count && !position) {
+                        if (trial && trial->open() && stack_count && !position) {
                             // A final partial register update needs a
                             // reaching definition for the remaining bytes.
                             const auto reg=full(v.reg.value);
@@ -3036,7 +3038,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                                     flow.covered|=bit(args[id]);
                                 // Record a typed final write only for an independently
                                 // consumed scalar. A raw bit copy can be a variadic pair.
-                                if (mixed && !trial->peers && !(trial->typed_setup&(1u<<id)) &&
+                                if (mixed && !trial->open() && !(trial->typed_setup&(1u<<id)) &&
                                     xmm_argument_write(op.ins,effect,layout.bits[id],true))
                                     flow.typed_slots|=bit(args[id]);
                                 flow.vectors_needed&=~(1u<<id);
@@ -3152,7 +3154,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                         continue;
                     // An 8- or 16-bit store in the next slot is still a
                     // competing preparation for an open layout.
-                    } else if (offset!=first || (v.size<32 && !(trial && trial->peers))) continue;
+                    } else if (offset!=first || (v.size<32 && !(trial && trial->open()))) continue;
                     if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
                         if (padded_extent) return true;
                         flow.stack_write|=!flow.stack_read;
