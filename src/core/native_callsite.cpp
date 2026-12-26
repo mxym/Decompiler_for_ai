@@ -4630,55 +4630,92 @@ static bool stored_entry_known(const Image &image,const FunctionCode &code,U32 e
 
 // Express a scratch register in terms of the address or bytes still valid
 // at the store. Register names denote their values at that point only.
-static std::string stored_memory_source(const Image &image,const FunctionCode &code,
-                                        decltype(FunctionCode::ops)::const_iterator store,Reg reg) {
+static std::string stored_operand(const Image &image,const FunctionCode &code,
+                                  decltype(FunctionCode::ops)::const_iterator store,bool live) {
     if (!code.local_branches_known() || code.overlap || code.fragment || code.resume_rva ||
         (code.windowed && !code.window_incoming) || code.apx) return {};
+    const auto &saved=store->second.ops[1];
+    const auto reg=saved.reg.value;
+    const auto vector=xmm_id(reg);
+    const auto bits=store->second.ops[0].size;
     unsigned changed=0;
     auto at=store;
     for (unsigned n=0;n<12 && at!=code.ops.begin();++n) {
         const auto &[next,use]=*at;
-        if (use.incoming || use.non_branch_entry || use.remote_label) break;
+        if (use.non_branch_entry || use.remote_label) break;
         const auto &[ip,op]=*--at;
         const auto &ins=op.ins;
+        if (use.incoming || flag_branch(ins)) {
+            // Only the bounded constant solver can combine predecessors.
+            if (!live && vector<0 && !code.windowed && !code.separate_cleanup && code.partial.empty() &&
+                code.switches.empty() && code.jumps.empty() && code.operand_names.empty()) {
+                if (const auto literal=register_literal(image,code,store->first,saved))
+                    return call_number(*literal);
+            }
+            break;
+        }
         if (std::uint64_t(ip)+ins.length!=next || op.names || !visible_data(ins) ||
             fixed_width::literal_barrier(ins,image.pe.subsystem) ||
             (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
+        const auto m=ins.mnemonic;
+        if (vector>=0 && (m==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(m))) break;
+        bool vector_write=false;
         for (unsigned i=0;i<ins.operand_count_visible;++i) {
             const auto &v=op.ops[i];
-            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
-                changed|=bit(v.reg.value);
+            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            changed|=bit(v.reg.value);
+            if (vector>=0 && xmm_id(v.reg.value)==vector) vector_write=true;
         }
-        if (!(changed&bit(reg))) continue;
+        if (vector>=0 ? !vector_write : !(changed&bit(reg))) continue;
         const auto &dst=op.ops[0],&src=op.ops[1];
-        if (ins.operand_count_visible!=2 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
-            dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.reg.value!=reg ||
-            ins.address_width!=64 || src.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
-            src.mem.index!=ZYDIS_REGISTER_NONE) break;
-        if (src.mem.base==ZYDIS_REGISTER_RIP && ins.mnemonic==ZYDIS_MNEMONIC_LEA && dst.size==64) {
+        if (ins.operand_count_visible!=2 || dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) break;
+        const bool narrow=dst.reg.value!=reg;
+        if (vector>=0) {
+            // Preserve raw bits without implying a floating type.
+            if (narrow || !xmm_load_copy(ins,op.ops) || src.size!=bits || xmm_scalar_result_bits(ins)!=bits) break;
+        } else {
+            if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) break;
+            // Only a low slice of a plain MOV keeps the same address.
+            if (narrow && (live || m!=ZYDIS_MNEMONIC_MOV || full(dst.reg.value)!=full(reg) ||
+                           dst.size<=bits || fixed_width::byte_shift(reg))) break;
+        }
+        // Avoid expanding a live register into a new store note.
+        const bool extend=!live && (m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX ||
+                                    m==ZYDIS_MNEMONIC_MOVSXD) && src.size<dst.size;
+        const auto value=[&](std::string input) {
+            if (!extend) return input;
+            return std::string(m==ZYDIS_MNEMONIC_MOVZX ? "u" : "i")+std::to_string(src.size)+"("+input+")";
+        };
+        if (extend && src.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            if (!bit(src.reg.value) || (changed&bit(src.reg.value))) break;
+            return value(ZydisRegisterGetString(src.reg.value));
+        }
+        if (ins.address_width!=64 || src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.mem.index!=ZYDIS_REGISTER_NONE) break;
+        if (src.mem.base==ZYDIS_REGISTER_RIP && m==ZYDIS_MNEMONIC_LEA && dst.size==64) {
             if (const auto target=xref::static_address(image,ip,ins,src)) return "image+0x"+hex_rva(*target);
             break;
         }
         if (!bit(src.mem.base) || (changed&bit(src.mem.base))) break;
-        const bool load=ins.mnemonic==ZYDIS_MNEMONIC_MOV;
+        const bool load=vector>=0 || extend || (m==ZYDIS_MNEMONIC_MOV && dst.size==src.size);
         if (load) {
-            if (dst.size!=src.size || src.mem.type!=ZYDIS_MEMOP_TYPE_MEM) break;
+            if (src.mem.type!=ZYDIS_MEMOP_TYPE_MEM) break;
             // An exact MOV preserves the bytes read from a caller input.
             // A later overwrite may invalidate the local address, but
             // cannot change those bytes in the transfer register.
             const auto entry=code.ops.begin()->first;
-            if (frame_slot(src,ins.address_width) && ip-entry<64*15 &&
+            if (!narrow && !extend && frame_slot(src,ins.address_width) && ip-entry<64*15 &&
                 stored_entry_known(image,code,entry)) {
-                const auto slot=loaded_entry_slot(image,code,entry,at,src.size,false);
+                const auto slot=loaded_entry_slot(image,code,entry,at,src.size,vector>=0);
                 if (slot>=5) return "entry.slot"+std::to_string(slot)+".u"+std::to_string(src.size);
             }
             if (!stored_load_current(src,at,store)) break;
-        } else if (ins.mnemonic!=ZYDIS_MNEMONIC_LEA || dst.size!=64 || !src.mem.disp.value) break;
+        } else if (m!=ZYDIS_MNEMONIC_LEA || dst.size!=64 || !src.mem.disp.value) break;
         std::string address=ZydisRegisterGetString(src.mem.base);
         const auto offset=src.mem.disp.value;
         if (offset>0) address+='+';
         if (offset) address+=std::to_string(offset);
-        return load ? "["+address+"]" : address;
+        return load ? value("["+address+"]") : address;
     }
     return {};
 }
@@ -4725,13 +4762,15 @@ static std::string stack_store_source(const Image &image,const FunctionCode &cod
         v[0].type!=ZYDIS_OPERAND_TYPE_MEMORY || v[0].actions!=ZYDIS_OPERAND_ACTION_WRITE) return {};
     const auto reg=v[1].reg.value;
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && gpr_number(reg)>=0 && v[0].size==v[1].size) {
-        if (auto source=stored_memory_source(image,code,store,reg);!source.empty()) return source;
+        if (auto source=stored_operand(image,code,store,live);!source.empty()) return source;
         if (auto source=stored_entry_source(image,code,store,reg);!source.empty()) return source;
         if (live) return {};
         return ZydisRegisterGetString(reg);
     }
-    if (xmm_store_copy(op.ins,v) && (v[0].size==32 || v[0].size==64))
+    if (xmm_store_copy(op.ins,v) && (v[0].size==32 || v[0].size==64)) {
+        if (auto source=stored_operand(image,code,store,live);!source.empty()) return source;
         return std::string(ZydisRegisterGetString(reg))+".lo"+std::to_string(v[0].size);
+    }
     return {};
 }
 

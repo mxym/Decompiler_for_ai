@@ -2834,7 +2834,9 @@ def check_forwarded_slot_aliases(exe, root):
     for n, load, store, reg, read in ((1, "8a4424", "88442420", "al", "0fb6442428"),
                                       (2, "668b4424", "6689442420", "ax", "0fb7442428"),
                                       (4, "8b4424", "89442420", "eax", "8b442428"),
-                                      (8, "488b4424", "4889442420", "rax", "488b442428")):
+                                      (8, "488b4424", "4889442420", "rax", "488b442428"),
+                                      (4, "f30f107424", "f30f11742420", "xmm6.lo32", "f30f10442428"),
+                                      (8, "f20f107424", "f20f11742420", "xmm6.lo64", "f20f10442428")):
         bodies = [bytes.fromhex(read + " ffd2 c3")]
         start = 0x1010
         commands, expected = [], []
@@ -3052,6 +3054,50 @@ def check_submitted_inputs(exe, root):
         row, _ = select(head+" c6442420 07 8b09", byte)
         assert "[prior mem" not in row, row
 
+    # Preserve each write's address and width. The register may be
+    # overwritten after the store, while its inputs must still be valid
+    # when that store executes.
+    def saved(setup, source, width=32, vector=False):
+        prefix = "f3" if width == 32 else "f2"
+        target = prefix+"0f10442428 ffd2 c3" if vector else read
+        store = prefix+"0f11742420 0f57f6" if vector else ("48" if width == 64 else "")+"89442420 31c0"
+        row, _ = select(setup+" "+store+" 8b09", target)
+        pc = 0x1014 + len(bytes.fromhex(setup))
+        assert f"mem{width}[rsp+32]={source}@+0x{pc:x}" in row, (setup, row)
+
+    saved("0fb6442430", "u8([rsp+48])")
+    saved("0fb7442430 884c2432", "u16([rsp+48])")
+    saved("0fbe4704", "i8([rdi+4])")
+    saved("0fbf442430", "i16([rsp+48])")
+    saved("4863442430", "i32([rsp+48])", 64)
+    saved("0fb6c3", "u8(bl)")
+    saved("0fbfc7", "i16(di)")
+    saved("488b442430", "[rsp+48]")  # low dword of a qword copy
+    saved("0fbf442430", "rax", 64)  # sign extension only reached EAX
+    for code in ("0fbf442430 884c2431", "0fb6442430 48890b", "0fb6c3 b701", "0fb6c0",
+                 "0fbe4704 4889df", "0fbf442430 0f45c7", "488b442430 884c2436"):
+        saved(code, "eax")
+
+    # Both incoming edges must agree. A byte test cannot fix a dword.
+    saved("85ff 7407 b805000000 eb05 b805000000", "5")
+    saved("85ff 7407 b804000000 eb05 b805000000", "eax")
+    saved("85c0 750d", "0")
+    saved("83f82d 750d", "45")
+    saved("83f82d 740d", "eax")
+    saved("84c0 750d", "eax")
+    saved("85c0 750e", "rax", 64)
+    saved("4885c0 750e", "0", 64)
+
+    for prefix, other, width in (("f3", "f2", 32), ("f2", "f3", 64)):
+        saved(prefix+"0f10742430", "[rsp+48]", width, True)
+        saved(prefix+"0f10742460", f"entry.slot5.u{width}", width, True)
+        saved(prefix+"0f107708", "[rdi+8]", width, True)
+        # Clobbered memory, base, YMM alias, implicit state change or different lane width.
+        for code in (prefix+"0f10742430 884c2433", prefix+"0f107708 4889df", prefix+"0f107708 c5fc58f1",
+                     prefix+"0f107708 0fae0b", prefix+"0f107708 c5fc77", other+"0f10742430"):
+            saved(code, f"xmm6.lo{width}", width, True)
+    saved("c5fa10742430", "[rsp+48]", 32, True)
+
     # RAX is only the transfer register. Give the address at the store
     # and keep its PC, including when RBP is just a physical register.
     save = " 4889442420 31c0 8b09"
@@ -3066,6 +3112,9 @@ def check_submitted_inputs(exe, root):
         row, _ = select(code+save, read)
         assert "mem64[rsp+32]=rax@+" in row, row
     args = " 4989d9 4989f0 4c89e2 4c89e9"
+    # The live register already names the argument at the call.
+    row, _ = select("0fb7442430 89442420 8b09"+args, "8b442428 01c8 01d0 4401c0 4401c8 c3")
+    assert row.endswith(",eax)") and "mem32[" not in row, row
     row, _ = select("488d45e0"+save+args, "488b442428 01c8 01d0 4401c0 4401c8 c3")
     assert row.endswith("mem64[rsp+32]=rbp-32@+0x1018)"), row
 
