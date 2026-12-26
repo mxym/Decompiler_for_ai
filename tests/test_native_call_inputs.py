@@ -4059,10 +4059,17 @@ def check_stack_load_literals(exe, path):
         body, row = selected(code)
         assert f",u64({value}))" in body and f",mem64[rsp+32]={value})" in row, (body, row)
 
-    for body, row in (selected(load, writable=True), selected(load, reloc=True),
-                      selected(load + " b400"), selected("85db 7407 488b05 01100000"),
-                      selected(choose + "eb05 b807000000"), selected("4889f8 31ff")):
-        assert ",mem64[rsp+32])" in body and ",mem64[rsp+32])" in row, (body, row)
+    # The call-time RAX has already been cleared. Only its value at
+    # the actual store can explain a slot without a proven constant.
+    def unknown(code, **options):
+        body, row = selected(code, **options)
+        store = 0x1014 + len(bytes.fromhex(code))
+        assert ",mem64[rsp+32])" in body and f",mem64[rsp+32]=rax@+0x{store:x})" in row, (body, row)
+
+    unknown(load, writable=True)
+    unknown(load, reloc=True)
+    for code in (load + " b400", "85db 7407 488b05 01100000", "4889f8 31ff"):
+        unknown(code)
 
     # Different incoming numbers cannot be merged. The store's source
     # is still available if every path leaves the register unchanged.
@@ -4070,8 +4077,7 @@ def check_stack_load_literals(exe, path):
     for code in (choose + "eb05 b807000000", split):
         for result in selected(code, reuse=False):
             assert ",rax)" in result and ",u64(" not in result, result
-        for result in selected(code):
-            assert ",mem64[rsp+32])" in result, result
+        unknown(code)
 
     # The bounded layout walk can find the store before it reaches
     # the defining instruction. Continue only that exact physical value.
@@ -4080,8 +4086,7 @@ def check_stack_load_literals(exe, path):
         assert f",u64({value}))" in body and f",mem64[rsp+32]={value})" in row
     for code in ("b807000000 b400", "85db 7405 b807000000", "b807000000 ffd3",
                  "b807000000 " + "90 " * 16):
-        body, row = selected(code, gap=10)
-        assert ",mem64[rsp+32])" in body and ",mem64[rsp+32])" in row, (body, row)
+        unknown(code, gap=10)
 
 
 def check_copied_store_literals(exe, path):

@@ -2730,6 +2730,22 @@ def check_submitted_inputs(exe, root):
                   "4889742420 488d442420", "85ff 7405 4889742420", "4889742420 ffd3"):
         assert "[prior mem" not in select(write+" 8b09", "488b442428 ffd2 c3")[0], write
 
+    # A closed layout can name an earlier register even after its
+    # reuse. Different values *before* one store do not erase that
+    # source, but two possible stores cannot share an address.
+    leaf = "8b442428 01c8 01d0 4401c0 4401c8 c3"
+    reuse = " 31c0 31db 8b09 4989d9 4989f0 4c89e2 4c89e9"
+    for write, source in (("89442420", "eax@+0x1014"),
+                          ("85db 7404 89f8 eb02 89f0 89442420", "eax@+0x101e"),
+                          ("f30f11742420 0f57f6", "xmm6.lo32@+0x1014"),
+                          ("660f7e742420 0f57f6", "xmm6.lo32@+0x1014")):
+        row, full = select(write+reuse, leaf)
+        assert row.endswith("mem32[rsp+32]="+source+")") and source not in full, (row, full)
+    for split in ("7406 89442420 eb04 895c2420", "7406 89442420 eb04 89442420",
+                  "740a c7442420 04000000 eb04 89442420", "7406 89442420 eb08 c7442420 04000000"):
+        row, _ = select("85db "+split+reuse, leaf)
+        assert row.endswith("mem32[rsp+32])"), row
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

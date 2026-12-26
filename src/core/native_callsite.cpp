@@ -1270,6 +1270,7 @@ struct PreparedArguments {
     Values values{};
     std::array<Reg,WinStackWidths{}.size()> fallback{};
     WinStackWidths store_bits{};
+    std::array<U32,WinStackWidths{}.size()> stores{};
     unsigned seen=0;
 
     explicit PreparedArguments(const WinStackWidths &stack):widths(stack) {}
@@ -1359,13 +1360,18 @@ struct PreparedArguments {
             commit(out,slot,scalar(image,ip,op,bits,effect));
         }
 
-        void store(PreparedArguments &out,const FunctionOp &op,unsigned slot,unsigned width,
+        void store(PreparedArguments &out,U32 ip,const FunctionOp &op,unsigned slot,unsigned width,
                    unsigned changed,bool hidden) {
             if (op.names || op.ins.operand_count_visible!=2) return out.record(slot,{});
             const auto &src=op.ops[1];
             // The reaching store supplies its width regardless of how
             // the target's argument layout was established.
             writes[slot]=static_cast<std::uint8_t>(op.ops[0].size);
+            // Keep the store itself separate from the value proof. A
+            // later rewrite, or disagreement on the earlier value, can
+            // leave one unambiguous source at this instruction.
+            auto &at=out.stores[slot];
+            at=at && at!=ip ? UINT32_MAX : ip;
             if (src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
                 return out.record(slot,number(src.imm.value.u,width,writes[slot]),ZYDIS_REGISTER_NONE,writes[slot]);
             if (src.type!=ZYDIS_OPERAND_TYPE_REGISTER) return out.record(slot,{});
@@ -1387,7 +1393,7 @@ struct PreparedArguments {
                 if (!hidden && !(changed_xmm&(1u<<lane))) stored[slot]=src.reg.value;
                 return;
             }
-            out.record(slot,{});
+            out.record(slot,{},ZYDIS_REGISTER_NONE,writes[slot]);
         }
         void commit(PreparedArguments &out,unsigned i,Value v={}) {
             out.record(i,v,i<stored.size() ? stored[i] : ZYDIS_REGISTER_NONE,writes[i]);
@@ -2876,7 +2882,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                             if (n || (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV &&
                                 (v.size!=layout.stack[slot] || !xmm_store_copy(op.ins,op.ops))) ||
                                 v.actions!=ZYDIS_OPERAND_ACTION_WRITE || v.size<layout.stack[slot]) return true;
-                            if (facts) flow.sources.store(*facts,op,slot,layout.stack[slot],
+                            if (facts) flow.sources.store(*facts,ip,op,slot,layout.stack[slot],
                                                           flow.changed_pointers,flow.hidden_writes);
                             // A GPR can supply an outgoing stack slot
                             // while the actual register input at that
@@ -2989,6 +2995,9 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
         using Value=PreparedArguments::Value;
         for (unsigned i=0;i<stack_count;++i) {
             auto &v=facts->values[i];
+            const auto pc=facts->stores[i];
+            if (v.kind==Value::Missing && facts->store_bits[i] && pc && pc!=UINT32_MAX)
+                v={Value::Store,pc,facts->store_bits[i]};
             // Never widen a numeric fact. At joins the low bytes may
             // agree while the rest of an otherwise equal-size store differs.
             if (facts->store_bits[i]>layout.stack[i] &&
@@ -4567,7 +4576,7 @@ static std::string scalar_argument(std::uint64_t value,unsigned bits) {
     return text.empty() ? std::string{} : "f"+std::to_string(bits)+"("+text+")";
 }
 
-static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned slot,bool focus=false) {
+static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned slot,const FunctionCode *focus=nullptr) {
     using Value=FunctionCode::KnownCall::PreparedValue;
     auto bits=site.stack[slot];
     const auto location=[&] {
@@ -4576,6 +4585,13 @@ static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned s
     if (site.prepared_values) {
         const auto [kind,written,raw]=(*site.prepared_values)[slot];
         if (focus && written) bits=written;
+        if (focus && kind==Value::Store) {
+            const auto at=focus->ops.find(static_cast<U32>(raw));
+            if (at!=focus->ops.end()) {
+                const auto source=stack_store_source(at->second);
+                if (!source.empty()) return location()+"="+source+"@+0x"+hex_rva(raw);
+            }
+        }
         // A partial list identifies each physical location explicitly.
         // Never replace it with an unlabelled positional expression.
         if (site.incomplete && kind!=Value::Number && kind!=Value::Address) return location();
@@ -4936,7 +4952,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 using Value=FunctionCode::KnownCall::PreparedValue;
                 const auto *value=observed->prepared_values ? &(*observed->prepared_values)[slot-4] : nullptr;
                 if (value && value->kind==Value::Number && value->write_bits==dst.size)
-                    input=stack_argument(*observed,slot-4,true);
+                    input=stack_argument(*observed,slot-4,&code);
                 else if (value && value->kind==Value::Address && dst.size==64)
                     input="mem64[rsp+"+std::to_string(8*slot)+"]=rsp+"+std::to_string(value->value);
                 else if (input.starts_with("[")) input.insert(0,"mem"+std::to_string(dst.size));
@@ -5027,7 +5043,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (shown_stack&(1u<<i)) continue;
             if (!joined.empty()) joined+=",";
             if (i<values.size()-4 && !values[4+i].empty()) joined+=values[4+i];
-            else joined+=stack_argument(*observed,i,focus!=nullptr);
+            else joined+=stack_argument(*observed,i,focus ? &code : nullptr);
         }
     }
     std::string text;
