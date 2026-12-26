@@ -1046,7 +1046,7 @@ std::size_t listing_bytes(const Code &code) {
 }
 
 // A compact guard describes the condition for the *selected edge*.
-// Restrict this to an adjacent integer flag producer. If other instructions
+// Restrict this to an adjacent flag producer. If other instructions
 // intervene, keep the physical operands at their original use instead.
 std::string guard_condition(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,
                             ZydisMnemonic branch,bool taken) {
@@ -1092,6 +1092,11 @@ std::string guard_condition(const ZydisDecodedInstruction &ins,const ZydisDecode
     return std::move(*predicate);
 }
 
+void selected_guard(NativeLine &writer,std::string condition,const Op &jump,bool taken) {
+    writer.text=std::move(condition)+" @0x"+hex_rva(writer.rva)+
+        (taken ? " ->0x" : " else 0x")+hex_rva(jump.target);
+}
+
 // Trace a comparison's base at the point of use. Keep the instruction
 // addresses so that each step in a pointer chain is independently visible.
 void comparison_sources(const Image &image,std::span<const Op> block,NativeLine &writer,
@@ -1106,8 +1111,7 @@ void comparison_sources(const Image &image,std::span<const Op> block,NativeLine 
     if (compact && writer.rva+ins.length==jump.ip && jump.target!=missing) {
         auto expr=guard_condition(ins,args,branch,compact->taken);
         if (!expr.empty()) {
-            writer.text=std::move(expr)+" @0x"+hex_rva(writer.rva)+
-                (compact->taken ? " ->0x" : " else 0x")+hex_rva(jump.target);
+            selected_guard(writer,std::move(expr),jump,compact->taken);
             predicate=true;
         }
     }
@@ -1306,12 +1310,24 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
         std::sort(flags.writers.begin(),flags.writers.end(),[](const auto &a,const auto &b){return a.line.rva<b.line.rva;});
     for (const auto &writer:flags.writers) {
         if (out.lines.size()==limit) { out.limited=true; break; }
+        const bool single=flags.writers.size()==1 && !flags.unresolved && !bounded;
+        const bool simplify=single && compact && choice && !choice->taken.has_value() &&
+            writer.mask==flags.required && flag_branch(ins) && !g.code.overlapping && !image.project;
+        const auto first=g.blocks[block].first;
+        if (simplify && scalar_compare_width(writer.mnemonic) && use>first) {
+            const auto &prev=g.code.ops[use-1], &jump=g.code.ops[use];
+            if (writer.line.rva==prev.ip && prev.ip+prev.length==jump.ip && jump.target!=missing) {
+                auto condition=float_branch_condition(image,prev.ip,ins.mnemonic,scalars,compact->taken);
+                if (!condition.empty()) {
+                    std::erase(condition,' ');
+                    selected_guard(out.lines.emplace_back(writer.line),std::move(condition),jump,compact->taken);
+                    choice->predicate=true;
+                    continue;
+                }
+            }
+        }
         out.lines.push_back(flags.describe(image,writer,scalars));
-        if (flags.writers.size()==1 && !flags.unresolved && !bounded &&
-            (writer.mnemonic==ZYDIS_MNEMONIC_CMP || writer.mnemonic==ZYDIS_MNEMONIC_TEST)) {
-            const auto first=g.blocks[block].first;
-            const bool simplify=compact && choice && !choice->taken.has_value() && writer.mask==flags.required &&
-                flag_branch(ins) && !g.code.overlapping && !image.project;
+        if (single && (writer.mnemonic==ZYDIS_MNEMONIC_CMP || writer.mnemonic==ZYDIS_MNEMONIC_TEST)) {
             comparison_sources(image,std::span(g.code.ops).subspan(first,use-first),out.lines.back(),
                                g.code.ops[use],ins.mnemonic,simplify ? compact : nullptr,
                                (choice ? *choice : decision).predicate,described);
@@ -3409,8 +3425,7 @@ static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowR
             out.lines.push_back({op.ip,case_guard(result,c,g.code.switches.at(op.ip),entry),context});
             continue;
         }
-        auto text = std::string(c.direct_entry ? "direct " : c.before_retest ? "before retest " : "") +
-                    (c.taken ? "taken: " : "fall-through: ");
+        auto text=std::string(c.direct_entry ? "direct " : c.before_retest ? "before retest " : "");
         BranchDecision decision;
         const auto evidence=branch_writers(g,image,c.block,b.last,range.start,2,&decision,compact ? &c : nullptr);
         if (decision.predicate) {
@@ -3418,6 +3433,7 @@ static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowR
             out.lines.push_back({op.ip,std::move(text),context});
             continue;
         }
+        text+=c.taken ? "taken: " : "fall-through: ";
         text+=format_flow_instruction(image,op.ip,op.length,direct(op));
         if (decision.taken)
             text+=(*decision.taken==c.taken ? " ; fixed edge" : " ; impossible edge")+decision.basis();

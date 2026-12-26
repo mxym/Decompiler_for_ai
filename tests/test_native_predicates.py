@@ -515,9 +515,20 @@ def check_float(exe, root):
         ("0f 2f c1 89 42 04", "xmm0.f32", "xmm1.f32", True),
         ("66 0f 2e 01 0f 28 c2", "xmm0.f64", "f64[rcx]", True),
     ]
+    # Compact guards describe the requested edge, which can be either
+    # of the complementary predicates. Check all eight hardware outcomes
+    # for both widths using the same unordered and signed-zero examples.
+    compact = root/"fp-guards.dll"
+    guards = []
+    for compare in ("0f 2e 01", "66 0f 2f c1", "c5 f8 2e c1"):
+        guards.extend(bytes.fromhex(f"{compare} {j:x} 01 c3 c3") for j in jumps)
+    data, starts = program(guards)
+    compact.write_bytes(data)
+    commands = [f"guards {ip+len(body)-delta:x} 1" for ip, body in zip(starts,guards) for delta in (2,1)]
+    replies = run(exe,compact,commands,mode="--session-compact")
     cases = [(form, j) for form in forms for j in jumps]
     rows = views(exe, root/"ordered.dll", [f"{form[0]} {j:x} 02 89 02 c3" for form, j in cases])
-    for ((_, a, b, saved), j), body in zip(cases, rows):
+    for i, (((_, a, b, saved), j), body) in enumerate(zip(cases, rows)):
         exprs = {}
         for term, test in [(f"{a} >= {b}", float.__ge__), (f"{a} > {b}", float.__gt__),
                            (f"isunordered({a}, {b})", lambda x, y: x != x or y != y),
@@ -526,6 +537,13 @@ def check_float(exe, root):
             exprs[term] = values
             negated = "!"+term if term.startswith("is") else "!("+term+")"
             exprs[negated] = [not v for v in values]
+        if i<len(guards):
+            for taken,reply in enumerate(replies[2*i:2*i+2]):
+                condition, sep, rest = text(reply).partition(" @0x")
+                assert sep and rest.endswith((" ->0x" if taken else " else 0x")+
+                                              f"{starts[i]+len(guards[i])-1:x}"), reply
+                result = {k.replace(" ", ""): v for k,v in exprs.items()}[condition]
+                assert result == [store(j,*pair) != bool(taken) for pair in inputs], reply
         lines = body.splitlines()
         assert lines[-2].startswith("if (") and lines[-2].endswith(") [rdx]=eax"), body
         expr = lines[-2][4:-len(") [rdx]=eax")]

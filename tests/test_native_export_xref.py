@@ -238,8 +238,12 @@ def check_compact_guards(exe, root):
         ("f6 c1 80 78", "i8(cl&0x80)<0", "i8(cl&0x80)>=0"),
         ("48 83 f9 80 7c", "i64(rcx)<-128", "i64(rcx)>=-128"),
         ("84 cd 74", "(ch&cl)==0", "(ch&cl)!=0"),
+        ("66 0f 2e c1 74", "!islessgreater(xmm0.f64,xmm1.f64)", "islessgreater(xmm0.f64,xmm1.f64)"),
+        ("0f 2f c1 72", "!(xmm0.f32>=xmm1.f32)", "xmm0.f32>=xmm1.f32"),
+        ("0f 2e c0 7a", "isnan(xmm0.f32)", "!isnan(xmm0.f32)"),
+        ("c5 f9 2e 01 77", "xmm0.f64>f64[rcx]", "!(xmm0.f64>f64[rcx])"),
     )
-    raw = ("44 39 d1 7c", "85 41 08 74", "66 0f 2e c1 74", "85 c9 b9 07 00 00 00 75",
+    raw = ("44 39 d1 7c", "85 41 08 74", "66 0f 2e c1 90 74", "85 c9 b9 07 00 00 00 75",
            "3c 01 78", "83 f8 01 7a",
            "65 83 39 00 74", "31 c0 74", "67 83 79 04 00 74", "39 c8 ff c1 76")
     bodies = [bytes.fromhex(x+" 01 c3 c3") for x in (*[s for s, _, _ in cases], *raw)]
@@ -259,8 +263,8 @@ def check_compact_guards(exe, root):
         assert asm["lines"] == full[4*i+2]["lines"] and asm["lines"][0]["rva"] == branch_pc
         if i < len(cases):
             _, yes, no = cases[i]
-            assert a["lines"][0]["text"] == f"taken: {yes} @0x{start:x} ->0x{to:x}", a
-            assert b["lines"][0]["text"] == f"fall-through: {no} @0x{start:x} else 0x{to:x}", b
+            assert a["lines"][0]["text"] == f"{yes} @0x{start:x} ->0x{to:x}", a
+            assert b["lines"][0]["text"] == f"{no} @0x{start:x} else 0x{to:x}", b
         else:
             for item, other in ((a, full[4*i]), (b, full[4*i+3])):
                 assert other["lines"] == [dict(item["lines"][0], at=f"0x{branch_pc:x}")], other

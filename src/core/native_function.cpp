@@ -6395,11 +6395,20 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
     return answer;
 }
 
-std::string float_branch_condition(const Image &image,std::uint32_t ip,ZydisMnemonic branch,const FloatOperands &values) {
+std::string float_branch_condition(const Image &image,std::uint32_t ip,ZydisMnemonic branch,const FloatOperands &values,
+                                   std::optional<bool> selected) {
     FunctionOp op;
-    if (!float_outcomes(branch) || !intel_decoder().read(image.at(ip,true),op.ins,op.ops) ||
+    auto outcomes=float_outcomes(branch);
+    if (!outcomes || !intel_decoder().read(image.at(ip,true),op.ins,op.ops) ||
         !scalar_compare_width(op.ins.mnemonic)) return {};
-    return float_condition(image,ip,op,float_outcomes(branch),0,values);
+    if (selected) {
+        if (op.ins.avx.has_sae || op.ins.operand_count_visible!=2 ||
+            op.ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT) || op.ins.address_width!=64) return {};
+        // Complement the hardware outcomes, including unordered. In
+        // particular !JB is >=, while JB itself also accepts a NaN.
+        if (!*selected) outcomes^=15u;
+    }
+    return float_condition(image,ip,op,outcomes,0,values);
 }
 
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
