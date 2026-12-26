@@ -40,7 +40,7 @@ class LiteralIndex {
     struct Block {
         std::unique_ptr<std::uint64_t[]> data;
         unsigned words=0;
-        void build(std::span<const std::uint8_t> bytes,bool pairs) noexcept {
+        void build(std::span<const std::uint8_t> bytes,bool pairs,bool small) noexcept {
             LiteralBits scratch;
             if (pairs) scratch.pairs(bytes);
             else {
@@ -54,9 +54,9 @@ class LiteralIndex {
             // survive, at a resolution chosen from this block's density.
             unsigned used=0;
             for (auto v:scratch.bits) used+=std::popcount(v);
-            unsigned n=1024;
+            unsigned n=small ? 512 : 1024;
             if (used<2500) n=128;
-            else if (used<(pairs ? 9000 : 14600)) n=256;
+            else if (used<(small ? 8192 : pairs ? 9000 : 14600)) n=256;
             else if (pairs && used<17000) n=512;
             auto copy=std::unique_ptr<std::uint64_t[]>(new (std::nothrow) std::uint64_t[n]);
             if (!copy) return;
@@ -89,12 +89,13 @@ class LiteralIndex {
     static constexpr std::size_t blocks=64;
     struct Page {
         std::array<Block,blocks> items;
-        std::size_t bytes=sizeof(Page);
+        std::size_t bytes=sizeof(Page),width=0;
         unsigned count=0;
         bool pairs=false;
         std::uint64_t pending=0;  // Owned by the query thread.
         std::atomic<std::uint64_t> ready{0};
         bool busy(unsigned i) const { return (pending>>i)&1; }
+        std::size_t charge() const { return width<step ? sizeof(LiteralBits)/2 : sizeof(LiteralBits); }
     };
     // A queued job borrows the session mapping, never an I/O buffer.
     // Pages are stable map nodes and cannot be evicted while pending.
@@ -105,11 +106,10 @@ class LiteralIndex {
         std::uint64_t mask;
         const CapturedLayout *capture;
         void build(unsigned i) const noexcept {
-            static_assert(step==CapturedPlan::step);
-            const auto offset=(base+i)*step;
-            const auto n=std::min(step+overlap,total-offset);
+            const auto offset=(base+i)*page->width;
+            const auto n=std::min(page->width+overlap,total-offset);
             const auto bytes=capture ? capture->filter_bytes(data,offset,n) : data.subspan(offset-origin,n);
-            if (bytes.size()==n) page->items[i].build(bytes,page->pairs);
+            if (bytes.size()==n) page->items[i].build(bytes,page->pairs,page->width<step);
         }
     };
     struct Background {
@@ -164,6 +164,8 @@ class LiteralIndex {
     std::unique_ptr<Background> background;
     std::size_t used=0,outstanding=0;
     std::array<std::size_t,2> stored{};
+    std::size_t pair_width=step;
+    std::size_t width(bool pairs) const { return pairs ? pair_width : step; }
     std::size_t allowance=0;
     static constexpr std::size_t reserve=sizeof(Page)+sizeof(LiteralBits)*blocks;
     void publish(Page &page,std::uint64_t mask) {
@@ -176,7 +178,7 @@ class LiteralIndex {
     }
 public:
     static constexpr std::size_t step=256u<<10,span=blocks*step,overlap=2*LiteralQuery::prefix-1;
-    bool complete(std::size_t total,bool pairs=false) const { return total && stored[pairs]==1+(total-1)/step; }
+    bool complete(std::size_t total,bool pairs=false) const { return total && stored[pairs]==1+(total-1)/width(pairs); }
     std::size_t bytes() const { return used; }
     // Publish completed masks between requests. A query already in
     // progress sees a fixed set of candidates, including on search-next.
@@ -187,7 +189,7 @@ public:
             const auto done=page.ready.exchange(0,std::memory_order_acquire);
             page.pending&=~done;
             outstanding-=std::popcount(done);
-            used-=std::popcount(done)*sizeof(LiteralBits);
+            used-=std::popcount(done)*page.charge();
             publish(page,done);
         }
     }
@@ -196,9 +198,16 @@ public:
     bool admit(std::size_t first,std::size_t last,std::size_t budget) {
         if (first>=last) return false;
         allowance=budget;
+        // Raw byte pairs are common in ordinary binary data. Smaller blocks
+        // keep unrelated occurrences from admitting a whole 256 KiB range.
+        // At most 4 KiB per 64 KiB block leaves half the budget for
+        // printable grams when the allowance covers 1/8 of the selection.
+        // Fix the grid while any page is present, including pending jobs.
+        if (indexes[1].empty()) pair_width=(last-first-1)/8<budget ? step/4 : step;
         if (used+reserve<=allowance) return true;
         for (auto &pages:indexes) for (auto it=pages.begin();it!=pages.end();) {
-            if (it->second.pending || (it->first>=first/span && it->first<=(last-1)/span)) { ++it; continue; }
+            const auto page_size=blocks*it->second.width;
+            if (it->second.pending || (it->first>=first/page_size && it->first<=(last-1)/page_size)) { ++it; continue; }
             used-=it->second.bytes;
             stored[it->second.pairs]-=it->second.count;
             it=pages.erase(it);
@@ -212,11 +221,12 @@ public:
         const auto length=capture ? selected : bytes.size();
         if (first>=end || end>length || origin>=total || length>total-origin) return;
         auto &pages=indexes[pairs];
-        auto at=(origin+first)/step;
-        if (at*step<origin) ++at;
+        const auto unit=width(pairs);
+        auto at=(origin+first)/unit;
+        if (at*unit<origin) ++at;
         const auto visible=origin+length,finish=origin+end;
-        const auto last=finish==total ? 1+(total-1)/step :
-            std::min(finish,visible==total ? visible : visible-std::min(visible,overlap))/step;
+        const auto last=finish==total ? 1+(total-1)/unit :
+            std::min(finish,visible==total ? visible : visible-std::min(visible,overlap))/unit;
         while (at<last && used+reserve<=allowance) {
             const auto group=at/blocks,base=group*blocks;
             const auto stop=std::min(last,base+blocks);
@@ -227,7 +237,7 @@ public:
             for (;at<stop;++at) {
                 const auto i=static_cast<unsigned>(at-base);
                 if (it!=pages.end() && (it->second.busy(i) || it->second.items[i].words)) continue;
-                if (!known(at*step)) continue;
+                if (!known(at*unit)) continue;
                 ids[count++]=i;
                 mask|=UINT64_C(1)<<i;
             }
@@ -235,6 +245,7 @@ public:
             if (it==pages.end()) {
                 it=pages.try_emplace(group).first;
                 it->second.pairs=pairs;
+                it->second.width=unit;
                 used+=sizeof(Page);
             }
             auto &page=it->second;
@@ -244,7 +255,7 @@ public:
                 if (background->submit(job)) {
                     page.pending|=mask;
                     outstanding+=count;
-                    used+=count*sizeof(LiteralBits);
+                    used+=count*page.charge();
                     continue;
                 }
             }
@@ -263,12 +274,13 @@ public:
     void select(const LiteralQuery &key,std::size_t first,std::size_t last,Include include) const {
         const auto &pages=indexes[key.byte_pairs()];
         if (!key.active() || pages.empty()) return include(first,last);
+        const auto unit=width(key.byte_pairs()),page_size=blocks*unit;
         auto start=first;
-        for (auto it=pages.lower_bound(first/span);it!=pages.end() && it->first*span<last;++it) {
-            auto pos=std::max(first,it->first*span);
-            auto i=pos%span/step;
+        for (auto it=pages.lower_bound(first/page_size);it!=pages.end() && it->first*page_size<last;++it) {
+            auto pos=std::max(first,it->first*page_size);
+            auto i=pos%page_size/unit;
             for (;i<blocks && pos<last;++i) {
-                const auto end=pos+std::min(last-pos,step-pos%step);
+                const auto end=pos+std::min(last-pos,unit-pos%unit);
                 if (!it->second.busy(static_cast<unsigned>(i)) && !it->second.items[i].includes(key)) {
                     if (start<pos) include(start,pos);
                     start=end;

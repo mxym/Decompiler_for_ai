@@ -69,10 +69,16 @@ bool check_byte_pairs() {
     if (index.complete(data.size(),true) || !selects(a,key) || !selects(b,key) ||
         !selects(4*step,key) || selects(5*step,key) || selects(4*step,absent)) return false;
     index.observe(data,0,4*step,data.size(),data.size(),any,nullptr,false,true);
-    if (!index.complete(data.size(),true) || selects(4*step,key)) return false;
+    if (!index.complete(data.size(),true) || selects(4*step,key) || selects(0,key)) return false;
+    // The first match is in the final quarter of the first coarse block.
+    // Widening the selection must keep the smaller grid until eviction.
+    if (!index.admit(0,4*LiteralIndex::span,2u<<20) || selects(0,key) || !selects(a,key)) return false;
     if (index.admit(LiteralIndex::span,2*LiteralIndex::span,0)) return false;
-    return !index.bytes() && !index.complete(data.size()) && !index.complete(data.size(),true) &&
-           selects(4*step,key) && selects(4*step,absent);
+    if (index.bytes() || index.complete(data.size()) || index.complete(data.size(),true) ||
+        !selects(4*step,key) || !selects(4*step,absent)) return false;
+    if (!index.admit(0,4*LiteralIndex::span,2u<<20)) return false;
+    index.observe(data,0,0,data.size(),data.size(),any,nullptr,false,true);
+    return index.complete(data.size(),true) && selects(0,key) && selects(a,key) && selects(b,key);
 }
 
 bool check_literals() {
