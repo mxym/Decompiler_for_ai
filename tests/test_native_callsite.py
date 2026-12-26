@@ -2961,6 +2961,12 @@ def check_submitted_inputs(exe, root):
         row, _ = select("8b442430 884c2431 89442420 4889d1", target)
         assert "mem32[rsp+32]=eax" in row, row
 
+    # No incoming register or scalar remains to trigger a fresh rendering
+    # after this indirect call. The stack assignment alone is sufficient.
+    row, full = select("ffd3 488d05 e3ffffff 4889442420 41b902000000", read)
+    assert row == "call +0x1000 [mem64[rsp+32]=image+0x1000@+0x101d,r9d=2]", row
+    assert "mem64[rsp+32]=rax" in full and "@+0x101d" not in full, full
+
     # EDX can forward the low bytes of the caller's ECX. One path
     # through a 32-bit move prevents reusing the whole entry register.
     tail = " 8b03 b907000000"

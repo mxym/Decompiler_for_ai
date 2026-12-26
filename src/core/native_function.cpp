@@ -5922,7 +5922,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         // A single call has no preceding setup in view. Keep any
         // incoming-register or frame proof out of the shared row cache.
         const bool detail=focus.origins || focus.addresses || focus.present || (selected && [&] {
-            if (!focus.scalars.empty()) return true;
+            if (focus.grouped_store || !focus.scalars.empty()) return true;
             const auto site=code.known_calls.find(format.call_site);
             if (site==code.known_calls.end()) return false;
             const auto &info=site->second;

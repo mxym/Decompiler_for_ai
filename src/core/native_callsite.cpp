@@ -4713,10 +4713,17 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     }
     std::optional<StackReads> stack_reads;
     for (unsigned i=0;i<writes.stack.size();++i) {
-        if (!writes.stack[i] || writes.stack[i]>=row_start) continue;
+        if (!writes.stack[i]) continue;
         const auto store=code.ops.find(writes.stack[i]);
         if (store==code.ops.end() || store->second.names) continue;
         const auto *v=store->second.ops;
+        if (writes.stack[i]>=row_start) {
+            // This store is already in the selected row. Let its
+            // assignment show the source without a second prior list.
+            if (!listing && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && bit(v[1].reg.value))
+                focus.grouped_store=true;
+            continue;
+        }
         const auto bits=v[0].size;
         const auto value=v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?
             std::optional{PreparedArguments::number(v[1].imm.value.u,bits).value} : stored_register(image,code,store,writes.verified_local);
