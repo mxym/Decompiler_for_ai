@@ -51,6 +51,113 @@ def check_frame_suffix(exe, path):
             assert ("stack value unresolved" in scope)==(not expected), answer
 
 
+def check_callee_footprints(exe, path):
+    # Load the same saved dword after each helper. Only a complete bound
+    # disjoint from that dword lets the old write survive the call.
+    def check(helper, known, *, pointer="488d4c2430", child=None, slot=32):
+        prefix = bytes.fromhex(f"4883ec68 c74424{slot:02x} 78563412 " + pointer)
+        tail = bytes.fromhex(f"8b5424{slot:02x} 4883c468 c3")
+        caller = prefix + bytes.fromhex("e800000000") + tail
+        bodies = [caller, bytes.fromhex(helper)]
+        if child:
+            bodies.append(bytes.fromhex(child))
+        image, offsets = program(bodies)
+        ip = offsets[0]+len(prefix)+5
+        struct.pack_into("<i", image, 512+len(prefix)+1, offsets[1]-ip)
+        if child:
+            at = offsets[1]+bodies[1].index(bytes.fromhex("e800000000"))
+            struct.pack_into("<i", image, 512+at+1-offsets[0], offsets[2]-at-5)
+        path.write_bytes(image)
+        commands = [f"origin {ip:x},mem32[rsp+{slot}]", f"origin {ip+4:x},edx"]
+        direct, via, again = session(exe, path, *commands, commands[0], compact=True)
+        assert direct["lines"]==again["lines"], (helper, direct, again)
+        for answer in (direct, via):
+            assert any(x["rva"]==offsets[0]+4 for x in answer["lines"]) == known, (helper, pointer, answer)
+        if known:
+            assert text(direct)==["u32(0x12345678)"], (helper, direct)
+
+    # The callee writes through an actual caller-frame pointer. A
+    # one-byte overlap blocks the query, as does a second unknown write.
+    check("55 4889e5 0f1101 5d c3", True)
+    check("55 4889e5 0f1101 5d c3", False, pointer="488d4c2421")
+    check("4889c8 8910 c3", True, pointer="488d4c2424")
+    check("4889c8 8910 c3", False, pointer="488d4c2423")
+    check("8951f0 c3", False)
+    check("8911 8902 c3", False)
+    check("8911 c3", False, pointer="4889d1")
+    check("8951f0 c3", True, pointer="488d4c2440")
+    # The two arms can return at different addresses. They must agree
+    # on stack depth. Home stores end immediately before the fifth slot.
+    check("85c9 7401 c3 89442424 c3", True)
+    check("85c9 7401 c3 89442424 c3", False, slot=28)
+    check("85c9 7401 c3 89442428 c3", False)
+    check("85c9 7401 c3 4883ec08 c3", False)
+    check("85c9 7401 c3 8902 c3", False)
+    check("85c9 7401 c3 c20800", False)
+    check("85c9 7401 c3 ffe0", False)
+    check("85c9 7401 c3 4883ec18 89442408 4883c418 c3", True)
+    check("ebfe", False)
+    check("85c9 7401 c3 85d2 75fc c3", True)
+    nested = "4883ec28 e800000000 4883c428 c3"
+    check(nested, True, child="85c9 7401 c3 89442424 c3")
+    check(nested, False, child="85c9 7401 c3 8902 c3")
+    check(nested, False, child="85c9 7401 c3 89442450 c3")
+
+
+def check_frame_operands(exe, path):
+    base = "488d6c2428 "
+    put = "c7442420 78563412 "
+    slot = "c745f8 07000000 "
+    diamonds = "85c9740190 " * 36
+    cases = [
+        (base + put, ["u32(0x12345678)"]),
+        (base + slot, ["u32(7)"]),
+        (base + put + "4883ec20", ["u32(0x12345678)"]),
+        (base + diamonds + put, ["u32(0x12345678)"]),
+        (base + diamonds + slot, ["u32(7)"]),
+        (base + "85c97409 " + slot + "eb07 c745f8 09000000", ["u32(7)", "u32(9)"]),
+        ("85c97407 " + base + "eb05 " + base + put, ["u32(0x12345678)"]),
+        ("85c97407 " + base + "eb05 488d6c2420 " + put, []),
+        ("85c97405 " + base + put, []),
+        (put, []),
+        ("4889cd " + slot, []),
+        (base + put + "5d", []),
+        (base + put + "4889cd", []),
+        (base + put + "488902", []),
+        (base + put + "85c97407 " + slot, ["u32(0x12345678)", "u32(7)"]),
+    ]
+    data, entries = program([bytes.fromhex(head+" c3") for head, _ in cases])
+    path.write_bytes(data)
+    queries = [f"origin rva:{ip+len(bytes.fromhex(head)):x},mem32[rbp-0x8]"
+               for ip, (head, _) in zip(entries, cases)]
+    for compact in (False, True):
+        answers = session(exe, path, *queries, *reversed(queries), compact=compact)
+        for (head, expected), answer in zip(cases+cases[::-1], answers, strict=True):
+            assert text(answer)==expected, (head, answer)
+    ip = entries[0]+len(bytes.fromhex(cases[0][0]))
+    whole, part, shifted = session(exe, path, f"origin {ip:x},mem64[rbp-8]",
+                                   f"origin {ip:x},mem16[rbp-7]", f"origin {ip:x},mem8[rbp-5]")
+    assert "low32" in text(whole)[0] and "upper bits unresolved" in whole["scope"], whole
+    assert text(part)==["u16(0x3456)"] and text(shifted)==["u8(18)"], (part, shifted)
+    # A distant prologue and a branch before a partial store use the
+    # same RSP proof. A query just before POP still sees the old frame.
+    prefix = bytes.fromhex("55 4889e5 4883ec28 " + diamonds + put)
+    data, _ = program([prefix + bytes.fromhex("4883c428 5d c3")])
+    path.write_bytes(data)
+    ip = 0x1000+len(prefix)
+    bp, sp, during, after = session(exe, path, f"origin {ip:x},mem64[rbp-8]",
+                                   f"origin {ip:x},mem64[rsp+32]", f"origin {ip+4:x},mem32[rbp-8]",
+                                   f"origin {ip+5:x},mem32[rbp-8]")
+    assert bp["lines"]==sp["lines"] and "low32" in text(bp)[0], (bp, sp)
+    assert text(during)==["u32(0x12345678)"] and not text(after), (during, after)
+    # RBP is still a frame pointer when it is established at the bottom.
+    prefix = bytes.fromhex("4889e5 " + put)
+    data, _ = program([prefix + b"\xc3"])
+    path.write_bytes(data)
+    pos, = session(exe, path, f"origin {0x1000+len(prefix):x},mem32[rbp+32]")
+    assert text(pos)==["u32(0x12345678)"], pos
+
+
 def check_stack_portions(exe, path):
     # The low half of a stack slot is not zero-extended by a dword
     # store. The explicit source view can still retain that half.
@@ -182,9 +289,12 @@ def check_stack_operand(exe, path):
                 ("below_sp", "mem32[rsp-4]", "u32(9)")):
             result, = session(exe, path, ask(name, spec), compact=compact)
             assert text(result)[0].split(" ; ")[0] == expected, (name, result)
+    unknown, = session(exe, path, ask("word", "mem32[rbp+32]"))
+    assert not unknown["lines"] and "unresolved" in unknown["scope"], unknown
     invalid = ("mem0[rsp]", "mem128[rsp]", "mem32[rax]", "mem32[rsp+]", "mem32[rsp+rax]",
+               "mem32[rbp+]", "mem64[rbp+rax]", "mem8[rbp+2147483648]",
                "mem32[rsp+-1]", "mem32[rsp+0x]", "mem32[rsp+2147483648]", "mem8[rsp-2147483649]")
-    error = "expected mem8, mem16, mem32 or mem64 with [rsp+offset]"
+    error = "expected mem8, mem16, mem32 or mem64 with [rsp+offset] or [rbp+offset]"
     session(exe, path, *(ask("word", name) for name in invalid), errors=[error] * len(invalid))
 
     # A RIP-relative load of a constant may reach the store through
@@ -227,6 +337,15 @@ def check_stack_operand(exe, path):
 
 
 def check_store_producers(exe, path):
+    # An indirect call might not define EAX. The later, definite reload
+    # still feeds the outgoing argument and retains its own address.
+    prefix = bytes.fromhex("4883ec38 ffd1 89442430 8b442430 89442420")
+    data, _ = program([prefix+bytes.fromhex("ffd3 4883c438 c3")])
+    path.write_bytes(data)
+    answer, = session(exe, path, f"origin {0x1000+len(prefix):x},mem32[rsp+32]")
+    assert text(answer)==["mov [rsp+0x20], eax ; from +0x100a", "input: mov eax, [rsp+0x30]"], answer
+    assert "earlier source unresolved" in answer["scope"]
+
     # The defining operation survives even if one of its inputs is
     # unresolved. A volatile value, partial write or possible alternative
     # must never look like a full producer of the queried stack bytes.
@@ -769,6 +888,8 @@ def check_vector_spill_gpr_slices(exe, path):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
+        check_callee_footprints(exe, Path(tmp)/"footprints.dll")
+        check_frame_operands(exe, Path(tmp)/"frame-operands.dll")
         check_stack_portions(exe, Path(tmp)/"portions.dll")
         check_frame_suffix(exe, Path(tmp)/"frame-suffix.dll")
         check_stack_operand(exe, Path(tmp)/"operands-stack.dll")

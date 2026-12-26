@@ -132,7 +132,7 @@ struct Values {
             path[first]=code[first].ip;
         }
         const auto source=stack_path_origin(image,std::span(path).subspan(first,pos-first),
-            {0,v.size,0,static_cast<std::int32_t>(v.mem.disp.value)},cache,v.mem.base);
+            {0,v.size,0,static_cast<std::int32_t>(v.mem.disp.value),false,v.mem.base},cache);
         if (!source || source->stores.size()!=1 || !source->stores.front().literal) return {};
         const auto &store=source->stores.front();
         for (unsigned i=first;i<pos;++i)

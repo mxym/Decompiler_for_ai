@@ -1785,7 +1785,7 @@ std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,
     unsigned size=1,edges=256;
     bool cycle=false;
     for (unsigned i=0;i<size;++i) {
-        if (read.rsp_offset && g.external(ids[i])) return {};
+        if (read.offset && g.external(ids[i])) return {};
         const auto &b=g.blocks[ids[i]];
         blocks[i].code=std::span(g.code.ops).subspan(b.first,b.last-b.first+1);
         for (const auto pred:g.predecessors(ids[i])) {
@@ -2109,7 +2109,10 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
     // A store can have a definite producer even if that producer reads
     // untracked memory or has more than one input. Keep only complete
     // writes, never a conditional update or part of a wider register.
-    if (source.limited || scan.needs_operand_paths || (scan.uncertain && !scan.stack_read && !scan.possible_return)) {
+    // A possible return at the far end of the chain must not suppress
+    // an already established load or copy nearer the requested store.
+    const bool prior_call=scan.possible_return && rows.size()==1;
+    if (source.limited || scan.needs_operand_paths || (scan.uncertain && !scan.stack_read && !prior_call)) {
         if (!show_prefix || !scan.defined_prefix || scan.defined_prefix>rows.size()) return false;
         rows.resize(scan.defined_prefix);
         scan.uncertain=true;
@@ -2286,21 +2289,12 @@ public:
     }
 };
 
-// For a local spill in a long APX function the frame setup can be far
-// outside the value history. Prove just its base relation on all paths
-// reaching this suffix. A back edge includes the entire starting block.
-static std::optional<StackOrigin> frame_suffix(const Graph &g,const Image &image,std::uint32_t entry,
-        std::span<const std::uint32_t> path,const OriginScan::StackRead &read,unsigned &remaining) {
+// Establish RBP relative to RSP before the instruction at index first.
+// Back edges must also agree with this relation. No slot contents are
+// propagated by this walk.
+static std::optional<BaseRelation> frame_relation_before(const Graph &g,const Image &image,
+        std::uint32_t entry,unsigned first,unsigned &remaining) {
     const auto ops=std::span(g.code.ops);
-    unsigned first=missing;
-    for (auto n=path.size();n;--n) {
-        const auto pos=std::lower_bound(ops.begin(),ops.end(),path[n-1],
-            [](const Op &op,std::uint32_t at){ return op.ip<at; });
-        if (pos==ops.end() || pos->ip!=path[n-1]) return {};
-        if (pos->flow==Flow::Call) { path=path.subspan(n); break; }
-        first=static_cast<unsigned>(pos-ops.begin());
-    }
-    if (first==missing || path.front()==entry) return {};
     // Bound work by the relevant predecessors. A large, unrelated
     // successor region should neither block this query nor grow its cache.
     if (g.frame_relations.empty() && g.blocks.size()<=4096) g.frame_relations.resize(g.blocks.size());
@@ -2340,8 +2334,28 @@ static std::optional<StackOrigin> frame_suffix(const Graph &g,const Image &image
         if (!check(id,g.blocks[id].last+1,seen.at(id))) return {};
     }
     if (base.offset==INT64_MIN) return {};
-    auto origin=stack_path_origin(image,path,read,g.origin,ZYDIS_REGISTER_RSP,base.offset);
-    if (origin) origin->assumes_call_frame=base.assumes_call_frame;
+    return base;
+}
+
+// For a local spill in a long APX function the frame setup can be far
+// outside the value history. Prove just its base relation on all paths
+// reaching this suffix. A back edge includes the entire starting block.
+static std::optional<StackOrigin> frame_suffix(const Graph &g,const Image &image,std::uint32_t entry,
+        std::span<const std::uint32_t> path,const OriginScan::StackRead &read,unsigned &remaining) {
+    const auto ops=std::span(g.code.ops);
+    unsigned first=missing;
+    for (auto n=path.size();n;--n) {
+        const auto pos=std::lower_bound(ops.begin(),ops.end(),path[n-1],
+            [](const Op &op,std::uint32_t at){ return op.ip<at; });
+        if (pos==ops.end() || pos->ip!=path[n-1]) return {};
+        if (pos->flow==Flow::Call) { path=path.subspan(n); break; }
+        first=static_cast<unsigned>(pos-ops.begin());
+    }
+    if (first==missing || path.front()==entry) return {};
+    const auto base=frame_relation_before(g,image,entry,first,remaining);
+    if (!base) return {};
+    auto origin=stack_path_origin(image,path,read,g.origin,base->offset);
+    if (origin) origin->assumes_call_frame=base->assumes_call_frame;
     return origin;
 }
 
@@ -2377,24 +2391,45 @@ static std::optional<StackOrigin> frame_spill(const Graph &g,const Image &image,
     return result;
 }
 
-// An explicit RSP operand is read before the selected instruction.
+// An explicit frame operand is read before the selected instruction.
 // Never treat the current CALL, PUSH or store as a reaching definition.
 NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entry,std::uint32_t ip,
                             std::span<const std::uint32_t> path,std::string_view name,
                             unsigned limit,bool entry_known,bool walk) {
     NativeAnswer result;
-    const auto read=stack_operand(name);
+    auto read=stack_operand(name);
     if (!read) {
-        result.error="expected mem8, mem16, mem32 or mem64 with [rsp+offset]";
+        result.error="expected mem8, mem16, mem32 or mem64 with [rsp+offset] or [rbp+offset]";
         return result;
     }
     result.scope=name;
     StackPortion portion;
-    auto source=stack_path_origin(image,path,*read,g.origin,ZYDIS_REGISTER_RSP,INT64_MIN,&portion);
+    auto source=stack_path_origin(image,path,*read,g.origin,INT64_MIN,&portion);
     unsigned remaining=768;
     if (!source && walk && entry_known && !g.code.overlapping && !g.code.resume) {
-        source=stack_predecessors(g,image,entry,ip,*read,remaining);
-        if (!source) source=frame_spill(g,image,entry,ip,path,*read);
+        // The frame setup may precede the local history. Resolve the
+        // coordinate first so a constant, partial store or SETcc has
+        // the same evidence through either register.
+        bool assumed=false;
+        if (read->base==ZYDIS_REGISTER_RBP && g.entries.empty() && g.code.call_entries.empty() &&
+            !g.code.switch_limited && g.code.partial.empty() && !image.go_code(entry)) {
+            const auto &ops=g.code.ops;
+            const auto pos=std::lower_bound(ops.begin(),ops.end(),ip,
+                [](const Op &op,std::uint32_t at){return op.ip<at;});
+            if (pos!=ops.end() && pos->ip==ip) {
+                unsigned budget=4096;
+                const auto base=frame_relation_before(g,image,entry,static_cast<unsigned>(pos-ops.begin()),budget);
+                if (base && base->offset+*read->offset>=INT32_MIN && base->offset+*read->offset<=INT32_MAX) {
+                    read->base=ZYDIS_REGISTER_RSP;
+                    read->offset=static_cast<std::int32_t>(base->offset+*read->offset);
+                    assumed=base->assumes_call_frame;
+                    source=stack_path_origin(image,path,*read,g.origin,INT64_MIN,&portion);
+                }
+            }
+        }
+        if (!source) source=stack_predecessors(g,image,entry,ip,*read,remaining);
+        if (!source && read->base==ZYDIS_REGISTER_RSP) source=frame_spill(g,image,entry,ip,path,*read);
+        if (source) source->assumes_call_frame|=assumed;
     }
     if (!source) {
         result.scope+="; stack value unresolved";

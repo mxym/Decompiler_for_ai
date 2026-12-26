@@ -71,8 +71,9 @@ struct OriginScan {
         unsigned row,bits,byte;
         // Explicit memory queries read at the point just before an
         // instruction. Ordinary reads still use its decoded memory operand.
-        std::optional<std::int32_t> rsp_offset{};
+        std::optional<std::int32_t> offset{};
         bool vector_load=false;
+        ZydisRegister base=ZYDIS_REGISTER_RSP;
     };
     std::optional<StackRead> stack_read;
     // Optional continuation for an explicit query in its own flow graph.
@@ -169,10 +170,10 @@ struct StackPortion {
     bool predicate=false;
     std::optional<NativeLine> flags;
 };
-// Explicit origin requests use RSP. A branch can supply an RBP-relative
-// displacement only when the path establishes its frame coordinates.
+// An RBP-relative displacement is usable only when the path establishes
+// its frame coordinates, both for explicit queries and for branch loads.
 std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const std::uint32_t> path,
-    const OriginScan::StackRead &read,OriginCache &cache,ZydisRegister base=ZYDIS_REGISTER_RSP,
+    const OriginScan::StackRead &read,OriginCache &cache,
     std::int64_t initial_bp=INT64_MIN,StackPortion *portion=nullptr);
 // Block 0 contains the read. The other blocks form its predecessor closure.
 std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,std::span<const StackBlock> blocks,
