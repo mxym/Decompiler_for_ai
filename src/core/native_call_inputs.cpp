@@ -1940,6 +1940,7 @@ struct Probe {
         Value reload{};
         std::uint16_t possible_alias=0;
         bool homed=false;
+        bool zero_extend=false;
     };
 
     // An ordinary nested Itanium name with four explicit arguments
@@ -2165,6 +2166,15 @@ struct Probe {
                 // An aligned reload is a transfer of entry bytes, like
                 // a register copy. Keep other home aliases unresolved.
                 if (!aligned_home) {
+                    // A zero-extended field of a previously read integer
+                    // consumes these entry bytes. Do not move the high
+                    // byte's origin to the low byte of the destination.
+                    if (!depth && !layout && !extended && move->zero_extend &&
+                        !s.frame_escaped && !s.home_exposed && carried==bits &&
+                        op.size<=16 && offset%8+op.size/8<=8 && (low_reads&(1u<<win[slot]))) {
+                        const auto field=static_cast<unsigned char>(carried>>(slot*8));
+                        return observe({static_cast<unsigned char>(win[slot]+1),field},field);
+                    }
                     input_conflict=true;
                     return false;
                 }
@@ -2177,12 +2187,15 @@ struct Probe {
             }
         }
         if (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
-            s.scalar_homes&=~bits;
-            // A partial overwrite must not turn an entry copy into a
-            // scratch slot. Keep this exclusion across incoming paths.
-            if (scalar_source || !aligned_home || (op.size!=32 && op.size!=64) ||
-                op.actions!=ZYDIS_OPERAND_ACTION_WRITE || (move && move->source.origin))
-                non_scratch_writes|=bits;
+            // An ordinary, same-size replacement of a scalar leaves
+            // its home fully initialized. This mask classifies the
+            // address only. Never recover the overwritten value from
+            // it or let a path bypassing the home store reuse it.
+            const bool complete=!scalar_source && aligned_home && (op.size==32 || op.size==64) &&
+                op.actions==ZYDIS_OPERAND_ACTION_WRITE && !(move && move->source.origin);
+            if (!complete || atomic || ((s.scalar_homes>>(slot*8))&255u)!=(bits>>offset))
+                s.scalar_homes&=~bits;
+            if (!complete) non_scratch_writes|=bits;
         }
         if ((op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) && (s.home_origins&bits)) {
             input_conflict=true;
@@ -2620,6 +2633,7 @@ struct Probe {
         Value residual;
         const bool load_from_memory=!unix_abi && ins.operand_count_visible==2 && dst>=0 &&
             (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX) && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY;
+        home_move.zero_extend=load_from_memory && m==ZYDIS_MNEMONIC_MOVZX;
         unsigned vector_kill=0,carried_lanes=0;
         for (unsigned i=0;i<ins.operand_count;++i) {
             const auto &op=ops[i];
@@ -4680,7 +4694,14 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     const bool verify_outgoing=(probe.merged_outgoing&probe.consumed_outgoing)!=0;
     const bool missed=!result.inputs.resolved &&
         (probe.can_refine || (layout && probe.exhausted) || retry_prefix || forwarded_gap || verify_outgoing);
-    if (!depth && !image.sysv_abi() && (finish_prefix || missed || stack_replay) &&
+    // A typed XMM input can interrupt the integer prefix. Permit
+    // one whole-body replay if no existing retry covers this bank.
+    const bool scalar_replay=replayable && !layout && !probe.stack_bytes && !missed && !finish_prefix &&
+        probe.scalar_vectors && !(probe.scalar_vectors&~probe.typed_vectors) &&
+        !(probe.pending_vectors&~probe.scalar_vectors) && !probe.indirect_return_storage &&
+        !probe.stack_argument_address && !probe.rejected_flow && !probe.self_call &&
+        !probe.direct_tail && !probe.open_tail;
+    if (!depth && !image.sysv_abi() && (finish_prefix || missed || stack_replay || scalar_replay) &&
         !probe.input_conflict && !probe.inconsistent_decode && !probe.return_storage) {
         Budget extra{budget.nested};
         extra.coalesce=budget.coalesce;
@@ -4695,7 +4716,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             if (!extra.count) return result;
             extra.inherited=extra.count;
         }
-        const bool whole=replay || stack_replay;
+        const bool whole=replay || stack_replay || scalar_replay;
         auto extended=std::make_unique<Probe>(image,bytes.first(whole ? extent : n),target,extent,extra,0,
                                               layout ? &*layout : nullptr,inferred_leaf,shared,possible_handler);
         extended->refine=true;
@@ -4726,17 +4747,21 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             }
             if (compatible) {
                 result.inputs.trial=trial;
+                // Finishing a loop can still leave an opaque helper.
+                // A mixed bank needs its peers until the full layout
+                // is established independently by the replay.
+                if (scalar_replay) result.inputs.trial.peers=true;
                 // The refined walk can reach a later stack read after
                 // the original ran out of helper work. Keep its exact
                 // byte mask with the trial for the next consistency check.
                 result.stack_bytes|=more.stack_bytes;
             }
         }
-        if (stack_replay) {
+        if (stack_replay || scalar_replay) {
             // scalar_layout already requires a contiguous positional
             // layout, a real return and closed transfers. Every earlier
             // byte read and every observed register must survive as well.
-            if (!more.inputs.resolved || !more.inputs.stack[0] || more.inputs.unresolved ||
+            if (!more.inputs.resolved || (stack_replay && !more.inputs.stack[0]) || more.inputs.unresolved ||
                 extra.cycles || extended->exhausted || extended->inconsistent_decode ||
                 (probe.stack_bytes&~more.stack_bytes) || (probe.scalar_vectors&~more.inputs.vectors))
                 return result;

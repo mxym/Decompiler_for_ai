@@ -1565,6 +1565,64 @@ def check_peer_arithmetic(exe, path):
         assert not first(other), other
 
 
+def check_scalar_homes(exe, path):
+    def inspect(body, setup):
+        leaf = bytes.fromhex(body)
+        entry = 0x1000 + (len(leaf) + 15) // 16 * 16
+        return pe_call(exe, path, [leaf], setup, slots=(0x1000, entry), frame=0x38)
+
+    # XMM2 is homed, consumed, then the slot is reused as a
+    # scratch object. Each path must retire all of the earlier
+    # double or retain a complete scalar in its own home.
+    start = "f20f11542418 f20f2cc2 0301 03c2 4401c8 "
+    call = "4883ec28 488d4c2440 ff1500010000 4883c428 31c0 c3"
+    double = "4889d9 ba04000000 f20f1017 41b902000000"
+    full = "48c744241800000000 "
+    half = "c744241800000000 "
+    for overwrite, valid in ((full, True), ("85d2 7409 " + full, True),
+                             (half, False), ("85d2 7408 " + half, False),
+                             ("c644241800 ", False), ("4889442419 ", False)):
+        row = inspect(start + overwrite + call, double)
+        assert ("sub_1000(rcx,4,xmm2.f64,2)" in row) == valid, (overwrite, row)
+
+    # The upper byte and word of the EDX home belong to EDX.
+    # Require a separate low-byte use and the original stored bytes.
+    head = "89542410 0fb6c2 0301 "
+    tail = "01d0 f3440f2cc2 4401c0 c3"
+    single = "4889d9 ba04000000 f30f1017"
+    for load in ("0fb6542413", "0fb7542412"):
+        row = inspect(head + load + tail, single)
+        assert "sub_1000(rcx,4,xmm2.f32)" in row, row
+    for part in (head + "0fb7542413", head.replace("0fb6c2", "31c0") + "0fb6542413",
+                 "66" + head + "0fb6542413", head + "c644241201 0fb7542412"):
+        row = inspect(part + tail, single)
+        assert "sub_1000(" not in row, (part, row)
+
+
+def check_mixed_replay(exe, path):
+    # The walk stops at the ordinary instruction limit with a
+    # mixed register bank. Only a closed retry can remove the
+    # need for corroboration at another call.
+    def inspect(start, end, setup):
+        leaf = bytes.fromhex(start + "90 " * 520 + end)
+        entry = 0x1000 + (len(leaf) + 15) // 16 * 16
+        return pe_call(exe, path, [leaf], setup, slots=(0x1000, entry), frame=0x38)
+
+    mixed = "f20f2cc2 0301 03c2 4401c8 "
+    group = "4889d9 ba04000000 f20f1017 41b902000000"
+    row = inspect(mixed, "c3", group)
+    assert "sub_1000(rcx,4,xmm2.f64,2)" in row, row
+    for stop in ("f30f2cc2 c3", "ff2500010000", "03442428 c3", "0f"):
+        row = inspect(mixed, stop, group)
+        assert "sub_1000(" not in row, (stop, row)
+    pair = "f30f2cc1 0301 85c0 7501 c3 "
+    setup = "4889d9 f30f100f"
+    row = inspect(pair, "c3", setup)
+    assert "sub_1000(rcx,xmm1.f32)" in row, row
+    row = inspect(pair, "4883ec28 ff1500010000 4883c428 c3", setup)
+    assert "sub_1000(" not in row, row
+
+
 def check_repeated_stack_setup(exe, path):
     # The ordinary and deduplicated walks see the same slots. The
     # ordinary walk spends its helper allowance before the last call
@@ -5521,6 +5579,8 @@ if __name__ == "__main__":
         check_tail_replacement(exe, root / "tail-replacement.dll")
         check_stack_lanes(exe, root / "stack-lanes.dll")
         check_peer_arithmetic(exe, root / "peer-arithmetic.dll")
+        check_scalar_homes(exe, root / "scalar-homes.dll")
+        check_mixed_replay(exe, root / "mixed-replay.dll")
         check_biased_frame(exe, root / "biased-frame.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_late_helpers(exe, root / "late-helpers.dll")
