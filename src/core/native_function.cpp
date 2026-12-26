@@ -6847,7 +6847,7 @@ static bool separate_cleanup(const FunctionCode &code,const ExceptionPaths &path
 static void collect_unwind_calls(const Image &image,std::span<const FlowInstruction> normal,
                                  std::uint32_t end,bool complete,const ExceptionPaths &paths,
                                  std::vector<NativeLine> &lines,bool terse,
-                                 const FunctionCode *caller=nullptr) {
+                                 const FunctionCode *caller=nullptr,std::vector<NativeLine> *imports=nullptr) {
     if (normal.empty() || image.project || !paths.gnu_roots || paths.paths.empty()) return;
     const auto begin=normal.front().ip;
     if (normal.back().ip>=end || normal.back().length>end-normal.back().ip) return;
@@ -6891,6 +6891,13 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
             if (next->ip!=ip || next->length!=insn.ins.length) return;
             continue;
         }
+        if (!insn.direct) {
+            // Verify the same IAT operand as a normal point query. Keep
+            // these transfers out of the direct callees' analysis budget.
+            if (imports && insn.ins.mnemonic==ZYDIS_MNEMONIC_CALL && selected_call(image,ip,insn))
+                calls.rows.push_back({.rva=ip,.kind=BodyRowKind::Assembly,.op=&insn,.text={}});
+            continue;
+        }
         if (!relative_call(insn) || insn.linked() || insn.ins.length!=5 ||
             *insn.direct==ip+5 || image.at(*insn.direct,true).empty()) continue;
         // Compact summaries supplement the normal body with local calls
@@ -6921,6 +6928,11 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
     for (auto &call:calls.rows) {
         // A row is anchored at the CALL, never at the first protected
         // instruction or at another path's shared landing pad.
+        if (!call.op->direct) {
+            call.kind=BodyRowKind::Statement;
+            imports->push_back({call.rva,"EH "+render_row(image,cleanup,calls,call,true)});
+            continue;
+        }
         const auto known=cleanup.known_calls.find(call.rva);
         std::string receiver;
         if (known!=cleanup.known_calls.end() && known->second.count==1 &&
@@ -6992,7 +7004,11 @@ NativeAnswer large_cleanup_call(const Image &image,const FlowListing &code,FlowR
                                 std::uint32_t pc,unsigned limit,unsigned skip) {
     if (!range.end || code.ops.empty() || code.ops.front().ip!=range.start || code.overlapping || code.resume)
         return no_call_page();
-    if (!cache) collect_unwind_calls(image,code.ops,*range.end,code.partial.empty(),paths,cache.emplace(),false);
+    if (!cache) {
+        // This address-ordered list serves only explicit selections.
+        auto &calls=cache.emplace();
+        collect_unwind_calls(image,code.ops,*range.end,code.partial.empty(),paths,calls,false,nullptr,&calls);
+    }
     return cleanup_call_page(*cache,paths,pc,limit,skip);
 }
 
@@ -7108,8 +7124,9 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     }
     const auto &fmt = intel_decoder().formatter;
     RecentFunction::CleanupCalls local_calls;
+    auto &cleanup=recent ? recent->unwind : local_calls;
     auto unwind=[&](bool terse) -> const std::vector<NativeLine> & {
-        auto &calls=(recent ? recent->unwind : local_calls)[terse];
+        auto &calls=terse ? cleanup.compact : cleanup.full;
         if (!calls) {
             auto &lines=calls.emplace();
             if (!code.bound || code.fragment || code.overlap || code.windowed ||
@@ -7117,7 +7134,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             std::vector<FlowInstruction> normal;
             normal.reserve(code.ops.size());
             for (const auto &[ip,op]:code.ops) normal.push_back(op.as_flow(ip,image.pe.subsystem));
-            collect_unwind_calls(image,normal,*code.bound,code.partial.empty(),*exception_paths,lines,terse,&code);
+            collect_unwind_calls(image,normal,*code.bound,code.partial.empty(),*exception_paths,lines,terse,
+                                 &code,terse ? nullptr : &cleanup.imports);
         }
         return *calls;
     };
@@ -7134,6 +7152,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             // when its exact PC was requested.
             if (!exception_paths || !exception_paths->gnu_roots) return no_call_page();
             const auto &calls=unwind(false);
+            if (std::ranges::binary_search(cleanup.imports,format.call_site,{},&NativeLine::rva))
+                return cleanup_call_page(cleanup.imports,*exception_paths,format.call_site,limit,skip);
             return cleanup_call_page(calls,*exception_paths,format.call_site,limit,skip);
         }
     }

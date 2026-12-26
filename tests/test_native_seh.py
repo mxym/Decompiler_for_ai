@@ -435,12 +435,22 @@ def check(exe, root):
         assert selected==same==before and "error" in interior,(selected,same,interior)
         refs,selected,asm=call_pages(exe,path,root,"--session","xref call:10b0 32","explain @1",f"asm {pc:x} 1")
         assert targets(refs)==targets(selected)==targets(asm)==[pc] and "EH call " in text(selected),(refs,selected)
+        # The following IAT call has no immediate target. It is addressable
+        # from the same verified pad, but does not extend the normal pages.
+        ask=f"explain call:{pc+5:x} 1"
+        for mode in ("--session","--session-compact"):
+            resume,page,direct,inside,repeat,again=call_pages(exe,path,root,mode,
+                ask,"explain entry 512",f"explain call:{pc:x} 1",f"explain call:{pc+6:x} 1",ask,"explain entry 512")
+            assert resume==repeat and not resume["limited"] and targets(resume)==[pc+5],resume
+            assert text(resume)=="EH call iat[LibUnwind.dll!_Unwind_Resume] [noreturn]",resume
+            assert direct==before and "error" in inside and page==again and pc+5 not in targets(page)
+            assert call_pages(exe,path,root,mode,"explain entry 512",ask)==[page,resume]
         # A matching name in an unrelated DLL does not close the
         # cleanup at the call. INT3 on its own is resumable.
         wide[0x6a0]=ord("x")
         path.write_bytes(wide)
-        rejected,=call_pages(exe,path,root,"--session",f"explain call:{pc:x} 1")
-        assert "error" in rejected,rejected
+        rejected=call_pages(exe,path,root,"--session",f"explain call:{pc:x} 1",ask)
+        assert all("error" in row for row in rejected),rejected
     # A direct call into a rethrow/resume thunk ends this pad. It
     # remains addressable, but never adds a fall-through or a second
     # row to the compact normal view. Exercise the wide lookup too.

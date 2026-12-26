@@ -633,8 +633,12 @@ struct RecentFunction {
     bool checked_leaf = false;
     std::optional<FunctionBody> body;
     // A cleanup call may be queried before planning the normal body.
-    // The compact supplement omits bare transfers. Keep both views lazy.
-    using CleanupCalls=std::array<std::optional<std::vector<NativeLine>>,2>;
+    // The compact supplement omits bare transfers. IAT calls are selectable
+    // by PC but never occupy rows in either normal supplement.
+    struct CleanupCalls {
+        std::optional<std::vector<NativeLine>> full,compact;
+        std::vector<NativeLine> imports;
+    };
     CleanupCalls unwind;
     bool matches(std::uint32_t start,std::optional<std::uint32_t> end,bool fragment,NativeMode mode) const {
         if (!code || entry!=start || code->bound!=end || code->fragment!=fragment) return false;
