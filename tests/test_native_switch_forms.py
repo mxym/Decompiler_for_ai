@@ -251,6 +251,27 @@ def run(exe, root):
     check(*split_base(), cases=targets[:2])
     check(*split_base(adjust=8), valid=False)
     check(*split_base(advance="ff c0"), valid=False)
+    # Case 1 retries after the initial MOVZX. Check all high bits at
+    # the first lookup. A preloaded image base may need restoring too.
+    for remap in (False, True):
+        if remap:
+            base_data, jump = compressed(guard="0f b7 c1 83 f8 05 77 38", copy="")
+            head, restore, low, slots = 0x1003, "", "89 d0", cases
+        else:
+            code = bytes.fromhex("48 8d 0d f9 ef ff ff 0f b6 da 83 fb 01 77 31 "
+                                 "8b 8c 99 00 20 00 00 48 8d 05 e3 ef ff ff 48 03 c8 ff e1")
+            base_data, jump = fixture(code), 0x1020
+            struct.pack_into("<3I", base_data, 0x400, *targets[:3])
+            head, restore, low, slots = 0x100a, "48 8d 0d a9 ef ff ff ", "89 d3", targets[:2]
+        for setup, advance, partial in ((restore, 0, False), (restore + low, 0, False),
+                                        (restore + "48 " + low, 0, True), (restore + low, 5, True),
+                                        (low, 0, not remap)):
+            data = base_data.copy()
+            retry = bytes.fromhex(setup)
+            retry += bytes([0xeb, (head + advance - 0x1052 - len(retry)) & 255])
+            data[0x250:0x250 + len(retry)] = retry
+            check(data, jump, cases=slots, partial=partial)
+
     # Nine inline dwords followed by padding cannot cover sixteen slots.
     code = bytes.fromhex("83 e0 0f 48 98 4c 8d 05 f4 ef ff ff 41 8b 8c 80 00 20 00 00 49 03 c8 ff e1")
     jump = 0x1000 + len(code)-2

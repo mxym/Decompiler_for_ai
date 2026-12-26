@@ -1476,7 +1476,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (detached && masked && (remap || !same_base) && computed && computed->maximum>=index.mask) computed.reset();
     if (state_loop && masked && computed && computed->maximum==UINT8_MAX) computed.reset();
     if (state_loop && !masked && (!computed || computed->maximum>255)) return {};
-    bool same_selector=false,separate=false,narrow_copy=false;
+    bool same_selector=false,separate=false,narrow_copy=false,checked_rva=false;
     int stack_reader=-1;
     std::uint32_t selector_copy=0;
     if (computed) {
@@ -1533,6 +1533,10 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         } else if (!biased && reg(cmp.a)) {
             const int last_write=writer(w,load,mem.mem.index);
             same_selector=parent(cmp.a.reg.value)==mem.mem.index && last_write<compare;
+            // The first lookup in a compressed table uses the original
+            // selector. The RVA read may already use the remapped value.
+            checked_rva=rva_table && reg(cmp.a,32) && upper_guard(branch.m) &&
+                parent(cmp.a.reg.value)==selector_reg && writer(w,selector_load,selector_reg)<compare;
             if (checked_index(w,compare,index,count,first)) {
                 // An alternate guard may supply the same subscript at
                 // an extension or copy. Recheck the full width and the
@@ -1809,15 +1813,18 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         otherwise && base!=mem.mem.base && *table_base==0 && *anchor==0 &&
         (base_write<0 || (local_address(base_write) && w[base_write].ip==first)) &&
         writer(w,add,base)>load && local_address(writer(w,add,base)))
-        out.loop=SwitchTable::Loop{selector_begin,v.ip,0,
+        out.loop=SwitchTable::Loop{checked_rva ? v.ip : selector_begin,v.ip,0,
             static_cast<unsigned>(ZydisRegisterGetId(mem.mem.index)),static_cast<unsigned>(ZydisRegisterGetId(mem.mem.base))};
-    // An alternate guard can enter a compressed table at the sign
-    // extension of the selector, after a separate image-base LEA.
+    // A retry can enter at the comparison or the sign extension.
+    // Recheck the whole index and the image base at the first read.
     if (view==SwitchView::Cases && !out.loop && remap && !computed && rva_table && otherwise &&
         same_base && selector_base==base && writer(w,load,base)==base_write &&
         local_address(base_write) && *table_base==0 && w[selector_load].b.mem.disp.value==*remap) {
         const auto ext=writer(w,selector_load,selector_reg);
-        if (ext>guard && w[ext].m==ZYDIS_MNEMONIC_MOVSXD && reg(w[ext].b,32) &&
+        if (checked_rva)
+            out.loop=SwitchTable::Loop{bound_ip,bound_ip,0,static_cast<unsigned>(ZydisRegisterGetId(selector_reg)),
+                static_cast<unsigned>(ZydisRegisterGetId(base))};
+        else if (ext>guard && w[ext].m==ZYDIS_MNEMONIC_MOVSXD && reg(w[ext].b,32) &&
             parent(w[ext].b.reg.value)==selector_reg)
             out.loop=SwitchTable::Loop{w[ext].ip,bound_ip,0,static_cast<unsigned>(ZydisRegisterGetId(selector_reg)),
                 static_cast<unsigned>(ZydisRegisterGetId(base)),true};
