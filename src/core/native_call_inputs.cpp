@@ -1246,6 +1246,9 @@ struct Probe {
     bool local_cutoff=false;
     bool refine=false,can_refine=false,local_tables=false,exhausted=false,unknown_jump=false;
     unsigned forwarded32=0,forwarded64=0;
+    // A same-position restore can support a fresh caller setup, but
+    // an earlier conditional write leaves the saved origin uncertain.
+    unsigned restored_inputs=0,conditional_inputs=0;
     unsigned entry_deref=0,passed_deref=0;
     unsigned displaced=0;
     bool needs_cleanups=false,cleanup_unwinds=false;
@@ -2263,6 +2266,8 @@ struct Probe {
         using Bits=std::uint64_t;
         std::array<Bits,16> registers{};
         int repeat=-1;
+        // Same-position copies in the current call setup only.
+        unsigned reloaded=0;
 
         static unsigned offset(Reg r) {
             return r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH ? 8 : 0;
@@ -2938,12 +2943,14 @@ struct Probe {
                 }
                 s.copies&=~(1u<<id);
                 s.preserved&=~(1u<<id);
+                zeros.reloaded&=~(1u<<id);
                 untouched&=~(1u<<id);
             } else if (untouched_xmm) {
                 const auto x=xmm_id(op.reg.value);
                 if (x>=0 && x<6) untouched_xmm&=~(1u<<x);
             }
             if (op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) {
+                if (id>=0 && s.values[id].origin) conditional_inputs|=1u<<(s.values[id].origin-1);
                 if (id>=0) zeros.registers[id]=0;
                 if (id>=0 && op.size==64) s.narrow_values&=~(1u<<id);
                 // One arm retains the entry bytes. A conditional stack
@@ -2991,6 +2998,11 @@ struct Probe {
             } else if (copy && i==0) {
                 s.values[id]=prior[copy_src];
                 s.values[id].bytes &= written;
+                // The original register had to lose its value. A copy
+                // out and back with no intervening clobber says nothing.
+                if (!depth && !unix_abi && (initial_args&(1u<<id)) && (nonvolatile&(1u<<copy_src)) &&
+                    s.values[id].origin==id+1 && s.values[id].bytes==written && prior[id].origin!=id+1)
+                    zeros.reloaded|=1u<<id;
                 if (op.size==64) {
                     s.stack[id]=prior_stack[copy_src];
                     s.call_results[id]=static_cast<std::uint16_t>(copy_result);
@@ -3128,7 +3140,7 @@ struct Probe {
         }
         return {};
     }
-    bool transfer(State &s,const Ins &ins,Operand *ops,bool tail,Continuation *next=nullptr) {
+    bool transfer(State &s,const Ins &ins,Operand *ops,bool tail,Continuation *next=nullptr,unsigned reloaded=0) {
         tail_transfer|=tail;
         const auto &dest=ops[0];
         if (s.scratch) {
@@ -3360,14 +3372,19 @@ struct Probe {
             }
             // A value copied into a different outgoing argument register
             // remains useful evidence even when the next callee is opaque.
-            // A pass-through in the original register proves nothing.
+            // For the original register, distinguish an actual restore
+            // from an untouched value surviving to this call.
             if (!depth && !unix_abi && !shared_lifetime) {
                 for (auto reg:slots) {
                     if (child.unused&(1u<<reg)) continue;
                     const auto v=s.values[reg];
                     if (!tail && !passes_home && (child.entry_deref&(1u<<reg)) &&
                         v.origin==reg+1 && v.bytes==255) passed_deref|=1u<<reg;
-                    if (!v.origin || v.origin==reg+1 || !(initial_args&(1u<<(v.origin-1)))) continue;
+                    if (!v.origin || !(initial_args&(1u<<(v.origin-1)))) continue;
+                    if (v.origin==reg+1) {
+                        if (!tail && !passes_home) restored_inputs|=reloaded&~excluded&(1u<<reg);
+                        continue;
+                    }
                     if (v.bytes==255) forwarded64|=1u<<(v.origin-1);
                     if (v.bytes==15) forwarded32|=1u<<(v.origin-1);
                 }
@@ -3739,7 +3756,7 @@ struct Probe {
                     continue;
                 }
                 next.stop=next.fixed_import=false;
-                if (!transfer(s,ins,ops,tail,&next)) return false;
+                if (!transfer(s,ins,ops,tail,&next,zeros.reloaded)) return false;
                 if (tail || next.stop) return true;
                 if (!depth && !unix_abi && !layout && !extended && !possible_handler && !cleanups &&
                     !shared_lifetime && !leaf_only && bytes.size()==extent &&
@@ -4050,6 +4067,12 @@ struct Probe {
                 if ((forwarded64|forwarded32)&reg) width=(forwarded64&reg) ? 64u : 32u;
                 else if ((passed_deref&reg) && !partial && !stack_bytes && scalar_vectors &&
                          !(scalar_vectors&~typed_vectors) && !indirect_return_storage && !written_slots)
+                    width=64;
+                // Keep the old physical trial width and demand the same
+                // local definition. The restore can replace a second
+                // caller only after all control-flow edges were checked.
+                else if ((restored_inputs&~conditional_inputs&reg) && !partial && !layout && !extended &&
+                         !require_home)
                     width=64;
                 else {
                     if ((!stack_bytes && !(open_float && std::has_single_bit(missing))) ||

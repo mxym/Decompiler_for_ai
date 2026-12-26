@@ -668,6 +668,24 @@ def check_scalar_trials(exe, path):
         rows = views(body, [complete, complete, skipped], focus=True)
         assert "sub_1000(" in rows[0] and "sub_1000(" not in rows[-1], rows
 
+    # RCX is saved in RBX and explicitly restored after its original
+    # register was clobbered. The selected caller still needs a fresh
+    # definition. Conditional copies and later writes do not qualify.
+    restore = "53 4883ec20 4889cb "
+    invoke = "ff1500010000 4883c420 5bc3"
+    for reads, setup in (("8b442450 03c2 4401c0 4401c8 ", fifth + regs),
+                         ("f30f2cc1 4401c0 4401c8 ", regs.replace("ba04000000", "f30f100f"))):
+        for operations, valid in (("31c9 4889d9", True), ("31c9 89d9", True),
+                                  ("ff1500020000 4889d9", True), ("4889d9", False),
+                                  ("31c9 4889d9 b100", False), ("31c9 4889d9 480f44ca", False),
+                                  ("31c9 480f44da 4889d9", False), ("31c9 4889d9 4889f1", False)):
+            code = restore + reads + operations + invoke
+            row, = views(code, [setup], focus=True)
+            assert ("sub_1000(" in row) == valid, (operations, row)
+        code = restore + reads + "31c9 4889d9 " + invoke
+        row, = views(code, [setup.replace("4889d9", "")])
+        assert "sub_1000(" not in row, row
+
     # An aligned scratch pointer can occupy the same offset as a
     # register home. The actual input is read independently by the
     # target. No read, a partial store or an overlapping address fails.
