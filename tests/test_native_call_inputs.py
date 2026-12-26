@@ -645,8 +645,10 @@ def check_nested_inputs(exe, path):
 
     load = "488b01 488b10 "
     update = load + "488911 c3"
-    assert "sub_1010(rbx,4,3)" in by_address(update)
-    assert "sub_1010(rbx,4,3)" in by_address(load + "85d2 7403 488911 c3")
+    # The selected row retains EDX (a possible second result at RET)
+    # once, at its own argument position.
+    assert by_address(update) == "sub_1010(rbx,edx=4,3)"
+    assert by_address(load + "85d2 7403 488911 c3") == "sub_1010(rbx,edx=4,3)"
     for store in ("48895108", "8911", "48895104", "488911 48895008", "488d4908 488911",
                   "488911 85d2 7401 c3 cc", "488911 85d2 7404 48895108"):
         assert "sub_" not in by_address(load + store + " c3"), store

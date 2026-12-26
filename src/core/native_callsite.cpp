@@ -5292,6 +5292,8 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     };
     const bool physical=observed && (observed->incomplete || observed->sequence_setup);
     if (physical && expression && !observed->incomplete && !before_call) return {};
+    const bool focused_setup=focus && compact && !image.sysv_abi() && !image.project && !code.automatic_types;
+    const bool simple_setup=!prefix && !leading;
     unsigned visible_inputs=observed ? observed->inputs : 0;
     unsigned shown_stack=0;
     unsigned evidenced_inputs=0;
@@ -5346,7 +5348,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         // Only drop a pure definition whose value the same call will
         // print. Keep memory accesses, live flags and registers used by
         // any intervening operand, including an address or another write.
-        if (physical && !observed->incomplete && !chain && !prefix && !leading &&
+        if (physical && !observed->incomplete && !chain && (simple_setup || (focused_setup && (!leading || i))) &&
             dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size>=32 && !op.names &&
             (frame || observed->literals)) {
             const auto reg=full(dst.reg.value);
@@ -5359,18 +5361,39 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 !((observed->literals->stack_addresses|frame|observed->vectors)&mask) &&
                 ((op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
                  (zero(op) && !op.live_flags_after)) &&
-                (dst.size==physical_width(*observed,slot) ||
-                 (dst.size==32 && physical_width(*observed,slot)==64));
+                snapshot_covers(dst.size,physical_width(*observed,slot));
             if ((address || literal) && (visible_inputs&mask) && (slot>=inputs.size() || inputs[slot].empty())) {
-                bool used=false;
+                bool used=false,store=false;
                 auto next=begin;
                 for (unsigned n=i+1;n<setup_count && !used;++n) {
                     const auto &later=(++next)->second;
                     if (!visible_data(later.ins)) used=true;
-                    else for (unsigned j=0;j<later.ins.operand_count_visible;++j)
-                        used|=(dfa::native::inputs(later.ops[j])&bit(reg))!=0;
+                    else for (unsigned j=0;j<later.ins.operand_count_visible;++j) {
+                        const auto &operand=later.ops[j];
+                        used|=(dfa::native::inputs(operand)&bit(reg))!=0;
+                        store|=operand.type==ZYDIS_OPERAND_TYPE_MEMORY && (operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE);
+                    }
                 }
-                if (!used && dead_from(image,code,ip+row.op->ins.length,reg)) continue;
+                if (!used && simple_setup && dead_from(image,code,ip+row.op->ins.length,reg)) continue;
+                // An observable setter can still supply the argument in
+                // place. Keep its destination (including dword zero
+                // extension) and require the very same submitted bits.
+                if (!used && focused_setup && !(constants&mask)) {
+                    if (literal && direct_gpr_literal(op.ins,op.ops)==observed->literals->values[slot]) {
+                        values[slot]=statement(image,at,op,true,false);
+                        continue;
+                    }
+                    // Retain the order of a frame address and subsequent
+                    // stores. A different base is separate source evidence.
+                    const auto &src=op.ops[1];
+                    if (address && !store && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA &&
+                        op.ins.address_width==64 && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                        src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
+                        src.mem.disp.value==focus->frame[slot]) {
+                        values[slot]=std::string(ZydisRegisterGetString(dst.reg.value))+"="+frame_text(slot);
+                        continue;
+                    }
+                }
             }
         }
         const unsigned position=i<positions.size() ? positions[i] : 0;

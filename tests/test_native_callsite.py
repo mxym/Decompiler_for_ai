@@ -1595,6 +1595,46 @@ def check_ordered_arguments(exe, root):
     assert "sub_1000(" not in narrow and "[rsp+32]=r13d" in narrow, narrow
 
 
+def check_selected_setters(exe, root):
+    # Both RDX and R8 are read again after the call, so their writes
+    # must survive even when they supply exact positional values.
+    path = root/"selected-setters.dll"
+    leaf = bytes.fromhex("488b01 4801d0 4c01c0 c3")
+
+    def inspect(setup, after="89c3 4c01c0 4801d0"):
+        head = bytes.fromhex("4883ec48 " + setup)
+        pc = 0x1010 + len(head)
+        caller = head + relative_call(pc, 0x1000) + bytes.fromhex(after + " 4883c448 c3")
+        data, entries = program([leaf, caller])
+        assert entries == [0x1000, 0x1010]
+        struct.pack_into("<I", data, 0x98 + 16, entries[1])
+        path.write_bytes(data)
+        query = f"explain call:rva:{pc:x} 1"
+        commands = [query, "asm @1 1", f"asm rva:{pc:x} 1", "explain 1010 40", "decompile 1010", query]
+        one, raw, call, whole, _, repeat = run(exe, path, commands, mode="--session-compact")
+        assert one["lines"] == repeat["lines"] and raw["lines"][0]["rva"] == one["lines"][0]["rva"]
+        assert call["lines"][0]["rva"] == pc and text(call).startswith("call "), call
+        return text(one), text(whole)
+
+    setup = "41b800200000 488d542430 4889f1"
+    row, body = inspect(setup)
+    assert row == "ebx=sub_1000(rcx=rsi,rdx=rsp+48,r8d=0x2000).eax", row
+    assert "r8d=0x2000; ebx=sub_1000(rcx=rsi,rdx=rsp+48,0x2000).eax" in body, body
+    guarded, _ = inspect("85db 7413 " + setup, after="4c01c0 4801d0")
+    assert guarded == "if (ebx) sub_1000(rcx=rsi,rdx=rsp+48,r8d=0x2000)", guarded
+    # No surviving entry copy or frame is available after this indirect call.
+    row, _ = inspect("ffd3 41b800200000 4889fa 4889f1")
+    assert row == "ebx=sub_1000(rcx=rsi,rdx=rdi,r8d=0x2000).eax", row
+    # Keep the two equal values distinct, and retain their physical widths.
+    row, _ = inspect("41b8ffffffff baffffffff 4889f1")
+    assert row == "ebx=sub_1000(rcx=rsi,edx=-1,r8d=-1).eax", row
+    for op, reg in (("41b001", "r8b"), ("6641b80100", "r8w")):
+        row, _ = inspect(op+" 488d542430 4889f1")
+        assert row == f"{reg}=1; ebx=sub_1000(rcx=rsi,rdx=rsp+48,r8).eax", row
+    row, _ = inspect("488b13 41b800200000 488b4b08", after="4c01c0 4801d0")
+    assert row == "rdx=[rbx]; rcx=[rbx+8]; sub_1000(rcx,rdx,r8d=0x2000)", row
+
+
 def check_ordered_inputs(exe, root):
     path = root/"ledger.dll"
     # Read the unit price and quantity in instruction order. Reading the
@@ -3213,6 +3253,7 @@ if __name__ == "__main__":
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_ordered_arguments(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_selected_setters(Path(sys.argv[1]).resolve(), Path(tmp))
         check_ordered_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_automatic_call_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))

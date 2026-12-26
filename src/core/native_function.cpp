@@ -5937,9 +5937,10 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             const auto &info=site->second;
             if (info.literals && info.literals->stack_addresses) return true;
             if (info.negative_literals) return true;
-            // A focused row can place independent stores at the actual
-            // stack position even when the value is a register copy.
-            if (info.sequence_setup && !info.incomplete && info.stack[0]) return true;
+            // The focused row can place independent stores and immediate
+            // assignments at their argument positions, even without origins.
+            if (info.sequence_setup && !info.incomplete &&
+                (info.stack[0] || (!image.sysv_abi() && info.literals))) return true;
             // A focused stack constant has a physical store width even
             // when this call has no frame addresses or incoming copies.
             return info.prepared_values && std::ranges::any_of(*info.prepared_values,
