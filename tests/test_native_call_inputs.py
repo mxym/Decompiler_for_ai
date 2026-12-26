@@ -823,7 +823,10 @@ def check_scalar_trials(exe, path):
     assert all("u8(1)" in x for x in before[:3]), before
     assert all("mem32[rsp+40]=257" in x for x in selected[:2]), selected
     assert "u8(1)" in selected[2] and "257" not in selected[2] and "513" not in selected[2], selected
-    assert "mem8[rsp+40])" in selected[3], selected
+    # Both paths store 32 bits but disagree on the low byte. Keep the
+    # read width in the body and the submitted width at the exact call.
+    assert "mem8[rsp+40])" in before[3], before
+    assert "mem32[rsp+40])" in selected[3] and "mem32[rsp+40]=" not in selected[3], selected
 
     # The fourth register reaches a transfer but has no local use.
     # Different register classes or short writes cannot fill the gap.

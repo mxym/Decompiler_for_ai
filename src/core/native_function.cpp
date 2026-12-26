@@ -1862,7 +1862,7 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
                 // Apply the same local evidence as the pseudo-C page.
                 FocusedCall focus;
                 std::string prior;
-                if (point) prior=focused_call_literals(image,code,*point,ip,ip,{},focus,true);
+                if (point) prior=focused_call_literals(image,code,*point,ip,ip,focus,true);
                 const auto site=code.known_calls.find(ip);
                 if (site!=code.known_calls.end() && site->second.observed && site->second.count &&
                     (!site->second.incomplete || point) && !site->second.sequence_setup) {
@@ -5843,15 +5843,14 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             answer.preview_body_rows.reset();
             answer.selected_page_skip=static_cast<std::uint32_t>(first);
             if (!row_at(focused_row).has_action()) {
-                std::array<const BodyRow *,8> earlier;
-                const auto n=std::min(first,earlier.size());
-                for (std::size_t k=0;k<n;++k) earlier[k]=&row_at(first-n+k);
-                const auto prior=std::span(earlier).first(n);
-                if (row_at(focused_row).region==RegionForm::None)
-                    prior_call_copies=focused_call_copies(image,code,format.call_site,prior);
-                if (selected && !image.sysv_abi())
+                if (image.sysv_abi() && row_at(focused_row).region==RegionForm::None) {
+                    std::array<const BodyRow *,8> earlier;
+                    const auto n=std::min(first,earlier.size());
+                    for (std::size_t k=0;k<n;++k) earlier[k]=&row_at(first-n+k);
+                    prior_call_copies=focused_call_copies(image,code,format.call_site,std::span(earlier).first(n));
+                } else if (selected && !image.sysv_abi())
                     prior_literals=focused_call_literals(image,neighbours ? *neighbours : code,body,
-                                                         format.call_site,row_at(focused_row).rva,prior,focus);
+                                                         format.call_site,row_at(focused_row).rva,focus);
             }
         }
     }
@@ -6830,7 +6829,7 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
         if (!entries.empty() && !call.op->no_return) {
             const auto bound=std::upper_bound(entries.begin(),entries.end(),call.rva);
             if (bound!=entries.begin() && *std::prev(bound)<call.rva)
-                prior=focused_call_literals(image,cleanup,calls,call.rva,call.rva,{},focus,true,*std::prev(bound));
+                prior=focused_call_literals(image,cleanup,calls,call.rva,call.rva,focus,true,*std::prev(bound));
         }
         const auto input=std::span(&receiver,receiver.empty() ? 0 : 1);
         auto text=receiver.empty() && !focus.present ? render_row(image,cleanup,calls,call,true) :

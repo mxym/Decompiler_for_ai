@@ -1267,12 +1267,20 @@ struct PreparedArguments {
     const WinStackWidths &widths;
     Values values{};
     std::array<Reg,WinStackWidths{}.size()> fallback{};
+    WinStackWidths store_bits{};
     unsigned seen=0;
 
     explicit PreparedArguments(const WinStackWidths &stack):widths(stack) {}
 
-    void record(unsigned i,Value value,Reg stored=ZYDIS_REGISTER_NONE) {
+    void record(unsigned i,Value value,Reg stored=ZYDIS_REGISTER_NONE,std::uint8_t written=0) {
         const unsigned flag=1u<<i;
+        // A register may have been replaced after it was stored. Keep
+        // proof of the store itself even when its source is no longer
+        // live. All incoming paths must agree on the physical width.
+        if (i<store_bits.size()) {
+            if (!(seen&flag)) store_bits[i]=written;
+            else if (store_bits[i]!=written) store_bits[i]=0;
+        }
         if (!(seen&flag)) values[i]=value;
         else if (values[i]!=value) {
             // A join can prove the bytes consumed by the callee while
@@ -1357,7 +1365,7 @@ struct PreparedArguments {
             // the target's argument layout was established.
             writes[slot]=static_cast<std::uint8_t>(op.ops[0].size);
             if (src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
-                return out.record(slot,number(src.imm.value.u,width,writes[slot]));
+                return out.record(slot,number(src.imm.value.u,width,writes[slot]),ZYDIS_REGISTER_NONE,writes[slot]);
             if (src.type!=ZYDIS_OPERAND_TYPE_REGISTER) return out.record(slot,{});
             const auto reg=bit(src.reg.value);
             if (reg && (src.size>=32 || low_register(src))) {
@@ -1380,7 +1388,7 @@ struct PreparedArguments {
             out.record(slot,{});
         }
         void commit(PreparedArguments &out,unsigned i,Value v={}) {
-            out.record(i,v,i<stored.size() ? stored[i] : ZYDIS_REGISTER_NONE);
+            out.record(i,v,i<stored.size() ? stored[i] : ZYDIS_REGISTER_NONE,writes[i]);
             pending&=~(1u<<i);
         }
         void finish(PreparedArguments &out) {
@@ -2975,8 +2983,19 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     initial.stack_needed=(1u<<stack_count)-1;
     initial.vectors_needed=layout.vectors;
     if (scan(scan,at,stack_count || layout.vectors ? 16 : 10,initial)) return true;
-    if (facts && std::ranges::any_of(facts->values,[](const auto &v) {return v.kind!=PreparedArguments::Value::Missing;}))
-        site->prepared_values=std::make_shared<PreparedArguments::Values>(facts->values);
+    if (facts) {
+        using Value=PreparedArguments::Value;
+        for (unsigned i=0;i<stack_count;++i) {
+            auto &v=facts->values[i];
+            // Never widen a numeric fact. At joins the low bytes may
+            // agree while the rest of an otherwise equal-size store differs.
+            if (facts->store_bits[i]>layout.stack[i] &&
+                (v.kind==Value::Missing || v.kind==Value::Register))
+                v.write_bits=facts->store_bits[i];
+        }
+        if (std::ranges::any_of(facts->values,[](const auto &v) {return v.kind!=Value::Missing || v.write_bits;}))
+            site->prepared_values=std::make_shared<PreparedArguments::Values>(facts->values);
+    }
     return false;
 }
 
@@ -3980,7 +3999,7 @@ const FunctionBody::CallOrigins *focused_origins(const Image &image,const Functi
 // or a setter before a stack spill. Keep those instructions in the body.
 // Label the physical write separately from proven arguments.
 std::string focused_call_literals(const Image &image,const FunctionCode &code,FunctionBody &body,U32 call,U32 row_start,
-                                 std::span<const BodyRow *const> earlier,FocusedCall &focus,bool listing,U32 landing) {
+                                 FocusedCall &focus,bool listing,U32 landing) {
     if (image.sysv_abi() || image.is_elf() || image.project || code.inferred ||
         code.automatic_types || code.ops.empty()) return {};
     if (code.windowed) {
@@ -4026,11 +4045,6 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         stack=site.incomplete && !site.stack[0];
     }
     if (!wide && !wanted && !observed && !stack) return {};
-    const auto separate=[](const BodyRow &r) {
-        return r.op && !r.op->names && !r.has_action() && r.count==1 && r.compact_count==1 &&
-            (r.kind==BodyRowKind::Statement || r.kind==BodyRowKind::ShortAssembly ||
-             r.kind==BodyRowKind::Assembly || r.kind==BodyRowKind::Vector);
-    };
     CallWrites writes;
     // Cleanup calls have their own incoming state. Check only physical
     // GPR writes since the last possible entry, with no inherited frame.
@@ -4044,8 +4058,11 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // A scalar load can precede the eight visible rows while integer
     // stores prepare aggregate inputs. Look up its physical assignment
     // in the same short instruction window as the stack writes.
-    if (!recursive && !landing) writes.vectors=wanted;
-    const auto literals=nearby_call_literals(image,code,at,slots(image),recursive ? 0 : wanted|observed,&writes);
+    // Direct self calls cannot establish their own signature. Their
+    // preceding register assignments are still locally observable, just
+    // like the stores above. Never turn these into positional arguments.
+    if (!landing) writes.vectors=wanted;
+    const auto literals=nearby_call_literals(image,code,at,slots(image),wanted|observed,&writes);
     // Most calls need no frame pass. If a store through RBP may
     // alias a stack preparation, retry only the stack walk with a
     // coordinate proved on every path into this call. Never share
@@ -4090,14 +4107,13 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     unsigned unused=0;
     if (std::ranges::any_of(writes.xmm,[](U32 pc){return pc!=0;}))
         direct_leaf_untouched(image,call,at->second.ins,&unused);
+    // The physical proof already stopped at aliases, transfers and
+    // extra entries. A hidden assignment remains valid whether earlier
+    // rows were grouped, omitted or outside the current display page.
     const auto prior=[&](U32 pc) -> const FunctionOp * {
-        if (!pc) return nullptr;
-        if ((listing && pc<call) || (code.windowed && pc<row_start)) {
-            const auto &op=code.ops.find(pc)->second;
-            return op.names ? nullptr : &op;
-        }
-        for (auto r:earlier) if (r->rva==pc && separate(*r) && r->op==&code.ops.find(pc)->second) return r->op;
-        return nullptr;
+        if (!pc || pc>=row_start) return nullptr;
+        const auto &op=code.ops.find(pc)->second;
+        return op.names ? nullptr : &op;
     };
     std::string out;
     const auto add=[&](U32 pc,std::string key,std::string value) {
@@ -4128,8 +4144,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         }
         const auto pc=writes.xmm[i];
         if (!pc || (unused&(1u<<i))) continue;
-        const bool before_rows=!earlier.empty() && pc<row_start && pc<earlier.front()->rva;
-        if (!before_rows && !prior(pc)) continue;
+        if (!prior(pc)) continue;
         const auto source=nearby_xmm_literal(image,code,code.ops.find(pc));
         if (!source.value) continue;
         if (source.bits==128) add(pc,"xmm"+std::to_string(i),"0");
@@ -4347,14 +4362,12 @@ static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned s
     };
     if (site.prepared_values) {
         const auto [kind,written,raw]=(*site.prepared_values)[slot];
+        if (focus && written) bits=written;
         // A partial list identifies each physical location explicitly.
         // Never replace it with an unlabelled positional expression.
         if (site.incomplete && kind!=Value::Number && kind!=Value::Address) return location();
         switch (kind) {
         case Value::Number: {
-            // A focused query asks what the caller actually submitted.
-            // Keep a verified store separate from a source-language type.
-            if (focus && written) bits=written;
             const auto mask=bits<64 ? (std::uint64_t{1}<<bits)-1 : UINT64_MAX;
             const auto value=raw&mask;
             if (!focus && (site.stack_floating&(1u<<slot)) && (bits==32 || bits==64)) {

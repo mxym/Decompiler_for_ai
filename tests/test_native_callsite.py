@@ -2582,8 +2582,57 @@ def check_prepared_live_call_navigation(exe, root):
                 assert f"sub_{callee:x}(9)" not in text(first_page),first_page
 
 
+def check_submitted_inputs(exe, root):
+    path = root / "submit.dll"
+
+    def select(before, leaf=None, dest=0x1000):
+        parts = [bytes.fromhex(leaf)] if leaf else []
+        start = 0x1000 if not parts else 0x1000 + (len(parts[0]) + 15)//16*16
+        code = bytes.fromhex("4883ec38 " + before)
+        pc = start+len(code)
+        parts.append(code+relative_call(pc, dest)+bytes.fromhex("4883c438 c3"))
+        data, _ = program(parts)
+        struct.pack_into("<I", data, 0x98+16, start)
+        path.write_bytes(data)
+        cmd = f"explain call:rva:{pc:x} 1"
+        first, full, again = run(exe, path, [cmd, "explain entry 64", cmd], mode="--session-compact")
+        assert text(first) == text(again) and "[prior " not in text(full), (first, full, again)
+        return text(first), text(full)
+
+    # A self call alone cannot prove its layout. It still has exact
+    # reaching instructions even when previous compact rows were merged.
+    copies = " 4889fa 4889d9"
+    seed = "41b8 0c000000 "
+    row, _ = select(seed + copies)
+    assert row == "call +0x1000 [prior r8d=12@+0x1004]", row
+    row, _ = select("660fefc9" + copies)
+    assert "prior xmm1=0@+0x1004" in row and "sub_1000(" not in row, row
+    for changed in ("41b0 01", "450f44c1", "4c8903", "ffd3"):
+        row, _ = select(seed + changed + copies)
+        assert "r8d=12" not in row, row
+    for setup, dest in (("85c0 7406 "+seed, 0x1000), (seed, 0x1004)):
+        row, _ = select(setup + copies, dest=dest)
+        assert "prior r8d=" not in row, row
+
+    # The callee only reads the low byte. The focused call retains
+    # the submitted width even when the stored register is overwritten.
+    leaf = "0fb6442428 0301 01d0 4401c0 4401c8 c3"
+    args = " 31c0 4889d9 ba04000000 41b803000000 41b902000000"
+    for store, bits in (("89442420", 32), ("4889442420", 64)):
+        single, body = select(store+args, leaf)
+        assert f"mem{bits}[rsp+32]" in single and "mem8[rsp+32]" in body, (single, body)
+        assert f"mem{bits}[rsp+32]=0" not in single
+    # One arm stores less. Neither that arm nor a high-byte disagreement
+    # permits presentation as a common full-width literal.
+    mixed, _ = select("85ff 7406 89442420 eb04 88442420"+args, leaf)
+    assert mixed.endswith("mem8[rsp+32])"), mixed
+    joined, _ = select("85ff 740a c7442420 01010000 eb08 c7442420 01020000"+args, leaf)
+    assert joined.endswith("u8(1))") and "257" not in joined and "513" not in joined, joined
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        check_submitted_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_prepared_live_call_navigation(Path(sys.argv[1]).resolve(), Path(tmp))
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_entry_copies(Path(sys.argv[1]).resolve(), Path(tmp))
