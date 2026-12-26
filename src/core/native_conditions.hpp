@@ -1,5 +1,7 @@
 #pragma once
+#include "native_decode.hpp"
 #include <array>
+#include <bit>
 #include <cstdint>
 
 namespace dfa::native::xref::conditions {
@@ -10,5 +12,40 @@ constexpr std::array<std::uint32_t,8> true_sets{of,cf,zf,cf|zf,sf,pf,sf^of,zf|(s
 constexpr std::uint32_t condition_set(unsigned cc) {
     const auto yes=true_sets[(cc&15)/2];
     return cc&1 ? ~yes : yes;
+}
+constexpr std::array<ZyanU32,5> flag_names{ZYDIS_CPUFLAG_CF,ZYDIS_CPUFLAG_PF,ZYDIS_CPUFLAG_ZF,ZYDIS_CPUFLAG_SF,ZYDIS_CPUFLAG_OF};
+constexpr std::uint32_t flip(std::uint32_t states,unsigned flag) {
+    const unsigned shift=1u<<flag;
+    return ((states&flag_sets[flag])>>shift) | ((states&~flag_sets[flag])<<shift);
+}
+constexpr std::uint32_t forget(std::uint32_t states,ZyanU32 changed) {
+    for (unsigned i=0;i<flag_names.size();++i)
+        if (changed&flag_names[i]) states|=flip(states,i);
+    return states;
+}
+constexpr std::uint32_t matching(ZyanU32 known,ZyanU32 bits) {
+    std::uint32_t possible=UINT32_MAX;
+    for (unsigned i=0;i<flag_names.size();++i)
+        if (known&flag_names[i]) possible &= bits&flag_names[i] ? flag_sets[i] : ~flag_sets[i];
+    return possible;
+}
+constexpr ZyanU32 result_flags(std::uint64_t value,std::uint64_t sign) {
+    return (value==0 ? ZYDIS_CPUFLAG_ZF : 0) | (value&sign ? ZYDIS_CPUFLAG_SF : 0) |
+           (std::popcount(static_cast<std::uint8_t>(value))%2==0 ? ZYDIS_CPUFLAG_PF : 0);
+}
+// Preserve correlations between flags from a single comparison. The operands
+// are the bit patterns at the comparison width, including immediate extension.
+constexpr std::uint32_t known_flags(unsigned width,std::uint64_t left,std::uint64_t right,bool bitwise) {
+    const auto sign=std::uint64_t{1}<<(width-1);
+    const auto value=(bitwise ? left&right : left-right)&(UINT64_MAX>>(64-width));
+    const bool c=!bitwise && left<right,z=!value,s=(value&sign)!=0;
+    const bool o=!bitwise && ((left^right)&(left^value)&sign)!=0;
+    const bool p=(std::popcount(static_cast<std::uint8_t>(value))%2)==0;
+    return std::uint32_t{1}<<(unsigned(c) | (p<<1) | (z<<2) | (s<<3) | (o<<4));
+}
+inline bool flag_branch(const ZydisDecodedInstruction &ins) {
+    return ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.raw.imm[0].is_relative &&
+        ((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
+         (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80));
 }
 }

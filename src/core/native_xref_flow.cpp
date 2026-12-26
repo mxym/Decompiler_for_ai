@@ -302,28 +302,9 @@ public:
         return true;
     }
 };
-constexpr std::array<ZyanU32,5> flag_names{ZYDIS_CPUFLAG_CF,ZYDIS_CPUFLAG_PF,ZYDIS_CPUFLAG_ZF,ZYDIS_CPUFLAG_SF,ZYDIS_CPUFLAG_OF};
 using namespace conditions;
-std::uint32_t flip(std::uint32_t states,unsigned flag) {
-    const unsigned shift=1u<<flag;
-    return ((states&flag_sets[flag])>>shift) | ((states&~flag_sets[flag])<<shift);
-}
-std::uint32_t forget(std::uint32_t states,ZyanU32 changed) {
-    for (unsigned i=0;i<flag_names.size();++i)
-        if (changed&flag_names[i]) states|=flip(states,i);
-    return states;
-}
 std::uint64_t value_mask(unsigned width) { return width==64 ? UINT64_MAX : (UINT64_C(1)<<width)-1; }
 bool high_byte(ZydisRegister reg) { return reg>=ZYDIS_REGISTER_AH && reg<=ZYDIS_REGISTER_BH; }
-ZyanU32 result_flags(std::uint64_t value,std::uint64_t sign) {
-    return (value==0 ? ZYDIS_CPUFLAG_ZF : 0) | (value&sign ? ZYDIS_CPUFLAG_SF : 0) |
-           (std::popcount(static_cast<std::uint8_t>(value))%2==0 ? ZYDIS_CPUFLAG_PF : 0);
-}
-bool flag_branch(const ZydisDecodedInstruction &ins) {
-    return ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.raw.imm[0].is_relative &&
-        ((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
-         (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80));
-}
 
 // Other guards can exclude individual records inside the upper bound.
 struct IndexGuard {
@@ -332,17 +313,9 @@ struct IndexGuard {
     unsigned width, stride;
     bool test, high;
     std::uint32_t state_bit(std::uint64_t index,unsigned final_stride) const {
-        const auto mask=value_mask(width), sign=UINT64_C(1)<<(width-1);
+        const auto mask=value_mask(width);
         const auto lhs=((std::uint64_t(index)*(final_stride/stride))>>(high ? 8 : 0)) & mask;
-        const auto rhs=operand & mask;
-        const auto value=test ? lhs & rhs : (lhs-rhs) & mask;
-        auto flags=result_flags(value,sign);
-        if (!test && lhs<rhs) flags|=ZYDIS_CPUFLAG_CF;
-        if (!test && ((lhs^rhs)&(lhs^value)&sign)) flags|=ZYDIS_CPUFLAG_OF;
-        unsigned state=0;
-        for (unsigned i=0;i<flag_names.size();++i)
-            if (flags & flag_names[i]) state|=1u<<i;
-        return 1u<<state;
+        return known_flags(width,lhs,operand&mask,test);
     }
     bool accepts(std::uint64_t index,unsigned final_stride) const {
         return (conditions&state_bit(index,final_stride))!=0;
@@ -1230,11 +1203,8 @@ std::uint32_t TransferPaths::written_flags(const Image &image,std::uint32_t ip,c
             }
         }
     }
-    std::uint32_t possible=UINT32_MAX;
     known &= live & (effects.modified|effects.set_0|effects.set_1);
-    for (unsigned i=0;i<flag_names.size();++i)
-        if (known&flag_names[i]) possible &= bits&flag_names[i] ? flag_sets[i] : ~flag_sets[i];
-    return possible;
+    return matching(known,bits);
 }
 
 // Project each incoming branch onto the flags still live at the consumer.

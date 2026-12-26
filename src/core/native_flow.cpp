@@ -1,5 +1,6 @@
 #include "native_flow.hpp"
 #include "gpu_device.hpp"
+#include "native_conditions.hpp"
 #include "native_decode.hpp"
 #include "native_dominance.hpp"
 #include "native_exception.hpp"
@@ -1102,45 +1103,88 @@ void comparison_sources(const Image &image,std::span<const Op> block,NativeLine 
     }
 }
 
+struct BranchDecision {
+    std::optional<bool> taken;
+    std::uint32_t via=missing;
+    bool via_taken=false;
+    std::string basis() const {
+        return via==missing ? "" : " via +0x"+hex_rva(via)+(via_taken ? " taken" : " fall-through");
+    }
+};
+
 // Follow only flags still needed at the branch. At a join the same block
 // can be reached with different live flags, or through a loop on a later lap.
 NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,unsigned use,
-                            std::uint32_t entry,unsigned limit) {
+                            std::uint32_t entry,unsigned limit,BranchDecision *choice=nullptr) {
+    using namespace xref::conditions;
     const auto ip=g.code.ops[use].ip;
     auto out=local_query(image,NativeMode::Branch,ip,ip,{},limit);
     ZydisDecodedInstruction ins;
     if (!out.error.empty() || !intel_decoder().read(image.at(ip,true),ins,nullptr)) return out;
     BranchFlags flags(ins);
     if (!flags.required) return out;
-    struct Visit { unsigned block; ZyanU32 flags; };
+    // Keep the original flag-source walk and its work bound. Intersect
+    // possible assignments along one path, union them across predecessors.
+    bool prove=flag_branch(ins) && g.code.partial.empty() && !g.code.overlapping &&
+        !g.code.resume && !g.code.switch_limited && g.code.call_entries.empty();
+    BranchDecision decision;
+    std::uint32_t possible=0;
+    struct Visit { unsigned block; ZyanU32 flags; std::uint32_t states; };
     std::vector<Visit> work,seen;
     unsigned left=512;
     bool bounded=false;
-    auto walk=[&](unsigned id,unsigned end,ZyanU32 pending) {
+    auto walk=[&](unsigned id,unsigned end,ZyanU32 pending,std::uint32_t states) {
         const auto first=g.blocks[id].first;
         while (pending && end>first && left) {
             --left;
-            pending=flags.scan(image,g.code.ops[--end].ip,pending);
+            pending=flags.scan(image,g.code.ops[--end].ip,pending,prove ? &states : nullptr);
         }
-        if (!pending) return;
+        if (!pending) {possible|=states; return;}
         if (end>first) { bounded=true; return; }
         const auto incoming=g.predecessors(id);
         if (incoming.empty() || g.code.ops[first].ip==entry || g.external(id)) flags.unresolved=true;
         for (const auto pred:incoming) {
             auto it=std::find_if(seen.begin(),seen.end(),[&](const auto &v){return v.block==pred;});
             if (it!=seen.end()) {
+                // The evidence walk can share a block; a different constraint
+                // at that block would need an independent proof.
+                prove=false;
                 const auto added=pending & ~it->flags;
-                if (added) { it->flags|=added; work.push_back({pred,added}); }
+                if (added) { it->flags|=added; work.push_back({pred,added,states}); }
             } else {
                 if (seen.size()==64) { bounded=true; continue; }
-                seen.push_back({pred,pending});
-                work.push_back({pred,pending});
+                auto next=states;
+                const auto &b=g.blocks[pred];
+                const auto &tail=g.code.ops[b.last];
+                // A prior Jcc constrains only flags still live here. Include
+                // at most one such edge, so the answer can cite it exactly.
+                if (prove && decision.via==missing && tail.flow==Flow::Conditional && b.taken!=b.fall) {
+                    ZydisDecodedInstruction guard;
+                    if (intel_decoder().read(image.at(tail.ip,true),guard,nullptr) && flag_branch(guard)) {
+                        const auto edge=condition_set(guard.opcode^unsigned(id==b.fall));
+                        next&=forget(edge,~pending);
+                        if (next!=states) {
+                            decision.via=tail.ip;
+                            decision.via_taken=id==b.taken;
+                        }
+                    }
+                }
+                seen.push_back({pred,pending,next});
+                work.push_back(seen.back());
             }
         }
     };
-    walk(block,use,flags.required);
+    walk(block,use,flags.required,UINT32_MAX);
     for (std::size_t i=0;i<work.size();++i)
-        walk(work[i].block,g.blocks[work[i].block].last+1,work[i].flags);
+        walk(work[i].block,g.blocks[work[i].block].last+1,work[i].flags,work[i].states);
+    if (prove && possible && !bounded && !flags.unresolved) {
+        const auto taken=possible&condition_set(ins.opcode);
+        if (!taken || taken==possible) {
+            decision.taken=taken!=0;
+            if (choice) *choice=decision;
+            else out.lines.front().text+=(taken ? " ; always taken" : " ; never taken")+decision.basis();
+        }
+    }
     if (flags.writers.size()>1)
         std::sort(flags.writers.begin(),flags.writers.end(),[](const auto &a,const auto &b){return a.line.rva<b.line.rva;});
     for (const auto &writer:flags.writers) {
@@ -3181,7 +3225,10 @@ static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowR
         auto text = std::string(c.direct_entry ? "direct " : c.before_retest ? "before retest " : "") +
                     (c.taken ? "taken: " : "fall-through: ") +
                     format_flow_instruction(image, op.ip, op.length, direct(op));
-        const auto evidence=branch_writers(g,image,c.block,b.last,range.start,3);
+        BranchDecision decision;
+        const auto evidence=branch_writers(g,image,c.block,b.last,range.start,3,&decision);
+        if (decision.taken)
+            text+=(*decision.taken==c.taken ? " ; fixed edge" : " ; impossible edge")+decision.basis();
         for (std::size_t j=1;j<evidence.lines.size();++j)
             text+=" ; +0x"+hex_rva(evidence.lines[j].rva)+" "+evidence.lines[j].text;
         if (evidence.limited) text+=" ; more flag sources";

@@ -3,7 +3,6 @@
 #include "native_conditions.hpp"
 #include "native_xref_decode.hpp"
 #include <algorithm>
-#include <bit>
 
 namespace dfa::native::xref {
 namespace {
@@ -33,16 +32,7 @@ Value plus(Value v,I64 amount) {
     return v;
 }
 
-// Preserve the correlation between every CMOV and Jcc consuming the
-// same flags. Taking independent Cartesian products invents targets.
-U32 known_flags(unsigned width,U64 left,U64 right,bool bitwise) {
-    const auto sign=U64{1}<<(width-1);
-    const auto value=(bitwise ? left&right : left-right)&mask(width);
-    const bool c=!bitwise && left<right,z=!value,s=(value&sign)!=0;
-    const bool o=!bitwise && ((left^right)&(left^value)&sign)!=0;
-    const bool p=(std::popcount(static_cast<std::uint8_t>(value))%2)==0;
-    return U32{1}<<(unsigned(c) | (p<<1) | (z<<2) | (s<<3) | (o<<4));
-}
+using conditions::known_flags;
 
 // Each inlined call owns its stack interval. Local push/spill data can
 // flow back through a return. No read may reinterpret a return address.

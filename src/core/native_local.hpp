@@ -31,7 +31,7 @@ struct BranchFlags {
     bool unresolved=false;
     explicit BranchFlags(const ZydisDecodedInstruction &ins)
         : consumer(ins.mnemonic),required(ins.cpu_flags ? ins.cpu_flags->tested : 0) {}
-    ZyanU32 scan(const Image &image,std::uint32_t ip,ZyanU32 pending);
+    ZyanU32 scan(const Image &image,std::uint32_t ip,ZyanU32 pending,std::uint32_t *states=nullptr);
     NativeLine describe(const Image &image,const Writer &writer) const;
 };
 struct OriginAssumptions {

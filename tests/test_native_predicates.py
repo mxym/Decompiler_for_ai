@@ -15,6 +15,68 @@ def views(exe, path, bodies):
     return [text(reply) for reply in replies]
 
 
+def check_fixed_branches(exe, root):
+    path = root/"decisions.dll"
+
+    def verdict(answer):
+        line = answer["lines"][0]["text"]
+        return True if "always taken" in line else False if "never taken" in line else None
+
+    # Evaluate each condition over every possible CL. An outcome seen
+    # for just one input must be preserved even at a signed endpoint.
+    def flags(n, op, k):
+        x = (n-k) & 255 if op=="cmp" else n & k if op=="test" else n | k
+        c = op=="cmp" and n<k
+        z, s, p = x==0, x>=128, x.bit_count()%2==0
+        o = op=="cmp" and bool((n^k)&(n^x)&128)
+        return o, c, z, c or z, s, p, s!=o, z or s!=o
+
+    bodies, expected = [], []
+    for op, prefix, values in (("cmp", "80 f9", (0,1,127,128,255)), ("test", "f6 c1", (0,127,255)),
+                               ("or", "80 c9", (1,128,255))):
+        for k in values:
+            cases = [flags(n, op, k) for n in range(256)]
+            for cc in range(16):
+                answers = {f[cc//2]!=bool(cc&1) for f in cases}
+                expected.append(answers.pop() if len(answers)==1 else None)
+                bodies.append(bytes.fromhex(prefix)+bytes((k,0x70+cc,1,0xc3,0xc3)))
+    blob, starts = program(bodies)
+    path.write_bytes(blob)
+    replies = run(exe, path, [f"branch {ip+3:x}" for ip in starts])
+    for reply, want in zip(replies, expected):
+        assert verdict(reply) is want, (reply, want)
+
+    # Reaching another Jcc constrains only unchanged flags. The same
+    # consumer on two converging paths needs compatible outcomes on both.
+    cases = [
+        ("31 c0 74", True), ("66 39 d2 75", False), ("48 29 c9 72", False),
+        ("85 d2 74 04 31 c0 eb 02 39 db 74", True),
+        ("85 d2 74 04 31 c0 eb 02 39 d1 74", None),
+        ("39 d1 72 05 ff c0 73", True), ("39 d1 72 05 ff c0 76", None),
+        ("39 d1 72 00 73", None), ("39 d1 72 01 90 73", None),
+        ("f9 ff c0 76", True), ("31 c0 d3 e2 74", None), ("31 c0 f7 e2 74", None),
+        ("66 0f 2e c0 74", True), ("66 0f 2e c0 7a", None), ("66 0f 2e c1 74", None),
+        ("31 c0 e8 00 00 00 00 74", None), ("31 c0 74 02 ff e2 31 c0 74", None),
+        ("f6 01 00 74", True), ("f0 83 21 00 74", True),
+    ]
+    bodies = [bytes.fromhex(s+" 01 c3 c3 c3") for s,_ in cases]
+    blob, starts = program(bodies)
+    path.write_bytes(blob)
+    sites = [ip+len(body)-5 for ip,body in zip(starts,bodies)]
+    replies = run(exe, path, [f"branch {ip:x}" for ip in sites])
+    for reply, (_,want) in zip(replies,cases):
+        assert verdict(reply) is want, (reply,want)
+    assert f"via +0x{starts[5]+2:x} fall-through" in text(replies[5])
+    assert "partial" in replies[-3]["scope"] and "xor eax, eax" in text(replies[-3])
+    at = sites[-2]
+    rows = run(exe, path, [f"guards {at+2:x}", f"guards {at+3:x}", f"branch {at:x} 1", "next",
+                           f"asm @1 1", f"branch {at:x}", f"function-asm {starts[-1]:x}"])
+    assert "impossible edge" in text(rows[0]) and "fixed edge" in text(rows[1])
+    assert all("test byte ptr [rcx]" in text(rows[i]) for i in (0,1,3,4))
+    assert rows[2]["lines"]+rows[3]["lines"] == rows[5]["lines"] and verdict(rows[2]) is True
+    assert "lock and" in text(replies[-1]) and "lock and" in text(rows[-1])
+
+
 def check_paired_tests(exe, root):
     path = root/"order-pairs.dll"
     prefix = "31 c0 45 31 c0 39 d1 "
@@ -542,7 +604,7 @@ def check_views(exe, root):
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
-        for check in (check_choices, check_sparse, check_loop_steps, check_float, check_order, check_paired_tests,
+        for check in (check_fixed_branches, check_choices, check_sparse, check_loop_steps, check_float, check_order, check_paired_tests,
                       check_results, check_latches, check_observers, check_selections,
                       check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views):
             check(exe, Path(folder))

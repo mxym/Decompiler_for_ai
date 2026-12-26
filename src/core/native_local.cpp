@@ -1,8 +1,10 @@
 #include "native_local.hpp"
 #include "native_call_inputs.hpp"
+#include "native_conditions.hpp"
 #include "native_decode.hpp"
 #include "native_flow.hpp"
 #include "native_function.hpp"
+#include "native_integer.hpp"
 #include "native_switch.hpp"
 #include "native_xref_decode.hpp"
 extern "C" {
@@ -1894,7 +1896,54 @@ public:
     }
 };
 } // namespace
-ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
+// Possible flags on normal completion. An input-independent result does
+// not erase the actual read, write, fault or any other use of the operand.
+static std::uint32_t producer_states(const Instruction &op) {
+    using namespace xref::conditions;
+    const auto &ins=op.ins;
+    const auto &effects=*ins.cpu_flags;
+    auto possible=matching(effects.set_0|effects.set_1,effects.set_1);
+    if (ins.operand_count_visible!=2) return possible;
+    const auto &a=op.op[0],&b=op.op[1];
+    const bool same=a.type==ZYDIS_OPERAND_TYPE_REGISTER && b.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        a.reg.value==b.reg.value;
+    const auto m=ins.mnemonic;
+    if (scalar_compare_width(m)) {
+        // A self-comparison can still be unordered, setting CF, PF and ZF.
+        const auto ordered=~pf & (same ? zf&~cf : ~(zf&cf));
+        return possible & ~(of|sf) & (ordered|(cf&pf&zf));
+    }
+    const unsigned width=a.size;
+    if (width!=8 && width!=16 && width!=32 && width!=64) return possible;
+    const auto mask=fixed_width::low(width),sign=std::uint64_t{1}<<(width-1);
+    const bool sub=m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_SUB;
+    const bool bit_and=m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_TEST;
+    if (same && (sub || m==ZYDIS_MNEMONIC_XOR)) return known_flags(width,0,0,false);
+    if (bit_and || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR)
+        possible&=~(of|cf|(zf&(sf|~pf)));
+    if (b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return possible;
+    const auto value=b.imm.value.u&mask;
+    if (sub || m==ZYDIS_MNEMONIC_ADD) {
+        if (!value) possible&=~(cf|of);
+        if (sub) {
+            // The minimum and maximum in each ordering exclude one outcome.
+            if (value==mask) possible&=cf|zf;
+            if (value==sign) possible&=~(sf^of);
+            if (value==sign-1) possible&=zf|(sf^of);
+        }
+    } else if (bit_and) {
+        if (!value) return known_flags(width,0,0,true);
+        if (!(value&sign)) possible&=~sf;
+        if (!(value&255)) possible&=pf;
+    } else if (m==ZYDIS_MNEMONIC_OR) {
+        if (value) possible&=~zf;
+        if (value&sign) possible&=sf;
+        if ((value&255)==255) possible&=pf;
+    }
+    return possible;
+}
+
+ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,std::uint32_t *states) {
     static const Decoder decoder;
     Instruction op;
     if (!decoder.read(image,ip,op) || opaque(op.ins) || op.ins.meta.category==ZYDIS_CATEGORY_CALL ||
@@ -1942,6 +1991,7 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
     }
     if (established!=changed) unresolved=true;
     if (established) {
+        if (states) *states&=xref::conditions::forget(producer_states(op),~established);
         auto it=std::find_if(writers.begin(),writers.end(),[&](const auto &w){return w.line.rva==ip;});
         if (it==writers.end()) writers.push_back({{ip,decoder.format(op,image.pe.image_base+ip)},established,ins.mnemonic});
         else it->mask|=established;
