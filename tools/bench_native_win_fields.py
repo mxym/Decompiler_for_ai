@@ -3,7 +3,8 @@
 Build ledger.c and adjust.c as separate translation units, without LTO, and
 link them into a DLL. No sample is executed. See docs/devlog for build flags.
 Count saved-home and first-iteration assumptions separately from unqualified
-matches. Pass --dispatch to both commands to use linked-list switches.
+matches. Pass --dispatch to both commands to use linked-list switches or
+--stack to mix register inputs with incoming Win64 slots 5, 6 and 8.
 """
 import argparse
 from collections import Counter
@@ -33,16 +34,17 @@ Bill *choose(Bill *a, Bill *b, U key) { return (key & 4) ? a : b; }
 """
 
 
-def cases():
-    for j in range(4):
-        for k in range(4):
-            if j == k:
+def cases(stack=False):
+    positions = (0, 1, 2, 3, 4, 5, 7) if stack else range(4)
+    for j in positions:
+        for k in positions:
+            if j == k or (stack and max(j, k) < 4):
                 continue
-            args = [f"U u{i}" for i in range(4)]
+            args = [f"U u{i}" for i in range(max(4, j+1, k+1))]
             args[j], args[k] = "Bill *a", "Bill *b"
-            key, num = (f"u{i}" for i in range(4) if i not in (j, k))
+            key, num = [f"u{i}" for i in range(4) if i not in (j, k)][:2]
             for bits in (32, 64):
-                index = j + k*2 + 1
+                index = (j + k*2 + 1) % 12
                 offset = 4*index if bits == 32 else 48 + 8*(index % 4)
                 x = f"a->item[{index}]" if bits == 32 else f"a->total[{index % 4}]"
                 before = f"U r = adjust({key}); "
@@ -91,11 +93,11 @@ def dispatch_cases():
             yield name, "\n".join(lines), want
 
 
-FIXED = re.compile(r"arg([1-4])\+0x([0-9a-f]+) (read/write|read|write)(\d+)\b")
+FIXED = re.compile(r"(?:arg([1-4])|\*\[entry_rsp\+0x([0-9a-f]+)\])\+0x([0-9a-f]+) (read/write|read|write)(\d+)\b")
 
 
-def measure(exe, image, details, dispatch=False):
-    samples = list(dispatch_cases() if dispatch else cases())
+def measure(exe, image, details, dispatch=False, stack=False):
+    samples = list(dispatch_cases() if dispatch else cases(stack))
     commands = "".join(f"fields {name} 4096\n" for name, _, _ in samples)
     raw = subprocess.check_output([exe, image, "--session", "--gpu=off"],
                                   input=commands.encode("ascii"), timeout=90)
@@ -114,7 +116,11 @@ def measure(exe, image, details, dispatch=False):
             if not match:
                 other.append(line["text"])
                 continue
-            arg, offset, action, width = match.groups()
+            arg, slot, offset, action, width = match.groups()
+            if slot:
+                arg, remainder = divmod(int(slot, 16), 8)
+                if remainder or arg < 5:
+                    raise RuntimeError((image, name, line))
             qualified = "(if saved args intact)" in line["text"] or "(first pass)" in line["text"]
             dest = conditional if qualified else found
             for part in action.split("/"):
@@ -142,13 +148,15 @@ def main():
     check.add_argument("images", type=Path, nargs="+")
     check.add_argument("--details", action="store_true")
     for cmd in (gen, check):
-        cmd.add_argument("--dispatch", action="store_true", help="use linked-list switch cases")
+        mode = cmd.add_mutually_exclusive_group()
+        mode.add_argument("--dispatch", action="store_true", help="use linked-list switch cases")
+        mode.add_argument("--stack", action="store_true", help="include pointers in stack slots 5, 6 and 8")
     args = parser.parse_args()
     if args.action == "generate":
         args.directory.mkdir(parents=True, exist_ok=True)
         if any(args.directory.iterdir()):
             parser.error("generate needs a new or empty output directory")
-        source = dispatch_cases() if args.dispatch else cases()
+        source = dispatch_cases() if args.dispatch else cases(args.stack)
         functions = "\n".join(s for _, s, _ in source) + "\n"
         declarations = NODE if args.dispatch else PROTOTYPES
         (args.directory / "ledger.c").write_text(HEADER + declarations + functions, encoding="ascii")
@@ -156,7 +164,7 @@ def main():
         return
     total = Counter()
     for image in args.images:
-        total.update(measure(args.exe.resolve(), image, args.details, args.dispatch))
+        total.update(measure(args.exe.resolve(), image, args.details, args.dispatch, args.stack))
     print("total", dict(total))
     if total["unexpected"]:
         raise SystemExit(1)

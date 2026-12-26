@@ -8,7 +8,80 @@ from test_native_callsite import run, text
 from native_leaf_slots import check as check_leaf_slots
 from native_leaf_swaps import check as check_leaf_swaps
 from test_native_elf import image as elf_image
+from test_native_object_transfers import Orders
 from test_native_query import image, program
+
+
+def check_entry_pointers(exe, root):
+    """Dereferencing a physical input can identify fields without a prototype."""
+    path = root / "physical_inputs.dll"
+    pe = Orders()
+    pure = pe.add("8d 41 01 c3")
+    clobber = pe.add("4d 89 c2 c3")
+    replace = pe.add("48 89 11 c3")
+    damage = pe.add("48 89 11 c6 41 07 00 c3")
+    fifth = "48 8b 44 24 28 "
+    sixth = "48 8b 44 24 30 "
+    p, q = "*[entry_rsp+0x28]", "*[entry_rsp+0x30]"
+    read = "+0x4 read32"
+    use = "8b 40 04 c3"
+    cases = {}
+
+    def case(code, *want, proof=0):
+        at = pe.add(code, proof)
+        cases[at] = list(want)
+        return at
+
+    case(fifth + use, p + read)
+    case(sixth + use, q + read)
+    case(fifth + "c3")  # Reading an address alone is not an object access.
+    case(fifth + use, proof=None)
+    child = case(fifth + "48 8b 40 10 48 8d 40 18 " + use,
+                 p + "+0x10 read64 ptr", f"*({p}+0x10)+0x1c read32")
+    case(fifth + "89 50 04 89 48 08 c3", p + "+0x4 write32", p + "+0x8 write32")
+    case(fifth + "0f b7 40 04 c3", p + "+0x4 read16 zero-extended to 32")
+    case(fifth + "f3 0f 58 40 04 c3", p + "+0x4 read32 f32 input to addss")
+    case("48 8b 84 24 00 02 00 00 " + use, "*[entry_rsp+0x200]" + read)
+    case("48 8b 84 24 08 02 00 00 " + use)
+    choose = "85 c9 74 07 " + fifth + "eb 05 "
+    case(choose + fifth + use, p + read)
+    case(choose + sixth + use, f"one of {{{p}, {q}}}" + read)
+    case(fifth + "48 89 44 24 30 " + sixth + use, p + read)
+    case(fifth + "8b 40 04 ff c9 75 f4 c3", p + read)
+    case(fifth + "8b 40 04 c6 44 24 2f 00 ff c9 75 ef c3")
+    case("89 51 18 " + fifth + use, "arg1+0x18 write32", p + read + " (if saved args intact)")
+    case("89 51 18 c6 44 24 2f 00 " + fifth + use, "arg1+0x18 write32")
+    for code in ("c6 44 24 2f 00 " + fifth, "89 54 24 28 " + fifth,
+                 "85 c9 74 05 c6 44 24 28 00 " + fifth, "48 8d 4c 24 28 " + fifth,
+                 "41 89 12 " + fifth, "65 " + fifth, "67 " + fifth,
+                 "8b 44 24 28 ", "48 8b 44 24 29 ", fifth + "b0 01 "):
+        case(code + use)
+
+    # The fixed frame moves slot 5 to [rsp+0x50]. Only a proved helper
+    # store can change the identity of the object reloaded after a call.
+    dst, src = "48 8d 4c 24 50 ", "48 8b 54 24 58 "
+    for helper, setup, want in ((pure, "", [p + read]), (pure, "c6 44 24 57 00", []),
+                                (replace, dst, ["arg2" + read]), (replace, src + dst, [q + read]),
+                                (damage, src + dst, [])):
+        ip, _ = pe.caller(setup, helper, "48 8b 44 24 50 8b 40 04")
+        cases[ip] = want
+    after = "48 8b 44 24 50 8b 40 04"
+    ip, _ = pe.caller("48 89 cb", pure, "89 43 08 " + after)
+    cases[ip] = ["arg1+0x8 write32", p + read + " (if saved args intact)"]
+    ip, _ = pe.caller("49 89 ca", clobber, "41 89 42 08 " + after)
+    cases[ip] = []
+    pe.write(path)
+    for mode in ("--session", "--session-compact"):
+        results = run(exe, path, [f"fields {ip:x} 20" for ip in cases], mode=mode)
+        for (ip, expected), row in zip(cases.items(), results):
+            assert [x["text"] for x in row["lines"]] == expected, (hex(ip), expected, row)
+        body, a, b, asm, after = run(exe, path, [f"explain {child:x}", f"fields {child:x} 1", "next",
+                                                "asm @1 1", f"explain {child:x}"], mode=mode)
+        assert body == after and p not in text(body)
+        assert [text(a), text(b)] == cases[child]
+        assert b["lines"][0]["rva"] == asm["lines"][0]["rva"] == child+13
+    typed, = run(exe, path, [f"fields {child:x}"], f"{child:x} u32 leaf(u32 k, u32 x, u32 y, u32 z, u64 n)\n")
+    assert not typed["lines"], typed
 
 
 def check_pointer_fields(exe, root):
@@ -107,6 +180,8 @@ def check_pointer_fields(exe, root):
         path.write_bytes(data)
         row, = run(exe, path, ["fields 1020"], layout+f"1020 u32 leaf({signature})\n")
         assert [x["text"] for x in row["lines"]] == ([name] if exported and not adjust else []), row
+        raw, = run(exe, path, ["fields 1020"])
+        assert text(raw) == ("*[entry_rsp+0x28]+0x4 read32" if exported and not adjust else ""), raw
 
 
 def check(exe, root):
@@ -182,6 +257,7 @@ def check(exe, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_entry_pointers(Path(sys.argv[1]).resolve(), Path(tmp))
         check_pointer_fields(Path(sys.argv[1]).resolve(), Path(tmp))
         check_leaf_slots(Path(sys.argv[1]).resolve(), Path(tmp))
         check_leaf_swaps(Path(sys.argv[1]).resolve(), Path(tmp))
