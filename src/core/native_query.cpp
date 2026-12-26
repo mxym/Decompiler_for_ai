@@ -242,7 +242,7 @@ struct CapturedSearch {
     std::optional<DeviceProbe> device;
     CapturedMisses *prior=nullptr;
     std::string_view encoding;
-    bool fold,learn=false;
+    bool fold,learn=false,sweep=false;
     std::size_t cursor=0,chunk=0,remaining=0;
     std::array<std::size_t,2> next{};
     CapturedSearch(CapturedIndex &index,CapturedRegion &region,std::string_view word,bool ignore_case,GpuMode mode,
@@ -258,7 +258,8 @@ struct CapturedSearch {
         if (literal.active()) {
             index.literals.collect();
             const auto budget=SessionSearch::literal_budget(SessionSearch::ReadMode::Parallel);
-            learn=plan.seen && budget>occupied && index.literals.admit(origin,origin+plan.total,budget-occupied);
+            sweep=!device && plan.total>=ParallelSearch::window_size && search_workers()>1;
+            learn=(plan.seen || sweep) && budget>occupied && index.literals.admit(origin,origin+plan.total,budget-occupied);
         }
     }
 
@@ -281,8 +282,8 @@ struct CapturedSearch {
         // Ignore overlap suppression here. A section can start in the
         // middle of a match that suppressed another occurrence elsewhere.
         const std::array<std::size_t,2> empty{};
-        const auto matches=[&](const CapturedWindow &part) {
-            return visit_pair(part.bytes,part.base,0,part.starts,{&narrow,&wide},empty,fold,
+        const auto matches=[&](std::span<const std::uint8_t> bytes,std::size_t starts) {
+            return visit_pair(bytes,0,0,starts,{&narrow,&wide},empty,fold,
                               [](unsigned,std::size_t){return true;});
         };
         for (auto begin=chunk;begin<plan.chunks.size();) {
@@ -297,11 +298,14 @@ struct CapturedSearch {
             const auto mask=device ? device->candidates(index.layout,data,origin,plan.total,begin,end,ahead,allow) :
                 plan.candidates(index.pool,view,data,ahead,begin,true,matches,allow);
             const auto stop=mask ? begin+std::countr_zero(mask) : end;
-            const auto revisited=std::min(stop,plan.seen);
-            if (learn && begin<revisited) {
+            // A large CPU sweep can prepare the next query while the
+            // foreground advances. Leave early answers and device-only
+            // probes alone until the caller revisits those chunks.
+            const auto ready=sweep && stop>=plan.batch ? stop : std::min(stop,plan.seen);
+            if (learn && begin<ready) {
                 try {
                     index.literals.observe_capture(data,index.layout,origin,plan.total,begin*plan.step,
-                                                   std::min(revisited*plan.step,plan.total),literal.kind);
+                                                   std::min(ready*plan.step,plan.total),literal.kind);
                 } catch (const std::bad_alloc &) { learn=false; }
                 catch (const std::system_error &) { learn=false; }
             }

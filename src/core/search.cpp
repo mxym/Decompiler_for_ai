@@ -883,8 +883,7 @@ struct FileSearch {
     // crossing a gap cannot suppress a real match in the next run.
     bool ordered_capture(const search_detail::SearchSelection &view,const MappedFile &source,std::size_t length) {
         const auto offset=view.ranges.front().first;
-        const auto &[last,size]=view.ranges.back();
-        if (length<search_detail::ParallelSearch::window_size || offset+length!=last+size ||
+        if (length<search_detail::ParallelSearch::window_size ||
             source.allocated_ranges(offset,offset+length)) return false;
         auto visit=[&](std::span<const std::uint8_t> bytes,std::size_t base,std::size_t first,std::size_t end) {
             stats.bytes+=end-first;
@@ -925,12 +924,11 @@ struct FileSearch {
         const auto ahead=plan.max_size-1+options.context;
         search_detail::CapturedPlan spans(view);
         const bool pack=options.gpu==GpuMode::On;
-        if (!pack && source && view.ordered_runs && ordered_capture(view,*source,spans.total)) return;
+        if (!pack && source && spans.consecutive && ordered_capture(view,*source,spans.total)) return;
         const bool serial=ahead>spans.step || (!pack && search_detail::search_workers()==1) ||
             (spans.chunks.size()<16 && view.ranges.size()<=64);
-        const auto matches=[&](const search_detail::CapturedWindow &part) {
-            return !excludes_repeated(part.bytes,0,part.starts) &&
-                   first_many(part.bytes,0,part.starts)<part.starts;
+        const auto matches=[&](std::span<const std::uint8_t> bytes,std::size_t starts) {
+            return !excludes_repeated(bytes,0,starts) && first_many(bytes,0,starts)<starts;
         };
         // Forced GPU scans share one upload across short runs. A dense
         // output is replayed only over the original candidate starts.

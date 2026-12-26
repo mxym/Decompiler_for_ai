@@ -31,6 +31,7 @@ struct CapturedPlan {
     };
     std::vector<Chunk> chunks;
     std::size_t total=0,seen=0;
+    bool consecutive=false;
 
     explicit CapturedPlan(const SearchSelection &view) {
         for (std::size_t i=0;i<view.ranges.size();++i) {
@@ -43,6 +44,10 @@ struct CapturedPlan {
                 n+=count;
                 skip+=count;
             }
+        }
+        if (view.ordered_runs) {
+            const auto [last,size]=view.ranges.back();
+            consecutive=view.ranges.front().first+total==last+size;
         }
     }
 
@@ -63,10 +68,18 @@ struct CapturedPlan {
             // offsets and lengths in the selection survive between jobs.
             static thread_local CapturedWindow scratch;
             const auto &chunk=chunks[begin+i];
+            // An isolated page need not start a fresh matcher. A negative
+            // probe of the whole byte stream rules out every contained run.
+            // Recheck positives below, since they can cross virtual holes.
+            if (consecutive) {
+                const auto pos=(begin+i)*step;
+                const auto n=chunk.size+std::min(ahead,total-pos-chunk.size);
+                if (!test(data.subspan(view.ranges.front().first+pos,n),chunk.size)) return;
+            }
             chunk.seek(scratch,view);
             try {
                 for (auto left=chunk.size;left;) {
-                    if (!scratch.read(view,data,ahead,left) || test(scratch)) break;
+                    if (!scratch.read(view,data,ahead,left) || test(scratch.bytes,scratch.starts)) break;
                     left-=scratch.starts;
                     if (!left) return;
                 }

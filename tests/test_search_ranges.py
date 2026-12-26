@@ -208,6 +208,15 @@ def check_gapped_capture(binary, path):
     assert rows[3]["encoding"] == "utf16le"
     assert query(binary, path, batch, selected, "--search-limit=2") == rows[:2]
     assert query(binary, path, ["xyxyxy"], selected, "--gpu=off") == rows[1:2]
+    # Session workers can reject whole chunks, but a hit must be verified
+    # against the original run. A later hit may need several continuations.
+    commands = ["search-in .rdata joined", f"search-in .rdata {field}", *(["search-next"]*4),
+                "search-in .rdata joined"]
+    output = subprocess.check_output([binary, path, "--gpu=off", "--session-compact", "--native-limit=1"],
+                                     input=("\n".join(commands)+"\n").encode(), timeout=30)
+    replies = list(map(json.loads, output.splitlines()))
+    assert len(replies) == len(commands) and not replies[0]["hits"] and not replies[-1]["hits"], replies
+    assert [h["offset"]-lo for row in replies for h in row["hits"]] == starts, replies
 
 
 def check_periodic_index(binary, tmp, cache):
