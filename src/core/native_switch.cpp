@@ -49,7 +49,9 @@ bool scheduled_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperan
         return reg(ops[0]);
     case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_INC:
         return reg(ops[0],64);
-    case ZYDIS_MNEMONIC_SHL:
+    case ZYDIS_MNEMONIC_CWD: case ZYDIS_MNEMONIC_CDQ: case ZYDIS_MNEMONIC_CQO:
+        return reg(ops[0]) && parent(ops[0].reg.value)==ZYDIS_REGISTER_RDX;
+    case ZYDIS_MNEMONIC_SAR: case ZYDIS_MNEMONIC_SHL:
         return ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
             (reg(ops[0],64) || (reg(ops[0],32) && (ops[1].imm.value.u&31)));
     case ZYDIS_MNEMONIC_IMUL:
@@ -2041,17 +2043,17 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE]{};
         if (ip<start || ip>=end || !intel_decoder().read(image.at(ip,true),ins,ops) || ins.length>end-ip) break;
-        // CBW, CWDE and CDQE have no visible operands. Give the local
-        // proof window the same register definitions as MOVSXD / MOVSX.
-        if (const auto ext=accumulator_extension(ins.mnemonic); ext.source!=ZYDIS_REGISTER_NONE && !ext.high) {
+        // Make the implicit destination visible to writer(). A high-half
+        // sign fill clobbers DX/EDX/RDX, but never copies the accumulator.
+        if (const auto ext=accumulator_extension(ins.mnemonic); ext.source!=ZYDIS_REGISTER_NONE) {
             ops[0].type=ops[1].type=ZYDIS_OPERAND_TYPE_REGISTER;
             ops[0].actions=ZYDIS_OPERAND_ACTION_WRITE;
             ops[1].actions=ZYDIS_OPERAND_ACTION_READ;
             ops[0].reg.value=ext.destination;
             ops[0].size=ins.operand_width;
             ops[1].reg.value=ext.source;
-            ops[1].size=static_cast<ZyanU16>(ins.operand_width/2);
-            ins.mnemonic=ins.operand_width==64 ? ZYDIS_MNEMONIC_MOVSXD : ZYDIS_MNEMONIC_MOVSX;
+            ops[1].size=ext.high ? ins.operand_width : static_cast<ZyanU16>(ins.operand_width/2);
+            if (!ext.high) ins.mnemonic=ins.operand_width==64 ? ZYDIS_MNEMONIC_MOVSXD : ZYDIS_MNEMONIC_MOVSX;
         }
         const auto double_shift=ins.mnemonic==ZYDIS_MNEMONIC_SHRD && (reg(ops[0],32) || reg(ops[0],64)) &&
             ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?

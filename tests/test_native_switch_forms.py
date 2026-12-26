@@ -139,6 +139,17 @@ def run(exe, root):
                         ("66 83 f8 05 77 3a", "48 98"), ("83 f8 05 77 3b", "ff c0 48 98")):
         check(*compressed(guard=guard, copy=copy), valid=False)
 
+    # Signed arithmetic for another result may run alongside the two
+    # lookups. CDQ writes EDX implicitly, including when EDX is the row.
+    for sign in ("66 99", "99", "48 99"):
+        check(*compressed(extra=sign+" 83 e2 0f c1 fa 04"), cases=cases)
+        data, jump = compressed(lookup="41 0f b6 94 00", extra=sign)
+        data[0x200+jump-0x1000-8] = 0x90  # MOV ECX,[R8+RDX*4+0x2000]
+        check(data, jump, valid=False)
+    check(*compressed(extra="41 c1 fb 04"), cases=cases)
+    check(*compressed(extra="c1 f8 04"), valid=False)
+    check(*compressed(extra="49 c1 f8 04"), valid=False)
+
     # A compact switch keeps the dispatch address. The original selector,
     # table operations and instructions remain in the other two views.
     for guard, copy, mnemonic in (("83 f8 05 77 3b", "48 98", "cdqe"),
