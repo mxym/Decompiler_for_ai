@@ -2606,7 +2606,21 @@ public:
         // The local and forwarding checks may prove different positions.
         const auto local=local_definitions(call,candidate,required|trial.relayed,true);
         const bool full=(local&required)==required;
-        if (!full && !integer && (required&~(prepared(call,candidate,regs)|local))) return false;
+        const unsigned inherited=!full && !integer ? required&~(prepared(call,candidate,regs)|local) : 0;
+        if (inherited) {
+            // A subsequent stack read fixes the earlier ordinals. Do
+            // not borrow entry values for a mandatory full setup, or
+            // combine a bypassed assignment with another branch.
+            if (!body || !candidate.stack[0] || trial.site_only || (required|candidate.vectors)==15u ||
+                !code.partial.empty() || (!code.switches.empty() && !code.switch_edges_closed)) return false;
+            const auto *origins=focused_origins(image,code,*body,call->first);
+            if (!origins) return false;
+            for (auto bits=inherited;bits;bits&=bits-1) {
+                const auto i=static_cast<unsigned>(std::countr_zero(bits));
+                const auto copy=origins->inputs[i];
+                if ((copy&Copies::slot)!=i+1 || ((copy&Copies::narrow) && candidate.bits[i]>32)) return false;
+            }
+        }
         const auto count=static_cast<unsigned>(std::ranges::count_if(candidate.stack,
             [](auto width){return width!=0;}));
         // A physical caller can corroborate the observed prefix without
@@ -2622,7 +2636,7 @@ public:
                     !before(call,regs[i],bytes(candidate.bits[i]),true,10)) return false;
             return true;
         };
-        const bool local_only=trial.open() && !trial.recursive && !trial.typed_setup &&
+        const bool local_only=(trial.open() || inherited) && !trial.recursive && !trial.typed_setup &&
             !padded && call->second.direct && *call->second.direct!=entry &&
             (!integer || ((local|trial.relayed)&(1u<<(candidate.count-1)))) &&
             (!trial.site_only || !(candidate.required&~local)) &&
@@ -2646,7 +2660,10 @@ public:
         // frames must corroborate the same shorter layout.
         const bool open_next=conflict.next && (out.count<candidate.count || (conflict.next>>16) ||
             (out.unresolved&(1u<<candidate.count)));
-        if ((trial.peers && !local_only) || conflict.bit_copy || conflict.stack_reload || open_next) {
+        // An unchanged entry register has to match the same physical
+        // bank in the callee or a group of independent callers.
+        const bool need_peers=((trial.peers || inherited) && !local_only) || (inherited&~trial.relayed);
+        if (need_peers || conflict.bit_copy || conflict.stack_reload || open_next) {
             if (!peers) {
                 if (!lookups) return false;
                 --lookups;

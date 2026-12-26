@@ -4573,6 +4573,9 @@ struct Probe {
                 }
             }
             if (!width || (decl && width!=declared)) return {};
+            if (stack_bytes && (missing&(1u<<i)) && !require_bank && !named_gap &&
+                ((forwarded32|forwarded64|restored_inputs)&~conditional_inputs&(1u<<win[i])))
+                candidate.relayed|=1u<<i;
             candidate.bits[i]=static_cast<std::uint8_t>(width);
         }
         // A recursive site must not be the sole reason to believe its

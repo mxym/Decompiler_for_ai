@@ -809,6 +809,16 @@ def check_scalar_trials(exe, path):
         rows = views(body, [complete, complete, skipped], focus=True)
         assert "sub_1000(" in rows[0] and "sub_1000(" not in rows[-1], rows
 
+    # Two independently prepared calls fix the missing ordinal.
+    # The third caller can forward its entry register, but not a
+    # partially overwritten value or a competing floating argument.
+    complete = fifth + regs
+    for replacement, ok in (("", True), ("66ba0400", False), ("f30f1007", False),
+                            ("ff1500010000", False), ("85c97405 ba04000000", False)):
+        third = complete.replace("ba04000000", replacement)
+        rows = views(unread, [complete, complete, third], focus=True)
+        assert ("sub_1000(rbx,entry.rdx,3,2," in rows[-1]) == ok, rows
+
     # A local spill beyond the first extra slot may separate the
     # four fresh register writes from the fifth argument. Never use
     # an incomplete bank or an adjacent local as corroboration.
@@ -2925,6 +2935,14 @@ def check_local_layout(exe, path):
     for reload in ("89f2 31d2", "89f2 b200", "89f2 85c0 0f45d0", "4889f2", "90"):
         assert "sub_1000(" not in restored("89d6", reload), reload
     assert "sub_1000(" not in restored("4889d6", "4889f2", "ff5010 4889d9")
+
+    # A restored register in the target also identifies its bank.
+    # The current caller needs a verified outgoing area and the same
+    # entry value along every predecessor.
+    forwarded = "53 4883ec20 4889cb 8b442450 03c2 4401c0 4401c8 31c9 4889d9 ff1500010000 4883c420 5bc3"
+    for insert, ok in (("", True), ("ff1500010000", False), ("85c0 7403 4889d9", False)):
+        row = inspect(forwarded, slot + insert + bank[6:], callee="01050200 05320130")
+        assert ("sub_1000(entry.rcx,edx=4,3,2," in row) == ok, row
 
     # An extra byte in the next slot, a live address used locally, or
     # an assignment before the last few moves defeats a short prefix.
