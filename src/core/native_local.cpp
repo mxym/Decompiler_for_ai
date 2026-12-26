@@ -555,6 +555,9 @@ struct StackHistory {
         std::uint8_t stride_shift=0;
         bool vector_slice=false;
         bool all_below=false;
+        // Even when a GPR walk cannot directly follow an XMM source,
+        // a proven copy may supply literal bytes of a split reload.
+        std::uint8_t vector_source=0;
         std::int16_t fill=-1;
         // A call may write its own frame and a separate caller object.
         // Save the untouched gap as offsets within this clobber.
@@ -677,7 +680,11 @@ struct StackHistory {
         }
         if (!effects.memory) return {};
         if (slot==Frame::unknown) return {0,-1};
-        if (move.vector<32) return {slot,move.bits/8,vector_stores ? 1 : -1};
+        if (move.vector<32) {
+            Write write{slot,move.bits/8,vector_stores ? 1 : -1};
+            write.vector_source=1;
+            return write;
+        }
         if (!move.immediate && move.source>=32)
             return effects.memory_bytes ? Write{slot,effects.memory_bytes,-1} : Write{0,-1};
         return {slot,move.bits/8,1};
@@ -802,9 +809,10 @@ struct StackHistory {
                     if (!fixed_data_write(image,ip,op,v)) w.bytes=-1;
                 } else if (w.bytes) w.bytes=-1;
                 else {
-                    const bool source=copy && (m==ZYDIS_MNEMONIC_MOV || vector_stores) && address.low==address.high &&
+                    const bool source=copy && address.low==address.high &&
                         n==0 && (v.actions&ZYDIS_OPERAND_ACTION_WRITE) && op.ins.operand_count_visible==src+1;
-                    w={address.low,address.high-address.low+v.size/8,source ? src : -1};
+                    w={address.low,address.high-address.low+v.size/8,source && (m==ZYDIS_MNEMONIC_MOV || vector_stores) ? src : -1};
+                    if (source && m!=ZYDIS_MNEMONIC_MOV) w.vector_source=static_cast<std::uint8_t>(src);
                     w.vector_slice=copy && xmm_full_copy(op.ins) && address.low==address.high &&
                         n==0 && v.size==128 && (v.actions&ZYDIS_OPERAND_ACTION_WRITE) &&
                         op.ins.operand_count_visible==2 && op.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -2829,43 +2837,9 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
     return Step::Earlier;
 }
 
-std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const std::uint32_t> path,
-        const OriginScan::StackRead &request,OriginCache &cache,std::int64_t initial_bp,
-        StackPortion *portion) {
-    auto read=request;
-    if (!read.offset || !read.bits || read.bits>64 || path.empty() || path.size()>128) return {};
-    const Decoder decoder(&cache);
-    Frame finish;
-    const StackHistory history(decoder,image,path,false,true,&finish,initial_bp);
-    if (finish.value(read.base)==Frame::unknown) return {};
-    const auto start=finish.value(read.base)+*read.offset;
-    const auto def=history.find(static_cast<unsigned>(path.size()),start,read.bits,false);
-    int index=def.index;
-    if (index<0) {
-        if (!portion || def.blocking<0) return {};
-        // Only the last overlapping write is known to survive. Do not
-        // extend a memory store as if it had zeroed a register's high bits.
-        index=def.blocking;
-        const auto &part=history.writes[index];
-        if (part.address!=start || (part.bytes!=1 && part.bytes!=2 && part.bytes!=4) ||
-            part.bytes*8>read.bits) return {};
-        if (part.source<0) {
-            Instruction op;
-            const auto ip=path[index];
-            if (part.bytes!=1 || !decoder.read(image,ip,op) ||
-                op.ins.meta.category!=ZYDIS_CATEGORY_SETCC || op.ins.operand_count_visible!=1 ||
-                op.op[0].type!=ZYDIS_OPERAND_TYPE_MEMORY || op.op[0].size!=8 ||
-                op.op[0].actions!=ZYDIS_OPERAND_ACTION_WRITE) return {};
-            portion->bits=8;
-            portion->predicate=true;
-            portion->flags=flag_producer(image,op.ins,path.first(index));
-            StackOrigin result;
-            result.stores.push_back({{ip,decoder.format(op,image.pe.image_base+ip)},ZYDIS_REGISTER_NONE,{}});
-            return result;
-        }
-        read.bits=static_cast<unsigned>(part.bytes)*8;
-    }
-    const auto &write=history.writes[index];
+static std::optional<StackOrigin::Store> path_store(const Decoder &decoder,const Image &image,
+        std::span<const std::uint32_t> path,const StackHistory::Write &write,int index,
+        std::int64_t start,const OriginScan::StackRead &read) {
     auto store=describe_store(decoder,image,path[index],write,start,read);
     if (!store) return {};
     if (store->reg!=ZYDIS_REGISTER_NONE)
@@ -2908,6 +2882,115 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
         store->literal->value&=fixed_width::low(read.bits);
         store->line.text=stack_bits(store->literal->value,read.bits)+" ; from +0x"+hex_rva(store->literal->ip);
     }
+    return store;
+}
+
+// A wide read may cover several independent stores, or an older store
+// patched in the middle. Walk the existing path once, considering only
+// still-needed bytes. No write from another predecessor can fill a hole.
+static std::optional<StackOrigin::Store> assembled_store(const Decoder &decoder,const Image &image,
+        std::span<const std::uint32_t> path,const StackHistory &history,int last,
+        std::int64_t start,unsigned bits) {
+    if (bits<16 || bits>64 || bits%8) return {};
+    unsigned needed=(1u<<(bits/8))-1;
+    struct Part { int pos; unsigned mask; std::uint32_t source; };
+    std::array<Part,8> parts;
+    unsigned count=0;
+    for (int pos=last;pos>=0 && needed;--pos) {
+        const auto &write=history.writes[pos];
+        if (write.bytes<0) return {};
+        if (!write.overlaps(start,start+bits/8)) continue;
+        unsigned take=0;
+        for (auto left=needed;left;left&=left-1) {
+            const auto byte=std::countr_zero(left);
+            if (write.overlaps(start+byte,start+byte+1)) take|=1u<<byte;
+        }
+        if (!take) continue;
+        if (write.source<0 && !write.vector_source) return {};
+        parts[count++]={pos,take,0};
+        needed&=~take;
+    }
+    if (needed || count<2) return {};
+    // A register query can span verified callees. Require the same
+    // call-free suffix for a reload and a direct memory query.
+    Instruction op;
+    for (const auto pc:path.subspan(parts[count-1].pos+1)) {
+        if (decoder.read(image,pc,op)) {
+            if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) return {};
+        } else if (!decode_apx_data(image.at(pc,true)).length) return {};
+    }
+    // Prove coverage before resolving any registers. An isolated low
+    // store (common at call sites) takes the original partial path.
+    std::uint64_t value=0;
+    for (auto &part:std::span(parts).first(count)) {
+        const auto first=std::countr_zero(part.mask);
+        // Resolve every piece as a direct memory read, even when
+        // the original query asked for the destination register.
+        const OriginScan::StackRead read{0,8u*(std::bit_width(part.mask)-first),0,first};
+        auto write=history.writes[part.pos];
+        if (write.vector_source) write.source=write.vector_source;
+        const auto store=path_store(decoder,image,path,write,part.pos,start+first,read);
+        if (!store || !store->literal) return {};
+        part.source=store->literal->ip;
+        const auto word=store->literal->value<<(8*first);
+        for (auto left=part.mask;left;left&=left-1)
+            value|=word & (UINT64_C(255)<<(8*std::countr_zero(left)));
+    }
+    auto text=stack_bits(value,bits)+" ; stores ";
+    while (count) {
+        const auto &part=parts[--count];
+        const auto ip=path[part.pos];
+        text+="+0x"+hex_rva(ip);
+        if (part.source!=ip) text+=" from +0x"+hex_rva(part.source);
+        if (count) text+=",";
+    }
+    const auto ip=path[parts.front().pos];
+    return StackOrigin::Store{{ip,std::move(text)},ZYDIS_REGISTER_NONE,StackOrigin::Store::Literal{ip,value}};
+}
+
+std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const std::uint32_t> path,
+        const OriginScan::StackRead &request,OriginCache &cache,std::int64_t initial_bp,
+        StackPortion *portion) {
+    auto read=request;
+    if (!read.offset || !read.bits || read.bits>64 || path.empty() || path.size()>128) return {};
+    const Decoder decoder(&cache);
+    Frame finish;
+    const StackHistory history(decoder,image,path,false,true,&finish,initial_bp);
+    if (finish.value(read.base)==Frame::unknown) return {};
+    const auto start=finish.value(read.base)+*read.offset;
+    const auto def=history.find(static_cast<unsigned>(path.size()),start,read.bits,false);
+    int index=def.index;
+    if (index<0) {
+        if (!portion || def.blocking<0) return {};
+        index=def.blocking;
+        if (auto whole=assembled_store(decoder,image,path,history,index,start,read.bits)) {
+            StackOrigin result;
+            result.stores.push_back(std::move(*whole));
+            return result;
+        }
+        // If the other bytes are unknown, retain the last low part only.
+        // A narrow memory store never zeroes its high neighbours.
+        const auto &part=history.writes[index];
+        if (part.address!=start || (part.bytes!=1 && part.bytes!=2 && part.bytes!=4) ||
+            part.bytes*8>read.bits) return {};
+        if (part.source<0) {
+            Instruction op;
+            const auto ip=path[index];
+            if (part.bytes!=1 || !decoder.read(image,ip,op) ||
+                op.ins.meta.category!=ZYDIS_CATEGORY_SETCC || op.ins.operand_count_visible!=1 ||
+                op.op[0].type!=ZYDIS_OPERAND_TYPE_MEMORY || op.op[0].size!=8 ||
+                op.op[0].actions!=ZYDIS_OPERAND_ACTION_WRITE) return {};
+            portion->bits=8;
+            portion->predicate=true;
+            portion->flags=flag_producer(image,op.ins,path.first(index));
+            StackOrigin result;
+            result.stores.push_back({{ip,decoder.format(op,image.pe.image_base+ip)},ZYDIS_REGISTER_NONE,{}});
+            return result;
+        }
+        read.bits=static_cast<unsigned>(part.bytes)*8;
+    }
+    auto store=path_store(decoder,image,path,history.writes[index],index,start,read);
+    if (!store) return {};
     if (portion && read.bits<request.bits) portion->bits=read.bits;
     StackOrigin result;
     result.stores.push_back(std::move(*store));
@@ -3627,6 +3710,14 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         if (value.type!=ZYDIS_OPERAND_TYPE_REGISTER) return ZYDIS_REGISTER_NONE;
         return register_part(value.reg.value,bits,static_cast<unsigned>(start-w.address));
     };
+    auto split_load=[&](unsigned pos,const StackHistory::Definition &def,std::int64_t start,unsigned bits) {
+        if (def.blocking<0 || !origin || origin->callee_entry || origin->first_write_only) return false;
+        auto whole=assembled_store(decoder,image,history.first(pos),*stack,def.blocking,start,bits);
+        if (!whole) return false;
+        whole->line.text.insert(0,"stack value: ");
+        append_input(out,std::move(whole->line),limit);
+        return true;
+    };
     auto caller_slot=[&](unsigned pos,OriginScan::StackInput input,std::int64_t &start) {
         const auto &frame=frame_at(pos);
         if (frame.sp==Frame::unknown) return StackHistory::Definition{};
@@ -3699,6 +3790,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                             nback=seen-1-def.index;
                             continue;
                         }
+                        if (!pop && !high && move.bits==copy && split_load(pos,def,start,copy)) return out;
                         if (def.argument)
                             out.lines.back().text+=StackHistory::argument_text(image,begin,def.argument,start,true);
                         else {
@@ -4281,6 +4373,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         if (const auto arg=stack->argument_slot(start,bits))
                             out.lines.back().text+=StackHistory::argument_text(image,begin,arg,start,false);
                     }
+                    if (!product && !byte && bits==src.size && split_load(pos,def,start,bits)) return out;
                     if (origin) {
                         if (origin->stack_operands && def.reached_start && !reaches_entry &&
                             stack->before[pos].entry_coordinates && StackHistory::incoming_slot(start,bits)) {

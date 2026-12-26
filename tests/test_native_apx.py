@@ -485,9 +485,16 @@ def run(exe, root):
                     "origin 101a,mem32[rsp+32]")
     assert "2 possible inputs" in str(merged)
     assert [v["rva"] for v in merged["lines"]] == [0x1014, 0x1004, 0x100d]
-    # Overlap and unknown aliases must hide the older full value. R20
-    # shares RSP's low encoding but has no proven stack coordinate.
-    for raw in ("d540884c2421", "d550894c2420", "d558894c9c08"):
+    # R17B overwrites byte 1 of the same R17 spill. Both stores
+    # contribute to the result. A write through R20 is still opaque.
+    merged = "u64(0x400921fb54441818) ; stores +0x100b from +0x1000,+0x1011 from +0x1000"
+    for load, reg in (("d5488b542420", "r18"), ("488b442420", "rax")):
+        site = 0x1017 + len(bytes.fromhex(load))
+        patch, loaded = query(wide + spill + "d540884c2421 " + load + " c3",
+                              "origin 1017,mem64[rsp+32]", f"origin {site:x},{reg}")
+        assert patch["lines"] == [{"rva": 0x1011, "text": merged}], patch
+        assert loaded["lines"][1] == {"rva": 0x1011, "text": "stack value: " + merged}, loaded
+    for raw in ("d550894c2420", "d558894c9c08"):
         site = 0x1011 + len(bytes.fromhex(raw))
         page, = query(wide + spill + raw + " c3", f"origin {site:x},mem64[rsp+32]")
         assert not page["lines"], page

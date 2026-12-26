@@ -321,6 +321,112 @@ def check_stack_portions(exe, path):
         assert not result["lines"] and "stack value unresolved" in result["scope"],result
 
 
+def check_stack_parts(exe, path):
+    # Use the same explicit slot before MOV and the loaded register
+    # afterwards. The newest contributor anchors the evidence line.
+    lo, hi = "c7442420 78563412 ", "c7442424 ffffffff "
+    frame, read, tail = "4883ec38 ", "488b442420 ", "4883c438 c3"
+    cases = [
+        (lo+hi, "0xffffffff12345678"),
+        (hi+lo, "0xffffffff12345678"),
+        ("48c7442420 ffffffff c6442423 02", "0xffffffff02ffffff"),
+        ("48b8 1122334455667788 488944241e "+hi, "0xffffffff66554433"),
+        ("66c7442420 3412 c6442422 be c6442423 ef "+hi, "0xffffffffefbe1234"),
+        ("488d6c2428 c745f8 78563412 "+hi, "0xffffffff12345678"),
+        ("4c8d542420 41c702 78563412 4883ec10 c7442434 ffffffff 4883c410", "0xffffffff12345678"),
+        (lo+"884c2422 c6442422 ab "+hi, "0xffffffff12ab5678"),
+        # A full vector and a scalar store both copy a known low dword.
+        ("b878563412 660f6ec0 0f11442420 "+hi, "0xffffffff12345678"),
+        ("b878563412 660f6ec0 f30f11442420 "+hi, "0xffffffff12345678"),
+        # VMOVSS with K0 has a definite write. K1 can leave the
+        # low dword unchanged even though its source is known.
+        ("b878563412 660f6ec0 62f17e0811442408 "+hi, "0xffffffff12345678"),
+        ("b878563412 660f6ec0 62f17e0911442408 "+hi, None),
+        # A missing byte, an alias, a register clobber, a call, and
+        # halves residing on different arms must all remain incomplete.
+        ("66c7442420 3412 c6442423 ef "+hi, None),
+        (lo+"8902 "+hi, None),
+        ("b8 08000000 b409 89442420 "+hi, None),
+        (lo+"ffd0 "+hi, None),
+        (lo+"e800000000 58 "+hi, None),
+        ("b878563412 660f6ec0 f30f1001 f30f11442420 "+hi, None),
+        ("85c9 740a "+lo+"eb08 "+hi, None),
+        ("85c9 7408 "+lo+hi, None),
+        (lo+hi+"0f94442423", None),
+    ]
+    data, starts = program([bytes.fromhex(frame+body+read+tail) for body, _ in cases])
+    path.write_bytes(data)
+    for start, (body, value) in zip(starts, cases):
+        ip = start+len(bytes.fromhex(frame+body))
+        m, r = f"origin {ip:x},mem64[rsp+32]", f"origin {ip+5:x},rax"
+        if value is None:
+            whole, reg = session(exe, path, m, r, compact=True)
+            assert "u64(" not in str(whole)+str(reg), (body, whole, reg)
+            continue
+        whole, reg, first, rest, repeat = session(exe, path, m, r, r+" 1", "next", m, compact=True)
+        assert whole["lines"]==repeat["lines"], (body, whole, repeat)
+        assert len(whole["lines"])==1 and "unresolved" not in str(whole), whole
+        row = whole["lines"][0]
+        assert row["text"].startswith(f"u64({value}) ; stores "), (body, row)
+        assert f"+0x{row['rva']:x}" in row["text"], row
+        assert first["limited"] and first["lines"]+rest["lines"]==reg["lines"], reg
+        assert reg["lines"][1]==dict(row, text="stack value: "+row["text"]), (body, whole, reg)
+
+    # Select two middle bytes before and after a high-byte register store.
+    data = bytes.fromhex(frame+"48c7442420 ffffffff b9 cdab0000 886c2423 "+read+tail)
+    path.write_bytes(program([data])[0])
+    before, after, word = session(exe, path, "origin 1012,mem64[rsp+32]",
+                                 "origin 1016,mem64[rsp+32]", "origin 1016,mem16[rsp+34]")
+    assert text(before)==["u64(0xffffffffffffffff)"], before
+    assert text(after)==["u64(0xffffffffabffffff) ; stores +0x1004,+0x1012 from +0x100d"], after
+    assert text(word)==["u16(0xabff) ; stores +0x1004,+0x1012 from +0x100d"], word
+
+    # MOVSXD reads a dword straddling the two stores. Preserve its
+    # actual source width and the instruction that extends the value.
+    path.write_bytes(program([bytes.fromhex(frame+lo+hi+"4863442422 "+tail)])[0])
+    signed, = session(exe, path, "origin 1019,rax")
+    assert text(signed)[0].startswith("movsxd rax, dword ptr") and text(signed)[1]==(
+        "stack value: u32(0xffff1234) ; stores +0x1004,+0x100c"), signed
+
+    # Two calls share a target. The first can overwrite the pointed-to
+    # high dword, which the second caller setup does not initialize.
+    from test_native_call_inputs import direct as direct_call
+
+    caller = bytes.fromhex(frame+lo+hi+"488d4c2420")
+    for extra in (lo+"488d4c2420", tail):
+        caller += direct_call(0xe8, 0x1010+len(caller), 0x1000)+bytes.fromhex(extra)
+    path.write_bytes(program([bytes.fromhex("895104 c3"), caller])[0])
+    refs = "xref call:1000 2"
+    first, second, _, by_row, _, other = session(exe, path, "origin caller:rva:1000,1,mem64[rsp+32]",
+        "origin caller:rva:1000,2,mem64[rsp+32]", refs, "origin @1,mem64[rsp+32]",
+        refs, "origin @2,mem64[rsp+32]", compact=True)
+    assert first["call"]["rva"]==0x1029 and first["lines"]==by_row["lines"], first
+    assert text(first)==["u64(0xffffffff12345678) ; stores +0x1014,+0x101c"], first
+    assert second["call"]["rva"]==0x103b and second["lines"]==other["lines"], second
+    assert text(second)==["low32: u32(0x12345678)"] and "upper bits unresolved" in second["scope"], second
+
+    # Even a verified leaf between the stores or before the load must
+    # not extend the local composition to a different call interval.
+    for before, after in ((lo, hi), (lo+hi, "")):
+        prefix = bytes.fromhex(frame+before)
+        body = prefix+bytes.fromhex("e800000000 "+after+read+tail)
+        data, starts = program([body, b"\xc3"])
+        struct.pack_into("<i", data, 0x201+len(prefix), starts[1]-starts[0]-len(prefix)-5)
+        path.write_bytes(data)
+        direct, loaded = session(exe, path, "origin 1019,mem64[rsp+32]", "origin 101e,rax")
+        assert all("stack value unresolved" in x["scope"] for x in (direct, loaded)), (direct,loaded)
+
+    # A zero vector can back a partial initialization. A scalar
+    # memory load still leaves the lowest dword unknown.
+    for clear, known in (("660fefc9 ", True), ("f30f1009 ", False)):
+        code = bytes.fromhex(frame+clear+"0f114c2420 66c7442425 3412 ")
+        path.write_bytes(program([code+bytes.fromhex(read+tail)])[0])
+        ip = 0x1000+len(code)
+        direct, loaded = session(exe, path, f"origin {ip:x},mem64[rsp+32]", f"origin {ip+5:x},rax")
+        for answer in (direct, loaded):
+            assert ("u64(0x12340000000000)" in str(answer))==known, answer
+
+
 def check_stack_operand(exe, path):
     # Read at the selected PC, including a PC which itself changes the slot.
     frame = "4883ec38 "
@@ -380,7 +486,10 @@ def check_stack_operand(exe, path):
         high = results["high"]
         assert text(high)==[f"low8: u8(171) ; from +0x{high['lines'][0]['rva']-5:x}"], high
         assert "upper bits unresolved" in high["scope"] and "u32(" not in str(high), high
-        for name in ("unknown", "callee", "later", "bypass", "incoming", "old_frame", "old_alias"):
+        # The byte write replaces just byte 1 of the earlier dword.
+        assert text(results["later"]) == [
+            f"u32(0x1234ff78) ; stores +0x{pos['later']-13:x},+0x{pos['later']-5:x}"]
+        for name in ("unknown", "callee", "bypass", "incoming", "old_frame", "old_alias"):
             assert not text(results[name]) and "stack value unresolved" in results[name]["scope"], results[name]
         for name in ("partial", "conditional", "vector_changed"):
             assert not any(line.startswith("u32(") for line in text(results[name])), results[name]
@@ -1046,6 +1155,7 @@ if __name__ == "__main__":
         check_switch_footprint(exe, Path(tmp)/"table.dll")
         check_frame_operands(exe, Path(tmp)/"frame-operands.dll")
         check_stack_portions(exe, Path(tmp)/"portions.dll")
+        check_stack_parts(exe, Path(tmp)/"parts.dll")
         check_frame_suffix(exe, Path(tmp)/"frame-suffix.dll")
         check_stack_operand(exe, Path(tmp)/"operands-stack.dll")
         check_stack_writers(exe, Path(tmp)/"joined-writers.dll")
