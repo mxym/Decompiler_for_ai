@@ -95,10 +95,9 @@ std::optional<std::string> register_condition(const FunctionOp &cmp,ZydisMnemoni
     return comparison_condition(cmp.ins.mnemonic,branch,a.size,std::move(left),std::move(right),value,inverse);
 }
 
-namespace {
 // An earlier destination cannot feed an address or source evaluated
 // later in a group. A load must remain an eager, ordered read.
-std::string source(const FunctionOp &x,const Operand &v,unsigned written=0,bool implied=false) {
+std::string scalar_source(const FunctionOp &x,const Operand &v,unsigned written,bool implied) {
     const auto independent=[&](ZydisRegister r) {
         const auto id=gpr_number(r);
         return id>=0 && !(written&(1u<<id));
@@ -119,6 +118,7 @@ std::string source(const FunctionOp &x,const Operand &v,unsigned written=0,bool 
     return (implied ? "" : "mem"+std::to_string(v.size))+address+"]";
 }
 
+namespace {
 struct Rows {
     const Image &image;
     const FunctionCode &code;
@@ -127,6 +127,25 @@ struct Rows {
     std::size_t first,size;
 
     const BodyRow &row(unsigned n) const { return body.compact_at(ids.empty() ? first+n : ids[first+n]); }
+    std::optional<BodyRow> branch() const {
+        const auto &test=row(1);
+        if (!test.conditional()) return {};
+        const bool gate=test.region==RegionForm::If || test.region==RegionForm::Taken ||
+            (test.region==RegionForm::None && test.op->guard && !test.op->inline_guard);
+        if (gate && !test.has_action() && first+3<size) {
+            const auto &arm=row(2),&end=row(3);
+            if (arm.indented==test.indented+1 && end.kind==Kind::Text && end.text=="}" &&
+                end.indented==test.indented) {
+                // Leave a single call or assembly action attached to its
+                // guard. Its kind identifies a focused site or supplies
+                // the inline-assembly marker in the surrounding scope.
+                if (arm.projected_calls || arm.kind==Kind::CallSetup || arm.kind==Kind::ForwardCall ||
+                    arm.kind==Kind::Assembly || arm.kind==Kind::ShortAssembly ||
+                    (arm.op && arm.op->ins.meta.category==ZYDIS_CATEGORY_CALL)) return {};
+            }
+        }
+        return compact_flag_branch(image,code,body,row(0),test);
+    }
     // Never cross a visible label or another entry. The layout may have
     // rotated the loop or grouped rows: also check the physical addresses.
     const FunctionOp *get(unsigned n) const {
@@ -167,7 +186,7 @@ struct Rows {
             if (!gpr(dst) || dst.size!=src.size) return {};
             const auto bit=1u<<gpr_number(dst.reg.value);
             if (written&bit) return {};
-            const auto value=source(*op,src,written,true);
+            const auto value=scalar_source(*op,src,written,true);
             if (value.empty()) return {};
             written|=bit;
             if (n>1) text+=",";
@@ -228,10 +247,10 @@ struct Rows {
         // that read once, before the write. The unsigned comparison
         // supplies the load width except in a Boolean test.
         if (!gpr(a) && rhs==0) return {};
-        const auto left=source(op,a,0,rhs!=1);
+        const auto left=scalar_source(op,a,0,rhs!=1);
         if (left.empty()) return {};
         if (rhs==1) return inverse ? left+" != 0" : "!"+left;
-        const auto right=rhs ? integer(*rhs) : source(op,b,0,true);
+        const auto right=rhs ? integer(*rhs) : scalar_source(op,b,0,true);
         if (right.empty()) return {};
         return comparison_condition(ZYDIS_MNEMONIC_CMP,ZYDIS_MNEMONIC_JB,a.size,left,right,rhs,inverse);
     }
@@ -335,6 +354,18 @@ void compact_integer_selects(const Image &image,const FunctionCode &code,Functio
     for (std::size_t i=0;i<size;++i) {
         const auto id=ids.empty() ? i : ids[i];
         const auto &first=body.compact_at(id);
+        if (first.op && (first.kind==Kind::Assembly || first.kind==Kind::ShortAssembly) && i+1<size) {
+            if (auto row=Rows{image,code,body,ids,i,size}.branch()) {
+                if (ids.empty()) {
+                    ids.resize(size);
+                    std::iota(ids.begin(),ids.end(),std::size_t{});
+                }
+                ids[kept++]=body.rows.size()+body.alternatives.size();
+                body.alternatives.push_back(std::move(*row));
+                ++i;
+                continue;
+            }
+        }
         if (first.op && (first.op->ins.mnemonic==ZYDIS_MNEMONIC_CMP || first.op->ins.mnemonic==ZYDIS_MNEMONIC_TEST ||
                          first.op->ins.mnemonic==ZYDIS_MNEMONIC_NEG || first.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV)) {
             if (auto line=Rows{image,code,body,ids,i,size}.simplify()) {

@@ -1,0 +1,121 @@
+"""Check counted and bit-mask branches against x86 flags. Fixtures are never run."""
+from itertools import product
+import operator
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+from test_native_integer_select import guarded
+from test_native_query import program
+from test_native_state_dispatch import listing, query
+
+
+def signed(value, bits):
+    return value-(1 << bits) if value & (1 << (bits-1)) else value
+
+
+def taken(old, amount, sub, bits, cc):
+    sign, mask = 1 << (bits-1), (1 << bits)-1
+    rhs = amount & mask
+    result = (old-rhs if sub else old+rhs) & mask
+    zf, sf = result == 0, bool(result & sign)
+    cf = old < rhs if sub else old+rhs > mask
+    of = bool(((old ^ rhs) if sub else ~(old ^ rhs)) & (old ^ result) & sign)
+    return {0x72: cf, 0x73: not cf, 0x76: cf or zf, 0x77: not (cf or zf),
+            0x7c: sf != of, 0x7d: sf == of, 0x7e: zf or sf != of, 0x7f: not zf and sf == of}[cc]
+
+
+def steps(exe, path):
+    samples = []
+    for bits, memory, operation in product((8, 16, 32, 64), (False, True),
+                                            ("inc", "dec", "add1", "add-1", "sub1", "sub-1")):
+        prefix = {8: "", 16: "66", 32: "", 64: "48"}[bits]
+        one = operation in ("inc", "dec")
+        sub = operation == "dec" or operation.startswith("sub")
+        amount = -1 if "-1" in operation else 1
+        op = ("fe" if bits == 8 else "ff") if one else ("80" if bits == 8 else "83")
+        modrm = (0x41 if memory else 0xc1) + ((8 if one else 40) if sub else 0)
+        code = prefix + op + f"{modrm:02x}" + ("08" if memory else "")
+        if not one:
+            code += "ff" if amount < 0 else "01"
+        target = f"mem{bits}[rcx+8]" if memory else {8: "cl", 16: "cx", 32: "ecx", 64: "rcx"}[bits]
+        for cc in (0x72, 0x73, 0x76, 0x77, 0x7c, 0x7d, 0x7e, 0x7f):
+            if (one and cc < 0x7c) or (sub and amount == -1 and cc in (0x76, 0x77)):
+                continue
+            samples.append((code+f"{cc:02x}02", bits, target, amount, sub, cc))
+    data, entries = program([guarded(item[0]) for item in samples])
+    path.write_bytes(data)
+    replies = query(exe, path, [f"explain rva:{ip:x} 64" for ip in entries])
+    operators = {"==": operator.eq, "!=": operator.ne, ">": operator.gt,
+                 ">=": operator.ge, "<": operator.lt, "<=": operator.le}
+    for (code, bits, target, amount, sub, cc), reply in zip(samples, replies, strict=True):
+        text = listing(reply)
+        # In this shape the conditional write is on the fallthrough path.
+        m = re.search(r"if \((.*) ([!<>=]+) (-?\d+)\) \[rdx\]=eax", text)
+        assert m, (code, text)
+        cast = m[1][:1] if m[1][:1] in ("u", "i") else ""
+        update = target + ("--" if sub == (amount == 1) else "++")
+        assert m[1] == (f"{cast}{bits}({update})" if cast else update), (code, text)
+        assert text.count(update) == 1, (code, text)
+        sign = 1 << (bits-1)
+        inputs = range(256) if bits == 8 else (0, 1, 2, sign-1, sign, sign+1, 2*sign-2, 2*sign-1)
+        for x in inputs:
+            shown = operators[m[2]](signed(x, bits) if cast == "i" else x, int(m[3]))
+            assert shown != taken(x, amount, sub, bits, cc), (code, x, text)
+
+
+def paths(exe, path):
+    cases = [
+        ("01 c8 ff c9 7f fa", "} while (i32(ecx--) > 1)"),
+        ("66 0f 38 17 c1 72 02", "if ((~xmm0 & xmm1) != 0) [rdx]=eax"),
+        ("66 0f 38 17 c0 75 02", "if (xmm0 == 0) [rdx]=eax"),
+        ("c4 e2 7d 17 d0 74 02", "if ((ymm2 & ymm0) != 0) [rdx]=eax"),
+        ("c5 f9 98 c1 75 02", "if (u8(k0 | k1) == 0) [rdx]=eax"),
+        ("c5 f8 98 c1 74 02", "if (u16(k0 | k1) != 0) [rdx]=eax"),
+        ("c4 e1 f9 98 c0 75 02", "if (u32(k0) == 0) [rdx]=eax"),
+        ("c4 e1 f8 98 c1 74 02", "if ((k0 | k1) != 0) [rdx]=eax"),
+        # Keep mixed flag origins, an independent reader, a second entry,
+        # an atomic write and accesses with unusual address semantics.
+        ("ff c9 72 02", "!CF"),
+        ("ff c9 7e 00 0f 90 c0", "dec ecx"),
+        ("66 0f 38 17 c1 72 00 0f 92 c1", "ptest xmm0, xmm1"),
+        ("85 d2 75 02 ff c9 7e 02", "dec ecx"),
+        ("f0 ff 49 04 7f 02", "lock dec dword ptr [rcx+4]"),
+        ("64 ff 49 04 7f 02", "dec dword ptr fs:[rcx+4]"),
+        ("67 ff 49 04 7f 02", "dec dword ptr [ecx+4]"),
+        ("66 0f 38 17 09 74 02", "ptest xmm1, [rcx]"),
+        ("c4 e2 7d 0e c1 75 02", "vtestps ymm0, ymm1"),
+    ]
+    data, entries = program([guarded(code) for code, _ in cases])
+    path.write_bytes(data)
+    replies = query(exe, path, [f"explain rva:{ip:x} 64" for ip in entries])
+    for (code, expected), reply in zip(cases, replies, strict=True):
+        assert expected in listing(reply), (code, expected, listing(reply))
+    commands = ["explain entry 64", "decompile entry 64", "function-asm entry 64"]
+    brief, detail, raw = query(exe, path, commands)
+    assert listing(brief) == listing(replies[0]) and "dec ecx" in listing(raw)
+    assert query(exe, path, commands[::-1])[::-1] == [brief, detail, raw]
+    n = len(listing(brief).splitlines())
+    pages = query(exe, path, ["explain entry 1"]+["next"]*(n-1))
+    assert "\n".join(x["lines"][0]["text"] for x in pages) == listing(brief)
+    latch = next(p["lines"][0] for p in pages if "while" in p["lines"][0]["text"])
+    assert latch["rva"] == entries[0]+7, latch
+
+    # The guard and its single action must still be present when the
+    # caller selects the CALL directly, including the argument setup.
+    data, entries = program([guarded("ff 49 04 7f 08 48 89 ca e8 0e 00 00 00"), bytes.fromhex("31 c0 c3")])
+    path.write_bytes(data)
+    commands = [f"explain call:rva:{entries[0]+13:x} 1", "explain entry 64"]
+    site, body = query(exe, path, commands)
+    assert site["lines"][0]["rva"] == entries[0]+8, site
+    assert "if (" in site["lines"][0]["text"] and "rdx" in site["lines"][0]["text"], site
+    assert query(exe, path, commands[::-1])[::-1] == [site, body]
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        exe = Path(sys.argv[1]).resolve()
+        path = Path(directory)/"flag-branch.dll"
+        steps(exe, path)
+        paths(exe, path)
