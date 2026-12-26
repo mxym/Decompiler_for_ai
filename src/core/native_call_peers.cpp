@@ -252,7 +252,7 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
     const auto group_end=slots ? 40+8*static_cast<int>(slots) : stack_end;
     const unsigned expected_stack=(1u<<slots)-1;
     unsigned stack_gpr=0,stack_xmm=0,needs_integer=0,addressed=0,stored_gpr=0;
-    bool widths=true,older=false,interrupted=false;
+    bool widths=true,full_required=true,older=false,interrupted=false;
     const auto label=std::upper_bound(code.labels.begin(),code.labels.end(),it->ip);
     const auto start=label==code.labels.begin() ? 0u : *std::prev(label);
     for (unsigned steps=0;steps<32 && it!=code.ops.begin() && it->ip>start;++steps) {
@@ -276,11 +276,12 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         }
         if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
         // A complete group must not grow across an instruction we
-        // would otherwise stop at. For an incomplete integer setup,
+        // would otherwise stop at. For an incomplete setup,
         // VZEROUPPER leaves the low XMM lanes and GPRs untouched.
         // Sign-extension of AX/EAX cannot set an argument register.
-        const bool pending=slots && !trial.vectors &&
-            ((written&expected_stack)!=expected_stack || std::popcount(integer)<2 || (trial.required&~integer));
+        const bool missing=(written&expected_stack)!=expected_stack;
+        const bool pending=slots && (trial.vectors ? !older && (missing || (integer|vectors)!=15) :
+            missing || std::popcount(integer)<2 || (trial.required&~integer));
         if (pending && (ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER ||
             (!(stored_gpr&1) && (ins.mnemonic==ZYDIS_MNEMONIC_CDQE || ins.mnemonic==ZYDIS_MNEMONIC_CWDE)))) {
             interrupted=true;
@@ -357,6 +358,7 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             // different caller. Retain longer groups as vetoes.
             if (reg && !(integer&reg)) {
                 const auto width=trial.bits[std::countr_zero(reg)];
+                if ((reg&trial.required) && dst.size<width) full_required=false;
                 if ((reg&trial.vectors) || (dst.size<32 && (dst.size<width || (reg&trial.required) ||
                         (dst.reg.value>=ZYDIS_REGISTER_AH && dst.reg.value<=ZYDIS_REGISTER_BH))))
                     widths=false;
@@ -393,7 +395,7 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             // a scalar register. Do not skip the first extra slot.
             if (!slots && trial.vectors && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
                 (dst.size==32 || dst.size==64) && !(off%8)) continue;
-            if (pending && off>=group_end && !written &&
+            if (pending && (!written || trial.vectors) && off>=group_end &&
                 (ins.mnemonic==ZYDIS_MNEMONIC_MOV || xmm_store_copy(ins,ops))) {
                 interrupted=true;
                 continue;
@@ -402,6 +404,12 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         }
         if (off>=group_end) {
             if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops)) break;
+            // A mixed group may be interleaved with a local copy. An
+            // older setup will count only if all four registers match.
+            if (pending && trial.vectors && written && std::popcount(integer|vectors)<2) {
+                interrupted=true;
+                continue;
+            }
             // Older scratch registers cannot corroborate the group.
             // Keep scanning for a conflicting store in its next slot.
             if (written) {
@@ -463,10 +471,11 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
     out.stack_seen|=highest;
     // Only a compatible, full-width group can corroborate an
     // otherwise unobserved register. Keep longer groups as vetoes.
-    // If we crossed unrelated work, require every argument register
-    // to be set independently. Two neighbouring stores alone could
-    // come from a shorter, private convention.
-    if (widths && (!interrupted || integer==15) &&
+    // After unrelated work require independent definitions for all
+    // four ordinals. For a mixed bank a short GPR setter in a gap
+    // can be part of a split aggregate, not a separate pointer.
+    if (interrupted && trial.vectors && !full_required) return;
+    if (widths && (!interrupted || integer==(15u^trial.vectors)) &&
         vectors==trial.vectors && !((trial.required|needs_integer)&~integer))
         out.stack_repeated|=highest;
 }

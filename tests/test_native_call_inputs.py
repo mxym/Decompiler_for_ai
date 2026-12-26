@@ -1052,6 +1052,27 @@ def check_scalar_trials(exe, path):
     assert "sub_1000(" in out and "mem32[rsp+32],mem32[rsp+40]" in out, out
     assert all("sub_1000(" in t for t in views(pair + tail, [packed + regs] * 2))
 
+    # An independent mixed preparation can include scratch arithmetic
+    # and a disjoint spill. Require all four setters across that work.
+    mixed = "f30f2cc1 0301 4401c0 4401c8 03442428 85c0 7406 ff2500010000 c3"
+    group = "4889d9 f30f100f 41b803000000 41b902000000 "
+    for between, valid in (("c1e002 4898 4889442438 ", True), ("c5f877 ", True),
+                           ("48898424a0000000 ", True), ("4889442428 ", False),
+                           ("ff1500010000 ", False), ("48ffc1 ", False)):
+        row = views(mixed, [group + fifth, group + between + fifth])[0]
+        assert ("sub_1000(" in row) == valid, (between, row)
+    for incomplete in (group.replace("41b902000000", ""), group.replace("f30f", "f20f")):
+        row = views(mixed, [group + fifth, incomplete + "4898 " + fifth])[0]
+        assert "sub_1000(" not in row, row
+
+    # An unobserved first slot requires a full-width pointer setup at
+    # the interrupted peer. The low dword may belong to an aggregate.
+    split = "f20f2cc1 f30f2cc2 4401c8 03442428 85c0 7406 ff2500010000 c3"
+    group = " f20f100f f30f1017 41b902000000 "
+    for first in ("4889d9", "89d9", "b903000000"):
+        row = views(split, ["4889d9" + group + fifth, first + group + "4898 " + fifth])[0]
+        assert ("sub_1000(" in row) == (first == "4889d9"), (first, row)
+
     # The helper consumes only a byte. A focused query needs the entire
     # store even with no incoming-register or frame-address decoration.
     narrow = "0fb6442428 0301 03c2 4401c0 4401c8 " + tail
