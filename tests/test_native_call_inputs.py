@@ -1726,6 +1726,24 @@ def check_input_terminal(exe, path):
     assert "sub_1000(" not in inspect(**pair)
 
 
+def check_register_forwarding(exe, path):
+    # The nested pass sees only EDX. An independent walk reaches ECX on
+    # the terminating arm. A plain jump preserves both physical inputs.
+    args = "b905000000 ba04000000"
+
+    def inspect(prefix="", suffix="", setup=args, stop="cd29", leaf=False):
+        body = bytes.fromhex("31c0 85d2 7401 c3 " + stop)
+        wrapper = bytes.fromhex(prefix)
+        wrapper += direct(0xe9, 0x1010 + len(wrapper), 0x1000) + bytes.fromhex(suffix)
+        return pe_call(exe, path, [body, wrapper], setup, slots=(0x1010, 0x1020), leaf_without_unwind=leaf)
+
+    for row in (inspect(), inspect(leaf=True), inspect("f30f1efa 55 488bec 5d", "90cc")):
+        assert "sub_1010(5,edx=4)" in row, row
+    for row in (inspect("31c9"), inspect(suffix="bb00000000"), inspect(stop="cc"),
+                inspect(setup=args + " 41b801000000")):
+        assert "sub_1010(" not in row, row
+
+
 def check_repeated_stack_setup(exe, path):
     # The ordinary and deduplicated walks see the same slots. The
     # ordinary walk spends its helper allowance before the last call
@@ -5687,6 +5705,7 @@ if __name__ == "__main__":
         check_stack_cmov(exe, root / "stack-cmov.dll")
         check_local_index(exe, root / "local-index.dll")
         check_input_terminal(exe, root / "input-terminal.dll")
+        check_register_forwarding(exe, root / "register-forwarding.dll")
         check_biased_frame(exe, root / "biased-frame.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_late_helpers(exe, root / "late-helpers.dll")

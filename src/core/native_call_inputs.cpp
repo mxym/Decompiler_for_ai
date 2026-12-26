@@ -5148,6 +5148,18 @@ CallInputs call_inputs(const Image &image,U32 target) {
                 result=inputs;
             else
                 result={}; // An observed suffix contradicts a register-only call.
+        } else if (!check.cycles && !budget.cycles && !initial.stack_bytes &&
+                   !result.resolved && result.count<=inputs.count && !result.caller_trial && !result.empty_trial &&
+                   !result.trial && !result.required && !result.vectors && !result.bounded_body &&
+                   inputs.resolved && inputs.count && !inputs.stack[0] && !inputs.vectors &&
+                   !inputs.encoded && !inputs.required && !inputs.unresolved &&
+                   !inputs.bounded_body && !inputs.trial && !inputs.alternatives && !inputs.corroborate) {
+            // A direct jump without any setup also preserves the integer
+            // register bank. Keep every observed position and width.
+            bool same=true;
+            for (unsigned i=0;i<result.count;++i)
+                if (result.bits[i] && result.bits[i]!=inputs.bits[i]) same=false;
+            if (same) result=inputs;
         }
     }
     // Keep the single-word encoding and hot cache unchanged for
