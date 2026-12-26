@@ -2875,6 +2875,19 @@ def check_local_layout(exe, path):
     writer = "488911 4889c8 c3"
     gap = "4889c8 448901 c3"
     assert inspect(writer, pair) == "sub_1000(rbx,edx=4)"
+    # The longer walk sees that the destination can be returned.
+    # The physical inputs on both paths still apply at this caller.
+    prefix = "8b442428 0301 03c2 4401c0 4401c8 85c0 7401 c3 " + "90"*1100
+    fifth = prefix + writer
+    sixth = prefix + "03442430 " + writer
+    both = slot + "c744242808000000 " + bank
+    assert inspect(fifth, slot + bank) == "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)"
+    assert inspect(sixth, both).endswith("mem32[rsp+32]=7,mem32[rsp+40]=8)")
+    assert "sub_1000(" not in inspect(sixth, slot + bank)
+    assert "sub_1000(" not in inspect(fifth, both)
+    assert "sub_1000(" not in inspect(fifth, bank)
+    for tail in ("0f", "ffe3", "f30f2cc1 c3", "03442434 c3"):
+        assert "sub_1000(" not in inspect(prefix + "488911 4889c8 " + tail, slot + bank)
     assert inspect(gap, pair + " 41b803000000") == "sub_1000(rbx,edx=4,3)"
     assert inspect("4889c8 f30f1109 c3", "4889d9 f30f100b").startswith("sub_1000(rbx,xmm1.f32)")
     # Save R8 in its own home and pass that address together with two

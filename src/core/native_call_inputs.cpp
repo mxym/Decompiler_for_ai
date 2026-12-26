@@ -5682,7 +5682,21 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         // A retry supersedes the original tentative layout even when
         // the ordinary summary must retain its earlier physical prefix.
         // A new trial must preserve every observed class, lane and byte.
-        if (!extended->same_dispatch_inputs(probe,result.inputs.trial)) result.inputs.trial={};
+        if (result.inputs.trial && !extended->same_dispatch_inputs(probe,result.inputs.trial)) {
+            // A deeper walk can expose an ambiguous result buffer and
+            // withdraw the provisional layout. Only retain a new physical
+            // witness if it includes every earlier input in the same bank.
+            if (!extra.cycles && !more.inputs.resolved && !more.inputs.encoded && !more.inputs.trial &&
+                !more.inputs.caller_trial && !more.inputs.empty_trial && piece && piece->win64_unwind &&
+                piece->entry_end==piece->end && !extended->unknown_jump && !extended->self_call &&
+                !(probe.stack_bytes&~more.stack_bytes)) {
+                const auto now=extended->physical_candidate();
+                const auto floating=now.stack[0] ? extended->stack_scalars.mask(now.stack) : 0u;
+                if (now && Budget::covers(now,result.inputs.trial) && !(result.inputs.stack_floating&~floating))
+                    budget.include(now,static_cast<std::uint16_t>(floating));
+            }
+            result.inputs.trial={};
+        }
         const auto &trial=more.inputs.trial;
         if (trial && !extra.cycles && !extended->input_conflict && !extended->inconsistent_decode &&
             !(probe.stack_bytes&~more.stack_bytes) && !(probe.scalar_vectors&~trial.vectors)) {
