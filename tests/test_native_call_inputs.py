@@ -810,6 +810,30 @@ def check_scalar_trials(exe, path):
         rows = views(unread.replace("8b442428", load), [fifth + regs] * 2, focus=True)
         assert not any("sub_1000(" in row for row in rows), (load, rows)
 
+    # A later input can also serve as scratch. Taking its address stops
+    # the walk. The preceding scalar read, an independent narrow exit and
+    # the full setup at both sites are independently necessary.
+    def reused_slot(read="03442430 ", write="89442430 ", address=48, early="31c0 c3",
+                    setup=fifth + sixth + regs, prefix=leaf, count=2):
+        code = bytes.fromhex(prefix + read + "85c0")
+        arm = bytes.fromhex(early)
+        if arm:
+            code += bytes((0x75, len(arm))) + arm
+        code += bytes.fromhex(write + f"488d4c24{address:02x} c3")
+        return views(code.hex(), [setup] * count, name="sample")[0]
+
+    assert "sample(rcx=rbx,4,3,2,u32(7),u32(9))" in reused_slot()
+    row = reused_slot(prefix="f30f2cc1 0301 4401c0 4401c8 03442428 ",
+                      setup=fifth + sixth + regs.replace("ba04000000", "f30f100f"))
+    assert "sample(rcx,xmm1.f32,3,2,u32(7),u32(9))" in row, row
+    for changes in (dict(count=1), dict(early=""), dict(early="4889c8 c3"),
+                    dict(read=""), dict(read="0fb6442431 "), dict(address=49), dict(address=56),
+                    dict(write=""), dict(write="88442431 "), dict(write="48894c2430 "),
+                    dict(write="89442428 "), dict(write="89442428 ", address=40),
+                    dict(prefix=leaf.replace("4401c8", "")), dict(setup=fifth + regs),
+                    dict(setup=fifth + sixth + "c7442430 05000000 " + regs)):
+        assert "sample(" not in reused_slot(**changes), changes
+
     # RCX is saved in RBX and explicitly restored after its original
     # register was clobbered. The selected caller still needs a fresh
     # definition. Conditional copies and later writes do not qualify.

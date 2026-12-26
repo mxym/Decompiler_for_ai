@@ -1204,7 +1204,8 @@ struct Probe {
     unsigned frontier=0;
     unsigned surviving_inputs=0;
     StackMask stack_bytes=0;
-    unsigned written_slots=0;
+    unsigned written_slots=0,addressed_slots=0;
+    bool scalar_slot_writes=true;
     StackMask consumed_outgoing=0,merged_outgoing=0;
     StackMask self_supplied=~StackMask{},self_union=0;
     std::array<std::uint8_t,4> exposed_reads{};
@@ -2139,6 +2140,15 @@ struct Probe {
         }
         if (address) {
             const bool known=at<8 || (!unix_abi && width==64 && at<=40);
+            // A later argument can double as local scratch. Stop before
+            // propagating its address. Only a separate read can establish
+            // that slot, and only callers can corroborate the open bank.
+            if (!known && !depth && !layout && !extended && !leaf_only && !unix_abi && width==64 &&
+                (op.mem.base==ZYDIS_REGISTER_RSP || op.mem.base==ZYDIS_REGISTER_RBP) &&
+                at>40 && at<40+stack_span && !(at%8) && !s.frame_escaped && !saved_at(s,at)) {
+                addressed_slots|=1u<<((at-40)/8);
+                return false;
+            }
             stack_argument_address|=at>=40;
             input_conflict|=!known;
             return known;
@@ -2195,6 +2205,7 @@ struct Probe {
                 if (!write_saved(s,at,end,stored ? *stored : Spill{})) return false;
                 s.replaced|=mask;
                 written_slots|=1u<<((at-40)/8);
+                scalar_slot_writes&=!(at%8) && op.size>=32 && !(stored && *stored);
             }
             return true;
         }
@@ -4201,7 +4212,8 @@ struct Probe {
         const bool forwarded_bank=!occupied && stack_group && integer.unresolved==15;
         if (!occupied && !forwarded_bank) return {};
         const auto missing=((1u<<count)-1)&~occupied;
-        if ((partial_result || partial_rax_exit) && missing) return {};
+        const bool full_trial=partial_result || partial_rax_exit || addressed_slots;
+        if (full_trial && missing) return {};
         const bool caller_gap=stack_group && std::popcount(occupied)>=2 && (missing&~integer.unresolved);
         // A contiguous stack suffix can disambiguate a named receiver
         // shift, including when a register is only forwarded or unused.
@@ -4218,7 +4230,7 @@ struct Probe {
         const unsigned receiver=decl && decl->optional_object && total==decl->count+1;
         if (named_gap) candidate.vectors|=static_cast<std::uint8_t>((decl->floating<<receiver)&missing);
         if (decl && (decl->count+receiver!=total || ((decl->floating<<receiver)&15)!=candidate.vectors)) return {};
-        const bool require_bank=shared_lifetime || partial_result || partial_rax_exit || named_float;
+        const bool require_bank=shared_lifetime || full_trial || named_float;
         candidate.required=static_cast<std::uint8_t>(require_bank ? observed : missing&~candidate.vectors);
         for (unsigned i=0;i<total;++i) {
             const auto declared=decl ? (receiver && !i ? 64u : decl->bits[i-receiver]) : 0u;
@@ -4392,11 +4404,17 @@ struct Probe {
         // Do not infer a shorter signature by ignoring a final spill.
         if (written_slots && std::bit_width(written_slots)>stack_bytes.slots())
             input_conflict=incomplete=true;
+        // A single addressed slot can be used for scalar scratch only
+        // if independently read and written. A byte write to part of a
+        // slot cannot corroborate this use. Never combine two cutoffs.
+        if (addressed_slots && (partial_rax_exit || !std::has_single_bit(addressed_slots) ||
+            !scalar_slot_writes)) input_conflict=true;
         // Require a separate narrow result and no return aliases before
         // testing the observed inputs against independent callers.
-        if (partial_rax_exit && (!narrow_exit || returned_inputs || return_entry_pointer ||
+        if ((partial_rax_exit || addressed_slots) && (!narrow_exit || returned_inputs || return_entry_pointer ||
             return_storage || indirect_return_storage || uncertain_return ||
-            self_call || direct_tail || open_tail || unknown_jump || possible_handler || written_slots ||
+            self_call || direct_tail || open_tail || unknown_jump || possible_handler ||
+            stack_argument_address || written_slots!=addressed_slots ||
             stack_overwrite || require_home || scratch_homes || (scalar_vectors&~typed_vectors)))
             input_conflict=true;
         // Preserve only the locally observed inputs. Padding supplies
