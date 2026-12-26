@@ -825,14 +825,8 @@ struct FileSearch {
         const auto ahead=plan.max_size-1+options.context;
         search_detail::CapturedPlan spans(view);
         const bool pack=options.gpu==GpuMode::On;
-        if (ahead>spans.step || (!pack && search_detail::search_workers()==1) ||
-            (spans.chunks.size()<16 && view.ranges.size()<=64)) {
-            while (!stats.limit_reached && block.read(view,data,ahead)) {
-                window(block.bytes,block.base,0,block.starts);
-                stats.bytes+=block.starts;
-            }
-            return;
-        }
+        const bool serial=ahead>spans.step || (!pack && search_detail::search_workers()==1) ||
+            (spans.chunks.size()<16 && view.ranges.size()<=64);
         const auto matches=[&](const search_detail::CapturedWindow &part) {
             return !excludes_repeated(part.bytes,0,part.starts) &&
                    first_many(part.bytes,0,part.starts)<part.starts;
@@ -841,7 +835,7 @@ struct FileSearch {
         // output is replayed only over the original candidate starts.
         std::vector<PackedPart> parts;
         std::vector<std::uint8_t> packed;
-        if (pack) packed.reserve(gpu_window_size);
+        if (pack && !serial) packed.reserve(gpu_window_size);
         const auto flush=[&] {
             if (!parts.empty() && !scan_packed(packed,parts)) for (const auto &p:parts) {
                 cpu_window(std::span(packed).subspan(p.offset,p.size),p.base,p.lo,p.hi);
@@ -852,10 +846,14 @@ struct FileSearch {
         };
         std::uint64_t mask=UINT64_MAX;
         std::size_t left=cpu_window_size/spans.step;
-        for (std::size_t i=0;i<spans.chunks.size() && !stats.limit_reached;++i) {
+        // Restore the preceding context for serial scans too. A 1 MiB
+        // delivery boundary is not necessarily a break in the image.
+        const auto stride=serial ? cpu_window_size/spans.step : 1;
+        for (std::size_t i=0;i<spans.chunks.size() && !stats.limit_reached;i+=stride) {
             const auto &chunk=spans.chunks[i];
-            stats.bytes+=chunk.size;
-            if (!pack) {
+            const auto size=serial ? std::min(cpu_window_size,spans.total-i*spans.step) : chunk.size;
+            stats.bytes+=size;
+            if (!serial && !pack) {
                 if (!left) {
                     mask=spans.candidates(plan.workers,view,data,plan.max_size-1,i,false,matches);
                     left=spans.batch;
@@ -866,10 +864,14 @@ struct FileSearch {
                 if (!scan) continue;
             }
             auto prefix=chunk.seek(block,view,options.context);
-            auto remaining=chunk.size+prefix;
+            auto remaining=size+prefix;
             while (remaining && !stats.limit_reached && block.read(view,data,ahead,remaining)) {
                 const auto lo=std::exchange(prefix,0u);
                 remaining-=block.starts;
+                if (serial) {
+                    window(block.bytes,block.base,lo,block.starts);
+                    continue;
+                }
                 if (excludes_repeated(block.bytes,lo,block.starts)) continue;
                 if (pack) {
                     const auto n=std::min(block.bytes.size(),block.starts+ahead);
@@ -880,7 +882,7 @@ struct FileSearch {
                 } else cpu_window(block.bytes,block.base,lo,block.starts);
             }
         }
-        if (pack && !stats.limit_reached) flush();
+        if (pack && !serial && !stats.limit_reached) flush();
     }
 
     bool selected(std::span<const std::uint8_t> data,const MappedFile *source=nullptr) {

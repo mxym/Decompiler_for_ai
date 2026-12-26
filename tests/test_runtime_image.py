@@ -468,6 +468,17 @@ def check_fragmented_search(src, session, run):
     assert [h["needle"] for h in picked] == words[2:4] and all(
         h["offset"] == offsets[5*mib] and context.decode() in h["context"] for h in picked), picked
 
+    # A short selection takes the serial path. Keep the context just
+    # before the 1 MiB window, even if the match spans two physical runs.
+    cut = mib+4
+    data[mib-10:mib-10+len(context)] = context
+    short = dump([(BASE, "short.exe")], [(BASE, header), (BASE+0x2000+cut, data[cut:2*mib]),
+                                        (BASE+0x2000, data[:cut])])
+    pack_into("<I", short, 32+24+4+8, image_size)
+    src.write_bytes(short)
+    picked = json.loads(run("--search=pick-list-17", "--search-in=.rdata", "--json", "--gpu=off").stdout)
+    assert picked["offset"] == len(short)-4 and context.decode() in picked["context"], picked
+
     # One short page per record with holes in between. After a hit the
     # foreground must not sweep the rest of the image to fill one reply.
     pieces = dump([(BASE, "pages.exe")], [(BASE, header)] + [
