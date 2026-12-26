@@ -285,6 +285,17 @@ def check(exe, root):
                 page = query("--linear-asm="+page["next_address"], "--native-limit=2")
                 got.extend(page["lines"])
             assert got == reference[2]["lines"]
+        # The register producer was decoded from a physical record and
+        # the indirect call from a refilled scratch window. Look back by
+        # RVA without assuming preceding bytes exist in that buffer.
+        indirect = bytes.fromhex("488d0519000000 ffd0 c3") + 22*b"\xcc" + b"\xc3"
+        for cut in (15, 16, 21):
+            src.write_bytes(dump([(BASE, "app.exe")], [(BASE, header),
+                                 (BASE+0x1000+cut, indirect[cut:]),
+                                 (BASE+0x1000, indirect[:cut])], large=large))
+            refs, calls = session("xref 1020", "calls entry", limit=8)
+            assert {"rva": 0x1007, "text": "indirect-call"} in refs["lines"], refs
+            assert "+0x1020" in calls["lines"][0]["text"], calls
         # A single missing VA is a hard boundary even when the remaining
         # bytes happen to touch each other in the file.
         src.write_bytes(dump([(BASE, "app.exe")],

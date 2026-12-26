@@ -657,7 +657,8 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                                 sites.push_back({ip,UINT32_MAX,ip,xref::PointerSource::global(addr),tr.call,true});
                         }
                     } else {
-                        dest=xref::register_target(tr.reg,ip,bytes.data(),image,slots,previous,producer);
+                        dest=xref::register_target(tr.reg,ip,image.windows ? nullptr : bytes.data(),
+                                                   image,slots,previous,producer);
                     }
                     const bool followed=imported || follow(dest,ip,tr.call);
                     if (!followed && (tr.call || tr.reg<0 || !follow_switch(ip,path_start))) {

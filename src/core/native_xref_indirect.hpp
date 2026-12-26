@@ -108,11 +108,20 @@ std::optional<std::uint32_t> register_target(unsigned reg, std::uint32_t ip, con
                                             const Image &image, FilePointers &slots, Previous previous,std::uint32_t &producer) {
     for (unsigned n = 0; n < register_window; ++n) {
         const unsigned len = previous(ip);
-        if (!len) break;
-        const auto *p = end - len;
+        if (!len || len>ip) break;
         const auto after = std::int64_t(ip);
-        end = p;
         ip -= len;
+        const std::uint8_t *p;
+        if (end) {
+            end-=len;
+            p=end;
+        } else {
+            // A streaming dump window need not include earlier bytes.
+            // The predecessor bitmap supplies an RVA, not a file offset.
+            const auto bytes=image.at(ip,true);
+            if (bytes.size()<len) break;
+            p=bytes.data();
+        }
         if (const auto step = register_step({p, len}); step.length == len) {
             if (step.destination == static_cast<int>(reg)) {
                 if (step.copy_from < 0) break;
