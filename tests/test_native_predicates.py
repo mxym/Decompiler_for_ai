@@ -116,6 +116,12 @@ def check_branch_values(exe, root):
         ("b0 80 d0 e0 70", True, "al=128"),
         ("b0 81 c0 e0 02 70", None, ""),
         ("b0 80 c0 f8 0e 72", True, "al=128"),
+        ("48 b8 f8ffffffffffff7f 48 39 c8 72", None, "cmp rax, rcx ; rax=0x7ffffffffffffff8"),
+        ("ba 04000000 85 11 74", None, "edx=4"),
+        ("31 d2 39 d0 75", None, "edx=0"),
+        ("b8 03000000 b4 01 39 c8 72", None, "eax=0x103"),
+        ("b0 05 39 c8 72", None, ""),
+        ("b8 03000000 e8 00000000 39 c8 72", None, ""),
         ("31 c9 ba 04000000 85 d1 74", True, "ecx=0"),
         ("0f b6 01 83 e0 07 83 c8 10 a9 10000000 74", False, "or eax"),
     ]
@@ -145,6 +151,7 @@ def check_branch_values(exe, root):
     # earlier load or AND. The instructions remain in raw assembly.
     assert f"from +0x{starts[-1]+6:x} or eax" in text(rows[-1])
     assert f"from +0x{starts[-2]:x} ecx=0" in text(rows[-3]) and "edx=4" not in text(rows[-3])
+    assert all("eax=" not in text(row) for row in rows[-8:-4])
     assert "movzx" in text(run(exe,path,[f"function-asm {starts[-1]:x}"])[0])
 
 

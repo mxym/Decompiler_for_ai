@@ -254,9 +254,23 @@ struct Values {
             }
             return outcome;
         };
+        auto literal=[&](unsigned i,Facts v) {
+            if (args[i].type==ZYDIS_OPERAND_TYPE_REGISTER && v.full())
+                evidence+=" "+std::string(ZydisRegisterGetString(args[i].reg.value))+"="+
+                    (v.value<=255 ? std::to_string(v.value) : "0x"+hex_rva(v.value));
+        };
         Facts a,b;
         const auto result=evaluate(a,b);
-        if (!result) return {};
+        if (!result) {
+            // A register threshold or mask still explains the comparison
+            // when the other operand is variable. An immediate is visible.
+            if (a.full()!=b.full() && args[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                (ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_TEST)) {
+                literal(0,a);
+                literal(1,b);
+            }
+            return {};
+        }
         // A final OR, shift or narrow assignment can settle the comparison
         // regardless of its own inputs. Cite just that write if sufficient.
         if (!std::has_single_bit(definitions)) {
@@ -272,11 +286,6 @@ struct Values {
         evidence=" from +0x"+hex_rva(code[std::countr_zero(definitions)].ip);
         if (!std::has_single_bit(definitions))
             evidence+=(std::popcount(definitions)==2 ? ",+0x" : "...+0x")+hex_rva(code[std::bit_width(definitions)-1].ip);
-        auto literal=[&](unsigned i,Facts v) {
-            if (args[i].type==ZYDIS_OPERAND_TYPE_REGISTER && v.full())
-                evidence+=" "+std::string(ZydisRegisterGetString(args[i].reg.value))+"="+
-                    (v.value<=255 ? std::to_string(v.value) : "0x"+hex_rva(v.value));
-        };
         literal(0,a);
         if (!same) literal(1,b);
         if (!a.full() && (!b.full() || args[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) &&

@@ -1271,6 +1271,7 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
     for (const auto &writer:flags.writers) {
         if (out.lines.size()==limit) { out.limited=true; break; }
         out.lines.push_back(flags.describe(image,writer,scalars));
+        if (!decision.taken && !decision.evidence.empty()) out.lines.back().text+=" ;"+decision.evidence;
         if (flags.writers.size()==1 && !flags.unresolved && !bounded &&
             (writer.mnemonic==ZYDIS_MNEMONIC_CMP || writer.mnemonic==ZYDIS_MNEMONIC_TEST)) {
             const auto first=g.blocks[block].first;
