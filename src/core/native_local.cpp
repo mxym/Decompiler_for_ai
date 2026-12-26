@@ -561,8 +561,10 @@ struct StackHistory {
             return {};
         }
         if (!effects.memory) return {};
-        if (slot!=Frame::unknown && move.vector<32) return {slot,move.bits/8,vector_stores ? 1 : -1};
-        if (slot==Frame::unknown || (!move.immediate && move.source>=32)) return {0,-1};
+        if (slot==Frame::unknown) return {0,-1};
+        if (move.vector<32) return {slot,move.bits/8,vector_stores ? 1 : -1};
+        if (!move.immediate && move.source>=32)
+            return effects.memory_bytes ? Write{slot,effects.memory_bytes,-1} : Write{0,-1};
         return {slot,move.bits/8,1};
     }
     // Advance one instruction in path-entry coordinates. The same transfer

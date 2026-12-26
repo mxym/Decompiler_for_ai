@@ -319,6 +319,22 @@ def run(exe, root):
         reads = [f"origin {ip:x},mem64[rsp+{offset}]" for offset in (32, 40, 40, 32)]
         for keep, page in zip((ax, dx, dx, ax), query(code + " c3", *reads)):
             assert page["lines"] and ("u64(0x12345678abcdefff)" in str(page)) == keep, (op, page)
+
+    # For an exact stack address, invalidate the entire possible write,
+    # including masked-off lanes. A single overlapping byte is sufficient.
+    saved = "d518b8ffefcdab78563412 d54889442420"
+    for write, keep in (("d510f654241f", True), ("d510f6542420", False),
+                        ("d5108044242701", False), ("d5108074242801", True),
+                        ("62ecfc0c444c2428", True), ("62ecfc0c444c2420", False),
+                        ("62e97f297f2424", True), ("62e97f297fa42401000000", False),
+                        ("62e9ff2a7f8c2428000000", True), ("62e9ff2a7f8c2408000000", False)):
+        code = saved + " d51889e4 " + write
+        at = 0x1000 + len(bytes.fromhex(code))
+        page, = query(code + " c3", f"origin {at:x},mem64[rsp+32]")
+        assert ("u64(0x12345678abcdefff)" in str(page)) == keep, (write, page)
+    # No established R20 base. The same instruction may now alias the slot.
+    page, = query(saved + " 62e97f297f2424 c3", "origin 1018,mem64[rsp+32]")
+    assert "unresolved" in str(page) and "u64(" not in str(page), page
     # An NDD result goes to R19. R20 is an input.
     src, dst = query("d55889d4 62fce41083c410 c3", "origin 100b,r20", "origin 100b,r19")
     assert src["lines"][0]["rva"] == 0x1000 and dst["lines"][0]["rva"] == 0x1004

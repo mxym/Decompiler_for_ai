@@ -357,7 +357,12 @@ struct Form {
                 address.lea64=ins.mnemonic==ZYDIS_MNEMONIC_LEA && ops[0].size==64;
             }
             if (reverse ? i!=1 : !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-            if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) out.memory=true;
+            if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                out.memory=true;
+                // Every explicit store in this subset is bounded by the
+                // decoded memory width. A mask can only reduce that region.
+                if (op.mem.type==ZYDIS_MEMOP_TYPE_MEM && !(op.size%8)) out.memory_bytes=op.size/8;
+            }
             if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
             if (const auto dest=id(op);dest>=0) {
                 out.bits=op.size;
