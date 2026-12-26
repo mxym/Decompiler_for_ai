@@ -3261,6 +3261,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         site.count=input.count;
         site.vectors=input.vectors;
         site.entry_read32=0;
+        site.negative_literals=0;
         site.observed=true;
         if (!confirmed) site.prepared=definitions.prepared(call,input,args);
         const bool open_caller=!code.partial.empty() || code.windowed || code.fragment;
@@ -3445,6 +3446,11 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                 const auto mask=bits<64 ? (std::uint64_t{1}<<bits)-1 : UINT64_MAX;
                 literal_writes.mask|=1u<<index;
                 literal_writes.values[index]=zero(move) ? 0 : move.ops[1].imm.value.u&mask;
+                // Dropping the destination of MOV EDX,-1 would make
+                // its zero extension indistinguishable from MOV RDX,-1.
+                if (!kept && !input.encoded && !image.project && !code.automatic_types && !image.sysv_abi() &&
+                    width==dst.size && bits>=32 && (literal_writes.values[index]>>(bits-1)))
+                    site.negative_literals|=1u<<index;
             }
             if (!read && !address && !flags && !literal && !move.names) replaceable|=1u<<index;
             if (kept || read) {
@@ -5146,6 +5152,8 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 if ((narrow_address && !update) || (width && width!=bits && (!update || width<bits))) {
                     const auto cast=width ? std::min<unsigned>(width,bits) : bits;
                     input="u"+std::to_string(cast)+"("+input+")";
+                } else if (focus && observed && (observed->negative_literals&(1u<<slot)) && input.starts_with("-")) {
+                    input="u"+std::to_string(bits)+"("+input+")";
                 }
             }
             if (observed && !physical) if (auto literal=call_literal(*observed,slot,show_frame_addresses);!literal.empty()) {

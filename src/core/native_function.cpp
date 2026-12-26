@@ -5927,6 +5927,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             if (site==code.known_calls.end()) return false;
             const auto &info=site->second;
             if (info.literals && info.literals->stack_addresses) return true;
+            if (info.negative_literals) return true;
             // A focused row can place independent stores at the actual
             // stack position even when the value is a register copy.
             if (info.sequence_setup && !info.incomplete && info.stack[0]) return true;

@@ -2785,6 +2785,27 @@ def check_submitted_inputs(exe, root):
     one, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
     assert "assumes Win64 callee-save" in one["scope"], one
 
+    # A positional -1 does not identify the high half. Preserve the
+    # immediate's sign and recover the omitted destination width only
+    # on the selected call. A full query keeps its shared rendering.
+    take_low = "8bc1 c3"
+    for write, expected in (("b9ffffffff", "u32(-1)"),
+                            ("48c7c1ffffffff", "u64(-1)"),
+                            ("48b90100000000000080", "u64(-0x7fffffffffffffff)")):
+        row, full = select(write, take_low)
+        assert row == f"sub_1000({expected})" and expected not in full, (row, full)
+    assert select("b907000000", take_low)[0] == "sub_1000(7)"
+    assert select("b9ffffffff", "488bc1 c3")[0] == "sub_1000(u32(-1))"
+    assert select("b907000000 baffffffff", add)[0] == "sub_1000(7,edx=-1)"
+    # All four input registers are overwritten, so no entry-copy
+    # annotation is available to trigger the detailed rendering.
+    setup = "b9ffffffff ba07000000 41b804000000 41b901000000"
+    row, full = select(setup, "8bc1 01d0 4401c0 4401c8 c3")
+    assert row == "sub_1000(u32(-1),edx=7,4,1)" and "u32(-1)" not in full, (row, full)
+    pc = 0x1014+len(bytes.fromhex(setup))
+    warm, focus = run(exe, path, ["explain entry 64", f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+    assert text(warm) == full and text(focus) == row, (warm, focus)
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
