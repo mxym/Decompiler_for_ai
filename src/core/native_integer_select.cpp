@@ -29,6 +29,7 @@ std::string literal(U v,unsigned bits) {
 struct Line {
     std::string text;
     unsigned count;
+    bool keep_copy=false;
 };
 
 // A conditional write has two values at each step. Keep those values at
@@ -201,7 +202,18 @@ struct Rows {
                 !dead_from(image,code,row(2).rva+choose->ins.length,enclosing64(tmp.reg.value))) return {};
         } else return {};
         const auto width=std::to_string(tmp.size);
-        return Line{reg(out)+"=u"+width+"(abs(i"+width+"("+reg(src)+")))",3};
+        // A direct call can project its result onto the first MOV. Keep
+        // that boundary for the later call pass and evaluate the suffix
+        // on the copy, so a one-row site query still names its receiver.
+        bool keep=false;
+        if (enclosing64(src.reg.value)==ZYDIS_REGISTER_RAX) {
+            const auto it=code.ops.find(row(0).rva);
+            if (it!=code.ops.begin() && it!=code.ops.end()) {
+                const auto &[ip,prior]=*std::prev(it);
+                keep=prior.ins.meta.category==ZYDIS_CATEGORY_CALL && ip+prior.ins.length==it->first;
+            }
+        }
+        return Line{reg(out)+"=u"+width+"(abs(i"+width+"("+reg(keep ? tmp : src)+")))",3,keep};
     }
 
     std::optional<std::string> carry(const FunctionOp &op,bool inverse) const {
@@ -308,9 +320,11 @@ void compact_integer_selects(const Image &image,const FunctionCode &code,Functio
                     ids.resize(size);
                     std::iota(ids.begin(),ids.end(),std::size_t{});
                 }
-                if (first.compact_label) line->text.insert(0,"L"+hex_rva(first.rva)+": ");
+                if (line->keep_copy) ids[kept++]=id;
+                const auto &anchor=line->keep_copy ? body.compact_at(ids[i+1]) : first;
+                if (anchor.compact_label) line->text.insert(0,"L"+hex_rva(anchor.rva)+": ");
                 ids[kept++]=body.rows.size()+body.alternatives.size();
-                body.alternatives.push_back({.rva=first.rva,.kind=Kind::Text,.indented=first.indented,
+                body.alternatives.push_back({.rva=anchor.rva,.kind=Kind::Text,.indented=anchor.indented,
                                              .op=nullptr,.text=std::move(line->text)});
                 i+=line->count-1;
                 continue;

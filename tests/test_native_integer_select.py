@@ -3,6 +3,7 @@ from itertools import product
 from pathlib import Path
 import random
 import re
+import struct
 import sys
 import tempfile
 
@@ -47,6 +48,38 @@ def masks(exe, path):
         assert match, (code, text)
         yes, no = (int(s, 0) % modulus for s in match.groups())
         assert [yes, yes, no, no, no] == expected, (code, text)
+
+
+def call_results(exe, path):
+    # The MOV is the result receiver. Leave it available for both the
+    # function listing and a one-line query at the physical CALL address.
+    for prefix, suffix, helper, copied, result, out, width in [
+        ("89d1", "4189c0 41f7d8 440f48c0 448902 c3", "8d4101 c3", "r8d", "eax", "r8d", 32),
+        ("89d1", "4189c0 41f7d8 410f49c0 8902 c3", "8d4101 c3", "r8d", "eax", "eax", 32),
+        ("4889d1", "4989c0 49f7d8 4c0f48c0 4c8902 c3", "488d4101 c3", "r8", "rax", "r8", 64),
+    ]:
+        start, end = bytes.fromhex(prefix), bytes.fromhex(suffix)
+        after = len(start)+5
+        dest = (after+len(end)+15) & ~15
+        caller = start+b"\xe8"+struct.pack("<i", dest-after)+end
+        image, (entry, target) = program([caller, bytes.fromhex(helper)])
+        assert target == entry+dest
+        path.write_bytes(image)
+        site = entry+len(start)
+        focus = f"explain call:rva:{site:x} 1"
+        commands = [focus, "next", "calls entry 8", "explain entry 64", "decompile entry 64",
+                    "function-asm entry 64", focus, "next", "asm @1 2"]
+        first, second, calls, whole, detail, raw, again, following, pair = query(exe, path, commands)
+        assert first == again and following == second
+        assert [row["rva"] for row in calls["lines"]] == [site]
+        for line in (first["lines"][0]["text"], listing(whole).splitlines()[0]):
+            assert line.startswith(f"{copied}=sub_{target:x}(") and line.endswith("."+result), line
+        suffix_text = f"{out}=u{width}(abs(i{width}({copied})))"
+        assert listing(whole).splitlines()[1] == second["lines"][0]["text"] == suffix_text
+        assert second["lines"][0]["rva"] == pair["lines"][0]["rva"] == entry+after+3
+        assert [x["text"].split()[0] for x in pair["lines"]] == ["neg", "cmovs" if out==copied else "cmovns"]
+        assert "cmovs" in listing(raw) or "cmovns" in listing(raw)
+        assert "abs(" not in listing(detail)
 
 
 def conditional_moves(exe, path):
@@ -179,4 +212,5 @@ if __name__ == "__main__":
         executable = Path(sys.argv[1]).resolve()
         masks(executable, path)
         cases(executable, path)
+        call_results(executable, path)
         conditional_moves(executable, path)
