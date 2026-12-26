@@ -2369,6 +2369,96 @@ def check_gnu_unwind_inputs(exe, root):
         assert "sub_1000(" not in text(answer), (options, answer)
 
 
+def check_stack_peer_proof(exe, root):
+    # The opaque arm leaves the fifth argument dependent on a second
+    # runtime function. Query both views of the first call in each order.
+    path = root / "stack-peers.dll"
+    leaf = bytes.fromhex("8b442428 0301 03c2 4401c0 4401c8 85d2 7406 ff2500010000 c3")
+    alloc, drop = bytes.fromhex("4883ec58"), bytes.fromhex("4883c458 c3")
+    fifth = bytes.fromhex("c7442420 07000000")
+    sixth = bytes.fromhex("c7442428 09000000")
+    regs = bytes.fromhex("4889d9 ba04000000 41b803000000 41b902000000")
+    normal = alloc + fifth + regs
+
+    def check(peer, expect, setup=normal, *, target=0x1000, entry=0x1020, conflict=None,
+              unwind=b"", end=drop, callee=leaf, extra=None):
+        pc = entry + len(normal)
+        parts = {target: callee, entry: normal + relative_call(pc, target) + drop,
+                 peer: setup + relative_call(peer + len(setup), target) + end}
+        if extra:
+            parts[extra] = normal + relative_call(extra + len(normal), target) + drop
+        if conflict:
+            longer = alloc + fifth + sixth + regs
+            parts[conflict] = longer + relative_call(conflict + len(longer), target) + drop
+        bodies, pos = [], 0x1000
+        for start, body in sorted(parts.items()):
+            if start > pos:
+                bodies.append(b"\xc3" + b"\xcc" * (start - pos - 1))
+            bodies.append(body)
+            pos = (start + len(body) + 15) & ~15
+        data, offsets = program(bodies)
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        if unwind:
+            sh = 0x98 + 240 + 40
+            size, rva, _, raw = struct.unpack_from("<IIII", data, sh + 8)
+            struct.pack_into("<I", data, raw + 12 * offsets.index(peer) + 8, rva + size)
+            data += unwind
+            struct.pack_into("<I", data, sh + 8, size + len(unwind))
+            struct.pack_into("<I", data, sh + 16, size + len(unwind))
+        path.write_bytes(data)
+        queries = [f"explain call:rva:{pc:x} 1", f"explain rva:{entry:x} 4096"]
+        rows = [text(r) for r in run(exe, path, queries + queries[::-1], mode="--session-compact")]
+        assert rows == rows[::-1], rows
+        assert all((f"sub_{target:x}(" in row) == expect for row in rows), rows
+        assert all("mem32[rsp+32]=7" in row for row in rows), rows
+        if expect:
+            reverse = [text(r) for r in run(exe, path, queries[::-1])]
+            assert rows[:2] == reverse[::-1] and rows[0].count(",") == 4, (rows, reverse)
+
+    # A private write at [rbp-8] is [rsp+56] only with this exact frame.
+    pro, epi = bytes.fromhex("55 4883ec40 488d6c2440"), bytes.fromhex("4883c440 5d c3")
+    unwind = bytes.fromhex("01 0a 03 45 0a 03 05 72 01 50 0000")
+    local = bytes.fromhex("c745f8 0a000000")
+    setup = pro + fifth + local + regs
+    check(0x1060, True, setup, unwind=unwind, end=epi)
+    check(0x1060, False, setup, end=epi)
+    check(0x1060, False, setup, unwind=unwind.replace(b"\x45", b"\x35"), end=epi)
+    for bad in ("c745e0 01000000", "c745e8 01000000", "c74508 01000000",  # arg, next, outside
+                "4889c5 c745f8 01000000", "4883ec08 c745f8 01000000",  # changed RBP or RSP
+                "4c8d55e0 c745f8 01000000",):  # address of the outgoing slot
+        check(0x1060, False, pro + fifth + bytes.fromhex(bad) + regs, end=epi, unwind=unwind)
+    check(0x1060, False, pro + b"\x74\x08" + fifth + local + regs, end=epi, unwind=unwind)
+    check(0x1060, False, setup[:-6], end=epi, unwind=unwind)  # no fresh R9
+    check(0x1060, False, pro + bytes.fromhex("66c7442420 0700") + local + regs, end=epi, unwind=unwind)
+
+    # A SETcc final store is a definition for a byte reader only, even
+    # if a wider store preceded it. A following slot still vetoes a match.
+    flag = bytes.fromhex("85c0 0f95442420")
+    byte_reader = bytes.fromhex("0fb6442428") + leaf[4:]
+    check(0x1060, True, alloc + flag + regs, callee=byte_reader)
+    check(0x1060, False, alloc + flag + regs)
+    check(0x1060, False, alloc + fifth + flag + regs)
+    check(0x1060, False, alloc + sixth + flag + regs, callee=byte_reader)
+    check(0x1060, False, alloc + bytes.fromhex("85c0 0f95442428") + fifth + regs, extra=0x10a0)
+
+    # New matches near the target must not hide a longer setup in a
+    # distant caller's original window, even with two matching owners.
+    check(0x1060, False, setup, end=epi, unwind=unwind, entry=0x62100, extra=0x1020, conflict=0x63000)
+    check(0x1060, False, alloc + flag + regs, callee=byte_reader, entry=0x62100,
+          extra=0x1020, conflict=0x63000)
+
+    # With the caller tile inside the target window, one bounded adjacent
+    # window can find an independent setup, including a call split at the edge.
+    check(0x50000, True)
+    check(0x40fd0, True, b"\x90" * (0x2e - len(normal)) + normal)
+    check(0x12000, True, target=0x60000, entry=0x60020)
+    check(0x65000, False)
+    check(0x50000, False, b"\xc3" + normal)  # dead bytes inside the owner
+    check(0x50000, False, conflict=0x40000)
+    check(0x50000, False, conflict=0x52000)
+    check(0x1c000, True, target=0x80000, entry=0x1000)  # tile clipped at section start
+
+
 def check_deferred_layouts(exe, root):
     path = root / "large-dispatch.dll"
     # Separate the setup from each call. The last target reads only R8D,
@@ -2918,6 +3008,7 @@ if __name__ == "__main__":
         check_imported_conditions(Path(sys.argv[1]).resolve(), Path(tmp))
         check_cpp_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_gnu_unwind_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_stack_peer_proof(Path(sys.argv[1]).resolve(), Path(tmp))
         check_deferred_layouts(Path(sys.argv[1]).resolve(), Path(tmp))
         check_physical_literal_budget(Path(sys.argv[1]).resolve(), Path(tmp))
         check_masked_entry_bits(Path(sys.argv[1]).resolve(), Path(tmp))
