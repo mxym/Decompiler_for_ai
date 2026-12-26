@@ -420,12 +420,48 @@ void exclude_live_slots(StackSetup &setup,const FunctionCode &code,Iter call,uns
 struct FrameSources {
     std::array<Reg,4> source{};
     unsigned pending=0,changed=0;
+    // In a short setup, several stores normally share a stack base.
+    // A proved disjoint load still describes the bytes at the call.
+    // Group holes conservatively and keep the PC for unknown aliases.
+    Reg store_base=ZYDIS_REGISTER_NONE;
+    std::int64_t low=0,high=0;
+    bool unknown_store=false;
+
+    void remember_store(const Ins &ins,const ZydisDecodedOperand &v) {
+        if (unknown_store) return;
+        const auto base=v.mem.base;
+        if (ins.address_width!=64 || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) ||
+            ins.mnemonic!=ZYDIS_MNEMONIC_MOV || !v.size || v.mem.index!=ZYDIS_REGISTER_NONE ||
+            gpr_number(base)<0 || (store_base!=ZYDIS_REGISTER_NONE && base!=store_base)) {
+            unknown_store=true;
+            return;
+        }
+        const auto a=v.mem.disp.value,b=a+v.size/8;
+        if (store_base==ZYDIS_REGISTER_NONE) {
+            store_base=base;
+            low=a;
+            high=b;
+        } else {
+            low=std::min(low,a);
+            high=std::max(high,b);
+        }
+    }
+
+    bool may_overlap(const ZydisDecodedOperand &src) const {
+        if (unknown_store) return true;
+        if (store_base==ZYDIS_REGISTER_NONE) return false;
+        const auto off=src.mem.disp.value;
+        return src.mem.base!=store_base || src.mem.index!=ZYDIS_REGISTER_NONE ||
+               (off<high && off+src.size/8>low);
+    }
 
     void step(CallWrites &out,const FunctionOp &op,std::uint32_t pc,std::span<const ZydisDecodedOperand> operands) {
         const auto &ins=op.ins;
         // data_operands provides all implicit writes whenever the
         // visible list is insufficient (e.g. DIV, PUSH, REP STOS).
         for (const auto &v:operands) {
+            if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
+                remember_store(ins,v);
             if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
             const auto id=gpr_number(v.reg.value);
             if (id<0) continue;
@@ -451,6 +487,32 @@ struct FrameSources {
                     const auto from=gpr_number(src.reg.value);
                     if (from>=0 && from!=4 && !(changed&(1u<<from))) {
                         out.copied|=1u<<i;
+                        out.assigned[i]=pc;
+                    }
+                }
+                // Only the last independent setter defines this argument.
+                // Resolve no earlier memory at the call's program point.
+                if ((out.requested_copies&(1u<<i)) && !out.assigned[i] &&
+                    (v.size==32 || v.size==64 || ((v.size==8 || v.size==16) &&
+                     !(v.reg.value>=ZYDIS_REGISTER_AH && v.reg.value<=ZYDIS_REGISTER_BH))) &&
+                    ins.address_width==64 && !(ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) {
+                    const auto m=ins.mnemonic;
+                    const bool extend=m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX ||
+                        m==ZYDIS_MNEMONIC_MOVSXD;
+                    const bool address=m==ZYDIS_MNEMONIC_LEA;
+                    const bool memory=src.type==ZYDIS_OPERAND_TYPE_MEMORY;
+                    const bool load=memory && (m==ZYDIS_MNEMONIC_MOV || extend) &&
+                        src.actions==ZYDIS_OPERAND_ACTION_READ;
+                    if (load || (memory && address && src.mem.base!=ZYDIS_REGISTER_RIP) ||
+                        (extend && src.type==ZYDIS_OPERAND_TYPE_REGISTER)) {
+                        const auto overwritten=[&](Reg reg) {
+                            const auto from=gpr_number(reg);
+                            return from>=0 && (changed&(1u<<from));
+                        };
+                        if (memory ? ((load && may_overlap(src)) || overwritten(src.mem.base) ||
+                            (!op.fixed_index && overwritten(src.mem.index))) : overwritten(src.reg.value))
+                            out.historical|=1u<<i;
+                        out.computed|=1u<<i;
                         out.assigned[i]=pc;
                     }
                 }

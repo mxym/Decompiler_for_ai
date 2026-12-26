@@ -5182,7 +5182,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     const bool local_inputs=row_start<=call && !recursive && !listing && !landing && !code.apx && !code.overlap &&
         !code.resume_rva && !code.switch_limited && code.breakpoints!=FunctionCode::Breakpoints::Rejoined;
     unsigned wanted=15,wide=0,observed=0,lanes=0,doubles=0,copies=0;
-    const FunctionCode::KnownCall *stack_scalars=nullptr;
+    const FunctionCode::KnownCall *stack_scalars=nullptr,*arguments=nullptr;
     bool stack=true;
     if (const auto found=code.known_calls.find(call);found!=code.known_calls.end()) {
         const auto &site=found->second;
@@ -5202,6 +5202,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         if (local_inputs)
             copies=site.inputs&~(site.vectors|site.entry_reads|(site.literals ? site.literals->mask : 0u))&15u;
         if (!site.incomplete && !recursive && !listing && !landing) {
+            arguments=&site;
             using Call=FunctionCode::KnownCall;
             if (site.prepared_values && site.stack_floating)
                 for (unsigned i=0;i<site.stack.size() && site.stack[i];++i)
@@ -5277,6 +5278,23 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         }
     }
     unsigned prior_copies=0;
+    // An older setter belongs only on the one-row call query. A
+    // whole body already contains the operation, in execution order.
+    for (auto mask=arguments ? writes.computed&copies : 0;mask;mask&=mask-1) {
+        const auto i=std::countr_zero(mask);
+        const auto pc=writes.assigned[i];
+        if (!pc || pc>=row_start || writes.frame[i] || (focus.image_addresses&(1u<<i))) continue;
+        const auto &op=code.ops.find(pc)->second;
+        if (op.object_inputs[1] || !snapshot_covers(op.ops[0].size,physical_width(*arguments,i)) ||
+            !image.loader_unchanged(pc,op.ins.length)) continue;
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && op.ops[0].size==64 &&
+            op.ops[1].mem.base==op.ops[0].reg.value &&
+            (op.fixed_index ? !op.index_displacement :
+             op.ops[1].mem.index==ZYDIS_REGISTER_NONE && !op.ops[1].mem.disp.value)) continue;
+        focus.assigned[i]=pc;
+        focus.computed|=1u<<i;
+        focus.historical|=writes.historical&(1u<<i);
+    }
     for (auto mask=writes.copied;mask;mask&=mask-1) {
         const auto i=std::countr_zero(mask);
         if (writes.assigned[i]>=row_start) continue;
@@ -6129,6 +6147,19 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 if (site.incomplete) joined+=std::string(reg)+"=";
                 joined+="image+0x"+hex_rva(focus->image_rva[i]);
                 continue;
+            }
+            if (selected && (focus->computed&(1u<<i)) && !(sequenced&(1u<<i)) &&
+                !site.incomplete && literal.empty()) {
+                const auto pc=focus->assigned[i];
+                const auto writer=code.ops.find(pc);
+                if (writer!=code.ops.end() && snapshot_covers(writer->second.ops[0].size,bits)) {
+                    // Quote the original assignment. If an address
+                    // register or memory changed, pin the read to its
+                    // instruction instead of sampling at the CALL.
+                    joined+=statement(image,pc,writer->second,true,false);
+                    if (focus->historical&(1u<<i)) joined+="@+0x"+hex_rva(pc);
+                    continue;
+                }
             }
             if (selected && (focus->copied&(1u<<i)) && !(sequenced&(1u<<i)) && literal.empty()) {
                 const auto source=focus->sources[i];

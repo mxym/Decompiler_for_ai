@@ -3651,7 +3651,10 @@ def check_selected_image_inputs(exe, path):
     assert show(target="488901 4889c8 c3")[0] == "call +0x1000 [in rcx=image+0x1000]"
     assert show("4c8d05e5ffffff")[0] == "call +0x1000 [prior r8=image+0x1000@+0x1014]"
     assert show(target="8bc1 c3")[0] == "sub_1000(ecx)"
-    for op in ("488b0de5ffffff", "67488d0de5ffffff", "8d0de5ffffff", "488d0d00008000"):
+    # The load now survives projection. Keep the brackets and the
+    # width-carrying destination so it cannot look like an address.
+    assert show("488b0de5ffffff")[0] == "sub_1000(rcx=[image+0x1000])"
+    for op in ("67488d0de5ffffff", "8d0de5ffffff", "488d0d00008000"):
         assert "image+" not in show(op)[0]
     for clobber in ("b1ff", "b512", "480f45ce", "85c0 7402", "eb00"):
         assert "image+" not in show(middle=clobber)[0]
@@ -3750,7 +3753,33 @@ def check_selected_copies(exe, path):
             ("4889c1", "b407", "rcx"),         # AH
             ("4889c1", "f7e3", "rcx"),         # implicit EAX
             ("4889d1", "99", "entry.rdx"),     # preserved entry, clobbered RDX
-            ("4889e1", "", "rcx")):
+            ("4889e1", "", "rcx"),
+            # A load or address before the displayed row still identifies
+            # the argument. Mark the physical point if a dependency changed.
+            ("488b4e10", "", "rcx=[rsi+16]"),
+            ("488b4e10", "48891e", "rcx=[rsi+16]"),
+            ("488b4e10", "48895e10", "rcx=[rsi+16]@+0x1014"),
+            ("488b4e10", "48895e17", "rcx=[rsi+16]@+0x1014"),
+            ("488b4e10", "48895e18", "rcx=[rsi+16]"),
+            ("488b4e10", "488918", "rcx=[rsi+16]@+0x1014"),
+            ("488b4c2430", "c7442428 07000000", "rcx=[rsp+48]"),
+            ("488d09", "", "rcx"),
+            ("488b4c2430", "c7442434 07000000", "rcx=[rsp+48]@+0x1014"),
+            ("488b4e10", "48ffce", "rcx=[rsi+16]@+0x1014"),
+            ("488b4e10", "488b3e", "rcx=[rsi+16]"),
+            ("488b4910", "", "rcx=[rcx+16]@+0x1014"),
+            ("488d4cc608", "", "rcx=rsi+rax*8+8"),
+            ("488d4cc608", "b402", "rcx=rsi+rax*8+8@+0x1014"),
+            ("488b4c2430", "", "rcx=[rsp+48]"),
+            ("480fbece", "", "rcx=i8(sil)"),
+            ("0fb64e01", "", "ecx=u8([rsi+1])"),
+            ("48634e04", "", "rcx=i32([rsi+4])"),
+            ("8b4e04", "", "ecx=[rsi+4]"),
+            ("488b4e10", "b101", "rcx"),
+            ("488b4e10", "85c0 7402", "rcx"),
+            ("488b4e10", "ff13", "rcx"),
+            ("67488b4e10", "", "rcx"),
+            ("64488b4e18", "", "rcx")):
         caller = bytearray.fromhex("4883ec28 " + setup + " " + middle + " 89c5")
         pc = 0x1010 + len(caller)
         caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("0301 4883c428 c3")

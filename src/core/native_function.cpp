@@ -5998,7 +5998,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             if (chained_call_input(code,prior,row,true)) focus.argument_source=&prior;
         }
         const bool detail=focus.argument_source || focus.origins || focus.addresses || focus.present || (selected && [&] {
-            if (focus.grouped_store || !focus.scalars.empty() || focus.copied || focus.image_addresses) return true;
+            if (focus.grouped_store || !focus.scalars.empty() || focus.copied ||
+                focus.image_addresses || focus.computed) return true;
             const auto site=code.known_calls.find(format.call_site);
             if (site==code.known_calls.end()) return false;
             const auto &info=site->second;

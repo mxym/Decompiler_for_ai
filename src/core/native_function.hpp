@@ -358,6 +358,9 @@ struct CallWrites {
     // For a selected call, remember full register copies whose source
     // is still unchanged. Never forward one through a partial clobber.
     unsigned requested_copies=0,copied=0;
+    // Reuse assigned[] for the final load, address or extension in a
+    // selected register. A later clobber requires the original PC.
+    unsigned computed=0,historical=0;
     // The caller checked the non-returning or padded exit. A
     // straight-line search still stops at every additional entry.
     bool verified_local=false;
