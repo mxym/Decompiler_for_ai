@@ -1950,6 +1950,27 @@ struct Probe {
             (!shared_lifetime && layout->optional_object && layout->count==slots.size()));
     }
 
+    // The immediate selects an integer lane of the register. The
+    // memory operand still accesses one scalar at the encoded address.
+    static bool integer_lane(const Ins &ins,const Operand *ops,unsigned i) {
+        if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) return false;
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_PINSRB:case ZYDIS_MNEMONIC_PINSRW:
+        case ZYDIS_MNEMONIC_PINSRD:case ZYDIS_MNEMONIC_PINSRQ:
+        case ZYDIS_MNEMONIC_VPINSRB:case ZYDIS_MNEMONIC_VPINSRW:
+        case ZYDIS_MNEMONIC_VPINSRD:case ZYDIS_MNEMONIC_VPINSRQ:
+            return i && ops[i].actions==ZYDIS_OPERAND_ACTION_READ &&
+                ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(ops[0].reg.value)>=0;
+        case ZYDIS_MNEMONIC_PEXTRB:case ZYDIS_MNEMONIC_PEXTRW:
+        case ZYDIS_MNEMONIC_PEXTRD:case ZYDIS_MNEMONIC_PEXTRQ:
+        case ZYDIS_MNEMONIC_VPEXTRB:case ZYDIS_MNEMONIC_VPEXTRW:
+        case ZYDIS_MNEMONIC_VPEXTRD:case ZYDIS_MNEMONIC_VPEXTRQ:
+            return !i && ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(ops[1].reg.value)>=0;
+        default:return false;
+        }
+    }
+
     // A generic vector load can fetch padding or dead lanes. Count
     // adjacent slots only for a complete, unchanged copy into the
     // outgoing argument area. Across a call only the low 128 bits of
@@ -2637,6 +2658,7 @@ struct Probe {
                      (i==1 && ins.operand_count_visible==2 && (m==ZYDIS_MNEMONIC_BSF ||
                         m==ZYDIS_MNEMONIC_BSR || m==ZYDIS_MNEMONIC_TZCNT || m==ZYDIS_MNEMONIC_LZCNT ||
                         m==ZYDIS_MNEMONIC_POPCNT || (op.size<=64 && xmm_load_copy(ins,ops)))));
+                const bool lane=plain_slot && !layout && !extended && integer_lane(ins,ops,i);
                 Reg block=ZYDIS_REGISTER_NONE;
                 if (plain_slot && i<2 && op.size>=128 && op.size<=512 && !(op.size%64) &&
                     ins.operand_count_visible==2 && ops[1-i].size==op.size && xmm_full_copy(ins) &&
@@ -2667,7 +2689,7 @@ struct Probe {
                     if (id>=0 && id<16) scalar_source=s.xmm_origins[id]|(s.vector&vector_parts(ins,ops,1,false));
                 }
                 if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
-                            (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,scalar || scalar_stack_read || fixed_read,
+                            (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,scalar || scalar_stack_read || fixed_read || lane,
                             index<0 ? UINT64_MAX : ~zeros.registers[index],update || scalar_store,
                             m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST,block,scalar_source)) return false;
             } else if (!clear && !borrow && !mask_constant && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -3101,15 +3123,25 @@ struct Probe {
             if (tail && !layout && !unix_abi) {
                 // A pointer passed by this jump can alias the inherited
                 // stack even if no address escaped before the jump.
-                const bool unchanged=child.reads_stack_only && !s.frame_escaped &&
-                    !(child.stack_bytes&s.replaced) && !(passes_frame && !child.frame_only);
-                if (!depth && (!unchanged || extended || leaf_only || shared_lifetime)) {
+                const bool isolated=child.reads_stack_only && !s.frame_escaped &&
+                    !(passes_frame && !child.frame_only);
+                const bool unchanged=isolated && !(child.stack_bytes&s.replaced);
+                // An outer function may reuse its argument slots for a
+                // different tail call. Require all the child's reads to
+                // be supplied by writes on this path. None of these bytes
+                // establish the parent's inputs, including their widths.
+                // The parent must independently consume each position
+                // and the caller trial still has to find matching peers.
+                const bool replaced=!depth && isolated && !passes_frame && !stack_argument_address &&
+                    child.inputs.resolved && !child.inputs.vectors &&
+                    !(child.stack_bytes&~s.replaced) && stack_bytes.slots()>=child.stack_bytes.slots();
+                if (!depth && ((!unchanged && !replaced) || extended || leaf_only || shared_lifetime)) {
                     input_conflict=true;
                     return false;
                 }
                 stack_overwrite|=!unchanged;
                 inherited_stack=true;
-                stack_bytes|=child.stack_bytes;
+                if (!replaced) stack_bytes|=child.stack_bytes;
             } else if (tail || (child.stack_bytes&~s.outgoing)) {
                 input_conflict=true;
                 return false;

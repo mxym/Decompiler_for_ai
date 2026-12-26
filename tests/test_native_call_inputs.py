@@ -1459,6 +1459,77 @@ def check_shared_suffix(exe, path):
         assert not any("sub_1020(" in line for line in lines), (stores, lines)
 
 
+def check_tail_replacement(exe, path):
+    # The target consumes two dwords. The wrapper reads only a byte
+    # in the first slot, then repurposes both slots for the tail jump.
+    child = "8b442428 03442430 0301 01d0 4401c0 4401c8 c3"
+    front = "0fb6442428 03442430 0301 01d0 4401c0 4401c8 "
+    rewrite = "89442428 89442430"
+    incoming = "c644242005 c744242807000000 "
+    regs = "4889d9 ba04000000 41b803000000 41b902000000"
+
+    def verify(before=front, ending=rewrite, target=child, stores=(incoming, incoming)):
+        bodies = [bytes.fromhex(target)]
+        wrapper = 0x1000 + (len(bodies[0]) + 15) // 16 * 16
+        code = bytes.fromhex(before + ending)
+        bodies.append(code + direct(0xe9, wrapper + len(code), 0x1000))
+        pcs = []
+        for store in stores:
+            entry = 0x1000 + sum((len(body) + 15) // 16 * 16 for body in bodies)
+            put = bytes.fromhex("4883ec38 " + store + regs)
+            pcs.append(entry + len(put))
+            bodies.append(put + direct(0xe8, pcs[-1], wrapper) + bytes.fromhex("4883c438 c3"))
+        data, entries = program(bodies)
+        struct.pack_into("<I", data, 0x98 + 16, entries[2])
+        path.write_bytes(data)
+        rows = run(exe, path, [f"explain call:rva:{pc:x} 1" for pc in pcs], mode="--session-compact")
+        return [text(row) for row in rows]
+
+    shown = verify()
+    assert all("sub_1020(" in line and "mem8[rsp+32]=5,mem32[rsp+40]=7)" in line for line in shown), shown
+    for options in (dict(ending="89442428 6689442430"), dict(ending="89442428"),
+                    dict(ending="89442428 85d2 7404 89442430"),
+                    dict(ending=rewrite + " 4889e2"), dict(target="89442428 " + child),
+                    dict(before=front.replace("03442430", "")), dict(stores=(incoming,)),
+                    dict(stores=(incoming, incoming + "89442430 "))):
+        rows = verify(**options)
+        assert not any("sub_1020(" in line for line in rows), (options, rows)
+
+
+def check_stack_lanes(exe, path):
+    regs = "48 89 d9 ba04000000 41b803000000 41b902000000"
+    dword = "c744242007000000 "
+    qword = "48c744242007000000 "
+
+    def inspect(body, store=dword):
+        leaf = bytes.fromhex(body + " 0301 03c2 4401c0 4401c8 c3")
+        entry = 0x1000 + (len(leaf) + 15) // 16 * 16
+        return pe_call(exe, path, [leaf], store + regs, slots=(0x1000, entry), frame=0x38)
+
+    # An immediate selects the lane of the register, with no
+    # displacement or widening of the memory read.
+    insert = "660fefc0 660f3a22442428 03 660f3a16c0 03"
+    vector = "c5f157c9 c4e3f122442428 01 c4e3f916c0 01"
+    for body, store in ((insert, dword), (vector, qword)):
+        row = inspect(body, store)
+        assert "sub_1000(" in row and "rsp+32]=7" in row, row
+    for body, store in ((vector, dword), (insert.replace("2428", "242e"), dword),
+                        (insert[9:], dword), (vector[9:], qword)):
+        row = inspect(body, store)
+        assert "sub_1000(" not in row, (body, row)
+
+    # The low byte was consumed before a full replacement. The
+    # following reload does not prove a wider incoming argument.
+    extract = "660fefc0 c4e3f916442428 01 488b442428"
+    byte = "c644242005 "
+    row = inspect("0fb6442428 " + extract, byte)
+    assert "sub_1000(" in row and "mem8[rsp+32]=5" in row, row
+    for replacement in (extract.replace("2428 01", "2429 01"), extract[9:],
+                        extract.replace("c4e3f9", "c4e379")):
+        row = inspect("0fb6442428 " + replacement, byte)
+        assert "sub_1000(" not in row, (replacement, row)
+
+
 def check_repeated_stack_setup(exe, path):
     # The ordinary and deduplicated walks see the same slots. The
     # ordinary walk spends its helper allowance before the last call
@@ -5412,6 +5483,8 @@ if __name__ == "__main__":
         check_wide_stack(exe, root / "wide-stack.dll")
         check_stack_forwarding(exe, root / "stack-forward.dll")
         check_shared_suffix(exe, root / "shared-suffix.dll")
+        check_tail_replacement(exe, root / "tail-replacement.dll")
+        check_stack_lanes(exe, root / "stack-lanes.dll")
         check_biased_frame(exe, root / "biased-frame.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_late_helpers(exe, root / "late-helpers.dll")
