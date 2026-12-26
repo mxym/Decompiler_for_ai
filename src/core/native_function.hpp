@@ -672,6 +672,8 @@ struct RecentFunction {
 std::vector<NativeLine> switch_outline(const std::map<std::uint32_t,SwitchTable> &tables,bool wide_only,
                                        const std::function<bool(std::uint32_t)> &reached,FlowRange primary={});
 struct ExceptionPaths;
+std::optional<std::vector<FlowInstruction>> unwind_call_sites(const Image &image,const FlowListing &code,
+                                                              FlowRange range,const ExceptionPaths &paths);
 NativeAnswer large_cleanup_call(const Image &image,const FlowListing &code,FlowRange range,
                                 const ExceptionPaths &paths,std::optional<std::vector<NativeLine>> &cache,
                                 std::uint32_t pc,unsigned limit,unsigned skip);

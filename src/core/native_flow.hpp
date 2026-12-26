@@ -102,7 +102,7 @@ public:
     const FlowListing *body_listing(FlowRange range,bool prepare);
     InstructionPosition position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start=nullptr);
     NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent=nullptr,
-                       bool direct_only=false);
+                       bool direct_only=false,const ExceptionPaths *paths=nullptr);
     NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, BodyFormat format,
                       const ExceptionPaths *paths=nullptr);
     struct CaseTarget {

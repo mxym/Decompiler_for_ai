@@ -6890,19 +6890,18 @@ static bool separate_cleanup(const FunctionCode &code,const ExceptionPaths &path
 // destructor loop. Decode their union once, in a fresh data-flow context.
 // Report physical call sites only. The listing does not assert an execution
 // order or that all of the calls run when any one operation throws.
-static void collect_unwind_calls(const Image &image,std::span<const FlowInstruction> normal,
-                                 std::uint32_t end,bool complete,const ExceptionPaths &paths,
-                                 std::vector<NativeLine> &lines,bool terse,
-                                 const FunctionCode *caller=nullptr,std::vector<NativeLine> *imports=nullptr) {
-    if (normal.empty() || image.project || !paths.gnu_roots || paths.paths.empty()) return;
+template<class Visit>
+static bool walk_unwind_calls(const Image &image,std::uint32_t end,CleanupWalk &pads,
+                              FunctionCode &cleanup,bool operands,unsigned budget,Visit visit) {
+    const auto normal=pads.normal;
+    if (normal.empty()) return false;
     const auto begin=normal.front().ip;
-    if (normal.back().ip>=end || normal.back().length>end-normal.back().ip) return;
-    CleanupWalk pads{normal,complete,paths.paths,{}};
+    if (normal.back().ip>=end || normal.back().length>end-normal.back().ip) return false;
     auto &roots=pads.roots;
     auto prior_end=begin;
-    for (const auto &path:paths.paths) {
+    for (const auto &path:pads.paths) {
         if (path.entry<begin || path.entry>=end || path.begin<prior_end ||
-            path.begin>=path.end || path.end>end) return;
+            path.begin>=path.end || path.end>end) return false;
         prior_end=path.end;
         auto it=std::ranges::lower_bound(normal,path.begin,{},&FlowInstruction::ip);
         for (;it!=normal.end() && it->ip<path.end;++it)
@@ -6911,22 +6910,19 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
                 break;
             }
     }
-    if (roots.empty()) return;
+    if (roots.empty()) return true;
     std::sort(roots.begin(),roots.end());
     roots.erase(std::unique(roots.begin(),roots.end()),roots.end());
-    std::pmr::monotonic_buffer_resource storage;
-    FunctionCode cleanup(&storage);
     cleanup.fragment=true;
     // The parser already bounds the number of LSDA records. A hundred
     // records can share just one pad. Charge unique decoded instructions,
     // keeping the original short budget for the automatic supplement.
-    const auto status=discover(image,begin,end,true,cleanup,false,terse ? 512 : 4096,0,TransferView::Edges,&pads);
-    if (status!=WalkEnd::Complete || cleanup.overlap || !cleanup.partial.empty()) return;
+    const auto status=discover(image,begin,end,operands,cleanup,false,budget,0,TransferView::Edges,&pads);
+    if (status!=WalkEnd::Complete || cleanup.overlap || !cleanup.partial.empty()) return false;
     // Landing pads are independent roots, not calls into the middle of
     // an instruction stream. They have no pre-existing outgoing setup.
-    for (auto root:roots) if (!cleanup.ops.contains(root) && !pads.rejoined(root)) return;
-    link_targets(cleanup);
-    FunctionBody calls;
+    for (auto root:roots) if (!cleanup.ops.contains(root) && !pads.rejoined(root)) return false;
+    if (operands) link_targets(cleanup);
     auto next=normal.begin();
     for (const auto &[ip,insn]:cleanup.ops) {
         // Cold normal blocks and pads can be interleaved. A catch may
@@ -6934,29 +6930,63 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
         // reject any disagreement about instruction boundaries.
         while (next!=normal.end() && next->ip+next->length<=ip) ++next;
         if (next!=normal.end() && next->ip<ip+insn.ins.length) {
-            if (next->ip!=ip || next->length!=insn.ins.length) return;
+            if (next->ip!=ip || next->length!=insn.ins.length) return false;
             continue;
         }
+        if (insn.ins.meta.category==ZYDIS_CATEGORY_CALL) visit(ip,insn);
+    }
+    return true;
+}
+
+// calls and calls direct: need physical transfers, not signatures or
+// argument setup. Never append these independent entries to the normal
+// graph used by guards, callbacks, assembly or a replayed function body.
+std::optional<std::vector<FlowInstruction>> unwind_call_sites(const Image &image,const FlowListing &code,
+                                                              FlowRange range,const ExceptionPaths &paths) {
+    if (!range.end || code.ops.empty() || code.ops.front().ip!=range.start ||
+        code.overlapping || code.resume || !paths.gnu_roots) return std::nullopt;
+    std::pmr::monotonic_buffer_resource storage;
+    FunctionCode cleanup(&storage);
+    CleanupWalk pads{code.ops,code.partial.empty(),paths.paths,{}};
+    std::vector<FlowInstruction> sites;
+    if (!walk_unwind_calls(image,*range.end,pads,cleanup,false,4096,[&](auto ip,const FunctionOp &op) {
+        sites.push_back(op.as_flow(ip,image.pe.subsystem));
+    })) return std::nullopt;
+    return sites;
+}
+
+static void collect_unwind_calls(const Image &image,std::span<const FlowInstruction> normal,
+                                 std::uint32_t end,bool complete,const ExceptionPaths &paths,
+                                 std::vector<NativeLine> &lines,bool terse,
+                                 const FunctionCode *caller=nullptr,std::vector<NativeLine> *imports=nullptr) {
+    if (image.project || !paths.gnu_roots || paths.paths.empty()) return;
+    std::pmr::monotonic_buffer_resource storage;
+    FunctionCode cleanup(&storage);
+    CleanupWalk pads{normal,complete,paths.paths,{}};
+    FunctionBody calls;
+    const bool valid=walk_unwind_calls(image,end,pads,cleanup,true,terse ? 512 : 4096,
+                                      [&](auto ip,const FunctionOp &insn) {
         if (!insn.direct) {
             // Verify the same IAT operand as a normal point query. Keep
             // these transfers out of the direct callees' analysis budget.
             if (imports && insn.ins.mnemonic==ZYDIS_MNEMONIC_CALL && selected_call(image,ip,insn))
                 calls.rows.push_back({.rva=ip,.kind=BodyRowKind::Assembly,.op=&insn,.text={}});
-            continue;
+            return;
         }
         if (!relative_call(insn) || insn.linked() || insn.ins.length!=5 ||
-            *insn.direct==ip+5 || image.at(*insn.direct,true).empty()) continue;
+            *insn.direct==ip+5 || image.at(*insn.direct,true).empty()) return;
         // Compact summaries supplement the normal body with local calls
         // whose input locations can be verified. Keep import bookkeeping
         // and bare transfers in the ordinary session.
-        if (terse && (insn.no_return || !ordinary_import_thunk_name(image,*insn.direct).empty())) continue;
+        if (terse && (insn.no_return || !ordinary_import_thunk_name(image,*insn.direct).empty())) return;
         // A terminal CALL is still an addressable site. Keep the raw
         // transfer and its no-return marker without consuming any of
         // the argument budget for returning calls in other handlers.
         const auto kind=insn.no_return ? BodyRowKind::Assembly : BodyRowKind::Statement;
         calls.rows.push_back({.rva=ip,.kind=kind,.op=&insn,.text={}});
-    }
-    if (calls.rows.empty()) return;
+    });
+    if (!valid || calls.rows.empty()) return;
+    const auto &roots=pads.roots;
     observe_unwind_calls(image,cleanup,calls,roots);
     // A selected cleanup call is a single row. Include direct constants
     // written in this pad, even if the target has no complete signature.

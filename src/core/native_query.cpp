@@ -1739,27 +1739,28 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         bool alternate_case=false, external_default=false, separate_case=false, conditional=false, guarded_index=false, abi_index=false;
         std::uint32_t conditional_base=0;
         int abi_from=-1,replacement=-1;
+        const bool primary=owner && owner->entry==entry && owner->begin==entry &&
+            owner->entry_end==end && owner->end==end;
         if (handler && !case_index && from.empty()) {
             eh.at=*rva;
             eh.checked=true;
             // An exact GNU cleanup call can be shared by several pads.
             // Keep the primary range so the multi-root walk can check
             // ownership and exclude calls reached from the normal entry.
-            const bool referenced=!call_selector && request.direct_ref_target && mode==NativeMode::Explain &&
+            const bool listed=end && request.direct_call_owner==((std::uint64_t(entry)<<32)|*end);
+            const bool referenced=!call_selector && (request.direct_ref_target || listed) && mode==NativeMode::Explain &&
                 !image.symbols && !skip && *rva!=entry;
-            const bool cleanup=(call_selector || referenced) && !image.project && owner->entry==entry &&
-                owner->begin==entry && owner->entry_end==end && owner->end==end && exceptions.get(*owner).gnu_roots;
+            const bool cleanup=(call_selector || referenced) && !image.project && primary && exceptions.get(*owner).gnu_roots;
             if (referenced && cleanup) {
-                // A regular xref page can also contain data references.
-                // Only try the exact route for a matching E8 absent
-                // from the normal listing. Its checked multi-root walk must
-                // verify this very PC. Fall back to the original fragment
-                // when the walk cannot establish a unique cleanup row.
+                // A calls page names physical sites. A regular xref can
+                // include data, so first verify its E8 and destination.
+                // Both routes must still pass the exact multi-root check.
+                // Otherwise keep the ordinary page or original fragment.
                 const auto bytes=image.at(*rva,true);
                 const auto &paths=exceptions.get(*owner).paths;
-                if (bytes.size()>=5 && bytes[0]==0xe8 &&
-                    std::int64_t(*rva)+5+native::xref::detail::signed32(bytes.data()+1)==*request.direct_ref_target &&
-                    !paths.empty() && locations.unlisted(locations.position(*selected,*rva))) {
+                const bool matching=listed || (bytes.size()>=5 && bytes[0]==0xe8 && request.direct_ref_target &&
+                    std::int64_t(*rva)+5+native::xref::detail::signed32(bytes.data()+1)==*request.direct_ref_target);
+                if (matching && !paths.empty() && locations.unlisted(locations.position(*selected,*rva))) {
                     HandlerSite nested;
                     auto exact=query_image(image,path,request,limit,history,flow,gpu,nested,exceptions,index,lookup,true);
                     if (exact.cleanup_call) return exact;
@@ -1782,7 +1783,15 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 return result;
             }
             const bool direct=request.direct_calls || direct_prefix;
-            auto calls=flow->calls({start,end},limit,skip,saved,direct);
+            const native::ExceptionPaths *paths=nullptr;
+            if (handler && primary && !image.symbols && start==entry) {
+                const auto &found=exceptions.get(*owner);
+                if (found.gnu_roots && !found.paths.empty()) {
+                    paths=&found;
+                    handler=0; // This list supplies its own mixed-flow scope.
+                }
+            }
+            auto calls=flow->calls({start,end},limit,skip,saved,direct,paths);
             if (!direct && !request.terse_blocks) calls.direct_call_owner=0;
             return calls;
         }

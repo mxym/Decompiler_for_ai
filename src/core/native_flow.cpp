@@ -1044,8 +1044,11 @@ struct FunctionView {
         std::array<std::uint32_t,2> other_sites{};
         std::uint32_t terminal=missing;
         bool expanded=false,no_return=false,more_terminal=false;
-        unsigned preview() const { return std::min(sites,3u); }
+        std::uint32_t exceptional=0;
+        unsigned preview() const { return std::min(sites-exceptional,3u); }
     };
+    std::optional<std::vector<Op>> unwind_sites;
+    bool unwind_partial=false;
     std::optional<std::vector<CallGroup>> calls;
     CallbackNotes callbacks;
     CallPredecessors predecessors;
@@ -3162,7 +3165,7 @@ InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address,
 }
 
 NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent,
-                                bool direct_only) {
+                                bool direct_only,const ExceptionPaths *paths) {
     auto &fn=state->view_for(range,recent);
     const auto &ops=fn.code.ops;
     NativeAnswer out;
@@ -3181,35 +3184,63 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
     if (range.end && *range.end>range.start && !fn.code.overlapping && !fn.code.resume &&
         (fn.code.partial.empty() || !state->image.symbols))
         out.direct_call_owner=(std::uint64_t(range.start)<<32)|*range.end;
+    if (paths && !fn.unwind_sites && !fn.unwind_partial) {
+        fn.unwind_sites=unwind_call_sites(state->image,fn.code,range,*paths);
+        if (!fn.unwind_sites) fn.unwind_partial=true;
+        else {
+            fn.bytes+=fn.unwind_sites->capacity()*sizeof(Op);
+            state->trim();
+        }
+    }
+    const std::span<const Op> exceptional=fn.unwind_sites ? *fn.unwind_sites : std::span<const Op>{};
+    out.scope=direct_only ? "reachable direct calls" : "reachable calls";
+    if (!fn.code.partial.empty()) out.scope+="; partial: "+fn.code.partial;
+    if (fn.unwind_partial) out.scope+="; partial: EH walk";
+    if (!exceptional.empty() && (!direct_only || std::ranges::any_of(exceptional,[](const auto &op) {
+        return op.target!=missing;
+    }))) out.scope+="; includes EH";
+    if (paths && paths->format.find("unverified")!=std::string::npos) out.scope+="; personality unverified";
+    // A call site can be far from any export or unwind row. Keep the
+    // containing walk with this row only, not in the global reader index.
+    const auto context=!range.end && !fn.code.overlapping ? range.start : UINT32_MAX;
     if (direct_only) {
         // The decoded relative target says where this CALL goes in the
         // file, including to a thunk. Do not resolve that thunk or expand callbacks.
-        out.scope="reachable direct calls";
-        if (!fn.code.partial.empty()) out.scope+="; partial: "+fn.code.partial;
-        const auto context=!range.end && !fn.code.overlapping ? range.start : UINT32_MAX;
-        for (std::uint32_t n=0,i=primary_call_order();n<ops.size();++n,++i) {
+        auto append=[&](const Op &op,bool eh) {
+            if (op.target==missing) return;
+            if (skip) {--skip; return;}
+            if (out.lines.size()==limit) {out.limited=true; return;}
+            auto text="+0x"+hex_rva(op.target);
+            if (eh) text+=" ; EH";
+            out.lines.push_back({op.ip,std::move(text),context});
+        };
+        auto pad=exceptional.begin();
+        for (std::uint32_t n=0,i=primary_call_order();n<ops.size() && !out.limited;++n,++i) {
             if (i==ops.size()) i=0;
             const auto &op=ops[i];
             if (op.flow!=Flow::Call || op.target==missing) continue;
-            if (skip) {--skip; continue;}
-            if (out.lines.size()==limit) {out.limited=true; break;}
-            out.lines.push_back({op.ip,"+0x"+hex_rva(op.target),context});
+            while (pad!=exceptional.end() && pad->ip<op.ip && !out.limited) append(*pad++,true);
+            if (!out.limited) append(op,false);
         }
+        while (pad!=exceptional.end() && !out.limited) append(*pad++,true);
         return out;
     }
+    // Prefer a normal representative even when a landing pad has a lower
+    // address. Callback proofs can only use sites in the ordinary graph.
+    const auto at=[&](std::uint32_t i) -> const Op & {
+        return i<ops.size() ? ops[i] : exceptional[i-ops.size()];
+    };
     if (!fn.calls) {
         std::vector<FunctionView::CallGroup> groups;
         std::unordered_map<std::uint32_t,std::size_t> direct_groups;
-        const auto first=primary_call_order();
-        for (std::uint32_t n=0,i=first;n<ops.size();++n,++i) {
-            if (i==ops.size()) i=0;
-            const auto &op=ops[i];
-            if (op.flow!=Flow::Call) continue;
+        const auto add=[&](std::uint32_t i,bool eh) {
+            const auto &op=at(i);
             if (op.target!=missing) {
                 const auto [it,inserted]=direct_groups.try_emplace(op.target,groups.size());
                 if (!inserted) {
                     auto &group=groups[it->second];
-                    if (group.sites<=group.other_sites.size()) group.other_sites[group.sites-1]=op.ip;
+                    if (eh) ++group.exceptional;
+                    else if (group.sites<=group.other_sites.size()) group.other_sites[group.sites-1]=op.ip;
                     // ELF may prove the final call only, even if it shares
                     // a PLT entry with earlier calls. Keep that site when
                     // grouping, including beyond the callback preview.
@@ -3219,14 +3250,21 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
                     }
                     group.no_return&=op.no_return;
                     ++group.sites;
-                    continue;
+                    return;
                 }
             }
             // Two indirect sites with the same operand can call different functions.
-            groups.push_back({i,1,{},op.no_return ? op.ip : missing,false,op.no_return});
+            groups.push_back({.index=i,.sites=1,.terminal=op.no_return ? op.ip : missing,
+                              .expanded=eh,.no_return=op.no_return,.exceptional=eh ? 1u : 0u});
+        };
+        for (std::uint32_t n=0,i=primary_call_order();n<ops.size();++n,++i) {
+            if (i==ops.size()) i=0;
+            if (ops[i].flow==Flow::Call) add(i,false);
         }
+        const auto ordinary=direct_groups.size();
+        for (std::uint32_t j=0;j<exceptional.size();++j) add(static_cast<std::uint32_t>(ops.size())+j,true);
         const auto cost=groups.capacity()*sizeof(FunctionView::CallGroup);
-        fn.pending_calls=direct_groups.size();
+        fn.pending_calls=ordinary;
         fn.calls.emplace(std::move(groups));
         fn.bytes+=cost;
         state->trim();
@@ -3235,16 +3273,11 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
     const auto first=std::min<std::size_t>(skip,groups.size());
     const auto last=first+std::min<std::size_t>(limit,groups.size()-first);
     out.limited=last<groups.size();
-    out.scope="reachable calls";
-    if (!fn.code.partial.empty()) out.scope+="; partial: "+fn.code.partial;
     out.lines.reserve(last-first);
-    // A call site can be far from any export or unwind row. Keep the
-    // containing walk with this row only, not in the global reader index.
-    const auto context=!range.end && !fn.code.overlapping ? range.start : UINT32_MAX;
     std::vector<std::uint32_t> sites;
     for (auto i=first;i<last;++i) {
         auto &group=groups[i];
-        const auto &op=ops[group.index];
+        const auto &op=at(group.index);
         if (op.target==missing || group.expanded) continue;
         group.expanded=true;
         --fn.pending_calls;
@@ -3264,7 +3297,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
     const auto &callbacks=fn.callbacks;
     for (auto i=first;i<last;++i) {
         const auto &group=groups[i];
-        const auto &op=ops[group.index];
+        const auto &op=at(group.index);
         std::string text;
         if (op.target!=missing) {
             text=state->image.display_name(op.target,256);
@@ -3275,6 +3308,8 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
                 ordinary=false;
             }
             if (group.sites>1) text+=" x"+std::to_string(group.sites);
+            if (group.exceptional && group.exceptional<group.sites)
+                text+=" ("+std::to_string(group.exceptional)+" EH)";
             const auto ordinary_end=text.size();
             if (!callbacks.empty()) {
                 const auto before=text.size();
@@ -3299,7 +3334,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
                     }
                     text+=it->second;
                 }
-                if (text.size()!=before && group.sites>group.preview()) text+=" ; ...";
+                if (text.size()!=before && group.sites-group.exceptional>group.preview()) text+=" ; ...";
             }
             // Keep the representative row anchored at its original CALL.
             // An ordinary repeated direct call can expose the already saved
@@ -3335,6 +3370,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
             text=format_flow_instruction(state->image,op.ip,op.length,{});
             append_transfer(fn.code.transfers,op.ip,text);
         }
+        if (group.exceptional==group.sites) text+=" ; EH";
         if (group.no_return) text+=" ; noreturn";
         else if (group.terminal!=missing) {
             text+=" ; at +0x"+hex_rva(group.terminal)+" noreturn";

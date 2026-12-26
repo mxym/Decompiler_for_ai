@@ -423,6 +423,41 @@ def check(exe, root):
         assert targets(refs)==[0x1020] and refs==refs2 and selected==exact,(refs,selected)
         assert targets(raw)==[0x1020] and "call " in text(raw),raw
         assert limited==constrained,(limited,constrained)
+        # The two protected calls share a pad. The direct page skips
+        # its IAT resume. Neither page enters the normal assembly graph.
+        page,tail,chosen,all_sites,grouped,by_group,replay,regular=call_pages(exe,path,root,mode,
+            "calls direct:entry 2","next","explain @1","calls direct:entry 8","calls entry 8",
+            "explain @3","calls direct:entry 8","function-asm entry 32")
+        assert page["limited"] and not tail["limited"] and chosen==exact,(page,tail,chosen)
+        assert page["lines"]+tail["lines"]==all_sites["lines"] and replay==all_sites
+        assert targets(all_sites)==[0x100c,0x1011,0x1020] and text(tail)=="+0x10b0 ; EH",all_sites
+        assert targets(grouped)==[0x100c,0x1020,0x1025] and text(grouped).count(" ; EH")==2,grouped
+        assert "_Unwind_Resume" in text(grouped) and "noreturn" in text(grouped)
+        if mode=="--session-compact":
+            assert targets(by_group)==[0x1025] and "EH call iat[" in text(by_group),by_group
+        assert 0x1020 not in targets(regular) and 0x1025 not in targets(regular)
+    # The pad is physically between two normal calls and jumps to
+    # the latter one. Count the rejoined tail once. A mixed group
+    # retains a normal representative and an explicit EH subtotal.
+    interleaved=data.copy()
+    interleaved[0x200:0x241]=bytes.fromhex("4883ec28 e8 97000000 eb25").ljust(65,b"\xcc")
+    interleaved[0x220:0x227]=bytes.fromhex("e8 7b000000 eb09")
+    interleaved[0x230:0x23a]=bytes.fromhex("e8 6b000000 4883c428 c3")
+    interleaved[0x44c:0x454]=bytes.fromhex("ff ff 01 04 04 05 20 00")
+    path.write_bytes(interleaved)
+    for mode in ("--session","--session-compact"):
+        grouped,first,middle,last,all_sites,selected,assembly,again=call_pages(exe,path,root,mode,
+            "calls entry","calls direct:entry 1","next","next","calls direct:entry",
+            "explain @2","function-asm entry","calls entry")
+        assert targets(grouped)==[0x1004] and text(grouped)=="+0x10a0 x3 (1 EH)" and grouped==again,grouped
+        assert targets(all_sites)==[0x1004,0x1020,0x1030] and text(all_sites).count("EH")==1,all_sites
+        assert first["lines"]+middle["lines"]+last["lines"]==all_sites["lines"] and not last["limited"]
+        assert targets(selected)==[0x1020] and text(selected)=="EH call +0x10a0",selected
+        assert targets(assembly)==[0x1000,0x1004,0x1009,0x1030,0x1035,0x1039],assembly
+    # A record intersecting only part of a CALL cannot activate a pad.
+    interleaved[0x451]=4
+    normal,grouped=query(interleaved,"calls direct:entry","calls entry")
+    assert targets(normal)==[0x1004,0x1030] and text(grouped)=="+0x10a0 x2",normal
     # A shared root must survive a long range list, both transitions
     # to the wide body path and either population order of the caches.
     for padding in (0, 4200, 22000):
@@ -477,6 +512,10 @@ def check(exe, root):
         f"origin {pc:x},rcx",f"explain call:{pc:x}",f"origin {pc:x},rcx")
     assert source==again and targets(source)==[pc-3] and "mov rcx, rbx" in text(source),source
     assert targets(exact)==[pc] and "EH call " in text(exact),exact
+    tail,chosen,grouped=call_pages(exe,path,root,"--session-compact",
+        "calls direct:entry 2 519","explain @2","calls entry")
+    assert targets(tail)[-1]==pc and len(targets(tail))==2 and not tail["limited"] and chosen==exact,tail
+    assert targets(grouped)==[0x3005+4200,pc,pc+5] and "x520" in text(grouped),grouped
     # GCC C emits cleanup-only LSDA records with its own personality.
     # Its landing pads are independent xref roots, never ordinary calls.
     def c_handler(blob):
@@ -485,7 +524,8 @@ def check(exe, root):
     paths,normal,exact,refs=query(c_handler(data),"handlers entry","calls direct:entry",
                                   "explain call:1020","xref call:10b0")
     assert targets(paths)==[0x1020,0x1020] and "cleanup" in text(paths)
-    assert 0x1020 not in targets(normal) and targets(refs)==[0x1020],(normal,refs)
+    assert targets(normal)==[0x100c,0x1011,0x1020] and targets(refs)==[0x1020],(normal,refs)
+    assert text(normal).endswith("+0x10b0 ; EH"),normal
     assert exact["lines"]==whole["lines"][-1:]
     unsupported,=query(c_handler(gnu_invoice()),"handlers entry")
     assert not targets(unsupported) and "catch" not in text(unsupported)
@@ -499,10 +539,11 @@ def check(exe, root):
     inner,supplement,normal=query(nested,"explain call:1030","explain entry 100","calls direct:entry")
     assert targets(inner)==[0x1030] and "10c0" in text(inner)
     assert targets(supplement)[-2:]==[0x1020,0x1030] and text(supplement).count("EH ")==2
-    assert targets(normal)==[0x100c]
+    assert targets(normal)==[0x100c,0x1020,0x1030] and text(normal).count(" ; EH")==2,normal
     nested[0x455]=4  # Ends before the protected CALL completes.
     path.write_bytes(nested)
     assert "error" in call_pages(exe,path,root,"--session","explain call:1030")[0]
+    assert targets(query(nested,"calls direct:entry")[0])==[0x100c,0x1020]
     # A verified jump into another part of the same cold extent must
     # not make the unprotected nested pad a valid CALL path.
     nested[0x240]=0xc3
@@ -524,7 +565,7 @@ def check(exe, root):
     shared[base+32:base+39]=bytes.fromhex("e8 8b ff ff ff eb 19")
     shared[base+64:base+657]=b"\x90"*592+b"\xc3"
     exact,normal=query(shared,"explain call:1120","calls direct:1100")
-    assert targets(exact)==[0x1120] and targets(normal)==[0x110c],(exact,normal)
+    assert targets(exact)==[0x1120] and targets(normal)==[0x110c,0x1120],(exact,normal)
     # A named, physically confirmed input carries useful evidence into
     # the compact view. A second entry at the call bypasses the LEA.
     known = data.copy()
@@ -561,6 +602,9 @@ def check(exe, root):
     data[0x456] = 0x21
     assert "EH " not in text(query(data, "explain entry 100")[0])
     assert "error" in call_pages(exe,path,root,"--session","explain call:1020")[0]
+    direct,grouped=query(data,"calls direct:entry","calls entry")
+    assert targets(direct)==[0x100c,0x1011] and targets(grouped)==[0x100c],(direct,grouped)
+    assert all("partial: EH" in r["scope"] for r in (direct,grouped))
 
     # The same stack layout is insufficient if the landing pad overlaps
     # a normal instruction, inside or at its first byte, or a catch exists.
