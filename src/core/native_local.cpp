@@ -2622,6 +2622,12 @@ static std::optional<NativeAnswer> conditional_returns(const Image &image,std::u
     return result;
 }
 
+bool valid_origin_operand(std::string_view name) {
+    if (name.starts_with("mem")) return stack_operand(name).has_value();
+    if (name.starts_with("xmm")) return xmm_query(name).has_value();
+    return gpr(name)!=ZYDIS_REGISTER_NONE;
+}
+
 NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begin, std::uint32_t use,
                          std::string_view reg, std::uint32_t limit,
                          std::optional<std::span<const std::uint32_t>> path, bool reaches_entry,OriginScan *origin) {

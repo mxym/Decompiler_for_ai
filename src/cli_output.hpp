@@ -478,8 +478,14 @@ struct SessionPage {
         const auto count=result.rows_consumed(q.limit);
         const auto offset=result.selected_page_skip.value_or(q.skip);
         if (offset > UINT32_MAX - count) return {};
-        if (result.selected_call)
-            return SessionPage{q.mode,"call:dec:"+std::to_string(result.selected_call->rva),{},q.limit,offset+count};
+        if (result.selected_call) {
+            // Continue at the selected instruction, without re-running the
+            // reference query. Origin needs the same physical operand.
+            auto site="dec:"+std::to_string(result.selected_call->rva);
+            if (q.mode==M::Explain) site="call:"+site;
+            if (q.mode==M::Origin) site.append(q.location.substr(q.location.rfind(',')));
+            return SessionPage{q.mode,std::move(site),std::string(q.from),q.limit,offset+count};
+        }
         if (compact && !result.functions.empty()) {
             // Carry the original spellings and order, including duplicate
             // requests. Exhausted functions have no rows to number with @N.
@@ -550,8 +556,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         request.mode != dfa::NativeMode::SearchNext) {
                         // Apply the same address grammar and JSON-decimal
                         // ambiguity checks inside the direct-call selector.
-                        const bool caller=request.mode==dfa::NativeMode::Explain &&
-                                          request.location.starts_with("caller:");
+                        const bool caller=request.selects_caller();
                         const bool call_selector=caller || ((request.mode==dfa::NativeMode::References ||
                                                   request.mode==dfa::NativeMode::Explain) &&
                                                request.location.starts_with("call:"));

@@ -34,6 +34,7 @@ void help() {
         "dfa FILE --calls=FUNCTION               Reachable calls made by one function\n"
         "dfa FILE --explain=call:ADDR            Body page containing this direct call instruction\n"
         "dfa FILE --explain=caller:ADDR[,N]      Nth direct call to ADDR and its body page (default 1)\n"
+        "dfa FILE --origin=caller:ADDR[,N],OPERAND | --guards=caller:ADDR[,N]\n"
         "dfa FILE --fields=FUNCTION              Observed field offsets, widths and accesses\n"
         "dfa FILE --explain=FUNCTION --from=RVA      Explain the reachable body from this instruction\n"
         "dfa FILE --branch=ADDR | --origin=ADDR,OPERAND [--from=ADDR]  (rax, xmm1.f32, mem32[rsp+32])\n"

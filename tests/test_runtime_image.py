@@ -101,6 +101,11 @@ def check(exe, root):
         assert "+0x1020" in str(query("--calls=entry"))
         assert any(line["rva"] == 0x1000 for line in query("--xref=1020")["lines"])
         assert not query("--xref=1020", "--module=totals.dll")["lines"]
+        selected = query("--origin=caller:1020,rcx")
+        assert selected["call"]["rva"] == 0x1000
+        assert selected["lines"] == query("--origin=1000,rcx")["lines"]
+        assert b"direct code address" in run("--guards=caller:1020", "--module=totals.dll", code=3).stderr
+        assert "call" not in query("--guards=caller:1000", "--module=totals.dll")
         for opt in ("--bytes=1008", "--asm=100a", "--decompile=100f"):
             assert "not captured" in run(opt, code=3).stderr.decode()
         full = query("--linear-asm=.text", "--native-limit=all")

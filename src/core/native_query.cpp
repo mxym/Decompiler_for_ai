@@ -1531,7 +1531,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 result.scope += member_scope;
             }
         };
-        return visitor([&](NativeRequest request) {
+        auto query=[&](NativeRequest request,NativeAnswer *caller) -> NativeAnswer {
             if (request.mode == NativeMode::Bytes) return raw_bytes(image, request.location, request.limit);
             if (request.mode == NativeMode::Search || request.mode == NativeMode::SearchNext) {
                 const bool start=request.mode==NativeMode::Search;
@@ -1744,26 +1744,9 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 return result;
             }
             HandlerSite eh;
-            const bool caller=request.mode==NativeMode::Explain && request.location.starts_with("caller:");
-            const bool call_selector=caller || (request.mode==NativeMode::Explain && request.location.starts_with("call:"));
-            std::string site;
-            std::optional<NativeLine> instruction;
-            bool partial=false;
-            if (caller) {
-                if (!request.from.empty()) return selection_error("caller: already selects a body page");
-                auto refs=caller_instruction(image,index,reference_cache,request.location.substr(7));
-                if (!refs.selected_call) {
-                    annotate(refs);
-                    return refs;
-                }
-                instruction=std::move(refs.selected_call);
-                partial=refs.partial_xref;
-                site="rva:"+native::hex_rva(instruction->rva);
-                request.location=site;
-                request.direct_ref_target=refs.direct_ref_target;
-                request.direct_call_owner=request.selected_reader=0;
-                request.reader_entries={};
-            } else if (call_selector) request.location.remove_prefix(5);
+            const bool call_selector=request.mode==NativeMode::Explain &&
+                (caller || request.location.starts_with("call:"));
+            if (call_selector && !caller) request.location.remove_prefix(5);
             auto result = query_image(image,selected,request,evidence ? UINT32_MAX : request.limit,mode==NativeMode::Session ? &history : nullptr,
                                       flow,gpu,eh,exceptions,index,lookup,call_selector);
             if (call_selector && request.from.empty() && result.error==native::no_call_row) {
@@ -1777,14 +1760,14 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                         }
                 }
             }
-            if (instruction) {
+            if (caller && call_selector) {
                 if (result.error==native::no_call_row) {
                     result={};
                     result.scope="instruction only";
                 }
-                result.selected_call=std::move(instruction);
-                result.caller_lookup=true;
-                result.partial_xref=partial;
+                // Exception labels for folded rows are attached to the
+                // physical instruction before the result is annotated.
+                result.selected_call=std::move(caller->selected_call);
             }
             if (evidence) {
                 const auto total=result.lines.size();
@@ -1798,6 +1781,40 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (eh.handler && !request.from.empty()) subject=request.from;
             else if (eh.handler && subject.ends_with(']')) subject=subject.substr(0,subject.rfind('['));
             annotate(result,eh,subject,call_selector && request.terse_blocks && request.limit==1 && !request.skip);
+            return result;
+        };
+        return visitor([&](NativeRequest request) {
+            if (!supported || !request.selects_caller()) return query(request,nullptr);
+            if (request.mode==NativeMode::Explain && !request.from.empty())
+                return selection_error("caller: already selects a body page");
+            auto address=request.location.substr(7);
+            std::string_view operand;
+            if (request.mode==NativeMode::Origin) {
+                // Validate before starting a potentially expensive reverse
+                // lookup. The final comma separates the physical operand.
+                const auto split=address.rfind(',');
+                if (split==address.npos || !split || !native::valid_origin_operand(address.substr(split+1)))
+                    return selection_error("expected caller:ADDRESS[,N],OPERAND (rdx, xmm1.f64 or mem32[rsp+32])");
+                operand=address.substr(split);
+                address=address.substr(0,split);
+            }
+            auto refs=caller_instruction(image,index,reference_cache,address);
+            if (!refs.selected_call) {
+                annotate(refs);
+                return refs;
+            }
+            auto site="rva:"+native::hex_rva(refs.selected_call->rva);
+            site.append(operand);
+            request.location=site;
+            request.direct_ref_target=refs.direct_ref_target;
+            // A row reference used as the destination has no ownership
+            // relationship to the instruction which called it.
+            request.direct_call_owner=request.selected_reader=0;
+            request.reader_entries={};
+            auto result=query(request,&refs);
+            if (!result.selected_call) result.selected_call=std::move(refs.selected_call);
+            result.caller_lookup=true;
+            result.partial_xref=refs.partial_xref;
             return result;
         });
     };

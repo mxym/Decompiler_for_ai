@@ -163,6 +163,67 @@ def check_direct_calls(exe, root):
     assert single["coverage"] == "partial" and not single["limited"]
 
 
+def caller_fixture():
+    # The first use joins two definitions and has a separate guard.
+    # The second use of the same callee has a different direct source.
+    head = bytes.fromhex("48 83 ec 38 85 c9 74 07 ba 0b000000 eb 05 ba 16000000"
+                         "45 85 c0 74 1a 0f 57 c9 c7 44 24 20 11000000")
+    first = 0x1000 + len(head)
+    code = head + branch(first, 0x1040, True) + bytes.fromhex("ba 37000000")
+    second = 0x1000 + len(code)
+    code += branch(second, 0x1040, True) + bytes.fromhex("48 83 c4 38 c3")
+    data, entries = program([code, bytes.fromhex("8b c2 c3"), bytes.fromhex("ff e0")])
+    assert entries == [0x1000, 0x1040, 0x1050]
+    return data, first, second
+
+
+def check_caller_evidence(exe, root):
+    data, first, second = caller_fixture()
+    path = root / "caller-evidence.dll"
+    path.write_bytes(data)
+    for mode in ("--session", "--session-compact"):
+        def ask(*commands):
+            text = ("\n".join(commands)+"\n").encode()
+            raw = subprocess.check_output([exe, path, mode, "--gpu=off"], input=text, timeout=30)
+            rows = list(map(json.loads, raw.splitlines()))
+            assert len(rows) == len(commands), rows
+            return rows
+
+        direct, selected, tail, anchor = ask(
+            f"origin rva:{first:x},rdx", "origin caller:1040,rdx 1", "next", "asm @1 1")
+        assert direct["lines"] == selected["lines"] + tail["lines"]
+        assert selected["limited"] and not tail["limited"] and selected["next_skip"] == 1
+        assert [row["rva"] for row in direct["lines"]] == [0x1008, 0x100f]
+        assert anchor["lines"] == tail["lines"] and "call" not in tail
+        assert selected["call"]["rva"] == first and selected["coverage"] == "partial"
+        _, by_row, _, bad, second_use = ask(
+            "asm 1040 1", "origin caller:@1,2,edx", "asm 1040 1",
+            "origin caller:4160,2,edx", "origin caller:dec:4160,2,edx")
+        assert by_row["lines"] == second_use["lines"] == [{"rva": second-5, "text": "mov edx, 0x37"}]
+        assert by_row["call"]["rva"] == second and "ambiguous" in bad["error"]
+        for op in ("xmm1.f32", "mem32[rsp+32]"):
+            expected, actual = ask(f"origin rva:{first:x},{op}", f"origin caller:1040,1,{op}")
+            assert actual["lines"] == expected["lines"] and actual["lines"], actual
+            assert actual["call"] == selected["call"]
+        guard, via_call = ask(f"guards rva:{second:x}", "guards caller:1040,2")
+        assert via_call["lines"] == guard["lines"] and "test r8d" in guard["lines"][0]["text"]
+        assert via_call["call"] == by_row["call"] and via_call["coverage"] == "partial"
+        pending, result, ready = ask("xref call:1040 2 &", "origin caller:1040,2,edx", "wait")
+        assert pending.get("pending") == "xref" and len(ready["lines"]) == 2
+        assert result["call"] == by_row["call"] and result["lines"] == by_row["lines"]
+        missing = ask("origin caller:1040,3,edx", "guards caller:1040,3")
+        assert all("call" not in r and not r["lines"] and r["coverage"] == "partial" for r in missing)
+        invalid = ask(*(f"origin caller:{arg}" for arg in (
+            "1040", ",edx", "1040,1", "1040,0,r8", "1040,,r8", "1040,2,", "1040,1,2,r8",
+            "1040,2,xmm4.f33", "1040,mem16[x]", "1040,rdX")))
+        assert all(r.get("error") for r in invalid), invalid
+        a, b = ask("origin caller:1040,rdx 1 0 1000", "next")
+        assert a["lines"] + b["lines"] == direct["lines"]
+    item = json.loads(subprocess.check_output(
+        [exe, path, "--origin=caller:1040,rdx", "--native-limit=1", "--native-skip=1", "--json"]))
+    assert item["lines"] == tail["lines"] and item["call"] == selected["call"]
+
+
 def check_direct_address_domain(exe, root):
     path = root/"call-domain.elf"
     data = elf_image(0)
@@ -184,6 +245,12 @@ def check_direct_address_domain(exe, root):
         a, b, invalid = map(json.loads, raw.splitlines())
         assert a["call"]["rva"] == 0x1000 and "add_tax" in a["lines"][0]["text"], a
         assert b["call"]["rva"] == 0x1030 and invalid["error"] == error
+        origin, by_symbol, bad = map(json.loads, subprocess.check_output(
+            [exe, path, mode, "--gpu=off"],
+            input=b"origin 1030,rdi\norigin caller:sym:add_tax,2,rdi\nguards caller:sym:currency\n",
+            timeout=30).splitlines())
+        assert origin["lines"] == by_symbol["lines"] and by_symbol["call"] == b["call"]
+        assert bad["error"] == error
         assert empty["lines"] == [] and "error" not in empty, empty
 
     # The executable segment covers RVA 0x1080 only in memory: no file
@@ -215,3 +282,4 @@ if __name__ == "__main__":
         check(exe, root)
         check_direct_calls(exe, root)
         check_direct_address_domain(exe, root)
+        check_caller_evidence(exe, root)

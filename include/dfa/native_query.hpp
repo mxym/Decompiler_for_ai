@@ -79,6 +79,11 @@ struct NativeRequest {
     bool direct_calls = false;
     std::uint64_t direct_call_owner = 0;
     std::optional<std::uint32_t> direct_ref_target = std::nullopt;
+
+    bool selects_caller() const {
+        return (mode==NativeMode::Explain || mode==NativeMode::Origin || mode==NativeMode::Guards) &&
+               location.starts_with("caller:");
+    }
 };
 // Reference lookups may run alongside a foreground query within the visitor's
 // lifetime. Other queries share interactive state and must be serialized.

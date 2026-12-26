@@ -130,6 +130,7 @@ struct StackOrigin {
     bool assumes_call_frame=false;
 };
 std::optional<OriginScan::StackRead> stack_operand(std::string_view name);
+bool valid_origin_operand(std::string_view name);
 std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const std::uint32_t> path,
     const OriginScan::StackRead &read,OriginCache &cache);
 // Block 0 contains the read. The other blocks form its predecessor closure.
