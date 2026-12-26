@@ -107,8 +107,18 @@ def check_branch_values(exe, root):
     sites = [ip+len(body)-4 for ip,body in zip(starts,bodies)]
     queries = [q for ip in sites for q in (f"branch {ip:x}", f"guards {ip+3:x} 1")]
     rows = run(exe,path,queries)
-    reverse = run(exe,path,queries[::-1],mode="--session-compact")
-    assert [text(row) for row in rows] == [text(row) for row in reverse[::-1]]
+    compact = run(exe,path,queries,mode="--session-compact")
+    for expected, mode in ((rows, "--session"), (compact, "--session-compact")):
+        reverse = run(exe,path,queries[::-1],mode=mode)
+        assert [text(row) for row in expected] == [text(row) for row in reverse[::-1]]
+    for i, (full, brief) in enumerate(zip(rows,compact)):
+        assert [r["rva"] for r in full["lines"]] == [r["rva"] for r in brief["lines"]]
+        # Only unknown, representable integer edges may switch to a
+        # predicate. Literal verdicts and their supporting writes stay intact.
+        if not i%2 or cases[i//2][1] is not None:
+            assert text(full) == text(brief), (full, brief)
+        else:
+            assert "fixed edge" not in text(brief) and "impossible edge" not in text(brief)
     for (_,want,detail),branch,guard in zip(cases,rows[::2],rows[1::2]):
         for row,yes,no in ((branch,"always taken","never taken"), (guard,"fixed edge","impossible edge")):
             assert (yes in text(row)) == (want is True) and (no in text(row)) == (want is False), row
