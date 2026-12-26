@@ -3257,6 +3257,12 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                             row.saved_input|=mid.saved_input;
                             row.text.pop_back(); // opening brace
                             row.text+=text;
+                            // This action has already been rendered into
+                            // the compound guard. Keep its own machine PC
+                            // separate from any calls tested by the guard.
+                            if (single && mid.kind==BodyRowKind::Statement &&
+                                mid.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL)
+                                body.project_call(row,mid.rva);
                             index[kept++]=next;
                             body.alternatives.push_back(std::move(row));
                         } else {
@@ -5713,6 +5719,9 @@ std::optional<std::size_t> direct_call_row(const Image &image,const FunctionCode
 std::string predicate_operand(const Image &image,const FunctionCode &code,FunctionBody &body,
                               const BodyRow &row,std::uint32_t site,FocusedCall &focus) {
     auto i=row.projected_calls;
+    // A final call without an input/test pair is the guarded action.
+    // It must not turn a single tested call into a multi-call predicate.
+    if (i && body.projected_e8_sites[i-1].input==UINT32_MAX) i=body.projected_e8_sites[i-1].previous;
     if (!i || !body.projected_e8_sites[i-1].previous) return {};
     const auto size=body.rows.size()+body.alternatives.size();
     while (i) {
@@ -6259,9 +6268,12 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
     if (format.call_site!=UINT32_MAX && limit && mode==NativeMode::Explain) {
         const auto site=std::lower_bound(ops.begin(),ops.end(),format.call_site,
             [](const auto &op,auto ip){return op.ip<ip;});
-        if (site!=ops.end() && site->ip==format.call_site && site->flow==Flow::Call &&
-            (site->length==5 || format.require_call) && site->target!=UINT32_MAX &&
-            (!format.direct_ref_target || site->target==*format.direct_ref_target)) {
+        // A RIP-relative import has no direct branch target in the listing.
+        // Use the same instruction and import checks as the ordinary body,
+        // including when an explicit skip continues the requested page.
+        if (site!=ops.end() && site->ip==format.call_site &&
+            (!format.direct_ref_target || site->target==*format.direct_ref_target) &&
+            listed_call(image,*site,format)) {
             if (!skip) {
                 site_index=static_cast<std::size_t>(site-ops.begin());
                 target_window=site_index/width;

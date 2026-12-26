@@ -418,6 +418,78 @@ def check_pe_call_pages(exe, tmp):
             assert "partial" in rows[1]["scope"], rows
 
 
+def check_selected_import_pages(exe, tmp):
+    path = Path(tmp) / "selected-import.dll"
+    indirect = bytes.fromhex("ff15 00000000")
+
+    def install(code, sites, *, wrong_slot=False, delayed=False):
+        data, _ = program([code])
+        section = 0x98 + 240 + 40
+        _, base, _, file = struct.unpack_from("<4I", data, section + 8)
+        data.extend(bytes(file + 512 - len(data)))
+        struct.pack_into("<4I", data, section + 8, 512, base, 512, file)
+        if delayed:
+            struct.pack_into("<II", data, 0x98 + 216, base + 32, 64)
+            struct.pack_into("<8I", data, file + 32, 1, base + 176, 0, base + 128, base + 112, 0, 0, 0)
+        else:
+            struct.pack_into("<II", data, 0x98 + 120, base + 32, 40)
+            struct.pack_into("<5I", data, file + 32, base + 112, 0, 0, base + 176, base + 128)
+        for offset in (112, 128):
+            struct.pack_into("<Q", data, file + offset, base + 144)
+        struct.pack_into("<12s", data, file + 146, b"ReportCost")
+        struct.pack_into("<12s", data, file + 176, b"prices.dll")
+        for pc in sites:
+            assert code[pc-0x1000:pc-0x1000+6] == indirect
+            slot = base + (136 if wrong_slot else 128)
+            struct.pack_into("<i", data, 512 + pc - 0x1000 + 2, slot - pc - 6)
+        path.write_bytes(data)
+
+    # A known IAT slot has no immediate branch target. Both sides of the
+    # 4096-instruction window boundary must still select the right call.
+    prefix = bytes.fromhex("4883ec28 b901000000") + indirect
+    prefix += bytes.fromhex("83c001 89442408") * 2055 + bytes.fromhex("b929000000")
+    code = prefix + indirect + bytes.fromhex("ffd0 4883c428 c3")
+    first, second = 0x1009, 0x1000 + len(prefix)
+    install(code, (first, second))
+    target = "call iat[prices.dll!ReportCost]"
+    query = f"explain call:rva:{second:x}"
+    for mode in ("--session", "--session-compact"):
+        home, later, after, early, again, last = call_pages(exe, path, tmp, mode,
+            "explain entry 12", query+" 1", "next", "explain call:1009 1", query+" 1", "explain entry 12")
+        assert home == last and later == again and later["next_skip"] > 4096
+        assert later["lines"] == [{"rva": second-5, "text": target+" [ecx=41]"}], later
+        assert early["lines"] == [{"rva": first-5, "text": target+" [ecx=1]"}], early
+        assert after["lines"][0]["rva"] == second+6
+        more, page, following, bad = call_pages(exe, path, tmp, mode,
+            f"{query} 1 {later['next_skip']}", query+" 3", "next", f"explain call:rva:{second+6:x} 1 2")
+        assert more == after and bad.get("error")
+        assert call_pages(exe, path, tmp, mode, f"explain entry 3 {page['next_skip']-3}", "next") == [page, following]
+    for option in ("wrong_slot", "delayed"):
+        install(code, (first, second), **{option: True})
+        bad = call_pages(exe, path, tmp, "--session-compact", query+" 1", query+" 1 2")
+        assert all(r.get("error") for r in bad), bad
+
+    # A scheduled arm rejoins an earlier block. Its final import is part
+    # of the guard row, distinct from calls that compute the predicate.
+    for count in (1, 2):
+        body = bytearray.fromhex("4883ec28 f60101 7408 894104 4883c428 c3")
+        for _ in range(count):
+            body += b"\xe8" + struct.pack("<i", 0x80 - len(body) - 5)
+            body += bytes.fromhex("85c0 74") + struct.pack("<b", 9 - len(body) - 4)
+        pc = 0x1000 + len(body)
+        body += indirect + b"\xeb" + struct.pack("<b", 9 - len(body) - 8)
+        body += bytes(0x80 - len(body)) + bytes.fromhex("31c0 c3")
+        install(body, [pc])
+        selected = f"explain call:rva:{pc:x} 1"
+        before, action, after, test, repeat, full = call_pages(exe, path, tmp, "--session-compact",
+            "explain entry", selected, "next", "explain call:1011 1", selected, "explain entry")
+        assert action == repeat and before == full and action["lines"][0]["rva"] == 0x1004
+        line = "if (!(mem8[rcx] & 1)" + " && call(+0x1080).eax" * count + ") " + target
+        assert action["lines"][0]["text"] == before["lines"][0]["text"].splitlines()[0] == line
+        assert after["lines"][0]["rva"] == 0x1009
+        assert test["lines"][0]["text"] == (line if count == 1 else "call(+0x1080).eax")
+
+
 def check_direct_call_selector(exe, tmp):
     # E8 in a MOV immediate, an unreachable E8, an indirect call, a RET,
     # and the direct call we want are all in the same unwind interval.
@@ -865,6 +937,7 @@ def main():
         check_distinct_direct_calls(exe, tmp)
         check_call_scope(exe, tmp)
         check_direct_call_selector(exe, tmp)
+        check_selected_import_pages(exe, tmp)
         check_revisited_callers(exe, tmp)
         check_cold_call_pages(exe, tmp)
         check_compound_call_selection(exe, tmp)
