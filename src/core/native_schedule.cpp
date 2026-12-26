@@ -1,6 +1,7 @@
 #include "native_function.hpp"
 #include "native_choices.hpp"
 #include "native_dominance.hpp"
+#include "native_integer_select.hpp"
 #include "native_state_dispatch.hpp"
 #include "native_use.hpp"
 #include <algorithm>
@@ -2520,6 +2521,9 @@ void select_layout(const Image &image,const FunctionCode &code,FunctionBody &bod
 
 void layout_branches(const Image &image,const FunctionCode &code,FunctionBody &body,bool go) {
     select_layout(image,code,body,go);
-    if (!go && !body.split_entry) compact_guards(image,code,body);
+    if (!go && !body.split_entry) {
+        compact_guards(image,code,body);
+        compact_integer_selects(image,code,body);
+    }
 }
 } // namespace dfa::native

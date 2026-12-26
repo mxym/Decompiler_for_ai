@@ -1,0 +1,245 @@
+#include "native_integer_select.hpp"
+#include "native_use.hpp"
+#include <algorithm>
+#include <array>
+#include <numeric>
+
+namespace dfa::native {
+namespace {
+using Kind=BodyRowKind;
+using Operand=ZydisDecodedOperand;
+using U=std::uint64_t;
+constexpr auto prefixes=ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
+                        ZYDIS_ATTRIB_HAS_SEGMENT | ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE |
+                        ZYDIS_ATTRIB_HAS_REPNE;
+
+bool gpr(const Operand &a) {
+    return a.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(a.reg.value)>=0 &&
+           enclosing64(a.reg.value)!=ZYDIS_REGISTER_RSP;
+}
+bool imm(const Operand &a) { return a.type==ZYDIS_OPERAND_TYPE_IMMEDIATE; }
+U mask(unsigned bits) { return ~U{}>>(64-bits); }
+std::string reg(const Operand &a) { return ZydisRegisterGetString(a.reg.value); }
+std::string literal(U v,unsigned bits) {
+    if (v==mask(bits)) return "-1";
+    return v<=255 ? std::to_string(v) : "0x"+hex_rva(v);
+}
+
+struct Line {
+    std::string text;
+    unsigned count;
+};
+
+// A conditional write has two values at each step. Keep those values at
+// the width actually written, including x86-64's zero extension on a
+// dword write. A narrower write that would leave old high bits is not a
+// replacement unless the subregister matches exactly.
+struct Results {
+    const Operand *output;
+    std::array<U,2> values;
+
+    bool update(const FunctionOp &op) {
+        if (op.live_flags_after || !op.ins.operand_count_visible || !gpr(op.ops[0])) return false;
+        const auto &a=op.ops[0];
+        if (a.reg.value!=output->reg.value && !(a.size>=32 && output->size>=32 &&
+            enclosing64(a.reg.value)==enclosing64(output->reg.value))) return false;
+        const auto m=op.ins.mnemonic;
+        const bool unary=m==ZYDIS_MNEMONIC_NOT || m==ZYDIS_MNEMONIC_NEG ||
+                         m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC;
+        if (!unary && (op.ins.operand_count_visible!=2 || !imm(op.ops[1]))) return false;
+        const auto b=unary ? 0 : op.ops[1].imm.value.u;
+        for (auto &v:values) {
+            switch (m) {
+            case ZYDIS_MNEMONIC_NOT: v=~v; break;
+            case ZYDIS_MNEMONIC_NEG: v=0-v; break;
+            case ZYDIS_MNEMONIC_INC: ++v; break;
+            case ZYDIS_MNEMONIC_DEC: --v; break;
+            case ZYDIS_MNEMONIC_AND: v&=b; break;
+            case ZYDIS_MNEMONIC_OR:  v|=b; break;
+            case ZYDIS_MNEMONIC_XOR: v^=b; break;
+            case ZYDIS_MNEMONIC_ADD: v+=b; break;
+            case ZYDIS_MNEMONIC_SUB: v-=b; break;
+            default: return false;
+            }
+            v&=mask(a.size);
+        }
+        output=&a;
+        return true;
+    }
+};
+
+bool plain(const FunctionOp &x) {
+    return !x.names && !x.non_branch_entry && !x.folded && !x.no_return && !x.remote_label &&
+           x.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && !(x.ins.attributes&prefixes);
+}
+
+
+struct Rows {
+    const Image &image;
+    const FunctionCode &code;
+    FunctionBody &body;
+    std::span<const std::size_t> ids;
+    std::size_t first,size;
+
+    const BodyRow &row(unsigned n) const { return body.compact_at(ids.empty() ? first+n : ids[first+n]); }
+    // Never cross a visible label or another entry. The layout may have
+    // rotated the loop or grouped rows: also check the physical addresses.
+    const FunctionOp *get(unsigned n) const {
+        if (first+n>=size) return nullptr;
+        const auto &r=row(n);
+        if (!r.op || (r.kind!=Kind::Assembly && r.kind!=Kind::Statement && r.kind!=Kind::ShortAssembly) ||
+            r.count!=1 || r.compact_count!=1 || r.saved_input || r.preview_input || r.late_preview ||
+            r.compact_exit() || r.projected_calls || r.region!=RegionForm::None ||
+            r.indented!=row(0).indented || code.transfers.contains(r.rva)) return nullptr;
+        const auto &x=*r.op;
+        if (!plain(x)) return nullptr;
+        if (n && (r.compact_label || x.incoming || x.loop_head ||
+                  r.rva!=row(n-1).rva+row(n-1).op->ins.length)) return nullptr;
+        return &x;
+    }
+
+    // NEG sets SF from the truncated result. For INT_MIN the result
+    // remains negative and both candidates have the same bit pattern.
+    // Express the mathematical magnitude in the unsigned result width.
+    std::optional<Line> magnitude(const FunctionOp &copy) const {
+        if (copy.ins.operand_count_visible!=2 || !gpr(copy.ops[0]) || !gpr(copy.ops[1])) return {};
+        const auto &tmp=copy.ops[0],&src=copy.ops[1];
+        if (tmp.size<32 || tmp.size!=src.size || tmp.reg.value==src.reg.value) return {};
+        const auto *neg=get(1);
+        if (!neg || neg->ins.mnemonic!=ZYDIS_MNEMONIC_NEG || !gpr(neg->ops[0]) ||
+            neg->ops[0].reg.value!=tmp.reg.value) return {};
+        const auto *choose=get(2);
+        if (!choose || choose->ins.meta.category!=ZYDIS_CATEGORY_CMOV || choose->live_flags_after ||
+            !gpr(choose->ops[0]) || !gpr(choose->ops[1])) return {};
+        const auto &out=choose->ops[0],&in=choose->ops[1];
+        if (choose->ins.mnemonic==ZYDIS_MNEMONIC_CMOVS) {
+            if (out.reg.value!=tmp.reg.value || in.reg.value!=src.reg.value) return {};
+        } else if (choose->ins.mnemonic==ZYDIS_MNEMONIC_CMOVNS) {
+            if (out.reg.value!=src.reg.value || in.reg.value!=tmp.reg.value ||
+                !dead_from(image,code,row(2).rva+choose->ins.length,enclosing64(tmp.reg.value))) return {};
+        } else return {};
+        const auto width=std::to_string(tmp.size);
+        return Line{reg(out)+"=u"+width+"(abs(i"+width+"("+reg(src)+")))",3};
+    }
+
+    std::optional<std::string> carry(const FunctionOp &op,bool inverse) const {
+        const auto &a=op.ops[0];
+        if (!gpr(a)) return {};
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_NEG)
+            return inverse ? "!"+reg(a) : reg(a)+" != 0";
+        const auto &b=op.ops[1];
+        if (!imm(b) && !gpr(b)) return {};
+        if (imm(b) && (b.imm.value.u&mask(a.size))==1)
+            return inverse ? reg(a)+" != 0" : "!"+reg(a);
+        const auto rhs=imm(b) ? std::optional<U>{b.imm.value.u&mask(a.size)} : std::nullopt;
+        return comparison_condition(ZYDIS_MNEMONIC_CMP,ZYDIS_MNEMONIC_JB,a.size,reg(a),
+            rhs ? (*rhs<=255 ? std::to_string(*rhs) : "0x"+hex_rva(*rhs)) : reg(b),rhs,inverse);
+    }
+
+    // Consume all instructions in a pre-grouped update, or none. A row
+    // can contain an AND and ADD before the display layout sees it.
+    unsigned extend(Results &pair,unsigned n,std::uint32_t pc) const {
+        for (;n<6 && first+n<size;++n) {
+            const auto &r=row(n);
+            if (r.rva!=pc || !r.op || r.compact_label || r.indented!=row(0).indented ||
+                r.region!=RegionForm::None || r.saved_input || r.preview_input || r.late_preview ||
+                r.compact_count!=1 || r.compact_exit() || r.projected_calls ||
+                !((r.kind==Kind::Update && (r.count==2 || r.count==3)) ||
+                  ((r.kind==Kind::Statement || r.kind==Kind::Assembly) && r.count==1))) break;
+            auto trial=pair;
+            for (unsigned j=0;j<r.count;++j) {
+                const auto it=code.ops.find(pc);
+                if (it==code.ops.end() || code.transfers.contains(pc)) return n;
+                const auto &op=it->second;
+                if (!plain(op) || op.incoming || op.loop_head || (j+1==r.count && r.op!=&op) ||
+                    !trial.update(op)) return n;
+                pc+=op.ins.length;
+            }
+            pair=trial;
+        }
+        return n;
+    }
+
+
+    std::optional<Line> borrow(const FunctionOp &op) const {
+        const auto *next=get(1);
+        if (!next || (next->ins.mnemonic!=ZYDIS_MNEMONIC_SBB && next->ins.mnemonic!=ZYDIS_MNEMONIC_ADC) ||
+            next->ins.operand_count_visible!=2 || !gpr(next->ops[0]) || next->live_flags_after) return {};
+        const auto &dst=next->ops[0],&src=next->ops[1];
+        const bool sub=next->ins.mnemonic==ZYDIS_MNEMONIC_SBB;
+        if (imm(src)) {
+            if (op.ins.mnemonic!=ZYDIS_MNEMONIC_CMP) return {};
+            const auto value=src.imm.value.u&mask(dst.size);
+            if (value && value!=mask(dst.size)) return {};
+            const auto cond=carry(op,value!=0);
+            if (!cond) return {};
+            return Line{reg(dst)+(sub!=(value!=0) ? "-=(" : "+=(")+*cond+")",2};
+        }
+        if (!sub || !gpr(src) || dst.reg.value!=src.reg.value) return {};
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_NEG) {
+            if (!gpr(op.ops[0])) return {};
+            // A byte/word result may not replace the full input of NEG.
+            const auto input=enclosing64(op.ops[0].reg.value);
+            const bool replaced=input==enclosing64(dst.reg.value) &&
+                                (dst.size>=32 || dst.reg.value==op.ops[0].reg.value);
+            if (!replaced && !dead_from(image,code,row(1).rva+next->ins.length,input)) return {};
+        }
+        // SBB x,x is -CF at the encoded width.
+        Results pair{&dst,{0,mask(dst.size)}};
+        const auto n=extend(pair,2,row(1).rva+next->ins.length);
+        const auto &[result,value]=pair;
+        const bool invert=!value[1] && value[0];
+        const auto cond=carry(op,invert);
+        if (!cond || value[0]==value[1]) return {};
+        const auto yes=value[!invert],no=value[invert];
+        const auto lhs=reg(*result)+"=";
+        if (!no && (yes==mask(result->size) || yes==1))
+            return Line{lhs+(yes==1 ? "(" : "-(")+*cond+")",n};
+        return Line{lhs+"("+*cond+" ? "+literal(yes,result->size)+" : "+literal(no,result->size)+")",n};
+    }
+    std::optional<Line> simplify() const {
+        const auto *op=get(0);
+        if (!op) return {};
+        if (op->ins.mnemonic==ZYDIS_MNEMONIC_MOV) return magnitude(*op);
+        if (op->ins.mnemonic==ZYDIS_MNEMONIC_NEG || op->ins.mnemonic==ZYDIS_MNEMONIC_CMP) return borrow(*op);
+        return {};
+    }
+};
+}
+
+void compact_integer_selects(const Image &image,const FunctionCode &code,FunctionBody &body) {
+    if (image.project || code.fragment || code.overlap || code.windowed || !code.partial.empty() ||
+        !code.operand_names.empty() || !body.inline_assembly) return;
+    auto &ids=body.compact_rows;
+    const auto size=ids.empty() ? body.rows.size() : ids.size();
+    std::size_t kept=0;
+    for (std::size_t i=0;i<size;++i) {
+        const auto id=ids.empty() ? i : ids[i];
+        const auto &first=body.compact_at(id);
+        if (first.op && (first.op->ins.mnemonic==ZYDIS_MNEMONIC_CMP ||
+                         first.op->ins.mnemonic==ZYDIS_MNEMONIC_NEG || first.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV)) {
+            if (auto line=Rows{image,code,body,ids,i,size}.simplify()) {
+                if (ids.empty()) {
+                    ids.resize(size);
+                    std::iota(ids.begin(),ids.end(),std::size_t{});
+                }
+                if (first.compact_label) line->text.insert(0,"L"+hex_rva(first.rva)+": ");
+                ids[kept++]=body.rows.size()+body.alternatives.size();
+                body.alternatives.push_back({.rva=first.rva,.kind=Kind::Text,.indented=first.indented,
+                                             .op=nullptr,.text=std::move(line->text)});
+                i+=line->count-1;
+                continue;
+            }
+        }
+        if (!ids.empty()) ids[kept]=id;
+        ++kept;
+    }
+    if (kept==size) return;
+    ids.resize(kept);
+    const auto raw=[](const BodyRow &r){return r.kind==Kind::Assembly || r.short_assembly();};
+    body.compact_assembly=std::any_of(ids.begin(),ids.end(),[&](auto id) {
+        const auto &row=body.compact_at(id);
+        return raw(row) || (row.has_action() && raw(body.compact_at(row.inline_action-1)));
+    });
+}
+}
