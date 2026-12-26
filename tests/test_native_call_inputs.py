@@ -814,6 +814,12 @@ def check_scalar_trials(exe, path):
                   regs + sixth + "4889442438 " + fifth):
         pair = views(unread, [fifth + regs, other], focus=True)
         assert "sub_1000(" not in pair[0], (other, pair)
+    for longer in (fifth + sixth, sixth + fifth):
+        rows = views(unread, [fifth + regs, split, regs + "4889442438 " + longer], focus=True)
+        assert all("sub_1000(" not in row for row in rows), rows
+    spills = regs.replace("41b902000000", "") + "4889442438 " + sixth + fifth
+    rows = views(unread, [fifth + regs, split, spills], focus=True)
+    assert all("sub_1000(" in row for row in rows[:2]), rows
 
     # Two callers writing RSP+32 cannot manufacture a fifth input.
     # A home read, a sixth slot, a local spill or an address escape
@@ -965,10 +971,11 @@ def check_scalar_trials(exe, path):
     # initialisation, an alias or an escaping result must stay unresolved.
     def selected(first="89442430", other="89442440", load="f30f1000", post="31c0"):
         body = "4883ec28 f30f2cc1 0301 " + first + " " + other
-        body += " 488d442430 488d4c2440 85c0 480f42c1 " + load + " " + post + " 4883c428 c3"
+        body += " 83f801 488d442430 488d4c2440 480f42c1 " + load + " " + post + " 4883c428 c3"
         return views(body, ["4889d9 f30f100f"])[0]
 
     assert "sub_1000(rcx,xmm1.f32)" in selected()
+    assert "sub_1000(rcx,xmm1.f32)" in selected("4889442430", "4889442440", "f20f1000")
     for changes in (dict(first=""), dict(other=""), dict(other="88442440"), dict(other="89442441"),
                     dict(first="48894c2430"), dict(other="48894c2440"), dict(post=""),
                     dict(first="4889442430", load="f20f1000"), dict(other="4889442440", load="f20f1000")):
@@ -979,7 +986,7 @@ def check_scalar_trials(exe, path):
     for read, init, valid in (("85d2", "89442438", True), ("", "89442438", False),
                               ("85d2", "88442438", False), ("85d2", "", False)):
         body = "4883ec28 8b01 " + read + " 0f28f2 " + init + " 4c8d4c2438 ff1500010000 "
-        body += "f30f11742438 89442440 488d442438 488d4c2440 85c0 480f42c1 f30f1000 31c0 4883c428 c3"
+        body += "f30f11742438 89442440 83f801 488d442438 488d4c2440 480f42c1 f30f1000 31c0 4883c428 c3"
         row, = views(body, ["4889d9 ba04000000 f30f1017"])
         assert ("sub_1000(rcx,4,xmm2.f32)" in row) == valid, row
 

@@ -252,7 +252,7 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
     const auto group_end=slots ? 40+8*static_cast<int>(slots) : stack_end;
     const unsigned expected_stack=(1u<<slots)-1;
     unsigned stack_gpr=0,stack_xmm=0,needs_integer=0,addressed=0,stored_gpr=0;
-    bool widths=true,full_required=true,older=false,interrupted=false;
+    bool widths=true,full_required=true,older=false,interrupted=false,split_integer=false;
     const auto label=std::upper_bound(code.labels.begin(),code.labels.end(),it->ip);
     const auto start=label==code.labels.begin() ? 0u : *std::prev(label);
     for (unsigned steps=0;steps<32 && it!=code.ops.begin() && it->ip>start;++steps) {
@@ -390,16 +390,21 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             dst.mem.index!=ZYDIS_REGISTER_NONE || ins.operand_count_visible!=2) break;
         const auto off=dst.mem.disp.value;
         if (off<32) break;
-        // A disjoint local copy can split an integer setup. Do not
-        // extend a possible extra slot through a run of local spills.
-        const bool local=!older && !(written&~expected_stack) &&
-            (!written || std::popcount(integer)<2);
+        // A disjoint copy can split an integer setup. An extra slot
+        // is a veto when the whole longer group is already present.
+        // Do not grow an isolated spill into such a group.
+        if (off>=group_end && pending && !trial.vectors && written && !older &&
+            std::popcount(integer)<2 && (!(written&~expected_stack) || !(written&(written+1))) &&
+            (ins.mnemonic==ZYDIS_MNEMONIC_MOV || xmm_store_copy(ins,ops))) {
+            split_integer=true;
+            continue;
+        }
         if (off>=stack_end) {
             // Spills beyond the entire tracked area do not occupy
             // a scalar register. Do not skip the first extra slot.
             if (!slots && trial.vectors && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
                 (dst.size==32 || dst.size==64) && !(off%8)) continue;
-            if (pending && (local || trial.vectors) && off>=group_end &&
+            if (pending && (!written || trial.vectors) && off>=group_end &&
                 (ins.mnemonic==ZYDIS_MNEMONIC_MOV || xmm_store_copy(ins,ops))) {
                 interrupted=true;
                 continue;
@@ -409,7 +414,7 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         if (off>=group_end) {
             if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops)) break;
             // An older setup will count only if all four registers match.
-            if (pending && written && (trial.vectors ? std::popcount(integer|vectors)<2 : local)) {
+            if (pending && trial.vectors && written && std::popcount(integer|vectors)<2) {
                 interrupted=true;
                 continue;
             }
@@ -470,6 +475,9 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         widths=false;
     }
     if (!written || (written&(written+1)) || std::popcount(integer|vectors)<2) return;
+    // Even a longer interrupted group must be supported by all four
+    // registers. Partial setups can contain unrelated adjacent spills.
+    if (split_integer && integer!=15) return;
     const auto highest=std::bit_floor(written);
     out.stack_seen|=highest;
     // Only a compatible, full-width group can corroborate an
