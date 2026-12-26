@@ -5,6 +5,7 @@
 #include "native_local.hpp"
 #include "native_stride.hpp"
 #include "native_use.hpp"
+#include "native_value_bits.hpp"
 #include "native_xref_decode.hpp"
 #include "native_xmm.hpp"
 #include <algorithm>
@@ -1488,6 +1489,7 @@ class CallDefinitions {
     std::optional<CallPeers> entry_peers;
     std::vector<std::pair<U32,unsigned>> leaf_masks,entry_uses;
     std::optional<std::vector<const FunctionOp *>> vector_saves;
+    bool scalar_preserved(Iter at,unsigned id,bool &saved);
 
     bool prologue_save(const FunctionOp &op) {
         if (op.ins.operand_count_visible!=2 || op.ops[0].size!=128 ||
@@ -1820,6 +1822,7 @@ class CallDefinitions {
 public:
     CallDefinitions(const Image &image,const FunctionCode &code,U32 entry,FunctionBody *body=nullptr)
         : image(image),code(code),entry(entry),body(body) {}
+    std::string scalar_source(Iter call,unsigned slot,unsigned bits,bool &saved);
     struct Spills {
         std::array<const FunctionOp *,4> saves{};
         unsigned count=0;
@@ -3955,6 +3958,148 @@ static std::vector<TransferPoint<State>> focused_points(const Image &image,const
     return points;
 }
 
+static std::string scalar_argument(std::uint64_t value,unsigned bits);
+
+// A complete leaf can prove an untouched register directly. Across
+// an import or a function with unwind info, mark reliance on Win64 callee-save.
+// A known write still needs a preceding full-width prologue spill.
+bool CallDefinitions::scalar_preserved(Iter at,unsigned id,bool &saved) {
+    const auto &[ip,op]=*at;
+    const auto &ins=op.ins;
+    if (id<6 || op.linked() || op.no_return || ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+        ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64 ||
+        ins.operand_count_visible!=1 || image.go_code(ip)) return false;
+    if (!op.direct) {
+        if (ordinary_import_target_name(image,ip,ins,op.ops[0]).empty()) return false;
+    } else {
+        const auto target=*op.direct;
+        if (image.go_code(target) || image.vectorcall_entry(target) ||
+            (image.has_entry() && target==image.pe.entry_rva)) return false;
+        const auto owner=image.runtime_piece(target);
+        if (owner && owner->entry!=target) return false;
+        const auto mask=leaf_mask(at);
+        if (mask&(1u<<(id+16))) return true;
+        if (ordinary_import_thunk_name(image,target).empty()) {
+            if (!owner || !owner->win64_unwind || owner->begin!=target ||
+                !image.readonly_section(target,owner->end-target,true)) return false;
+            auto raw=image.at(target,true);
+            if (raw.size()<owner->end-target) return false;
+            raw=raw.first(owner->end-target);
+            for (unsigned n=0;n<48 && !raw.empty();++n) {
+                ZydisDecodedInstruction step;
+                ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
+                if (!intel_decoder().read(raw,step,v) || step.mnemonic==ZYDIS_MNEMONIC_VZEROALL ||
+                    restores_vector_state(step.mnemonic)) return false;
+                raw=raw.subspan(step.length);
+                if (fixed_width::literal_barrier(step,image.pe.subsystem)) break;
+                if (xmm_store_copy(step,v) && v[0].size==128 && xmm_id(v[1].reg.value)==static_cast<int>(id)) {
+                    const auto frame=image.fixed_stack_allocation(owner->end-1);
+                    if (frame && frame->begin==target && !frame->probe_call && owner->end-raw.size()<=frame->body) {
+                        saved=true;
+                        return true;
+                    }
+                }
+                for (unsigned i=0;i<step.operand_count;++i)
+                    if (v[i].type==ZYDIS_OPERAND_TYPE_REGISTER && (v[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                        xmm_id(v[i].reg.value)==static_cast<int>(id)) return false;
+            }
+            if (mask) return false;
+        }
+    }
+    saved=true;
+    return true;
+}
+
+// Ask only about the low element the callee actually uses. At each
+// join all inputs must lead to the same entry register or the same
+// literal bits, even if they copied the value at distinct addresses.
+std::string CallDefinitions::scalar_source(Iter call,unsigned slot,unsigned bits,bool &saved) {
+    std::optional<std::uint64_t> value;
+    int origin=-1;
+    std::map<U32,unsigned> visited;
+    using Step=std::pair<Iter,Reg>;
+    std::vector<Step> pending{{call,static_cast<Reg>(ZYDIS_REGISTER_XMM0+slot)}};
+    unsigned budget=2048,probes=96;
+    while (!pending.empty()) {
+        auto [at,reg]=pending.back();
+        pending.pop_back();
+        for (;;) {
+            if (!budget) return {};
+            --budget;
+            const auto &[ip,op]=*at;
+            if (op.non_branch_entry || op.remote_label) return {};
+            const int id=xmm_id(reg);
+            if (id<0 || id>=16) return {};
+            if (op.incoming) {
+                auto &seen=visited[ip];
+                if (seen&(1u<<id)) break;
+                seen|=1u<<id;
+                unsigned count=0;
+                for (auto e=edges_into(ip);e!=edges.end() && e->to==ip;++e) {
+                    const auto from=code.ops.find(e->from);
+                    if (from==code.ops.end() || pending.size()>=budget ||
+                        from->second.ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN) return {};
+                    pending.emplace_back(from,reg);
+                    count+=e->count;
+                }
+                if (count!=op.incoming) return {};
+            }
+            if (ip==entry) {
+                if (id>=4 || value || (origin>=0 && origin!=id)) return {};
+                origin=id;
+                break;
+            }
+            if (!fallthrough(at)) {
+                if (!op.incoming) return {};
+                break;
+            }
+            const auto &[pc,prior]=*--at;
+            const auto &ins=prior.ins;
+            if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+                if (!probes || !scalar_preserved(at,id,saved)) return {};
+                --probes;
+                continue;
+            }
+            if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(ins.mnemonic) ||
+                ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN || (ins.meta.category!=ZYDIS_CATEGORY_COND_BR &&
+                fixed_width::literal_barrier(ins,image.pe.subsystem))) return {};
+            ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
+            const auto operands=data_operands(image,pc,prior,all);
+            if (!operands.data()) return {};
+            StoredLiteral source{reg,bits};
+            if (source.trace(image,pc,ins,operands)) {
+                if (source.reg!=reg && prior.names) return {};
+                reg=source.reg;
+                continue;
+            }
+            if (!source.value || prior.names || origin>=0 || (value && value!=source.value)) return {};
+            value=source.value;
+            break;
+        }
+    }
+    if (origin>=0) return "entry."+xmm_part({static_cast<unsigned>(origin),bits==32 ? 1u : 3u});
+    return value ? scalar_argument(*value,bits) : std::string{};
+}
+
+static void focused_scalars(const Image &image,const FunctionCode &code,const FunctionBody &body,
+                            unsigned lanes,unsigned doubles,FocusedCall &focus) {
+    if (!code.bound || code.windowed || code.overlap || code.fragment || code.resume_rva ||
+        !code.jumps.empty() || body.split_entry || code.ops.size()>8192 || !code.partial.empty() ||
+        !windows_user_subsystem(image.pe.subsystem)) return;
+    const auto entry=code.ops.begin()->first;
+    const auto range=image.function_range(entry);
+    if (!range || range->first!=entry || range->second!=*code.bound ||
+        image.go_code(entry) || image.vectorcall_entry(entry)) return;
+    CallDefinitions paths(image,code,entry);
+    const auto call=code.ops.find(focus.site);
+    for (unsigned i=0;i<4;++i) if (lanes&(1u<<i)) {
+        const auto bits=(doubles&(1u<<i)) ? 64u : 32u;
+        bool saved=false;
+        focus.scalars[i]=paths.scalar_source(call,i,bits,saved);
+        if (saved) focus.saved_scalars|=1u<<i;
+    }
+}
+
 // A register can receive an address well before the adjacent setup or
 // via several predecessors. Visit a bounded, closed caller once, keeping
 // only addresses common to every incoming path at each call.
@@ -4358,6 +4503,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
             add(pc,xmm_part({i,source.bits==32 ? 1u : 3u}),std::move(text));
     }
     if (pending_vectors) {
+        if (pending_vectors&lanes) focused_scalars(image,code,body,pending_vectors&lanes,doubles,focus);
         const auto used=lanes ? lanes&pending_vectors :
             read_entry_prefix<true>(image,*at->second.direct,pending_vectors);
         for (unsigned i=0;i<writes.xmm.size();++i) if (used&(1u<<i)) {
@@ -4982,6 +5128,11 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                     joined+=scalar_argument(v.value,bits);
                     continue;
                 }
+            }
+            if (selected && !observed->incomplete && i<4 && !focus->scalars[i].empty()) {
+                joined+=focus->scalars[i];
+                if (focus->saved_scalars&(1u<<i)) focus->saved=true;
+                continue;
             }
             joined+=xmm_part({i,bits==32 ? 1u : 3u});
             continue;

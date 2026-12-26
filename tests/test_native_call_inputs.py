@@ -4027,17 +4027,17 @@ def check_thread_loads(exe, path):
         assert ("sub_1000(" in out) == (i < 2), (op, out)
 
 
-def set_call_literal(data, kind, number, writable=False, reloc=False):
-    # A literal past the two runtime function records.
+def set_call_literal(data, kind, number, writable=False, reloc=False, offset=0x20):
+    # A literal past the runtime function records.
     sh = 0x98 + 240 + 40
     data.extend(bytes(0x440 - len(data)))
-    for offset in (8, 16):
-        struct.pack_into("<I", data, sh + offset, 0x40)
+    for field in (8, 16):
+        struct.pack_into("<I", data, sh + field, 0x40)
     struct.pack_into("<I", data, sh + 36, 0xc0000040 if writable else 0x40000040)
-    struct.pack_into("<" + kind, data, 0x420, number)
+    struct.pack_into("<" + kind, data, 0x400 + offset, number)
     if reloc:
         struct.pack_into("<II", data, 0x98 + 112 + 5 * 8, 0x2030, 12)
-        struct.pack_into("<IIHH", data, 0x430, 0x2000, 12, 0xa020, 0)
+        struct.pack_into("<IIHH", data, 0x430, 0x2000, 12, 0xa000 + offset, 0)
 
 
 def check_stack_load_literals(exe, path):
@@ -4815,6 +4815,61 @@ def check_focused_scalar_sources(exe, path):
     pe_call(exe, path, [bytes.fromhex("8b01 c3")], load + "4889d9", ("_Z5blendPjf",), (0x1060, 0x1000))
     row = text(run(exe, path, ["explain call:rva:100c 1"])[0])
     assert "blend(rbx,xmm1.f32)" in row and "[prior " not in row, row
+
+    # Low XMM lanes retain the original copy's address. A later
+    # assignment on just one predecessor invalidates the projection.
+    assert selected("0f28f2 85db 7403 0f28f2 0f28ce") == (
+        "sub_1000(rbx,entry.xmm2.f32) [prior xmm1=xmm6@+0x101e]")
+    for write in ("0f28f3", "0f57f6", "c5fc77"):
+        assert selected(f"0f28f2 85db 7403 {write} 0f28ce") == (
+            "sub_1000(rbx,xmm1.f32) [prior xmm1=xmm6@+0x101e]")
+
+    def carried(width=32, value=None, helper="89c8 c3", before="", copy="0f28ce",
+                writable=False, reloc=False, unwind=False):
+        prefix = "f3" if width == 32 else "f2"
+        callee = bytes.fromhex(prefix + "0f2cc1 0301 c3")
+        src = "0f28f2" if value is None else prefix + "0f1035 fc0f0000"
+        head = bytes.fromhex("4883ec38 " + src + " " + before)
+        head += direct(0xe8, 0x1020 + len(head), 0x1010) if helper else bytes.fromhex("ffd3")
+        head += bytes.fromhex(copy + " 4889d9")
+        pc = 0x1020 + len(head)
+        caller = head + direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")
+        data, starts = program([callee, bytes.fromhex(helper or "c3"), caller])
+        assert starts == [0x1000, 0x1010, 0x1020]
+        struct.pack_into("<I", data, 0x98 + 16, starts[-1])
+        set_call_literal(data, "f" if width == 32 else "d", 0 if value is None else value,
+                         writable, reloc, offset=0x28)
+        if unwind:
+            struct.pack_into("<I", data, 0x414, 0x2024)
+            data[0x424:0x428] = bytes.fromhex("01000000")
+        path.write_bytes(data)
+        focus = f"explain call:rva:{pc:x} 1"
+        first, whole, again = run(exe, path, [focus, "explain entry 64", focus], mode="--session-compact")
+        assert first["lines"] == again["lines"] and "[prior " not in text(whole) and "entry.xmm" not in text(whole)
+        return text(first), first["scope"]
+
+    for width in (32, 64):
+        assert carried(width)[0] == f"sub_1000(rbx,entry.xmm2.f{width}) [prior xmm1=xmm6@+0x102c]"
+        prior = " [prior xmm1=xmm6@+0x1031]"
+        for value in (1.25, -0.0):
+            assert carried(width, value)[0] == f"sub_1000(rbx,f{width}({value}))" + prior
+        clear = "85db 7403 0f57f6"
+        assert f"sub_1000(rbx,f{width}(0))" in carried(width, 0.0, before=clear)[0]
+        assert f"sub_1000(rbx,xmm1.f{width})" in carried(width, -0.0, before=clear)[0]
+        other = ("f2" if width == 32 else "f3") + "0f1035 f40f0000"
+        assert f"sub_1000(rbx,xmm1.f{width})" in carried(width, 1.25, before=other)[0]
+        for value, options in ((1.25, dict(writable=True)), (1.25, dict(reloc=True)),
+                               (float("inf"), {}), (float("nan"), {})):
+            assert carried(width, value, **options)[0] == f"sub_1000(rbx,xmm1.f{width})" + prior
+    assert carried(copy="c5f210ce")[0] == (
+        "sub_1000(rbx,entry.xmm2.f32) [prior xmm1.lo32=xmm6.lo32@+0x102c]")
+    assert "entry.xmm2.f32" in carried(before="c5f877")[0]
+    for options in (dict(before="c5fc57f6"), dict(before="0f28e2", copy="0f28cc"), dict(helper="")):
+        assert "sub_1000(rbx,xmm1.f32)" in carried(**options)[0]
+    for helper in ("0f57f6 c3", "85db 7403 0f57f6 c3", "0f57f6 ffd3 c3", "c5fc77 ffd3 c3"):
+        assert "sub_1000(rbx,xmm1.f32)" in carried(helper=helper, unwind=True)[0]
+    row, scope = carried(helper="ffd3 c3", unwind=True)
+    assert "entry.xmm2.f32" in row and "assumes Win64 callee-save" in scope
 
 
 def check_nested_scalar(exe, path):
