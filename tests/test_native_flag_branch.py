@@ -162,34 +162,126 @@ def iterators(exe, path):
         assert needle in listing(reply), (code, listing(reply))
 
 
+def encode_graph(graph, compare, step):
+    body = bytearray()
+    assert len(compare) == 3 and len(step) == 4
+    for i, edge in enumerate(graph):
+        body += b"\xc7\x01" + struct.pack("<I", 101+i)
+        if edge == "ret":
+            body.append(0xc3)
+            continue
+        equal, dest = edge
+        body += compare + struct.pack("<I", 301+i)
+        body += step
+        body += bytes([15, 132 if equal else 133]) + struct.pack("<i", 23*(dest-i-1))
+    return body
+
+
 def graph_paths(exe, path):
     # All blocks except RET write a unique value, compare the old
     # iterator, then increment it before either successor is selected.
     # Check both outcomes of every comparison in the recovered graph.
-    cases = []
+    graphs = []
     for seed in range(128):
         rng = random.Random(seed)
         n = rng.randrange(6, 19)
         graph = [(bool(rng.getrandbits(1)), rng.choice([j for j in range(n) if j != i]))
                  for i in range(n-1)]+["ret"]
-        body = bytearray()
-        for i, edge in enumerate(graph):
-            body += b"\xc7\x01" + struct.pack("<I", 101+i)
-            if edge == "ret":
-                body.append(0xc3)
-                continue
-            equal, dest = edge
-            body += b"\x41\x81\xf8" + struct.pack("<I", 301+i)
-            body += bytes.fromhex("45 8d 40 01")
-            body += bytes([15, 132 if equal else 133]) + struct.pack("<i", 23*(dest-i-1))
-        cases.append((graph, body))
-    data, entries = program([body for graph, body in cases])
+        graphs.append(graph)
+    compare = bytes.fromhex("41 81 f8")
+    data, entries = program([encode_graph(g, compare, bytes.fromhex("45 8d 40 01")) for g in graphs])
     path.write_bytes(data)
     replies = query(exe, path, [f"explain rva:{ip:x} 4096" for ip in entries])
-    for (graph, _), row in zip(cases, replies, strict=True):
+    for graph, row in zip(graphs, replies, strict=True):
         text = listing(row)
         assert text.count("r8d++") == len(graph)-1, text
         assert reconstruct(text.replace("r8d++", "r8d")) == expected(graph, set()), text
+
+    # Replace each LEA with a load of the next value. Every edge must
+    # still refer to the decision on the old value, through both raw
+    # flag branches and decisions saved for the loop latch.
+    data, entries = program([encode_graph(g, compare, bytes.fromhex("44 8b 41 04")) for g in graphs])
+    path.write_bytes(data)
+    replies = query(exe, path, [f"explain rva:{ip:x} 4096" for ip in entries])
+    saved = 0
+    for graph, row in zip(graphs, replies, strict=True):
+        text = listing(row)
+        assert text.count("r8d=[rcx+4]") == len(graph)-1, text
+        saved += text.count("cond=")
+        assert reconstruct(before_load(text)) == expected(graph, set()), text
+    assert saved
+
+    # A store overwrites the location tested by the comparison. The
+    # first latch uses the snapshot. SETZ after the final loop must
+    # keep its original CMP, as must a branch past the first snapshot.
+    graph = [(False, 5), (True, 0), (False, 5), (False, 4), (False, 3), "ret"]
+    sample = encode_graph(graph, bytes.fromhex("81 79 04"), bytes.fromhex("44 89 41 04"))
+    observer = sample[:-1] + bytes.fromhex("0f 94 c0 c3")
+    bodies = [observer]
+    for offset in (13, 17):
+        bypass = sample.copy()
+        struct.pack_into("<i", bypass, 19, offset)
+        bodies.append(bypass)
+    data, entries = program(bodies)
+    path.write_bytes(data)
+    live, *bypassed = map(listing, query(exe, path, [f"explain rva:{ip:x} 64" for ip in entries]))
+    assert "cond=mem32[rcx+4] != 302\n [rcx+4]=r8d\n} while (!cond)" in live, live
+    assert "cmp dword ptr [rcx+4], 305" in live and "setz al" in live, live
+    for text in bypassed:
+        assert "cmp dword ptr [rcx+4], 302" in text and "!= 302" not in text, text
+
+
+def before_load(text):
+    lines = text.splitlines()
+    result = []
+    pos = 0
+    while pos < len(lines):
+        line = lines[pos].strip()
+        test = re.fullmatch(r"(cmp r8d, |cond=r8d != )(\d+)", line)
+        if not test:
+            result.append(line)
+            pos += 1
+            continue
+        assert lines[pos+1].strip() == "r8d=[rcx+4]", lines[pos:pos+3]
+        value = test[2]
+        edge = lines[pos+2].strip()
+        if test[1].startswith("cond"):
+            assert edge in ("} while (cond)", "} while (!cond)"), edge
+            edge = edge.replace("!cond", f"r8d == {value}").replace("cond", f"r8d != {value}")
+        elif direct := re.fullmatch(r"j(n?)z (L[0-9a-f]+)", edge):
+            op = "!=" if direct[1] else "=="
+            edge = f"if (r8d {op} {value}) goto {direct[2]}"
+        else:
+            assert "ZF" in edge, edge
+            edge = edge.replace("!ZF", f"r8d != {value}").replace("ZF", f"r8d == {value}")
+        result.append(edge)
+        pos += 3
+    return "\n".join(result)
+
+
+def scans(exe, path):
+    cases = [
+        ("48 3b 41 08 48 8d 49 08 72 f6", "while (u64(rax) < u64([rcx+=8])) {}"),
+        ("48 3b 41 f8 48 8d 49 f8 73 f6", "while (u64(rax) >= u64([rcx-=8])) {}"),
+        ("80 39 00 48 8d 49 01 75 f7", "while (mem8[rcx++] != 0) {}"),
+        ("3b 44 8a 04 48 8d 49 01 74 f6", "while (eax == [rdx+(++rcx)*4]) {}"),
+        ("3b 04 8a 48 8d 49 ff 74 02", "if (eax != [rdx+(rcx--)*4])"),
+        ("48 3b 44 ca 10 48 8d 49 02 72 02", "if (u64(rax) >= u64([rdx+(rcx+=2)*8]))"),
+        ("48 3b 41 08 48 8d 49 04 72 f6", "rcx=rcx+4"),  # different stride
+        ("48 39 49 08 48 8d 49 08 72 f6", "rcx=rcx+8"),  # address and value
+        ("3b 44 89 04 48 8d 49 01 74 02", "rcx=rcx+1"),  # repeated address input
+        ("3b 44 8a 01 48 8d 49 01 74 02", "rcx=rcx+1"),  # unscaled displacement
+        ("85 d2 75 00 48 3b 41 08 48 8d 49 08 72 f6", "do {"),  # additional entry
+    ]
+    data, entries = program([guarded(code) for code, _ in cases])
+    path.write_bytes(data)
+    replies = query(exe, path, [f"explain rva:{ip:x} 64" for ip in entries])
+    for (code, expected), reply in zip(cases, replies, strict=True):
+        assert expected in listing(reply), (code, listing(reply))
+    first, raw = query(exe, path, ["explain entry 1 1", "function-asm entry 64"])
+    assert first["lines"][0]["rva"] == entries[0]+5 and "while" in first["lines"][0]["text"]
+    assert [(line["rva"], line["text"].split()[0]) for line in raw["lines"][2:5]] == [
+        (entries[0]+5, "cmp"), (entries[0]+9, "lea"), (entries[0]+13, "jb")], raw
 
 
 if __name__ == "__main__":
@@ -200,3 +292,4 @@ if __name__ == "__main__":
         paths(exe, path)
         iterators(exe, path)
         graph_paths(exe, path)
+        scans(exe, path)

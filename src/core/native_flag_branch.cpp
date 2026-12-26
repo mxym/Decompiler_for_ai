@@ -92,10 +92,14 @@ std::string advancing(const FunctionOp &cmp,const FunctionOp &lea,ZydisMnemonic 
     const auto &dst=lea.ops[0],&addr=lea.ops[1];
     if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size<32 || gpr_number(dst.reg.value)<0 ||
         addr.type!=ZYDIS_OPERAND_TYPE_MEMORY || addr.mem.index!=ZYDIS_REGISTER_NONE ||
-        (addr.mem.disp.value!=1 && addr.mem.disp.value!=-1)) return {};
+        !addr.mem.disp.value) return {};
     const auto parent=enclosing64(dst.reg.value);
     if (parent==ZYDIS_REGISTER_RSP || addr.mem.base!=parent) return {};
-    const auto update=std::string(ZydisRegisterGetString(dst.reg.value))+(addr.mem.disp.value>0 ? "++" : "--");
+    const std::string name=ZydisRegisterGetString(dst.reg.value);
+    const auto delta=addr.mem.disp.value;
+    const bool unit=delta==1 || delta==-1;
+    const auto step=delta>0 ? "++" : "--";
+    auto update=name+step;
     const auto &a=cmp.ops[0],&b=cmp.ops[1];
     std::optional<std::uint64_t> value;
     if (b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) value=b.imm.value.u&(~std::uint64_t{}>>(64-a.size));
@@ -105,16 +109,33 @@ std::string advancing(const FunctionOp &cmp,const FunctionOp &lea,ZydisMnemonic 
         if (text.empty()) return {};
         if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
             if (enclosing64(v.reg.value)!=parent) return text;
-            if (v.reg.value!=dst.reg.value) return {};
+            if (v.reg.value!=dst.reg.value || !unit) return {};
             ++uses;
             return update;
         }
-        // The pointer walk reads [old] once. Do not shift a load of
-        // a different address past an update of the other operand.
-        if (dst.size!=64 || v.mem.base!=parent || v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.disp.value)
-            return {};
+        // A walk may test [old] or [old + stride] before advancing. For
+        // an indexed load the displacement must include the scale. Never
+        // move an unrelated load across a register update.
+        if (dst.size!=64) return {};
+        const auto &mem=v.mem;
+        const bool indexed=mem.index==parent && mem.base!=parent;
+        if (!indexed && (mem.base!=parent || mem.index!=ZYDIS_REGISTER_NONE)) return {};
+        const auto scale=indexed ? mem.scale : 1;
+        if (mem.disp.value==delta*scale) {
+            if (unit) update=step+name;
+            else {
+                const auto magnitude=delta<0 ? 0-static_cast<std::uint64_t>(delta) : static_cast<std::uint64_t>(delta);
+                update=name+(delta>0 ? "+=" : "-=")+(magnitude<1000 ? std::to_string(magnitude) : "0x"+hex_rva(magnitude));
+            }
+        } else if (mem.disp.value || !unit) return {};
         ++uses;
-        return "mem"+std::to_string(v.size)+"["+update+"]";
+        auto address=update;
+        if (indexed) {
+            address=std::string(ZydisRegisterGetString(mem.base))+"+("+address+")";
+            if (scale>1) address+="*"+std::to_string(scale);
+        }
+        const bool implied=a.type==ZYDIS_OPERAND_TYPE_REGISTER || b.type==ZYDIS_OPERAND_TYPE_REGISTER;
+        return (implied ? "" : "mem"+std::to_string(v.size))+"["+address+"]";
     };
     auto left=term(a);
     const bool self=m==ZYDIS_MNEMONIC_TEST && a.type==ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -138,7 +159,8 @@ bool ordinary(const FunctionCode &code,const BodyRow &row) {
 }
 
 std::optional<BodyRow> compact_flag_branch(const Image &image,const FunctionCode &code,FunctionBody &body,
-                                           const BodyRow &first,const BodyRow &test,const BodyRow *step) {
+                                           const BodyRow &first,const BodyRow &test,const BodyRow *step,
+                                           bool single_loop) {
     if ((first.kind!=Kind::Assembly && first.kind!=Kind::ShortAssembly) ||
         (test.kind!=Kind::Condition && test.kind!=Kind::ShortAssembly) ||
         !ordinary(code,first) || !ordinary(code,test) || test.compact_label || first.compact_exit() ||
@@ -160,7 +182,7 @@ std::optional<BodyRow> compact_flag_branch(const Image &image,const FunctionCode
     const bool latch=(jump.loop_latch && region==RegionForm::None) ||
                      region==RegionForm::Latch || region==RegionForm::LatchUnless;
     if (first.indented!=test.indented+unsigned(latch) ||
-        (latch && (first.compact_label || writer.incoming || writer.loop_head))) return {};
+        (latch && !single_loop && (first.compact_label || writer.incoming || writer.loop_head))) return {};
     const bool inverse=(jump.guard && region==RegionForm::None) || region==RegionForm::If ||
                        region==RegionForm::BreakUnless || region==RegionForm::LatchUnless;
     const auto j=jump.ins.mnemonic;
@@ -170,6 +192,11 @@ std::optional<BodyRow> compact_flag_branch(const Image &image,const FunctionCode
     if (!step && !predicate.empty() && test.short_assembly()) return {};
     if (!step && predicate.empty()) predicate=bit_mask(writer,j,inverse);
     if (predicate.empty()) return {};
+    if (single_loop) {
+        if (!latch || inverse) return {};
+        return BodyRow{.rva=first.rva,.kind=Kind::Text,.indented=test.indented,.op=nullptr,
+                       .text="while ("+predicate+") {}"};
+    }
     // A focused CALL can add inputs or its result receiver later. Keep
     // its original row, even when layout projected it onto a guard.
     if (test.has_action()) {
