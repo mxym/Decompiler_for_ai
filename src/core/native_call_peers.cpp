@@ -390,12 +390,16 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             dst.mem.index!=ZYDIS_REGISTER_NONE || ins.operand_count_visible!=2) break;
         const auto off=dst.mem.disp.value;
         if (off<32) break;
+        // A disjoint local copy can split an integer setup. Do not
+        // extend a possible extra slot through a run of local spills.
+        const bool local=!older && !(written&~expected_stack) &&
+            (!written || std::popcount(integer)<2);
         if (off>=stack_end) {
             // Spills beyond the entire tracked area do not occupy
             // a scalar register. Do not skip the first extra slot.
             if (!slots && trial.vectors && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
                 (dst.size==32 || dst.size==64) && !(off%8)) continue;
-            if (pending && (!written || trial.vectors) && off>=group_end &&
+            if (pending && (local || trial.vectors) && off>=group_end &&
                 (ins.mnemonic==ZYDIS_MNEMONIC_MOV || xmm_store_copy(ins,ops))) {
                 interrupted=true;
                 continue;
@@ -404,9 +408,8 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         }
         if (off>=group_end) {
             if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops)) break;
-            // A mixed group may be interleaved with a local copy. An
-            // older setup will count only if all four registers match.
-            if (pending && trial.vectors && written && std::popcount(integer|vectors)<2) {
+            // An older setup will count only if all four registers match.
+            if (pending && written && (trial.vectors ? std::popcount(integer|vectors)<2 : local)) {
                 interrupted=true;
                 continue;
             }

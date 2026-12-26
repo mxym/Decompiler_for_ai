@@ -803,6 +803,18 @@ def check_scalar_trials(exe, path):
         rows = views(body, [complete, complete, skipped], focus=True)
         assert "sub_1000(" in rows[0] and "sub_1000(" not in rows[-1], rows
 
+    # A local spill beyond the first extra slot may separate the
+    # four fresh register writes from the fifth argument. Never use
+    # an incomplete bank or an adjacent local as corroboration.
+    split = regs + " 4889442438 " + fifth
+    pair = views(unread, [fifth + regs, split], focus=True)
+    assert all("sub_1000(" in row for row in pair), pair
+    for other in (split.replace("4889d9", ""), split.replace("4889442438", "488903"),
+                  split.replace("4889442438", "4889442428"), split.replace(fifth, "6689442420"),
+                  regs + sixth + "4889442438 " + fifth):
+        pair = views(unread, [fifth + regs, other], focus=True)
+        assert "sub_1000(" not in pair[0], (other, pair)
+
     # Two callers writing RSP+32 cannot manufacture a fifth input.
     # A home read, a sixth slot, a local spill or an address escape
     # supplies no independent read at that ordinal.
