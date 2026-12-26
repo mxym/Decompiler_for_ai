@@ -345,6 +345,9 @@ struct CallWrites {
     // The caller checked the non-returning or padded exit. A
     // straight-line search still stops at every additional entry.
     bool verified_local=false;
+    // Only direct physical GPR literals on the local path. Never used
+    // to derive caller state, a stack location or a parameter list.
+    bool path_literals=false;
     bool uses_base=false;
     unsigned base=0;
     unsigned vectors=0,slots=0;

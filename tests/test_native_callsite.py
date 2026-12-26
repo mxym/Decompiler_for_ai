@@ -2622,6 +2622,29 @@ def check_submitted_inputs(exe, root):
         row, _ = select(setup + copies, dest=dest)
         assert "prior r8d=" not in row, row
 
+    # An unrelated indirect exit can leave the caller open. Preserve a
+    # local definition separately only if the destination reads the low
+    # byte, possibly on one branch, before it is overwritten.
+    open_exit = "85c0 7502 ffe0 "
+    use_gpr = "4489c0 c3"
+    for leaf in (use_gpr, "85c9 7401 c3 " + use_gpr):
+        for setup, op in ((seed, "mov r8d,12"), ("4531c0 ", "xor r8d,r8d"),
+                          ("4529c0 ", "sub r8d,r8d")):
+            one, body = select(open_exit + setup + copies, leaf)
+            assert one == f"call +0x1000 [path {op}@+0x101a]", one
+            assert "jmp rax" in body and "[path " not in body, body
+            answer, = run(exe, path, ["explain entry 64"], mode="--session-compact")
+            assert "partial: unresolved indirect jump" in answer["scope"], answer
+
+    for leaf in ("c3", "4531c0 " + use_gpr, "41b0 00 " + use_gpr,
+                 "ffd2 " + use_gpr, "85c9 7401 " + use_gpr):
+        one, _ = select(open_exit + seed + copies, leaf)
+        assert "[prior" not in one and "[path " not in one, one
+    for setup in ("85c9 7406 " + seed, seed + "41b0 00", seed + "ffd3",
+                  seed + "4c8903", seed + "450f44c1"):
+        one, _ = select(open_exit + setup + copies, use_gpr)
+        assert "[prior" not in one and "[path " not in one, one
+
     # Only the caller write and the low-part read are known here.
     # A subsequent indirect call keeps the rest of the layout open.
     load = "f3 0f 10 4f 04 "

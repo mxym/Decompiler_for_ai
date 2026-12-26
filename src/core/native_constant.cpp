@@ -531,9 +531,12 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
     CallWrites *writes) {
     FunctionCode::KnownCall::Literals result;
     const auto landing=writes ? writes->landing : 0u;
-    if (code.overlap || (code.fragment && !landing) || code.resume_rva ||
-        (((code.windowed && !code.window_incoming) || !code.partial.empty()) &&
-         (!writes || !writes->verified_local))) return result;
+    if (code.overlap || (code.fragment && !landing) || code.resume_rva) return result;
+    if ((code.windowed && !code.window_incoming) || !code.partial.empty()) {
+        if (!writes) return result;
+        if (!writes->verified_local && (!writes->path_literals || writes->slots ||
+            writes->addresses || writes->vectors || code.windowed)) return result;
+    }
     const auto begin=code.ops.begin();
     if (at==code.ops.end()) return result;
     const auto call=at;

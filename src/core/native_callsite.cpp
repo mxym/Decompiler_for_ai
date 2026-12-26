@@ -3997,10 +3997,12 @@ const FunctionBody::CallOrigins *focused_origins(const Image &image,const Functi
 }
 
 // A copy or spill is already a read of this physical location. Stop
-// each path on a low-lane overwrite, transfer out or unsupported effect.
+// each path on a low-byte/lane overwrite, transfer or unsupported effect.
 // Only one such read is needed to make a caller-side write useful. It
 // neither establishes an arity nor requires every path to read the slot.
-static unsigned read_vector_prefix(const Image &image,U32 target,unsigned wanted) {
+template<bool Vector>
+static unsigned read_entry_prefix(const Image &image,U32 target,unsigned wanted) {
+    constexpr auto id=[](unsigned i){return Vector ? 16+i : EntryReads::win[i];};
     const auto range=image.function_range(target);
     if (!range || range->first!=target || range->second<=target) return 0;
     auto bytes=image.at(target,true);
@@ -4047,17 +4049,64 @@ static unsigned read_vector_prefix(const Image &image,U32 target,unsigned wanted
                 if (ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) break;
             } else {
                 EntryReads::Live live{};
-                for (unsigned i=0;i<4;++i) live[16+i]=(mask>>i)&1u;
+                for (unsigned i=0;i<4;++i) live[id(i)]=(mask>>i)&1u;
                 if (!inputs.inspect(image,{target+off,UINT32_MAX,ins.length},live,ins,v)) break;
                 for (unsigned i=0;i<4;++i) if (mask&(1u<<i)) {
-                    if (inputs.observed[16+i]!=UINT32_MAX) used|=1u<<i;
-                    if (!live[16+i]) mask&=~(1u<<i);
+                    if (inputs.observed[id(i)]!=UINT32_MAX) used|=1u<<i;
+                    if (!live[id(i)]) mask&=~(1u<<i);
                 }
             }
             off=next;
         }
     }
     return used;
+}
+
+// With an open exit, an indirect edge might enter after a definition.
+// Keep the instruction and its location only for the local fall-through
+// path. Never substitute it in a signature or infer a missing argument.
+// Require a real input read so that unrelated immediates stay out of a
+// one-line answer, even when the target has no closed prototype.
+static std::string local_register_writes(const Image &image,const FunctionCode &code,
+        decltype(FunctionCode::ops)::const_iterator at,U32 row_start) {
+    if (code.partial.empty() || code.overlap || code.fragment || code.resume_rva ||
+        code.windowed || code.apx || code.switch_limited) return {};
+    if (!code.partial.starts_with("unresolved indirect jump") &&
+        !code.partial.starts_with("interrupt transfer") &&
+        !code.partial.starts_with("table bounds proven on known paths only") &&
+        !code.partial.starts_with("extent ends at fall-through")) return {};
+    unsigned wanted=15;
+    if (const auto known=code.known_calls.find(at->first);known!=code.known_calls.end()) {
+        const auto &site=known->second;
+        if (site.observed && !site.incomplete) wanted&=site.inputs;
+        wanted&=~(site.vectors|site.prepared);
+        if (site.literals) wanted&=~site.literals->mask;
+    }
+    if (!wanted) return {};
+    CallWrites writes;
+    writes.path_literals=true;
+    const auto literals=nearby_call_literals(image,code,at,slots(image),wanted,&writes);
+    if (!literals.mask) return {};
+    const auto used=read_entry_prefix<false>(image,*at->second.direct,literals.mask);
+    std::string out;
+    for (unsigned i=0;i<writes.gpr.size();++i) {
+        const auto ip=writes.gpr[i];
+        if (!(used&(1u<<i)) || !ip || ip>=row_start) continue;
+        const auto &op=code.ops.find(ip)->second;
+        if (op.names || !direct_gpr_literal(op.ins,op.ops)) continue;
+        // Quote the instruction. An open path must never be consumed as
+        // a known value by readers which recognize [prior REG=VALUE].
+        out+=out.empty() ? " [path " : ", ";
+        const auto reg=ZydisRegisterGetString(op.ops[0].reg.value);
+        out+=ZydisMnemonicGetString(op.ins.mnemonic);
+        out+=' ';
+        out+=reg;
+        out+=',';
+        out+=op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ? call_number(literals.values[i]) : reg;
+        out+="@+0x"+hex_rva(ip);
+    }
+    if (!out.empty()) out+="]";
+    return out;
 }
 
 // A one-line request can omit a separate XOR whose flags must survive,
@@ -4093,7 +4142,10 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     }
     const bool restored=!recursive && body.call_exits.value_or(false);
     if (!restored && !code.guard_entries_known() &&
-        !padded_call_extent(image,code,code.ops.begin()->first)) return {};
+        !padded_call_extent(image,code,code.ops.begin()->first)) {
+        if (recursive || landing || listing) return {};
+        return local_register_writes(image,code,at,row_start);
+    }
     unsigned wanted=15,wide=0,observed=0;
     bool stack=true;
     if (const auto found=code.known_calls.find(call);found!=code.known_calls.end()) {
@@ -4224,7 +4276,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
             add(pc,xmm_part({i,source.bits==32 ? 1u : 3u}),std::move(text));
     }
     if (pending_vectors) {
-        const auto used=read_vector_prefix(image,*at->second.direct,pending_vectors);
+        const auto used=read_entry_prefix<true>(image,*at->second.direct,pending_vectors);
         for (unsigned i=0;i<writes.xmm.size();++i) if (used&(1u<<i)) {
             const auto pc=writes.xmm[i];
             auto text=focused_vector_write(image,pc,code.ops.find(pc)->second);
