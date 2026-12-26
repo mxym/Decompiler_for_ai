@@ -583,12 +583,6 @@ std::string ambiguous_entries(const native::Image &image,std::string_view addres
     return error+")";
 }
 
-NativeAnswer address_error(const native::Image &image,std::string_view address,std::string_view fallback) {
-    auto message=ambiguous_entries(image,address);
-    if (message.empty()) message=fallback;
-    return selection_error(std::move(message));
-}
-
 // A virtual address may be a valid reference target without having any
 // bytes to decode. Only byte consumers need this diagnostic.
 std::string unmapped_section(const PeSection &s,std::uint32_t rva) {
@@ -599,11 +593,46 @@ std::string unmapped_section(const PeSection &s,std::uint32_t rva) {
 
 std::string missing_bytes(const native::Image &image,std::uint32_t rva) {
     if (image.symbols || rva>=image.pe.image_size) return {};
+    if (image.dump) {
+        const auto *s=image.dump_section_at(rva,1);
+        return s && !s->raw_size ? unmapped_section(*s,rva) : std::string{};
+    }
     for (const auto &s:image.pe.sections) {
         if (rva<s.rva || rva-s.rva>=s.virtual_bytes()) continue;
         if (rva-s.rva>=s.file_bytes(image.bytes.size())) return unmapped_section(s,rva);
     }
     return {};
+}
+
+// A secondary selector (--from or one failed item of a function batch)
+// can name a valid RVA in a section with no available bytes.
+std::string code_address_issue(const native::Image &image,std::string_view address,std::optional<std::uint32_t> at) {
+    if (address=="entry" && !image.has_entry()) return "image header declares no entry point";
+    if (!at) return ambiguous_entries(image,address);
+    if (image.at(*at).empty()) return missing_bytes(image,*at);
+    return {};
+}
+
+NativeAnswer address_error(const native::Image &image,std::string_view address,std::string_view fallback,
+                           std::optional<std::uint32_t> at={}) {
+    auto message=code_address_issue(image,address,at);
+    if (message.empty()) message=fallback;
+    return selection_error(std::move(message));
+}
+
+// Only attribute a failed decode to a gap if the decoder needed more
+// bytes and that next byte is actually missing within the selected range.
+void check_truncated_entry(const native::Image &image,native::FlowRange range,NativeAnswer &result) {
+    if (image.symbols || result.error==native::no_call_row) return;
+    const auto bytes=image.at(range.start,true);
+    if (bytes.empty() || bytes.size()>=ZYDIS_MAX_INSTRUCTION_LENGTH) return;
+    const auto next=range.start+static_cast<std::uint32_t>(bytes.size());
+    if ((range.end && next>=*range.end) || !image.at(next).empty()) return;
+    ZydisDecodedInstruction ins;
+    if (ZydisDecoderDecodeInstruction(&native::intel_decoder().decoder,nullptr,bytes.data(),bytes.size(),&ins)!=
+        ZYDIS_STATUS_NO_MORE_DATA) return;
+    if (const auto gap=missing_bytes(image,next);!gap.empty())
+        result.error="truncated instruction at +0x"+native::hex_rva(range.start)+", "+gap;
 }
 
 bool unique_mapping(const native::Image &image, std::uint32_t start, std::uint64_t end) {
@@ -1747,7 +1776,11 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (mode==NativeMode::Calls || (mode==NativeMode::FunctionAssembly && selected->large_assembly())) {
             if (!flow) flow.emplace(image,gpu);
             const auto *saved=history && start==entry ? history->decoded(*selected) : nullptr;
-            if (mode!=NativeMode::Calls) return flow->assembly({start,end},limit,skip,saved);
+            if (mode!=NativeMode::Calls) {
+                auto result=flow->assembly({start,end},limit,skip,saved);
+                if (!result.error.empty()) check_truncated_entry(image,{start,end},result);
+                return result;
+            }
             const bool direct=request.direct_calls || direct_prefix;
             auto calls=flow->calls({start,end},limit,skip,saved,direct);
             if (!direct && !request.terse_blocks) calls.direct_call_owner=0;
@@ -1770,7 +1803,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 conditional_base=dest->conditional_base;
             } else at=image.resolve(from);
             if (!at || image.at(*at,true).empty())
-                return address_error(image,from,"--from must point to executable bytes within the selected function range");
+                return address_error(image,from,"--from must point to executable bytes within the selected function range",at);
             const auto piece=image.runtime_piece(*at);
             // MinGW may put a switch default in a separate unwind entry.
             // Open only the advertised branch destination as a fragment.
@@ -1853,6 +1886,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             if (!flow) flow.emplace(image,gpu);
             return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : wide_body();
         }
+        if (!result.error.empty()) check_truncated_entry(image,range,result);
         locations.qualify(result,verified);
         if (conditional && result.error.empty())
             result.scope+=replacement>=0 ? "; raw slot "+std::to_string(*case_index)+", input remapped to index "+std::to_string(replacement)+" on decoded path" :
@@ -2123,9 +2157,12 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                 auto result = flow->assembly_batch(functions, request.limit, request.skip);
                 for (std::size_t i=0;i<result.functions.size();++i) {
                     auto &item=result.functions[i];
-                    if (!functions[i].range && !item.error.empty()) {
-                        auto message=ambiguous_entries(image,item.requested_address);
-                        if (!message.empty()) item.error=std::move(message);
+                    if (!item.error.empty()) {
+                        if (functions[i].range) check_truncated_entry(image,*functions[i].range,item);
+                        else {
+                            auto message=code_address_issue(image,item.requested_address,image.resolve(item.requested_address));
+                            if (!message.empty()) item.error=std::move(message);
+                        }
                     }
                     annotate(item,{functions[i].handler},item.requested_address);
                 }

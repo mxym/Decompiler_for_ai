@@ -823,9 +823,20 @@ def check_pe_coverage(exe, tmp):
     struct.pack_into("<I", data, sh+16, 0x80)
     path.write_bytes(data)
     assert header()["unbacked_code"][0]["rva"] == 0x1080
-    ok, blank, gap = batch("calls entry", "bytes 107f 1", "bytes 1080")
+    ok, blank, gap, fragment, code, mixed = batch(
+        "calls entry", "bytes 107f 1", "bytes 1080", "explain entry 1 0 1080",
+        "decompile entry 1 0 va:140001080", "function-asm entry,rva:1080")
     assert "lines" in ok and "error" not in blank and "virtual tail" in gap["error"], (ok, blank, gap)
-    for arg in ("5000", "-2", "0", "", "1.5"):
+    first, second = mixed["functions"]
+    assert first["answer"]["lines"] and second["answer"] == fragment == code == gap, mixed
+
+    # Only the first two bytes of the CALL are in the file.
+    struct.pack_into("<II", data, sh+16, 0x100, len(data)-2)
+    data[-2:] = b"\xe8\x1b"
+    path.write_bytes(data)
+    a, b, c = batch("explain entry", "decompile entry", "function-asm entry")
+    assert a == b == c and "+0x1002 .text" in a["error"] and "truncated section" in a["error"], a
+    for arg in ("4097", "-2", "0", "", "1.5"):
         p = subprocess.run([exe, path, "--decompile=1000", "--native-limit="+arg], capture_output=True)
         assert p.returncode == 2 and b"1..4096" in p.stderr and b"--linear-asm" in p.stderr, p
 
@@ -905,6 +916,8 @@ def main():
         assert "entry_rva" not in query("--header")
         proc=subprocess.run([exe,path,"--asm=entry"],capture_output=True)
         assert proc.returncode and b"no entry point" in proc.stderr
+        missing, present = query("--function-asm=entry,1000")["functions"]
+        assert "no entry point" in missing["answer"]["error"] and present["answer"]["lines"]
         path=primary
         header = query("--header")
         assert header["format"]=="PE" and header["entry_rva"]==0x1000

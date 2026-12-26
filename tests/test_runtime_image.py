@@ -156,6 +156,11 @@ def check(exe, root):
         assert "call" not in query("--guards=caller:1000", "--module=totals.dll")
         for opt in ("--bytes=1008", "--asm=100a", "--decompile=100f"):
             assert "not captured" in run(opt, code=3).stderr.decode()
+        gap, fragment, group = session("function-asm 1008", "decompile entry 1 0 1008",
+                                       "function-asm entry,1008,1020")
+        first, missing, last = group["functions"]
+        assert missing["answer"] == fragment == gap and "+0x1008 .text not captured" in gap["error"]
+        assert first["answer"]["lines"] and last["answer"]["lines"], group
         full = query("--linear-asm=.text", "--native-limit=all")
         assert "not captured" in full["scope"]
         assert {0x1000, 0x1010, 0x1020} <= {x["rva"] for x in full["lines"]}
@@ -195,6 +200,21 @@ def check(exe, root):
         assert saved["modules"] == 1 and saved["image_base"] == BASE
         assert saved["unbacked_code"] == label["unbacked_code"]
         assert json.loads(subprocess.check_output([exe, dest, "--decompile=1020", "--json"])) == query("--decompile=1020")
+
+    # Adjacent records form a single instruction span. Report its first
+    # missing byte only when decoding actually requires another byte.
+    spans = [(BASE, image()[:0x200]), (BASE+0x1002, b"\0\0"),
+             (BASE+0x1000, b"\xe8\x1b"), (BASE+0x1020, b"\x60")]
+    src.write_bytes(dump([(BASE, "report.exe")], spans))
+    a, b, c, batch, invalid = session("explain entry", "decompile entry", "function-asm entry",
+                                       "function-asm entry,1020", "explain 1020")
+    assert a == b == c == batch["functions"][0]["answer"] and "+0x1004 .text not captured" in a["error"]
+    assert "error" in invalid and "not captured" not in invalid["error"], invalid
+    error = run("--explain=entry", "--json-errors", code=3)
+    assert not error.stdout and json.loads(error.stderr)["error"]["message"] == a["error"]
+    spans.append((BASE+0x1004, b"\0\xc3"))
+    src.write_bytes(dump([(BASE, "report.exe")], spans))
+    assert "call" in query("--function-asm=entry")["lines"][0]["text"]
 
     # RVA and VA requests traverse VA-adjacent bytes, even if file offsets
     # run backwards. Byte pages stop at an actual missing address.
