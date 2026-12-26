@@ -824,23 +824,26 @@ struct Budget {
     // Order retries by positive evidence. A missing position in one
     // pass cannot disprove a read in another. Incompatible banks must
     // not be merged, even when both give the same argument count.
-    static bool covers(const WinCallTrial &upper,const WinCallTrial &lower) {
+    static constexpr bool covers(const WinCallTrial &upper,const WinCallTrial &lower) {
         if (lower.vectors&~upper.vectors) return false;
         for (unsigned i=0;i<lower.bits.size();++i) {
             if (!lower.bits[i] || (lower.required&(1u<<i))) continue;
-            const bool read_after_copy=(lower.relayed&~upper.relayed)&(1u<<i);
-            if ((upper.required&(1u<<i)) || (!read_after_copy && lower.bits[i]>upper.bits[i]) ||
-                ((upper.vectors^lower.vectors)&(1u<<i))) return false;
+            const auto slot=1u<<i;
+            // A direct read may refine a copy of unknown usage, even
+            // to a narrower width. Dropping the slot cannot do so.
+            if (!upper.bits[i] || (upper.required&slot) || ((upper.vectors^lower.vectors)&slot) ||
+                (upper.relayed&~lower.relayed&slot)) return false;
+            if (lower.bits[i]>upper.bits[i] && !(lower.relayed&~upper.relayed&slot)) return false;
         }
         for (unsigned i=0;i<lower.stack.size();++i)
             if (lower.stack[i]>upper.stack[i]) return false;
         return true;
     }
     void include(const WinCallTrial &trial,std::uint16_t floating,bool independent=true) {
-        if (independent && (!context || covers(trial,context))) {
+        if (independent && (!context || (!(context_floating&~floating) && covers(trial,context)))) {
             context=trial;
             context_floating=floating;
-        } else if (!covers(context,trial)) context={};
+        } else if ((floating&~context_floating) || !covers(context,trial)) context={};
     }
     unsigned probes=0;
     std::array<std::uint64_t,target_limit> unresolved{};
@@ -859,6 +862,16 @@ struct Budget {
             closed[count++]={target,independent_level,result};
     }
 };
+
+static_assert([] {
+    WinCallTrial prefix{{64,32,64}},copy=prefix,read=prefix;
+    copy.bits[3]=64;
+    copy.relayed=8;
+    read.bits[3]=32;
+    return !Budget::covers(prefix,copy) && Budget::covers(copy,prefix) &&
+           Budget::covers(read,copy) && !Budget::covers(copy,read);
+}());
+
 InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,bool *skipped=nullptr,
                    U32 *forward=nullptr);
 
