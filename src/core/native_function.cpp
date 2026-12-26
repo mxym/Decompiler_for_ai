@@ -6986,11 +6986,11 @@ struct UnwindInputs {
         const auto bound=std::upper_bound(entries.begin(),entries.end(),pc);
         return bound==entries.begin() ? 0 : *std::prev(bound);
     }
-    Values before(std::uint32_t pc,std::uint32_t stop,unsigned wanted,bool partial) const;
+    Values before(std::uint32_t pc,std::uint32_t stop,unsigned wanted) const;
     bool collect(std::uint32_t pc,std::uint32_t landing,FunctionCode::KnownCall &site,Values &inputs);
 };
 
-UnwindInputs::Values UnwindInputs::before(std::uint32_t pc,std::uint32_t stop,unsigned wanted,bool partial) const {
+UnwindInputs::Values UnwindInputs::before(std::uint32_t pc,std::uint32_t stop,unsigned wanted) const {
     Values inputs;
     unsigned changed=0;
     bool stored=false;
@@ -7002,8 +7002,9 @@ UnwindInputs::Values UnwindInputs::before(std::uint32_t pc,std::uint32_t stop,un
             op.remote_label || op.non_branch_entry || next<=stop) break;
         const auto &[ip,move]=*--it;
         const auto &ins=move.ins;
-        if (ip<stop || ip+ins.length!=next || ins.address_width!=64 ||
-            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        if (ip<stop || ip+ins.length!=next) break;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER) continue;
+        if (ins.address_width!=64 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
             (ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
         // The fall-through of a null check can still have one predecessor.
         if ((move.direct && flags_test(ins.mnemonic)) || ins.mnemonic==ZYDIS_MNEMONIC_TEST ||
@@ -7038,10 +7039,7 @@ UnwindInputs::Values UnwindInputs::before(std::uint32_t pc,std::uint32_t stop,un
                 value=reg(source.reg.value);
                 // A loop can advance the iterator between MOV and CALL.
                 // Name the value at the copy, never the updated register.
-                if (!live(source.reg.value)) {
-                    if (!partial) break;
-                    value+="@+0x"+hex_rva(ip);
-                }
+                if (!live(source.reg.value)) value+="@+0x"+hex_rva(ip);
             }
             if (source.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 const auto &mem=source.mem;
@@ -7066,7 +7064,7 @@ bool UnwindInputs::collect(std::uint32_t pc,std::uint32_t landing,FunctionCode::
     const auto at=code.ops.find(pc);
     const auto &call=at->second;
     if (call.remote_label || call.non_branch_entry || call.incoming>2) return false;
-    if (!call.incoming) inputs=before(pc,landing,wanted,site.incomplete);
+    if (!call.incoming) inputs=before(pc,landing,wanted);
     else {
         // Build the reverse index at most once, only for a branch into
         // a selected CALL. A noreturn instruction cannot fall through.
@@ -7090,12 +7088,12 @@ bool UnwindInputs::collect(std::uint32_t pc,std::uint32_t landing,FunctionCode::
             }
         }
         if (first>last) std::swap(first,last);
-        inputs=before(first,entry(first),wanted,site.incomplete);
+        inputs=before(first,entry(first),wanted);
         if (first!=last) {
-            const auto other=before(last,entry(last),wanted,site.incomplete);
+            const auto other=before(last,entry(last),wanted);
             // Combining independent alternatives for several slots would
             // suggest pairings that no single path can supply.
-            const bool single=site.incomplete && !(site.inputs&(site.inputs-1)) && !site.stack[0];
+            const bool single=std::has_single_bit(unsigned(site.inputs)) && !site.stack[0];
             for (unsigned i=0;i<inputs.size();++i) {
                 if (inputs[i]==other[i]) continue;
                 if (single && !inputs[i].empty() && !other[i].empty())
@@ -7147,8 +7145,6 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
         calls.rows.push_back({.rva=ip,.kind=kind,.op=&insn,.text={}});
     });
     if (!valid || calls.rows.empty()) return;
-    const auto &roots=pads.roots;
-    observe_unwind_calls(image,cleanup,calls,roots);
     // A selected cleanup call is a single row. Include direct constants
     // written in this pad, even if the target has no complete signature.
     // Keep every declared landing pad as a barrier, including ranges
@@ -7161,7 +7157,12 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
         prepared.entries.reserve(paths.paths.size());
         for (const auto &path:paths.paths) prepared.entries.push_back(path.entry);
         std::sort(prepared.entries.begin(),prepared.entries.end());
+        prepared.entries.erase(std::unique(prepared.entries.begin(),prepared.entries.end()),prepared.entries.end());
     }
+    // Discovery can omit a protected range without a direct CALL.
+    // Its entry is still a barrier for the local setup on another pad.
+    const auto &roots=prepared.entries.empty() ? pads.roots : prepared.entries;
+    observe_unwind_calls(image,cleanup,calls,roots);
     for (auto &call:calls.rows) {
         // A row is anchored at the CALL, never at the first protected
         // instruction or at another path's shared landing pad.

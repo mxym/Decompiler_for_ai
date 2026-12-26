@@ -1994,7 +1994,8 @@ public:
         auto &[supplied,full_writes,modified,low,high,base,spills,later_store]=writes;
         const auto args=slots(image);
         const auto &ins=op.ins;
-        if (address_hint(ins)) return true;
+        // VZEROUPPER leaves all integer and scalar XMM inputs intact.
+        if (address_hint(ins) || ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER) return true;
         if (trial && ins.mnemonic==ZYDIS_MNEMONIC_CDQE) return true;
         if (!visible_data(ins) || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
         const auto m=ins.mnemonic;
@@ -2159,7 +2160,13 @@ public:
         // An unseen entry could skip the proposed reset. The simple
         // register check alone cannot close an unresolved suffix.
         if (layout.caller_trial && !local_only && !code.local_branches_known()) return false;
-        const bool trial=layout.caller_trial && layout.count<std::size(win) && (code.partial.empty() || local_only);
+        // A cleanup pad has no ordinary predecessor. A resolved
+        // register layout still needs all positions prepared locally,
+        // up to a landing point or returning call on every path.
+        const bool pad=!roots.empty() && !layout.encoded && layout.resolved && !layout.unresolved &&
+            !layout.alternatives && !layout.required && !layout.bounded_body && !layout.stack[0] && !layout.vectors;
+        const bool trial=pad || (layout.caller_trial && layout.count<std::size(win) &&
+                                 (code.partial.empty() || local_only));
         if (code.fragment && (roots.empty() || !code.local_branches_known() ||
             (!trial && (!layout.resolved || !layout.encoded || layout.alternatives || layout.bounded_body))))
             return false;
@@ -2350,7 +2357,7 @@ public:
             if (ip!=next || op.incoming || op.non_branch_entry || op.linked()) return false;
             const auto &ins=op.ins;
             next+=ins.length;
-            if (address_hint(ins)) continue;
+            if (address_hint(ins) || ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER) continue;
             const auto &dst=op.ops[0],&src=op.ops[1];
             if (!frame && ins.mnemonic==ZYDIS_MNEMONIC_PUSH && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                 dst.size==64 && win64_nonvolatile_gpr(dst.reg.value)) {
@@ -2417,7 +2424,7 @@ public:
                 calls[crossed++]=at;
                 continue;
             }
-            if (address_hint(ins)) continue;
+            if (address_hint(ins) || ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER) continue;
             if (!visible_data(ins) || op.as_flow(pc,image.pe.subsystem).flow!=Flow::Next) return;
             for (unsigned n=0;n<ins.operand_count_visible;++n) {
                 const auto &dst=op.ops[n];
@@ -3036,7 +3043,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                 }
                 continue;
             }
-            if (address_hint(op.ins)) continue;
+            if (address_hint(op.ins) || op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER) continue;
             if (op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(op.ins.mnemonic)) {
                 if (flow.vectors_needed) return true;
                 flow.hidden_writes=true;
@@ -3680,7 +3687,8 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         if (input.caller_trial && !unwind && !restored_exits && code.partial=="unresolved indirect jump" &&
             code.ops.begin()->first==entry) restored_exits=restored_register_exits(image,code);
         const bool fresh=op.direct && (sites || !setup) && (input.caller_trial || (input.resolved && input.count &&
-            ((open_caller && input.count<args.size() && (input.encoded ||
+            ((unwind && !input.encoded) ||
+             (open_caller && input.count<args.size() && (input.encoded ||
                 (input.corroborate && !input.bounded_body && !input.required))) ||
              (input.encoded && (input.required&~site.prepared))))) &&
             definitions.fresh_setup(call,input,*op.direct,peer_checks,saved->second.peer_support,roots,

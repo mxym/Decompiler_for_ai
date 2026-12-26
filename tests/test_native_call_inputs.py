@@ -5197,17 +5197,14 @@ def check_cleanup_inputs(exe, path):
         shown = text(run(exe, path, ["explain 1000"], mode="--session-compact")[0])
         assert ("EH sub_1050(ecx,edx)" in shown) == valid, (setup, reads, offset, shown)
 
-    # A point request can show a landing pad's own writes. A later
-    # entry, a path skipping one write or an overlapping byte clobber
-    # must not inherit the earlier value from a neighboring block.
-    def check_prior(setup, offset, expected, tail="", save=0x30):
+    def cleanup(setup, offset, target, tail="", save=0x30):
         data = gnu_invoice()
         if tail:
             body = bytes.fromhex(tail)
             data[0x23b:0x23b+len(body)] = body
             struct.pack_into("<I", data, 0x404, 0x103b+len(body))
             data[0x447] = save
-        leaf = bytes.fromhex("4883ec28 85c9 85d2 7406 ff1520000000 4883c428 c3")
+        leaf = bytes.fromhex(target)
         data[0x250:0x250+len(leaf)] = leaf
         struct.pack_into("<I", data, 0x410, 0x1050+len(leaf))
         data[0x44c:0x454] = bytes((255, 255, 1, 4, 13, 5, 24+offset, 0))
@@ -5222,6 +5219,26 @@ def check_cleanup_inputs(exe, path):
         assert first == repeat and text(first).startswith("EH "), first
         if tail:
             assert "unresolved indirect jump" in normal["scope"], normal
+        return first
+
+    # A resolved integer layout still needs a write on every entry.
+    # Check the two definitions independently at a shared landing call.
+    def single(setup, offset=0):
+        return text(cleanup(setup, offset, "488b01 c3"))
+
+    assert single("488d4b10") == "EH sub_1050(rbx+16)"
+    assert single("488d4b10 c5f877") == "EH sub_1050(rbx+16)"
+    assert single("4889d9 4883c308") == "EH sub_1050(rbx@+0x1018)"
+    assert single("7405 4889d9 eb03 4889f1") == "EH sub_1050(one of {rbx, rsi})"
+    assert "sub_1050(" not in single("488d4b10 c5f877", 4)
+    for other in ("7404 488d4b10", "488d4b10 31d2", "4889d9 41b801000000"):
+        assert "sub_1050(" not in single(other), other
+
+    # A point request can show a landing pad's own writes. A later
+    # entry, a path skipping one write or an overlapping byte clobber
+    # must not inherit the earlier value from a neighboring block.
+    def check_prior(setup, offset, expected, tail="", save=0x30):
+        first = cleanup(setup, offset, "4883ec28 85c9 85d2 7406 ff1520000000 4883c428 c3", tail, save)
         seen = tuple(v for v in ("ecx=0", "edx=0") if v in text(first))
         assert seen == expected, (setup, offset, first)
 
