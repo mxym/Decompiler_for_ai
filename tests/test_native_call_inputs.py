@@ -1559,6 +1559,16 @@ def check_stack_arguments(exe, path):
     assert "sub_1000(" not in escaped(read="4584c9", load="837c2448 00")
     assert "sub_1000(" not in escaped(load="834c2448 01")
 
+    # A qword folded into arithmetic may still echo a pointer that
+    # escaped before the call. Only a separate full read establishes R9.
+    for opcode in ("03", "2b", "0b", "23", "33"):
+        load = f"48{opcode}442448"
+        assert "sub_1000(" in escaped("4c894c2420", "4d85c9", load)
+        assert "sub_1000(" not in escaped("4c894c2420", "4401c8", load)
+        assert "sub_1000(" not in escaped("4c894c2420", "4d85c9 488901", load)
+    for load in ("4809442448", "480b442447", "480b440c48", "488d442420 4803442448"):
+        assert "sub_1000(" not in escaped("4c894c2420", "4d85c9", load)
+
     # The value at a store can differ from the current register. Keep
     # the original writes even when their values fit in the argument list.
     for stores, suffix in (

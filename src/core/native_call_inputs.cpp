@@ -2009,6 +2009,7 @@ struct Probe {
         std::uint16_t possible_alias=0;
         bool homed=false;
         bool zero_extend=false;
+        bool folded=false;
     };
 
     // An ordinary nested Itanium name with four explicit arguments
@@ -2244,7 +2245,7 @@ struct Probe {
                 } else input_conflict=true;
             }
             const auto carried=s.home_origins&bits;
-            if (carried && move) {
+            if (carried && move && !move->folded) {
                 // An aligned reload is a transfer of entry bytes, like
                 // a register copy. Keep other home aliases unresolved.
                 if (!aligned_home) {
@@ -2852,6 +2853,15 @@ struct Probe {
                 // no caller-side validation for a wider scalar trial.
                 const bool plain_slot=!unix_abi && !depth && !indexed && frame_base && width==64 &&
                     !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK);
+                if (s.home_exposed && plain_slot && !layout && !extended && i==1 && op.size==64 &&
+                    dst>=0 && s.stack[dst]==no_stack && (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB ||
+                     m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_AND)) {
+                    // A folded qword read of an exposed home can alias
+                    // an argument, but never reloads the original bytes.
+                    // Private bytes remain ordinary arithmetic inputs.
+                    home_move.folded=true;
+                    home=&home_move;
+                }
                 const bool fixed_read=plain_slot && op.actions==ZYDIS_OPERAND_ACTION_READ &&
                     ((!i && ins.operand_count_visible==1 && (m==ZYDIS_MNEMONIC_DIV ||
                         m==ZYDIS_MNEMONIC_IDIV || m==ZYDIS_MNEMONIC_MUL || m==ZYDIS_MNEMONIC_IMUL)) ||
