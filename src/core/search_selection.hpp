@@ -17,6 +17,7 @@ struct SearchSelection {
     // Nonempty for fragmented or reordered backing records. Ranges
     // always stay in RVA order for searches of captured memory.
     std::vector<std::uint32_t> rvas;
+    bool unique_offsets=false;
     std::size_t offset(std::size_t rva) const;
 };
 
@@ -24,9 +25,10 @@ struct CapturedWindow {
     std::size_t index=0,skip=0,base=0,starts=0;
     std::span<const std::uint8_t> bytes;
     std::vector<std::uint8_t> buffer;
-    bool read(const SearchSelection &view,std::span<const std::uint8_t> data,std::size_t ahead);
+    bool read(const SearchSelection &view,std::span<const std::uint8_t> data,std::size_t ahead,
+              std::size_t step=1u<<20);
 };
-SearchSelection search_selection(const native::Image &image,std::string_view where);
+SearchSelection search_selection(const native::Image &image,std::string_view where,bool group_short=true);
 SearchSelection search_selection(std::span<const std::uint8_t> data,std::string_view where,std::string_view module);
 } // namespace search_detail
 } // namespace dfa

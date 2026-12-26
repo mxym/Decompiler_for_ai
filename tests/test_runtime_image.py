@@ -2,7 +2,7 @@
 import json
 import os
 from pathlib import Path
-from struct import pack, pack_into
+from struct import pack, pack_into, unpack_from
 import subprocess
 import sys
 import tempfile
@@ -352,9 +352,10 @@ def check(exe, root):
     miss, = session("search kt")
     assert not miss["hits"] and miss["partial"] and not miss["limited"], miss
 
+    check_fragmented_search(src, session, run)
+
     # Memory64 offsets can be larger than 4 GiB even for tiny modules.
     from test_search_ranges import sparse
-    from struct import unpack_from
     huge = fixture()
     table, = unpack_from("<I", huge, 52)
     start, = unpack_from("<Q", huge, table+8)
@@ -392,6 +393,73 @@ def check(exe, root):
     run("--search=hello", "--search-in=400..404", code=1)
     run("--search=hello", "--search-in=.text", code=1)
     run("--search-in=.rdata", code=2)
+
+
+def check_fragmented_search(src, session, run):
+    # Reverse the backing pages of a section with no on-disk content.
+    # Compare addresses through a worker boundary, the end of one batch,
+    # a missing page and the unaligned start of a wide string.
+    mib, step, page = 1 << 20, 256 << 10, 4096
+    size, hole = 20 * mib, 8 * mib
+    header = image()[:0x200]
+    pack_into("<I", header, 0x98+56, 0x2000+size)
+    pack_into("<IIII", header, 0x98+240+40+8, size, 0x2000, 0, 0)
+    data = bytearray(size)
+    tag = "balance-order"
+    marks = ((29, False), (mib+step-3, True), (4*mib-1, False), (17*mib+page-5, True),
+             (19*mib+31, False), (size-len(tag), False))
+    for pos, wide in marks:
+        word = tag.encode("utf-16le" if wide else "ascii")
+        data[pos:pos+len(word)] = word
+    data[hole-4:hole] = b"skip"
+    data[hole+page:hole+page+4] = b"-gap"
+    pages = list(reversed([i for i in range(0, size, page) if i != hole]))
+    payload = dump([(BASE, "journal.exe")], [(BASE, header)] + [
+        (BASE+0x2000+i, data[i:i+page]) for i in pages])
+    pack_into("<I", payload, 32+24+4+8, 0x2000+size)
+    src.write_bytes(payload)
+    offsets = {pos: len(payload)-(len(pages)-i)*page for i, pos in enumerate(pages)}
+    want = [(offsets[pos-pos%page]+pos%page, "utf16le" if wide else "ascii") for pos, wide in marks]
+    command = "search-in .rdata "+tag
+    warmup = ["search-in .rdata absent-%d" % i for i in range(3)]
+    follow = ["search-next"]*len(marks)
+    rows = iter(session(*warmup, command, "search-in .missing x", *follow,
+                        "search-in .rdata skip-gap", command, *follow))
+    for _ in warmup:
+        missing = next(rows)
+        assert not missing["hits"] and missing["partial"], missing
+    first = next(rows)
+    assert "error" in next(rows)
+    interrupted = [first] + [next(rows) for _ in follow]
+    assert not next(rows)["hits"]
+    for result in (interrupted, list(rows)):
+        assert all(row["partial"] for row in result) and not result[-1]["limited"], result
+        assert [(h["offset"], h["encoding"]) for row in result for h in row["hits"]] == want, result
+    batch = run("--search="+tag, "--search=skip-gap", "--search-in=.rdata", "--json", "--gpu=off")
+    assert [(h["offset"], h["encoding"]) for h in map(json.loads, batch.stdout.splitlines())] == want
+
+    # One short page per record with holes in between. After a hit the
+    # foreground must not sweep the rest of the image to fill one reply.
+    pieces = dump([(BASE, "pages.exe")], [(BASE, header)] + [
+        (BASE+0x2000+2*i, b"q\0"+bytes(page-2) if i in (0, 5*mib) else bytes(page))
+        for i in range(0, 6*mib, page)])
+    pack_into("<I", pieces, 32+24+4+8, 0x2000+size)
+    src.write_bytes(pieces)
+    first, second, end = session("search-in .rdata q", "search-next", "search-next", limit=8)
+    assert first["limited"] and not second["limited"] and not end["limited"], (first, second, end)
+    for row, delta in ((first, 0), (second, 5*mib)):
+        assert [h["offset"] for h in row["hits"]] == [len(pieces)-6*mib+delta]*2
+        assert [h["encoding"] for h in row["hits"]] == ["ascii", "utf16le"]
+
+    # A file offset can be ambiguous outside the selected section.
+    # Do not label such a search result as an unambiguous string address.
+    alias = dump([(BASE, "overlap.exe")], [(BASE, image()[:0x200]), (BASE+0x1000, b"xx"),
+                                         (BASE+0x2002, b"CD"), (BASE+0x2000, b"AB")], large=False)
+    records = unpack_from("<I", alias, 52)[0]+4
+    pack_into("<I", alias, records+16+12, len(alias)-2)
+    src.write_bytes(alias)
+    reply = json.loads(run("--session", "--gpu=off", data=b"search-in .rdata ABCD\n").stdout)
+    assert reply["hits"][0]["at"].startswith("off:"), reply
 
 
 if __name__ == "__main__":
