@@ -4278,12 +4278,13 @@ def variable_stack(exe, path, probe, guard):
     # RBP is exactly entry RSP - 8. The extent below RBP can vary.
     # The length is rounded to a 16-byte multiple before the page walk.
     def image(helper=probe, *, prep="89c8 4883e0f0", gap="", step="4829c4", before="", tail="",
-              patch=(), origin=False):
+              patch=(), origin=False, pushed=""):
         helper = bytearray(helper)
         if patch:
             helper[patch[0]] = patch[1]
         target = 0x1000 + (len(helper) + 15) // 16 * 16
-        head = bytes.fromhex("55 4883ec40 488d6c2440 " + prep)
+        start = "55 53 50 " + pushed if pushed else "55 4883ec40 488d6c2440"
+        head = bytes.fromhex(start + " " + prep)
         if step:
             head += direct(0xe8, target + len(head), 0x1000)
         head += bytes.fromhex(" ".join([gap, step, before]))
@@ -4293,15 +4294,19 @@ def variable_stack(exe, path, probe, guard):
             at = target + len(head)
             head += bytes.fromhex("ffd3")
         else:
-            head += bytes.fromhex("8b4530 0301 03c2 4401c0 4401c8")
-        body = head + bytes.fromhex("4889ec 5d c3")
+            head += bytes.fromhex(("8b4540" if pushed else "8b4530") + " 0301 03c2 4401c0 4401c8")
+        body = head + bytes.fromhex("488d6508 5b 5d c3" if pushed else "4889ec 5d c3")
         entry = target + (len(body) + 15) // 16 * 16
         setup = bytes.fromhex("4883ec38 c7442420 09000000 4889d9 ba04000000 41b803000000 41b902000000")
         pc = entry + len(setup)
         caller = setup + direct(0xe8, pc, target) + bytes.fromhex("4883c438 c3")
         data, offsets = program([helper, body, caller])
         assert offsets == [0x1000, target, entry]
-        append_unwind(data, ["01000000", "010a0345 0a03 0572 0150 0000", "01040100 04620000"])
+        info = "010a0345 0a03 0572 0150 0000"
+        if pushed:
+            end = len(bytes.fromhex(start))
+            info = f"01{end:02x}0405 {end:02x}03 0302 0230 0150"
+        append_unwind(data, ["01000000", info, "01040100 04620000"])
         struct.pack_into("<I", data, 0x98+16, entry)
         path.write_bytes(data)
         return (store, at) if origin else (target, pc)
@@ -4329,6 +4334,42 @@ def variable_stack(exe, path, probe, guard):
     match(True, before="4c8d5c2440 458b13")
     for instr in ("8b442470", "4889e3 8b4370", "c744247000000000", "488d642440"):
         match(False, before=instr)
+    # i = ecx & 127. The allocation is (4*i + 19) & -16.
+    # At i = 3 (mod 4) only four bytes remain after 4*i. A dword
+    # at +72 can end at entry SP. One more byte cannot be excluded.
+    mask = "4189ca 4183e27f "
+    size = mask + "428d049513000000 83e0f0"
+    base = "4989e3 "
+    for bump, limit in (("", 72), ("4589d2 ", 72), ("4183c202 ", 64), ("458d5202 ", 64)):
+        for extra in (0, 1):
+            access = base + bump + "43895493" + f"{limit+extra:02x}"
+            match(not extra, prep=size, before=access)
+    for disp in ("48", "49"):
+        match(disp == "48", prep=size, before=base + "4f8d5c93" + disp + " 418913")
+    last = "4389549348"
+    for change in ("4189d2", "41b27f", "4585c0 440f45d2", "41ffc2"):
+        match(False, prep=size, before=base + change + " " + last)
+    for value in (mask + "428d04950f000000 83e0f0", mask + "428d045513000000 83e0f0",
+                  mask + "428d049513000000 2500010000", "4189ca 428d049513000000 83e0f0"):
+        match(False, prep=value, before=base + last)
+
+    # A PUSH RAX allocation contains uninitialized bytes. The array
+    # ends below the scratch, even when both are addressed indirectly.
+    for pushed in ("4889e5", "488d2c24"):
+        for access, ok in (("00", True), ("01", False), ("00 8b4500", False), ("00 8b4504", False)):
+            match(ok, prep=size, before=base + "43895493" + access, pushed=pushed)
+
+    # A saved copy of the checked amount can survive a new RAX.
+    # A clobber of the copy, including CMOV, breaks that identity.
+    for gap, ok in (("31c0", True), ("4589c3", False), ("41b301", False),
+                    ("85d2 4d0f45d8", False), ("4983c310", False)):
+        match(ok, prep=size + " 4989c3", gap=gap, step="4c29dc", before=base + last)
+    for test, ok in (("4939c3 770a", True), ("4c39d8 770a", False), ("4939c3 720a", False)):
+        guarded = (mask + "4a8d049504000000 4c8d580f " + test +
+                   " 49bb 0000000000000000 4983e3f0 4c89d8")
+        match(ok, prep=guarded, gap="31c0", step="4c29dc", before=base + last)
+
+    match(True, prep="31c0 488d00 83e0f0")
     match(False, prep="89c8")
     for gap in ("b001", "4883ec08", "85d2 480f45c1", "85d2 0f45c1", "48f7e2"):
         match(False, gap=gap)
