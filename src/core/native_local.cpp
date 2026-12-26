@@ -16,6 +16,7 @@ extern "C" {
 #include <bit>
 #include <bitset>
 #include <charconv>
+#include <cstring>
 
 
 namespace dfa::native {
@@ -42,6 +43,14 @@ struct OriginCache::Data {
     struct Instruction {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT];
+        void assign(const Instruction &source) {
+            ins=source.ins;
+            // The selected decoder initializes just the active operands.
+            // Most data-flow instructions have one or two.
+            if (ins.operand_count==2) std::memcpy(op,source.op,2*sizeof(*op));
+            else if (ins.operand_count==1) op[0]=source.op[0];
+            else std::memcpy(op,source.op,ins.operand_count*sizeof(*op));
+        }
     };
     struct FrameEffect {
         enum Kind { Reset, Convention, Private, DropBase } kind=Reset;
@@ -82,15 +91,15 @@ struct Decoder {
     bool read(const Image &image, std::uint32_t ip, Instruction &out) const {
         const auto index=OriginCache::Data::index(ip,OriginCache::Data::bits);
         if (cache && ip!=UINT32_MAX && cache->tags[index]==ip+1) {
-            out=cache->decoded[index];
+            out.assign(cache->decoded[index]);
             return true;
         }
-        // Hidden operands matter to provenance, including implicit writes.
+        // Keep implicit data writes. For instructions whose only hidden
+        // operands are flags or IP, reuse the visible operand cache.
         const auto bytes=image.at(ip,true);
-        if (bytes.empty() || !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,bytes.data(),bytes.size(),
-                                                                 &out.ins,out.op))) return false;
+        if (bytes.empty() || !intel_decoder().read_data_selected(bytes,out.ins,out.op)) return false;
         if (cache) {
-            cache->decoded[index]=out;
+            cache->decoded[index].assign(out);
             cache->tags[index]=ip+1;
         }
         return true;

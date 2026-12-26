@@ -304,6 +304,21 @@ def run(exe, root):
         page, = query("d51889e1 62a16d00efd2 " + masked + " c3", "origin 1011,xmm18.f32")
         assert page["lines"][0]["rva"] == 0x100a and "{k" in page["lines"][0]["text"], page
         assert "unresolved" in str(page) and "vpxord" not in str(page), page
+
+    # Copy one extended value into RAX and RDX. Byte products replace
+    # AX only, wide products and quotients also replace RDX, CQO only
+    # writes RDX and a two-operand IMUL of ECX writes neither. Reading
+    # the slots in reverse exercises the same cached decoded operands.
+    seed = "d518b8ffefcdab78563412 d54889c0 d54889c2"
+    for op, ax, dx in (("48f7e1", False, False), ("48f7e9", False, False),
+                       ("48f7f1", False, False), ("48f7f9", False, False),
+                       ("f6e1", False, True), ("f6f9", False, True),
+                       ("4899", True, False), ("0fafce", True, True)):
+        code = seed + op + " 4889442420 4889542428"
+        ip = 0x1000 + len(bytes.fromhex(code))
+        reads = [f"origin {ip:x},mem64[rsp+{offset}]" for offset in (32, 40, 40, 32)]
+        for keep, page in zip((ax, dx, dx, ax), query(code + " c3", *reads)):
+            assert page["lines"] and ("u64(0x12345678abcdefff)" in str(page)) == keep, (op, page)
     # An NDD result goes to R19. R20 is an input.
     src, dst = query("d55889d4 62fce41083c410 c3", "origin 100b,r20", "origin 100b,r19")
     assert src["lines"][0]["rva"] == 0x1000 and dst["lines"][0]["rva"] == 0x1004
