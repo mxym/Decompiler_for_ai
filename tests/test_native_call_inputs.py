@@ -5702,6 +5702,42 @@ def check_import_extent(exe, path):
         call, body = inspect(**options)
         assert "sub_1000(" not in call, (options, call, body)
 
+    # A stack trial ending in the same alignment still needs all four
+    # direct register uses, a full read, and an independent caller.
+    reads = "8b442450 03c1 03c2 4401c0 4401c8 "
+    registers = "4889d9 ba04000000 41b803000000 41b902000000"
+    args = "c7442420 07000000 " + registers
+
+    def padded_stack(prefix=reads, setup=args, peer=args, fill=b"\x90", result="31c0"):
+        head = bytes.fromhex("4883ec28 " + prefix + "85c0 7507 " + result + " 4883c428 c3 "
+                             "41b806000000 488d1530000000 488d0d35000000")
+        parts = [head + b"\xff\x15" + struct.pack("<i", 0x2160 - 0x1000 - len(head) - 6) + b"\x90"]
+        for group in (setup, peer):
+            if group is None:
+                continue
+            start = bytes.fromhex("4883ec38 " + group)
+            ip = 0x1000 + sum((len(x) + 15) // 16 * 16 for x in parts)
+            parts.append(start + direct(0xe8, ip + len(start), 0x1000) + bytes.fromhex("4883c438 c3"))
+        data, entries = program(parts)
+        hole = entries[1] - 0x1000 - len(parts[0])
+        assert hole > 0
+        data[0x200+len(parts[0]):0x200+len(parts[0])+hole] = fill * hole
+        add_crt_import(data, "ucrtbase.dll", "_assert")
+        struct.pack_into("<I", data, 0x408, 0x2080)
+        data[0x480:0x488] = bytes.fromhex("01 04 01 00 04 42 00 00")
+        struct.pack_into("<I", data, 0x98 + 16, entries[1])
+        path.write_bytes(data)
+        return text(run(exe, path, ["explain entry"])[0])
+
+    assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in padded_stack()
+    mixed = args.replace("ba04000000", "f30f100f")
+    row = padded_stack("f30f2cc1 03442450 03c1 4401c0 4401c8 ", mixed, mixed)
+    assert "sub_1000(" in row and "xmm1.f32" in row, row
+    for change in (dict(peer=None), dict(peer=registers), dict(peer="c7442428 09000000 " + args),
+                   dict(fill=b"\xcc"), dict(result="89c8"), dict(prefix=reads.replace("4401c0", "")),
+                   dict(prefix=reads.replace("8b442450", "0fb6442451"))):
+        assert "sub_1000(" not in padded_stack(**change), change
+
 
 def check_local_setup_before_gap(exe, path):
     # The caller has a separate path ending at alignment. On the other

@@ -4170,7 +4170,7 @@ struct Probe {
     WinCallTrial scalar_trial(const CallInputs &integer,unsigned observed) const {
         if (input_conflict || inconsistent_decode || stack_argument_address || return_storage ||
             (high_reads&~low_reads) || (observed&scalar_vectors) || (pending_vectors&~scalar_vectors) ||
-            padded_fallthrough || (!stack_bytes && !scalar_vectors && !extended)) return {};
+            (!stack_bytes && !scalar_vectors && !extended)) return {};
         // A complete/base constructor pair has no hidden aggregate
         // return. A possible VTT could still shift the arguments. Use
         // only the fully observed bank and consecutive stack reads,
@@ -4227,7 +4227,7 @@ struct Probe {
         const bool forwarded_bank=!occupied && stack_group && integer.unresolved==15;
         if (!occupied && !forwarded_bank) return {};
         const auto missing=((1u<<count)-1)&~occupied;
-        const bool full_trial=partial_result || partial_rax_exit || addressed_slots || reused_homes;
+        const bool full_trial=partial_result || partial_rax_exit || addressed_slots || reused_homes || padded_fallthrough;
         if (full_trial && missing) return {};
         const bool caller_gap=stack_group && std::popcount(occupied)>=2 && (missing&~integer.unresolved);
         // A contiguous stack suffix can disambiguate a named receiver
@@ -4236,8 +4236,7 @@ struct Probe {
         const bool named_gap=missing && extended && stack_bytes && !partial && std::popcount(occupied)>=2;
         if (missing && !named_gap && !caller_gap && (layout || extended || (missing&~integer.unresolved))) return {};
         WinCallTrial candidate;
-        candidate.peers=partial_result || reused_homes || (partial && stack_bytes) ||
-                        open_float || caller_gap || forwarded_bank;
+        candidate.peers=full_trial || (partial && stack_bytes) || open_float || caller_gap || forwarded_bank;
         candidate.vectors=static_cast<std::uint8_t>(scalar_vectors|trailing);
         if (!extended) candidate.typed_setup=static_cast<std::uint8_t>(scalar_vectors&~typed_vectors);
         if (!stack_bytes.layout(candidate.stack)) return {};
@@ -4437,8 +4436,7 @@ struct Probe {
         // neither a return nor a no-return contract. Require a real RET
         // on another path and a separate, verified next runtime entry.
         if (padded_fallthrough && ((!normal_exit && !exhausted) || input_conflict ||
-            indirect_return_storage || unknown_jump || open_tail ||
-            stack_bytes || scalar_vectors || pending_vectors || self_call ||
+            indirect_return_storage || unknown_jump || open_tail || self_call ||
             !padded_runtime_exit(image,base,base+extent))) {
             incomplete=uncertain_flow=rejected_flow=true;
             frontier|=initial_args;
@@ -4492,8 +4490,14 @@ struct Probe {
             for (unsigned i=0;i<4;++i)
                 if ((scratch_homes&(1u<<i)) && (non_scratch_writes&(255u<<(8*i)))) input_conflict=true;
         }
-        if (reused_homes && ((observed|typed_vectors)!=15 || (!stack_bytes && !scalar_vectors) ||
-            (reused_homes&~observed) || returned_inputs || uncertain_return ||
+        // A fixed import before alignment leaves the continuation open.
+        // A separate narrow return and the complete set of observed
+        // positions can support a trial, never a closed signature.
+        const bool require_trial=reused_homes ||
+            (padded_fallthrough && (stack_bytes || scalar_vectors || pending_vectors));
+        if (require_trial && ((observed|typed_vectors)!=15 || (!stack_bytes && !scalar_vectors) ||
+            (reused_homes && padded_fallthrough) ||
+            (reused_homes&~observed) || returned_inputs || (uncertain_return && (stored_inputs || reused_homes)) ||
             require_home || scratch_homes || !normal_exit || !independent_scalar_exit || uncertain_flow ||
             return_storage || indirect_return_storage || self_call || direct_tail || open_tail || unknown_jump ||
             possible_handler || written_slots || (scalar_vectors&~typed_vectors))) input_conflict=true;
@@ -4535,7 +4539,7 @@ struct Probe {
             return summary(scalar);
         }
         if (!depth && !unix_abi && (stack_bytes || extended || scalar_vectors || pending_vectors)) {
-            auto scalar=reused_homes ? CallInputs{} : scalar_layout(result,observed);
+            auto scalar=require_trial ? CallInputs{} : scalar_layout(result,observed);
             if (!scalar.resolved && !scalar.stack[0] && !scalar.vectors)
                 scalar.trial=scalar_trial(result,observed);
             return summary(scalar);
