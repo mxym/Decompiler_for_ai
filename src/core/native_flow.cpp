@@ -1206,7 +1206,12 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
         if (!pending) {possible|=states; return;}
         if (end>first) { bounded=true; return; }
         const auto incoming=g.predecessors(id);
-        if (incoming.empty() || g.code.ops[first].ip==entry || g.external(id)) flags.unresolved=true;
+        if (incoming.empty() || g.code.ops[first].ip==entry || g.external(id)) {
+            flags.unresolved=true;
+            // The incoming flags can have any value. A later flag alone
+            // may still settle a compound condition, e.g. STC before JBE.
+            possible|=states;
+        }
         for (const auto pred:incoming) {
             auto it=std::find_if(seen.begin(),seen.end(),[&](const auto &v){return v.block==pred;});
             if (it!=seen.end()) {
@@ -1241,15 +1246,15 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
     walk(block,use,flags.required,UINT32_MAX);
     for (std::size_t i=0;i<work.size();++i)
         walk(work[i].block,g.blocks[work[i].block].last+1,work[i].flags,work[i].states);
-    if (prove && possible && !bounded && !flags.unresolved) {
+    if (prove && possible && !bounded) {
         const auto predicate=condition_set(ins.opcode),taken=possible&predicate;
         if (!taken || taken==possible) decision.taken=taken!=0;
         else if (flags.writers.size()==1 && decision.via==missing) {
             const auto &writer=flags.writers.front();
-            if (writer.mnemonic==ZYDIS_MNEMONIC_CMP || writer.mnemonic==ZYDIS_MNEMONIC_TEST) {
+            if (branch::integer_writer(writer.mnemonic)) {
                 const auto first=g.blocks[block].first;
                 branch::Values values{image,std::span(g.code.ops).subspan(first,use-first)};
-                decision.taken=values.fixed(writer.line.rva,predicate,decision.evidence);
+                decision.taken=values.fixed(writer.line.rva,predicate,writer.mask,decision.evidence);
             }
         }
         if (decision.taken) {

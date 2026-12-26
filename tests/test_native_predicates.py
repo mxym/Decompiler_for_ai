@@ -56,6 +56,11 @@ def check_fixed_branches(exe, root):
         ("39 d1 72 00 73", None), ("39 d1 72 01 90 73", None),
         ("f9 ff c0 76", True), ("31 c0 d3 e2 74", None), ("31 c0 f7 e2 74", None),
         ("66 0f 2e c0 74", True), ("66 0f 2e c0 7a", None), ("66 0f 2e c1 74", None),
+        ("f9 76", True), ("f9 77", False), ("f8 76", None), ("f9 74", None),
+        ("f7 d9 77", False), ("19 c9 76", True), ("19 c9 74", None), ("19 c9 7b", False),
+        ("d0 e8 78", False), ("d0 f8 70", False), ("c0 f8 02 70", None),
+        ("c0 e0 08 74", True), ("c0 e0 08 72", None), ("c0 e0 07 74", None),
+        ("6b f9 00 70", False), ("81 c1 00000080 7c", True),
         ("31 c0 e8 00 00 00 00 74", None), ("31 c0 74 02 ff e2 31 c0 74", None),
         ("f6 01 00 74", True), ("f0 83 21 00 74", True),
     ]
@@ -99,6 +104,18 @@ def check_branch_values(exe, root):
         ("89 d0 c1 e0 0a a9 00010000 74", True, "shl"),
         ("83 e1 07 83 c1 08 83 f9 10 7c", True, ""),
         ("83 e1 07 83 c1 08 83 f9 0f 7c", None, ""),
+        ("0f b6 01 0f b6 4a 01 c1 e0 08 ff c0 01 c8 74", False, ""),
+        ("31 c0 8b 11 01 d0 72", False, "eax=0"),
+        ("b8 ffffff7f 83 c0 01 70", True, "eax=0x7fffffff"),
+        ("b8 ffffffff ff c0 74", True, "eax=0xffffffff"),
+        ("b8 00000080 f7 d8 70", True, "eax=0x80000000"),
+        ("b8 01000000 ff c8 76", True, ""),
+        ("b8 01000000 0f ba e0 20 72", True, "eax=1"),
+        ("b8 01000000 0f ba 21 00 72", None, ""),
+        ("b0 80 d0 e0 70", True, "al=128"),
+        ("b0 81 c0 e0 02 70", None, ""),
+        ("b0 80 c0 f8 0e 72", True, "al=128"),
+        ("31 c9 ba 04000000 85 d1 74", True, "ecx=0"),
         ("0f b6 01 83 e0 07 83 c8 10 a9 10000000 74", False, "or eax"),
     ]
     bodies = [bytes.fromhex(code+" 01 c3 c3") for code,_,_ in cases]
@@ -126,6 +143,7 @@ def check_branch_values(exe, root):
     # Only the last OR is needed. Do not attribute the outcome to the
     # earlier load or AND. The instructions remain in raw assembly.
     assert f"from +0x{starts[-1]+6:x} or eax" in text(rows[-1])
+    assert f"from +0x{starts[-2]:x} ecx=0" in text(rows[-3]) and "edx=4" not in text(rows[-3])
     assert "movzx" in text(run(exe,path,[f"function-asm {starts[-1]:x}"])[0])
 
 

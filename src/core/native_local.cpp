@@ -1,4 +1,5 @@
 #include "native_local.hpp"
+#include "native_branch.hpp"
 #include "native_call_inputs.hpp"
 #include "native_conditions.hpp"
 #include "native_decode.hpp"
@@ -1903,6 +1904,9 @@ static std::uint32_t producer_states(const Instruction &op) {
     const auto &ins=op.ins;
     const auto &effects=*ins.cpu_flags;
     auto possible=matching(effects.set_0|effects.set_1,effects.set_1);
+    if (ins.mnemonic==ZYDIS_MNEMONIC_NEG) return possible&(cf^zf);
+    if (ins.mnemonic==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3 &&
+        op.op[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op.op[2].imm.value.u<=1) return possible&~(of|cf);
     if (ins.operand_count_visible!=2) return possible;
     const auto &a=op.op[0],&b=op.op[1];
     const bool same=a.type==ZYDIS_OPERAND_TYPE_REGISTER && b.type==ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -1919,12 +1923,17 @@ static std::uint32_t producer_states(const Instruction &op) {
     const bool sub=m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_SUB;
     const bool bit_and=m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_TEST;
     if (same && (sub || m==ZYDIS_MNEMONIC_XOR)) return known_flags(width,0,0,false);
+    // SBB r,r is either 0 or -1, depending solely on carry-in.
+    if (same && m==ZYDIS_MNEMONIC_SBB) return possible&~of&pf&~(cf^sf)&(cf^zf);
     if (bit_and || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR)
         possible&=~(of|cf|(zf&(sf|~pf)));
     if (b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return possible;
     const auto value=b.imm.value.u&mask;
+    if (m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR)
+        return possible & branch::produced(m,width,branch::Facts{}.slice(width),branch::Facts::exact(value),false);
     if (sub || m==ZYDIS_MNEMONIC_ADD) {
         if (!value) possible&=~(cf|of);
+        if (!sub && value==sign) possible&=sf^of;
         if (sub) {
             // The minimum and maximum in each ordering exclude one outcome.
             if (value==mask) possible&=cf|zf;

@@ -11,20 +11,24 @@ using Facts=fixed_width::Facts;
 using U64=std::uint64_t;
 using U32=std::uint32_t;
 
-// Flags from TEST or CMP, including correlations that survive without a
-// literal. An unsigned enclosure crossing the sign bit says nothing about
-// signed order. All facts have first been sliced to the comparison width.
-inline U32 comparisons(unsigned width,bool test,Facts a,Facts b) {
+inline U32 result_states(unsigned width,Facts v) {
     using namespace xref::conditions;
-    if (a.full() && b.full()) return known_flags(width,a.value,b.value,test);
     const auto sign=U64{1}<<(width-1);
-    const auto v=Facts::arithmetic(test ? ZYDIS_MNEMONIC_AND : ZYDIS_MNEMONIC_SUB,width,a,b);
     auto states=~(zf&(sf|~pf));
     if (v.lo) states&=~zf;
     if (!v.hi) states&=zf;
     if (v.known&sign) states&=v.value&sign ? sf : ~sf;
     if ((v.known&255)==255) states&=std::popcount(std::uint8_t(v.value))%2 ? ~pf : pf;
-    if (test) return states&~(of|cf);
+    return states;
+}
+
+// An unsigned enclosure crossing the sign bit says nothing about signed
+// order. The two inputs have been sliced to the comparison width.
+inline U32 comparisons(unsigned width,Facts a,Facts b) {
+    using namespace xref::conditions;
+    if (a.full() && b.full()) return known_flags(width,a.value,b.value,false);
+    const auto sign=U64{1}<<(width-1);
+    auto states=result_states(width,Facts::arithmetic(ZYDIS_MNEMONIC_SUB,width,a,b));
     if ((a.value^b.value)&a.known&b.known) states&=~zf;
     auto order=[&](U64 bias,U32 below) {
         const auto lo=[&](Facts x) {return (x.lo^x.hi)&bias ? U64{0} : x.lo^bias;};
@@ -39,7 +43,68 @@ inline U32 comparisons(unsigned width,bool test,Facts a,Facts b) {
     return states;
 }
 
-// Query only the operands of the last comparison, inside its own basic
+inline bool integer_writer(ZydisMnemonic m) {
+    switch (m) {
+    case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_CMP:
+    case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR:
+    case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_NEG:
+    case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC:
+    case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR:
+    case ZYDIS_MNEMONIC_BT: case ZYDIS_MNEMONIC_BTS: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTC:
+        return true;
+    default: return false;
+    }
+}
+
+// Project only onto flags the instruction actually established. For
+// example INC and DEC keep the incoming CF. No undefined shift flag
+// or memory bit-string offset supplies a fact here.
+inline U32 produced(ZydisMnemonic m,unsigned width,Facts a,Facts b,bool same) {
+    using namespace xref::conditions;
+    const auto mask=fixed_width::low(width),sign=U64{1}<<(width-1);
+    const auto bit=[&](U64 at,U32 flag) { return !(a.known&at) ? UINT32_MAX : a.value&at ? flag : ~flag; };
+    switch (m) {
+    case ZYDIS_MNEMONIC_TEST: m=ZYDIS_MNEMONIC_AND; [[fallthrough]];
+    case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: {
+        const auto v=same ? (m==ZYDIS_MNEMONIC_XOR ? Facts::exact(0) : a) : Facts::arithmetic(m,width,a,b);
+        return result_states(width,v)&~(of|cf);
+    }
+    case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_SUB: return comparisons(width,a,b);
+    case ZYDIS_MNEMONIC_NEG: return comparisons(width,Facts::exact(0),a)&(cf^zf);
+    case ZYDIS_MNEMONIC_DEC: return forget(comparisons(width,a,Facts::exact(1)),ZYDIS_CPUFLAG_CF);
+    case ZYDIS_MNEMONIC_INC: b=Facts::exact(1); [[fallthrough]];
+    case ZYDIS_MNEMONIC_ADD: {
+        auto states=result_states(width,Facts::arithmetic(ZYDIS_MNEMONIC_ADD,width,a,b));
+        if (m==ZYDIS_MNEMONIC_ADD) {
+            if (a.hi<=mask-b.hi) states&=~cf;
+            if (a.lo>mask-b.lo) states&=cf;
+        }
+        if (a.known&b.known&sign) {
+            if ((a.value^b.value)&sign) states&=~of;
+            else states&=a.value&sign ? sf^of : ~(sf^of);
+        } else if (!a.hi || !b.hi) states&=~of;
+        return states;
+    }
+    case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR: {
+        const auto count=unsigned(b.value)&(width==64 ? 63u : 31u);
+        if (!b.full() || !count) return UINT32_MAX;
+        const bool left=m==ZYDIS_MNEMONIC_SHL,arithmetic=m==ZYDIS_MNEMONIC_SAR;
+        const auto v=count>=width && !arithmetic ? Facts::exact(0) :
+            Facts::arithmetic(m,width,a,Facts::exact(std::min(count,width-1)));
+        auto states=result_states(width,v);
+        if (count<width) states&=bit(U64{1}<<(left ? width-count : count-1),cf);
+        else if (arithmetic) states&=bit(sign,cf);
+        if (count==1) states&=left ? ~(of^sf^cf) : arithmetic ? ~of : bit(sign,of);
+        return states;
+    }
+    case ZYDIS_MNEMONIC_BT: case ZYDIS_MNEMONIC_BTS: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTC:
+        if ((b.known&(width-1))==width-1) return bit(U64{1}<<(b.value&(width-1)),cf);
+        return UINT32_MAX;
+    default: return UINT32_MAX;
+    }
+}
+
+// Query only the operands of the last flag writer, inside its own basic
 // block. The same instruction limit covers both operands and all copies.
 struct Values {
     static constexpr unsigned limit=16;
@@ -95,27 +160,43 @@ struct Values {
         return Facts{}.slice(width);
     }
 
-    std::optional<bool> fixed(U32 at,U32 predicate,std::string &evidence) {
+    std::optional<bool> fixed(U32 at,U32 predicate,ZyanU32 supplied,std::string &evidence) {
         while (!code.empty() && code.back().ip>at) code=code.first(code.size()-1);
         if (code.size()<2 || code.back().ip!=at) return {};
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(image.at(at,true),ins,args) || ins.operand_count_visible!=2 ||
-            (ins.mnemonic!=ZYDIS_MNEMONIC_CMP && ins.mnemonic!=ZYDIS_MNEMONIC_TEST)) return {};
+        if (!intel_decoder().read(image.at(at,true),ins,args) || !ins.operand_count_visible ||
+            ins.operand_count_visible>2 || !integer_writer(ins.mnemonic)) return {};
+        if (ins.operand_count_visible==1) args[1]={};
         const unsigned width=args[0].size;
         if (width!=8 && width!=16 && width!=32 && width!=64) return {};
         const bool same=args[0].type==ZYDIS_OPERAND_TYPE_REGISTER && args[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
             args[0].reg.value==args[1].reg.value;
         code=code.first(code.size()-1);
         if (code.size()>limit) code=code.last(limit);
+        const auto verdict=[&](Facts a,Facts b) -> std::optional<bool> {
+            const auto states=xref::conditions::forget(produced(ins.mnemonic,width,a,b,same),~supplied);
+            if (!states || ((states&predicate) && (states&~predicate))) return {};
+            return (states&predicate)!=0;
+        };
         const auto evaluate=[&](Facts &a,Facts &b) -> std::optional<bool> {
             const auto pos=static_cast<unsigned>(code.size());
             a=operand(pos,args[0],width);
+            const auto left=definitions;
+            definitions=0;
             b=same ? a : operand(pos,args[1],width);
+            const auto right=definitions;
+            definitions|=left;
             if (!definitions) return {};
-            const auto states=comparisons(width,ins.mnemonic==ZYDIS_MNEMONIC_TEST,a,b);
-            if (!states || ((states&predicate) && (states&~predicate))) return {};
-            return (states&predicate)!=0;
+            const auto outcome=verdict(a,b);
+            if (outcome && left && right) {
+                // Remove a dependency only if the verdict still holds
+                // with every bit of that operand left unconstrained.
+                const auto unknown=Facts{}.slice(width);
+                if (verdict(a,unknown)==outcome) { b=unknown; definitions=left; }
+                else if (verdict(unknown,b)==outcome) { a=unknown; definitions=right; }
+            }
+            return outcome;
         };
         Facts a,b;
         const auto result=evaluate(a,b);
