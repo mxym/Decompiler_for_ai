@@ -1386,6 +1386,21 @@ struct PreparedArguments {
         void finish(PreparedArguments &out) {
             while (pending) commit(out,std::countr_zero(pending));
         }
+        void older_literals(PreparedArguments &out,const Image &image,const FunctionCode &code,U32 ip) {
+            // Layout is settled. A long preparation may leave the source
+            // before the scan's first instruction. Only ask for the exact
+            // bits of a pending store, never a new pointer or input.
+            for (auto mask=pending&~vectors;mask;mask&=mask-1) {
+                const unsigned i=std::countr_zero(mask);
+                const auto reg=static_cast<Reg>(ZYDIS_REGISTER_RAX+std::countr_zero(source[i]));
+                ZydisDecodedOperand src{};
+                src.type=ZYDIS_OPERAND_TYPE_REGISTER;
+                src.size=writes[i];
+                src.reg.value=physical_register(reg,src.size);
+                if (const auto value=register_literal(image,code,ip,src,true))
+                    commit(out,i,number(*value,writes[i],writes[i]));
+            }
+        }
         void written(PreparedArguments &out,const WinStackWidths &widths,const Image &image,U32 ip,
                      const FunctionOp &op,unsigned j) {
             const auto &dst=op.ops[j];
@@ -2950,6 +2965,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                 if (padded_extent && stack && !private_frame(pos)) return true;
                 break;
             }
+            if (!left && facts && flow.sources.pending && !flow.conflict() && code.partial.empty())
+                flow.sources.older_literals(*facts,image,code,ip);
         }
         if (facts) flow.sources.finish(*facts);
         return flow.conflict();
@@ -4006,7 +4023,8 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     writes.verified_local=!code.partial.empty();
     // Stacked stores can have been compacted into text, or a group of
     // writes. Their instruction addresses survive in the decoded code.
-    if (stack && !recursive && !landing) writes.slots=(1u<<writes.stack.size())-1;
+    if (stack && !landing && (!recursive || code.partial.empty()))
+        writes.slots=(1u<<writes.stack.size())-1;
     // A scalar load can precede the eight visible rows while integer
     // stores prepare aggregate inputs. Look up its physical assignment
     // in the same short instruction window as the stack writes.

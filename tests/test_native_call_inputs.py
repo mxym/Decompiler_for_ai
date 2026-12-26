@@ -3110,6 +3110,29 @@ def check_nested_lifetime_inputs(exe, path):
         assert (f"sub_{target:x}(" in text(result)) == (clear and not extra), (clear, extra, result)
 
 
+def check_recursive_stack_writes(exe, path):
+    # No independent layout. The selected row may still describe exact
+    # preceding writes on a self call to the actual entry.
+    def selected(change="", offset=0):
+        caller = bytes.fromhex("4883ec38 31c0 c7442428 ffffffff 89442420 " + change + " 8b09")
+        pc = 0x1000 + len(caller)
+        caller += direct(0xe8, pc, 0x1000 + offset) + bytes.fromhex("4883c438 c3")
+        data, _ = program([caller])
+        struct.pack_into("<I", data, 0x98 + 16, 0x1000)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        first, body, repeat = run(exe, path, [ask, "explain entry", ask], mode="--session-compact")
+        assert text(first) == text(repeat) and "[prior " not in text(body)
+        return text(first)
+
+    row = selected()
+    assert row == "call +0x1000 [prior mem32[rsp+32]=0@+0x100e,mem32[rsp+40]=0xffffffff@+0x1006]", row
+    assert "mem32[rsp+32]" not in selected("8b442420")
+    assert "[prior " not in selected("ffd3")
+    assert "[prior " not in selected("488d442420")
+    assert "[prior " not in selected(offset=4)
+
+
 def check_recursive_and_atomic(exe, path):
     # The same entry called recursively is independently read as a
     # two-slot function. A call to its interior cannot use that proof.
@@ -3175,10 +3198,10 @@ def set_call_literal(data, kind, number, writable=False, reloc=False):
 def check_stack_load_literals(exe, path):
     # Separate the outgoing store from its call and reuse the register
     # so only the reaching source can supply a numeric argument.
-    def selected(code, writable=False, reloc=False, reuse=True):
+    def selected(code, writable=False, reloc=False, reuse=True, gap=0):
         callee = bytes.fromhex("488b442428 01c8 01d0 4401c0 4401c8 c3")
         caller = bytes.fromhex("4883ec38 " + code + " 4889442420")
-        caller += bytes.fromhex(("31c0 " if reuse else "") + "8b09 4989d9 4989f0 4c89e2 4c89e9")
+        caller += bytes.fromhex(("31c0 " if reuse else "") + "90 " * gap + "8b09 4989d9 4989f0 4c89e2 4c89e9")
         pc = 0x1010 + len(caller)
         caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")
         data, _ = program([callee, caller])
@@ -3212,6 +3235,16 @@ def check_stack_load_literals(exe, path):
             assert ",rax)" in result and ",u64(" not in result, result
         for result in selected(code):
             assert ",mem64[rsp+32])" in result, result
+
+    # The bounded layout walk can find the store before it reaches
+    # the defining instruction. Continue only that exact physical value.
+    for code, value in (("b807000000", 7), ("b807000000 83c001", 8)):
+        body, row = selected(code, gap=10)
+        assert f",u64({value}))" in body and f",mem64[rsp+32]={value})" in row
+    for code in ("b807000000 b400", "85db 7405 b807000000", "b807000000 ffd3",
+                 "b807000000 " + "90 " * 16):
+        body, row = selected(code, gap=10)
+        assert ",mem64[rsp+32])" in body and ",mem64[rsp+32])" in row, (body, row)
 
 
 def check_copied_store_literals(exe, path):
@@ -5381,6 +5414,7 @@ if __name__ == "__main__":
         check_separate_returns(exe, root / "separate-returns.dll")
         check_home_cursor(exe, root / "cursor.dll")
         check_nested_lifetime_inputs(exe, root / "base.dll")
+        check_recursive_stack_writes(exe, root / "recursive-stack-writes.dll")
         check_recursive_and_atomic(exe, root / "recursive.dll")
         check_thread_loads(exe, root / "thread-loads.dll")
         check_vector_parts(exe, root / "vector.dll")
