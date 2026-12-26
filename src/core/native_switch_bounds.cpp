@@ -1658,7 +1658,7 @@ bool cold_path(const Image &image,NoReturnCalls &exits,std::int64_t target,bool 
          tail_adapter(image,ip,caller) || win64_leaf_exit(image,ip))) return true;
     const auto end=owner ? owner->end : image.pe.image_size;
     bool constants=true;
-    for (unsigned n=0;n<4 && ip<end;++n) {
+    for (unsigned n=0;n<8 && ip<end;++n) {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         if (!intel_decoder().read(image.at(ip,true),ins,v) || ins.length>end-ip) return false;
@@ -1671,7 +1671,7 @@ bool cold_path(const Image &image,NoReturnCalls &exits,std::int64_t target,bool 
             return dest>=0 && dest<image.pe.image_size && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
                    ins.operand_width==64 && exits.ends_cold_arm(ip,static_cast<std::uint32_t>(dest));
         }
-        if (n && constants && owner && ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.raw.imm[0].is_relative) {
+        if (n && n<4 && constants && owner && ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.raw.imm[0].is_relative) {
             const auto dest=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
             if (dest<0 || dest>=image.pe.image_size) return false;
             join=static_cast<std::uint32_t>(dest);
@@ -1679,8 +1679,15 @@ bool cold_path(const Image &image,NoReturnCalls &exits,std::int64_t target,bool 
         }
         constants&=ins.mnemonic==ZYDIS_MNEMONIC_MOV && number(v[0])>=0 && v[0].size>=32 &&
                   number(v[0])!=number(ZYDIS_REGISTER_RSP) && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
-        if (ins.mnemonic!=ZYDIS_MNEMONIC_LEA && ins.mnemonic!=ZYDIS_MNEMONIC_MOV &&
-            ins.mnemonic!=ZYDIS_MNEMONIC_NOP) return false;
+        // A folded narrow load before UD2, or vector cleanup and argument
+        // setup before a terminating call, cannot branch. Never use their
+        // effects to infer a returning continuation.
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_NOP:
+        case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_MOVZX:
+        case ZYDIS_MNEMONIC_VZEROUPPER: break;
+        default: return false;
+        }
         ip+=ins.length;
     }
     return false;

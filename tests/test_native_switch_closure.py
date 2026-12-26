@@ -1423,6 +1423,15 @@ def run(exe, root):
     check(cold)
     emit(cold, 0x93, "c3")
     check(cold, valid=False)
+    # The terminating opcode must be reachable on every normal path,
+    # including after folded byte/word loads or vector cleanup.
+    narrow = cold.copy()
+    emit(narrow, 0x90, "0f b7 04 25 78 00 00 00 c5 f8 77 4c 8b ca 48 8d 0a 0f 0b")
+    check(narrow)
+    emit(narrow, 0x9b, "74 04 90")
+    check(narrow, valid=False)
+    emit(narrow, 0x90, "0f b7 04 25 78 00 00 00 c3 0f 0b")
+    check(narrow, valid=False)
 
     # A small separate runtime row can set constants and return to an
     # existing continuation. No facts may be imported across that edge.
