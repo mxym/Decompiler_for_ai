@@ -241,6 +241,39 @@ std::string indexed_load_at(std::uint32_t ip,const ZydisDecodedOperand &memory) 
     if (disp) text+=(disp<0 ? "-0x" : "+0x")+hex_rva(disp<0 ? -disp : disp);
     return text+"] @+0x"+hex_rva(ip);
 }
+
+unsigned win64_register_jump_length(const Image &image,std::uint32_t site) {
+    if (image.symbols || image.sysv_abi() || image.go_code(site)) return 0;
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    return intel_decoder().read(image.at(site,true),ins,ops) &&
+           ins.mnemonic==ZYDIS_MNEMONIC_JMP && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ? ins.length : 0;
+}
+
+// MSVC also re-enters an earlier table at a single, constant row.
+// The slot is an unsigned RVA and can lie in the trailing .text bytes
+// of this unwind range. Never treat nearby words as additional rows.
+std::optional<std::uint32_t> fixed_rva_target(const Image &image,std::uint32_t load,
+                                             std::uint32_t site,unsigned length,
+                                             const ZydisDecodedOperand &memory,std::uint64_t row) {
+    const auto table=memory.mem.disp.value;
+    if (table<=0 || table>=image.pe.image_size || row>(image.pe.image_size-table)/4) return {};
+    const auto start=static_cast<std::uint32_t>(table),offset=static_cast<std::uint32_t>(row*4);
+    const auto slot=start+offset;
+    if (!image.readonly_section(start,std::size_t(offset)+4,true) || !image.loader_unchanged(slot,4)) return {};
+    const auto range=image.function_range(site);
+    const auto data=image.at(slot);
+    if (!range || data.size()<4 || load<range->first || load>=site || length>range->second-site) return {};
+    const auto after=site+length;
+    const auto dest=load_word<std::uint32_t>(data.data());
+    if (dest<range->first || dest>=range->second || (load<=dest && dest<after)) return {};
+    ZydisDecodedInstruction first;
+    if (!intel_decoder().read(image.at(dest,true),first,nullptr) || first.length>range->second-dest) return {};
+    if (dest<load && first.length>load-dest) return {};
+    if (slot+4>range->first && (start<after || start<dest+first.length)) return {};
+    return dest;
+}
+
 struct State {
     std::uint32_t ip;
     std::uint32_t flags=UINT32_MAX; // Feasible assignments to the five Jcc flags.
@@ -782,6 +815,20 @@ TransferPaths::RelativeInputs TransferPaths::relative_inputs(const Image &image,
             auto update=[&](Term &term,bool take) {
                 if (term.reg==-4) return stack(term);
                 if (term.reg<0) return;
+                if ((m==ZYDIS_MNEMONIC_CDQE && term.reg==0) ||
+                    (m==ZYDIS_MNEMONIC_MOVSXD && args[0].size==64 && gpr(args[0].reg.value)==term.reg &&
+                     args[1].type==ZYDIS_OPERAND_TYPE_REGISTER && args[1].size==32)) {
+                    // Recover a literal before sign extension. A negative
+                    // selector must not be mistaken for a small table row.
+                    ZydisDecodedOperand src{};
+                    src.type=ZYDIS_OPERAND_TYPE_REGISTER;
+                    src.size=32;
+                    src.reg.value=m==ZYDIS_MNEMONIC_CDQE ? ZYDIS_REGISTER_EAX : args[1].reg.value;
+                    if (const auto value=constant(image,ip,src,out))
+                        term.literal(static_cast<std::uint64_t>(static_cast<std::int32_t>(*value)));
+                    else term.reg=-2;
+                    return;
+                }
                 for (unsigned i=0;i<ins.operand_count;++i) {
                     const auto &v=args[i];
                     if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
@@ -2731,13 +2778,8 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                         if (origin && explain && unique && sole && out.complete && !path.spill &&
                             !wanted.stack && !original.stack && !original.table && !expression &&
                             m==ZYDIS_MNEMONIC_MOV && gpr(v.mem.base)>=0 && gpr(v.mem.index)>=0 &&
-                            !image.symbols && !image.sysv_abi() && !image.go_code(site)) {
-                            ZydisDecodedInstruction jump;
-                            ZydisDecodedOperand dest[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-                            if (intel_decoder().read(image.at(site,true),jump,dest) &&
-                                jump.mnemonic==ZYDIS_MNEMONIC_JMP && dest[0].type==ZYDIS_OPERAND_TYPE_REGISTER)
-                                describe(path,indexed_load_at(ip,v),{},Base::Snapshot);
-                        }
+                            win64_register_jump_length(image,site))
+                            describe(path,indexed_load_at(ip,v),{},Base::Snapshot);
                     }
                     auto next=path;
                     if (v.mem.index==ZYDIS_REGISTER_NONE && next.load(v.mem.disp.value))
@@ -2895,17 +2937,32 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                     ZydisDecodedInstruction load;
                     ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
                     const auto a=v.reg.value,b=ops[1].reg.value;
-                    if (incoming(image,before,taken,load,args,out) && !taken &&
-                        load.mnemonic==ZYDIS_MNEMONIC_MOVSXD && load.address_width==64 &&
-                        args[0].type==ZYDIS_OPERAND_TYPE_REGISTER && args[0].size==64 &&
+                    if (incoming(image,before,taken,load,args,out) && !taken && load.address_width==64 &&
+                        (load.mnemonic==ZYDIS_MNEMONIC_MOVSXD || load.mnemonic==ZYDIS_MNEMONIC_MOV) &&
+                        args[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                         args[1].type==ZYDIS_OPERAND_TYPE_MEMORY && args[1].size==32 &&
                         args[1].mem.segment!=ZYDIS_REGISTER_FS && args[1].mem.segment!=ZYDIS_REGISTER_GS &&
-                        ((args[0].reg.value==a && args[1].mem.base==b) ||
-                         (args[0].reg.value==b && args[1].mem.base==a)) && gpr(args[1].mem.index)>=0) {
+                        ((gpr(args[0].reg.value)==gpr(a) && args[1].mem.base==b) ||
+                         (gpr(args[0].reg.value)==gpr(b) && args[1].mem.base==a)) && gpr(args[1].mem.index)>=0) {
                         const auto &mem=args[1].mem;
-                        const bool relative=!mem.disp.value && mem.scale==4 && mem.index!=mem.base &&
+                        const bool rva=load.mnemonic==ZYDIS_MNEMONIC_MOV;
+                        const auto jump_length=rva ? win64_register_jump_length(image,site) : 0u;
+                        if (args[0].size!=(rva ? 32 : 64) ||
+                            (rva && (!jump_length || mem.scale!=4 || mem.disp.value<=0 || mem.index==mem.base ||
+                                     !path.empty() || path.abi || path.spill))) {out.complete=false;return;}
+                        const bool relative=!rva && !mem.disp.value && mem.scale==4 && mem.index!=mem.base &&
                                             path.empty() && !path.abi;
                         const auto inputs=relative_inputs(image,before,mem.base,mem.index,out,origin!=nullptr);
+                        if (rva && out.complete && inputs.closed && inputs.base_known && !inputs.distinct &&
+                            !inputs.guarded_indices && !inputs.abi_indices && inputs.pairs.size()==1 &&
+                            inputs.base==image.pe.image_base && ip+ins.length==site) {
+                            const auto row=inputs.pairs.front().second;
+                            if (const auto dest=fixed_rva_target(image,before,site,jump_length,args[1],row)) {
+                                accept(*dest,false);
+                                if (origin) out.selected.emplace_back(static_cast<std::uint32_t>(row),*dest);
+                                return;
+                            }
+                        }
                         if (relative && (!inputs.pairs.empty() || (inputs.closed && inputs.guarded_indices))) {
                             bool exact=inputs.closed;
                             if (exact && inputs.guarded_indices) {
@@ -2955,7 +3012,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                         }
                         if (!origin) {out.complete=false;return;}
                         const std::string base=ZydisRegisterGetString(mem.base);
-                        auto expr=base+"+i32"+indexed_load_at(before,args[1]);
+                        auto expr=base+(rva ? "+u32" : "+i32")+indexed_load_at(before,args[1]);
                         DispatchInput info;
                         const auto address=inputs.base && !inputs.distinct ? image.from_va(*inputs.base) : std::nullopt;
                         if (address) {

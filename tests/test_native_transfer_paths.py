@@ -286,6 +286,46 @@ def run(exe, root):
         prefix = raw(op)
         return prefix + struct.pack("<i", target - start - len(prefix) - 4)
 
+    # One selected RVA is a concrete transition. Adjacent dwords, even
+    # valid in-function labels, do not become additional switch cases.
+    for name in ("cdqe", "movsxd", "data", "unknown", "negative", "overwritten",
+                 "wrong-base", "high-bit", "writable", "loader", "outside", "inside-jump", "slot", "gs"):
+        table = 0x2040 if name in ("data", "writable", "loader") else 0x10c0
+        code = rip_ref("4c 8d 2d", 0x1000, 4 if name=="wrong-base" else 0)
+        if name!="unknown":
+            code += raw("b8 ff ff ff ff" if name=="negative" else "b8 01 00 00 00")
+        code += raw("89 45 18")
+        code += raw("48 63 c0" if name=="movsxd" else "48 98")
+        if name=="gs":
+            code += b"\x65"
+        code += raw("41 8b 8c 85") + struct.pack("<I", table)
+        if name=="overwritten":
+            code += raw("b1 02")
+        code += raw("4c 01 e9")
+        site = 0x1000+len(code)
+        data = program(code+raw("ff e1"))
+        struct.pack_into("<I", data, 0x4e4, 0x10cc)
+        target = {"high-bit": 0x80001090, "outside": 0x10f0,
+                  "inside-jump": site+1, "slot": table+4}.get(name, 0x1090)
+        struct.pack_into("<III", data, 0x440 if table==0x2040 else 0x2c0, 0x1080, target, 0x10a0)
+        if name=="writable":
+            struct.pack_into("<I", data, 0x98+240+40+36, 0xc0000040)
+        if name=="loader":
+            struct.pack_into("<II", data, 0x98+112+12*8, table+4, 8)
+        valid = name in ("cdqe", "movsxd", "data")
+        expected = {0x1090} if valid else set()
+        check("rva-row-"+name, data, site, expected, partial=not valid,
+              via="r13+u32[r13+rax*4+0x10c0]" if name=="unknown" else None)
+        path = root / f"rva-row-{name}.exe"
+        commands = "".join(f"explain {site:x}[{i}] 1\n" for i in range(3))
+        out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(), timeout=20)
+        assert len(out.splitlines())==3
+        for i, row in enumerate(map(json.loads, out.splitlines())):
+            if valid and i==1:
+                assert row["lines"][0]["rva"]==0x1090, (name, row)
+            else:
+                assert "error" in row, (name, row)
+
     # A symbolic external destination is neither a code RVA nor an unknown
     # transfer. Check the actual use separately from loading the IAT slot.
     def import_case(name, code, expected, *, unresolved=False, writable=False, delay=False, helper=b""):
