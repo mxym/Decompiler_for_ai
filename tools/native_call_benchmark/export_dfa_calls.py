@@ -34,8 +34,7 @@ def unique_export_targets(pairs):
             and re.fullmatch(EXPORT_IDENTIFIER, name)}
 
 
-def named_export_forms(line, names):
-    """Read a single exact exported identifier when the body omits its numeric address."""
+def named_export_matches(line, names):
     if not names or "\n" in line or "\r" in line:
         return [], []
     scan = C_COMMENTS.sub(lambda match: " " * len(match[0]), line)
@@ -55,6 +54,12 @@ def named_export_forms(line, names):
         if invocation is not None:
             args, end = invocation
             invocations.append((names[name], len(args), line[match.start():end]))
+    return raw, invocations
+
+
+def named_export_forms(line, names):
+    """Read a single exact exported identifier when the body omits its numeric address."""
+    raw, invocations = named_export_matches(line, names)
     if len(raw) + len(invocations) != 1:
         return [], []
     if invocations:
@@ -65,7 +70,7 @@ def named_export_forms(line, names):
         return [], []
     if DFA_PHYSICAL_INPUTS.search(line, match.end()):
         kind = "physical_evidence"
-    elif "[" in scan[match.end():] or "(" in match["separator"]:
+    elif "[" in match.string[match.end():] or "(" in match["separator"]:
         kind = "snapshot"
     else:
         kind = "raw"
@@ -78,7 +83,7 @@ def same_row(before, after):
     return PAGE_TARGET_NAME.sub(r"\1", before).strip() == PAGE_TARGET_NAME.sub(r"\1", after).strip()
 
 
-def ordered_terms(line, machine, complete):
+def ordered_terms(line, machine, complete, names=None):
     """Accept only separate, left-to-right short-circuit operands."""
     head = re.match(r"\s*(?:L[0-9a-f]+:\s*)?if\b\s*", line)
     if not head or len(machine) + len(complete) > 16:
@@ -95,17 +100,60 @@ def ordered_terms(line, machine, complete):
         return None
     if re.search(r"""[?"']|operator\s*(?:&&|\|\|)""", condition):
         return None
-    terms = []
-    for piece in re.split(r"&&|\|\|", condition):
+    terms, numeric_raw, numeric_complete = [], [], []
+    # Every named token must belong to a single operand. Do not credit
+    # nested calls or a separate action after the closing parenthesis.
+    outstanding = sum(map(len, named_export_matches(line, names)))
+    # A call with a displayed address can also spell an export name.
+    # Prefer the numeric form within that operand, not across the row.
+    scan = C_COMMENTS.sub(lambda match: " " * len(match[0]), condition)
+    start = 0
+    for separator in re.finditer(r"&&|\|\||\Z", scan):
+        if not scan[start:separator.start()].strip():
+            return None
+        piece = condition[start:separator.start()]
+        start = separator.end()
         raw, rendered = visible_forms(piece)
         if len(raw) + len(rendered) > 1:
             return None
+        named_raw, named_complete = named_export_forms(piece, names)
+        if named_raw or named_complete:
+            outstanding -= 1
+            if raw or rendered:
+                if not rendered or not named_complete or rendered[0][:2] != named_complete[0][:2]:
+                    return None
+                if re.sub(r"^\+0x[\da-fA-F]+\s*->\s*", "", rendered[0][2]) != named_complete[0][2]:
+                    return None
+        if raw or rendered:
+            numeric_raw.extend(raw)
+            numeric_complete.extend(rendered)
+        else:
+            raw, rendered = named_raw, named_complete
         if raw or rendered:
             terms.append((raw or rendered)[0])
-    if ([item for item in terms if len(item) == 2] != machine or
-            [item for item in terms if len(item) == 3] != complete):
+    if outstanding or len(terms) > 16 or numeric_raw != machine or numeric_complete != complete:
         return None
     return terms
+
+
+def row_calls(line, names):
+    machine, complete = visible_forms(line)
+    numeric = len(machine) + len(complete)
+    if numeric > 1 or (names and ("&&" in line or "||" in line)):
+        terms = ordered_terms(line, machine, complete, names)
+        if terms and len(terms) > 1:
+            return ([term for term in terms if len(term) == 2],
+                    [term for term in terms if len(term) == 3], len(terms) - numeric, terms)
+        # A rejected mixed expression cannot use the first E8 as a
+        # fallback for its sole numeric target.
+        if terms is None and numeric == 1 and any(named_export_matches(line, names)):
+            return None
+    if numeric:
+        return machine, complete, 0, None
+    machine, complete = named_export_forms(line, names)
+    if machine or complete:
+        return machine, complete, 1, None
+    return None
 
 
 class CallAnchors:
@@ -258,13 +306,9 @@ def get_function(session, anchors, entry, diagnostics):
         candidates = {}
         row_addresses = {}
         for i, line in enumerate(lines):
-            forms = visible_forms(line)
-            named = False
-            if not any(forms):
-                forms = named_export_forms(line, anchors.export_names)
-                named = any(forms)
-            if any(forms):
-                candidates[i] = (*forms, named)
+            forms = row_calls(line, anchors.export_names)
+            if forms:
+                candidates[i] = forms
         # Multi-line responses use a single source address for the page. Query
         # the line and its neighboring source rows using the public pagination.
         for i in sorted({j for i in candidates for j in (i, i + 1) if j < len(lines)}):
@@ -274,13 +318,13 @@ def get_function(session, anchors, entry, diagnostics):
                 diagnostics["page_row_disagreement"] += 1
                 continue
             row_addresses[i] = items[0]["rva"]
-        for i, (machine, complete, named) in candidates.items():
+        for i, forms in candidates.items():
             anchor = row_addresses.get(i)
             if not isinstance(anchor, int):
                 diagnostics["unmapped_no_display_anchor"] += 1
                 continue
             next_rva = row_addresses.get(i + 1)
-            all_claims.append((anchor, next_rva, machine, complete, lines[i], named))
+            all_claims.append((anchor, next_rva, lines[i], forms))
         source_pages.append((start, lines, row_addresses))
         if not page.get("limited"):
             break
@@ -292,9 +336,10 @@ def get_function(session, anchors, entry, diagnostics):
         diagnostics["continued_pages"] += 1
         start = next_skip
 
-    displayed = sorted({a for anchor, next_rva, _, _, _, _ in all_claims
+    displayed = sorted({a for anchor, next_rva, _, _ in all_claims
                         for a in (anchor, next_rva) if isinstance(a, int)})
-    legacy_displayed = sorted({a for anchor, next_rva, _, _, _, named in all_claims if not named
+    legacy_displayed = sorted({a for anchor, next_rva, _, (machine, complete, named, _) in all_claims
+                               if named < len(machine) + len(complete)
                                for a in (anchor, next_rva) if isinstance(a, int)})
     fully_paged = None
     reliable = not error_seen
@@ -315,9 +360,8 @@ def get_function(session, anchors, entry, diagnostics):
                         reliable = False
         return fully_paged
 
-    for anchor, next_row, machine, complete, line, named in all_claims:
+    for anchor, next_row, line, (machine, complete, named, terms) in all_claims:
         if len(machine) + len(complete) > 1:
-            terms = ordered_terms(line, machine, complete)
             calls = anchors.folded_calls(anchor, entry, display_boundaries(), len(terms)) if terms else None
             if not reliable or not calls or any(call_target(anchors.pe, pc) != term[0]
                                                 for pc, term in zip(calls, terms)):
@@ -326,6 +370,8 @@ def get_function(session, anchors, entry, diagnostics):
                 diagnostics["unmapped_complete_call"] += len(complete)
                 continue
             diagnostics["ordered_conditional_calls"] += len(calls)
+            if named:
+                diagnostics["named_export_attribution"] += named
             for pc, term in zip(calls, terms):
                 (raw if len(term) == 2 else rendered).append((pc, *term))
             continue

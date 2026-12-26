@@ -37,6 +37,10 @@ python -m unittest discover -s "$bench"
 
 Pass `--unique-export-names` to `export_dfa_calls.py` and save a separate JSONL to attribute calls whose ordinary display identifies a target by export name alone. This option takes exact names from the analyzed PE, requires both the name and its address to be unique, and verifies attribution using the paged body and the machine E8. Apply the same extraction rule to both versions of a comparison. Keep the original extraction rules and results when publishing a revised score.
 
+同一短路条件可同时包含唯一导出名和带地址的调用。导出器逐项读取，并对照分页边界与 E8 目标。只有各路径调用序列都是同一顺序的前缀时才合并登记。嵌套调用、同名歧义和可跳过前一调用的路径不据此计入。
+
+A short-circuit condition can mix unique export names with calls identified by address. The exporter checks each operand against page boundaries and E8 targets. Each path must execute a prefix of one common call sequence. Nested calls, ambiguous names and paths that skip an earlier call do not qualify.
+
 ## 批量比较 / Module benchmark
 
 见 [50 个项目的实测及评分口径](../../docs/devlog/2026-12-20-native-module-comparison.md)。生成上述 DLL 和 `.truth.json` 后，把成对的文件放在同一目录。每个 DLL 文件名唯一。可选的 `families.json` 把同一项目的不同构建映射到相同的项目名，例如 `{"gcc-zlib":"zlib","clang-zlib":"zlib"}`。未指定的文件各算一个项目。
