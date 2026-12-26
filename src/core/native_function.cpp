@@ -6955,6 +6955,155 @@ std::optional<std::vector<FlowInstruction>> unwind_call_sites(const Image &image
     return sites;
 }
 
+// Exceptional entries don't inherit the ordinary caller's register state.
+// Quote a value only when the callee reads that location and its last
+// definition survives to the CALL. Keep partial layouts in physical order
+// with register names, even if RCX and RDX are both present.
+namespace {
+struct UnwindInputs {
+    using Values=std::array<std::string,4>;
+    using Edge=std::pair<std::uint32_t,std::uint32_t>;
+    static constexpr ZydisRegister slots[]={ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
+    const Image &image;
+    const FunctionCode &code;
+    bool local;
+    std::vector<std::uint32_t> entries;
+    std::optional<std::vector<Edge>> branches;
+
+    std::uint32_t entry(std::uint32_t pc) const {
+        const auto bound=std::upper_bound(entries.begin(),entries.end(),pc);
+        return bound==entries.begin() ? 0 : *std::prev(bound);
+    }
+    Values before(std::uint32_t pc,std::uint32_t stop,unsigned wanted,bool partial) const;
+    bool collect(std::uint32_t pc,std::uint32_t landing,FunctionCode::KnownCall &site,Values &inputs);
+};
+
+UnwindInputs::Values UnwindInputs::before(std::uint32_t pc,std::uint32_t stop,unsigned wanted,bool partial) const {
+    Values inputs;
+    unsigned changed=0;
+    bool stored=false;
+    auto it=code.ops.find(pc);
+    for (unsigned steps=0;wanted && steps<(local ? 8u : 1u) && it!=code.ops.begin();++steps) {
+        const auto &[next,op]=*it;
+        // collect() has already accounted for all edges into the CALL.
+        if ((op.incoming && (steps || op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL)) ||
+            op.remote_label || op.non_branch_entry || next<=stop) break;
+        const auto &[ip,move]=*--it;
+        const auto &ins=move.ins;
+        if (ip<stop || ip+ins.length!=next || ins.address_width!=64 ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            (ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
+        // The fall-through of a null check can still have one predecessor.
+        if ((move.direct && flags_test(ins.mnemonic)) || ins.mnemonic==ZYDIS_MNEMONIC_TEST ||
+            ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        const bool address=ins.mnemonic==ZYDIS_MNEMONIC_LEA;
+        const bool copy=ins.mnemonic==ZYDIS_MNEMONIC_MOV;
+        if (ins.operand_count_visible!=2) break;
+        const auto &dst=move.ops[0],&source=move.ops[1];
+        if (!address && !copy && !((ins.mnemonic==ZYDIS_MNEMONIC_ADD || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
+            dst.type==ZYDIS_OPERAND_TYPE_REGISTER && source.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) break;
+        if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            // Even a store through a different base can alias a prior
+            // load. It need not invalidate an address made with LEA.
+            stored=true;
+            continue;
+        }
+        const int id=dst.type==ZYDIS_OPERAND_TYPE_REGISTER ? gpr_number(dst.reg.value) : -1;
+        if (id<0 || id==4) break;
+        changed|=1u<<id; // Includes partial writes and self-dependent definitions.
+        const auto live=[&](ZydisRegister r) {
+            const int n=gpr_number(r);
+            return n>=0 && !(changed&(1u<<n));
+        };
+        for (unsigned i=0;i<inputs.size();++i) {
+            const auto bit=1u<<i;
+            if (!(wanted&bit) || id!=gpr_number(slots[i])) continue;
+            wanted&=~bit;
+            if (dst.size!=64 || (!address && !copy)) break;
+            std::string value;
+            if (copy && source.type==ZYDIS_OPERAND_TYPE_REGISTER && source.size==64 &&
+                gpr_number(source.reg.value)>=0 && source.reg.value!=dst.reg.value) {
+                value=reg(source.reg.value);
+                // A loop can advance the iterator between MOV and CALL.
+                // Name the value at the copy, never the updated register.
+                if (!live(source.reg.value)) {
+                    if (!partial) break;
+                    value+="@+0x"+hex_rva(ip);
+                }
+            }
+            if (source.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                const auto &mem=source.mem;
+                if (address && (mem.base==ZYDIS_REGISTER_RIP || mem.base==ZYDIS_REGISTER_NONE || live(mem.base)) &&
+                    (mem.index==ZYDIS_REGISTER_NONE || live(mem.index)))
+                    value=location(image,ip,move,source,false);
+                if (copy && !stored && source.size==64 && live(mem.base) && mem.index==ZYDIS_REGISTER_NONE &&
+                    (local || mem.base==ZYDIS_REGISTER_RSP))
+                    value="["+location(image,ip,move,source,false)+"]";
+            }
+            inputs[i]=std::move(value);
+            break;
+        }
+    }
+    return inputs;
+}
+
+bool UnwindInputs::collect(std::uint32_t pc,std::uint32_t landing,FunctionCode::KnownCall &site,Values &inputs) {
+    unsigned wanted=site.inputs&site.wide&~site.vectors&15u;
+    if (site.literals) wanted&=~site.literals->mask;
+    if (!wanted || image.sysv_abi() || (!local && site.count!=1) || pc==landing) return false;
+    const auto at=code.ops.find(pc);
+    const auto &call=at->second;
+    if (call.remote_label || call.non_branch_entry || call.incoming>2) return false;
+    if (!call.incoming) inputs=before(pc,landing,wanted,site.incomplete);
+    else {
+        // Build the reverse index at most once, only for a branch into
+        // a selected CALL. A noreturn instruction cannot fall through.
+        if (!local) return false;
+        if (!branches) {
+            auto &edges=branches.emplace();
+            for (const auto &[ip,op]:code.ops)
+                if (op.destination && op.destination->ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
+                    (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP || flags_test(op.ins.mnemonic)))
+                    edges.emplace_back(*op.direct,ip);
+            std::sort(edges.begin(),edges.end());
+        }
+        const auto edges=std::ranges::equal_range(*branches,pc,{},&Edge::first);
+        if (edges.size()!=call.incoming) return false;
+        auto first=edges.front().second,last=edges.back().second;
+        if (at!=code.ops.begin()) {
+            const auto &[ip,op]=*std::prev(at);
+            if (ip+op.ins.length==pc && !terminal(op)) {
+                if (edges.size()!=1) return false;
+                last=pc;
+            }
+        }
+        if (first>last) std::swap(first,last);
+        inputs=before(first,entry(first),wanted,site.incomplete);
+        if (first!=last) {
+            const auto other=before(last,entry(last),wanted,site.incomplete);
+            // Combining independent alternatives for several slots would
+            // suggest pairings that no single path can supply.
+            const bool single=site.incomplete && !(site.inputs&(site.inputs-1)) && !site.stack[0];
+            for (unsigned i=0;i<inputs.size();++i) {
+                if (inputs[i]==other[i]) continue;
+                if (single && !inputs[i].empty() && !other[i].empty())
+                    inputs[i]="one of {"+inputs[i]+", "+other[i]+"}";
+                else inputs[i].clear();
+            }
+        }
+    }
+    bool any=false;
+    for (unsigned i=0;i<inputs.size();++i) if (!inputs[i].empty()) {
+        if (site.incomplete) {
+            site.prepared|=static_cast<std::uint8_t>(1u<<i);
+            inputs[i]=reg(slots[i])+"="+inputs[i];
+        }
+        any=true;
+    }
+    return any;
+}
+} // namespace
+
 static void collect_unwind_calls(const Image &image,std::span<const FlowInstruction> normal,
                                  std::uint32_t end,bool complete,const ExceptionPaths &paths,
                                  std::vector<NativeLine> &lines,bool terse,
@@ -6992,14 +7141,14 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
     // written in this pad, even if the target has no complete signature.
     // Keep every declared landing pad as a barrier, including ranges
     // without an ordinary returning CALL in the main walk.
-    std::vector<std::uint32_t> entries;
     // A checked teardown can authorize local pad assignments without
     // assuming that the normal indirect exit has a known destination.
-    if (!terse && !image.sysv_abi() &&
-        (complete || (caller && restored_cleanup_writes(image,*caller)))) {
-        entries.reserve(paths.paths.size());
-        for (const auto &path:paths.paths) entries.push_back(path.entry);
-        std::sort(entries.begin(),entries.end());
+    const bool local=complete || (caller && restored_cleanup_writes(image,*caller));
+    UnwindInputs prepared{image,cleanup,local,{},{}};
+    if (!image.sysv_abi()) {
+        prepared.entries.reserve(paths.paths.size());
+        for (const auto &path:paths.paths) prepared.entries.push_back(path.entry);
+        std::sort(prepared.entries.begin(),prepared.entries.end());
     }
     for (auto &call:calls.rows) {
         // A row is anchored at the CALL, never at the first protected
@@ -7009,52 +7158,18 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
             imports->push_back({call.rva,"EH "+render_row(image,cleanup,calls,call,true)});
             continue;
         }
+        const auto landing=prepared.entry(call.rva);
         const auto known=cleanup.known_calls.find(call.rva);
-        std::string receiver;
-        if (known!=cleanup.known_calls.end() && known->second.count==1 &&
-            (known->second.inputs&known->second.wide&1u) && !call.op->incoming &&
-            !call.op->remote_label && !call.op->non_branch_entry &&
-            std::none_of(paths.paths.begin(),paths.paths.end(),[&](const auto &p){return p.entry==call.rva;})) {
-            auto it=cleanup.ops.find(call.rva);
-            if (it!=cleanup.ops.begin()) {
-                const auto &[ip,move]=*--it;
-                if (ip+move.ins.length==call.rva && move.ins.operand_count_visible==2 &&
-                    move.ins.address_width==64 && !(move.ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT)) &&
-                    move.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && move.ops[0].reg.value==ZYDIS_REGISTER_RCX) {
-                    const auto &source=move.ops[1];
-                    if (move.ins.mnemonic==ZYDIS_MNEMONIC_LEA && source.type==ZYDIS_OPERAND_TYPE_MEMORY)
-                        receiver=location(image,ip,move,source,false);
-                    if (move.ins.mnemonic==ZYDIS_MNEMONIC_MOV && source.size==64) {
-                        if (source.type==ZYDIS_OPERAND_TYPE_REGISTER && source.reg.value!=ZYDIS_REGISTER_RCX &&
-                            gpr_number(source.reg.value)>=0) receiver=ZydisRegisterGetString(source.reg.value);
-                        if (source.type==ZYDIS_OPERAND_TYPE_MEMORY && source.mem.base==ZYDIS_REGISTER_RSP &&
-                            source.mem.index==ZYDIS_REGISTER_NONE)
-                            receiver="["+location(image,ip,move,source,false)+"]";
-                    }
-                }
-            }
-        }
-        if (known==cleanup.known_calls.end() || known->second.incomplete) {
-            if (receiver.empty()) {
-                if (terse) continue;
-            } else {
-                // An observed read and its adjacent physical setter do not
-                // resolve an ambiguous hidden result pointer. Preserve the
-                // evidence as [in rcx=...], never as an ordered invocation.
-                known->second.prepared|=1u;
-                receiver.insert(0,"rcx=");
-            }
-        }
+        UnwindInputs::Values inputs;
+        const bool supplied=known!=cleanup.known_calls.end() &&
+            prepared.collect(call.rva,landing,known->second,inputs);
+        if (terse && !supplied && (known==cleanup.known_calls.end() || known->second.incomplete)) continue;
         FocusedCall focus;
         std::string prior;
-        if (!entries.empty() && !call.op->no_return) {
-            const auto bound=std::upper_bound(entries.begin(),entries.end(),call.rva);
-            if (bound!=entries.begin() && *std::prev(bound)<call.rva)
-                prior=focused_call_literals(image,cleanup,calls,call.rva,call.rva,focus,true,*std::prev(bound));
-        }
-        const auto input=std::span(&receiver,receiver.empty() ? 0 : 1);
-        auto text=receiver.empty() && !focus.present ? render_row(image,cleanup,calls,call,true) :
-            render_call_site(image,cleanup,call,true,statement,update_expression,false,input,true,&focus);
+        if (!terse && local && landing && landing<call.rva && !call.op->no_return)
+            prior=focused_call_literals(image,cleanup,calls,call.rva,call.rva,focus,true,landing);
+        auto text=!supplied && !focus.present ? render_row(image,cleanup,calls,call,true) :
+            render_call_site(image,cleanup,call,true,statement,update_expression,false,inputs,true,&focus);
         lines.push_back({call.rva,"EH "+text+prior});
     }
 }

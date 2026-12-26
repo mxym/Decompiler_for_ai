@@ -598,6 +598,50 @@ def check(exe, root):
                 assert f"[in rcx={value}]" in text(compact), compact
             else:
                 assert "EH " not in text(compact), compact
+
+    # Two reads do not prove an ordered signature. In particular, the
+    # callee can echo RCX after using it as hidden result storage.
+    both="48 89 51 10 48 89 c8 c3"
+    pair="48 8b 4b 08 48 8b 53 18"
+    def input_evidence(setup,expected,callee="ff 41 10 48 89 c8 c3",second=0x20,other=""):
+        probe=known.copy()
+        raw=bytes.fromhex(setup)
+        pc=0x1020+len(raw)
+        raw+=b"\xe8"+struct.pack("<i",0x10b0-pc-5)+b"\xc3"
+        probe[0x220:0x220+len(raw)]=raw
+        if other:
+            second=0x30
+            branch=bytes.fromhex(other)
+            branch+=bytes((0xeb,(pc-0x1030-len(branch)-2)%256))
+            probe[0x230:0x230+len(branch)]=branch
+        probe[0x456]=second
+        target=bytes.fromhex(callee)
+        probe[0x2b0:0x2b0+len(target)]=target
+        path.write_bytes(probe)
+        body,exact,listed,selected=call_pages(exe,path,root,"--session-compact",
+            "explain entry 100",f"explain call:{pc:x} 1","calls direct:entry","explain @3")
+        assert targets(listed)==[0x100c,0x1011,pc] and selected==exact,(listed,selected,exact)
+        assert targets(exact)==[pc] and "EH call +0x10b0" in text(exact),exact
+        if expected:
+            assert text(exact).endswith(f"[in {expected}]") and body["lines"][-1:]==exact["lines"],(body,exact)
+        else:
+            assert "[in " not in text(exact) and "EH " not in text(body),(body,exact)
+
+    input_evidence(pair,"rcx=[rbx+8],rdx=[rbx+24]",both)
+    input_evidence(pair,"rdx=[rbx+24]","ff 42 10 48 89 d0 c3")
+    input_evidence(pair,"rdx=[rbx+24]",both,second=0x24)  # Another landing bypasses the RCX load.
+    # Both the fall-through and the taken path of a null check can
+    # establish the same load, provided there is no alternative entry.
+    for check in ("74 05","75 01 c3"):
+        input_evidence("48 8b 4b 08 48 85 c9 "+check,"rcx=[rbx+8]")
+    input_evidence("48 8d 4c 24 20 48 89 7c 24 20","rcx=rsp+32")
+    input_evidence("48 89 e9 48 83 c5 08","rcx=rbp@+0x1020")
+    input_evidence("48 89 f9","rcx=one of {rdi, rsp+32}",other="48 8d 4c 24 20")
+    input_evidence("48 89 f9",None,other="90")  # One arm has no setter.
+    input_evidence("48 89 f9 48 89 f2",None,both,other="48 89 d9 48 89 fa")  # Correlated alternatives.
+    input_evidence("48 8b 4b 08 48 89 02",None)  # A store might alias the load.
+    input_evidence("48 8b 4b 08 40 88 fb",None)  # Partial write to the address base.
+    input_evidence("48 89 f9 b1 00",None)  # Partial write to the input.
     # A table entry entering the middle of another pad's CALL is invalid.
     data[0x456] = 0x21
     assert "EH " not in text(query(data, "explain entry 100")[0])
