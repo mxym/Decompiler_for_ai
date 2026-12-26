@@ -2791,6 +2791,18 @@ def check_submitted_inputs(exe, root):
         row, _ = select(code+save, read)
         assert "mem64[rsp+32]=rax@+" in row, row
 
+    # A non-stack base must still have its old value at the transfer.
+    # RIP-relative LEA is resolved at the defining instruction.
+    for code, source in (("488b4708", "[rdi+8]@+0x1018"), ("488b07", "[rdi]@+0x1017"),
+                         ("488d4710 48894c2428", "rdi+16@+0x101d"),
+                         ("488d05 e5ffffff", "image+0x1000@+0x101b")):
+        row, _ = select(code+save, read)
+        assert row.endswith("[prior mem64[rsp+32]="+source+"]"), row
+    for code in ("488b4708 48894c2428", "488b4708 4889df", "488b4708 c7c702000000", "488b040f",
+                 "488d05 55555555", "488b05 e5ffffff", "8d05 e6ffffff"):
+        row, _ = select(code+save, read)
+        assert "mem64[rsp+32]=rax@+" in row, row
+
     # A closed layout can name an earlier register even after its
     # reuse. Different values *before* one store do not erase that
     # source, but two possible stores cannot share an address.
