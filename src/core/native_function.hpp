@@ -43,6 +43,7 @@ struct AssemblyListing {
     std::vector<FlowInstruction> ops;
     TransferNotes transfers;
     std::string partial;
+    std::uint32_t conditional_jump=0;
     std::optional<std::uint32_t> resume;
 };
 struct FlowListing : AssemblyListing {
@@ -80,7 +81,12 @@ std::vector<CallbackBinding> callback_bindings(const Image &image,FlowSession &f
 TransferNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
                              std::span<const std::uint32_t> sites,CallCases *cases=nullptr);
 enum class TransferView { Full, Edges };
-bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
+struct TransferSummary {
+    bool complete;
+    std::uint32_t conditional_jump=0;
+};
+void append_conditional_jump(std::string &scope,std::uint32_t site);
+TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
                              TransferNotes &notes,std::vector<std::uint32_t> &destinations,ByteTables *bytes=nullptr,
                              ConditionalTables *conditional=nullptr,std::vector<std::uint32_t> *call_entries=nullptr,
@@ -261,6 +267,7 @@ struct FunctionCode {
     TransferNotes transfers;
     JumpEdges jumps;
     std::string partial;
+    std::uint32_t conditional_jump=0;
     std::optional<std::uint32_t> bound, resume_rva;
     bool inferred = false;
     bool fragment = false;

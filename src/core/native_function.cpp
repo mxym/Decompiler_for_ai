@@ -224,10 +224,13 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
         std::vector<FlowInstruction> flow;
         flow.reserve(code.ops.size());
         for (const auto &[ip,op]:code.ops) flow.push_back(op.as_flow(ip,image.pe.subsystem));
-        const bool complete=function_transfer_notes(image,regions,flow,code.switches,code.jumps,code.transfers,pending,
+        const auto summary=function_transfer_notes(image,regions,flow,code.switches,code.jumps,code.transfers,pending,
                                                     nullptr,nullptr,&call_entries,view);
         if (!pending.empty()) code.has_targets=true;
-        else if (!complete) issue("unresolved indirect jump");
+        else if (!summary.complete) {
+            issue("unresolved indirect jump");
+            if (end && !code.fragment) code.conditional_jump=summary.conditional_jump;
+        }
     }
     local_call_entries(code,call_entries);
     if (status==WalkEnd::Stopped && end && !code.fragment && code.partial=="interrupt transfer") {
@@ -283,6 +286,7 @@ bool replay_listing(const Image &image,std::uint32_t start,std::uint32_t end,
     if (!entry) return abandon();
     code.bound=end;
     code.partial=source.partial;
+    code.conditional_jump=source.conditional_jump;
     code.switch_limited=source.switch_limited;
     code.has_targets=targets;
     code.switches=source.switches;
@@ -6971,6 +6975,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             code.transfers.clear();
             code.jumps.clear();
             code.partial.clear();
+            code.conditional_jump=0;
             code.resume_rva.reset();
             code.has_targets = false;
             discover(image,start,end,recent || mode!=NativeMode::FunctionAssembly,code,false,4096,split_budget);
@@ -7021,6 +7026,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         scope += "; fragment from +0x" + hex_rva(start);
     if (!code.partial.empty())
         scope += "; partial: " + code.partial;
+    if (!format.require_call) append_conditional_jump(scope,code.conditional_jump);
     if (mode == NativeMode::FunctionAssembly)
         return assembly_page(fmt, image, code, std::move(scope), limit, skip, recent != nullptr, recent);
     auto assembly_view=[&](std::string detail,BodyFormat page,unsigned outline=0,bool compact=true,

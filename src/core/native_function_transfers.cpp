@@ -365,7 +365,11 @@ std::vector<CallbackBinding> callback_bindings(const Image &image,FlowSession &f
 
 // Construct predecessor records only for the function being read. Indirect
 // exits do not require opening the whole-file reverse-reference index.
-bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
+void append_conditional_jump(std::string &scope,std::uint32_t site) {
+    if (site) scope+="; conditional slots +0x"+hex_rva(site)+"[*]";
+}
+
+TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
                              TransferNotes &notes,std::vector<std::uint32_t> &destinations,ByteTables *bytes,
                              ConditionalTables *conditional,std::vector<std::uint32_t> *call_entries,TransferView view) {
@@ -377,7 +381,7 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
         return (op.flow==Flow::IndirectJump && !switches.contains(op.ip)) ||
                (op.flow==Flow::Call && op.target==UINT32_MAX);
     };
-    if (std::none_of(ops.begin(),ops.end(),candidate)) return true;
+    if (std::none_of(ops.begin(),ops.end(),candidate)) return {true};
     const std::span<const std::uint32_t> extra=call_entries ? std::span(*call_entries) : std::span<std::uint32_t>{};
     LocalPredecessors index(regions.initial.first,ops,switches,jumps,extra);
     auto paths=index.paths(image,ops);
@@ -392,6 +396,7 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
     xref::FilePointers slots(image);
     auto analyze=[&] {
         bool all_exits=true;
+        std::uint32_t conditional_jump=0;
         notes.clear();
         if (bytes) bytes->clear();
         if (conditional) conditional->clear();
@@ -497,6 +502,10 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
                         origin.resize(origin.size()-abi_tag.size());
                     origin+=evidence;
                 }
+                // Keep one queryable site on a short first page. A
+                // preview contributes neither successors nor xrefs.
+                if (!conditional_jump && preview.count && (!result.complete ||
+                    (result.values.empty() && result.imports.empty()))) conditional_jump=op.ip;
             }
             if (conditional && (!preview.mappings.rows.empty() || (jump && (preview.count || !result.selected.empty())))) {
                 auto &selected=result.selected;
@@ -564,7 +573,7 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
             else if (!result.first_if.empty()) text+=" ; first if "+result.first_if;
             if (!origin.empty()) text+=" ; via "+origin;
         }
-        return all_exits;
+        return TransferSummary{all_exits,conditional_jump};
     };
     // An indirect call into already-decoded code contributes a new root.
     // Repeat only when an earlier proof could have crossed such a root.
@@ -577,7 +586,7 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
         std::sort(entries.begin(),entries.end());
         entries.erase(std::unique(entries.begin(),entries.end()),entries.end());
         if (entries.size()==old) return complete;
-        if (pass==3) return false;
+        if (pass==3) return {false};
         paths.saved_inputs={};
         // A new root can invalidate a prior constant-operand proof.
         decoded={};

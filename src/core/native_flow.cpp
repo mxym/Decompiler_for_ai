@@ -385,10 +385,13 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 break;
             }
             proof_work+=code.ops.size();
-            const bool complete=function_transfer_notes(image,regions,code.ops,code.switches,code.jumps,code.transfers,todo,
+            const auto summary=function_transfer_notes(image,regions,code.ops,code.switches,code.jumps,code.transfers,todo,
                                                         &code.byte_tables,&code.conditional_tables,&code.call_entries,view);
             code.labels.insert(code.labels.end(),todo.begin(),todo.end());
-            if (todo.empty() && !complete) issue("unresolved indirect jump");
+            if (todo.empty() && !summary.complete) {
+                issue("unresolved indirect jump");
+                if (r.end) code.conditional_jump=summary.conditional_jump;
+            }
         }
     }
     order();
@@ -465,7 +468,7 @@ NativeAnswer assembly_page(const Image &image, unsigned limit, unsigned skip, st
 }
 template<class Listing>
 NativeAnswer assembly_page(const Image &image, const Listing &code, unsigned limit, unsigned skip) {
-    return assembly_page(image,limit,skip,code.ops.size(),code.partial,code.transfers,code.resume,[&](auto first, auto last, auto emit) {
+    auto result=assembly_page(image,limit,skip,code.ops.size(),code.partial,code.transfers,code.resume,[&](auto first, auto last, auto emit) {
         for (auto i=first; i<last; ++i) {
             const auto &op=code.ops[i];
             const SwitchTable *table=nullptr;
@@ -478,6 +481,8 @@ NativeAnswer assembly_page(const Image &image, const Listing &code, unsigned lim
             emit(op.ip,op.length,direct(op),op.no_return && op.flow==Flow::Call,table);
         }
     });
+    append_conditional_jump(result.scope,code.conditional_jump);
+    return result;
 }
 AssemblyListing device_listing(FlowRange range, std::span<const std::uint8_t> marks, unsigned count) {
     AssemblyListing listing;
@@ -511,6 +516,7 @@ struct CachedAssembly {
     explicit CachedAssembly(AssemblyListing &&listing)
         : count(static_cast<std::uint32_t>(listing.ops.size())),
           transfers(std::move(listing.transfers)), partial(std::move(listing.partial)), resume(listing.resume) {
+        append_conditional_jump(partial,listing.conditional_jump);
         std::array<std::uint8_t, run_length/2> packed;
         std::array<std::uint32_t, 4> recent{missing,missing,missing,missing};
         unsigned hand = 0;
@@ -2380,6 +2386,7 @@ FunctionView &FlowSession::State::view_for(FlowRange range,const FunctionCode *r
     if (graph && !complete) return function_for(range);
     Code code;
     code.partial=src.partial;
+    code.conditional_jump=src.conditional_jump;
     code.ops.reserve(src.ops.size());
     for (const auto &[ip,op]:src.ops) {
         if (op.ins.meta.category==ZYDIS_CATEGORY_INTERRUPT) return function_for(range);
@@ -3084,6 +3091,7 @@ NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit,
         result.outline_rows=count;
     }
     result.resume_rva=code.resume;
+    if (!format.require_call && result.error.empty()) append_conditional_jump(result.scope,code.conditional_jump);
     return result;
 }
 

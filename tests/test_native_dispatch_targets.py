@@ -228,6 +228,7 @@ def run(exe, root):
             assert ("unresolved indirect jump" in page.get("scope", "")) != (proven or name == "import"), (name, page)
             if name == "two-exits":
                 assert page["scope"].count("interrupt transfer") == 1, page
+                assert "conditional slots" not in page["scope"], page
             if want:
                 assert want in text, (name, page)
             if reject:
@@ -1038,6 +1039,20 @@ def run(exe, root):
         assert "selector range unproven" in page.get("scope", ""), page
         assert page["lines"][0]["rva"] == start, page
     assert "error" in past and not refs["lines"], (past, refs)
+    # A short first page can stop well before the dispatch. Offer one
+    # queryable address without promoting a single conditional edge.
+    short, table, assembly, body, refs = check(
+        "conditional-page", data, "if rcx=0 => +0x1020", " -> +0x1020",
+        "explain entry 1", "explain +0x100e[*] 4", "function-asm entry 1",
+        "decompile entry 1", "xref 1030")
+    for page in (short, assembly, body):
+        assert page["scope"].count("conditional slots +0x100e[*]") == 1, page
+        assert "unresolved indirect jump" in page["scope"], page
+    assert [r["rva"] for r in table["lines"]] == [0x1020, 0x1030], table
+    assert "selector range unproven" in table["scope"] and not refs["lines"], (table, refs)
+    struct.pack_into("<i", data, 0x440, 0)
+    short, = check("conditional-empty", data, None, "if rcx=0", "explain entry 1")
+    assert "conditional slots" not in short["scope"], short
 
     # Reverse arithmetic at the actual table load, naming the register
     # before normalization. These remain conditional rows in every view.
