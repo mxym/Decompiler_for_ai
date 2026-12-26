@@ -544,7 +544,7 @@ std::string compact_operation(const Image &image,const FunctionCode &code,Functi
 // The saves and bias must also agree with the function's unwind codes.
 struct Win64PointerFrame {
     std::array<ZydisRegister,8> saved{};
-    std::uint32_t body=0;
+    std::uint32_t body=0,probe_call=0;
     unsigned count=0,bytes=0,bias=0;
 };
 std::optional<Win64PointerFrame> checked_pointer_frame(const Image &,std::uint32_t start,

@@ -306,7 +306,17 @@ bool Image::matches_cold_frame(std::uint32_t site,const RuntimePiece &cold) cons
 // prologue. Saved registers above the allocation are excluded from the span.
 std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_t call,bool at_probe) const {
     const auto layout=fixed_layout(*this,call,{},at_probe ? FrameCheck::Probe : FrameCheck::Ordinary);
-    if (!layout) return {};
+    if (!layout) {
+        // A nonzero frame register needs the concrete saves, allocation,
+        // SET_FPREG and any vector spills checked against the unwind row.
+        // Accept only the one probe actually decoded in that prologue.
+        if (!at_probe || !call || sysv_abi()) return {};
+        const auto owner=runtime_piece(call);
+        if (!owner || !owner->win64_unwind || owner->begin!=owner->entry || call-owner->begin>=255) return {};
+        const auto frame=checked_pointer_frame(*this,owner->begin,owner->end);
+        if (!frame || frame->probe_call!=call) return {};
+        return StackAllocation{owner->begin,frame->body,owner->end,frame->bytes,call};
+    }
     const auto &[row,prologue,alloc_end,bytes]=*layout;
     const auto raw=at(row.begin,true);
     if (raw.size()<prologue || !contiguous_code(row.begin,prologue)) return {};

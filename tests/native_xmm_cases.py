@@ -111,6 +111,36 @@ def check_xmm(path, query, session):
             assert ("Win64 arg5 slot" in str(value))==(which==0),value
             assert ("unresolved" in value["scope"])==(which!=0),value
 
+    # A volatile register is preserved only at the actual probe. The
+    # frame bias, pushes, allocation and XMM save must match UNWIND_INFO.
+    for save in (False, True):
+        body=bytes.fromhex("55 b8 20100000 e8 b5ffffff 48 29 c4 48 8d ac 24 80000000")
+        if save:
+            body+=bytes.fromhex("0f 29 75 00")
+        at=0x1040+len(body)
+        tail=bytes.fromhex(("0f 28 75 00 " if save else "")+"48 81 c4 20100000 5d c3")
+        data,entries=program([probe,body+tail])
+        assert entries==[0x1000,0x1040]
+        info=bytearray([1,len(body),6 if save else 4,0x85])
+        if save:
+            info+=bytes.fromhex("1a68 0800")
+        info+=bytes.fromhex("1603 0e01 0402 0150")
+        hdr=0x98+240+40
+        size,rva,raw,records=struct.unpack_from("<IIII",data,hdr+8)
+        struct.pack_into("<III",data,hdr+8,size+len(info),rva,raw+len(info))
+        struct.pack_into("<I",data,records+20,rva+size)
+        for wrong in (None,3,len(info)-1,len(info)-4,6 if save else 4):
+            change=info.copy()
+            if wrong is not None:
+                change[wrong]^=0x10
+            path.write_bytes(data+change)
+            arg=source(at,"rcx")
+            assert ("entry rcx" in str(arg))==(wrong is None),(save,wrong,arg)
+            if wrong is None:
+                assert "Win64 arg1" in str(arg),arg
+            else:
+                assert "unresolved" in arg["scope"],arg
+
     end=install("85 c9 74 06 f2 0f 10 c1 eb 04 f2 0f 10 c2")
     whole=source(end,"xmm0.f64")
     assert {0x1004,0x100a}.issubset(sites(whole)) and "unresolved" not in whole["scope"],whole

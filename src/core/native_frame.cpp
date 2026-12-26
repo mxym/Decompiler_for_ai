@@ -1164,6 +1164,7 @@ std::optional<Win64PointerFrame> checked_pointer_frame(const Image &image,U32 be
             const auto target=std::int64_t(begin)+offset+op.ins.raw.imm[0].value.s;
             if (target<=0 || target>UINT32_MAX || (target>=begin && target<end) ||
                 !verified_probe_body(image,static_cast<U32>(target))) return {};
+            frame.probe_call=ip;
             probed=true;
         } else if (!bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_SUB &&
                    dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RSP &&
