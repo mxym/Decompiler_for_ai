@@ -182,13 +182,13 @@ class BlockIndex {
         literals.collect();
         return last<=size_ && !literals.complete(size_,pairs) && literals.admit(first,last,budget);
     }
-    enum class Capture { Local, Mapped, DiskWindow };
+    enum class Capture { Local, Mapped, Streamed };
     void observe_again(std::span<const std::uint8_t> bytes,std::size_t origin,std::size_t first,
                        std::size_t end,ParallelSearch *workers,Capture access,bool pairs) {
-        // Direct I/O will discard these bytes in the next window. Use
-        // the bits immediately, before matching or uploading the window.
+        // A streamed window is about to be reused. Learn directly from
+        // the bytes already in memory, without rereading them next time.
         literals.observe(bytes,origin,first,end,size_,[&](auto pos) {
-            return access==Capture::DiskWindow || loaded() || known(pos/step);
+            return access==Capture::Streamed || loaded() || known(pos/step);
         },workers,access==Capture::Mapped,pairs);
     }
 

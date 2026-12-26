@@ -163,6 +163,9 @@ int main(int argc, char **argv) {
             constexpr std::size_t start=113;
             const std::string text="approved invoice";
             const std::array places{start+tile+43,start+3*tile-4,start+4*tile+11};
+            const std::string label="\xe8\xb4\xa6\xe7\x9b\xae";
+            const std::string wide="\x26\x8d\xee\x76";
+            const std::array labels{start+2*tile-1,start+3*tile+71,start+4*tile+198};
             {
                 std::ofstream stream(path,std::ios::binary|std::ios::in);
                 const std::string dots(fixture_chunk,'.');
@@ -171,6 +174,14 @@ int main(int argc, char **argv) {
                 for (auto pos:places) {
                     stream.seekp(pos);
                     stream.write(text.data(),text.size());
+                }
+                stream.seekp(start-2);
+                stream.write(label.data(),label.size());
+                std::copy(label.begin(),label.end(),data.begin()+start-2);
+                for (auto pos:labels) {
+                    const auto &word=pos==labels[1] ? wide : label;
+                    stream.seekp(pos);
+                    stream.write(word.data(),word.size());
                 }
                 require(stream.good(),"cannot extend the buffered fixture");
             }
@@ -189,6 +200,23 @@ int main(int argc, char **argv) {
             const auto changed=search.query("invoice",1,false);
             require(changed.error.empty() && changed.hits.size()==1 && changed.hits.front().offset==places[0]+9,
                     "learned filter lost an earlier buffered tile");
+            // Let a complete miss read the unaligned stream first. Narrow and wide
+            // starts can belong to a block spanning two consecutive input buffers.
+            dfa::search_detail::BlockIndex fresh({},source.size(),{},0);
+            dfa::SessionSearch names(dfa::GpuMode::Off,false);
+            names.select_range(source.bytes().subspan(start),start,&source,&fresh,dfa::SessionSearch::ReadMode::Buffered);
+            const auto empty=names.query(label+"-missing",1,false);
+            require(empty.error.empty() && empty.hits.empty() && !empty.limited,"unexpected buffered label");
+            for (auto pos:labels) {
+                const auto result=names.query(label,1,pos!=labels[0]);
+                require(result.error.empty() && result.hits.size()==1 && result.hits.front().offset==pos &&
+                        result.hits.front().encoding==(pos==labels[1] ? "utf16le" : "utf8"),
+                        "lost a label spanning a buffered seam");
+            }
+            names.select_range(source.bytes(),0,&source,&fresh,dfa::SessionSearch::ReadMode::Buffered);
+            const auto outer=names.query(label,1,false);
+            require(outer.error.empty() && outer.hits.size()==1 && outer.hits.front().offset==start-2,
+                    "a clipped first block cannot exclude a match in a larger range");
         }
         data.resize(3 * fixture_chunk);
         std::filesystem::resize_file(path, data.size());

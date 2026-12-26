@@ -122,7 +122,7 @@ void SessionSearch::observe(std::span<const std::uint8_t> bytes,std::size_t base
             if (mapped) block_index->observe_again(data,file_offset,first,end,jobs,
                                                     defer ? Capture::Mapped : Capture::Local,literal.byte_pairs());
             else block_index->observe_again(bytes,file_offset+base,first-base,end-base,jobs,
-                                              access==ReadMode::Disk && parallel ? Capture::DiskWindow : Capture::Local,
+                                              parallel ? Capture::Streamed : Capture::Local,
                                               literal.byte_pairs());
         } catch (const std::bad_alloc &) { learning_literals=false; }
         catch (const std::system_error &) { learning_literals=false; }
@@ -138,20 +138,26 @@ std::span<const std::uint8_t> SessionSearch::read_window(std::size_t at, std::si
     if (learning || learning_literals) length+=std::min(search_detail::BlockIndex::prefix-1,data.size()-at-length);
     if (at >= input_begin && at + length <= input_end)
         return std::span(input).subspan(at - input_begin, requested);
-    const auto kept = at >= input_begin && at < input_end ? input_end - at : 0;
+    // A section can start inside a file-aligned literal block. Preserve
+    // the beginning of that block when a contiguous read crosses it.
+    const auto tail=(file_offset+at)%search_detail::LiteralIndex::step;
+    const auto prefix=learning_literals && at>=input_begin && at<=input_end && tail<=at-input_begin ? tail : 0;
+    const auto base=at-prefix;
+    length+=prefix;
+    const auto kept = base >= input_begin && base < input_end ? input_end - base : 0;
     if (kept)
-        std::memmove(input.data(), input.data() + (at - input_begin), kept);
+        std::memmove(input.data(), input.data() + (base - input_begin), kept);
     if (input.size() < length)
         input.resize(length);
-    if (!source->read_at(source_offset + at + kept, std::span(input).subspan(kept, length - kept))) {
+    if (!source->read_at(source_offset + base + kept, std::span(input).subspan(kept, length - kept))) {
         source = nullptr;
         input_end = input_begin = 0;
         return {};
     }
-    input_begin = at;
-    input_end = at + length;
-    observe(std::span(input).first(length),at,at,at+requested,true);
-    return std::span(input).first(requested);
+    input_begin = base;
+    input_end = base + length;
+    observe(std::span(input).first(length),base,at,at+requested,true);
+    return std::span(input).subspan(prefix,requested);
 }
 
 std::span<const std::uint8_t> SessionSearch::window_bytes(std::size_t at, std::size_t length) {
@@ -590,12 +596,12 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
         } else if (!allocated && block_index) {
             literal=search_detail::LiteralQuery(word,*patterns[0],*patterns[1]);
             // Revisit mapped blocks only after another search reached them.
-            // Direct disk windows can use the new masks in this same scan.
-            bool direct=false;
+            // Streamed windows are only available during the current read.
+            bool streaming=source && access==ReadMode::Buffered;
 #ifdef _WIN32
-            direct=source && access==ReadMode::Disk && lookahead<=read_size;
+            streaming|=source && access==ReadMode::Disk && lookahead<=read_size;
 #endif
-            learning_literals=literal.active() && (direct || (query_id>1 && block_index->has_blocks()));
+            learning_literals=literal.active() && (streaming || (query_id>1 && block_index->has_blocks()));
             if (learning_literals) {
                 const auto budget=literal_budget(access);
                 learning_literals=budget>occupied &&
@@ -638,7 +644,7 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
     // On the first continuous buffered scan the next full tile is known.
     // Keep at most one extra tile in flight. A short query never starts it.
     std::vector<std::uint8_t> incoming;
-    std::size_t incoming_at=0;
+    std::size_t incoming_at=0,incoming_prefix=0;
     auto read_next=[file=source,offset=source_offset,&incoming_at](std::uint8_t *dest,std::size_t count) {
         return file->read_at(offset+incoming_at,{dest,count});
     };
@@ -710,21 +716,28 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
         if (device && !filtered && !base && cursor < read_size && data.size() > tile_size)
             end = std::min(end, read_size);
         bool buffered_tile=false;
-        if (access==ReadMode::Buffered && source && learning && !filtered && base && cursor==base &&
+        if (access==ReadMode::Buffered && source && (learning || learning_literals) && !filtered && base && cursor==base &&
             end-base==tile_size && lookahead<=halo && out.hits.empty()) {
             if (ahead && ahead->finish() && incoming_at==base) {
                 input.swap(incoming);
-                input_begin=base;
-                input_end=base+input.size();
+                input_begin=base-incoming_prefix;
+                input_end=input_begin+input.size();
                 buffered_tile=true;
             }
             if (data.size()-end>=tile_size) {
                 if (!ahead) ahead.emplace(read_next);
                 incoming_at=end;
-                incoming.resize(std::min(tile_size+halo+search_detail::BlockIndex::prefix-1,data.size()-end));
-                ahead->start(incoming.data(),incoming.size());
+                // The initial asynchronous read may have no predecessor
+                // yet. Reserve its prefix space for subsequent buffer swaps.
+                const auto tail=(file_offset+end)%search_detail::LiteralIndex::step;
+                incoming_prefix=learning_literals && input_begin<=end-tail && input_end>=end ? tail : 0;
+                const auto count=std::min(tile_size+halo+search_detail::BlockIndex::prefix-1,data.size()-end);
+                incoming.reserve(count+tail);
+                incoming.resize(incoming_prefix+count);
+                if (incoming_prefix) std::memcpy(incoming.data(),input.data()+(end-tail-input_begin),tail);
+                ahead->start(incoming.data()+incoming_prefix,count);
             } else ahead.reset();
-            if (buffered_tile) observe(input,base,base,end,true);
+            if (buffered_tile) observe(input,input_begin,base,end,true);
         }
         WindowProof *proof = nullptr;
         const bool first_buffered = !device && access == ReadMode::Buffered && !reuse_buffered;
