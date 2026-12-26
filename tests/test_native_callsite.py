@@ -2665,11 +2665,16 @@ def check_deferred_layouts(exe, root):
         queries.extend((f"explain caller:{entries[-2]:x} 1", f"explain call:{late:x} 1"))
         extra, known, hole, caller, again = run(exe, path, queries)
         assert text(extra) == text(again)
-        assert text(known) == "sub_1010(rcx)", known
+        # A closed graph can quote the LEA across the separating NOP.
+        # The unresolved tail cannot add the physical source or a layout.
+        argument = "rcx=rbx+16" if tail == "c3" else "rcx"
+        assert text(known) == f"sub_1010({argument})", known
         assert "sub_13c0(" not in text(hole), hole
-        assert text(caller) == "sub_13b0(rcx)", caller
+        assert text(caller) == f"sub_13b0({argument})", caller
         if tail == "c3":
             assert text(extra) == text(caller), extra
+        else:
+            assert "sub_13b0(" not in text(extra), extra
 
 
 def check_physical_literal_budget(exe, root):

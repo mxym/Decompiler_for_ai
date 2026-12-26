@@ -3776,7 +3776,15 @@ def check_selected_copies(exe, path):
             ("48634e04", "", "rcx=i32([rsi+4])"),
             ("8b4e04", "", "ecx=[rsi+4]"),
             ("488b4e10", "b101", "rcx"),
-            ("488b4e10", "85c0 7402", "rcx"),
+            ("488b4e10", "85c0 7402", "rcx=[rsi+16]@+0x1014"),
+            ("488b4e10", "85c0 7402 b101", "rcx"),  # partial write on one arm
+            ("488b4e10", "85c0 7402 ff13", "rcx"),  # call on one arm
+            ("488b4e10", "85c0 7404 488b4e10", "rcx"),  # distinct reads
+            ("85c0 7404 488b4e10", "", "rcx"),  # bypass the only load
+            ("488b4e10", "85c0 7403 48ffce", "rcx=[rsi+16]@+0x1014"),
+            ("488b4e10", "ffcb 75fc", "rcx=[rsi+16]@+0x1014"),
+            ("488b4e10", "e2fe", "rcx"),  # loop decrements RCX
+            ("488b4e10", "90 " * 20, "rcx=[rsi+16]@+0x1014"),
             ("488b4e10", "ff13", "rcx"),
             ("67488b4e10", "", "rcx"),
             ("64488b4e18", "", "rcx")):
@@ -3791,6 +3799,20 @@ def check_selected_copies(exe, path):
         a, b, c = run(exe, path, [one, "explain entry 32", one], mode="--session-compact")
         assert text(a) == text(c) == f"sub_1000({want})", (setup, middle, a, c)
         assert "sub_1000(rcx)" in text(b) and "eax+=[rcx]" in text(b), b
+
+    # The writer can follow the consumer in address order. A conditional
+    # detour also reaches the call directly and must not inherit that load.
+    for branch, want in (("eb0e", "rcx=[rsi+16]@+0x1024"), ("85c0 750e", "rcx")):
+        caller = bytearray.fromhex("4883ec28 " + branch + " 89c5")
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("0301 4883c428 c3 488b4e10 ebec")
+        data, _ = program([target, caller])
+        struct.pack_into("<I", data, 0x98 + 16, 0x1010)
+        path.write_bytes(data)
+        one = f"explain call:rva:{pc:x} 1"
+        a, b, c = run(exe, path, [one, "explain entry 32", one], mode="--session-compact")
+        assert text(a) == text(c) == f"sub_1000({want})", (branch, a, c)
+        assert "sub_1000(rcx)" in text(b) and "rcx=[rsi+16]" in text(b), b
 
 
 def check_cross_calls(exe, path):

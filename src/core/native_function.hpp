@@ -360,7 +360,7 @@ struct CallWrites {
     unsigned requested_copies=0,copied=0;
     // Reuse assigned[] for the final load, address or extension in a
     // selected register. A later clobber requires the original PC.
-    unsigned computed=0,historical=0;
+    unsigned computed=0,historical=0,unreached=0;
     // The caller checked the non-returning or padded exit. A
     // straight-line search still stops at every additional entry.
     bool verified_local=false;
@@ -373,6 +373,7 @@ struct CallWrites {
     // Only a separately decoded cleanup may set a nonzero floor.
     std::uint32_t landing=0;
 };
+bool physical_input_expression(const FunctionOp &op);
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,
     decltype(FunctionCode::ops)::const_iterator at,std::span<const ZydisRegister> slots,unsigned requested,
     CallWrites *writes=nullptr);
@@ -505,6 +506,14 @@ struct FunctionBody {
     };
     std::vector<CallFrames> call_frames;
     bool frames_checked=false;
+    // The final physical writer common to all paths, collected only
+    // for a selected call whose local argument walk stopped early.
+    struct CallWriters {
+        std::uint32_t ip;
+        std::array<std::uint32_t,4> pcs{};
+    };
+    std::vector<CallWriters> call_writers;
+    bool writers_checked=false;
     // Applies only to local writes presented by an explicit call query.
     std::optional<bool> call_exits;
     void project_call(BodyRow &row,std::uint32_t site,std::size_t input=UINT32_MAX,std::size_t test=UINT32_MAX) {

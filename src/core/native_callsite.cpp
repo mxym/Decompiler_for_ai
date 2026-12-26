@@ -514,6 +514,53 @@ void finalize_objects(FunctionCode &code,bool complete,const PassedBases &passed
     }
 }
 
+// The caller's argument registers are volatile. Keep the physical
+// writer only when every path into the call agrees on its identity.
+// Even an identical-looking load at a different PC can read other data.
+struct ArgumentWriters {
+    std::array<U32,4> pcs{};
+    unsigned candidates(bool) const { return 0; }
+    void cross_call(unsigned) { pcs={}; }
+
+    bool merge(const ArgumentWriters &other) {
+        bool changed=false;
+        for (unsigned i=0;i<pcs.size();++i) if (pcs[i] && pcs[i]!=other.pcs[i]) {
+            pcs[i]=0;
+            changed=true;
+        }
+        return changed;
+    }
+
+    void step(const Image &image,U32 ip,const FunctionOp &op) {
+        const auto &ins=op.ins;
+        const auto kind=ins.meta.category;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN ||
+            (kind!=ZYDIS_CATEGORY_COND_BR && kind!=ZYDIS_CATEGORY_UNCOND_BR &&
+             fixed_width::literal_barrier(ins,image.pe.subsystem))) {
+            pcs={};
+            return;
+        }
+        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
+        const auto args=data_operands(image,ip,op,all);
+        if (!args.data()) {
+            pcs={};
+            return;
+        }
+        for (const auto &v:args) {
+            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            const auto id=gpr_number(v.reg.value);
+            if (id==4) {
+                pcs={};
+                return;
+            }
+            for (unsigned i=0;i<std::size(win);++i) if (id==gpr_number(win[i])) {
+                pcs[i]=&v==args.data() && physical_input_expression(op) ? ip : 0;
+                break;
+            }
+        }
+    }
+};
+
 // Addresses relative to the current RSP. Use displacement + 1 so
 // that a prologue may save RSP in RBP before the allocation. Zero
 // remains the lattice's unknown value. Stack adjustments invalidate
@@ -4708,19 +4755,42 @@ static void focused_scalars(const Image &image,const FunctionCode &code,const Fu
     }
 }
 
+static bool focused_graph(const FunctionCode &code,const FunctionBody &body) {
+    return code.bound && !code.ops.empty() && !code.overlap && !code.fragment && !code.resume_rva &&
+           code.jumps.empty() && !body.split_entry && code.ops.size()<=4096 && code.partial.empty();
+}
+
+static bool focused_caller(const Image &image,const FunctionCode &code) {
+    const auto entry=code.ops.begin()->first;
+    const auto range=image.function_range(entry);
+    return range && range->first==entry && range->second==*code.bound &&
+           !image.go_code(entry) && !image.vectorcall_entry(entry);
+}
+
+static const FunctionBody::CallWriters *focused_writers(const Image &image,const FunctionCode &code,
+                                                        FunctionBody &body,U32 site) {
+    if (code.windowed || !focused_graph(code,body)) return {};
+    if (!body.writers_checked) {
+        body.writers_checked=true;
+        if (!focused_caller(image,code)) return {};
+        for (const auto &point:focused_points<ArgumentWriters>(image,code)) {
+            if (point.call!=UINT32_MAX && point.before.pcs!=std::array<U32,4>{})
+                body.call_writers.push_back({point.call,point.before.pcs});
+        }
+    }
+    const auto at=std::ranges::lower_bound(body.call_writers,site,{},&FunctionBody::CallWriters::ip);
+    return at!=body.call_writers.end() && at->ip==site ? &*at : nullptr;
+}
+
 // A register can receive an address well before the adjacent setup or
 // via several predecessors. Visit a bounded, closed caller once, keeping
 // only addresses common to every incoming path at each call.
 static const FunctionBody::CallFrames *focused_frames(const Image &image,const FunctionCode &code,
                                                       FunctionBody &body,U32 site) {
-    if (!code.bound || code.ops.empty() || code.overlap || code.fragment || code.resume_rva ||
-        !code.jumps.empty() || body.split_entry || code.ops.size()>4096 || !code.partial.empty()) return {};
+    if (!focused_graph(code,body)) return {};
     if (!body.frames_checked) {
         body.frames_checked=true;
-        const auto entry=code.ops.begin()->first;
-        const auto range=image.function_range(entry);
-        if (!range || range->first!=entry || range->second!=*code.bound ||
-            image.go_code(entry) || image.vectorcall_entry(entry)) return {};
+        if (!focused_caller(image,code)) return {};
         const auto points=focused_points<FrameCopies>(image,code);
         for (const auto &point:points) {
             if (point.call==UINT32_MAX) continue;
@@ -5277,13 +5347,25 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
             focus.image_rva[i]=*addr;
         }
     }
+    // A join or a distant setter can be outside the adjacent walk.
+    // Quote its own program point, never the memory state at the call.
+    if (arguments && (writes.unreached&copies)) {
+        if (const auto *saved=focused_writers(image,code,body,call))
+            for (auto mask=writes.unreached&copies;mask;mask&=mask-1) {
+                const auto i=std::countr_zero(mask);
+                if (writes.assigned[i] || !saved->pcs[i]) continue;
+                writes.assigned[i]=saved->pcs[i];
+                writes.computed|=1u<<i;
+                writes.historical|=1u<<i;
+            }
+    }
     unsigned prior_copies=0;
     // An older setter belongs only on the one-row call query. A
     // whole body already contains the operation, in execution order.
     for (auto mask=arguments ? writes.computed&copies : 0;mask;mask&=mask-1) {
         const auto i=std::countr_zero(mask);
         const auto pc=writes.assigned[i];
-        if (!pc || pc>=row_start || writes.frame[i] || (focus.image_addresses&(1u<<i))) continue;
+        if (!pc || (pc>=row_start && pc<=call) || writes.frame[i] || (focus.image_addresses&(1u<<i))) continue;
         const auto &op=code.ops.find(pc)->second;
         if (op.object_inputs[1] || !snapshot_covers(op.ops[0].size,physical_width(*arguments,i)) ||
             !image.loader_unchanged(pc,op.ins.length)) continue;

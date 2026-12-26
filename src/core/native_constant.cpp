@@ -491,30 +491,18 @@ struct FrameSources {
                     }
                 }
                 // Only the last independent setter defines this argument.
-                // Resolve no earlier memory at the call's program point.
-                if ((out.requested_copies&(1u<<i)) && !out.assigned[i] &&
-                    (v.size==32 || v.size==64 || ((v.size==8 || v.size==16) &&
-                     !(v.reg.value>=ZYDIS_REGISTER_AH && v.reg.value<=ZYDIS_REGISTER_BH))) &&
-                    ins.address_width==64 && !(ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) {
-                    const auto m=ins.mnemonic;
-                    const bool extend=m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX ||
-                        m==ZYDIS_MNEMONIC_MOVSXD;
-                    const bool address=m==ZYDIS_MNEMONIC_LEA;
+                if ((out.requested_copies&(1u<<i)) && !out.assigned[i] && physical_input_expression(op)) {
+                    const auto overwritten=[&](Reg reg) {
+                        const auto from=gpr_number(reg);
+                        return from>=0 && (changed&(1u<<from));
+                    };
                     const bool memory=src.type==ZYDIS_OPERAND_TYPE_MEMORY;
-                    const bool load=memory && (m==ZYDIS_MNEMONIC_MOV || extend) &&
-                        src.actions==ZYDIS_OPERAND_ACTION_READ;
-                    if (load || (memory && address && src.mem.base!=ZYDIS_REGISTER_RIP) ||
-                        (extend && src.type==ZYDIS_OPERAND_TYPE_REGISTER)) {
-                        const auto overwritten=[&](Reg reg) {
-                            const auto from=gpr_number(reg);
-                            return from>=0 && (changed&(1u<<from));
-                        };
-                        if (memory ? ((load && may_overlap(src)) || overwritten(src.mem.base) ||
-                            (!op.fixed_index && overwritten(src.mem.index))) : overwritten(src.reg.value))
-                            out.historical|=1u<<i;
-                        out.computed|=1u<<i;
-                        out.assigned[i]=pc;
-                    }
+                    const bool load=memory && ins.mnemonic!=ZYDIS_MNEMONIC_LEA;
+                    if (memory ? ((load && may_overlap(src)) || overwritten(src.mem.base) ||
+                        (!op.fixed_index && overwritten(src.mem.index))) : overwritten(src.reg.value))
+                        out.historical|=1u<<i;
+                    out.computed|=1u<<i;
+                    out.assigned[i]=pc;
                 }
                 if (v.size!=64 || !(out.addresses&(1u<<i))) continue;
                 if (!out.assigned[i]) out.assigned[i]=pc;
@@ -614,6 +602,24 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
 }
 }
 
+bool physical_input_expression(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    if (op.names || ins.operand_count_visible!=2 || ins.address_width!=64 ||
+        ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+    const auto &dst=op.ops[0],&src=op.ops[1];
+    if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+        gpr_number(dst.reg.value)<0 ||
+        (dst.reg.value>=ZYDIS_REGISTER_AH && dst.reg.value<=ZYDIS_REGISTER_BH)) return false;
+    const auto m=ins.mnemonic;
+    const bool extend=m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD;
+    if (src.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+        if (m==ZYDIS_MNEMONIC_LEA) return src.mem.base!=ZYDIS_REGISTER_RIP;
+        return (m==ZYDIS_MNEMONIC_MOV || extend) && src.actions==ZYDIS_OPERAND_ACTION_READ;
+    }
+    return extend && src.type==ZYDIS_OPERAND_TYPE_REGISTER;
+}
+
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,
     decltype(FunctionCode::ops)::const_iterator at,std::span<const ZydisRegister> slots,unsigned requested,
     CallWrites *writes) {
@@ -672,6 +678,7 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
         const auto &[pc,op]=*--at;
         if (std::uint64_t(pc)+op.ins.length!=next) break;
         if (literal_barrier(op.ins,image.pe.subsystem)) {
+            if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) frame.pending=0;
             // A direct Jcc doesn't change stack bytes. Only its unique
             // fallthrough is in this walk. Keep registers and frames
             // scoped to the original block, and stop at every join.
@@ -730,6 +737,8 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
         }
     }
     if (writes) {
+        if (at!=begin && !code.windowed && code.partial.empty())
+            writes->unreached|=frame.pending&writes->requested_copies;
         if ((setup.initialized&setup.permitted)&1u) exclude_live_slots(setup,code,call,image.pe.subsystem,writes->base);
         setup.finish(*writes);
     }
