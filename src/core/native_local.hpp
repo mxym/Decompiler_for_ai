@@ -149,6 +149,12 @@ struct StackOrigin {
         unsigned vector_bits=0;
         std::string_view extended{};
     };
+    // A large graph can still have a short proof. Starting with the
+    // queried byte range at block exit, translate it to block entry or
+    // record the complete reaching write and stop on that path.
+    enum class Step { Earlier, Stored, Unknown };
+    Step preceding(const Image &image,std::span<const FlowInstruction> code,const FlowInstruction *load,
+                   const OriginScan::StackRead &read,OriginCache &cache,std::int64_t &slot);
     std::vector<Store> stores;
     std::string incoming;
     bool assumes_call_frame=false;

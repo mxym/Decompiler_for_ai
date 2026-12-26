@@ -488,7 +488,8 @@ def check_joins(exe, path):
         # R10 starts disjoint, then aliases the read slot on a later lap.
         "late_alias": "4c 8d 54 24 10 "+save+load+"49 89 12 4c 8d 54 24 08 41 ff c8 75 ee",
         "stable_alias": "4c 8d 54 24 10 "+save+load+"49 89 12 4c 8d 54 24 10 41 ff c8 75 ee",
-        "too_many": save+gate*35+load,
+        "long_join": save+gate*35+load,
+        "too_many": save+gate*265+load,
         "too_many_stores": save+"85 c9 74 05 48 89 54 24 08 "*4+load,
     }
     bodies = [bytes.fromhex(code+" c3") for code in cases.values()]
@@ -510,6 +511,7 @@ def check_joins(exe, path):
                  "too_many", "too_many_stores"):
         answer = results[name]
         assert "stack store:" not in str(answer) and "entry rcx" not in str(answer), (name, answer)
+    assert "stack store:" in str(results["long_join"]), results["long_join"]
     assert "Win64 arg5 slot" in str(results["argument"])
     assert "arg5 slot" not in str(results["mixed"])
     assert "additional sources unresolved" in results["earlier_unknown"]["scope"]
@@ -546,6 +548,49 @@ def check_joins(exe, path):
                                                   "asm @1 1", command("shared"), compact=compact)
         assert first["lines"]+second["lines"]+last["lines"] == again["lines"] == results["shared"]["lines"]
         assert raw["lines"][0]["rva"] == start["shared"] and text(raw) == ["mov [rsp+0x08], rcx"]
+
+
+def check_nearby_paths(exe, path):
+    # A large prefix cannot influence the value after complete writes
+    # on all arms. A single open arm must still block the proof.
+    gate = "4585c0 7401 90 "
+    head = gate*42
+    put = "c7442420 78563412 "
+    load = "8b442420 "
+    optional = "85d2 7408 "
+    other = "c7442420 07000000 "
+    grow = "4883ec08 c7442428 08000000 4883c408 "
+    cases = [
+        (put+gate, "c3", 1),
+        (put+gate+"85c9 7404 88442424 ", "c3", 1),
+        (put+gate+"85c9 7404 88442423 ", "c3", 0),
+        (put+gate+"85c9 7402 8902 ", "c3", 0),
+        (put+gate+"85c9 7402 ffd2 ", "c3", 0),
+        (put+gate+"85c9 7404 4883ec08 ", "c3", 0),
+        (put+optional+other, "c3", 2),
+        (optional+other, "c3", 0),
+        (put+"85d2 7410 "+grow, "c3", 2),
+        (put+optional+other+optional+put+optional+put+optional+put, "c3", 0),
+        # A previous iteration can reach the read through the latch.
+        (put, other+"41ffc8 75ef c3", 2),
+        ("", other+"41ffc8 75ef c3", 0),
+        (put, "88542421 41ffc8 75f3 c3", 0),
+        (put, "41ffc8 75f7 c3", 1),
+    ]
+    image, starts = program([bytes.fromhex(head+pre+load+post) for pre,post,_ in cases])
+    path.write_bytes(image)
+    cmds = []
+    for at,(pre,_,_) in zip(starts,cases):
+        ip = at+len(bytes.fromhex(head+pre))
+        cmds += [f"origin {ip:x},mem32[rsp+32]", f"origin {ip+4:x},eax"]
+    for compact in (False,True):
+        pages = session(exe,path,*cmds,compact=compact)
+        for i,(pre,post,expected) in enumerate(cases):
+            direct,via = pages[2*i:2*i+2]
+            assert len(direct["lines"])==expected, (i,pre,post,direct)
+            assert str(via).count("stack store:")==expected, (i,pre,post,via)
+            assert {x["rva"] for x in direct["lines"]} == {
+                x["rva"] for x in via["lines"] if "stack store:" in x["text"]}, (i,direct,via)
 
 
 def check_helpers(exe, path):
@@ -896,6 +941,7 @@ if __name__ == "__main__":
         check_stack_writers(exe, Path(tmp)/"joined-writers.dll")
         check_store_producers(exe, Path(tmp)/"store-producers.dll")
         check_joins(exe, Path(tmp)/"joins.dll")
+        check_nearby_paths(exe, Path(tmp)/"nearby.dll")
         check_helpers(exe, Path(tmp)/"helper.bin")
         check_reuse(exe, Path(tmp)/"reuse.dll")
         check_operand_rows(exe, Path(tmp)/"operands.dll")

@@ -1774,26 +1774,85 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
     return out;
 }
 
+// A nearby store can dominate the read without dominating every path
+// through the rest of the function. Walk only as far as the first full
+// definition on each arm. The prefix at the load and the whole block on
+// a back edge are distinct visits, just as in the entry-based analysis.
+static std::optional<StackOrigin> nearby_stack_stores(const Graph &g,const Image &image,
+        std::uint32_t entry,unsigned block,std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining) {
+    if (!g.entries.empty() || !g.code.call_entries.empty() || !g.code.partial.empty() ||
+        g.code.switch_limited || g.code.overlapping || g.code.resume || !remaining) return {};
+    const auto ops=std::span(g.code.ops);
+    const auto &first=g.blocks[block];
+    const auto prefix=ops.subspan(first.first,first.last+1-first.first);
+    const auto at=std::ranges::lower_bound(prefix,ip,{},&Op::ip);
+    if (at==prefix.end() || at->ip!=ip) return {};
+
+    StackOrigin result;
+    std::unordered_map<unsigned,std::int64_t> seen;
+    std::vector<unsigned> todo;
+    unsigned edges=256;
+    auto visit=[&](unsigned id,std::span<const Op> code,const Op *load,std::int64_t slot) {
+        if (code.size()>remaining) return false;
+        remaining-=static_cast<unsigned>(code.size());
+        const auto step=result.preceding(image,code,load,read,g.origin,slot);
+        if (step==StackOrigin::Step::Stored) return true;
+        if (step==StackOrigin::Step::Unknown || g.predecessors(id).empty()) return false;
+        // Reaching the function entry is not a proof of a store, even
+        // when a loop jumps back to it after an assignment.
+        if (ops[g.blocks[id].first].ip==entry) return false;
+        for (auto pred:g.predecessors(id)) {
+            if (!edges) return false;
+            --edges;
+            const auto [it,fresh]=seen.try_emplace(pred,slot);
+            if (fresh) todo.push_back(pred);
+            else if (it->second!=slot) return false;
+        }
+        return true;
+    };
+    if (!visit(block,prefix.first(at-prefix.begin()),&*at,0)) return {};
+    for (std::size_t i=0;i<todo.size();++i) {
+        const auto id=todo[i];
+        const auto &b=g.blocks[id];
+        if (!visit(id,ops.subspan(b.first,b.last+1-b.first),nullptr,seen.at(id))) return {};
+    }
+    if (result.stores.empty()) return {};
+    std::sort(result.stores.begin(),result.stores.end(),[](const auto &a,const auto &b) {return a.line.rva<b.line.rva;});
+    return result;
+}
+
+// A failed optional slice must not spend the budget reserved for
+// another operand's input chain or the next ordinary frame proof.
+struct StackWork {
+    unsigned primary=768,nearby=768;
+};
+
 // Number just the predecessors of the load. Keep the whole first block
 // only if a previous iteration can contribute writes from after the load.
 std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,std::uint32_t entry,
-                                             std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining) {
+                                             std::uint32_t ip,const OriginScan::StackRead &read,StackWork &work) {
     std::array<unsigned,64> ids;
     std::array<StackBlock,64> blocks;
     ids[0]=g.block_at(ip);
     if (ids[0]==missing) return {};
+    auto &remaining=work.primary;
+    auto nearby=[&] {
+        return nearby_stack_stores(g,image,entry,ids[0],ip,read,work.nearby);
+    };
     unsigned size=1,edges=256;
     bool cycle=false;
+    std::size_t prior=0;
     for (unsigned i=0;i<size;++i) {
         if (read.offset && g.external(ids[i])) return {};
         const auto &b=g.blocks[ids[i]];
         blocks[i].code=std::span(g.code.ops).subspan(b.first,b.last-b.first+1);
+        if (i) prior+=blocks[i].code.size();
         for (const auto pred:g.predecessors(ids[i])) {
-            if (!edges) return {};
+            if (!edges) return nearby();
             --edges;
             const auto id=std::find(ids.begin(),ids.begin()+size,pred)-ids.begin();
             if (id==size) {
-                if (size==ids.size()) return {};
+                if (size==ids.size()) return nearby();
                 ids[size++]=pred;
             }
             cycle|=!id;
@@ -1805,6 +1864,7 @@ std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,
         [](const Op &op,std::uint32_t at) {return op.ip<at;})-code.begin());
     if (load>=code.size() || code[load].ip!=ip) return {};
     if (!cycle) code=code.first(load+1);
+    if (prior+code.size()>remaining) return nearby();
     return stack_origin(image,entry,std::span(blocks).first(size),load,read,remaining,g.origin);
 }
 
@@ -1859,11 +1919,12 @@ static std::string closed_entry_reads(const Graph &g,const Image &image,FlowRang
     auto result=reads.note();
     // Use the same frame coordinates and alias checks as an origin query.
     // A missing stack witness says nothing about other stack arguments.
-    unsigned remaining=256,reported=0;
-    for (unsigned i=0;i<reads.load_count() && remaining && reported<(image.sysv_abi() ? 3u : 8u);++i) {
+    StackWork work{256,0};
+    unsigned reported=0;
+    for (unsigned i=0;i<reads.load_count() && work.primary && reported<(image.sysv_abi() ? 3u : 8u);++i) {
         const auto &load=reads.load(i);
         const auto ip=load.ip;
-        const auto origin=stack_predecessors(g,image,range.start,ip,{0,load.bits,0},remaining);
+        const auto origin=stack_predecessors(g,image,range.start,ip,{0,load.bits,0},work);
         if (!origin || origin->incoming.empty() || origin->assumes_call_frame ||
             result.find(origin->incoming+"@")!=std::string::npos) continue;
         result+=origin->incoming+"@+0x"+hex_rva(ip);
@@ -2106,12 +2167,13 @@ static std::string entry_read_note(const Graph &g,const Image &image,FlowRange r
     };
     for (auto id:reads.gprs) append(used[id]);
     for (unsigned i=0;i<reads.vectors;++i) append(used[16+i]);
-    unsigned remaining=256,reported=0;
+    StackWork work{256,0};
+    unsigned reported=0;
     struct Slot { std::int64_t offset; EntryReads::Load load; };
     std::array<Slot,8> slots;
-    for (unsigned i=0;i<reads.load_count() && remaining && reported<slots.size();++i) {
+    for (unsigned i=0;i<reads.load_count() && work.primary && reported<slots.size();++i) {
         const auto &load=reads.load(i);
-        const auto origin=stack_predecessors(g,image,range.start,load.ip,{0,load.bits,0},remaining);
+        const auto origin=stack_predecessors(g,image,range.start,load.ip,{0,load.bits,0},work);
         if (!origin || origin->incoming.empty() || origin->assumes_call_frame) continue;
         const auto at=origin->incoming_address;
         if (at<40 || std::any_of(slots.begin(),slots.begin()+reported,[&](const Slot &v){return v.offset==at;}))
@@ -2141,8 +2203,9 @@ enum class StoreUse { Linked, Nested, Requested, BlockOnly };
 // Resolve the register at the store. The prefix may itself end in a
 // stack load, e.g. a copy from an argument home into a local variable.
 bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrigin::Store &store,
-                 unsigned &remaining,OriginAssumptions &assumptions,std::vector<NativeLine> &inputs,
+                 StackWork &work,OriginAssumptions &assumptions,std::vector<NativeLine> &inputs,
                  StoreUse use=StoreUse::Linked) {
+    auto &remaining=work.primary;
     if (store.literal) return true;
     const bool block_only=use==StoreUse::BlockOnly;
     const bool show_prefix=block_only || use==StoreUse::Requested;
@@ -2264,7 +2327,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
     bool complete=!scan.uncertain && scan.pending.empty() && scan.xmm_pending.empty() && !scan.needs_stack_path;
     std::vector<NativeLine> earlier;
     if (!block_only && use!=StoreUse::Nested && scan.stack_read && scan.stack_read->row+1==rows.size() && remaining) {
-        auto prior=stack_predecessors(g,image,entry,rows.back().rva,*scan.stack_read,remaining);
+        auto prior=stack_predecessors(g,image,entry,rows.back().rva,*scan.stack_read,work);
         if (prior && !prior->incoming.empty()) {
             rows.back().text+=prior->incoming;
             assumptions.call_frame|=prior->assumes_call_frame;
@@ -2273,7 +2336,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
             auto &copy=prior->stores.front();
             rows.back().text+=" ; stack from +0x"+hex_rva(copy.line.rva);
             assumptions.call_frame|=prior->assumes_call_frame;
-            complete=store_input(g,image,entry,copy,remaining,assumptions,earlier,StoreUse::Nested);
+            complete=store_input(g,image,entry,copy,work,assumptions,earlier,StoreUse::Nested);
             earlier.insert(earlier.begin(),std::move(copy.line));
         }
     }
@@ -2294,7 +2357,8 @@ class VectorInputs final : public OriginScan::JoinedInputs {
     const Graph &g;
     const Image &image;
     std::uint32_t entry;
-    unsigned work=1024,stack_work=768,display=16;
+    unsigned work=1024,display=16;
+    StackWork stack_work;
 public:
     VectorInputs(const Graph &g,const Image &image,std::uint32_t entry):g(g),image(image),entry(entry) {}
     unsigned definitions(std::uint32_t use,std::string_view reg,unsigned room,
@@ -2333,7 +2397,7 @@ public:
     }
     bool stack(std::uint32_t use,const OriginScan::StackRead &read,unsigned room,std::string &note,
                std::vector<NativeLine> &rows,OriginAssumptions &assumptions,bool &unknown) override {
-        if (!stack_work || !display) return false;
+        if (!stack_work.primary || !display) return false;
         auto source=stack_predecessors(g,image,entry,use,read,stack_work);
         if (!source || source->stores.size()>std::min(room,display)) return false;
         assumptions.call_frame|=source->assumes_call_frame;
@@ -2348,7 +2412,7 @@ public:
                 auto copy=store;
                 std::vector<NativeLine> prior;
                 const auto use_kind=source->stores.size()==1 ? StoreUse::Requested : StoreUse::Linked;
-                if (!stack_work || !store_input(g,image,entry,copy,stack_work,assumptions,prior,use_kind))
+                if (!stack_work.primary || !store_input(g,image,entry,copy,stack_work,assumptions,prior,use_kind))
                     unknown=true;
                 if (prior.size()<=left) {
                     store=std::move(copy);
@@ -2480,7 +2544,7 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
     result.scope=name;
     StackPortion portion;
     auto source=stack_path_origin(image,path,*read,g.origin,INT64_MIN,&portion);
-    unsigned remaining=768;
+    StackWork work;
     if (!source && walk && entry_known && !g.code.overlapping && !g.code.resume) {
         // The frame setup may precede the local history. Resolve the
         // coordinate first so a constant, partial store or SETcc has
@@ -2502,7 +2566,7 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
                 }
             }
         }
-        if (!source) source=stack_predecessors(g,image,entry,ip,*read,remaining);
+        if (!source) source=stack_predecessors(g,image,entry,ip,*read,work);
         if (!source && read->base==ZYDIS_REGISTER_RSP) source=frame_spill(g,image,entry,ip,path,*read);
         if (source) source->assumes_call_frame|=assumed;
     }
@@ -2543,7 +2607,7 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
                 } else unresolved=true;
             } else unresolved=true;
         } else if (!store.literal && (g.code.overlapping || g.code.resume ||
-            !store_input(g,image,entry,store,remaining,assumptions,inputs,use))) unresolved=true;
+            !store_input(g,image,entry,store,work,assumptions,inputs,use))) unresolved=true;
         result.lines.push_back(std::move(store.line));
     }
     for (auto &row:inputs) {
@@ -2562,13 +2626,14 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
 
 void joined_stack(const Graph &g,const Image &image,std::uint32_t entry,std::span<DeferredLoad> loads,
                   NativeAnswer &out,unsigned limit) {
-    unsigned remaining=768,room=8;
+    StackWork work;
+    unsigned room=8;
     bool unresolved=false;
     for (auto &load:loads) {
         const auto &read=load.read;
-        if (read.row>=out.lines.size() || !remaining) break;
+        if (read.row>=out.lines.size() || !work.primary) break;
         const auto ip=load.links.empty() ? out.lines[read.row].rva : load.links.back().rva;
-        auto source=stack_predecessors(g,image,entry,ip,read,remaining);
+        auto source=stack_predecessors(g,image,entry,ip,read,work);
         if (!source) continue;
         std::vector<NativeLine> extra;
         auto add=[&](NativeLine &row) {
@@ -2601,7 +2666,7 @@ void joined_stack(const Graph &g,const Image &image,std::uint32_t entry,std::spa
         // out of the answer. Keep the complete set of stores together.
         std::vector<NativeLine> inputs;
         for (auto &store:source->stores) {
-            if (!store_input(g,image,entry,store,remaining,assumptions,inputs)) unknown=true;
+            if (!store_input(g,image,entry,store,work,assumptions,inputs)) unknown=true;
             add(store.line);
         }
         if (extra.size()>room || out.lines.size()+extra.size()>limit) continue;

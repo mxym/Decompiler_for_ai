@@ -2804,6 +2804,55 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
     return result;
 }
 
+// All writes and the query use the same coordinate system. A partial
+// overwrite, unknown alias or possible clobber cannot yield a source.
+static StackOrigin::Step reaching_store(const Decoder &decoder,const Image &image,
+        std::span<const FlowInstruction> code,std::span<const StackHistory::Write> writes,
+        std::int64_t start,const OriginScan::StackRead &read,StackOrigin &result) {
+    using Step=StackOrigin::Step;
+    const auto end=start+read.bits/8;
+    for (auto n=writes.size();n;) {
+        const auto &w=writes[--n];
+        if (w.bytes<0) return Step::Unknown;
+        if (!w.overlaps(start,end)) continue;
+        if (w.source<0 || start<w.address || end>w.address+w.bytes) return Step::Unknown;
+        const auto ip=code[n].ip;
+        for (const auto &store:result.stores) if (store.line.rva==ip) return Step::Stored;
+        if (result.stores.size()>=4) return Step::Unknown;
+        auto store=describe_store(decoder,image,ip,w,start,read);
+        if (!store) return Step::Unknown;
+        result.stores.push_back(std::move(*store));
+        return Step::Stored;
+    }
+    return Step::Earlier;
+}
+
+StackOrigin::Step StackOrigin::preceding(const Image &image,std::span<const FlowInstruction> code,
+        const FlowInstruction *load,const OriginScan::StackRead &read,OriginCache &cache,std::int64_t &slot) {
+    // RSP is zero at *this* block's entry. No register alias, frame
+    // pointer or assumption about a function argument is inherited.
+    const Decoder decoder(&cache);
+    StackHistory::State state;
+    std::vector<StackHistory::Write> writes(code.size());
+    for (std::size_t i=0;i<code.size();++i)
+        writes[i]=StackHistory::advance(decoder,image,code[i].ip,state,true,read.offset || read.vector_load);
+    const auto &frame=state.frame;
+    assumes_call_frame|=frame.assumes_call_frame;
+    if (load && !read.offset) {
+        slot=Frame::unknown;
+        StackHistory::advance(decoder,image,load->ip,state,true,read.vector_load,&slot);
+        if (slot==Frame::unknown) return Step::Unknown;
+        slot+=read.byte;
+    } else {
+        const auto base=frame.value(load ? read.base : ZYDIS_REGISTER_RSP);
+        if (base==Frame::unknown) return Step::Unknown;
+        slot=base+(load ? *read.offset+std::int64_t(read.byte) : slot);
+    }
+    const auto step=reaching_store(decoder,image,code,writes,slot,read,*this);
+    if (step==Step::Earlier && !frame.entry_coordinates) return Step::Unknown;
+    return step;
+}
+
 // First normalize addresses in entry-RSP coordinates. A back edge can
 // destroy a previously known stack alias, so retain writes only after all
 // block inputs have converged. The work list and the reverse walk use the
@@ -2890,24 +2939,13 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
     // Walk the prefix before the load once. Around a loop the full block
     // can precede it too. Every path must supply all queried bytes, and no
     // unknown alias or intervening partial write may reach the load.
-    const auto start=slot+read.byte,end=start+read.bits/8;
+    const auto start=slot+read.byte;
     seen=0;
     auto visit=[&](unsigned id,std::size_t n) {
         const auto &block=blocks[id];
-        while (n) {
-            --n;
-            const auto &w=writes[nodes[id].start+n];
-            if (w.bytes<0) return false;
-            if (!w.overlaps(start,end)) continue;
-            if (w.source<0 || start<w.address || end>w.address+w.bytes) return false;
-            const auto ip=block.code[n].ip;
-            for (const auto &store:result.stores) if (store.line.rva==ip) return true;
-            if (result.stores.size()>=4) return false;
-            auto store=describe_store(decoder,image,ip,w,start,read);
-            if (!store) return false;
-            result.stores.push_back(std::move(*store));
-            return true;
-        }
+        const auto step=reaching_store(decoder,image,block.code,std::span(writes).subspan(nodes[id].start,n),
+                                       start,read,result);
+        if (step!=StackOrigin::Step::Earlier) return step==StackOrigin::Step::Stored;
         if (block.code.front().ip==entry) {
             const auto arg=StackHistory::argument_slot(start,read.bits,image.sysv_abi());
             if (!arg) return false;
