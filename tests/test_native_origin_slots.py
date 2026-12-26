@@ -55,6 +55,44 @@ def check_frame_suffix(exe, path):
             assert ("stack value unresolved" in scope)==(not expected), answer
 
 
+def check_stack_call_roots(exe, path):
+    from test_native_call_inputs import direct
+
+    def compare(head, tail, *operands):
+        prefix=bytes.fromhex(head)
+        pc=0x1000+len(prefix)
+        body=prefix+direct(0xe8,pc,0x1100)+bytes.fromhex(tail)
+        path.write_bytes(program([body])[0])
+        queries=[f"origin rva:{pc:x},{reg}" for reg in operands]
+        explain=f"explain call:rva:{pc:x} 1"
+        for compact in (False, True):
+            first=session(exe,path,*queries,compact=compact)
+            _,*after=session(exe,path,explain,*queries,compact=compact)
+            assert first==after, (head,first,after)
+        return first
+
+    # The self-call at 100e enters through the normal prologue. Either
+    # route to 1013 establishes the same frame, even after explain.
+    frame="55 4883ec30 488d6c2428 "
+    bp,sp=compare(frame+"85c9 7405 e8 edffffff 8945f8 c745fc 07000000 488d55f8",
+                  "4883c430 5d c3","mem64[rbp-8]","mem64[rsp+32]")
+    assert bp["lines"]==sp["lines"] and [l["rva"] for l in bp["lines"]]==[0x1013,0x1016], (bp,sp)
+    assert "assumes Win64 call frame" in bp["scope"] and text(bp)[1]=="high32: u32(7)", bp
+
+    # A call to 1017 enters after the low store, bypassing the frame
+    # setup as well. The fall-through path alone proves neither fact.
+    bp,sp=compare("85c97406 e8 0e000000 c3 "+frame+"8955f8 c745fc 07000000 488d55f8",
+                  "4883c430 5d c3","mem64[rbp-8]","mem64[rsp+32]")
+    assert not bp["lines"] and not sp["lines"], (bp,sp)
+
+    # RSP needs no frame proof. The common high half stays readable,
+    # but the CALL to 1012 skips the low half on the second entry.
+    whole,high,reg=compare("85c97406 e8 09000000 c3 4883ec28 89542420 c744242407000000 488d542420 488b442420",
+                           "4883c428 c3","mem64[rsp+32]","mem32[rsp+36]","rax")
+    assert not whole["lines"] and text(high)==["u32(7)"], (whole,high)
+    assert [line["rva"] for line in reg["lines"]]==[0x101f] and "stack value unresolved" in reg["scope"], reg
+
+
 def check_import_writes(exe, path):
     from test_native_call_inputs import add_crt_import
 
@@ -1285,6 +1323,7 @@ if __name__ == "__main__":
         check_stack_portions(exe, Path(tmp)/"portions.dll")
         check_stack_parts(exe, Path(tmp)/"parts.dll")
         check_stack_fields(exe, Path(tmp)/"fields.dll")
+        check_stack_call_roots(exe, Path(tmp)/"call-roots.dll")
         check_frame_suffix(exe, Path(tmp)/"frame-suffix.dll")
         check_stack_operand(exe, Path(tmp)/"operands-stack.dll")
         check_stack_writers(exe, Path(tmp)/"joined-writers.dll")

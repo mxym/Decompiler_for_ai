@@ -696,6 +696,20 @@ struct Graph {
     // Allocated only on a failed lookup requiring an earlier frame.
     // Each entry describes one complete block, never a predecessor path.
     mutable std::vector<BaseRelation> frame_relations;
+    // A fresh listing labels local direct CALL targets. A projection
+    // of a recent body also marks them as call_entries. Origin needs
+    // the same entry boundaries in both orders, without caller edges.
+    std::vector<std::uint32_t> origin_calls;
+    bool origin_call(unsigned block,std::uint32_t entry) const {
+        if (origin_calls.empty()) return false;
+        const auto ip=code.ops[blocks[block].first].ip;
+        return ip!=entry && std::binary_search(origin_calls.begin(),origin_calls.end(),ip);
+    }
+    bool extra_stack_entry(std::uint32_t entry) const {
+        // Recursion to the ordinary entry cannot bypass the prologue.
+        return !entries.empty() || origin_calls.size()>1 || (!origin_calls.empty() && origin_calls.front()!=entry) ||
+            std::ranges::any_of(code.call_entries,[&](auto ip){return ip!=entry;});
+    }
     bool external(unsigned block) const {
         return !entries.empty() &&
             std::binary_search(entries.begin(),entries.end(),code.ops[blocks[block].first].ip);
@@ -710,7 +724,7 @@ struct Graph {
     bool uploaded = false, may_repeat = false;
     std::size_t storage_bytes() const {
         auto size=sizeof(Graph)+blocks.capacity()*sizeof(Block)+entries.capacity()*sizeof(entries.front())+
-            frame_relations.capacity()*sizeof(BaseRelation)+
+            frame_relations.capacity()*sizeof(BaseRelation)+origin_calls.capacity()*sizeof(std::uint32_t)+
             (owner.capacity()+offsets.capacity()+parents.capacity()+distances.capacity())*sizeof(unsigned)+
             branches.capacity()*sizeof(branches.front())+switch_edges.capacity()*sizeof(switch_edges.front());
         for (const auto &result:recent)
@@ -722,6 +736,10 @@ struct Graph {
         auto label = code.labels.begin();
         for (unsigned i = 0; i < code.ops.size(); ++i) {
             const auto &op = code.ops[i];
+            // CALL +0 pushes its return address on this very path.
+            if (op.flow==Flow::Call && op.target!=missing && op.target!=op.ip+op.length &&
+                op.target>=code.ops.front().ip && op.target<=code.ops.back().ip)
+                origin_calls.push_back(op.target);
             while (label != code.labels.end() && *label < op.ip)
                 ++label;
             if (!i || (label != code.labels.end() && *label == op.ip) || code.ops[i - 1].stops() ||
@@ -729,6 +747,11 @@ struct Graph {
                 blocks.push_back({i, i});
             blocks.back().last = i;
             owner[i] = static_cast<unsigned>(blocks.size() - 1);
+        }
+        if (!origin_calls.empty()) {
+            std::sort(origin_calls.begin(),origin_calls.end());
+            origin_calls.erase(std::unique(origin_calls.begin(),origin_calls.end()),origin_calls.end());
+            std::erase_if(origin_calls,[&](auto ip){return block_at(ip)==missing;});
         }
         offsets.resize(blocks.size() + 1);
         for (auto &b : blocks) {
@@ -1378,11 +1401,12 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
 // A simple induction proof needs a single entry path and a single complete
 // path back to the header. A side entrance, nested loop or exhausted budget
 // falls through to ordinary reaching definitions.
-bool single_path(const Graph &g,unsigned from,unsigned to,bool function_entry,std::vector<std::uint32_t> &ips) {
+bool single_path(const Graph &g,unsigned from,unsigned to,std::uint32_t entry,bool function_entry,
+                 std::vector<std::uint32_t> &ips) {
     ips.clear();
     for (;;) {
         const auto &b=g.blocks[from];
-        if (b.last-b.first+1>128-ips.size()) return false;
+        if (g.origin_call(from,entry) || b.last-b.first+1>128-ips.size()) return false;
         for (auto i=b.last+1;i>b.first;--i) ips.push_back(g.code.ops[i-1].ip);
         const auto pred=g.predecessors(from);
         if (from==to || (function_entry && g.external(from))) {
@@ -1399,14 +1423,15 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
                                        std::string_view reg,bool known_entry) {
     const auto pred=g.predecessors(header);
     const auto entry_block=g.block_at(entry);
-    if (entry_block==missing || g.external(header) || pred.size()+(header==entry_block)!=2) return {};
+    if (entry_block==missing || g.external(header) || g.origin_call(header,entry) ||
+        pred.size()+(header==entry_block)!=2) return {};
     std::vector<std::uint32_t> cycle,initial;
     const auto use=g.code.ops[g.blocks[header].first].ip;
     for (auto latch : pred) {
-        if (!single_path(g,latch,header,false,cycle)) continue;
+        if (!single_path(g,latch,header,entry,false,cycle)) continue;
         if (header!=entry_block) {
             const auto pre=pred[latch==pred.front() ? 1 : 0];
-            if (!single_path(g,pre,entry_block,true,initial)) continue;
+            if (!single_path(g,pre,entry_block,entry,true,initial)) continue;
         }
         auto effect=loop_register_effect(image,cycle,reg);
         if (!effect.proved) return {};
@@ -1437,7 +1462,8 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
     const bool direct=kind==JoinKind::Direct;
     const auto pred=g.predecessors(join);
     const auto entry_block=g.block_at(entry);
-    if (entry_block==missing || join==entry_block || g.external(join) || pred.size()<2 || pred.size()>4) return {};
+    if (entry_block==missing || join==entry_block || g.external(join) || g.origin_call(join,entry) ||
+        pred.size()<2 || pred.size()>4) return {};
     std::vector<std::vector<NativeLine>> paths;
     bool unresolved=false;
     OriginAssumptions assumptions;
@@ -1449,7 +1475,7 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
             if ((edge.taken!=join && edge.fall!=join) || edge.last-edge.first+1+tail.size()>128) return {};
             code.clear();
             for (auto i=edge.first;i<=edge.last;++i) code.push_back(g.code.ops[i].ip);
-        } else if (!single_path(g,id,entry_block,true,code) || code.size()+tail.size()>128) return {};
+        } else if (!single_path(g,id,entry_block,entry,true,code) || code.size()+tail.size()>128) return {};
         code.insert(code.end(),tail.begin(),tail.end());
         OriginScan scan(g.origin);
         // Compare the original roles on every path. Combining two operands
@@ -1546,7 +1572,7 @@ void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uin
             else unresolved=true;
         }
         const auto pred=g.predecessors(block);
-        if ((pred.empty() && block!=entry_block) || g.external(block)) unresolved=true;
+        if ((pred.empty() && block!=entry_block) || g.external(block) || g.origin_call(block,entry)) unresolved=true;
         for (auto id:pred) {
             const auto key=id*32+part.id;
             const auto it=visited.find(key);
@@ -1649,7 +1675,7 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
             if (size<length) { out.bounded=true; return; }
         }
         if (id==entry_block) add_entry();
-        else if (g.predecessors(id).empty() || g.external(id)) out.unknown=true;
+        else if (g.predecessors(id).empty() || g.external(id) || g.origin_call(id,entry)) out.unknown=true;
         for (auto parent : g.predecessors(id)) {
             if (std::find(todo.begin(),todo.end(),parent)!=todo.end()) continue;
             if (todo.size()==max_blocks) { out.bounded=true; break; }
@@ -1792,7 +1818,7 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
 // a back edge are distinct visits, just as in the entry-based analysis.
 static std::optional<StackOrigin> nearby_stack_stores(const Graph &g,const Image &image,
         std::uint32_t entry,unsigned block,std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining) {
-    if (!g.entries.empty() || !g.code.call_entries.empty() || !g.code.partial.empty() ||
+    if (g.extra_stack_entry(entry) || !g.code.partial.empty() ||
         g.code.switch_limited || g.code.overlapping || g.code.resume || !remaining) return {};
     const auto ops=std::span(g.code.ops);
     const auto &first=g.blocks[block];
@@ -1855,7 +1881,7 @@ std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,
     bool cycle=false;
     std::size_t prior=0;
     for (unsigned i=0;i<size;++i) {
-        if (read.offset && g.external(ids[i])) return {};
+        if ((read.offset && g.external(ids[i])) || g.origin_call(ids[i],entry)) return {};
         const auto &b=g.blocks[ids[i]];
         blocks[i].code=std::span(g.code.ops).subspan(b.first,b.last-b.first+1);
         if (i) prior+=blocks[i].code.size();
@@ -2292,7 +2318,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
             history[--begin]=ops[--pos].ip;
             --remaining;
         }
-        if (pos!=first || block_only) break;
+        if (pos!=first || block_only || g.origin_call(id,entry)) break;
         const auto pred=g.predecessors(id);
         if (ops[first].ip==entry) {reached=pred.empty(); break;}
         if (pred.size()!=1) break;
@@ -2564,7 +2590,7 @@ static std::optional<StackOrigin> frame_suffix(const Graph &g,const Image &image
 
 static std::optional<StackOrigin> frame_spill(const Graph &g,const Image &image,std::uint32_t entry,
         std::uint32_t ip,std::span<const std::uint32_t> path,const OriginScan::StackRead &read,StackPortion &portion) {
-    if (!g.entries.empty() || !g.code.call_entries.empty() || !g.code.partial.empty() ||
+    if (g.extra_stack_entry(entry) || !g.code.partial.empty() ||
         g.code.switch_limited || image.go_code(entry)) return {};
     unsigned remaining=4096;
     // A proven frame may predate the last call. Only use its coordinates
@@ -2645,7 +2671,7 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
         // coordinate first so a constant, partial store or SETcc has
         // the same evidence through either register.
         bool assumed=false;
-        if (read->base==ZYDIS_REGISTER_RBP && g.entries.empty() && g.code.call_entries.empty() &&
+        if (read->base==ZYDIS_REGISTER_RBP && !g.extra_stack_entry(entry) &&
             !g.code.switch_limited && g.code.partial.empty() && !image.go_code(entry)) {
             const auto &ops=g.code.ops;
             const auto pos=std::lower_bound(ops.begin(),ops.end(),ip,
@@ -3934,6 +3960,7 @@ static std::optional<NativeAnswer> incoming_path(const Image &image,const Graph 
     bool entry=false;
     std::array<unsigned,32> seen{};
     for (unsigned steps=0;steps<seen.size() && begin;++steps) {
+        if (g.origin_call(block,range.start)) return {};
         const auto incoming=g.predecessors(block);
         if (ops[g.blocks[block].first].ip==range.start) {
             entry=incoming.empty();
@@ -4046,7 +4073,10 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
         if (!begin || pos!=first) break;
         const auto pred=g.predecessors(block);
         if (ops[first].ip==range.start) { reached=pred.empty(); join=!reached; break; }
-        if (g.external(block)) { join=!pred.empty(); break; }
+        if (g.external(block) || (mode==NativeMode::Origin && g.origin_call(block,range.start))) {
+            join=!pred.empty();
+            break;
+        }
         join=pred.size()>1;
         if (!walk || pred.size()!=1) break;
         block=pred.front();

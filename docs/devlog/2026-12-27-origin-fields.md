@@ -41,3 +41,13 @@
 - 独立按写入顺序重算各字节。4,137 项分段中，4,060 项由首轮直线扫描核对。72 项补查前序栈帧、分段函数的展开信息或暂存栈地址的寄存器，另 5 项回看跳转前指令或窄寄存器。整字常量中 160 项重算相符，余下两项核对 ZXing 的 `+0x7e6c8` 与 `+0x82167`，均为 XMM 清零后再写入一个零字节。未发现错误的写入地址或数值。
 - 另外生成 4,096 组局部写入，逐字节记录最后赋值。2,863 组分段、296 组整字常量、579 组单写、358 组覆盖不全。直接查栈及回读寄存器，正逆序均通过。
 - 构建目录内运行 `ctest -C Release --output-on-failure -R "^(native_apx|native_origin_slots|native_origin_joins|native_spills|native_frame|native_elf|native_elf_split|native_stack_inputs|native_predicates|native_flow_values|native_returns|evidence_views)$"`，12 项通过。
+
+## 补查入口与请求顺序
+
+以 `6d46ba7` 对照。在 `options/clang-squirrel-frame.dll` 冷查 `origin rva:1074a,mem64[rbp-16]` 能看到 4 段、6 行证据。若先执行 `explain call:rva:1074a 1`，复用的函数体把递归到函数起点的调用记作额外入口，帧证明被拒绝，变成零行。对 `+0x107fb`、`+0x10879` 也能复现。在 `options/gcc-flatbuffers-frame.dll` 的 `+0x2be65`，原本完整的答复退化为分问两半。
+
+现在递归到正常起点仍从相同序言建立栈帧。若直接调用能跳入函数内部、绕过某次写入，普通前驱上的写入不能单独证明整个范围。入口后的独立写入仍然可查。利用已有的建图遍历记录边界，每次查询无需重扫全函数。`CALL +0` 仍按实际压栈后顺序执行处理。
+
+对 1,068 项按文件分别开两个会话，一边先查来源，一边每次先解释调用再查来源，上限 64 行，展开 `scope_ref` 后对照。4 项顺序差异已消除，余下任务的解释后答复不变。上述 4 项按原追问方法合计 16 → 8 次，1,019 → 992 token。3 项原先未能覆盖的任务多出 71 token，另一项省下 98 token。整批来源覆盖增至 1,030 项。定向回归 `native_origin_slots`、`native_origin_joins`、`evidence_views`、`native_frame`、`native_spills`、`native_flow_values`、`native_elf_split`、`native_stack_inputs` 均通过。
+
+剩余 38 项中，29 项在最早候选写入之后至查询处还有直接跳转入口，不能把顺序解码看到的写入当作必经。另有 5 项存在可能别名或批量写入，2 项对内存进行按位与更新，2 项在异常入口缺乏帧依据。
