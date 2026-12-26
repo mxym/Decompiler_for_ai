@@ -1989,11 +1989,39 @@ struct PrefixRead {
     }
 };
 
-// A copy can be only a save. Look for a direct consumer of that
-// destination in the same straight-line block, keeping both witnesses.
+static bool outside_transfer(const Op &op,const ZydisDecodedInstruction &ins,
+                             const ZydisDecodedOperand *v,FlowRange range) {
+    return (op.flow==Flow::Call || op.flow==Flow::Jump) && op.target!=missing &&
+        (op.target<range.start || op.target>=*range.end) && ins.operand_count_visible==1 &&
+        v[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[0].imm.is_relative &&
+        std::int64_t(op.ip)+op.length+v[0].imm.value.s==op.target;
+}
+
+static bool explicit_use(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,
+                         const EntryReads::Registers::Use &use) {
+    if (use.index>=ins.operand_count_visible || use.mask!=use.live || ins.meta.category==ZYDIS_CATEGORY_CMOV ||
+        (v[use.index].actions&ZYDIS_OPERAND_ACTION_CONDREAD)) return false;
+    if (use.id<16) return true;
+    const auto bits=xmm_numeric_source_bits(ins);
+    return bits && use.mask==(bits==32 ? 1u : 3u);
+}
+
+static void forwarded_reads(const Image &,const Op &,EntryReads::Live,
+                            std::array<PrefixRead,20> &,unsigned &,bool explicit_only=false);
+
+struct CopyUses {
+    unsigned local=64,extra=64,child_left=32;
+    std::uint32_t transfer=missing;
+    std::array<PrefixRead,20> child{};
+};
+
+// A copy can be only a save. Prefer a consumer of the destination
+// in the same block. At a direct transfer either the destination or
+// the unchanged original can supply a read in the target.
 // Never interpret the destination register as a new incoming input.
 static void append_copy_use(std::string &out,const Graph &g,const Image &image,std::uint32_t ip,
-                            std::uint32_t end,unsigned &remaining,const PrefixRead *source=nullptr) {
+                            FlowRange range,CopyUses &work,const PrefixRead *source=nullptr) {
+    auto &remaining=work.local;
     if (!remaining) return;
     const auto &ops=g.code.ops;
     auto at=std::ranges::lower_bound(ops,ip,{},&Op::ip);
@@ -2028,30 +2056,55 @@ static void append_copy_use(std::string &out,const Graph &g,const Image &image,s
     EntryReads scan(false);
     scan.vectors=16;
     EntryReads::Live live{};
-    live[id]=static_cast<std::uint8_t>(mask);
-    for (unsigned i=0;i<12 && remaining && at!=last && live[id]==mask;++i) {
-        --remaining;
+    unsigned original=id;
+    if (source) original=x<0 ? gpr_number(source->reg) : 16+xmm_id(source->reg);
+    if (original>=live.size()) return;
+    live[id]=live[original]=static_cast<std::uint8_t>(mask);
+    auto append=[&](const PrefixRead &read) {
+        if (read.via!=missing) out+="->fwd@+0x"+hex_rva(read.via);
+        out+="->";
+        out+=read.kind==PrefixRead::Address ? "addr" : ZydisMnemonicGetString(read.mnemonic);
+        out+="("+std::string(ZydisRegisterGetString(read.reg))+")@+0x"+hex_rva(read.ip);
+    };
+    for (unsigned i=0;i<24 && at!=last && live[id]==mask;++i) {
+        // Keep the first dozen checks available to later copies.
+        auto &left=i<12 ? remaining : work.extra;
+        if (!left) break;
+        --left;
         const auto next=at->ip+at->length;
         ++at;
-        if (at->ip!=next || next>=end || at->length>end-next || at->interrupt ||
+        if (at->ip!=next || next>=*range.end || at->length>*range.end-next || at->interrupt ||
             !intel_decoder().read_data(image.at(next,true),ins,v) || ins.length!=at->length) break;
         EntryReads::Registers regs;
         if (!scan.inspect(image,*at,live,ins,v,&regs)) break;
         for (unsigned n=0;n<regs.count;++n) {
             const auto &use=regs.uses[n];
-            if (use.index>=ins.operand_count_visible || use.mask!=use.live || ins.meta.category==ZYDIS_CATEGORY_CMOV ||
-                (v[use.index].actions&ZYDIS_OPERAND_ACTION_CONDREAD)) continue;
-            if (x>=0) {
-                const auto bits=xmm_numeric_source_bits(ins);
-                if (!bits || use.mask!=(bits==32 ? 1u : 3u) || (mask!=15 && use.mask!=mask)) continue;
-            }
+            if (use.id!=id || !explicit_use(ins,v,use) || (x>=0 && mask!=15 && use.mask!=mask)) continue;
             PrefixRead read;
             read.consider(*at,ins,v,use);
             if (read.kind<=PrefixRead::Store) continue;
-            out+="->";
-            out+=read.kind==PrefixRead::Address ? "addr" : ZydisMnemonicGetString(read.mnemonic);
-            out+="("+std::string(ZydisRegisterGetString(use.reg))+")@+0x"+hex_rva(at->ip);
+            append(read);
             return;
+        }
+        if (outside_transfer(*at,ins,v,range)) {
+            // Several distinct inputs can reach the same transfer.
+            // Decode the target prefix only once for the group.
+            if (work.transfer!=at->ip) {
+                if (!work.child_left) return;
+                const auto inputs=EntryReads(false).initial();
+                if (!inputs[id] && (!inputs[original] || live[original]!=mask)) return;
+                work.transfer=at->ip;
+                work.child={};
+                forwarded_reads(image,*at,inputs,work.child,work.child_left,true);
+            }
+            for (auto reg:{id,original}) {
+                if (reg>=work.child.size() || live[reg]!=mask) continue;
+                const auto &use=work.child[reg];
+                if (use.kind<=PrefixRead::Store || (use.mask&~mask) ||
+                    (x>=0 && mask!=15 && use.mask!=mask)) continue;
+                append(use);
+                return;
+            }
         }
         if (at->flow!=Flow::Next) break;
     }
@@ -2061,7 +2114,7 @@ static void append_copy_use(std::string &out,const Graph &g,const Image &image,s
 // consumer in the straight-line prefix of a verified direct target.
 // Never import its stack coordinates, arity, or post-call effects.
 static void forwarded_reads(const Image &image,const Op &transfer,EntryReads::Live live,
-                            std::array<PrefixRead,20> &used,unsigned &left) {
+                            std::array<PrefixRead,20> &used,unsigned &left,bool explicit_only) {
     EntryReads child(false);
     const auto full=child.initial();
     bool any=false;
@@ -2090,7 +2143,8 @@ static void forwarded_reads(const Image &image,const Op &transfer,EntryReads::Li
         if (!child.inspect(image,op,live,ins,v,&regs)) break;
         for (unsigned n=0;n<regs.count;++n) {
             const auto &use=regs.uses[n];
-            if (use.live==use.mask) used[use.id].consider(op,ins,v,use,transfer.ip);
+            if (use.live==use.mask && (!explicit_only || explicit_use(ins,v,use)))
+                used[use.id].consider(op,ins,v,use,transfer.ip);
         }
         offset+=ins.length;
     }
@@ -2137,10 +2191,7 @@ static std::string entry_read_note(const Graph &g,const Image &image,FlowRange r
                 used[use.id].consider(op,ins,v,use);
             }
             frames=EntryReads::frame_copies(ins,v,frames);
-            if (helper && (op.flow==Flow::Call || op.flow==Flow::Jump) && op.target!=missing &&
-                (op.target<range.start || op.target>=*range.end) && ins.operand_count_visible==1 &&
-                v[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[0].imm.is_relative &&
-                std::int64_t(op.ip)+op.length+v[0].imm.value.s==op.target)
+            if (helper && outside_transfer(op,ins,v,range))
                 forwarded_reads(image,op,live,used,helper);
             if (op.stops() && op.flow!=Flow::Jump) break;
             if (op.flow==Flow::Call) break;
@@ -2159,11 +2210,11 @@ static std::string entry_read_note(const Graph &g,const Image &image,FlowRange r
             if (decision.taken!=false) add(block.taken);
         } else add(flow==Flow::Jump ? block.taken : block.fall);
     }
-    unsigned follow=64;
+    CopyUses follow;
     auto append=[&](const PrefixRead &read) {
         read.append(result);
         if (read.kind==PrefixRead::Copy && read.via==missing && read.live==read.mask)
-            append_copy_use(result,g,image,read.ip,*range.end,follow,&read);
+            append_copy_use(result,g,image,read.ip,range,follow,&read);
     };
     for (auto id:reads.gprs) append(used[id]);
     for (unsigned i=0;i<reads.vectors;++i) append(used[16+i]);
@@ -2193,7 +2244,7 @@ static std::string entry_read_note(const Graph &g,const Image &image,FlowRange r
             mnemonic!=ZYDIS_MNEMONIC_VMOVSS && mnemonic!=ZYDIS_MNEMONIC_VMOVSD)
             result+=std::to_string(bits);
         result+="@+0x"+hex_rva(ip);
-        append_copy_use(result,g,image,ip,*range.end,follow);
+        append_copy_use(result,g,image,ip,range,follow);
     }
     return result;
 }

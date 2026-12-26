@@ -385,12 +385,14 @@ def check_copy_consumers(exe, root):
         ("8b442428 85c0", "slot5:mov32", "test(eax)", 4),
         ("f3440f10442428 f3410f58c0", "slot5:movss", "addss(xmm8)", 7),
         ("440f28d9 f2410f59c3", "xmm1:copy", "mulsd(xmm11)", 4),
+        ("8b442428 " + "90 "*15 + "85c0", "slot5:mov32", "test(eax)", 19),
     ]
     negative = [
         "89c8 31c0 85c0", "4889c8 b001 4885c0", "89c8 0f44c7 85c0",
         "89c8 4885c0", "4889d0 ffd3 4885c0", "4889d0 7401 90 4885c0",
         "8b442428 89442438", "f30f10442428 f20f58c8", "f20f10442428 f30f58c8",
         "f30f10442428 c5fc77 f30f58c8", "f30f10442428 c5fc57c0 f30f58c8",
+        "8b442428 " + "90 "*14 + "b002 85c0",
     ]
     codes = [code for code, *_ in positive] + negative
     data, starts = program([bytes.fromhex(code+" ffd3 c3") for code in codes])
@@ -438,6 +440,49 @@ def check_forwarded_reads(exe, root):
             scope = row["scope"]
             assert scope.count(":fwd@")==len(expected[ip]) and all(f in scope for f in expected[ip]), row
             assert "slot5" not in scope and "entry arg regs read" not in scope
+
+
+def check_forwarded_copies(exe, root):
+    path = root/"forwarded-copies.dll"
+    # Copy, transfer and consumer are distinct instructions. An input
+    # may be forwarded unchanged after a copy or passed in a new slot.
+    cases = [
+        ("4889cb", "488b4108", False, [("rcx:copy",0,"addr(rcx)",0)]),
+        ("4889ca 4889f1", "4885d2", False, [("rcx:copy",0,"test(rdx)",0)]),
+        ("488b4c2428", "4885c9", True, [("slot5:mov64",0,"test(rcx)",0)]),
+        ("660f28cb", "f20f5809", False, [("xmm3:copy",0,"addsd(xmm1)",0)]),
+        ("89d1 448b442428", "85c9 4585c0", False,
+         [("edx:copy",0,"test(ecx)",0),("slot5:mov32",2,"test(r8d)",2)]),
+        ("89d1", "4885c9", False, []),  # only low 32 bits came from EDX
+        ("4889ca b201", "4885d2", False, []),
+        ("4889cb 31c9", "488b4108", False, []),
+        ("4889ca 7401 90", "4885d2", False, []),
+        ("4889ca", "0f44c2", False, []),
+        ("488b4c2428", "4889cb", False, []),  # another copy only
+        ("488b4c2428", "31c9 4885c9", False, []),
+        ("488b4c2428", "ffd3 4885c9", False, []),
+        ("488b4c2428", "7401 90 4885c9", False, []),
+        ("f30f104c2428", "f20f58c1", False, []),
+        ("488b5c2428", "4885db", False, []),  # not a Win64 argument register
+    ]
+    calls = [bytes.fromhex(prefix+("e900000000" if tail else "e800000000c3")) for prefix,_,tail,_ in cases]
+    data, starts = program(calls+[bytes.fromhex(body+" c3") for _,body,_,_ in cases])
+    expected = {}
+    for i,(prefix,_,_,reads) in enumerate(cases):
+        start, dest = starts[i], starts[i+len(cases)]
+        pc = start+len(bytes.fromhex(prefix))
+        struct.pack_into("<i",data,512+pc-0x1000+1,dest-(pc+5))
+        expected[start] = [f"{name}@+0x{start+at:x}->fwd@+0x{pc:x}->{op}@+0x{dest+off:x}"
+                           for name,at,op,off in reads]
+    path.write_bytes(data)
+    queries = [f"guards {ip:x}" for ip in expected]
+    rows = run(exe,path,queries)
+    again = run(exe,path,queries[::-1],mode="--session-compact")
+    assert [r["scope"] for r in rows] == [r["scope"] for r in again[::-1]]
+    for row,wanted in zip(rows,expected.values()):
+        scope = row["scope"]
+        assert scope.count("->fwd@")==len(wanted) and all(s in scope for s in wanted), row
+    assert "rdx:" not in rows[1]["scope"] and "rcx:" not in rows[2]["scope"]
 
 
 def check_paired_tests(exe, root):
@@ -1059,7 +1104,7 @@ if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         for check in (check_fixed_branches, check_branch_values, check_stack_branches, check_entry_reads, check_prefix_reads,
-                      check_copy_consumers, check_forwarded_reads, check_choices, check_sparse, check_loop_steps,
+                      check_copy_consumers, check_forwarded_reads, check_forwarded_copies, check_choices, check_sparse, check_loop_steps,
                       check_float, check_float_branches, check_order, check_paired_tests,
                       check_results, check_latches, check_observers, check_selections,
                       check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views):
