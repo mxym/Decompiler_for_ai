@@ -5478,9 +5478,33 @@ struct Image::InputSummaries {
     // and its separate trial cannot be packed in the same word. Allocate
     // these slots only on demand. A collision just costs a new proof.
     struct TrialSlot {U32 key=0; CallInputs inputs;};
-    using Trials=std::array<TrialSlot,1024>;
+    using Trials=std::array<TrialSlot,2048>;
     std::unique_ptr<Trials> trials;
     std::mutex mutex;
+
+    // Adjacent cells absorb collisions without growing the primary
+    // table. No deletion or waiting on an in-progress analysis. A
+    // concurrent replacement may cause a miss, never a different key.
+    static constexpr unsigned probes=4;
+    std::atomic<std::uint64_t> &lookup(unsigned index,U32 target,std::uint64_t &memo) {
+        for (unsigned i=0;i<probes;++i) {
+            auto &word=cells[(index+i)&(cells.size()-1)];
+            memo=word.load(std::memory_order_relaxed);
+            if (!memo || (memo>>32)==target) return word;
+        }
+        memo=0;
+        return cells[index];
+    }
+
+    // Only used under mutex. The compact marker may outlive the
+    // corresponding record, so check the original target here too.
+    TrialSlot &trial(unsigned index,U32 target) {
+        for (unsigned i=0;i<probes;++i) {
+            auto &slot=(*trials)[(index+i)&(trials->size()-1)];
+            if (!slot.key || slot.key==target) return slot;
+        }
+        return (*trials)[index&(trials->size()-1)];
+    }
 };
 
 CallInputs scalar_import_inputs(std::string_view linkage) {
@@ -5494,8 +5518,9 @@ CallInputs call_inputs(const Image &image,U32 target) {
     if (!target) return {};
     std::call_once(image.inputs_once,[&]{image.input_summaries=std::make_shared<Image::InputSummaries>();});
     const unsigned index=((target^(target>>12))*2654435761u)>>(32-Image::InputSummaries::bits);
-    auto &word=image.input_summaries->cells[index];
-    const auto memo=word.load(std::memory_order_relaxed);
+    auto &cache=*image.input_summaries;
+    std::uint64_t memo;
+    auto &word=cache.lookup(index,target,memo);
     // An observed argument leaves at least one bit clear in the unresolved mask.
     constexpr unsigned bounded_marker=63,win_trial=16;
     // Four Win64 base-five digits fit in ten bits. The full fourteen
@@ -5503,10 +5528,9 @@ CallInputs call_inputs(const Image &image,U32 target) {
     constexpr unsigned win_closed_stack=1u<<13,win_scalar_layout=5,win_declared_stack=6;
     // A scalar tag with no register digits is never a real layout.
     const auto trial_key=(std::uint64_t(target)<<32)|win_scalar_layout;
-    auto &cache=*image.input_summaries;
     if (memo==trial_key && !image.sysv_abi()) {
         std::lock_guard lock(cache.mutex);
-        const auto &slot=(*cache.trials)[index%cache.trials->size()];
+        const auto &slot=cache.trial(index,target);
         if (slot.key==target) return slot.inputs;
     } else if ((memo>>32)==target) {
         CallInputs result;
@@ -5671,7 +5695,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
     if (result.trial || result.stack[8] || result.stack_floating || (result.encoded && result.vectors)) {
         std::lock_guard lock(cache.mutex);
         if (!cache.trials) cache.trials=std::make_unique<Image::InputSummaries::Trials>();
-        (*cache.trials)[index%cache.trials->size()]={target,result};
+        cache.trial(index,target)={target,result};
         word.store(trial_key,std::memory_order_relaxed);
         return result;
     }
