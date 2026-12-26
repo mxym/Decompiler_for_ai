@@ -1,6 +1,7 @@
 #include "native_apx.hpp"
 #include "native_conditions.hpp"
 #include "native_decode.hpp"
+#include "native_xmm.hpp"
 #include <charconv>
 
 namespace dfa::native {
@@ -45,11 +46,13 @@ struct Form {
         const unsigned p=code[1],op=code[2];
         const bool escape=p&128;
         const bool count=escape && mandatory==0xf3 && (op==0xb8 || op==0xbc || op==0xbd);
+        const bool scalar=escape && (mandatory==0xf2 || mandatory==0xf3) &&
+            (op==0x2a || op==0x2c || op==0x2d);
         if (count16 && !count) return false;
-        if ((mandatory==0xf2 || mandatory==0xf3) && !count && (!escape || !vector_move(op))) return false;
+        if ((mandatory==0xf2 || mandatory==0xf3) && !count && !scalar && (!escape || !vector_move(op))) return false;
         if (escape) {
             if ((op&0xf0)!=0x40 && (op&0xf0)!=0x90 && op!=0xaf && op!=0xb6 && op!=0xb7 &&
-                op!=0xbe && op!=0xbf && !vector_move(op) && op!=0x18 && !count &&
+                op!=0xbe && op!=0xbf && !vector_move(op) && op!=0x18 && !count && !scalar &&
                 !((op&0xf8)==0xc8 && !mandatory))
                 return false;
             if (op==0x18 && (code.size()<4 || code[3]>=0xc0 || (code[3]&0x20))) return false;
@@ -232,6 +235,46 @@ struct Form {
         }
     }
 
+    int index(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand &op) const {
+        const int base=gpr_number(op.mem.index);
+        if (!x || !(ins.attributes&ZYDIS_ATTRIB_HAS_SIB)) return base;
+        // X4=1 makes an otherwise missing index 4 denote R20.
+        return (base<0 ? 4 : base)|16;
+    }
+
+    void vector_effect(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,ApxVector &q) const {
+        // Vector numbers are already exact. Only use the legacy instruction
+        // for the lane layout, then recover full GPR numbers by operand role.
+        if (!q.lanes) {q.lanes=xmm_use_lanes(ins,ops,q.id);return;}
+        if (ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(ops[0].reg.value)!=int(q.id)) return;
+        const auto write=xmm_write(ins,ops,q.lanes);
+        if (!write.known || write.masked) return;
+        q.affected=write.affected;
+        q.zero=write.zero;
+        unsigned n=0;
+        using Role=ApxVector::Role;
+        const auto add=[&](Role role,unsigned reg,unsigned width) {
+            if (n==q.inputs.size() || reg>=32) return false;
+            q.inputs[n++]={role,reg,width};
+            return true;
+        };
+        for (unsigned i=0;i<ins.operand_count_visible;++i) {
+            if (!write.inputs[i]) continue;
+            const auto &op=ops[i];
+            if (op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                const int vec=xmm_id(op.reg.value);
+                if (vec>=0) {if (!add(Role::Vector,vec,write.inputs[i])) return;}
+                else if (!add(Role::Integer,id(op),op.size)) return;
+            } else if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                const int base=gpr_number(op.mem.base),idx=index(ins,op);
+                if (base<0 && idx<0) return;
+                if (base>=0 && !add(Role::Base,base|b,ins.address_width)) return;
+                if (idx>=0 && !add(Role::Index,idx,ins.address_width)) return;
+            } else return;
+        }
+        q.known=true;
+    }
+
     // Intel APX 3.1.2.4, 3.1.3. The legacy body describes operand locations.
     // Its read/write actions alone do not describe a promoted instruction.
     ApxWrites effects(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) const {
@@ -347,8 +390,7 @@ std::string memory(const Form &form,const ZydisDecodedInstruction &ins,const Zyd
     // encoded index and scale even if the old decoder found no index.
     if (form.x && (ins.attributes&ZYDIS_ATTRIB_HAS_SIB)) {
         if (!address.empty()) address+='+';
-        const auto index=gpr_number(op.mem.index);
-        address+=apx_gpr_name((index<0 ? 4 : index)|16,ins.address_width);
+        address+=apx_gpr_name(form.index(ins,op),ins.address_width);
         if (ins.raw.sib.scale) address+="*"+std::to_string(1u<<ins.raw.sib.scale);
     } else if (op.mem.index!=ZYDIS_REGISTER_NONE) {
         if (!address.empty()) address+='+';
@@ -418,7 +460,7 @@ std::uint32_t possible_flags(const Form &form,const ZydisDecodedInstruction &ins
 }
 } // namespace
 
-ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrites *writes) {
+ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrites *writes,ApxVector *vector) {
     ApxInstruction result;
     if (bytes.size()>=11 && bytes[0]==0xd5 && !(bytes[1]&0x88) && bytes[2]==0xa1) {
         // Intel 355828-007, 3.1.3.3. This is a VA, not a relative
@@ -441,6 +483,7 @@ ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrit
                            ins.avx.broadcast.mode>ZYDIS_BROADCAST_MODE_1_TO_64)) return {};
     ins.length=static_cast<std::uint8_t>(ins.length+form.extra);
     result.length=ins.length;
+    if (vector) form.vector_effect(ins,ops,*vector);
     if (ins.mnemonic==ZYDIS_MNEMONIC_CALL || ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
         if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible!=1 || ops[0].size!=64) return {};
         result.transfer=ins.mnemonic==ZYDIS_MNEMONIC_CALL ?

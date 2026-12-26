@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -41,13 +42,25 @@ struct ApxWrites {
     bool writes(unsigned id) const { return id<32 && (gprs&(1u<<id)); }
 };
 
+// Query the low 128 bits of a physical vector register. A lane mask of
+// zero asks for the scalar lanes read by the instruction. Otherwise
+// describe just the requested output lanes and their physical sources.
+struct ApxVector {
+    unsigned id,lanes;
+    unsigned affected=0,zero=0;
+    bool known=false;
+    enum class Role { None, Vector, Integer, Base, Index };
+    struct Input { Role role; unsigned id,width; }; // lane mask or GPR width
+    std::array<Input,4> inputs{};
+};
+
 // Stable across calls, including a predecessor query at a later join.
 std::string_view apx_gpr_name(unsigned id,unsigned bits);
 
 // Only used after the ordinary decoder failed. A zero length is a stop,
 // including for unsupported APX forms and truncated immediates.
 ApxInstruction decode_apx(std::span<const std::uint8_t> bytes,std::uint64_t va=0,
-                          std::string *text=nullptr,ApxWrites *writes=nullptr);
+                          std::string *text=nullptr,ApxWrites *writes=nullptr,ApxVector *vector=nullptr);
 // An established JMPABS edge changes only the instruction pointer.
 // Do not propagate a value, saved stack slot or flag across an
 // indirect transfer without an independent preservation proof.

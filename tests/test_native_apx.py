@@ -85,6 +85,10 @@ def run(exe, root):
         ("62d977087b17", "vcvtusi2sd xmm2, xmm1, dword ptr [r31]"),
         ("62727928580c92", "vpbroadcastd ymm9, dword ptr [rdx+r18*4]"),
         ("62f251307e4c8af8", "vpermt2d ymm1, ymm21, dword ptr [rdx+r17*4-0x20]{1to8}"),
+        ("f3d5902ac1", "cvtsi2ss xmm0, r17d"),
+        ("f2d5992acf", "cvtsi2sd xmm1, r31"),
+        ("f3d5c82cf8", "cvttss2si r23, xmm0"),
+        ("f2d5c42ce2", "cvttsd2si r28d, xmm2"),
     )
     for first in range(0, len(forms), 6):
         group = forms[first:first+6]
@@ -212,11 +216,29 @@ def run(exe, root):
                        "origin 1014,r17", "origin 1018,eax")
     assert [v["rva"] for v in join["lines"]] == [0x1004, 0x100d]
     assert copy["lines"][1:] == join["lines"] and "Win64 arg" not in str(copy)
-    # Scalar APX and the XMM16 write leave XMM0 unchanged. The subsequent
-    # XMM0 overwrite has no lane proof and must hide the old zero.
+    # Scalar APX and the XMM16 write leave XMM0 unchanged. A subsequent
+    # overwrite must hide the old zero even if its base is unknown.
     scalar, separate, replaced = query("0f57c0 d510b90000803f 62e97c08100424 d590100424 c3",
                                         "origin 100a,xmm0", "origin 1011,xmm0", "origin 1016,xmm0")
     assert scalar["lines"] == separate["lines"] and "xmm0 = 0" in str(scalar) and "xmm0 = 0" not in str(replaced)
+    assert replaced["lines"][0]["rva"] == 0x1011 and "unresolved" in replaced["scope"]
+    # A scalar conversion reads only the requested lanes. The unrelated
+    # upper lanes from XMM3 are still visible in an explicit full read.
+    converted, full = query("d51989d7 31d2 62d9e7087bc7 62617f0878f8 c3",
+                            "origin 100c,xmm0", "origin 100c,xmm0.u128")
+    assert converted["scope"].startswith("xmm0.f64;")
+    assert "Win64 arg2" in str(converted) and "xor" not in str(converted)
+    assert "entry xmm3" not in str(converted) and "entry xmm3[64..127]" in str(full)
+    # A former RSP-shaped encoding denotes a real R20 index.
+    indexed, = query("d51889ca d51889d4 62f97a081014a2 c3", "origin 100f,xmm2.f32")
+    assert "base: mov r18, rcx" in str(indexed) and "index: mov r20, rdx" in str(indexed)
+    assert "Win64 arg1" in str(indexed) and "Win64 arg2" in str(indexed)
+    bits, = query("d510bb0000803f 62f97d086ee3 c3", "origin 100d,xmm4")
+    assert "value: mov r19d, 0x3f800000" in str(bits) and "xmm4[32..127] = 0" in str(bits)
+    from_slot, = query("d510b90000803f d540894c2420 f30f10442420 f3d5c82cf8 c3", "origin 1013,xmm0")
+    assert from_slot["scope"].startswith("xmm0.f32;")
+    assert "stack store:" in str(from_slot) and "value: mov r17d, 0x3f800000" in str(from_slot)
+    assert "xmm0[32..127]" not in str(from_slot)
     # An NDD result goes to R19. R20 is an input.
     src, dst = query("d55889d4 62fce41083c410 c3", "origin 100b,r20", "origin 100b,r19")
     assert src["lines"][0]["rva"] == 0x1000 and dst["lines"][0]["rva"] == 0x1004

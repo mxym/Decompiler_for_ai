@@ -1226,7 +1226,8 @@ void missing_input(NativeAnswer &out,std::uint32_t use,std::string text,unsigned
 
 bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::uint32_t ip,
                  std::span<const std::uint32_t> prior,bool reaches_entry,unsigned limit,
-                 std::string_view label,ZydisRegister r,OriginScan arm,OriginScan *parent_scan) {
+                 std::string_view label,ZydisRegister r,OriginScan arm,OriginScan *parent_scan,
+                 const char *physical_name=nullptr) {
     if (parent_scan) {
         arm.context=parent_scan->context;
         arm.join_call_inputs=parent_scan->join_call_inputs;
@@ -1237,7 +1238,7 @@ bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::u
     std::vector<OriginScan::OperandInput> nested;
     std::vector<OriginScan::StackInput> slots;
     if (capture) {arm.operand_inputs=&nested; arm.stack_operands=&slots;}
-    const auto name=ZydisRegisterGetString(r);
+    const auto name=physical_name ? physical_name : ZydisRegisterGetString(r);
     auto value=local_query(image,NativeMode::Origin,entry,ip,name,limit,prior,reaches_entry,&arm);
     const auto pending=arm.pending.empty() ? ZYDIS_REGISTER_NONE : gpr(arm.pending);
     const bool forward=capture && pending!=ZYDIS_REGISTER_NONE && parent(pending)!=ZYDIS_REGISTER_RSP;
@@ -1722,6 +1723,47 @@ class XmmTrace {
             if (!reaches_entry) scan.needs_stack_path=true;
         }
     }
+    void physical_integer(unsigned pos,unsigned id,unsigned width,std::string_view label) {
+        if (id<16) {
+            const auto reg=register_part(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+id),width);
+            if (reg!=ZYDIS_REGISTER_NONE) integer(pos,reg,label);
+            else unknown("register source unresolved");
+            return;
+        }
+        const auto name=apx_gpr_name(id,width);
+        OriginScan child;
+        if (name.empty() || trace_input(out,image,entry,path[pos],path.first(pos),reaches_entry,limit,
+                                       label,ZYDIS_REGISTER_NONE,child,&scan,name.data())) {
+            unknown("operand source unresolved");
+            if (!reaches_entry) scan.needs_stack_path=true;
+        }
+    }
+    void extended_writer(unsigned pos,unsigned id) {
+        const unsigned wanted=live[id];
+        ApxVector write{id,wanted};
+        std::string text;
+        const auto ip=path[pos];
+        decode_apx(image.at(ip,true),image.pe.image_base+ip,&text,nullptr,&write);
+        if (!write.known) {
+            consume(id,wanted);
+            emit(ip,std::move(text));
+            unknown("vector inputs unresolved");
+            return;
+        }
+        if (!write.affected) return;
+        consume(id,write.affected);
+        if (write.affected!=15 && (wanted==15 || (write.affected!=1 && write.affected!=3)))
+            text+=" ; "+xmm_part({id,write.affected});
+        if (write.zero) text+=" ; "+xmm_part({id,write.zero})+" = 0";
+        emit(ip,std::move(text));
+        using Role=ApxVector::Role;
+        for (const auto &input:write.inputs) {
+            if (input.role==Role::None) break;
+            if (input.role==Role::Vector) need(input.id,input.width);
+            else physical_integer(pos,input.id,input.width,
+                    input.role==Role::Base ? "base: " : input.role==Role::Index ? "index: " : "value: ");
+        }
+    }
     bool stack_source(unsigned pos,std::int64_t coordinate,unsigned slice,std::string &text,
                       std::span<int> immediate_writers={}) {
         const unsigned begin=std::countr_zero(slice);
@@ -1731,7 +1773,17 @@ class XmmTrace {
         if (def.index>=0) {
             Instruction store;
             const auto &w=stack->writes[def.index];
-            if (!decoder.read(image,path[def.index],store)) return false;
+            if (!decoder.read(image,path[def.index],store)) {
+                const auto ip=path[def.index];
+                ApxWrites effects;
+                std::string formatted;
+                if (!decode_apx_data(image.at(ip,true),image.pe.image_base+ip,&formatted,&effects).length ||
+                    !effects.memory || effects.move.bits<length*8 || at!=w.address ||
+                    effects.move.source>=32) return false;
+                emit(ip,"stack store: "+formatted);
+                physical_integer(def.index,effects.move.source,length*8,"value: ");
+                return true;
+            }
             const auto &src=store.op[w.source];
             const auto delta=static_cast<unsigned>(at-w.address);
             if (src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
@@ -1970,9 +2022,10 @@ public:
             Instruction op;
             if (!decoder.read(image,path[pos],op)) {
                 ApxWrites effects;
-                // Unrelated scalar instructions do not kill the XMM input.
-                // A vector write still needs a separate lane proof.
-                if (decode_apx_data(image.at(path[pos],true),0,nullptr,&effects).length && !(active&effects.vectors)) continue;
+                if (decode_apx_data(image.at(path[pos],true),0,nullptr,&effects).length) {
+                    for (auto mask=active&effects.vectors;mask;mask&=mask-1) extended_writer(pos,std::countr_zero(mask));
+                    continue;
+                }
                 unknown("earlier vector sources unresolved");active=0;break;
             }
             if (opaque(op.ins)) {unknown("earlier vector sources unresolved");active=0;break;}
@@ -3029,7 +3082,14 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         auto &scan=origin ? *origin : scratch;
         auto part=*vector;
         if (scan.xmm_lanes) part.lanes=scan.xmm_lanes;
-        if (!part.lanes) part.lanes=legacy ? xmm_use_lanes(current.ins,current.op,part.id) : 15;
+        if (!part.lanes) {
+            if (legacy) part.lanes=xmm_use_lanes(current.ins,current.op,part.id);
+            else {
+                ApxVector read{part.id,0};
+                decode_apx(image.at(use,true),0,nullptr,nullptr,&read);
+                part.lanes=read.lanes ? read.lanes : 15;
+            }
+        }
         XmmTrace trace(decoder,image,begin,history,reaches_entry,limit,scan);
         return trace.run(part,std::move(out.scope));
     }
