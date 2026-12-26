@@ -2822,6 +2822,7 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
             const auto arg=StackHistory::argument_slot(start,read.bits,image.sysv_abi());
             if (!arg) return false;
             result.incoming=StackHistory::argument_text(image,entry,arg,start,true);
+            result.incoming_address=start;
         } else if (!block.parents) return false;
         pending|=block.parents & ~seen;
         return true;

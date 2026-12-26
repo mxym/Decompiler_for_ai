@@ -1810,7 +1810,7 @@ std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,
 
 // A query at the entry itself normally has no guarding edges. Give that
 // query a bounded register-read summary only when all paths close locally.
-static std::string entry_read_note(const Graph &g,const Image &image,FlowRange range) {
+static std::string closed_entry_reads(const Graph &g,const Image &image,FlowRange range) {
     const auto &code=g.code;
     if (code.ops.empty() || code.ops.size()>256 || g.blocks.size()>64 || !g.entries.empty() ||
         !code.partial.empty() || code.overlapping || code.resume || code.switch_limited ||
@@ -1860,13 +1860,203 @@ static std::string entry_read_note(const Graph &g,const Image &image,FlowRange r
     // Use the same frame coordinates and alias checks as an origin query.
     // A missing stack witness says nothing about other stack arguments.
     unsigned remaining=256,reported=0;
-    for (unsigned i=0;i<reads.loads && remaining && reported<3;++i) {
-        const auto [ip,bits]=reads.stack[i];
-        const auto origin=stack_predecessors(g,image,range.start,ip,{0,bits,0},remaining);
+    for (unsigned i=0;i<reads.load_count() && remaining && reported<(image.sysv_abi() ? 3u : 8u);++i) {
+        const auto &load=reads.load(i);
+        const auto ip=load.ip;
+        const auto origin=stack_predecessors(g,image,range.start,ip,{0,load.bits,0},remaining);
         if (!origin || origin->incoming.empty() || origin->assumes_call_frame ||
             result.find(origin->incoming+"@")!=std::string::npos) continue;
         result+=origin->incoming+"@+0x"+hex_rva(ip);
         ++reported;
+    }
+    return result;
+}
+
+// A CALL or an open exit precludes a complete set. Positive witnesses
+// before that transfer can still answer which input a particular load,
+// test or arithmetic operation reads. Keep copies distinct from uses.
+struct PrefixRead {
+    enum Kind { Missing, Copy, Store, Operation, Address, Control };
+    Kind kind=Missing;
+    std::uint32_t ip=0;
+    ZydisRegister reg=ZYDIS_REGISTER_NONE;
+    ZydisMnemonic mnemonic=ZYDIS_MNEMONIC_INVALID;
+    unsigned mask=0,live=0;
+    std::uint32_t via=missing;
+
+    void consider(const Op &op,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,
+                  const EntryReads::Registers::Use &use,std::uint32_t transfer=missing) {
+        if (kind && via==missing && transfer!=missing) return;
+        const auto m=ins.mnemonic;
+        Kind candidate=Operation;
+        if (v[use.index].type==ZYDIS_OPERAND_TYPE_MEMORY)
+            candidate=m==ZYDIS_MNEMONIC_LEA ? Operation : Address;
+        else if (op.flow==Flow::Call || op.flow==Flow::IndirectJump) candidate=Control;
+        else if (m==ZYDIS_MNEMONIC_PUSH || (use.index==1 && v[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                 (m==ZYDIS_MNEMONIC_MOV || xmm_store_copy(ins,v)))) candidate=Store;
+        else if (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVD || m==ZYDIS_MNEMONIC_MOVQ ||
+                 m==ZYDIS_MNEMONIC_VMOVD || m==ZYDIS_MNEMONIC_VMOVQ ||
+                 m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD ||
+                 m==ZYDIS_MNEMONIC_VMOVSS || m==ZYDIS_MNEMONIC_VMOVSD || xmm_full_copy(ins) ||
+                 (use.id>=16 && !(use.mask&1) && xmm_scalar_result_bits(ins)))
+            candidate=Copy;
+        if (candidate>kind || (via!=missing && transfer==missing))
+            *this={candidate,op.ip,use.reg,m,use.mask,use.live,transfer};
+    }
+    static void separate(std::string &out) {
+        out+=out.empty() ? "; Win64 prefix reads (partial): " : ",";
+    }
+    void append(std::string &out) const {
+        if (!kind) return;
+        separate(out);
+        const auto x=xmm_id(reg);
+        if (x>=0 && live!=1 && live!=3 && live!=15) out+=xmm_part({unsigned(x),live});
+        else {
+            out+=ZydisRegisterGetString(reg);
+            if (x>=0 && live!=15) out+=live==1 ? ".lo32" : ".lo64";
+        }
+        out+=':';
+        if (via!=missing) out+="fwd@+0x"+hex_rva(via)+"->";
+        if (x<0 && live!=mask) out+="part-";
+        switch (kind) {
+        case Copy: out+="copy"; break;
+        case Store: out+="store"; break;
+        case Address: out+="addr"; break;
+        default: out+=ZydisMnemonicGetString(mnemonic); break;
+        }
+        out+="@+0x"+hex_rva(ip);
+    }
+};
+
+// An untouched register at a call isn't a read. Look for an actual
+// consumer in the straight-line prefix of a verified direct target.
+// Never import its stack coordinates, arity, or post-call effects.
+static void forwarded_reads(const Image &image,const Op &transfer,EntryReads::Live live,
+                            std::array<PrefixRead,20> &used,unsigned &left) {
+    EntryReads child(false);
+    const auto full=child.initial();
+    bool any=false;
+    for (unsigned id=0;id<used.size();++id) {
+        if (used[id].kind || live[id]!=full[id]) live[id]=0;
+        any|=live[id]!=0;
+    }
+    if (!any) return;
+    const auto target=transfer.target;
+    const auto piece=image.runtime_piece(target);
+    if (!piece || piece->entry!=target || piece->begin!=target || piece->end<=target ||
+        image.go_code(target) || image.vectorcall_entry(target)) return;
+    const auto length=std::min(piece->end-target,256u);
+    if (!image.readonly_section(target,length,true) || !image.contiguous_code(target,length)) return;
+    auto bytes=image.at(target,true);
+    if (bytes.size()<length) return;
+    bytes=bytes.first(length);
+    for (unsigned offset=0;offset<length && left;) {
+        --left;
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
+        if (!intel_decoder().read_data(bytes.subspan(offset),ins,v) || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
+            terminal_instruction(ins,image.pe.subsystem) || ins.meta.category==ZYDIS_CATEGORY_INTERRUPT) break;
+        const Op op{target+offset,missing,ins.length};
+        EntryReads::Registers regs;
+        if (!child.inspect(image,op,live,ins,v,&regs)) break;
+        for (unsigned n=0;n<regs.count;++n) {
+            const auto &use=regs.uses[n];
+            if (use.live==use.mask) used[use.id].consider(op,ins,v,use,transfer.ip);
+        }
+        offset+=ins.length;
+    }
+}
+
+static std::string entry_read_note(const Graph &g,const Image &image,FlowRange range) {
+    auto result=closed_entry_reads(g,image,range);
+    const auto &code=g.code;
+    if (!result.empty() || !range.end || image.sysv_abi() || !windows_user_subsystem(image.pe.subsystem) ||
+        code.ops.empty() || code.overlapping || !g.entries.empty() || code.ops.front().ip!=range.start ||
+        image.go_code(range.start) || image.vectorcall_entry(range.start)) return result;
+    const auto piece=image.runtime_piece(range.start);
+    if (!piece || piece->entry!=range.start || piece->begin!=range.start || piece->entry_end!=*range.end) return {};
+
+    EntryReads reads(false);
+    std::array<PrefixRead,20> used{};
+    // Visit each block once, along one actual predecessor chain. Do not
+    // combine different incoming bytes or carry facts through a call.
+    struct Path { unsigned block; EntryReads::Live live; unsigned frame_copies; };
+    std::array<Path,16> paths;
+    paths[0]={0,reads.initial(),0};
+    unsigned count=1,left=128,helper=32;
+    for (unsigned p=0;p<count && left;++p) {
+        auto [id,live,frames]=paths[p];
+        const auto &block=g.blocks[id];
+        unsigned i=block.first;
+        for (;i<=block.last && left;++i) {
+            --left;
+            const auto &op=code.ops[i];
+            if (op.interrupt || op.ip>=*range.end || op.length>*range.end-op.ip) break;
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
+            if (!intel_decoder().read_data(image.at(op.ip,true),ins,v) || ins.length!=op.length) break;
+            EntryReads::Registers regs;
+            regs.frame_copies=frames;
+            const auto direct=reads.direct.size,extra=reads.extra.size;
+            if (!reads.inspect(image,op,live,ins,v,&regs)) {
+                reads.direct.size=direct;
+                reads.extra.size=extra;
+                break;
+            }
+            for (unsigned n=0;n<regs.count;++n) {
+                const auto &use=regs.uses[n];
+                used[use.id].consider(op,ins,v,use);
+            }
+            frames=EntryReads::frame_copies(ins,v,frames);
+            if (helper && (op.flow==Flow::Call || op.flow==Flow::Jump) && op.target!=missing &&
+                (op.target<range.start || op.target>=*range.end) && ins.operand_count_visible==1 &&
+                v[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[0].imm.is_relative &&
+                std::int64_t(op.ip)+op.length+v[0].imm.value.s==op.target)
+                forwarded_reads(image,op,live,used,helper);
+            if (op.stops() && op.flow!=Flow::Jump) break;
+            if (op.flow==Flow::Call) break;
+        }
+        if (i<=block.last || !left || count==paths.size()) continue;
+        auto add=[&](unsigned next) {
+            if (next!=missing && count<paths.size() &&
+                std::none_of(paths.begin(),paths.begin()+count,[&](const Path &v){return v.block==next;}))
+                paths[count++]={next,live,frames};
+        };
+        const auto flow=code.ops[block.last].flow;
+        if (flow==Flow::Conditional) {
+            BranchDecision decision;
+            branch_writers(g,image,id,block.last,range.start,1,&decision);
+            if (decision.taken!=true) add(block.fall);
+            if (decision.taken!=false) add(block.taken);
+        } else add(flow==Flow::Jump ? block.taken : block.fall);
+    }
+    for (auto id:reads.gprs) used[id].append(result);
+    for (unsigned i=0;i<reads.vectors;++i) used[16+i].append(result);
+    unsigned remaining=256,reported=0;
+    struct Slot { std::int64_t offset; EntryReads::Load load; };
+    std::array<Slot,8> slots;
+    for (unsigned i=0;i<reads.load_count() && remaining && reported<slots.size();++i) {
+        const auto &load=reads.load(i);
+        const auto origin=stack_predecessors(g,image,range.start,load.ip,{0,load.bits,0},remaining);
+        if (!origin || origin->incoming.empty() || origin->assumes_call_frame) continue;
+        const auto at=origin->incoming_address;
+        if (at<40 || std::any_of(slots.begin(),slots.begin()+reported,[&](const Slot &v){return v.offset==at;}))
+            continue;
+        slots[reported++]={at,load};
+    }
+    auto found=std::span(slots).first(reported);
+    std::ranges::sort(found,{},&Slot::offset);
+    for (const auto &[at,load]:found) {
+        const auto [ip,bits,mnemonic,floating]=load;
+        PrefixRead::separate(result);
+        result+="slot"+std::to_string(at/8);
+        if (at%8) result+="+"+std::to_string(at%8);
+        result+=':';
+        result+=ZydisMnemonicGetString(mnemonic);
+        if (!floating && mnemonic!=ZYDIS_MNEMONIC_MOVSS && mnemonic!=ZYDIS_MNEMONIC_MOVSD &&
+            mnemonic!=ZYDIS_MNEMONIC_VMOVSS && mnemonic!=ZYDIS_MNEMONIC_VMOVSD)
+            result+=std::to_string(bits);
+        result+="@+0x"+hex_rva(ip);
     }
     return result;
 }

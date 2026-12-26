@@ -324,6 +324,91 @@ def check_entry_reads(exe, root):
     assert prefix not in str(interior) and prefix not in str(plain) and entry==rows[0]
 
 
+def check_prefix_reads(exe, root):
+    path = root/"prefix-reads.dll"
+    # Only the witnessed instruction is reported. A register store or
+    # copy neither proves a subsequent computation nor a parameter count.
+    cases = [
+        ("48 89 4c 24 08 48 8b 4c 24 08 85 c9 ff d0 c3", [("rcx:store",0)]),
+        ("4c 8b c9 45 33 c0 41 83 f8 02 48 8b 42 08 ff d0 c3", [("rcx:copy",0),("rdx:addr",10)]),
+        ("48 89 d1 48 85 c9 ff d0 c3", [("rdx:copy",0)]),
+        ("48 8b 42 08 85 c9 74 02 31 d2 ff d0 44 89 c0 c3", [("ecx:test",4),("rdx:addr",0)]),
+        ("85 c9 74 03 ff d0 c3 44 89 c8 c3", [("ecx:test",0),("r9d:copy",7)]),
+        ("31 c0 75 03 ff d0 c3 44 89 c0 c3", []),  # unreachable
+        ("b1 04 85 c9 ff d0 c3", [("ecx:part-test",2)]),
+        ("ff d1 c3", [("rcx:call",0)]), ("ff e2", [("rdx:jmp",0)]),
+        ("ff 52 08 c3", [("rdx:addr",0)]), ("ff d0 48 8b 42 08 c3", []),
+        ("f3 0f 58 c1 f2 0f 59 54 24 28 44 0f b6 54 24 32 ff d0 c3",
+         [("xmm0.lo32:addss",0),("xmm1.lo32:addss",0),("xmm2.lo64:mulsd",4),
+          ("slot5:mulsd",4),("slot6+2:movzx8",10)]),
+        ("f3 0f 10 c1 f2 0f 58 c2 ff d0 c3",
+         [("xmm0[32..63]:addsd",4),("xmm1.lo32:copy",0),("xmm2.lo64:addsd",4)]),
+        ("c5 f3 2a c2 ff d0 c3", [("edx:vcvtsi2sd",0),("xmm1[64..127]:copy",0)]),
+        ("f3 0f 10 44 24 28 ff d0 c3", [("slot5:movss",0)]),
+        ("48 83 ec 28 8b 44 24 50 48 8b 54 24 58 ff d0 48 83 c4 28 c3",
+         [("slot5:mov32",4),("slot6:mov64",8)]),
+        ("4c 8b dc 48 83 ec 28 41 8b 43 28 41 8b 53 30 ff d0 48 83 c4 28 c3",
+         [("slot5:mov32",7),("slot6:mov32",11)]),
+        ("4c 8b dc 41 b3 01 41 8b 43 28 ff d0 c3", []),
+        ("89 54 24 28 8b 44 24 28 ff d0 c3", [("edx:store",0)]),
+        ("88 54 24 29 8b 44 24 28 ff d0 c3", [("dl:store",0)]),
+        ("89 11 8b 44 24 28 ff d0 c3", [("rcx:addr",0),("edx:store",0)]),
+        ("8b 44 24 20 ff d0 c3", []),  # home space
+        ("8b 44 24 28 44 8b 44 24 30 44 8b 4c 24 38 8b 4c 24 40 8b 54 24 48 ff d0 c3",
+         [(f"slot{n}:mov32",off) for n,off in enumerate((0,4,9,14,18),5)]),
+    ]
+    complete = ["f3 0f 58 44 24 28 c3","8b 44 24 28 0f af 44 24 30 03 44 24 38 23 44 24 40 c3"]
+    blob, starts = program([bytes.fromhex(code) for code,_ in cases]+[bytes.fromhex(code) for code in complete])
+    path.write_bytes(blob)
+    queries = [f"guards {ip:x}" for ip in starts]
+    normal = run(exe,path,queries)
+    reverse = run(exe,path,queries[::-1],mode="--session-compact")
+    assert [r["scope"] for r in normal]==[r["scope"] for r in reverse[::-1]]
+    marker = "; Win64 prefix reads (partial): "
+    for ip,(_,expected),row in zip(starts,cases,normal):
+        markers = ",".join(f"{kind}@+0x{ip+offset:x}" for kind,offset in expected)
+        assert row["scope"].partition(marker)[2]==markers and not row["lines"], row
+        assert "entry arg regs read" not in row["scope"]
+    assert f"arg5 slot@+0x{starts[-2]:x}" in normal[-2]["scope"]
+    assert all(f"arg{i} slot@" in normal[-1]["scope"] for i in range(5,9))
+    interior,asm,entry = run(exe,path,[f"guards {starts[0]+5:x}",f"function-asm {starts[0]:x}",queries[0]])
+    assert marker not in str(interior) and marker not in str(asm) and entry==normal[0]
+
+
+def check_forwarded_reads(exe, root):
+    path = root/"forwarded-reads.dll"
+    # Leave a register in place and read it in the direct target.
+    # Both the transfer site and the actual read have to be available.
+    test = "85 d2 45 85 c9 c3"
+    cases = [
+        ("",test,False,[("edx","test",0),("r9d","test",2)]),
+        ("89 c2",test,False,[("r9d","test",2)]),
+        ("89 d0",test,False,[("r9d","test",2)]),  # prefer the direct EDX read
+        ("","f2 0f 58 c1 c3",True,[("xmm0.lo64","addsd",0),("xmm1.lo64","addsd",0)]),
+        ("f2 0f 10 ca","f2 0f 58 c1 c3",False,[("xmm0.lo64","addsd",0)]),
+        ("85 c9","85 c9 8b 02 c3",False,[("rdx","addr",2)]),
+        ("","89 c2 85 d2 c3",False,[]), ("","31 d2 85 d2 c3",False,[]),
+        ("b2 01","85 d2 c3",False,[]), ("0f 44 d0","85 d2 c3",False,[]),
+        ("","74 01 c3 85 d2 c3",False,[]), ("","ff d0 85 d2 c3",False,[]),
+        ("","8b 44 24 28 c3",True,[]),  # no inherited stack layout
+    ]
+    calls = [bytes.fromhex(prefix+("e9 00000000" if tail else "e8 00000000 c3")) for prefix,_,tail,_ in cases]
+    data,starts = program(calls+[bytes.fromhex(target) for _,target,_,_ in cases])
+    expected = {}
+    for i,(prefix,_,_,reads) in enumerate(cases):
+        pc = starts[i]+len(bytes.fromhex(prefix))
+        dest = starts[i+len(cases)]
+        struct.pack_into("<i",data,512+pc-0x1000+1,dest-(pc+5))
+        expected[starts[i]] = [f"{reg}:fwd@+0x{pc:x}->{op}@+0x{dest+off:x}" for reg,op,off in reads]
+    path.write_bytes(data)
+    for mode,order in (("--session",list(expected)),("--session-compact",list(reversed(expected)))):
+        rows = run(exe,path,[f"guards {ip:x}" for ip in order],mode=mode)
+        for ip,row in zip(order,rows):
+            scope = row["scope"]
+            assert scope.count(":fwd@")==len(expected[ip]) and all(f in scope for f in expected[ip]), row
+            assert "slot5" not in scope and "entry arg regs read" not in scope
+
+
 def check_paired_tests(exe, root):
     path = root/"order-pairs.dll"
     prefix = "31 c0 45 31 c0 39 d1 "
@@ -942,8 +1027,8 @@ def check_views(exe, root):
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
-        for check in (check_fixed_branches, check_branch_values, check_stack_branches, check_entry_reads,
-                      check_choices, check_sparse, check_loop_steps,
+        for check in (check_fixed_branches, check_branch_values, check_stack_branches, check_entry_reads, check_prefix_reads,
+                      check_forwarded_reads, check_choices, check_sparse, check_loop_steps,
                       check_float, check_float_branches, check_order, check_paired_tests,
                       check_results, check_latches, check_observers, check_selections,
                       check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views):

@@ -14,9 +14,68 @@ struct EntryReads {
     std::span<const unsigned> gprs;
     unsigned vectors;
     std::array<std::uint32_t,24> observed;
-    struct Load { std::uint32_t ip; unsigned bits; };
-    std::array<Load,8> stack{};
-    unsigned loads=0;
+    struct Load {
+        std::uint32_t ip;
+        unsigned bits;
+        ZydisMnemonic mnemonic;
+        bool floating=false;
+    };
+    struct Loads {
+        std::array<Load,8> items;
+        unsigned size=0;
+        void add(Load load) {
+            if (size==items.size()) return;
+            for (unsigned i=0;i<size;++i) if (items[i].ip==load.ip) return;
+            items[size++]=load;
+        }
+    };
+    // Additional candidates must never displace an established read
+    // or consume its predecessor budget before it has been checked.
+    Loads direct,extra;
+    unsigned load_count() const {return direct.size+extra.size;}
+    const Load &load(unsigned i) const {
+        return i<direct.size ? direct.items[i] : extra.items[i-direct.size];
+    }
+
+    // A failed instruction may have already mentioned other registers.
+    // Only publish its operands after every effect has been checked.
+    struct Registers {
+        struct Use { unsigned id,index,mask,live; ZydisRegister reg; };
+        std::array<Use,2*ZYDIS_MAX_OPERAND_COUNT> uses;
+        unsigned count=0;
+        unsigned frame_copies=0;
+    };
+
+    // Select additional candidates only. The frame replay at the load
+    // must still establish the exact stack offset on every predecessor.
+    static unsigned frame_copies(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,unsigned prior) {
+        if (!ins.operand_count_visible || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            !(v[0].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return prior;
+        const auto dst=gpr_number(v[0].reg.value);
+        if (dst<0 || dst==4 || dst==5) return prior;
+        const auto cleared=prior&~(1u<<dst);
+        if (ins.operand_count_visible!=2 || v[0].size!=64) return cleared;
+        auto from=ZYDIS_REGISTER_NONE;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER) from=v[1].reg.value;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && v[1].type==ZYDIS_OPERAND_TYPE_MEMORY) from=v[1].mem.base;
+        const auto src=gpr_number(from);
+        if (src>=0 && (src==4 || src==5 || (prior&(1u<<src)))) return prior|(1u<<dst);
+        return cleared;
+    }
+    static bool arithmetic_load(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,unsigned i) {
+        if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) return false;
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR:
+        case ZYDIS_MNEMONIC_MUL: case ZYDIS_MNEMONIC_DIV: case ZYDIS_MNEMONIC_IDIV:
+        case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_NEG: case ZYDIS_MNEMONIC_NOT:
+        case ZYDIS_MNEMONIC_BSF: case ZYDIS_MNEMONIC_BSR: case ZYDIS_MNEMONIC_POPCNT:
+        case ZYDIS_MNEMONIC_LZCNT: case ZYDIS_MNEMONIC_TZCNT:
+        case ZYDIS_MNEMONIC_CVTSI2SS: case ZYDIS_MNEMONIC_CVTSI2SD:
+        case ZYDIS_MNEMONIC_VCVTSI2SS: case ZYDIS_MNEMONIC_VCVTSI2SD: return true;
+        default: return i && v[i].actions==ZYDIS_OPERAND_ACTION_READ &&
+            v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_numeric_source_bits(ins)==v[i].size;
+        }
+    }
 
     // One bit per GPR byte or per 32-bit SIMD lane. Each join is a union:
     // the absence of an incoming read must hold on every explored path.
@@ -44,7 +103,7 @@ struct EntryReads {
         return inspect(image,op,live,ins,v);
     }
     bool inspect(const Image &image,const FlowInstruction &op,Live &live,
-                 const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
+                 const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,Registers *regs=nullptr) {
         const auto m=ins.mnemonic;
         if (op.flow==Flow::Stop)
             return m==ZYDIS_MNEMONIC_RET && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
@@ -65,40 +124,51 @@ struct EntryReads {
             xmm_id(v[0].reg.value)>=0 && (v[0].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE);
         const auto effect=vector_dst ? xmm_write(ins,v,15) : XmmWrite{};
         const auto prior=live;
-        auto read=[&](unsigned id,unsigned mask) {
-            if (prior[id]&mask) observed[id]=std::min(observed[id],op.ip);
+        auto read=[&](unsigned id,unsigned mask,unsigned index,ZydisRegister reg) {
+            if (!(prior[id]&mask)) return;
+            observed[id]=std::min(observed[id],op.ip);
+            if (regs) regs->uses[regs->count++]={id,index,mask,prior[id]&mask,reg};
         };
         for (unsigned i=0;i<ins.operand_count;++i) {
             const auto &a=v[i];
             if (a.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 if (xmm_id(a.mem.index)>=0) return false;
                 for (auto base:{a.mem.base,a.mem.index})
-                    if (const auto id=gpr_number(base);id>=0) read(id,bytes(base,ins.address_width));
+                    if (const auto id=gpr_number(base);id>=0) read(id,bytes(base,ins.address_width),i,base);
                 // Positive stack witnesses only. Consider plain scalar
                 // loads, not bit strings, prefetches or masked accesses.
-                if (loads<stack.size() && i<ins.operand_count_visible && (a.actions&ZYDIS_OPERAND_ACTION_READ) &&
-                    a.size && a.size<=64 && !(a.size%8) && frame_slot(a,ins.address_width) &&
-                    (a.mem.base==ZYDIS_REGISTER_RBP || a.mem.disp.value>=(vectors==4 ? 40 : 8)) &&
-                    (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX ||
-                     m==ZYDIS_MNEMONIC_MOVSXD || m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST ||
-                     m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_IMUL ||
-                     xmm_load_copy(ins,v)) &&
-                    std::none_of(stack.begin(),stack.begin()+loads,[&](const auto &previous){return previous.ip==op.ip;}))
-                    stack[loads++]={op.ip,a.size};
+                if (i>=ins.operand_count_visible || !(a.actions&ZYDIS_OPERAND_ACTION_READ) ||
+                    !a.size || a.size>64 || a.size%8) continue;
+                const bool frame=frame_slot(a,ins.address_width) &&
+                    (a.mem.base==ZYDIS_REGISTER_RBP || a.mem.disp.value>=(vectors==4 ? 40 : 8));
+                const auto base=gpr_number(a.mem.base);
+                const bool copy=regs && base>=0 && (regs->frame_copies&(1u<<base)) &&
+                    ins.address_width==64 && a.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                    a.mem.index==ZYDIS_REGISTER_NONE && (a.mem.segment==ZYDIS_REGISTER_DS || a.mem.segment==ZYDIS_REGISTER_SS);
+                if (!frame && !copy) continue;
+                const bool plain=m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX ||
+                    m==ZYDIS_MNEMONIC_MOVSXD || m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST ||
+                    m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_IMUL ||
+                    xmm_load_copy(ins,v);
+                if (frame && plain) direct.add({op.ip,a.size,m});
+                else if (vectors==4 && (plain || arithmetic_load(ins,v,i)))
+                    extra.add({op.ip,a.size,m,xmm_numeric_source_bits(ins)==a.size});
                 continue;
             }
             if (a.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
             const auto r=a.reg.value;
             const bool reads=a.actions&ZYDIS_OPERAND_ACTION_MASK_READ;
-            const bool writes=a.actions&ZYDIS_OPERAND_ACTION_WRITE;
+            // A complete may-read set retains a conditional destination.
+            // A positive prefix witness cannot rely on a skipped write.
+            const bool writes=a.actions&(regs ? ZYDIS_OPERAND_ACTION_MASK_WRITE : ZYDIS_OPERAND_ACTION_WRITE);
             if (const auto id=gpr_number(r);id>=0) {
-                if (reads && !clear) read(id,bytes(r,a.size));
+                if (reads && !clear) read(id,bytes(r,a.size),i,r);
                 if (writes) live[id]&=std::uint8_t(a.size>=32 ? 0u : ~bytes(r,a.size));
             } else if (const auto x=xmm_id(r);x>=0 && unsigned(x)<vectors && prior[16+x]) {
                 if (r>ZYDIS_REGISTER_XMM31 || i>=ins.operand_count_visible ||
                     (vector_dst && (!effect.known || effect.masked))) return false;
-                if (vector_dst) read(16+x,effect.inputs[i]);
-                else if (reads) read(16+x,xmm_use_lanes(ins,v,x));
+                if (vector_dst) read(16+x,effect.inputs[i],i,r);
+                else if (reads) read(16+x,xmm_use_lanes(ins,v,x),i,r);
                 if (writes) {
                     if (!vector_dst || i) return false;
                     live[16+x]&=std::uint8_t(~effect.affected);

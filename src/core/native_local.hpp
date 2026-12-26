@@ -151,6 +151,7 @@ struct StackOrigin {
     std::vector<Store> stores;
     std::string incoming;
     bool assumes_call_frame=false;
+    std::int64_t incoming_address=0; // Offset from the entry RSP, when incoming is set.
 };
 std::optional<OriginScan::StackRead> stack_operand(std::string_view name);
 bool valid_origin_operand(std::string_view name);
