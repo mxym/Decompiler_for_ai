@@ -544,9 +544,11 @@ std::optional<Instruction> entry_base(const Image &image, std::uint32_t start, s
 
 // A worklist pops from the back. Keeping the last case that names each
 // destination preserves the old traversal order, even under a work budget.
-void group_aliases(SwitchTable &table,std::span<const std::uint32_t> starts) {
+void group_aliases(SwitchTable &table,std::span<const std::uint32_t> starts,bool address_order=false) {
     const auto count=static_cast<std::uint32_t>(table.targets.size());
-    if (count<32 || starts.size()>count/4) return;
+    if (address_order) {
+        if (starts.size()==count && std::ranges::equal(starts,table.targets)) return;
+    } else if (count<32 || starts.size()>count/4) return;
     if (starts.size()==1) {
         table.aliases.push_back({starts[0],count,count-1});
         return;
@@ -563,7 +565,8 @@ void group_aliases(SwitchTable &table,std::span<const std::uint32_t> starts) {
         ++dest.count;
         dest.last_case=i;
     }
-    std::sort(table.aliases.begin(),table.aliases.end(),[](const auto &a,const auto &b){return a.last_case<b.last_case;});
+    if (!address_order)
+        std::sort(table.aliases.begin(),table.aliases.end(),[](const auto &a,const auto &b){return a.last_case<b.last_case;});
 }
 
 // read_switch tries a short suffix, a longer proof and sometimes an
@@ -1183,7 +1186,8 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                                    std::vector<BoundQuery> &queries,bool *proposed,bool scheduled_update,SwitchFacts *facts) {
     if (w.empty() || (w.size()<=2 && !pointer_load(w.back().address_width,w.back().a))) return {};
     const bool closing=view==SwitchView::Closure;
-    if (closing) view=SwitchView::Cases;
+    const bool inputs=view==SwitchView::Inputs;
+    if (closing || inputs) view=SwitchView::Cases;
     const int jump=static_cast<int>(w.size())-1;
     const auto form=dispatch(w,jump);
     if (!form) return {};
@@ -1920,7 +1924,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
             if (overlaps_data(dest,dest+1) || (dest>=first && dest<after &&
                 !(retry_default && dest==*otherwise) && !(prior_slots && dest==first && first<v.ip))) return {};
             const auto ip=static_cast<std::uint32_t>(dest);
-            if (view==SwitchView::Cases) {
+            if (view==SwitchView::Cases && !inputs) {
                 if (!i || out.targets.back()!=ip) {
                     if (groups && !(groups%8)) out.case_pages.push_back(i);
                     ++groups;
@@ -2053,7 +2057,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         out.roots_only=true;
     if (out.roots_only && (starts.empty() || starts.front()<start || starts.back()>=end)) return {};
     if (view!=SwitchView::Cases) out.targets=std::move(starts);
-    else group_aliases(out,starts);
+    else if (!inputs || out.distinct_targets<=256) group_aliases(out,starts,inputs);
     return out;
 }
 } // namespace
@@ -2200,7 +2204,7 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     const auto local=sequence.subspan(first);
     if (local.empty()) return {};
     if (frame_slot(local.back().a,local.back().address_width)) {
-        if (view==SwitchView::Local) return {};
+        if (view==SwitchView::Local || view==SwitchView::Inputs) return {};
         if ((!known && view!=SwitchView::Destinations) ||
             !spilled_jump(local,decoded[ips.size()-1].a)) return {};
         return relative_roots(image,local,ips,{start,end},known);
@@ -2212,7 +2216,7 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     // without assigning the unrelated branch as the switch default.
     if (!result && independent && ips.size()-independent>=5)
         result=prove(sequence.subspan(independent));
-    if (view==SwitchView::Local) return result;
+    if (view==SwitchView::Local || view==SwitchView::Inputs) return result;
     if (!result && (known || view==SwitchView::Destinations))
         result=relative_roots(image,local,ips,{start,end},known);
     if (!result) return adjacent_table(image,sequence.subspan(first),ips,{start,end},view,known);

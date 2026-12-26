@@ -8,7 +8,9 @@ namespace dfa::native {
 // Local uses just the decoded sequence and immutable tables. It must
 // never start a function walk or consult callees for an exit proof.
 // Closure builds private candidates for a joint proof, never a public table.
-enum class SwitchView { Cases, Destinations, Local, Closure };
+// Inputs keeps physical slot order for the proof, and queues each
+// destination once in address order. It never needs display pages.
+enum class SwitchView { Cases, Destinations, Local, Closure, Inputs };
 // A disp32-only table has no base register to prove or carry around a loop.
 inline constexpr unsigned fixed_switch_base=16;
 struct SwitchTable {

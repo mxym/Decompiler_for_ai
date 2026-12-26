@@ -5021,6 +5021,88 @@ def check_dispatch_inputs(exe, path):
         assert ("sub_1080(rcx)" if conflict else "sub_1080(entry.rcx)") in text(line), line
 
 
+def check_loop_switch_inputs(exe, path):
+    from test_native_switch_forms import fixture
+
+    # A back edge from a case enters after the table base was loaded.
+    # Preserve the slot order when several selectors share an arm.
+    dest = 0x1080
+    code = bytearray.fromhex("53 4c8d1d")
+    code += struct.pack("<i", 0x2000-0x1000-len(code)-4)
+    code += bytes.fromhex("8b01 83f803 7731 89c0 49630483 4c01d8 ffe0")
+    data = fixture(code)
+    data[0x240:0x244] = bytes.fromhex("31c0 5b c3")
+    data[0x258:0x260] = bytes.fromhex("4489c0 4401c8 5bc3")
+    data[0x268:0x26e] = bytes.fromhex("8b442430 5bc3")
+    struct.pack_into("<4i", data, 0x400, *(v-0x2000 for v in (0x1068,0x1058,0x1048,0x1068)))
+    setup = bytes.fromhex("4883ec38 c744242007000000 41b904000000 41b803000000 ba02000000 4889d9")
+    pc = dest+len(setup)
+    caller = setup + direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")
+    data[0x280:0x280+len(caller)] = caller
+    struct.pack_into("<II", data, 0x98+136, 0x20e0, 24)
+    struct.pack_into("<III", data, 0x4ec, dest, dest+len(caller), 0)
+    struct.pack_into("<I", data, 0x98+16, dest)
+    for change,entry in ((False,0x100a), (True,0x100a), (False,0x100f)):
+        variant = data.copy()
+        update = bytes.fromhex("89d0" + (" 4983c304" if change else ""))
+        case = update + direct(0xe9,0x1048+len(update),entry)
+        variant[0x248:0x248+len(case)] = case
+        path.write_bytes(variant)
+        query = f"explain call:rva:{pc:x} 1"
+        first, body, again = run(exe,path,[query,"explain 1000",query],mode="--session-compact")
+        assert first["lines"] == again["lines"]
+        expected = "sub_1000(rbx,edx=2,3,4,mem32[rsp+32]=7)"
+        if change or entry != 0x100a:
+            assert "sub_1000(" not in text(first), (change,entry,first)
+            assert "unresolved indirect jump" in body["scope"], body
+        else:
+            assert text(first) == expected, first
+
+
+def check_window_switch_inputs(exe, path):
+    # The jump is in the initial input window. Its last case, including
+    # the first use of the fifth argument, is outside that window.
+    for fault in ("", "extra", "neighbor", "interior", "bypass", "unmapped"):
+        body = bytearray(b"\xcc"*0x870)
+        code = bytearray.fromhex("53 8b01 83f803 7738 89c0 4c8d1d")
+        code += struct.pack("<i", 0x2018-0x1000-len(code)-4)
+        code += bytes.fromhex("49630483 4c01d8 ffe0")
+        body[:len(code)] = code
+        body[0x40:0x44] = bytes.fromhex("31c0 5b c3")
+        cases = [0x1048, 0x1050, 0x1830, 0x1850]
+        for ip, read in zip(cases, ("89d0","4489c0","4489c8","8b442430")):
+            arm = bytes.fromhex(read+" 5bc3")
+            body[ip-0x1000:ip-0x1000+len(arm)] = arm
+        if fault == "extra":
+            body[0x850:0x85a] = bytes.fromhex("8b442430 03442438 5bc3")
+        if fault == "bypass":
+            body[0x850:0x855] = direct(0xe9, 0x1850, 0x1008)
+        dest = 0x1870
+        setup = bytes.fromhex("4883ec38 c744242007000000 41b904000000 41b803000000 ba02000000 4889d9")
+        pc = dest+len(setup)
+        caller = setup + direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")
+        data, offsets = program([body, caller])
+        assert offsets == [0x1000,dest]
+        struct.pack_into("<I", data, 0x98+16, dest)
+        if fault == "neighbor":
+            cases[-1] = dest
+        if fault == "interior":
+            cases[-1] = 0x1831
+        if fault == "unmapped":
+            cases[-1] = 0x3000
+        data += struct.pack("<4i", *(ip-0x2018 for ip in cases))
+        section = 0x98+240+40
+        struct.pack_into("<III", data, section+8, 40, 0x2000, 40)
+        path.write_bytes(data)
+        query = f"explain call:rva:{pc:x} 1"
+        first, _, again = run(exe, path, [query, "explain 1000", query], mode="--session-compact")
+        assert first["lines"] == again["lines"]
+        if fault:
+            assert "sub_1000(" not in text(first), (fault, first)
+        else:
+            assert text(first) == "sub_1000(rbx,edx=2,3,4,mem32[rsp+32]=7)", first
+
+
 def check_shared_switch_inputs(exe, path):
     from test_native_switch_forms import fixture
 
@@ -6578,6 +6660,8 @@ if __name__ == "__main__":
         check_after_chained_rows(exe, root / "after-chain.dll")
         check_dispatch_inputs(exe, root / "dispatch.dll")
         check_shared_switch_inputs(exe, root / "shared-switch.dll")
+        check_window_switch_inputs(exe, root / "window-switch.dll")
+        check_loop_switch_inputs(exe, root / "loop-switch.dll")
         check_elf(exe, root / "invoice.so")
         check_elf_entry_prefix(exe, root / "entry-prefix.so")
         check_elf_cutoff_prefix(exe, root / "cutoff-prefix.so")

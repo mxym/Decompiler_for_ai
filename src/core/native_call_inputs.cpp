@@ -1293,7 +1293,7 @@ struct Probe {
     unsigned path_limit=refined_paths;
     std::vector<State> extra_paths;
     std::map<U32,SwitchTable> dispatches;
-    bool dispatch_replay=false;
+    bool dispatch_replay=false,window_dispatch=false,observed_before_padding=false;
     unsigned queued=0,next_path=0;
     std::array<std::uint64_t,retry_limit/64> starts{},covered{};
     // Each join sees only states at its instruction, in queue order.
@@ -1682,9 +1682,13 @@ struct Probe {
                     if (starts[off/64]&mask) return n;
                 }
                 return 0u;
-            },SwitchView::Destinations,&dispatches);
-            if (!table || table->possible() || table->prefix || !table->other_local.empty() ||
-                table->targets.empty() || table->targets.size()>256) return false;
+            },depth ? SwitchView::Destinations : SwitchView::Inputs,&dispatches);
+            // A shared selector or hoisted base can be proved only
+            // after all arms have been discovered. Keep those rows
+            // private until the full graph has checked every entry.
+            if (!table || (table->possible() && (depth || !table->loop)) || table->prefix ||
+                table->roots_only || !table->other_local.empty() ||
+                table->targets.empty() || table->distinct_targets>256) return false;
             bool local=true;
             table->each_transfer([&](auto target,unsigned){local&=target>=base && target-base<extent;});
             if (!local) return false;
@@ -3961,6 +3965,7 @@ struct Probe {
                 const bool tail=category==ZYDIS_CATEGORY_UNCOND_BR;
                 if (tail && dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                     if (local_dispatch(s,base+s.off-ins.length)) return !inconsistent_decode;
+                    if (dest.type==ZYDIS_OPERAND_TYPE_REGISTER && bytes.size()<extent) window_dispatch=true;
                     unknown_jump=true;
                 }
                 if (leaf_only && (!tail || dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)) return false;
@@ -4386,22 +4391,57 @@ struct Probe {
         return candidate;
     }
 
+    bool closed_dispatches() {
+        for (unsigned i=0;i<queued;++i) note_switch_entry(dispatches,base+path(i).off);
+        const auto pending=[](const auto &it){return it.second.possible();};
+        if (std::ranges::none_of(dispatches,pending)) return true;
+        if (depth) return false;
+        std::string partial;
+        switch_coverage(image,dispatches,partial,base,dispatches.rbegin()->first);
+        return std::ranges::none_of(dispatches,pending);
+    }
+
     // The ordinary walk treats a computed jump as an exit. A retry
-    // can recognize its table but run out of work in the arms. In that
-    // case keep only a full physical bank independently read by both
-    // walks, never an input inferred from the unfinished table.
+    // may prove the table, yet encounter the same open transfer in an
+    // arm. Keep only a physical bank independently read by both walks,
+    // still conditional on fresh definitions at independent callers.
     bool same_dispatch_inputs(const Probe &before,const WinCallTrial &prior) {
-        if (!prior.peers || !prior.bits[3] || prior.required || prior.vectors || !before.unknown_jump ||
-            !before.dispatches.empty() || dispatches.empty() || !exhausted || inconsistent_decode ||
+        if (!prior.peers || prior.required || prior.vectors || !before.unknown_jump ||
+            !before.dispatches.empty() || dispatches.empty() || inconsistent_decode ||
             input_conflict || return_storage || indirect_return_storage || self_call || stack_argument_address ||
             scalar_vectors || pending_vectors || high_reads || padded_fallthrough || written_slots ||
             unknown_jump || stack_bytes!=before.stack_bytes) return false;
+        // An open suffix is not evidence for a short bank. Both walks
+        // must already have a normal return and an open tail.
+        if (!exhausted || !prior.bits[3]) {
+            if (!prior.bits[1] || !before.normal_exit || !normal_exit || !before.open_tail || !open_tail ||
+                stack_bytes || prior.stack[0] || possible_handler || require_home || scratch_homes ||
+                before.returned_inputs!=returned_inputs || return_entry_pointer!=before.return_entry_pointer)
+                return false;
+        }
         for (unsigned i=0;i<4;++i) {
             const auto id=win[i];
             if (reads[id]!=prior.bits[i] || before.reads[id]!=reads[id] || exposed_reads[i]) return false;
         }
-        for (unsigned i=0;i<queued;++i) note_switch_entry(dispatches,base+path(i).off);
-        return std::ranges::none_of(dispatches,[](const auto &p){return p.second.possible();});
+        return closed_dispatches();
+    }
+
+    // A longer window may directly consume a narrow lane of an
+    // earlier gap. The caller must still prove the original wider
+    // setter. It cannot cover a new position or a change of class.
+    bool retains_window_trial(const Probe &before,const WinCallTrial &trial) const {
+        if (inconsistent_decode || return_storage || indirect_return_storage || stack_argument_address ||
+            (input_conflict && !(observed_before_padding && trial.peers && !trial.required &&
+                returned_inputs==before.returned_inputs && uncertain_return==before.uncertain_return &&
+                return_entry_pointer==before.return_entry_pointer)) ||
+            stack_bytes!=before.stack_bytes || scalar_vectors!=before.scalar_vectors ||
+            scalar_reads!=before.scalar_reads) return false;
+        for (unsigned i=0;i<4;++i) {
+            const auto width=reads[win[i]];
+            if (width==before.reads[win[i]]) continue;
+            if (!(trial.required&(1u<<i)) || (trial.vectors&(1u<<i)) || !width || width>trial.bits[i]) return false;
+        }
+        return true;
     }
 
     // An opaque call may follow a fixed external call that has already
@@ -4532,8 +4572,7 @@ struct Probe {
             // slots open without introducing a new edge into this switch.
             // Unknown jumps or incomplete discovery still invalidate it.
             if (uncertain_flow || input_conflict || unknown_jump || inconsistent_decode || !normal_exit) return {};
-            for (unsigned i=0;i<queued;++i) note_switch_entry(dispatches,base+path(i).off);
-            for (const auto &[ip,table]:dispatches) if (table.possible()) return {};
+            if (!closed_dispatches()) return {};
         }
         CallInputs result;
         unsigned observed=0;
@@ -4575,6 +4614,13 @@ struct Probe {
         // positions can support a trial, never a closed signature.
         const bool require_trial=reused_homes ||
             (padded_fallthrough && (stack_bytes || scalar_vectors || pending_vectors));
+        // Alignment after an import does not prove a scalar return. A
+        // complete bank already read before the alignment can still
+        // corroborate an earlier, independently supported caller trial.
+        observed_before_padding=padded_fallthrough && !input_conflict && observed==15 && stack_bytes &&
+            !reused_homes && !require_home && !scratch_homes && normal_exit && !uncertain_flow &&
+            !self_call && !direct_tail && !open_tail && !unknown_jump && !written_slots &&
+            !scalar_vectors && !pending_vectors && !high_reads && !stored_inputs;
         if (require_trial && ((observed|typed_vectors)!=15 || (!stack_bytes && !scalar_vectors) ||
             (reused_homes && padded_fallthrough) ||
             (reused_homes&~observed) || returned_inputs || (uncertain_return && (stored_inputs || reused_homes)) ||
@@ -5168,7 +5214,14 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         (typed || interrupted) && !(probe.scalar_vectors&~probe.typed_vectors) && !probe.indirect_return_storage &&
         !probe.stack_argument_address && !probe.rejected_flow && !probe.self_call &&
         !probe.direct_tail && !probe.open_tail;
-    if (!depth && !image.sysv_abi() && (finish_prefix || missed || stack_replay || scalar_replay) &&
+    // A register jump in the short window may be a local switch with
+    // cases beyond that window. Only replay a single mapped runtime
+    // function within the existing cap. No larger nested probes.
+    const bool table_replay=probe.window_dispatch && !depth && !layout && !shared && !inferred_leaf &&
+        !result.inputs.resolved && !probe.indirect_return_storage && !probe.stack_argument_address &&
+        extent<=Probe::retry_limit && bytes.size()>=extent && piece && piece->entry_end==piece->end &&
+        image.readonly_section(target,extent,true) && image.contiguous_code(target,extent);
+    if (!depth && !image.sysv_abi() && (finish_prefix || missed || stack_replay || scalar_replay || table_replay) &&
         !probe.input_conflict && !probe.inconsistent_decode && !probe.return_storage) {
         Budget extra{budget.nested};
         extra.coalesce=budget.coalesce;
@@ -5183,7 +5236,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             if (!extra.count) return result;
             extra.inherited=extra.count;
         }
-        const bool whole=replay || stack_replay || scalar_replay;
+        const bool whole=replay || stack_replay || scalar_replay || table_replay;
         auto extended=std::make_unique<Probe>(image,bytes.first(whole ? extent : n),target,extent,extra,0,
                                               layout ? &*layout : nullptr,inferred_leaf,shared,possible_handler);
         extended->refine=true;
@@ -5203,6 +5256,19 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             image.readonly_section(target,extent,true);
         if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
         const auto more=extended->run();
+        if (table_replay) {
+            // A computed exit, missing arm or late edge into a guard
+            // cannot supply a layout. Keep a prior caller-only trial if
+            // the complete walk observed exactly the same input bank.
+            if (extended->dispatches.empty()) return result;
+            if (extended->unknown_jump || extended->uncertain_flow || extended->inconsistent_decode ||
+                extended->input_conflict || !extended->normal_exit || extra.cycles || extended->exhausted ||
+                (!more.inputs.resolved && !more.inputs.trial)) {
+                if (result.inputs.trial && !extended->retains_window_trial(probe,result.inputs.trial))
+                    result.inputs.trial={};
+                return result;
+            }
+        }
         if (scalar_replay && !typed) {
             // A copy alone is no scalar proof. Require an actual typed
             // use on replay. An integer-only gap needs a closed layout.
@@ -5244,7 +5310,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
                 result.stack_bytes|=more.stack_bytes;
             }
         }
-        if (stack_replay || scalar_replay) {
+        if (stack_replay || scalar_replay || table_replay) {
             // scalar_layout already requires a contiguous positional
             // layout, a real return and closed transfers. Every earlier
             // byte read and every observed register must survive as well.
