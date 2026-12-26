@@ -111,7 +111,30 @@ struct Values {
     static constexpr unsigned limit=16;
     const Image &image;
     std::span<const FlowInstruction> code;
-    unsigned remaining=limit,definitions=0;
+    OriginCache &cache;
+    unsigned remaining=limit,definitions=0,stack_left=2*limit;
+    U32 described=UINT32_MAX;
+
+    // Share the exact frame-slot and alias proof with origin. The extra
+    // budget covers all stack loads reached by this comparison together.
+    std::optional<U64> stack(unsigned pos,const ZydisDecodedOperand &v,unsigned address_width) {
+        if (!pos || !stack_left || !frame_slot(v,address_width) || !v.size || v.size>64 ||
+            v.mem.disp.value<INT32_MIN || v.mem.disp.value>INT32_MAX) return {};
+        std::array<U32,limit> path;
+        unsigned first=pos;
+        while (first && stack_left && code[first-1].flow==Flow::Next) {
+            --first;
+            --stack_left;
+            path[first]=code[first].ip;
+        }
+        const auto source=stack_path_origin(image,std::span(path).subspan(first,pos-first),
+            {0,v.size,0,static_cast<std::int32_t>(v.mem.disp.value)},cache,v.mem.base);
+        if (!source || source->stores.size()!=1 || !source->stores.front().literal) return {};
+        const auto &store=source->stores.front();
+        for (unsigned i=first;i<pos;++i)
+            if (path[i]==store.line.rva || path[i]==store.literal->ip) definitions|=1u<<i;
+        return store.literal->value;
+    }
 
     Facts before(unsigned pos,ZydisRegister r) {
         const auto wanted=gpr_number(r);
@@ -132,13 +155,21 @@ struct Values {
                 if (exhausted_counter(ins,dst.reg.value)) return Facts::exact(0);
                 if (i || !ins.operand_count_visible || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return {};
                 const auto read=[&](ZydisRegister source,unsigned * = nullptr) {return before(pos,source);};
+                if (dst.size>=32 && ins.operand_count_visible==2 && args[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                    (ins.mnemonic==ZYDIS_MNEMONIC_MOV || ins.mnemonic==ZYDIS_MNEMONIC_MOVZX ||
+                     ins.mnemonic==ZYDIS_MNEMONIC_MOVSX || ins.mnemonic==ZYDIS_MNEMONIC_MOVSXD)) {
+                    if (auto value=stack(pos,args[1],ins.address_width)) {
+                        const bool sign=ins.mnemonic==ZYDIS_MNEMONIC_MOVSX || ins.mnemonic==ZYDIS_MNEMONIC_MOVSXD;
+                        return Facts::exact(*value).extend(args[1].size,sign).slice(dst.size);
+                    }
+                }
                 if (dst.size>=32) return fixed_width::gpr_definition(ins,args,read);
                 if ((dst.size!=8 && dst.size!=16) || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
                     (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) return {};
                 Facts part;
                 if (ins.meta.category==ZYDIS_CATEGORY_SETCC && dst.size==8) part=Facts::bits(~U64{1},0);
                 else if (ins.operand_count_visible==2 && ins.mnemonic==ZYDIS_MNEMONIC_MOV)
-                    part=operand(pos,args[1],dst.size);
+                    part=operand(pos,args[1],dst.size,ins.address_width);
                 else if (ins.operand_count_visible==2 && args[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     args[1].reg.value==dst.reg.value &&
                     (ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB))
@@ -154,10 +185,12 @@ struct Values {
         return {};
     }
 
-    Facts operand(unsigned pos,const ZydisDecodedOperand &v,unsigned width) {
+    Facts operand(unsigned pos,const ZydisDecodedOperand &v,unsigned width,unsigned address_width) {
         if (v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) return Facts::exact(v.imm.value.u&fixed_width::low(width));
         if (v.type==ZYDIS_OPERAND_TYPE_REGISTER)
             return before(pos,v.reg.value).slice(width,fixed_width::byte_shift(v.reg.value));
+        if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.size==width)
+            if (auto value=stack(pos,v,address_width)) return Facts::exact(*value);
         return Facts{}.slice(width);
     }
 
@@ -237,10 +270,11 @@ struct Values {
         };
         const auto evaluate=[&](Facts &a,Facts &b) -> std::optional<bool> {
             const auto pos=static_cast<unsigned>(code.size());
-            a=operand(pos,args[0],width);
+            const auto address=ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_TEST ? ins.address_width : 0;
+            a=operand(pos,args[0],width,address);
             const auto left=definitions;
             definitions=0;
-            b=same ? a : operand(pos,args[1],width);
+            b=same ? a : operand(pos,args[1],width,address);
             const auto right=definitions;
             definitions|=left;
             if (!definitions) return {};
@@ -255,14 +289,18 @@ struct Values {
             return outcome;
         };
         auto literal=[&](unsigned i,Facts v) {
-            if (args[i].type==ZYDIS_OPERAND_TYPE_REGISTER && v.full())
-                evidence+=" "+std::string(ZydisRegisterGetString(args[i].reg.value))+"="+
-                    (v.value<=255 ? std::to_string(v.value) : "0x"+hex_rva(v.value));
+            if (!v.full()) return;
+            if (args[i].type==ZYDIS_OPERAND_TYPE_REGISTER)
+                evidence+=" "+std::string(ZydisRegisterGetString(args[i].reg.value));
+            else if (args[i].type==ZYDIS_OPERAND_TYPE_MEMORY)
+                evidence+=" mem"+std::to_string(width);
+            else return;
+            evidence+="="+(v.value<=255 ? std::to_string(v.value) : "0x"+hex_rva(v.value));
         };
         Facts a,b;
         const auto result=evaluate(a,b);
         if (!result) {
-            // A register threshold or mask still explains the comparison
+            // A known threshold or mask still explains the comparison
             // when the other operand is variable. An immediate is visible.
             if (a.full()!=b.full() && args[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                 (ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_TEST)) {
@@ -292,6 +330,7 @@ struct Values {
             std::has_single_bit(definitions)) {
             const auto &source=code[std::countr_zero(definitions)];
             evidence+=" "+format_flow_instruction(image,source.ip,source.length,{});
+            described=source.ip;
         }
         return result;
     }

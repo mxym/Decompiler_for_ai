@@ -1095,7 +1095,8 @@ std::string guard_condition(const ZydisDecodedInstruction &ins,const ZydisDecode
 // Trace a comparison's base at the point of use. Keep the instruction
 // addresses so that each step in a pointer chain is independently visible.
 void comparison_sources(const Image &image,std::span<const Op> block,NativeLine &writer,
-                        const Op &jump,ZydisMnemonic branch,const Choice *compact,bool &predicate) {
+                        const Op &jump,ZydisMnemonic branch,const Choice *compact,bool &predicate,
+                        std::uint32_t described) {
     if (block.size()>10) block=block.last(10);
     while (!block.empty() && block.back().ip>writer.rva) block=block.first(block.size()-1);
     if (block.empty() || block.back().ip!=writer.rva || (!compact && block.size()<2)) return;
@@ -1155,6 +1156,7 @@ void comparison_sources(const Image &image,std::span<const Op> block,NativeLine 
         if (root(args[0].reg.value)!=root(reg)) continue;
         if (copy || args[0].reg.value!=reg || ins.mnemonic==ZYDIS_MNEMONIC_XOR) return;
         if (args[1].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            if (it->ip==described) return;
             writer.text+=" ; +0x"+hex_rva(it->ip)+" "+format_flow_instruction(image,it->ip,it->length,{});
             return;
         }
@@ -1195,6 +1197,7 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
         !g.code.resume && !g.code.switch_limited && g.code.call_entries.empty();
     BranchDecision decision;
     FloatOperands scalars{};
+    std::uint32_t described=missing;
     std::uint32_t possible=0;
     struct Visit { unsigned block; ZyanU32 flags; std::uint32_t states; };
     std::vector<Visit> work,seen;
@@ -1255,11 +1258,12 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
         else if (flags.writers.size()==1 && decision.via==missing) {
             const auto &writer=flags.writers.front();
             const auto first=g.blocks[block].first;
-            branch::Values values{image,std::span(g.code.ops).subspan(first,use-first)};
+            branch::Values values{image,std::span(g.code.ops).subspan(first,use-first),g.origin};
             if (branch::integer_writer(writer.mnemonic))
                 decision.taken=values.fixed(writer.line.rva,predicate,writer.mask,decision.evidence);
             else if (scalar_compare_width(writer.mnemonic) && !flags.unresolved && writer.mask==flags.required)
                 decision.taken=values.floating(writer.line.rva,predicate,scalars,decision.evidence);
+            described=values.described;
         }
         if (decision.taken) {
             if (choice) *choice=decision;
@@ -1271,7 +1275,6 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
     for (const auto &writer:flags.writers) {
         if (out.lines.size()==limit) { out.limited=true; break; }
         out.lines.push_back(flags.describe(image,writer,scalars));
-        if (!decision.taken && !decision.evidence.empty()) out.lines.back().text+=" ;"+decision.evidence;
         if (flags.writers.size()==1 && !flags.unresolved && !bounded &&
             (writer.mnemonic==ZYDIS_MNEMONIC_CMP || writer.mnemonic==ZYDIS_MNEMONIC_TEST)) {
             const auto first=g.blocks[block].first;
@@ -1279,8 +1282,9 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
                 flag_branch(ins) && !g.code.overlapping && !image.project;
             comparison_sources(image,std::span(g.code.ops).subspan(first,use-first),out.lines.back(),
                                g.code.ops[use],ins.mnemonic,simplify ? compact : nullptr,
-                               (choice ? *choice : decision).predicate);
+                               (choice ? *choice : decision).predicate,described);
         }
+        if (!decision.taken && !decision.evidence.empty()) out.lines.back().text+=" ;"+decision.evidence;
     }
     out.scope=flags.writers.size()==1 ? "flag producer on a known predecessor path" : "flag sources on known predecessor paths";
     if (flags.unresolved || bounded) out.scope+=bounded ? "; partial: flag search budget" : "; additional flag sources unresolved";

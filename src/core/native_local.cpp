@@ -2150,9 +2150,9 @@ std::string stack_bits(std::uint64_t value,unsigned bits) {
 
 // Follow exact copies on the selected store's own history.
 // An implicit, partial or conditional replacement ends the search too.
-std::optional<std::pair<std::uint32_t,std::uint64_t>> stored_literal(
+std::optional<StackOrigin::Store::Literal> stored_literal(
         const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,
-        ZydisRegister reg,unsigned bits) {
+        ZydisRegister reg,unsigned bits,unsigned byte=0,unsigned lanes=0) {
     // The caller already bounded the known predecessor history to 128.
     StoredLiteral source{reg,bits};
     while (!path.empty()) {
@@ -2161,8 +2161,23 @@ std::optional<std::pair<std::uint32_t,std::uint64_t>> stored_literal(
         Instruction op;
         if (!decoder.read(image,ip,op) || opaque(op.ins) || op.ins.meta.category==ZYDIS_CATEGORY_CALL ||
             op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(op.ins.mnemonic)) break;
+        // A high slice of a full vector spill needs its own lane proof.
+        // A scalar assignment can preserve those lanes or clear them.
+        if (lanes) {
+            for (unsigned i=0;i<op.ins.operand_count;++i) {
+                const auto &dst=op.op[i];
+                if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(dst.reg.value)!=xmm_id(reg) ||
+                    !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if (i || !op.ins.operand_count_visible || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return {};
+                const auto effect=xmm_write(op.ins,op.op,lanes);
+                if (!effect.known || effect.masked || (effect.affected&~effect.zero)) return {};
+                lanes&=~effect.zero;
+                if (!lanes) return StackOrigin::Store::Literal{ip,0};
+            }
+            continue;
+        }
         if (source.trace(image,ip,op.ins,{op.op,op.ins.operand_count})) continue;
-        if (source.value) return std::pair{ip,*source.value};
+        if (source.value) return StackOrigin::Store::Literal{ip,*source.value>>(byte*8)};
         break;
     }
     return {};
@@ -2181,9 +2196,13 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
     auto reg=imm ? ZYDIS_REGISTER_NONE : register_part(v.reg.value,read.bits,byte);
     unsigned vector_bits=0;
     std::string text;
+    std::optional<StackOrigin::Store::Literal> literal;
+    if (imm) {
+        if (byte>=8 || !read.bits || read.bits>64) return {};
+        literal={{ip,(v.imm.value.u>>(byte*8))&fixed_width::low(read.bits)}};
+    }
     if (read.rsp_offset && imm) {
-        if (byte>=8) return {};
-        text=stack_bits(v.imm.value.u>>(byte*8),read.bits);
+        text=stack_bits(literal->value,read.bits);
     } else {
         if (read.rsp_offset && !byte && (read.bits==32 || read.bits==64) &&
             xmm_id(v.reg.value)>=0 && xmm_store_copy(op.ins,op.op)) {
@@ -2193,27 +2212,45 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
         text=decoder.format(op,image.pe.image_base+ip);
         if (!read.rsp_offset) text.insert(0,"stack store: ");
     }
-    return StackOrigin::Store{{ip,std::move(text)},reg,imm,vector_bits};
+    return StackOrigin::Store{{ip,std::move(text)},reg,literal,vector_bits};
 }
 } // namespace
 
 std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const std::uint32_t> path,
-        const OriginScan::StackRead &read,OriginCache &cache) {
-    if (!read.rsp_offset || path.empty() || path.size()>128) return {};
+        const OriginScan::StackRead &read,OriginCache &cache,ZydisRegister base) {
+    if (!read.rsp_offset || !read.bits || read.bits>64 || path.empty() || path.size()>128) return {};
     const Decoder decoder(&cache);
     Frame finish;
     const StackHistory history(decoder,image,path,false,true,&finish);
-    if (finish.sp==Frame::unknown) return {};
-    const auto start=finish.sp+*read.rsp_offset;
+    if (finish.value(base)==Frame::unknown) return {};
+    const auto start=finish.value(base)+*read.rsp_offset;
     const auto index=history.find(static_cast<unsigned>(path.size()),start,read.bits,false).index;
     if (index<0) return {};
-    auto store=describe_store(decoder,image,path[index],history.writes[index],start,read);
+    const auto &write=history.writes[index];
+    auto store=describe_store(decoder,image,path[index],write,start,read);
     if (!store) return {};
     if (store->reg!=ZYDIS_REGISTER_NONE)
-        if (const auto source=stored_literal(decoder,image,path.first(index),store->reg,read.bits)) {
-            store->line.text=stack_bits(source->second,read.bits)+" ; from +0x"+hex_rva(source->first);
-            store->literal=true;
+        store->literal=stored_literal(decoder,image,path.first(index),store->reg,read.bits);
+    else if (!store->literal && write.source>=0) {
+        // Some byte ranges have no register name. The complete GPR or
+        // known zero vector lanes can still prove the requested bytes.
+        Instruction op;
+        if (!decoder.read(image,path[index],op)) return {};
+        const auto &src=op.op[write.source];
+        const auto byte=unsigned(start-write.address);
+        if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && byte*8+read.bits<=src.size) {
+            if (write.vector_slice && src.size==128 && xmm_id(src.reg.value)>=0) {
+                const auto first=byte/4,last=(byte*8+read.bits+31)/32;
+                store->literal=stored_literal(decoder,image,path.first(index),src.reg.value,src.size,0,
+                                              (1u<<last)-(1u<<first));
+            } else if (src.size<=64 && gpr_number(src.reg.value)>=0)
+                store->literal=stored_literal(decoder,image,path.first(index),src.reg.value,src.size,byte);
         }
+    }
+    if (store->literal && store->literal->ip!=path[index]) {
+        store->literal->value&=fixed_width::low(read.bits);
+        store->line.text=stack_bits(store->literal->value,read.bits)+" ; from +0x"+hex_rva(store->literal->ip);
+    }
     StackOrigin result;
     result.stores.push_back(std::move(*store));
     return result;

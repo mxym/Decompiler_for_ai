@@ -155,6 +155,66 @@ def check_branch_values(exe, root):
     assert "movzx" in text(run(exe,path,[f"function-asm {starts[-1]:x}"])[0])
 
 
+def check_stack_branches(exe, root):
+    path = root/"stored-thresholds.dll"
+    put = "c7 44 24 08 04000000 "
+    compare = "83 7c 24 08 04 74"
+    load = "8b 44 24 08 83 f8 04 74"
+    cases = [
+        (put+compare,True,"mem32=4"),
+        (put+load,True,"eax=4"),
+        ("b8 04000000 89 44 24 08 "+compare,True,"mem32=4"),
+        ("48 c7 44 24 08 ffffffff 80 7c 24 0f ff 74",True,"mem8=255"),
+        ("48 c7 44 24 08 ffffffff 0f be 44 24 0f 83 f8 ff 74",True,"eax=0xffffffff"),
+        ("48 c7 44 24 08 ffffffff 0f b6 44 24 0f 83 f8 ff 74",False,"movzx"),
+        (put+"48 83 ec 20 83 7c 24 28 04 74",True,"mem32=4"),
+        (put+"48 89 e5 83 7d 08 04 74",True,"mem32=4"),
+        ("0f 57 c0 f3 0f 11 44 24 08 83 7c 24 08 00 74",True,"mem32=0"),
+        ("b8 00040000 89 44 24 08 80 7c 24 09 04 74",True,"mem8=4"),
+        ("b8 00000400 89 44 24 08 80 7c 24 0a 04 74",True,"mem8=4"),
+        ("0f 57 c0 0f 11 04 24 48 83 7c 24 08 00 74",True,"mem64=0"),
+        ("0f 57 c0 f3 0f 10 c1 0f 11 04 24 48 83 7c 24 08 00 74",True,"mem64=0"),
+        ("f3 0f 10 01 0f 11 04 24 80 7c 24 0f 00 74",True,"mem8=0"),
+        (put+"39 4c 24 08 75",None,"mem32=4"),
+        (put+"8b 44 24 08 39 c8 75",None,"eax=4"),
+        ("b8 04000000 88 44 24 08 "+compare,None,""),
+        (put+"c6 44 24 0a 01 "+compare,None,""),
+        (put+"48 89 02 "+compare,None,""),
+        (put+"48 8d 54 24 08 89 02 "+compare,None,""),
+        (put+"48 83 ec 20 "+compare,None,""),
+        (put+"e8 00000000 "+compare,None,""),
+        ("c7 45 08 04000000 83 7d 08 04 74",None,""),
+        ("48 89 e5 c7 45 08 04000000 48 89 d5 83 7d 08 04 74",None,""),
+        ("85 c9 74 08 "+put+load,None,""),
+        (put+"0f ba 64 24 08 04 72",None,""),
+        ("0f 57 c0 0f 28 c1 0f 11 04 24 48 83 7c 24 08 00 74",None,""),
+        ("0f 57 c0 f3 0f 10 c1 0f 11 04 24 48 83 7c 24 02 00 74",None,""),
+        ("0f 57 c0 0f 11 04 24 89 4c 24 0c 48 83 7c 24 08 00 74",None,""),
+    ]
+    bodies = [bytes.fromhex(code+" 01 c3 c3") for code,_,_ in cases]
+    data,starts = program(bodies)
+    path.write_bytes(data)
+    sites = [ip+len(body)-4 for ip,body in zip(starts,bodies)]
+    queries = [q for ip in sites for q in (f"branch {ip:x}",f"guards {ip+3:x} 1")]
+    rows = run(exe,path,queries)
+    reverse = run(exe,path,queries[::-1],mode="--session-compact")
+    assert [text(row) for row in rows]==[text(row) for row in reverse[::-1]]
+    for (_,want,detail),branch,guard in zip(cases,rows[::2],rows[1::2]):
+        for row,y,n in ((branch,"always taken","never taken"),(guard,"fixed edge","impossible edge")):
+            assert (y in text(row))==(want is True) and (n in text(row))==(want is False),row
+            assert detail in text(row) and text(row).count("movzx")<=1,row
+            if not detail:
+                assert not re.search(r" ; (?:mem\d+|eax)=",text(row)),row
+    # The same byte slices are available to an explicit origin request.
+    byte,high,changed = run(exe,path,[
+        f"origin {starts[10]+9:x},mem8[rsp+10]",
+        f"origin {starts[11]+7:x},mem64[rsp+8]",
+        f"origin {starts[-3]+10:x},mem64[rsp+8]"])
+    assert text(byte)==f"u8(4) ; from +0x{starts[10]:x}"
+    assert text(high)==f"u64(0) ; from +0x{starts[11]:x}"
+    assert "u64(" not in text(changed) and "unresolved" in changed["scope"]
+
+
 def check_entry_reads(exe, root):
     # The names refer to incoming register bytes, irrespective of how
     # many arguments a source declaration might have. A spill counts.
@@ -813,7 +873,8 @@ def check_views(exe, root):
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
-        for check in (check_fixed_branches, check_branch_values, check_entry_reads, check_choices, check_sparse, check_loop_steps,
+        for check in (check_fixed_branches, check_branch_values, check_stack_branches, check_entry_reads,
+                      check_choices, check_sparse, check_loop_steps,
                       check_float, check_float_branches, check_order, check_paired_tests,
                       check_results, check_latches, check_observers, check_selections,
                       check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views):
