@@ -717,6 +717,9 @@ struct InputProbe {
     // A tail forwarder may inherit a prefix only if the callee reached
     // an actual return with every branch and instruction accounted for.
     bool returning_prefix=false;
+    // A child stopped solely at a work limit. A normal return may
+    // confirm its entry, never an inherited input or stack bound.
+    bool bounded_prefix=false,normal_return=false;
     // Bytes read or overwritten beyond the four Win64 home slots.
     // Only a caller that supplied these bytes can reuse this summary.
     StackMask stack_bytes=0;
@@ -1222,7 +1225,7 @@ struct Probe {
     bool normal_exit=false;
     bool self_call=false,independent_return=false;
     bool direct_tail=false;
-    bool open_tail=false;
+    bool open_tail=false,bounded_tails=true,tail_return=false;
     bool stack_overwrite=false;
     bool inherited_stack=false;
     bool unverified_tail=false;
@@ -3497,7 +3500,11 @@ struct Probe {
                 child.inputs.encoded || !child.reads_stack_only;
             if (dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative && child.returning_prefix)
                 direct_tail=true;
-            else if (!child_inputs.resolved || child_inputs.bounded_body) open_tail=true;
+            else if (!child_inputs.resolved || child_inputs.bounded_body) {
+                open_tail=true;
+                bounded_tails&=child.bounded_prefix;
+                tail_return|=child.normal_return;
+            }
             retain_alternatives(s);
             returned_inputs|=child_return;
             if (result_candidates((s.stored|s.forwarded_stores)&child_return&~s.separate)) return_storage=true;
@@ -4068,6 +4075,21 @@ struct Probe {
         return trial;
     }
 
+    // A clean, zero-extended return precludes echoing an arbitrary
+    // result pointer. Keep this conclusion local to a complete physical
+    // bank when a different path reaches a direct tail or a work limit.
+    bool partial_result_trial() const {
+        if (!indirect_return_storage || !independent_scalar_exit || return_storage ||
+            (returned_inputs&indirect_return_storage) || rejected_flow || unknown_jump ||
+            direct_tail || self_call || layout || extended || shared_lifetime || possible_handler ||
+            written_slots || stack_overwrite || require_home || scratch_homes ||
+            (scalar_vectors&~typed_vectors)) return false;
+        // Repeated visits to the same destination can stop at different
+        // instructions. Every visit must be clean, one must reach RET.
+        return open_tail ? bounded_tails && tail_return && stack_tail && stack_tail!=UINT32_MAX :
+                           exhausted && uncertain_flow;
+    }
+
     // An open child or a tail transfer cannot erase a physical input
     // already read on a verified path. Retain a trial separately from
     // the normal summary. Never pass it to nested probes as a signature.
@@ -4090,7 +4112,8 @@ struct Probe {
             (independent_scalar_exit || (!returned_inputs && !return_entry_pointer)) &&
             (narrow_exit || (literal_exit && (!written_slots || !shared_stack)) ||
              !(indirect_return_storage&~field_exits)));
-        if (indirect_return_storage && !shared_lifetime &&
+        const bool partial_result=partial_result_trial();
+        if (indirect_return_storage && !shared_lifetime && !partial_result &&
             (!independent || uncertain_flow || unknown_jump || open_tail || !normal_exit || direct_tail)) return {};
         const bool partial=uncertain_flow || !normal_exit || direct_tail || open_tail ||
                            unknown_jump || self_call || bounded_callee;
@@ -4101,7 +4124,8 @@ struct Probe {
         // the selected site still needs its own precision checks.
         const bool open_float=partial && !stack_bytes && (uncertain_flow || bounded_callee);
         if (partial && (leaf_only || (!stack_bytes && (!normal_exit || unknown_jump || self_call)))) return {};
-        if (open_float && (!scalar_vectors || (scalar_vectors&~typed_vectors) || indirect_return_storage ||
+        if (open_float && (!scalar_vectors || (scalar_vectors&~typed_vectors) ||
+            (indirect_return_storage && !partial_result) ||
             extended || layout || !observed || written_slots)) return {};
         auto occupied=observed|scalar_vectors;
         // A named scalar can be unused (for example, only its type
@@ -4123,6 +4147,7 @@ struct Probe {
         const bool forwarded_bank=!occupied && stack_group && integer.unresolved==15;
         if (!occupied && !forwarded_bank) return {};
         const auto missing=((1u<<count)-1)&~occupied;
+        if (partial_result && missing) return {};
         const bool caller_gap=stack_group && std::popcount(occupied)>=2 && (missing&~integer.unresolved);
         // A contiguous stack suffix can disambiguate a named receiver
         // shift, including when a register is only forwarded or unused.
@@ -4130,7 +4155,7 @@ struct Probe {
         const bool named_gap=missing && extended && stack_bytes && !partial && std::popcount(occupied)>=2;
         if (missing && !named_gap && !caller_gap && (layout || extended || (missing&~integer.unresolved))) return {};
         WinCallTrial candidate;
-        candidate.peers=(partial && stack_bytes) || open_float || caller_gap || forwarded_bank;
+        candidate.peers=partial_result || (partial && stack_bytes) || open_float || caller_gap || forwarded_bank;
         candidate.vectors=static_cast<std::uint8_t>(scalar_vectors|trailing);
         if (!extended) candidate.typed_setup=static_cast<std::uint8_t>(scalar_vectors&~typed_vectors);
         if (!stack_bytes.layout(candidate.stack)) return {};
@@ -4139,13 +4164,14 @@ struct Probe {
         const unsigned receiver=decl && decl->optional_object && total==decl->count+1;
         if (named_gap) candidate.vectors|=static_cast<std::uint8_t>((decl->floating<<receiver)&missing);
         if (decl && (decl->count+receiver!=total || ((decl->floating<<receiver)&15)!=candidate.vectors)) return {};
-        candidate.required=static_cast<std::uint8_t>(shared_lifetime ? observed : missing&~candidate.vectors);
+        const bool require_bank=shared_lifetime || partial_result;
+        candidate.required=static_cast<std::uint8_t>(require_bank ? observed : missing&~candidate.vectors);
         for (unsigned i=0;i<total;++i) {
             const auto declared=decl ? (receiver && !i ? 64u : decl->bits[i-receiver]) : 0u;
             if (i>=4) {
                 if (decl && candidate.stack[i-4]!=declared) return {};
                 // A high byte gives a width bound, not a complete read.
-                if (shared_lifetime && (StackMask::bytes(8*(i-4),declared/8)&~stack_bytes)) return {};
+                if (require_bank && (StackMask::bytes(8*(i-4),candidate.stack[i-4]/8)&~stack_bytes)) return {};
                 continue;
             }
             unsigned width=integer.bits[i];
@@ -4289,6 +4315,10 @@ struct Probe {
                 !high_reads && inputs.count && !inputs.bounded_body;
             return InputProbe{inputs,stored_inputs,returned_inputs,CallEnd::Returns,
                 frame_only && !incomplete && exit_seen,complete ? possible_returns : ~0u,separate,kept,unused,returning,
+                depth==1 && !unix_abi && exhausted && !rejected_flow && !input_conflict &&
+                    !unknown_jump && !tail_transfer && !possible_handler && !return_storage &&
+                    !indirect_return_storage && !stack_bytes && !stack_argument_address &&
+                    !layout && !extended && inputs.count && !inputs.vectors,normal_exit,
                 stack_bytes,false,false,overwritten,
                 returning && !incomplete && !layout && stack_bytes && !stack_overwrite &&
                     !unverified_tail && !stack_argument_address && !shared_lifetime &&
@@ -4537,7 +4567,7 @@ struct Probe {
         // This is never an interprocedural or hidden-result contract.
         if (!depth && !unix_abi && !layout && !leaf_only && !result.resolved &&
             !result.encoded && !result.required && !input_conflict && !high_only && contiguous &&
-            !return_storage && !storage_risk && !self_call && !inconsistent_decode &&
+            !return_storage && (!storage_risk || partial_result_trial()) && !self_call && !inconsistent_decode &&
             !stack_argument_address && !written_slots && !padded_fallthrough &&
             result.count>=2 && (normal_exit || direct_tail || exhausted)) {
             for (unsigned i=0;i<result.count;++i)

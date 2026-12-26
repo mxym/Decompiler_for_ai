@@ -592,16 +592,9 @@ def check_nested_inputs(exe, path):
                 assert answer["lines"] == other["lines"], (answer, other)
                 assert (f"sub_{dest:x}(7)" in text(answer)) == valid, (prefix, answer)
 
-    # A helper gets the address of RCX's saved qword. Updating that
-    # cell cannot replace the saved RDX or R8 used after the call.
-    def by_address(helper, after="", read="8b01", unwind=True):
-        child = bytes.fromhex(helper)
+    def paired_callers(child, parent, unwind=(), extra="", second="ba04000000"):
         target = 0x1000 + (len(child) + 15) // 16 * 16
-        saved = bytes.fromhex("48894c2408 4889542410 4c89442418 " + read) + front
-        saved += bytes.fromhex("488d4c2430")
-        parent = saved + direct(0xe8, target + len(saved), 0x1000)
-        parent += bytes.fromhex(after + "488b442438 4803442440") + end
-        args = front + bytes.fromhex("4889d9 ba04000000 41b803000000")
+        args = front + bytes.fromhex("4889d9 " + second + " 41b803000000 " + extra)
         parts = [child, parent]
         sites = []
         for _ in range(2):
@@ -611,14 +604,29 @@ def check_nested_inputs(exe, path):
         data, entries = program(parts)
         struct.pack_into("<I", data, 0x98 + 16, entries[2])
         if unwind:
-            data += bytes.fromhex("01000000")
-            struct.pack_into("<I", data, 0x408, 0x2030)
-            struct.pack_into("<III", data, 0x98 + 240 + 40 + 8, 52, 0x2000, 52)
+            section = 0x98 + 240 + 40
+            rva, size, raw = struct.unpack_from("<III", data, section + 12)
+            for i, descriptor in enumerate(unwind):
+                struct.pack_into("<I", data, raw + 12*i + 8, rva + size)
+                data += bytes.fromhex(descriptor)
+                size = len(data) - raw
+            struct.pack_into("<III", data, section + 8, size, rva, size)
         path.write_bytes(data)
         queries = [f"explain call:rva:{site:x} 1" for site in sites]
         rows = run(exe, path, queries, mode="--session-compact")
         assert rows[0]["lines"][0]["text"] == rows[1]["lines"][0]["text"]
         return text(rows[0])
+
+    # A helper gets the address of RCX's saved qword. Updating that
+    # cell cannot replace the saved RDX or R8 used after the call.
+    def by_address(helper, after="", read="8b01", unwind=True):
+        child = bytes.fromhex(helper)
+        target = 0x1000 + (len(child) + 15) // 16 * 16
+        saved = bytes.fromhex("48894c2408 4889542410 4c89442418 " + read) + front
+        saved += bytes.fromhex("488d4c2430")
+        parent = saved + direct(0xe8, target + len(saved), 0x1000)
+        parent += bytes.fromhex(after + "488b442438 4803442440") + end
+        return paired_callers(child, parent, ("01000000",) if unwind else ())
 
     load = "488b01 488b10 "
     update = load + "488911 c3"
@@ -631,6 +639,52 @@ def check_nested_inputs(exe, path):
         assert "sub_" not in by_address(update, clobber), clobber
     assert "sub_" not in by_address("31c0 488901 c3", read="")
     assert "sub_" not in by_address(update, unwind=False)
+
+    # One arm returns a scalar before any input pointer escapes. A
+    # different arm stores through RCX and jumps to a local helper.
+    # Only a clean work cutoff after a proven RET leaves a trial.
+    long_path = "90" * 2100 + "31c0 c3"
+    returning = "8b01 39d0 7503 31c0 c3 "
+
+    def bounded_jump(code=returning + long_path, value="31c0", dest=0x1000, extra=""):
+        child = bytes.fromhex(code)
+        target = 0x1000 + (len(child) + 15) // 16 * 16
+        arm = bytes.fromhex(value + " c3")
+        parent = bytes.fromhex("85d2 75") + bytes([len(arm)]) + arm + bytes.fromhex("8911 4401c2")
+        parent += direct(0xe9, target + len(parent), dest)
+        return paired_callers(child, parent, ("01000000", "01000000"), extra)
+
+    assert "(rbx,edx=4,3)" in bounded_jump()
+    for code in ("cc", "8b01 ff e0", returning + "0f", returning + "ff e0",
+                 "8b442428 0301 03c2 c3", "8b01 39d0 " + long_path):
+        assert "sub_" not in bounded_jump(code), code[:32]
+    for value in ("4889c8", "31c0 480f44c1", "8911 31c0"):
+        assert "sub_" not in bounded_jump(value=value), value
+    assert "sub_" not in bounded_jump(dest=0x5000)
+    assert "sub_" not in bounded_jump(extra="41b902000000")
+    assert "sub_" not in bounded_jump(extra="c7442420 03000000")
+
+    # The cutoff can also be in the caller itself. Check an integer
+    # bank and a mixed bank with a fully read, caller-supplied fifth.
+    def bounded_local(stack="", extra="", second="ba04000000", last=None):
+        test = "0f2ec9" if stack else "85d2"
+        write = "448901" if stack else "8911"
+        early = bytes.fromhex("31c0") + end
+        helper = bytes.fromhex(write + " ff1500010000") + end
+        code = front + bytes.fromhex(stack + test + "75") + bytes([len(early)]) + early
+        code += bytes.fromhex("4585c0 74") + bytes([len(helper)]) + helper
+        code += bytes.fromhex(last) if last else b"\x90" * 2100 + bytes.fromhex("31c0") + end
+        return paired_callers(b"\xc3", code, ("01000000", "01040100 04420000"), extra, second)
+
+    assert "sub_1010(rbx,edx=4,3)" in bounded_local()
+    assert "sub_" not in bounded_local(last="ff e0")
+    assert "sub_" not in bounded_local(last="0f")
+    read = "8b442450 4401c8 "
+    setup = "41b902000000 c7442420 07000000"
+    assert "xmm1.f32,3,2,mem32[rsp+32]=7)" in bounded_local(read, setup, "f30f100f")
+    assert "sub_" not in bounded_local(read, setup, "f20f100f")
+    assert "sub_" not in bounded_local(read, "41b902000000", "f30f100f")
+    assert "sub_" not in bounded_local("8b442454 4401c8 ", setup.replace("c744", "48c744"), "f30f100f")
 
 
 def check_scalar_trials(exe, path):
