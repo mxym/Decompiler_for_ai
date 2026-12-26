@@ -89,6 +89,8 @@ def run(exe, root):
         ("f2d5992acf", "cvtsi2sd xmm1, r31"),
         ("f3d5c82cf8", "cvttss2si r23, xmm0"),
         ("f2d5c42ce2", "cvttsd2si r28d, xmm2"),
+        ("62fa6500b91c86", "vfmadd231ss xmm3, xmm19, dword ptr [r22+rax*4]"),
+        ("62dae5089924c4", "vfmadd132sd xmm4, xmm3, qword ptr [r28+rax*8]"),
     )
     for first in range(0, len(forms), 6):
         group = forms[first:first+6]
@@ -321,6 +323,33 @@ def run(exe, root):
         site = 0x1011 + len(bytes.fromhex(raw))
         page, = query(wide + spill + raw + " c3", f"origin {site:x},mem64[rsp+32]")
         assert not page["lines"], page
+    # High aliases can be used after a change to RSP. Prove the base
+    # before applying an index or interpreting a vector read as a spill.
+    for code in ("d5488d642420 4152 d558890c24 415a", "d51889e4 d510b905000000 d5788d6cccf8 "
+                 "d518ba182d4454fb210940 d558895500"):
+        site = 0x1000 + len(bytes.fromhex(wide + code))
+        slot, = query(wide + code + " c3", f"origin {site:x},mem64[rsp+32]")
+        assert "u64(0x400921fb54442d18)" in str(slot), slot
+    for raw, reg in (("d5588b1424", "r18"), ("62e9ff08101424", "xmm18.f64"), ("62e9e6002a1424", "xmm18.f32")):
+        code = wide + spill + " d5488d642420 " + raw
+        site = 0x1000 + len(bytes.fromhex(code))
+        page, = query(code + " c3", f"origin {site:x},{reg}")
+        assert [v["rva"] for v in page["lines"]] == [0x1017, 0x100b, 0x1000], page
+    # A partial write, load, unproved input or a narrow self-copy
+    # invalidates the exact address. Never recover the earlier value.
+    for clobber in ("d510b400", "d5588b2424", "d51889cc", "d55089e4"):
+        code = wide + spill + " d5488d642420 " + clobber + " d558890c24"
+        site = 0x1000 + len(bytes.fromhex(code))
+        page, = query(code + " c3", f"origin {site:x},mem64[rsp+32]")
+        assert not page["lines"], page
+    # A 64-bit integer converted to single precision uses the entire
+    # input, not just the 32 low bits of the source.
+    partial, = query("c74424200000803f d5488d642420 62e9e6002a1424 c3", "origin 1015,xmm18.f32")
+    assert "stack value unresolved" in partial["scope"] and "stack store" not in str(partial)
+    for other, agreed in (("d5488d642420", True), ("d5488d642428", False), ("d51889cc9090", False)):
+        code = wide + " 85c9 7408 d5488d642420 eb06 " + other + " d558890c24 c3"
+        page, = query(code, "origin 1022,mem64[rsp+32]")
+        assert ("0x400921fb54442d18" in str(page)) == agreed, (other, page)
     partial, byte = query(wide + "d510b15a " + spill + " c3", "origin 1015,mem64[rsp+32]",
                           "origin 1015,mem8[rsp+32]")
     assert "u64(" not in str(partial) and "unresolved" in partial["scope"] and "u8(90)" in str(byte)

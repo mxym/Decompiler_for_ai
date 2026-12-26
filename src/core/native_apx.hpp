@@ -24,11 +24,17 @@ struct ApxInstruction {
 };
 
 struct ApxMove {
-    // Only exact integer MOVs. A base describes a single full-width GPR
-    // plus displacement. Indexed and address-size overridden forms omit it.
-    unsigned bits=0,source=32,base=32;
-    std::int64_t displacement=0;
+    // Only exact integer MOVs.
+    unsigned bits=0,source=32;
     std::optional<std::uint64_t> immediate;
+};
+
+// Only full-width, base-relative memory operands. A GPR index of 32
+// means absent. RIP-relative references live in ApxInstruction instead.
+struct ApxAddress {
+    unsigned base=32,index=32,scale=1;
+    std::int64_t displacement=0;
+    bool lea64=false;
 };
 
 // Physical destinations, including both POP2 results and the implicit RSP
@@ -39,6 +45,7 @@ struct ApxWrites {
     int stack_adjust=0;
     bool memory=false,conditional=false,zero_upper=false;
     ApxMove move;
+    ApxAddress address;
     bool writes(unsigned id) const { return id<32 && (gprs&(1u<<id)); }
 };
 
@@ -47,7 +54,7 @@ struct ApxWrites {
 // describe just the requested output lanes and their physical sources.
 struct ApxVector {
     unsigned id,lanes;
-    unsigned affected=0,zero=0;
+    unsigned affected=0,zero=0,memory_lanes=0;
     bool known=false;
     enum class Role { None, Vector, Integer, Base, Index };
     struct Input { Role role; unsigned id,width; }; // lane mask or GPR width

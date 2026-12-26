@@ -303,6 +303,9 @@ struct StackValue {
 };
 struct StackRegisters {
     std::array<StackValue,16> values{};
+    // Allocate high slots only when a real assignment supplies a known
+    // offset or number. Ordinary histories keep the same 16-value array.
+    std::vector<StackValue> extended;
     StackValue get(const Frame &frame,ZydisRegister reg) const {
         const auto root=parent(reg);
         if (root<ZYDIS_REGISTER_RAX || root>ZYDIS_REGISTER_R15) return {};
@@ -314,6 +317,31 @@ struct StackRegisters {
         if (reg==root || (value.kind==StackValue::Number && ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,reg)==32))
             return value;
         return {};
+    }
+    StackValue physical(const Frame &frame,unsigned id) const {
+        if (id<16) return get(frame,static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+id));
+        return id<32 && !extended.empty() ? extended[id-16] : StackValue{};
+    }
+    void assign(unsigned id,StackValue value) {
+        if (id<16) {values[id]=value;return;}
+        if (extended.empty()) {
+            if (value.kind==StackValue::Unknown) return;
+            extended.resize(16);
+        }
+        extended[id-16]=value;
+    }
+    StackValue address(const Frame &frame,const ApxAddress &mem) const {
+        const auto base=physical(frame,mem.base);
+        if (base.kind==StackValue::Unknown) return {};
+        auto delta=mem.displacement;
+        if (mem.index<32) {
+            const auto index=physical(frame,mem.index);
+            if (index.kind!=StackValue::Number || index.low!=index.high) return {};
+            delta+=index.low*mem.scale;
+        }
+        const auto result=base.shifted(delta);
+        if (result.kind==StackValue::Number && (result.low<0 || result.high>UINT32_MAX)) return {};
+        return result;
     }
     StackValue address(const Frame &frame,const Instruction &op,const ZydisDecodedOperand &v) const {
         if (!stack_address_operand(op,v)) return {};
@@ -478,15 +506,18 @@ struct StackHistory {
     static Write extended_write(State &state,const ApxWrites &effects,std::int64_t *operand_slot) {
         auto &[frame,regs]=state;
         const auto &move=effects.move;
-        auto slot=Frame::unknown;
-        if (move.base<16) {
-            const auto base=static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+move.base);
-            const auto at=regs.get(frame,base).slot();
-            if (at!=Frame::unknown) slot=at+move.displacement;
-        }
+        const auto address=regs.address(frame,effects.address);
+        const auto slot=address.slot();
         if (operand_slot) *operand_slot=slot;
-        for (auto mask=effects.gprs&0xffffu;mask;mask&=mask-1) regs.values[std::countr_zero(mask)]={};
-        if (effects.writes(5)) frame.bp=Frame::unknown;
+        StackValue value;
+        if (effects.address.lea64) value=address;
+        else if (move.bits==64 && move.source<32) value=regs.physical(frame,move.source);
+        else if (move.bits>=32 && move.immediate && *move.immediate<=UINT32_MAX) {
+            const auto n=std::int64_t(*move.immediate);
+            value={StackValue::Number,n,n};
+        }
+        for (auto mask=effects.gprs;mask;mask&=mask-1) regs.assign(std::countr_zero(mask),value);
+        if (effects.writes(5)) frame.bp=value.slot();
         if (effects.stack_adjust && frame.sp!=Frame::unknown) {
             // Record the whole save, without guessing a single source
             // operand for both registers of a pair.
@@ -494,8 +525,11 @@ struct StackHistory {
             return effects.stack_adjust<0 ? Write{frame.sp,-effects.stack_adjust,-1} : Write{};
         }
         if (effects.writes(4)) {
-            frame.sp=Frame::unknown;
-            return {0,-1};
+            const auto old=frame.sp;
+            frame.sp=value.slot();
+            if (old==Frame::unknown || frame.sp==Frame::unknown) return {0,-1};
+            if (frame.sp<old) return {frame.sp,old-frame.sp,-1};
+            return {};
         }
         if (!effects.memory) return {};
         if (slot==Frame::unknown || (!move.immediate && move.source>=32)) return {0,-1};
@@ -1738,7 +1772,7 @@ class XmmTrace {
             if (!reaches_entry) scan.needs_stack_path=true;
         }
     }
-    void extended_writer(unsigned pos,unsigned id) {
+    void extended_writer(unsigned pos,unsigned id,const ApxAddress &mem) {
         const unsigned wanted=live[id];
         ApxVector write{id,wanted};
         std::string text;
@@ -1755,14 +1789,27 @@ class XmmTrace {
         if (write.affected!=15 && (wanted==15 || (write.affected!=1 && write.affected!=3)))
             text+=" ; "+xmm_part({id,write.affected});
         if (write.zero) text+=" ; "+xmm_part({id,write.zero})+" = 0";
-        emit(ip,std::move(text));
+        const auto row=out.lines.size();
+        emit(ip,{});
+        bool slot=false;
+        if (write.memory_lanes && mem.base<32) {
+            if (!stack) stack.emplace(decoder,image,path,true,true);
+            const auto &frame=stack->before[pos];
+            if (frame.memory!=Frame::unknown) {
+                slot=true;
+                if (frame.assumes_call_frame) record_assumptions(image,out,&scan,{.call_frame=true});
+                if (!stack_source(pos,frame.memory,write.memory_lanes,text)) unknown("stack value unresolved");
+            }
+        }
         using Role=ApxVector::Role;
         for (const auto &input:write.inputs) {
             if (input.role==Role::None) break;
             if (input.role==Role::Vector) need(input.id,input.width);
+            else if (slot && (input.role==Role::Base || input.role==Role::Index)) continue;
             else physical_integer(pos,input.id,input.width,
                     input.role==Role::Base ? "base: " : input.role==Role::Index ? "index: " : "value: ");
         }
+        if (row<out.lines.size()) out.lines[row].text=std::move(text);
     }
     bool stack_source(unsigned pos,std::int64_t coordinate,unsigned slice,std::string &text,
                       std::span<int> immediate_writers={}) {
@@ -2023,7 +2070,8 @@ public:
             if (!decoder.read(image,path[pos],op)) {
                 ApxWrites effects;
                 if (decode_apx_data(image.at(path[pos],true),0,nullptr,&effects).length) {
-                    for (auto mask=active&effects.vectors;mask;mask&=mask-1) extended_writer(pos,std::countr_zero(mask));
+                    for (auto mask=active&effects.vectors;mask;mask&=mask-1)
+                        extended_writer(pos,std::countr_zero(mask),effects.address);
                     continue;
                 }
                 unknown("earlier vector sources unresolved");active=0;break;
@@ -2636,6 +2684,12 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
                 auto &v=next.regs.values[r];
                 if (v.kind!=StackValue::Unknown && v!=state.regs.values[r]) {v={}; changed=true;}
             }
+            for (unsigned r=0;r<next.regs.extended.size();++r) {
+                auto &v=next.regs.extended[r];
+                if (v.kind!=StackValue::Unknown && (state.regs.extended.empty() || v!=state.regs.extended[r])) {
+                    v={}; changed=true;
+                }
+            }
             if (changed) pending|=bit(child);
         }
     }
@@ -3181,7 +3235,8 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                     origin->defined_prefix=static_cast<unsigned>(out.lines.size());
                 const auto &move=effects.move;
                 const auto copy=std::min(width,bits);
-                if (move.base<16) {
+                const auto &mem=effects.address;
+                if (move.bits && mem.base<32) {
                     const auto &frame=frame_at(pos);
                     if (frame.memory!=Frame::unknown) {
                         if (frame.assumes_call_frame) note_frame();
@@ -3209,16 +3264,16 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         }
                         return out;
                     }
-                    if (move.base==4) {
+                    if (mem.base==4) {
                         if (origin) origin->uncertain=true;
                         out.scope+="; stack frame unresolved";
                         return out;
                     }
                 }
-                if (move.base<32) next_is_base=true;
+                if (move.bits && mem.base<32 && mem.index>=32) next_is_base=true;
                 else if (move.source>=32) return out;
                 if (!high || next_is_base) {
-                    const auto from=next_is_base ? move.base : move.source;
+                    const auto from=next_is_base ? mem.base : move.source;
                     const auto size=next_is_base ? 64u : copy;
                     extended=from<16 ? ExtendedPart{} : ExtendedPart{from,size};
                     wanted=from<16 ? register_part(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+from),size) :

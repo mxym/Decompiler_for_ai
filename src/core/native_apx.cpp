@@ -25,7 +25,8 @@ constexpr bool vector_body(unsigned map,unsigned op) {
     switch (map) {
     case 1: return vector_move(op) || op==0xc4 || op==0xc5 || op==0x2e || op==0x2f ||
                    scalar_to_int(op) || op==0x2a || op==0x7b;
-    case 2: return (op>=0x7a && op<=0x7c) || op==0x58 || op==0x59 || op==0x7e;
+    case 2: return (op>=0x7a && op<=0x7c) || op==0x58 || op==0x59 || op==0x7e ||
+                   (op>=0x96 && op<=0xbf && (op&15)>=6);
     case 3: return (op>=0x14 && op<=0x16) || op==0x20 || op==0x22;
     case 5: return op==0x6e || op==0x7e || op==0x2e || op==0x2f;
     default: return false;
@@ -93,6 +94,7 @@ struct Form {
             return true;
         }
         if (vector_body(map,op)) {
+            if (map==2 && pp!=1) return false;
             // Original EVEX memory forms keep their compressed disp8*N.
             // Table 3.3 distinguishes X3 on a vector r/m operand from
             // B4 on a GPR. Scalar conversions may have a GPR on either side.
@@ -270,6 +272,17 @@ struct Form {
                 if (base<0 && idx<0) return;
                 if (base>=0 && !add(Role::Base,base|b,ins.address_width)) return;
                 if (idx>=0 && !add(Role::Index,idx,ins.address_width)) return;
+                q.memory_lanes=write.inputs[i];
+                switch (ins.mnemonic) {
+                case ZYDIS_MNEMONIC_CVTSI2SS: case ZYDIS_MNEMONIC_CVTSI2SD:
+                case ZYDIS_MNEMONIC_VCVTSI2SS: case ZYDIS_MNEMONIC_VCVTSI2SD:
+                case ZYDIS_MNEMONIC_VCVTUSI2SS: case ZYDIS_MNEMONIC_VCVTUSI2SD:
+                    q.memory_lanes=op.size==64 ? 3 : 1;
+                    break;
+                default: break;
+                }
+                if (broadcast) q.memory_lanes=op.size==64 ? 3 : 1;
+                q.memory_lanes&=op.size>=128 ? 15u : (1u<<(op.size/32))-1;
             } else return;
         }
         q.known=true;
@@ -311,6 +324,18 @@ struct Form {
         }
         for (unsigned i=0;i<ins.operand_count_visible;++i) {
             const auto &op=ops[i];
+            if (op.type==ZYDIS_OPERAND_TYPE_MEMORY && ins.address_width==64 &&
+                (op.mem.type==ZYDIS_MEMOP_TYPE_MEM || op.mem.type==ZYDIS_MEMOP_TYPE_AGEN) &&
+                gpr_number(op.mem.base)>=0) {
+                auto &address=out.address;
+                address.base=gpr_number(op.mem.base)|b;
+                if (const auto idx=index(ins,op);idx>=0) {
+                    address.index=idx;
+                    address.scale=1u<<ins.raw.sib.scale;
+                }
+                address.displacement=op.mem.disp.value;
+                address.lea64=ins.mnemonic==ZYDIS_MNEMONIC_LEA && ops[0].size==64;
+            }
             if (reverse ? i!=1 : !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
             if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) out.memory=true;
             if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
@@ -329,13 +354,6 @@ struct Form {
                 move.source=id(ops[1]);
             if (ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
                 move.immediate=ops[1].imm.value.u&(UINT64_MAX>>(64-move.bits));
-            const auto &mem=ops[out.memory ? 0 : 1];
-            if (mem.type==ZYDIS_OPERAND_TYPE_MEMORY && ins.address_width==64 &&
-                mem.mem.index==ZYDIS_REGISTER_NONE && !(x && (ins.attributes&ZYDIS_ATTRIB_HAS_SIB)) &&
-                mem.mem.type==ZYDIS_MEMOP_TYPE_MEM && gpr_number(mem.mem.base)>=0) {
-                move.base=gpr_number(mem.mem.base)|b;
-                move.displacement=mem.mem.disp.value;
-            }
         }
         return out;
     }
