@@ -1784,6 +1784,26 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         out.loop=SwitchTable::Loop{selector_begin,bound_ip,static_cast<std::uint32_t>(*table_base),
             static_cast<unsigned>(ZydisRegisterGetId(selector_reg)),static_cast<unsigned>(ZydisRegisterGetId(base))};
     const bool hoisted=needs_base_proof || (first<selector_begin && selector_begin<v.ip);
+    // The RVA load may overwrite its own image register. In that case
+    // a second LEA supplies the origin to ADD. Entries at the guard
+    // must still reach the load with the original image address.
+    if (view==SwitchView::Cases && hoisted && !same_base && !remap && !computed && rva_table &&
+        otherwise && base!=mem.mem.base && *table_base==0 && *anchor==0 &&
+        (base_write<0 || (local_address(base_write) && w[base_write].ip==first)) &&
+        writer(w,add,base)>load && local_address(writer(w,add,base)))
+        out.loop=SwitchTable::Loop{selector_begin,v.ip,0,
+            static_cast<unsigned>(ZydisRegisterGetId(mem.mem.index)),static_cast<unsigned>(ZydisRegisterGetId(mem.mem.base))};
+    // An alternate guard can enter a compressed table at the sign
+    // extension of the selector, after a separate image-base LEA.
+    if (view==SwitchView::Cases && !out.loop && remap && !computed && rva_table && otherwise &&
+        same_base && selector_base==base && writer(w,load,base)==base_write &&
+        local_address(base_write) && *table_base==0 && w[selector_load].b.mem.disp.value==*remap) {
+        const auto ext=writer(w,selector_load,selector_reg);
+        if (ext>guard && w[ext].m==ZYDIS_MNEMONIC_MOVSXD && reg(w[ext].b,32) &&
+            parent(w[ext].b.reg.value)==selector_reg)
+            out.loop=SwitchTable::Loop{w[ext].ip,bound_ip,0,static_cast<unsigned>(ZydisRegisterGetId(selector_reg)),
+                static_cast<unsigned>(ZydisRegisterGetId(base)),true};
+    }
     if (view==SwitchView::Cases && selector_copy && !computed && !hoisted)
         out.loop=SwitchTable::Loop{selector_copy,v.ip,static_cast<std::uint32_t>(*anchor),
             static_cast<unsigned>(ZydisRegisterGetId(mem.mem.index)),static_cast<unsigned>(ZydisRegisterGetId(base)),true};

@@ -2222,6 +2222,19 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             if ((loop.header==loop.load || loop.copied) && regs[loop.index].maximum>=table.targets.size()) {
                 retry=candidate; return {};
             }
+            if (loop.copied && table.remap_load) {
+                // A bounded but unrelated index cannot stand in for the
+                // checked selector. Check the dword copy before CDQE.
+                if constexpr (std::is_same_v<S,ExtendedState>) {
+                    const auto at=offset(loop.header);
+                    ZydisDecodedInstruction cmp;
+                    ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+                    if (at>=positions.size() || positions[at]<0 ||
+                        !intel_decoder().read(image.at(table.compare,true),cmp,args) ||
+                        cmp.mnemonic!=ZYDIS_MNEMONIC_CMP || args[0].size!=32 || number(args[0])<0 ||
+                        !(points[positions[at]].state.aliases(loop.index)&(1u<<number(args[0])))) return {};
+                } else { retry=true; return {}; }
+            }
         }
         return SwitchBound{};
     }

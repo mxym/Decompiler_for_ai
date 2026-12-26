@@ -1147,10 +1147,24 @@ def relative_inputs(exe, root):
     check("83 7c 24 28 02 88 4c 24 29 77 74 8b 44 24 28", valid=False)
 
 
+def check_reentry(exe, root, data, site, labels, valid):
+    path = root / "entry-copy.exe"
+    path.write_bytes(data)
+    commands = f"explain entry 100\nexplain {site:x}[*] 20\nxref 1050\nxref 1058\n"
+    out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(),
+                                  env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+    view, table, refs, extra = map(json.loads, out.splitlines())
+    assert ("unresolved indirect jump" in view["scope"]) != valid, (site, view)
+    assert table["scope"].startswith("switch;") == valid, (site, table)
+    if valid:
+        assert [v["rva"] for v in table["lines"]]==labels, table
+        assert any(v["rva"]==site and v["text"]=="indirect-jump" for v in refs["lines"]), refs
+    assert not extra["lines"], extra
+
+
 def alternate_copies(exe, root):
     # Both guards can lead to the same copy. Its source, destination,
     # width and subsequent table base must be checked at the shared read.
-    path = root / "entry-copy.exe"
     for cmp, copy in (("f9", "89 c8"), ("f8", "48 98"), ("f8", "48 63 c0"),
                       ("f9", "48 63 c1"), ("f8", "89 c0")):
         for change in ("same", "smaller", "constant", "larger", "wrong", "skip", "base", "negative"):
@@ -1173,21 +1187,61 @@ def alternate_copies(exe, root):
                 emit(data, addr, f"b8 {addr:02x} 00 00 00 c3")
             labels = [0x1040, 0x1048, 0x1050]
             struct.pack_into("<iiii", data, 0x400, *(v-0x2000 for v in labels+[0x1058]))
-            path.write_bytes(data)
-            commands = f"explain entry 100\nexplain {site:x}[*] 20\nxref 1050\nxref 1058\n"
-            out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(),
-                                          env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
-            view, table, refs, extra = map(json.loads, out.splitlines())
             valid = change in ("same", "smaller", "constant")
-            assert ("unresolved indirect jump" in view["scope"]) != valid, (copy, change, view)
-            assert table["scope"].startswith("switch;") == valid, (copy, change, table)
-            if valid:
-                assert [v["rva"] for v in table["lines"]]==labels, (copy, change, table)
-                assert any(v["rva"]==site and v["text"]=="indirect-jump" for v in refs["lines"]), refs
-            assert not extra["lines"], (copy, change, extra)
+            check_reentry(exe, root, data, site, labels, valid)
+
+
+def rva_origins(exe, root):
+    template = fixture()
+    for addr in (0x48, 0x50, 0x58, 0x60):
+        emit(template, addr, f"b8 {addr:02x} 00 00 00 c3")
+    struct.pack_into("<IIII", template, 0x440, 0x1030, 0x1048, 0x1050, 0x1058)
+    # ECX replaces its own table base. RAX is independently reloaded
+    # for ADD and can also restore RCX for a second iteration.
+    for reset, dest, valid in (
+        ("48 8d 0d c6 ef ff ff", 7, True),
+        ("48 89 c1 90 90 90 90", 7, True),
+        ("48 8d 0d ca ef ff ff", 7, False),
+        ("48 89 d1 90 90 90 90", 7, False),
+        ("90 90 90 90 90 90 90", 7, False),
+        ("48 8d 0d c6 ef ff ff", 0xd, False),
+        ("48 8d 0d c6 ef ff ff", 0x10, False),
+    ):
+        data = template.copy()
+        emit(data, 0, "48 8d 0d f9 ef ff ff 41 83 f9 02 77 53 49 63 c1")
+        emit(data, 0x10, "8b 8c 81 40 20 00 00 48 8d 05 e2 ef ff ff 48 01 c1 ff e1")
+        emit(data, 0x30, "41 ff c1 "+reset+f" eb {(dest-0x3c)&255:02x}")
+        check_reentry(exe, root, data, 0x1021, [0x1030, 0x1048, 0x1050], valid)
+
+    # A second comparison of R15D branches to CDQE. A bounded EAX
+    # alone, including a different literal, does not prove the alias.
+    for change in ("same", "other", "unknown", "late", "wider", "literal", "different", "skip", "stale"):
+        data = template.copy()
+        emit(data, 0, "44 89 f8 41 83 ff 02 77 57 4c 8d 05 f0 ef ff ff")
+        emit(data, 0x10, "48 98 41 0f b6 84 00 50 20 00 00 41 8b 8c 80 40 20 00 00 4c 01 c1 ff e1")
+        emit(data, 0x30, "41 ff c7 4c 8d 05 c6 ef ff ff 44 89 f8 41 83 ff 02 76 cd c3")
+        data[0x450:0x453] = bytes((0, 2, 1))
+        if change=="other":
+            data[0x236] += 4
+        elif change=="unknown":
+            emit(data, 0x33, "49 89 c8 90 90 90 90")
+        elif change=="late":
+            data[0x242] += 2
+        elif change=="wider":
+            data[0x240] = 3
+        elif change=="literal":
+            emit(data, 0x3a, "31 c0 90")
+        elif change=="different":
+            emit(data, 0x3a, "44 89 f0")
+        elif change=="skip":
+            data[0x242] += 11
+        elif change=="stale":
+            emit(data, 0x3a, "90 90 90")
+        check_reentry(exe, root, data, 0x1026, [0x1030, 0x1050, 0x1048], change=="same")
 
 
 def run(exe, root):
+    rva_origins(exe, root)
     alternate_copies(exe, root)
     byte_roots(exe, root)
     relative_inputs(exe, root)
