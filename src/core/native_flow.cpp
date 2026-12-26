@@ -677,6 +677,9 @@ struct Graph {
     // They participate only in the separate graph for secondary entries.
     std::vector<std::uint32_t> entries;
     std::optional<bool> padded_exit;
+    // Allocated only for a failed stack lookup in an extended listing.
+    // Each entry describes one complete block, never a predecessor path.
+    mutable std::vector<BaseRelation> frame_relations;
     bool external(unsigned block) const {
         return !entries.empty() &&
             std::binary_search(entries.begin(),entries.end(),code.ops[blocks[block].first].ip);
@@ -691,6 +694,7 @@ struct Graph {
     bool uploaded = false, may_repeat = false;
     std::size_t storage_bytes() const {
         auto size=sizeof(Graph)+blocks.capacity()*sizeof(Block)+entries.capacity()*sizeof(entries.front())+
+            frame_relations.capacity()*sizeof(BaseRelation)+
             (owner.capacity()+offsets.capacity()+parents.capacity()+distances.capacity())*sizeof(unsigned)+
             branches.capacity()*sizeof(branches.front())+switch_edges.capacity()*sizeof(switch_edges.front());
         for (const auto &result:recent)
@@ -2083,6 +2087,92 @@ public:
     }
 };
 
+// For a local spill in a long APX function the frame setup can be far
+// outside the value history. Prove just its base relation on all paths
+// reaching this suffix. A back edge includes the entire starting block.
+static std::optional<StackOrigin> frame_suffix(const Graph &g,const Image &image,std::uint32_t entry,
+        std::span<const std::uint32_t> path,const OriginScan::StackRead &read,unsigned &remaining) {
+    constexpr unsigned capacity=256;
+    if (g.blocks.size()>capacity) return {};
+    const auto ops=std::span(g.code.ops);
+    unsigned first=missing;
+    for (auto n=path.size();n;--n) {
+        const auto pos=std::lower_bound(ops.begin(),ops.end(),path[n-1],
+            [](const Op &op,std::uint32_t at){ return op.ip<at; });
+        if (pos==ops.end() || pos->ip!=path[n-1]) return {};
+        if (pos->flow==Flow::Call) { path=path.subspan(n); break; }
+        first=static_cast<unsigned>(pos-ops.begin());
+    }
+    if (first==missing || path.front()==entry) return {};
+    if (g.frame_relations.empty()) g.frame_relations.resize(g.blocks.size());
+    BaseRelation base;
+    std::array<bool,capacity> seen{};
+    std::array<unsigned,capacity> todo;
+    unsigned count=0,edges=1024;
+    auto check=[&](unsigned id,unsigned end) {
+        const auto begin=g.blocks[id].first;
+        if (end-begin>remaining) return false;
+        remaining-=end-begin;
+        BaseRelation prefix;
+        auto &part=end==g.blocks[id].last+1 ? g.frame_relations[id] : prefix;
+        if (part.step==BaseRelation::Step::Unseen)
+            part.step=part.scan(image,ops.subspan(begin,end-begin),g.origin);
+        if (part.step==BaseRelation::Step::Unknown) return false;
+        base.assumes_call_frame|=part.assumes_call_frame;
+        if (part.step==BaseRelation::Step::Established) {
+            if (base.offset!=INT64_MIN && base.offset!=part.offset) return false;
+            base.offset=part.offset;
+            return true;
+        }
+        if (ops[begin].ip==entry || g.predecessors(id).empty()) return false;
+        for (auto pred:g.predecessors(id)) {
+            if (!edges) return false;
+            --edges;
+            if (!seen[pred]) { seen[pred]=true; todo[count++]=pred; }
+        }
+        return true;
+    };
+    if (!check(g.owner[first],first)) return {};
+    for (unsigned n=0;n<count;++n)
+        if (!check(todo[n],g.blocks[todo[n]].last+1)) return {};
+    if (base.offset==INT64_MIN) return {};
+    auto origin=stack_path_origin(image,path,read,g.origin,ZYDIS_REGISTER_RSP,base.offset);
+    if (origin) origin->assumes_call_frame=base.assumes_call_frame;
+    return origin;
+}
+
+static std::optional<StackOrigin> frame_spill(const Graph &g,const Image &image,std::uint32_t entry,
+        std::uint32_t ip,std::span<const std::uint32_t> path,const OriginScan::StackRead &read) {
+    if (!g.entries.empty() || !g.code.call_entries.empty() || !g.code.partial.empty() ||
+        g.code.switch_limited || image.go_code(entry)) return {};
+    unsigned remaining=4096;
+    if (auto local=frame_suffix(g,image,entry,path,read,remaining)) return local;
+    // At a join, every incoming arm must supply the whole requested
+    // range. Do not report a single arm when its sibling is unknown.
+    const auto first=path.empty() ? ip : path.front();
+    const auto id=g.block_at(first);
+    if (first==entry || id==missing || g.code.ops[g.blocks[id].first].ip!=first) return {};
+    const auto parents=g.predecessors(id);
+    std::array<std::uint32_t,128> prior;
+    if (path.size()>=prior.size() || parents.size()<2 || parents.size()>4) return {};
+    const auto offset=prior.size()-path.size();
+    std::copy(path.begin(),path.end(),prior.begin()+offset);
+    StackOrigin result;
+    for (auto parent:parents) {
+        const auto &b=g.blocks[parent];
+        const auto count=std::min<std::size_t>(offset,b.last-b.first+1);
+        for (unsigned n=0;n<count;++n) prior[offset-n-1]=g.code.ops[b.last-n].ip;
+        auto source=frame_suffix(g,image,entry,std::span(prior).subspan(offset-count),read,remaining);
+        if (!source || source->stores.size()!=1) return {};
+        auto &store=source->stores.front();
+        if (std::ranges::any_of(result.stores,[&](const auto &other){return store.line.rva==other.line.rva;})) return {};
+        result.assumes_call_frame|=source->assumes_call_frame;
+        result.stores.push_back(std::move(store));
+    }
+    std::ranges::sort(result.stores,{},[](const auto &store){return store.line.rva;});
+    return result;
+}
+
 // An explicit RSP operand is read before the selected instruction.
 // Never treat the current CALL, PUSH or store as a reaching definition.
 NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entry,std::uint32_t ip,
@@ -2097,8 +2187,10 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
     result.scope=name;
     auto source=stack_path_origin(image,path,*read,g.origin);
     unsigned remaining=768;
-    if (!source && walk && entry_known && !g.code.overlapping && !g.code.resume)
+    if (!source && walk && entry_known && !g.code.overlapping && !g.code.resume) {
         source=stack_predecessors(g,image,entry,ip,*read,remaining);
+        if (!source && g.code.apx) source=frame_spill(g,image,entry,ip,path,*read);
+    }
     if (!source) {
         result.scope+="; stack value unresolved";
         return result;

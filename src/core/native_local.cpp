@@ -618,8 +618,9 @@ struct StackHistory {
         return w;
     }
     StackHistory(const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,bool allow_abi=false,
-                 bool vector_stores=false,Frame *finish=nullptr) : sysv(image.sysv_abi()) {
+                 bool vector_stores=false,Frame *finish=nullptr,std::int64_t initial_bp=Frame::unknown) : sysv(image.sysv_abi()) {
         State state;
+        state.frame.bp=initial_bp;
         for (std::size_t i=0;i<path.size();++i) {
             before[i]=state.frame;
             writes[i]=advance(decoder,image,path[i],state,allow_abi,vector_stores,&before[i].memory);
@@ -2418,12 +2419,56 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
 }
 } // namespace
 
+// Prove the RBP/RSP relation at a history boundary separately from
+// proving a stack value. A call may preserve the relation and still
+// overwrite memory. No value or register alias is imported from here.
+BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowInstruction> code,OriginCache &cache) {
+    const Decoder decoder(&cache);
+    for (auto it=code.rbegin();it!=code.rend();++it) {
+        Instruction op;
+        if (!decoder.read(image,it->ip,op)) {
+            ApxWrites effects;
+            if (decode_apx(image.at(it->ip,true),0,nullptr,&effects).length!=it->length ||
+                effects.writes(4) || effects.writes(5)) return Step::Unknown;
+            continue;
+        }
+        const auto &ins=op.ins;
+        if (ins.length!=it->length || opaque(ins)) return Step::Unknown;
+        if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+            if (call_to_next(ins)) return Step::Unknown;
+            const auto effect=StackHistory::frame_effect(decoder,image,it->ip,ins,Frame{0,0});
+            if (effect.kind==StackHistory::FrameEffect::Private) continue;
+            if (effect.kind!=StackHistory::FrameEffect::Convention) return Step::Unknown;
+            assumes_call_frame=true;
+            continue;
+        }
+        for (unsigned i=0;i<ins.operand_count;++i) {
+            const auto &dst=op.op[i];
+            if (writes(dst,ZYDIS_REGISTER_RSP)) return Step::Unknown;
+            if (!writes(dst,ZYDIS_REGISTER_RBP)) continue;
+            if (i || dst.reg.value!=ZYDIS_REGISTER_RBP || ins.operand_count_visible!=2 ||
+                dst.actions!=ZYDIS_OPERAND_ACTION_WRITE) return Step::Unknown;
+            const auto &src=op.op[1];
+            std::int64_t delta;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                src.reg.value==ZYDIS_REGISTER_RSP) delta=0;
+            else if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && stack_address_operand(op,src) &&
+                     src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE)
+                delta=src.mem.disp.value;
+            else return Step::Unknown;
+            offset=delta;
+            return Step::Established;
+        }
+    }
+    return Step::Earlier;
+}
+
 std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const std::uint32_t> path,
-        const OriginScan::StackRead &read,OriginCache &cache,ZydisRegister base) {
+        const OriginScan::StackRead &read,OriginCache &cache,ZydisRegister base,std::int64_t initial_bp) {
     if (!read.rsp_offset || !read.bits || read.bits>64 || path.empty() || path.size()>128) return {};
     const Decoder decoder(&cache);
     Frame finish;
-    const StackHistory history(decoder,image,path,false,true,&finish);
+    const StackHistory history(decoder,image,path,false,true,&finish,initial_bp);
     if (finish.value(base)==Frame::unknown) return {};
     const auto start=finish.value(base)+*read.rsp_offset;
     const auto index=history.find(static_cast<unsigned>(path.size()),start,read.bits,false).index;

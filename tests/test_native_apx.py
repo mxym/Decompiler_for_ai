@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 from test_native_transfer_paths import program
+from test_native_query import program as functions
 
 
 def run(exe, root):
@@ -251,6 +252,45 @@ def run(exe, root):
             full, partial = query("55"+raw+"c3", "asm 1001 1", "function-asm entry", end=0x1001+cut)
             assert full["lines"][0]["rva"] == 0x1001
             assert len(partial["lines"]) == 1 and "invalid" in partial["scope"], (raw, cut, partial)
+
+    # Place the frame setup outside the ordinary stack predecessor budget.
+    # Every arm must establish the same relation. Whole-block summaries
+    # cannot be reused for a prefix ending before a later clobber.
+    prefix = "85c9740190" * 36
+    base = "488d6c2428"
+    save = "d510b90000803f d548894df8"
+    diamond = base + prefix + "85c9740e" + save + "eb0c d510ba00000040 "
+    cases = [
+        (base + prefix + save, 1),
+        ("85c97407" + base + "eb05" + base + prefix + save, 1),
+        ("85c97407" + base + "eb05 488d6c2430" + prefix + save, 0),
+        (base + "85c9740150" + prefix + save, 0),
+        (base + "d54889cc" + prefix + save, 0),
+        (base + "d51889e4" + prefix + save, 1),
+        (base + "4889c5" + prefix + save, 0),
+        (base + "62f4ec188fc5" + prefix + save, 0),
+        (base + prefix + save + " d5588922", 0),
+        (diamond + "d5488955f8", 2),
+        (diamond + "d5488955f0", 0),
+        (base + prefix + save + "90 4889c5" + prefix + save, 0),
+    ]
+    data, entries = functions([bytes.fromhex(body + " c3") for body, _ in cases])
+    path.write_bytes(data)
+    commands = [f"origin rva:{ip + len(bytes.fromhex(body)):x},mem64[rsp+32]"
+                for ip, (body, _) in zip(entries, cases)]
+    middle = entries[-1] + len(bytes.fromhex(base + prefix + save))
+    commands.append(f"origin rva:{middle:x},mem64[rsp+32]")
+    counts = [count for _, count in cases] + [1]
+    raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                  input=("\n".join(commands + commands[::-1]) + "\n").encode(), timeout=20)
+    pages = list(map(json.loads, raw.splitlines()))
+    assert len(pages) == len(counts)*2
+    for expected, page in zip(counts + counts[::-1], pages):
+        assert len(page["lines"]) == expected, page
+        if expected:
+            assert "u64(0x3f800000)" in page["lines"][0]["text"]
+        if expected == 2:
+            assert "u64(0x40000000)" in page["lines"][1]["text"]
 
 
 if __name__ == "__main__":

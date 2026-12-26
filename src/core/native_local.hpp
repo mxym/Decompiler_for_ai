@@ -154,10 +154,18 @@ struct StackOrigin {
 };
 std::optional<OriginScan::StackRead> stack_operand(std::string_view name);
 bool valid_origin_operand(std::string_view name);
+struct BaseRelation {
+    enum class Step { Unseen, Earlier, Established, Unknown };
+    std::int64_t offset=INT64_MIN;
+    bool assumes_call_frame=false;
+    Step step=Step::Unseen;
+    Step scan(const Image &image,std::span<const FlowInstruction> code,OriginCache &cache);
+};
 // Explicit origin requests use RSP. A branch can supply an RBP-relative
 // displacement only when the path establishes its frame coordinates.
 std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const std::uint32_t> path,
-    const OriginScan::StackRead &read,OriginCache &cache,ZydisRegister base=ZYDIS_REGISTER_RSP);
+    const OriginScan::StackRead &read,OriginCache &cache,ZydisRegister base=ZYDIS_REGISTER_RSP,
+    std::int64_t initial_bp=INT64_MIN);
 // Block 0 contains the read. The other blocks form its predecessor closure.
 std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,std::span<const StackBlock> blocks,
                                         unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache);
