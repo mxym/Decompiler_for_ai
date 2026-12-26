@@ -1,6 +1,7 @@
 #include "native_function.hpp"
 #include "native_choices.hpp"
 #include "native_dominance.hpp"
+#include "native_state_dispatch.hpp"
 #include "native_use.hpp"
 #include <algorithm>
 #include <array>
@@ -19,13 +20,8 @@ constexpr unsigned layout_levels=8;
 // Reconstruct edges between whole display operations. A folded comparison,
 // call or return is indivisible. This preserves the input and flag semantics
 // already established by the decoder, even when a branch changes polarity.
-enum class StepKind { Skip, Action, Stop, Jump, Test, Choice };
-struct Step {
-    StepKind kind=StepKind::Action;
-    // Index into predicates for Test, or choices for Choice.
-    unsigned yes=none,no=none,block=none,incoming=0,compound=none;
-    bool leader=false,shared=false,case_entry=false,redirected=false,aligned=false;
-};
+using schedule_detail::Step;
+using schedule_detail::StepKind;
 struct Block {
     unsigned first=0,end=0,tail=0,yes=none,no=none,ip=0;
     unsigned loop=none,forward=0,weight=0;
@@ -2425,6 +2421,7 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
     graph.expressions=&expressions;
     const auto root=graph.link();
     if (root==none) return fallback();
+    auto restored=schedule_detail::state_dispatch(image,code,body,original,graph.steps,root);
     std::optional<Graph> ungrouped;
     graph.group_dispatches(root,ungrouped);
 
@@ -2473,6 +2470,19 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
         best->commit(keep);
         return best->cost;
     };
+    if (!restored.empty()) {
+        Graph direct{image,code,body,original,std::move(restored)};
+        direct.expressions=&expressions;
+        if (const auto result_cost=arrange(direct)) {
+            const auto raw=[](const BodyRow &r){return r.kind==Kind::Assembly || r.short_assembly();};
+            body.compact_assembly=std::ranges::any_of(body.compact_rows,[&](auto id) {
+                const auto &r=body.compact_at(id);
+                return raw(r) || (r.has_action() && raw(body.compact_at(r.inline_action-1)));
+            });
+            if (result) *result=*result_cost;
+            return;
+        }
+    }
     if (!ungrouped) {
         const auto final=arrange(graph);
         if (!final) return fallback();

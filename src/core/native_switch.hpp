@@ -61,6 +61,8 @@ struct SwitchTable {
     // Exact instructions whose memory operands were proven to read
     // immutable table data. Other loads in the block remain observable.
     std::uint32_t table_load=0,remap_load=0;
+    // Full-register input at the first indexed read, before any remap.
+    unsigned subscript=16;
 };
 // True only if an unproved selector domain is the sole reason for a
 // partial listing. An alternate entry or a missing edge forbids replay.

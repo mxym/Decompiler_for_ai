@@ -1816,6 +1816,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     out.prefix=prefix;
     out.table_load=v.ip;
     out.remap_load=remap ? bound_ip : 0;
+    out.subscript=ZydisRegisterGetId(selector_reg);
     out.partial_paths=out.prefix || needs_base_proof || needs_bound_proof || shared_origin.has_value() || retry_default;
     // For a nonlocal selector, check both the base and the whole
     // index again after adding back edges from the newly found arms.
