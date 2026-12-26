@@ -3207,8 +3207,12 @@ def check_submitted_inputs(exe, root):
                             ("4889c8 85ff 740e 4889442420 31c0", "64[rsp+32]=entry.rcx@+0x101b")):
         row, body = select(setup+" 8b09", read)
         assert row.endswith("[prior mem"+expected+"]") and expected not in body, (row, body)
+    # The converged copy pass also reaches beyond the short entry walk.
+    distant = "4889c8" + " 90"*23
+    row, body = select(distant+save, read)
+    assert row.endswith("[prior mem64[rsp+32]=entry.rcx@+0x102e]") and "entry.rcx@" not in body, (row, body)
     for setup in ("89d0", "4889d0 48f7e1", "4889c8 b403", "4889c8 ffd3", "4889c8 85ff 7402 89d0",
-                  "4889c8"+" 90"*23):
+                  distant+" b403"):
         assert "mem64[rsp+32]=rax@+" in select(setup+save, read)[0], setup
 
     # A closed layout can name an earlier register even after its
@@ -3232,10 +3236,11 @@ def check_submitted_inputs(exe, root):
     # its source once at the selected call and keep the original store PC.
     live = " 8b09 4989d9 4989f0 4c89e2 4c89e9"
     for setup, value in (("8b442430 89442420", "[rsp+48]@+0x1018"),
-                         ("8b4708 89442420 4889df", "[rdi+8]@+0x1017"),
-                         ("89d0 89442420", "entry.edx@+0x1016")):
+                         ("8b4708 89442420 4889df", "[rdi+8]@+0x1017")):
         row, full = select(setup+live, leaf)
         assert row.endswith("mem32[rsp+32]="+value+")") and ",eax)" in full, (row, full)
+    row, full = select("89d0 89442420"+live, leaf)
+    assert row.endswith(",entry.edx)") and ",eax)" in full, (row, full)
     for setup in ("8b442430 884c2431 89442420", "8b442430 85ff 7406 89442420 eb04 89442420",
                   "85ff 7405 8b4708 eb03 8b470c 89442420"):
         row, _ = select(setup+live, leaf)

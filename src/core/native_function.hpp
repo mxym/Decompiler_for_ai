@@ -501,6 +501,13 @@ struct FunctionBody {
     };
     std::vector<CallOrigins> call_origins;
     std::uint32_t origins_through=0;
+    // Capture the value at the store. The register may have been reused
+    // by the time a focused query reaches the CALL.
+    struct StoreOrigin {
+        std::uint32_t ip;
+        std::uint8_t copy=0;
+    };
+    std::optional<std::vector<StoreOrigin>> store_origins;
     struct CallFrames {
         std::uint32_t ip;
         std::uint32_t base=0;  // RBP relative to the call's RSP, with the same saved bit

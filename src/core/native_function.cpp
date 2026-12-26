@@ -5908,6 +5908,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     std::string prior_call_copies;
     std::string prior_literals;
     FocusedCall focus;
+    if (selected && !neighbours && !code.windowed) focus.caller=&body;
     if (format.call_site!=UINT32_MAX && !first && limit && (end<size || format.require_call)) {
         const auto at=direct_call_row(image,code,body,format);
         if (!at && format.require_call) return no_call_page();

@@ -695,7 +695,7 @@ bool propagate_copies(const Image &image,Code &code,U32 last,unsigned budget,
                 state.cross_call(call.preserved);
             } else {
                 if (op.no_return || terminal_instruction(ins,image.pe.subsystem)) break;
-                observe(op,state);
+                observe(ip,op,state);
                 state.step(image,ip,op);
                 if (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) {
                     if (!op.direct) {
@@ -785,7 +785,7 @@ void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 e
     };
     if (!propagate_copies(image,code,last,budget,
             [&](U32,const FunctionOp &op) -> CopyPoint & { return points[op.flow_index]; },
-            [&](FunctionOp &op,const Copies &state) { if (objects) track_object(op,state); },keep)) {
+            [&](U32,FunctionOp &op,const Copies &state) { if (objects) track_object(op,state); },keep)) {
         if (objects) finalize_objects(code,false);
         return;
     }
@@ -2726,7 +2726,7 @@ public:
             return *op.direct;
         };
         return propagate_copies<CallArea>(image,code,*code.bound,static_cast<unsigned>(code.ops.size())*4+128,
-            locate,[](const FunctionOp &,const CallArea &){},probe,{body,static_cast<int>(frame.outgoing())});
+            locate,[](U32,const FunctionOp &,const CallArea &){},probe,{body,static_cast<int>(frame.outgoing())});
     }
     bool space_at(Iter call,const Image::StackAllocation &frame,unsigned words) const {
         const auto need=32+8*words;
@@ -4683,12 +4683,20 @@ static unsigned focused_preserved(const Image &image,U32 ip,const FunctionOp &op
 }
 
 template<class State>
-static std::vector<TransferPoint<State>> focused_points(const Image &image,const FunctionCode &code) {
+static std::vector<TransferPoint<State>> focused_points(const Image &image,const FunctionCode &code,
+        std::vector<FunctionBody::StoreOrigin> *stores=nullptr) {
     std::vector<U32> joins;
     bool possible=!std::is_same_v<State,FrameCopies>;
     for (const auto &[ip,op]:code.ops) {
         if (op.non_branch_entry || op.remote_label) return {};
         if (op.incoming || op.ins.meta.category==ZYDIS_CATEGORY_CALL) joins.push_back(ip);
+        if constexpr (std::is_same_v<State,Copies>) {
+            if (stores && op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ins.operand_count_visible==2 &&
+                op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[0].mem.base==ZYDIS_REGISTER_RSP &&
+                op.ops[0].mem.disp.value>=32 && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                bit(op.ops[1].reg.value) && !fixed_width::byte_shift(op.ops[1].reg.value))
+                stores->push_back({ip});
+        }
         if (!possible && op.ins.operand_count_visible==2) {
             const auto &src=op.ops[1];
             possible=(op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
@@ -4708,9 +4716,19 @@ static std::vector<TransferPoint<State>> focused_points(const Image &image,const
     const auto keep=[&](U32 ip,const FunctionOp &op,unsigned live) {
         return focused_preserved(image,ip,op,live,probes);
     };
+    const auto observe=[&](U32 ip,const FunctionOp &op,const State &state) {
+        if constexpr (std::is_same_v<State,Copies>) {
+            if (!stores || stores->empty() || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+                op.ops[0].type!=ZYDIS_OPERAND_TYPE_MEMORY) return;
+            // Each visit follows a change in the merged state of the
+            // predecessor block. The final visit supersedes earlier ones.
+            const auto pos=std::ranges::lower_bound(*stores,ip,{},&FunctionBody::StoreOrigin::ip);
+            if (pos!=stores->end() && pos->ip==ip)
+                pos->copy=state.regs[gpr_number(op.ops[1].reg.value)];
+        }
+    };
     if (!propagate_copies<State>(image,code,code.ops.rbegin()->first,
-            768+2*static_cast<unsigned>(code.ops.size()),at,
-            [](const FunctionOp &,const State &){},keep)) return {};
+            768+2*static_cast<unsigned>(code.ops.size()),at,observe,keep)) return {};
     return points;
 }
 
@@ -4970,6 +4988,15 @@ static const FunctionBody::CallFrames *focused_frames(const Image &image,const F
     return at!=body.call_frames.end() && at->ip==site ? &*at : nullptr;
 }
 
+// A failed worklist (including a late budget failure) must publish
+// neither an early path's result nor the state before a loop back edge.
+static auto focused_copies(const Image &image,const FunctionCode &code,FunctionBody &body,bool stores) {
+    auto *capture=stores && !body.store_origins ? &body.store_origins.emplace() : nullptr;
+    auto points=focused_points<Copies>(image,code,capture);
+    if (capture && points.empty()) capture->clear();
+    return points;
+}
+
 const FunctionBody::CallOrigins *focused_origins(const Image &image,const FunctionCode &code,
                                                  FunctionBody &body,U32 site) {
     if (image.project || code.inferred || code.fragment || !code.bound || code.overlap ||
@@ -4983,7 +5010,9 @@ const FunctionBody::CallOrigins *focused_origins(const Image &image,const Functi
     if (site>body.origins_through) {
         // Calls with no adjacent register setup may never have needed
         // the snapshot pass. Keep this work out of whole-body queries.
-        const auto points=focused_points<Copies>(image,code);
+        const auto call=code.known_calls.find(site);
+        const auto points=focused_copies(image,code,body,!image.sysv_abi() &&
+            call!=code.known_calls.end() && call->second.stack[0]);
         remember_origins(image,body,points,code.ops.rbegin()->first);
     }
     const auto at=std::ranges::lower_bound(body.call_origins,site,{},&FunctionBody::CallOrigins::ip);
@@ -5354,10 +5383,28 @@ static std::string stored_entry_source(const Image &image,const FunctionCode &co
     return std::string("entry.")+ZydisRegisterGetString(physical_register(win[slot-1],bits));
 }
 
+static std::string joined_store_entry(const Image &image,const FunctionCode &code,
+                                      decltype(FunctionCode::ops)::const_iterator store,FocusedCall *focus) {
+    if (!focus || !focus->caller || code.automatic_types || image.project) return {};
+    auto &body=*focus->caller;
+    if (body.split_entry || code.ops.size()>4096 || !code.local_branches_known() ||
+        !stored_entry_known(image,code,code.ops.begin()->first)) return {};
+    if (!body.store_origins) focused_copies(image,code,body,true);
+    const auto &stores=*body.store_origins;
+    const auto at=std::ranges::lower_bound(stores,store->first,{},&FunctionBody::StoreOrigin::ip);
+    if (at==stores.end() || at->ip!=store->first || !at->copy) return {};
+    const auto bits=store->second.ops[1].size;
+    const auto slot=at->copy&Copies::slot;
+    if (!slot || (bits>32 && (at->copy&Copies::narrow))) return {};
+    if (at->copy&Copies::saved) focus->saved=true;
+    return std::string("entry.")+ZydisRegisterGetString(physical_register(win[slot-1],bits));
+}
+
 // Name the source at the store, even if the caller subsequently reuses
 // it. A vector copy describes low bits without implying a float type.
 static std::string stack_store_source(const Image &image,const FunctionCode &code,
-                                     decltype(FunctionCode::ops)::const_iterator store,bool live=false) {
+                                     decltype(FunctionCode::ops)::const_iterator store,bool live=false,
+                                     FocusedCall *focus=nullptr) {
     const auto &op=store->second;
     const auto *v=op.ops;
     if (op.names) return {};
@@ -5370,6 +5417,7 @@ static std::string stack_store_source(const Image &image,const FunctionCode &cod
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && gpr_number(reg)>=0 && v[0].size==v[1].size) {
         if (auto source=stored_operand(image,code,store,live);!source.empty()) return source;
         if (auto source=stored_entry_source(image,code,store,reg);!source.empty()) return source;
+        if (auto source=joined_store_entry(image,code,store,focus);!source.empty()) return source;
         if (live) return {};
         return ZydisRegisterGetString(reg);
     }
@@ -5678,7 +5726,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
             if (!stack_reads) stack_reads=read_stack_prefix(image,*at->second.direct);
             if (!(*stack_reads)[i] || (*stack_reads)[i]>bits) continue;
         }
-        auto source=value ? call_number(*value) : stack_store_source(image,code,store);
+        auto source=value ? call_number(*value) : stack_store_source(image,code,store,false,&focus);
         if (source.empty()) continue;
         if (saved_stores&(1u<<i)) focus.saved=true;
         add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",std::move(source));
@@ -5874,8 +5922,17 @@ static std::string scalar_argument(std::uint64_t value,unsigned bits) {
     return text.empty() ? std::string{} : "f"+std::to_string(bits)+"("+text+")";
 }
 
+// A complete positional argument already fixes the slot. The width
+// and lifetime of an entry register are explicit in its name. Keep
+// the location and PC for wider stores, physical lists and earlier reads.
+static bool positional_entry(const FunctionCode::KnownCall &site,unsigned slot,unsigned bits,
+                             std::string_view source) {
+    return !site.incomplete && slot<site.stack.size() && bits==site.stack[slot] &&
+           !(site.stack_floating&(1u<<slot)) && source.starts_with("entry.") && !source.starts_with("entry.slot");
+}
+
 static std::string stack_argument(const Image &image,const FunctionCode::KnownCall &site,unsigned slot,
-                                  const FunctionCode *focus=nullptr) {
+                                  const FunctionCode *focus=nullptr,FocusedCall *detail=nullptr) {
     using Value=FunctionCode::KnownCall::PreparedValue;
     auto bits=site.stack[slot];
     const auto location=[&] {
@@ -5887,7 +5944,8 @@ static std::string stack_argument(const Image &image,const FunctionCode::KnownCa
         if (focus && writer) {
             const auto at=focus->ops.find(writer);
             if (at!=focus->ops.end()) {
-                const auto source=stack_store_source(image,*focus,at,kind==Value::Register);
+                const auto source=stack_store_source(image,*focus,at,kind==Value::Register,detail);
+                if (detail && positional_entry(site,slot,at->second.ops[0].size,source)) return source;
                 if (!source.empty()) return location()+"="+source+"@+0x"+hex_rva(writer);
             }
         }
@@ -6200,7 +6258,14 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                              dst.mem.disp.value>=32 && !(dst.mem.disp.value%8) && bit(op.ops[1].reg.value)) {
                         // A grouped row can start before this store. Keep
                         // its own PC so the register can be queried there.
-                        source=stack_store_source(image,code,begin,at==row.rva);
+                        source=stack_store_source(image,code,begin,at==row.rva,focus);
+                        const auto slot=(dst.mem.disp.value-32)/8;
+                        if (selected && slot<static_cast<int>(values.size()-4) &&
+                            (physical ? position==5+slot : !slot) &&
+                            positional_entry(*observed,static_cast<unsigned>(slot),dst.size,source)) {
+                            values[4+slot]=std::move(source);
+                            continue;
+                        }
                         if (!source.empty()) source+="@+0x"+hex_rva(at);
                     }
                     if (!source.empty()) {
@@ -6440,7 +6505,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (!joined.empty()) joined+=",";
             if (i<values.size()-4 && !values[4+i].empty()) joined+=values[4+i];
             else if (const auto scalar=selected ? focus->scalar(4+i) : std::string_view{}; !scalar.empty()) joined+=scalar;
-            else joined+=stack_argument(image,*observed,i,focus ? &code : nullptr);
+            else joined+=stack_argument(image,*observed,i,focus ? &code : nullptr,selected ? focus : nullptr);
         }
     }
     std::string text;

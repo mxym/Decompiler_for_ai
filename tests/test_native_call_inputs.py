@@ -6800,6 +6800,59 @@ def add_crt_import(data, module, symbol, *, writable=False, delayed=False):
     struct.pack_into("<64s", data, file + 0x1a2, symbol.encode())
 
 
+def check_focused_stack_entries(exe, path):
+    # R13 is a temporary. Inspect the value before the outgoing store,
+    # including all predecessors, independently of R13 at the call.
+    bank = "4889d9 ba04000000 41b803000000 41b902000000"
+    same = "4d89c5 85c0 7403 4d89c5"
+    different = "4d89c5 85c0 7403 4d89cd"
+    narrow = "4d89c5 85c0 7403 4589c5"
+
+    def inspect(prefix, after="", *, wide=False, store64=False, last=False, delayed=None,
+                mode="--session-compact"):
+        child = bytes.fromhex(("488b442428" if wide else "8b442428") +
+                              " 0301 03c2 4401c0 4401c8 85c0 7406 ff2500010000 c3")
+        head = bytes.fromhex("4883ec38 " + prefix)
+        if delayed is not None:
+            head += b"\xff\x15" + struct.pack("<i", 0x2160 - 0x1020 - len(head) - 6)
+        store = "4c896c2420" if store64 else "44896c2420"
+        head += bytes.fromhex(" ".join([bank, store] if last else [store, after, bank]))
+        pc = 0x1020 + len(head)
+        data, entries = program([child, head + direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")])
+        assert entries == [0x1000, 0x1020]
+        struct.pack_into("<I", data, 0x98+16, entries[1])
+        if delayed is not None:
+            add_crt_import(data, "ucrtbase.dll", "malloc", delayed=delayed)
+        append_unwind(data, ["01000000", "01040100 04620000"])
+        path.write_bytes(data)
+        q = f"explain call:rva:{pc:x} 1"
+        first, body, repeat = run(exe, path, [q, "explain entry", q], mode=mode)
+        old, after_body = run(exe, path, ["explain entry", q], mode=mode)
+        assert first["lines"] == repeat["lines"] == after_body["lines"], (first, repeat, after_body)
+        assert body["lines"] == old["lines"], (body, old)
+        return text(first), first.get("scope", "")
+
+    for mode in ("--session-compact", "--session"):
+        assert inspect(same, mode=mode)[0].endswith(",entry.r8d)")
+        assert inspect(same, "4d89cd", mode=mode)[0].endswith(",entry.r8d)")
+        assert inspect(same, last=True, mode=mode)[0].endswith(",entry.r8d)")
+        assert "entry." not in inspect(different, "4d89c5", mode=mode)[0]
+    assert inspect(narrow)[0].endswith(",entry.r8d)")
+    assert "entry." not in inspect(narrow, wide=True, store64=True)[0]
+    assert inspect(same, wide=True, store64=True)[0].endswith(",entry.r8)")
+    assert "mem64[rsp+32]=entry.r8@" in inspect(same, store64=True)[0]
+    assert "entry." not in inspect(same + " 41b501")[0]
+    assert "entry." not in inspect(same, "c744242003000000")[0]
+    assert inspect("4d89c5 " + "90 " * 40)[0].endswith(",entry.r8d)")
+    # The back edge reaches the very same store with a new value.
+    assert inspect("4d89c5", "4d89c5 85c0 75f4")[0].endswith(",entry.r8d)")
+    assert "entry." not in inspect("4d89c5", "4d89cd 85c0 75f4")[0]
+    line, scope = inspect("4d89c5", delayed=False)
+    assert line.endswith(",entry.r8d)") and "callee-save" in scope, (line, scope)
+    line, scope = inspect("4d89c5", delayed=True)
+    assert "entry." not in line and "callee-save" not in scope, (line, scope)
+
+
 def check_focused_origins(exe, path):
     # A one-line selection has no surrounding assignments. Publish only
     # the bits common to all incoming paths at the actual CALL.
@@ -7788,6 +7841,7 @@ if __name__ == "__main__":
         check_peer_setups(exe, root / "peers.dll")
         check_local_layout(exe, root / "local-layout.dll")
         check_outgoing_space(exe, root / "outgoing-space.dll")
+        check_focused_stack_entries(exe, root / "stack-entries.dll")
         check_forwarded_stack_peers(exe, root / "forwarded-stack-peers.dll")
         check_msvc_stack_peer(exe, root / "msvc-stack-peer.dll")
         check_peer_entries(exe, root / "peer-entries.dll")

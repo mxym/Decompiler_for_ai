@@ -28,6 +28,7 @@ std::string focused_call_copies(const Image &,const FunctionCode &,std::uint32_t
                                std::span<const BodyRow *const>);
 std::string focused_vector_write(const Image &image,std::uint32_t ip,const FunctionOp &op);
 struct FocusedCall {
+    FunctionBody *caller=nullptr;
     const FunctionBody::CallOrigins *origins=nullptr;
     bool saved=false,grouped_store=false;
     std::array<std::uint32_t,4> frame{},assigned{};
