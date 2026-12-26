@@ -2391,7 +2391,10 @@ std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint
         if (!result) return extra;
         if (extra && extra->base==result->base && (!extra->partial || result->partial)) {
             if (extra->maximum<result->maximum) return extra;
-            if (extra->maximum==result->maximum && (result->partial || extra->guarded_nonzero)) return extra;
+            if (extra->maximum==result->maximum) {
+                if (result->partial || extra->guarded_nonzero) return extra;
+                result->dense=extra->dense;
+            }
         }
     }
     return result;

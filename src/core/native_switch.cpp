@@ -1477,7 +1477,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (state_loop && masked && computed && computed->maximum==UINT8_MAX) computed.reset();
     if (state_loop && !masked && (!computed || computed->maximum>255)) return {};
     bool same_selector=false,separate=false,narrow_copy=false,checked_rva=false;
-    std::optional<std::uint32_t> zero_alias;
+    std::optional<std::uint32_t> first_target;
     int stack_reader=-1;
     std::uint32_t selector_copy=0;
     if (computed) {
@@ -1615,25 +1615,31 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         } else if (!biased) {
             selector=checked_memory_index(w,compare,index,count,first);
             if (selector.empty()) {
-                // GCC can compare a narrow spill after a taken branch
-                // already constrained the full register. Never infer
-                // equality from the slot or the local compare alone.
+                // GCC can compare a spill while addressing with a
+                // register bounded in an earlier block. Recheck that
+                // register independently, even if the slot changed.
                 const bool prior=!paired && relative32 && same_base && !remap && upper_guard(branch.m) &&
-                    index.definition<0 && cmp.a.size<32 && frame_slot(cmp.a,cmp.address_width);
+                    index.definition<0 && cmp.a.size<=32 && frame_slot(cmp.a,cmp.address_width);
                 if ((!paired && !prior) || count>256) return {};
                 computed=bounds({});
-                if (!computed || computed->maximum+1!=count ||
-                    (prior ? !computed->guarded_nonzero : computed->partial || !computed->dense)) return {};
+                if (!computed || computed->maximum+1!=count) return {};
+                if (paired) {
+                    if (computed->partial || !computed->dense) return {};
+                } else if (cmp.a.size==32) {
+                    // An unresolved sibling must leave the independent
+                    // per-index walk available to the reverse index.
+                    if (!computed->dense || (computed->partial && view==SwitchView::Destinations)) return {};
+                } else if (!computed->guarded_nonzero) return {};
                 separate=true;
             }
         }
         const auto dest=std::int64_t(branch.ip)+branch.length+branch.a.imm.value.s;
         if (dest<0 || dest>=image.pe.image_size || image.at(static_cast<std::uint32_t>(dest),true).empty()) return {};
         if (separate) {
-            if (cmp.a.size<32 && computed->guarded_nonzero) {
-                if (!upper_guard(branch.m) || computed->taken_entry>cmp.ip || !relative32 ||
-                    !same_base || remap) return {};
-                zero_alias=static_cast<std::uint32_t>(dest);
+            if ((!paired && !reg(cmp.a)) || (cmp.a.size<32 && computed->guarded_nonzero)) {
+                if (!upper_guard(branch.m) || !relative32 || !same_base || remap ||
+                    (computed->guarded_nonzero && computed->taken_entry>cmp.ip)) return {};
+                first_target=static_cast<std::uint32_t>(dest);
             }
             // The checked register and the selector may only be related
             // through a predecessor. A global bound proves the indices,
@@ -1798,11 +1804,10 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                (remap && begin<*remap+stride*count && *remap<limit);
     };
     const auto bytes=image.at(static_cast<std::uint32_t>(table));
-    // A nonzero interval by itself supplies no target at index zero.
-    // Permit physical slot zero only if it duplicates the first live
-    // slot and both already name the direct guard destination.
-    if (zero_alias && (count<3 || table_delta(bytes.data(),4,true)!=std::int64_t(*zero_alias)-origin ||
-                       std::memcmp(bytes.data(),bytes.data()+4,4))) return {};
+    // Require the direct guard destination in slot zero. If the interval
+    // begins at one, slot zero must also duplicate the first live slot.
+    if (first_target && (count<3 || table_delta(bytes.data(),4,true)!=std::int64_t(*first_target)-origin ||
+                         (computed->guarded_nonzero && std::memcmp(bytes.data(),bytes.data()+4,4)))) return {};
     SwitchTable out{selector_ip,otherwise,first,std::move(selector),{}};
     out.prefix=prefix;
     out.table_load=v.ip;
@@ -1988,15 +1993,17 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         // the table. A back edge may reload the saved selector across a
         // possible alias. Retain only the initial paths in the local view.
         // Full closure and reverse jump edges never use the spill trial.
-        if (!closed && !computed->partial && separate && !paired && !zero_alias && stack_reader<0 && relative32 &&
+        if (!closed && !computed->partial && separate && !paired && !first_target && stack_reader<0 && relative32 &&
             possible_spill_loop(image,start,end,w[jump].ip,out,known)) {
             out.partial_paths=true;
             break;
         }
         if (!closed || closed->base!=computed->base) return {};
-        if (zero_alias) {
-            if (!closed->guarded_nonzero || closed->maximum+1!=count ||
-                closed->taken_entry!=computed->taken_entry) return {};
+        if (first_target) {
+            if (closed->maximum+1!=count) return {};
+            if (computed->guarded_nonzero) {
+                if (!closed->guarded_nonzero || closed->taken_entry!=computed->taken_entry) return {};
+            } else if (!closed->dense || (closed->partial && view==SwitchView::Destinations)) return {};
         } else if (narrow_copy && !closed->dense) return {};
         if (stack_reader>=0 && (closed->partial || !closed->dense)) return {};
         if ((incoming || split_field) && (!closed->dense || (closed->partial && !incoming))) return {};

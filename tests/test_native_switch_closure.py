@@ -163,6 +163,42 @@ def guarded_nonzero_selector(exe, root):
                 assert "default:" not in str(body["lines"]), body
 
 
+def frame_guarded_selector(exe, root):
+    # A prior guard bounds the whole register. The final stack compare
+    # does not prove that bound and cannot supply a default edge.
+    path = root / "frame-guard.exe"
+    for prior, before, first, arm, valid in (
+            ("49 83 fa 03", "90", 0x40, "c3", True),
+            ("49 83 fa 03", "89 54 24 20", 0x40, "c3", True),
+            ("49 83 fa 03", "90", 0x58, "c3", False),
+            ("49 83 fb 03", "90", 0x40, "c3", False),
+            ("49 83 fa 04", "90", 0x40, "c3", False),
+            ("49 83 fa 03", "41 b2 04", 0x40, "c3", False),
+            ("49 83 fa 03", "90", 0x40, "41 ba 04 00 00 00 eb d8", False)):
+        data = fixture()
+        emit(data, 0, "41 89 ca 44 89 54 24 20 " + prior + " 76 12 c3")
+        emit(data, 0x20, "90 90 90 90 83 7c 24 20 03 77 15 4c 8d 05 ce 0f 00 00 "
+                         "4b 63 04 90 4c 01 c0 ff e0")
+        emit(data, 0x20, before)
+        emit(data, 0x40, arm)
+        for at in (0x48, 0x50, 0x58, 0x60):
+            emit(data, at, "c3")
+        struct.pack_into("<4i", data, 0x400, first-0x1000, 0x48-0x1000, 0x50-0x1000, 0x60-0x1000)
+        path.write_bytes(data)
+        raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            input=b"function-asm entry 1\nexplain 1039[*] 4\nxref 1060\nexplain entry 64\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        listing, cases, refs, body = map(json.loads, raw.splitlines())
+        assert (cases.get("scope") == "switch; 4 slots") == valid, cases
+        if valid:
+            assert "partial" not in listing["scope"], listing
+            assert [r["rva"] for r in cases["lines"]] == [0x1040, 0x1048, 0x1050, 0x1060], cases
+            assert [r["rva"] for r in refs["lines"] if r["text"] == "indirect-jump"] == [0x1039], refs
+            assert "default:" not in str(body["lines"]), body
+        elif prior != "49 83 fa 03" or before == "41 b2 04":
+            assert not any(r["rva"] == 0x1039 for r in refs["lines"]), refs
+
+
 def saved_selector(helper="test", spill="", change=""):
     data = fixture()
     struct.pack_into("<II", data, 0x98 + 136, 0x20d0, 36)
@@ -1313,6 +1349,7 @@ def run(exe, root):
     copied_selector(exe, root)
     narrow_copies(exe, root)
     guarded_nonzero_selector(exe, root)
+    frame_guarded_selector(exe, root)
     retry_default(exe, root)
     rva_retry(exe, root)
     nested_retry(exe, root)
