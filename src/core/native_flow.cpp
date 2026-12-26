@@ -428,7 +428,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     if (listing_only) {
         // The packed assembly cache retains transfer notes, not the table.
         for (const auto &[ip,table]:code.switches)
-            if (table.pointer_slots) table.append_pointer_targets(code.transfers[ip]);
+            if (table.pointer_slots) table.append_pointer_targets(code.transfers[ip].text);
         return code;
     }
     if (code.ops.size()>4096) {
@@ -540,7 +540,7 @@ struct CachedAssembly {
             auto ip=head.ip;
             do {
                 const auto &op=listing.ops[first+n];
-                if (op.no_return && op.flow==Flow::Call) transfers[op.ip]+=" ; noreturn";
+                if (op.no_return && op.flow==Flow::Call) transfers[op.ip].text+=" ; noreturn";
                 const auto len=op.length;
                 same &= len==head.length;
                 if (n & 1) packed[n/2] |= static_cast<std::uint8_t>(len << 4);
@@ -616,8 +616,8 @@ public:
         auto saved = std::make_shared<CachedAssembly>(std::move(listing));
         auto bytes = sizeof(Entry) + sizeof(CachedAssembly) + saved->runs.capacity()*sizeof(CachedAssembly::Run) +
                      saved->lengths.capacity() + saved->partial.capacity();
-        for (const auto &[ip, text] : saved->transfers)
-            bytes += sizeof(TransferNotes::value_type) + 4 * sizeof(void *) + text.capacity();
+        for (const auto &[ip, note] : saved->transfers)
+            bytes += sizeof(TransferNotes::value_type) + 4 * sizeof(void *) + note.text.capacity();
         if (bytes > budget) return;
         const auto id = range_key(range);
         std::lock_guard lock(mutex);
@@ -1038,7 +1038,7 @@ struct FunctionView {
         unsigned preview() const { return std::min(sites,3u); }
     };
     std::optional<std::vector<CallGroup>> calls;
-    TransferNotes callbacks;
+    CallbackNotes callbacks;
     CallPredecessors predecessors;
     std::size_t pending_calls=0;
     std::optional<std::vector<NativeLine>> outline,cleanup_calls;
@@ -1056,8 +1056,8 @@ std::size_t listing_bytes(const Code &code) {
     for (const auto &[ip,table]:code.conditional_tables)
         size+=table.selected.capacity()*sizeof(decltype(table.selected)::value_type);
     size+=code.byte_tables.size()*(sizeof(ByteTables::value_type)+4*sizeof(void *));
-    for (const auto &[ip,text]:code.transfers)
-        size+=sizeof(TransferNotes::value_type)+4*sizeof(void *)+text.capacity();
+    for (const auto &[ip,note]:code.transfers)
+        size+=sizeof(TransferNotes::value_type)+4*sizeof(void *)+note.text.capacity();
     for (const auto &[ip,targets]:code.jumps)
         size+=sizeof(JumpEdges::value_type)+4*sizeof(void *)+targets.capacity()*sizeof(std::uint32_t);
     for (const auto &[ip,table]:code.switches)
@@ -3247,7 +3247,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         auto added=callback_page(state->image,range.start,fn.code,sites,fn.predecessors,fn.pending_calls!=0);
         if (!added.empty()) {
             for (const auto &[ip,note]:added)
-                fn.bytes+=sizeof(TransferNotes::value_type)+4*sizeof(void *)+note.capacity();
+                fn.bytes+=sizeof(CallbackNotes::value_type)+4*sizeof(void *)+note.capacity();
             fn.callbacks.merge(added);
             state->trim();
         } else if (fn.predecessors.storage_bytes()>before) state->trim();
@@ -3752,7 +3752,7 @@ NativeAnswer apx_assembly_page(const Image &image,FlowRange range,unsigned limit
         const auto &ops=listing->ops;
         const auto at=std::ranges::lower_bound(ops,format.call_site,{},&Op::ip);
         if (at!=ops.end() && at->ip==format.call_site && !listing->overlapping && !listing->resume &&
-            limit && listed_call(image,*at,format)) {
+            limit && listed_call(image,*at,format,range.end && listing->partial.empty() ? &listing->transfers : nullptr)) {
             if (!skip) first=static_cast<unsigned>(at-ops.begin())/limit*limit;
         } else if (format.require_call) return no_call_page();
     }

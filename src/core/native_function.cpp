@@ -4294,13 +4294,17 @@ bool relative_call(const FunctionOp &op) {
         ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.raw.imm[0].is_relative;
 }
 
-// A point query may also identify an ordinary RIP-relative import.
-// Never infer a target from the displayed text or a register value.
-bool selected_call(const Image &image,std::uint32_t ip,const FunctionOp &op) {
+// A point query may also identify an ordinary import. Only complete
+// listings supply a register proof. Never parse the displayed target.
+bool selected_call(const Image &image,std::uint32_t ip,const FunctionOp &op,const TransferNotes *transfers=nullptr) {
     if (relative_call(op)) return true;
-    return !op.direct && !op.linked() && !image.sysv_abi() &&
-        op.ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-        op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[0].mem.base==ZYDIS_REGISTER_RIP &&
+    if (op.direct || op.linked() || image.sysv_abi() || op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+        op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+    if (transfers && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+        const auto proof=transfers->find(ip);
+        return proof!=transfers->end() && proof->second.register_import;
+    }
+    return op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[0].mem.base==ZYDIS_REGISTER_RIP &&
         !ordinary_import_target_name(image,ip,op.ins,op.ops[0]).empty();
 }
 
@@ -5681,7 +5685,7 @@ auto direct_site(const Image &image,const FunctionCode &code,BodyFormat format) 
     const auto it=code.ops.find(format.call_site);
     if (it==code.ops.end()) return it;
     const auto &op=it->second;
-    if (format.require_call) return selected_call(image,format.call_site,op) ? it : code.ops.end();
+    if (format.require_call) return selected_call(image,format.call_site,op,&code.transfers) ? it : code.ops.end();
     if (!direct_page_call(image,code,op) ||
         (format.direct_ref_target && op.direct!=format.direct_ref_target) ||
         (format.overview && image.is_elf() && !import_thunk_name(image,*op.direct).empty()))
@@ -5771,6 +5775,32 @@ std::string focused_call_text(const Image &image,const FunctionCode &code,Functi
     if (render(nullptr,inputs)!=row.text) return {};
     if (setup!=body.projected_setups.end()) focus.projected_copies=setup->copies;
     return render(&focus,inputs);
+}
+
+// MOV reg,[rip+iat] often separates a literal setter from the CALL.
+// Report only physical writes missing from this one-row selection. An
+// imported name does not establish a prototype or a callee-side read.
+std::string import_register_literals(const Image &image,const FunctionCode &code,
+                                    decltype(FunctionCode::ops)::const_iterator site,std::uint32_t row_start) {
+    const auto proof=code.transfers.find(site->first);
+    if (proof==code.transfers.end() || !proof->second.register_import || code.automatic_types ||
+        !code.partial.empty() || code.inferred || code.known_calls.contains(site->first)) return {};
+    constexpr ZydisRegister regs[]={ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
+    CallWrites writes;
+    const auto literals=nearby_call_literals(image,code,site,regs,15,&writes);
+    std::string out;
+    for (unsigned i=0;i<writes.gpr.size();++i) {
+        const auto ip=writes.gpr[i];
+        if (!ip || ip>=row_start || !(literals.mask&(1u<<i))) continue;
+        const auto &op=code.ops.at(ip);
+        if (op.names || !direct_gpr_literal(op.ins,op.ops)) continue;
+        out+=out.empty() ? " [prior " : ",";
+        out+=ZydisRegisterGetString(op.ops[0].reg.value);
+        const auto value=literals.values[i];
+        out+="="+(value<1000 ? std::to_string(value) : "0x"+hex_rva(value))+"@+0x"+hex_rva(ip);
+    }
+    if (!out.empty()) out+="]";
+    return out;
 }
 
 NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBody &body, std::string scope,
@@ -5897,7 +5927,9 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 // writes only to the selected action, before both rows.
                 const auto &action=row.has_action() ? body.compact_at(row.inline_action-1) : row;
                 const auto site=code.ops.find(format.call_site);
-                if (!row.has_action() || (site!=code.ops.end() && action.op==&site->second))
+                if (site!=code.ops.end() && !site->second.direct && action.op==&site->second)
+                    prior_literals=import_register_literals(image,code,site,std::min(row.rva,action.rva));
+                else if (!row.has_action() || (site!=code.ops.end() && action.op==&site->second))
                     prior_literals=focused_call_literals(image,neighbours ? *neighbours : code,body,
                                                          format.call_site,std::min(row.rva,action.rva),focus);
             }
@@ -6272,12 +6304,12 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
     if (format.call_site!=UINT32_MAX && limit && mode==NativeMode::Explain) {
         const auto site=std::lower_bound(ops.begin(),ops.end(),format.call_site,
             [](const auto &op,auto ip){return op.ip<ip;});
-        // A RIP-relative import has no direct branch target in the listing.
+        // An import has no direct branch target in the listing.
         // Use the same instruction and import checks as the ordinary body,
         // including when an explicit skip continues the requested page.
         if (site!=ops.end() && site->ip==format.call_site &&
             (!format.direct_ref_target || site->target==*format.direct_ref_target) &&
-            listed_call(image,*site,format)) {
+            listed_call(image,*site,format,range.end && partial.empty() ? &transfers : nullptr)) {
             if (!skip) {
                 site_index=static_cast<std::size_t>(site-ops.begin());
                 target_window=site_index/width;
@@ -7075,10 +7107,10 @@ static std::string prepare_call_names(const Project &types,std::uint32_t start,s
     return prefix;
 }
 
-bool listed_call(const Image &image,const FlowInstruction &item,BodyFormat format) {
+bool listed_call(const Image &image,const FlowInstruction &item,BodyFormat format,const TransferNotes *transfers) {
     FunctionOp op;
     if (item.flow!=Flow::Call || !decode_listed(image,item,image.at(item.ip,true),op,intel_decoder())) return false;
-    if (format.require_call) return selected_call(image,item.ip,op);
+    if (format.require_call) return selected_call(image,item.ip,op,transfers);
     return item.length==5 && relative_call(op) && (!format.direct_ref_target || op.direct==format.direct_ref_target);
 }
 
@@ -7147,7 +7179,9 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (code.overlap) return no_call_page();
         const auto site=code.ops.find(format.call_site);
         if (site!=code.ops.end()) {
-            if (!selected_call(image,format.call_site,site->second)) return no_call_page();
+            const bool complete=end && !fragment && !code.resume_rva && code.partial.empty();
+            if (!selected_call(image,format.call_site,site->second,complete ? &code.transfers : nullptr))
+                return no_call_page();
         } else {
             // A call shared by independently entered landing pads has no
             // single ordinary predecessor or meaningful adjacent rows.

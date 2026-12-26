@@ -23,7 +23,14 @@ inline void note_incomplete(std::string &partial,std::string_view reason) {
     if (partial.empty()) partial=reason;
     else if (partial.find(reason)==std::string::npos) partial.append(", ").append(reason);
 }
-using TransferNotes=std::map<std::uint32_t,std::string>;
+struct TransferNote {
+    std::string text;
+    // A complete same-block MOV from an ordinary IAT slot. Keep this
+    // separate from display-only alternatives and ABI qualifications.
+    bool register_import=false;
+};
+using TransferNotes=std::map<std::uint32_t,TransferNote>;
+using CallbackNotes=std::map<std::uint32_t,std::string>;
 using ByteTables=std::map<std::uint32_t,std::uint32_t>; // jump RVA -> 256 immutable pointer slots
 using JumpEdges=std::map<std::uint32_t,std::vector<std::uint32_t>>;
 struct ConditionalTable {
@@ -63,7 +70,7 @@ struct FlowListing : AssemblyListing {
 // This proves only that there is no additional local edge in that gap.
 bool padded_runtime_exit(const Image &image,std::uint32_t entry,std::uint32_t end);
 inline void append_transfer(const TransferNotes &notes,std::uint32_t ip,std::string &text) {
-    if (const auto it=notes.find(ip); it!=notes.end()) text+=it->second;
+    if (const auto it=notes.find(ip); it!=notes.end()) text+=it->second.text;
 }
 using CallerLookup=std::function<NativeAnswer(std::uint32_t)>;
 struct CallbackBinding {
@@ -79,7 +86,7 @@ void nested_callbacks(const Image &image,const FlowListing &code,std::uint32_t h
                       std::vector<CallbackBinding> &bindings);
 std::vector<CallbackBinding> callback_bindings(const Image &image,FlowSession &flow,FlowRange range,
                                                std::uint32_t site,const CallerLookup &lookup);
-TransferNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
+CallbackNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
                              std::span<const std::uint32_t> sites,CallCases *cases=nullptr);
 enum class TransferView { Full, Edges };
 struct RelativeArmTable {
@@ -675,7 +682,7 @@ FlowListing peer_listing(const Image &image,FlowRange range,const ExceptionPaths
 // serve exact machine rows, including the requested CALL and its next page.
 NativeAnswer apx_assembly_page(const Image &image,FlowRange range,unsigned limit,unsigned skip,
                                BodyFormat format,const FlowListing *listing=nullptr);
-bool listed_call(const Image &image,const FlowInstruction &item,BodyFormat format);
+bool listed_call(const Image &image,const FlowInstruction &item,BodyFormat format,const TransferNotes *transfers);
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
                               bool fragment = false, bool *large = nullptr,BodyFormat format={},

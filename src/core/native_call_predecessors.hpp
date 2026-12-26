@@ -19,7 +19,7 @@ struct CallPredecessors {
     }
 };
 
-TransferNotes callback_page(const Image &image,std::uint32_t entry,const FlowListing &code,
+CallbackNotes callback_page(const Image &image,std::uint32_t entry,const FlowListing &code,
                             std::span<const std::uint32_t> sites,CallPredecessors &saved,bool more,
                             CallCases *cases=nullptr);
 } // namespace dfa::native

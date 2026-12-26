@@ -422,12 +422,14 @@ def check_selected_import_pages(exe, tmp):
     path = Path(tmp) / "selected-import.dll"
     indirect = bytes.fromhex("ff15 00000000")
 
-    def install(code, sites, *, wrong_slot=False, delayed=False):
+    def install(code, sites, *, wrong_slot=False, delayed=False, operand=indirect, writable=False):
         data, _ = program([code])
         section = 0x98 + 240 + 40
         _, base, _, file = struct.unpack_from("<4I", data, section + 8)
         data.extend(bytes(file + 512 - len(data)))
         struct.pack_into("<4I", data, section + 8, 512, base, 512, file)
+        if writable:
+            struct.pack_into("<I", data, section + 36, 0xc0000040)
         if delayed:
             struct.pack_into("<II", data, 0x98 + 216, base + 32, 64)
             struct.pack_into("<8I", data, file + 32, 1, base + 176, 0, base + 128, base + 112, 0, 0, 0)
@@ -439,9 +441,10 @@ def check_selected_import_pages(exe, tmp):
         struct.pack_into("<12s", data, file + 146, b"ReportCost")
         struct.pack_into("<12s", data, file + 176, b"prices.dll")
         for pc in sites:
-            assert code[pc-0x1000:pc-0x1000+6] == indirect
+            end = pc + len(operand)
+            assert code[pc-0x1000:end-0x1000] == operand
             slot = base + (136 if wrong_slot else 128)
-            struct.pack_into("<i", data, 512 + pc - 0x1000 + 2, slot - pc - 6)
+            struct.pack_into("<i", data, 512 + end - 0x1000 - 4, slot - end)
         path.write_bytes(data)
 
     # A known IAT slot has no immediate branch target. Both sides of the
@@ -468,6 +471,66 @@ def check_selected_import_pages(exe, tmp):
         install(code, (first, second), **{option: True})
         bad = call_pages(exe, path, tmp, "--session-compact", query+" 1", query+" 1 2")
         assert all(r.get("error") for r in bad), bad
+
+    # A register fed by the ordinary IAT still denotes a register CALL.
+    # Never create an E8 edge or move the body anchor to the load.
+    load = bytes.fromhex("4c8b35 00000000")
+    call = bytes.fromhex("41ffd6")
+    tail = bytes.fromhex("4883c428 c3")
+    frame = bytes.fromhex("4883ec28")
+    line = "call r14 -> prices.dll!ReportCost"
+    code = frame + bytes.fromhex("b9e8030000") + load + call + call + tail
+    install(code, (0x1009,), operand=load)
+    for mode in ("--session", "--session-compact"):
+        before, calls, one, after, again, other, more, full, direct, raw = call_pages(exe, path, tmp, mode,
+            "explain entry", "calls entry", "explain call:@1 1", "next", "explain call:rva:1010 1",
+            "explain call:1013 1", "explain call:1010 1 4", "explain entry", "calls direct:entry", "asm 1010 1")
+        assert calls["lines"][0]["rva"] == 0x1010 and one == again and before == full
+        assert one["lines"] == [{"rva": 0x1010, "text": line+" [prior ecx=0x3e8@+0x1004]"}], one
+        assert line in before["lines"][0]["text"] and "[prior" not in before["lines"][0]["text"]
+        assert after == more and after["lines"][0]["rva"] == 0x1013 and other.get("error")
+        assert not direct["lines"] and raw["lines"] == [{"rva": 0x1010, "text": "call r14"}]
+
+    # Preserve the setter width. A byte overwrite or intervening use
+    # makes an earlier literal inappropriate as call input evidence.
+    for setup, prior in (("b9ffffffff", "ecx=0xffffffff"), ("48b9ffffffffffffffff", "rcx=0xffffffffffffffff"),
+                         ("b9ffffffff b101", ""), ("b9ffffffff 89ca", "")):
+        prefix = frame + bytes.fromhex(setup)
+        ip = 0x1000 + len(prefix)
+        install(prefix + load + call + tail, (ip,), operand=load)
+        one, = call_pages(exe, path, tmp, "--session-compact", f"explain call:rva:{ip+7:x} 1")
+        expected = f" [prior {prior}@+0x1004]" if prior else ""
+        assert one["lines"] == [{"rva": ip+7, "text": line+expected}], one
+
+    # Cross the rendering boundary between the load and its CALL. A
+    # literal already folded at this site must not reappear as a prior.
+    for pad in (0, 2047):
+        prefix = frame + bytes.fromhex("83c001 89442408") * pad
+        code = prefix + load + bytes.fromhex("b929000000") + call + tail
+        ip = 0x1000 + len(prefix)
+        install(code, (ip,), operand=load)
+        query = f"explain call:rva:{ip+12:x}"
+        one, after, again, invalid = call_pages(exe, path, tmp, "--session-compact",
+            query+" 1", "next", query+" 1", f"explain call:rva:{ip:x} 1")
+        assert one == again and invalid.get("error")
+        assert one["lines"] == [{"rva": ip+7, "text": "call r14 [ecx=41] -> prices.dll!ReportCost"}], one
+        assert after["lines"][0]["rva"] == ip+15
+
+    # A conflicting path, subregister write, data-dependent jump or ABI
+    # reuse is insufficient, including for a continuation with a skip.
+    for before, between, end in (("85c9 7407", "", tail), ("", "41b601", tail),
+                                 ("", "4189ce", tail), ("", "85c9 7400", tail),
+                                 ("", "ffd0", tail), ("", "", bytes.fromhex("ffe0"))):
+        prefix = frame + bytes.fromhex(before)
+        body = prefix + load + bytes.fromhex(between)
+        install(body + call + end, (0x1000+len(prefix),), operand=load)
+        query = f"explain call:rva:{0x1000+len(body):x} 1"
+        bad = call_pages(exe, path, tmp, "--session-compact", query, query+" 1")
+        assert all(r.get("error") for r in bad), (before, between, bad)
+    for option in ("wrong_slot", "delayed", "writable"):
+        install(frame + load + call + tail, (0x1004,), operand=load, **{option: True})
+        bad, = call_pages(exe, path, tmp, "--session-compact", "explain call:100b 1")
+        assert bad.get("error"), (option, bad)
 
     # A scheduled arm rejoins an earlier block. Its final import is part
     # of the guard row, distinct from calls that compute the predicate.

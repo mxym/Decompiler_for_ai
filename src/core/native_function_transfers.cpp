@@ -295,16 +295,16 @@ std::uint64_t conditional_successor_rows(const Image &image,std::span<const Flow
     return index.paths(image,arm).successor_rows(image,entry,load,base,table,selector);
 }
 
-TransferNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
+CallbackNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
                              std::span<const std::uint32_t> sites,CallCases *cases) {
     CallPredecessors scratch;
     return callback_page(image,entry,code,sites,scratch,false,cases);
 }
 
-TransferNotes callback_page(const Image &image,std::uint32_t entry,const FlowListing &code,
+CallbackNotes callback_page(const Image &image,std::uint32_t entry,const FlowListing &code,
                             std::span<const std::uint32_t> sites,CallPredecessors &saved,bool more,
                             CallCases *cases) {
-    TransferNotes notes;
+    CallbackNotes notes;
     const bool conditional_only=code.partial=="interrupt transfer";
     if (sites.empty() || code.overlapping || (!code.partial.empty() && !conditional_only) || code.resume) return notes;
     xref::FilePointers slots(image);
@@ -537,6 +537,40 @@ static std::optional<std::uint32_t> apx_transfer_target(
     return {};
 }
 
+// A unique resolved target alone can have come from a getter, a different
+// block or an ABI assumption. For call: admit only a physical MOV from the
+// same ordinary slot into the called register, followed by plain setup.
+static bool local_import_load(const Image &image,const xref::TransferPaths &paths,const FlowInstruction &call,
+                              ZydisRegister reg,std::uint32_t slot) {
+    if (reg==ZYDIS_REGISTER_RSP || image.sysv_abi() || image.go_code(call.ip)) return false;
+    auto pc=call.ip;
+    for (unsigned i=0;i<8;++i) {
+        bool branch=false;
+        if (paths.root(pc) || !paths.predecessors(pc,[&](auto){branch=true;}) || branch) return false;
+        const auto length=paths.previous(pc);
+        if (!length || length>pc) return false;
+        pc-=length;
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(image.at(pc,true),ins,args) || ins.length!=length ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.operand_count_visible!=2) return false;
+        // These forms write no hidden GPR. Even an 8-bit write to the
+        // enclosing register must end the walk.
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVSX:
+        case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_XOR:
+        case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: break;
+        default: return false;
+        }
+        if (args[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || enclosing64(args[0].reg.value)!=reg) continue;
+        return ins.mnemonic==ZYDIS_MNEMONIC_MOV && args[0].reg.value==reg &&
+               args[1].type==ZYDIS_OPERAND_TYPE_MEMORY && args[1].size==64 &&
+               args[1].mem.base==ZYDIS_REGISTER_RIP && xref::static_address(image,pc,ins,args[1])==slot &&
+               image.readonly_section(pc,call.ip-pc+call.length,true);
+    }
+    return false;
+}
+
 TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
                              TransferNotes &notes,std::vector<std::uint32_t> &destinations,ByteTables *bytes,
@@ -577,15 +611,17 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             xref::TransferTargets result;
             std::string origin;
             xref::DispatchInput info;
+            auto call_reg=ZYDIS_REGISTER_NONE;
             bool field_candidate=false;
             const auto code=image.at(op.ip,true);
             if (intel_decoder().read(code,ins,args) && ins.operand_count_visible==1 &&
                 ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && args[0].size==64) {
                 const auto &v=args[0];
                 xref::PointerSource source;
-                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(v.reg.value)==ZYDIS_REGCLASS_GPR64)
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(v.reg.value)==ZYDIS_REGCLASS_GPR64) {
                     source.reg=ZydisRegisterGetId(v.reg.value);
-                else if (frame_slot(v,ins.address_width))
+                    if (!jump && ins.mnemonic==ZYDIS_MNEMONIC_CALL && ins.length==op.length) call_reg=v.reg.value;
+                } else if (frame_slot(v,ins.address_width))
                     source={ZydisRegisterGetId(v.mem.base),true,false,v.mem.disp.value};
                 else if (xref::indexed_pointer(ins,v)) source.table=true;
                 else if (auto slot=xref::static_address(image,op.ip,ins,v)) {
@@ -593,11 +629,11 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                     if (*slot && *slot==guards.dispatch && *slot!=guards.check) {
                         // The dispatch slot is loader-owned. Only the value
                         // presented by this caller identifies the callee.
-                        if (render) notes[op.ip]=" ; CFG dispatch via rax";
+                        if (render) notes[op.ip].text=" ; CFG dispatch via rax";
                         source.reg=0;
                     }
                     else if (*slot && *slot==guards.check && *slot!=guards.dispatch) {
-                        if (render) notes[op.ip]=" ; CFG check";
+                        if (render) notes[op.ip].text=" ; CFG check";
                     }
                     // A named IAT tail transfer leaves this function. There
                     // is no local destination to recover from the file bytes.
@@ -622,7 +658,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                     if (render && jump && source.table && v.mem.index!=ZYDIS_REGISTER_NONE &&
                         origin.empty() && result.values.empty() && result.imports.empty()) {
                         auto note=indexed_jump_base(image,paths,regions.initial.first,op.ip,v.mem.base);
-                        if (!note.empty()) notes[op.ip]=std::move(note);
+                        if (!note.empty()) notes[op.ip].text=std::move(note);
                     }
                 }
             } else if (!code.empty() && (code[0]==0xd5 || code[0]==0x67)) {
@@ -644,8 +680,8 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                 // or construction. These are not new control-flow edges.
                 if (abi && info.global && ordinary_import_slot(image,info.global) &&
                     origin.find(" or ")==std::string::npos) {
-                    notes[op.ip]+=" ; import "+image.import_slot_name(info.global)+" (ABI)";
-                    if (info.spill) notes[op.ip]+=spill_condition;
+                    notes[op.ip].text+=" ; import "+image.import_slot_name(info.global)+" (ABI)";
+                    if (info.spill) notes[op.ip].text+=spill_condition;
                 } else if (result.values.empty() && result.imports.empty() && (info.receiver>=0 || info.getter || info.constructor || info.nested || info.descriptor[0] ||
                     info.instance || (info.global && image.xref_dirs.exports.present) ||
                     (field_candidate && !info.global && !info.compared && !info.relative)) &&
@@ -654,16 +690,16 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                         xref::dispatch_evidence(image,slots,regions.initial,info,ops,&preview,paths);
                     if (!preview.mappings.rows.empty()) {
                         share_abi(evidence);
-                        if ((preview.mappings.descriptors || preview.mappings.writers) && !origin.empty()) notes[op.ip]+=" ; via "+origin;
+                        if ((preview.mappings.descriptors || preview.mappings.writers) && !origin.empty()) notes[op.ip].text+=" ; via "+origin;
                         if (!preview.mappings.descriptors && !preview.mappings.writers) {
                             if (abi && !info.abi_exclusion && !evidence.ends_with(" (Win64 ABI)") && !evidence.ends_with(" (ABI)")) evidence+=" (ABI)";
                             if (info.spill) evidence+=spill_condition;
                         }
-                        notes[op.ip]+=evidence;
+                        notes[op.ip].text+=evidence;
                     } else if (evidence.find(" => ")!=std::string::npos) {
                         if (info.spill) evidence+=spill_condition;
                         if (abi && !info.abi_exclusion && !evidence.ends_with(" (Win64 ABI)") && !evidence.ends_with(" (ABI)")) evidence+=" (ABI)";
-                        notes[op.ip]+=evidence;
+                        notes[op.ip].text+=evidence;
                     }
                 }
                 origin.clear();
@@ -703,7 +739,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                             result.values.push_back(target);
             }
             if (result.values.empty() && result.imports.empty()) {
-                if (render && !origin.empty() && (origin!="entry.rax" || !notes.contains(op.ip))) notes[op.ip]+=" ; via "+origin;
+                if (render && !origin.empty() && (origin!="entry.rax" || !notes.contains(op.ip))) notes[op.ip].text+=" ; via "+origin;
                 if (jump) all_exits=false;
                 continue;
             }
@@ -727,7 +763,10 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                 }
             }
             if (!render) continue;
-            auto &text=notes[op.ip];
+            auto &note=notes[op.ip];
+            auto &text=note.text;
+            if (call_reg!=ZYDIS_REGISTER_NONE && result.complete && result.values.empty() && result.imports.size()==1)
+                note.register_import=local_import_load(image,paths,op,call_reg,result.imports.front());
             if (result.byte_table && result.complete) {
                 if (bytes && jump) (*bytes)[op.ip]=*result.byte_table;
                 if (result.values.size()>8) {

@@ -31,7 +31,7 @@ void help() {
         "dfa DUMP.dmp [--module=NAME|0xBASE|va:ADDRESS]  Select a module (point VA or first)\n"
         "dfa DUMP.dmp --dump-image=OUT.dmp      Save only that module's captured bytes\n"
         "dfa FILE --calls=FUNCTION               Reachable calls made by one function\n"
-        "dfa FILE --explain=call:ADDR            Body page containing this direct call instruction\n"
+        "dfa FILE --explain=call:ADDR            Body page for a direct call or verified Win64 import\n"
         "dfa FILE --explain=caller:ADDR[,N]      Nth direct call to ADDR and its body page (default 1)\n"
         "dfa FILE --origin=caller:ADDR[,N],OPERAND | --guards=caller:ADDR[,N]\n"
         "dfa FILE --fields=FUNCTION              Observed field offsets, widths and accesses\n"
