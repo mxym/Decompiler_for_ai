@@ -1,5 +1,5 @@
 #include "native_image.hpp"
-#include "dfa/zip_name.hpp"
+#include "dfa/utf8.hpp"
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -308,7 +308,7 @@ std::optional<Image::StringSpan> Image::string_span(std::uint32_t hit, bool wide
     if (!terminated) return span;
     if (!wide) {
         const std::string_view text(reinterpret_cast<const char *>(bytes.data()+begin), end-begin);
-        if (!zip_detail::valid_utf8(text)) return span;
+        if (!valid_utf8(text)) return span;
     } else {
         for (std::size_t i = begin; i < end; i += 2) {
             const auto c = character(i);
@@ -337,7 +337,7 @@ std::string Image::literal(std::uint32_t rva) const {
     } else {
         if (n<2 || n==bound || bytes[n] || !readonly_section(rva,n+1)) return {};
         text={reinterpret_cast<const char *>(bytes.data()),n};
-        if (!zip_detail::valid_utf8(text)) return {};
+        if (!valid_utf8(text)) return {};
     }
     if (text.find("*/")!=text.npos) return {};
     std::string result=decoded.empty() ? "\"" : "u\"";

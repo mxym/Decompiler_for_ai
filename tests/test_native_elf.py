@@ -6,7 +6,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import zipfile
 
 from header_fixtures import minimal_elf
 from test_search_ranges import sparse
@@ -495,8 +494,8 @@ def check(exe, root):
     path = root / "invoice.elf"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
-    def query(*args, source=path, error=False):
-        result = subprocess.run([exe, source, *args, "--json", "--json-errors"], env=env,
+    def query(*args, error=False):
+        result = subprocess.run([exe, path, *args, "--json", "--json-errors"], env=env,
                                 capture_output=True, timeout=30)
         if error:
             assert result.returncode == 3, result
@@ -521,6 +520,7 @@ def check(exe, root):
         assert query("--linear-asm=sym:add_tax")["lines"] == tax["lines"]
         assert query("--linear-asm=.text", "--native-limit=2")["next_address"] == "0x100c..0x104b"
         assert query("--calls=invoice")["lines"] == [{"rva": 0x1000, "text": "add_tax"}]
+        assert query("--calls=refund")["lines"] == [{"rva": 0x1030, "text": "add_tax"}]
         assert "Win64" not in str(query("--explain=invoice"))
         answer = query("--decompile=add_tax")
         assert "arg1 + 7" in answer["lines"][0]["text"] and "SysV" in answer["scope"], answer
@@ -542,13 +542,6 @@ def check(exe, root):
     assert "unmapped" in query("--asm=off:280", error=True)
     assert "no file-backed" in query("--asm=1080", error=True)
     assert "PE" in query("--handlers=invoice", error=True)
-
-    archive = root / "invoices.zip"
-    for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-        with zipfile.ZipFile(archive, "w", compression=method) as out:
-            out.writestr("invoice", image())
-        answer = query("--zip-member=0", "--calls=refund", source=archive)
-        assert "ZIP member 0" in answer["scope"] and answer["lines"][0]["text"] == "add_tax", answer
 
     # Executable bytes remain accessible without any section table.
     path.write_bytes(minimal_elf())

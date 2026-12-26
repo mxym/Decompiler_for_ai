@@ -1,16 +1,16 @@
-#include "archive_cli.hpp"
+#include "header_cli.hpp"
 #include "embedded_paths.hpp"
 #include "cli_output.hpp"
 #include "dfa/pe.hpp"
 #include "dfa/minidump.hpp"
-#include "dfa/zip_name.hpp"
+#include "dfa/utf8.hpp"
 #include "dfa/preflight.hpp"
 #include <sstream>
 namespace dfa::cli {
 static std::string_view header_label_zh(std::string_view label) {
     static constexpr std::pair<std::string_view,std::string_view> labels[] = {
         {"unknown", "未知格式"}, {"script", "脚本"}, {"JavaScript-like script", "类 JavaScript 脚本"},
-        {"ZIP/container", "ZIP 容器"}, {"PE executable", "PE 可执行文件"}, {"MZ/DOS-like", "类 MZ/DOS 格式"},
+        {"PE executable", "PE 可执行文件"}, {"MZ/DOS-like", "类 MZ/DOS 格式"},
         {"ELF-like", "类 ELF 格式"}, {"JVM Class", "JVM 类文件"}, {"Mach-O/JVM candidate", "Mach-O/JVM"},
         {"CPython bytecode", "CPython 字节码"}, {"V8 JavaScript code cache", "V8 JavaScript 代码缓存"},
         {"V8 code-cache candidate", "V8 代码缓存"}, {"Unreal IoStore TOC", "Unreal IoStore 目录表"},
@@ -39,7 +39,7 @@ static std::string macho_cpu_name(std::int32_t c){auto u=static_cast<std::uint32
 
 static std::string_view validated_path(std::span<const std::uint8_t> data,const PeInfo &pe) {
     const auto cv=read_pe_codeview(data,pe);
-    if (cv && !cv->path.empty() && cv->path.size()<=2048 && zip_detail::valid_utf8(cv->path) &&
+    if (cv && !cv->path.empty() && cv->path.size()<=2048 && valid_utf8(cv->path) &&
         std::none_of(cv->path.begin(),cv->path.end(),[](unsigned char c){return c<32 || c==127;})) {
         return cv->path;
     }

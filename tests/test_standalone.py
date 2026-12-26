@@ -1,12 +1,10 @@
-"""Standalone entry view, independent cache and bounded recursive analysis."""
-import io
+"""Standalone entry views, independent cache and embedded paths."""
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import zipfile
 
 from test_native_query import image
 from test_native_elf import image as elf_image
@@ -64,44 +62,29 @@ def main():
         tail = run(paths, "--header=paths", "--native-limit=2", "--native-skip=2")
         assert first["next_skip"] == 2 and "next_skip" not in tail
         assert first["paths"] + tail["paths"] == expected
-        for other in ("--asm=entry", "--decompile=entry", "--header-first", "--zip-member=0"):
+        for other in ("--asm=entry", "--decompile=entry", "--header-first"):
             assert run(program, "--header", other, status=2)["error"]["kind"] == "usage"
 
-        inner = io.BytesIO()
-        with zipfile.ZipFile(inner, "w", zipfile.ZIP_DEFLATED) as stream:
-            stream.writestr("app.exe", image())
-        archive = root / "程序.zip"
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as stream:
-            stream.writestr("inner.zip", inner.getvalue())
-            stream.writestr("notes/readme.txt", b"hello")
-        out = root / "case"
-        args = ["--extract", "--recursive", "--artifact-root=" + str(out)]
-        result = run(archive, *args)
-        assert result["verified_files"] == 3 and not result["partial"], result
-        assert (out / "members" / "notes" / "readme.txt").read_bytes() == b"hello"
-        child, = [x for x in result["children"] if x["format"] == "PE64-x86-64"]
-        assert child["name"].endswith("!inner.zip!app.exe") and child["entry"] == run(program, "--native-limit=3")["lines"]
-        assert run(archive, *args) == result
-        limited = run(archive, *args, "--artifact-depth=0")
-        assert limited["partial"] and all(x["format"] != "PE64-x86-64" for x in limited["children"])
-        (out / "members" / "notes" / "readme.txt").write_bytes(b"local edit")
-        assert run(archive, *args)["partial"]
-        assert (out / "members" / "notes" / "readme.txt").read_bytes() == b"local edit"
-        others = root / "other.zip"
-        with zipfile.ZipFile(others, "w", zipfile.ZIP_DEFLATED) as stream:
-            stream.writestr("linux", elf_image())
-            stream.writestr("mac", macho_image())
-            stream.writestr("library", macho_image(entry=False))
-        platforms = run(others, "--extract", "--recursive")
-        assert not platforms["partial"], platforms
-        assert {(x["format"], x["entry"][0]["rva"]) for x in platforms["children"] if x.get("entry")} == {
-            ("ELF", 0x1000), ("Mach-O", 0x300)}, platforms
-        unsafe = root / "unsafe.zip"
-        with zipfile.ZipFile(unsafe, "w") as stream:
-            stream.writestr("../escape.txt", "test")
-        refused = run(unsafe, "--extract")
-        assert refused["verified_files"] == 0 and refused["omitted"] == 1 and not (root / "escape.txt").exists()
-    print("PASS dfa entry view, independent cache, recursive ZIP analysis and extraction boundaries")
+        # A trailer outside the mapped image must not change the default entry
+        # or redirect a query into data following the executable.
+        trailer = b"PK\x05\x06" + bytes(18)
+        for name, payload, entry in (("pe", image(), 0x1000), ("linux", elf_image(), 0x1000),
+                                     ("mac", macho_image(), 0x300)):
+            target = root / name
+            target.write_bytes(payload)
+            answer = run(target, "--explain=entry", "--native-limit=3")
+            assert answer["lines"][0]["rva"] == entry
+            assert run(target, "--native-limit=3") == answer
+            target.write_bytes(payload + trailer)
+            assert run(target, "--native-limit=3") == answer
+        library = root / "library"
+        library.write_bytes(macho_image(entry=False))
+        assert run(library) == run(library, "--header")
+        data = root / "trailer.bin"
+        data.write_bytes(trailer)
+        assert run(data) == run(data, "--header") == {"format": "unknown", "bytes": len(trailer)}
+        assert run(data, "--bytes=off:0..off:4")["bytes"] == "50 4b 05 06"
+    print("PASS dfa entry views, independent cache and embedded paths")
 
 
 if __name__ == "__main__":

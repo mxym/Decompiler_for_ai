@@ -1,5 +1,4 @@
 #pragma once
-#include "dfa/zip_directory.hpp"
 #include "dfa/native_query.hpp"
 #include <algorithm>
 #include <array>
@@ -41,37 +40,6 @@ inline std::string cli_json_escape(std::string_view value){
     out.reserve(value.size()+8);
     append_json_text(out,value);
     return out;
-}
-
-inline void write_zip_list(const dfa::ZipDirectoryPage &page, bool json, bool chinese) {
-    if (json) {
-        std::cout << "{\"total\":" << page.total << ",\"members\":[";
-        bool comma = false;
-        for (const auto &entry : page.members) {
-            if (comma) std::cout << ',';
-            comma = true;
-            std::cout << "{\"index\":" << entry.index << ",\"name\":\"" << cli_json_escape(entry.name)
-                      << "\",\"compressed_bytes\":" << entry.compressed_bytes << ",\"uncompressed_bytes\":" << entry.uncompressed_bytes
-                      << ",\"method\":" << entry.method << ",\"directory\":" << (entry.directory ? "true" : "false")
-                      << ",\"encrypted\":" << (entry.encrypted ? "true" : "false") << '}';
-        }
-        std::cout << ']';
-        if (page.next_skip) std::cout << ",\"next_skip\":" << *page.next_skip;
-        std::cout << "}\n";
-        return;
-    }
-    std::cout << (chinese ? "ZIP 成员总数=" : "ZIP members=") << page.total << '\n';
-    for (const auto &entry : page.members) {
-        std::cout << "--zip-member=" << entry.index << "  \"" << cli_json_escape(entry.name) << '"'
-                  << (chinese ? "  压缩字节数=" : "  compressed_bytes=") << entry.compressed_bytes
-                  << (chinese ? "  原始字节数=" : "  uncompressed_bytes=") << entry.uncompressed_bytes
-                  << (chinese ? "  压缩方法=" : "  method=") << entry.method;
-        if (entry.directory) std::cout << (chinese ? "  目录" : "  directory");
-        if (entry.encrypted) std::cout << (chinese ? "  已加密" : "  encrypted");
-        std::cout << '\n';
-    }
-    if (page.next_skip)
-        std::cout << (chinese ? "下一页  " : "Next page  ") << "--zip-list --zip-skip=" << *page.next_skip << '\n';
 }
 
 inline bool site_rows(dfa::NativeMode mode) {

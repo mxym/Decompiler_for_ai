@@ -13,7 +13,6 @@
 #include "session_search.hpp"
 #include "search_selection.hpp"
 #include "native_local.hpp"
-#include "native_member.hpp"
 #include "native_refs.hpp"
 #include "native_unwind.hpp"
 #include "native_xref_decode.hpp"
@@ -1888,14 +1887,14 @@ bool has_native_entry(std::span<const std::uint8_t> bytes) {
            !image.at(image.pe.entry_rva,true).empty();
 }
 
-NativeAnswer visit_native_session(const std::filesystem::path &path, std::optional<std::uint32_t> member,
-                                  NativeMode mode, const SessionVisitor &visitor, std::uint64_t inflate_limit,
+NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode mode, const SessionVisitor &visitor,
                                   GpuMode gpu, bool search_ignore_case,const std::filesystem::path &project,
                                   std::string_view module,std::string_view initial_location) {
-    auto visit_bytes = [&](std::span<const std::uint8_t> bytes, const std::filesystem::path &selected,std::uint32_t crc,
-                           std::string_view member_name,const MappedFile *mapping) {
+    const MappedFile file(path);
+    if (file.valid()) {
+        const auto bytes=file.bytes();
         native::Image image(bytes,dump_query_selector(bytes,module,initial_location));
-        if (!member && !image.dump) image.input_path=&selected;
+        if (!image.dump) image.input_path=&path;
         if (!module.empty() && !image.dump) return selection_error(image.pe.error);
         if (image.dump && mode==NativeMode::Ghidra)
             return selection_error("external backend requires a file image");
@@ -1931,9 +1930,6 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
         auto &recent=history.functions;
         std::optional<std::filesystem::path> cache;
         auto &reference_mutex=index.access;
-        // Stored members are views of the archive. An inflated member has its
-        // own materialized file and a CRC-qualified archive cache key.
-        const auto *cache_source = selected == path ? mapping : nullptr;
         // Both entry points hold reference_mutex. Resolve the cache key
         // only on an explicit request for references or caller bindings.
         auto reference_cache=[&]() -> const std::filesystem::path & {
@@ -1947,14 +1943,9 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 if (image.dump) purpose+=(image.windows ? ":dump-runs:" : ":dump:")+std::to_string(image.dump->base);
                 else if (std::ranges::any_of(image.pe.sections,&PeSection::missing_raw_pointer))
                     purpose+=":missing-raw";
-                if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
-                std::error_code ec;
-                const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();
-                // Bound the extra read on unversioned media by one index
-                // file budget. Never hash a whole archive for one member.
+                // Bound the extra read on unversioned media by one index file budget.
                 const auto fallback=bytes.size()<=native::xref_file_limit ? bytes : std::span<const std::uint8_t>{};
-                cache=ec ? std::filesystem::path{} :
-                    native::cache_path(path,size,purpose,native::CacheStamp::FileIdentity,cache_source,fallback);
+                cache=native::cache_path(path,bytes.size(),purpose,native::CacheStamp::FileIdentity,&file,fallback);
             }
             return *cache;
         };
@@ -1962,13 +1953,6 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             std::lock_guard lock(reference_mutex);
             return index.find(image,reference_cache(),entry,128,0);
         };
-        std::string member_scope;
-        if (member) {
-            member_scope = "RVA within ZIP member " + std::to_string(*member);
-            if (std::none_of(member_name.begin(), member_name.end(),
-                             [](unsigned char c) { return c < 32 || c == 127; }))
-                member_scope += " (" + std::string(member_name) + ")";
-        }
         auto annotate = [&](NativeAnswer &result,HandlerSite eh={},std::string_view subject={},bool point=false) {
             if (!result.error.empty()) return;
             if (image.project) image.project->annotate(result,subject.empty() ? std::nullopt : image.resolve(subject));
@@ -1990,11 +1974,6 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     }
                 }
                 result.scope+=label.empty() ? "exception paths not traversed (handler +0x"+native::hex_rva(handler)+")" : label;
-            }
-            if (!member_scope.empty()) {
-                if (!result.scope.empty())
-                    result.scope += "; ";
-                result.scope += member_scope;
             }
         };
         auto query=[&](NativeRequest request,NativeAnswer *caller) -> NativeAnswer {
@@ -2052,9 +2031,9 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     if (!strings || range!=selected_bytes) {
                         selected_bytes=range;
                         if (!search_index && range.second>=search_detail::BlockIndex::min_file)
-                            search_index.emplace(path,bytes.size(),member,crc,cache_source);
+                            search_index.emplace(path,bytes.size(),&file);
                         if (!strings) strings.emplace(gpu,search_ignore_case);
-                        strings->select_range(bytes.subspan(range.first,range.second),range.first,mapping,
+                        strings->select_range(bytes.subspan(range.first,range.second),range.first,&file,
                                               search_index ? &*search_index : nullptr,
                                               SessionSearch::read_mode(range.second));
                     }
@@ -2232,7 +2211,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             const bool call_selector=request.mode==NativeMode::Explain &&
                 (caller || request.location.starts_with("call:"));
             if (call_selector && !caller) request.location.remove_prefix(5);
-            auto result = query_image(image,selected,request,evidence ? UINT32_MAX : request.limit,mode==NativeMode::Session ? &history : nullptr,
+            auto result = query_image(image,path,request,evidence ? UINT32_MAX : request.limit,mode==NativeMode::Session ? &history : nullptr,
                                       flow,gpu,eh,exceptions,index,lookup,call_selector);
             if (call_selector && request.from.empty() && result.error==native::no_call_row) {
                 FunctionLocations locations{image,flow,gpu,&recent,&index};
@@ -2302,47 +2281,22 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             result.partial_xref=refs.partial_xref;
             return result;
         });
-    };
-    auto visit_file = [&](const std::filesystem::path &selected,const native::StoredMember *member_view,
-                          std::uint32_t crc,std::string_view member_name) {
-        if (member_view) return visit_bytes(member_view->bytes,selected,crc,member_name,&member_view->archive);
-        MappedFile file(selected);
-        if (file.valid())
-            return visit_bytes(file.bytes(), selected,crc,member_name,&file);
-        NativeAnswer err;
-        err.error = file.error();
-        return err;
-    };
-    if (member)
-        return native::with_zip_member(path, *member, inflate_limit, mode != NativeMode::Ghidra, visit_file);
-    return visit_file(path,{},0,{});
+    }
+    return selection_error(file.error());
 }
 
-NativeAnswer visit_native_queries(const std::filesystem::path &path, std::optional<std::uint32_t> member,
-                                  NativeMode mode, std::uint32_t limit, const std::string &from, std::uint32_t skip,
+NativeAnswer visit_native_queries(const std::filesystem::path &path, NativeMode mode, std::uint32_t limit,
+                                  const std::string &from, std::uint32_t skip,
                                   const NativeVisitor &visitor) {
-    return visit_native_session(path, member, mode, [&](const SessionLookup &lookup) {
+    return visit_native_session(path, mode, [&](const SessionLookup &lookup) {
         return visitor([&](std::string_view location) { return lookup({mode, location, limit, skip, from}); });
     });
 }
 
-static NativeAnswer query_point(const std::filesystem::path &path,std::optional<std::uint32_t> member,
-                                NativeMode mode,std::string_view location,std::uint32_t limit,
-                                std::string_view from,std::uint32_t skip) {
-    return visit_native_session(path,member,mode,[&](const SessionLookup &lookup) {
-        return lookup({mode,location,limit,skip,from});
-    },UINT64_C(512)<<20,GpuMode::Auto,false,{},{},location);
-}
-
 NativeAnswer query_native_file(const std::filesystem::path &path, NativeMode mode, const std::string &location,
                                std::uint32_t limit, const std::string &from, std::uint32_t skip) {
-    return query_point(path, {}, mode, location, limit, from, skip);
+    return visit_native_session(path,mode,[&](const SessionLookup &lookup) {
+        return lookup({mode,location,limit,skip,from});
+    },GpuMode::Auto,false,{},{},location);
 }
-namespace native {
-NativeAnswer query_zip_member(const std::filesystem::path &path, std::uint32_t member, NativeMode mode,
-                              const std::string &location, std::uint32_t limit, const std::string &from,
-                              std::uint32_t skip) {
-    return query_point(path, member, mode, location, limit, from, skip);
-}
-} // namespace native
 } // namespace dfa

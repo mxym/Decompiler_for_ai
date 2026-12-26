@@ -163,11 +163,9 @@ class BlockIndex {
     static constexpr std::size_t min_file = 8u << 20;
     std::size_t step = min_block, count;
 
-    BlockIndex(const std::filesystem::path &file, std::size_t length, std::optional<std::uint32_t> member,
-               std::uint32_t crc, const MappedFile *source = nullptr) : size_(length) {
-        auto purpose = std::string("search-blocks-v1");
-        if (member) purpose += ":zip:" + std::to_string(*member) + ":" + std::to_string(crc);
-        key_ = native::cache_path(file, length, purpose, native::CacheStamp::FileIdentity, source);
+    BlockIndex(const std::filesystem::path &file, std::size_t length, const MappedFile *source = nullptr)
+        : size_(length) {
+        key_ = native::cache_path(file, length, "search-blocks-v1", native::CacheStamp::FileIdentity, source);
         while ((length - 1) / step >= (16u << 20) / legacy_size)
             step *= 2;
         count = 1 + (length - 1) / step;

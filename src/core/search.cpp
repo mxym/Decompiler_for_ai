@@ -5,7 +5,6 @@
 #include "search_parallel.hpp"
 #include "search_gpu_batch.hpp"
 #include "search_blocks.hpp"
-#include "native_member.hpp"
 #include "dfa/mapped_file.hpp"
 #include "dfa/path_utf8.hpp"
 #include <algorithm>
@@ -37,7 +36,7 @@ std::string lower(std::string s){for(auto&c:s)c=char(std::tolower(static_cast<un
 int priority(const std::filesystem::path&p){
     auto e=lower(path_utf8(p.extension()));
     static const std::array<const char*,23> hi={".dat",".bin",".data",".pak",".pck",".rpa",".rpyc",".pyc",".pyz",".luac",".lua",".json",".txt",".xml",".yaml",".yml",".ini",".cfg",".db",".sqlite",".assets",".res",".resource"};
-    static const std::array<const char*,14> mid={".js",".ts",".html",".css",".wasm",".dll",".so",".dylib",".class",".dex",".jar",".zip",".wxapkg",".asset"};
+    static const std::array<const char*,13> mid={".js",".ts",".html",".css",".wasm",".dll",".so",".dylib",".class",".dex",".jar",".wxapkg",".asset"};
     if(std::find(hi.begin(),hi.end(),e)!=hi.end())return 0;
     if(std::find(mid.begin(),mid.end(),e)!=mid.end())return 1;
     if(e==".exe"||e==".elf"||e.empty())return 3;
@@ -175,7 +174,7 @@ void collect_candidates(const std::filesystem::path &root, const SearchOptions &
     auto cache_directory = [&](const std::filesystem::path &path) {
         if (cache_root.empty()) return false;
         const auto name = lower(path_utf8(path.filename()));
-        if (name != "dfa-xrefs-v1" && name != "dfa-members-v1") return false;
+        if (name != "dfa-xrefs-v1") return false;
         const auto target=cache_root/name;
         std::error_code ec;
         if (path==target || std::filesystem::equivalent(path,target,ec)) return true;
@@ -384,17 +383,10 @@ struct FileSearch {
     SearchPlan &plan;
     SearchStats &stats;
     std::vector<std::size_t> next;
-    const std::filesystem::path &display_path;
-    const native::StoredMember *stored;
-    std::uint32_t member_crc;
-    std::string_view member_name;
     std::string hit_prefix;
     const search_detail::SearchSelection *captured=nullptr;
-    FileSearch(const std::filesystem::path &source, const std::filesystem::path &display, const SearchOptions &opt,
-               SearchPlan &patterns, SearchStats &result, const native::StoredMember *view = nullptr,std::uint32_t crc=0,
-               std::string_view zip_name={})
-        : path(source), options(opt), plan(patterns), stats(result), next(patterns.terms.size()),
-          display_path(display), stored(view), member_crc(crc), member_name(zip_name) {}
+    FileSearch(const std::filesystem::path &source, const SearchOptions &opt, SearchPlan &patterns, SearchStats &result)
+        : path(source), options(opt), plan(patterns), stats(result), next(patterns.terms.size()) {}
 
     // Merge the per-pattern matches in file order, including when a limit
     // stops the search before a second pass over the block.
@@ -408,19 +400,11 @@ struct FileSearch {
         const auto &term = plan.terms[k];
         const auto label = [&](const char *en, const char *zh) { return options.chinese_labels ? zh : en; };
         if (hit_prefix.empty()) {
-            const auto name=path_utf8(display_path);
-            if (options.json_lines) {
-                hit_prefix="{\"file\":\""+json_escape(name)+"\"";
-                if (options.zip_member)
-                    hit_prefix+=",\"zip_member\":"+std::to_string(*options.zip_member)+",\"zip_member_name\":\""+json_escape(member_name)+"\"";
-                hit_prefix+=",\"offset\":";
-            } else {
-                hit_prefix=label("[HIT] ","[命中] ")+name;
-                if (options.zip_member)
-                    hit_prefix+=label("  member=","  成员=")+std::to_string(*options.zip_member)+
-                                label("  name=\"","  名称=\"")+json_escape(member_name)+"\"";
-                hit_prefix+=label("  off=0x","  偏移=0x");
-            }
+            const auto name=path_utf8(path);
+            if (options.json_lines)
+                hit_prefix="{\"file\":\""+json_escape(name)+"\",\"offset\":";
+            else
+                hit_prefix=label("[HIT] ","[命中] ")+name+label("  off=0x","  偏移=0x");
         }
         std::string multilingual;
         const auto ctx=search_context(bytes,pos,term.pattern.size(),options.context,term.encoding,&multilingual);
@@ -574,7 +558,7 @@ struct FileSearch {
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_SPARSE_FILE))
             return false; // Allocated extents already give a cheaper, exact filter.
 #endif
-        search_detail::BlockIndex index(display_path, length, options.zip_member, member_crc, stored ? &stored->archive : nullptr);
+        search_detail::BlockIndex index(path, length);
         if (!index.cacheable()) return false;
         const bool loaded = index.load();
         if (!loaded && !options.build_index) return false;
@@ -585,7 +569,7 @@ struct FileSearch {
 #ifndef _WIN32
             // A sparse scan visits only allocated ranges. Those per-query ranges
             // cannot be saved as a complete, aligned block index for other words.
-            if (!stored && !plan.matches_zeroes) {
+            if (!plan.matches_zeroes) {
                 MappedFile mapping(path);
                 if (mapping.valid() && mapping.size() == length)
                     sparse_extents = mapping.allocated_ranges();
@@ -625,16 +609,9 @@ struct FileSearch {
         if (!selection) return false;
         const auto &[ranges, selected] = *selection;
         if (ranges.empty()) return true;
-        if (selected >= (8u<<20) && (stored || selected/ranges.size() >= (1u<<20)))
+        if (selected >= (8u<<20) && selected/ranges.size() >= (1u<<20))
             return read_windows(length, plan.max_size-1+options.context,
                                 [&](auto bytes, auto base, auto begin, auto end){ window(bytes, base, begin, end); }, &ranges);
-        if (stored) {
-            for (const auto &[lo,hi] : ranges) {
-                window(stored->bytes,0,lo,hi);
-                if (stats.limit_reached) break;
-            }
-            return true;
-        }
         MappedFile source(path);
         if (!source.valid() || source.size()!=length) return false;
         for (const auto &[lo, hi] : ranges) {
@@ -827,9 +804,9 @@ struct FileSearch {
         return pipeline(length,ahead,read,commit);
     }
 
-    void selected_range(std::span<const std::uint8_t> bytes,std::size_t offset,const MappedFile *source) {
-        if (source && bytes.size()>=search_detail::BlockIndex::min_file && !plan.matches_zeroes) {
-            if (auto allocated=source->allocated_ranges(offset,offset+bytes.size())) {
+    void selected_range(std::span<const std::uint8_t> bytes,std::size_t offset,const MappedFile &source) {
+        if (bytes.size()>=search_detail::BlockIndex::min_file && !plan.matches_zeroes) {
+            if (auto allocated=source.allocated_ranges(offset,offset+bytes.size())) {
                 const search_detail::SparseView sparse{*allocated,offset};
                 ByteRanges starts;
                 sparse.candidates(starts,bytes.size(),plan.max_size-1);
@@ -843,16 +820,14 @@ struct FileSearch {
             }
         }
         std::size_t done=0;
-        if (source) {
-            // Keep the device decision for the range. A tile boundary
-            // should not trigger a fresh OpenCL startup on a CPU scan.
-            bool allow_gpu=options.gpu==GpuMode::On || plan.terms.size()!=2;
-            auto visit=[&](auto block,std::size_t base,std::size_t first,std::size_t end) {
-                window(block,offset+base,first,end,allow_gpu);
-                allow_gpu=options.gpu==GpuMode::On || plan.gpu_patterns.has_value();
-            };
-            if (selected_pipeline(*source,offset,bytes.size(),done,visit)) return;
-        }
+        // Keep the device decision for the range. A tile boundary
+        // should not trigger a fresh OpenCL startup on a CPU scan.
+        bool allow_gpu=options.gpu==GpuMode::On || plan.terms.size()!=2;
+        auto visit=[&](auto block,std::size_t base,std::size_t first,std::size_t end) {
+            window(block,offset+base,first,end,allow_gpu);
+            allow_gpu=options.gpu==GpuMode::On || plan.gpu_patterns.has_value();
+        };
+        if (selected_pipeline(source,offset,bytes.size(),done,visit)) return;
         // A failed read can fall back to the mapping. Only the ordered
         // visitor advances done, so the delivered prefix is never replayed.
         mapped_window(bytes,offset,done,bytes.size());
@@ -918,13 +893,13 @@ struct FileSearch {
         return true;
     }
 
-    void captured_windows(const search_detail::SearchSelection &view,std::span<const std::uint8_t> data,
-                          const MappedFile *source) {
+    void captured_windows(const search_detail::SearchSelection &view,const MappedFile &source) {
+        const auto data=source.bytes();
         search_detail::CapturedWindow block;
         const auto ahead=plan.max_size-1+options.context;
         search_detail::CapturedPlan spans(view);
         const bool pack=options.gpu==GpuMode::On;
-        if (!pack && source && spans.consecutive && ordered_capture(view,*source,spans.total)) return;
+        if (!pack && spans.consecutive && ordered_capture(view,source,spans.total)) return;
         const bool serial=ahead>spans.step || (!pack && search_detail::search_workers()==1) ||
             (spans.chunks.size()<16 && view.ranges.size()<=64);
         const auto matches=[&](std::span<const std::uint8_t> bytes,std::size_t starts) {
@@ -984,7 +959,8 @@ struct FileSearch {
         if (pack && !serial && !stats.limit_reached) flush();
     }
 
-    bool selected(std::span<const std::uint8_t> data,const MappedFile *source=nullptr) {
+    bool selected(const MappedFile &source) {
+        const auto data=source.bytes();
         const auto view=search_detail::search_selection(data,options.region,options.module);
         if (!view.error.empty()) {
             stats.error=view.error;
@@ -993,7 +969,7 @@ struct FileSearch {
         stats.partial|=view.partial;
         if (!view.rvas.empty()) {
             captured=&view;
-            captured_windows(view,data,source);
+            captured_windows(view,source);
             captured=nullptr;
             ++stats.files;
             return true;
@@ -1009,21 +985,18 @@ struct FileSearch {
 
     bool run(std::optional<std::size_t> length, bool single=true) {
         const bool restricted=!options.region.empty() || !options.module.empty();
-        if (stored && (restricted || minidump_file(stored->bytes))) return selected(stored->bytes);
-        if (!stored && (restricted || (single && length && *length>=search_detail::BlockIndex::min_file))) {
+        if (restricted || (single && length && *length>=search_detail::BlockIndex::min_file)) {
             MappedFile source(path);
-            if (restricted) return source.valid() && selected(source.bytes(),&source);
-            if (source.valid() && minidump_file(source.bytes())) return selected(source.bytes(),&source);
+            if (restricted) return source.valid() && selected(source);
+            if (source.valid() && minidump_file(source.bytes())) return selected(source);
         }
         if (length && *length >= search_detail::BlockIndex::min_file) {
             if (!indexed(*length) && !stream(*length)) return false;
-        } else if (stored) {
-            window(stored->bytes,0,0,stored->bytes.size());
         } else {
             MappedFile source(path);
             if (!source.valid() || (length && *length!=source.size())) return false;
             length=source.size();
-            if (single && minidump_file(source.bytes())) return selected(source.bytes(),&source);
+            if (single && minidump_file(source.bytes())) return selected(source);
             window(source.bytes(),0,0,*length);
         }
         ++stats.files;
@@ -1195,16 +1168,6 @@ struct FileSearch {
             }
             return scan_range(resume,length);
         };
-        if (stored) {
-            std::size_t cursor=0;
-            auto seek=[&](std::size_t pos){cursor=pos;return true;};
-            auto read=[&](std::uint8_t *dest,std::size_t count){
-                if (!stored->read(cursor,{dest,count})) return false;
-                cursor+=count;
-                return true;
-            };
-            return buffered(seek,read,0,ranges);
-        }
         std::size_t resume = 0;
 
 #ifdef _WIN32
@@ -1299,19 +1262,6 @@ struct FileSearch {
 SearchStats search_tree_streaming(const std::filesystem::path&root,const SearchOptions&o){
     SearchStats st;if(o.needle.empty())return st;std::vector<Candidate>files;std::error_code ec;
     if(link_or_reparse(root))return st;
-    if (o.zip_member) {
-        SearchPlan plan(o);
-        st.error=native::with_zip_member(root,*o.zip_member,o.zip_member_bytes,true,
-            [&](const auto &source,const native::StoredMember *view,std::uint32_t crc,std::string_view name) {
-                NativeAnswer result;
-                const auto length=view ? view->bytes.size() : std::filesystem::file_size(source,ec);
-                FileSearch scan(source,root,o,plan,st,view,crc,name);
-                if (ec || length>std::numeric_limits<std::size_t>::max() || !scan.run(static_cast<std::size_t>(length)))
-                    result.error=st.error.empty() ? "could not read the selected ZIP member" : st.error;
-                return result;
-            }).error;
-        return st;
-    }
     const bool single=std::filesystem::is_regular_file(root,ec);
     if(single) add_candidate(files,root);
     else if(std::filesystem::is_directory(root,ec)) {
@@ -1329,7 +1279,7 @@ SearchStats search_tree_streaming(const std::filesystem::path&root,const SearchO
     });
     SearchPlan plan(o);
     for(const auto&f:files){
-        FileSearch scan(f.path, f.path, o, plan, st);
+        FileSearch scan(f.path, o, plan, st);
         if ((f.size_known && f.size>std::numeric_limits<std::size_t>::max()) ||
             !scan.run(f.size_known ? std::optional{static_cast<std::size_t>(f.size)} : std::nullopt,single))
             record_unreadable(st,f.path);

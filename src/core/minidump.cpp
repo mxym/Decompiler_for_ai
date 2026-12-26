@@ -1,5 +1,5 @@
 #include "dfa/minidump.hpp"
-#include "dfa/zip_name.hpp"
+#include "dfa/utf8.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -66,7 +66,7 @@ std::string basename(Bytes data,U32 at) {
         }
         if (cp<32 || cp==127 || (cp>=0xd800 && cp<=0xdfff))
             throw std::runtime_error("invalid minidump module name");
-        zip_detail::append_utf8_cp(out,cp);
+        append_utf8_cp(out,cp);
     }
     return out;
 }

@@ -85,8 +85,8 @@ std::uint32_t fold_blocks(std::uint32_t crc, const mz_uint8 *&p, size_t &size) {
 #endif
 } // namespace
 
-// ZIP uses IEEE CRC-32. Independent table lookups remove the per-byte
-// dependency chain and support incremental calls from the inflate callback.
+// IEEE CRC-32 for index records and cache data. Independent lookups remove
+// the per-byte dependency chain and allow incremental updates.
 extern "C" mz_ulong mz_crc32(mz_ulong previous, const mz_uint8 *p, size_t size) {
     auto crc = ~static_cast<std::uint32_t>(previous);
 #if defined(DFA_CRC_CLMUL)

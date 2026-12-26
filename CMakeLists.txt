@@ -22,8 +22,7 @@ add_library(dfa_vendors STATIC
     third_party/miniz/miniz.c
     third_party/miniz/miniz_tdef.c
     third_party/miniz/miniz_tinfl.c
-    third_party/miniz/miniz_zip.c
-    src/core/zip_crc.cpp)
+    src/core/crc32.cpp)
 set_source_files_properties(third_party/miniz/miniz.c PROPERTIES COMPILE_DEFINITIONS USE_EXTERNAL_MZCRC)
 target_compile_definitions(dfa_vendors PUBLIC ZYDIS_STATIC_BUILD=1 ZYAN_STATIC_BUILD=1)
 target_include_directories(dfa_vendors SYSTEM PUBLIC third_party/zydis third_party/miniz third_party/abseil)
@@ -36,7 +35,6 @@ add_library(dfa_core STATIC
     src/core/session_search.cpp
     src/core/native_flow.cpp
     src/core/native_exception.cpp
-    src/core/container_ingress.cpp
     src/core/mapped_file.cpp
     src/core/native_cache.cpp
     src/core/native_apx.cpp
@@ -73,7 +71,6 @@ add_library(dfa_core STATIC
     src/core/native_scalar_ssa.cpp
     src/core/native_local.cpp
     src/core/native_macho.cpp
-    src/core/native_member.cpp
     src/core/native_noreturn.cpp
     src/core/native_pdb.cpp
     src/core/native_project.cpp
@@ -100,8 +97,6 @@ add_library(dfa_core STATIC
     src/core/search.cpp
     src/core/search_avx2.cpp
     src/core/sha256.cpp
-    src/core/zip_directory.cpp
-    src/core/zip_name.cpp
 )
 add_library(dfa::core ALIAS dfa_core)
 find_package(Threads REQUIRED)
@@ -112,7 +107,7 @@ if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
     set_source_files_properties(src/core/search_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
 endif()
 
-add_executable(dfa src/main.cpp src/archive_cli.cpp src/header_cli.cpp)
+add_executable(dfa src/main.cpp src/header_cli.cpp)
 target_link_libraries(dfa PRIVATE dfa_core)
 target_compile_definitions(dfa PRIVATE DFA_VERSION="${PROJECT_VERSION}")
 if(WIN32)
@@ -180,7 +175,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        foreach(suite native_query native_apx runtime_image evidence_views search_ranges zip_list standalone native_elf native_elf_exits native_elf_split native_macho
+        foreach(suite native_query native_apx runtime_image evidence_views search_ranges standalone native_elf native_elf_exits native_elf_split native_macho
                       native_project native_debug native_fields native_large_fields native_pdb native_coff native_go native_callsite native_call_inputs native_stride
                       native_alternatives native_paths native_rejoin native_dispatch native_predicates native_loaded_conditions
                       native_frame native_spills native_returns native_exit native_notes

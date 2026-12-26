@@ -1,6 +1,7 @@
 #include "native_project.hpp"
 #include "native_function.hpp"
-#include "dfa/zip_name.hpp"
+#include "dfa/utf8.hpp"
+#include <algorithm>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -122,7 +123,7 @@ std::unique_ptr<Project> Project::read(const std::filesystem::path &path,const I
         if (index==1 && s.starts_with("\xef\xbb\xbf")) s.remove_prefix(3);
         if (s.ends_with('\r')) s.remove_suffix(1);
         try {
-            if (!zip_detail::valid_utf8(s) || std::any_of(s.begin(),s.end(),[](unsigned char c) {
+            if (!valid_utf8(s) || std::any_of(s.begin(),s.end(),[](unsigned char c) {
                 return (c<32 && c!='\t') || c==127;
             })) throw std::invalid_argument("expected a UTF-8 text line");
             s=trim(s);

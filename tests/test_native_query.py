@@ -9,7 +9,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import zipfile
 
 from native_explain_cases import check_explain_cases
 from native_xref_cases import check_xref_cases, check_transfer_flags, check_transfer_batches
@@ -1244,44 +1243,14 @@ def main():
                 assert proc.returncode == 0 and json.loads(out) == calls and not built.exists()
             finally:
                 if proc.poll() is None: proc.kill()
-        archive = Path(tmp) / "sample.zip"
-        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
-            z.writestr("readme.txt", "hello")
-            z.writestr("nested/sample.exe", image())
-        path = archive
-        inside = query("--zip-member=1", "--asm=entry")
-        assert inside["lines"] == result["lines"] and "member 1" in inside["scope"]
-        assert batch("--asm", b"entry\n1020", "--zip-member=1") == [inside, query("--zip-member=1","--asm=1020")]
-        assert batch("--xref", b"1020\n1020", "--zip-member=1") == [query("--zip-member=1","--xref=1020")]*2
-        member, = cache.glob("dfa-members-v1/*.bin")
-        saved = member.stat().st_mtime_ns
-        assert query("--zip-member=1", "--asm=entry") == inside
-        assert saved == member.stat().st_mtime_ns
-        stored = Path(tmp)/"stored member.zip"
-        with zipfile.ZipFile(stored,"w",zipfile.ZIP_STORED) as z:
-            z.writestr("sample.exe",image())
-        path=stored
-        before=set(member.parent.glob("*.bin"))
-        direct=query("--zip-member=0","--zip-member-bytes=1","--asm=entry")
-        assert direct["lines"]==result["lines"] and set(member.parent.glob("*.bin"))==before
-        assert query("--zip-member=0","--asm=entry")==direct
-        path=archive
-        refused=subprocess.run([exe,path,"--zip-member=1","--zip-member-bytes=1","--asm=entry"],capture_output=True)
-        assert refused.returncode!=0 and b"budget" in refused.stderr
-        assert query("--zip-member=1","--zip-member-bytes=4096","--asm=entry")==inside
-        # Both ZIP methods must reject a bad CRC before publishing a member.
-        for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-            path = Path(tmp) / f"wrong-crc-{method}.zip"
-            with zipfile.ZipFile(path, "w", compression=method) as z:
-                z.writestr("sample.exe", image() + bytes(65537))
-            raw = bytearray(path.read_bytes())
-            central = raw.index(b"PK\x01\x02")
-            raw[central + 16] ^= 1
-            path.write_bytes(raw)
-            previous = set(member.parent.glob("*.bin"))
-            bad = subprocess.run([exe, path, "--zip-member=0", "--asm=entry"], capture_output=True)
-            assert bad.returncode != 0 and b"CRC" in bad.stderr
-            assert set(member.parent.glob("*.bin")) == previous
+        # A nested path and a different basename must preserve coordinates in batches.
+        path = Path(tmp) / "普通目录" / "test app.exe"
+        path.parent.mkdir()
+        path.write_bytes(image())
+        assert query("--asm=entry") == result
+        assert batch("--asm", b"entry\n1020") == [result, query("--asm=1020")]
+        assert batch("--xref", b"1020\n1020") == [calls, calls]
+        assert query("--xref=1020") == calls
     print("[PASS] native PE64 static queries")
 
 

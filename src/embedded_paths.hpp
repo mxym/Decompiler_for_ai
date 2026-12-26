@@ -1,6 +1,6 @@
 #pragma once
 #include "dfa/minidump.hpp"
-#include "dfa/zip_name.hpp"
+#include "dfa/utf8.hpp"
 #include <cstring>
 #include <unordered_set>
 
@@ -88,7 +88,7 @@ private:
         std::string text;
         if constexpr (step==1) {
             const std::string_view raw(reinterpret_cast<const char *>(data.data()+start),end-start);
-            if (!zip_detail::valid_utf8(raw)) return {};
+            if (!valid_utf8(raw)) return {};
             text=raw;
         } else {
             for (auto i=start;i<end;i+=step) {
@@ -98,7 +98,7 @@ private:
                     if (i>=end || code(i)<0xdc00 || code(i)>0xdfff) return {};
                     cp=0x10000+((cp-0xd800)<<10)+(code(i)-0xdc00);
                 } else if (cp>=0xdc00 && cp<=0xdfff) return {};
-                zip_detail::append_utf8_cp(text,cp);
+                append_utf8_cp(text,cp);
             }
         }
         return text;

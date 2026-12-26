@@ -7,7 +7,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import zipfile
 
 from test_native_query import image, program
 from native_xmm_cases import check_float_returns, check_xmm
@@ -408,10 +407,7 @@ def check(exe, root):
     for index in (0,1):
         assert len({rows[k*4+index]["text"] for k in range(5)})==5
     assert rows[3]["text"]!=rows[15]["text"] and rows[19]["text"]=="db 0xb8"
-    archive = root/"sample.zip"
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("module.exe", data)
-    assert query("--zip-member=0","--linear-asm=1000..100e","--native-limit=all",source=archive)["lines"] == joined
+    assert query("--linear-asm=off:200..off:20e", "--native-limit=all")["lines"] == joined
     raw = root/"raw.bin"
     raw.write_bytes(bytes(range(47)))
     view = "off:0x1..off:0x2f"
@@ -840,9 +836,7 @@ def check(exe, root):
     assert callee["lines"]==query("--explain=1020")["lines"]
     assert query("--calls=entry","--native-skip=2")["lines"]==rows[2:]
     assert query("--calls=entry","--native-skip=4294967295")["lines"]==[]
-    with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as z:
-        z.writestr("calls.exe",grouped)
-    assert query("--zip-member=0","--calls=entry",source=archive)["lines"]==rows
+    assert query("--calls=off:200")["lines"] == rows
 
     # Without unwind or export records, only the selected row tells us which
     # walk reached this call. A different walk can reach the very same site.

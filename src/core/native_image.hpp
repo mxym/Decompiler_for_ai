@@ -44,8 +44,8 @@ struct Image {
     std::unique_ptr<NativeSymbols> symbols;
     std::unique_ptr<NativeSymbols> coff;
     std::unique_ptr<const Project> project;
-    // Debug metadata is needed only for function presentation. The session
-    // owns the input path. ZIP members never look for a PDB next to the ZIP.
+    // File-backed images borrow the session path for adjacent PDB lookup.
+    // A dump has no adjacent image file.
     const std::filesystem::path *input_path=nullptr;
     mutable std::unique_ptr<DebugTypes> debug;
     mutable std::unique_ptr<PdbTypes> pdb;

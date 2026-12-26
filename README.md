@@ -54,13 +54,11 @@ guards 186a 3
 | 哪些分支能走到一个指令地址 | `--guards=RVA`，返回分支方向及可核对的比较指令 |
 | Windows 转储中已采集的代码和数据 | `dfa app.dmp --header` 查看首个模块，`--header=modules` 列出基址，`--explain=va:地址` 自动选择所属模块。当前源码支持[另存模块快照和自有程序取样](docs/CLI.md#运行时镜像) |
 | 头部里的 PDB 和文件内的路径 | `--header` 只读元数据，`--header=paths` 额外扫描绝对路径字符串 |
-| ZIP 内某个程序 | `--zip-list --json`，随后用 `--zip-member=N --explain=entry` |
-| 展开普通 ZIP 并静态分析子文件 | `--extract --recursive --json` |
 | 复用已确认的函数签名、字段和注释 | `--project=notes.dfa --session-compact`。见[项目文件示例](docs/CLI.md#项目文件) |
 
 ## 构建
 
-使用 CMake 3.20 或更新版本和支持 C++20 的编译器。解码器和压缩库源码随仓库提供，默认反编译、xref 和 ZIP 查询都可离线构建和使用。
+使用 CMake 3.20 或更新版本和支持 C++20 的编译器。解码器和压缩库源码随仓库提供，反编译、xref 和字符串搜索都可离线构建和使用。
 
 Windows 和 Linux 支持用 OpenCL 1.2 GPU 做字符串匹配、批量函数解码和控制流遍历。首次搜索可直接从 CPU 返回靠前的命中，持续扫描时可在后台启动 GPU。已有的块索引可以直接排除无关数据。CPU 同时处理复杂指令并整理结果。没有可用驱动时使用 CPU。
 
@@ -96,4 +94,4 @@ xref 从入口、异常表、导出、TLS 回调和 Guard CF 表开始遍历，�
 
 有 PE 运行时边界的大函数可以用 `explain` 或 `decompile` 连续翻页。大型多分支函数以及代码很短但跳转表很长的函数，默认 `explain` 首页会列出主要入口。若第 1 个导航项是跳转表，输入 `explain @1[37]` 即可打开下标 37 对应的分支。用 `next` 可续读正文，用 `handlers 函数` 可查看 C++ 异常入口。
 
-原生查询、字符串搜索和 ZIP 组件源自 auto-refirst，在这个仓库独立构建。项目以 Apache-2.0 发布，内置 Zydis、Zycore-C 和 miniz 保留各自许可证。[CLI 手册](docs/CLI.md) · [第三方组件](THIRD_PARTY_NOTICES.md) · [来源说明](NOTICE)
+原生查询和字符串搜索源自 auto-refirst，在这个仓库独立构建。项目以 Apache-2.0 发布，内置 Zydis、Zycore-C 和 miniz 保留各自许可证。[CLI 手册](docs/CLI.md) · [第三方组件](THIRD_PARTY_NOTICES.md) · [来源说明](NOTICE)

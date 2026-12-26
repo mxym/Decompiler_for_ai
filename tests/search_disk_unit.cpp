@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
             dfa::MappedFile source(path);
             require(source.valid(), "could not map session fixture");
             for (auto gpu : {dfa::GpuMode::Off, dfa::GpuMode::Auto}) for (bool indexed:{false,true}) {
-                dfa::search_detail::BlockIndex index({},source.size(),{},0);
+                dfa::search_detail::BlockIndex index({},source.size());
                 dfa::SessionSearch search(gpu, false);
                 search.select_range(source.bytes(),0,&source,indexed ? &index : nullptr,dfa::SessionSearch::ReadMode::Disk);
                 if (indexed) {
@@ -187,7 +187,7 @@ int main(int argc, char **argv) {
             }
             dfa::MappedFile source(path);
             require(source.valid(),"cannot map the buffered fixture");
-            dfa::search_detail::BlockIndex index({},source.size(),{},0);
+            dfa::search_detail::BlockIndex index({},source.size());
             dfa::SessionSearch search(dfa::GpuMode::Off,false);
             search.select_range(source.bytes().subspan(start),start,&source,&index,dfa::SessionSearch::ReadMode::Buffered);
             for (auto pos:places) {
@@ -202,7 +202,7 @@ int main(int argc, char **argv) {
                     "learned filter lost an earlier buffered tile");
             // Let a complete miss read the unaligned stream first. Narrow and wide
             // starts can belong to a block spanning two consecutive input buffers.
-            dfa::search_detail::BlockIndex fresh({},source.size(),{},0);
+            dfa::search_detail::BlockIndex fresh({},source.size());
             dfa::SessionSearch names(dfa::GpuMode::Off,false);
             names.select_range(source.bytes().subspan(start),start,&source,&fresh,dfa::SessionSearch::ReadMode::Buffered);
             const auto empty=names.query(label+"-missing",1,false);

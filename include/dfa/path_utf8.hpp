@@ -43,10 +43,8 @@ inline std::string path_utf8(const std::filesystem::path& path) {
 #endif
 }
 
-// Convert an already UTF-8 native path spelling to the separator convention
-// used by archive/container member names. The separator is explicit so this
-// can be regression-tested on any host without rewriting a literal backslash
-// that is a valid POSIX filename character.
+// Convert native paths to generic separators without rewriting backslashes
+// that are literal filename characters on POSIX.
 inline std::string normalize_native_path_separators(std::string text, char native_separator) {
     if (native_separator == '\\') {
         std::replace(text.begin(), text.end(), '\\', '/');

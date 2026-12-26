@@ -1,7 +1,7 @@
 #include "native_pdb.hpp"
 #include "native_image.hpp"
 #include "dfa/mapped_file.hpp"
-#include "dfa/zip_name.hpp"
+#include "dfa/utf8.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -58,7 +58,7 @@ std::optional<Identity> codeview(const Image &image) {
 Path sibling(const Path &input,View path) {
     auto name=path.substr(path.find_last_of("/\\")+1);
     if (name.size()<=4 || name.size()>255 || name.find_first_of(":<>\"|?*")!=name.npos ||
-        !zip_detail::valid_utf8(name) || std::any_of(name.begin(),name.end(),[](unsigned char c){return c<32;}))
+        !valid_utf8(name) || std::any_of(name.begin(),name.end(),[](unsigned char c){return c<32;}))
         return {};
     std::string upper(name);
     for (auto &c:upper) if (c>='a' && c<='z') c=char(c-'a'+'A');

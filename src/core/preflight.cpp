@@ -152,7 +152,6 @@ PreflightHeader probe_preflight_header(std::span<const std::uint8_t>d,std::uint6
     }
     if(starts(d,{0,'a','s','m'}))return hint(Format::Wasm,"WebAssembly","bytecode_module",55,"WebAssembly signature routes full structural validation","high");
     if(d.size()>=8&&starts(d,{'d','e','x','\n'}))return hint(Format::Dex,"DEX","bytecode_module",55,"DEX header prefix routes full validation","high");
-    if(starts(d,{'P','K',3,4})||starts(d,{'P','K',5,6})||starts(d,{'P','K',7,8}))return hint(Format::Zip,"ZIP/container","container",50,"ZIP signature routes APK/JAR/container validation");
     if(starts(d,{'-','=','=', '-', '-', '=', '=', '-', '-', '=', '=', '-', '-', '=', '=', '-'}))return hint(Format::IoStore,"Unreal IoStore TOC","iostore_toc",55,"fixed IoStore UTOC magic routes full bounded section and partition validation","high");
     if(starts(d,{'G','D','P','C'}))return hint(Format::GodotPck,"Godot PCK","container",50,"Godot PCK magic routes full structural validation");
     if(asar_header(d,file_size))return hint(Format::Asar,"Electron ASAR","container",55,"bounded ASAR Pickle geometry and JSON files marker route full container validation","medium");

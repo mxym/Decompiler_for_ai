@@ -3,14 +3,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
-#include <optional>
 #include <vector>
 namespace dfa {
 struct SearchOptions {
     std::string needle, module, region;
     std::vector<std::string> extra_needles;
-    std::optional<std::uint32_t> zip_member;
-    std::uint64_t zip_member_bytes=UINT64_C(512) << 20;
     bool ignore_case=false;
     bool build_index=false;
     bool recursive=true;

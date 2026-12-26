@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import struct
 import subprocess
-import zipfile
 
 
 def check_transfer_flags(exe, tmp, program):
@@ -752,11 +751,8 @@ def check_xref_cases(exe, tmp, image):
     assert row["lines"] == [line(ip, "address") for ip in (0x1010, 0x1020, 0x1030)], row
     assert "TLS callbacks=1" in row["scope"] and "CFG targets=1" in row["scope"]
     assert empty["lines"] == [] and empty["coverage"] == "partial" and not empty["limited"]
-    archive = root / "members.zip"
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as out:
-        out.writestr("sample.dll", data)
-    zipped = json.loads(subprocess.check_output([exe, archive, "--zip-member=0", "--xref=2190", "--json"], env=env))
-    assert zipped["lines"] == row["lines"] and zipped["coverage"] == row["coverage"]
+    direct = json.loads(subprocess.check_output([exe, root / "roots.exe", "--xref=2190", "--json"], env=env))
+    assert direct["lines"] == row["lines"] and direct["coverage"] == row["coverage"]
     # Partial metadata in each table must preserve other valid discoveries.
     struct.pack_into("<I", data, 0x414, 0xffffffff)
     struct.pack_into("<Q", data, 0x478, base + 0x21fc)

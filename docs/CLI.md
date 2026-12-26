@@ -434,7 +434,7 @@ Win64 固定栈位置由展开记录和实际指令共同核对。比如 `scope`
 
 乘法、加偏移、循环移位再比较的组合，有时等价于 `i32(arg1) % 7 == -1` 这样的余数判断。工具会核对满足条件的完整取值集合。有符号余数与被除数同号或为零。`div` 和 `idiv` 只有在能确定被除数高半部、除数非零且商不会溢出时才合并为表达式。
 
-`explain`、`decompile` 和 `fields` 按函数尝试读取 ELF 或 PE 内嵌的 DWARF，也可以读取本地 PE 同目录中 GUID 和 Age 匹配的 PDB。优先尝试与程序同名的 PDB，其次尝试调试记录中的文件名。不会按记录里的目录找文件或在线下载符号。ZIP 成员不查旁边的 PDB。解析范围有限，无法确认时保留原偏移和操作数。
+`explain`、`decompile` 和 `fields` 按函数尝试读取 ELF 或 PE 内嵌的 DWARF，也可以读取本地 PE 同目录中 GUID 和 Age 匹配的 PDB。优先尝试与程序同名的 PDB，其次尝试调试记录中的文件名。不会按记录里的目录找文件或在线下载符号。解析范围有限，无法确认时保留原偏移和操作数。
 
 结果中的 `DWARF`、`PDB` 标出签名来源，显式项目签名优先。DWARF 声明没有参数名时，工具可在入口寄存器吻合时用 `argN` 标明槽位。命名字段要求偏移和访问宽度匹配。若形参和局部指针在整条指令上共用寄存器，可能显示 `((Detail*)order)->tax` 这样的局部转换。不会把这个类型推广到整个函数。函数指针用 `fn*` 简写，不推断回调原型。
 
@@ -503,7 +503,7 @@ Customer+4 u16 tier
 
 如果分析无调试信息的文件，但已经核对了一维标量数组的布局，可在项目里写 `Order+0xa u16 line.data[4]`。这声明数组在 Order 内从字节偏移 0xa 开始，含 4 个连续的 u16，`line.data` 是可选的点分成员路径。只有读写宽度和起点恰好覆盖一个已声明的元素时才用下标显示，例如 `order->line.data[2]`；跨元素、错位或不能确定为固定偏移的访问仍保留原始寻址。数组长度和类型来自这项人工声明，不能由步长或一次读写推断。
 
-输出中的 `project` 表示使用了用户声明。声明影响显示和按名查找，保留二进制本身的调用目标、函数边界和引用索引。相同的项目文件可用于重复查询和已选中的 ZIP 成员，请为所分析的具体文件维护对应声明。
+输出中的 `project` 表示使用了用户声明。声明影响显示和按名查找，保留二进制本身的调用目标、函数边界和引用索引。同一输入的后续查询可以复用项目文件。
 
 `explain` 和 `decompile` 把多条指令合成一行时，行内的 `// +0x1011 备注` 表示备注来自 RVA `1011` 处的原指令。注释不改变按行查询的地址。
 
@@ -542,7 +542,7 @@ guards 186a 3
 
 内置伪 C 和 xref 的依赖已随源码提供。Windows x64 另保留显式的 `--ghidra=RVA`，选择它时才需要可选的 Rizin/Ghidra 后端。安装工具为 `tools/install_native_backend.py`。
 
-字符串会话也可直接打开普通数据文件。`search` 将命令后第一个分隔符以后的内容作为完整关键词，可包含空格。搜索按所选范围内的偏移顺序，返回首个有命中的 1 MiB 区间。每页最多 `--native-limit` 条，默认 12。同一偏移有两种匹配时分别标注编码。`limited: true` 时用 `search-next` 续查，最后一页可能为空。`limited: false` 表示本次搜索已结束。`--search-ignore-case` 允许 ASCII 大小写折叠。`search-in` 接受 PE 段名或左闭右开的十六进制文件偏移区间，结果仍使用原文件偏移。ZIP 成员查询的偏移相对于成员开头。
+字符串会话也可直接打开普通数据文件。`search` 将命令后第一个分隔符以后的内容作为完整关键词，可包含空格。搜索按所选范围内的偏移顺序，返回首个有命中的 1 MiB 区间。每页最多 `--native-limit` 条，默认 12。同一偏移有两种匹配时分别标注编码。`limited: true` 时用 `search-next` 续查，最后一页可能为空。`limited: false` 表示本次搜索已结束。`--search-ignore-case` 允许 ASCII 大小写折叠。`search-in` 接受 PE 段名或左闭右开的十六进制文件偏移区间，结果仍使用原文件偏移。
 
 无索引时从查询范围开头查找。只需要第一处命中时可用 `--native-limit=1`。会话在扫描大文件的同时记录已读块的特征。换词时可以排除这些块，尚未检查的区间仍参与搜索。覆盖完整且有足够区分度时会自动保存索引，下次打开可以复用。缓存目录不可用时，已读块的信息仍可在本次会话中复用。每一处命中都用原始字节核对。
 
@@ -570,25 +570,21 @@ guards 186a 3
 
 需要核对设备和实际工作量时，设置环境变量 `DFA_GPU_TRACE=1`。进程退出时会向标准错误写入设备名、各内核调用次数、GPU 直接完成的函数数，以及上传和回传字节数。
 
-## 字符串与容器
+## 文件和目录搜索
 
 ```sh
 dfa directory --search=配置错误 --search=error --search-limit=5 --json
-dfa archive.zip --zip-list --zip-skip=0 --zip-limit=32 --json
-dfa archive.zip --zip-member=2 --search=hello --search-index --json
-dfa archive.zip --zip-member=2 --explain=entry --json
-dfa archive.zip --extract --recursive --artifact-root=case-output --json
+dfa app.exe --search=hello --search-in=.rdata --json
+dfa app.exe --search=hello --search-index --json
 ```
 
-搜索读取 UTF-8 与 UTF-16LE 字符串，返回文件偏移。`--search-index` 构建可复用的块过滤器。`--search-ignore-case` 处理 ASCII 大小写。在支持的机器上自动启用 AVX2。普通 ZIP 支持存储和 Deflate，成员编号从 0 开始。单成员按需展开的默认上限为 512 MiB，可用 `--zip-member-bytes=N` 调整。
-
-批量解包默认写入 `<输入>.dfa/members`，验证路径、CRC 和长度。指定 `--recursive` 后，嵌套 ZIP 在独立目录展开，有可用入口的 x86-64 PE、ELF 和单架构 Mach-O 子文件给出入口的短视图。默认递归深度为 4，全树共用 4096 个文件和 512 MiB 的展开预算，分别可用 `--artifact-depth`、`--artifact-nodes`、`--artifact-bytes` 调整。JSON 的 `partial`、`omitted` 和 `first_issue` 记录省略情况。
+搜索读取 UTF-8 与 UTF-16LE 字符串，返回文件偏移。用 `--search-index` 构建可复用的块过滤器，`--search-ignore-case` 处理 ASCII 大小写。在支持的机器上自动启用 AVX2。
 
 ## 缓存与退出码
 
 会话在多处函数间来回查询时，会额外保留最近访问的完整函数分析结果，按估算内存 128 MiB 和 512 个函数淘汰。连续只看新函数会逐步释放这些结果。此缓存仅在会话内有效，进程总内存还包括索引、当前分析及分配器开销。
 
-用 `DFA_CACHE` 可指定独立缓存目录。Windows 默认在 `%LOCALAPPDATA%/dfa/cache`，其他系统默认使用临时目录下以 `dfa-` 开头的专用子目录。xref/查询缓存总配额为 256 MiB，ZIP 成员有独立配额。
+用 `DFA_CACHE` 可指定独立缓存目录。Windows 默认在 `%LOCALAPPDATA%/dfa/cache`，其他系统默认使用临时目录下以 `dfa-` 开头的专用子目录。xref/查询缓存总配额为 256 MiB。
 
 Linux 上，大文件跨进程复用索引以输入内容稳定为前提。其他进程通过持续打开的可写映射改动文件时，文件系统可能保留相同时间戳，xref 和搜索索引可能仍反映修改前的内容。
 

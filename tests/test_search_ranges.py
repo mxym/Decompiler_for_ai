@@ -3,7 +3,6 @@ import ctypes
 import json
 import struct
 import zlib
-import zipfile
 import os
 from pathlib import Path
 import random
@@ -267,15 +266,14 @@ def check_localized_quick_queries(binary, tmp):
         assert output("--header", zh) == [chinese]
         assert output("--header", "--json") == output("--header", "--json", zh)
 
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("目录/词.txt", "ticket 已完成")
-    args = ["--search=ticket", "--search=other", "--zip-member=0"]
+    path.write_bytes("ticket 已完成".encode("utf-8"))
+    args = ["--search=ticket", "--search=other"]
     assert output(*args, zh) == [
-        f'[命中] {path}  成员=0  名称="目录/词.txt"  偏移=0x0  ascii  搜索词="ticket"  ticket 已完成',
+        f'[命中] {path}  偏移=0x0  ascii  搜索词="ticket"  ticket 已完成',
         "搜索完成：文件数=1 字节数=16 命中数=1",
     ]
     assert output(*args, "--search-limit=1", zh)[-1] == "已达到搜索上限：文件数=1 输入文件字节数=16 命中数=1"
-    assert output(*args)[0] == f'[HIT] {path}  member=0  name="目录/词.txt"  off=0x0  ascii  needle="ticket"  ticket 已完成'
+    assert output(*args)[0] == f'[HIT] {path}  off=0x0  ascii  needle="ticket"  ticket 已完成'
     assert output(*args, "--json", zh) == output(*args, "--json")
 
 
@@ -389,52 +387,34 @@ def check_hot_literals(binary, tmp):
             assert proc.wait(timeout=20)==0
 
 
-def check_member_search(binary, tmp):
-    archive = tmp / "资源.zip"
+def check_boundary_search(binary, tmp):
+    path = tmp / "资源.bin"
     words = ["配置", "end-tag"]
     payload = bytearray(8 * 1024 * 1024 + 256)
     offset = (1 << 20) - 1
     payload[offset:offset+4] = words[0].encode("utf-16le")
     payload[-7:] = b"end-tag"
-    with zipfile.ZipFile(archive, "w") as writer:
-        for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-            writer.writestr(str(method), payload, method)
-        writer.writestr("unrelated", b"other-tag")
-        writer.writestr("empty", b"", zipfile.ZIP_DEFLATED)
-        writer.writestr("empty-stored", b"")
-    for member in (0, 1):
-        flag = f"--zip-member={member}"
-        for extra in ([], ["--search-index"], []):
-            rows = query(binary, archive, words, flag, *extra)
-            assert [(r["offset"], r["encoding"]) for r in rows] == [(offset,"utf16le"),(len(payload)-7,"ascii")]
-            assert all(Path(r["file"]) == archive and r["zip_member"] == member for r in rows)
-        assert query(binary, archive, words, flag, "--search-limit=1") == rows[:1]
-        assert session_hits(binary, archive, words, flag) == [
-            [{"offset": offset, "encoding": "utf16le"}], [{"offset": len(payload) - 7, "encoding": "ascii"}],
-        ]
-    for member in (0, 1, 3, 4):
-        proc = subprocess.run([binary, archive, f"--zip-member={member}", "--search=other-tag", "--json"],
-                              capture_output=True)
+    path.write_bytes(payload)
+    for extra in ([], ["--search-index"], []):
+        rows = query(binary, path, words, *extra)
+        assert [(r["offset"], r["encoding"]) for r in rows] == [(offset,"utf16le"),(len(payload)-7,"ascii")]
+        assert all(Path(r["file"]) == path for r in rows)
+    assert query(binary, path, words, "--search-limit=1") == rows[:1]
+    assert session_hits(binary, path, words) == [
+        [{"offset": offset, "encoding": "utf16le"}], [{"offset": len(payload) - 7, "encoding": "ascii"}],
+    ]
+    empty = tmp / "empty.bin"
+    empty.write_bytes(b"")
+    other = tmp / "other.bin"
+    other.write_bytes(b"other-tag")
+    for source in (path, empty):
+        proc = subprocess.run([binary, source, "--search=other-tag", "--json"], capture_output=True)
         assert proc.returncode == 1 and not proc.stdout and not proc.stderr, proc
-    for args in (["--zip-member=1","--zip-member-bytes=4"], ["--zip-member=99"]):
-        proc = subprocess.run([binary, archive, *args, "--search=end-tag", "--json", "--json-errors"],
+    assert query(binary, other, ["other-tag"])[0]["offset"] == 0
+    for flag in ("--search-in=.text", "--search-in=2..1"):
+        proc = subprocess.run([binary, path, flag, "--search=end-tag", "--json", "--json-errors"],
                               capture_output=True)
         assert proc.returncode == 3 and not proc.stdout and json.loads(proc.stderr)["error"]["stage"] == "search"
-    assert query(binary, archive, ["other-tag"], "--zip-member=2")[0]["offset"] == 0
-    # Reproducible archives can preserve both length and timestamp across rebuilds.
-    rebuilt = tmp / "rebuilt.zip"
-    for method in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED):
-        stamp = None
-        for tag in ("CAT", "DOG"):
-            with zipfile.ZipFile(rebuilt, "w") as writer:
-                writer.writestr("records", tag.encode()+bytes(8<<20),method,compresslevel=0)
-            if stamp:
-                assert rebuilt.stat().st_size == stamp.st_size
-                os.utime(rebuilt, ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
-            stamp = rebuilt.stat()
-            assert query(binary,rebuilt,[tag],"--zip-member=0","--search-index")[0]["offset"] == 0
-        old = subprocess.run([binary,rebuilt,"--search=CAT","--zip-member=0","--json"],capture_output=True)
-        assert old.returncode == 1 and not old.stdout and not old.stderr
 
 
 def check_partial_directory(binary, tmp):
@@ -619,8 +599,8 @@ def main():
             literal = subprocess.run([binary, "--json", "--search=literal-path", "--", name],
                                      cwd=lookup.parent, capture_output=True)
             assert literal.returncode == 0 and json.loads(literal.stdout)["offset"] == 0, literal
-        for actions in (["--extract"], ["--recursive"]):
-            mixed = subprocess.run([binary, lookup, "--search=txt", *actions, "--json-errors"], capture_output=True)
+        for action in ("--header", "--explain=entry"):
+            mixed = subprocess.run([binary, lookup, "--search=txt", action, "--json-errors"], capture_output=True)
             assert mixed.returncode == 2 and not mixed.stdout
             assert "--search cannot be combined" in json.loads(mixed.stderr)["error"]["message"]
         missing=subprocess.run([binary,lookup,"--search-ignore-case","--json-errors"],capture_output=True)
@@ -653,6 +633,8 @@ def main():
         shutil.copy2(replacement,current)
         for flags in ([],["--search-index"],[]):
             assert query(binary,current,["NewLabel"],*flags)[0]["offset"]==0
+        old = subprocess.run([binary, current, "--search=OldLabel", "--json"], capture_output=True)
+        assert old.returncode == 1 and not old.stdout and not old.stderr
         if os.name=="nt":
             # CopyFile2 also copies ChangeTime. Install two saved versions with
             # identical basic timestamps against one destination file identity.
@@ -672,10 +654,11 @@ def main():
             assert query(binary,current,["NewLabel"],"--search-index")[0]["offset"]==0
             shutil.copy2(replacement,current)
             assert query(binary,current,["SameTime"])[0]["offset"]==0
-        for budget in (536870912,536870911):
-            bad=subprocess.run([binary,current,"--header","--json-errors",f"--zip-member-bytes={budget}"],capture_output=True)
-            assert bad.returncode==2 and "--zip-member" in json.loads(bad.stderr)["error"]["message"]
-        check_member_search(binary, Path(tmp))
+        for limit in (1, (1 << 64) - 1):
+            bad = subprocess.run([binary, current, "--header", "--json-errors", f"--search-limit={limit}"],
+                                 capture_output=True)
+            assert bad.returncode == 2 and json.loads(bad.stderr)["error"]["message"] == "search options require --search"
+        check_boundary_search(binary, Path(tmp))
         check_periodic_index(binary, Path(tmp), cache)
         check_localized_quick_queries(binary, Path(tmp))
         check_partial_directory(binary, Path(tmp))

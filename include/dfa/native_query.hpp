@@ -63,7 +63,7 @@ struct NativeAnswer {
 };
 
 // Call the lookup sequentially inside the visitor. All addresses refer to the
-// same open file (or materialized ZIP member).
+// same open file.
 struct NativeRequest {
     NativeMode mode;
     std::string_view location;
@@ -89,23 +89,16 @@ struct NativeRequest {
 // lifetime. Other queries share interactive state and must be serialized.
 using SessionLookup = std::function<NativeAnswer(const NativeRequest &)>;
 using SessionVisitor = std::function<NativeAnswer(const SessionLookup &)>;
-NativeAnswer visit_native_session(const std::filesystem::path &path, std::optional<std::uint32_t> member,
-                                  NativeMode mode, const SessionVisitor &visitor,
-                                  std::uint64_t inflate_limit = UINT64_C(512) << 20,
+NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode mode, const SessionVisitor &visitor,
                                   GpuMode gpu = GpuMode::Auto, bool search_ignore_case = false,
                                   const std::filesystem::path &project = {}, std::string_view module = {},
                                   std::string_view initial_location = {});
 using NativeLookup = std::function<NativeAnswer(std::string_view)>;
 using NativeVisitor = std::function<NativeAnswer(const NativeLookup &)>;
-NativeAnswer visit_native_queries(const std::filesystem::path &path, std::optional<std::uint32_t> member,
-                                  NativeMode mode, std::uint32_t limit, const std::string &from, std::uint32_t skip,
+NativeAnswer visit_native_queries(const std::filesystem::path &path, NativeMode mode, std::uint32_t limit,
+                                  const std::string &from, std::uint32_t skip,
                                   const NativeVisitor &visitor);
 
 NativeAnswer query_native_file(const std::filesystem::path &path, NativeMode mode, const std::string &location,
                                std::uint32_t limit, const std::string &from = {}, std::uint32_t skip = 0);
-namespace native {
-NativeAnswer query_zip_member(const std::filesystem::path &archive, std::uint32_t member, NativeMode mode,
-                              const std::string &location, std::uint32_t limit, const std::string &from,
-                              std::uint32_t skip);
-}
 } // namespace dfa

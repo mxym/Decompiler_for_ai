@@ -251,7 +251,7 @@ int main() {
     std::copy(marker.begin(),marker.end(),data.begin()+offset);
     // An empty backing path represents a live view without a persistent
     // identity. Each completed block should still filter later queries.
-    BlockIndex index({},data.size(),{},0);
+    BlockIndex index({},data.size());
     const std::array absent{index.query_mask(Pattern("missing",false,false))};
     const std::array present{index.query_mask(Pattern(marker,false,false))};
     index.observe(data,0,0,step);
