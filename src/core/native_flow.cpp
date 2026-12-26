@@ -2626,6 +2626,46 @@ static std::optional<StackOrigin> frame_spill(const Graph &g,const Image &image,
     return result;
 }
 
+struct FieldInputs { std::size_t first,end; };
+
+// Two fields may read from the same address calculation, or even
+// copy the very same register. Keep the first full chain and link
+// later copies to it. Never fold alternatives or match by address
+// alone: two slices of a register can have different entry widths.
+static void share_field_inputs(std::vector<NativeLine> &lines,std::span<const FieldInputs> chains) {
+    auto same=[](const NativeLine &a,const NativeLine &b) {
+        return a.rva==b.rva && a.reader_entry==b.reader_entry && a.text==b.text;
+    };
+    // Later removals do not change the positions of earlier chains.
+    for (auto n=chains.size();n>1;--n) {
+        const auto [first,end]=chains[n-1];
+        auto cut=end;
+        for (const auto &prior:chains.first(n-1)) {
+            auto a=end,b=prior.end;
+            while (a>first && b>prior.first && same(lines[a-1],lines[b-1])) {--a; --b;}
+            cut=std::min(cut,a);
+        }
+        if (cut==end) continue;
+        const auto &source=lines[cut];
+        if (std::ranges::any_of(lines,[&](const auto &line) {
+                return line.rva==source.rva && !same(line,source);
+            })) continue;
+        // A complete repeat already has a from/after address on the
+        // store. A shared tail needs an explicit link from its own use.
+        if (cut>first) {
+            auto &use=lines[cut-1].text;
+            const auto address="+0x"+hex_rva(source.rva);
+            if (source.text.starts_with("input base: ")) use+=" ; base from "+address;
+            else if (source.text.starts_with("stack store: ")) {
+                if (!use.ends_with(" ; stack from "+address)) use+=" ; stack from "+address;
+            } else if (source.text.starts_with("input: ") && !source.text.starts_with("input: entry "))
+                use+=" ; from "+address;
+            else continue;
+        }
+        lines.erase(lines.begin()+cut,lines.begin()+end);
+    }
+}
+
 // Each disjoint field can have several possible register inputs of its
 // own. Keep them beside the corresponding write, sharing the same work
 // budget for the whole word. Apply pagination after building the proof.
@@ -2635,14 +2675,19 @@ static void append_stack_fields(const Graph &g,const Image &image,std::uint32_t 
     OriginAssumptions assumptions{.call_frame=fields.assumes_call_frame};
     StackWork work;
     std::vector<NativeLine> inputs;
+    std::array<FieldInputs,8> chains;
+    unsigned count=0;
     bool unresolved=false;
     for (auto &store:fields.stores) {
         if (!store.literal && (g.code.overlapping || g.code.resume ||
             !store_input(g,image,entry,store,work,assumptions,inputs,use))) unresolved=true;
         out.lines.push_back(std::move(store.line));
+        if (!inputs.empty() && !out.lines.back().text.ends_with(" possible inputs"))
+            chains[count++]={out.lines.size(),out.lines.size()+inputs.size()};
         for (auto &row:inputs) out.lines.push_back(std::move(row));
         inputs.clear();
     }
+    share_field_inputs(out.lines,std::span(chains).first(count));
     if (unresolved) out.scope+="; earlier source unresolved";
     assumptions.note(out,image);
     if (out.lines.size()>limit) {

@@ -593,6 +593,40 @@ def check_stack_fields(exe, path):
         assert "stack read parts" not in b["scope"] and "high32:" not in str(b), (code,b)
 
 
+def check_shared_fields(exe, path):
+    def proof(code):
+        head=bytes.fromhex("4883ec38 "+code)
+        path.write_bytes(program([head+bytes.fromhex("488b442420 4883c438 c3")])[0])
+        pc=0x1000+len(head)
+        mem=f"origin {pc:x},mem64[rsp+32]"
+        for compact in (False, True):
+            direct,reload,first,rest=session(exe,path,mem,f"origin {pc+5:x},rax",mem+" 2","next",compact=compact)
+            assert direct["lines"]==reload["lines"][1:], (direct,reload)
+            assert first["limited"] and first["lines"]+rest["lines"]==direct["lines"][:4], (direct,first,rest)
+        return text(direct)
+
+    # Each store keeps its own address and source link. The repeated
+    # source appears once, even if the second use is on the next page.
+    same=proof("8b01 89442420 89442424")
+    assert len(same)==3 and all(same[i].endswith(" ; from +0x1004") for i in (0,2)), same
+    prior=proof("ffd0 89442420 89442424")
+    assert len(prior)==3 and prior[1].startswith("prior: call") and prior[2].endswith(" ; after +0x1004"), prior
+    # Distinguish a shared address calculation, a register value and
+    # a stack store. Keep both distinct consuming instructions.
+    base=proof("4889cb 8b4304 89442420 8b4308 89442424")
+    assert len(base)==5 and "input base: mov rbx, rcx" in base[2], base
+    assert "[rbx+0x04]" in base[1] and "[rbx+0x08] ; base from +0x1004" in base[-1], base
+    value=proof("8b01 89442420 ffc0 89442424")
+    assert len(value)==4 and value[-1]=="input: inc eax ; from +0x1004", value
+    stack=proof("89442410 0fb6442411 89442420 0fb6442412 89442424")
+    assert len(stack)==5 and "[rsp+0x11]" in stack[1] and "[rsp+0x12] ; stack from +0x1004" in stack[-1], stack
+    # Matching RVAs alone do not make the high and low inputs equal.
+    widths=proof("4489c3 885c2420 887c2421 885c2422 885c2423 89542424")
+    assert len(widths)==9 and "entry r8b" in widths[1] and "entry r8b" not in widths[3], widths
+    choices=proof("85c97407 b801000000 eb05 b802000000 89442420 89442424")
+    assert len(choices)==6 and choices[1:3]==choices[4:6] and "2 possible inputs" in choices[3], choices
+
+
 def check_stack_operand(exe, path):
     # Read at the selected PC, including a PC which itself changes the slot.
     frame = "4883ec38 "
@@ -1324,6 +1358,7 @@ if __name__ == "__main__":
         check_stack_parts(exe, Path(tmp)/"parts.dll")
         check_stack_fields(exe, Path(tmp)/"fields.dll")
         check_stack_call_roots(exe, Path(tmp)/"call-roots.dll")
+        check_shared_fields(exe, Path(tmp)/"shared-fields.dll")
         check_frame_suffix(exe, Path(tmp)/"frame-suffix.dll")
         check_stack_operand(exe, Path(tmp)/"operands-stack.dll")
         check_stack_writers(exe, Path(tmp)/"joined-writers.dll")
