@@ -278,6 +278,37 @@ struct PeerEvidence : CallPeers {
     bool plain_stack=false;
 };
 
+// A caller may use the first outgoing slot to preserve a live pointer
+// across a call. The identical register must be stored last and loaded
+// first, with no alternate entry between. This is only counterevidence
+// to an extra slot. It can never supply a position in a proposed layout.
+bool first_slot_save(const Image &image,const PeerBody &code,Position call,const WinCallTrial &trial) {
+    if (call==code.ops.begin() || call+1==code.ops.end() || call->no_return ||
+        code.transfer(call->ip) || call[-1].ip+call[-1].length!=call->ip ||
+        call->ip+call->length!=call[1].ip ||
+        std::binary_search(code.labels.begin(),code.labels.end(),call->ip) ||
+        std::binary_search(code.labels.begin(),code.labels.end(),call[1].ip)) return false;
+    ZydisRegister saved=ZYDIS_REGISTER_NONE;
+    for (int load=0;load<=1;++load) {
+        const auto &op=call[load ? 1 : -1];
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (op.flow!=Flow::Next || !intel_decoder().read(image.at(op.ip,true),ins,ops) ||
+            ins.length!=op.length || ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.operand_count_visible!=2 ||
+            ins.address_width!=64 || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+        const auto &mem=ops[load];
+        const auto &reg=ops[1-load];
+        if (mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.size!=64 || mem.mem.base!=ZYDIS_REGISTER_RSP ||
+            mem.mem.index!=ZYDIS_REGISTER_NONE || mem.mem.disp.value!=32 ||
+            reg.type!=ZYDIS_OPERAND_TYPE_REGISTER || reg.size!=64) return false;
+        if (load) return saved==reg.reg.value;
+        saved=reg.reg.value;
+        const auto pos=slot(saved);
+        if (!pos || trial.bits[std::countr_zero(pos)]!=64) return false;
+    }
+    return false;
+}
+
 // Count independently prepared stack ranges. Only the nearest writes to
 // one RSP epoch count. A store seen on another path, behind a call, or
 // through a possibly aliasing address cannot fill a gap in this group.
@@ -539,6 +570,8 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
     if (split_integer && integer!=15) return;
     const auto highest=std::bit_floor(written);
     out.stack_seen|=highest;
+    if (!slots && !trial.vectors && !out.unpaired_stack)
+        out.unpaired_stack=trial.bits[3] || (integer&8) || vectors || !first_slot_save(image,code,call,trial);
     // Only a compatible, full-width group can corroborate an
     // otherwise unobserved register. Keep longer groups as vetoes.
     // After unrelated work require independent definitions for all
@@ -745,6 +778,7 @@ PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCa
         if (listing) {
             observe(image,*listing,pc,target,group,guarded,ordinary,trial);
             result.stack_seen|=group.stack_seen;
+            result.unpaired_stack|=group.unpaired_stack;
             result.stack_repeated|=prior_stack&group.stack_repeated;
             result.plain_stack|=prior_plain && group.plain_stack;
             if ((group.stack_repeated&expected) || (group.counts&registers) ||
@@ -870,6 +904,7 @@ CallPeers win64_trial_peers(const Image &image,U32 target,const WinCallTrial &tr
     const auto merge=[&](const CallPeers &next) {
         const bool distinct=next.matching_owner && result.matching_owner && next.matching_owner!=result.matching_owner;
         result.stack_seen|=next.stack_seen;
+        result.unpaired_stack|=next.unpaired_stack;
         result.scalar_longer|=next.scalar_longer;
         if (count) {
             result.stack_repeated|=next.stack_repeated;

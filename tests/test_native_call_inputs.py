@@ -3249,6 +3249,135 @@ def check_window_row(exe, path):
         assert "mem32[rsp+32]" not in view(False, n, "c6 44 24 21 00")
 
 
+def check_call_group_history(exe, path):
+    # Each bare call can see the move that supplies it. An unrelated
+    # assignment separates the move from the call. Recovering a call
+    # earlier in the same function must not suppress later evidence.
+    target = bytes.fromhex("4885c9 7404 8b4158 c3 31c0 c3")
+    for live in (False, True):
+        caller = bytearray.fromhex("4883ec28")
+        for _ in range(129):
+            caller += bytes.fromhex("4c89e1 89c5")
+            pc = 0x1010 + len(caller)
+            caller += direct(0xe8, pc, 0x1000)
+        if live:
+            caller += bytes.fromhex("0301")
+        caller += bytes.fromhex("4883c428 c3")
+        data, _ = program([target, caller])
+        struct.pack_into("<I", data, 0x98+16, 0x1010)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        a, body, b = run(exe, path, [ask, "explain entry 1024", ask], mode="--session-compact")
+        assert text(a) == text(b)
+        if live:
+            assert text(a) == "sub_1000(rcx)" and "rcx=r12\nebp=eax\nsub_1000(rcx)" in text(body)
+        else:
+            assert text(a) == "sub_1000(r12)" and text(body).count("sub_1000(r12)") == 129
+        assert text(body).count("ebp=eax") == 129
+
+
+def check_cross_calls(exe, path):
+    # Every function has an exact runtime extent. Jump from the first
+    # window to an assignment group in the second (or ninth) window.
+    leaf = bytes.fromhex("8b01 0302 4401c0 4401c8 03442428 c3")
+    start = bytes.fromhex("4883ec38") + b"\x90"*14
+    put = bytes.fromhex("41b827000000 4889da 4889f1 41b908000000 c74424200c000000")
+    end = bytes.fromhex("4883c438 c3")
+    entry = 0x1010
+
+    def view(write="", bypass=0, second=False, pending=False, padding=4300, table=False):
+        body = bytearray(start)
+        if second:
+            body += bytes.fromhex("85db 0f85") + bytes(4)
+        body += bytes.fromhex(write)
+        if table:
+            # The default arm, containing the padding, is reachable.
+            # Another case branches straight to the distant call group.
+            body += bytes.fromhex("8b01 83f803 7712 89c0 4c8d1d")
+            body += struct.pack("<i", 0x3018-entry-len(body)-4)
+            body += bytes.fromhex("49630483 4c01d8 ffe0")
+            here = entry + len(body)
+        else:
+            body += bytes.fromhex("85db 0f84") + bytes(4)
+            jump = len(body)
+        if pending:
+            body += bytes.fromhex("75 02 ff e0")
+        body += b"\x90"*padding
+        target = entry + len(body)
+        if not table:
+            struct.pack_into("<i", body, jump-4, target+bypass-entry-jump)
+        if second:
+            struct.pack_into("<i", body, len(start)+4, target-entry-len(start)-8)
+        pc = target + len(put)
+        body += put + direct(0xe8, pc, 0x1000) + end
+        data, entries = program([leaf, body])
+        assert entries[1] == entry
+        struct.pack_into("<I", data, 0x98+16, entry)
+        if table:
+            cases = [here+12, here+28, here+40, target+bypass]
+            data += struct.pack("<4i", *(ip-0x3018 for ip in cases))
+            struct.pack_into("<III", data, 0x98+240+40+8, 40, 0x3000, 40)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        one, tail, _, two = run(exe, path, [ask, "next", "explain entry", ask], mode="--session-compact")
+        assert text(one) == text(two) and tail["lines"][0]["rva"] == pc+5, (one, tail, two)
+        return text(one)
+
+    complete = "sub_1000(rsi,rdx=rbx,39,8,mem32[rsp+32]=12)"
+    for table in (False, True):
+        assert complete in view(table=table)
+        # An alternate edge can skip the constant without changing the
+        # physical argument register. The label still has to survive.
+        partial = view(bypass=6, table=table)
+        assert "r8d,8,mem32[rsp+32]=12)" in partial and "39" not in partial, partial
+        for write in ("c744242809000000", "f30f10d0"):
+            assert "sub_1000(" not in view(write, table=table)
+    assert complete in view(second=True)
+    assert complete in view(padding=33000)
+    assert "sub_1000(" not in view("c744242809000000", second=True)
+    assert "sub_1000(" not in view(pending=True)
+
+
+def check_peer_save(exe, path):
+    # This callee has no incoming stack reads. Its last register remains
+    # open at an unrelated call. Require separate matching callers and a
+    # paired save at every competing first stack slot.
+    def view(reload="488b4c2420", save="48894c2420", other="", extra=False, peers=2, fifth=""):
+        child = bytes.fromhex("4883ec28 8b01 0302 4401c0 85c0 7406 ff1520000000 " + fifth + " 4883c428 c3")
+        frame = bytes.fromhex("4883ec38")
+        end = bytes.fromhex("4883c438 c3")
+        put = bytes.fromhex("41b815000000 4889da 4889f1")
+        parts = [child]
+
+        def add(front, tail=b""):
+            base = 0x1000 + sum((len(v)+15)//16*16 for v in parts)
+            pc = base + len(front)
+            parts.append(front + direct(0xe8, pc, 0x1000) + tail + end)
+            return pc
+
+        probe = add(frame + bytes.fromhex(other + " 4889c2 4889f1 " + save), bytes.fromhex(reload))
+        for _ in range(peers):
+            add(frame + bytes.fromhex("ff1520000000") + put)
+        if extra:
+            add(frame + bytes.fromhex("4889c2 4889f1 48894c2420"))
+        front = frame + b"\x90"*12 + bytes.fromhex("85db 0f84") + struct.pack("<i", 4360) + b"\x90"*4360
+        pc = add(front + put)
+        data, entries = program(parts)
+        struct.pack_into("<I", data, 0x98+16, entries[-1])
+        path.write_bytes(data)
+        asks = [f"explain call:rva:{k:x} 1" for k in (pc, probe, pc)]
+        a, b, c = run(exe, path, asks, mode="--session-compact")
+        assert text(a) == text(c) and "sub_1000(" not in text(b), (a, b, c)
+        return text(a)
+
+    assert "sub_1000(rsi,rdx=rbx,21)" in view()
+    for opts in (dict(reload=""), dict(reload="488b542420"), dict(reload="8b4c2420"),
+                 dict(save="4889542420"), dict(save="48894c2420 90"), dict(other="41b909000000"),
+                 dict(extra=True), dict(peers=1), dict(fifth="03442450")):
+        line = view(**opts)
+        assert "sub_1000(" not in line, (opts, line)
+
+
 def check_window_literals(exe, path):
     # A branch in another window can bypass a local setter. Opening
     # the call first must agree with revisiting it after the entry.
@@ -6876,6 +7005,9 @@ if __name__ == "__main__":
         check_peer_entries(exe, root / "peer-entries.dll")
         check_mixed_call_budget(exe, root / "mixed-budget.dll")
         check_repeated_call_window(exe, root / "repeated.dll")
+        check_call_group_history(exe, root / "group-history.dll")
+        check_cross_calls(exe, root / "cross-calls.dll")
+        check_peer_save(exe, root / "peer-save.dll")
         check_window_literals(exe, root / "window-literals.dll")
         check_table_writes(exe, root / "table-writes.dll")
         check_window_row(exe, root / "window-row.dll")

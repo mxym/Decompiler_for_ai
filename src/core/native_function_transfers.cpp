@@ -6,6 +6,54 @@
 #include "native_pointer_returns.hpp"
 
 namespace dfa::native {
+void CallPredecessors::index(std::uint32_t entry,std::span<const FlowInstruction> ops,
+                             const std::map<std::uint32_t,SwitchTable> &switches,const JumpEdges &jumps,
+                             std::span<const std::uint32_t> indirect_calls) {
+    if (!entries.empty()) return;
+    entries.push_back(entry);
+    entries.insert(entries.end(),indirect_calls.begin(),indirect_calls.end());
+    for (const auto &op:ops) {
+        if (op.target==UINT32_MAX) continue;
+        if (op.flow==Flow::Call) entries.push_back(op.target);
+        else if (op.flow==Flow::Jump || op.flow==Flow::Conditional)
+            edges.push_back((std::uint64_t(op.target)<<32)|op.ip);
+    }
+    for (const auto &[ip,table]:switches)
+        table.each_transfer([&](auto target,unsigned){edges.push_back((std::uint64_t(target)<<32)|ip);});
+    for (const auto &[ip,targets]:jumps)
+        for (auto target:targets) edges.push_back((std::uint64_t(target)<<32)|ip);
+    std::sort(entries.begin(),entries.end());
+    std::sort(edges.begin(),edges.end());
+    edges.erase(std::unique(edges.begin(),edges.end()),edges.end());
+}
+
+// A long straight-line body costs no more address entries than a short
+// one. Charge branches and calls, including physical switch destinations.
+// A refused window index must not rescan a dense body at every call site.
+bool CallPredecessors::prepare_window(std::uint32_t entry,const FlowListing &graph) {
+    if (!entries.empty()) return true;
+    if (window_limited) return false;
+    window_limited=true;
+    std::size_t room=65536;
+    for (const auto &[ip,table]:graph.switches) {
+        const auto n=table.aliases.empty() ? table.targets.size() : table.aliases.size();
+        if (n>room) return false;
+        room-=n;
+    }
+    for (const auto &[ip,dest]:graph.jumps) {
+        if (dest.size()>room) return false;
+        room-=dest.size();
+    }
+    if (graph.ops.size()>room) for (const auto &op:graph.ops) {
+        if (op.target==UINT32_MAX) continue;
+        if (!room) return false;
+        --room;
+    }
+    index(entry,graph.ops,graph.switches,graph.jumps,graph.call_entries);
+    window_limited=false;
+    return true;
+}
+
 namespace {
 struct LocalPredecessors : CallPredecessors {
     struct Incoming {
@@ -72,22 +120,7 @@ struct LocalPredecessors : CallPredecessors {
                       const std::map<std::uint32_t,SwitchTable> &switches,const JumpEdges &jumps,
                       std::span<const std::uint32_t> indirect_calls={},CallPredecessors saved={})
         :CallPredecessors(std::move(saved)) {
-        if (!entries.empty()) return;
-        entries.push_back(entry);
-        entries.insert(entries.end(),indirect_calls.begin(),indirect_calls.end());
-        for (const auto &op:ops) {
-            if (op.target==UINT32_MAX) continue;
-            if (op.flow==Flow::Call) entries.push_back(op.target);
-            else if (op.flow==Flow::Jump || op.flow==Flow::Conditional)
-                edges.push_back((std::uint64_t(op.target)<<32)|op.ip);
-        }
-        for (const auto &[ip,table]:switches)
-            table.each_transfer([&](auto target,unsigned){edges.push_back((std::uint64_t(target)<<32)|ip);});
-        for (const auto &[ip,targets]:jumps)
-            for (auto target:targets) edges.push_back((std::uint64_t(target)<<32)|ip);
-        std::sort(entries.begin(),entries.end());
-        std::sort(edges.begin(),edges.end());
-        edges.erase(std::unique(edges.begin(),edges.end()),edges.end());
+        index(entry,ops,switches,jumps,indirect_calls);
     }
     // Save a long walk per call in generated visitors. Only accept an
     // unconditional copy in a straight-line prologue, with no redefinition

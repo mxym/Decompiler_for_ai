@@ -675,6 +675,13 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                               const FlowListing *listing=nullptr,FieldCache *cache=nullptr,
                               const ExceptionPaths *exception_paths=nullptr);
 
+// A transient view used while preparing a decoded window. Its source
+// index belongs to the listing and is also used by direct call queries.
+struct CallWindow {
+    const FlowListing &listing;
+    struct CallPredecessors &sources;
+};
+
 // Each function keeps its row offsets. All large functions in the session
 // share the heavier decoded windows, including their reusable operand pools.
 struct LargeBodyPages {
@@ -685,10 +692,7 @@ struct LargeBodyPages {
         std::size_t index = SIZE_MAX;
     };
     std::list<Window> recent;
-    NativeAnswer page(const Image &image, FlowRange range, Offsets &offsets, std::span<const FlowInstruction> ops,
-                      const std::map<std::uint32_t,SwitchTable> &switches, const TransferNotes &transfers,
-                      std::span<const std::uint32_t> labels,
-                      std::span<const std::uint32_t> incoming, const std::string &partial,
+    NativeAnswer page(const Image &image, FlowRange range, Offsets &offsets, const CallWindow &view,
                       NativeMode mode, std::uint32_t limit, std::uint32_t skip,BodyFormat format={},
                       unsigned outline_count=0,bool local_writes=false);
 };

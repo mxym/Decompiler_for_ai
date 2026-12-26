@@ -1,5 +1,6 @@
 #include "native_callsite.hpp"
 #include "native_call_inputs.hpp"
+#include "native_call_predecessors.hpp"
 #include "native_decode.hpp"
 #include "native_entry_reads.hpp"
 #include "native_local.hpp"
@@ -1481,6 +1482,7 @@ class CallDefinitions {
     const FunctionCode &code;
     const U32 entry;
     FunctionBody *body;
+    const CallWindow *window;
     std::vector<Edge> edges;
     bool indexed=false;
     unsigned total=1024,remaining=0,call_checks=16;
@@ -1519,6 +1521,87 @@ class CallDefinitions {
     auto edges_into(U32 ip) {
         index_edges();
         return std::lower_bound(edges.begin(),edges.end(),ip,[](const Edge &e,U32 to){return e.to<to;});
+    }
+
+    // Conditional and switch predecessors can be in another rendering
+    // window. Their instructions can veto a competing layout, never supply
+    // an argument or its value. Check all entries within the original
+    // lookback, including diamonds upstream of the first external edge.
+    template<class Lane>
+    bool clear_predecessors(U32 target,unsigned missing,unsigned left,bool stack,const Lane &lane) const {
+        if (!window || !missing || missing>branch_preparation_budget) return false;
+        const auto &graph=window->listing;
+        auto &index=window->sources;
+        if (!index.prepare_window(entry,graph)) return false;
+        const auto root=[&](U32 ip) {
+            return ip==image.pe.entry_rva || std::binary_search(index.entries.begin(),index.entries.end(),ip);
+        };
+        if (root(target)) return false;
+        struct Source {U32 position,steps;};
+        std::array<Source,branch_preparation_budget> pending;
+        unsigned count=0,work=branch_preparation_budget;
+        const auto enqueue=[&](U32 to,unsigned expected,unsigned steps,bool remote) {
+            const auto &edges=index.edges;
+            auto it=std::lower_bound(edges.begin(),edges.end(),std::uint64_t(to)<<32);
+            for (;it!=edges.end() && U32(*it>>32)==to;++it) {
+                if (!work) return false;
+                --work;
+                const auto from=static_cast<U32>(*it);
+                if (remote) {
+                    const auto known=code.ops.find(from);
+                    if (known!=code.ops.end() && known->second.destination && known->second.direct==to &&
+                        (known->second.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+                         known->second.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR)) continue;
+                }
+                if (!expected) return false;
+                --expected;
+                const auto src=std::ranges::lower_bound(graph.ops,from,{},&FlowInstruction::ip);
+                if (src==graph.ops.end() || src->ip!=from) return false;
+                if (src->flow==Flow::IndirectJump) {
+                    const auto table=graph.switches.find(from);
+                    if (table==graph.switches.end() || table->second.possible() || table->second.roots_only ||
+                        table->second.prefix || !table->second.other_local.empty()) return false;
+                } else if ((src->flow!=Flow::Jump && src->flow!=Flow::Conditional) || src->target!=to)
+                    return false;
+                // Each insertion spends one unit of work, including duplicates.
+                pending[count++]={static_cast<U32>(src-graph.ops.begin()),steps};
+            }
+            return !expected;
+        };
+        if (!enqueue(target,missing,left,true)) return false;
+        while (count) {
+            auto [pos,steps]=pending[--count];
+            for (;;) {
+                const auto &item=graph.ops[pos];
+                // A counter branch can itself modify the integer bank.
+                ZydisDecodedInstruction ins;
+                ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+                if (!intel_decoder().read_data(image.at(item.ip,true),ins,ops) ||
+                    ins.length!=item.length || ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL ||
+                    restores_vector_state(ins.mnemonic)) return false;
+                for (unsigned i=0;i<ins.operand_count;++i) {
+                    const auto &v=ops[i];
+                    if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                    if (stack && v.type==ZYDIS_OPERAND_TYPE_MEMORY) return false;
+                    if (v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                        (lane(v.reg.value) || full(v.reg.value)==ZYDIS_REGISTER_RSP)) return false;
+                }
+                if (!steps) break;
+                if (!work || root(item.ip)) return false;
+                --steps;
+                --work;
+                const auto label=std::lower_bound(graph.labels.begin(),graph.labels.end(),item.ip);
+                const auto branches=label!=graph.labels.end() && *label==item.ip ?
+                    graph.incoming[label-graph.labels.begin()] : 0u;
+                if (branches && !enqueue(item.ip,branches,steps,false)) return false;
+                if (!pos || graph.ops[pos-1].ip+graph.ops[pos-1].length!=item.ip || graph.ops[pos-1].stops()) {
+                    if (!branches) return false;
+                    break;
+                }
+                if (graph.ops[--pos].flow==Flow::Call) break;
+            }
+        }
+        return true;
     }
 
     static unsigned bytes(unsigned bits) {
@@ -1821,8 +1904,9 @@ class CallDefinitions {
     }
 
 public:
-    CallDefinitions(const Image &image,const FunctionCode &code,U32 entry,FunctionBody *body=nullptr)
-        : image(image),code(code),entry(entry),body(body) {}
+    CallDefinitions(const Image &image,const FunctionCode &code,U32 entry,FunctionBody *body=nullptr,
+                    const CallWindow *window=nullptr)
+        : image(image),code(code),entry(entry),body(body),window(window) {}
     std::string scalar_source(Iter call,unsigned slot,unsigned bits,bool &saved);
     struct Spills {
         std::array<const FunctionOp *,4> saves{};
@@ -2423,7 +2507,7 @@ public:
                 [](auto width){return width!=0;}));
             if (integer) {
                 if (!peers->supports(candidate.count) || !(peers->repeated&(1u<<candidate.count)) ||
-                    peers->stack_seen) return false;
+                    (peers->stack_seen && (!out.closed_stack || peers->unpaired_stack))) return false;
             } else if (count) {
                 if (!peers->supports_stack(count)) {
                     // Count an additional runtime owner only when this site
@@ -2678,7 +2762,11 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                     if (self(self,from,left,branch)) return true;
                     n+=e->count;
                 }
-                if (n!=current.incoming) return true;
+                if (n!=current.incoming) {
+                    if (n>current.incoming || flow.conflict() || flow.stack_write ||
+                        !clear_predecessors(after,current.incoming-n,left,stack,lane)) return true;
+                    if (facts) flow.sources.finish(*facts);
+                }
             }
             if (!fallthrough(pos)) {
                 if (current.incoming) return false;
@@ -3110,7 +3198,8 @@ Signature open_call_signature(const Image &image,U32 target,bool dwarf,bool pdb)
 // Layout and presentation have separate gates. A known callee may read
 // registers even when the caller's surrounding paths are incomplete.
 void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry,
-                    std::span<const KnownCalls *const> checked={},std::span<const U32> roots={}) {
+                    std::span<const KnownCalls *const> checked={},std::span<const U32> roots={},
+                    const CallWindow *view=nullptr) {
     if (image.project || code.overlap || code.ops.empty()) return;
     const bool unwind=!roots.empty();
     const auto args=slots(image);
@@ -3123,7 +3212,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
     };
     std::map<U32,Layout> layouts;
     CallDefinitions definitions(image,code,entry,
-        !unwind && !code.inferred && !code.windowed && code.bound && !image.sysv_abi() ? &body : nullptr);
+        !unwind && !code.inferred && !code.windowed && code.bound && !image.sysv_abi() ? &body : nullptr,view);
     // A loop with several incoming edges can use the whole local scan.
     // Give each site its own allowance independent of how many calls
     // follow it. Count failed attempts toward the overall work bound.
@@ -3741,7 +3830,7 @@ void observe_unwind_calls(const Image &image,FunctionCode &code,FunctionBody &bo
     observed_calls(image,code,body,code.ops.begin()->first,{},roots);
 }
 
-void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry) {
+void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry,const CallWindow *view) {
     if (code.fragment || !code.local_branches_known()) {
         observed_calls(image,code,body,entry);
         return;
@@ -3886,7 +3975,7 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
     if (last_copy || objects) entry_copies(image,code,body,entry,last_copy,objects,pending);
     if (!untyped || debug_targets) forward_calls(image,code,body,entry,known,fresh,debug_targets);
     const std::array<const KnownCalls *,3> checked{&known,&standalone,&fresh};
-    observed_calls(image,code,body,entry,checked);
+    observed_calls(image,code,body,entry,checked,{},view);
 }
 
 bool ordered_call_setup(const BodyRow &row) {
@@ -4806,7 +4895,7 @@ std::string focused_call_copies(const Image &image,const FunctionCode &code,U32 
 
 CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &code,const BodyRow &call,
                                       std::span<const BodyRow *const> preceding,RenderStatement statement,
-                                      unsigned &remaining,unsigned window_unused) {
+                                      unsigned window_unused) {
     CallArgumentValues result;
     if (call.kind!=BodyRowKind::ForwardCall || call.compact_label || call.region!=RegionForm::None ||
         call.op->incoming || call.op->non_branch_entry || call.op->no_return ||
@@ -4819,8 +4908,7 @@ CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &cod
     const auto args=slots(image).first(site.count);
     unsigned read_after=0,written_after=0;
     auto after=call.rva;
-    for (unsigned i=0;i<preceding.size() && remaining;++i) {
-        --remaining;
+    for (unsigned i=0;i<preceding.size();++i) {
         const auto &row=*preceding[i];
         if (row.kind!=BodyRowKind::Statement || row.region!=RegionForm::None || row.indented!=call.indented ||
             row.compact_label || row.compact_count!=1 || row.count!=1 || row.compact_exit() ||
@@ -4857,12 +4945,12 @@ CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &cod
         if (pure && !(writes&(read_after|written_after)) && !(reads&written_after)) {
             const auto r=full(dst.reg.value);
             const auto pos=std::find(args.begin(),args.end(),r);
-            if (pos!=args.end() && remaining) {
+            if (pos!=args.end()) {
                 const auto index=static_cast<unsigned>(pos-args.begin());
                 const auto width=physical_width(site,index);
                 const auto literal=call_literal(site,index);
-                if (!literal.empty() || width==dst.size || (width==64 && dst.size==32)) {
-                    --remaining;
+                if (!(site.vectors&(1u<<index)) &&
+                    (!literal.empty() || width==dst.size || (width==64 && dst.size==32))) {
                     if (code.windowed ? (window_unused&(1u<<index))!=0 :
                         dead_from(image,code,call.rva+call.op->ins.length,r)) {
                         auto expression=literal;

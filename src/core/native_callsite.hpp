@@ -11,7 +11,8 @@ unsigned call_result_width(const Image &image,std::uint32_t target,bool floating
 bool accepts_call_projection(const Image &image,const FunctionCode &code,std::uint32_t entry,
                              std::uint32_t call,std::uint32_t target,const std::array<unsigned,6> &widths);
 // A grouped call retains the first contributing instruction as its anchor.
-void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,std::uint32_t entry);
+void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,std::uint32_t entry,
+                     const CallWindow *view=nullptr);
 void observe_unwind_calls(const Image &,FunctionCode &,FunctionBody &,std::span<const std::uint32_t> roots);
 // A multi-access setup needs its own anchor for an assembly lookup.
 bool ordered_call_setup(const BodyRow &row);
@@ -58,7 +59,7 @@ struct CallArgumentValues {
 };
 CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &code,const BodyRow &call,
                                       std::span<const BodyRow *const> preceding,RenderStatement statement,
-                                      unsigned &remaining,unsigned window_unused);
+                                      unsigned window_unused);
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression=false,
                              std::span<const std::string> inputs={},bool show_inferred_inputs=true,

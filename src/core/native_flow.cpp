@@ -3793,8 +3793,9 @@ NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit,
     if (point && range.end && !fn.call_exits && !code.partial.empty() && !code.incoming.empty() &&
         code.incoming.size()==code.labels.size() && code.jumps.empty() && code.call_entries.empty())
         fn.call_exits=switch_call_writes(state->image,code.switches,code.partial,range.start,*range.end);
-    auto result=state->body_pages.page(state->image,range,fn.offsets,code.ops,code.switches,code.transfers,
-                                       code.labels,code.incoming,code.partial,mode,limit-count,skip,
+    const auto before=fn.predecessors.storage_bytes();
+    auto result=state->body_pages.page(state->image,range,fn.offsets,{code,fn.predecessors},
+                                       mode,limit-count,skip,
                                        {count!=0,format.terse,focus ? format.call_site : UINT32_MAX,
                                         format.direct_ref_target,format.require_call},count,
                                        point && fn.call_exits.value_or(false));
@@ -3804,6 +3805,7 @@ NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit,
     }
     result.resume_rva=code.resume;
     if (!format.require_call && result.error.empty()) append_conditional_jump(result.scope,code.conditional_jump);
+    if (fn.predecessors.storage_bytes()>before) state->trim();
     return result;
 }
 

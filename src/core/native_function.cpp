@@ -3474,7 +3474,7 @@ struct EntryStackPrefix {
 };
 
 FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry,bool explain,
-                       std::optional<std::uint32_t> continuation = {}) {
+                       std::optional<std::uint32_t> continuation = {},const CallWindow *view=nullptr) {
     FunctionBody body;
     bool wrap_edge=false;
     std::uint32_t before_entry=0;
@@ -3660,7 +3660,7 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
     // A cold fragment can sort before the actual function entry.
     if (code.ops.begin()->first>=entry) structure_regions(image,code,body);
     if (!image.go_code(entry)) {
-        fold_call_sites(image,code,body,entry);
+        fold_call_sites(image,code,body,entry,view);
         identify_results(image,code,body,entry);
         fold_transfers(image,code,body);
     }
@@ -5283,7 +5283,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
     const auto size=index.empty() ? body.rows.size() : index.size();
     auto id_at=[&](std::size_t i) {return index.empty() ? i : index[i];};
     std::size_t kept=0;
-    unsigned budget=calls_only ? 0 : 32,switch_budget=512,input_budget=window_inputs ? 8192 : 96;
+    unsigned budget=calls_only ? 0 : 32,switch_budget=512;
     std::map<std::uint32_t,unsigned> landings;
     const auto unused_after_jump=[&](const BodyRow &call) -> unsigned {
         if (!window_inputs || !call.op || call.op->no_return) return 0;
@@ -5391,9 +5391,12 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
             std::array<const BodyRow *,6> preceding{};
             const auto n=std::min(kept,preceding.size());
             CallArgumentValues prepared;
-            if (n && input_budget && call.kind==BodyRowKind::ForwardCall) {
+            // At most six preceding rows per call. The scan never crosses
+            // an earlier call, so a newly recognized site cannot spend the
+            // allowance of a later, independent argument group.
+            if (n && call.kind==BodyRowKind::ForwardCall) {
                 for (std::size_t j=0;j<n;++j) preceding[j]=&body.compact_at(id_at(kept-1-j));
-                prepared=nearby_call_values(image,code,call,std::span(preceding).first(n),statement,input_budget,
+                prepared=nearby_call_values(image,code,call,std::span(preceding).first(n),statement,
                                             unused_after_jump(call));
             }
             std::string text;
@@ -6224,13 +6227,18 @@ static std::unique_ptr<FunctionCode> call_neighbours(const Image &image,const Fu
     return slice;
 }
 
-NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &offsets, std::span<const FlowInstruction> ops,
-                                  const std::map<std::uint32_t,SwitchTable> &switches,const TransferNotes &transfers,
-                                  std::span<const std::uint32_t> labels,std::span<const std::uint32_t> incoming,
-                                  const std::string &partial,NativeMode mode,std::uint32_t limit,std::uint32_t skip,
+NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &offsets, const CallWindow &view,
+                                  NativeMode mode,std::uint32_t limit,std::uint32_t skip,
                                   BodyFormat format,unsigned outline_count,bool local_writes) {
     constexpr std::size_t width=4096;
     constexpr std::size_t window_limit=8;
+    const auto &listing=view.listing;
+    const std::span<const FlowInstruction> ops=listing.ops;
+    const auto &switches=listing.switches;
+    const auto &transfers=listing.transfers;
+    const auto &labels=listing.labels;
+    const auto &incoming=listing.incoming;
+    const auto &partial=listing.partial;
     if (offsets.empty()) offsets.push_back({0,0});
     const auto windows=(ops.size()+width-1)/width;
     const unsigned column=mode==NativeMode::Explain ? 0 : 1;
@@ -6265,7 +6273,7 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
     auto first_span=limit;
     if (target_window<windows && format.overview && std::any_of(switches.begin(),switches.end(),
         [](const auto &item){return item.second.case_pages.size()>=default_native_limit;})) {
-        auto head=page(image,range,offsets,ops,switches,transfers,labels,incoming,partial,
+        auto head=page(image,range,offsets,view,
                        mode,limit,0,{true,format.terse});
         if (!head.error.empty()) return head;
         first_span=head.preview_body_rows.value_or(limit);
@@ -6340,7 +6348,10 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
                     if (auto op=code.ops.find(*it);op!=code.ops.end())
                         op->second.incoming=std::max(op->second.incoming,incoming[it-labels.begin()]);
             const auto next=(n+1)*width;
-            window.body.emplace(plan_body(image,code,range.start,false,next<ops.size() ? std::optional{ops[next].ip} : std::nullopt));
+            const bool full=code.window_incoming && range.end && !image.sysv_abi() &&
+                !listing.overlapping && !listing.resume && !listing.switch_limited && listing.call_entries.empty();
+            window.body.emplace(plan_body(image,code,range.start,false,
+                next<ops.size() ? std::optional{ops[next].ip} : std::nullopt,full ? &view : nullptr));
             CallFlags proof{image,{}};
             compact_labels(image,code,*window.body,proof);
             if (!image.go_code(range.start)) compact_first_uses(image,code,*window.body,proof,ops);
@@ -6395,7 +6406,7 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
                 limit=stride;
                 format.overview=false;
             }
-            auto result=page(image,range,offsets,ops,switches,transfers,labels,incoming,partial,mode,limit,skip,format);
+            auto result=page(image,range,offsets,view,mode,limit,skip,format);
             if (!path.empty() && result.lines.size()==1) result.lines.front().text+=path;
             if (seek) result.selected_page_skip=skip;
             return result;
