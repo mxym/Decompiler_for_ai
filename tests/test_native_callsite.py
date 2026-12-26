@@ -2746,6 +2746,28 @@ def check_submitted_inputs(exe, root):
         row, _ = select("85db "+split+reuse, leaf)
         assert row.endswith("mem32[rsp+32])"), row
 
+    # EDX can forward the low bytes of the caller's ECX. One path
+    # through a 32-bit move prevents reusing the whole entry register.
+    tail = " 8b03 b907000000"
+    add = "8bc2 03c1 c3"
+    wide = "488bc2 4803c1 c3"
+    for op, low in (("8bc2", "ecx"), ("0fb6c2", "cl"), ("0fb7c2", "cx")):
+        row, full = select("89ca"+tail, op+" 03c1 c3")
+        assert row == f"sub_1000(7,entry.{low})" and "entry." not in full, (row, full)
+    row, _ = select("4489c2 b907000000", add)
+    assert row == "sub_1000(7,edx=entry.r8d)", row
+    for copy in ("89ca", "89ca 4889d2", "4889ca 85ff 7402 89d2", "89ca 85db 75fc"):
+        assert select(copy+tail, add)[0] == "sub_1000(7,entry.ecx)"
+        assert select(copy+tail, wide)[0] == "sub_1000(u32(7),rdx)"
+    for changed in ("b201", "99", "0f45d0", "ffd3", "85db 7404 89fa ebf8"):
+        row, _ = select("89ca "+changed+tail, add)
+        assert row == "sub_1000(7,edx)", row
+    saved = "89cb "+relative_call(0x1016, 0x1000).hex()+" 89da"+tail
+    assert select(saved, add)[0] == "sub_1000(7,entry.ecx)"
+    pc = 0x1014+len(bytes.fromhex(saved))
+    one, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+    assert "assumes Win64 callee-save" in one["scope"], one
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

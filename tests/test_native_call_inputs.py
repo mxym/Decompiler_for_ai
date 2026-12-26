@@ -5460,7 +5460,7 @@ def add_crt_import(data, module, symbol, *, writable=False, delayed=False):
 
 def check_focused_origins(exe, path):
     # A one-line selection has no surrounding assignments. Publish only
-    # the 64-bit value common to all incoming paths at the actual CALL.
+    # the bits common to all incoming paths at the actual CALL.
     def select(setup="", *, mode="--session-compact", delayed=None, reverse=False, save="48 89 d3"):
         head = bytes.fromhex("48 83 ec 28")
         if delayed is not None:
@@ -5503,11 +5503,14 @@ def check_focused_origins(exe, path):
     assert line == "sub_1000(rsp+32)"
     assert select("48 89 d1 85 c0 74 03 48 89 d1")[0] == "sub_1000(entry.rdx)"
     assert select("48 89 d1 48 89 01")[0] == "sub_1000(entry.rdx)"
+    # ECX=EDX zero-extends the low half. The folded setter still needs
+    # its explicit cast when RCX is used as an address.
+    assert select("89 d1", reverse=True)[0] == "sub_1000(u32(entry.edx))"
     for setup in (
         "48 89 d1 85 c0 74 03 4c 89 c1",  # RDX or R8
         "48 89 d1 48 01 c1 75 fb",        # loop-carried update
         "48 89 d1 b1 00",                 # CL
-        "89 d1",                          # zero-extended low half
+        "48 89 d1 85 c0 74 02 89 c9",     # high half cleared on one path only
         "48 99 48 89 d1",                 # CQO implicitly replaces RDX
         "48 89 d3 ff d0 48 89 d9",        # no trusted call boundary
     ):

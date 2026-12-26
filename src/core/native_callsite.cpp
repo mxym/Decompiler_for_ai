@@ -662,13 +662,14 @@ bool propagate_copies(const Image &image,Code &code,U32 last,unsigned budget,
 
 void remember_origins(const Image &image,FunctionBody &body,std::span<const CopyPoint> points,U32 last) {
     const auto args=slots(image);
+    const bool low_copies=!image.sysv_abi();
     for (const auto &point:points) {
         if (point.call==UINT32_MAX || point.call<=body.origins_through || point.call>last) continue;
         FunctionBody::CallOrigins item{point.call};
         bool any=false;
         for (unsigned i=0;i<args.size();++i) {
             const auto value=point.before.regs[args[i]-ZYDIS_REGISTER_RAX];
-            if (!value || (value&Copies::narrow)) continue;
+            if (!value || (!low_copies && (value&Copies::narrow))) continue;
             item.inputs[i]=value;
             any=true;
         }
@@ -4703,11 +4704,13 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     const auto call=std::next(begin,setup_count);
     const auto ip=call->first;
     auto known=code.known_calls.find(ip);
-    auto incoming=[&](unsigned i) -> unsigned {
+    auto incoming=[&](unsigned i,unsigned bits=64) -> unsigned {
         if (!focus || !focus->origins || focus->origins->ip!=ip || i>=focus->origins->inputs.size()) return {};
         const auto copy=focus->origins->inputs[i];
         const auto n=copy&Copies::slot;
-        if (!n) return {};
+        // One path through a 32-bit move is enough to lose the upper
+        // half. A join still proves the low bytes of the same entry.
+        if (!n || (bits>32 && (copy&Copies::narrow))) return {};
         if (copy&Copies::saved) focus->saved=true;
         return n;
     };
@@ -4813,11 +4816,11 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         // Apply the final register state only to an unmodified copy
         // at the call. Keep explicit expressions and sequenced updates.
         if (!origin && focus && focus->origins && !chain && (!prefix || position) && !leading &&
-            !op.names && dst.size==64 && !op.object_inputs[1] && register_copy(op)) {
+            !op.names && (dst.size==64 || !image.sysv_abi()) && !op.object_inputs[1] && register_copy(op)) {
             const auto regs=slots(image);
-            const auto slot=static_cast<unsigned>(std::ranges::find(regs,dst.reg.value)-regs.begin());
+            const auto slot=static_cast<unsigned>(std::ranges::find(regs,full(dst.reg.value))-regs.begin());
             if (slot<regs.size() && (physical || slot>=inputs.size() || inputs[slot].empty()))
-                origin=incoming(slot);
+                origin=incoming(slot,dst.size);
         }
         std::string input;
         if (!i && chain) {
@@ -5026,10 +5029,10 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 }
             }
             const auto *reg=ZydisRegisterGetString(physical_register(slots(image)[i],bits));
-            if (focus && bits==64 && literal.empty() && !site.incomplete && !(sequenced&(1u<<i))) {
-                if (const auto n=incoming(i)) {
+            if (focus && (bits==64 || !image.sysv_abi()) && literal.empty() && !site.incomplete && !(sequenced&(1u<<i))) {
+                if (const auto n=incoming(i,bits)) {
                     joined+="entry.";
-                    joined+=ZydisRegisterGetString(slots(image)[n-1]);
+                    joined+=ZydisRegisterGetString(physical_register(slots(image)[n-1],bits));
                     continue;
                 }
             }
