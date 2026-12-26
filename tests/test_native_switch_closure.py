@@ -79,8 +79,8 @@ def copied_selector(exe, root):
 
 
 def narrow_copies(exe, root):
-    # MOVZX runs in an earlier block. A guard on CX or CL may bound
-    # the extended copy only while both registers retain those bits.
+    # MOVZX runs in an earlier block. The guard checks CX or CL.
+    # A back edge can lose that relation if R10 is already bounded.
     path = root / "narrow-copies.exe"
     for source, compare, branch, arm, valid in (
             ("44 0f b7 d1", "66 83 f9", "", "c3", True),
@@ -91,7 +91,10 @@ def narrow_copies(exe, root):
             ("44 0f b7 d2", "66 83 f9", "", "c3", False),
             ("44 0f b7 d1", "66 83 f9", "b1 01", "c3", False),
             ("44 0f b7 d1", "66 83 f9", "41 b2 08", "c3", False),
-            ("44 0f b7 d1", "66 83 f9", "", "66 89 d1 eb db", False),
+            ("44 0f b7 d1", "66 83 f9", "", "66 89 d1 eb db", True),
+            ("44 0f b7 d1", "66 83 f9", "", "41 ba 01000000 eb d8", True),
+            ("44 0f b7 d1", "66 83 f9", "", "41 ba 03000000 eb d8", False),
+            ("44 0f b7 d1", "66 83 f9", "", "41 ba 00000100 eb d8", False),
             ("44 0f b7 d1", "66 83 f9", "", "41 b2 08 eb db", False),
             ("44 0f b7 d1", "66 83 f9", "45 85 d2 74 50", "c3", False)):
         data = fixture()

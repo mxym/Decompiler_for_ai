@@ -322,7 +322,27 @@ struct ExtendedState : State {
     struct Extension {
         int source=-1,destination=-1;
         unsigned width=0;
+        // The destination equals the low source bits or lies in
+        // [0,limit) on paths where the source was overwritten.
+        unsigned limit=0;
         bool operator==(const Extension &) const = default;
+        Extension including(std::uint64_t maximum) const {
+            if (maximum>=mask(width)) return {};
+            return {source,destination,width,std::max(limit,static_cast<unsigned>(maximum)+1)};
+        }
+        Extension merge(const Extension &other,const State &a,const State &b) const {
+            if (*this==other) return *this;
+            if (!width) {
+                // Accept a new relation only if the index range grows.
+                // Joining an already covered path cannot add facts.
+                if (!other.width || a.regs[other.destination].maximum>=b.regs[other.destination].maximum)
+                    return {};
+                return other.including(a.regs[other.destination].maximum);
+            }
+            if (source==other.source && destination==other.destination && width==other.width)
+                return {source,destination,width,std::max(limit,other.limit)};
+            return including(b.regs[destination].maximum);
+        }
     } extension;
     std::uint16_t selector=0;
     // Bit (CF*2 + ZF) denotes one possible combination of the flags.
@@ -395,7 +415,8 @@ struct ExtendedState : State {
     bool merge(const ExtendedState &other,unsigned back_edges,unsigned rows,const WidenLimits &limits) {
         bool changed=false;
         changed|=pair.merge(other.pair);
-        if (extension.width && extension!=other.extension) { extension={}; changed=true; }
+        const auto joined=extension.merge(other.extension,*this,other);
+        if (joined!=extension) { extension=joined; changed=true; }
         if (condition.byte>=0 && condition!=other.condition) { condition={}; changed=true; }
         if (memory.width && memory!=other.memory) { memory={}; changed=true; }
         if ((outcomes|other.outcomes)!=outcomes) { outcomes|=other.outcomes; changed=true; }
@@ -1064,8 +1085,13 @@ bool constrain_comparison(ExtendedState &s,Compare &cmp,unsigned outcomes) {
         if (operand.maximum>UINT32_MAX) return true;
     }
     auto group=s.aliases(cmp.reg);
-    if (s.extension.width>=cmp.width && s.extension.source==cmp.reg)
-        group|=1u<<s.extension.destination;
+    // Only an upper bound survives a join with independently bounded
+    // cases. No equality or lower bound follows on those paths.
+    if (s.extension.width>=cmp.width && s.extension.source==cmp.reg) {
+        if (!s.extension.limit) group|=1u<<s.extension.destination;
+        else if (s.extension.width==cmp.width)
+            s.narrow(s.extension.destination,std::max<std::uint64_t>(high,s.extension.limit-1));
+    }
     for (unsigned i=0;i<s.regs.size();++i) if (group&(1u<<i)) {
         auto &lo=s.lower[i];
         auto &value=s.regs[i];
