@@ -17,7 +17,7 @@ struct Options {
     std::string address, from;
     std::uint32_t limit = default_native_limit, skip = 0;
     bool json = false, zh = false, compact = false, header = false, header_first = false, list = false;
-    bool extract = false, budget_set = false, all_rows = false, overview = true, paths = false;
+    bool extract = false, budget_set = false, all_rows = false, overview = true, paths = false, modules = false;
     GpuMode gpu = GpuMode::Auto;
     std::optional<std::uint32_t> zip_limit, zip_skip;
     SearchOptions search;
@@ -29,7 +29,7 @@ void help() {
         "dfa " DFA_VERSION " | static decompiler for AI\n"
         "dfa FILE [--explain=ADDR | --asm=ADDR | --function-asm=ADDR | --decompile=ADDR]\n"
         "dfa FILE --xref=TARGET [--native-limit=1..4096] [--native-skip=N] [--json]\n"
-        "dfa FILE --header[=paths]               Header, optionally scan embedded absolute paths\n"
+        "dfa FILE --header[=paths|modules]       Header, embedded paths or dump module list\n"
         "dfa DUMP.dmp [--module=NAME|0xBASE]    Select a captured module (default first)\n"
         "dfa DUMP.dmp --dump-image=OUT.dmp      Save only that module's captured bytes\n"
         "dfa FILE --calls=FUNCTION               Reachable calls made by one function\n"
@@ -93,6 +93,7 @@ Options parse(const std::vector<std::string> &args) {
         else if (arg == "--json-errors") continue;
         else if (arg == "--header") o.header = true;
         else if (arg == "--header=paths") o.header = o.paths = true;
+        else if (arg == "--header=modules") o.header = o.modules = true;
         else if (key == "--dump-image" && !value.empty() && o.snapshot.empty()) o.snapshot=path_from_utf8(value);
         else if (key == "--module" && !value.empty() && o.search.module.empty()) o.search.module = value;
         else if (arg == "--header-first") o.header_first = true;
@@ -143,6 +144,8 @@ Options parse(const std::vector<std::string> &args) {
         else throw std::invalid_argument("unknown or incomplete option: " + std::string(arg));
     }
     if (o.path.empty()) throw std::invalid_argument("expected an input file or search directory");
+    if (o.modules && (o.paths || !o.search.module.empty()))
+        throw std::invalid_argument("--header=modules cannot be combined with --module or --header=paths");
     if (o.header && (o.mode!=Mode::None || o.search.zip_member || o.header_first))
         throw std::invalid_argument("--header cannot be combined with a native query, --zip-member or --header-first");
     if (o.header_first && (!o.search.needle.empty() || o.extract))
@@ -260,7 +263,8 @@ int run(Options o, bool json_errors) {
         MappedFile input(o.path);
         if (!input.valid()) throw std::runtime_error(input.error());
         if (o.header || o.header_first) {
-            print_header(input.bytes(),o.json,o.zh,o.search.module,o.paths ? o.limit : 0,o.skip);
+            if (o.modules) print_modules(input.bytes(),o.json,o.limit,o.skip);
+            else print_header(input.bytes(),o.json,o.zh,o.search.module,o.paths ? o.limit : 0,o.skip);
             if (o.header) return 0;
         }
         if (o.mode == Mode::None && !o.search.zip_member) {

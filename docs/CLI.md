@@ -8,6 +8,7 @@ PE 的可执行节可能只在内存中占有地址。DFA 区分原始大小为�
 | --- | --- |
 | `--header` | 格式、文件字节数、架构和入口。PE 给出 RVA、可验证的 CodeView 路径 `pdb_path` 和缺少文件字节的可执行区间 `unbacked_code`。ELF 给出虚拟地址，Mach-O 的 LC_MAIN 给出文件偏移 |
 | `--header=paths` | 额外汇总绝对路径字符串。默认 12 条，用 `--native-limit` 和 `--native-skip` 翻页 |
+| `--header=modules` | 列出 Windows 转储里的模块名和加载基址，按模块表顺序分页 |
 | `--header-first` | 先输出文件头，再输出查询结果 |
 | `--module=名称或0x基址` | 选择 Windows 转储中的模块，见[运行时镜像](#运行时镜像) |
 | `--dump-image=文件` | 从转储另存所选模块的快照 |
@@ -276,6 +277,7 @@ Windows 转储可以直接用作输入。省略 `--module` 时使用模块表的
 
 ```powershell
 dfa app.dmp --header
+dfa app.dmp --header=modules --native-limit=20 --json
 dfa app.dmp --module=ledger.dll --decompile=rva:1710
 dfa app.dmp --module=0x7ff612340000 --bytes=va:7ff612341710
 dfa app.dmp --module=ledger.dll --search=invoice --search-in=.bss
@@ -285,8 +287,10 @@ dfa ledger-only.dmp --session-compact
 
 `--dump-image` 从现有转储另存一个模块的快照。输出文件必须不存在。快照只含模块名、地址和已采集的模块内存范围，可以直接交给 DFA。其文件偏移会改变，模块 RVA 和加载基址不变。不要将快照当成可启动的 PE 或带线程信息的完整崩溃报告。
 
+* `--header=modules` 只读取模块目录。每页默认 12 项，JSON 的 `items` 提供 `module`、`image_base` 和 `image_size`，有 `next_skip` 时可以用 `--native-skip` 续查。模块表中可能有未采集内存的模块。
 * 支持 Windows Minidump 的内存列表和 64 位内存列表。代码与符号查询要求转储包含 PE 头及对应的页面。缺少头时仍可用明确的 RVA、VA 读已采集字节。
 * `off:` 始终指当前输入文件中的实际偏移。`--search` 和会话 `search` 默认只查所选模块的已采集部分。`--search-in=节名` 和 `search-in 节名 文本` 进一步限制区域。指定十六进制文件区间时直接在该区间查询。
+* 按 RVA 或 VA 读字节、搜索整个模块或指定节时，按虚拟地址顺序处理。相邻的字节可以存放在文件内不相邻的记录里。搜索返回起始字节在转储中的文件偏移。直接读 `off:` 或指定文件搜索区间时保留物理顺序。
 * 缺页不会自动补零，搜索也不会跨缺页拼接字符串。搜索没有覆盖完整镜像时，单次命令在标准错误中说明，会话返回 `partial`。快照只反映采集当时的状态。
 * 原始转储和模块数据都可能包含私有信息。测试程序在 Windows 上可自行链接 `dfa_core`，在数据稳定且不会并发改变页面权限的位置调用下列接口。它只采集当前可执行映像中可读的已提交页，跳过保护页。该接口不接收其他进程的标识。
 

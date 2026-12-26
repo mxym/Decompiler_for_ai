@@ -14,6 +14,17 @@ struct SearchSelection {
     std::vector<Range> ranges;
     std::string error;
     bool partial=false;
+    // Nonempty for fragmented or reordered backing records. Ranges
+    // always stay in RVA order for searches of captured memory.
+    std::vector<std::uint32_t> rvas;
+    std::size_t offset(std::size_t rva) const;
+};
+
+struct CapturedWindow {
+    std::size_t index=0,skip=0,base=0,starts=0;
+    std::span<const std::uint8_t> bytes;
+    std::vector<std::uint8_t> buffer;
+    bool read(const SearchSelection &view,std::span<const std::uint8_t> data,std::size_t ahead);
 };
 SearchSelection search_selection(const native::Image &image,std::string_view where);
 SearchSelection search_selection(std::span<const std::uint8_t> data,std::string_view where,std::string_view module);

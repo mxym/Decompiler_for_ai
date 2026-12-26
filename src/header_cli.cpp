@@ -74,6 +74,28 @@ static void pe_metadata(const PeInfo &pe,std::size_t bytes,std::string_view pdb,
     if (!json && count>4) std::cout << "  +" << count-4;
 }
 
+void print_modules(std::span<const std::uint8_t> data,bool json,std::uint32_t limit,std::uint32_t skip) {
+    if (!minidump_file(data)) throw std::invalid_argument("--header=modules requires a Windows minidump");
+    const auto page=dump_module_page(data,skip,limit);
+    if (json) std::cout << "{\"format\":\"MDMP\",\"modules\":" << page.total << ",\"items\":[";
+    for (std::size_t i=0;i<page.entries.size();++i) {
+        const auto &m=page.entries[i];
+        if (json) {
+            if (i) std::cout << ',';
+            std::cout << "{\"module\":\"" << cli_json_escape(m.name) << "\",\"image_base\":"
+                      << m.base << ",\"image_size\":" << m.size << '}';
+        } else {
+            std::cout << "0x" << std::hex << m.base << std::dec << "  " << m.name << '\n';
+        }
+    }
+    const auto next=std::uint64_t(skip)+page.entries.size();
+    if (json) {
+        std::cout << ']';
+        if (next<page.total) std::cout << ",\"next_skip\":" << next;
+        std::cout << "}\n";
+    } else if (next<page.total) std::cout << "continue --native-skip=" << next << '\n';
+}
+
 void print_header(std::span<const std::uint8_t> data, bool json, bool chinese, std::string_view module,
                   std::uint32_t path_limit,std::uint32_t path_skip) {
     const bool dump=minidump_file(data);

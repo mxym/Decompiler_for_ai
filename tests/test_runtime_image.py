@@ -98,6 +98,17 @@ def check(exe, root):
         assert label["module"] == "\u5de5\u5177.exe" and label["image_base"] == BASE, label
         assert label["modules"] == 2 and 0x200 < label["captured_bytes"] < 0x400
         assert label["unbacked_code"][0]["rva"] == 0x1008
+        listing = query("--header=modules")
+        items = [{"image_base": BASE, "module": label["module"], "image_size": 0x3000},
+                 {"image_base": SECOND, "module": "Totals.DLL", "image_size": 0x3000}]
+        assert listing == {"format": "MDMP", "modules": 2, "items": items}, listing
+        head = query("--header=modules", "--native-limit=1")
+        tail = query("--header=modules", "--native-skip=1")
+        assert head["items"] + tail["items"] == items and head["next_skip"] == 1 and "next_skip" not in tail
+        assert query("--header=modules", "--native-skip=4294967295")["items"] == []
+        assert b"0x7ffaabcd0000  Totals.DLL" in run("--header=modules").stdout
+        run("--header=modules", "--module=totals.dll", code=2)
+        run("--header=modules", "--header=paths", code=2)
         assert query("--header", "--module=totals.dll")["image_base"] == SECOND
         assert query("--header", "--module=0x%x" % SECOND)["module"] == "Totals.DLL"
         assert query("--header", "--module="+label["module"]) == label
@@ -158,9 +169,69 @@ def check(exe, root):
         assert saved["unbacked_code"] == label["unbacked_code"]
         assert json.loads(subprocess.check_output([exe, dest, "--decompile=1020", "--json"])) == query("--decompile=1020")
 
-    src.write_bytes(fixture(split=False))
-    pair = query("--search=AB", "--search-in=.text")
-    assert pair["needle"] == "AB", pair
+    # RVA and VA requests traverse VA-adjacent bytes, even if file offsets
+    # run backwards. Byte pages stop at an actual missing address.
+    for large in (False, True):
+        fragments = [(BASE+0x1100+i, bytes([i])) for i in reversed(range(24))]
+        fragments.insert(5, (BASE+0x1120, b"later"))
+        src.write_bytes(dump([(BASE, "report.exe")], fragments, large=large))
+        wanted = bytes(range(24))
+        assert query("--bytes=rva:1100..1118", "--native-limit=24")["bytes"] == wanted.hex(" ")
+        arg = f"--bytes=va:{BASE+0x1104:x}..va:{BASE+0x1118:x}"
+        assert query(arg, "--native-limit=20")["bytes"] == wanted[4:].hex(" ")
+        page = query("--bytes=1100", "--native-limit=5")
+        got = bytes.fromhex(page["bytes"])
+        while "next_address" in page:
+            assert len(got) < len(wanted)
+            page = query("--bytes="+page["next_address"], "--native-limit=5")
+            got += bytes.fromhex(page["bytes"])
+        assert got == wanted
+        source = src.read_bytes()
+        offset = len(source)-4
+        assert query("--bytes=off:%x" % offset)["bytes"] == source[-4:].hex(" ")
+        assert b"invalid byte range" in run("--bytes=1100..1122", code=3).stderr
+
+        data = fixture(large=large, split=False)
+        src.write_bytes(data)
+        pair = query("--search=AB", "--search-in=.text")
+        assert pair["needle"] == "AB" and pair["offset"] == data.index(b"\xc3 A")+2, pair
+        assert query("--search=AB") == pair
+        assert query("--search=BA", "--search-in=.text")["offset"] == data.index(b"BA\xb8")
+        whole, area, gone, more = session("search AB", "search-in .text AB", "search-in .rdata AB", "search AB")
+        assert whole["hits"] == area["hits"] == more["hits"] and not gone["hits"], (whole, area, more)
+        assert [x["offset"] for x in whole["hits"]] == [pair["offset"]]
+
+        # Both encodings, ASCII overlap, and same-file records separated
+        # by a real missing byte. Matches are ordered by memory address.
+        payload = b"aaaaa|aa|" + "aa".encode("utf-16le") + b"|a"
+        parts = [(BASE+0x1234+i, bytes([v])) for i, v in enumerate(payload)]
+        parts.append((BASE+0x1234+len(payload)+1, b"a"))
+        data = dump([(BASE, "report.exe")], parts[::-1], large=large)
+        src.write_bytes(data)
+        want = [(len(data)-1-i, enc) for i, enc in ((0, "ascii"), (2, "ascii"), (6, "ascii"), (9, "utf16le"))]
+        narrow = list(map(json.loads, run("--json", "--search=AA", "--search-ignore-case").stdout.splitlines()))
+        assert [(h["offset"], h["encoding"]) for h in narrow] == want, narrow
+        pages = session("search aa", "search-next", "search-next", "search-next", "search-next")
+        assert [(h["offset"], h["encoding"]) for p in pages for h in p["hits"]] == want, pages
+        assert not pages[-1]["hits"] and not pages[-1]["limited"]
+        words = list(map(json.loads, run("--json", "--search=aa", "--search=|a").stdout.splitlines()))
+        assert [(h["offset"], h["encoding"]) for h in words if h["needle"] == "aa"] == want, words
+        assert len([h for h in words if h["needle"] == "|a"]) >= 2
+
+    # One of two hits straddles both the one MiB search block and
+    # the underlying records. Reordered data must not leak to file scans.
+    split = 1 << 20
+    payload = b"x"*(split-2)+b"Paris..Paris"
+    parts = [(BASE+split+1, payload[split+1:]), (BASE, payload[:split+1])]
+    data = dump([(BASE, "report.exe")], parts)
+    pack_into("<I", data, 32+2*12+4+8, len(payload))
+    src.write_bytes(data)
+    matches = list(map(json.loads, run("--json", "--search=Paris").stdout.splitlines()))
+    expected = [len(data)-3, len(data)-len(payload)+4]
+    assert [h["offset"] for h in matches] == expected, matches
+    pages = session("search Paris", "search-next", "search-next")
+    assert [h["offset"] for p in pages for h in p["hits"]] == expected, pages
+    assert query("--search=Paris", f"--search-in=0..{len(data):x}")["offset"] == expected[-1]
     src.write_bytes(fixture(header=False))
     assert "not captured" in query("--header")["missing"]
     assert b"not captured" in run("--decompile=entry", code=3).stderr
@@ -171,10 +242,12 @@ def check(exe, root):
 
     src.write_bytes(fixture(duplicate=True))
     assert b"ambiguous" in run("--module=\u5de5\u5177.exe", "--header", code=3).stderr
+    assert [m["image_base"] for m in query("--header=modules")["items"]] == [BASE, SECOND]
     assert query("--module=0x%x" % SECOND, "--bytes=entry")["bytes"].startswith("b8 15")
     # A truncated last record can affect just one module. The earlier
     # captured bytes must stay usable and the short record must fail.
     src.write_bytes(fixture()[:-30])
+    assert query("--header=modules")["modules"] == 2
     assert query("--header")["image_base"] == BASE
     run("--header", "--module=totals.dll", code=3)
     small = image()[:0x200]

@@ -12,10 +12,19 @@ struct DumpModule {
     std::uint64_t base = 0, captured = 0;
     std::uint32_t size = 0, index = 0, total = 0;
     std::vector<DumpRange> ranges;
+    // Only for adjacent RVAs stored in disjoint file ranges. Index by
+    // range so a long fragmented run takes linear time across all pages.
+    std::vector<std::uint32_t> continued_to;
 };
 inline bool minidump_file(std::span<const std::uint8_t> data) {
     return data.size() >= 4 && data[0]=='M' && data[1]=='D' && data[2]=='M' && data[3]=='P';
 }
+struct DumpModulePage {
+    std::uint32_t total = 0;
+    std::vector<DumpModule> entries;
+};
+// Read just the module table. Skipped entries and memory payloads are not examined.
+DumpModulePage dump_module_page(std::span<const std::uint8_t> data,std::uint32_t skip,std::uint32_t limit);
 // Select by basename or load address. With no selector use the first
 // recorded image. Range offsets always refer to the original dump file.
 DumpModule read_dump_module(std::span<const std::uint8_t> data, std::string_view selector = {});

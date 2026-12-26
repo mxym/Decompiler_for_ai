@@ -71,12 +71,29 @@ std::string basename(Bytes data,U32 at) {
     return out;
 }
 
+constexpr U32 stride=108; // MINIDUMP_MODULE uses four-byte packing.
+U32 module_count(Bytes list) {
+    const auto count=field(list,0);
+    if (!count || count>65536 || count>(list.size()-4)/stride)
+        throw std::runtime_error("invalid minidump module count");
+    return count;
+}
+
+DumpModule module_record(Bytes item,U32 total,U32 index,std::string name) {
+    DumpModule module;
+    module.name=std::move(name);
+    module.index=index;
+    module.total=total;
+    module.base=field<U64>(item,0);
+    module.size=field(item,8);
+    if (!module.size || module.base>UINT64_MAX-module.size)
+        throw std::runtime_error("invalid minidump module extent");
+    return module;
+}
+
 DumpModule select_module(Bytes data,Bytes list,std::string_view selector) {
     DumpModule result;
-    result.total=field(list,0);
-    constexpr U32 stride=108; // MINIDUMP_MODULE uses four-byte packing.
-    if (!result.total || result.total>65536 || result.total>(list.size()-4)/stride)
-        throw std::runtime_error("invalid minidump module count");
+    const auto count=module_count(list);
     const bool by_base=selector.starts_with("0x") || selector.starts_with("0X");
     U64 base=0;
     if (by_base) {
@@ -85,7 +102,7 @@ DumpModule select_module(Bytes data,Bytes list,std::string_view selector) {
         if (ec!=std::errc{} || pos!=end) throw std::runtime_error("expected --module=NAME or --module=0xBASE");
     }
     const auto lower=[](char c){ return c>='A' && c<='Z' ? c+32 : c; };
-    for (U32 i=0;i<result.total;++i) {
+    for (U32 i=0;i<count;++i) {
         const auto item=list.subspan(4+stride*i,stride);
         const auto addr=field<U64>(item,0);
         if (by_base && addr!=base) continue;
@@ -94,11 +111,7 @@ DumpModule select_module(Bytes data,Bytes list,std::string_view selector) {
         if (!selector.empty() && !by_base &&
             (name.empty() || !std::ranges::equal(selector,name,{},lower,lower))) continue;
         if (result.size) throw std::runtime_error("ambiguous minidump module, select by --module=0xBASE");
-        result.name=std::move(name);
-        result.base=addr;
-        result.index=i;
-        result.size=field(item,8);
-        if (!result.size || addr>UINT64_MAX-result.size) throw std::runtime_error("invalid minidump module extent");
+        result=module_record(item,count,i,std::move(name));
         if (selector.empty()) break;
     }
     if (!result.size) throw std::runtime_error("module not found in minidump");
@@ -148,9 +161,35 @@ void normalize(DumpModule &module) {
         ranges[written++]=range;
     }
     ranges.resize(written);
-    for (const auto &range:ranges) module.captured+=range.size;
+    U32 end=0;
+    for (auto i=written;i;) {
+        const auto &range=ranges[--i];
+        module.captured+=range.size;
+        const auto next=range.rva+range.size;
+        if (i+1==written || next!=ranges[i+1].rva) {
+            end=next;
+            continue;
+        }
+        if (module.continued_to.empty()) module.continued_to.resize(written);
+        module.continued_to[i]=end;
+    }
 }
 } // namespace
+
+DumpModulePage dump_module_page(Bytes data,U32 skip,U32 limit) {
+    const auto list=Streams(data).modules;
+    DumpModulePage page;
+    page.total=module_count(list);
+    if (skip>=page.total) return page;
+    const auto count=std::min(page.total-skip,limit);
+    page.entries.reserve(count);
+    for (auto i=skip;i<skip+count;++i) {
+        const auto item=list.subspan(4+stride*i,stride);
+        const auto at=field(item,20);
+        page.entries.push_back(module_record(item,page.total,i,at ? basename(data,at) : std::string{}));
+    }
+    return page;
+}
 
 DumpModule read_dump_module(Bytes data,std::string_view selector) {
     const Streams streams(data);

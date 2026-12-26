@@ -376,6 +376,7 @@ struct FileSearch {
     std::uint32_t member_crc;
     std::string_view member_name;
     std::string hit_prefix;
+    const search_detail::SearchSelection *captured=nullptr;
     FileSearch(const std::filesystem::path &source, const std::filesystem::path &display, const SearchOptions &opt,
                SearchPlan &patterns, SearchStats &result, const native::StoredMember *view = nullptr,std::uint32_t crc=0,
                std::string_view zip_name={})
@@ -410,13 +411,14 @@ struct FileSearch {
         }
         std::string multilingual;
         const auto ctx=search_context(bytes,pos,term.pattern.size(),options.context,term.encoding,&multilingual);
+        const auto offset=captured ? captured->offset(base+pos) : base+pos;
         if (options.json_lines) {
-            std::cout<<hit_prefix<<(base+pos)<<",\"encoding\":\""<<term.encoding<<"\",\"needle\":\""
+            std::cout<<hit_prefix<<offset<<",\"encoding\":\""<<term.encoding<<"\",\"needle\":\""
                      <<json_escape(term.text)<<"\",\"context\":\""<<json_escape(ctx)<<'"';
             if (!multilingual.empty()) std::cout<<",\"text_context\":\""<<json_escape(multilingual)<<'"';
             std::cout<<"}\n";
         } else {
-            std::cout<<hit_prefix<<std::hex<<(base+pos)<<std::dec<<"  "<<term.encoding;
+            std::cout<<hit_prefix<<std::hex<<offset<<std::dec<<"  "<<term.encoding;
             if (!options.extra_needles.empty()) std::cout<<label("  needle=\"","  搜索词=\"")<<json_escape(term.text)<<'"';
             std::cout<<"  "<<(multilingual.empty()?ctx:multilingual)<<'\n';
         }
@@ -754,6 +756,17 @@ struct FileSearch {
             return false;
         }
         stats.partial|=view.partial;
+        if (!view.rvas.empty()) {
+            captured=&view;
+            search_detail::CapturedWindow block;
+            while (!stats.limit_reached && block.read(view,data,plan.max_size-1+options.context)) {
+                window(block.bytes,block.base,0,block.starts);
+                stats.bytes+=block.starts;
+            }
+            captured=nullptr;
+            ++stats.files;
+            return true;
+        }
         for (const auto &[offset,length]:view.ranges) {
             if (length) window(data.subspan(offset,length),offset,0,length);
             stats.bytes+=length;
