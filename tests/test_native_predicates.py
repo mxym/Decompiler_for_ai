@@ -331,7 +331,6 @@ def check_prefix_reads(exe, root):
     cases = [
         ("48 89 4c 24 08 48 8b 4c 24 08 85 c9 ff d0 c3", [("rcx:store",0)]),
         ("4c 8b c9 45 33 c0 41 83 f8 02 48 8b 42 08 ff d0 c3", [("rcx:copy",0),("rdx:addr",10)]),
-        ("48 89 d1 48 85 c9 ff d0 c3", [("rdx:copy",0)]),
         ("48 8b 42 08 85 c9 74 02 31 d2 ff d0 44 89 c0 c3", [("ecx:test",4),("rdx:addr",0)]),
         ("85 c9 74 03 ff d0 c3 44 89 c8 c3", [("ecx:test",0),("r9d:copy",7)]),
         ("31 c0 75 03 ff d0 c3 44 89 c0 c3", []),  # unreachable
@@ -373,6 +372,38 @@ def check_prefix_reads(exe, root):
     assert all(f"arg{i} slot@" in normal[-1]["scope"] for i in range(5,9))
     interior,asm,entry = run(exe,path,[f"guards {starts[0]+5:x}",f"function-asm {starts[0]:x}",queries[0]])
     assert marker not in str(interior) and marker not in str(asm) and entry==normal[0]
+
+
+def check_copy_consumers(exe, root):
+    path = root/"copied-inputs.dll"
+    # A second witness must use the unchanged copy. The destination
+    # register itself contributes no additional incoming argument.
+    positive = [
+        ("4889d1 4885c9", "rdx:copy", "test(rcx)", 3),
+        ("89d0 83f807", "edx:copy", "cmp(eax)", 2),
+        ("488b442428 8b4008", "slot5:mov64", "addr(rax)", 5),
+        ("8b442428 85c0", "slot5:mov32", "test(eax)", 4),
+        ("f3440f10442428 f3410f58c0", "slot5:movss", "addss(xmm8)", 7),
+        ("440f28d9 f2410f59c3", "xmm1:copy", "mulsd(xmm11)", 4),
+    ]
+    negative = [
+        "89c8 31c0 85c0", "4889c8 b001 4885c0", "89c8 0f44c7 85c0",
+        "89c8 4885c0", "4889d0 ffd3 4885c0", "4889d0 7401 90 4885c0",
+        "8b442428 89442438", "f30f10442428 f20f58c8", "f20f10442428 f30f58c8",
+        "f30f10442428 c5fc77 f30f58c8", "f30f10442428 c5fc57c0 f30f58c8",
+    ]
+    codes = [code for code, *_ in positive] + negative
+    data, starts = program([bytes.fromhex(code+" ffd3 c3") for code in codes])
+    path.write_bytes(data)
+    queries = [f"guards {ip:x}" for ip in starts]
+    rows = run(exe,path,queries)
+    again = run(exe,path,queries[::-1],mode="--session-compact")
+    assert [r["scope"] for r in rows] == [r["scope"] for r in again[::-1]]
+    for ip,row,(_,src,use,offset) in zip(starts,rows,positive):
+        assert f"{src}@+0x{ip:x}->{use}@+0x{ip+offset:x}" in row["scope"], row
+    assert "rcx:" not in rows[0]["scope"]
+    for row in rows[len(positive):]:
+        assert "->" not in row["scope"], row
 
 
 def check_forwarded_reads(exe, root):
@@ -1028,7 +1059,7 @@ if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         for check in (check_fixed_branches, check_branch_values, check_stack_branches, check_entry_reads, check_prefix_reads,
-                      check_forwarded_reads, check_choices, check_sparse, check_loop_steps,
+                      check_copy_consumers, check_forwarded_reads, check_choices, check_sparse, check_loop_steps,
                       check_float, check_float_branches, check_order, check_paired_tests,
                       check_results, check_latches, check_observers, check_selections,
                       check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views):

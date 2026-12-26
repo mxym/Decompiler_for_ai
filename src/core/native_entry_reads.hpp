@@ -13,7 +13,7 @@ struct EntryReads {
     static constexpr std::array<unsigned,6> unix_regs{7,6,2,1,8,9};
     std::span<const unsigned> gprs;
     unsigned vectors;
-    std::array<std::uint32_t,24> observed;
+    std::array<std::uint32_t,32> observed;
     struct Load {
         std::uint32_t ip;
         unsigned bits;
@@ -79,7 +79,8 @@ struct EntryReads {
 
     // One bit per GPR byte or per 32-bit SIMD lane. Each join is a union:
     // the absence of an incoming read must hold on every explored path.
-    using Live=std::array<std::uint8_t,24>;
+    // A local copy may be held in a non-argument XMM register.
+    using Live=std::array<std::uint8_t,32>;
     explicit EntryReads(bool sysv)
         : gprs(sysv ? std::span<const unsigned>(unix_regs) : std::span<const unsigned>(win)),
           vectors(sysv ? 8 : 4) { observed.fill(UINT32_MAX); }
