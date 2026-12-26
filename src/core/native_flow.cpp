@@ -1,5 +1,6 @@
 #include "native_flow.hpp"
 #include "gpu_device.hpp"
+#include "native_branch.hpp"
 #include "native_conditions.hpp"
 #include "native_decode.hpp"
 #include "native_dominance.hpp"
@@ -1165,8 +1166,9 @@ struct BranchDecision {
     std::uint32_t via=missing;
     bool predicate=false;
     bool via_taken=false;
+    std::string evidence;
     std::string basis() const {
-        return via==missing ? "" : " via +0x"+hex_rva(via)+(via_taken ? " taken" : " fall-through");
+        return via==missing ? evidence : " via +0x"+hex_rva(via)+(via_taken ? " taken" : " fall-through");
     }
 };
 
@@ -1239,11 +1241,19 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
     for (std::size_t i=0;i<work.size();++i)
         walk(work[i].block,g.blocks[work[i].block].last+1,work[i].flags,work[i].states);
     if (prove && possible && !bounded && !flags.unresolved) {
-        const auto taken=possible&condition_set(ins.opcode);
-        if (!taken || taken==possible) {
-            decision.taken=taken!=0;
+        const auto predicate=condition_set(ins.opcode),taken=possible&predicate;
+        if (!taken || taken==possible) decision.taken=taken!=0;
+        else if (flags.writers.size()==1 && decision.via==missing) {
+            const auto &writer=flags.writers.front();
+            if (writer.mnemonic==ZYDIS_MNEMONIC_CMP || writer.mnemonic==ZYDIS_MNEMONIC_TEST) {
+                const auto first=g.blocks[block].first;
+                branch::Values values{image,std::span(g.code.ops).subspan(first,use-first)};
+                decision.taken=values.fixed(writer.line.rva,predicate,decision.evidence);
+            }
+        }
+        if (decision.taken) {
             if (choice) *choice=decision;
-            else out.lines.front().text+=(taken ? " ; always taken" : " ; never taken")+decision.basis();
+            else out.lines.front().text+=(*decision.taken ? " ; always taken" : " ; never taken")+decision.basis();
         }
     }
     if (flags.writers.size()>1)

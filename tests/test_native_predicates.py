@@ -77,6 +77,48 @@ def check_fixed_branches(exe, root):
     assert "lock and" in text(replies[-1]) and "lock and" in text(rows[-1])
 
 
+def check_branch_values(exe, root):
+    path = root/"totals.dll"
+    # A loaded byte is unknown but its zero extension cannot reach 256.
+    # A sign extension can reach it under an unsigned comparison.
+    cases = [
+        ("b8 03000000 89 c2 85 d2 78", False, "edx=3"),
+        ("0f b6 01 3d 00010000 73", False, "movzx"),
+        ("0f be 01 3d 00010000 73", None, ""),
+        ("31 c0 b4 40 a9 00400000 75", True, "mov ah"),
+        ("b0 00 66 85 c0 74", None, ""), ("b4 00 84 c0 74", None, ""),
+        ("b8 01000000 88 d4 84 c0 75", True, "al=1"),
+        ("31 c0 0f 94 c0 83 f8 02 73", False, ""), ("0f 94 c0 83 f8 02 73", None, ""),
+        ("ba 01000000 f7 e1 85 d2 74", None, ""),
+        ("ba 01000000 0f 44 d0 85 d2 74", None, ""),
+        ("b8 ffffffff 89 c2 48 83 fa ff 74", False, "mov edx, eax"),
+        ("ba 03000000 89 d0 31 d2 39 d0 77", True, "eax=3 edx=0"),
+        ("b8 01000000 e8 00 00 00 00 85 c0 75", None, ""),
+        ("85 c9 74 05 b8 01000000 85 c0 75", None, ""),
+        ("69 c1 00000000 85 c0 74", True, "eax=0"),
+        ("89 d0 c1 e0 0a a9 00010000 74", True, "shl"),
+        ("83 e1 07 83 c1 08 83 f9 10 7c", True, ""),
+        ("83 e1 07 83 c1 08 83 f9 0f 7c", None, ""),
+        ("0f b6 01 83 e0 07 83 c8 10 a9 10000000 74", False, "or eax"),
+    ]
+    bodies = [bytes.fromhex(code+" 01 c3 c3") for code,_,_ in cases]
+    blob, starts = program(bodies)
+    path.write_bytes(blob)
+    sites = [ip+len(body)-4 for ip,body in zip(starts,bodies)]
+    queries = [q for ip in sites for q in (f"branch {ip:x}", f"guards {ip+3:x} 1")]
+    rows = run(exe,path,queries)
+    reverse = run(exe,path,queries[::-1],mode="--session-compact")
+    assert [text(row) for row in rows] == [text(row) for row in reverse[::-1]]
+    for (_,want,detail),branch,guard in zip(cases,rows[::2],rows[1::2]):
+        for row,yes,no in ((branch,"always taken","never taken"), (guard,"fixed edge","impossible edge")):
+            assert (yes in text(row)) == (want is True) and (no in text(row)) == (want is False), row
+            assert detail in text(row), row
+    # Only the last OR is needed. Do not attribute the outcome to the
+    # earlier load or AND. The instructions remain in raw assembly.
+    assert f"from +0x{starts[-1]+6:x} or eax" in text(rows[-1])
+    assert "movzx" in text(run(exe,path,[f"function-asm {starts[-1]:x}"])[0])
+
+
 def check_paired_tests(exe, root):
     path = root/"order-pairs.dll"
     prefix = "31 c0 45 31 c0 39 d1 "
@@ -604,7 +646,8 @@ def check_views(exe, root):
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
-        for check in (check_fixed_branches, check_choices, check_sparse, check_loop_steps, check_float, check_order, check_paired_tests,
+        for check in (check_fixed_branches, check_branch_values, check_choices, check_sparse, check_loop_steps,
+                      check_float, check_order, check_paired_tests,
                       check_results, check_latches, check_observers, check_selections,
                       check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views):
             check(exe, Path(folder))

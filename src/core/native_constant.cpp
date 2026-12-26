@@ -14,17 +14,8 @@ using Value=fixed_width::Facts;
 using Reg=ZydisRegister;
 using Ins=ZydisDecodedInstruction;
 
-bool literal_barrier(const Ins &ins,unsigned subsystem) {
-    return ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || ins.meta.category==ZYDIS_CATEGORY_CALL ||
-           ins.meta.category==ZYDIS_CATEGORY_INTERRUPT || ins.meta.category==ZYDIS_CATEGORY_SYSTEM ||
-           ins.meta.category==ZYDIS_CATEGORY_SYSCALL || ins.meta.category==ZYDIS_CATEGORY_UINTR ||
-           ins.meta.category==ZYDIS_CATEGORY_VTX || ins.meta.category==ZYDIS_CATEGORY_SGX ||
-           ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN || terminal_instruction(ins,subsystem);
-}
-
-unsigned byte_shift(Reg r) {
-    return r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH ? 8 : 0;
-}
+using fixed_width::literal_barrier;
+using fixed_width::byte_shift;
 
 // A bound is attached to one CFG edge. Retain its original width. A
 // comparison of EDX constrains RDX only after a known upper-half write.
@@ -284,67 +275,10 @@ struct Constants {
     }
 
     Value definition(Iter it,unsigned *stack_offset) {
-        const auto &op=it->second;
-        const auto &ins=op.ins;
-        const auto *v=op.ops;
-        const auto m=ins.mnemonic;
-        const auto count=ins.operand_count_visible;
-        if (v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || (v[0].size!=32 && v[0].size!=64) ||
-            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK))
-            return {};
-        const unsigned width=v[0].size;
-        const auto mask=fixed_width::low(width);
-        if (const auto n=direct_gpr_literal(op.ins,op.ops)) return Value::exact(*n);
-        if (count==2 && m==ZYDIS_MNEMONIC_LEA && v[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
-            ins.address_width==64) {
-            const auto &mem=v[1].mem;
-            if (mem.base==ZYDIS_REGISTER_RIP) return {};
-            if (stack_offset && width==64 && mem.base==ZYDIS_REGISTER_RSP &&
-                mem.index==ZYDIS_REGISTER_NONE && mem.disp.value>=32 && mem.disp.value<=INT32_MAX) {
-                *stack_offset=static_cast<unsigned>(mem.disp.value);
-                return {};
-            }
-            const auto base=mem.base==ZYDIS_REGISTER_NONE ? Value::exact(0) : before(it,mem.base);
-            auto add=Value::exact(U64(mem.disp.value));
-            if (mem.index!=ZYDIS_REGISTER_NONE) {
-                const auto index=mem.index==mem.base ? base : before(it,mem.index);
-                const auto scaled=Value::arithmetic(ZYDIS_MNEMONIC_IMUL,width,index,Value::exact(mem.scale));
-                add=Value::arithmetic(ZYDIS_MNEMONIC_ADD,width,scaled,add);
-            }
-            return Value::arithmetic(ZYDIS_MNEMONIC_ADD,width,base,add);
-        }
-        if (count==2 && (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX ||
-            m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD)) {
-            const auto &arg=v[1];
-            if (!arg.size || arg.size>64) return {};
-            const bool reg=arg.type==ZYDIS_OPERAND_TYPE_REGISTER;
-            const auto src=reg ? before(it,arg.reg.value,nullptr,false,nullptr,
-                m==ZYDIS_MNEMONIC_MOV && width==64 && arg.size==64 ? stack_offset : nullptr) : Value{};
-            const bool sign=m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD;
-            return src.extend(arg.size,sign,reg ? byte_shift(arg.reg.value) : 0).slice(width);
-        }
-        if (count==1 && (m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC ||
-                         m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_NOT)) {
-            auto a=before(it,v[0].reg.value);
-            if (m==ZYDIS_MNEMONIC_INC) return Value::arithmetic(ZYDIS_MNEMONIC_ADD,width,a,Value::exact(1));
-            if (m==ZYDIS_MNEMONIC_DEC) return Value::arithmetic(ZYDIS_MNEMONIC_SUB,width,a,Value::exact(1));
-            if (m==ZYDIS_MNEMONIC_NEG) return Value::arithmetic(ZYDIS_MNEMONIC_SUB,width,Value::exact(0),a);
-            return Value::arithmetic(ZYDIS_MNEMONIC_XOR,width,a,Value::exact(mask));
-        }
-        if (count!=2 && !(count==3 && m==ZYDIS_MNEMONIC_IMUL)) return {};
-        switch (m) {
-        case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_IMUL:
-        case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR:
-        case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR: break;
-        default: return {};
-        }
-        const auto &x=v[count-2],&y=v[count-1];
-        if (x.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-            (y.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE && y.type!=ZYDIS_OPERAND_TYPE_REGISTER)) return {};
-        const auto l=before(it,x.reg.value);
-        const auto right=y.type==ZYDIS_OPERAND_TYPE_IMMEDIATE ? Value::exact(y.imm.value.u) :
-                         y.reg.value==x.reg.value ? l : before(it,y.reg.value);
-        return Value::arithmetic(m,width,l,right);
+        const auto read=[&](Reg r,unsigned *slot=nullptr) {
+            return before(it,r,nullptr,false,nullptr,slot);
+        };
+        return fixed_width::gpr_definition(it->second.ins,it->second.ops,read,stack_offset);
     }
 };
 } // namespace
