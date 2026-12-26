@@ -16,6 +16,43 @@ def guarded(raw):
     return bytes.fromhex("48 85 c9 74") + bytes([len(data)+2]) + data + bytes.fromhex("89 02 c3")
 
 
+def count_memory(exe, path):
+    samples = []
+    widths = {
+        8: ("", "al", "dl", "b000"),
+        16: ("66", "ax", "dx", "66b80000"),
+        32: ("", "eax", "edx", "b800000000"),
+        64: ("48", "rax", "rdx", "48c7c000000000"),
+    }
+    for n, m, initial, minus, sub in product(widths, widths, ("same", "copy", "zero"), (0, 1), (0, 1)):
+        prefix, dst, src, zero = widths[m]
+        byte = m == 8
+        cmp = widths[n][0] + ("80" if n == 8 else "83") + "790801"
+        copy = prefix + ("88" if byte else "89") + "d0"
+        move = {"same": "", "copy": copy, "zero": zero}[initial]
+        op = prefix + ("80" if byte else "83") + ("d8" if sub else "d0") + ("ff" if minus else "00")
+        samples.append((cmp+move+op, n, m, initial, dst, src, minus, sub))
+    blob, entries = program([guarded(item[0]) for item in samples])
+    path.write_bytes(blob)
+    replies = query(exe, path, [f"explain rva:{ip:x} 64" for ip in entries])
+    for (code, n, m, initial, dst, src, minus, sub), reply in zip(samples, replies):
+        line = listing(reply).splitlines()[1].strip()
+        value = f"mem{n}[rcx+8]"
+        condition = f"({value} != 0)" if minus else f"(!{value})"
+        assert line.endswith(condition) and line.count("[") == 1, (code, line)
+        left = line.removesuffix(condition)
+        forms = {"same": (dst+"+=", dst+"-="), "copy": (dst+"="+src+"+", dst+"="+src+"-"),
+                 "zero": (dst+"=", dst+"=-")}[initial]
+        assert left in forms, (code, line)
+        for x, old in product((0, 1, (1 << n)-1), (0, 1, (1 << m)-1)):
+            operand = 0 if initial == "zero" else old
+            observed = int(x != 0) if minus else int(x == 0)
+            shown = operand + (-observed if left == forms[1] else observed)
+            summand = -minus + int(x < 1)
+            actual = operand + (-summand if sub else summand)
+            assert shown % (1 << m) == actual % (1 << m), (code, line)
+
+
 def masks(exe, path):
     rng = random.Random(317)
     cases = []
@@ -157,6 +194,17 @@ def cases(exe, path):
         ("39 d1 83 d8 00", "eax-=(u32(ecx) < u32(edx))"),
         ("39 d1 83 d8 ff", "eax+=(u32(ecx) >= u32(edx))"),
         ("80 fc ff 19 c0", "eax=-(u8(ah) < 255)"),
+        ("83 39 01 19 c0", "eax=-(!mem32[rcx])"),
+        ("80 39 01 89 d0 83 d8 00", "eax=edx-(!mem8[rcx])"),
+        ("48 83 79 08 01 83 d8 ff", "eax+=(mem64[rcx+8] != 0)"),
+        ("3b 14 81 83 d8 ff", "eax+=(u32(edx) >= u32([rcx+rax*4]))"),
+        ("48 39 11 19 c0", "eax=-(u64([rcx]) < u64(rdx))"),
+        ("66 39 51 04 66 83 d0 00", "ax+=(u16([rcx+4]) < u16(dx))"),
+        ("48 39 d1 49 89 c2 49 83 da ff", "r10=rax+(u64(rcx) >= u64(rdx))"),
+        # Capture the old address before the intervening destination copy.
+        ("83 38 01 89 d0 83 d0 ff", "eax=edx-(mem32[rax] != 0)"),
+        ("83 39 01 b8 00000000 83 d0 00", "eax=(!mem32[rcx])"),
+        ("f7 d8 b8 00000000 19 c0", "eax=-(eax != 0)"),
         # EAX clears the high half. RAX+5 can then be larger than UINT32_MAX.
         ("41 83 f9 25 19 c0 48 83 c0 05", "rax=(u32(r9d) < 37 ? 0x100000004 : 5)"),
         ("48 f7 d8 48 19 c0 f7 d0 48 83 e0 03", "rax=(!rax ? 3 : 0)"),
@@ -176,7 +224,16 @@ def cases(exe, path):
         ("83 f9 01 19 c0 0f 92 c2", "sbb"),             # borrow observed
         ("83 f9 01 19 c0 ff c1 0f 92 c2", "sbb"),       # INC preserves CF
         ("83 f9 01 19 c8", "sbb"),                       # different register
-        ("83 39 01 19 c0", "sbb"),                       # compared load
+        ("64 83 39 01 19 c0", "sbb"),                    # segment base
+        ("67 83 39 01 19 c0", "sbb"),                    # different address width
+        ("83 3d 00000000 01 19 c0", "sbb"),              # RIP-relative
+        ("83 39 00 19 c0", "sbb"),                       # constant CF, still a load
+        ("83 39 01 8b 02 19 c0", "sbb"),                 # second load
+        ("83 39 01 48 89 d0 19 c0", "sbb"),              # width mismatch
+        ("83 39 01 89 d1 19 c0", "sbb"),                 # another destination
+        ("85 d2 74 03 83 39 01 89 d0 19 c0", "sbb"),     # jump into copy
+        ("85 d2 74 05 83 39 01 89 d0 19 c0", "sbb"),     # jump past copy
+        ("83 39 01 89 d0 19 c0 0f 92 c2", "sbb"),        # final flags live
         ("83 f9 01 83 1a 00", "sbb"),                    # memory update
         ("83 f9 01 83 d0 02", "adc"),                    # non-unit update
     ]
@@ -210,6 +267,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder)/"integer-select.dll"
         executable = Path(sys.argv[1]).resolve()
+        count_memory(executable, path)
         masks(executable, path)
         cases(executable, path)
         call_results(executable, path)

@@ -98,8 +98,7 @@ std::optional<std::string> register_condition(const FunctionOp &cmp,ZydisMnemoni
 namespace {
 // An earlier destination cannot feed an address or source evaluated
 // later in a group. A load must remain an eager, ordered read.
-std::string select_source(const FunctionOp &x,unsigned written) {
-    const auto &v=x.ops[1];
+std::string source(const FunctionOp &x,const Operand &v,unsigned written=0,bool implied=false) {
     const auto independent=[&](ZydisRegister r) {
         const auto id=gpr_number(r);
         return id>=0 && !(written&(1u<<id));
@@ -117,7 +116,7 @@ std::string select_source(const FunctionOp &x,unsigned written) {
     }
     const auto d=v.mem.disp.value;
     if (d) address+=(d<0 ? "-" : "+")+integer(d<0 ? 0-static_cast<U>(d) : static_cast<U>(d));
-    return address+"]";
+    return (implied ? "" : "mem"+std::to_string(v.size))+address+"]";
 }
 
 struct Rows {
@@ -168,7 +167,7 @@ struct Rows {
             if (!gpr(dst) || dst.size!=src.size) return {};
             const auto bit=1u<<gpr_number(dst.reg.value);
             if (written&bit) return {};
-            const auto value=select_source(*op,written);
+            const auto value=source(*op,src,written,true);
             if (value.empty()) return {};
             written|=bit;
             if (n>1) text+=",";
@@ -218,16 +217,23 @@ struct Rows {
 
     std::optional<std::string> carry(const FunctionOp &op,bool inverse) const {
         const auto &a=op.ops[0];
-        if (!gpr(a)) return {};
-        if (op.ins.mnemonic==ZYDIS_MNEMONIC_NEG)
+        if (op.object_inputs[0] || op.object_inputs[1]) return {};
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_NEG) {
+            if (!gpr(a)) return {};
             return inverse ? "!"+reg(a) : reg(a)+" != 0";
+        }
         const auto &b=op.ops[1];
-        if (!imm(b) && !gpr(b)) return {};
-        if (imm(b) && (b.imm.value.u&mask(a.size))==1)
-            return inverse ? reg(a)+" != 0" : "!"+reg(a);
         const auto rhs=imm(b) ? std::optional<U>{b.imm.value.u&mask(a.size)} : std::nullopt;
-        return comparison_condition(ZYDIS_MNEMONIC_CMP,ZYDIS_MNEMONIC_JB,a.size,reg(a),
-            rhs ? (*rhs<=255 ? std::to_string(*rhs) : "0x"+hex_rva(*rhs)) : reg(b),rhs,inverse);
+        // A comparison may load from the old destination itself. Keep
+        // that read once, before the write. The unsigned comparison
+        // supplies the load width except in a Boolean test.
+        if (!gpr(a) && rhs==0) return {};
+        const auto left=source(op,a,0,rhs!=1);
+        if (left.empty()) return {};
+        if (rhs==1) return inverse ? left+" != 0" : "!"+left;
+        const auto right=rhs ? integer(*rhs) : source(op,b,0,true);
+        if (right.empty()) return {};
+        return comparison_condition(ZYDIS_MNEMONIC_CMP,ZYDIS_MNEMONIC_JB,a.size,left,right,rhs,inverse);
     }
 
     // Consume all instructions in a pre-grouped update, or none. A row
@@ -254,12 +260,19 @@ struct Rows {
         return n;
     }
 
-
     std::optional<Line> borrow(const FunctionOp &op) const {
+        const FunctionOp *initial=nullptr;
+        unsigned pos=1;
         const auto *next=get(1);
+        if (next && next->ins.mnemonic==ZYDIS_MNEMONIC_MOV && next->ins.operand_count_visible==2 &&
+            gpr(next->ops[0]) && (gpr(next->ops[1]) || imm(next->ops[1])) && !next->object_inputs[1]) {
+            initial=next;
+            next=get(++pos);
+        }
         if (!next || (next->ins.mnemonic!=ZYDIS_MNEMONIC_SBB && next->ins.mnemonic!=ZYDIS_MNEMONIC_ADC) ||
             next->ins.operand_count_visible!=2 || !gpr(next->ops[0]) || next->live_flags_after) return {};
         const auto &dst=next->ops[0],&src=next->ops[1];
+        if (initial && (initial->ops[0].reg.value!=dst.reg.value || initial->object_inputs[0])) return {};
         const bool sub=next->ins.mnemonic==ZYDIS_MNEMONIC_SBB;
         if (imm(src)) {
             if (op.ins.mnemonic!=ZYDIS_MNEMONIC_CMP) return {};
@@ -267,7 +280,16 @@ struct Rows {
             if (value && value!=mask(dst.size)) return {};
             const auto cond=carry(op,value!=0);
             if (!cond) return {};
-            return Line{reg(dst)+(sub!=(value!=0) ? "-=(" : "+=(")+*cond+")",2};
+            const bool lower=sub!=(value!=0);
+            auto lhs=reg(dst);
+            if (initial) {
+                const auto &input=initial->ops[1];
+                const auto from=imm(input) ? literal(input.imm.value.u&mask(dst.size),dst.size) : reg(input);
+                lhs+="=";
+                if (from!="0") lhs+=from+(lower ? "-" : "+");
+                else if (lower) lhs+="-";
+            } else lhs+=lower ? "-=" : "+=";
+            return Line{lhs+"("+*cond+")",pos+1};
         }
         if (!sub || !gpr(src) || dst.reg.value!=src.reg.value) return {};
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_NEG) {
@@ -276,11 +298,11 @@ struct Rows {
             const auto input=enclosing64(op.ops[0].reg.value);
             const bool replaced=input==enclosing64(dst.reg.value) &&
                                 (dst.size>=32 || dst.reg.value==op.ops[0].reg.value);
-            if (!replaced && !dead_from(image,code,row(1).rva+next->ins.length,input)) return {};
+            if (!replaced && !dead_from(image,code,row(pos).rva+next->ins.length,input)) return {};
         }
         // SBB x,x is -CF at the encoded width.
         Results pair{&dst,{0,mask(dst.size)}};
-        const auto n=extend(pair,2,row(1).rva+next->ins.length);
+        const auto n=extend(pair,pos+1,row(pos).rva+next->ins.length);
         const auto &[result,value]=pair;
         const bool invert=!value[1] && value[0];
         const auto cond=carry(op,invert);
