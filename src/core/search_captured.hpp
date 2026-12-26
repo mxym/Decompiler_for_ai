@@ -8,7 +8,26 @@ namespace dfa::search_detail {
 // runs. CapturedWindow ends each comparison at a missing virtual address.
 struct CapturedPlan {
     static constexpr std::size_t step=256u<<10, batch=64;
-    struct Chunk { std::size_t index,skip,size; };
+    struct Chunk {
+        std::size_t index,skip,size;
+        // Restore optional context to the left of the chunk, stopping
+        // at a hole even when the records touch in the file.
+        std::size_t seek(CapturedWindow &block,const SearchSelection &view,std::size_t before=0) const {
+            block.index=index;
+            auto prefix=std::min(skip,before);
+            block.skip=skip-prefix;
+            while (block.index && prefix<before) {
+                const auto prior=block.index-1;
+                const auto count=view.ranges[prior].second;
+                if (view.rvas[prior]+count!=view.rvas[block.index]) break;
+                block.index=prior;
+                const auto n=std::min(count,before-prefix);
+                block.skip=count-n;
+                prefix+=n;
+            }
+            return prefix;
+        }
+    };
     std::vector<Chunk> chunks;
     std::optional<ParallelSearch> pool;
 
@@ -39,8 +58,7 @@ struct CapturedPlan {
             // offsets and lengths in the selection survive between jobs.
             static thread_local CapturedWindow scratch;
             const auto &chunk=chunks[begin+i];
-            scratch.index=chunk.index;
-            scratch.skip=chunk.skip;
+            chunk.seek(scratch,view);
             try {
                 for (auto left=chunk.size;left;) {
                     if (!scratch.read(view,data,ahead,left) || test(scratch)) break;

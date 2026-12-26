@@ -413,6 +413,8 @@ def check_fragmented_search(src, session, run):
         data[pos:pos+len(word)] = word
     data[hole-4:hole] = b"skip"
     data[hole+page:hole+page+4] = b"-gap"
+    context = b"warehouse pick-list-17"
+    data[5*mib-10:5*mib-10+len(context)] = context
     pages = list(reversed([i for i in range(0, size, page) if i != hole]))
     payload = dump([(BASE, "journal.exe")], [(BASE, header)] + [
         (BASE+0x2000+i, data[i:i+page]) for i in pages])
@@ -437,6 +439,13 @@ def check_fragmented_search(src, session, run):
         assert [(h["offset"], h["encoding"]) for row in result for h in row["hits"]] == want, result
     batch = run("--search="+tag, "--search=skip-gap", "--search-in=.rdata", "--json", "--gpu=off")
     assert [(h["offset"], h["encoding"]) for h in map(json.loads, batch.stdout.splitlines())] == want
+    words = [tag, "skip-gap", "pick-list-17", "pick-list", "missing", "overdue", "pending", "cancelled"]
+    batch = run(*["--search="+w for w in words], "--search-in=.rdata", "--json")
+    matches = list(map(json.loads, batch.stdout.splitlines()))
+    assert [(h["offset"], h["encoding"]) for h in matches if h["needle"] == tag] == want
+    picked = [h for h in matches if h["needle"] != tag]
+    assert [h["needle"] for h in picked] == words[2:4] and all(
+        h["offset"] == offsets[5*mib] and context.decode() in h["context"] for h in picked), picked
 
     # One short page per record with holes in between. After a hit the
     # foreground must not sweep the rest of the image to fill one reply.

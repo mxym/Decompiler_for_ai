@@ -1,6 +1,7 @@
 #include "dfa/search.hpp"
 #include "dfa/minidump.hpp"
 #include "search_selection.hpp"
+#include "search_captured.hpp"
 #include "search_parallel.hpp"
 #include "search_gpu_batch.hpp"
 #include "search_blocks.hpp"
@@ -19,6 +20,7 @@
 #include <unordered_set>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -496,7 +498,11 @@ struct FileSearch {
     // may find an overlapping occurrence. Only the ordered pass commits it.
     std::size_t first_many(std::span<const std::uint8_t> bytes,std::size_t begin,std::size_t stop) const {
         auto first=stop;
-        if (!plan.shift.empty()) {
+        if (plan.terms.size()==2) {
+            const std::array<std::size_t,2> cursors{};
+            search_detail::visit_pair(bytes,0,begin,stop,{&plan.terms[0].pattern,&plan.terms[1].pattern},
+                cursors,plan.ignore_case,[&](unsigned,std::size_t pos){first=pos;return true;});
+        } else if (!plan.shift.empty()) {
             visit_many(bytes,begin,stop,[&](auto,auto pos){ first=pos; return true; });
         } else {
             for (const auto &term:plan.terms) {
@@ -681,25 +687,27 @@ struct FileSearch {
         return false;
     }
 
-    void window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
-        // A shared prefix can select every term at almost every offset.
-        // If the entire input (including overlap) repeats, a first match
-        // must also occur within one period. Ignore pagination here: a real
-        // match hands the original interval back to the ordered scanner.
-        while (plan.terms.size()>2 && begin<end && plan.max_size<=gpu_window_size) {
-            const auto length=std::min(end-begin,gpu_window_size);
-            const auto data=bytes.subspan(begin,std::min(bytes.size()-begin,length+plan.max_size-1));
+    // A shared prefix can select every term at almost every offset.
+    // If the entire input (including overlap) repeats, a first match
+    // must also occur within one period. Ignore pagination here: a real
+    // match hands the original interval back to the ordered scanner.
+    bool excludes_repeated(std::span<const std::uint8_t> bytes,std::size_t begin,std::size_t end) const {
+        if (plan.terms.size()<=2 || plan.max_size>gpu_window_size) return false;
+        const auto data=bytes.subspan(begin,end-begin+std::min(plan.max_size-1,bytes.size()-end));
 #if defined(DFA_SEARCH_TARGET_AVX2)
-            if (plan.excludes_batch(data)) {
-                begin+=length;
-                continue;
-            }
+        if (plan.excludes_batch(data)) return true;
 #endif
-            const auto period=search_detail::verified_period(data);
-            if (!period || std::any_of(plan.terms.begin(),plan.terms.end(),[&](const auto &term) {
-                return term.pattern.find(data,0,period)!=std::string_view::npos;
-            })) break;
-            begin+=length;
+        const auto period=search_detail::verified_period(data);
+        return period && std::none_of(plan.terms.begin(),plan.terms.end(),[&](const auto &term) {
+            return term.pattern.find(data,0,period)!=std::string_view::npos;
+        });
+    }
+
+    void window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
+        while (begin<end) {
+            const auto stop=begin+std::min(end-begin,gpu_window_size);
+            if (!excludes_repeated(bytes,begin,stop)) break;
+            begin=stop;
         }
         if (begin==end) return;
         if (gpu_dispatch(end-begin,[&] {
@@ -756,7 +764,126 @@ struct FileSearch {
         }
     }
 
-    bool selected(std::span<const std::uint8_t> data) {
+    // Probe the first page locally. Wide scans of an explicitly mapped
+    // interval can then claim starts in parallel without reading outside
+    // the selection for either a match or its surrounding text.
+    void mapped_window(std::span<const std::uint8_t> bytes,std::size_t base,std::size_t lo,std::size_t hi) {
+        if (plan.terms.size()!=2 || options.gpu==GpuMode::On || hi-lo<gpu_window_size ||
+            search_detail::search_workers()==1) {
+            window(bytes,base,lo,hi);
+            return;
+        }
+        cpu_window(bytes,base,lo,lo+cpu_window_size);
+        lo+=cpu_window_size;
+        if (stats.limit_reached) return;
+        while (lo<hi && !stats.limit_reached) {
+            const auto end=lo+std::min(hi-lo,gpu_window_size);
+            parallel_many(bytes,base,lo,end,[]{return false;});
+            lo=end;
+        }
+    }
+
+    void selected_range(std::span<const std::uint8_t> bytes,std::size_t offset,const MappedFile *source) {
+        if (source && bytes.size()>=search_detail::BlockIndex::min_file && !plan.matches_zeroes) {
+            if (auto allocated=source->allocated_ranges(offset,offset+bytes.size())) {
+                const search_detail::SparseView sparse{*allocated,offset};
+                ByteRanges starts;
+                sparse.candidates(starts,bytes.size(),plan.max_size-1);
+                for (auto [lo,hi]:starts) {
+                    const auto first=lo-std::min(lo,options.context);
+                    const auto end=hi+std::min(plan.max_size-1+options.context,bytes.size()-hi);
+                    mapped_window(sparse.read(bytes,first,end),offset+first,lo-first,hi-first);
+                    if (stats.limit_reached) break;
+                }
+                return;
+            }
+        }
+        mapped_window(bytes,offset,0,bytes.size());
+    }
+
+    struct PackedPart { std::size_t offset,base,size,lo,hi; };
+    // Starts in the context, or matches spilling into another record, are
+    // artifacts of packing. Reject them before advancing a pattern cursor.
+    bool scan_packed(std::span<const std::uint8_t> bytes,std::span<const PackedPart> parts) {
+        if (!gpu_dispatch(bytes.size(),[&]{return plan.gpu_patterns->scan(bytes,bytes.size(),plan.gpu_hits);}))
+            return false;
+        std::size_t j=0;
+        for (const auto [at,k]:plan.gpu_hits) {
+            while (j+1<parts.size() && at>=parts[j+1].offset) ++j;
+            const auto &p=parts[j];
+            const auto pos=at-p.offset;
+            if (pos<p.lo || pos>=p.hi || p.base+pos<next[k] || plan.terms[k].pattern.size()>p.size-pos)
+                continue;
+            hit(k,bytes.subspan(p.offset,p.size),p.base,pos);
+            if (stats.limit_reached) break;
+        }
+        return true;
+    }
+
+    void captured_windows(const search_detail::SearchSelection &view,std::span<const std::uint8_t> data) {
+        search_detail::CapturedWindow block;
+        const auto ahead=plan.max_size-1+options.context;
+        search_detail::CapturedPlan spans(view);
+        const bool pack=options.gpu==GpuMode::On;
+        if (ahead>spans.step || (!pack && search_detail::search_workers()==1) ||
+            (spans.chunks.size()<16 && view.ranges.size()<=64)) {
+            while (!stats.limit_reached && block.read(view,data,ahead)) {
+                window(block.bytes,block.base,0,block.starts);
+                stats.bytes+=block.starts;
+            }
+            return;
+        }
+        const auto matches=[&](const search_detail::CapturedWindow &part) {
+            return !excludes_repeated(part.bytes,0,part.starts) &&
+                   first_many(part.bytes,0,part.starts)<part.starts;
+        };
+        // Forced GPU scans share one upload across short runs. A dense
+        // output is replayed only over the original candidate starts.
+        std::vector<PackedPart> parts;
+        std::vector<std::uint8_t> packed;
+        if (pack) packed.reserve(gpu_window_size);
+        const auto flush=[&] {
+            if (!parts.empty() && !scan_packed(packed,parts)) for (const auto &p:parts) {
+                cpu_window(std::span(packed).subspan(p.offset,p.size),p.base,p.lo,p.hi);
+                if (stats.limit_reached) break;
+            }
+            parts.clear();
+            packed.clear();
+        };
+        std::uint64_t mask=UINT64_MAX;
+        std::size_t left=cpu_window_size/spans.step;
+        for (std::size_t i=0;i<spans.chunks.size() && !stats.limit_reached;++i) {
+            const auto &chunk=spans.chunks[i];
+            stats.bytes+=chunk.size;
+            if (!pack) {
+                if (!left) {
+                    mask=spans.candidates(view,data,plan.max_size-1,i,false,matches);
+                    left=spans.batch;
+                }
+                const bool scan=mask&1;
+                mask>>=1;
+                --left;
+                if (!scan) continue;
+            }
+            auto prefix=chunk.seek(block,view,options.context);
+            auto remaining=chunk.size+prefix;
+            while (remaining && !stats.limit_reached && block.read(view,data,ahead,remaining)) {
+                const auto lo=std::exchange(prefix,0u);
+                remaining-=block.starts;
+                if (excludes_repeated(block.bytes,lo,block.starts)) continue;
+                if (pack) {
+                    const auto n=std::min(block.bytes.size(),block.starts+ahead);
+                    if (packed.size()+n>gpu_window_size || parts.size()==4096) flush();
+                    if (stats.limit_reached) return;
+                    parts.push_back({packed.size(),block.base,n,lo,block.starts});
+                    packed.insert(packed.end(),block.bytes.begin(),block.bytes.begin()+n);
+                } else cpu_window(block.bytes,block.base,lo,block.starts);
+            }
+        }
+        if (pack && !stats.limit_reached) flush();
+    }
+
+    bool selected(std::span<const std::uint8_t> data,const MappedFile *source=nullptr) {
         const auto view=search_detail::search_selection(data,options.region,options.module);
         if (!view.error.empty()) {
             stats.error=view.error;
@@ -765,17 +892,13 @@ struct FileSearch {
         stats.partial|=view.partial;
         if (!view.rvas.empty()) {
             captured=&view;
-            search_detail::CapturedWindow block;
-            while (!stats.limit_reached && block.read(view,data,plan.max_size-1+options.context)) {
-                window(block.bytes,block.base,0,block.starts);
-                stats.bytes+=block.starts;
-            }
+            captured_windows(view,data);
             captured=nullptr;
             ++stats.files;
             return true;
         }
         for (const auto &[offset,length]:view.ranges) {
-            if (length) window(data.subspan(offset,length),offset,0,length);
+            if (length) selected_range(data.subspan(offset,length),offset,source);
             stats.bytes+=length;
             if (stats.limit_reached) break;
         }
@@ -788,8 +911,8 @@ struct FileSearch {
         if (stored && (restricted || minidump_file(stored->bytes))) return selected(stored->bytes);
         if (!stored && (restricted || (single && length && *length>=search_detail::BlockIndex::min_file))) {
             MappedFile source(path);
-            if (restricted) return source.valid() && selected(source.bytes());
-            if (source.valid() && minidump_file(source.bytes())) return selected(source.bytes());
+            if (restricted) return source.valid() && selected(source.bytes(),&source);
+            if (source.valid() && minidump_file(source.bytes())) return selected(source.bytes(),&source);
         }
         if (length && *length >= search_detail::BlockIndex::min_file) {
             if (!indexed(*length) && !stream(*length)) return false;
@@ -799,7 +922,7 @@ struct FileSearch {
             MappedFile source(path);
             if (!source.valid() || (length && *length!=source.size())) return false;
             length=source.size();
-            if (single && minidump_file(source.bytes())) return selected(source.bytes());
+            if (single && minidump_file(source.bytes())) return selected(source.bytes(),&source);
             window(source.bytes(),0,0,*length);
         }
         ++stats.files;
@@ -817,8 +940,7 @@ struct FileSearch {
     void sparse_many(std::span<const std::uint8_t> bytes,const ByteRanges &starts,search_detail::SparseView sparse) {
         // sparse_windows caps the interval, term and both context sides.
         static_assert(4*block_size<=gpu_window_size);
-        struct Part { std::size_t offset, base, size, lo, hi; };
-        std::vector<Part> parts;
+        std::vector<PackedPart> parts;
         std::vector<std::uint8_t> buffer;
         for (std::size_t i=0;i<starts.size() && !stats.limit_reached;) {
             parts.clear();
@@ -840,18 +962,7 @@ struct FileSearch {
 #if defined(DFA_SEARCH_TARGET_AVX2)
             if (plan.excludes_batch(packed)) continue;
 #endif
-            if (gpu_dispatch(used,[&]{return plan.gpu_patterns->scan(packed,used,plan.gpu_hits);})) {
-                std::size_t j=0;
-                for (const auto [at,k]:plan.gpu_hits) {
-                    while (j+1<parts.size() && at>=parts[j+1].offset) ++j;
-                    const auto &p=parts[j];
-                    const auto pos=at-p.offset;
-                    if (pos<p.lo || pos>=p.hi || p.base+pos<next[k] || plan.terms[k].pattern.size()>p.size-pos)
-                        continue;
-                    hit(k,packed.subspan(p.offset,p.size),p.base,pos);
-                    if (stats.limit_reached) return;
-                }
-            } else {
+            if (!scan_packed(packed,parts)) {
                 plan.workers->each_index(parts.size(),[&](std::size_t j) noexcept {
                     auto &p=parts[j];
                     p.lo=first_many(packed.subspan(p.offset,p.size),p.lo,p.hi);

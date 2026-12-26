@@ -212,8 +212,7 @@ struct CapturedSearch {
                         if (chunk==plan.chunks.size()) return;
                     }
                     const auto &part=plan.chunks[chunk++];
-                    block.index=part.index;
-                    block.skip=part.skip;
+                    part.seek(block,view);
                     remaining=part.size;
                 }
                 if (!block.read(view,data,ahead,remaining)) return;

@@ -109,6 +109,11 @@ def check_continuous_search(binary, path):
     assert [(h["offset"], words.index(h["needle"])) for h in hits] == expected, hits
     assert query(binary, path, small, "--gpu=auto") == [h for h in hits if h["needle"] in small]
     assert query(binary, path, words, "--gpu=off", "--search-limit=1") == hits[:1]
+    selected = f"--search-in={mib-3:x}..{129*mib+7:x}"
+    chosen = query(binary, path, ["Receipt"], "--gpu=off", selected)
+    assert [h["offset"] for h in chosen] == [mib-3, 3*mib-3, 129*mib], chosen
+    assert chosen[0]["context"].startswith("Receipt-AB") and chosen[-1]["context"].endswith("Receipt")
+    assert query(binary, path, ["Receipt"], selected, "--search-limit=1") == chosen[:1]
     assert query(binary, path, words, "--search-index", "--gpu=off") == hits
     assert query(binary, path, words, "--gpu=off") == hits
 
@@ -377,6 +382,18 @@ def main():
         # A sparse scan may skip holes. A subsequent word must still find the other allocated extent.
         assert query(binary, holes, ["Control11Test"], "--search-index")[0]["offset"] == length - 13
         assert query(binary, holes, ["测Anchor"], "--search-ignore-case")[0]["offset"] == 5 * 2**20 - 7
+        # A selected standalone range must retain the leading zero of a wide
+        # match in a hole but cannot borrow the byte before the selection.
+        for lo, first in ((65535, 0), (65536, 1)):
+            flags = ["--search-ignore-case", f"--search-in={lo:x}..{length-1:x}"]
+            replies = []
+            for path in (dense, holes):
+                rows = query(binary, path, words, *flags)
+                assert [(r["offset"], r["encoding"]) for r in rows] == expected[first:-1], rows
+                for row in rows:
+                    del row["file"]
+                replies.append(rows)
+            assert replies[0] == replies[1]
         # Expand and shrink the selected area, cutting through data and holes.
         # Include an unaligned UTF-16LE hit starting in the preceding hole.
         commands = (f"search-in 0x800005..0x{length:x} Control11Test\n"
