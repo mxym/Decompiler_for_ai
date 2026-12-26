@@ -1813,6 +1813,7 @@ struct Query {
     bool local_writes=false;
     LocalSpills *local_pairs=nullptr;
     std::vector<std::uint32_t> *missing=nullptr;
+    FrameIndices *indices=nullptr;
 };
 
 // A taken edge can land on MOVZX esi,ax immediately before JMP [rsi*8+...].
@@ -1840,7 +1841,7 @@ bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsig
 template<class S>
 std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std::uint32_t end,
                                     const Tables *known,const Query &query,bool &retry) {
-    const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes,local_pairs,missing]=query;
+    const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes,local_pairs,missing,indices]=query;
     auto *snapshot=!facts || !targets.empty() ? nullptr :
                    std::is_same_v<S,State> ? &facts->basic : &facts->extended;
     const bool copied=checked>=0 && goal==Goal::Probe;
@@ -2075,6 +2076,15 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             if (std::any_of(marks+1,marks+ins.length,[](auto m){return m!=0;})) return {};
             *marks=ins.length;
             std::fill(marks+1,marks+ins.length,255);
+            if (indices && ins.address_width==64) {
+                for (unsigned i=0;i<ins.operand_count_visible;++i) {
+                    const auto &v=ops[i];
+                    if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.index<ZYDIS_REGISTER_RAX ||
+                        v.mem.index>ZYDIS_REGISTER_R15) continue;
+                    indices->accesses.push_back({ip,static_cast<unsigned>(v.mem.index-ZYDIS_REGISTER_RAX)});
+                    break;
+                }
+            }
             if (snapshot) {
                 // Record instruction identities only once. Read their
                 // merged register facts after the worklist has drained.
@@ -2349,6 +2359,17 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         }
         return SwitchBound{};
     }
+    // Do not use the state at first discovery. A later predecessor
+    // or loop back edge can widen the upper bound at the same load.
+    if (indices) {
+        if (partial || calls.used_trial) return {};
+        for (auto &v:indices->accesses) {
+            const auto &state=points[positions[offset(v.ip)]].state;
+            const auto maximum=state.regs[v.reg].maximum;
+            if (maximum<UINT32_MAX) v.maximum=static_cast<unsigned>(maximum);
+        }
+        return SwitchBound{};
+    }
     if (copied) return {};
     const auto id=positions[offset(load)];
     if (id<0 || positions[offset(jump)]<0) return {};
@@ -2477,6 +2498,23 @@ bool nested_loop(const Image &image,Tables &tables,std::uint32_t start,std::uint
     return false;
 }
 } // namespace
+
+unsigned FrameIndices::maximum(const Image &image,std::uint32_t first,std::uint32_t end,
+        std::uint32_t ip,unsigned reg,const Tables &known) {
+    if (!tried) {
+        tried=true;
+        if (reg>=16 || ip<first || ip>=end || !image.readonly_section(first,end-first,true)) return UINT32_MAX;
+        // One walk for every indexed use in this body, including
+        // repeated loop visits. An open jump cannot bound an array.
+        Query query{Goal::Bound,ip,ip,reg,fixed_switch_base,{}};
+        query.indices=this;
+        bool retry=false;
+        if (!walk_once<ExtendedState>(image,first,end,&known,query,retry)) accesses.clear();
+        std::ranges::sort(accesses,{},&Access::ip);
+    }
+    const auto it=std::ranges::lower_bound(accesses,ip,{},&Access::ip);
+    return it!=accesses.end() && it->ip==ip && it->reg==reg ? it->maximum : UINT32_MAX;
+}
 
 bool closed_switch_loop(const Image &image,std::uint32_t start,std::uint32_t jump,SwitchTable &table) {
     Tables tables;

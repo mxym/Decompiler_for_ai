@@ -72,6 +72,16 @@ bool closed_switch_loop(const Image &,std::uint32_t start,std::uint32_t jump,Swi
 unsigned relative_preview_slots(const Image &,std::uint32_t after,std::uint32_t end,
                                 std::uint32_t table,unsigned count);
 
+// Maximum full-register subscript before an indexed frame access.
+// Keep only these small records once the control-flow walk finishes.
+struct FrameIndices {
+    struct Access { std::uint32_t ip; unsigned reg,maximum=UINT32_MAX; };
+    std::vector<Access> accesses;
+    bool tried=false;
+    unsigned maximum(const Image &,std::uint32_t first,std::uint32_t end,std::uint32_t ip,
+                     unsigned reg,const std::map<std::uint32_t,SwitchTable> &known);
+};
+
 struct SwitchBound {
     std::uint32_t base, maximum;
     bool partial;

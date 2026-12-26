@@ -2107,7 +2107,8 @@ struct Probe {
         return false;
     }
 
-    bool memory(State &s,const Operand &op,unsigned width,bool address,const Spill *stored=nullptr,HomeMove *move=nullptr,
+    FrameIndices frame_indices;
+    bool memory(State &s,U32 ip,const Operand &op,unsigned width,bool address,const Spill *stored=nullptr,HomeMove *move=nullptr,
                 bool atomic=false,bool scalar_access=false,std::uint64_t index_limit=UINT64_MAX,
                 bool update=false,bool compare=false,Reg block=ZYDIS_REGISTER_NONE,U32 scalar_source=0) {
         if (!read(s,op.mem.base,width) || !read(s,op.mem.index,width)) return false;
@@ -2159,8 +2160,15 @@ struct Probe {
             // Variable addresses never prove a spill or outgoing slot.
             if (unix_abi || address || width!=64 || !scalar_access || !op.mem.scale ||
                 !op.size || op.size%8 || at<s.stack[4] || at+op.size/8>0 ||
-                index_limit>static_cast<std::uint64_t>(-at-op.size/8)/op.mem.scale ||
                 (stored && *stored)) return false;
+            const auto maximum=static_cast<std::uint64_t>(-at-op.size/8)/op.mem.scale;
+            if (index_limit>maximum) {
+                if (depth || leaf_only || shared_lifetime || possible_handler || layout || extended ||
+                    extent!=bytes.size() || extent>UINT32_MAX-base) return false;
+                index_limit=frame_indices.maximum(image,base,base+extent,ip,
+                    static_cast<unsigned>(gpr_number(op.mem.index)),dispatches);
+                if (index_limit>maximum) return false;
+            }
             const auto end=at+static_cast<int>(index_limit*op.mem.scale)+op.size/8;
             if (s.saved_count)
                 for (const auto &slot:s.saved)
@@ -2921,7 +2929,7 @@ struct Probe {
                 // A two-address arithmetic update consumes the old
                 // bytes before replacing them. Never use this path as
                 // a definition of an outgoing argument to a child.
-                const bool scalar_store=!i && !indexed && frame_base && !layout && !depth &&
+                const bool scalar_store=!i && frame_base && !layout && !depth &&
                     (op.size==32 || op.size==64) && op.actions==ZYDIS_OPERAND_ACTION_WRITE &&
                     (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD ||
                      m==ZYDIS_MNEMONIC_VMOVSS || m==ZYDIS_MNEMONIC_VMOVSD) && xmm_store_copy(ins,ops);
@@ -2941,10 +2949,10 @@ struct Probe {
                 const bool indexed_local=indexed && !layout && !extended && !depth && !unix_abi &&
                     frame_base && width==64 && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX &&
                     !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) &&
-                    (update || scalar_stack_read || (i==1 && op.actions==ZYDIS_OPERAND_ACTION_READ &&
+                    (update || scalar_store || scalar_stack_read || (i==1 && op.actions==ZYDIS_OPERAND_ACTION_READ &&
                      op.size<=64 && xmm_load_copy(ins,ops)));
                 const auto index=indexed && (scalar || indexed_local) ? gpr_number(op.mem.index) : -1;
-                if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
+                if (!memory(s,base+s.off-ins.length,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
                             (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,
                             scalar || scalar_stack_read || fixed_read || lane || indexed_local,
                             index<0 ? UINT64_MAX : ~zeros.registers[index],update || scalar_store,
@@ -3328,7 +3336,7 @@ struct Probe {
             const bool stack_target=!tail && !depth && !unix_abi && !layout &&
                 ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && dest.size==64 &&
                 dest.mem.base==ZYDIS_REGISTER_RSP && dest.mem.index==ZYDIS_REGISTER_NONE;
-            if (!memory(s,dest,64,false,nullptr,nullptr,false,stack_target)) return false;
+            if (!memory(s,base+s.off-ins.length,dest,64,false,nullptr,nullptr,false,stack_target)) return false;
         }
         InputProbe child;
         unsigned unchanged_self=0;
@@ -3810,7 +3818,15 @@ struct Probe {
             if (budget.instructions) --budget.instructions;
             Ins ins;
             Operand ops[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data_selected(bytes.subspan(s.off),ins,ops)) return false;
+            if (!intel_decoder().read_data_selected(bytes.subspan(s.off),ins,ops)) {
+                // A probe window may cut through an instruction. A
+                // verified function boundary may not. Matching callers
+                // cannot make malformed bytes a valid input proof.
+                if (bytes.size()-s.off>=ZYDIS_MAX_INSTRUCTION_LENGTH ||
+                    (bytes.size()==extent && !leaf_only && image.runtime_piece(base)))
+                    inconsistent_decode=true;
+                return false;
+            }
             if (!mark(s.off,ins.length,s.stack[4])) {
                 inconsistent_decode=true;
                 return false;
@@ -4795,7 +4811,13 @@ struct Probe {
         // control-flow walk. Keep it conditional on a complete local
         // assignment group and the same shape at independent callers.
         // This is never an interprocedural or hidden-result contract.
-        if (!depth && !unix_abi && !layout && !leaf_only && !result.resolved &&
+        // A verified prefix can still fail the isolated-caller check.
+        // Keep the independent peer proof available after the final
+        // replay. It still requires every local setter, an agreeing
+        // bank at another call and no competing preparation.
+        const bool corroborate_prefix=result.bounded_body && bounded_prefix && refine &&
+            exhausted && !possible_handler && !unknown_jump && !open_tail && !indirect_return_storage;
+        if (!depth && !unix_abi && !layout && !leaf_only && (!result.resolved || corroborate_prefix) &&
             !result.encoded && !result.required && !input_conflict && !high_only && contiguous &&
             !return_storage && (!storage_risk || partial_result_trial()) && !self_call && !inconsistent_decode &&
             !stack_argument_address && !written_slots && !padded_fallthrough &&
@@ -5236,7 +5258,11 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             if (!extra.count) return result;
             extra.inherited=extra.count;
         }
-        const bool whole=replay || stack_replay || scalar_replay || table_replay;
+        // A prefix that consumed all live integers can exhaust the
+        // same loop as an entirely open bank. Use the normal full
+        // worklist for its one replay inside a complete runtime frame.
+        const bool whole=replay || stack_replay || scalar_replay || table_replay ||
+            (finish_prefix && !possible_handler && image.readonly_section(target,extent,true));
         auto extended=std::make_unique<Probe>(image,bytes.first(whole ? extent : n),target,extent,extra,0,
                                               layout ? &*layout : nullptr,inferred_leaf,shared,possible_handler);
         extended->refine=true;

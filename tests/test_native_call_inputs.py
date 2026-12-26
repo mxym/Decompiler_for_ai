@@ -5097,6 +5097,42 @@ def check_dispatch_inputs(exe, path):
         assert ("sub_1080(rcx)" if conflict else "sub_1080(entry.rcx)") in text(line), line
 
 
+def check_bounded_frame_indices(exe, path):
+    setup = bytes.fromhex("4883ec38 c744242007000000 41b904000000 41b803000000 ba02000000 4889d9")
+    pc = 0x1000 + len(setup)
+    epilogue = bytes.fromhex("4883c428 c3")
+    for guard, access, valid in (
+        ("89c8 83f803 77", "8b448418", True),
+        ("89c8 83f802 77", "01448418 8b44841c", True),
+        ("89c8 83f803 77", "01448418 8b44841c", False),  # second access crosses the frame
+        ("89c8 83f804 77", "8b448418", False),
+        ("83f903 77", "8b448c18", False),  # high half of RCX unknown
+        ("89c8 83f803 7f", "8b448418", False),  # signed compare permits negative values
+        ("89c8 85d2 7405 83f803 77", "8b448418", False),  # bypass the upper bound
+        ("89c8 83f803 77", "03448418 85d2 75f8", False),  # loop bypasses the guard
+        ("89c8 83f801 77", "660f57c0 f20f1144c418", True),
+        ("89c8 83f802 77", "660f57c0 f20f1144c418", False),
+    ):
+        taken = bytes.fromhex(access + " 01d0 4401c0 4401c8 03442450") + epilogue
+        body = bytes.fromhex("4883ec28 " + guard) + bytes([len(taken)]) + taken + epilogue
+        caller = setup + direct(0xe8, pc, 0x1030) + bytes.fromhex("4883c438 c3")
+        data, offsets = program([caller, body])
+        assert offsets == [0x1000, 0x1030]
+        # A 40-byte frame with no exception handler.
+        section = 0x98+240+40
+        struct.pack_into("<I", data, len(data)-4, 0x2018)
+        data += bytes.fromhex("01 04 01 00 04 42 0000")
+        struct.pack_into("<III", data, section+8, 32, 0x2000, 32)
+        path.write_bytes(data)
+        query = f"explain call:rva:{pc:x} 1"
+        first, _, again = run(exe, path, [query, "explain 1030", query], mode="--session-compact")
+        assert first["lines"] == again["lines"]
+        if valid:
+            assert text(first) == "sub_1030(rbx,edx=2,3,4,mem32[rsp+32]=7)", (guard, access, first)
+        else:
+            assert "sub_1030(" not in text(first), (guard, access, first)
+
+
 def check_loop_switch_inputs(exe, path):
     from test_native_switch_forms import fixture
 
@@ -5484,6 +5520,44 @@ def check_stack_joins(exe, path):
         entry = 0x1000 + (len(body)+15)//16*16
         reply = pe_call(exe, path, [body], "4889d9 ba 07000000", slots=(0x1000, entry), frame=0x38)
         assert ("sub_1000(rbx,edx=7)" in reply) == valid, reply
+
+
+def check_bounded_peer(exe, path):
+    def view(count=2, late="31c0 c3", competing="", visits=530):
+        # Keep a normally returning arm. The other arm has too many
+        # distinct branch destinations for the call-input worklist.
+        body = bytes.fromhex("89c8 01d0 4401c0 85c0 7501 c3 4531c9")
+        body += bytes.fromhex("660fefc0 660fefc9 660fefd2 660fefdb")
+        body += bytes.fromhex("7401 90") * visits + bytes.fromhex(late)
+        call = bytes.fromhex("53 4883ec30 " + competing + " 41b807000000 ba02000000 b903000000")
+        caller = call + bytes(5) + bytes.fromhex("4883c430 5b c3")
+        data, locs = program([b"\xc3", body] + [caller] * count)
+        for address in locs[2:]:
+            pc = address + len(call)
+            offset = pc-0x1000+512
+            data[offset:offset+5] = direct(0xe8, pc, 0x1010)
+        # A leaf frame with no language handler.
+        table = 0x98+240+40
+        _, size, base = struct.unpack_from("<III", data, table+12)
+        struct.pack_into("<I", data, base+20, 0x2000+size)
+        struct.pack_into("<III", data, table+8, size+4, 0x2000, size+4)
+        data += bytes.fromhex("01 00 00 00")
+        path.write_bytes(data)
+        cmd = f"explain {locs[2]:x}"
+        first, second = run(exe, path, [cmd, cmd])
+        assert first == second
+        return text(first)
+
+    assert "sub_1010(3,edx=2,7)" in view()
+    assert "sub_1010(" not in view(count=1)
+    for extra in ("41b904000000", "c744242009000000"):
+        assert "sub_1010(" not in view(competing=extra)
+    # If replay discovers a late stack input or an instruction crossing
+    # the function end, peers must not rescue the old short bank.
+    for suffix in ("03442428 c3", "0f"):
+        late = view(visits=160, late=suffix)
+        assert "sub_1010(" not in late and "r8d=7" in late, late
+    assert "sub_1010(" not in view(late="0f")
 
 
 def check_bounded_target(exe, path):
@@ -6737,11 +6811,13 @@ if __name__ == "__main__":
         check_dispatch_inputs(exe, root / "dispatch.dll")
         check_shared_switch_inputs(exe, root / "shared-switch.dll")
         check_window_switch_inputs(exe, root / "window-switch.dll")
+        check_bounded_frame_indices(exe, root / "bounded-frame.dll")
         check_loop_switch_inputs(exe, root / "loop-switch.dll")
         check_elf(exe, root / "invoice.so")
         check_elf_entry_prefix(exe, root / "entry-prefix.so")
         check_elf_cutoff_prefix(exe, root / "cutoff-prefix.so")
         check_itanium_templates(exe, root / "arithmetic.dll")
+        check_bounded_peer(exe, root / "bounded-peer.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_stack_replay(exe, root / "stack-replay.dll")
         check_pending_register(exe, root / "pending-register.dll")
