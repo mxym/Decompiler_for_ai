@@ -6,6 +6,7 @@
 #include "native_field_listing.hpp"
 #include "native_slot_writes.hpp"
 #include "native_stride.hpp"
+#include "native_xmm.hpp"
 #include "native_xref_decode.hpp"
 #include <algorithm>
 #include <array>
@@ -21,23 +22,6 @@ constexpr U32 Missing=UINT32_MAX;
 unsigned slot(Reg r) {
     const auto id=gpr_number(r);
     return id>=0 ? unsigned(id) : 16;
-}
-
-// A numeric scalar operation is evidence about the memory operand,
-// not its declared type. A move may copy bits, a packed operation may
-// broadcast, and a conversion from an integer has a non-FP source.
-unsigned float_source(ZydisMnemonic m) {
-    switch (m) {
-#define BOTH(name) case ZYDIS_MNEMONIC_##name: case ZYDIS_MNEMONIC_V##name:
-    BOTH(ADDSS) BOTH(SUBSS) BOTH(MULSS) BOTH(DIVSS)
-    BOTH(MINSS) BOTH(MAXSS) BOTH(SQRTSS)
-    BOTH(CVTSS2SD) BOTH(CVTSS2SI) BOTH(CVTTSS2SI) return 32;
-    BOTH(ADDSD) BOTH(SUBSD) BOTH(MULSD) BOTH(DIVSD)
-    BOTH(MINSD) BOTH(MAXSD) BOTH(SQRTSD)
-    BOTH(CVTSD2SS) BOTH(CVTSD2SI) BOTH(CVTTSD2SI) return 64;
-#undef BOTH
-    default: return scalar_compare_width(m);
-    }
 }
 
 // Only a direct memory operation witnesses a mask on this storage.
@@ -97,12 +81,28 @@ std::optional<std::uint64_t> immediate_store(const FunctionOp &op) {
 // MOVSX into EAX extends to 32 bits, not to the width of the enclosing RAX.
 struct ReadUses {
     std::array<U32,3> sign{Missing,Missing,Missing},zero{Missing,Missing,Missing};
-    U32 other=Missing,floating=Missing;
+    U32 other=Missing,floating=Missing,scalar_load=Missing;
     ZydisMnemonic operation=ZYDIS_MNEMONIC_INVALID;
+    bool packed=false;
     struct Mask { std::uint64_t value; U32 ip; ZydisMnemonic op; unsigned sites=1; };
     unsigned omitted_masks=0;
     std::unique_ptr<std::vector<Mask>> masks;
 
+    void numeric(U32 load,U32 use,ZydisMnemonic op,bool low_lane=false) {
+        // Keep a direct memory operand when one exists. A preceding
+        // register copy should not displace that original witness.
+        if (floating!=Missing && (scalar_load==floating)!=(load==use)) {
+            other=std::min(other,load==use ? scalar_load : load);
+            if (load!=use) return;
+            floating=Missing;
+        }
+        if (use<floating) {
+            floating=use;
+            scalar_load=load;
+            operation=op;
+            packed=low_lane;
+        }
+    }
     void observe(U32 ip,const FunctionOp &op,unsigned operand) {
         const auto m=op.ins.mnemonic;
         const auto &dst=op.ops[0];
@@ -112,13 +112,6 @@ struct ReadUses {
             auto &sites=m==ZYDIS_MNEMONIC_MOVZX ? zero : sign;
             auto &first=sites[dst.size==16 ? 0 : dst.size==32 ? 1 : 2];
             first=std::min(first,ip);
-        } else if (operand && (op.ops[operand].size==32 || op.ops[operand].size==64) &&
-                   (op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY || op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX) &&
-                   op.ops[operand].size==float_source(m)) {
-            if (ip<floating) {
-                floating=ip;
-                operation=m;
-            }
         } else if (const auto value=operand==0 ? memory_mask(op) : std::nullopt) {
             if (!masks) masks=std::make_unique<std::vector<Mask>>();
             // The page limit counts fields, not sites. Keep one address
@@ -140,7 +133,7 @@ struct ReadUses {
         } else other=std::min(other,ip);
     }
 
-    void append(std::string &text,U32 first) const {
+    void append(std::string &text,U32 first,unsigned width) const {
         bool annotated=false;
         auto use=[&](U32 site,View label,unsigned bits) {
             if (site==Missing) return;
@@ -154,8 +147,11 @@ struct ReadUses {
             use(sign[i],"sign-extended to ",16u<<i);
             use(zero[i],"zero-extended to ",16u<<i);
         }
-        if (floating!=Missing)
-            use(floating,"f"+std::to_string(float_source(operation))+" input to "+ZydisMnemonicGetString(operation),0);
+        if (floating!=Missing) {
+            use(floating,"f"+std::to_string(width)+" input to "+ZydisMnemonicGetString(operation),0);
+            if (scalar_load!=floating && scalar_load!=first) text+=" load@+"+hex_rva(scalar_load);
+            if (packed) text+=" (low lane)";
+        }
         if (masks) for (const auto &[value,ip,m,sites]:*masks) {
             const std::string prefix=m==ZYDIS_MNEMONIC_TEST ? "" : "rmw ";
             use(ip,prefix+ZydisMnemonicGetString(m)+" mask 0x"+hex_rva(value),0);
@@ -337,7 +333,7 @@ std::string note(const Field &f,const Path &p) {
     if (f.storage) text+=" union";
     if (!f.choices.empty()) text.append("? ").append(f.choices);
     if (f.overlap) text+=" overlap";
-    if (!f.pointer && !f.overlap && !f.storage && f.label.empty()) f.uses.append(text,f.first_read);
+    if (!f.pointer && !f.overlap && !f.storage && f.label.empty()) f.uses.append(text,f.first_read,f.bits);
     if (f.compress_mask!=ZYDIS_REGISTER_NONE && f.write==1 && !f.read && !f.overlap && f.first_write==f.ip) {
         // Selected source lanes pack into a contiguous destination prefix.
         // The K register is a site witness, not a known value or lane count.
@@ -549,6 +545,75 @@ bool unknown_effect(const ZydisDecodedInstruction &ins) {
     }
 }
 
+// MOVSS, MOVSD, MOVD and MOVQ can all be plain bit copies. Look for an
+// actual numeric consumer of precisely the loaded low lanes. Stop at a
+// join, call or unverified vector write. A preserved upper lane is not
+// evidence of scalar use (e.g. the first source of VSQRTSS).
+bool scalar_read(const Image &image,U32 ip,const FunctionOp &load,Iter at,Iter end,
+                 bool follow,unsigned bits,ReadUses &uses) {
+    const auto supported=[](const ZydisDecodedInstruction &ins) {
+        return ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX;
+    };
+    if (!supported(load.ins)) return false;
+    if (xmm_numeric_source_bits(load.ins)==bits) {
+        uses.numeric(ip,ip,load.ins.mnemonic);
+        return true;
+    }
+    if (!follow || at==end || !xmm_load_copy(load.ins,load.ops)) return false;
+    const unsigned lanes=bits==32 ? 1u : 3u;
+    unsigned live=1u<<xmm_id(load.ops[0].reg.value);
+    U32 next=ip+load.ins.length;
+    ++at;
+    for (unsigned n=0;n<16 && live && at!=end;++n,++at) {
+        const auto &[pc,op]=*at;
+        const auto &ins=op.ins;
+        const auto m=ins.mnemonic;
+        if (pc!=next || op.incoming || op.non_branch_entry || op.remote_label || unknown_effect(ins) ||
+            !falls(image,op) || ins.meta.category==ZYDIS_CATEGORY_CALL ||
+            restores_vector_state(m) || m==ZYDIS_MNEMONIC_VZEROALL) break;
+        next=pc+ins.length;
+        if (supported(ins)) {
+            const bool scalar=xmm_numeric_source_bits(ins)==bits;
+            // Some compilers lower a scalar cast to a packed conversion.
+            // Ask which exact source lanes supply its lowest result.
+            const bool packed=xmm_packed_float_bits(ins)==bits ||
+                (bits==32 && (m==ZYDIS_MNEMONIC_CVTPS2PD || m==ZYDIS_MNEMONIC_VCVTPS2PD)) ||
+                (bits==64 && (m==ZYDIS_MNEMONIC_CVTPD2PS || m==ZYDIS_MNEMONIC_VCVTPD2PS));
+            const auto low=packed ? xmm_write(ins,op.ops,1) : XmmWrite{};
+            if (scalar || (low.known && !low.masked)) {
+                for (unsigned i=0;i<ins.operand_count_visible;++i) {
+                    const auto &v=op.ops[i];
+                    if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
+                    const auto id=xmm_id(v.reg.value);
+                    if (id>=0 && (live&(1u<<id)) &&
+                        (packed ? low.inputs[i] : xmm_use_lanes(ins,op.ops,id))==lanes) {
+                        uses.numeric(ip,pc,m,packed);
+                        return true;
+                    }
+                }
+            }
+        }
+        ZydisDecodedOperand tmp[ZYDIS_MAX_OPERAND_COUNT];
+        const auto all=data_operands(image,pc,op,tmp);
+        if (!all.data()) break;
+        const auto before=live;
+        for (const auto &v:all) if (v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+            const auto id=xmm_id(v.reg.value);
+            if (id>=0) live&=~(1u<<id);
+        }
+        if (!supported(ins) || ins.operand_count_visible<2) continue;
+        const auto &dst=op.ops[0],&src=op.ops[ins.operand_count_visible-1];
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
+        const auto from=xmm_id(src.reg.value),to=xmm_id(dst.reg.value);
+        if (from<0 || to<0 || !(before&(1u<<from))) continue;
+        if (xmm_full_copy(ins) || m==ZYDIS_MNEMONIC_MOVSD || m==ZYDIS_MNEMONIC_VMOVSD ||
+            m==ZYDIS_MNEMONIC_MOVQ || m==ZYDIS_MNEMONIC_VMOVQ ||
+            (bits==32 && (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_VMOVSS)))
+            live|=1u<<to;
+    }
+    return false;
+}
 
 // In the absence of unwind metadata, check the instructions actually
 // reachable from the export. A case graph must already have been closed.
@@ -3355,8 +3420,15 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             field.write+=writes;
             if (reads) {
                 field.first_read=std::min(field.first_read,ip);
-                if (!via && !named && direct_input)
-                    field.uses.observe(ip,op,i);
+                if (!named) {
+                    const bool direct=!via && direct_input;
+                    const bool numeric=direct || (!go && !fn && !image.project && source.empty() &&
+                        v.mem.index==ZYDIS_REGISTER_NONE && (path.root || path.parent!=Missing));
+                    const bool scalar=numeric && i && (v.size==32 || v.size==64) && m!=ZYDIS_MNEMONIC_MOV &&
+                        scalar_read(image,ip,op,current,code.ops.end(),!listing,v.size,field.uses);
+                    if (!scalar && direct) field.uses.observe(ip,op,i);
+                    else if (!scalar && numeric) field.uses.other=std::min(field.uses.other,ip);
+                }
             }
             if (writes) {
                 field.first_write=std::min(field.first_write,ip);

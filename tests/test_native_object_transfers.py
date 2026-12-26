@@ -163,6 +163,61 @@ def check_stack_transfers(exe, root):
         assert all(line["rva"] >= helpers_end for line in other["lines"])
 
 
+def check_scalar_fields(exe, root):
+    """A float hint requires the loaded bits to reach a numeric operand."""
+    path = root/"scalar_fields.dll"
+    pe = Orders()
+    cases = {}
+    single = "f3 0f 10 41 04 "
+    double = "f2 0f 10 41 04 "
+    scale = "f3 0f 59 c1 "
+
+    def sample(code, bits=32, op="", offset=0, suffix=""):
+        ip = pe.add(code+"c3")
+        text = f"arg1+0x4 read{bits}"
+        if op:
+            text += f" f{bits} input to {op} @+{ip+offset:x}"+suffix
+        cases[ip] = [(ip, text)]
+        return ip
+
+    sample(single+scale, 32, "mulss", 5)
+    sample(single+"0f 28 d0 0f 57 c0 f3 0f 58 d1 ", 32, "addss", 11)
+    sample("66 0f 6e 41 04 f3 0f 58 c8 ", 32, "addss", 5)
+    sample(single+"c5 f2 51 d0 ", 32, "vsqrtss", 5)
+    sample(single+"c4 e2 71 99 c2 ", 32, "vfmadd132ss", 5)
+    sample(single+"c5 f2 10 d0 0f 57 c0 c5 ea 5c c1 ", 32, "vsubss", 12)
+    sample(double+"f2 0f 2c c0 ", 64, "cvttsd2si", 5)
+    sample(single+"0f 5a c0 ", 32, "cvtps2pd", 5, " (low lane)")
+    sample(double+"66 0f 5a c0 ", 64, "cvtpd2ps", 5, " (low lane)")
+    sample(single+"0f 58 c1 ", 32, "addps", 5, " (low lane)")
+    sample(single+"85 d2 74 04 "+scale, 32, "mulss", 9)
+    sample(single+"90 "*15+scale, 32, "mulss", 20)
+    for suffix in (
+        "", "c5 fa 51 d1 ", "f3 0f 51 c1 ",  # destination/upper lanes only
+        "66 0f 2e c1 ", "66 0f 5a c0 ", "0f 5b c0 ",  # wrong width or integer input
+        "0f 57 c0 "+scale, "c5 f5 ef c1 "+scale, "c5 fc 77 "+scale,
+        "0f ae 0c 24 "+scale, "85 d2 74 03 0f 57 c0 "+scale, "90 "*16+scale,
+        "e8 ff ff 01 00 "+scale,
+    ):
+        sample(single+suffix)
+    sample(double+"0f 5a c0 ", 64)
+    again = pe.add("8b 41 04 "+single+scale+"c3")
+    cases[again] = [(again, f"arg1+0x4 read32 f32 input to mulss @+{again+8:x} load@+{again+3:x}; other read")]
+    direct = pe.add(single+scale+"f3 0f 58 41 04 c3")
+    cases[direct] = [(direct, f"arg1+0x4 read32 f32 input to addss @+{direct+9:x}; other read")]
+    child = pe.add("48 8b 41 08 f2 0f 58 40 04 c3")
+    cases[child] = [(child, "arg1+0x8 read64 ptr"), (child+4, "*(arg1+0x8)+0x4 read64 f64 input to addsd")]
+    callee = pe.add("48 8b 44 24 28 f3 0f 10 40 04 f3 0f 5a c8 c3")
+    outer, _ = pe.caller("48 89 54 24 20", callee, wide=True)
+    cases[outer] = [(callee+5, f"arg2+0x4 read32 f32 input to cvtss2sd @+{callee+10:x}")]
+    pe.write(path)
+    for mode in ("--session", "--session-compact"):
+        rows = session(exe, path, [f"fields {ip:x}" for ip in cases], mode=mode)
+        for (ip, expected), row in zip(cases.items(), rows):
+            got = [(v["rva"], v["text"]) for v in row["lines"]]
+            assert got == expected, (hex(ip), expected, got)
+
+
 def check(exe, root):
     path = root/"orders.dll"
     pe = Orders()
@@ -295,4 +350,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_stack_transfers(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_scalar_fields(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] explicit Win64 object transfers, aliases and paging")
