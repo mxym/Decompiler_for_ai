@@ -176,6 +176,7 @@ class BlockIndex {
     bool cacheable() const { return !key_.empty(); }
     bool loaded() const { return !runs.empty(); }
     bool has_blocks() const { return loaded() || captured_count!=0; }
+    std::size_t literal_bytes() const { return literals.bytes(); }
 
     bool prepare_literals(std::size_t first,std::size_t last,std::size_t budget,bool pairs) {
         literals.collect();

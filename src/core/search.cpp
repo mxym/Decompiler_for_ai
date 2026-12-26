@@ -857,7 +857,7 @@ struct FileSearch {
             stats.bytes+=chunk.size;
             if (!pack) {
                 if (!left) {
-                    mask=spans.candidates(view,data,plan.max_size-1,i,false,matches);
+                    mask=spans.candidates(plan.workers,view,data,plan.max_size-1,i,false,matches);
                     left=spans.batch;
                 }
                 const bool scan=mask&1;

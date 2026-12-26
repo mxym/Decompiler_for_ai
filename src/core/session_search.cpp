@@ -9,8 +9,7 @@
 
 namespace dfa {
 
-namespace {
-std::size_t literal_budget(SessionSearch::ReadMode access) {
+std::size_t SessionSearch::literal_budget(ReadMode access) {
     // Cap the optional index against currently free memory. Larger
     // streaming jobs can avoid a second physical read of many GiB.
     using Mode=SessionSearch::ReadMode;
@@ -24,7 +23,6 @@ std::size_t literal_budget(SessionSearch::ReadMode access) {
     if (pages>0 && page_size>0) return std::min<std::uint64_t>(limit,std::uint64_t(pages)*page_size/8);
 #endif
     return 64u<<20;
-}
 }
 
 SessionSearch::ReadMode SessionSearch::read_mode(std::size_t length) {
@@ -475,7 +473,7 @@ bool SessionSearch::SavedQuery::project(std::size_t begin,std::size_t end,std::v
     return true;
 }
 
-NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bool resume) {
+NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bool resume, std::size_t occupied) {
     NativeAnswer out;
     if (resume && !active) {
         out.error = "search-next requires a previous search";
@@ -541,7 +539,7 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
         }
         return out;
     }
-    out = scan(word, limit, resume, entry ? entry->first : 0);
+    out = scan(word, limit, resume, entry ? entry->first : 0, occupied);
     if (entry && entry->hits.size() <= saved_hit_limit) {
         if (!resume) entry->wide_size=patterns[1]->size();
         if (entry->hits.empty() && !out.hits.empty())
@@ -561,7 +559,8 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
     return out;
 }
 
-NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool resume, std::size_t start) {
+NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool resume, std::size_t start,
+                                 std::size_t occupied) {
     NativeAnswer out;
     if (!resume) {
         ++query_id;
@@ -596,8 +595,12 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
 #ifdef _WIN32
             direct=source && access==ReadMode::Disk && lookahead<=read_size;
 #endif
-            learning_literals=literal.active() && (direct || (query_id>1 && block_index->has_blocks())) &&
-                block_index->prepare_literals(file_offset,file_offset+data.size(),literal_budget(access),literal.byte_pairs());
+            learning_literals=literal.active() && (direct || (query_id>1 && block_index->has_blocks()));
+            if (learning_literals) {
+                const auto budget=literal_budget(access);
+                learning_literals=budget>occupied &&
+                    block_index->prepare_literals(file_offset,file_offset+data.size(),budget-occupied,literal.byte_pairs());
+            }
             std::array<search_detail::BlockMask, 2> masks;
             std::size_t count = 0;
             for (const auto &pattern : patterns)

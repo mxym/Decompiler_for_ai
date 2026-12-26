@@ -1,4 +1,5 @@
 #pragma once
+#include "search_captured.hpp"
 #include "search_literal_bits.hpp"
 #include "search_parallel.hpp"
 #include <deque>
@@ -102,9 +103,13 @@ class LiteralIndex {
         std::span<const std::uint8_t> data;
         std::size_t origin,base,total;
         std::uint64_t mask;
+        const CapturedLayout *capture;
         void build(unsigned i) const noexcept {
+            static_assert(step==CapturedPlan::step);
             const auto offset=(base+i)*step;
-            page->items[i].build(data.subspan(offset-origin,std::min(step+overlap,total-offset)),page->pairs);
+            const auto n=std::min(step+overlap,total-offset);
+            const auto bytes=capture ? capture->filter_bytes(data,offset,n) : data.subspan(offset-origin,n);
+            if (bytes.size()==n) page->items[i].build(bytes,page->pairs);
         }
     };
     struct Background {
@@ -202,12 +207,14 @@ public:
     }
     template<class Known>
     void observe(std::span<const std::uint8_t> bytes,std::size_t origin,std::size_t first,std::size_t end,
-                 std::size_t total,Known known,ParallelSearch *workers,bool defer=false,bool pairs=false) {
-        if (first>=end || end>bytes.size() || origin>=total || bytes.size()>total-origin) return;
+                 std::size_t total,Known known,ParallelSearch *workers,bool defer=false,bool pairs=false,
+                 const CapturedLayout *capture=nullptr,std::size_t selected=0) {
+        const auto length=capture ? selected : bytes.size();
+        if (first>=end || end>length || origin>=total || length>total-origin) return;
         auto &pages=indexes[pairs];
         auto at=(origin+first)/step;
         if (at*step<origin) ++at;
-        const auto visible=origin+bytes.size(),finish=origin+end;
+        const auto visible=origin+length,finish=origin+end;
         const auto last=finish==total ? 1+(total-1)/step :
             std::min(finish,visible==total ? visible : visible-std::min(visible,overlap))/step;
         while (at<last && used+reserve<=allowance) {
@@ -231,7 +238,7 @@ public:
                 used+=sizeof(Page);
             }
             auto &page=it->second;
-            const Job job{&page,bytes,origin,base,total,mask};
+            const Job job{&page,bytes,origin,base,total,mask,capture};
             if (defer) {
                 if (!background) background=std::make_unique<Background>();
                 if (background->submit(job)) {
@@ -241,11 +248,16 @@ public:
                     continue;
                 }
             }
-            auto capture=[&](std::size_t j) noexcept {job.build(ids[j]);};
-            if (workers && count>1) workers->each_index(count,capture);
-            else for (std::size_t i=0;i<count;++i) capture(i);
+            auto build=[&](std::size_t j) noexcept {job.build(ids[j]);};
+            if (workers && count>1) workers->each_index(count,build);
+            else for (std::size_t i=0;i<count;++i) build(i);
             publish(page,mask);
         }
+    }
+    void observe_capture(std::span<const std::uint8_t> bytes,const CapturedLayout &layout,
+                         std::size_t origin,std::size_t length,std::size_t first,std::size_t end,
+                         bool pairs,bool defer=true) {
+        observe(bytes,origin,first,end,layout.total,[](auto){return true;},nullptr,defer,pairs,&layout,length);
     }
     template<class Include>
     void select(const LiteralQuery &key,std::size_t first,std::size_t last,Include include) const {

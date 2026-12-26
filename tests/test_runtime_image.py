@@ -402,7 +402,8 @@ def check_fragmented_search(src, session, run):
     mib, step, page = 1 << 20, 256 << 10, 4096
     size, hole = 20 * mib, 8 * mib
     header = image()[:0x200]
-    pack_into("<I", header, 0x98+56, 0x2000+size)
+    image_size = 0x2000+size+page
+    pack_into("<I", header, 0x98+56, image_size)
     pack_into("<IIII", header, 0x98+240+40+8, size, 0x2000, 0, 0)
     data = bytearray(size)
     tag = "balance-order"
@@ -415,10 +416,17 @@ def check_fragmented_search(src, session, run):
     data[hole+page:hole+page+4] = b"-gap"
     context = b"warehouse pick-list-17"
     data[5*mib-10:5*mib-10+len(context)] = context
+    # Cross a module filter boundary and a selection chunk boundary. The
+    # unaligned header and the missing page translate these differently.
+    label = "\u7d22\u5f15\u5e93"
+    positions = [(10*mib+page-len(header)-2, "utf-8"), (18*mib+page-1, "utf-16le")]
+    for pos, encoding in positions:
+        word = label.encode(encoding)
+        data[pos:pos+len(word)] = word
     pages = list(reversed([i for i in range(0, size, page) if i != hole]))
-    payload = dump([(BASE, "journal.exe")], [(BASE, header)] + [
+    payload = dump([(BASE, "journal.exe")], [(BASE, header), (BASE+0x2000+size, b"-outside")] + [
         (BASE+0x2000+i, data[i:i+page]) for i in pages])
-    pack_into("<I", payload, 32+24+4+8, 0x2000+size)
+    pack_into("<I", payload, 32+24+4+8, image_size)
     src.write_bytes(payload)
     offsets = {pos: len(payload)-(len(pages)-i)*page for i, pos in enumerate(pages)}
     want = [(offsets[pos-pos%page]+pos%page, "utf16le" if wide else "ascii") for pos, wide in marks]
@@ -437,6 +445,19 @@ def check_fragmented_search(src, session, run):
     for result in (interrupted, list(rows)):
         assert all(row["partial"] for row in result) and not result[-1]["limited"], result
         assert [(h["offset"], h["encoding"]) for row in result for h in row["hits"]] == want, result
+    # A partial block at the section edge cannot rule out a cross-section
+    # match. A raw byte selection must not inherit any stitched evidence.
+    suffix = tag+"-outside"
+    repeated = ["search-in .rdata "+label+str(i) for i in range(4)]
+    edge, whole, raw, missing, *both = session(
+        *warmup, "search-in .rdata "+suffix, "search "+suffix,
+        f"search-in 0..{len(payload):x} "+suffix, "search skip-gap", *repeated,
+        "search "+label, "search-next", "search-in .rdata "+label, "search-next")[len(warmup):]
+    assert not edge["hits"] and not raw["hits"] and not missing["hits"]
+    assert [h["offset"] for h in whole["hits"]] == [want[-1][0]], whole
+    assert not any(row["hits"] for row in both[:len(repeated)])
+    actual = [(h["offset"], h["encoding"]) for row in both[len(repeated):] for h in row["hits"]]
+    assert actual == [(offsets[pos-pos%page]+pos%page, enc.replace("-", "")) for pos, enc in positions]*2, actual
     batch = run("--search="+tag, "--search=skip-gap", "--search-in=.rdata", "--json", "--gpu=off")
     assert [(h["offset"], h["encoding"]) for h in map(json.loads, batch.stdout.splitlines())] == want
     words = [tag, "skip-gap", "pick-list-17", "pick-list", "missing", "overdue", "pending", "cancelled"]
@@ -452,7 +473,7 @@ def check_fragmented_search(src, session, run):
     pieces = dump([(BASE, "pages.exe")], [(BASE, header)] + [
         (BASE+0x2000+2*i, b"q\0"+bytes(page-2) if i in (0, 5*mib) else bytes(page))
         for i in range(0, 6*mib, page)])
-    pack_into("<I", pieces, 32+24+4+8, 0x2000+size)
+    pack_into("<I", pieces, 32+24+4+8, image_size)
     src.write_bytes(pieces)
     first, second, end = session("search-in .rdata q", "search-next", "search-next", limit=8)
     assert first["limited"] and not second["limited"] and not end["limited"], (first, second, end)

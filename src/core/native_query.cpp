@@ -166,29 +166,79 @@ SearchSelection search_selection(std::span<const std::uint8_t> data,std::string_
 // SessionSearch caches results by physical file interval. Never insert
 // stitched data into that cache. Only the foreground advances the cursors
 // for non-overlapping matches and translates their RVAs into file offsets.
+struct CapturedIndex {
+    CapturedLayout layout;
+    std::optional<ParallelSearch> pool;
+    // The background queue borrows layout. Join it before releasing layout.
+    LiteralIndex literals;
+    explicit CapturedIndex(const DumpModule &module) : layout(module) {}
+};
+
+struct SearchRegion {
+    std::string name;
+    SearchSelection view;
+    std::optional<CapturedPlan> plan;
+};
+
 struct CapturedSearch {
+    CapturedIndex &index;
     CapturedPlan &plan;
+    std::size_t origin;
     CapturedWindow block;
     Pattern narrow,wide;
+    LiteralQuery literal;
     std::string_view encoding;
-    bool fold;
+    bool fold,learn=false;
     std::size_t cursor=0,chunk=0,remaining=0;
     std::array<std::size_t,2> next{};
-    CapturedSearch(CapturedPlan &plan,std::string_view word,bool ignore_case)
-        : plan(plan),narrow(word,ignore_case,false),wide(word,ignore_case,true),
+    CapturedSearch(CapturedIndex &index,SearchRegion &region,std::string_view word,bool ignore_case,
+                   std::size_t occupied)
+        : index(index),plan(*region.plan),origin(index.layout.position(region.view.rvas.front())),
+          narrow(word,ignore_case,false),wide(word,ignore_case,true),
+          literal(word,narrow,wide),
           encoding(std::ranges::all_of(word,[](unsigned char c){return c<128;}) ? "ascii" : "utf8"),
-          fold(ignore_case) {}
+          fold(ignore_case) {
+        if (literal.active()) {
+            index.literals.collect();
+            const auto budget=SessionSearch::literal_budget(SessionSearch::ReadMode::Parallel);
+            learn=plan.seen && budget>occupied && index.literals.admit(origin,origin+plan.total,budget-occupied);
+        }
+    }
+
+    // Selection chunks can straddle module filter boundaries. A single
+    // surviving start anywhere in a chunk is enough to retain the chunk.
+    std::uint64_t eligible(std::size_t begin,std::size_t end) const {
+        if (!literal.active() || !index.literals.bytes()) return UINT64_MAX;
+        const auto start=origin+begin*plan.step,finish=origin+std::min(end*plan.step,plan.total);
+        std::uint64_t mask=0;
+        index.literals.select(literal,start,finish,[&](auto lo,auto hi) {
+            const auto first=(lo-start)/plan.step,last=(hi-1-start)/plan.step;
+            mask|=(UINT64_MAX<<first)&(UINT64_MAX>>(63-last));
+        });
+        return mask;
+    }
 
     // After a short foreground probe, compare independent candidate starts.
     // A worker may see an overlapping match. Return to the ordered scan there.
-    std::size_t first(const SearchSelection &view,std::span<const std::uint8_t> data,std::size_t ahead) const {
+    std::size_t first(const SearchSelection &view,std::span<const std::uint8_t> data,std::size_t ahead) {
         const auto matches=[&](const CapturedWindow &part) {
             return visit_pair(part.bytes,part.base,0,part.starts,{&narrow,&wide},next,fold,
                               [](unsigned,std::size_t){return true;});
         };
         for (auto begin=chunk;begin<plan.chunks.size();begin+=plan.batch) {
-            if (const auto mask=plan.candidates(view,data,ahead,begin,true,matches))
-                return begin+std::countr_zero(mask);
+            const auto end=std::min(begin+plan.batch,plan.chunks.size());
+            const auto mask=plan.candidates(index.pool,view,data,ahead,begin,true,matches,eligible(begin,end));
+            const auto stop=mask ? begin+std::countr_zero(mask) : end;
+            const auto revisited=std::min(stop,plan.seen);
+            if (learn && begin<revisited) {
+                try {
+                    index.literals.observe_capture(data,index.layout,origin,plan.total,begin*plan.step,
+                                                   std::min(revisited*plan.step,plan.total),literal.byte_pairs());
+                } catch (const std::bad_alloc &) { learn=false; }
+                catch (const std::system_error &) { learn=false; }
+            }
+            plan.seen=std::max(plan.seen,stop);
+            if (mask) return stop;
         }
         return plan.chunks.size();
     }
@@ -1733,11 +1783,13 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
         native::ExceptionCache exceptions(image);
         std::optional<search_detail::BlockIndex> search_index;
         std::optional<SessionSearch> strings;
-        std::optional<search_detail::CapturedPlan> captured_plan;
+        // Alternating between one section and its module should only need
+        // two selection plans. Both borrow the same module filter and pool.
+        search_detail::SearchRegion selected_region,previous_region;
+        std::optional<search_detail::CapturedIndex> captured_index;
         std::unique_ptr<search_detail::CapturedSearch> captured;
-        search_detail::SearchSelection selection;
         search_detail::SearchSelection::Range selected_bytes{};
-        std::string region,needle;
+        std::string needle;
         std::optional<NativeAnswer::Hit> pending_hit;
         std::size_t part=0;
         bool resume=false;
@@ -1818,22 +1870,29 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 const bool start=request.mode==NativeMode::Search;
                 if (start) {
                     if (request.location.empty()) return selection_error("expected search text");
-                    if (selection.ranges.empty() || region!=request.from) {
-                        auto next=search_detail::search_selection(image,request.from,gpu!=GpuMode::On);
-                        if (!next.error.empty()) return selection_error(std::move(next.error));
-                        captured.reset();
-                        captured_plan.reset();
-                        selection=std::move(next);
-                        region=request.from;
+                    if (selected_region.view.ranges.empty() || selected_region.name!=request.from) {
+                        if (previous_region.plan && previous_region.name==request.from) {
+                            captured.reset();
+                            std::swap(selected_region,previous_region);
+                        } else {
+                            auto next=search_detail::search_selection(image,request.from,gpu!=GpuMode::On);
+                            if (!next.error.empty()) return selection_error(std::move(next.error));
+                            captured.reset();
+                            if (selected_region.plan) previous_region=std::move(selected_region);
+                            selected_region={std::string(request.from),std::move(next),{}};
+                        }
                     }
                     part=0;
-                    if (!selection.rvas.empty()) {
-                        if (!captured_plan) captured_plan.emplace(selection);
-                        captured=std::make_unique<search_detail::CapturedSearch>(*captured_plan,request.location,search_ignore_case);
-                    } else if (selection.ranges.size()>1) needle=request.location;
+                    if (!selected_region.view.rvas.empty()) {
+                        if (!captured_index) captured_index.emplace(*image.dump);
+                        if (!selected_region.plan) selected_region.plan.emplace(selected_region.view);
+                        captured=std::make_unique<search_detail::CapturedSearch>(*captured_index,selected_region,request.location,
+                            search_ignore_case,search_index ? search_index->literal_bytes() : 0);
+                    } else if (selected_region.view.ranges.size()>1) needle=request.location;
                     pending_hit.reset();
                     resume=false;
                 } else if (!strings && !captured) return selection_error("search-next requires a previous search");
+                const auto &selection=selected_region.view;
                 NativeAnswer result;
                 if (captured) {
                     result.native_hits=supported;
@@ -1867,7 +1926,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                                               SessionSearch::read_mode(range.second));
                     }
                     auto next=strings->query(start ? request.location : std::string_view(needle),
-                                             available+unsigned(lookahead),resume);
+                                             available+unsigned(lookahead),resume,
+                                             captured_index ? captured_index->literals.bytes() : 0);
                     if (!next.error.empty()) return next;
                     resume=next.limited;
                     if (!resume) ++part;

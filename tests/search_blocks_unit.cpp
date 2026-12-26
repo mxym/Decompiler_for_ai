@@ -5,6 +5,38 @@
 #include <random>
 
 namespace {
+bool check_capture_slice() {
+    using namespace dfa::search_detail;
+    constexpr auto step=LiteralIndex::step;
+    // Reverse two physical runs. A further virtual gap consumes no slot
+    // in the filter. Real matches are verified against each run elsewhere.
+    dfa::DumpModule module;
+    module.ranges={{0,3*step,3*step+71},{3*step,step,0},{4*step+31,2*step+71,step}};
+    const CapturedLayout layout(module);
+    if (layout.position(4*step+33)!=4*step+2 || layout.total!=6*step+71) return false;
+    std::vector<std::uint8_t> data(layout.total);
+    const std::string word="Ledger-42";
+    std::copy_n(word.begin(),2,data.end()-2);
+    std::copy(word.begin()+2,word.end(),data.begin());
+    const LiteralQuery key(word);
+    LiteralIndex index;
+    if (!index.admit(0,data.size(),2u<<20)) return false;
+    const auto selected=[&] {
+        std::uint32_t mask=0;
+        index.select(key,0,data.size(),[&](auto lo,auto hi){
+            for (auto i=lo/step;i<=(hi-1)/step;++i) mask|=1u<<i;
+        });
+        return mask;
+    };
+    // Do not publish a clipped first block, or a last block missing one
+    // byte of overlap. The real match crosses a record and a block.
+    const auto origin=step+13,length=5*step+62-origin;
+    index.observe_capture(data,layout,origin,length,0,length,false,false);
+    if (selected()!=0b1110111 || index.complete(data.size())) return false;
+    index.observe_capture(data,layout,0,data.size(),0,data.size(),false,false);
+    return selected()==0b0000100 && index.complete(data.size());
+}
+
 bool check_byte_pairs() {
     using namespace dfa::search_detail;
     const std::string word="Ab\xc5\x81\xe4\x85\xa1[X]";
@@ -119,7 +151,7 @@ bool check_literals() {
 
 int main() {
     using namespace dfa::search_detail;
-    if (!check_literals() || !check_byte_pairs()) {
+    if (!check_literals() || !check_byte_pairs() || !check_capture_slice()) {
         std::fputs("literal mask mismatch or incomplete block exclusion\n",stderr);
         return 1;
     }

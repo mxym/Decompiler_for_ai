@@ -17,10 +17,11 @@ public:
     SessionSearch(GpuMode gpu, bool fold) : mode(gpu), ignore_case(fold) {}
     enum class ReadMode { Local, Parallel, Buffered, Disk };
     static ReadMode read_mode(std::size_t length);
+    static std::size_t literal_budget(ReadMode access);
     // Ranges belong to the same artifact. Keep its verified queries and GPU tiles across selections.
     void select_range(std::span<const std::uint8_t> bytes, std::size_t offset,
                       const MappedFile *file, search_detail::BlockIndex *index, ReadMode access);
-    NativeAnswer query(std::string_view word, std::uint32_t limit, bool resume);
+    NativeAnswer query(std::string_view word, std::uint32_t limit, bool resume, std::size_t occupied = 0);
 
 private:
     using Pattern = search_detail::Pattern;
@@ -92,7 +93,7 @@ private:
     std::vector<NativeAnswer::Hit> subset;
     bool projected = false;
     std::uint64_t use_order = 0;
-    NativeAnswer scan(std::string_view word, unsigned limit, bool resume, std::size_t start);
+    NativeAnswer scan(std::string_view word, unsigned limit, bool resume, std::size_t start, std::size_t occupied);
     std::size_t page_end(std::size_t at) const;
     bool emit(NativeAnswer &out, unsigned term, std::size_t at, unsigned limit);
     bool scan_cpu(NativeAnswer &out, std::size_t end, unsigned limit);
