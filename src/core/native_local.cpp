@@ -1,4 +1,5 @@
 #include "native_local.hpp"
+#include "native_apx.hpp"
 #include "native_branch.hpp"
 #include "native_call_inputs.hpp"
 #include "native_conditions.hpp"
@@ -1996,7 +1997,23 @@ static std::uint32_t producer_states(const Instruction &op) {
 ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,std::uint32_t *states) {
     static const Decoder decoder;
     Instruction op;
-    if (!decoder.read(image,ip,op) || opaque(op.ins) || op.ins.meta.category==ZYDIS_CATEGORY_CALL ||
+    if (!decoder.read(image,ip,op)) {
+        std::string text;
+        const auto apx=decode_apx(image.at(ip,true),image.pe.image_base+ip,&text);
+        if (!apx.length) { unresolved=true; return 0; }
+        const auto changed=pending&apx.flags_written;
+        const auto established=changed&apx.flags_defined;
+        if (changed!=established) unresolved=true;
+        if (established) {
+            // Preserve the machine writer, including a CCMP predicate
+            // and its default flags. It cannot certify a legacy comparison.
+            auto it=std::find_if(writers.begin(),writers.end(),[&](const auto &w){return w.line.rva==ip;});
+            if (it==writers.end()) writers.push_back({{ip,std::move(text)},established,ZYDIS_MNEMONIC_INVALID});
+            else it->mask|=established;
+        }
+        return pending&~changed;
+    }
+    if (opaque(op.ins) || op.ins.meta.category==ZYDIS_CATEGORY_CALL ||
         op.ins.meta.category==ZYDIS_CATEGORY_RET || op.ins.meta.category==ZYDIS_CATEGORY_SYSRET) {
         unresolved=true;
         return 0;

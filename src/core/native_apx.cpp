@@ -1,0 +1,301 @@
+#include "native_apx.hpp"
+#include "native_decode.hpp"
+#include <charconv>
+
+namespace dfa::native {
+namespace {
+// Intel APX Architecture Specification 355828-007, sections 3.1.2-3.1.5.
+// Decode the common instruction body with Zydis. Only the forms below have
+// a verified equivalent for the ModRM, SIB, displacement and immediate.
+// Keep the extra register bits separate until each operand has its role.
+// The intermediate instruction is never returned as a semantic substitute.
+using Bytes=std::span<const std::uint8_t>;
+constexpr bool alu(unsigned op) { return op<0x40 && (op&7)<4; }
+constexpr bool group1(unsigned op) { return op==0x80 || op==0x81 || op==0x83; }
+constexpr bool shifts(unsigned op) { return op==0xc0 || op==0xc1 || (op&0xfc)==0xd0; }
+constexpr bool vector_move(unsigned op) {
+    return op==0x10 || op==0x11 || op==0x28 || op==0x29 ||
+           op==0x6e || op==0x6f || op==0x7e || op==0x7f || op==0xd6;
+}
+
+struct Form {
+    std::array<std::uint8_t,15> body;
+    unsigned pos=0,extra=0;
+    unsigned r=0,b=0,x=0,v=0;
+    bool ndd=false,nf=false,ppx=false,pair=false,zu=false,cf=false,reverse=false;
+    int scc=-1;
+    unsigned dfv=0;
+
+    void put(unsigned byte) { body[pos++]=static_cast<std::uint8_t>(byte); }
+    bool rex2(Bytes code,unsigned mandatory) {
+        const unsigned p=code[1],op=code[2];
+        const bool escape=p&128;
+        if ((mandatory==0xf2 || mandatory==0xf3) && (!escape || !vector_move(op))) return false;
+        if (escape) {
+            if ((op&0xf0)!=0x40 && (op&0xf0)!=0x90 && op!=0xaf && op!=0xb6 && op!=0xb7 &&
+                op!=0xbe && op!=0xbf && !vector_move(op) && op!=0x18)
+                return false;
+            if (op==0x18 && (code.size()<4 || code[3]>=0xc0 || (code[3]&0x20))) return false;
+        } else if ((op&0xf0)==0x50) ppx=p&8;
+        else if ((op&0xf0)!=0xb0) {
+            if (code.size()<4) return false;
+            const unsigned group=(code[3]>>3)&7;
+            if (!alu(op) && !group1(op) && !shifts(op) && op!=0x63 && op!=0x69 && op!=0x6b &&
+                op!=0x84 && op!=0x85 && (op&0xfc)!=0x88 && op!=0x8d &&
+                !((op==0xc6 || op==0xc7) && !group) && !((op==0xfe || op==0xff) && group<2) &&
+                !((op==0xf6 || op==0xf7) && group<4)) return false;
+        }
+        r=(p>>2)&16;
+        x=(p>>1)&16;
+        b=p&16;
+        if (mandatory) put(mandatory);
+        put(0x40|(p&15));
+        if (escape) put(0x0f);
+        put(op);
+        return true;
+    }
+
+    bool evex(Bytes code) {
+        const unsigned p0=code[1],p1=code[2],p2=code[3],op=code[4],mr=code[5];
+        const unsigned map=p0&7,pp=p1&3,group=(mr>>3)&7;
+        r=(~p0)&16;
+        b=(p0&8)<<1;
+        x=(~p1&4)<<2;
+        v=((~p1>>3)&15)|((~p2&8)<<1);
+        if (mr>=0xc0 && x) return false;
+        if (map==1) {
+            // Original EVEX memory forms retain their compressed disp8*N.
+            // Restrict to unmasked moves with no decorator.
+            if ((!b && !x) || mr>=0xc0 || v || (p2&0x97) || !vector_move(op)) return false;
+            put(0x62); put(p0&~8u); put(p1|4); put(p2); put(op);
+            return true;
+        }
+        nf=p2&4;
+        if (map==2) {
+            // VEX-promoted BMI. V names a register (not a new destination).
+            if ((p2&0xf3) || (nf && pp) ||
+                !(op==0xf7 || (op==0xf5 && pp!=1) || (op==0xf2 && !pp) ||
+                  (op==0xf3 && !pp && group>=1 && group<=3))) return false;
+            put(0xc4); put((p0&0xe0)|2); put(p1&~4u); put(op);
+            return true;
+        }
+        if (map!=4 || (p2&0xe0)) return false;
+        ndd=p2&16;
+        const bool select=(op&0xf0)==0x40;
+        const bool set=select && pp==3;
+        const bool test=op==0x84 || op==0x85 || ((op==0xf6 || op==0xf7) && group<2);
+        const bool compare=(op&0xfc)==0x38 || (group1(op) && group==7);
+        if ((pp>1 && !set) || (pp==1 && !select && !(op&1))) return false;
+        if (test || compare) {
+            // The four low bits mean SCC, not V4/NF. DFV is not inverted.
+            if (ndd) return false;
+            scc=p2&15;
+            dfv=(p1>>3)&15;
+            nf=false;
+        } else {
+            if ((p2&3) || (!ndd && v)) return false;
+            if ((op==0xff && group==6) || (op==0x8f && group==0)) {
+                const auto second=b|((~p0>>2)&8)|(mr&7);
+                if (pp || !ndd || nf || mr<0xc0 || second==4 || v==4 || (op==0x8f && second==v))
+                    return false;
+                pair=true;
+                ppx=p1&128;
+            } else if (select) {
+                if (set) {
+                    if (nf || v) return false;
+                    zu=ndd;
+                    ndd=false;
+                } else {
+                    // For two operands NF reverses the direction.
+                    cf=!ndd || nf;
+                    reverse=!ndd && nf;
+                    nf=false;
+                }
+            } else if (op==0x69 || op==0x6b) {
+                if (v) return false;
+                zu=ndd;
+                ndd=false;
+            } else if (alu(op) || group1(op)) {
+                const auto operation=alu(op) ? op>>3 : group;
+                if (nf && (operation==2 || operation==3)) return false; // ADC/SBB
+            } else if (shifts(op)) {
+                if (nf && (group==2 || group==3)) return false; // RCL/RCR
+            } else if (op==0xf6 || op==0xf7) {
+                if (group>3 || (nf && group==2)) return false;
+            } else if (op!=0xaf && ((op!=0xfe && op!=0xff) || group>1)) return false;
+        }
+        if (pp==1) put(0x66);
+        put(0x40|((p1>>4)&8)|((~p0>>5)&7));
+        if (select || op==0xaf) put(0x0f);
+        put(set ? op+0x50 : op);
+        return true;
+    }
+
+    bool build(Bytes bytes) {
+        unsigned prefix=0,mandatory=0;
+        while (prefix<bytes.size()) {
+            const auto byte=bytes[prefix];
+            if ((byte==0x66 || byte==0xf2 || byte==0xf3) && !mandatory) mandatory=byte;
+            else if (byte==0x67 && !pos) put(0x67);
+            else break;
+            ++prefix;
+        }
+        const auto code=bytes.subspan(prefix);
+        if (code.size()<3) return false;
+        unsigned first;
+        if (code[0]==0xd5) {
+            if (!rex2(code,mandatory)) return false;
+            first=3;
+        } else if (code[0]==0x62 && code.size()>=6 && !mandatory) {
+            if (!evex(code)) return false;
+            first=5;
+        } else return false;
+        extra=prefix+first-pos;
+        for (auto byte:code.subspan(first)) put(byte);
+        return true;
+    }
+
+    int id(const ZydisDecodedOperand &op) const {
+        const int base=gpr_number(op.reg.value);
+        if (base<0) return -1;
+        switch (op.encoding) {
+        case ZYDIS_OPERAND_ENCODING_MODRM_REG: return base|r;
+        case ZYDIS_OPERAND_ENCODING_MODRM_RM:
+        case ZYDIS_OPERAND_ENCODING_OPCODE: return base|b;
+        case ZYDIS_OPERAND_ENCODING_NDSNDD: return base|(v&16);
+        default: return base; // implicit CL
+        }
+    }
+};
+
+std::string gpr(unsigned id,unsigned width) {
+    if (id<16) {
+        const auto reg=width==64 ? ZYDIS_REGISTER_RAX+id : width==32 ? ZYDIS_REGISTER_EAX+id :
+                       width==16 ? ZYDIS_REGISTER_AX+id : id<4 ? ZYDIS_REGISTER_AL+id : ZYDIS_REGISTER_SPL+id-4;
+        return ZydisRegisterGetString(ZydisRegister(reg));
+    }
+    return "r"+std::to_string(id)+(width==8 ? "b" : width==16 ? "w" : width==32 ? "d" : "");
+}
+
+std::string hexadecimal(std::uint64_t value) {
+    char digits[16];
+    auto end=std::to_chars(digits,digits+sizeof(digits),value,16).ptr;
+    return "0x"+std::string(digits,end);
+}
+
+std::string memory(const Form &form,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand &op,
+                   std::optional<std::uint64_t> absolute) {
+    std::string result;
+    if (ins.mnemonic!=ZYDIS_MNEMONIC_LEA && !address_hint(ins)) {
+        switch (op.size) {
+        case 8: result="byte ptr "; break;
+        case 16: result="word ptr "; break;
+        case 32: result="dword ptr "; break;
+        case 64: result="qword ptr "; break;
+        case 128: result="xmmword ptr "; break;
+        case 256: result="ymmword ptr "; break;
+        case 512: result="zmmword ptr "; break;
+        }
+    }
+    if (absolute) return result+'['+hexadecimal(*absolute)+']';
+    std::string address;
+    const int base=gpr_number(op.mem.base);
+    if (base>=0) address=gpr(base|form.b,ins.address_width);
+    // With X4=1, an otherwise absent SIB index 4 denotes r20. Use the
+    // encoded index and scale even if the old decoder found no index.
+    if (form.x && (ins.attributes&ZYDIS_ATTRIB_HAS_SIB)) {
+        if (!address.empty()) address+='+';
+        const auto index=gpr_number(op.mem.index);
+        address+=gpr((index<0 ? 4 : index)|16,ins.address_width);
+        if (ins.raw.sib.scale) address+="*"+std::to_string(1u<<ins.raw.sib.scale);
+    } else if (op.mem.index!=ZYDIS_REGISTER_NONE) {
+        if (!address.empty()) address+='+';
+        address+=ZydisRegisterGetString(op.mem.index);
+        if (op.mem.scale>1) address+="*"+std::to_string(op.mem.scale);
+    }
+    const auto disp=op.mem.disp.value;
+    if (disp<0) address+="-"+hexadecimal(0-std::uint64_t(disp));
+    else if (disp || address.empty()) {
+        if (!address.empty()) address+='+';
+        address+=hexadecimal(disp);
+    }
+    return result+'['+address+']';
+}
+
+std::string mnemonic(const Form &form,const ZydisDecodedInstruction &ins) {
+    if (form.scc>=0) {
+        constexpr std::string_view conditions[]={"o","no","b","ae","e","ne","be","a",
+                                                 "s","ns","t","f","l","ge","le","g"};
+        std::string name=ins.mnemonic==ZYDIS_MNEMONIC_CMP ? "ccmp" : "ctest";
+        name+=conditions[form.scc];
+        name+=" {dfv=";
+        for (const auto &[bit,flag]:{std::pair{8u,"of"},{4u,"sf"},{2u,"zf"},{1u,"cf"}})
+            if (form.dfv&bit) {
+                if (name.back()!='=') name+=',';
+                name+=flag;
+            }
+        name+='}';
+        return name;
+    }
+    std::string name=ZydisMnemonicGetString(ins.mnemonic);
+    if (form.pair) name+='2';
+    if (form.ppx) name+='p';
+    if (form.cf) name.insert(0,"cf");
+    if (form.zu) name.insert(ins.mnemonic==ZYDIS_MNEMONIC_IMUL ? 4 : 3,"zu");
+    if (form.nf) name.insert(0,"{nf} ");
+    return name;
+}
+} // namespace
+
+ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text) {
+    Form form;
+    if (!form.build(bytes.first(std::min<std::size_t>(bytes.size(),15)))) return {};
+    const auto &decoder=intel_decoder();
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (!decoder.read(std::span(form.body).first(form.pos),ins,ops) || !ins.operand_count_visible ||
+        (form.reverse && ins.operand_count_visible!=2) || ins.length+form.extra>15) return {};
+    ins.length=static_cast<std::uint8_t>(ins.length+form.extra);
+    ApxInstruction result;
+    result.length=ins.length;
+    if (ins.cpu_flags && !form.nf) {
+        const auto &flags=*ins.cpu_flags;
+        result.flags_defined=flags.modified|flags.set_0|flags.set_1;
+        result.flags_written=result.flags_defined|flags.undefined;
+        // Variable shift counts and rotations may leave flags unchanged.
+        if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT &&
+            shifts(ins.opcode)) result.flags_defined=0;
+    }
+    if (text) {
+        *text=mnemonic(form,ins);
+        if (form.ndd) *text+=" "+gpr(form.v,ops[0].size);
+    }
+    bool first=!form.ndd;
+    for (unsigned i=0;i<ins.operand_count_visible;++i) {
+        const auto &op=ops[form.reverse ? 1-i : i];
+        if (op.encoding==ZYDIS_OPERAND_ENCODING_MASK) continue; // explicitly unmasked
+        if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            const bool extended_index=form.x && (ins.attributes&ZYDIS_ATTRIB_HAS_SIB);
+            ZyanU64 absolute;
+            if (!extended_index && ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins,&op,va,&absolute))) {
+                result.reference=absolute;
+                result.address=ins.mnemonic==ZYDIS_MNEMONIC_LEA;
+            }
+        }
+        if (!text) continue;
+        *text+=first ? " " : ", ";
+        first=false;
+        if (op.type==ZYDIS_OPERAND_TYPE_MEMORY)
+            *text+=memory(form,ins,op,result.reference);
+        else if (op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const int id=form.id(op);
+            if (id>=0) *text+=gpr(id,op.size);
+            else *text+=ZydisRegisterGetString(op.reg.value);
+        } else if (op.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            if (op.imm.is_signed && op.imm.value.s<0) *text+="-"+hexadecimal(0-op.imm.value.u);
+            else *text+=hexadecimal(op.imm.value.u);
+        } else return {};
+    }
+    return result;
+}
+} // namespace dfa::native

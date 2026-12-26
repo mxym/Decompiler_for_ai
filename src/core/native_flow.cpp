@@ -1,5 +1,6 @@
 #include "native_flow.hpp"
 #include "gpu_device.hpp"
+#include "native_apx.hpp"
 #include "native_branch.hpp"
 #include "native_conditions.hpp"
 #include "native_decode.hpp"
@@ -35,7 +36,7 @@ void target_of(Op &op, std::int64_t delta, const Image &image) {
     if (target >= 0 && target < image.pe.image_size)
         op.target = static_cast<std::uint32_t>(target);
 }
-Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> bytes, int descriptor) {
+Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> bytes, int descriptor,bool *apx=nullptr) {
     Op op{ip};
     if (descriptor > 0) {
         op.length = descriptor & 15;
@@ -74,8 +75,11 @@ Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> by
         }
     }
     ZydisDecodedInstruction ins;
-    if (!intel_decoder().read(bytes, ins, nullptr))
+    if (!intel_decoder().read(bytes, ins, nullptr)) {
+        op.length=decode_apx(bytes).length;
+        if (apx && op.length) *apx=true;
         return op;
+    }
     op.length = ins.length;
     const auto cat = ins.meta.category;
     op.no_return=windows_fastfail(ins,image.pe.subsystem);
@@ -325,7 +329,8 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             }
             auto window = local && contiguous ? bytes.subspan(at) : image.at(ip, true);
             window = window.first(std::min<std::size_t>(window.size(), span.second - ip));
-            auto op = decode(image, ip, window, local && at < hints.size() && hints.size() - at >= 15 ? int(hints[at]) : -1);
+            auto op = decode(image, ip, window, local && at < hints.size() && hints.size() - at >= 15 ? int(hints[at]) : -1,
+                             &code.apx);
             if (!op.length) {
                 issue("invalid or truncated instruction");
                 break;
@@ -3163,10 +3168,34 @@ bool FlowSession::switch_default(FlowRange range,std::uint32_t target) {
     return false;
 }
 
+NativeAnswer apx_assembly_page(const Image &image,FlowRange range,unsigned limit,unsigned skip,
+                               BodyFormat format,const FlowListing *listing) {
+    if (!listing) {
+        // A fragment or inferred extent keeps the original 4096-op budget.
+        const auto bytes=extent(image,range,65536);
+        const auto local=discover(image,range,bytes,{},4096,image.contiguous_code(range.start,bytes.size()));
+        return apx_assembly_page(image,range,limit,skip,format,&local);
+    }
+    auto first=skip;
+    if (format.call_site!=missing) {
+        const auto &ops=listing->ops;
+        const auto at=std::ranges::lower_bound(ops,format.call_site,{},&Op::ip);
+        if (at!=ops.end() && at->ip==format.call_site && !listing->overlapping && !listing->resume &&
+            limit && listed_call(image,*at,format)) {
+            if (!skip) first=static_cast<unsigned>(at-ops.begin())/limit*limit;
+        } else if (format.require_call) return no_call_page();
+    }
+    auto result=assembly_page(image,*listing,limit,first);
+    if (first!=skip) result.selected_page_skip=first;
+    result.scope+="; APX";
+    return result;
+}
+
 NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip,BodyFormat format,
                                const ExceptionPaths *paths) {
     auto &fn=state->function_for(range);
     const auto &code=fn.code;
+    if (code.apx) return apx_assembly_page(state->image,range,limit,skip,format,&code);
     if (format.require_call && mode==NativeMode::Explain && paths && paths->gnu_roots &&
         !std::ranges::binary_search(code.ops,format.call_site,{},&FlowInstruction::ip)) {
         const bool fresh=!fn.cleanup_calls;

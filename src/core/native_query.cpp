@@ -1,4 +1,5 @@
 #include "dfa/native_query.hpp"
+#include "native_apx.hpp"
 #include "native_cache.hpp"
 #include "native_decode.hpp"
 #include "native_decompile.hpp"
@@ -229,6 +230,15 @@ void assembly_span(const native::Image &image, std::span<const std::uint8_t> byt
         ZydisDecodedInstruction instruction;
         ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         if (!config.read(bytes, instruction, operands)) {
+            std::string line;
+            const auto apx=native::decode_apx(bytes,image.pe.image_base+pos,&line);
+            if (apx.length) {
+                answer.lines.push_back({pos,std::move(line)});
+                if (apx.length>UINT32_MAX-pos) return;
+                pos+=apx.length;
+                bytes=bytes.subspan(apx.length);
+                continue;
+            }
             if (linear) {
                 answer.lines.push_back({pos++, byte_directive(bytes.front())});
                 bytes = bytes.subspan(1);
@@ -1561,7 +1571,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             const bool prepare=end && *end>start && *end-start>=5u*4096u;
             if (prepare && !flow) flow.emplace(image,gpu);
             if (flow) listing=flow->body_listing(range,prepare);
-            if (listing && listing->ops.size()>4096)
+            if (listing && (listing->apx || listing->ops.size()>4096))
                 return wide_body();
         }
         std::list<native::RecentFunction>::iterator slot;
@@ -1577,7 +1587,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                                                   ? &exceptions.get(*owner) : nullptr);
         if (large) {
             if (recent) {
-                // A full-function listing replaces this 4096-instruction probe.
+                // A full-function listing replaces the bounded operand probe.
                 slot->body.reset();
                 slot->assembly_checkpoints.clear();
                 slot->code.reset();

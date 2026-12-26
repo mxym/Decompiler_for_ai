@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_image.hpp"
+#include "native_apx.hpp"
 #include "native_decode.hpp"
 #include "native_xref_step.hpp"
 extern "C" {
@@ -43,7 +44,14 @@ DecodedStep decode_step(const Image &image, const ZydisDecoder &decoder, std::sp
                         std::uint32_t ip, Relative &relative, Add &add) {
     ZydisDecoderContext context;
     ZydisDecodedInstruction ins;
-    if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, &context, bytes.data(), bytes.size(), &ins))) return {};
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, &context, bytes.data(), bytes.size(), &ins))) {
+        const auto apx=decode_apx(bytes,image.pe.image_base+ip);
+        if (apx.reference)
+            if (const auto target=image.from_va(*apx.reference)) add(*target,ip,apx.address ? Address : Memory);
+        DecodedStep step;
+        step.length=apx.length;
+        return step;
+    }
     const auto category = ins.meta.category;
     const bool call = category == ZYDIS_CATEGORY_CALL, jump = category == ZYDIS_CATEGORY_UNCOND_BR;
     const bool cond = category == ZYDIS_CATEGORY_COND_BR;

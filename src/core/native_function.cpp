@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_apx.hpp"
 #include "native_field_listing.hpp"
 #include "native_exception.hpp"
 #include "native_stored_bytes.hpp"
@@ -157,10 +158,13 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
             const auto inserted = code.ops.try_emplace(next, ip);
             auto &op = inserted->second;
             const auto bytes = contiguous && span == regions.initial ? region.subspan(ip - start) : image.at(ip, true);
-            if (!decoder.read(bytes.first(std::min<std::size_t>(bytes.size(), span.second - ip)), op.ins,
-                              operands ? op.ops : nullptr)) {
+            const auto window=bytes.first(std::min<std::size_t>(bytes.size(), span.second - ip));
+            if (!decoder.read(window, op.ins, operands ? op.ops : nullptr)) {
                 code.ops.erase(inserted);
-                issue("invalid or truncated instruction");
+                if (decode_apx(window).length) {
+                    code.apx=true;
+                    issue("APX operand analysis unavailable");
+                } else issue("invalid or truncated instruction");
                 break;
             }
             const auto after = std::uint64_t(ip) + op.ins.length;
@@ -6466,7 +6470,14 @@ std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsig
     op.direct = direct;
     const auto &decoder = intel_decoder();
     const auto bytes = image.at(rva, true);
-    if (bytes.size() < length || !decoder.read(bytes.first(length), op.ins, op.ops) || op.ins.length != length)
+    if (bytes.size()<length) return "(unformatted instruction)";
+    if (!decoder.read(bytes.first(length),op.ins,op.ops)) {
+        std::string line;
+        if (length && decode_apx(bytes.first(length),image.pe.image_base+rva,&line).length==length)
+            return line;
+        return "(unformatted instruction)";
+    }
+    if (op.ins.length != length)
         return "(unformatted instruction)";
     if (!op.direct && (op.ins.meta.category==ZYDIS_CATEGORY_CALL || op.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
         op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) && op.ins.raw.imm[0].is_relative) {
@@ -6999,6 +7010,13 @@ static std::string prepare_call_names(const Project &types,std::uint32_t start,s
     return prefix;
 }
 
+bool listed_call(const Image &image,const FlowInstruction &item,BodyFormat format) {
+    FunctionOp op;
+    if (item.flow!=Flow::Call || !decode_listed(image,item,image.at(item.ip,true),op,intel_decoder())) return false;
+    if (format.require_call) return selected_call(image,item.ip,op);
+    return item.length==5 && relative_call(op) && (!format.direct_ref_target || op.direct==format.direct_ref_target);
+}
+
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent, bool fragment,
                               bool *large,BodyFormat format,const FlowListing *listing,FieldCache *cache,
@@ -7033,10 +7051,12 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
         finish_transfers(image,start,code,replayed);
     }
-    if (large && (code.ops.size()>4096 || (code.resume_rva && code.ops.size()==4096))) {
+    if (large && (code.apx || code.ops.size()>4096 || (code.resume_rva && code.ops.size()==4096))) {
         *large=true;
         return {};
     }
+    if (code.apx && mode!=NativeMode::Fields)
+        return apx_assembly_page(image,{start,end},limit,skip,format,listing);
     if (code.ops.empty()) {
         error.error = "could not decode function entry";
         return error;

@@ -48,6 +48,7 @@ struct AssemblyListing {
 };
 struct FlowListing : AssemblyListing {
     bool overlapping=false;
+    bool apx=false;
     // Discovery itself was complete. Only the switch selector domain
     // is uncertain. Display and replay must retain that qualification.
     bool switch_limited=false;
@@ -281,6 +282,7 @@ struct FunctionCode {
     std::optional<std::uint32_t> bound, resume_rva;
     bool inferred = false;
     bool fragment = false;
+    bool apx = false;
     bool windowed = false;
     bool window_incoming = false;
     bool has_targets = false, back_edge = false;
@@ -645,6 +647,11 @@ NativeAnswer large_cleanup_call(const Image &image,const FlowListing &code,FlowR
 // Bounded reachability for independent call setup checks. Verified
 // exception roots are entry barriers, never normal predecessor edges.
 FlowListing peer_listing(const Image &image,FlowRange range,const ExceptionPaths *cleanups);
+// APX never enters the 16-GPR operand map. A checked listing can still
+// serve exact machine rows, including the requested CALL and its next page.
+NativeAnswer apx_assembly_page(const Image &image,FlowRange range,unsigned limit,unsigned skip,
+                               BodyFormat format,const FlowListing *listing=nullptr);
+bool listed_call(const Image &image,const FlowInstruction &item,BodyFormat format);
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
                               bool fragment = false, bool *large = nullptr,BodyFormat format={},

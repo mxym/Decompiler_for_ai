@@ -39,6 +39,7 @@ add_library(dfa_core STATIC
     src/core/container_ingress.cpp
     src/core/mapped_file.cpp
     src/core/native_cache.cpp
+    src/core/native_apx.cpp
     src/core/native_call.cpp
     src/core/native_call_inputs.cpp
     src/core/native_call_peers.cpp
@@ -179,7 +180,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        foreach(suite native_query runtime_image evidence_views search_ranges zip_list standalone native_elf native_elf_exits native_elf_split native_macho
+        foreach(suite native_query native_apx runtime_image evidence_views search_ranges zip_list standalone native_elf native_elf_exits native_elf_split native_macho
                       native_project native_debug native_fields native_large_fields native_pdb native_coff native_go native_callsite native_call_inputs native_stride
                       native_alternatives native_paths native_rejoin native_dispatch native_predicates native_loaded_conditions
                       native_frame native_spills native_returns native_exit native_notes
