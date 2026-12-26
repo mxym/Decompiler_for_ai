@@ -163,7 +163,7 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
                 code.ops.erase(inserted);
                 if (decode_apx(window).length) {
                     code.apx=true;
-                    issue("APX operand analysis unavailable");
+                    issue("extended x64 operand analysis unavailable");
                 } else issue("invalid or truncated instruction");
                 break;
             }

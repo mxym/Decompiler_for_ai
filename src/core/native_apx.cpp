@@ -1,4 +1,5 @@
 #include "native_apx.hpp"
+#include "native_conditions.hpp"
 #include "native_decode.hpp"
 #include <charconv>
 
@@ -17,12 +18,23 @@ constexpr bool vector_move(unsigned op) {
     return op==0x10 || op==0x11 || op==0x28 || op==0x29 ||
            op==0x6e || op==0x6f || op==0x7e || op==0x7f || op==0xd6;
 }
+constexpr bool vector_body(unsigned map,unsigned op) {
+    if ((map==1 || map==5) && (op==0x51 || op==0x58 || op==0x59 || (op>=0x5c && op<=0x5f))) return true;
+    switch (map) {
+    case 1: return vector_move(op) || op==0xc4 || op==0xc5 || op==0x2e || op==0x2f;
+    case 2: return op>=0x7a && op<=0x7c;
+    case 3: return (op>=0x14 && op<=0x16) || op==0x20 || op==0x22;
+    case 5: return op==0x6e || op==0x7e || op==0x2e || op==0x2f;
+    default: return false;
+    }
+}
 
 struct Form {
     std::array<std::uint8_t,15> body;
     unsigned pos=0,extra=0;
     unsigned r=0,b=0,x=0,v=0;
     bool ndd=false,nf=false,ppx=false,pair=false,zu=false,cf=false,reverse=false;
+    bool enhanced=false,sae=false;
     int scc=-1;
     unsigned dfv=0;
 
@@ -43,7 +55,7 @@ struct Form {
             if (!alu(op) && !group1(op) && !shifts(op) && op!=0x63 && op!=0x69 && op!=0x6b &&
                 op!=0x84 && op!=0x85 && (op&0xfc)!=0x88 && op!=0x8d &&
                 !((op==0xc6 || op==0xc7) && !group) && !((op==0xfe || op==0xff) && group<2) &&
-                !((op==0xf6 || op==0xf7) && group<4)) return false;
+                op!=0xf6 && op!=0xf7) return false;
         }
         r=(p>>2)&16;
         x=(p>>1)&16;
@@ -63,11 +75,26 @@ struct Form {
         x=(~p1&4)<<2;
         v=((~p1>>3)&15)|((~p2&8)<<1);
         if (mr>=0xc0 && x) return false;
-        if (map==1) {
-            // Original EVEX memory forms retain their compressed disp8*N.
-            // Restrict to unmasked moves with no decorator.
-            if ((!b && !x) || mr>=0xc0 || v || (p2&0x97) || !vector_move(op)) return false;
-            put(0x62); put(p0&~8u); put(p1|4); put(p2); put(op);
+        if (map==1 && (op&0xfc)==0x90) {
+            // APX-promoted KMOV (Intel 355828-007, table 4.16) uses
+            // the original VEX disp8, not a scaled vector displacement.
+            if (p2!=8 || v) return false;
+            put(0xc4); put((p0&0xe0)|1); put(p1&~4u); put(op);
+            return true;
+        }
+        if (vector_body(map,op)) {
+            // Original EVEX memory forms keep their compressed disp8*N.
+            // Table 3.3 distinguishes X3 on a vector r/m operand from
+            // B4 on a GPR. Opcode C5 instead names a GPR in ModRM.reg.
+            const bool reg_gpr=map==1 && op==0xc5;
+            // Intel AVX10.2 361050-004, 8.1-8.6. V(U)COMX and V(U)COMI
+            // have matching operands and different EFLAGS truth tables.
+            enhanced=(op==0x2e || op==0x2f) && pp>=2;
+            if (enhanced) {
+                sae=(p2==0x18 && mr>=0xc0);
+                if (v || (!sae && p2!=8) || (map==5 && pp!=2) || (pp==3)!=bool(p1&128)) return false;
+            } else if ((!b && !x && !(r && reg_gpr)) || (p2&0x97)) return false;
+            put(0x62); put((p0&~8u)|(reg_gpr ? 16u : 0)); put((p1|4)^(enhanced ? 2u : 0)); put(p2); put(op);
             return true;
         }
         nf=p2&4;
@@ -171,6 +198,15 @@ struct Form {
     // Its read/write actions alone do not describe a promoted instruction.
     ApxWrites effects(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) const {
         ApxWrites out;
+        if (ins.operand_count_visible==1 && (ins.mnemonic==ZYDIS_MNEMONIC_DIV ||
+            ins.mnemonic==ZYDIS_MNEMONIC_IDIV || ins.mnemonic==ZYDIS_MNEMONIC_MUL ||
+            ins.mnemonic==ZYDIS_MNEMONIC_IMUL)) {
+            // Byte forms write AX including AH. Wider forms write
+            // equal-width slices of RDX and RAX, never their r/m input.
+            out.gprs=ops[0].size==8 ? 1u : (1u|4u);
+            out.bits=ops[0].size==8 ? 16 : ops[0].size;
+            return out;
+        }
         if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH || ins.mnemonic==ZYDIS_MNEMONIC_POP) {
             out.gprs=1u<<4;
             out.bits=ops[0].size;
@@ -294,12 +330,34 @@ std::string mnemonic(const Form &form,const ZydisDecodedInstruction &ins) {
         return name;
     }
     std::string name=ZydisMnemonicGetString(ins.mnemonic);
+    if (form.enhanced) name[name.size()-3]='x';
     if (form.pair) name+='2';
     if (form.ppx) name+='p';
     if (form.cf) name.insert(0,"cf");
     if (form.zu) name.insert(ins.mnemonic==ZYDIS_MNEMONIC_IMUL ? 4 : 3,"zu");
     if (form.nf) name.insert(0,"{nf} ");
     return name;
+}
+
+std::uint32_t possible_flags(const Form &form,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+    using namespace xref::conditions;
+    if (form.enhanced) {
+        // CF, PF, ZF, SF, OF in increasing bit order. A self comparison
+        // can still be unordered because a floating operand can be NaN.
+        const bool same=ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value==ops[1].reg.value;
+        constexpr auto unordered=1u<<0b11011,equal=1u<<0b11100,less=1u<<0b10001,greater=1u;
+        return unordered|equal|(same ? 0 : less|greater);
+    }
+    if (ins.mnemonic!=ZYDIS_MNEMONIC_CMP && ins.mnemonic!=ZYDIS_MNEMONIC_TEST) return UINT32_MAX;
+    std::uint32_t computed=UINT32_MAX;
+    if (ins.mnemonic==ZYDIS_MNEMONIC_TEST) computed=~(of|cf|(sf&zf));
+    else if (ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+             form.id(ops[0])==form.id(ops[1])) computed=known_flags(ops[0].size,0,0,false);
+    if (form.scc<0 || form.scc==10) return computed;
+    // CCMP/CTEST copy default CF to PF. Keep both outcomes when the
+    // source condition is unknown, including any correlations.
+    const auto fallback=1u<<((form.dfv<<1)|(form.dfv&1));
+    return form.scc==11 ? fallback : fallback|computed;
 }
 } // namespace
 
@@ -319,6 +377,8 @@ ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrit
         const auto &flags=*ins.cpu_flags;
         result.flags_defined=flags.modified|flags.set_0|flags.set_1;
         result.flags_written=result.flags_defined|flags.undefined;
+        result.enhanced_compare=form.enhanced;
+        result.possible_flags=possible_flags(form,ins,ops);
         // Variable shift counts and rotations may leave flags unchanged.
         if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT &&
             shifts(ins.opcode)) result.flags_defined=0;
@@ -356,6 +416,7 @@ ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrit
             else *text+=hexadecimal(op.imm.value.u);
         } else return {};
     }
+    if (text && form.sae) *text+=", {sae}";
     return result;
 }
 } // namespace dfa::native

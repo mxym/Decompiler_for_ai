@@ -7,13 +7,15 @@
 #include <string_view>
 
 namespace dfa::native {
-// A checked, fall-through APX instruction. No reduced-register surrogate
+// A checked, fall-through APX or AVX10.2 instruction. No reduced-register surrogate
 // or implicit memory effect may escape into the legacy operand walkers.
 struct ApxInstruction {
     std::uint8_t length=0;
     bool address=false;
     std::optional<std::uint64_t> reference;
     std::uint32_t flags_written=0,flags_defined=0;
+    std::uint32_t possible_flags=UINT32_MAX;
+    bool enhanced_compare=false;
 };
 
 // Physical destinations, including both POP2 results and the implicit RSP

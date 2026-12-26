@@ -51,6 +51,25 @@ def run(exe, root):
         ("62eaec04f5c1", "{nf} bzhi r16, r17, r18"),
         ("626c0c0b85da", "ctestf {dfv=cf} r18d, r27d"),
         ("626c040a39da", "ccmpt {dfv=} r18d, r27d"),
+        ("d510f6e9", "imul r17b"),
+        ("d518f7e2", "mul r18"),
+        ("d510f7f5", "div r21d"),
+        ("66d511f7fc", "idiv r28w"),
+        ("62e17d0893c8", "kmovb r17d, k0"),
+        ("62f9fd08905c2410", "kmovd k3, dword ptr [r20+0x10]"),
+        ("624d7d087ef7", "vmovw r31d, xmm30"),
+        ("62491500c4d304", "vpinsrw xmm26, xmm29, r27d, 0x4"),
+        ("62017d08c5f201", "vpextrw r30d, xmm26, 0x1"),
+        ("626b7d0814d601", "vpextrb r22d, xmm26, 0x1"),
+        ("624bfd0816f401", "vpextrq r28, xmm30, 0x1"),
+        ("624afd487cd5", "vpbroadcastq zmm26, r29"),
+        ("626978082f74b804", "vcomiss xmm30, dword ptr [r16+r23*4+0x10]"),
+        ("62f1ff082ec4", "vucomxsd xmm0, xmm4"),
+        ("62b1ff182fd9", "vcomxsd xmm3, xmm17, {sae}"),
+        ("62f97e082f6901", "vcomxss xmm5, dword ptr [r17+0x4]"),
+        ("62fd7e082e4b02", "vucomxsh xmm1, word ptr [r19+0x4]"),
+        ("62d15a085c2498", "vsubss xmm4, xmm4, dword ptr [r8+r19*4]"),
+        ("62d1db085c24d8", "vsubsd xmm4, xmm4, qword ptr [r8+r19*8]"),
     )
     for first in range(0, len(forms), 6):
         group = forms[first:first+6]
@@ -94,6 +113,25 @@ def run(exe, root):
         assert ("always taken" in str(branch)) == survives, branch
         assert ("impossible edge" in str(guards)) == survives, guards
 
+    # Enhanced FP comparison distinguishes equal and unordered. Even a
+    # self-comparison can be unordered. For CCMPF/CTESTF only DFV applies,
+    # including its copy of CF to PF. CMP uses the full physical register.
+    for raw, cc, result in (("62f1ff082ec0", "74", None), ("62f1ff082ec0", "77", False),
+                            ("62f17e082fc0", "76", True), ("62f57e082ec0", "7c", False),
+                            ("62f1ff082ec4", "77", None), ("626c0c0b85da", "7a", True),
+                            ("626c0c0b85da", "74", False), ("626c0c0a85da", "72", False),
+                            ("62ec1c0539d2", "74", True), ("62ec1c0539d2", "72", None),
+                            ("d51039d2", "74", None), ("d55039d2", "74", True)):
+        site = 0x1002 + len(raw)//2
+        branch, fall, target = query("31c0 " + raw + cc + "01 c3 c3",
+                                     f"branch {site:x}", f"guards {site+2:x}", f"guards {site+3:x}")
+        assert ("always taken" in str(branch)) == (result is True), branch
+        assert ("never taken" in str(branch)) == (result is False), branch
+        assert ("impossible edge" in str(fall)) == (result is True), fall
+        assert ("impossible edge" in str(target)) == (result is False), target
+        if raw == "62f1ff082ec0" and cc == "74":
+            assert branch["lines"][1]["text"].endswith("taken when equal")
+
     # Track physical copies through R18 -> R20 -> EAX. Replacing ECX
     # afterwards cannot change the input that was already copied.
     short, high, low, bad, reserved = query(
@@ -133,6 +171,14 @@ def run(exe, root):
         "origin 1008,rax", "origin 1008,rsp", "origin 100e,rdx", "origin 100e,rax")
     assert before["lines"][0]["rva"] == 0x1000 and sp["lines"][0]["rva"] == 0x1002
     assert pop1["lines"] == pop2["lines"] == [{"rva": 0x1008, "text": "pop2p rdx, rax"}]
+    # AX from a byte multiply, then EDX:EAX from DIV. R17 and R21
+    # are inputs. DIV leaves flags undefined.
+    ax, full, dx, div, flags = query(
+        "31c0 31d2 d510f6e9 d510f7f5 7401 c3 c3",
+        "origin 1008,ah", "origin 1008,rax", "origin 1008,rdx", "origin 100c,rdx", "branch 100c")
+    assert ax["lines"][0]["text"] == "imul r17b" and "partial register write" in str(full)
+    assert dx["lines"][0]["rva"] == 0x1002 and div["lines"][0]["text"] == "div r21d"
+    assert len(flags["lines"]) == 1 and "always taken" not in str(flags)
     for raw, delta in (("62f4fc18fff2", 16), ("d50853", 8), ("66d50853", 8),
                        ("66d51053", 2), ("62f4fc18fff2 62f4ec188fc0", 0)):
         site = 0x1008 + len(bytes.fromhex(raw))
@@ -153,6 +199,7 @@ def run(exe, root):
     for raw in ("62f4f818fff0", "62f4fc38fff0", "62f4fc08fff0", "62f4fc1cfff0",
                 "62f4fc18fff4", "62f4dc18fff0", "62f4fc188fc0", "62f4fc18ff30",
                 "62f4740801d0", "62f47c1c11c1", "62f47c1839c1", "62f47c1cf7d1",
+                "62e17d0c93c8", "62f1ff282ec4", "62f1fe082ec4", "62f1ff182e04",
                 "d500e8", "d58085", "d500d5", "6762bc84108184fc4433221188776655"):
         ip = 0x1001+len(raw)//2
         asm, call, refs = query("55"+raw+"e8"+struct.pack("<I", 0x1080-ip-5).hex()+"c3",

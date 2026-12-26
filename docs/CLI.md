@@ -37,7 +37,7 @@ PE 的可执行节可能只在内存中占有地址。DFA 区分原始大小为�
 
 在 `explain` 中，`mem32[rcx]=b"TEST"` 表示从 `rcx` 开始依次写入 `54 45 53 54` 四个字节。`b"…"` 按实际内存顺序显示，不附加结尾的零字节。`decompile` 和 `function-asm` 保留对应的数值或原指令。
 
-遇到已支持的 Intel APX 指令时，`explain` 和 `decompile` 使用按指令分页的汇编视图。可以继续查 `calls`、`explain call:`、`branch`、`guards` 和 `xref`。`{nf}` 表示指令保留原有标志，`ccmp` 和 `ctest` 的 `{dfv=…}` 列出条件不成立时置位的默认 OF、SF、ZF、CF，默认 PF 与 CF 相同。扩展寄存器按实际编号显示。尚未支持的指令编码仍会中止当前路径。
+遇到已支持的 Intel APX 或 AVX10.2 增强浮点比较指令时，`explain` 和 `decompile` 使用按指令分页的汇编视图。可以继续查 `calls`、`explain call:`、`branch`、`guards` 和 `xref`。`{nf}` 表示指令保留原有标志，`ccmp` 和 `ctest` 的 `{dfv=…}` 列出条件不成立时置位的默认 OF、SF、ZF、CF，默认 PF 与 CF 相同。`vcomxss`、`vucomxsd` 等的条件说明会区分相等与无序。扩展寄存器按实际编号显示。尚未支持的指令编码仍会中止当前路径。
 
 `origin 1842,r20d` 查询指令前 R20 低 32 位的来源。支持 R16 至 R31 的小写全名以及 `b`、`w`、`d` 后缀。可以沿寄存器复制追踪，遇到条件写入、部分覆盖或无法证明保存关系的调用时会标明缺失的依据。
 

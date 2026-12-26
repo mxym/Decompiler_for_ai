@@ -171,6 +171,28 @@ std::string_view predicate(ZydisMnemonic m) {
     }
 }
 
+// Intel AVX10.2, table 8.1. Here ZF means ordered equality, and signed
+// tests may distinguish less from unordered even on floating operands.
+std::string_view enhanced_predicate(ZydisMnemonic m) {
+    switch (m) {
+    case ZYDIS_MNEMONIC_JZ: return "equal";
+    case ZYDIS_MNEMONIC_JNZ: return "less, greater or unordered";
+    case ZYDIS_MNEMONIC_JL: return "less";
+    case ZYDIS_MNEMONIC_JNL: return "greater, equal or unordered";
+    case ZYDIS_MNEMONIC_JLE: return "less or equal";
+    case ZYDIS_MNEMONIC_JNLE: return "greater or unordered";
+    case ZYDIS_MNEMONIC_JB: return "less or unordered";
+    case ZYDIS_MNEMONIC_JNB: return "greater or equal";
+    case ZYDIS_MNEMONIC_JBE: case ZYDIS_MNEMONIC_JO: return "less, equal or unordered";
+    case ZYDIS_MNEMONIC_JNBE: case ZYDIS_MNEMONIC_JNO: return "greater";
+    case ZYDIS_MNEMONIC_JS: return "equal or unordered";
+    case ZYDIS_MNEMONIC_JNS: return "less or greater";
+    case ZYDIS_MNEMONIC_JP: return "unordered";
+    case ZYDIS_MNEMONIC_JNP: return "ordered";
+    default: return {};
+    }
+}
+
 ZydisRegister parent(ZydisRegister reg) {
     return enclosing64(reg);
 }
@@ -2046,7 +2068,8 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,st
             // Preserve the machine writer, including a CCMP predicate
             // and its default flags. It cannot certify a legacy comparison.
             auto it=std::find_if(writers.begin(),writers.end(),[&](const auto &w){return w.line.rva==ip;});
-            if (it==writers.end()) writers.push_back({{ip,std::move(text)},established,ZYDIS_MNEMONIC_INVALID});
+            if (states) *states&=xref::conditions::forget(apx.possible_flags,~established);
+            if (it==writers.end()) writers.push_back({{ip,std::move(text)},established,ZYDIS_MNEMONIC_INVALID,apx.enhanced_compare});
             else it->mask|=established;
         }
         return pending&~changed;
@@ -2116,7 +2139,10 @@ NativeLine BranchFlags::describe(const Image &image,const Writer &writer,const F
         }
         if (!names.empty()) line.text=names+": "+line.text;
     } else if (writers.size()==1 && !unresolved) {
-        if (scalar_compare_width(writer.mnemonic)) {
+        if (writer.enhanced_compare) {
+            if (const auto condition=enhanced_predicate(consumer);!condition.empty())
+                line.text+=" ; taken when "+std::string(condition);
+        } else if (scalar_compare_width(writer.mnemonic)) {
             const auto cond=float_branch_condition(image,line.rva,consumer,values);
             if (!cond.empty()) line.text+=" ; taken when "+cond;
         } else if (writer.mnemonic==ZYDIS_MNEMONIC_MUL || writer.mnemonic==ZYDIS_MNEMONIC_IMUL) {

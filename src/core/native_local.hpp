@@ -24,7 +24,7 @@ inline bool exhausted_counter(const ZydisDecodedInstruction &ins,ZydisRegister r
 // Each writer records only the flags it established for the queried branch.
 // Distinct incoming paths can supply different writers for the same flag.
 struct BranchFlags {
-    struct Writer { NativeLine line; ZyanU32 mask; ZydisMnemonic mnemonic; };
+    struct Writer { NativeLine line; ZyanU32 mask; ZydisMnemonic mnemonic; bool enhanced_compare=false; };
     ZydisMnemonic consumer;
     ZyanU32 required;
     std::vector<Writer> writers;

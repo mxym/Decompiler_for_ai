@@ -3212,7 +3212,7 @@ NativeAnswer apx_assembly_page(const Image &image,FlowRange range,unsigned limit
     }
     auto result=assembly_page(image,*listing,limit,first);
     if (first!=skip) result.selected_page_skip=first;
-    result.scope+="; APX";
+    result.scope+="; x64 extensions";
     return result;
 }
 
