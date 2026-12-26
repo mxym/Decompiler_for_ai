@@ -4101,11 +4101,14 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
                     if (!op.names) {
                         focus.present|=bit;
                         focus.constants[i]=literals.values[i];
-                        if (op.ops[0].size==32) focus.dwords|=bit;
+                        if (op.ins.operand_count_visible && op.ops[0].size==32) focus.dwords|=bit;
                     }
                 }
-            } else if (const auto *op=prior(writes.gpr[i]))
-                add(writes.gpr[i],ZydisRegisterGetString(op->ops[0].reg.value),call_number(literals.values[i]));
+            } else if (const auto *op=prior(writes.gpr[i])) {
+                // REP can establish its implicit count register.
+                const auto reg=op->ins.operand_count_visible ? op->ops[0].reg.value : slots(image)[i];
+                add(writes.gpr[i],ZydisRegisterGetString(reg),call_number(literals.values[i]));
+            }
         }
         const auto pc=writes.xmm[i];
         if (!pc || (unused&(1u<<i))) continue;

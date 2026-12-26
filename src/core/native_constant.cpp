@@ -1,4 +1,5 @@
 #include "native_field_index.hpp"
+#include "native_local.hpp"
 #include "native_value_bits.hpp"
 #include "native_xref_decode.hpp"
 #include "native_xmm.hpp"
@@ -252,6 +253,7 @@ struct Constants {
                 const auto dest=gpr_number(v.reg.value);
                 if (dest==4) stack_offset=nullptr;
                 if (dest!=id) continue;
+                if (exhausted_counter(ins,v.reg.value)) return Value::exact(0);
                 // SETcc writes either 0 or 1 to just one byte. Only the
                 // reaching definition can establish the remaining bits.
                 if (&v==args.data() && ins.operand_count_visible==1 && v.size==8 &&
@@ -373,6 +375,7 @@ bool StoredLiteral::trace(const Image &image,std::uint32_t ip,const Ins &ins,
     for (const auto &dst:operands) {
         if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
         if (vector>=0 ? xmm_id(dst.reg.value)!=vector : gpr_number(dst.reg.value)!=root) continue;
+        if (exhausted_counter(ins,dst.reg.value)) { value=0; return false; }
         if (&dst!=operands.data() || ins.operand_count_visible<2 ||
             (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return false;
         const auto &src=operands[1];
@@ -699,8 +702,11 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
             const auto bit=1u<<index;
             if (!(requested&bit)) continue;
             requested&=~bit;
-            if (&v!=operands.data() || (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) continue;
-            if (const auto n=direct_gpr_literal(op.ins,op.ops)) {
+            std::optional<U64> n;
+            if (exhausted_counter(op.ins,v.reg.value)) n=0;
+            else if (&v==operands.data() && !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE))
+                n=direct_gpr_literal(op.ins,op.ops);
+            if (n) {
                 result.mask|=bit;
                 result.values[index]=*n;
                 if (writes && index<writes->gpr.size()) writes->gpr[index]=pc;

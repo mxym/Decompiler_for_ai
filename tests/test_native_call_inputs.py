@@ -3110,6 +3110,38 @@ def check_nested_lifetime_inputs(exe, path):
         assert (f"sub_{target:x}(" in text(result)) == (clear and not extra), (clear, extra, result)
 
 
+def check_string_count_literals(exe, path):
+    def selected(code, leaf="ff25 80000000"):
+        caller = bytes.fromhex("4883ec38 " + code)
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")
+        data, _ = program([bytes.fromhex(leaf), caller])
+        struct.pack_into("<I", data, 0x98 + 16, 0x1010)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        row, source, body, again = run(exe, path, [ask, f"origin rva:{pc:x},rcx", "explain entry", ask],
+                                      mode="--session-compact")
+        assert text(row) == text(again) and "[prior " not in text(body)
+        return text(row), text(source), text(body)
+
+    for code, name in (("f348ab", "stosq"), ("f3a5", "movsd"), ("f3ad", "lodsd")):
+        row, source, body = selected(code)
+        assert row == "call +0x1000 [prior rcx=0@+0x1014]", row
+        assert source == f"rep {name} ; rcx = 0" and f"rep {name}" in body
+        row, _, body = selected(code, "89c8 c3")
+        assert row == "sub_1000(0)" and "sub_1000(0)" in body
+    row, _, _ = selected("f348ab 48894c2420 8b09")
+    assert "mem64[rsp+32]=0@+0x1017" in row and "prior rcx=0" not in row
+
+    # Comparisons may stop before RCX reaches zero. Neither a 32-bit
+    # address override nor an F3 mandatory prefix proves the full count.
+    for code in ("f3a7", "f2ae", "ab", "67f3ab", "f30f100b", "f348ab b107"):
+        row, source, _ = selected(code)
+        assert "rcx=0" not in row and "rcx = 0" not in source, (row, source)
+    row, source, _ = selected("85db 7403 f348ab")
+    assert "rcx=0" not in row and "entry rcx" in source and "rep stosq" in source
+
+
 def check_recursive_stack_writes(exe, path):
     # No independent layout. The selected row may still describe exact
     # preceding writes on a self call to the actual entry.
@@ -5414,6 +5446,7 @@ if __name__ == "__main__":
         check_separate_returns(exe, root / "separate-returns.dll")
         check_home_cursor(exe, root / "cursor.dll")
         check_nested_lifetime_inputs(exe, root / "base.dll")
+        check_string_count_literals(exe, root / "string-count-literals.dll")
         check_recursive_stack_writes(exe, root / "recursive-stack-writes.dll")
         check_recursive_and_atomic(exe, root / "recursive.dll")
         check_thread_loads(exe, root / "thread-loads.dll")

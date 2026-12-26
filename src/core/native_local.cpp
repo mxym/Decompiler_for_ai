@@ -2976,6 +2976,10 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 }
             }
             auto text = decoder.format(item, image.pe.image_base + previous);
+            if (exhausted_counter(item.ins,op.reg.value)) {
+                evidence(previous,std::move(text)+" ; rcx = 0");
+                return out;
+            }
             const bool multi_shift = n == 0 && (funnel_shift(m) || carry_rotate(m));
             if (effect==ShiftWrite::Unchanged) {
                 evidence(previous, std::move(text) + " (upper 32 bits zeroed)");

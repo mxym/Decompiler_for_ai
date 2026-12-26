@@ -6,6 +6,21 @@
 #include <memory>
 
 namespace dfa::native {
+// On normal fall-through, these string operations must have drained
+// the count, including the case that it was already zero. CMPS and
+// SCAS may stop on the result of the comparison instead.
+inline bool exhausted_counter(const ZydisDecodedInstruction &ins,ZydisRegister reg) {
+    if (reg!=ZYDIS_REGISTER_RCX || ins.address_width!=64 || !(ins.attributes&ZYDIS_ATTRIB_HAS_REP) ||
+        ins.meta.category!=ZYDIS_CATEGORY_STRINGOP) return false;
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_MOVSB: case ZYDIS_MNEMONIC_MOVSW: case ZYDIS_MNEMONIC_MOVSD: case ZYDIS_MNEMONIC_MOVSQ:
+    case ZYDIS_MNEMONIC_STOSB: case ZYDIS_MNEMONIC_STOSW: case ZYDIS_MNEMONIC_STOSD: case ZYDIS_MNEMONIC_STOSQ:
+    case ZYDIS_MNEMONIC_LODSB: case ZYDIS_MNEMONIC_LODSW: case ZYDIS_MNEMONIC_LODSD: case ZYDIS_MNEMONIC_LODSQ:
+        return true;
+    default: return false;
+    }
+}
+
 // Each writer records only the flags it established for the queried branch.
 // Distinct incoming paths can supply different writers for the same flag.
 struct BranchFlags {
