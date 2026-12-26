@@ -4,6 +4,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace dfa::native {
 // A checked, fall-through APX instruction. No reduced-register surrogate
@@ -15,7 +16,21 @@ struct ApxInstruction {
     std::uint32_t flags_written=0,flags_defined=0;
 };
 
+// Physical destinations, including both POP2 results and the implicit RSP
+// update. A missing copy source does not imply a literal or a pure operation.
+struct ApxWrites {
+    std::uint32_t gprs=0,vectors=0;
+    unsigned bits=0,copy_from=32;
+    int stack_adjust=0;
+    bool memory=false,conditional=false,zero_upper=false;
+    bool writes(unsigned id) const { return id<32 && (gprs&(1u<<id)); }
+};
+
+// Stable across calls, including a predecessor query at a later join.
+std::string_view apx_gpr_name(unsigned id,unsigned bits);
+
 // Only used after the ordinary decoder failed. A zero length is a stop,
 // including for unsupported APX forms and truncated immediates.
-ApxInstruction decode_apx(std::span<const std::uint8_t> bytes,std::uint64_t va=0,std::string *text=nullptr);
+ApxInstruction decode_apx(std::span<const std::uint8_t> bytes,std::uint64_t va=0,
+                          std::string *text=nullptr,ApxWrites *writes=nullptr);
 } // namespace dfa::native

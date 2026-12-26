@@ -118,6 +118,20 @@ ZydisRegister gpr(std::string_view name) {
     });
     return it!=names.end() && it->first==name ? it->second : ZYDIS_REGISTER_NONE;
 }
+// No ZydisRegister number in the bundled decoder denotes R16..R31.
+// Keep this query slice separate even when crossing a register copy.
+struct ExtendedPart {
+    unsigned id=0,bits=0;
+    explicit operator bool() const { return bits!=0; }
+};
+ExtendedPart extended_part(std::string_view name) {
+    if ((name.size()!=3 && name.size()!=4) || name.front()!='r') return {};
+    unsigned id=0;
+    const auto end=name.data()+3;
+    if (std::from_chars(name.data()+1,end,id).ptr!=end || id<16 || id>=32) return {};
+    const unsigned bits=name.size()==3 ? 64 : name[3]=='d' ? 32 : name[3]=='w' ? 16 : name[3]=='b' ? 8 : 0;
+    return {id,bits};
+}
 std::string_view predicate(ZydisMnemonic m) {
     switch (m) {
     case ZYDIS_MNEMONIC_JZ:
@@ -446,10 +460,27 @@ struct StackHistory {
         auto &[frame,regs]=state;
         Write w;
         Instruction op;
-        if (!decoder.read(image,ip,op) || opaque(op.ins)) {
-            frame={Frame::unknown,Frame::unknown,false}; regs={}; w.bytes=-1; return w;
+        if (decoder.read(image,ip,op)) {
+            if (!opaque(op.ins)) return apply(decoder,image,ip,op,state,allow_abi,vector_stores,operand_slot,verified_calls);
+        } else {
+            ApxWrites effects;
+            if (decode_apx(image.at(ip,true),0,nullptr,&effects).length) {
+                // A paired save covers the whole new stack interval. Its
+                // two sources cannot be represented as a single store.
+                if (operand_slot) *operand_slot=Frame::unknown;
+                for (auto mask=effects.gprs&0xffffu;mask;mask&=mask-1) regs.values[std::countr_zero(mask)]={};
+                if (effects.writes(5)) frame.bp=Frame::unknown;
+                if (effects.stack_adjust && frame.sp!=Frame::unknown) {
+                    frame.sp+=effects.stack_adjust;
+                    if (effects.stack_adjust<0) w={frame.sp,-effects.stack_adjust,-1};
+                } else {
+                    if (effects.writes(4)) frame.sp=Frame::unknown;
+                    if (effects.memory || effects.writes(4)) w.bytes=-1;
+                }
+                return w;
+            }
         }
-        return apply(decoder,image,ip,op,state,allow_abi,vector_stores,operand_slot,verified_calls);
+        frame={Frame::unknown,Frame::unknown,false}; regs={}; w.bytes=-1; return w;
     }
     static Write apply(const Decoder &decoder,const Image &image,std::uint32_t ip,const Instruction &op,State &state,
                        bool allow_abi,bool vector_stores,std::int64_t *operand_slot,bool verified_calls) {
@@ -1892,7 +1923,14 @@ public:
         for (unsigned pos=static_cast<unsigned>(path.size());pos && (active || !spills.empty());) {
             --pos;
             Instruction op;
-            if (!decoder.read(image,path[pos],op) || opaque(op.ins)) {unknown("earlier vector sources unresolved");active=0;break;}
+            if (!decoder.read(image,path[pos],op)) {
+                ApxWrites effects;
+                // Unrelated scalar instructions do not kill the XMM input.
+                // A vector write still needs a separate lane proof.
+                if (decode_apx(image.at(path[pos],true),0,nullptr,&effects).length && !(active&effects.vectors)) continue;
+                unknown("earlier vector sources unresolved");active=0;break;
+            }
+            if (opaque(op.ins)) {unknown("earlier vector sources unresolved");active=0;break;}
             const auto m=op.ins.mnemonic;
             if (restores_vector_state(m)) {
                 emit(path[pos],decoder.format(op,image.pe.image_base+path[pos]));unknown("restored vector state unresolved");active=0;break;
@@ -2779,7 +2817,7 @@ static std::optional<NativeAnswer> conditional_returns(const Image &image,std::u
 bool valid_origin_operand(std::string_view name) {
     if (name.starts_with("mem")) return stack_operand(name).has_value();
     if (name.starts_with("xmm")) return xmm_query(name).has_value();
-    return gpr(name)!=ZYDIS_REGISTER_NONE;
+    return gpr(name)!=ZYDIS_REGISTER_NONE || extended_part(name);
 }
 
 NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begin, std::uint32_t use,
@@ -2788,7 +2826,8 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
     NativeAnswer out;
     const Decoder decoder(origin ? origin->context.cache : nullptr);
     Instruction current;
-    if (!decoder.read(image, use, current)) {
+    const bool legacy=decoder.read(image,use,current);
+    if (!legacy && (mode!=NativeMode::Origin || !decode_apx(image.at(use,true)).length)) {
         out.error = "invalid instruction at query address";
         return out;
     }
@@ -2798,7 +2837,8 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
     }
     const auto vector=mode==NativeMode::Origin && reg.starts_with("xmm") ? xmm_query(reg) : std::nullopt;
     auto wanted = mode == NativeMode::Origin && !vector ? gpr(reg) : ZYDIS_REGISTER_NONE;
-    if (mode == NativeMode::Origin && wanted == ZYDIS_REGISTER_NONE && !vector) {
+    auto extended=wanted==ZYDIS_REGISTER_NONE ? extended_part(reg) : ExtendedPart{};
+    if (mode == NativeMode::Origin && wanted == ZYDIS_REGISTER_NONE && !vector && !extended) {
         if (stack_operand(reg)) out.scope=std::string(reg)+"; stack value unresolved";
         else out.error = "expected a lowercase GPR, xmm0..xmm31[.f32|.f64|.lo32|.lo64|.u128] or mem32[rsp+offset]";
         return out;
@@ -2829,7 +2869,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         auto &scan=origin ? *origin : scratch;
         auto part=*vector;
         if (scan.xmm_lanes) part.lanes=scan.xmm_lanes;
-        if (!part.lanes) part.lanes=xmm_use_lanes(current.ins,current.op,part.id);
+        if (!part.lanes) part.lanes=legacy ? xmm_use_lanes(current.ins,current.op,part.id) : 15;
         XmmTrace trace(decoder,image,begin,history,reaches_entry,limit,scan);
         return trace.run(part,std::move(out.scope));
     }
@@ -2886,7 +2926,56 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         const auto pos=seen-1-nback;
         const auto previous = history[pos];
         Instruction item;
-        if (!decoder.read(image, previous, item)) {
+        if (!decoder.read(image,previous,item)) {
+            ApxWrites effects;
+            const auto bytes=image.at(previous,true);
+            const auto va=image.pe.image_base+previous;
+            if (decode_apx(bytes,va,nullptr,&effects).length) {
+                const unsigned id=extended ? extended.id : gpr_number(wanted);
+                if (!effects.writes(id)) continue;
+                const auto width=extended ? extended.bits : ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,wanted);
+                const bool high=wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH;
+                const auto bits=id==4 && effects.stack_adjust ? 64u : effects.bits;
+                if (high && bits==8 && !effects.zero_upper) continue;
+                if (out.lines.size()==limit) {out.limited=true;return out;}
+                std::string text;
+                decode_apx(bytes,va,&text);
+                const bool partial=bits<width && bits<32 && !effects.zero_upper;
+                if (effects.conditional) text+=" (conditional write)";
+                else if (partial) text+=" (partial register write)";
+                evidence(previous,std::move(text));
+                if (effects.conditional || partial) {
+                    if (origin) origin->uncertain=true;
+                    out.scope+="; additional sources unresolved";
+                    return out;
+                }
+                if (origin && origin->first_write_only) return out;
+                if (origin && !origin->uncertain && !origin->expand_operands)
+                    origin->defined_prefix=static_cast<unsigned>(out.lines.size());
+                if (effects.copy_from>=32) return out;
+                if (!high) {
+                    const auto copy=std::min(width,bits);
+                    if (effects.copy_from>=16) {
+                        extended={effects.copy_from,copy};
+                        wanted=ZYDIS_REGISTER_NONE;
+                    } else {
+                        extended={};
+                        wanted=register_part(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+effects.copy_from),copy);
+                    }
+                    continue;
+                }
+            }
+            if (origin) origin->uncertain=true;
+            out.scope+="; earlier source unresolved";
+            return out;
+        }
+        if (extended) {
+            // Legacy operands cannot name an EGPR. Calls and untracked
+            // state changes still end the proof, including XRSTOR.
+            const auto cat=item.ins.meta.category;
+            if (!opaque(item.ins) && !restores_vector_state(item.ins.mnemonic) &&
+                (tracked_leaf_op(item.ins,true) || cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR ||
+                 cat==ZYDIS_CATEGORY_BMI1 || cat==ZYDIS_CATEGORY_BMI2 || cat==ZYDIS_CATEGORY_PREFETCH)) continue;
             if (origin) origin->uncertain=true;
             out.scope+="; earlier source unresolved";
             return out;
@@ -3471,6 +3560,16 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             }
             return out;
         }
+    }
+    if (extended) {
+        // Keep the physical number at a join. Do not assign an ABI
+        // argument to a still-live extended register at the entry.
+        if (origin && !reaches_entry && !origin->callee_entry) {
+            origin->pending=apx_gpr_name(extended.id,extended.bits);
+            origin->pending_base=next_is_base;
+        } else if (origin) origin->uncertain=true;
+        out.scope+="; earlier source unresolved";
+        return out;
     }
     if (reaches_entry) {
         const auto root=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,wanted);

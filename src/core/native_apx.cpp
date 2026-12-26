@@ -166,17 +166,73 @@ struct Form {
         default: return base; // implicit CL
         }
     }
+
+    // Intel APX 3.1.2.4, 3.1.3. The legacy body describes operand locations.
+    // Its read/write actions alone do not describe a promoted instruction.
+    ApxWrites effects(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) const {
+        ApxWrites out;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH || ins.mnemonic==ZYDIS_MNEMONIC_POP) {
+            out.gprs=1u<<4;
+            out.bits=ops[0].size;
+            const int size=pair ? 16 : out.bits/8;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
+                out.memory=true;
+                out.stack_adjust=-size;
+            } else {
+                const auto dst=id(ops[0]);
+                out.gprs|=1u<<dst;
+                if (pair) out.gprs|=1u<<v;
+                if (dst!=4) out.stack_adjust=size; // POP RSP replaces the pointer
+            }
+            return out;
+        }
+        out.zero_upper=ndd || zu || cf;
+        if (ndd) {
+            out.bits=ops[0].size;
+            out.gprs=1u<<v;
+            return out;
+        }
+        for (unsigned i=0;i<ins.operand_count_visible;++i) {
+            const auto &op=ops[i];
+            if (reverse ? i!=1 : !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) out.memory=true;
+            if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
+            if (const auto dest=id(op);dest>=0) {
+                out.bits=op.size;
+                out.gprs|=1u<<dest;
+                out.conditional=(!cf && (op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) ||
+                    (ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && shifts(ins.opcode));
+            } else if (op.reg.value>=ZYDIS_REGISTER_XMM0 && op.reg.value<=ZYDIS_REGISTER_ZMM31)
+                out.vectors|=1u<<ZydisRegisterGetId(op.reg.value);
+        }
+        if (out.gprs && ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2 &&
+            ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && id(ops[1])>=0)
+            out.copy_from=id(ops[1]);
+        return out;
+    }
 };
 
-std::string gpr(unsigned id,unsigned width) {
+} // namespace
+
+std::string_view apx_gpr_name(unsigned id,unsigned width) {
+    if (id>=32 || (width!=8 && width!=16 && width!=32 && width!=64)) return {};
     if (id<16) {
         const auto reg=width==64 ? ZYDIS_REGISTER_RAX+id : width==32 ? ZYDIS_REGISTER_EAX+id :
                        width==16 ? ZYDIS_REGISTER_AX+id : id<4 ? ZYDIS_REGISTER_AL+id : ZYDIS_REGISTER_SPL+id-4;
         return ZydisRegisterGetString(ZydisRegister(reg));
     }
-    return "r"+std::to_string(id)+(width==8 ? "b" : width==16 ? "w" : width==32 ? "d" : "");
+    static const auto names=[] {
+        std::array<std::array<std::string,4>,16> table;
+        for (unsigned n=0;n<table.size();++n) {
+            const auto name="r"+std::to_string(n+16);
+            table[n]={name,name+"d",name+"w",name+"b"};
+        }
+        return table;
+    }();
+    return names[id-16][width==64 ? 0 : width==32 ? 1 : width==16 ? 2 : 3];
 }
 
+namespace {
 std::string hexadecimal(std::uint64_t value) {
     char digits[16];
     auto end=std::to_chars(digits,digits+sizeof(digits),value,16).ptr;
@@ -200,13 +256,13 @@ std::string memory(const Form &form,const ZydisDecodedInstruction &ins,const Zyd
     if (absolute) return result+'['+hexadecimal(*absolute)+']';
     std::string address;
     const int base=gpr_number(op.mem.base);
-    if (base>=0) address=gpr(base|form.b,ins.address_width);
+    if (base>=0) address=apx_gpr_name(base|form.b,ins.address_width);
     // With X4=1, an otherwise absent SIB index 4 denotes r20. Use the
     // encoded index and scale even if the old decoder found no index.
     if (form.x && (ins.attributes&ZYDIS_ATTRIB_HAS_SIB)) {
         if (!address.empty()) address+='+';
         const auto index=gpr_number(op.mem.index);
-        address+=gpr((index<0 ? 4 : index)|16,ins.address_width);
+        address+=apx_gpr_name((index<0 ? 4 : index)|16,ins.address_width);
         if (ins.raw.sib.scale) address+="*"+std::to_string(1u<<ins.raw.sib.scale);
     } else if (op.mem.index!=ZYDIS_REGISTER_NONE) {
         if (!address.empty()) address+='+';
@@ -247,7 +303,7 @@ std::string mnemonic(const Form &form,const ZydisDecodedInstruction &ins) {
 }
 } // namespace
 
-ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text) {
+ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrites *writes) {
     Form form;
     if (!form.build(bytes.first(std::min<std::size_t>(bytes.size(),15)))) return {};
     const auto &decoder=intel_decoder();
@@ -258,6 +314,7 @@ ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text) {
     ins.length=static_cast<std::uint8_t>(ins.length+form.extra);
     ApxInstruction result;
     result.length=ins.length;
+    if (writes) *writes=form.effects(ins,ops);
     if (ins.cpu_flags && !form.nf) {
         const auto &flags=*ins.cpu_flags;
         result.flags_defined=flags.modified|flags.set_0|flags.set_1;
@@ -268,7 +325,10 @@ ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text) {
     }
     if (text) {
         *text=mnemonic(form,ins);
-        if (form.ndd) *text+=" "+gpr(form.v,ops[0].size);
+        if (form.ndd) {
+            *text+=' ';
+            *text+=apx_gpr_name(form.v,ops[0].size);
+        }
     }
     bool first=!form.ndd;
     for (unsigned i=0;i<ins.operand_count_visible;++i) {
@@ -289,7 +349,7 @@ ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text) {
             *text+=memory(form,ins,op,result.reference);
         else if (op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
             const int id=form.id(op);
-            if (id>=0) *text+=gpr(id,op.size);
+            if (id>=0) *text+=apx_gpr_name(id,op.size);
             else *text+=ZydisRegisterGetString(op.reg.value);
         } else if (op.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
             if (op.imm.is_signed && op.imm.value.s<0) *text+="-"+hexadecimal(0-op.imm.value.u);

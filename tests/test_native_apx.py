@@ -94,6 +94,60 @@ def run(exe, root):
         assert ("always taken" in str(branch)) == survives, branch
         assert ("impossible edge" in str(guards)) == survives, guards
 
+    # Track physical copies through R18 -> R20 -> EAX. Replacing ECX
+    # afterwards cannot change the input that was already copied.
+    short, high, low, bad, reserved = query(
+        "d51089ca d55889d4 31c9 d54089e0 c3",
+        "origin 1004,r18w", "origin 100a,r20", "origin 100e,eax",
+        "origin 1004,r18x", "origin 1004,r32")
+    assert "entry cx (Win64 arg1)" in str(short)
+    assert [v["rva"] for v in high["lines"]] == [0x1004, 0x1000] and "entry ecx" in str(high)
+    assert [v["rva"] for v in low["lines"]] == [0x100a, 0x1004, 0x1000]
+    assert "error" in bad and "error" in reserved
+    # Conditional, narrow and upper-clearing writes have distinct effects.
+    old, byte, zu, merged, cf, cmov = query(
+        "d510b90000803f d510b112 62fc7f184dc2 d5909dc2 62fc7d0c44cb d5c844d9 c3",
+        "origin 100b,r17", "origin 100b,r17b", "origin 1011,r18", "origin 1015,r18",
+        "origin 101b,r19", "origin 101f,r19")
+    assert "partial register write" in str(old) and "3f800000" not in str(old)
+    assert byte["lines"][0]["text"] == "mov r17b, 0x12"
+    assert zu["lines"][0]["text"] == "setzunl r18b" and "partial register write" in str(merged)
+    assert cf["lines"][0]["text"] == "cfcmovz r19w, cx" and "conditional write" in str(cmov)
+
+    # Keep the high register identity across a control-flow join.
+    join, copy = query("85c9 7509 d510b901000000 eb07 d510b902000000 d54089c8 c3",
+                       "origin 1014,r17", "origin 1018,eax")
+    assert [v["rva"] for v in join["lines"]] == [0x1004, 0x100d]
+    assert copy["lines"][1:] == join["lines"] and "Win64 arg" not in str(copy)
+    # Scalar APX and the XMM16 write leave XMM0 unchanged. The subsequent
+    # XMM0 overwrite has no lane proof and must hide the old zero.
+    scalar, separate, replaced = query("0f57c0 d510b90000803f 62e97c08100424 d590100424 c3",
+                                        "origin 100a,xmm0", "origin 1011,xmm0", "origin 1016,xmm0")
+    assert scalar["lines"] == separate["lines"] and "xmm0 = 0" in str(scalar) and "xmm0 = 0" not in str(replaced)
+    # An NDD result goes to R19. R20 is an input.
+    src, dst = query("d55889d4 62fce41083c410 c3", "origin 100b,r20", "origin 100b,r19")
+    assert src["lines"][0]["rva"] == 0x1000 and dst["lines"][0]["rva"] == 0x1004
+    # Saving a pair does not define either source. Restoring defines both.
+    before, sp, pop1, pop2 = query(
+        "31c0 62f4fc18fff2 62f4ec188fc0 c3",
+        "origin 1008,rax", "origin 1008,rsp", "origin 100e,rdx", "origin 100e,rax")
+    assert before["lines"][0]["rva"] == 0x1000 and sp["lines"][0]["rva"] == 0x1002
+    assert pop1["lines"] == pop2["lines"] == [{"rva": 0x1008, "text": "pop2p rdx, rax"}]
+    for raw, delta in (("62f4fc18fff2", 16), ("d50853", 8), ("66d50853", 8),
+                       ("66d51053", 2), ("62f4fc18fff2 62f4ec188fc0", 0)):
+        site = 0x1008 + len(bytes.fromhex(raw))
+        slot, other = query("c74424200000803f " + raw + " c3",
+                            f"origin {site:x},mem32[rsp+{32+delta}]", f"origin {site:x},mem32[rsp]")
+        assert slot["lines"] == [{"rva": 0x1000, "text": "u32(0x3f800000)"}] and not other["lines"]
+    for raw in ("d54889cc", "d5588922", "62ecfc0c4411", "d5085c"):
+        site = 0x1008 + len(bytes.fromhex(raw))
+        blocked, = query("c74424200000803f " + raw + " c3", f"origin {site:x},mem32[rsp+32]")
+        assert not blocked["lines"], (raw, blocked)
+    for raw in ("e874000000", "0fae28"):
+        site = 0x1007 + len(bytes.fromhex(raw))
+        blocked, = query("d510b90000803f " + raw + " c3", f"origin {site:x},r17")
+        assert not blocked["lines"], (raw, blocked)
+
     # Reject bad U, LL, ND, NF, vvvv, stack registers, duplicate pop
     # destinations, reserved map/opcode combinations and overlong forms.
     for raw in ("62f4f818fff0", "62f4fc38fff0", "62f4fc08fff0", "62f4fc1cfff0",
