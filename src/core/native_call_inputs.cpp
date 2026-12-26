@@ -1119,11 +1119,14 @@ struct Probe {
     // An assigned low byte can govern a later block or survive a call.
     // A zero low byte alone never proves a wider register zero.
     struct BranchFacts {
-        std::uint16_t zero=0,nonzero=0,whole=0;
+        // The literal mask tracks only a complete 64-bit MOV chain.
+        // Its value is never used to take a branch.
+        std::uint16_t zero=0,nonzero=0,whole=0,literal=0;
         void retain(unsigned mask) {
             zero&=mask;
             nonzero&=mask;
             whole&=mask;
+            literal&=mask;
         }
         unsigned lost(BranchFacts next) const {
             return (zero&~next.zero)|(nonzero&~next.nonzero)|(whole&~next.whole);
@@ -1146,6 +1149,7 @@ struct Probe {
             if (ins.operand_count_visible!=2 ||
                 (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX)) return;
             if (ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                if (ops[0].size==64) literal|=bit;
                 if (ops[1].imm.value.u&255) nonzero|=bit;
                 else {
                     zero|=bit;
@@ -1153,6 +1157,7 @@ struct Probe {
                 }
             } else if (ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
                 const auto src=low(ops[1].reg.value);
+                if (ops[1].size==64 && (prior.literal&src)) literal|=bit;
                 if (prior.nonzero&src) nonzero|=bit;
                 if (prior.zero&src) {
                     zero|=bit;
@@ -1233,6 +1238,7 @@ struct Probe {
     unsigned indirect_return_storage=0;
     unsigned field_exits=0;
     bool narrow_exit=false;
+    bool literal_exit=false;
     bool independent_scalar_exit=false;
     bool unchanged_rax_exit=false;
     bool input_conflict=false;
@@ -1575,8 +1581,10 @@ struct Probe {
                 const auto outgoing=old.outgoing&s.outgoing;
                 const auto flags=old.flags&s.flags;
                 const auto weaker=s.facts.lost(old.facts);
+                const auto literal=old.facts.literal;
                 old=s;
                 old.facts.retain(~weaker);
+                old.facts.literal&=literal;
                 old.outgoing=outgoing;
                 old.flags=flags;
                 return true;
@@ -1593,6 +1601,7 @@ struct Probe {
             return true;
         }
         old.facts.retain(~lost);
+        old.facts.literal&=s.facts.literal;
         old.outgoing&=s.outgoing;
         old.flags&=s.flags;
         return true;
@@ -3084,6 +3093,7 @@ struct Probe {
         pad.unknown_direction=false;
         pad.copies=pad.separate=0;
         pad.preserved=pad.field_result=0;
+        pad.facts.retain(nonvolatile);
         pad.clobber_volatile_xmm();
         return schedule(pad);
     }
@@ -3693,6 +3703,12 @@ struct Probe {
                 }
                 if (!returned && !s.call_results[0])
                     field_exits|=s.field_result&s.stored&~s.passed_addresses;
+                // A fixed 64-bit return, including a negative status,
+                // cannot echo an arbitrary hidden destination. Require
+                // a path with no writes or escapes of input pointers.
+                if ((s.facts.literal&1u) && !returned && !s.call_results[0] && !v.origin &&
+                    !s.stored && !s.forwarded_stores && !s.passed_addresses)
+                    literal_exit=true;
                 if (s.narrow_values&1u) {
                     narrow_exit=true;
                     // Keep the return and the absence of an escaped
@@ -4016,11 +4032,13 @@ struct Probe {
             !stack_bytes || (observed|scalar_vectors)!=15 || (scalar_vectors&~typed_vectors) ||
             written_slots || stack_overwrite || require_home || scratch_homes ||
             (indirect_return_storage&~(1u<<win[0])))) return {};
-        // Return storage can shift every argument by one. Use the same
-        // independent scalar exit witness as for a register-only layout.
+        // Return storage can shift every argument by one. A literal
+        // return cannot disambiguate reused incoming slots when the
+        // frame has also been shared with an opaque helper.
         const bool independent=unchanged_rax_exit || (!layout && !extended &&
             (independent_scalar_exit || (!returned_inputs && !return_entry_pointer)) &&
-            (narrow_exit || !(indirect_return_storage&~field_exits)));
+            (narrow_exit || (literal_exit && (!written_slots || !shared_stack)) ||
+             !(indirect_return_storage&~field_exits)));
         if (indirect_return_storage && !shared_lifetime &&
             (!independent || uncertain_flow || unknown_jump || open_tail || !normal_exit || direct_tail)) return {};
         const bool partial=uncertain_flow || !normal_exit || direct_tail || open_tail ||
@@ -4075,6 +4093,8 @@ struct Probe {
             const auto declared=decl ? (receiver && !i ? 64u : decl->bits[i-receiver]) : 0u;
             if (i>=4) {
                 if (decl && candidate.stack[i-4]!=declared) return {};
+                // A high byte gives a width bound, not a complete read.
+                if (shared_lifetime && (StackMask::bytes(8*(i-4),declared/8)&~stack_bytes)) return {};
                 continue;
             }
             unsigned width=integer.bits[i];
@@ -4397,15 +4417,15 @@ struct Probe {
         if (!reconcile(result)) return summary();
         // A Win64 hidden destination has to be returned on every
         // ordinary exit. An opaque call on one path is only a possible
-        // echo. A zero-extended exit or a retained input field from
-        // before the first store provides independent counterevidence.
+        // echo. A zero-extended exit, literal, or retained input field
+        // from before the first store gives independent counterevidence.
         // A normal untouched RAX is also independent of the argument
         // registers. Never overrule an explicit alias or open branch.
         const bool independent_exit=!depth && !unix_abi && !return_storage &&
             !uncertain_flow && !input_conflict && !unknown_jump && !open_tail && normal_exit &&
             ((unchanged_rax_exit && !direct_tail) || (!layout &&
              (independent_scalar_exit || (!returned_inputs && !return_entry_pointer)) &&
-             (narrow_exit || !(indirect_return_storage&~field_exits))));
+             (narrow_exit || literal_exit || !(indirect_return_storage&~field_exits))));
         const bool storage_risk=indirect_return_storage && !independent_exit && (!layout || layout->unknown_return);
         if (storage_risk) result.resolved=false;
         if (result.encoded && !storage_risk && !input_conflict) {

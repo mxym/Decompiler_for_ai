@@ -668,6 +668,13 @@ def check_scalar_trials(exe, path):
         rows = views(body, [complete, complete, skipped], focus=True)
         assert "sub_1000(" in rows[0] and "sub_1000(" not in rows[-1], rows
 
+    # Two callers writing RSP+32 cannot manufacture a fifth input.
+    # A home read, a sixth slot, a local spill or an address escape
+    # supplies no independent read at that ordinal.
+    for load in ("8b442420", "8b442430", "c744242807000000 8b442428", "488d442428 8b00"):
+        rows = views(unread.replace("8b442428", load), [fifth + regs] * 2, focus=True)
+        assert not any("sub_1000(" in row for row in rows), (load, rows)
+
     # RCX is saved in RBX and explicitly restored after its original
     # register was clobbered. The selected caller still needs a fresh
     # definition. Conditional copies and later writes do not qualify.
@@ -707,6 +714,30 @@ def check_scalar_trials(exe, path):
     for change in ("", "41b300", "ff1500020000"):
         row, = views(scratch + change + "4c89d9 " + into_call, [fifth + regs], focus=True)
         assert ("sub_1000(" in row) == (not change), (change, row)
+
+    # A helper after a store through RCX could echo a hidden result
+    # address. A separate return of a literal cannot do so. Keep the
+    # proof local to that path, even through nonvolatile register copies.
+    def literal_return(value, other="8901 ff1500010000", stack=True):
+        arm = bytes.fromhex(other)
+        value = bytes.fromhex(value)
+        branch = bytes([0x74, len(arm) + 2]) + arm + bytes([0xeb, len(value)]) + value
+        load = "8b442450 03c2" if stack else "89d0"
+        code = f"53 4883ec20 {load} 4401c0 4401c8 85d2 " + branch.hex() + "4883c420 5bc3"
+        return views(code, [fifth + regs if stack else regs], focus=True)[0]
+
+    literal = "48c7c0fbffffff "
+    assert "sub_1000(" in literal_return(literal)
+    assert "sub_1000(rbx,edx=4,3,2)" in literal_return(literal, stack=False)
+    saved = "48bb0000000000000300 "
+    restore = "ff1500020000 4889d8"
+    assert "sub_1000(" in literal_return(saved + "31c9 31d2 4531c0 4531c9 " + restore)
+    assert "sub_1000(" not in literal_return(saved + restore)
+    assert "sub_1000(" not in literal_return("8901 " + literal)
+    for change in ("b001", "480f44c2", "4889c8", "ff1500020000"):
+        assert "sub_1000(" not in literal_return(literal + change), change
+    assert "sub_1000(" not in literal_return(literal, "8901 4889c8")
+    assert "sub_1000(" not in literal_return(literal, "8901 89442450 4c8d442418 ff1500020000")
 
     # An aligned scratch pointer can occupy the same offset as a
     # register home. The actual input is read independently by the
@@ -4913,6 +4944,9 @@ def check_lifetime_aliases(exe, path):
     for row in (stacked(setup="48c744243006000000 " + six),
                 stacked(constructor.replace("44894108", "")),
                 stacked(constructor.replace("488b442450", "488b442460")),
+                stacked(constructor.replace("488b442450", "0fb6442457")),
+                stacked(constructor.replace("488b442450", "8b442454")),
+                stacked(constructor.replace("488b442450", "31c0 89442450 488b442450")),
                 stacked(constructor.replace("ff542458", "488b442458 4889c8")),
                 stacked(names=tuple(name.replace("iy", "yy") for name in shared)),
                 stacked(names=tuple(name.replace("CounterC", "CounterD") for name in shared)),
