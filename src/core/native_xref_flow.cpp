@@ -228,6 +228,19 @@ struct AddressPath {
         return base;
     }
 };
+// Register names describe the effective address at the load. Either
+// register may already have been overwritten by the time control leaves.
+std::string indexed_load_at(std::uint32_t ip,const ZydisDecodedOperand &memory) {
+    const auto &mem=memory.mem;
+    std::string text="[";
+    text+=ZydisRegisterGetString(mem.base);
+    text+='+';
+    text+=ZydisRegisterGetString(mem.index);
+    if (mem.scale!=1) text+="*"+std::to_string(mem.scale);
+    const auto disp=mem.disp.value;
+    if (disp) text+=(disp<0 ? "-0x" : "+0x")+hex_rva(disp<0 ? -disp : disp);
+    return text+"] @+0x"+hex_rva(ip);
+}
 struct State {
     std::uint32_t ip;
     std::uint32_t flags=UINT32_MAX; // Feasible assignments to the five Jcc flags.
@@ -2712,6 +2725,19 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                         const auto possible=flags==UINT32_MAX ? flags : flag_states(image,ip,flags,out);
                         if (!(possible&flags)) return;
                         if (!(possible&~flags) && table(ip,v)) return;
+                        // A dynamic index may have no finite set of rows.
+                        // Keep the unique full-width load as a local clue
+                        // for a register jump, without inventing an edge.
+                        if (origin && explain && unique && sole && out.complete && !path.spill &&
+                            !wanted.stack && !original.stack && !original.table && !expression &&
+                            m==ZYDIS_MNEMONIC_MOV && gpr(v.mem.base)>=0 && gpr(v.mem.index)>=0 &&
+                            !image.symbols && !image.sysv_abi() && !image.go_code(site)) {
+                            ZydisDecodedInstruction jump;
+                            ZydisDecodedOperand dest[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+                            if (intel_decoder().read(image.at(site,true),jump,dest) &&
+                                jump.mnemonic==ZYDIS_MNEMONIC_JMP && dest[0].type==ZYDIS_OPERAND_TYPE_REGISTER)
+                                describe(path,indexed_load_at(ip,v),{},Base::Snapshot);
+                        }
                     }
                     auto next=path;
                     if (v.mem.index==ZYDIS_REGISTER_NONE && next.load(v.mem.disp.value))
@@ -2929,10 +2955,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                         }
                         if (!origin) {out.complete=false;return;}
                         const std::string base=ZydisRegisterGetString(mem.base);
-                        auto expr=base+"+i32["+base+"+"+ZydisRegisterGetString(mem.index)+"*"+std::to_string(mem.scale);
-                        const auto disp=mem.disp.value;
-                        if (disp) expr+=(disp<0 ? "-0x" : "+0x")+hex_rva(disp<0 ? -disp : disp);
-                        expr+="] @+0x"+hex_rva(before);
+                        auto expr=base+"+i32"+indexed_load_at(before,args[1]);
                         DispatchInput info;
                         const auto address=inputs.base && !inputs.distinct ? image.from_va(*inputs.base) : std::nullopt;
                         if (address) {

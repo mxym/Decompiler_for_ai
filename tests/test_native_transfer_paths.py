@@ -103,7 +103,9 @@ def run(exe, root):
                 assert (f"+0x{addr:x}" in shown) == (addr in expected), (name, page)
             if condition:
                 assert condition in text, (name, page)
-            if via:
+            if via is False:
+                assert " @+0x" not in text, (name, page)
+            elif via:
                 assert f"via {via}" in text, (name, page)
             if not call:
                 assert ("unresolved indirect jump" in page.get("scope", "")) == partial, (name, page)
@@ -112,6 +114,21 @@ def run(exe, root):
     # mov rcx,[rip+printer]; mov rax,[rcx]; jmp [rax+24]
     chain = raw("48 8b 0d 01 10 00 00 48 8b 01 ff 60 18")
     check("object", program(chain), 0x100a, {0x1080})
+    # A dynamic array load has a verifiable source but no proven targets.
+    # Both address registers can have new meanings by the time we jump.
+    indexed = raw("48 8b 44 d1 18")
+    for name, code, via in (
+        ("scaled", indexed+raw("31 d2 48 89 f1"), "[rcx+rdx*8+0x18] @+0x1000"),
+        ("copy", raw("90 49 8b 4c 01 f0 48 89 c8"), "[r9+rax-0x10] @+0x1001"),
+        ("gs", b"\x65"+indexed, False),
+        ("addr32", b"\x67"+indexed, False),
+        ("partial", indexed+raw("b0 03"), False),
+        ("truncated", indexed+raw("89 c0"), False),
+        ("offset", indexed+raw("48 83 c0 08"), False),
+        ("join", raw("45 85 c0 74 07")+indexed+raw("eb 05 48 8b 44 ca 08"), False),
+    ):
+        check("indexed-"+name, program(code+raw("ff e0")), 0x1000+len(code), set(), via=via, partial=True)
+    check("indexed-call", program(indexed+raw("ff d0 c3")), 0x1005, set(), call=True, via=False)
     # Compilers often combine two pointer writes into a single vector
     # store. The selected lane, including its last full-width definition,
     # must agree in the function graph and the independent xref pass.
