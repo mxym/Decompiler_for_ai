@@ -592,6 +592,46 @@ def check_nested_inputs(exe, path):
                 assert answer["lines"] == other["lines"], (answer, other)
                 assert (f"sub_{dest:x}(7)" in text(answer)) == valid, (prefix, answer)
 
+    # A helper gets the address of RCX's saved qword. Updating that
+    # cell cannot replace the saved RDX or R8 used after the call.
+    def by_address(helper, after="", read="8b01", unwind=True):
+        child = bytes.fromhex(helper)
+        target = 0x1000 + (len(child) + 15) // 16 * 16
+        saved = bytes.fromhex("48894c2408 4889542410 4c89442418 " + read) + front
+        saved += bytes.fromhex("488d4c2430")
+        parent = saved + direct(0xe8, target + len(saved), 0x1000)
+        parent += bytes.fromhex(after + "488b442438 4803442440") + end
+        args = front + bytes.fromhex("4889d9 ba04000000 41b803000000")
+        parts = [child, parent]
+        sites = []
+        for _ in range(2):
+            site = 0x1000 + sum((len(b) + 15) // 16 * 16 for b in parts) + len(args)
+            parts.append(args + direct(0xe8, site, target) + end)
+            sites.append(site)
+        data, entries = program(parts)
+        struct.pack_into("<I", data, 0x98 + 16, entries[2])
+        if unwind:
+            data += bytes.fromhex("01000000")
+            struct.pack_into("<I", data, 0x408, 0x2030)
+            struct.pack_into("<III", data, 0x98 + 240 + 40 + 8, 52, 0x2000, 52)
+        path.write_bytes(data)
+        queries = [f"explain call:rva:{site:x} 1" for site in sites]
+        rows = run(exe, path, queries, mode="--session-compact")
+        assert rows[0]["lines"][0]["text"] == rows[1]["lines"][0]["text"]
+        return text(rows[0])
+
+    load = "488b01 488b10 "
+    update = load + "488911 c3"
+    assert "sub_1010(rbx,4,3)" in by_address(update)
+    assert "sub_1010(rbx,4,3)" in by_address(load + "85d2 7403 488911 c3")
+    for store in ("48895108", "8911", "48895104", "488911 48895008", "488d4908 488911",
+                  "488911 85d2 7401 c3 cc", "488911 85d2 7404 48895108"):
+        assert "sub_" not in by_address(load + store + " c3"), store
+    for clobber in ("ff1500010000", "4889542438", "8900"):
+        assert "sub_" not in by_address(update, clobber), clobber
+    assert "sub_" not in by_address("31c0 488901 c3", read="")
+    assert "sub_" not in by_address(update, unwind=False)
+
 
 def check_scalar_trials(exe, path):
     regs = "4889d9 ba04000000 41b803000000 41b902000000"

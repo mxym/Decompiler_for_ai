@@ -732,6 +732,9 @@ struct InputProbe {
     // A tail forwarder shares its caller's incoming argument area.
     // Do not turn a child's private overwrite into an incoming read.
     bool reads_stack_only=false;
+    // The only writes outside the helper's frame are through the
+    // unchanged first pointer and cover precisely its first qword.
+    bool writes_first_cell=false;
     // Volatile low 128-bit lanes left intact by the complete body.
     unsigned untouched_xmm=0;
     // A read of memory through an unchanged argument in the entry block
@@ -1308,6 +1311,7 @@ struct Probe {
         if (depth && !unix_abi) {
             untouched=initial_args|(3u<<10);
             untouched_xmm=0x3f;
+            first_cell_only=depth==1 && !prototype && !shared_lifetime && !possible_handler;
         }
         nonvolatile=(1u<<3)|(1u<<5)|(0xfu<<12);
         if (!unix_abi) nonvolatile|=3u<<6;
@@ -1322,7 +1326,7 @@ struct Probe {
         entry.vector=unix_abi ? 0xffu : 0x0f0f0f0fu;
     }
 
-    bool frame_only=true;
+    bool frame_only=true,first_cell_only=false;
 
     static unsigned homed_arguments(const State &s) {
         unsigned inputs=0;
@@ -1333,9 +1337,9 @@ struct Probe {
         return inputs;
     }
 
-    static void expose_home(State &s) {
-        s.home_exposed|=s.home_origins;
-        s.home_origins=0;
+    static void expose_home(State &s,U32 mask=~0u) {
+        s.home_exposed|=s.home_origins&mask;
+        s.home_origins&=~mask;
     }
 
     void retain_alternatives(const State &s) {
@@ -2049,6 +2053,10 @@ struct Probe {
                 s.values[reg].bytes==255) entry_deref|=1u<<reg;
             if (!address && (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
                 frame_only=false;
+                if (first_cell_only && (op.mem.base!=ZYDIS_REGISTER_RCX || op.mem.index!=ZYDIS_REGISTER_NONE ||
+                    op.mem.disp.value || width!=64 || op.size!=64 || atomic ||
+                    op.actions!=ZYDIS_OPERAND_ACTION_WRITE || op.mem.segment==ZYDIS_REGISTER_FS ||
+                    op.mem.segment==ZYDIS_REGISTER_GS)) first_cell_only=false;
                 if (s.frame_escaped) expose_home(s);
             }
             if (!address && reg>=0 && op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
@@ -3161,6 +3169,7 @@ struct Probe {
     }
     bool transfer(State &s,const Ins &ins,Operand *ops,bool tail,Continuation *next=nullptr,unsigned reloaded=0) {
         tail_transfer|=tail;
+        first_cell_only=false;
         const auto &dest=ops[0];
         if (s.scratch) {
             input_conflict=true;
@@ -3278,9 +3287,26 @@ struct Probe {
         // opaque call or any write on any arm removes the guarantee.
         untouched&=child.untouched;
         untouched_xmm&=child.untouched_xmm;
+        unsigned home_aliases=0;
         if (!unix_abi) {
+            U32 exposed=~0u;
             if (passes_home) {
-                defer(s);
+                // A verified single-pointer helper may update that home
+                // without clobbering an adjacent saved argument. Keep the
+                // addressed cell open. Later calls and indirect writes
+                // still see an escaped frame and invalidate all remaining
+                // copies. The child's closed bank excludes unused GPRs.
+                const auto home=s.stack[win[0]];
+                if (child.writes_first_cell && !tail && !s.frame_escaped && home>=8 && home<40 && !(home%8)) {
+                    const auto mask=255u<<(home-8);
+                    if ((s.home_origins&mask)==mask && (s.home_origins&~mask)) {
+                        exposed=mask;
+                        // The write bound does not exclude reading or
+                        // returning a pointer contained in another home.
+                        home_aliases=homed_arguments(s);
+                    }
+                }
+                defer(s,home_aliases ? initial_args : 0u);
                 if (depth || layout || extended || tail || leaf_only || shared_lifetime) input_conflict=true;
                 // A same-slot scalar store proves the XMM use directly.
                 // A GPR home still needs the extra caller-side check.
@@ -3312,7 +3338,7 @@ struct Probe {
             // through it unless the child's full probe rules out outside writes.
             if (!child.frame_only && (s.frame_escaped || passes_frame)) {
                 s.frame_escaped=true;
-                expose_home(s);
+                expose_home(s,exposed);
             }
             shared_stack|=tail || s.frame_escaped;
         }
@@ -3413,7 +3439,8 @@ struct Probe {
         // Passing an address to one helper does not make it a candidate
         // return of every later helper. Keep the cumulative escape set
         // for explicit restores, but carry a separate set on each result.
-        unsigned candidates=0;
+        s.passed_addresses|=home_aliases;
+        unsigned candidates=home_aliases;
         for (unsigned i=0;i<slots.size();++i) {
             if ((child_inputs.vectors&(1u<<i)) ||
                 (child_inputs.resolved && !child_inputs.bounded_body && child_inputs.bits[i]!=64)) continue;
@@ -4265,7 +4292,11 @@ struct Probe {
                 stack_bytes,false,false,overwritten,
                 returning && !incomplete && !layout && stack_bytes && !stack_overwrite &&
                     !unverified_tail && !stack_argument_address && !shared_lifetime &&
-                    !inputs.encoded && !inputs.bounded_body && !inputs.required && !inputs.unresolved,vectors};
+                    !inputs.encoded && !inputs.bounded_body && !inputs.required && !inputs.unresolved,
+                first_cell_only && !frame_only && (kept&(1u<<win[0])) && returning &&
+                    inputs.resolved && inputs.count==1 && !inputs.vectors && !stack_bytes &&
+                    !inputs.required && !inputs.unresolved && !inputs.encoded,
+                vectors};
         };
         while (next_path<queued) {
             if (walk(path(next_path++))) continue;
