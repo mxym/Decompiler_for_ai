@@ -42,6 +42,22 @@ bool low_register(const ZydisDecodedOperand &v) {
     return v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.size==8 || v.size==16) &&
            !(v.reg.value>=ZYDIS_REGISTER_AH && v.reg.value<=ZYDIS_REGISTER_BH);
 }
+
+// Only relative jumps on flags. LOOP, XBEGIN and indirect transfers
+// need more state than the two bounded walks below keep.
+bool flag_branch(const ZydisDecodedInstruction &ins) {
+    return ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
+           ins.raw.imm[0].is_relative &&
+           !(ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) &&
+           ((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
+            (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80));
+}
+
+bool relative_jump(const ZydisDecodedInstruction &ins) {
+    return ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.raw.imm[0].is_relative &&
+           !(ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT));
+}
+
 bool snapshot_covers(unsigned write,unsigned read) {
     // A low dword write on x86-64 also establishes the high half of its
     // enclosing GPR. A word or byte write leaves the other bits unchanged.
@@ -2438,33 +2454,71 @@ public:
                m==ZYDIS_MNEMONIC_MOVSXD || m==ZYDIS_MNEMONIC_LEA;
     }
 
-    // Find explicit local assignments of the requested register slots.
-    // Stop each position at its own final write, including a short or
-    // conditional write. Keep the other positions in the same walk.
-    unsigned local_definitions(Iter at,const CallInputs &shape,unsigned need) const {
+    // A joined assignment need not have a common value. Require a
+    // local definition of the same slot on every predecessor, sharing
+    // the original walk budget across paths. Scratch checks stay local.
+    unsigned local_definitions(Iter at,const CallInputs &shape,unsigned need,bool follow=false) {
         const auto regs=slots(image);
-        unsigned found=0;
-        for (unsigned i=0;i<20 && need;++i) {
-            const auto &here=at->second;
-            if (here.incoming || here.non_branch_entry || here.remote_label || !fallthrough(at)) return found;
-            const auto &[pc,op]=*--at;
-            if (op.as_flow(pc,image.pe.subsystem).flow!=Flow::Next || !visible_data(op.ins) ||
-                (op.ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return found;
-            for (unsigned j=0;j<op.ins.operand_count_visible;++j) {
-                const auto &v=op.ops[j];
-                if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                const auto base=full(v.reg.value);
-                if (base==ZYDIS_REGISTER_RSP) return found;
-                const auto pos=std::ranges::find(regs,base);
-                const unsigned index=static_cast<unsigned>(pos-regs.begin());
-                if (index>=shape.count || !(need&(1u<<index))) continue;
-                need&=~(1u<<index);
-                if (!j && (v.size>=32 || low_register(v)) && (v.size==32 || v.size>=shape.bits[index]) &&
-                    !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) && direct_definition(op))
-                    found|=1u<<index;
+        const bool paths=follow && (shape.stack[0] || shape.vectors) && !code.windowed && code.bound &&
+            !code.inferred && !code.fragment && !code.overlap && code.partial.empty() && code.jumps.empty() &&
+            (code.switches.empty() || code.switch_edges_closed);
+        unsigned left=20;
+        const auto scan=[&](auto &self,Iter pos,unsigned pending)->unsigned {
+            unsigned found=0;
+            while (left && pending) {
+                --left;
+                const auto &[ip,here]=*pos;
+                if (here.non_branch_entry || here.remote_label) return found;
+                if (here.incoming) {
+                    if (!paths || ip==entry) return found;
+                    unsigned seen=0;
+                    for (auto e=edges_into(ip);e!=edges.end() && e->to==ip;++e) {
+                        const auto from=code.ops.find(e->from);
+                        if (from==code.ops.end() || e->from>=ip) return found;
+                        const auto &branch=from->second;
+                        if (branch.destination!=&here || !branch.direct || *branch.direct!=ip ||
+                            !visible_data(branch.ins) || (!flag_branch(branch.ins) && !relative_jump(branch.ins)))
+                            return found;
+                        pending&=self(self,from,pending);
+                        if (!pending) return found;
+                        seen+=e->count;
+                    }
+                    if (seen!=here.incoming) return found;
+                    if (!fallthrough(pos)) return found|pending;
+                } else if (!fallthrough(pos)) return found;
+                const auto &[pc,op]=*--pos;
+                if (!visible_data(op.ins) || (op.ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)))
+                    return found;
+                if (paths && op.direct && op.destination && flag_branch(op.ins)) continue;
+                if (op.as_flow(pc,image.pe.subsystem).flow!=Flow::Next) return found;
+                for (unsigned j=0;j<op.ins.operand_count_visible;++j) {
+                    const auto &v=op.ops[j];
+                    if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                    const auto base=full(v.reg.value);
+                    if (base==ZYDIS_REGISTER_RSP) return found;
+                    const auto reg=std::ranges::find(regs,base);
+                    const unsigned i=static_cast<unsigned>(reg-regs.begin());
+                    if (i>=shape.count || !(pending&(1u<<i))) continue;
+                    // A pointer adjustment still needs its base assignment.
+                    // A self-copy supplies no new definition on this path.
+                    const auto m=op.ins.mnemonic;
+                    if (paths && !j && v.size>=32 && shape.bits[i]>=32 && !op.names &&
+                        v.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+                        (m==ZYDIS_MNEMONIC_ADD || (m==ZYDIS_MNEMONIC_SUB && !zero(op)))) continue;
+                    pending&=~(1u<<i);
+                    if (j || (v.size<32 && !low_register(v)) || (v.size!=32 && v.size<shape.bits[i]) ||
+                        (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) || !direct_definition(op)) continue;
+                    const auto &src=op.ops[1];
+                    if (paths && m==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                        src.reg.value==v.reg.value) continue;
+                    if (paths && m==ZYDIS_MNEMONIC_LEA && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                        src.mem.base==v.reg.value && src.mem.index==ZYDIS_REGISTER_NONE && !src.mem.disp.value) continue;
+                    found|=1u<<i;
+                }
             }
-        }
-        return found;
+            return found;
+        };
+        return scan(scan,at,need);
     }
 
     bool confirm_scalar(Iter call,const WinCallTrial &trial,CallInputs &out,FunctionCode::KnownCall &site,
@@ -2486,8 +2540,9 @@ public:
         const auto regs=slots(image);
         const bool integer=!candidate.vectors && !candidate.stack[0];
         const unsigned required=integer ? (1u<<candidate.count)-1 : candidate.required;
-        if (local_definitions(call,candidate,required)!=required &&
-            (integer || prepared(call,candidate,regs)!=required)) return false;
+        // The local and forwarding checks may prove different positions.
+        const auto local=local_definitions(call,candidate,required,true);
+        if (local!=required && (integer || (prepared(call,candidate,regs)|local)!=required)) return false;
         FunctionCode::KnownCall evidence;
         // The same ordinal may still be live in the integer bank
         // when an XMM argument is forwarded through an opaque helper.
@@ -2521,7 +2576,7 @@ public:
                     const auto owner=image.runtime_piece(call->first);
                     if (!owner || owner->entry!=entry || owner->begin!=entry ||
                         owner->entry_end!=owner->end || owner->handler_flags) return false;
-                    const auto fresh=local_definitions(call,candidate,15);
+                    const auto fresh=local_definitions(call,candidate,15,true);
                     if ((candidate.required&~fresh) || std::popcount(fresh)<2) return false;
                 }
             } else if (!peers->scalar_repeated || peers->scalar_longer || peers->stack_seen) return false;
@@ -2625,6 +2680,27 @@ unsigned biased_frame_size(const Image &image,const FunctionCode &code,U32 base)
         code.windowed || !code.bound || code.ops.empty()) return 0;
     const auto frame=checked_pointer_frame(image,code.ops.begin()->first,*code.bound,&code);
     return frame && frame->bias==base ? frame->bytes : 0;
+}
+
+// Logical XOR has no element conversion. Compilers can use XORPS for
+// a double sign change (or XORPD for a float). The immutable low mask
+// must match the scalar width already established by the callee.
+static bool scalar_sign_toggle(const Image &image,U32 ip,const FunctionOp &op,const XmmWrite &effect,unsigned bits) {
+    const auto &ins=op.ins;
+    const auto need=bits==32 ? 1u : 3u;
+    if ((bits!=32 && bits!=64) || !effect.known || effect.masked || op.names || (effect.affected&need)!=need ||
+        (ins.operand_count_visible!=2 && ins.operand_count_visible!=3)) return false;
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_XORPS: case ZYDIS_MNEMONIC_VXORPS:
+    case ZYDIS_MNEMONIC_XORPD: case ZYDIS_MNEMONIC_VXORPD:
+    case ZYDIS_MNEMONIC_PXOR: case ZYDIS_MNEMONIC_VPXOR: break;
+    default: return false;
+    }
+    const auto &src=op.ops[ins.operand_count_visible-1];
+    if (src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.size!=128) return false;
+    const auto addr=xref::static_address(image,ip,ins,src);
+    return addr && image.readonly_section(*addr,16) &&
+           image.fixed_word(*addr,bits)==(std::uint64_t{1}<<(bits-1));
 }
 
 bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::span<const Reg> args,unsigned &budget,
@@ -2873,8 +2949,11 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                                 // That does not prepare a double argument.
                                 const auto need=layout.bits[id]==32 ? 1u : 3u;
                                 const auto effect=xmm_write(op.ins,op.ops,need);
-                                if (n || (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
-                                    !xmm_argument_write(op.ins,effect,layout.bits[id],false)) return true;
+                                if (n || (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return true;
+                                if (!xmm_argument_write(op.ins,effect,layout.bits[id],false) &&
+                                    (trial || sysv || !layout.resolved || layout.unresolved || layout.encoded ||
+                                     layout.alternatives || layout.caller_trial ||
+                                     !scalar_sign_toggle(image,ip,op,effect,layout.bits[id]))) return true;
                                 // A pair of raw bit copies does not by itself
                                 // establish a float. Keep the local width proof
                                 // and require two independent typed callers.
@@ -4424,7 +4503,7 @@ static std::string local_register_writes(const Image &image,const FunctionCode &
 }
 
 // A local spill can share an outgoing argument offset. Repeat a register
-// store only when the target reads those entry bytes before any transfer.
+// store only when the target reads those entry bytes on all paths.
 // A read is evidence for this position, not a count or a parameter type.
 using StackReads=std::array<unsigned,CallWrites::store_count>;
 static StackReads read_stack_prefix(const Image &image,U32 target) {
@@ -4437,31 +4516,77 @@ static StackReads read_stack_prefix(const Image &image,U32 target) {
     const auto size=std::min<std::size_t>({bytes.size(),range->second-target,15*path.size()});
     if (!size || !image.readonly_section(target,size,true)) return result;
     bytes=bytes.first(size);
-    EntryReads reads(false);
-    auto live=reads.initial();
-    unsigned frames=0,remaining=128;
+    struct Prefix {
+        unsigned n=0,off=0,frames=0;
+        EntryReads::Live live=EntryReads(false).initial();
+    } prefix;
+    unsigned remaining=128,join=0;
     OriginCache cache;
-    for (unsigned n=0,off=0;n<path.size() && off<size && remaining;++n) {
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
-        if (!intel_decoder().read_data(bytes.subspan(off),ins,v)) break;
-        auto &op=path[n];
-        op={target+off,UINT32_MAX,ins.length};
-        EntryReads::Registers regs;
-        regs.frame_copies=frames;
-        const auto direct=reads.direct.size,count=reads.load_count();
-        if (!reads.inspect(image,op,live,ins,v,&regs)) break;
-        frames=EntryReads::frame_copies(ins,v,frames);
-        off+=ins.length;
-        if (reads.load_count()==count) continue;
-        const auto bits=reads.load(reads.direct.size!=direct ? direct : count).bits;
-        const StackBlock block{std::span(path).first(n+1)};
-        const auto source=stack_origin(image,target,{&block,1},n,{0,bits,0},remaining,cache);
-        if (!source || source->assumes_call_frame) continue;
-        const auto at=source->incoming_address;
-        if (at<40 || at%8 || at>=40+8*std::int64_t(result.size())) continue;
-        auto &width=result[(at-40)/8];
-        if (!width || width>bits) width=bits;
+    const auto scan=[&](Prefix &p,StackReads &out,unsigned limit,unsigned split) {
+        EntryReads reads(false);
+        while (p.n<limit && p.off<size && remaining) {
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
+            if (!intel_decoder().read_data(bytes.subspan(p.off),ins,v)) break;
+            const auto off=p.off,n=p.n++;
+            p.off+=ins.length;
+            const auto boundary=join ? join : split;
+            if (off<boundary && boundary<p.off) {
+                out={};
+                break;
+            }
+            auto &op=path[n];
+            op={target+off,UINT32_MAX,ins.length};
+            // A compiler's first arm may end in JMP over the second
+            // arm. Require the second arm to decode up to that join.
+            const bool skip=p.off==split && relative_jump(ins);
+            if (skip || (!split && flag_branch(ins))) {
+                const auto to=std::int64_t(p.off)+ins.raw.imm[0].value.s;
+                if (to<=p.off || to>=std::int64_t(size)) break;
+                op.target=target+static_cast<U32>(to);
+                if (!skip) {
+                    op.flow=Flow::Conditional;
+                    return static_cast<unsigned>(to);
+                }
+                op.flow=Flow::Jump;
+                join=p.off=static_cast<unsigned>(to);
+                continue;
+            }
+            EntryReads::Registers regs;
+            regs.frame_copies=p.frames;
+            const auto direct=reads.direct.size,count=reads.load_count();
+            if (!reads.inspect(image,op,p.live,ins,v,&regs)) break;
+            p.frames=EntryReads::frame_copies(ins,v,p.frames);
+            if (reads.load_count()==count) continue;
+            const auto bits=reads.load(reads.direct.size!=direct ? direct : count).bits;
+            const StackBlock block{std::span(path).first(n+1)};
+            const auto source=stack_origin(image,target,{&block,1},n,{0,bits,0},remaining,cache);
+            if (!source || source->assumes_call_frame) continue;
+            const auto at=source->incoming_address;
+            if (at<40 || at%8 || at>=40+8*std::int64_t(out.size())) continue;
+            auto &width=out[(at-40)/8];
+            if (!width || width>bits) width=bits;
+        }
+        return 0u;
+    };
+    // Replay both arms from entry, including earlier stores and frame
+    // changes. Reserve half the remaining steps for the taken arm and
+    // let it reuse any unspent steps. Both reads must fit the store.
+    const auto limit=static_cast<unsigned>(path.size());
+    if (const auto to=scan(prefix,result,limit,0)) {
+        const auto owner=image.runtime_piece(target);
+        if (!owner || owner->entry!=target || owner->begin!=target || owner->handler_flags ||
+            owner->entry_end!=owner->end || owner->end!=range->second) return result;
+        auto taken=prefix;
+        taken.off=to;
+        const auto end=(prefix.n+limit)/2;
+        StackReads a{},b{};
+        scan(prefix,a,end,to);
+        if (std::ranges::none_of(a,[](unsigned w){return w!=0;})) return result;
+        scan(taken,b,limit-(prefix.n-taken.n),to);
+        if (taken.off<join) return result;
+        for (unsigned i=0;i<result.size();++i)
+            if (!result[i] && a[i] && b[i]) result[i]=std::max(a[i],b[i]);
     }
     return result;
 }

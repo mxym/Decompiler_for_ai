@@ -2372,6 +2372,95 @@ def check_gnu_unwind_inputs(exe, root):
         assert "sub_1000(" not in text(answer), (options, answer)
 
 
+def check_call_path_evidence(exe, root):
+    path = root / "call-path.dll"
+    alloc, drop = bytes.fromhex("4883ec58"), bytes.fromhex("4883c458 c3")
+    fifth = bytes.fromhex("c7442420 07000000")
+    sixth = bytes.fromhex("c7442428 08000000")
+    regs = bytes.fromhex("4889d9 ba04000000 41b803000000 41b902000000")
+    leaf = bytes.fromhex("8b442428 0301 03c2 4401c0 4401c8 85d2 7406 ff2500010000 c3")
+
+    def check(setup, expect, peers=1, longer=False, target=leaf):
+        start = (0x1000 + len(target) + 15) & ~15
+        pre = alloc + fifth + bytes.fromhex(setup)
+        pc = start + len(pre)
+        parts = [target, pre + relative_call(pc, 0x1000) + drop]
+        addr = start
+        for i in range(peers + int(longer)):
+            addr = (addr + len(parts[-1]) + 15) & ~15
+            head = alloc + fifth + (sixth if i == peers else b"") + regs
+            parts.append(head + relative_call(addr + len(head), 0x1000) + drop)
+        data, _ = program(parts)
+        struct.pack_into("<I", data, 0x98 + 16, start)
+        path.write_bytes(data)
+        qs = [f"explain call:rva:{pc:x} 1", "explain entry 4096"]
+        rows = [text(r) for r in run(exe, path, qs + qs[::-1], mode="--session-compact")]
+        assert rows == rows[::-1], rows
+        assert all(("sub_1000(" in row) == expect for row in rows), (setup, rows)
+        if expect:
+            assert rows[0].count(",") == 4 and "mem32[rsp+32]=7" in rows[0], rows
+        return rows[0]
+
+    # Different full assignments on both arms are sufficient to name
+    # RCX at the call. Neither individual producer is the common value.
+    left, tail = "85ff 7405 4889d9 eb03 ", " ba04000000"
+    pair = left + "4889f1" + tail
+    row = check(pair, True)
+    assert "sub_1000(rcx," in row and "rsi" not in row and "rbx" not in row, row
+    for right in ("909090", "b10190", "ffd390", "4889c9"):
+        check(left + right + tail, False)
+    check(pair, False, peers=0)
+    check(pair, False, longer=True)
+    check("4889d9 85ff 75fc" + tail, False)  # loop entry
+    # Each arm fits separately. Together they exceed the shared budget.
+    pad = "90" * 10
+    check("85ff 740f 4889d9 " + pad + " eb0d 4889f1 " + pad + tail, False)
+    check("4889d9 4883c110" + tail, True)
+    for base in ("", "66b97f00", "4889d9 ffd2"):
+        check(base + "4883c110" + tail, False)
+
+    # RCX is assigned directly, while R8D has a proven expression.
+    # The two missing callee positions still need independent peers.
+    mixed = "4889d9 ba04000000 41b803000000 4183e002 41b902000000"
+    gaps = bytes.fromhex("8b442428 03c2 4401c8 c3")
+    check(mixed, True, peers=2, target=gaps)
+    check(mixed, False, peers=1, target=gaps)
+    check(mixed.replace("41b803000000", "4989c0"), False, peers=2, target=gaps)
+    check(mixed.replace("41b803000000 4183e002", "4180e002"), False, peers=2, target=gaps)
+
+
+def check_scalar_sign_mask(exe, root):
+    path = root / "sign-mask.dll"
+
+    def query(mask, op="0f570d", width=64, writable=False, after="4889f9"):
+        scalar = "f2" if width == 64 else "f3"
+        target = bytes.fromhex(scalar + "0f1001 " + scalar + "0f58c1 c3")
+        pre = bytes.fromhex("4883ec28 " + scalar + "0f104b08 " + op)
+        pre += struct.pack("<i", 0x2020 - (0x1010 + len(pre) + 4)) + bytes.fromhex(after)
+        pc = 0x1010 + len(pre)
+        data, _ = program([target, pre + relative_call(pc, 0x1000) + bytes.fromhex("4883c428 c3")])
+        struct.pack_into("<I", data, 0x98 + 16, 0x1010)
+        # Place the aligned mask after the two runtime records.
+        sh = 0x98 + 240 + 40
+        struct.pack_into("<I", data, sh + 8, 0x30)
+        struct.pack_into("<I", data, sh + 16, 0x30)
+        if writable:
+            struct.pack_into("<I", data, sh + 36, 0xc0000040)
+        data += bytes(8) + struct.pack("<QQ", mask, 0)
+        path.write_bytes(data)
+        qs = [f"explain call:rva:{pc:x} 1", "explain rva:1010 4096"]
+        return [text(r) for r in run(exe, path, qs, mode="--session-compact")]
+
+    for op in ("0f570d", "c5f0570d", "660fef0d"):  # XORPS, VXORPS, PXOR
+        for row in query(1 << 63, op):
+            assert "sub_1000(rdi,xmm1.f64)" in row, row
+    for row in query(1 << 31, "660f570d", 32):
+        assert "sub_1000(rdi,xmm1.f32)" in row, row
+    for rows in (query(1 << 31), query((1 << 63) | 1), query(1 << 63, writable=True),
+                 query(1 << 63, after="4889f9 ba04000000")):
+        assert all("sub_1000(" not in row for row in rows), rows
+
+
 def check_stack_peer_proof(exe, root):
     # The opaque arm leaves the fifth argument dependent on a second
     # runtime function. Query both views of the first call in each order.
@@ -2875,6 +2964,22 @@ def check_submitted_inputs(exe, root):
                  "8844242a "+read, "488903 "+read, "85c9 7401 c3 "+read,
                  "488b4528 ffd2 c3", "488d442428 ffd2 c3"):
         assert "[prior mem" not in select(store, load)[0], load
+    # A physical write survives a forward branch when both arms
+    # observe the same entry slot, even at different widths.
+    both = "85c9 7406 8b442428 ffd2 488b442428 ffd2 c3"
+    row, _ = select(store, both)
+    assert "[prior mem64[rsp+32]=rsi@+0x1024]" in row and "sub_1000(" not in row, row
+    join = "85c9 7404 31c0 eb02 89d0 " + read
+    assert "[prior mem64[rsp+32]=rsi@+0x1024]" in select(store, join)[0]
+    frame = "4883ec28 " + both.replace("442428", "442450")
+    assert "[prior mem64[rsp+32]=rsi@+0x1024]" in select(store, frame)[0]
+    assert "[prior mem" not in select("89742420 31f6 8b09", both)[0]
+    for load in (both.replace("8b442428", "8b442430", 1), "85c9 7403 488903 " + read,
+                 "4889442428 " + both, "85c9 7409 4883ec08 8b442428 c3 " + read,
+                 "85c9 7404 31c0 eb05 4889442428 " + read,
+                 "85c9 7404 31c0 eb01 b88b442428 " + read,  # jump into an immediate
+                 "85c9 747f " + read, "85c9 75fc " + read, "85c9 7402 " + read):
+        assert "[prior mem" not in select(store, load)[0], load
     for write in ("89742420", "f30f11742420", "4889742420 88442421", "4889742420 8903",
                   "4889742420 488d442420", "85ff 7405 4889742420", "4889742420 ffd3"):
         assert "[prior mem" not in select(write+" 8b09", "488b442428 ffd2 c3")[0], write
@@ -3104,6 +3209,8 @@ if __name__ == "__main__":
         check_cpp_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_gnu_unwind_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_stack_peer_proof(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_call_path_evidence(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_scalar_sign_mask(Path(sys.argv[1]).resolve(), Path(tmp))
         check_deferred_layouts(Path(sys.argv[1]).resolve(), Path(tmp))
         check_physical_literal_budget(Path(sys.argv[1]).resolve(), Path(tmp))
         check_masked_entry_bits(Path(sys.argv[1]).resolve(), Path(tmp))
