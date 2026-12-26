@@ -19,6 +19,7 @@
 #include <charconv>
 #include <cstring>
 #include <list>
+#include <unordered_map>
 extern "C" {
 #include "Zydis.h"
 }
@@ -942,8 +943,90 @@ struct FunctionLocations {
 };
 
 struct FunctionHistory {
-    std::list<native::RecentFunction> functions;
+    using List=std::list<native::RecentFunction>;
+    List functions;
     native::FieldCache helpers;
+
+    // Keep the short list for validation, fragments, and sequential work.
+    // A lookup by callee often revisits a caller long after these eight
+    // slots have turned over. Only retain extra plans after such a miss.
+    static constexpr std::size_t active=8,capacity=512,budget=128u<<20;
+    std::array<std::uint32_t,1024> departed{};
+    struct Saved { List::iterator position; std::size_t cost; };
+    List inactive;
+    std::unordered_map<std::uint32_t,Saved> by_entry;
+    std::size_t cost=0,reuse=0;
+
+    std::uint32_t &previous(std::uint32_t start) {
+        return departed[(start*0x9e3779b1u)>>22];
+    }
+    void discard(bool recycle) {
+        auto last=std::prev(inactive.end());
+        const auto found=by_entry.find(last->entry);
+        cost-=found->second.cost;
+        by_entry.erase(found);
+        if (recycle) functions.splice(functions.end(),inactive,last);
+        else inactive.pop_back();
+    }
+    void retire(bool replace) {
+        auto last=std::prev(functions.end());
+        auto &fn=*last;
+        if (!fn.body || !fn.code || !fn.code->bound || fn.code->fragment || fn.code->inferred ||
+            fn.code->windowed || fn.code->overlap || fn.code->resume_rva ||
+            fn.verified_owner!=native::FlowRange{fn.entry,fn.code->bound}) return;
+        previous(fn.entry)=fn.entry;
+        if (!reuse || by_entry.contains(fn.entry)) return;
+        // Charge the actual instruction pages and row arrays. Allow
+        // additional space for maps, strings and lazily rendered values.
+        const auto bytes=fn.pool.trim_spare_pages()+sizeof(fn)+
+            (fn.body->rows.capacity()+fn.body->alternatives.capacity())*sizeof(native::BodyRow)+
+            fn.code->ops.size()*160+fn.code->known_calls.size()*512;
+        if (bytes>budget) return;
+        by_entry.emplace(fn.entry,Saved{last,bytes});
+        cost+=bytes;
+        inactive.splice(inactive.begin(),functions,last);
+        while (cost>budget || inactive.size()>capacity) {
+            discard(replace);
+            replace=false;
+        }
+    }
+
+    List::iterator acquire(native::FlowRange range,bool fragment,NativeMode mode,bool whole_body,
+                           bool copy_plan) {
+        const auto current=std::find_if(functions.begin(),functions.end(),[&](const auto &fn){
+            return fn.matches(range.start,range.end,fragment,mode);
+        });
+        if (current!=functions.end()) return current;
+        if (whole_body && range.end) {
+            if (!inactive.empty()) {
+                auto hit=by_entry.find(range.start);
+                if (hit!=by_entry.end()) {
+                    auto pos=hit->second.position;
+                    if (pos->verified_owner==range && pos->matches(range.start,range.end,false,mode)) {
+                        reuse=capacity;
+                        cost-=hit->second.cost;
+                        by_entry.erase(hit);
+                        // Splicing keeps all instruction, row and decoder
+                        // references stable, including the owning pool.
+                        functions.splice(functions.begin(),inactive,pos);
+                        if (functions.size()>active) {
+                            retire(false);
+                            if (functions.size()>active) functions.pop_back();
+                        }
+                        return pos;
+                    }
+                }
+            }
+            if (range.start && previous(range.start)==range.start) reuse=capacity;
+        }
+        if (reuse) --reuse;
+        else if (!inactive.empty()) discard(false);
+        if (functions.size()==active) retire(true);
+        if (functions.empty() || (functions.size()<active && functions.back().code)) functions.emplace_back();
+        auto slot=std::prev(functions.end());
+        if (copy_plan) prepare_other_view(range,*slot);
+        return slot;
+    }
 
     const native::FunctionCode *decoded(native::FlowRange range) const {
         if (range.end) for (const auto &fn:functions) {
@@ -1474,16 +1557,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 return wide_body();
         }
         std::list<native::RecentFunction>::iterator slot;
-        if (recent) {
-            slot=std::find_if(recent->begin(),recent->end(),[&](const auto &fn){
-                return fn.matches(start,end,start!=entry,mode);
-            });
-            if (slot==recent->end()) {
-                if (recent->empty() || (recent->size()<8 && recent->back().code)) recent->emplace_back();
-                slot=std::prev(recent->end());
-                if (whole && body && !listing) history->prepare_other_view(range,*slot);
-            }
-        }
+        if (recent) slot=history->acquire(range,start!=entry,mode,whole && body && verified,
+                                          whole && body && !listing);
         bool large=false;
         auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,
                                               whole && mode!=NativeMode::Fields ? &large : nullptr,

@@ -568,6 +568,12 @@ class InstructionStorage final : public std::pmr::memory_resource {
     bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override {return this==&other;}
 public:
     void rewind() noexcept {used=left=0;next=nullptr;}
+    // The eight active slots reuse spare pages. Longer-lived plans keep
+    // just the pages backing this function, not an earlier large one.
+    std::size_t trim_spare_pages() noexcept {
+        while (pages.size()>used) pages.pop_back();
+        return used*capacity;
+    }
 };
 
 // One entry in the per-session cache, bounded by the discovery instruction budget.

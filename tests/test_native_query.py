@@ -498,6 +498,41 @@ def check_compound_call_selection(exe, tmp):
             assert after==tail,after
 
 
+def check_revisited_callers(exe, tmp):
+    # Revisit one body after its active slot was reused, then many bodies
+    # after recycling older plans. Every location carries a different value.
+    path = Path(tmp)/"callers.exe"
+    bodies = [bytes.fromhex("8d0411 c3")]
+    for i in range(564):
+        start = 0x1010+32*i
+        before = bytes.fromhex("4883ec28 ba")+struct.pack("<I", i+1)+bytes.fromhex("4889d9")
+        call = b"\xe8"+struct.pack("<i", 0x1000-(start+len(before)+5))
+        after = bytes.fromhex("85c0 7505 b801000000 4883c428 c3")
+        assert len(before+call+after) == 31
+        bodies.append(before+call+after)
+    data, starts = program(bodies)
+    path.write_bytes(data)
+    entries = starts[1:]
+    calls = [f"explain call:rva:{start+12:x} 1" for start in entries]
+    def page(i):
+        start = entries[i]
+        return [calls[i], "next", f"decompile {start:x} 12", f"function-asm {start:x} 16",
+                f"explain {start:x} 12", f"origin {start+12:x},rdx", calls[i]]
+
+    for mode in ("--session", "--session-compact"):
+        cold = call_pages(exe, path, tmp, mode, *page(11))
+        assert all("error" not in row for row in cold) and cold[0] == cold[-1], cold
+        prefix = calls[:12]+[calls[0]]+calls[12:36]
+        first = call_pages(exe, path, tmp, mode, *prefix, *page(11), *calls,
+                           *reversed(calls), *page(11))
+        n, k = len(prefix), len(cold)
+        assert first[n:n+k] == cold and first[-k:] == cold, (cold, first[n:n+k], first[-k:])
+        fwd = first[n+k:n+k+len(calls)]
+        back = first[n+k+len(calls):-k]
+        assert fwd == back[::-1] and all("error" not in x for x in fwd)
+        assert len({r["lines"][0]["rva"] for r in fwd}) == len(calls)
+
+
 def check_cold_call_pages(exe, tmp):
     # Split Win64 range. The ordinary entry returns immediately. Only
     # branches from the hot range can establish the remaining boundaries.
@@ -820,6 +855,7 @@ def main():
         check_distinct_direct_calls(exe, tmp)
         check_call_scope(exe, tmp)
         check_direct_call_selector(exe, tmp)
+        check_revisited_callers(exe, tmp)
         check_cold_call_pages(exe, tmp)
         check_compound_call_selection(exe, tmp)
         check_explain_direct_call_page(exe, tmp)
