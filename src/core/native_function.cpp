@@ -4385,7 +4385,11 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     // A one-row replay keeps the projection already chosen for the
     // whole body. A longer frame address must not split off its use.
     const bool replay=focus && kind==Projection::Statement;
-    if (open==value.npos || (!replay && setup.size()+value.size()+evidence.size()>(expression ? 88u : 56u)) ||
+    // The compact pass already checks the entire condition against
+    // its 80-character budget. A lower limit on just its operands can
+    // split off the test as additional arguments are recovered.
+    const auto limit=expression ? 88u : inferred && !copy ? 80u : 56u;
+    if (open==value.npos || (!replay && setup.size()+value.size()+evidence.size()>limit) ||
         !value.ends_with(')') || (!bound && !value.starts_with("call(")) ||
         (!inferred && value.find_first_of("();{}",open+1)!=value.size()-1)) return {};
     if (inferred) {
@@ -5940,7 +5944,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         // A single call has no preceding setup in view. Keep any
         // incoming-register or frame proof out of the shared row cache.
         const bool detail=focus.origins || focus.addresses || focus.present || (selected && [&] {
-            if (focus.grouped_store || !focus.scalars.empty() || focus.copied) return true;
+            if (focus.grouped_store || !focus.scalars.empty() || focus.copied || focus.image_addresses) return true;
             const auto site=code.known_calls.find(format.call_site);
             if (site==code.known_calls.end()) return false;
             const auto &info=site->second;

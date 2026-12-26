@@ -3278,6 +3278,37 @@ def check_call_group_history(exe, path):
         assert text(body).count("ebp=eax") == 129
 
 
+def check_selected_image_inputs(exe, path):
+    # The final write can live outside the displayed call row. LEA
+    # supplies an address, whereas MOV at the same RIP reads memory.
+    def show(op="488d0de5ffffff", middle="", target="4885c9 7404 8b4158 c3 31c0 c3"):
+        caller = bytearray.fromhex("4883ec28 " + op + " " + middle + " 89c5")
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("0301 4883c428 c3")
+        data, starts = program([bytes.fromhex(target), caller])
+        assert starts == [0x1000, 0x1010]
+        struct.pack_into("<I", data, 0x98+16, 0x1010)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        before, a, asm, b, after = run(exe, path, ["explain entry 32", ask, "function-asm entry 32",
+                                                  ask, "explain entry 32"], mode="--session-compact")
+        assert before["lines"] == after["lines"] and a["lines"] == b["lines"]
+        return text(a), text(before), text(asm)
+
+    line, body, asm = show()
+    assert line == "sub_1000(image+0x1000)", line
+    assert "sub_1000(rcx)" in body and "lea rcx" in asm
+    assert show("488d0de5efffff")[0] == "sub_1000(image+0x0)"
+    assert show("488d0d00000000")[0] == "sub_1000(image+0x101b)"
+    assert show(target="488901 4889c8 c3")[0] == "call +0x1000 [in rcx=image+0x1000]"
+    assert show("4c8d05e5ffffff")[0] == "call +0x1000 [prior r8=image+0x1000@+0x1014]"
+    assert show(target="8bc1 c3")[0] == "sub_1000(ecx)"
+    for op in ("488b0de5ffffff", "67488d0de5ffffff", "8d0de5ffffff", "488d0d00008000"):
+        assert "image+" not in show(op)[0]
+    for clobber in ("b1ff", "b512", "480f45ce", "85c0 7402", "eb00"):
+        assert "image+" not in show(middle=clobber)[0]
+
+
 def check_selected_flag_bytes(exe, path):
     # A later XOR changes flags. Keep the exact condition writer PC,
     # and consume only the byte produced there on every path.
@@ -3311,6 +3342,20 @@ def check_selected_flag_bytes(exe, path):
         assert "sub_1000(" not in v and "setnz@" not in v, v
     replaced = show(prep + " c644242001")[0]
     assert "setnz@" not in replaced and "mem8[rsp+32]=1" in replaced, replaced
+
+    # The operand grew, but the call and its use still fit on one row.
+    target = bytes.fromhex("8b01 01d0 4401c0 4401c8 03442428 32442430 03442438 c3")
+    caller = bytearray.fromhex("4883ec38 4889d9 89f2 4189f8 4589e1 85c0 0f95442428 89442420 c744243001000000 31c0")
+    pc = 0x1020 + len(caller)
+    caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("85c0 7406 488b12 488913 31c0 4883c438 c3")
+    data, starts = program([target, caller])
+    assert starts == [0x1000, 0x1020]
+    struct.pack_into("<I", data, 0x98+16, 0x1020)
+    path.write_bytes(data)
+    a, b = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry 32"], mode="--session-compact")
+    assert text(a).startswith("if sub_1000(") and text(a).endswith(").eax {"), text(a)
+    assert "mem8[rsp+40]=setnz@+0x1031" in text(a) and "if sub_1000(" in text(b)
+    assert "mem32[rsp+48]=1" in text(a)
 
 
 def check_open_copies(exe, path):
@@ -7192,6 +7237,7 @@ if __name__ == "__main__":
         check_selected_copies(exe, root / "selected-copies.dll")
         check_open_copies(exe, root / "open-copies.dll")
         check_selected_flag_bytes(exe, root / "flag-bytes.dll")
+        check_selected_image_inputs(exe, root / "image-inputs.dll")
         check_cross_calls(exe, root / "cross-calls.dll")
         check_peer_save(exe, root / "peer-save.dll")
         check_window_literals(exe, root / "window-literals.dll")

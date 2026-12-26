@@ -37,6 +37,8 @@ struct FocusedCall {
     unsigned present=0,dwords=0;
     std::array<ZydisRegister,4> sources{};
     unsigned copied=0;
+    std::array<std::uint32_t,4> image_rva{};
+    unsigned image_addresses=0;
     // Register positions followed by stack slots, all with a known width.
     struct Scalar { unsigned positions; std::string value; bool saved; };
     std::vector<Scalar> scalars;

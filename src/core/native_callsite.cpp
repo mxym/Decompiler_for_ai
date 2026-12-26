@@ -4851,6 +4851,25 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // A verified input can use its address in the call itself. A spare
     // register is only an observed prior write, never a new argument.
     focus.site=call;
+    // Reuse the walk that checked intervening writes and side entries.
+    // Quote only an address, never the contents at that address.
+    const auto local_address=[&](unsigned i)->std::optional<U32> {
+        const auto pc=writes.assigned[i];
+        if (!pc || pc>=row_start || writes.frame[i] || recursive || listing || landing ||
+            !code.partial.empty() || code.apx || code.overlap || code.resume_rva) return {};
+        const auto &op=code.ops.find(pc)->second;
+        if (op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA || op.ins.address_width!=64 ||
+            op.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || op.ops[1].mem.base!=ZYDIS_REGISTER_RIP ||
+            (op.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) || !image.loader_unchanged(pc,op.ins.length)) return {};
+        return xref::static_address(image,pc,op.ins,op.ops[1]);
+    };
+    for (auto mask=wide&15u;mask;mask&=mask-1) {
+        const unsigned i=std::countr_zero(mask);
+        if (const auto addr=local_address(i)) {
+            focus.image_addresses|=1u<<i;
+            focus.image_rva[i]=*addr;
+        }
+    }
     for (auto mask=writes.copied;mask;mask&=mask-1) {
         const auto i=std::countr_zero(mask);
         if (writes.assigned[i]>=row_start) continue;
@@ -4900,6 +4919,9 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     };
     unsigned pending_vectors=0;
     for (unsigned i=0;i<writes.gpr.size();++i) {
+        if (wanted&(1u<<i))
+            if (const auto addr=local_address(i))
+                add(writes.assigned[i],ZydisRegisterGetString(slots(image)[i]),"image+0x"+hex_rva(*addr));
         if (writes.frame[i] && (wanted&(1u<<i)) && writes.assigned[i] && writes.assigned[i]<row_start)
             add(writes.assigned[i],ZydisRegisterGetString(slots(image)[i]),"rsp+"+std::to_string(writes.frame[i]));
         const auto bit=1u<<i;
@@ -5321,7 +5343,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         // A partial register list adds detail only when it conveys a
         // value, a distinct width, or a proved caller-side definition.
         evidenced_inputs=(observed->literals ? observed->literals->mask : 0u)|observed->prepared;
-        evidenced_inputs|=frame|constants|(selected ? focus->copied : 0);
+        evidenced_inputs|=frame|constants|(selected ? (focus->copied|focus->image_addresses) : 0);
         if (observed->stack[0]) evidenced_inputs|=observed->inputs;
         // A jump into this setup can skip the earlier call entirely.
         // Keep a missing byte/word input on the shared setup, even when
@@ -5660,6 +5682,12 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                     joined+=ZydisRegisterGetString(physical_register(slots(image)[n-1],bits));
                     continue;
                 }
+            }
+            if (selected && (focus->image_addresses&(1u<<i)) && bits==64 &&
+                !(sequenced&(1u<<i)) && literal.empty()) {
+                if (site.incomplete) joined+=std::string(reg)+"=";
+                joined+="image+0x"+hex_rva(focus->image_rva[i]);
+                continue;
             }
             if (selected && (focus->copied&(1u<<i)) && !(sequenced&(1u<<i)) && literal.empty()) {
                 const auto source=focus->sources[i];
