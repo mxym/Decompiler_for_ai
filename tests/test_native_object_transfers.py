@@ -10,6 +10,7 @@ from pathlib import Path
 from test_native_callsite import run as session
 from test_native_export_loop import exported as exported_image
 from test_native_query import program
+from test_runtime_image import BASE as DUMP_BASE, dump
 
 
 class Orders:
@@ -402,6 +403,35 @@ def check_fixed_values(exe, root):
     struct.pack_into("<II", relocated, 0x98+112+5*8, 0x20c0, 12)
     struct.pack_into("<IIHH", relocated, 0x4c0, 0x2000, 12, 0xa080, 0)
     check(relocated)
+
+    # An unused import directory may contain just a null descriptor
+    # and padding. Require the entire range, including the padding.
+    for size in (19, 20, 24):
+        data = fixture()
+        struct.pack_into("<II", data, 0x98+120, 0x20c0, size)
+        if size < 20:
+            check(data)
+        else:
+            check(data, word, suffix=tag)
+    for at in (0x4c1, 0x4d6):
+        changed = data.copy()
+        changed[at] = 1
+        check(changed)
+    check(data[:0x4d5])
+    partial = data.copy()
+    struct.pack_into("<I", partial, 0x98+240+40+16, 0xd4)
+    check(partial)  # last four bytes are only virtual zero fill
+
+    # An absent byte in the word, descriptor or padding cannot be
+    # inferred as a zero byte, even with another range right after it.
+    path = path.with_suffix(".dmp")
+    headers = [(DUMP_BASE, data[:0x200]), (DUMP_BASE+0x1000, data[0x200:0x300])]
+    for large in (False, True):
+        for cut, gap in ((0x4c7, 0), (0x482, 1), (0x4c0, 24), (0x4d2, 2), (0x4d6, 1)):
+            spans = headers + [(DUMP_BASE+0x2000, data[0x400:cut]),
+                               (DUMP_BASE+0x2000+cut+gap-0x400, data[cut+gap:0x500])]
+            captured = dump([(DUMP_BASE, "Rates.dll")], spans, large=large)
+            check(captured, word if not gap else None, suffix=tag)
 
 
 def check_field_copies(exe, root):

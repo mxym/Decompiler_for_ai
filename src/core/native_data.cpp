@@ -170,7 +170,16 @@ bool fixed_scalar(const Image &image,std::uint32_t rva,unsigned size) {
         return at<std::uint64_t(rva)+size && rva<at+width;
     };
     const auto &dirs=image.xref_dirs;
-    if ((image.import_directory.present && !dirs.iat.present) || dirs.delay_imports.present ||
+    if (image.import_directory.present && !dirs.iat.present) {
+        // A DLL with no imports can still have a null descriptor and
+        // alignment padding. Require all declared bytes to be physically
+        // present. Neither virtual zero fill nor a missing page suffices.
+        const auto &imports=image.import_directory;
+        const auto raw=image.at(imports.rva);
+        if (imports.size<20 || imports.size>4096 || imports.size>raw.size() ||
+            !std::all_of(raw.begin(),raw.begin()+imports.size,[](auto b){return b==0;})) return false;
+    }
+    if (dirs.delay_imports.present ||
         (dirs.iat.present && overlaps(dirs.iat.rva,dirs.iat.size)) || image.guard_slots().overlaps(rva))
         return false;
     if (dirs.tls.present) {
