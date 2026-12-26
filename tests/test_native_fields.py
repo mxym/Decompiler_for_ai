@@ -870,7 +870,7 @@ def check_bound_helpers(exe, root):
     assert len(results) == 2
     for row in results:
         assert [v["text"].split(" via ")[0] for v in row["lines"]] == [
-            write4, "arg1+0x18 read32", read16], row
+            assigned, "arg1+0x18 read32", read16], row
 
     def check(sizes, caller_info=True, callee_info=1):
         bodies = [b"\xc3"]

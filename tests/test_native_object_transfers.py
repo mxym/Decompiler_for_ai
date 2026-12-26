@@ -125,7 +125,7 @@ def check_stack_transfers(exe, root):
     case("85 c9 74 05 " + store, fifth)
     passed = case(incoming + "48 8b 40 18 48 85 c0 74 0a 48 89 44 24 38 ", eighth,
                   f"*({source}+0x18)+0x8 write32")
-    case(store, fixed, access, "arg2+0x8 write32")
+    case(store, fixed, access, f"arg2+0x8 write32; copy@+{fixed+12:x}")
     for target in (variable, overlap):
         case(store, target, access)
     case(store, no_unwind)
@@ -358,6 +358,49 @@ def check_assignments(exe, root):
         for (ip, want), row in zip(cases.items(), rows):
             got = [(r["rva"], r["text"]) for r in row["lines"] if r["rva"] == want[0]]
             assert got == [want], (hex(ip), want, row)
+
+
+def check_field_copies(exe, root):
+    """Bind a scalar copy to the precise field read, including delegated copies."""
+    path = root/"copied_values.dll"
+    pe = Orders()
+    cases = {}
+
+    def case(body, target="arg1+0x4 write32", read=0):
+        ip = pe.add(body+" c3")
+        cases[ip] = [] if target is None else [f"{target}; copy@+{ip+read:x}"]
+        return ip
+
+    move = case("8b 42 08 89 41 04")
+    case("0f b6 42 08 88 41 04", "arg1+0x4 write8")
+    case("48 8b 52 10 8b 42 08 89 41 04", read=4)
+    case("f3 0f 10 42 08 0f 28 c8 f3 0f 11 49 04")
+    case("f2 0f 10 42 08 f2 0f 11 41 04", "arg1+0x4 write64")
+    case("8b 42 08 85 c0 74 03 89 41 04")
+    case("8b 42 08 89 44 24 10 8b 54 24 10 89 51 04")
+    for code in ("8b 42 08 01 d0 89 41 04", "8b 42 08 85 c0 74 02 31 c0 89 41 04",
+                 "8b 42 08 48 89 41 04", "48 8b 42 08 89 41 04", "8b 42 08 8b 42 08 89 41 04",
+                 "8b 42 08 89 44 24 10 c6 44 24 13 00 8b 54 24 10 89 51 04",
+                 "8b 42 08 89 45 fc 8b 55 fc 89 51 04",
+                 "f3 0f 10 42 08 f3 0f 58 c0 f3 0f 11 41 04"):
+        case(code, None)
+    delegated, _ = pe.caller("4c 89 c1 4c 89 ca", move)
+    cases[delegated] = [f"arg3+0x4 write32; copy@+{move:x}"]
+    store = pe.add("89 51 04 c3")
+    const = pe.add("c7 41 04 a7 00 00 00 c3")
+    passed, _ = pe.caller("4c 89 c1 4c 89 ca", store)
+    unknown, _ = pe.caller("4c 89 c1 31 d2", store)
+    literal, _ = pe.caller("4c 89 c1", const)
+    pe.write(path)
+    for mode in ("--session", "--session-compact"):
+        rows = session(exe, path, [f"fields {ip:x}" for ip in cases], mode=mode)
+        for (ip, expected), row in zip(cases.items(), rows):
+            got = [r["text"].split(" via ")[0] for r in row["lines"] if "; copy@+" in r["text"]]
+            assert got == expected and row["lines"], (hex(ip), expected, row)
+        rows = session(exe, path, [f"fields {ip:x}" for ip in (passed, unknown, literal, passed)], mode=mode)
+        got = [row["lines"][0]["text"].split(" via ")[0] for row in rows]
+        assert got == ["arg3+0x4 write32; store arg4", "arg3+0x4 write32",
+                       "arg3+0x4 write32; store 0xa7", "arg3+0x4 write32; store arg4"], rows
 
 
 def check_scalar_fields(exe, root):
@@ -603,6 +646,7 @@ if __name__ == "__main__":
         check_returned_objects(Path(sys.argv[1]).resolve(), Path(tmp))
         check_rsp_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_assignments(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_field_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_scalar_fields(Path(sys.argv[1]).resolve(), Path(tmp))
         check_field_comparisons(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] explicit Win64 object transfers, aliases and paging")

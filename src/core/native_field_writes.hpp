@@ -11,7 +11,7 @@ namespace dfa::native {
 struct WinFieldWrite {
     using Reg=ZydisRegister;
     using U32=std::uint32_t;
-    enum Kind { Unknown, Gpr, Vector, Stack, Literal } kind=Unknown;
+    enum Kind { Unknown, Gpr, Vector, Stack, Literal, Memory } kind=Unknown;
     std::uint64_t value=0;
     U32 site=0;
 
@@ -46,6 +46,7 @@ struct WinFieldWrite {
         if (!low(reg)) return {};
         Reg frame=ZYDIS_REGISTER_NONE;
         bool need_bp=false;
+        U32 pending=0;
         std::int64_t offset=0;
         U32 load=0;
         const auto mask=UINT64_MAX>>(64-bits);
@@ -87,10 +88,12 @@ struct WinFieldWrite {
                         if (i || r!=ZYDIS_REGISTER_RBP || m!=ZYDIS_MNEMONIC_MOV ||
                             src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.reg.value!=ZYDIS_REGISTER_RSP ||
                             (frame==ZYDIS_REGISTER_NONE && gpr==gpr_number(ZYDIS_REGISTER_RBP))) return {};
+                        if (pending) return {Memory,0,pending};
                         need_bp=false;
                         if (frame==ZYDIS_REGISTER_RBP) frame=ZYDIS_REGISTER_RSP;
                         continue;
                     }
+                    if (pending) continue;
                     if (frame!=ZYDIS_REGISTER_NONE) {
                         if (gpr_number(r)==gpr_number(frame)) return {};
                         continue;
@@ -119,6 +122,13 @@ struct WinFieldWrite {
                         need_bp|=frame==ZYDIS_REGISTER_RBP;
                         offset=from.mem.disp.value;
                         load=pc;
+                    } else if (from.type==ZYDIS_OPERAND_TYPE_MEMORY && from.size==bits &&
+                               from.actions==ZYDIS_OPERAND_ACTION_READ && from.mem.type==ZYDIS_MEMOP_TYPE_MEM) {
+                        // An exact copy through [rbp+d] also needs the
+                        // caller's frame setup, even when the original
+                        // object load comes after that setup.
+                        if (!need_bp) return {Memory,0,pc};
+                        pending=pc;
                     } else return {};
                     break;
                 }

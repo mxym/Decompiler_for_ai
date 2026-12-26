@@ -2197,10 +2197,12 @@ bool win_transfer_caller(const Image &image,U32 entry,const FunctionCode &code) 
 
 class FieldAssignments {
     std::optional<bool> eligible;
+    std::map<U32,const Field *> reads;
+    bool indexed=false;
     unsigned budget=4096;
 public:
     void append(const Image &image,U32 entry,const FunctionCode &code,const Field &field,
-                std::string &text,std::span<const Path> paths) {
+                std::string &text,std::span<const Path> paths,std::span<const Field> fields,bool via) {
         if (field.write!=1 || field.pointer || field.overlap || field.storage || !field.label.empty() ||
             (field.bits!=8 && field.bits!=16 && field.bits!=32 && field.bits!=64)) return;
         const auto &op=code.ops.at(field.first_write);
@@ -2218,6 +2220,9 @@ public:
         else {
             const auto source=WinFieldWrite::source(image,code,field.first_write,field.bits,budget,
                 [&](const FunctionOp &op){return falls(image,op) && !unknown_effect(op.ins);});
+            // Entry registers here belong to the helper. Only the main
+            // walk can supply an already translated caller input.
+            if (via && source.kind!=WinFieldWrite::Literal && source.kind!=WinFieldWrite::Memory) return;
             switch (source.kind) {
             case WinFieldWrite::Gpr: text+="; store arg"+std::to_string(source.value); break;
             case WinFieldWrite::Vector: text+="; store entry.xmm"+std::to_string(source.value); break;
@@ -2227,6 +2232,18 @@ public:
             case WinFieldWrite::Literal:
                 text+="; store 0x"+hex_rva(source.value)+" value@+"+hex_rva(source.site);
                 break;
+            case WinFieldWrite::Memory: {
+                if (!indexed) {
+                    for (const auto &f:fields)
+                        if (f.read==1 && !f.storage && !f.overlap && f.label.empty())
+                            reads.emplace(f.first_read,&f);
+                    indexed=true;
+                }
+                const auto from=reads.find(source.site);
+                if (from!=reads.end() && from->second!=&field && from->second->bits==field.bits)
+                    text+="; copy@+"+hex_rva(source.site);
+                break;
+            }
             default: break;
             }
         }
@@ -3136,7 +3153,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     const bool untyped_body=!via && !go && !image.project && !fn && source.empty() && code.bound &&
         !code.inferred && !code.windowed && !code.resume_rva && code.partial.empty() &&
         code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
-    const bool show_values=show_checks && !via && !sysv && !code.windowed && !code.resume_rva &&
+    const bool show_values=show_checks && !sysv && !code.windowed && !code.resume_rva &&
         code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
     const auto owner=untyped_body && sysv && image.is_elf() && !replay && !listing &&
         !code.back_edge && code.ops.size()<=128 ? image.function_home(entry) : std::nullopt;
@@ -4137,7 +4154,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (retry_site) text+=" (lock cmpxchg: stores source if equal, old otherwise)";
         if (field.bits>=128) masked.append(text,id,field);
         if (show_stores) stores.append(text,id,field);
-        if (show_values) assignments.append(image,entry,code,field,text,paths);
+        if (show_values) assignments.append(image,entry,code,field,text,paths,fields,via!=nullptr);
         if (show_checks) comparisons.append(text,id,field);
         output.push_back({field.ip,std::move(text)});
     }
