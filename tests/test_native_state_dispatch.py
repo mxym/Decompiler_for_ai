@@ -94,6 +94,14 @@ def machine(seed, form, flaw=None):
                 emit("c6442405 02")
             if flaw == "read":
                 emit("8b542404")
+            # Form the pointer in a business arm, outside the traced update.
+            if flaw == "alias":
+                emit("488d45f8 8b5004" if form == "frame" else "488d442408 8b50fc")
+            if flaw == "copy_base":
+                emit("4889e8 8950fc" if form == "frame" else "4889e0 895004")
+            op = {"bt": "a3", "bts": "ab", "btr": "b3", "btc": "bb"}.get(flaw)
+            if op:
+                emit("440f"+op+("4df8" if form == "frame" else "0c24"))
             if flaw == "call":
                 emit("834104 01")
                 labels["call"] = len(data)
@@ -172,10 +180,11 @@ def check(exe, path):
             assert [line["rva"] for line in before["lines"]] == [
                 ip+labels[keys.index(k)] for k in range(len(keys))]
 
+    aliases = ("alias", "copy_base", "bt", "bts", "btr", "btc")
     cases = [(mode, flaw, machine(4, mode, flaw)) for mode, flaws in [
         ("compare", ("bypass", "input", "value", "condition", "effect")),
-        ("stack", ("input", "escape", "read", "overlap", "effect")),
-        ("frame", ("unbased",)),
+        ("stack", ("input", "escape", "read", "overlap", "effect", *aliases)),
+        ("frame", ("unbased", *aliases)),
         ("table", ("bypass", "input", "value", "condition", "effect")),
     ] for flaw in flaws]
     image, ips = program([c[2][0] for c in cases])

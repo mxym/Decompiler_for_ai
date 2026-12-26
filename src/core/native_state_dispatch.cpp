@@ -101,7 +101,12 @@ bool private_slots(const Image &image,const FunctionCode &code,std::span<const S
             if (arg.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
             if (stack(arg.mem.index)) return false;
             if (!stack(arg.mem.base)) continue;
+            // frame_slot excludes address generation (including LEA to a
+            // neighbouring slot). BT with a register bit index can access
+            // words outside the operand's nominal width in either direction.
             if (!frame_slot(arg,ins.address_width) || !arg.size || arg.size%8) return false;
+            if ((m==ZYDIS_MNEMONIC_BT || m==ZYDIS_MNEMONIC_BTS || m==ZYDIS_MNEMONIC_BTR ||
+                 m==ZYDIS_MNEMONIC_BTC) && number(b)>=0) return false;
             if (part==Prefix) {
                 if (arg.mem.disp.value<0 || std::binary_search(removed.begin(),removed.end(),ip)) return false;
                 continue;
