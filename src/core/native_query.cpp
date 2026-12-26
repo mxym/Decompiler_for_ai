@@ -9,6 +9,7 @@
 #include "native_flow.hpp"
 #include "search_blocks.hpp"
 #include "search_captured.hpp"
+#include "search_gpu_batch.hpp"
 #include "session_search.hpp"
 #include "search_selection.hpp"
 #include "native_local.hpp"
@@ -33,7 +34,7 @@ std::string unmapped_section(const PeSection &s,std::uint32_t rva);
 }
 
 namespace search_detail {
-SearchSelection search_selection(const native::Image &image,std::string_view where,bool group_short) {
+SearchSelection search_selection(const native::Image &image,std::string_view where) {
     SearchSelection result;
     auto &ranges=result.ranges;
     const auto fail=[&](std::string error="expected an unambiguous section or valid hex file range START..END") {
@@ -86,9 +87,11 @@ SearchSelection search_selection(const native::Image &image,std::string_view whe
         // Keep small sets of isolated, ordered ranges on the file cache.
         // For many short records, prepare one pair of patterns per query.
         const bool ordered=std::ranges::is_sorted(ranges);
-        if (!fragmented && ordered && (!group_short || ranges.size()<=64 ||
-            std::ranges::count_if(ranges,[](auto r){return r.second<=(1u<<20);})<=64))
-            result.rvas.clear();
+        if (!fragmented && ordered) {
+            if (ranges.size()<=64 || std::ranges::count_if(ranges,[](auto r){return r.second<=(1u<<20);})<=64)
+                result.rvas.clear();
+            else result.ordered_runs=true;
+        }
         if (ranges.size()>1) {
             std::vector<SearchSelection::Range> sorted;
             if (!ordered) {
@@ -189,6 +192,35 @@ struct CapturedIndex {
 };
 
 struct CapturedSearch {
+    // A forced device scan used to upload each isolated page separately.
+    // Probe a contiguous batch of captured bytes instead. Artificial hits
+    // across holes and dense batches are verified in the ordered CPU pass.
+    struct DeviceProbe {
+        GpuPatterns patterns;
+        std::vector<GpuPatterns::Hit> hits;
+        std::size_t first=0,end=0;
+        std::uint64_t mask=0;
+        DeviceProbe(const Pattern &narrow,const Pattern &wide,bool fold)
+            : patterns(*gpu::Device::get(GpuMode::On),{&narrow,&wide},fold,nullptr) {}
+        std::uint64_t candidates(const CapturedLayout &layout,std::span<const std::uint8_t> data,
+            std::size_t origin,std::size_t total,std::size_t begin,std::size_t stop,std::size_t ahead,
+            std::uint64_t eligible) {
+            if (begin<end) return eligible&(mask>>(begin-first));
+            first=begin;
+            end=stop;
+            mask=0;
+            if (!eligible) return 0;
+            constexpr auto step=CapturedPlan::step;
+            const auto skip=std::countr_zero(eligible);
+            const auto last=std::min(stop,begin+std::bit_width(eligible));
+            const auto lo=(begin+skip)*step,starts=std::min(last*step,total)-lo;
+            const auto length=starts+std::min(ahead,total-lo-starts);
+            const auto bytes=layout.filter_bytes(data,origin+lo,length);
+            if (bytes.size()!=length || !patterns.scan(bytes,starts,hits)) mask=eligible;
+            else for (auto hit:hits) mask|=UINT64_C(1)<<(skip+hit[0]/step);
+            return mask&eligible;
+        }
+    };
     CapturedIndex &index;
     const SearchSelection &view;
     CapturedPlan &plan;
@@ -196,17 +228,20 @@ struct CapturedSearch {
     CapturedWindow block;
     Pattern narrow,wide;
     LiteralQuery literal;
+    std::optional<DeviceProbe> device;
     std::string_view encoding;
     bool fold,learn=false;
     std::size_t cursor=0,chunk=0,remaining=0;
     std::array<std::size_t,2> next{};
-    CapturedSearch(CapturedIndex &index,CapturedRegion &region,std::string_view word,bool ignore_case,
+    CapturedSearch(CapturedIndex &index,CapturedRegion &region,std::string_view word,bool ignore_case,GpuMode mode,
                    std::size_t occupied)
         : index(index),view(region.view),plan(region.plan),origin(index.layout.position(view.rvas.front())),
           narrow(word,ignore_case,false),wide(word,ignore_case,true),
           literal(word,narrow,wide),
           encoding(std::ranges::all_of(word,[](unsigned char c){return c<128;}) ? "ascii" : "utf8"),
           fold(ignore_case) {
+        if (mode==GpuMode::On && view.ordered_runs && std::max(narrow.size(),wide.size())<=plan.step)
+            device.emplace(narrow,wide,fold);
         if (literal.active()) {
             index.literals.collect();
             const auto budget=SessionSearch::literal_budget(SessionSearch::ReadMode::Parallel);
@@ -234,9 +269,12 @@ struct CapturedSearch {
             return visit_pair(part.bytes,part.base,0,part.starts,{&narrow,&wide},next,fold,
                               [](unsigned,std::size_t){return true;});
         };
-        for (auto begin=chunk;begin<plan.chunks.size();begin+=plan.batch) {
-            const auto end=std::min(begin+plan.batch,plan.chunks.size());
-            const auto mask=plan.candidates(index.pool,view,data,ahead,begin,true,matches,eligible(begin,end));
+        for (auto begin=chunk;begin<plan.chunks.size();) {
+            const auto count=device ? ((begin ? 4u : 1u)<<20)/plan.step : plan.batch;
+            const auto end=device && begin<device->end ? device->end : std::min(begin+count,plan.chunks.size());
+            const auto allow=eligible(begin,end);
+            const auto mask=device ? device->candidates(index.layout,data,origin,plan.total,begin,end,ahead,allow) :
+                plan.candidates(index.pool,view,data,ahead,begin,true,matches,allow);
             const auto stop=mask ? begin+std::countr_zero(mask) : end;
             const auto revisited=std::min(stop,plan.seen);
             if (learn && begin<revisited) {
@@ -248,6 +286,7 @@ struct CapturedSearch {
             }
             plan.seen=std::max(plan.seen,stop);
             if (mask) return stop;
+            begin=end;
         }
         return plan.chunks.size();
     }
@@ -265,8 +304,8 @@ struct CapturedSearch {
                         out.limited=true;
                         return;
                     }
-                    if (out.hits.empty() && chunk>=probe_end && plan.chunks.size()-chunk>=16 &&
-                        ahead<=CapturedPlan::step && search_workers()>1) {
+                    if (out.hits.empty() && (device || (chunk>=probe_end && plan.chunks.size()-chunk>=16 &&
+                        ahead<=CapturedPlan::step && search_workers()>1))) {
                         chunk=first(data,ahead);
                         if (chunk==plan.chunks.size()) return;
                     }
@@ -1889,7 +1928,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     if (request.location.empty()) return selection_error("expected search text");
                     auto *area=captured_index ? captured_index->find(request.from) : nullptr;
                     if (!area && (selection.ranges.empty() || region!=request.from)) {
-                        auto next=search_detail::search_selection(image,request.from,gpu!=GpuMode::On);
+                        auto next=search_detail::search_selection(image,request.from);
                         if (!next.error.empty()) return selection_error(std::move(next.error));
                         if (!next.rvas.empty()) {
                             if (!captured_index) captured_index.emplace(*image.dump);
@@ -1902,7 +1941,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     part=0;
                     if (area) {
                         captured=std::make_unique<search_detail::CapturedSearch>(*captured_index,*area,request.location,
-                            search_ignore_case,search_index ? search_index->literal_bytes() : 0);
+                            search_ignore_case,gpu,search_index ? search_index->literal_bytes() : 0);
                     } else {
                         captured.reset();
                         if (selection.ranges.size()>1) needle=request.location;

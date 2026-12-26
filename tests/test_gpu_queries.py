@@ -12,6 +12,40 @@ import sys
 import tempfile
 
 from test_native_query import image, program
+from test_runtime_image import BASE, dump
+
+
+def check_capture_batches(run, mode, tmp):
+    # Separate virtual runs, with an unrelated heap record among them.
+    # Two real words span upload boundaries but never cross a virtual gap.
+    count, page, mib = 1536, 4099, 1 << 20
+    extent = 0x2000+count*8192
+    header = image()[:0x200]
+    struct.pack_into("<I", header, 0x98+56, extent)
+    struct.pack_into("<IIII", header, 0x98+240+40+8, extent-0x2000, 0x2000, 0, 0)
+    data = bytearray(b"." * (count*page))
+    data[page-4:page+4] = b"skip-gap"
+    positions = [(mib-5, "ascii"), (5*mib-7, "utf-16le")]
+    label = "invoice-note"
+    for pos, encoding in positions:
+        raw = label.encode(encoding)
+        data[pos:pos+len(raw)] = raw
+    entries = [(BASE+0x2000+i*8192, data[i*page:(i+1)*page]) for i in range(count)]
+    entries.insert(512, (0x2000, label.encode()))
+    payload = dump([(BASE, "bill.exe")], [(BASE, header), *entries])
+    struct.pack_into("<I", payload, 32+24+4+8, extent)
+    path = tmp / "bill.dmp"
+    path.write_bytes(payload)
+    first = len(payload)-len(data)-len(label)
+    rows, trace = run(path, "search-in .rdata skip-gap\nsearch-in .rdata invoice-note\n"
+                      "search-next\nsearch-next\nsearch-in .rdata .\nsearch-next\n", "--native-limit=1")
+    assert not rows[0]["hits"] and not rows[3]["hits"] and not rows[3]["limited"], rows
+    assert [(h["offset"], h["encoding"]) for row in rows[1:3] for h in row["hits"]] == [
+        (first+mib-5, "ascii"), (first+5*mib-7+len(label), "utf16le")], rows
+    # The dense window exceeds the device hit buffer and is replayed once.
+    assert [row["hits"][0]["offset"] for row in rows[4:]] == [first, first+1], rows
+    if mode == "on":
+        assert 0 < int(re.search(r"\bsearch=(\d+)", trace)[1]) < 32, trace
 
 
 def check(exe, mode, tmp):
@@ -49,6 +83,7 @@ def check(exe, mode, tmp):
         assert first == rows[:1] and "dfa GPU" not in first_trace, first_trace
     else:
         assert "dfa GPU" not in trace, trace
+    check_capture_batches(run, mode, tmp)
 
     # GPU traversal can keep ordinary direct calls. Only a proven nonreturning
     # callee removes the caller's fall-through, including in import-free PEs.

@@ -101,7 +101,13 @@ struct CapturedLayout {
                                                std::size_t pos,std::size_t count) const noexcept {
         auto i=std::size_t(std::ranges::upper_bound(starts,pos)-starts.begin())-1;
         auto skip=pos-starts[i];
-        if (records[i].size-skip>=count) return data.subspan(records[i].offset+skip,count);
+        // Memory64 streams often pack isolated pages back-to-back. Such a
+        // contiguous slice needs no join buffer for a negative probe.
+        const auto start=records[i].offset+skip;
+        auto end=records[i].offset+records[i].size;
+        for (auto j=i+1;end-start<count && j<records.size() && records[j].offset==end;++j)
+            end+=records[j].size;
+        if (end-start>=count) return data.subspan(start,count);
         static thread_local std::vector<std::uint8_t> buffer;
         if (buffer.size()<count) {
             try { buffer.resize(count); }
