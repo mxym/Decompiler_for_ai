@@ -325,6 +325,26 @@ def run(exe, root):
     keep, = query("31c0 626c7c0c88db 7401 c3 c3", "branch 1008")
     assert "popcnt r27d, r19d" in str(count) and "always taken" not in str(count)
     assert "never taken" in str(carry) and "always taken" in str(keep) and "xor eax" in str(keep)
+    # Branch outcomes from the operand width and immediate. CTESTNE
+    # either produces ZF and PF here, or copies just ZF from DFV.
+    for raw, jcc, outcome in (("d51083f9ff", "76", True), ("d51083f900", "72", False),
+                              ("d51080f97f", "7f", False), ("d510f7c100000000", "74", True),
+                              ("62fc140580f9ff", "76", True), ("62fc1405f6c100", "74", True),
+                              ("62fc1405f6c100", "7a", None), ("d55019c9", "74", None)):
+        at = 0x1000 + len(raw)//2
+        branch, fall = query(raw + jcc + "01 c3 c3", f"branch {at:x}", f"guards {at+2:x}")
+        assert ("always taken" in str(branch)) == (outcome is True), branch
+        assert ("never taken" in str(branch)) == (outcome is False), branch
+        assert ("impossible edge" in str(fall)) == (outcome is True), fall
+        assert ("fixed edge" in str(fall)) == (outcome is False), fall
+    for raw in ("d55031c9", "d55029c9", "d5416bc900", "62ec7c0c31c9", "62fc741483e100"):
+        at = 0x1006 + len(raw)//2
+        page, = query(raw + "d548894c2420 c3", f"origin {at:x},mem64[rsp+32]")
+        assert "u64(0) ; from +0x1000" in str(page), page
+    partial, byte = query("d55030c9 d548894c2420 c3", "origin 100a,mem64[rsp+32]", "origin 100a,mem8[rsp+32]")
+    assert "u64(" not in str(partial) and "u8(0)" in str(byte)
+    borrow, = query("d55019c9 d548894c2420 c3", "origin 100a,mem64[rsp+32]")
+    assert "u64(" not in str(borrow)
     for raw, delta in (("62f4fc18fff2", 16), ("d50853", 8), ("66d50853", 8),
                        ("66d51053", 2), ("62f4fc18fff2 62f4ec188fc0", 0)):
         site = 0x1008 + len(bytes.fromhex(raw))

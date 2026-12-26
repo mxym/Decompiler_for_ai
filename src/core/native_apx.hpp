@@ -45,7 +45,7 @@ struct ApxWrites {
     std::uint32_t gprs=0,vectors=0;
     unsigned bits=0;
     int stack_adjust=0;
-    bool memory=false,conditional=false,zero_upper=false;
+    bool memory=false,conditional=false,zero_upper=false,zero_result=false;
     ApxMove move;
     ApxAddress address;
     bool writes(unsigned id) const { return id<32 && (gprs&(1u<<id)); }

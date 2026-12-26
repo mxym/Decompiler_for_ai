@@ -529,7 +529,8 @@ struct StackHistory {
         const auto slot=address.slot();
         if (operand_slot) *operand_slot=slot;
         StackValue value;
-        if (effects.address.lea64) value=address;
+        if (effects.zero_result && (effects.bits>=32 || effects.zero_upper)) value={StackValue::Number};
+        else if (effects.address.lea64) value=address;
         else if (move.bits==64 && move.source<32) value=regs.physical(frame,move.source);
         else if (move.bits>=32 && move.immediate && *move.immediate<=UINT32_MAX) {
             const auto n=std::int64_t(*move.immediate);
@@ -2211,37 +2212,12 @@ static std::uint32_t producer_states(const Instruction &op) {
     }
     const unsigned width=a.size;
     if (width!=8 && width!=16 && width!=32 && width!=64) return possible;
-    const auto mask=fixed_width::low(width),sign=std::uint64_t{1}<<(width-1);
-    const bool sub=m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_SUB;
-    const bool bit_and=m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_TEST;
-    if (same && (sub || m==ZYDIS_MNEMONIC_XOR)) return known_flags(width,0,0,false);
-    // SBB r,r is either 0 or -1, depending solely on carry-in.
-    if (same && m==ZYDIS_MNEMONIC_SBB) return possible&~of&pf&~(cf^sf)&(cf^zf);
-    if (bit_and || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR)
-        possible&=~(of|cf|(zf&(sf|~pf)));
-    if (b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return possible;
-    const auto value=b.imm.value.u&mask;
-    if (m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR)
+    if (b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+        (m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR)) {
+        const auto value=b.imm.value.u&fixed_width::low(width);
         return possible & branch::produced(m,width,branch::Facts{}.slice(width),branch::Facts::exact(value),false);
-    if (sub || m==ZYDIS_MNEMONIC_ADD) {
-        if (!value) possible&=~(cf|of);
-        if (!sub && value==sign) possible&=sf^of;
-        if (sub) {
-            // The minimum and maximum in each ordering exclude one outcome.
-            if (value==mask) possible&=cf|zf;
-            if (value==sign) possible&=~(sf^of);
-            if (value==sign-1) possible&=zf|(sf^of);
-        }
-    } else if (bit_and) {
-        if (!value) return known_flags(width,0,0,true);
-        if (!(value&sign)) possible&=~sf;
-        if (!(value&255)) possible&=pf;
-    } else if (m==ZYDIS_MNEMONIC_OR) {
-        if (value) possible&=~zf;
-        if (value&sign) possible&=sf;
-        if ((value&255)==255) possible&=pf;
     }
-    return possible;
+    return binary_states(possible,m,width,b,same);
 }
 
 ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,std::uint32_t *states) {
@@ -2499,6 +2475,8 @@ std::optional<StackOrigin::Store::Literal> stored_literal(
                 byte=1;
             }
             if (!effects.conditional && (effects.zero_upper || effects.bits==32) && byte*8>=effects.bits)
+                return StackOrigin::Store::Literal{ip,0};
+            if (effects.zero_result && (effects.zero_upper || effects.bits>=32 || effects.bits>=source.bits))
                 return StackOrigin::Store::Literal{ip,0};
             if (!move.bits || source.bits>64 || (move.bits<source.bits && move.bits<32)) break;
             source.bits=std::min(source.bits,move.bits);

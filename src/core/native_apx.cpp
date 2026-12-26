@@ -244,6 +244,11 @@ struct Form {
         return (base<0 ? 4 : base)|16;
     }
 
+    bool equal_gprs(const ZydisDecodedOperand *ops) const {
+        return ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+               id(ops[0])>=0 && id(ops[0])==id(ops[1]);
+    }
+
     void vector_effect(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,ApxVector &q) const {
         // Vector numbers are already exact. Only use the legacy instruction
         // for the lane layout, then recover full GPR numbers by operand role.
@@ -317,6 +322,13 @@ struct Form {
             return out;
         }
         out.zero_upper=ndd || zu || cf;
+        if (ins.operand_count_visible==2) {
+            out.zero_result=((ins.mnemonic==ZYDIS_MNEMONIC_SUB || ins.mnemonic==ZYDIS_MNEMONIC_XOR) &&
+                             equal_gprs(ops)) ||
+                            (ins.mnemonic==ZYDIS_MNEMONIC_AND && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                             !ops[1].imm.value.u);
+        } else if (ins.mnemonic==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3 &&
+                   ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) out.zero_result=!ops[2].imm.value.u;
         if (ndd) {
             out.bits=ops[0].size;
             out.gprs=1u<<v;
@@ -479,17 +491,13 @@ std::uint32_t possible_flags(const Form &form,const ZydisDecodedInstruction &ins
         constexpr auto unordered=1u<<0b11011,equal=1u<<0b11100,less=1u<<0b10001,greater=1u;
         return unordered|equal|(same ? 0 : less|greater);
     }
-    const bool same=ins.operand_count_visible>=2 && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-        ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && form.id(ops[0])>=0 && form.id(ops[0])==form.id(ops[1]);
-    if (ins.mnemonic!=ZYDIS_MNEMONIC_CMP && ins.mnemonic!=ZYDIS_MNEMONIC_TEST) {
-        if (same && (ins.mnemonic==ZYDIS_MNEMONIC_SUB || ins.mnemonic==ZYDIS_MNEMONIC_XOR))
-            return known_flags(ops[0].size,0,0,false);
-        const auto &flags=*ins.cpu_flags;
-        return matching(flags.set_0|flags.set_1,flags.set_1);
-    }
-    std::uint32_t computed=UINT32_MAX;
-    if (ins.mnemonic==ZYDIS_MNEMONIC_TEST) computed=~(of|cf|(sf&zf));
-    else if (same) computed=known_flags(ops[0].size,0,0,false);
+    const auto &flags=*ins.cpu_flags;
+    auto computed=matching(flags.set_0|flags.set_1,flags.set_1);
+    if (ins.mnemonic==ZYDIS_MNEMONIC_NEG) computed&=cf^zf;
+    if (ins.mnemonic==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3 &&
+        ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[2].imm.value.u<=1) computed&=~(of|cf);
+    if (ins.operand_count_visible==2)
+        computed=binary_states(computed,ins.mnemonic,ops[0].size,ops[1],form.equal_gprs(ops));
     if (form.scc<0 || form.scc==10) return computed;
     // CCMP/CTEST copy default CF to PF. Keep both outcomes when the
     // source condition is unknown, including any correlations.
