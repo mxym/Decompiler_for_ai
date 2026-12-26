@@ -1335,6 +1335,16 @@ struct Frame {
         }
         return {};
     }
+    // GCC can encode a 128-byte frame with ADD RSP,-128 and its
+    // inverse SUB RSP,-128. Use 64-bit modular arithmetic and require
+    // the exact allocation recorded in the unwind information.
+    static std::uint64_t rsp_change(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
+        if (ins.operand_count_visible!=2 || number(v[0])<0 || v[0].reg.value!=ZYDIS_REGISTER_RSP ||
+            v[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return 0;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_ADD) return v[1].imm.value.u;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_SUB) return 0-v[1].imm.value.u;
+        return 0;
+    }
     // MSVC may save home registers before the pushes and record all
     // stores at the final SUB. A chained fragment shares the primary
     // prologue. Require an exact match with that record before using
@@ -1348,16 +1358,25 @@ struct Frame {
         std::array<Op,9> proof;
         Frame f{};
         unsigned used=0,slots=0;
+        bool copied_rsp=false;
         auto ip=start;
-        for (unsigned i=0;i<proof.size() && ip<owner->entry_end;++i) {
+        for (unsigned i=0;i<proof.size() && ip<owner->entry_end;) {
             ZydisDecodedInstruction ins;
             ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
             if (!intel_decoder().read(image.at(ip,true),ins,v) || ins.length>owner->entry_end-ip) return {};
             ip+=ins.length;
             const auto &a=v[0],&b=v[1];
-            if (ins.mnemonic==ZYDIS_MNEMONIC_SUB && number(a)>=0 && a.reg.value==ZYDIS_REGISTER_RSP &&
-                b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && b.imm.value.u && b.imm.value.u<=65536) {
-                f.bytes=static_cast<unsigned>(b.imm.value.u);
+            // A saved RBP may receive RSP as a local address register
+            // without SET_FPREG. Never derive the restoration from RBP.
+            if (!copied_rsp && f.count && f.saved[f.count-1]==ZYDIS_REGISTER_RBP &&
+                ins.mnemonic==ZYDIS_MNEMONIC_MOV && number(a)>=0 && a.reg.value==ZYDIS_REGISTER_RBP &&
+                number(b)>=0 && b.reg.value==ZYDIS_REGISTER_RSP) {
+                copied_rsp=true;
+                continue;
+            }
+            const auto allocation=0-rsp_change(ins,v);
+            if (allocation && allocation<=65536) {
+                f.bytes=static_cast<unsigned>(allocation);
                 const auto depth=8*f.count+f.bytes;
                 if (depth%16!=8) return {};
                 proof[i]={Op::Allocate,ip-start,0,f.bytes};
@@ -1394,6 +1413,7 @@ struct Frame {
                 slots|=1u<<(off/8);
                 proof[i]={Op::Save,ip-start,r,off};
             }
+            ++i;
         }
         return {};
     }
@@ -1492,8 +1512,7 @@ struct Frame {
                        ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER || argument(ins,v,false)) ? n : 0;
             }
         }
-        if (bytes && ins.mnemonic==ZYDIS_MNEMONIC_ADD && number(v[0])>=0 && v[0].reg.value==ZYDIS_REGISTER_RSP &&
-            v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[1].imm.value.u==bytes) return 1;
+        if (bytes && (primary_frame || ins.mnemonic==ZYDIS_MNEMONIC_ADD) && rsp_change(ins,v)==bytes) return 1;
         if (n && n<=count && ins.mnemonic==ZYDIS_MNEMONIC_POP && ins.operand_width==64 && number(v[0])>=0 &&
             v[0].reg.value==saved[count-n]) return n+1;
         return 0;
@@ -1515,7 +1534,8 @@ bool LocalSpills::below(const Image &image,std::uint32_t target,unsigned first) 
         image.go_code(target) || image.vectorcall_entry(target)) return false;
     const auto end=owner->end;
     if (!image.readonly_section(target,end-target,true) || !image.contiguous_code(target,end-target)) return false;
-    // Only register pushes, fixed SUB and home saves can precede body.
+    // Only register pushes, home saves, a saved RBP copy and fixed
+    // allocation can precede the body.
     const auto frame=Frame::primary(image,target,end,target);
     if (!frame.primary_frame || !frame.body || frame.body>=end) return false;
     const auto depth=std::int64_t(frame.bytes)+8*frame.count;

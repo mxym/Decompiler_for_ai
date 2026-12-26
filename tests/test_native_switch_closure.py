@@ -734,6 +734,23 @@ def restored_tables(exe, root):
     check("48 83 ec 28", space, "48 83 c4 28", False, before="48 83 c4 28")
     check("56 48 83 ec 20", "01 05 02 00 05 32 01 60", "48 83 c4 20 5e", True)
     check("56 48 83 ec 20", "01 05 02 00 05 32 01 70", "48 83 c4 20 5e", False)
+    # Opposite mnemonics with the same signed immediate must adjust
+    # exactly the number of bytes recorded in the unwind row.
+    signed = "01 05 02 00 05 f2 01 60"
+    check("56 4883c480", signed, "4883ec80 5e", True)
+    check("56 4883c480", signed, "4881c480000000 5e", True)
+    check("56 4883c480", signed, "4883c480 5e", False)
+    check("56 4883c480", signed, "4883ec80 5f", False)
+    check("56 4883c480", signed.replace("f2", "e2"), "4883ec80 5e", False)
+    # A saved RBP can hold the pre-allocation RSP even when the
+    # unwind row does not establish a frame register.
+    local = "48895c2408 55 4889e5 4883ec60"
+    info = "01 0d 04 00 0d 34 0e 00 0d b2 06 50"
+    tail = "488b5c2470 4883c460 5d"
+    check(local, info, tail, True)
+    check(local, info.replace("0e 00", "0d 00"), tail, False)
+    check(local.replace("4889e5", "4889ec"), info, tail, False)
+    check(local, info, tail.replace("5d", "5b"), False)
     check("", empty, "", True)
     check("", empty, "", False, before="48 89 cc")
     check("", empty, "", False, before="50")
