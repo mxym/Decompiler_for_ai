@@ -535,12 +535,21 @@ struct ExtendedState : State {
     }
 };
 
+// Only allocate a helper cache when verifying a focused local write.
+struct LocalSpills {
+    bool checked=false;
+    unsigned fuel=32768;
+    std::map<std::uint64_t,bool> helpers;
+    bool below(const Image &,std::uint32_t target,unsigned first);
+};
+
 // This query asks the direct leaf checker about *memory* (no register
 // and no ABI fallback). An RSP change or a write outside fixed image
 // data, including through an argument pointer, fails that check.
 struct CallProofs {
     int trial=-1;
     bool pairs=false,trial_pairs=false,used_trial=false;
+    LocalSpills *local=nullptr;
     struct Preserved { bool slots=false,base=false; };
     std::map<std::uint32_t,Preserved> sites;
     std::map<std::uint64_t,bool> addresses;
@@ -600,7 +609,15 @@ void stack_effect(ExtendedState &s,const Image &image,std::uint32_t ip,const Zyd
         if (s.pair.bits) {
             if (!s.pair.complete() || s.sp%16!=-8 || s.pair.narrow<s.sp+reserved || s.pair.wide<s.sp+reserved)
                 s.pair={};
-            else if (s.exposed || !kept.slots) s.pair.alias(calls.trial_pairs && ins.raw.imm[0].is_relative);
+            else if (s.exposed || !kept.slots) {
+                const auto dest=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
+                const auto first=std::int64_t(std::min(s.pair.narrow,s.pair.wide))-s.sp;
+                if (calls.local && !s.exposed && ins.raw.imm[0].is_relative && ins.raw.imm[0].value.s &&
+                    dest>0 && dest<image.pe.image_size && first>=32 && first<=65536 &&
+                    calls.local->below(image,static_cast<std::uint32_t>(dest),static_cast<unsigned>(first)))
+                    calls.local->checked=true;
+                else s.pair.alias(calls.trial_pairs && ins.raw.imm[0].is_relative);
+            }
         }
         if (!kept.base) s.bp=unknown;
         return;
@@ -617,7 +634,7 @@ void stack_effect(ExtendedState &s,const Image &image,std::uint32_t ip,const Zyd
         if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
             if (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) {
                 if (!push) s.store(ins,v,i,calls.trial);
-            } else if (m==ZYDIS_MNEMONIC_LEA && !frame_dst &&
+            } else if (m==ZYDIS_MNEMONIC_LEA && (!frame_dst || calls.local) &&
                        (s.coordinate(op.mem.base)!=unknown || s.coordinate(op.mem.index)!=unknown)) s.exposed=true;
             continue;
         }
@@ -626,7 +643,7 @@ void stack_effect(ExtendedState &s,const Image &image,std::uint32_t ip,const Zyd
         if (r!=number(ZYDIS_REGISTER_RSP) && r!=number(ZYDIS_REGISTER_RBP)) continue;
         const auto base=r==number(ZYDIS_REGISTER_RSP) ? ZYDIS_REGISTER_RSP : ZYDIS_REGISTER_RBP;
         if (i<ins.operand_count_visible && (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) &&
-            !frame_dst && s.coordinate(base)!=unknown) s.exposed=true;
+            (!frame_dst || (calls.local && dst!=r)) && s.coordinate(base)!=unknown) s.exposed=true;
         if (!(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
         auto &next=base==ZYDIS_REGISTER_RSP ? next_sp : next_bp;
         next=unknown;
@@ -1351,6 +1368,102 @@ struct Frame {
     }
 };
 
+// A direct helper can reuse its caller's outgoing arguments before a
+// tail call. Check its entire frame, including the next tail target,
+// against the first protected byte. This proof assumes Win64 ownership
+// of unexposed argument slots and is used only for local write queries.
+bool LocalSpills::below(const Image &image,std::uint32_t target,unsigned first) {
+    const auto key=(std::uint64_t(target)<<32)|first;
+    if (auto it=helpers.find(key);it!=helpers.end()) return it->second;
+    if (helpers.size()>=32 || !fuel) return false;
+    auto &safe=helpers[key];
+    const auto owner=image.runtime_piece(target);
+    if (!owner || owner->entry!=target || owner->begin!=target || owner->end!=owner->entry_end ||
+        !owner->win64_unwind || owner->handler_data || owner->end<=target || owner->end-target>8192 ||
+        image.go_code(target) || image.vectorcall_entry(target)) return false;
+    const auto end=owner->end;
+    if (!image.readonly_section(target,end-target,true) || !image.contiguous_code(target,end-target)) return false;
+    // Only register pushes, fixed SUB and home saves can precede body.
+    const auto frame=Frame::primary(image,target,end,target);
+    if (!frame.primary_frame || !frame.body || frame.body>=end) return false;
+    const auto depth=std::int64_t(frame.bytes)+8*frame.count;
+    constexpr auto interior=UINT32_MAX-256;
+    std::vector<unsigned> states(end-frame.body);
+    std::vector<std::uint32_t> work;
+    auto enter=[&](std::uint32_t ip,unsigned state) {
+        if (ip<frame.body || ip>=end || !state) return false;
+        auto &prior=states[ip-frame.body];
+        if (prior) return prior==state;
+        prior=state;
+        work.push_back(ip);
+        return true;
+    };
+    enter(frame.body,Frame::active);
+    while (!work.empty()) {
+        if (!fuel) return false;
+        --fuel;
+        const auto ip=work.back();
+        work.pop_back();
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
+        if (!intel_decoder().read_data(image.at(ip,true),ins,v) || ins.length>end-ip) return false;
+        const auto at=ip-frame.body,after=ip+ins.length;
+        for (unsigned i=1;i<ins.length;++i) {
+            if (states[at+i]) return false;
+            states[at+i]=interior;
+        }
+        const auto cat=ins.meta.category;
+        const auto state=states[at];
+        if (cat==ZYDIS_CATEGORY_RET) {
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                ins.operand_count_visible || ins.operand_width!=64 || !frame.restored(state)) return false;
+            continue;
+        }
+        if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
+            if (!ins.raw.imm[0].is_relative) return false;
+            const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
+            if (dest>=frame.body && dest<end) {
+                if (!enter(static_cast<std::uint32_t>(dest),state)) return false;
+            } else if (dest<=0 || dest>=image.pe.image_size || !frame.restored(state) ||
+                       !below(image,static_cast<std::uint32_t>(dest),first)) return false;
+            if (cat==ZYDIS_CATEGORY_UNCOND_BR) continue;
+        }
+        if (cat==ZYDIS_CATEGORY_CALL) {
+            // A nested CALL has only this allocation for outgoing
+            // arguments. A self-call with at least as much room reuses
+            // the same proof. Imports rely on the normal Win64 ABI.
+            const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
+            if (!ins.raw.imm[0].is_relative || !ins.raw.imm[0].value.s || dest<=0 ||
+                dest>=image.pe.image_size || (dest>target && dest<end) || frame.bytes<32) return false;
+            const auto next=static_cast<std::uint32_t>(dest);
+            if (!(next==target && frame.bytes>=first) && !ordinary_import_thunk(image,next) &&
+                !below(image,next,frame.bytes)) return false;
+        } else {
+            if (cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSCALL ||
+                cat==ZYDIS_CATEGORY_SYSRET || cat==ZYDIS_CATEGORY_SYSTEM ||
+                ins.mnemonic==ZYDIS_MNEMONIC_HLT || undefined_opcode(ins.mnemonic)) return false;
+            for (unsigned i=0;i<ins.operand_count;++i) {
+                const auto &op=v[i];
+                if (op.type==ZYDIS_OPERAND_TYPE_REGISTER && number(op)==number(ZYDIS_REGISTER_RSP) &&
+                    i<ins.operand_count_visible && !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return false;
+                if (op.type!=ZYDIS_OPERAND_TYPE_MEMORY || number(op.mem.base)!=number(ZYDIS_REGISTER_RSP)) continue;
+                if (ins.mnemonic==ZYDIS_MNEMONIC_LEA) return false;
+                if (!(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if (state!=Frame::active || i || !frame_slot(op,ins.address_width) || !op.size || op.size%8 ||
+                    bit_string_index(ins,v) || op.mem.disp.value<0 ||
+                    (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && cat!=ZYDIS_CATEGORY_BINARY &&
+                     cat!=ZYDIS_CATEGORY_LOGICAL && !xmm_store_copy(ins,v))) return false;
+                const auto last=op.mem.disp.value+op.size/8;
+                // Neither the saved registers nor the return address
+                // may be overwritten en route to a matching epilogue.
+                if (last>frame.bytes && (op.mem.disp.value<depth+8 || last>depth+8+first)) return false;
+            }
+        }
+        if (!enter(after,frame.advance(state,ip,ins,v))) return false;
+    }
+    return safe=true;
+}
+
 // A Win64 leaf that only prepares arguments before a tail jump can
 // legitimately lack an unwind record. Require forward branches to rejoin
 // on decoded boundaries and the final jump to enter a distinct function.
@@ -1528,6 +1641,7 @@ struct Query {
     SwitchFacts::Workspace *facts=nullptr;
     std::uint32_t final_nop=0;
     bool local_writes=false;
+    LocalSpills *local_pairs=nullptr;
 };
 
 // A taken edge can land on MOVZX esi,ax immediately before JMP [rsi*8+...].
@@ -1555,7 +1669,7 @@ bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsig
 template<class S>
 std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std::uint32_t end,
                                     const Tables *known,const Query &query,bool &retry) {
-    const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes]=query;
+    const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes,local_pairs]=query;
     auto *snapshot=!facts || !targets.empty() ? nullptr :
                    std::is_same_v<S,State> ? &facts->basic : &facts->extended;
     const bool copied=checked>=0;
@@ -1634,7 +1748,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     // suffixes. Visit their predecessors in address order so forward
     // branches merge before replay. Keep breadth-first iteration for
     // state machines, whose arms can expose one new state at a time.
-    const bool by_address=goal==Goal::Field;
+    const bool by_address=goal==Goal::Field || local_pairs;
     auto later=[&](auto x,auto y) { return points[x].ip>points[y].ip; };
     auto schedule=[&](unsigned id) {
         work.push_back(id);
@@ -1663,13 +1777,14 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     };
     S entry;
     const auto frame=closing ? Frame::read(image,start,end,jump) : Frame{};
-    if (local_writes && (!closing || !frame.primary_frame || !frame.body || frame.bytes<32)) return {};
+    if ((local_writes || local_pairs) && (!closing || !frame.primary_frame || !frame.body || frame.bytes<32)) return {};
     bool saw_exit=false;
     if (frame.body) entry.restoring=frame.begin==frame.body ? Frame::active : Frame::prologue;
     if constexpr (std::is_same_v<S,ExtendedState>) { entry.sp=0; entry.exposed=false; }
     enqueue(start,entry);
     CallProofs calls;
     calls.pairs=goal==Goal::Field || closing;
+    calls.local=local_pairs;
     calls.trial_pairs=goal==Goal::Field && !targets.empty();
     if (goal==Goal::SpillTrial) calls.trial=static_cast<int>(index);
     // A direct helper can preserve the table register even before the
@@ -1831,7 +1946,11 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                 (cat==ZYDIS_CATEGORY_UNCOND_BR && ins.raw.imm[0].is_relative)) s.selector=0;
         }
         const bool restored=frame.restored(s.restoring) && cat==ZYDIS_CATEGORY_UNCOND_BR;
+        if (local_pairs && cat==ZYDIS_CATEGORY_RET &&
+            (!frame.restored(s.restoring) || ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_width!=64 ||
+             ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible)) return {};
         if (frame.body) s.restoring=frame.advance(s.restoring,ip,ins,ops);
+        if (local_pairs && !s.restoring && cat!=ZYDIS_CATEGORY_RET) return {};
         if (cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET || ins.mnemonic==ZYDIS_MNEMONIC_HLT ||
             undefined_opcode(ins.mnemonic)) continue;
         if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
@@ -2010,6 +2129,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     }
     if (closing) {
         if (local_writes && !saw_exit) return {};
+        if (local_pairs && !calls.local->checked) return {};
         if (partial) { retry=conditional; return {}; }
         for (const auto &[ip,table]:*known) {
             if (!table.possible()) continue;
@@ -2123,13 +2243,20 @@ bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,s
 
 bool switch_call_writes(const Image &image,const std::map<std::uint32_t,SwitchTable> &tables,
                         std::string_view partial,std::uint32_t start,std::uint32_t end) {
+    const bool pairs=partial=="table bounds proven on known paths only";
     if (image.sysv_abi() || image.is_elf() || tables.empty() ||
-        (partial!="unresolved indirect jump" &&
+        (!pairs && partial!="unresolved indirect jump" &&
          partial!="unresolved indirect jump, table bounds proven on known paths only")) return false;
     for (const auto &[ip,table]:tables)
         if (table.prefix || table.roots_only || !table.other_local.empty() ||
             (table.possible() && !table.loop)) return false;
     Query query{Goal::Closure,start,tables.begin()->first,0,0,{}};
+    if (pairs) {
+        LocalSpills spills;
+        query.local_pairs=&spills;
+        bool retry=false;
+        return walk_once<ExtendedState>(image,start,end,&tables,query,retry).has_value();
+    }
     query.local_writes=true;
     return walk(image,start,end,&tables,query).has_value();
 }

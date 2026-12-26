@@ -3982,9 +3982,9 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // CALL. Keep these facts local to the selected row. A recursive
     // edge cannot independently establish its own argument layout.
     const bool recursive=at->second.destination!=nullptr;
-    // A full teardown at every indirect exit separates these
-    // near-call preparations from the unknown destinations. Keep
-    // the partial scope, and never use this to infer a signature.
+    // A full teardown at every indirect exit, or a separate check
+    // of all dispatch spills across helper calls, can establish
+    // local writes without turning a partial graph into a signature.
     if (!recursive && !code.windowed && !code.partial.empty() && !body.call_exits) {
         body.call_exits=restored_caller_writes(image,code) ||
             (!code.overlap && !code.fragment && !code.resume_rva && !code.switch_limited &&

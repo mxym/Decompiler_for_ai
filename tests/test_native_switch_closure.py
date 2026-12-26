@@ -627,6 +627,71 @@ def paired_selectors(exe, root):
         check(repeat=repeat, state="partial")
 
 
+def local_spills(exe, root):
+    path = root / "local-spills.exe"
+
+    def check(helper="89 0a c3", expose="", body="b8 01000000", valid=True,
+              other="89 0a c3", helper_unwind="01 00 00 00"):
+        data = fixture()
+        emit(data, 0, "57 48 83 ec 40 48 8d 3d f4 0f 00 00 "
+             "0f b7 c1 66 89 4c 24 2e 48 89 44 24 20")
+        emit(data, 0x19, expose + " 90" * (7-len(bytes.fromhex(expose))))
+        emit(data, 0x20, "66 83 7c 24 2e 02 77 48 48 8b 44 24 20 48 63 04 87 48 01 f8 ff e0")
+        emit(data, 0x40, "41 b8 04000000 e8 65000000 eb 23")
+        emit(data, 0x50, "e8 6b000000 eb c9")
+        emit(data, 0x60, body + " eb 09")
+        emit(data, 0x70, "48 83 c4 40 5f c3")
+        emit(data, 0xb0, "44 89 c0 c3")
+        emit(data, 0xc0, helper)
+        emit(data, 0xe0, other)
+        struct.pack_into("<iii", data, 0x400, *(x-0x2000 for x in (0x1040, 0x1050, 0x1060)))
+        struct.pack_into("<II", data, 0x98+136, 0x20d0, 36)
+        for n, row in enumerate(((0x1000, 0x1076, 0x2080), (0x10c0, 0x10e0, 0x2088),
+                                 (0x10e0, 0x1100, 0x2090))):
+            struct.pack_into("<III", data, 0x4d0+12*n, *row)
+        data[0x480:0x488] = bytes.fromhex("01 05 02 00 05 72 01 70")
+        info = bytes.fromhex(helper_unwind)
+        data[0x488:0x488+len(info)] = info
+        data[0x490:0x494] = bytes.fromhex("01 00 00 00")
+        path.write_bytes(data)
+        output = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+            input=b"explain call:1046 1\nfunction-asm entry 1\nxref 1040\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        call, listing, refs = map(json.loads, output.splitlines())
+        assert "table bounds proven on known paths only" in listing["scope"], listing
+        assert not refs.get("lines"), refs
+        assert ("[prior r8d=4@+0x1040]" in call["lines"][0]["text"]) == valid, (helper, call)
+
+    check()
+    check("89 44 24 24 c3")
+    # A partial overlap or any alternate path into an overlap is enough.
+    check("89 44 24 25 c3", valid=False)
+    check("85 c0 74 03 89 0a c3 89 44 24 28 c3", valid=False)
+    check("89 44 8c 04 c3", valid=False)
+    check("0f ab 44 24 18 c3", valid=False)
+    check("89 44 24 28 c3", valid=False)
+    check("48 8d 44 24 28 89 08 c3", valid=False)
+    check("48 89 e0 89 48 28 c3", valid=False)
+    check("89 0a c2 0800", valid=False)
+    check("89 0a ff e0", valid=False)
+    check(expose="48 8d 54 24 20", valid=False)
+    check(expose="48 8d 6c 24 20", valid=False)
+    # Tail jumps reuse the same caller area.
+    check(helper="e9 1b000000")
+    check(helper="e9 1b000000", other="89 44 24 28 c3", valid=False)
+    # A direct edge skipping the setter blocks this particular write.
+    check(body="eb e4 90 90 90", valid=False)
+    # SUB RSP,40 moves the header of the protected area by exactly 40.
+    alloc = "01 04 01 00 04 42 00 00"
+    helper = "48 83 ec 28 89 44 24 4c 48 83 c4 28 c3"
+    check(helper, helper_unwind=alloc)
+    check(helper, valid=False)
+    check(helper.replace("4c", "4d"), helper_unwind=alloc, valid=False)
+    nested = "48 83 ec 28 e8 17000000 48 83 c4 28 c3"
+    check(nested, helper_unwind=alloc, other="89 44 24 2c c3")
+    check(nested, helper_unwind=alloc, other="89 44 24 30 c3", valid=False)
+
+
 def guarded_tables(exe, root):
     path = root / "guarded.exe"
 
@@ -898,6 +963,7 @@ def run(exe, root):
     guard_tables(exe, root)
     filtered_index(exe, root)
     paired_selectors(exe, root)
+    local_spills(exe, root)
     guarded_tables(exe, root)
     sibling_tables(exe, root)
     selector_calls(exe, root)
