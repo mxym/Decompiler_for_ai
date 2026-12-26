@@ -127,13 +127,14 @@ struct Rows {
     std::size_t first,size;
 
     const BodyRow &row(unsigned n) const { return body.compact_at(ids.empty() ? first+n : ids[first+n]); }
-    std::optional<BodyRow> branch() const {
-        const auto &test=row(1);
+    std::optional<BodyRow> branch(unsigned distance) const {
+        if (first+distance>=size) return {};
+        const auto &test=row(distance);
         if (!test.conditional()) return {};
         const bool gate=test.region==RegionForm::If || test.region==RegionForm::Taken ||
             (test.region==RegionForm::None && test.op->guard && !test.op->inline_guard);
-        if (gate && !test.has_action() && first+3<size) {
-            const auto &arm=row(2),&end=row(3);
+        if (gate && !test.has_action() && first+distance+2<size) {
+            const auto &arm=row(distance+1),&end=row(distance+2);
             if (arm.indented==test.indented+1 && end.kind==Kind::Text && end.text=="}" &&
                 end.indented==test.indented) {
                 // Leave a single call or assembly action attached to its
@@ -144,7 +145,7 @@ struct Rows {
                     (arm.op && arm.op->ins.meta.category==ZYDIS_CATEGORY_CALL)) return {};
             }
         }
-        return compact_flag_branch(image,code,body,row(0),test);
+        return compact_flag_branch(image,code,body,row(0),test,distance==2 ? &row(1) : nullptr);
     }
     // Never cross a visible label or another entry. The layout may have
     // rotated the loop or grouped rows: also check the physical addresses.
@@ -347,7 +348,7 @@ struct Rows {
 
 void compact_integer_selects(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (image.project || code.fragment || code.overlap || code.windowed || !code.partial.empty() ||
-        !code.operand_names.empty() || !body.inline_assembly) return;
+        !code.operand_names.empty() || (!body.inline_assembly && !body.has_short_assembly)) return;
     auto &ids=body.compact_rows;
     const auto size=ids.empty() ? body.rows.size() : ids.size();
     std::size_t kept=0;
@@ -355,18 +356,20 @@ void compact_integer_selects(const Image &image,const FunctionCode &code,Functio
         const auto id=ids.empty() ? i : ids[i];
         const auto &first=body.compact_at(id);
         if (first.op && (first.kind==Kind::Assembly || first.kind==Kind::ShortAssembly) && i+1<size) {
-            if (auto row=Rows{image,code,body,ids,i,size}.branch()) {
+            const auto m=first.op->ins.mnemonic;
+            const auto distance=m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST ? 2u : 1u;
+            if (auto row=Rows{image,code,body,ids,i,size}.branch(distance)) {
                 if (ids.empty()) {
                     ids.resize(size);
                     std::iota(ids.begin(),ids.end(),std::size_t{});
                 }
                 ids[kept++]=body.rows.size()+body.alternatives.size();
                 body.alternatives.push_back(std::move(*row));
-                ++i;
+                i+=distance;
                 continue;
             }
         }
-        if (first.op && (first.op->ins.mnemonic==ZYDIS_MNEMONIC_CMP || first.op->ins.mnemonic==ZYDIS_MNEMONIC_TEST ||
+        if (body.inline_assembly && first.op && (first.op->ins.mnemonic==ZYDIS_MNEMONIC_CMP || first.op->ins.mnemonic==ZYDIS_MNEMONIC_TEST ||
                          first.op->ins.mnemonic==ZYDIS_MNEMONIC_NEG || first.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV)) {
             if (auto line=Rows{image,code,body,ids,i,size}.simplify()) {
                 if (ids.empty()) {

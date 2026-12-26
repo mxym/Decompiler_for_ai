@@ -2,11 +2,14 @@
 from itertools import product
 import operator
 from pathlib import Path
+import random
 import re
+import struct
 import sys
 import tempfile
 
 from test_native_integer_select import guarded
+from test_native_paths import expected, reconstruct
 from test_native_query import program
 from test_native_state_dispatch import listing, query
 
@@ -113,9 +116,87 @@ def paths(exe, path):
     assert query(exe, path, commands[::-1])[::-1] == [site, body]
 
 
+def iterators(exe, path):
+    samples = []
+    for bits, delta, side, cc in product((32, 64), (1, -1), ("left", "right", "constant"),
+                                         (0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x7c, 0x7d, 0x7e, 0x7f)):
+        prefix = "48" if bits == 64 else ""
+        dst, other = ("rcx", "rdx") if bits == 64 else ("ecx", "edx")
+        compare = {"left": "39 d1", "right": "39 ca", "constant": "83 f9 ff"}[side]
+        lea = "8d 49 " + ("01" if delta == 1 else "ff")
+        code = f"{prefix}{compare} {prefix}{lea} {cc:02x} 02"
+        samples.append((code, bits, dst, other, side, delta, cc))
+    data, entries = program([guarded(item[0]) for item in samples])
+    path.write_bytes(data)
+    replies = query(exe, path, [f"explain rva:{ip:x} 64" for ip in entries])
+    for (code, bits, dst, other, side, delta, cc), reply in zip(samples, replies, strict=True):
+        text = listing(reply)
+        update = dst + ("++" if delta == 1 else "--")
+        mask = (1 << bits)-1
+        left, right = (other, update) if side == "right" else (update, other)
+        if cc not in (0x74, 0x75):
+            cast = ("i" if cc >= 0x7c else "u") + str(bits)
+            left, right = f"{cast}({left})", f"{cast}({right})"
+        if side == "constant":
+            right = "-1" if cc >= 0x7c else hex(mask)
+        relation = {0x72: ">=", 0x73: "<", 0x74: "!=", 0x75: "==", 0x76: ">", 0x77: "<=",
+                    0x7c: ">=", 0x7d: "<", 0x7e: ">", 0x7f: "<="}[cc]
+        assert f"if ({left} {relation} {right}) [rdx]=eax" in text, (code, text)
+        assert text.count(update) == 1, (code, text)
+
+    fixtures = [
+        ("80 39 00 48 8d 49 01 74 02", "if (mem8[rcx++] != 0)"),
+        ("48 85 c9 48 8d 49 ff 7e 02", "if (i64(rcx--) > 0)"),
+        ("48 39 c9 48 8d 49 01 74 02", "rcx=rcx+1"),  # repeated operand
+        ("48 39 09 48 8d 49 01 74 02", "rcx=rcx+1"),  # address alias
+        ("83 f9 07 48 8d 49 01 74 02", "rcx=rcx+1"),  # different widths
+        ("48 83 f9 07 8d 49 01 74 02", "ecx=rcx+1"),
+        ("48 83 f9 09 48 8d 49 01 72 00 0f 92 c0", "rcx=rcx+1"),  # live CF
+        ("85 d2 75 04 48 83 f9 09 48 8d 49 01 72 02", "rcx=rcx+1"),  # bypass CMP
+        ("85 d2 75 08 48 83 f9 09 48 8d 49 01 72 02", "rcx=rcx+1"),  # bypass LEA
+    ]
+    data, entries = program([guarded(code) for code, _ in fixtures])
+    path.write_bytes(data)
+    replies = query(exe, path, [f"explain rva:{ip:x} 64" for ip in entries])
+    for (code, needle), reply in zip(fixtures, replies, strict=True):
+        assert needle in listing(reply), (code, listing(reply))
+
+
+def graph_paths(exe, path):
+    # All blocks except RET write a unique value, compare the old
+    # iterator, then increment it before either successor is selected.
+    # Check both outcomes of every comparison in the recovered graph.
+    cases = []
+    for seed in range(128):
+        rng = random.Random(seed)
+        n = rng.randrange(6, 19)
+        graph = [(bool(rng.getrandbits(1)), rng.choice([j for j in range(n) if j != i]))
+                 for i in range(n-1)]+["ret"]
+        body = bytearray()
+        for i, edge in enumerate(graph):
+            body += b"\xc7\x01" + struct.pack("<I", 101+i)
+            if edge == "ret":
+                body.append(0xc3)
+                continue
+            equal, dest = edge
+            body += b"\x41\x81\xf8" + struct.pack("<I", 301+i)
+            body += bytes.fromhex("45 8d 40 01")
+            body += bytes([15, 132 if equal else 133]) + struct.pack("<i", 23*(dest-i-1))
+        cases.append((graph, body))
+    data, entries = program([body for graph, body in cases])
+    path.write_bytes(data)
+    replies = query(exe, path, [f"explain rva:{ip:x} 4096" for ip in entries])
+    for (graph, _), row in zip(cases, replies, strict=True):
+        text = listing(row)
+        assert text.count("r8d++") == len(graph)-1, text
+        assert reconstruct(text.replace("r8d++", "r8d")) == expected(graph, set()), text
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         exe = Path(sys.argv[1]).resolve()
         path = Path(directory)/"flag-branch.dll"
         steps(exe, path)
         paths(exe, path)
+        iterators(exe, path)
+        graph_paths(exe, path)

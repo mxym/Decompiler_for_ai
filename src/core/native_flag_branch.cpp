@@ -79,6 +79,55 @@ std::string bit_mask(const FunctionOp &op,ZydisMnemonic j,bool inverse) {
     return term+(clear ? " == 0" : " != 0");
 }
 
+// A scheduled LEA can advance the iterator between a comparison and
+// its consumer. Use the old iterator exactly once. A 32-bit iterator
+// write cannot stand in for an update to a 64-bit address or vice versa.
+std::string advancing(const FunctionOp &cmp,const FunctionOp &lea,ZydisMnemonic j,bool inverse) {
+    const auto m=cmp.ins.mnemonic;
+    if ((m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) || cmp.ins.operand_count_visible!=2 ||
+        cmp.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || !comparison_supported(cmp,j) ||
+        lea.ins.mnemonic!=ZYDIS_MNEMONIC_LEA || lea.ins.operand_count_visible!=2 ||
+        lea.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || lea.ins.address_width!=64 || lea.fixed_index)
+        return {};
+    const auto &dst=lea.ops[0],&addr=lea.ops[1];
+    if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size<32 || gpr_number(dst.reg.value)<0 ||
+        addr.type!=ZYDIS_OPERAND_TYPE_MEMORY || addr.mem.index!=ZYDIS_REGISTER_NONE ||
+        (addr.mem.disp.value!=1 && addr.mem.disp.value!=-1)) return {};
+    const auto parent=enclosing64(dst.reg.value);
+    if (parent==ZYDIS_REGISTER_RSP || addr.mem.base!=parent) return {};
+    const auto update=std::string(ZydisRegisterGetString(dst.reg.value))+(addr.mem.disp.value>0 ? "++" : "--");
+    const auto &a=cmp.ops[0],&b=cmp.ops[1];
+    std::optional<std::uint64_t> value;
+    if (b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) value=b.imm.value.u&(~std::uint64_t{}>>(64-a.size));
+    unsigned uses=0;
+    const auto term=[&](const ZydisDecodedOperand &v)->std::string {
+        auto text=scalar_source(cmp,v);
+        if (text.empty()) return {};
+        if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            if (enclosing64(v.reg.value)!=parent) return text;
+            if (v.reg.value!=dst.reg.value) return {};
+            ++uses;
+            return update;
+        }
+        // The pointer walk reads [old] once. Do not shift a load of
+        // a different address past an update of the other operand.
+        if (dst.size!=64 || v.mem.base!=parent || v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.disp.value)
+            return {};
+        ++uses;
+        return "mem"+std::to_string(v.size)+"["+update+"]";
+    };
+    auto left=term(a);
+    const bool self=m==ZYDIS_MNEMONIC_TEST && a.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    b.type==a.type && a.reg.value==b.reg.value;
+    auto right=self ? left : value ? (*value<1000 ? std::to_string(*value) : "0x"+hex_rva(*value)) : term(b);
+    if (uses!=1 || left.empty() || right.empty()) return {};
+    auto condition=comparison_condition(m,j,a.size,std::move(left),std::move(right),value,inverse);
+    if (!condition) return {};
+    const auto pos=condition->find(update);
+    if (pos==std::string::npos || condition->find(update,pos+update.size())!=std::string::npos) return {};
+    return std::move(*condition);
+}
+
 bool ordinary(const FunctionCode &code,const BodyRow &row) {
     if (!row.op || row.saved_input || row.preview_input || row.late_preview || row.projected_calls ||
         row.count!=1 || row.compact_count!=1 || code.transfers.contains(row.rva)) return false;
@@ -89,14 +138,21 @@ bool ordinary(const FunctionCode &code,const BodyRow &row) {
 }
 
 std::optional<BodyRow> compact_flag_branch(const Image &image,const FunctionCode &code,FunctionBody &body,
-                                           const BodyRow &first,const BodyRow &test) {
+                                           const BodyRow &first,const BodyRow &test,const BodyRow *step) {
     if ((first.kind!=Kind::Assembly && first.kind!=Kind::ShortAssembly) ||
         (test.kind!=Kind::Condition && test.kind!=Kind::ShortAssembly) ||
         !ordinary(code,first) || !ordinary(code,test) || test.compact_label || first.compact_exit() ||
         first.region!=RegionForm::None || test.region==RegionForm::While || test.region==RegionForm::WhileTaken ||
         test.region==RegionForm::ElseIf) return {};
     const auto &writer=*first.op,&jump=*test.op;
-    if (first.rva+writer.ins.length!=test.rva || !jump.direct || !jump.destination ||
+    auto pc=first.rva+writer.ins.length;
+    if (step) {
+        if (step->kind!=Kind::Statement || step->rva!=pc || !ordinary(code,*step) || step->compact_exit() ||
+            step->indented!=first.indented || step->region!=RegionForm::None || step->compact_label ||
+            step->op->incoming || step->op->loop_head || step->op->ins.mnemonic!=ZYDIS_MNEMONIC_LEA) return {};
+        pc+=step->op->ins.length;
+    }
+    if (pc!=test.rva || !jump.direct || !jump.destination ||
         jump.incoming || jump.loop_head || jump.live_flags_after || jump.comparisons || jump.compare_back ||
         jump.tests_result || jump.pair!=FunctionOp::Single || jump.exit_import ||
         jump.ins.meta.category!=ZYDIS_CATEGORY_COND_BR) return {};
@@ -108,18 +164,25 @@ std::optional<BodyRow> compact_flag_branch(const Image &image,const FunctionCode
     const bool inverse=(jump.guard && region==RegionForm::None) || region==RegionForm::If ||
                        region==RegionForm::BreakUnless || region==RegionForm::LatchUnless;
     const auto j=jump.ins.mnemonic;
-    auto predicate=counted(writer,j,inverse);
+    auto predicate=step ? advancing(writer,*step->op,j,inverse) : counted(writer,j,inverse);
     // Keep a direct short opcode pair when spelling out its update,
     // signed cast and explicit transfer would cost more than the pair.
-    if (!predicate.empty() && test.short_assembly()) return {};
-    if (predicate.empty()) predicate=bit_mask(writer,j,inverse);
+    if (!step && !predicate.empty() && test.short_assembly()) return {};
+    if (!step && predicate.empty()) predicate=bit_mask(writer,j,inverse);
     if (predicate.empty()) return {};
     // A focused CALL can add inputs or its result receiver later. Keep
     // its original row, even when layout projected it onto a guard.
     if (test.has_action()) {
         const auto &action=body.compact_at(test.inline_action-1);
-        if (action.kind!=Kind::Statement || !ordinary(code,action) || action.compact_exit() || action.compact_label ||
-            action.op->ins.meta.category==ZYDIS_CATEGORY_CALL) return {};
+        // Layout can attach a local exit as an action instead of a
+        // region. Its destination is already fixed by the graph.
+        const bool local=action.kind==Kind::Text && !action.op && !action.projected_calls &&
+            !action.saved_input && !action.preview_input && !action.late_preview &&
+            (action.text=="break" || action.text=="continue" || action.text=="ret" ||
+             action.text.starts_with("goto L"));
+        if (action.compact_exit() || action.compact_label ||
+            (!local && (action.kind!=Kind::Statement || !ordinary(code,action) ||
+                        action.op->ins.meta.category==ZYDIS_CATEGORY_CALL))) return {};
     }
     if (jump.inline_guard) {
         const auto it=code.ops.find(test.rva+jump.ins.length);
