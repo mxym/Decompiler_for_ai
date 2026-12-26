@@ -2772,10 +2772,11 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                         const auto possible=flags==UINT32_MAX ? flags : flag_states(image,ip,flags,out);
                         if (!(possible&flags)) return;
                         if (!(possible&~flags) && table(ip,v)) return;
-                        // A dynamic index may have no finite set of rows.
-                        // Keep the unique full-width load as a local clue
-                        // for a register jump, without inventing an edge.
-                        if (origin && explain && unique && sole && out.complete && !path.spill &&
+                        // A dynamic load is evidence, never an edge. Even
+                        // after a fork it can be the unique source if all
+                        // paths have converged on the final pending state.
+                        if (origin && explain && sole && cursor+1==size && out.complete && !path.spill &&
+                            out.values.empty() && out.imports.empty() && origin->empty() &&
                             !wanted.stack && !original.stack && !original.table && !expression &&
                             m==ZYDIS_MNEMONIC_MOV && gpr(v.mem.base)>=0 && gpr(v.mem.index)>=0 &&
                             win64_register_jump_length(image,site))

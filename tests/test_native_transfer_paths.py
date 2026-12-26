@@ -120,6 +120,9 @@ def run(exe, root):
     for name, code, via in (
         ("scaled", indexed+raw("31 d2 48 89 f1"), "[rcx+rdx*8+0x18] @+0x1000"),
         ("copy", raw("90 49 8b 4c 01 f0 48 89 c8"), "[r9+rax-0x10] @+0x1001"),
+        ("shared", indexed+raw("45 85 c0 74 03 45 89 c8 90"), "[rcx+rdx*8+0x18] @+0x1000"),
+        ("partial-arm", indexed+raw("45 85 c0 74 02 b0 02 90"), False),
+        ("other-arm", indexed+raw("45 85 c0 74 03 48 89 c8 90"), False),
         ("gs", b"\x65"+indexed, False),
         ("addr32", b"\x67"+indexed, False),
         ("partial", indexed+raw("b0 03"), False),
