@@ -5771,9 +5771,20 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     const bool selected=format.require_call && !skip && limit==1 &&
         mode==NativeMode::Explain && !image.project && !format.overview;
     const bool single=selected && format.terse;
+    bool saved_input=false;
+    auto saved=[&] {
+        if (!saved_input) answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
+        saved_input=true;
+    };
     const auto describe=[&](std::string_view text,bool raw) {
-        if (code.object_bases && (!single || text.find("arg")!=text.npos || text.find("entry.")!=text.npos))
-            answer.scope+=image.sysv_abi() ? "; SysV integer inputs" : "; Win64 inputs";
+        // saved_bases covers the whole function. Its object names and
+        // indirect targets are visible as argN or entry.reg. A selected
+        // row still qualifies its own saved copies and frames separately.
+        if ((code.object_bases || code.saved_bases) &&
+            (!single || text.find("arg")!=text.npos || text.find("entry.")!=text.npos)) {
+            if (single && code.saved_bases) saved();
+            if (code.object_bases) answer.scope+=image.sysv_abi() ? "; SysV integer inputs" : "; Win64 inputs";
+        }
         if (body.stack_depth && mode==NativeMode::Explain &&
             (!single || text.find("rsp")!=text.npos || text.find("esp")!=text.npos))
             answer.scope+="; rsp=entry.rsp-"+std::to_string(body.stack_depth);
@@ -5887,12 +5898,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     PageCalls calls;
     BodyRow decorated{};
     const bool brief_calls=mode==NativeMode::Explain && !image.project && code.transfers.empty();
-    bool saved_input=false;
-    auto saved=[&] {
-        if (!saved_input) answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
-        saved_input=true;
-    };
-    if (code.saved_bases) saved();
+    if (!single && code.saved_bases) saved();
     for (auto i = first; i < end; ++i) {
         auto &row = row_at(i);
         if (row.saved_input || (mode==NativeMode::Explain && row.has_action() &&

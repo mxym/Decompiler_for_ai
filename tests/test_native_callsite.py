@@ -374,6 +374,17 @@ def check_entry_copies(exe, root):
     assert evidence["lines"][0]["rva"] == 0x102d and text(evidence).startswith("test eax"), evidence
     assert text(last) == "ret" and "callee-save" not in last["scope"], last
 
+    # A later use of the saved object qualifies the whole function, but
+    # the first call has no entry-based operand. The following call does.
+    bill(saved+" 8b 43 04 03 43 08", src="48 8d 4b 10")
+    early, late = "explain call:rva:1028 1", "explain call:rva:1037 1"
+    whole, first, second, repeat, after = run(exe, path, ["explain 1020", early, late, early, "explain 1020"],
+                                              mode="--session-compact")
+    assert whole == after and first == repeat and "assumes Win64 callee-save" in whole["scope"]
+    assert text(first) == "call +0x1010" and "callee-save" not in first["scope"], first
+    assert "rcx=arg2+16" in text(second) and "assumes Win64 callee-save" in second["scope"], second
+    assert run(exe, path, [early])[0]["scope"] == whole["scope"]
+
     path = root/"forward.so"
     data = elf()
     start = bytes.fromhex("53 48 89 f3 31 f6 89 df")
