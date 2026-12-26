@@ -1775,6 +1775,36 @@ def check_input_call_end(exe, path):
     assert "sub_1010(" not in inspect(clear=False)
 
 
+def check_input_child_stop(exe, path):
+    # Both wrappers adjust the incoming pointer. A second wrapper also
+    # moves an untouched R9 into R8. Closing the child must not hide that
+    # extra setup, even when its summary is warm in either order.
+    def inspect(stop, reverse=False):
+        bodies = [bytes.fromhex("8b01 85c0 7401 c3 " + stop)]
+        for target, start in ((0x1010, "4883c120"), (0x1020, "4d89c8 4883c120")):
+            prefix = bytes.fromhex(start)
+            bodies.append(prefix + direct(0xe9, target + len(prefix), 0x1000))
+        queries = []
+        for entry, target in ((0x1030, 0x1010), (0x1050, 0x1020)):
+            prefix = bytes.fromhex("4883ec28 4889d9")
+            pc = entry + len(prefix)
+            bodies.append(prefix + direct(0xe8, pc, target) + bytes.fromhex("4883c428 c3"))
+            queries.append(f"explain call:rva:{pc:x} 1")
+        data, entries = program(bodies)
+        struct.pack_into("<I", data, 0x98 + 16, entries[3])
+        path.write_bytes(data)
+        if reverse:
+            queries.reverse()
+        first, second, again = run(exe, path, queries + queries[:1], mode="--session-compact")
+        assert text(first) == text(again)
+        return (text(second), text(first)) if reverse else (text(first), text(second))
+
+    for reverse in (False, True):
+        simple, moved = inspect("b905000000 cd29", reverse)
+        assert "sub_1010(rbx)" in simple and "sub_1020(" not in moved, (simple, moved)
+    assert "sub_1010(" not in inspect("b905000000 cc")[0]
+
+
 def check_repeated_stack_setup(exe, path):
     # The ordinary and deduplicated walks see the same slots. The
     # ordinary walk spends its helper allowance before the last call
@@ -5738,6 +5768,7 @@ if __name__ == "__main__":
         check_input_terminal(exe, root / "input-terminal.dll")
         check_register_forwarding(exe, root / "register-forwarding.dll")
         check_input_call_end(exe, root / "input-call-end.dll")
+        check_input_child_stop(exe, root / "input-child-stop.dll")
         check_biased_frame(exe, root / "biased-frame.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_late_helpers(exe, root / "late-helpers.dll")

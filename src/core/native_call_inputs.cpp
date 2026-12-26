@@ -722,6 +722,9 @@ struct InputProbe {
     // The import still has an int second argument. A locally defined
     // low byte supplies the entire value used by the byte operation.
     bool byte_character=false;
+    // A helper returned on one arm and stopped at a Win64 interrupt on
+    // another. Keep this retry hint even when reusing its open summary.
+    bool deferred_stop=false;
     // A local overwrite rules out this input register. Unlike a closed
     // summary it says nothing about later aliases of incoming pointers.
     unsigned overwritten=0;
@@ -796,6 +799,7 @@ struct Budget {
     // open results only on a retry of a still unresolved root.
     bool coalesce=false,repeated=false;
     bool constant_test=false,use_constants=false;
+    bool check_child_stop=false;
     U32 stack_tail=0;
     unsigned probes=0;
     std::array<std::uint64_t,target_limit> unresolved{};
@@ -1205,6 +1209,7 @@ struct Probe {
     bool uncertain_flow=false;
     bool rejected_flow=false;
     bool exit_seen=false;
+    bool deferred_stop=false;
     bool normal_exit=false;
     bool self_call=false,independent_return=false;
     bool direct_tail=false;
@@ -3187,6 +3192,7 @@ struct Probe {
                 }
             }
         }
+        if (!depth) deferred_stop|=child.deferred_stop;
         bool passes_frame=false,passes_home=false;
         if (!unix_abi) {
             for (auto reg:slots) {
@@ -3755,12 +3761,16 @@ struct Probe {
                 zeros={};
                 continue;
             }
-            if (category==ZYDIS_CATEGORY_INTERRUPT && !depth && !unix_abi && !layout && !extended &&
+            if (category==ZYDIS_CATEGORY_INTERRUPT && depth<=1 && !unix_abi && !layout && !extended &&
                 !leaf_only && !shared_lifetime && windows_fastfail(ins,image.pe.subsystem)) {
+                if (depth && !budget.check_child_stop) {
+                    deferred_stop=true;
+                    return false;
+                }
                 // The Windows termination code comes from ECX. A stop
                 // on this arm does not imply a return on any other arm.
                 if (!read(s,ZYDIS_REGISTER_ECX,32)) return false;
-                exit_seen=true;
+                if (!depth) exit_seen=true;
                 return true;
             }
             if (category==ZYDIS_CATEGORY_INTERRUPT || category==ZYDIS_CATEGORY_SYSCALL ||
@@ -4157,7 +4167,7 @@ struct Probe {
                 !high_reads && inputs.count && !inputs.bounded_body;
             return InputProbe{inputs,stored_inputs,returned_inputs,CallEnd::Returns,
                 frame_only && !incomplete && exit_seen,complete ? possible_returns : ~0u,separate,kept,unused,returning,
-                stack_bytes,false,overwritten,
+                stack_bytes,false,false,overwritten,
                 returning && !incomplete && !layout && stack_bytes && !stack_overwrite &&
                     !unverified_tail && !stack_argument_address && !shared_lifetime &&
                     !inputs.encoded && !inputs.bounded_body && !inputs.required && !inputs.unresolved,vectors};
@@ -4632,6 +4642,9 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     Probe probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
                 inferred_leaf,shared,possible_handler);
     auto result=probe.run();
+    result.deferred_stop=probe.deferred_stop && !probe.input_conflict && !probe.inconsistent_decode &&
+        !probe.displaced && !probe.return_storage && !probe.indirect_return_storage && !probe.unknown_jump &&
+        (!depth || probe.normal_exit);
     if (!depth && !image.sysv_abi() && !layout && !shared && raw->primary.empty() && piece && !possible_handler &&
         !result.inputs.count && !result.inputs.trial && !probe.input_conflict && !probe.inconsistent_decode &&
         !probe.normal_exit && !probe.exhausted && !budget.cycles && n==extent && n<=256 &&
@@ -5103,15 +5116,23 @@ CallInputs call_inputs(const Image &image,U32 target) {
     auto result=initial.inputs;
     // Never change an already supported layout to make room for another
     // path. Require the retry to keep every observed slot and width.
-    if (budget.repeated && !budget.cycles && !image.sysv_abi() && !result.resolved && !result.caller_trial &&
+    const bool child_stop=initial.deferred_stop && !budget.repeated && !initial.stack_bytes && !result.trial &&
+        std::all_of(result.bits.begin(),result.bits.begin()+result.count,[](auto width){return width!=0;});
+    if ((budget.repeated || child_stop) && !budget.cycles && !image.sysv_abi() &&
+        !result.resolved && !result.caller_trial &&
         !result.encoded && !result.required && result.count && !result.vectors &&
         !(initial.stored&initial.returned&~initial.separate)) {
-        Budget retry{budget.nested};
-        retry.coalesce=true;
+        // A helper may close only when its terminating arm consumes
+        // ECX. Keep this alternate walk out of the shared nested cache.
+        Budget retry{child_stop ? nullptr : budget.nested};
+        retry.coalesce=budget.repeated;
+        retry.check_child_stop=child_stop;
         const auto candidate=inspect(image,target,retry,0);
         const auto &more=candidate.inputs;
         bool fits=!retry.cycles && (more.resolved || more.caller_trial) && !more.bounded_body &&
             !more.encoded && !more.required && !more.vectors && more.count>=result.count &&
+            (!child_stop || (more.resolved && more.count==result.count && !more.unresolved &&
+                            !more.stack[0] && !more.trial)) &&
             !(initial.stack_bytes&~candidate.stack_bytes);
         for (unsigned i=0;i<result.count;++i)
             if (result.bits[i] && more.bits[i]!=result.bits[i]) fits=false;
