@@ -1665,6 +1665,34 @@ def check_stack_cmov(exe, path):
     assert not forwarded(source="48894c2428")
 
 
+def check_local_index(exe, path):
+    # Three local qwords fit at the end of this frame.
+    # Check the maximum scaled offset plus the whole access width.
+    load = "f30f7e44c420 660f7ec0"
+    masked = "83e201 89d0"
+    shift = "89d0 c1e81f"
+
+    def inspect(index, op=load, spill=""):
+        body = bytes.fromhex("4883ec38 4831c0 4889442420 4889442428 4889442430 " + spill +
+                             f" {index} {op} 0301 4401c0 4401c8 03442460 4883c438 c3")
+        entry = 0x1000 + (len(body) + 15) // 16 * 16
+        setup = "c7442420 07000000 4889d9 ba04000000 41b803000000 41b902000000"
+        row = pe_call(exe, path, [body], setup, slots=(0x1000, entry), frame=0x38)
+        return "sub_1000(" in row
+
+    # Immediate shifts mask their count according to the operand
+    # width. A masked zero count supplies no new bound.
+    for index in (masked, shift, "89d0 c1e83f", "89d0 48c1e81f", masked + " c1e001"):
+        assert inspect(index), index
+    for op in ("ff44c420", "8344c42001", "660fefc0 f20f5844c420 660f7ec0"):
+        assert inspect(masked, op), op
+    for index in ("89d0 c1e81e", "89d0 c1e820", "89d0 48c1e840", "89d0 d3e8"):
+        assert not inspect(index), index
+    assert not inspect(shift, "ff44c430")
+    assert not inspect(shift, load.replace("c420", "c42c"))
+    assert not inspect(shift, spill="48894c2428")
+
+
 def check_repeated_stack_setup(exe, path):
     # The ordinary and deduplicated walks see the same slots. The
     # ordinary walk spends its helper allowance before the last call
@@ -5624,6 +5652,7 @@ if __name__ == "__main__":
         check_scalar_homes(exe, root / "scalar-homes.dll")
         check_mixed_replay(exe, root / "mixed-replay.dll")
         check_stack_cmov(exe, root / "stack-cmov.dll")
+        check_local_index(exe, root / "local-index.dll")
         check_biased_frame(exe, root / "biased-frame.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_late_helpers(exe, root / "late-helpers.dll")

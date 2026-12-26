@@ -2277,6 +2277,15 @@ struct Probe {
             switch (ins.mnemonic) {
             case ZYDIS_MNEMONIC_MOV: return operand(ops[1]);
             case ZYDIS_MNEMONIC_MOVZX: return operand(ops[1])|~fixed_width::low(ops[1].size);
+            case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: {
+                const auto width=ops[0].size;
+                if ((width!=32 && width!=64) || ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return 0;
+                const auto shift=unsigned(ops[1].imm.value.u)&(width-1u);
+                if (!shift) return 0;
+                return ins.mnemonic==ZYDIS_MNEMONIC_SHL ?
+                    (operand(ops[0])<<shift)|fixed_width::low(shift) :
+                    (operand(ops[0])>>shift)|~fixed_width::low(width-shift);
+            }
             case ZYDIS_MNEMONIC_AND: return operand(ops[0])|operand(ops[1]);
             case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: return operand(ops[0])&operand(ops[1]);
             default: return 0;
@@ -2717,7 +2726,6 @@ struct Probe {
                       (scalar_stack() && !indexed && i==1 && ins.meta.category==ZYDIS_CATEGORY_CMOV)))) &&
                     (ops[1-i].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ||
                      (ops[1-i].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(ops[1-i].reg.value)>=0));
-                const auto index=indexed && scalar ? gpr_number(op.mem.index) : -1;
                 // A nested helper has a distinct outgoing frame and
                 // no caller-side validation for a wider scalar trial.
                 const bool plain_slot=!unix_abi && !depth && !indexed && frame_base && width==64 &&
@@ -2733,7 +2741,7 @@ struct Probe {
                 if (plain_slot && i<2 && op.size>=128 && op.size<=512 && !(op.size%64) &&
                     ins.operand_count_visible==2 && ops[1-i].size==op.size && xmm_full_copy(ins) &&
                     (i ? xmm_load_copy(ins,ops) : xmm_store_copy(ins,ops))) block=ops[1-i].reg.value;
-                const bool scalar_stack_read=!unix_abi && !depth && !layout && !indexed &&
+                const bool scalar_stack_read=!unix_abi && !depth && !layout &&
                     frame_base && width==64 && (op.size==32 || op.size==64) &&
                     op.actions==ZYDIS_OPERAND_ACTION_READ && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX &&
                     i && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -2748,7 +2756,7 @@ struct Probe {
                     (op.size==32 || op.size==64) && op.actions==ZYDIS_OPERAND_ACTION_WRITE &&
                     (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD ||
                      m==ZYDIS_MNEMONIC_VMOVSS || m==ZYDIS_MNEMONIC_VMOVSD) && xmm_store_copy(ins,ops);
-                const bool update=!i && !indexed && scalar_stack() &&
+                const bool update=!i && scalar_stack() &&
                     op.actions==(ZYDIS_OPERAND_ACTION_READ|ZYDIS_OPERAND_ACTION_WRITE) &&
                     (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND ||
                      m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_INC ||
@@ -2758,8 +2766,18 @@ struct Probe {
                     const auto id=xmm_id(ops[1].reg.value);
                     if (id>=0 && id<16) scalar_source=s.xmm_origins[id]|(s.vector&vector_parts(ins,ops,1,false));
                 }
+                // A variable index can reach local storage only when
+                // the entire interval is below the entry stack pointer.
+                // It never contributes an outgoing or incoming slot.
+                const bool indexed_local=indexed && !layout && !extended && !depth && !unix_abi &&
+                    frame_base && width==64 && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX &&
+                    !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) &&
+                    (update || scalar_stack_read || (i==1 && op.actions==ZYDIS_OPERAND_ACTION_READ &&
+                     op.size<=64 && xmm_load_copy(ins,ops)));
+                const auto index=indexed && (scalar || indexed_local) ? gpr_number(op.mem.index) : -1;
                 if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
-                            (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,scalar || scalar_stack_read || fixed_read || lane,
+                            (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,
+                            scalar || scalar_stack_read || fixed_read || lane || indexed_local,
                             index<0 ? UINT64_MAX : ~zeros.registers[index],update || scalar_store,
                             m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST,block,scalar_source)) return false;
             } else if (!clear && !borrow && !mask_constant && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
