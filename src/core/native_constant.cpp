@@ -371,7 +371,9 @@ struct StackSetup {
     }
 
     void finish(CallWrites &writes) const {
-        const auto slots=writes.stack[0] ? initialized : initialized&~narrow;
+        // A byte or word in the first slot needs its own callee read.
+        // It cannot anchor a larger group of possible local stores.
+        const auto slots=(narrow&1u) ? 1u : (writes.stack[0] ? initialized : initialized&~narrow);
         for (unsigned i=std::countr_one(slots&permitted);i<writes.stack.size();++i) writes.stack[i]=0;
     }
 };
@@ -523,9 +525,7 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
             }
             if (start==at && &v==operands.data() && ins.operand_count_visible==2 &&
                 v.actions==ZYDIS_OPERAND_ACTION_WRITE) {
-                // Only a full first slot can anchor the group. Retain
-                // the actual byte or word width for subsequent stores.
-                if (i && (v.size==8 || v.size==16)) {
+                if (v.size==8 || v.size==16) {
                     setup.narrow|=1u<<i;
                     setup.initialized|=1u<<i;
                     writes.stack[i]=pc;

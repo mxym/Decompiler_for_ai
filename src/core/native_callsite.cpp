@@ -4584,15 +4584,13 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         const auto bits=v[0].size;
         const auto value=v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?
             std::optional{PreparedArguments::number(v[1].imm.value.u,bits).value} : stored_register(image,code,store,writes.verified_local);
-        std::string source;
-        if (value) source=call_number(*value);
-        else {
+        if (!value || (!i && bits<32)) {
             if (listing || landing) continue;
             if (!stack_reads) stack_reads=read_stack_prefix(image,*at->second.direct);
             if (!(*stack_reads)[i] || (*stack_reads)[i]>bits) continue;
-            source=stack_store_source(store->second);
-            if (source.empty()) continue;
         }
+        auto source=value ? call_number(*value) : stack_store_source(store->second);
+        if (source.empty()) continue;
         if (saved_stores&(1u<<i)) focus.saved=true;
         add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",std::move(source));
     }

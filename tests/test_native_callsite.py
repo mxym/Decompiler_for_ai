@@ -2730,6 +2730,23 @@ def check_submitted_inputs(exe, root):
                   "4889742420 488d442420", "85ff 7405 4889742420", "4889742420 ffd3"):
         assert "[prior mem" not in select(write+" 8b09", "488b442428 ffd2 c3")[0], write
 
+    # A byte or word can be the first outgoing argument on the stack.
+    # Require the matching read even for an immediate. The later local
+    # does not become an argument just because it adjoins the byte.
+    byte = "0fb6442428 ffd2 c3"
+    word = "0fb7442428 ffd2 c3"
+    for write, load, result in (("c6442420 ff c7442428 01000000", byte, "8[rsp+32]=255"),
+                                ("88442420 31c0", byte, "8[rsp+32]=al"),
+                                ("664489442420", word, "16[rsp+32]=r8w")):
+        row, _ = select(write+" 8b09", load)
+        assert row.endswith("[prior mem"+result+"@+0x1014]"), row
+    for load in (read, word, "c6442428 00 "+byte, "ffd2 0fb6442428 c3"):
+        row, _ = select("c6442420 07 8b09", load)
+        assert "[prior mem" not in row, row
+    for head in ("4889742420", "8b442420", "488d442420"):
+        row, _ = select(head+" c6442420 07 8b09", byte)
+        assert "[prior mem" not in row, row
+
     # A closed layout can name an earlier register even after its
     # reuse. Different values *before* one store do not erase that
     # source, but two possible stores cannot share an address.
