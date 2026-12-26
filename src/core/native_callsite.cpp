@@ -4437,6 +4437,39 @@ static std::string stored_memory_source(const Image &image,const FunctionCode &c
     return {};
 }
 
+// The temporary may already have been reused when the call is reached.
+// Follow the entry fallthrough only as far as the store, rejecting all
+// joins. A forward branch can skip the store but cannot feed it here.
+static std::string stored_entry_source(const Image &image,const FunctionCode &code,
+                                       decltype(FunctionCode::ops)::const_iterator store,Reg reg) {
+    const auto entry=code.ops.begin()->first;
+    if (store->first-entry>192 || !code.bound || code.windowed || code.overlap || code.apx ||
+        code.fragment || code.resume_rva || code.inferred || !code.partial.empty() || !code.jumps.empty() ||
+        code.separate_cleanup || image.sysv_abi() || fixed_width::byte_shift(reg)) return {};
+    const auto range=image.function_range(entry);
+    if (!range || range->first!=entry || range->second!=*code.bound ||
+        image.go_code(entry) || image.vectorcall_entry(entry)) return {};
+    Copies state;
+    for (unsigned i=0;i<std::size(win);++i) state.regs[win[i]-ZYDIS_REGISTER_RAX]=i+1;
+    unsigned left=24;
+    auto next=entry;
+    for (auto it=code.ops.begin();;++it) {
+        const auto &[ip,op]=*it;
+        if (ip!=next || op.incoming || op.remote_label || op.non_branch_entry || op.names) return {};
+        if (it==store) break;
+        const bool skips=op.ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
+            op.ins.mnemonic!=ZYDIS_MNEMONIC_XBEGIN && op.direct && *op.direct>store->first;
+        if (!left-- || (!skips && fixed_width::literal_barrier(op.ins,image.pe.subsystem))) return {};
+        state.step(image,ip,op);
+        next=ip+op.ins.length;
+    }
+    const auto copy=state.regs[gpr_number(reg)];
+    const auto slot=copy&Copies::slot;
+    const auto bits=store->second.ops[1].size;
+    if (!slot || (bits>32 && (copy&Copies::narrow))) return {};
+    return std::string("entry.")+ZydisRegisterGetString(physical_register(win[slot-1],bits));
+}
+
 // Name the source at the store, even if the caller subsequently reuses
 // it. A vector copy describes low bits without implying a float type.
 static std::string stack_store_source(const Image &image,const FunctionCode &code,
@@ -4448,6 +4481,7 @@ static std::string stack_store_source(const Image &image,const FunctionCode &cod
     const auto reg=v[1].reg.value;
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && gpr_number(reg)>=0 && v[0].size==v[1].size) {
         if (auto source=stored_memory_source(image,code,store,reg);!source.empty()) return source;
+        if (auto source=stored_entry_source(image,code,store,reg);!source.empty()) return source;
         return ZydisRegisterGetString(reg);
     }
     if (xmm_store_copy(op.ins,v) && (v[0].size==32 || v[0].size==64))

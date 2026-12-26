@@ -2746,7 +2746,7 @@ def check_submitted_inputs(exe, root):
     word = "0fb7442428 ffd2 c3"
     for write, load, result in (("c6442420 ff c7442428 01000000", byte, "8[rsp+32]=255"),
                                 ("88442420 31c0", byte, "8[rsp+32]=al"),
-                                ("664489442420", word, "16[rsp+32]=r8w")):
+                                ("664489442420", word, "16[rsp+32]=entry.r8w")):
         row, _ = select(write+" 8b09", load)
         assert row.endswith("[prior mem"+result+"@+0x1014]"), row
     for load in (read, word, "c6442428 00 "+byte, "ffd2 0fb6442428 c3"):
@@ -2802,6 +2802,17 @@ def check_submitted_inputs(exe, root):
                  "488d05 55555555", "488b05 e5ffffff", "8d05 e6ffffff"):
         row, _ = select(code+save, read)
         assert "mem64[rsp+32]=rax@+" in row, row
+
+    # Look at the entry copy before the store even if it is lost by
+    # the time the call executes. A jump can skip the whole call.
+    for setup, expected in (("48894c2420 31c9", "64[rsp+32]=entry.rcx@+0x1014"),
+                            ("89d0 89442420 31c0", "32[rsp+32]=entry.edx@+0x1016"),
+                            ("4889c8 85ff 740e 4889442420 31c0", "64[rsp+32]=entry.rcx@+0x101b")):
+        row, body = select(setup+" 8b09", read)
+        assert row.endswith("[prior mem"+expected+"]") and expected not in body, (row, body)
+    for setup in ("89d0", "4889d0 48f7e1", "4889c8 b403", "4889c8 ffd3", "4889c8 85ff 7402 89d0",
+                  "4889c8"+" 90"*23):
+        assert "mem64[rsp+32]=rax@+" in select(setup+save, read)[0], setup
 
     # A closed layout can name an earlier register even after its
     # reuse. Different values *before* one store do not erase that
