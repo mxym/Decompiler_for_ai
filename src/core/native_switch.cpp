@@ -49,6 +49,8 @@ bool scheduled_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperan
         return reg(ops[0]);
     case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_INC:
         return reg(ops[0],64);
+    case ZYDIS_MNEMONIC_XOR:
+        return reg(ops[0]) && reg(ops[1]) && ops[0].size>=32 && ops[0].reg.value!=ops[1].reg.value;
     case ZYDIS_MNEMONIC_CWD: case ZYDIS_MNEMONIC_CDQ: case ZYDIS_MNEMONIC_CQO:
         return reg(ops[0]) && parent(ops[0].reg.value)==ZYDIS_REGISTER_RDX;
     case ZYDIS_MNEMONIC_SAR: case ZYDIS_MNEMONIC_SHL:

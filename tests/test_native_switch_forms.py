@@ -546,6 +546,15 @@ def run(exe, root):
     for combine in ("31 d2 4c 01 c0 ff e0", "4c 01 c0 48 31 c9 ff e0",
                     "4c 01 c0 48 89 c2 31 c0 ff e2", "49 01 c0 31 c0 41 ff e0"):
         check(*relative(combine=combine), cases=targets[:2])
+    # An independent two-register XOR can straddle the final ADD.
+    # Its actual destination still invalidates any value needed later.
+    for combine in ("31 f2 4c 01 c0 ff e0", "4c 01 c0 48 31 f2 ff e0"):
+        view = check(*relative(combine=combine), cases=targets[:2])
+        assert "^=" in view or "xor " in view, view
+    check(*relative(before="31 f2"), valid=False)
+    check(*relative(after="89 c9 31 f1"), valid=False)
+    for combine in ("41 31 d0 4c 01 c0 ff e0", "31 f0 4c 01 c0 ff e0", "4c 01 c0 31 f0 ff e0"):
+        check(*relative(combine=combine), valid=False)
     for spill in ("0f 11 44 24 08", "0f 29 45 e0", "f3 0f 7f 44 24 10", "66 0f 7f 45 e0"):
         check(*relative(combine=spill+" 4c 01 c0 ff e0"), cases=targets[:2])
     check(*spilled(after="0f 11 44 24 08 " + restore), valid=False)
