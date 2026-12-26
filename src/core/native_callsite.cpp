@@ -4765,7 +4765,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         if (recursive || landing || listing) return {};
         return local_register_writes(image,code,at,row_start);
     }
-    unsigned wanted=15,wide=0,observed=0,lanes=0,doubles=0;
+    unsigned wanted=15,wide=0,observed=0,lanes=0,doubles=0,copies=0;
     const FunctionCode::KnownCall *stack_scalars=nullptr;
     bool stack=true;
     if (const auto found=code.known_calls.find(call);found!=code.known_calls.end()) {
@@ -4784,6 +4784,8 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         // its prior setter on the focused row unless the expression
         // already supplies the scalar value.
         if (!site.incomplete && !recursive && !listing && !landing) {
+            if (code.partial.empty() && !code.apx && !code.overlap && !code.resume_rva)
+                copies=site.inputs&~(site.vectors|(site.literals ? site.literals->mask : 0u))&15u;
             using Call=FunctionCode::KnownCall;
             if (site.prepared_values && site.stack_floating)
                 for (unsigned i=0;i<site.stack.size() && site.stack[i];++i)
@@ -4800,8 +4802,9 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
             }
         }
     }
-    if (!wide && !wanted && !observed && !stack && !lanes && !stack_scalars) return {};
+    if (!wide && !wanted && !observed && !stack && !lanes && !stack_scalars && !copies) return {};
     CallWrites writes;
+    writes.requested_copies=copies;
     // Cleanup calls have their own incoming state. Check only physical
     // GPR writes since the last possible entry, with no inherited frame.
     writes.landing=landing;
@@ -4839,6 +4842,13 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // A verified input can use its address in the call itself. A spare
     // register is only an observed prior write, never a new argument.
     focus.site=call;
+    for (auto mask=writes.copied;mask;mask&=mask-1) {
+        const auto i=std::countr_zero(mask);
+        if (writes.assigned[i]>=row_start) continue;
+        const auto &v=code.ops.find(writes.assigned[i])->second.ops[1];
+        focus.copied|=1u<<i;
+        focus.sources[i]=v.reg.value;
+    }
     for (unsigned i=0;i<writes.frame.size();++i) {
         if (!writes.frame[i]) continue;
         if (!(wide&(1u<<i)) && writes.assigned[i]<row_start) continue;
@@ -5640,6 +5650,17 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                     joined+=ZydisRegisterGetString(physical_register(slots(image)[n-1],bits));
                     continue;
                 }
+            }
+            if (selected && (focus->copied&(1u<<i)) && !(sequenced&(1u<<i)) &&
+                !site.incomplete && literal.empty()) {
+                const auto source=focus->sources[i];
+                const auto root=full(source);
+                if (bits==64 && root!=source) {
+                    joined+="u32(";
+                    joined+=ZydisRegisterGetString(source);
+                    joined+=")";
+                } else joined+=ZydisRegisterGetString(physical_register(root,bits));
+                continue;
             }
             joined+=reg;
             if (!literal.empty()) joined+="="+literal;

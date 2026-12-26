@@ -348,6 +348,9 @@ struct CallWrites {
     // which need not be the LEA if the address travelled through MOVs.
     std::array<std::uint32_t,4> frame{},assigned{};
     unsigned addresses=0;
+    // For a selected call, remember full register copies whose source
+    // is still unchanged. Never forward one through a partial clobber.
+    unsigned requested_copies=0,copied=0;
     // The caller checked the non-returning or padded exit. A
     // straight-line search still stops at every additional entry.
     bool verified_local=false;

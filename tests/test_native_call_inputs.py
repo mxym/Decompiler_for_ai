@@ -3272,10 +3272,40 @@ def check_call_group_history(exe, path):
         a, body, b = run(exe, path, [ask, "explain entry 1024", ask], mode="--session-compact")
         assert text(a) == text(b)
         if live:
-            assert text(a) == "sub_1000(rcx)" and "rcx=r12\nebp=eax\nsub_1000(rcx)" in text(body)
+            assert text(a) == "sub_1000(r12)" and "rcx=r12\nebp=eax\nsub_1000(rcx)" in text(body)
         else:
             assert text(a) == "sub_1000(r12)" and text(body).count("sub_1000(r12)") == 129
         assert text(body).count("ebp=eax") == 129
+
+
+def check_selected_copies(exe, path):
+    # The full function needs the RCX assignment after the call. The
+    # selected row can still answer a question about its actual value.
+    target = bytes.fromhex("4885c9 7404 8b4158 c3 31c0 c3")
+    for setup, middle, want in (
+            ("4c89e1", "4489442430", "r12"),
+            ("4489e1", "", "u32(r12d)"),
+            ("4c89e1", "488901", "r12"),
+            ("4c89e1", "41b401", "rcx"),       # R12B
+            ("4c89e1", "4589ec", "rcx"),       # R12D
+            ("4c89e1", "4d0f45e7", "rcx"),     # CMOV
+            ("4c89e1", "b102", "rcx"),         # CL
+            ("4c89e1", "4885c0 7402", "rcx"),  # alternate predecessor
+            ("4889c1", "b407", "rcx"),         # AH
+            ("4889c1", "f7e3", "rcx"),         # implicit EAX
+            ("4889d1", "99", "entry.rdx"),     # preserved entry, clobbered RDX
+            ("4889e1", "", "rcx")):
+        caller = bytearray.fromhex("4883ec28 " + setup + " " + middle + " 89c5")
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("0301 4883c428 c3")
+        data, starts = program([target, caller])
+        assert starts == [0x1000, 0x1010]
+        struct.pack_into("<I", data, 0x98 + 16, 0x1010)
+        path.write_bytes(data)
+        one = f"explain call:rva:{pc:x} 1"
+        a, b, c = run(exe, path, [one, "explain entry 32", one], mode="--session-compact")
+        assert text(a) == text(c) == f"sub_1000({want})", (setup, middle, a, c)
+        assert "sub_1000(rcx)" in text(b) and "eax+=[rcx]" in text(b), b
 
 
 def check_cross_calls(exe, path):
@@ -4072,7 +4102,8 @@ def check_helper_return_width(exe, path):
     guarded = bytes.fromhex("85c9 7401 c3") + direct(0xe9, 0x1005, 0x1010)
     integer = "sub_1020(rbx,edx=4,3,2,mem32[rsp+32]=7)"
     assert integer in view(guarded)
-    assert "sub_1020(rcx,4,3,xmm3.f32,mem32[rsp+32]=7)" in view(guarded, mixed=True)
+    # MOV RCX,RBX survives across the XMM load. Preserve both origins.
+    assert "sub_1020(rbx,4,3,xmm3.f32,mem32[rsp+32]=7) [prior xmm3.lo32=[rdi]@" in view(guarded, mixed=True)
     assert integer in view(bytes.fromhex("85c9 7401 90 c3"))
     for kwargs in (dict(status="488b01 85d2 0f94c0"), dict(other="4889c8"), dict(after="488b01"),
                    dict(handler=True), dict(terminal="4889c8 c3"), dict(terminal="ff e2"),
@@ -5083,15 +5114,15 @@ def check_stack_scalar_types(exe, path):
         return text(one)
 
     for width in (32, 64):
-        assert carried(width) == f"sub_1000(rcx,4,3,2,entry.xmm2.f{width})"
-        assert carried(width, incoming=True) == f"sub_1000(rcx,4,3,2,entry.slot5.f{width})"
-        assert carried(width, 1.25, repeat=True) == f"sub_1000(rcx,4,3,2,f{width}(1.25),f{width}(1.25))"
+        assert carried(width) == f"sub_1000(rbx,4,3,2,entry.xmm2.f{width})"
+        assert carried(width, incoming=True) == f"sub_1000(rbx,4,3,2,entry.slot5.f{width})"
+        assert carried(width, 1.25, repeat=True) == f"sub_1000(rbx,4,3,2,f{width}(1.25),f{width}(1.25))"
         for number in (1.25, -0.0):
-            assert carried(width, number) == f"sub_1000(rcx,4,3,2,f{width}({number}))"
+            assert carried(width, number) == f"sub_1000(rbx,4,3,2,f{width}({number}))"
         for opts in (dict(helper="0f57f6 c3"), dict(numeric=False), dict(writable=True), dict(reloc=True)):
-            assert carried(width, 1.25, **opts) == f"sub_1000(rcx,4,3,2,xmm6.f{width})"
+            assert carried(width, 1.25, **opts) == f"sub_1000(rbx,4,3,2,xmm6.f{width})"
         assert carried(width, 1.25, after="0f57f6") == (
-            f"sub_1000(rcx,4,3,2,mem{width}[rsp+32]=xmm6.lo{width}@+0x1055)")
+            f"sub_1000(rbx,4,3,2,mem{width}[rsp+32]=xmm6.lo{width}@+0x1055)")
 
     # The load reaches a numeric use in the queued arm, or across a
     # join. A clobber on one incoming edge removes the common origin.
@@ -7080,6 +7111,7 @@ if __name__ == "__main__":
         check_mixed_call_budget(exe, root / "mixed-budget.dll")
         check_repeated_call_window(exe, root / "repeated.dll")
         check_call_group_history(exe, root / "group-history.dll")
+        check_selected_copies(exe, root / "selected-copies.dll")
         check_cross_calls(exe, root / "cross-calls.dll")
         check_peer_save(exe, root / "peer-save.dll")
         check_window_literals(exe, root / "window-literals.dll")

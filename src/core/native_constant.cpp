@@ -419,7 +419,7 @@ void exclude_live_slots(StackSetup &setup,const FunctionCode &code,Iter call,uns
 // Collect them in the existing bounded walk over the local setup.
 struct FrameSources {
     std::array<Reg,4> source{};
-    unsigned pending=0;
+    unsigned pending=0,changed=0;
 
     void step(CallWrites &out,const FunctionOp &op,std::uint32_t pc,std::span<const ZydisDecodedOperand> operands) {
         const auto &ins=op.ins;
@@ -433,15 +433,29 @@ struct FrameSources {
                 pending=0;
                 return;
             }
+            changed|=1u<<id;
             for (unsigned active=pending;active;active&=active-1) {
                 const unsigned i=std::countr_zero(active);
                 if (id!=gpr_number(source[i])) continue;
                 pending&=~(1u<<i);
-                if (op.names || &v!=operands.data() || ins.operand_count_visible!=2 || v.size!=64 ||
+                if (op.names || &v!=operands.data() || ins.operand_count_visible!=2 ||
                     v.actions!=ZYDIS_OPERAND_ACTION_WRITE || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
                     (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) continue;
-                if (!out.assigned[i]) out.assigned[i]=pc;
                 const auto &src=op.ops[1];
+                // Only the final setter can be quoted as a direct copy.
+                // Frame recovery can keep walking through older MOVs.
+                if ((out.requested_copies&(1u<<i)) && !out.assigned[i] &&
+                    ins.mnemonic==ZYDIS_MNEMONIC_MOV && (v.size==32 || v.size==64) &&
+                    src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.size==v.size &&
+                    src.actions==ZYDIS_OPERAND_ACTION_READ) {
+                    const auto from=gpr_number(src.reg.value);
+                    if (from>=0 && from!=4 && !(changed&(1u<<from))) {
+                        out.copied|=1u<<i;
+                        out.assigned[i]=pc;
+                    }
+                }
+                if (v.size!=64 || !(out.addresses&(1u<<i))) continue;
+                if (!out.assigned[i]) out.assigned[i]=pc;
                 if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     src.size==64 && gpr_number(src.reg.value)>=0 && src.reg.value!=ZYDIS_REGISTER_RSP) {
                     source[i]=src.reg.value;
@@ -555,8 +569,8 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
     const auto call=at;
     StackSetup setup{0,writes && writes->slots};
     FrameSources frame;
-    if (writes && writes->addresses && slots.size()==frame.source.size()) {
-        frame.pending=writes->addresses&15u;
+    if (writes && (writes->addresses|writes->requested_copies) && slots.size()==frame.source.size()) {
+        frame.pending=(writes->addresses|writes->requested_copies)&15u;
         std::ranges::copy(slots,frame.source.begin());
     }
     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];

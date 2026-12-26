@@ -35,6 +35,8 @@ struct FocusedCall {
     // register width independently of the bytes consumed by the target.
     std::array<std::uint64_t,4> constants{};
     unsigned present=0,dwords=0;
+    std::array<ZydisRegister,4> sources{};
+    unsigned copied=0;
     // Register positions followed by stack slots, all with a known width.
     struct Scalar { unsigned positions; std::string value; bool saved; };
     std::vector<Scalar> scalars;
