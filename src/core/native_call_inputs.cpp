@@ -1247,6 +1247,7 @@ struct Probe {
     bool literal_exit=false;
     bool independent_scalar_exit=false;
     bool unchanged_rax_exit=false;
+    bool partial_rax_exit=false;
     bool input_conflict=false;
     unsigned high_reads=0;
     unsigned low_reads=0;
@@ -3753,6 +3754,15 @@ struct Probe {
                     input_conflict=true;
                 }
                 const auto v=s.values[0];
+                // A byte or word copied into EAX can carry stale upper
+                // bytes of a nonvolatile register. Treat this exit as open,
+                // never as a use, a return-width proof or an alias proof.
+                if (!depth && !unix_abi && !layout && !extended && !leaf_only &&
+                    v.origin && (nonvolatile&(1u<<(v.origin-1))) && (v.bytes==0x0e || v.bytes==0x0c) &&
+                    (s.narrow_values&1u) && !s.call_results[0] && !pointer_origins(s,0)) {
+                    partial_rax_exit=true;
+                    return false;
+                }
                 if (v.origin>1 && !observe(v,255)) return false;
                 // Returning with the incoming RAX untouched cannot echo
                 // an arbitrary hidden destination supplied in RCX or RDX.
@@ -4191,7 +4201,7 @@ struct Probe {
         const bool forwarded_bank=!occupied && stack_group && integer.unresolved==15;
         if (!occupied && !forwarded_bank) return {};
         const auto missing=((1u<<count)-1)&~occupied;
-        if (partial_result && missing) return {};
+        if ((partial_result || partial_rax_exit) && missing) return {};
         const bool caller_gap=stack_group && std::popcount(occupied)>=2 && (missing&~integer.unresolved);
         // A contiguous stack suffix can disambiguate a named receiver
         // shift, including when a register is only forwarded or unused.
@@ -4208,7 +4218,7 @@ struct Probe {
         const unsigned receiver=decl && decl->optional_object && total==decl->count+1;
         if (named_gap) candidate.vectors|=static_cast<std::uint8_t>((decl->floating<<receiver)&missing);
         if (decl && (decl->count+receiver!=total || ((decl->floating<<receiver)&15)!=candidate.vectors)) return {};
-        const bool require_bank=shared_lifetime || partial_result || named_float;
+        const bool require_bank=shared_lifetime || partial_result || partial_rax_exit || named_float;
         candidate.required=static_cast<std::uint8_t>(require_bank ? observed : missing&~candidate.vectors);
         for (unsigned i=0;i<total;++i) {
             const auto declared=decl ? (receiver && !i ? 64u : decl->bits[i-receiver]) : 0u;
@@ -4382,6 +4392,13 @@ struct Probe {
         // Do not infer a shorter signature by ignoring a final spill.
         if (written_slots && std::bit_width(written_slots)>stack_bytes.slots())
             input_conflict=incomplete=true;
+        // Require a separate narrow result and no return aliases before
+        // testing the observed inputs against independent callers.
+        if (partial_rax_exit && (!narrow_exit || returned_inputs || return_entry_pointer ||
+            return_storage || indirect_return_storage || uncertain_return ||
+            self_call || direct_tail || open_tail || unknown_jump || possible_handler || written_slots ||
+            stack_overwrite || require_home || scratch_homes || (scalar_vectors&~typed_vectors)))
+            input_conflict=true;
         // Preserve only the locally observed inputs. Padding supplies
         // neither a return nor a no-return contract. Require a real RET
         // on another path and a separate, verified next runtime entry.

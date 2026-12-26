@@ -1210,6 +1210,30 @@ def check_scalar_trials(exe, path):
     # The local low dword is a complete definition. A low word is not.
     pair = "8b01 03c2 " + tail
     two = "4889d9 ba04000000"
+    # A SETcc followed by MOV EAX,EDI can leave the upper three bytes
+    # of a saved register in the return value. Only an independent
+    # narrow return and matching callers can support the input trial.
+    def residual_exit(last="400f94c7 89f8", early="31c0", setup=two, reads="", count=2):
+        branch = bytes.fromhex(early + " 5f c3") if early else b""
+        code = bytes.fromhex("57 8b01 85d2 " + reads)
+        if branch:
+            code += bytes((0x75, len(branch))) + branch
+        code += bytes.fromhex(last + " 5f c3")
+        return views(code.hex(), [setup] * count, name="sample")[0]
+
+    assert "sample(rbx,edx=4)" in residual_exit()
+    assert "sample(rbx,edx=4)" in residual_exit("6689d7 89f8")
+    for last in ("89f8", "400f94c7 4889f8", "400f94c7 8939 89f8", "410f94c0 4489c0"):
+        assert "sample(" not in residual_exit(last), last
+    for early in ("", "4889c8", "8911 4889c8"):
+        assert "sample(" not in residual_exit(early=early), early
+    assert "sample(" not in residual_exit(count=1)
+    assert "sample(" not in residual_exit(setup=two + " 41b803000000")
+    full = "4401c8 4401c0 03442430"
+    assert "sample(rbx,edx=4,3,2,mem32[rsp+32]=7)" in residual_exit(setup=fifth + regs, reads=full)
+    for read in ("4401c8 03442430", "4401c8 4401c0 0fb6442431"):
+        assert "sample(" not in residual_exit(setup=fifth + regs, reads=read), read
+
     assert "sub_1000(" not in views(pair, [two])[0]
     a, b, zero, partial = views(pair, [two, two, "4889d9 31d2", "4889d9 66ba0500"])
     assert "sub_1000(rbx,edx=4)" in a and a == b and "sub_1000(rbx,edx=0)" in zero
