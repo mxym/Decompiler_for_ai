@@ -1182,6 +1182,8 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                                    SwitchView view,const std::map<std::uint32_t,SwitchTable> *known,
                                    std::vector<BoundQuery> &queries,bool *proposed,bool scheduled_update,SwitchFacts *facts) {
     if (w.empty() || (w.size()<=2 && !pointer_load(w.back().address_width,w.back().a))) return {};
+    const bool closing=view==SwitchView::Closure;
+    if (closing) view=SwitchView::Cases;
     const int jump=static_cast<int>(w.size())-1;
     const auto form=dispatch(w,jump);
     if (!form) return {};
@@ -1453,7 +1455,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         computed->taken_entry!=w[load-1].ip)) computed.reset();
     if (!computed && (incoming || split_field)) {
         computed=bounds({});
-        if (!computed || computed->partial || !computed->dense || computed->maximum>=index.mask) {
+        if (!computed || (computed->partial && !incoming) || !computed->dense || computed->maximum>=index.mask) {
             if (!masked) return {};
             computed.reset();
         }
@@ -1809,7 +1811,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (view==SwitchView::Cases && selector_copy && !computed && !hoisted)
         out.loop=SwitchTable::Loop{selector_copy,v.ip,static_cast<std::uint32_t>(*anchor),
             static_cast<unsigned>(ZydisRegisterGetId(mem.mem.index)),static_cast<unsigned>(ZydisRegisterGetId(base)),true};
-    else if ((view==SwitchView::Cases || retry_default || separate || carried) &&
+    else if ((view==SwitchView::Cases || retry_default || separate || carried || incoming) &&
         width==4 && !remap && same_base && (computed || same_selector || hoisted))
         out.loop=SwitchTable::Loop{hoisted && !computed && !same_selector ? selector_begin : v.ip,v.ip,
             static_cast<std::uint32_t>(*anchor),
@@ -1955,7 +1957,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         }
         if (!closed || closed->base!=computed->base) return {};
         if (narrow_copy && !closed->dense) return {};
-        if ((incoming || split_field) && (closed->partial || !closed->dense)) return {};
+        if ((incoming || split_field) && (!closed->dense || (closed->partial && !incoming))) return {};
         if (closed->partial && (split_guard || masked_loop || (remap && !shared_origin) || (!same_base && !fixed))) return {};
         if (proposed && *proposed && closed->maximum!=computed->maximum) return {};
         if (closed->maximum<count) {
@@ -1976,6 +1978,12 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         if (!fixed && guard<0 && count==256) return {};
         out.pointer_base=static_cast<std::uint32_t>(table);
         out.pointer_slots=slots;
+    }
+    // A sibling dispatch can be the sole missing edge. Require both
+    // table reads to close together before showing either count.
+    if (incoming && out.partial_paths && !closing) {
+        if (!out.loop || !closed_switch_loop(image,start,w[jump].ip,out)) return {};
+        out.partial_paths=false;
     }
     if (view==SwitchView::Destinations && (retry_default || carried || (copied_loop && out.possible()))) {
         // Check every case back edge before publishing a reverse edge.

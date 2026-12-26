@@ -281,6 +281,13 @@ struct MemoryGuard {
 struct ExtendedState : State {
     SavedCondition condition;
     MemoryGuard memory;
+    // The fallback of a conditional move can wrap before the guard,
+    // yet be nonnegative everywhere that fallback is actually used.
+    struct Difference {
+        int source=-1,destination=-1;
+        std::uint32_t amount=0;
+        bool operator==(const Difference &) const = default;
+    } difference;
     static constexpr auto unknown=INT32_MIN;
     // Track one narrow value and its exact zero extension. Once both
     // copies reside in the frame, registers no longer witness identity.
@@ -356,6 +363,8 @@ struct ExtendedState : State {
 
     unsigned aliases(unsigned reg) const { return copies[reg] | (1u<<reg); }
     void forget(unsigned reg) {
+        if (difference.source==static_cast<int>(reg) || difference.destination==static_cast<int>(reg))
+            difference={};
         if (extension.source==static_cast<int>(reg) || extension.destination==static_cast<int>(reg))
             extension={};
         // MOV and SETcc preserve flags. A surviving dword copy can
@@ -423,6 +432,7 @@ struct ExtendedState : State {
         if (joined!=extension) { extension=joined; changed=true; }
         if (condition.byte>=0 && condition!=other.condition) { condition={}; changed=true; }
         if (memory.width && memory!=other.memory) { memory={}; changed=true; }
+        if (difference.amount && difference!=other.difference) { difference={}; changed=true; }
         if ((outcomes|other.outcomes)!=outcomes) { outcomes|=other.outcomes; changed=true; }
         if ((selector&other.selector)!=selector) { selector&=other.selector; changed=true; }
         if (nonzero64&~other.nonzero64) { nonzero64&=other.nonzero64; changed=true; }
@@ -846,7 +856,21 @@ std::uint32_t interval(const ExtendedState &s,const ZydisDecodedInstruction &ins
         else value.constrain(slot->maximum,64);
         return slot->minimum;
     }
-    if (ins.meta.category==ZYDIS_CATEGORY_CMOV && src>=0) return std::min(s.lower[dst],s.lower[src]);
+    if (ins.meta.category==ZYDIS_CATEGORY_CMOV && src>=0) {
+        const auto &cmp=s.compare;
+        if (width==32 && cmp.width==32 && cmp.reg==src && (s.outcomes&4) &&
+            (m==ZYDIS_MNEMONIC_CMOVB || m==ZYDIS_MNEMONIC_CMOVBE)) {
+            const auto count=cmp.limit+(m==ZYDIS_MNEMONIC_CMOVBE);
+            const auto maximum=s.regs[src].low_maximum;
+            const auto &d=s.difference;
+            // For x < count the copy is in range. Otherwise prove the
+            // retained value independently or prove 0 <= x-d < count.
+            const bool folded=d.source==src && d.destination==dst && d.amount<=count && maximum<count+d.amount;
+            if (count && !s.lower[src] && !s.values[src].count && maximum>=count-1 &&
+                (s.regs[dst].maximum<count || folded)) value.constrain(count-1,64);
+        }
+        return std::min(s.lower[dst],s.lower[src]);
+    }
     // A transition can subtract a flag from a fixed state number.
     // Use both endpoints and include a possible borrow. Merely taking
     // the old maximum would be unsound on any path through zero.
@@ -1061,6 +1085,12 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
                 s.lower[reg]=minimum;
                 s.values[reg]=values;
                 if (copy>=0) s.copy(reg,copy);
+                if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && v[0].size==32 && ins.address_width==64 &&
+                    v[1].mem.index==ZYDIS_REGISTER_NONE && v[1].mem.disp.value<0) {
+                    const int base=number(v[1].mem.base);
+                    if (base>=0 && base!=reg)
+                        s.difference={base,reg,0u-static_cast<std::uint32_t>(v[1].mem.disp.value)};
+                }
                 if (ins.mnemonic==ZYDIS_MNEMONIC_MOVZX && v[0].size>=32 && number(v[1])>=0 &&
                     !high_byte(v[1].reg.value) && number(v[1])!=reg && (calls.selectors&(1u<<reg)))
                     s.extension={number(v[1]),reg,v[1].size};
@@ -1974,6 +2004,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                 ops[0].reg.value!=ZYDIS_REGISTER_RSP) {
                 const auto m=ins.mnemonic;
                 candidate=m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_INC ||
+                    m==ZYDIS_MNEMONIC_CMOVB || m==ZYDIS_MNEMONIC_CMOVBE ||
                     m==ZYDIS_MNEMONIC_SBB || (m==ZYDIS_MNEMONIC_SUB && number(ops[1])>=0 &&
                                               number(ops[0])!=number(ops[1])) ||
                     (ins.operand_count_visible==2 && (frame_slot(ops[1],ins.address_width) ||
@@ -2369,7 +2400,7 @@ bool nested_loop(const Image &image,Tables &tables,std::uint32_t start,std::uint
     if (!eligible(tables.begin()->second)) return false;
     const unsigned limit=fn->second-start<=16384 ? 3 : 2;
     while (!missing.empty() && tables.size()<limit) {
-        auto next=read_switch(image,missing,start,fn->second,SwitchView::Cases,&tables);
+        auto next=read_switch(image,missing,start,fn->second,SwitchView::Closure,&tables);
         if (!next || !eligible(*next)) return false;
         if (next->loop) next->partial_paths=true;
         else if (next->possible() || !next->otherwise) return false;

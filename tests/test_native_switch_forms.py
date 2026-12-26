@@ -322,6 +322,54 @@ def run(exe, root):
                   "48 09 d1 74 3b c4 e2 f0 f3 c9 75 34"):
         check(*scanned(guard), valid=False)
 
+    # Unsigned conditional copies first cap x at 9, then select x if
+    # x < 6 or x-4 otherwise. The subtraction may wrap on the copy path.
+    folded_cases = (0x1048, 0x1050, 0x1060, 0x1048, 0x1060, 0x1050)
+    cap = "31 c0 83 fe 0a 0f 42 c6"
+    fold = "83 f8 06 40 0f 93 c5 0f 42 d0"
+
+    def folded(first=cap, offset="8d 50 fc", second=fold, sibling=None):
+        def lookup(ip, setup):
+            code = bytearray.fromhex(setup + " be 01 00 00 00 48 8d 05")
+            code += struct.pack("<i", 0x2000 - ip - len(code) - 4)
+            return code + bytes.fromhex("48 63 0c 90 48 01 c1 ff e1")
+
+        code = bytearray.fromhex(" ".join((first, offset, second, "40 08 cd")))
+        if sibling is not None:
+            code += bytes([0x75, 0x68 - len(code) - 2])
+        code += lookup(0x1000 + len(code), "")
+        data = fixture(code)
+        struct.pack_into("<7i", data, 0x400, *(ip - 0x2000 for ip in folded_cases + (0x1058,)))
+        if sibling is None:
+            return data, 0x1000 + len(code) - 2
+        other = lookup(0x1068, sibling)
+        data[0x268:0x268 + len(other)] = other
+        return data, 0x1000 + len(code) - 2, 0x1068 + len(other) - 2
+
+    check(*folded(), cases=folded_cases)
+    check(*folded("31 c0 83 fe 09 0f 46 c6", second="83 f8 05 0f 46 d0"), cases=folded_cases)
+    check(*folded("89 f0 83 e0 07", "8d 50 fc 41 83 c7 01"), cases=folded_cases)
+    for first in ("31 c0 83 fe 0b 0f 42 c6", "31 c0 83 ff 0a 0f 42 c6",
+                  "85 c9 74 0b " + cap):
+        check(*folded(first), valid=False)
+    for offset in ("8d 50 fd", "8d 50 f9", "8d 57 fc", "8d 50 fc b0 00", "8d 50 fc b2 24"):
+        check(*folded(offset=offset), valid=False)
+    check(*folded(second="83 f8 06 09 c9 0f 42 d0"), valid=False)
+    # Keep both candidate tables private until every sibling closes.
+    for sibling, valid in (("", True), ("31 ff", True), ("44 89 ca", False), ("b2 08", False)):
+        data, left, right = folded(sibling=sibling)
+        path.write_bytes(data)
+        commands = f"explain entry 64\nexplain {left:x}[*] 8\nexplain {right:x}[*] 8\nxref 1050\nxref 1058\n"
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(), timeout=20)
+        body, a, b, refs, unused = map(json.loads, result.splitlines())
+        assert ("unresolved indirect jump" in body["scope"]) != valid, body
+        for table in (a, b):
+            assert table.get("scope", "").startswith("switch;") == valid, table
+            if valid:
+                assert [r["rva"] for r in table["lines"]] == list(folded_cases), table
+        assert [r["rva"] for r in refs["lines"]] == ([left, right] if valid else []), refs
+        assert not unused["lines"], unused
+
     # Clang -O0 saves the selector before SUB destroys it. The checked
     # register need not be the register reloaded on the in-range edge.
     save, restore = "48 89 4c 24 08", "48 8b 4c 24 08"
