@@ -2951,6 +2951,16 @@ def check_submitted_inputs(exe, root):
         row, _ = select(setup+live, leaf)
         assert row.endswith(",eax)"), row
 
+    # The store can be folded directly into either a list of physical
+    # assignments or an ordered call. Give the source exactly once.
+    for target in (read, leaf):
+        for load, source in (("8b442430", "[rsp+48]"), ("8b442460", "entry.slot5.u32")):
+            row, full = select(load+" 89442420 4889d1", target)
+            assert row.count("mem32[rsp+32]") == 1 and f"={source}@+0x1018" in row, row
+            assert "mem32[rsp+32]=eax" in full and "@+0x1018" not in full, full
+        row, _ = select("8b442430 884c2431 89442420 4889d1", target)
+        assert "mem32[rsp+32]=eax" in row, row
+
     # EDX can forward the low bytes of the caller's ECX. One path
     # through a 32-bit move prevents reusing the whole entry register.
     tail = " 8b03 b907000000"

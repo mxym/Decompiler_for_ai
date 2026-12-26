@@ -5203,8 +5203,19 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                     op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     (input.starts_with("mem") || input.starts_with("[rsp+")) &&
                     std::string_view(input).substr(eq+1)==ZydisRegisterGetString(op.ops[1].reg.value)) {
-                    if (const auto value=stored_register(image,code,begin)) {
-                        input.replace(eq+1,std::string::npos,*value<1000 ? std::to_string(*value) : "0x"+hex_rva(*value));
+                    std::string source;
+                    if (const auto value=stored_register(image,code,begin)) source=call_number(*value);
+                    // A store grouped with the call bypasses stack_argument.
+                    // Do not repeat its source if a separate position will
+                    // already give the value in the same row.
+                    else if (focus && (!physical || position || !observed->stack[0]) &&
+                             frame_slot(dst,op.ins.address_width) && dst.mem.base==ZYDIS_REGISTER_RSP &&
+                             dst.mem.disp.value>=32 && !(dst.mem.disp.value%8) && bit(op.ops[1].reg.value)) {
+                        source=stack_store_source(image,code,begin,true);
+                        if (!source.empty()) source+="@+0x"+hex_rva(at);
+                    }
+                    if (!source.empty()) {
+                        input.replace(eq+1,std::string::npos,source);
                         if (input.front()=='[') input.insert(0,"mem"+std::to_string(dst.size));
                     }
                 }
