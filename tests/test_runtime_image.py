@@ -80,6 +80,16 @@ def check(exe, root):
         assert len(rows) == len(commands), rows
         return rows
 
+    # Path discovery is confined to the selected image, including
+    # captures without a PE header. Never scan the heap or module list.
+    paths = dump([(BASE, "D:\\source\\app.exe"), (SECOND, "Other.dll")],
+                 [(0x10000, b"F:\\private\\heap.cpp\0"),
+                  (SECOND+0x1000, b"E:\\other\\second.dll\0"),
+                  (BASE+0x2000, b"C:\\code\\first.exe\0")])
+    src.write_bytes(paths)
+    assert [p["path"] for p in query("--header=paths")["paths"]] == ["C:\\code\\first.exe"]
+    assert [p["path"] for p in query("--header=paths", "--module=Other.dll")["paths"]] == ["E:\\other\\second.dll"]
+
     for large in (True, False):
         data = fixture(large=large)
         src.write_bytes(data)

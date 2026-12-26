@@ -12,7 +12,8 @@ struct ExtractOptions {
     std::uint32_t nodes = 4096, depth = 4;
     bool recursive = false;
 };
-void print_header(std::span<const std::uint8_t> data, bool json, bool chinese, std::string_view module={});
+void print_header(std::span<const std::uint8_t> data, bool json, bool chinese, std::string_view module={},
+                  std::uint32_t path_limit=0,std::uint32_t path_skip=0);
 std::string format_of(std::span<const std::uint8_t> bytes);
 std::string inspect_archive(const std::filesystem::path &path, const ExtractOptions *extract, bool json);
 } // namespace dfa::cli

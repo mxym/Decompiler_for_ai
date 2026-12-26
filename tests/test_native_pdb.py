@@ -553,6 +553,8 @@ def check(exe, root):
         return "\n".join(row["text"] for row in answer["lines"])
 
     assert query("--header")["pdb_path"] == str(external.resolve())
+    strings = query("--header=paths")
+    assert strings["pdb_path"] == str(external.resolve()) and strings["paths"] == []
     dll.write_bytes(image("bad\npath.pdb"))
     assert "pdb_path" not in query("--header")
     dll.write_bytes(image(external.resolve()))

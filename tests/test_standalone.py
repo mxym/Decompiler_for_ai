@@ -34,6 +34,39 @@ def main():
         assert list(cache.rglob("*.qix")) and not unrelated.exists()
         assert "unknown" in run(program, "--run", status=2)["error"]["message"]
 
+        # File strings are opt-in and stay separate from a verified RSDS
+        # record. Preserve offsets, handle an odd UTF-16 start, deduplicate.
+        windows = r"E:\build tree\jobs\app.exe"
+        posix = "/home/dev/src/task.cpp"
+        network = r"\\server\share\tests\asset.dll"
+        wide = "Z:\\项目\\🟩\\算法.rs"
+        parts = bytearray(b"prefix\0https://example.org/assets/unused.pdb\0"
+                          b"not-absolute/X.cc\0/tmp/dir/\0C:\\bad\xff\\path.dll\0")
+        parts += windows.encode() + b"\0" + windows.encode("utf-16le") + b"\0\0"
+        parts += f'file="{posix}":46'.encode() + b"\0"
+        parts += network.encode() + b"\0"
+        if not len(parts) % 2:
+            parts.append(0)
+        parts += wide.encode("utf-16le") + b"\0\0"
+        # Invalid surrogate and overlong inputs do not become truncated paths.
+        parts += "Z:\\invalid\\\ud800.cpp".encode("utf-16le", "surrogatepass") + b"\0\0"
+        parts += b"C:\\" + b"dir\\" * 700 + b"long.exe\0"
+        paths = root / "paths.dat"
+        paths.write_bytes(parts)
+        assert "paths" not in run(paths, "--header")
+        detail = run(paths, "--header=paths")
+        expected = [{"path": value, "encoding": enc, "offset": parts.index(value.encode(enc))}
+                    for value, enc in ((windows, "utf8"), (posix, "utf8"), (network, "utf8"),
+                                       (wide, "utf-16le"))]
+        expected[-1]["encoding"] = "utf16le"
+        assert detail["paths"] == expected and "next_skip" not in detail and "pdb_path" not in detail, detail
+        first = run(paths, "--header=paths", "--native-limit=2")
+        tail = run(paths, "--header=paths", "--native-limit=2", "--native-skip=2")
+        assert first["next_skip"] == 2 and "next_skip" not in tail
+        assert first["paths"] + tail["paths"] == expected
+        for other in ("--asm=entry", "--decompile=entry", "--header-first", "--zip-member=0"):
+            assert run(program, "--header", other, status=2)["error"]["kind"] == "usage"
+
         inner = io.BytesIO()
         with zipfile.ZipFile(inner, "w", zipfile.ZIP_DEFLATED) as stream:
             stream.writestr("app.exe", image())

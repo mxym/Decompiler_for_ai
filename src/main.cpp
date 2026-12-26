@@ -17,7 +17,7 @@ struct Options {
     std::string address, from;
     std::uint32_t limit = default_native_limit, skip = 0;
     bool json = false, zh = false, compact = false, header = false, header_first = false, list = false;
-    bool extract = false, budget_set = false, all_rows = false, overview = true;
+    bool extract = false, budget_set = false, all_rows = false, overview = true, paths = false;
     GpuMode gpu = GpuMode::Auto;
     std::optional<std::uint32_t> zip_limit, zip_skip;
     SearchOptions search;
@@ -29,6 +29,7 @@ void help() {
         "dfa " DFA_VERSION " | static decompiler for AI\n"
         "dfa FILE [--explain=ADDR | --asm=ADDR | --function-asm=ADDR | --decompile=ADDR]\n"
         "dfa FILE --xref=TARGET [--native-limit=1..4096] [--native-skip=N] [--json]\n"
+        "dfa FILE --header[=paths]               Header, optionally scan embedded absolute paths\n"
         "dfa DUMP.dmp [--module=NAME|0xBASE]    Select a captured module (default first)\n"
         "dfa DUMP.dmp --dump-image=OUT.dmp      Save only that module's captured bytes\n"
         "dfa FILE --calls=FUNCTION               Reachable calls made by one function\n"
@@ -54,7 +55,7 @@ void help() {
         "dfa ZIP --extract [--recursive] [--artifact-root=DIR] [--artifact-bytes=N]\n"
         "        [--artifact-depth=N] [--artifact-nodes=N]\n"
         "  --project=FILE  Read names, signatures, fields and notes from UTF-8 text\n"
-        "Other options: --header, --header-first, --json-errors, --search-ignore-case,\n"
+        "Other options: --header-first, --json-errors, --search-ignore-case,\n"
         "               --gpu=auto|off|on, --report-lang=en|zh, --version. Addresses: entry, RVA, va:HEX, off:HEX.\n"
         "The default x86-64 PE, ELF or Mach-O view explains the entry point. Use --xref=- for batch lookups.\n";
 }
@@ -91,6 +92,7 @@ Options parse(const std::vector<std::string> &args) {
         else if (arg == "--json") o.json = true;
         else if (arg == "--json-errors") continue;
         else if (arg == "--header") o.header = true;
+        else if (arg == "--header=paths") o.header = o.paths = true;
         else if (key == "--dump-image" && !value.empty() && o.snapshot.empty()) o.snapshot=path_from_utf8(value);
         else if (key == "--module" && !value.empty() && o.search.module.empty()) o.search.module = value;
         else if (arg == "--header-first") o.header_first = true;
@@ -141,6 +143,10 @@ Options parse(const std::vector<std::string> &args) {
         else throw std::invalid_argument("unknown or incomplete option: " + std::string(arg));
     }
     if (o.path.empty()) throw std::invalid_argument("expected an input file or search directory");
+    if (o.header && (o.mode!=Mode::None || o.search.zip_member || o.header_first))
+        throw std::invalid_argument("--header cannot be combined with a native query, --zip-member or --header-first");
+    if (o.header_first && (!o.search.needle.empty() || o.extract))
+        throw std::invalid_argument("--header-first requires a file or a native query");
     if (!o.snapshot.empty() && (o.mode!=Mode::None || o.header || o.header_first || o.list || o.extract ||
         !o.search.needle.empty() || o.search.zip_member || !o.project.empty()))
         throw std::invalid_argument("--dump-image reads one Windows minidump, optionally with --module");
@@ -254,7 +260,7 @@ int run(Options o, bool json_errors) {
         MappedFile input(o.path);
         if (!input.valid()) throw std::runtime_error(input.error());
         if (o.header || o.header_first) {
-            print_header(input.bytes(), o.json, o.zh, o.search.module);
+            print_header(input.bytes(),o.json,o.zh,o.search.module,o.paths ? o.limit : 0,o.skip);
             if (o.header) return 0;
         }
         if (o.mode == Mode::None && !o.search.zip_member) {
