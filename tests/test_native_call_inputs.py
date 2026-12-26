@@ -3228,11 +3228,8 @@ def check_forwarded_stack_peers(exe, path):
         assert line == text(replies[-1]) and ("sub_1000(" in line) == valid, (groups, replies)
         assert ("sub_1000(" in text(replies[-2])) == valid, replies
         if valid:
-            first = entries[1] + 8 + int(bits in (16, 64))
-            second = first + 9 + int(bits in (16, 64))
             assert line == ("sub_1000(entry.rcx,entry.edx,entry.r8d,entry.r9d,"
-                            f"mem{bits}[rsp+32]=entry.slot5.u{bits}@+0x{first:x},"
-                            f"mem64[rsp+40]=entry.slot6.u64@+0x{second:x})"), replies
+                            f"entry.slot5.u{bits},entry.slot6.u64)"), replies
 
     for width, load, copy in ((8, "0fb6442428", "8a442470 88442420"),
                               (16, "0fb7442428", "668b442470 6689442420"),
@@ -6856,7 +6853,19 @@ def check_focused_stack_entries(exe, path):
     line, scope = inspect("4d89c5", delayed=True)
     assert "entry." not in line and "callee-save" not in scope, (line, scope)
 
-
+    # A complete positional slot needs a width, not a second copy of its
+    # offset. A changed byte makes the load historical, even if RSP and
+    # the outgoing slot are untouched. Check both ends of each interval.
+    for tail in ("", "8844242f", "c744243403000000"):
+        assert inspect("448b6c2430", tail)[0].endswith(",u32([rsp+48]))"), tail
+    for tail in ("88442430", "88442433", "8944242d", "89442433"):
+        assert inspect("448b6c2430", tail)[0].endswith(",u32([rsp+48])@+0x1024)"), tail
+    # The outgoing store may alias RSI. LEA depends on the base only.
+    assert inspect("448b6e08")[0].endswith(",u32([rsi+8])@+0x1024)")
+    for tail, value in (("", "rsi+8"), ("4889de", "rsi+8@+0x1024")):
+        assert inspect("4c8d6e08", tail, wide=True, store64=True)[0].endswith("," + value + ")")
+    assert inspect("4c8b6c2460", wide=True, store64=True)[0].endswith(",entry.slot5.u64)")
+    assert "mem64[rsp+32]=entry.slot5.u64@" in inspect("4c8b6c2460", store64=True)[0]
     # A historical read names the load itself. The same instruction
     # can run again with a different base, or the bytes can change.
     load = "448b6e0c"

@@ -5340,7 +5340,8 @@ static bool stored_entry_known(const Image &image,const FunctionCode &code,U32 e
 // Express a scratch register in terms of the address or bytes still valid
 // at the store. Register names denote their values at that point only.
 static std::string stored_operand(const Image &image,const FunctionCode &code,
-                                  decltype(FunctionCode::ops)::const_iterator store,bool live) {
+                                  decltype(FunctionCode::ops)::const_iterator store,bool live,
+                                  U32 *definition) {
     if (!code.local_branches_known() || code.overlap || code.fragment || code.resume_rva ||
         (code.windowed && !code.window_incoming) || code.apx) return {};
     const auto &saved=store->second.ops[1];
@@ -5402,6 +5403,7 @@ static std::string stored_operand(const Image &image,const FunctionCode &code,
         }
         if (ins.address_width!=64 || src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.mem.index!=ZYDIS_REGISTER_NONE) break;
         if (src.mem.base==ZYDIS_REGISTER_RIP && m==ZYDIS_MNEMONIC_LEA && dst.size==64) {
+            if (!image.loader_unchanged(ip,ins.length)) break;
             if (const auto target=xref::static_address(image,ip,ins,src)) return "image+0x"+hex_rva(*target);
             break;
         }
@@ -5424,6 +5426,7 @@ static std::string stored_operand(const Image &image,const FunctionCode &code,
         const auto offset=src.mem.disp.value;
         if (offset>0) address+='+';
         if (offset) address+=std::to_string(offset);
+        if (definition && !narrow && vector<0) *definition=ip;
         return load ? value("["+address+"]") : address;
     }
     return {};
@@ -5475,7 +5478,7 @@ static FunctionBody::StoreOrigin *stored_source(const Image &image,const Functio
 // it. A vector copy describes low bits without implying a float type.
 static std::string stack_store_source(const Image &image,const FunctionCode &code,
                                      decltype(FunctionCode::ops)::const_iterator store,bool live=false,
-                                     FocusedCall *focus=nullptr) {
+                                     FocusedCall *focus=nullptr,U32 *definition=nullptr) {
     const auto &op=store->second;
     const auto *v=op.ops;
     if (op.names) return {};
@@ -5486,7 +5489,7 @@ static std::string stack_store_source(const Image &image,const FunctionCode &cod
         v[0].type!=ZYDIS_OPERAND_TYPE_MEMORY || v[0].actions!=ZYDIS_OPERAND_ACTION_WRITE) return {};
     const auto reg=v[1].reg.value;
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && gpr_number(reg)>=0 && v[0].size==v[1].size) {
-        if (auto source=stored_operand(image,code,store,live);!source.empty()) return source;
+        if (auto source=stored_operand(image,code,store,live,definition);!source.empty()) return source;
         if (auto source=stored_entry_source(image,code,store,reg);!source.empty()) return source;
         if (const auto *value=stored_source(image,code,store,focus)) {
             if (const auto slot=value->copy&Copies::slot) {
@@ -5498,7 +5501,7 @@ static std::string stack_store_source(const Image &image,const FunctionCode &cod
         return ZydisRegisterGetString(reg);
     }
     if (xmm_store_copy(op.ins,v) && (v[0].size==32 || v[0].size==64)) {
-        if (auto source=stored_operand(image,code,store,live);!source.empty()) return source;
+        if (auto source=stored_operand(image,code,store,live,nullptr);!source.empty()) return source;
         return std::string(ZydisRegisterGetString(reg))+".lo"+std::to_string(v[0].size);
     }
     return {};
@@ -5998,18 +6001,60 @@ static std::string scalar_argument(std::uint64_t value,unsigned bits) {
     return text.empty() ? std::string{} : "f"+std::to_string(bits)+"("+text+")";
 }
 
-// A complete positional argument already fixes the slot. The width
-// and lifetime of an entry register are explicit in its name. Keep
-// the location and PC for wider stores, physical lists and earlier reads.
+// The short store walk has already checked the path from the load or
+// LEA to the outgoing store. The expression also holds at the call if
+// the remaining path cannot change its base or any bytes read. A store
+// through RSP may alias arbitrary pointers, even when the base survives.
+static bool current_stack_input(const Image &image,const FunctionCode &code,
+        decltype(FunctionCode::ops)::const_iterator store,U32 call,const FunctionOp &def) {
+    const auto &src=def.ops[1];
+    const bool address=def.ins.mnemonic==ZYDIS_MNEMONIC_LEA;
+    if (src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.mem.index!=ZYDIS_REGISTER_NONE ||
+        !bit(src.mem.base) || (!address && src.mem.base!=ZYDIS_REGISTER_RSP)) return false;
+    const auto base=full(src.mem.base);
+    for (unsigned left=32;left;--left) {
+        const auto next=std::uint64_t(store->first)+store->second.ins.length;
+        if (++store==code.ops.end() || store->first!=next) return false;
+        const auto &[ip,op]=*store;
+        if (op.incoming || op.remote_label || op.non_branch_entry) return false;
+        if (ip==call) return true;
+        if (ip>call || fixed_width::literal_barrier(op.ins,image.pe.subsystem)) return false;
+        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
+        const auto args=data_operands(image,ip,op,all);
+        if (!args.data()) return false;
+        for (const auto &v:args) {
+            if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && full(v.reg.value)==base) return false;
+            if (address || v.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
+            if ((op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(op.ins,op.ops)) ||
+                !frame_slot(v,op.ins.address_width) || v.mem.base!=ZYDIS_REGISTER_RSP ||
+                (v.mem.disp.value<src.mem.disp.value+src.size/8 &&
+                 src.mem.disp.value<v.mem.disp.value+v.size/8)) return false;
+        }
+    }
+    return false;
+}
+
+// In a complete argument list the position already fixes the stack
+// offset. Keep the explicit store when its width does not match.
 static std::string positional_source(const Image &image,const FunctionCode &code,
         const FunctionCode::KnownCall &site,unsigned slot,decltype(FunctionCode::ops)::const_iterator store,
-        FocusedCall *focus,RenderStatement statement,const std::string &source) {
+        FocusedCall *focus,RenderStatement statement,const std::string &source,U32 local) {
     const auto &op=store->second;
     const auto bits=op.ops[0].size;
     if (site.incomplete || slot>=site.stack.size() || bits!=site.stack[slot] ||
         (site.stack_floating&(1u<<slot)) || op.names || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
         op.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
-    if (source.starts_with("entry.") && !source.starts_with("entry.slot")) return source;
+    if (source.starts_with("entry.") || source.starts_with("image+0x")) return source;
+    if (local) {
+        const auto at=code.ops.find(local);
+        if (at==code.ops.end() || !image.loader_unchanged(local,at->second.ins.length)) return {};
+        auto rhs=at->second.ins.mnemonic==ZYDIS_MNEMONIC_LEA ? source :
+                 "u"+std::to_string(bits)+"("+source+")";
+        if (!current_stack_input(image,code,store,focus->site,at->second))
+            rhs+="@+0x"+hex_rva(local);
+        return rhs;
+    }
     if (!statement || (!source.empty() && source!=ZydisRegisterGetString(op.ops[1].reg.value))) return {};
     auto *value=stored_source(image,code,store,focus);
     if (!value) return {};
@@ -6068,9 +6113,10 @@ static std::string stack_argument(const Image &image,const FunctionCode::KnownCa
         if (focus && writer) {
             const auto at=focus->ops.find(writer);
             if (at!=focus->ops.end()) {
-                const auto source=stack_store_source(image,*focus,at,kind==Value::Register,detail);
+                U32 local=0;
+                const auto source=stack_store_source(image,*focus,at,kind==Value::Register,detail,&local);
                 if (detail) {
-                    auto input=positional_source(image,*focus,site,slot,at,detail,statement,source);
+                    auto input=positional_source(image,*focus,site,slot,at,detail,statement,source,local);
                     if (!input.empty()) return input;
                 }
                 if (!source.empty()) return location()+"="+source+"@+0x"+hex_rva(writer);
@@ -6385,12 +6431,13 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                              dst.mem.disp.value>=32 && !(dst.mem.disp.value%8) && bit(op.ops[1].reg.value)) {
                         // A grouped row can start before this store. Keep
                         // its own PC so the register can be queried there.
-                        source=stack_store_source(image,code,begin,at==row.rva,focus);
+                        U32 local=0;
+                        source=stack_store_source(image,code,begin,at==row.rva,focus,&local);
                         const auto slot=(dst.mem.disp.value-32)/8;
                         if (selected && slot<static_cast<int>(values.size()-4) &&
                             (physical ? position==5+slot : !slot)) {
                             auto item=positional_source(image,code,*observed,static_cast<unsigned>(slot),
-                                                        begin,focus,statement,source);
+                                                        begin,focus,statement,source,local);
                             if (!item.empty()) {
                                 values[4+slot]=std::move(item);
                                 continue;

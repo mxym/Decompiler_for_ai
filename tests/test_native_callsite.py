@@ -3147,7 +3147,7 @@ def check_submitted_inputs(exe, root):
     row, _ = select("0fb7442430 89442420 8b09"+args, "8b442428 01c8 01d0 4401c0 4401c8 c3")
     assert row.endswith(",u32(u16([rsp+48]))@+0x1014)") and "mem32[" not in row, row
     row, _ = select("488d45e0"+save+args, "488b442428 01c8 01d0 4401c0 4401c8 c3")
-    assert row.endswith("mem64[rsp+32]=rbp-32@+0x1018)"), row
+    assert row.endswith(",rbp-32)"), row
 
     # A value loaded from a frame slot has brackets. The destination
     # supplies the exact width. Keep RAX if that source may have changed
@@ -3221,24 +3221,25 @@ def check_submitted_inputs(exe, root):
     leaf = "8b442428 01c8 01d0 4401c0 4401c8 c3"
     reuse = " 31c0 31db 8b09 4989d9 4989f0 4c89e2 4c89e9"
     for write, source in (("89442420", "eax@+0x1014"),
-                          ("8b442430 89442420", "[rsp+48]@+0x1018"),
                           ("85db 7404 89f8 eb02 89f0 89442420", "eax@+0x101e"),
                           ("f30f11742420 0f57f6", "xmm6.lo32@+0x1014"),
                           ("660f7e742420 0f57f6", "xmm6.lo32@+0x1014")):
         row, full = select(write+reuse, leaf)
         assert row.endswith("mem32[rsp+32]="+source+")") and source not in full, (row, full)
+    row, full = select("8b442430 89442420"+reuse, leaf)
+    assert row.endswith(",u32([rsp+48]))") and "u32([rsp+48])" not in full, (row, full)
     for split in ("7406 89442420 eb04 895c2420", "7406 89442420 eb04 89442420",
                   "740a c7442420 04000000 eb04 89442420", "7406 89442420 eb08 c7442420 04000000"):
         row, _ = select("85db "+split+reuse, leaf)
         assert row.endswith("mem32[rsp+32])"), row
 
     # With EAX still live, a body can already name the register. Expand
-    # its source once at the selected call and keep the original store PC.
+    # its source once. Keep the load PC if the expression may change.
     live = " 8b09 4989d9 4989f0 4c89e2 4c89e9"
-    for setup, value in (("8b442430 89442420", "[rsp+48]@+0x1018"),
-                         ("8b4708 89442420 4889df", "[rdi+8]@+0x1017")):
+    for setup, value in (("8b442430 89442420", "u32([rsp+48])"),
+                         ("8b4708 89442420 4889df", "u32([rdi+8])@+0x1014")):
         row, full = select(setup+live, leaf)
-        assert row.endswith("mem32[rsp+32]="+value+")") and ",eax)" in full, (row, full)
+        assert row.endswith(","+value+")") and ",eax)" in full, (row, full)
     row, full = select("89d0 89442420"+live, leaf)
     assert row.endswith(",entry.edx)") and ",eax)" in full, (row, full)
     row, _ = select("8b442430 884c2431 89442420"+live, leaf)
@@ -3253,7 +3254,11 @@ def check_submitted_inputs(exe, root):
     for target in (read, leaf):
         for load, source in (("8b442430", "[rsp+48]"), ("8b442460", "entry.slot5.u32")):
             row, full = select(load+" 89442420 4889d1", target)
-            assert row.count("mem32[rsp+32]") == 1 and f"={source}@+0x1018" in row, row
+            if target == leaf:
+                rhs = f"u32({source})" if source.startswith("[") else source
+                assert row.endswith("," + rhs + ")") and "mem32[rsp+32]" not in row, row
+            else:
+                assert row.count("mem32[rsp+32]") == 1 and f"={source}@+0x1018" in row, row
             assert "mem32[rsp+32]=eax" in full and "@+0x1018" not in full, full
         row, _ = select("8b442430 884c2431 89442420 4889d1", target)
         if target == leaf:
