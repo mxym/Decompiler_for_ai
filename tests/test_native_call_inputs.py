@@ -3148,6 +3148,61 @@ def check_thread_loads(exe, path):
         assert ("sub_1000(" in out) == (i < 2), (op, out)
 
 
+def set_call_literal(data, kind, number, writable=False, reloc=False):
+    # A literal past the two runtime function records.
+    sh = 0x98 + 240 + 40
+    data.extend(bytes(0x440 - len(data)))
+    for offset in (8, 16):
+        struct.pack_into("<I", data, sh + offset, 0x40)
+    struct.pack_into("<I", data, sh + 36, 0xc0000040 if writable else 0x40000040)
+    struct.pack_into("<" + kind, data, 0x420, number)
+    if reloc:
+        struct.pack_into("<II", data, 0x98 + 112 + 5 * 8, 0x2030, 12)
+        struct.pack_into("<IIHH", data, 0x430, 0x2000, 12, 0xa020, 0)
+
+
+def check_stack_load_literals(exe, path):
+    # Separate the outgoing store from its call and reuse the register
+    # so only the reaching source can supply a numeric argument.
+    def selected(code, writable=False, reloc=False, reuse=True):
+        callee = bytes.fromhex("488b442428 01c8 01d0 4401c0 4401c8 c3")
+        caller = bytes.fromhex("4883ec38 " + code + " 4889442420")
+        caller += bytes.fromhex(("31c0 " if reuse else "") + "8b09 4989d9 4989f0 4c89e2 4c89e9")
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")
+        data, _ = program([callee, caller])
+        struct.pack_into("<I", data, 0x98 + 16, 0x1010)
+        set_call_literal(data, "Q", 0x1234567890abcdef, writable, reloc)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        row, body, again = run(exe, path, [ask, "explain entry", ask], mode="--session-compact")
+        assert text(row) == text(again)
+        return text(body), text(row)
+
+    load = "488b05 05100000"
+    choose = "85db 7409 488b05 01100000 "
+    for code, value in ((load, "0x1234567890abcdef"), ("8b05 06100000", "0x90abcdef"),
+                        ("488b3d 05100000 4889f8 31ff", "0x1234567890abcdef"),
+                        (choose + "eb07 488b05 f80f0000", "0x1234567890abcdef"),
+                        ("bf07000000 4889f8 31ff", "7")):
+        body, row = selected(code)
+        assert f",u64({value}))" in body and f",mem64[rsp+32]={value})" in row, (body, row)
+
+    for body, row in (selected(load, writable=True), selected(load, reloc=True),
+                      selected(load + " b400"), selected("85db 7407 488b05 01100000"),
+                      selected(choose + "eb05 b807000000"), selected("4889f8 31ff")):
+        assert ",mem64[rsp+32])" in body and ",mem64[rsp+32])" in row, (body, row)
+
+    # Different incoming numbers cannot be merged. The store's source
+    # is still available if every path leaves the register unchanged.
+    split = "85db 7407 bf07000000 eb05 bf02000000 4889f8 31ff"
+    for code in (choose + "eb05 b807000000", split):
+        for result in selected(code, reuse=False):
+            assert ",rax)" in result and ",u64(" not in result, result
+        for result in selected(code):
+            assert ",mem64[rsp+32])" in result, result
+
+
 def check_copied_store_literals(exe, path):
     # A call without a signature can show the physical assignment and
     # the exact bits in its outgoing slot. Keep the instruction boundary
@@ -3158,15 +3213,7 @@ def check_copied_store_literals(exe, path):
         caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")
         data, _ = program([bytes.fromhex("ff25 80000000"), caller])
         struct.pack_into("<I", data, 0x98 + 16, 0x1010)
-        sh = 0x98 + 240 + 40
-        data.extend(bytes(0x440 - len(data)))
-        for offset in (8, 16):
-            struct.pack_into("<I", data, sh + offset, 0x40)
-        struct.pack_into("<I", data, sh + 36, 0xc0000040 if writable else 0x40000040)
-        struct.pack_into("<" + ("d" if code.startswith("f2") else "f"), data, 0x420, number)
-        if reloc:
-            struct.pack_into("<II", data, 0x98 + 112 + 5 * 8, 0x2030, 12)
-            struct.pack_into("<IIHH", data, 0x430, 0x2000, 12, 0xa020, 0)
+        set_call_literal(data, "d" if code.startswith("f2") else "f", number, writable, reloc)
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
         origin = f"origin rva:{pc:x},mem64[rsp+32]"
@@ -3207,7 +3254,6 @@ def check_copied_store_literals(exe, path):
         assert "mem64[rsp+32]=" not in row and "u64(0x4433221112345678)" not in value
 
 
-
 def check_scalar_constants(exe, path):
     def selected(kind, number, writable=False, reloc=False, setup=""):
         prefix = "f3" if kind == "f" else "f2"
@@ -3217,16 +3263,7 @@ def check_scalar_constants(exe, path):
         caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c428 c3")
         data, _ = program([callee, caller])
         struct.pack_into("<I", data, 0x98+16, 0x1010)
-        # The literal lives past the two runtime function records.
-        sh = 0x98+240+40
-        data.extend(bytes(0x440-len(data)))
-        for offset in (8, 16):
-            struct.pack_into("<I", data, sh+offset, 0x40)
-        struct.pack_into("<I", data, sh+36, 0xc0000040 if writable else 0x40000040)
-        struct.pack_into("<" + kind, data, 0x420, number)
-        if reloc:
-            struct.pack_into("<II", data, 0x98+112+5*8, 0x2030, 12)
-            struct.pack_into("<IIHH", data, 0x430, 0x2000, 12, 0xa020, 0)
+        set_call_literal(data, kind, number, writable, reloc)
         path.write_bytes(data)
         cmd = f"explain call:rva:{pc:x} 1"
         row, assembly, again = run(exe, path, [cmd, "function-asm entry 24", cmd], mode="--session-compact")
@@ -5336,6 +5373,7 @@ if __name__ == "__main__":
         check_packed_scalar_math(exe, root / "packed-math.dll")
         check_mixed_scalars(exe, root / "scalars.dll")
         check_packed_scalars(exe, root / "packed-scalars.dll")
+        check_stack_load_literals(exe, root / "stack-load-literals.dll")
         check_copied_store_literals(exe, root / "copied-store-literals.dll")
         check_scalar_constants(exe, root / "scalar-constants.dll")
         check_early_literals(exe, root / "early-literals.dll")

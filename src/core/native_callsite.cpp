@@ -1266,11 +1266,12 @@ struct PreparedArguments {
     using Values=FunctionCode::KnownCall::PreparedValues;
     const WinStackWidths &widths;
     Values values{};
+    std::array<Reg,WinStackWidths{}.size()> fallback{};
     unsigned seen=0;
 
     explicit PreparedArguments(const WinStackWidths &stack):widths(stack) {}
 
-    void record(unsigned i,Value value) {
+    void record(unsigned i,Value value,Reg stored=ZYDIS_REGISTER_NONE) {
         const unsigned flag=1u<<i;
         if (!(seen&flag)) values[i]=value;
         else if (values[i]!=value) {
@@ -1281,6 +1282,17 @@ struct PreparedArguments {
                 const auto low=number(old.value,widths[i]);
                 old=low==number(value.value,widths[i]) ? low : Value{};
             } else old={};
+        }
+        // A copied value can differ at a join even when every path
+        // leaves the same source register live from store to call.
+        if (i<fallback.size()) {
+            if (!(seen&flag)) fallback[i]=stored;
+            else if (fallback[i]!=stored) fallback[i]=ZYDIS_REGISTER_NONE;
+            if (values[i].kind==Value::Missing && fallback[i]!=ZYDIS_REGISTER_NONE) {
+                const auto lane=xmm_id(fallback[i]);
+                values[i]=lane<0 ? Value{Value::Register,static_cast<unsigned>(fallback[i])}
+                                 : Value{Value::Vector,static_cast<unsigned>(lane)};
+            }
         }
         seen|=flag;
     }
@@ -1304,15 +1316,16 @@ struct PreparedArguments {
 
     struct Path {
         unsigned changed_xmm=0;
-        unsigned pending=0,stable=0,vectors=0;
-        std::array<std::uint16_t,WinStackWidths{}.size()> source{};
-        std::array<std::uint8_t,std::tuple_size_v<Values>> writes{},lanes{};
+        unsigned pending=0,vectors=0;
+        std::array<std::uint16_t,std::tuple_size_v<Values>> source{};
+        std::array<std::uint8_t,std::tuple_size_v<Values>> writes{};
+        std::array<Reg,WinStackWidths{}.size()> stored{};
 
         // A copy can still name a register which is overwritten before
         // the call. Keep the current producer separate from the source
         // of the outgoing store, the only safe name for a fallback.
         void follow(unsigned slot,unsigned lane,unsigned bits) {
-            lanes[slot]=static_cast<std::uint8_t>(lane);
+            source[slot]=static_cast<std::uint16_t>(lane);
             writes[slot]=static_cast<std::uint8_t>(bits);
             vectors|=1u<<slot;
             pending|=1u<<slot;
@@ -1350,7 +1363,7 @@ struct PreparedArguments {
             if (reg && (src.size>=32 || low_register(src))) {
                 source[slot]=static_cast<std::uint16_t>(reg);
                 pending|=1u<<slot;
-                if (!hidden && !(reg&changed)) stable|=1u<<slot;
+                if (!hidden && !(reg&changed)) stored[slot]=full(src.reg.value);
                 return;
             }
             const auto lane=xmm_id(src.reg.value);
@@ -1360,19 +1373,14 @@ struct PreparedArguments {
             const bool scalar=(width==32 && (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_VMOVSS)) ||
                 (width==64 && (m==ZYDIS_MNEMONIC_MOVSD || m==ZYDIS_MNEMONIC_VMOVSD));
             if (scalar && lane>=0) {
-                source[slot]=static_cast<std::uint16_t>(lane);
                 follow(slot,lane,width);
-                if (!hidden && !(changed_xmm&(1u<<lane))) stable|=1u<<slot;
+                if (!hidden && !(changed_xmm&(1u<<lane))) stored[slot]=src.reg.value;
                 return;
             }
             out.record(slot,{});
         }
         void commit(PreparedArguments &out,unsigned i,Value v={}) {
-            if (v.kind==Value::Missing && (stable&(1u<<i))) {
-                if (vectors&(1u<<i)) v={Value::Vector,source[i]};
-                else v={Value::Register,static_cast<unsigned>(ZYDIS_REGISTER_RAX+std::countr_zero(source[i]))};
-            }
-            out.record(i,v);
+            out.record(i,v,i<stored.size() ? stored[i] : ZYDIS_REGISTER_NONE);
             pending&=~(1u<<i);
         }
         void finish(PreparedArguments &out) {
@@ -1386,13 +1394,14 @@ struct PreparedArguments {
             if (!pending) return;
             for (auto mask=pending&vectors;lane>=0 && mask;mask&=mask-1) {
                 const unsigned i=std::countr_zero(mask);
-                if (lanes[i]!=lane) continue;
+                if (source[i]!=lane) continue;
                 if (j) commit(out,i);
                 else floating(out,i,image,ip,op,writes[i],xmm_write(op.ins,op.ops,writes[i]==32 ? 1u : 3u));
             }
             const auto reg=bit(dst.reg.value);
             // A scratch register can hold a different value at the call.
-            // Inspect only its closest definition before the store.
+            // Only a pure copy covering the whole store can move the
+            // search to another register. Keep the fallback unchanged.
             for (auto mask=pending&~vectors;reg && mask;mask&=mask-1) {
                 const unsigned i=std::countr_zero(mask);
                 if (source[i]!=reg) continue;
@@ -1405,7 +1414,19 @@ struct PreparedArguments {
                     if (zero(op)) v=number(0,widths[i],full);
                     else if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
                         v=number(dst.size==32 ? U32(src.imm.value.u) : src.imm.value.u,widths[i],full);
-                    else if (op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && dst.size==64 && widths[i]==64 &&
+                    else if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.size==dst.size && dst.size>=32) {
+                        if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size>=writes[i]) {
+                            const auto from=bit(src.reg.value);
+                            if (from && from!=bit(ZYDIS_REGISTER_RSP)) {
+                                source[i]=static_cast<std::uint16_t>(from);
+                                continue;
+                            }
+                        } else if (src.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                            const auto addr=xref::static_address(image,ip,op.ins,src);
+                            if (addr) if (const auto raw=image.fixed_word(*addr,src.size))
+                                v=number(*raw,widths[i],full);
+                        }
+                    } else if (op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && dst.size==64 && widths[i]==64 &&
                              op.ins.address_width==64 && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
                              src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
                              src.mem.disp.value>=0)
