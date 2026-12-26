@@ -3000,8 +3000,11 @@ struct Probe {
                 s.values[id].bytes &= written;
                 // The original register had to lose its value. A copy
                 // out and back with no intervening clobber says nothing.
-                if (!depth && !unix_abi && (initial_args&(1u<<id)) && (nonvolatile&(1u<<copy_src)) &&
-                    s.values[id].origin==id+1 && s.values[id].bytes==written && prior[id].origin!=id+1)
+                // A scratch register outside the argument bank is also
+                // usable while its original bytes remain live.
+                if (!depth && !unix_abi && (initial_args&(1u<<id)) && copy_src!=4 &&
+                    !(initial_args&(1u<<copy_src)) && s.values[id].origin==id+1 &&
+                    s.values[id].bytes==written && prior[id].origin!=id+1)
                     zeros.reloaded|=1u<<id;
                 if (op.size==64) {
                     s.stack[id]=prior_stack[copy_src];
@@ -3018,6 +3021,11 @@ struct Probe {
                 }
                 current=home_move.reload;
                 current.bytes|=preserved;
+                // A private home can replace the register copy. An
+                // exposed home carries only possible_alias on reload.
+                if (!depth && !s.frame_escaped && op.size>=32 && current.origin==id+1 &&
+                    current.bytes==written && prior[id].origin!=id+1)
+                    zeros.reloaded|=1u<<id;
             } else {
                 if (op.size>=32) s.values[id]={};
                 else s.values[id].bytes &= ~written;

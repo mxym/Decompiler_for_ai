@@ -686,6 +686,28 @@ def check_scalar_trials(exe, path):
         row, = views(code, [setup.replace("4889d9", "")])
         assert "sub_1000(" not in row, row
 
+    # The original home is now at RSP+48. The complete entry bytes
+    # must survive until the reload and the home must remain private.
+    home = "48894c2408 4883ec28 8b442450 03c2 4401c0 4401c8 "
+    into_call = "ff1500010000 4883c428 c3"
+    for operations, valid in (("31c9 488b4c2430", True), ("31c9 8b4c2430", True),
+                              ("488b4c2430", False), ("31c9 668b4c2430", False),
+                              ("31c9 884c2430 488b4c2430", False),
+                              ("488d4c2430 ff1500020000 488b4c2430", False),
+                              ("31c9 488b4c2430 b100", False)):
+        code = home + operations + into_call
+        row, = views(code, [fifth + regs], focus=True)
+        assert ("sub_1000(" in row) == valid, (operations, row)
+    code = home + "31c9 488b4c2430 " + into_call
+    assert "sub_1000(" not in views(code, [fifth + regs.replace("4889d9", "")])[0]
+
+    # R11 can hold the copy locally. A clobber of even one byte,
+    # or an opaque call while it is live, invalidates the restore.
+    scratch = "4883ec28 4989cb 8b442450 03c2 4401c0 4401c8 31c9 "
+    for change in ("", "41b300", "ff1500020000"):
+        row, = views(scratch + change + "4c89d9 " + into_call, [fifth + regs], focus=True)
+        assert ("sub_1000(" in row) == (not change), (change, row)
+
     # An aligned scratch pointer can occupy the same offset as a
     # register home. The actual input is read independently by the
     # target. No read, a partial store or an overlapping address fails.
