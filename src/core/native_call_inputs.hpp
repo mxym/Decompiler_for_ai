@@ -17,7 +17,8 @@ bool preserved_probe_call(const Image &image,std::uint32_t ip,std::uint32_t targ
 
 // A possible layout is not a signature. Keep the original partial
 // observations alongside it until the physical caller has been checked.
-// Unfinished bodies also require agreement across independent callers.
+// An open layout needs corroboration by callers or a verified local
+// frame and an independent setup at this particular instruction.
 struct WinCallTrial {
     std::array<std::uint8_t,4> bits{};
     WinStackWidths stack{};

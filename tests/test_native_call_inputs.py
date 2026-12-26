@@ -2810,6 +2810,52 @@ def check_peer_setups(exe, path):
         assert first == repeat and ("sub_1010(rcx)" in text(first)) == valid, (group, peer, first)
 
 
+def check_local_layout(exe, path):
+    # A fixed Win64 frame supplies storage for the outgoing arguments.
+    # The second path leaves the observed prefix open at an indirect tail.
+    full = "8b442428 0301 03c2 4401c0 4401c8 85c0 7406 ff2500010000 c3"
+    integer = "8b01 03c2 85c0 7406 ff2500010000 c3"
+    slot = "c744242007000000 "
+    bank = "4889d9 ba04000000 41b803000000 41b902000000"
+    pair = "4889d9 ba04000000"
+
+    def inspect(body, setup, unwind="01040100 04620000", start="4883ec38", end="4883c438 c3"):
+        child = bytes.fromhex(body)
+        entry = 0x1000 + (len(child)+15)//16*16
+        code = bytes.fromhex(start + " " + setup)
+        pc = entry + len(code)
+        data, _ = program([child, code + direct(0xe8, pc, 0x1000) + bytes.fromhex(end)])
+        struct.pack_into("<I", data, 0x98+16, entry)
+        append_unwind(data, ["01000000", unwind])
+        path.write_bytes(data)
+        q = f"explain call:rva:{pc:x} 1"
+        first, whole, repeat = run(exe, path, [q, "explain entry", q], mode="--session-compact")
+        assert text(first) == text(repeat), (first, repeat)
+        ordered = "sub_1000(" in text(first)
+        assert ordered == ("sub_1000(" in text(whole)), (first, whole)
+        return text(first)
+
+    assert inspect(full, slot + bank) == "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)"
+    assert inspect(integer, pair) == "sub_1000(rbx,edx=4)"
+    assert inspect(integer, "ba04000000") == "sub_1000(entry.rcx,edx=4)"
+    assert inspect("8b01 85c0 7406 ff2500010000 c3", "4889d9") == "sub_1000(rbx)"
+    assert inspect("b825000000 c3", "") == "sub_1000()"
+    # The extra byte backs the object passed through R10 in the first
+    # case. A pointer to an adjacent object cannot explain that write.
+    assert inspect(integer, "4c8d542420 c64424202c 4c89d1 ba04000000") == "sub_1000(rsp+32,edx=4)"
+
+    # An extra byte in the next slot, a live address used locally, or
+    # an assignment before the last few moves defeats a short prefix.
+    for case in ((full, slot), (full, bank), (full, slot + bank, "01040100 04420000"),
+                 (full, slot + "c644242801 " + bank), (integer, "c644242001 " + pair),
+                 (integer, "4c8d442440 498900 " + pair),
+                 (integer, "4c8d542428 c64424202c 4c89d1 ba04000000"),
+                 (integer, "41b808000000 " + "90 " * 16 + pair),
+                 (integer, "4d89c4 " + pair), ("b825000000 c3", "31c9")):
+        row = inspect(*case)
+        assert "sub_1000(" not in row, (case, row)
+
+
 def check_forwarded_stack_peers(exe, path):
     # An unresolved exit leaves the target's observed prefix open. Two
     # wrappers preserve the integer bank and forward two incoming slots.
@@ -7320,6 +7366,7 @@ if __name__ == "__main__":
         check_reconverging_values(exe, root / "diamonds.dll")
         check_anonymous_recursion(exe, root / "anonymous.dll")
         check_peer_setups(exe, root / "peers.dll")
+        check_local_layout(exe, root / "local-layout.dll")
         check_forwarded_stack_peers(exe, root / "forwarded-stack-peers.dll")
         check_msvc_stack_peer(exe, root / "msvc-stack-peer.dll")
         check_peer_entries(exe, root / "peer-entries.dll")

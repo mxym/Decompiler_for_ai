@@ -1508,6 +1508,8 @@ class CallDefinitions {
     unsigned join_work=128;
     unsigned peer_work=256,literal_work=256,literal_leaves=16;
     std::optional<CallPeers> entry_peers;
+    std::optional<Image::StackAllocation> caller_frame;
+    bool frame_checked=false;
     std::vector<std::pair<U32,unsigned>> leaf_masks,entry_uses;
     std::optional<std::vector<const FunctionOp *>> vector_saves;
     bool scalar_preserved(Iter at,unsigned id,bool &saved);
@@ -2524,6 +2526,47 @@ public:
         return scan(scan,at,need);
     }
 
+    // For a single-site layout require an ordinary Win64 call and space
+    // for the home area and every stack position. Reuse the prologue
+    // proof within this function, never across an extent boundary.
+    bool outgoing_area(Iter call,unsigned words) {
+        if (!code.bound || *code.bound<=entry || code.windowed || code.fragment || code.inferred || code.overlap ||
+            !code.partial.empty() || code.ops.begin()->first!=entry || code.resume_rva ||
+            !code.local_branches_known() || call->second.non_branch_entry || call->second.remote_label)
+            return false;
+        if (!frame_checked) {
+            frame_checked=true;
+            caller_frame=image.fixed_stack_allocation(*code.bound-1);
+            if (!caller_frame) {
+                if (const auto fp=checked_pointer_frame(image,entry,*code.bound,&code))
+                    caller_frame=Image::StackAllocation{entry,fp->body,*code.bound,fp->bytes,fp->probe_call};
+            }
+            if (caller_frame && caller_frame->probe_call) {
+                const auto probe=code.ops.find(caller_frame->probe_call);
+                if (probe==code.ops.end() || !probe->second.direct ||
+                    !preserved_probe_call(image,probe->first,*probe->second.direct,96)) caller_frame.reset();
+            }
+        }
+        return caller_frame && caller_frame->begin==entry && caller_frame->body<=call->first &&
+               caller_frame->end==*code.bound && caller_frame->bytes>=32+8*words;
+    }
+
+    // A locally consumed address can still be the next argument. Look
+    // past the final moves, up to the preceding call or block boundary.
+    bool next_argument_used(Iter call,unsigned count) const {
+        if (count>=std::size(win)) return false;
+        const unsigned mask=bit(win[count]);
+        for (unsigned left=48;left && call!=code.ops.begin();--left) {
+            if (call->second.incoming || !fallthrough(call)) break;
+            const auto &[pc,op]=*--call;
+            if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) break;
+            if (!visible_data(op.ins)) continue;
+            for (unsigned i=0;i<op.ins.operand_count_visible;++i)
+                if (inputs(op.ops[i])&mask) return true;
+        }
+        return false;
+    }
+
     bool confirm_scalar(Iter call,const WinCallTrial &trial,CallInputs &out,FunctionCode::KnownCall &site,
                         unsigned &work,unsigned &lookups,std::optional<CallPeers> &peers,bool padded) {
         if (!trial || !work || code.inferred || code.fragment || code.overlap || (!code.partial.empty() && !padded) ||
@@ -2545,7 +2588,22 @@ public:
         const unsigned required=integer ? (1u<<candidate.count)-1 : candidate.required;
         // The local and forwarding checks may prove different positions.
         const auto local=local_definitions(call,candidate,required,true);
-        if (local!=required && (integer || (prepared(call,candidate,regs)|local)!=required)) return false;
+        const bool full=local==required;
+        if (!full && !integer && (prepared(call,candidate,regs)|local)!=required) return false;
+        const auto count=static_cast<unsigned>(std::ranges::count_if(candidate.stack,
+            [](auto width){return width!=0;}));
+        // A physical caller can corroborate the observed prefix without
+        // another function nearby. Demand a fresh last register for an
+        // integer prefix, or a real setup in addition to the stack stores.
+        // Pure forwarding, mixed bit copies and recursion still need peers.
+        const bool local_only=trial.peers && !trial.recursive && !trial.typed_setup &&
+            !padded && call->second.direct && *call->second.direct!=entry &&
+            (!integer || (local&(1u<<(candidate.count-1)))) &&
+            outgoing_area(call,count) &&
+            (!caller_frame->probe_call || full) &&
+            (!count || candidate.vectors || local_definitions(call,candidate,15,true)) &&
+            (!integer || !out.unresolved || !next_argument_used(call,candidate.count));
+        if (integer && !full && !local_only) return false;
         FunctionCode::KnownCall evidence;
         // The same ordinal may still be live in the integer bank
         // when an XMM argument is forwarded through an opaque helper.
@@ -2555,14 +2613,12 @@ public:
         bool bit_copy=false;
         if (other_preparation(call,candidate,regs,work,padded,!code.windowed,&evidence,&trial,&bit_copy)) return false;
         candidate.alternatives=false;
-        if (trial.peers || bit_copy) {
+        if ((trial.peers && !local_only) || bit_copy) {
             if (!peers) {
                 if (!lookups) return false;
                 --lookups;
                 peers=win64_trial_peers(image,*call->second.direct,trial,entry);
             }
-            const auto count=static_cast<unsigned>(std::ranges::count_if(candidate.stack,
-                [](auto width){return width!=0;}));
             if (integer) {
                 if (!peers->supports(candidate.count) || !(peers->repeated&(1u<<candidate.count)) ||
                     (peers->stack_seen && (!out.closed_stack || peers->unpaired_stack))) return false;
@@ -3094,7 +3150,9 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                         if (offset+v.size/8<=first) continue;
                         if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return true;
                         continue;
-                    } else if (v.size<32 || offset!=first) continue;
+                    // An 8- or 16-bit store in the next slot is still a
+                    // competing preparation for an open layout.
+                    } else if (offset!=first || (v.size<32 && !(trial && trial->peers))) continue;
                     if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
                         if (padded_extent) return true;
                         flow.stack_write|=!flow.stack_read;
@@ -3160,6 +3218,21 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                 flow.sources.older_literals(*facts,image,code,ip);
         }
         if (facts) flow.sources.finish(*facts);
+        // A byte written at the next stack position may initialize a
+        // local passed by address. The address can be copied through a
+        // saved register or prepared before the current basic block.
+        if (flow.stack_write && !flow.stack_address && pointers && body && !sysv &&
+            !flow.stack_needed && !flow.vectors_needed && !flow.partial_gpr && !padded_extent &&
+            !layout.caller_trial && !layout.alternatives && layout.resolved) {
+            if (const auto *frames=focused_frames(image,code,*body,at->first)) {
+                for (unsigned i=0;i<layout.count;++i) {
+                    if ((pointers&bit(args[i])) && (frames->offsets[i]&~FrameCopies::saved)==unsigned(first)) {
+                        flow.stack_address=true;
+                        break;
+                    }
+                }
+            }
+        }
         return flow.conflict();
     };
     Preparation initial;
@@ -3410,7 +3483,9 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         const bool recursive_trial=recursive && input.trial.recursive && code.partial.empty() &&
             !code.overlap && code.jumps.empty() && (code.switches.empty() || code.switch_edges_closed) &&
             !op.non_branch_entry && (!op.incoming || !input.trial.peers);
-        if (input.empty_trial && code.bound && !code.inferred && !code.fragment && !code.windowed &&
+        if ((input.empty_trial || (input.resolved && input.closed_stack && !input.unresolved && !input.stack[0] &&
+             !image.sysv_abi() && !input.count && definitions.outgoing_area(call,0))) &&
+            code.bound && !code.inferred && !code.fragment && !code.windowed &&
             !unwind && !code.resume_rva && code.local_branches_known() &&
             !setup && op.direct && !recursive && !dwarf && !pdb &&
             !input.count && !input.trial && prior==code.known_calls.end() &&
@@ -3420,8 +3495,17 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             row.kind=BodyRowKind::ForwardCall;
             continue;
         }
-        const bool confirmed=op.direct && input.trial && (!recursive || recursive_trial) && !unwind && !dwarf && !pdb &&
-            definitions.confirm_scalar(call,input.trial,input,site,trial_work,trial_lookups,
+        // One consumed register followed by untouched slots is a common
+        // open prefix. Keep the candidate local to this instruction.
+        auto trial=input.trial;
+        if (op.direct && !trial && input.caller_trial && !input.encoded && !input.required && !input.vectors &&
+            !input.stack[0] && input.count && input.count<std::size(win) && !image.sysv_abi() && !recursive &&
+            !unwind && !dwarf && !pdb && definitions.outgoing_area(call,0)) {
+            for (unsigned i=0;i<input.count;++i) trial.bits[i]=static_cast<std::uint8_t>(input.bits[i]);
+            trial.peers=true;
+        }
+        const bool confirmed=op.direct && trial && (!recursive || recursive_trial) && !unwind && !dwarf && !pdb &&
+            definitions.confirm_scalar(call,trial,input,site,trial_work,trial_lookups,
                                        saved->second.trial_support,padded_inputs);
         if (reused && !confirmed && (!other_budget || !input.resolved || !input.count || input.required ||
             input.unresolved || input.alternatives || input.bounded_body || input.encoded ||
