@@ -1630,6 +1630,17 @@ struct SwitchFacts::Workspace {
 
 namespace {
 using Tables = std::map<std::uint32_t,SwitchTable>;
+// Every incoming edge must execute the local proof. For a provisional
+// loop the final replay can check the hoisted base and index at the load.
+bool skips_guard(const Tables &tables,std::uint32_t target,bool call=false) {
+    for (auto it=tables.lower_bound(target);it!=tables.end() && it->first-target<=switch_entry_window;++it) {
+        const auto &t=it->second;
+        const auto first=!call && t.possible() && t.loop ? t.loop->header : t.proof_start;
+        if (target>first) return true;
+    }
+    return false;
+}
+
 enum class Goal { Base, CarriedBase, Probe, Bound, Field, Closure, SpillTrial };
 struct Query {
     Goal goal;
@@ -1642,6 +1653,7 @@ struct Query {
     std::uint32_t final_nop=0;
     bool local_writes=false;
     LocalSpills *local_pairs=nullptr;
+    std::vector<std::uint32_t> *missing=nullptr;
 };
 
 // A taken edge can land on MOVZX esi,ax immediately before JMP [rsi*8+...].
@@ -1669,7 +1681,7 @@ bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsig
 template<class S>
 std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std::uint32_t end,
                                     const Tables *known,const Query &query,bool &retry) {
-    const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes,local_pairs]=query;
+    const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes,local_pairs,missing]=query;
     auto *snapshot=!facts || !targets.empty() ? nullptr :
                    std::is_same_v<S,State> ? &facts->basic : &facts->extended;
     const bool copied=checked>=0;
@@ -2008,7 +2020,24 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                     for (auto dest:targets) arm(dest,1);
                 } else if (known) {
                     const auto it=known->find(ip);
-                    if (it==known->end()) { partial=true; continue; }
+                    if (it==known->end()) {
+                        // Only record instructions that this walk reached.
+                        // Never infer a preceding instruction from raw bytes.
+                        if (missing && local && missing->empty()) {
+                            missing->push_back(ip);
+                            auto prior_end=ip-start;
+                            while (prior_end && missing->size()<std::tuple_size_v<SwitchSequence>) {
+                                auto pos=prior_end-1;
+                                while (pos && boundaries[pos]==255) --pos;
+                                if (boundaries[pos]!=prior_end-pos) break;
+                                missing->push_back(start+pos);
+                                prior_end=pos;
+                            }
+                            std::reverse(missing->begin(),missing->end());
+                        }
+                        partial=true;
+                        continue;
+                    }
                     const auto &table=it->second;
                     if (!closing && table.possible()) partial=true;
                     // For a byte-indexed prefix, also propagate through
@@ -2036,17 +2065,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                 update(taken,image,ip,ins,ops,calls);
                 if (refine(taken,ins.mnemonic,true)) {
                     if (!closing) checked_entry(dest,s,taken);
-                    else {
-                        // A standalone xref proof can run before the caller
-                        // has seen all back edges. No direct edge may skip
-                        // the local selector proof or jump past the load.
-                        const auto target=static_cast<std::uint32_t>(dest);
-                        for (auto it=known->lower_bound(target);it!=known->end() &&
-                             it->first-target<=switch_entry_window;++it) {
-                            const auto &t=it->second;
-                            if (t.possible() && t.loop && target>t.loop->header) return {};
-                        }
-                    }
+                    else if (skips_guard(*known,static_cast<std::uint32_t>(dest))) return {};
                     enqueue(static_cast<std::uint32_t>(dest),taken,dest<=ip);
                 }
             } else {
@@ -2077,6 +2096,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                 // root. An interior call still adds an unknown entry.
                 if ((dest>=start && dest<end) || (dest>=0 && dest<image.pe.image_size &&
                     !regions.pieces.empty() && regions.locate(static_cast<std::uint32_t>(dest)).second)) {
+                    if (closing && skips_guard(*known,static_cast<std::uint32_t>(dest),true)) return {};
                     if (dest!=start || !frame.body || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
                         ins.operand_width!=64) enqueue(static_cast<std::uint32_t>(dest),{});
                 }
@@ -2218,7 +2238,8 @@ std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint
     return result;
 }
 
-bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,std::uint32_t last,bool padded) {
+bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,std::uint32_t last,bool padded,
+                   std::vector<std::uint32_t> *missing=nullptr) {
     std::uint32_t jump=0;
     for (const auto &[ip,table]:tables) {
         if (!table.possible() || table.checked_local_domain()) continue;
@@ -2231,6 +2252,7 @@ bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,s
     if (!fn || first!=fn->first || (last>=fn->second &&
         !(image.is_elf() && FunctionRegions{image,*fn,true}.locate(last,true).second))) return false;
     Query query{Goal::Closure,first,jump,0,0,{}};
+    query.missing=missing;
     if (padded) {
         // The enclosing extent still has a fall-through. An independently
         // checked NOP gap can only take it out of this local graph.
@@ -2242,7 +2264,41 @@ bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,s
     }
     return walk(image,first,fn->second,&tables,query).has_value();
 }
+
+bool nested_loop(const Image &image,Tables &tables,std::uint32_t start,std::uint32_t jump,
+                 std::span<const std::uint32_t> missing) {
+    // A second dispatch may be reachable only through this loop's cases.
+    // Keep both tables private until a fresh walk proves the complete graph.
+    // Bound this retry to a single additional table in the same runtime row.
+    if (missing.empty() || image.symbols || image.go_code(start)) return false;
+    const auto fn=image.function_range(jump);
+    if (!fn || fn->first!=start || fn->second-start>65536) return false;
+    auto eligible=[](const SwitchTable &t) {
+        return !t.prefix && !t.roots_only && t.other_local.empty() && t.targets.size()<=1024;
+    };
+    if (!eligible(tables.begin()->second)) return false;
+    auto next=read_switch(image,missing,start,fn->second,SwitchView::Cases,&tables);
+    if (!next || !eligible(*next)) return false;
+    if (next->loop) next->partial_paths=true;
+    else if (next->possible() || !next->otherwise) return false;
+    tables.emplace(missing.back(),std::move(*next));
+    // A case of either table could enter the other after its guard.
+    for (const auto &[ip,t]:tables) for (const auto target:t.targets) {
+        if (target<start || target>=fn->second || skips_guard(tables,target)) return false;
+    }
+    return closed_tables(image,tables,start,jump,false);
+}
 } // namespace
+
+bool closed_switch_loop(const Image &image,std::uint32_t start,std::uint32_t jump,SwitchTable &table) {
+    Tables tables;
+    auto &root=tables.emplace(jump,std::move(table)).first->second;
+    std::vector<std::uint32_t> missing;
+    const bool closed=closed_tables(image,tables,start,jump,false,&missing) ||
+                      nested_loop(image,tables,start,jump,missing);
+    table=std::move(root);
+    return closed;
+}
 
 bool switch_call_writes(const Image &image,const std::map<std::uint32_t,SwitchTable> &tables,
                         std::string_view partial,std::uint32_t start,std::uint32_t end) {

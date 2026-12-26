@@ -314,6 +314,90 @@ def rva_retry(exe, root):
             assert {0x100e, 0x1030, 0x1040} <= {r["rva"] for r in listing["lines"]}
 
 
+def nested_retry(exe, root):
+    # Only the first case reaches the second dispatch. The inner table
+    # may use its own guard and LEA, or share the outer base in R8.
+    path = root / "nested-retry.exe"
+
+    def check(arm, target, valid, local=False):
+        data = fixture()
+        emit(data, 0, "48 8d 52 04 4c 8d 05 f5 ef ff ff 48 89 d3 45 85 c9 74 6c "
+             "83 3b 01 77 f6 8b 03 41 8b 8c 80 00 20 00 00 49 03 c8 ff e1")
+        emit(data, 0x70, "b8 03000000 c3")
+        struct.pack_into("<II", data, 0x400, 0x1030, 0x1050)
+        if local:
+            second = 0x1045
+            emit(data, 0x30, "83 fa 01 77 3b 89 d0 4c 8d 15 d2 0f 00 00 49 63 0c 82 4c 01 d1 ff e1")
+            emit(data, 0x50, arm)
+            emit(data, 0x60, "c3")
+            struct.pack_into("<ii", data, 0x410, target-0x2010, 0x1070-0x2010)
+        else:
+            second = 0x1044
+            emit(data, 0x30, "83 7b 04 01 77 3a 8b 43 04 41 8b 8c 80 08 20 00 00 49 03 c8 ff e1")
+            emit(data, 0x50, "b8 07000000 c3")
+            emit(data, 0x60, arm)
+            struct.pack_into("<II", data, 0x408, target, 0x1070)
+        path.write_bytes(data)
+        cmd = ("xref 1050\nxref 1070\nfunction-asm entry 64\nexplain 1025[*] 8\n"
+               f"explain {second:x}[*] 8\nxref 1050\n")
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=cmd.encode(),
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        outer, inner, listing, table, other, again = map(json.loads, result.splitlines())
+        assert outer == again, (outer, again)
+        assert ("partial" not in listing["scope"]) == valid, listing
+        for response, mapping, site in ((outer, table, 0x1025), (inner, other, second)):
+            hits = [r["rva"] for r in response["lines"] if r["text"] == "indirect-jump"]
+            assert hits == ([site] if valid else []), (arm, target, response)
+            assert (mapping.get("scope") == "switch; 2 slots") == valid, mapping
+
+    for arm, target, valid in (
+            ("31 c0 c3", 0x1060, True),
+            ("eb ac", 0x1060, True),
+            ("eb ac", 0x100e, True),
+            ("45 31 c0 eb a9", 0x1060, False),
+            ("eb b6", 0x1060, False),
+            ("eb d4", 0x1060, False),
+            ("eb d5", 0x1060, False),
+            ("ff e2", 0x1060, False),
+            ("c3", 0x1018, False),
+            ("c3", 0x1036, False)):
+        check(arm, target, valid)
+    check("eb bc", 0x1060, True, local=True)
+    check("eb e3", 0x1060, False, local=True)           # bypass by jump
+    check("e8 e0ffffff c3", 0x1060, False, local=True)  # bypass by call
+    check("c3", 0x1035, False, local=True)              # bypass by case label
+
+
+def copied_siblings(exe, root):
+    # Independent comparisons use R10D and R11D copies of ECX. A case
+    # from the second table can bypass the checks on either path.
+    path = root / "two-copies.exe"
+    for arm, valid in (
+            ("c3", True), ("eb be", True), ("eb c6", False), ("eb de", True),
+            ("eb ce", False), ("eb d3", False),
+            ("45 31 c0 eb db", False), ("41 89 d3 eb db", False), ("ff e1", False)):
+        data = fixture()
+        emit(data, 0, "85 d2 74 1c 4c 8d 05 f5 0f 00 00 41 89 ca eb 20")
+        emit(data, 0x20, "4c 8d 05 e9 0f 00 00 41 89 cb eb 14")
+        emit(data, 0x30, "83 f9 02 77 3b 4b 63 04 90 4c 01 c0 ff e0")
+        emit(data, 0x40, "83 f9 02 77 2b 4b 63 04 98 4c 01 c0 ff e0")
+        for addr in (0x50, 0x54, 0x58, 0x68, 0x6c, 0x70):
+            emit(data, addr, "c3")
+        emit(data, 0x60, arm)
+        for off, labels in ((0, (0x1050, 0x1054, 0x1058)), (16, (0x1060, 0x1068, 0x106c))):
+            struct.pack_into("<iii", data, 0x400+off, *(ip-0x2000-off for ip in labels))
+        path.write_bytes(data)
+        cmd = b"xref 1058\nxref 106c\nfunction-asm entry 64\nexplain 103c[*] 4\nexplain 104c[*] 4\n"
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=cmd,
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        left, right, listing, first, second = map(json.loads, result.splitlines())
+        assert ("partial" not in listing["scope"]) == valid, listing
+        for response, mapping, site in ((left, first, 0x103c), (right, second, 0x104c)):
+            hits = [r["rva"] for r in response["lines"] if r["text"] == "indirect-jump"]
+            assert hits == ([site] if valid else []), (arm, response)
+            assert (mapping.get("scope") == "switch; 3 slots") == valid, mapping
+
+
 def sibling_tables(exe, root):
     # Separate incoming bounds, separate table bases. All five dispatches
     # normally end at the same two terminal instructions. The third table
@@ -1018,6 +1102,8 @@ def run(exe, root):
     copied_selector(exe, root)
     retry_default(exe, root)
     rva_retry(exe, root)
+    nested_retry(exe, root)
+    copied_siblings(exe, root)
     path = root / "loops.exe"
 
     def check(data, valid=True, interrupt=False, padded=False):

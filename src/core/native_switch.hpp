@@ -58,6 +58,8 @@ struct SwitchTable {
 // partial listing. An alternate entry or a missing edge forbids replay.
 bool switch_coverage(const Image &image,std::map<std::uint32_t,SwitchTable> &tables,std::string &partial,
                      std::uint32_t first,std::uint32_t last);
+// The reverse index sees a single ordered table before visiting its arms.
+bool closed_switch_loop(const Image &,std::uint32_t start,std::uint32_t jump,SwitchTable &table);
 
 unsigned relative_preview_slots(const Image &,std::uint32_t after,std::uint32_t end,
                                 std::uint32_t table,unsigned count);

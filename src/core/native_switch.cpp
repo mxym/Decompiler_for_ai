@@ -1762,7 +1762,11 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     // Sorting the destinations first would lose the selector associated
     // with each arm, especially when several slots share one destination.
     const bool verify_slots=computed && !needs_bound_proof;
-    const bool ordered=view==SwitchView::Cases || verify_slots || retry_default || carried;
+    // A copied selector can require a second table to close every path.
+    // Preserve slot order even when the first bound was only a probe.
+    const bool copied_loop=view==SwitchView::Destinations && separate && relative32 && !image.symbols &&
+                           out.loop && count<=1024 && end-start<=65536;
+    const bool ordered=view==SwitchView::Cases || verify_slots || retry_default || carried || copied_loop;
     if (ordered) out.targets.reserve(count);
     std::vector<std::uint32_t> starts;
     starts.reserve(std::min(count,256u));
@@ -1914,23 +1918,19 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         out.pointer_base=static_cast<std::uint32_t>(table);
         out.pointer_slots=slots;
     }
+    if (view==SwitchView::Destinations && (retry_default || carried || (copied_loop && out.possible()))) {
+        // Check every case back edge before publishing a reverse edge.
+        // The index keeps distinct targets, so do this before deduplication.
+        if (closed_switch_loop(image,start,w[jump].ip,out)) out.partial_paths=false;
+        else {
+            if (retry_default) return {};
+            out.roots_only=true;
+        }
+    }
     // A relocated prefix or a copied selector on a subset of paths
     // establishes local labels but no unconditional reverse jump edge.
     if (view==SwitchView::Destinations && !fixed && (out.prefix || (separate && out.possible())))
         out.roots_only=true;
-    if (view==SwitchView::Destinations && (retry_default || carried)) {
-        // Check every case back edge before publishing a reverse edge.
-        // The index keeps distinct targets, so do this before deduplication.
-        std::map<std::uint32_t,SwitchTable> tables;
-        auto &pending=tables.emplace(w[jump].ip,std::move(out)).first->second;
-        std::string partial;
-        switch_coverage(image,tables,partial,start,w[jump].ip);
-        if (pending.possible() || !partial.empty()) {
-            if (retry_default) return {};
-            pending.roots_only=true;
-        }
-        out=std::move(pending);
-    }
     if (out.roots_only && (starts.empty() || starts.front()<start || starts.back()>=end)) return {};
     if (view!=SwitchView::Cases) out.targets=std::move(starts);
     else group_aliases(out,starts);
