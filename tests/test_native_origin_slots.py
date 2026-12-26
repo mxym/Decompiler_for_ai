@@ -51,6 +51,70 @@ def check_frame_suffix(exe, path):
             assert ("stack value unresolved" in scope)==(not expected), answer
 
 
+def check_import_writes(exe, path):
+    from test_native_call_inputs import add_crt_import
+
+    def case(symbol, expected, setup="", *, module="ucrtbase.dll", slot=40, thunk=False,
+             post="", **options):
+        prefix = bytes.fromhex(f"4883ec68 c74424{slot:02x} 78563412 " + setup)
+        call = 0x1000+len(prefix)
+        tail = bytes.fromhex(post + f" 8b5424{slot:02x} 4883c468 c3")
+        start = call+(5 if thunk else 6)+len(bytes.fromhex(post))
+        if thunk:
+            data,entries = program([prefix+bytes.fromhex("e800000000")+tail, bytes.fromhex("ff2500000000")])
+            struct.pack_into("<i", data, 512+len(prefix)+1, entries[1]-call-5)
+            struct.pack_into("<i", data, 512+entries[1]-entries[0]+2, 0x2160-entries[1]-6)
+        else:
+            op = bytes.fromhex("ff15") + struct.pack("<i", 0x2160-call-6)
+            data,_ = program([prefix+op+tail])
+        add_crt_import(data,module,symbol,**options)
+        path.write_bytes(data)
+        query = f"origin {start:x},mem32[rsp+{slot}]"
+        result,via,again = session(exe,path,query,f"origin {start+4:x},edx",query,compact=True)
+        assert result["lines"]==again["lines"]
+        if expected is None:
+            assert not result["lines"] and "stack store:" not in str(via), (symbol, setup, result, via)
+        elif expected=="overwrite":
+            assert text(result)==["mov [rax-0x08], edx"], result
+            assert any(x["rva"]==call+6 and "stack store:" in x["text"] for x in via["lines"]), via
+        else:
+            assert text(result)==[expected] and "assumes Win64 call frame" in result["scope"], (symbol, result)
+            witness = call if "memset" in expected else 0x1004
+            assert any(line["rva"]==witness for line in via["lines"]), (symbol, result, via)
+
+    old = "u32(0x12345678)"
+    case("strlen",old,thunk=True)
+    case("memcmp",old,module="VCRUNTIME140.dll")
+    case("strlen",old,module="API-MS-WIN-CRT-STRING-L1-1-0.DLL",slot=32)
+    case("strlen",None,slot=31)
+    case("strlen",None,writable=True)
+    case("strlen",None,thunk=True,delayed=True)
+    case("strlen",None,module="myucrtbase.dll")
+    case("strlen2",None)
+    to = "488d4c24"
+    count4 = " baab010000 41b804000000"
+    case("memcpy",old,to+"24"+count4,thunk=True)
+    case("memmove",None,to+"25"+count4)
+    case("memcpy",None,to+"28"+count4)
+    case("wmemcpy",None,to+"24"+count4)
+    # Byte count does not wrap at 32 bits. A too-wide size_t cannot
+    # turn a possible clobber into a zero-length copy.
+    case("wmemcpy",None,to+"24 41b800000080")
+    case("memcpy",None,to+"24 49b80000000001000000")
+    case("memcpy",None,to+"24 49b8ffffffffffffffff")
+    case("memset",old,to+"2c"+count4,thunk=True)
+    case("memset","u32(0xabababab) ; memset",to+"28"+count4,thunk=True)
+    case("memset",None,to+"28 41b804000000")
+    case("memset",None,to+"28 31d2")
+    case("memset",None,to+"29"+count4)
+    case("memset",None,"4889d9"+count4)
+    case("memset",old,"4531c0")
+    case("memset",None,to+"28"+count4,post="88442429")
+    # The destination returned in RAX can cause a later alias.
+    case("memcpy","overwrite",to+"30"+count4,post="8950f8")
+    case("memcpy",old,to+"30"+count4,post="895008")
+
+
 def check_callee_footprints(exe, path):
     # Load the same saved dword after each helper. Only a complete bound
     # disjoint from that dword lets the old write survive the call.
@@ -933,6 +997,7 @@ def check_vector_spill_gpr_slices(exe, path):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
+        check_import_writes(exe, Path(tmp)/"imports.dll")
         check_callee_footprints(exe, Path(tmp)/"footprints.dll")
         check_frame_operands(exe, Path(tmp)/"frame-operands.dll")
         check_stack_portions(exe, Path(tmp)/"portions.dll")

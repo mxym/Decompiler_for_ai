@@ -7,6 +7,7 @@
 #include "native_flow.hpp"
 #include "native_function.hpp"
 #include "native_integer.hpp"
+#include "native_pe_runtime.hpp"
 #include "native_switch.hpp"
 #include "native_xref_decode.hpp"
 extern "C" {
@@ -54,7 +55,9 @@ struct OriginCache::Data {
     };
     struct FrameEffect {
         enum Kind { Reset, Convention, Private, DropBase } kind=Reset;
+        enum class RuntimeWrite : std::uint8_t { Unknown, Read, Copy, Wide, Fill };
         std::int64_t start=0,bytes=-1;
+        RuntimeWrite runtime=RuntimeWrite::Unknown;
     };
     struct Call {
         std::uint32_t ip=UINT32_MAX;
@@ -500,6 +503,47 @@ int stack_vector_source(const Instruction &op) {
         op.op[2].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(op.op[2].reg.value)>=0) return 2;
     return -1;
 }
+// CRT contracts apply only to immutable, non-delay Win64 import
+// transfers. A local name, a symbol in another DLL or an indirect
+// register call carries no such guarantee.
+using RuntimeWrite=OriginCache::Data::FrameEffect::RuntimeWrite;
+static RuntimeWrite runtime_write(const Decoder &decoder,const Image &image,
+        std::uint32_t ip,const ZydisDecodedInstruction &ins) {
+    if (!image.import_directory.present || image.sysv_abi() || ins.operand_width!=64 ||
+        ins.mnemonic!=ZYDIS_MNEMONIC_CALL || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        ins.operand_count_visible!=1 || !image.readonly_section(ip,ins.length,true)) return RuntimeWrite::Unknown;
+    std::string name;
+    if (ins.raw.imm[0].is_relative) {
+        const auto at=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
+        if (at<0 || at>=image.pe.image_size) return RuntimeWrite::Unknown;
+        name=ordinary_import_thunk_name(image,static_cast<std::uint32_t>(at));
+    } else {
+        Instruction op;
+        if (decoder.read(image,ip,op)) name=ordinary_import_target_name(image,ip,ins,op.op[0]);
+    }
+    const auto split=name.find('!');
+    if (split==name.npos || image.go_code(ip)) return RuntimeWrite::Unknown;
+    const auto dll=std::string_view(name).substr(0,split),symbol=std::string_view(name).substr(split+1);
+    const auto module=[&](std::string_view expected){return pe_module_is(dll,expected);};
+    const bool crt=module("msvcrt.dll") || module("ucrtbase.dll") || module("ucrtbased.dll") ||
+        module("api-ms-win-crt-string-l1-1-0.dll") || module("api-ms-win-crt-private-l1-1-0.dll");
+    if (crt || module("vcruntime140.dll") || module("vcruntime140d.dll")) {
+        if (symbol=="memset") return RuntimeWrite::Fill;
+        if (symbol=="memcpy" || symbol=="memmove") return RuntimeWrite::Copy;
+        if (symbol=="memcmp" || symbol=="memchr") return RuntimeWrite::Read;
+    }
+    if (!crt) return RuntimeWrite::Unknown;
+    if (symbol=="strncpy") return RuntimeWrite::Copy;
+    if (symbol=="wmemcpy" || symbol=="wmemmove" || symbol=="wcsncpy" || symbol=="wmemset")
+        return RuntimeWrite::Wide;
+    for (const auto label:{"strlen","strnlen","strcmp","strncmp","strchr","strrchr","strstr",
+                           "wcslen","wcsnlen","wcscmp","wcsncmp","wcschr","wcsrchr","wcsstr","wmemcmp","wmemchr"})
+        if (symbol==label) return RuntimeWrite::Read;
+    return RuntimeWrite::Unknown;
+}
+
+std::string stack_bits(std::uint64_t value,unsigned bits);
+
 struct StackHistory {
     struct Write {
         // A negative length is an unknown write, zero is no write.
@@ -508,11 +552,18 @@ struct StackHistory {
         std::uint16_t element_bytes=0;
         std::uint8_t stride_shift=0;
         bool vector_slice=false;
+        bool all_below=false;
+        std::int16_t fill=-1;
         // A call may write its own frame and a separate caller object.
         // Save the untouched gap as offsets within this clobber.
         std::uint32_t gap_start=0,gap_end=0;
+        std::optional<std::uint64_t> filled(std::int64_t start,unsigned bits) const {
+            if (fill<0 || !bits || bits>64 || (bits&7) ||
+                start<address+gap_end || start+bits/8>address+bytes) return {};
+            return (UINT64_C(0x0101010101010101)*fill)&fixed_width::low(bits);
+        }
         bool overlaps(std::int64_t start,std::int64_t end) const {
-            if (!bytes || end<=address || start>=address+bytes) return false;
+            if (!bytes || (!all_below && end<=address) || start>=address+bytes) return false;
             if (gap_end && start>=address+gap_start && end<=address+gap_end) return false;
             if (!stride_shift || start<=address) return true;
             // The possible writes start at address + k * stride. A query
@@ -546,6 +597,10 @@ struct StackHistory {
         if (has_sp && ins.raw.imm[0].is_relative && !image.sysv_abi()) {
             if (const auto effect=bounded_stack_effect(decoder,image,ip,ins,has_bp)) return *effect;
         }
+        if (has_sp) {
+            const auto effect=runtime_write(decoder,image,ip,ins);
+            if (effect!=RuntimeWrite::Unknown) return {FrameEffect::Convention,0,-1,effect};
+        }
         if (ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
             call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_RBP)!=CallEffect::Unproved) return {FrameEffect::Convention};
         return {};
@@ -559,6 +614,35 @@ struct StackHistory {
         if (slot.ip!=ip || slot.has_bp!=has_bp)
             slot={ip,has_bp,inspect_call(decoder,image,ip,ins,true,has_bp)};
         return slot.effect;
+    }
+    // At CALL the entire home area and memory below RSP are available
+    // to the runtime. Only a known destination range can affect the
+    // remaining caller bytes. Evaluate it afresh for every path.
+    static Write runtime_effect(State &state,RuntimeWrite kind) {
+        auto &[frame,regs]=state;
+        const auto dest=regs.values[1],value=regs.values[2],count=regs.values[8];
+        frame.assumes_call_frame=true;
+        for (unsigned i:{0u,1u,2u,8u,9u,10u,11u}) regs.values[i]={};
+        regs.extended.clear();
+        Write w{frame.sp,32,-1};
+        w.all_below=true;
+        if (kind==RuntimeWrite::Read) return w;
+        regs.values[0]=dest;
+        if (count.kind!=StackValue::Number) return {0,-1};
+        if (!count.high) return w;
+        if (dest.kind!=StackValue::Offset) return {0,-1};
+        const auto first=dest.low-frame.sp;
+        const auto last=dest.high-frame.sp+count.high*(kind==RuntimeWrite::Wide ? 2 : 1);
+        if (last<=32) return w;
+        w.bytes=last;
+        if (first>=32 && first<=UINT32_MAX) {
+            w.gap_start=32;
+            w.gap_end=static_cast<std::uint32_t>(first);
+            if (kind==RuntimeWrite::Fill && dest.low==dest.high && count.low==count.high &&
+                value.kind==StackValue::Number && value.low==value.high)
+                w.fill=static_cast<std::uint8_t>(value.low);
+        }
+        return w;
     }
     static Write extended_write(State &state,const ApxWrites &effects,std::int64_t *operand_slot,bool vector_stores) {
         auto &[frame,regs]=state;
@@ -643,6 +727,7 @@ struct StackHistory {
             }
             if (verified_calls) {regs={}; frame.bp=Frame::unknown; return w;}
             const auto effect=allow_abi ? frame_effect(decoder,image,ip,op.ins,frame) : FrameEffect{};
+            if (effect.runtime!=RuntimeWrite::Unknown) return runtime_effect(state,effect.runtime);
             // The cached summary cannot depend on incoming aliases. Retry
             // an opaque footprint with this path's actual frame pointers.
             // A different predecessor must start with its own values.
@@ -774,6 +859,13 @@ struct StackHistory {
         bool reached_start=false;
         int blocking=-1;
     };
+    std::optional<NativeLine> fill_line(std::span<const std::uint32_t> path,const Definition &def,
+                                         std::int64_t start,unsigned bits) const {
+        if (def.blocking<0) return {};
+        const auto value=writes[def.blocking].filled(start,bits);
+        if (!value) return {};
+        return NativeLine{path[def.blocking],"stack store: "+stack_bits(*value,bits)+" ; memset"};
+    }
     // Win64 home space has an address but no implicit argument value. A
     // callee can pass the coordinate outwards to look for an actual store.
     static bool incoming_slot(std::int64_t start,unsigned bits) {
@@ -1485,6 +1577,11 @@ void stack_operand_input(NativeAnswer &out,const Decoder &decoder,const Image &i
                          std::span<const std::uint32_t> path,unsigned pos,bool reaches_entry,unsigned limit,
                          const StackHistory &stack,OriginScan::OperandInput input,std::int64_t start,
                          const StackHistory::Definition &def,OriginScan *scan) {
+    if (auto fill=stack.fill_line(path,def,start,input.slot.bits)) {
+        fill->text.insert(0,input.role+": ");
+        append_input(out,std::move(*fill),limit);
+        return;
+    }
     if (def.index>=0) {
         const auto &write=stack.writes[def.index];
         const auto ip=path[def.index];
@@ -1959,6 +2056,10 @@ class XmmTrace {
             const auto reg=xmm_id(src.reg.value)>=0 ? src.reg.value : register_part(src.reg.value,length*8,delta);
             if (reg==ZYDIS_REGISTER_NONE) return false;
             spills.push_back({static_cast<unsigned>(def.index),(slice>>begin)<<(delta/4),reg});
+            return true;
+        }
+        if (auto fill=stack->fill_line(path,def,at,length*8)) {
+            text+=" ; "+fill->text+"@+0x"+hex_rva(fill->rva);
             return true;
         }
         if (def.argument) {text+=StackHistory::argument_text(image,entry,def.argument,at,true); return true;}
@@ -2610,6 +2711,12 @@ std::optional<StackOrigin::Store::Literal> stored_literal(
 // immediate or the sign-extended imm32 of a qword write.
 std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Image &image,std::uint32_t ip,
     const StackHistory::Write &w,std::int64_t start,const OriginScan::StackRead &read) {
+    if (const auto filled=w.filled(start,read.bits)) {
+        const auto value=*filled;
+        auto text=stack_bits(value,read.bits)+" ; memset";
+        if (!read.offset) text.insert(0,"stack store: ");
+        return StackOrigin::Store{{ip,std::move(text)},ZYDIS_REGISTER_NONE,StackOrigin::Store::Literal{ip,value}};
+    }
     if (w.source<0) return {};
     auto byte=static_cast<unsigned>(start-w.address);
     Instruction op;
@@ -2815,7 +2922,7 @@ static StackOrigin::Step reaching_store(const Decoder &decoder,const Image &imag
         const auto &w=writes[--n];
         if (w.bytes<0) return Step::Unknown;
         if (!w.overlaps(start,end)) continue;
-        if (w.source<0 || start<w.address || end>w.address+w.bytes) return Step::Unknown;
+        if ((w.source<0 && w.fill<0) || start<w.address || end>w.address+w.bytes) return Step::Unknown;
         const auto ip=code[n].ip;
         for (const auto &store:result.stores) if (store.line.rva==ip) return Step::Stored;
         if (result.stores.size()>=4) return Step::Unknown;
@@ -3548,6 +3655,10 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         if (frame.assumes_call_frame) note_frame();
                         const auto start=slot+(pop && id==effects.stack_next ? 8 : 0)+unsigned(high);
                         const auto def=stack->find(pos,start,copy,reaches_entry && frame.entry_coordinates);
+                        if (auto fill=stack->fill_line(history,def,start,copy)) {
+                            append_input(out,std::move(*fill),limit);
+                            return out;
+                        }
                         if (def.index>=0) {
                             extended={};
                             wanted=store_source(def.index,start,copy,&extended);
@@ -4107,6 +4218,10 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         m==ZYDIS_MNEMONIC_MOV && bits==64 && !byte && reaches_entry &&
                         stack->before[pos].entry_coordinates;
                     const auto def=stack->find(pos,start,bits,reaches_entry && stack->before[pos].entry_coordinates,vector_slice);
+                    if (auto fill=stack->fill_line(history,def,start,bits)) {
+                        append_input(out,std::move(*fill),limit);
+                        return out;
+                    }
                     if (def.index>=0) {
                         const auto &w=stack->writes[def.index];
                         if (vector_slice && w.vector_slice) {
