@@ -3281,7 +3281,9 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         }
         site.sequence_setup|=(reversed || stack_assignment) && !independent;
         if (site.incomplete && !site.stack[0] && !(site.inputs&~supplied)) continue;
-        if (site.incomplete || site.sequence_setup) site.omit=0;
+        // Retain liveness proofs for the independent subset of an ordered
+        // group. The renderer still spells every write kept before CALL.
+        if (site.incomplete) site.omit=0;
         // The existing scalar proof joins all visible predecessors and
         // stops at clobbers. Keep original rows for nonadjacent writes.
         // An address or observable load keeps its physical expression.
@@ -4243,6 +4245,77 @@ static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned s
     return location();
 }
 
+// A group can require physical ordering for a single load or store.
+// Keep that ordering without repeating every independent assignment
+// before the call. A nonzero entry is the one-based argument position.
+using SetupPositions=std::array<std::uint8_t,7>;
+static SetupPositions setup_positions(const FunctionCode::KnownCall &site,
+                                      decltype(FunctionCode::ops)::const_iterator call,unsigned count,
+                                      std::span<const std::string> projected,unsigned resolved,bool focus) {
+    SetupPositions result{};
+    if (count>result.size()) return result;
+    unsigned reads=0,writes=0;
+    // Memory operations must retain their execution order. An access
+    // kept before the call keeps all earlier accesses there too.
+    unsigned first_memory=static_cast<unsigned>(result.size()),loads=0;
+    while (count) {
+        --count;
+        const auto &op=(--call)->second;
+        const auto &ins=op.ins;
+        if (ins.operand_count_visible!=2 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            !visible_data(ins) || op.names || op.remote_label || op.non_branch_entry) break;
+        const bool clear=zero(op);
+        const auto m=ins.mnemonic;
+        if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD &&
+            m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_LEA && !clear) break;
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        const auto source=clear ? 0u : inputs(src);
+        if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            unsigned pos=0;
+            if (m==ZYDIS_MNEMONIC_MOV && frame_slot(dst,ins.address_width) &&
+                dst.mem.base==ZYDIS_REGISTER_RSP && dst.mem.disp.value>=32 && dst.mem.disp.value<=48 &&
+                !(dst.mem.disp.value%8) && !(source&writes)) {
+                const auto i=static_cast<unsigned>((dst.mem.disp.value-32)/8);
+                // The selected call exposes the physical stack slot. On a
+                // whole page keep its store and the typed operand separate.
+                if (focus && 4+i<first_memory && dst.size==site.stack[i] && !(site.stack_floating&(1u<<i)) &&
+                    (src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE || (src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                     source && src.size==dst.size))) pos=4+i;
+            }
+            if (pos) result[count]=static_cast<std::uint8_t>(pos+1);
+            first_memory=pos;
+            reads|=source|inputs(dst);
+            continue;
+        }
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER) break;
+        const auto reg=full(dst.reg.value);
+        const auto dest=bit(reg);
+        if (!dest || reg==ZYDIS_REGISTER_RSP) break;
+        const auto slot=static_cast<unsigned>(std::ranges::find(win,reg)-win);
+        const bool load=src.type==ZYDIS_OPERAND_TYPE_MEMORY && m!=ZYDIS_MNEMONIC_LEA;
+        // Keep pre-resolved frame expressions and literals at the use.
+        // An observable assignment to the register must remain separate.
+        const bool place=slot<std::size(win) && slot<site.count &&
+            !(resolved&(1u<<slot)) &&
+            (site.inputs&~site.vectors&(1u<<slot)) && dst.size>=32 &&
+            dst.size==physical_width(site,slot) && (!clear || !op.live_flags_after) &&
+            !(dest&(reads|writes)) && !(source&writes) && (!load || slot<first_memory) &&
+            (slot>=projected.size() || projected[slot].empty());
+        if (place) result[count]=static_cast<std::uint8_t>(slot+1);
+        if (load) {
+            // Do not split a pair of reads in reverse argument order
+            // between a prefix statement and an argument expression.
+            if (slot>=first_memory && loads)
+                for (auto mask=loads;mask;mask&=mask-1) result[std::countr_zero(mask)]=0;
+            if (place) loads|=1u<<count;
+            first_memory=place ? slot : 0;
+        }
+        reads|=source;
+        writes|=dest;
+    }
+    return result;
+}
+
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression,
                              std::span<const std::string> inputs,bool show_inferred_inputs,FocusedCall *focus,
@@ -4255,7 +4328,8 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     const auto extra=leading ? leading-1 : unsigned(chain);
     auto begin=std::next(code.ops.find(row.rva),extra);
     const auto setup_count=row.kind==BodyRowKind::CallSetup ? row.count-extra : 0u;
-    const auto ip=std::next(begin,setup_count)->first;
+    const auto call=std::next(begin,setup_count);
+    const auto ip=call->first;
     auto known=code.known_calls.find(ip);
     auto incoming=[&](unsigned i) -> unsigned {
         if (!focus || !focus->origins || focus->origins->ip!=ip || i>=focus->origins->inputs.size()) return {};
@@ -4290,8 +4364,13 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         if (!row.repeated_call) evidenced_inputs|=observed->bytes|observed->words;
         if (!expression) evidenced_inputs|=observed->entry_read32;
     }
-    // Up to six GPRs and one additional explicit assignment.
+    const auto positions=physical && !observed->incomplete && !image.sysv_abi() &&
+        !chain && !leading && setup_count ?
+        setup_positions(*observed,call,setup_count,inputs,
+                        frame|constants|(observed->literals ? observed->literals->mask : 0u),
+                        focus!=nullptr) : SetupPositions{};
     std::array<std::string,7> values;
+    std::string joined,sequence;
     unsigned sequenced=0;
     for (unsigned i=0;i<setup_count;++i,++begin) {
         const auto &[at,op]=*begin;
@@ -4350,12 +4429,14 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 if (!used && dead_from(image,code,ip+row.op->ins.length,reg)) continue;
             }
         }
-        const bool omit=!stack && known!=code.known_calls.end() && (known->second.omit&bit(dst.reg.value));
+        const unsigned position=i<positions.size() ? positions[i] : 0;
+        const bool omit=!stack && known!=code.known_calls.end() && (!physical || position) &&
+            (known->second.omit&bit(dst.reg.value));
         const bool brief=compact && !omit && (!stack || prefix);
         auto origin=(row.entry_inputs>>(3*(i+extra)))&Copies::slot;
         // Apply the final register state only to an unmodified copy
         // at the call. Keep explicit expressions and sequenced updates.
-        if (!origin && focus && focus->origins && !chain && !prefix && !leading &&
+        if (!origin && focus && focus->origins && !chain && (!prefix || position) && !leading &&
             !op.names && dst.size==64 && !op.object_inputs[1] && register_copy(op)) {
             const auto regs=slots(image);
             const auto slot=static_cast<unsigned>(std::ranges::find(regs,dst.reg.value)-regs.begin());
@@ -4482,19 +4563,25 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 input=omit ? std::move(literal) : std::string(ZydisRegisterGetString(op.ops[0].reg.value))+"="+literal;
             }
         }
-        values[index]=std::move(input);
+        if (!physical) values[index]=std::move(input);
+        else if (observed->incomplete) {
+            if (i) sequence+=",";
+            sequence+=input;
+        } else if (position) {
+            const unsigned slot=position-1;
+            if (stack) {
+                using Value=FunctionCode::KnownCall::PreparedValue;
+                const auto *value=observed->prepared_values ? &(*observed->prepared_values)[slot-4] : nullptr;
+                if (value && value->kind==Value::Number && value->write_bits==dst.size)
+                    input=stack_argument(*observed,slot-4,true);
+                else if (value && value->kind==Value::Address && dst.size==64)
+                    input="mem64[rsp+"+std::to_string(8*slot)+"]=rsp+"+std::to_string(value->value);
+                else if (input.starts_with("[")) input.insert(0,"mem"+std::to_string(dst.size));
+            }
+            values[slot]=std::move(input);
+        } else if (!input.empty()) sequence+=input+"; ";
     }
     if (observed && observed->incomplete) visible_inputs&=evidenced_inputs;
-    std::string joined,sequence;
-    if (physical) {
-        for (unsigned i=0;i<setup_count;++i) {
-            if (observed->incomplete) {
-                if (i) sequence+=",";
-                sequence+=values[i];
-            } else if (!values[i].empty()) sequence+=values[i]+"; ";
-            values[i].clear();
-        }
-    }
     const unsigned count=known==code.known_calls.end() ? setup_count : known->second.count;
     for (unsigned i=0;i<count;++i) {
         if (observed && !(visible_inputs&(1u<<i))) continue;
@@ -4576,7 +4663,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         for (unsigned i=0;i<observed->stack.size() && observed->stack[i];++i) {
             if (shown_stack&(1u<<i)) continue;
             if (!joined.empty()) joined+=",";
-            if (!i && !values[4].empty()) joined+=values[4];
+            if (i<values.size()-4 && !values[4+i].empty()) joined+=values[4+i];
             else joined+=stack_argument(*observed,i,focus!=nullptr);
         }
     }

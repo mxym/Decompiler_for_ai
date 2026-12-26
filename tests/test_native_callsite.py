@@ -1543,6 +1543,39 @@ def check_call_setup_extras(exe, root):
     assert "edi = 0, esi = 0, edx = 0, ecx = 0, r8d = 0, r9d = 0, eax = 0);" in wide, wide
 
 
+def check_ordered_arguments(exe, root):
+    # Six inputs and two observable loads are independent of function names.
+    path = root/"totals.dll"
+    leaf = bytes.fromhex("488b442428 480301 4803c2 4c01c0 4c01c8 4803442430 c3")
+    stores = "48897c2428 4c896c2420 "
+    addresses = "4889f1 488d5620 4c8d4640 4c8d4e60"
+
+    def inspect(setup):
+        head = bytes.fromhex("4883ec38 " + setup)
+        pc = 0x1020 + len(head)
+        tail = b"\xe8" + struct.pack("<i", 0x1000-pc-5) + bytes.fromhex("4883c438 c3")
+        data, entries = program([leaf, head + tail])
+        assert entries == [0x1000, 0x1020]
+        struct.pack_into("<I", data, 0x98 + 16, entries[1])
+        path.write_bytes(data)
+        query = f"explain call:rva:{pc:x} 1"
+        row, view, asm, repeat = run(exe, path, [query, "explain 1020 64", "function-asm 1020 64",
+                                                query], mode="--session-compact")
+        assert row == repeat and "1000" in text(view), (row, view)
+        assert "rsp+40" in text(view) and "rsp+32" in text(view), view
+        assert any(line["rva"] == pc and line["text"].startswith("call") for line in asm["lines"]), asm
+        return text(row)
+
+    row = inspect(stores + addresses)
+    assert "[rsp+40]=rdi; sub_1000(rcx=rsi,rdx=rsi+32,r8=rsi+64,r9=rsi+96,mem64[rsp+32]=r13,rdi)" in row, row
+    row = inspect(stores + "488b4d00 488b5508 4c8b4510 4c8b4d18")
+    assert "sub_1000(rcx=[rbp],rdx=[rbp+8],r8=[rbp+16],r9=[rbp+24],r13,rdi)" in row, row
+    reverse = inspect(stores + "488b5508 488b4d00 4c8b4510 4c8b4d18")
+    assert reverse.index("[rbp+8]") < reverse.index("[rbp]") < reverse.index("sub_1000("), reverse
+    narrow = inspect("48897c2428 44896c2420 " + addresses)
+    assert "sub_1000(" not in narrow and "[rsp+32]=r13d" in narrow, narrow
+
+
 def check_ordered_inputs(exe, root):
     path = root/"ledger.dll"
     # Read the unit price and quantity in instruction order. Reading the
@@ -2511,6 +2544,7 @@ if __name__ == "__main__":
         check_indexed_call_evidence(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_ordered_arguments(Path(sys.argv[1]).resolve(), Path(tmp))
         check_ordered_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_automatic_call_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))
