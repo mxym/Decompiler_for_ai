@@ -502,6 +502,29 @@ def check_fragmented_search(src, session, run):
     assert [h["needle"] for h in picked] == words[2:4] and all(
         h["offset"] == offsets[5*mib] and context.decode() in h["context"] for h in picked), picked
 
+    # Split the same captured pages into three PE sections. Swap among
+    # all three plans, a module scan, and a physical file interval.
+    header_at = unpack_from("<Q", payload, unpack_from("<I", payload, 52)[0]+8)[0]
+    pack_into("<H", payload, header_at+0x86, 3)
+    pack_into("<I", payload, header_at+0x98+16, 0x2000)
+    for i, (name, start, span) in enumerate(((b".text", 0, 6), (b".rdata", 6, 6), (b".data", 12, 8))):
+        pack_into("<8sIIIIIIHHI", payload, header_at+0x98+240+i*40, name, span*mib, 0x2000+start*mib,
+                  0, 0, 0, 0, 0, 0, 0x60000020 if not i else 0x40000040)
+    start = offsets[6*mib-page]+page-4
+    payload[start:start+4] = b"July"
+    second = offsets[6*mib]
+    payload[second:second+6] = b"-total"
+    src.write_bytes(payload)
+    areas = session("search-in .text "+tag, "search-in .rdata "+label, "search-in .data "+label,
+                    "search July-total", "search-in 0..4 MDMP", "search-in .text July-total",
+                    "search-in .rdata July-total", "search-in .data "+tag, "search-in .unknown z",
+                    "search-next", "search-in .text "+tag)
+    assert "error" in areas[8] and areas[1]["partial"] and not areas[2].get("partial")
+    assert not areas[5]["hits"] and not areas[6]["hits"]
+    points = [offsets[pos-pos%page]+pos%page for pos, _ in positions]
+    assert [h["offset"] for row in areas for h in row.get("hits", [])] == [
+        want[0][0], *points, start, 0, want[3][0], want[4][0], want[0][0]], areas
+
     # A short selection takes the serial path. Keep the context just
     # before the 1 MiB window, even if the match spans two physical runs.
     cut = mib+4

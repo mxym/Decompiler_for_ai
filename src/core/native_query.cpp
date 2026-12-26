@@ -166,22 +166,31 @@ SearchSelection search_selection(std::span<const std::uint8_t> data,std::string_
 // SessionSearch caches results by physical file interval. Never insert
 // stitched data into that cache. Only the foreground advances the cursors
 // for non-overlapping matches and translates their RVAs into file offsets.
+struct CapturedRegion {
+    SearchSelection view;
+    CapturedPlan plan;
+    explicit CapturedRegion(SearchSelection selection) : view(std::move(selection)),plan(view) {}
+};
+
 struct CapturedIndex {
     CapturedLayout layout;
     std::optional<ParallelSearch> pool;
+    // Only the module and its validated, disjoint PE sections can enter
+    // here. Their plans are bounded by the capture, even when the caller
+    // alternates among many sections. Numeric file ranges stay separate.
+    std::map<std::string,CapturedRegion,std::less<>> regions;
     // The background queue borrows layout. Join it before releasing layout.
     LiteralIndex literals;
     explicit CapturedIndex(const DumpModule &module) : layout(module) {}
-};
-
-struct SearchRegion {
-    std::string name;
-    SearchSelection view;
-    std::optional<CapturedPlan> plan;
+    CapturedRegion *find(std::string_view name) {
+        const auto it=regions.find(name);
+        return it==regions.end() ? nullptr : &it->second;
+    }
 };
 
 struct CapturedSearch {
     CapturedIndex &index;
+    const SearchSelection &view;
     CapturedPlan &plan;
     std::size_t origin;
     CapturedWindow block;
@@ -191,9 +200,9 @@ struct CapturedSearch {
     bool fold,learn=false;
     std::size_t cursor=0,chunk=0,remaining=0;
     std::array<std::size_t,2> next{};
-    CapturedSearch(CapturedIndex &index,SearchRegion &region,std::string_view word,bool ignore_case,
+    CapturedSearch(CapturedIndex &index,CapturedRegion &region,std::string_view word,bool ignore_case,
                    std::size_t occupied)
-        : index(index),plan(*region.plan),origin(index.layout.position(region.view.rvas.front())),
+        : index(index),view(region.view),plan(region.plan),origin(index.layout.position(view.rvas.front())),
           narrow(word,ignore_case,false),wide(word,ignore_case,true),
           literal(word,narrow,wide),
           encoding(std::ranges::all_of(word,[](unsigned char c){return c<128;}) ? "ascii" : "utf8"),
@@ -220,7 +229,7 @@ struct CapturedSearch {
 
     // After a short foreground probe, compare independent candidate starts.
     // A worker may see an overlapping match. Return to the ordered scan there.
-    std::size_t first(const SearchSelection &view,std::span<const std::uint8_t> data,std::size_t ahead) {
+    std::size_t first(std::span<const std::uint8_t> data,std::size_t ahead) {
         const auto matches=[&](const CapturedWindow &part) {
             return visit_pair(part.bytes,part.base,0,part.starts,{&narrow,&wide},next,fold,
                               [](unsigned,std::size_t){return true;});
@@ -243,7 +252,7 @@ struct CapturedSearch {
         return plan.chunks.size();
     }
 
-    void page(NativeAnswer &out,const SearchSelection &view,const native::Image &image,unsigned limit) {
+    void page(NativeAnswer &out,const native::Image &image,unsigned limit) {
         const auto data=image.bytes;
         const auto ahead=std::max(narrow.size(),wide.size())-1;
         constexpr auto per_page=(1u<<20)/CapturedPlan::step;
@@ -258,7 +267,7 @@ struct CapturedSearch {
                     }
                     if (out.hits.empty() && chunk>=probe_end && plan.chunks.size()-chunk>=16 &&
                         ahead<=CapturedPlan::step && search_workers()>1) {
-                        chunk=first(view,data,ahead);
+                        chunk=first(data,ahead);
                         if (chunk==plan.chunks.size()) return;
                     }
                     const auto &part=plan.chunks[chunk++];
@@ -1793,13 +1802,11 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
         native::ExceptionCache exceptions(image);
         std::optional<search_detail::BlockIndex> search_index;
         std::optional<SessionSearch> strings;
-        // Alternating between one section and its module should only need
-        // two selection plans. Both borrow the same module filter and pool.
-        search_detail::SearchRegion selected_region,previous_region;
+        search_detail::SearchSelection selection;
         std::optional<search_detail::CapturedIndex> captured_index;
         std::unique_ptr<search_detail::CapturedSearch> captured;
         search_detail::SearchSelection::Range selected_bytes{};
-        std::string needle;
+        std::string region,needle;
         std::optional<NativeAnswer::Hit> pending_hit;
         std::size_t part=0;
         bool resume=false;
@@ -1880,34 +1887,34 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 const bool start=request.mode==NativeMode::Search;
                 if (start) {
                     if (request.location.empty()) return selection_error("expected search text");
-                    if (selected_region.view.ranges.empty() || selected_region.name!=request.from) {
-                        if (previous_region.plan && previous_region.name==request.from) {
-                            captured.reset();
-                            std::swap(selected_region,previous_region);
+                    auto *area=captured_index ? captured_index->find(request.from) : nullptr;
+                    if (!area && (selection.ranges.empty() || region!=request.from)) {
+                        auto next=search_detail::search_selection(image,request.from,gpu!=GpuMode::On);
+                        if (!next.error.empty()) return selection_error(std::move(next.error));
+                        if (!next.rvas.empty()) {
+                            if (!captured_index) captured_index.emplace(*image.dump);
+                            area=&captured_index->regions.try_emplace(std::string(request.from),std::move(next)).first->second;
                         } else {
-                            auto next=search_detail::search_selection(image,request.from,gpu!=GpuMode::On);
-                            if (!next.error.empty()) return selection_error(std::move(next.error));
-                            captured.reset();
-                            if (selected_region.plan) previous_region=std::move(selected_region);
-                            selected_region={std::string(request.from),std::move(next),{}};
+                            selection=std::move(next);
+                            region=request.from;
                         }
                     }
                     part=0;
-                    if (!selected_region.view.rvas.empty()) {
-                        if (!captured_index) captured_index.emplace(*image.dump);
-                        if (!selected_region.plan) selected_region.plan.emplace(selected_region.view);
-                        captured=std::make_unique<search_detail::CapturedSearch>(*captured_index,selected_region,request.location,
+                    if (area) {
+                        captured=std::make_unique<search_detail::CapturedSearch>(*captured_index,*area,request.location,
                             search_ignore_case,search_index ? search_index->literal_bytes() : 0);
-                    } else if (selected_region.view.ranges.size()>1) needle=request.location;
+                    } else {
+                        captured.reset();
+                        if (selection.ranges.size()>1) needle=request.location;
+                    }
                     pending_hit.reset();
                     resume=false;
                 } else if (!strings && !captured) return selection_error("search-next requires a previous search");
-                const auto &selection=selected_region.view;
                 NativeAnswer result;
                 if (captured) {
                     result.native_hits=supported;
-                    result.partial_search=selection.partial;
-                    captured->page(result,selection,image,request.limit);
+                    result.partial_search=captured->view.partial;
+                    captured->page(result,image,request.limit);
                     return result;
                 }
                 if (pending_hit) {
