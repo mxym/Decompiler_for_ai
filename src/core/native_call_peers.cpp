@@ -486,7 +486,11 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers
         [](const auto &op,U32 at){return op.ip<at;});
     if (it==code.ops.end() || it->ip!=pc || it->length!=5 || it->flow!=Flow::Call ||
         it->target!=target || code.transfer(pc)) return;
-    if (code.external_cleanups && (!trial || !trial->stack[0])) return;
+    // A separate cleanup funclet cannot bypass the local setup. Keep
+    // register-only evidence to a complete mixed four-position group,
+    // never an integer reset or a potentially open suffix.
+    if (code.external_cleanups &&
+        (!trial || (!trial->stack[0] && !(trial->vectors && trial->bits[3])))) return;
     if (trial) {
         stack_group(image,code,it,*trial,out);
         // Stack and scalar trials have their own cache and use no

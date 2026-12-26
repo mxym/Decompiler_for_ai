@@ -933,6 +933,22 @@ def check_scalar_trials(exe, path):
         row, = views(body, [fifth + regs])
         assert "sub_1000(" not in row, (body, row)
 
+    # RDX is consumed independently of its saved qword. Its home is
+    # later reused for a dword result, leaving stale/exposed high bytes.
+    bank = "4889d9 4889f2 f20f1017 41b902000000"
+
+    def low_scratch(use="4885d2", write="89442438", load="8b442438", group=bank, count=2):
+        body = "4889542410 " + use + " 8b01 f20f2cc2 4401c8 85c0 7503 31c0 c3 "
+        body += "4883ec28 31c0 4c8d4c2438 " + write + " ff1500010000 " + load + " 4883c428 c3"
+        return views(body, [group] * count, name="sample")[0]
+
+    assert "sample(rcx,rdx,xmm2.f64,2)" in low_scratch()
+    for write in ("88442438", "6689442438", "89442439", "89442438 88442439", "89442438 89442436"):
+        assert "sample(" not in low_scratch(write=write), write
+    for changes in (dict(use=""), dict(use="85d2"), dict(load="488b442438"), dict(count=1),
+                    dict(group=bank.replace("f20f", "f30f"))):
+        assert "sample(" not in low_scratch(**changes), changes
+
     # XMM1 is scratch for an XMM3 computation when EDX is independently
     # prepared and consumed at the same ordinal, even with a fifth slot.
     mixed = fifth + "f30f100b f30f101f f30f58d9 4889d9 ba04000000 41b803000000 "
@@ -2752,6 +2768,15 @@ def check_msvc_stack_peer(exe, path):
     for slot in (0x2148, 0x2149, 0x2150, 0x2138):
         jump = b"\xff\x25" + struct.pack("<i", slot-0x10f6)
         check(slot == 0x2148, 0x10f0, thunk=jump)
+
+    # For a mixed bank with no stack arguments the external cleanup
+    # may corroborate a full setup only. A bypass or a short peer fails.
+    leaf = bytes.fromhex("f30f2cc2 0301 03c2 4401c8 85c0 7401 c3 cc")
+    mixed = bytes.fromhex("4889d9 ba04000000 f30f1017 41b902000000")
+    caller = sender(0x10a0, mixed)
+    check(True, 0x1050, mixed)
+    check(False, 0x1010, mixed)
+    check(False, 0x1050, mixed[:-6])
 
 
 def check_peer_entries(exe, path):

@@ -1089,6 +1089,9 @@ struct Probe {
         // A scalar was stored to its own argument home on this path.
         // This classifies an address. Never reload a value from this mask.
         std::uint32_t scalar_homes=0;
+        // A dword scratch store replaced the low half of a saved GPR.
+        // This describes only the slot, never its contents after escape.
+        unsigned char replaced_homes=0;
         unsigned char scratch=0;
         bool frame_escaped=false;
         bool after_self_call=false;
@@ -1209,7 +1212,7 @@ struct Probe {
     StackMask consumed_outgoing=0,merged_outgoing=0;
     StackMask self_supplied=~StackMask{},self_union=0;
     std::array<std::uint8_t,4> exposed_reads{};
-    unsigned require_home=0,scratch_homes=0;
+    unsigned require_home=0,scratch_homes=0,reused_homes=0;
     U32 non_scratch_writes=0;
     std::array<std::uint8_t,4> scalar_reads{};
     unsigned scalar_vectors=0,pending_vectors=0,typed_vectors=0;
@@ -2272,6 +2275,11 @@ struct Probe {
             // it or let a path bypassing the home store reuse it.
             const bool complete=!scalar_source && aligned_home && (op.size==32 || op.size==64) &&
                 op.actions==ZYDIS_OPERAND_ACTION_WRITE && !(move && move->source.origin);
+            if (!aligned_home) s.replaced_homes=0; // May overlap a neighbouring home.
+            else if (complete && !atomic && op.size==32 &&
+                (((s.home_origins|s.home_exposed)>>(8*slot))&255u)==255)
+                s.replaced_homes|=1u<<slot;
+            else s.replaced_homes&=~(1u<<slot);
             if (!complete || atomic || ((s.scalar_homes>>(slot*8))&255u)!=(bits>>offset))
                 s.scalar_homes&=~bits;
             if (!complete) non_scratch_writes|=bits;
@@ -3369,6 +3377,13 @@ struct Probe {
                     if (address>=40 || address%8) {input_conflict=true; break;}
                     const unsigned index=(address-8)/8;
                     const auto held=((s.home_origins|s.home_exposed)>>(8*index))&255u;
+                    // A pointer to the scratch dword may expose the
+                    // high half as well. Only a separate full use can
+                    // establish the original register at this ordinal.
+                    if (held==0xf0 && (s.replaced_homes&(1u<<index)) && reads[win[index]]==64) {
+                        reused_homes|=1u<<index;
+                        continue;
+                    }
                     if (!held && (typed_vectors&(1u<<index)) &&
                         ((s.scalar_homes>>(8*index))&255u)==(scalar_reads[index]==32 ? 15u : 255u))
                         continue;
@@ -4212,7 +4227,7 @@ struct Probe {
         const bool forwarded_bank=!occupied && stack_group && integer.unresolved==15;
         if (!occupied && !forwarded_bank) return {};
         const auto missing=((1u<<count)-1)&~occupied;
-        const bool full_trial=partial_result || partial_rax_exit || addressed_slots;
+        const bool full_trial=partial_result || partial_rax_exit || addressed_slots || reused_homes;
         if (full_trial && missing) return {};
         const bool caller_gap=stack_group && std::popcount(occupied)>=2 && (missing&~integer.unresolved);
         // A contiguous stack suffix can disambiguate a named receiver
@@ -4221,7 +4236,8 @@ struct Probe {
         const bool named_gap=missing && extended && stack_bytes && !partial && std::popcount(occupied)>=2;
         if (missing && !named_gap && !caller_gap && (layout || extended || (missing&~integer.unresolved))) return {};
         WinCallTrial candidate;
-        candidate.peers=partial_result || (partial && stack_bytes) || open_float || caller_gap || forwarded_bank;
+        candidate.peers=partial_result || reused_homes || (partial && stack_bytes) ||
+                        open_float || caller_gap || forwarded_bank;
         candidate.vectors=static_cast<std::uint8_t>(scalar_vectors|trailing);
         if (!extended) candidate.typed_setup=static_cast<std::uint8_t>(scalar_vectors&~typed_vectors);
         if (!stack_bytes.layout(candidate.stack)) return {};
@@ -4476,6 +4492,11 @@ struct Probe {
             for (unsigned i=0;i<4;++i)
                 if ((scratch_homes&(1u<<i)) && (non_scratch_writes&(255u<<(8*i)))) input_conflict=true;
         }
+        if (reused_homes && ((observed|typed_vectors)!=15 || (!stack_bytes && !scalar_vectors) ||
+            (reused_homes&~observed) || returned_inputs || uncertain_return ||
+            require_home || scratch_homes || !normal_exit || !independent_scalar_exit || uncertain_flow ||
+            return_storage || indirect_return_storage || self_call || direct_tail || open_tail || unknown_jump ||
+            possible_handler || written_slots || (scalar_vectors&~typed_vectors))) input_conflict=true;
         if (require_home) {
             if (!stack_bytes) {
                 result.trial=home_trial(result,observed);
@@ -4514,7 +4535,7 @@ struct Probe {
             return summary(scalar);
         }
         if (!depth && !unix_abi && (stack_bytes || extended || scalar_vectors || pending_vectors)) {
-            auto scalar=scalar_layout(result,observed);
+            auto scalar=reused_homes ? CallInputs{} : scalar_layout(result,observed);
             if (!scalar.resolved && !scalar.stack[0] && !scalar.vectors)
                 scalar.trial=scalar_trial(result,observed);
             return summary(scalar);
