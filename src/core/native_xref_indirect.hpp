@@ -34,7 +34,11 @@ class FilePointers {
         if (iat.present && std::uint64_t(slot) < std::uint64_t(iat.rva) + iat.size &&
              std::uint64_t(slot) + 8 > iat.rva) return {};
         const PeSection *found = nullptr;
-        for (const auto &s : image.pe.sections) {
+        if (image.dump) {
+            found=image.dump_section_at(slot,8);
+            if (!found || (found->characteristics&0xe0000000u)!=(writable ? 0xc0000000u : 0x40000000u))
+                return {};
+        } else for (const auto &s : image.pe.sections) {
             const auto end = std::uint64_t(s.rva) + (s.vsize ? s.vsize : s.raw_size);
             if (slot >= end || std::uint64_t(slot) + 8 <= s.rva) continue;
             if (found || slot < s.rva || std::uint64_t(slot) + 8 > end ||

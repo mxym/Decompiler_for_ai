@@ -257,6 +257,74 @@ def check(exe, root):
         p = run("--header", "--json-errors", code=3)
         assert not p.stdout and json.loads(p.stderr)["error"]["message"], p
 
+    # A physical record can end inside a single instruction. Splitting
+    # the main image must not change call, reference or origin queries.
+    header = image()[:0x200]
+    pack_into("<II", header, 0x98+240+16, 0, 0)
+    seq = bytes.fromhex("4883ec28 b902000000 e812000000 4883c428 c3")
+    seq += b"\xcc"*(32-len(seq)) + bytes.fromhex("8d410a c3")
+    commands = ("asm entry", "linear-asm entry..1013", "linear-asm .text",
+                "function-asm entry", "calls entry", "xref 1020", "origin 1009,rcx",
+                "explain entry", "decompile entry")
+    src.write_bytes(dump([(BASE, "app.exe")], [(BASE, header), (BASE+0x1000, seq)]))
+    reference = session(*commands, limit=64)
+    assert "call" in reference[0]["lines"][2]["text"] and reference[5]["lines"][0]["rva"] == 0x1009
+    for large in (True, False):
+        for cuts in ((0, 11, len(seq)), range(len(seq)+1)):
+            spans = [(BASE+0x1000+i, seq[i:j]) for i, j in zip(cuts, cuts[1:])]
+            data = dump([(BASE, "app.exe")], [(BASE, header), *reversed(spans)], large=large)
+            src.write_bytes(data)
+            assert session(*commands, limit=64) == reference
+            # The address of the first byte is a physical file offset.
+            call = query("--asm=off:%x" % data.rindex(b"\xe8"), "--native-limit=1")
+            assert call["lines"] == reference[0]["lines"][2:3], call
+            page = query("--linear-asm=.text", "--native-limit=2")
+            got = list(page["lines"])
+            while page["limited"]:
+                assert len(got) < len(reference[2]["lines"])
+                page = query("--linear-asm="+page["next_address"], "--native-limit=2")
+                got.extend(page["lines"])
+            assert got == reference[2]["lines"]
+        # A single missing VA is a hard boundary even when the remaining
+        # bytes happen to touch each other in the file.
+        src.write_bytes(dump([(BASE, "app.exe")],
+                             [(BASE, header), (BASE+0x1000, seq[:11]),
+                              (BASE+0x100c, seq[12:])], large=large))
+        asm, calls, refs = session("asm entry", "calls entry", "xref 1020", limit=64)
+        assert len(asm["lines"]) == 2 and "truncated" in asm["scope"], asm
+        assert not calls["lines"] and not refs["lines"], (calls, refs)
+        run("--linear-asm=entry..1013", code=3)
+
+    # The exception directory itself can exceed a decode window. Put
+    # the last instructions of a long NOP path on either side of a cache
+    # boundary, then exercise the final runtime row by address and xref.
+    count = 12288
+    block = 1 << 16
+    start = 0x1000
+    text = bytearray(b"\x90" * (2*block))
+    site = start+len(text)-2
+    target = start+len(text)+16
+    text[-2:] = b"\xe8\x0d"
+    text += b"\0\0\0\xc3"+12*b"\xcc"
+    text += bytes.fromhex("8d4103 c3") * count
+    last = target+(count-1)*4
+    rows = b"".join(pack("<III", at, at+4, 0) for at in range(target, last+1, 4))
+    pdata = (start+len(text)+4095) & ~4095
+    size = (pdata+len(rows)+4095) & ~4095
+    head = image()[:0x200]
+    pack_into("<I", head, 0x98+56, size)
+    pack_into("<II", head, 0x98+136, pdata, len(rows))
+    pack_into("<IIII", head, 0x98+240+8, len(text), start, 0, 0)
+    pack_into("<IIII", head, 0x98+240+48, len(rows), pdata, 0, 0)
+    data = dump([(BASE, "table.exe")], [(BASE, head), (BASE+pdata+7, rows[7:]),
+                (BASE+start+13, text[13:]), (BASE+start, text[:13]), (BASE+pdata, rows[:7])])
+    pack_into("<I", data, 32+2*12+4+8, size)
+    src.write_bytes(data)
+    tail, refs, call = session(f"linear-asm {last:x}", f"xref {target:x}", f"asm {site:x}", limit=8)
+    assert [row["rva"] for row in tail["lines"]] == [last, last+3] and "runtime-function" in tail["scope"], tail
+    assert refs["lines"] == [{"rva": site, "text": "call"}] and "decode stops" not in refs["scope"], refs
+    assert "call" in call["lines"][0]["text"], call
+
     # A selection of many short records can fill an entire reply.
     # A keyword cannot match across adjacent file bytes with a VA gap.
     header = image()[:0x200]

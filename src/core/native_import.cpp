@@ -4,6 +4,7 @@
 #include "native_function.hpp"
 #include "native_noreturn.hpp"
 #include "native_pe_runtime.hpp"
+#include "native_pdata.hpp"
 #include "native_xmm.hpp"
 #include <array>
 #include <cstring>
@@ -72,16 +73,12 @@ std::vector<Image::ImportRange> import_ranges(const Image &image) {
         if (std::uint64_t(ranges[i-1].first)+8ull*ranges[i-1].count>ranges[i].first) return {};
     return ranges;
 }
-std::span<const std::uint8_t> runtime_table(const Image &image) {
-    const auto table=image.at(image.pe.exception.rva);
-    return table.first(std::min<std::size_t>(image.pe.exception.size,table.size()));
-}
-std::size_t next_runtime(std::span<const std::uint8_t> table,std::uint32_t rva,
+std::size_t next_runtime(const RuntimeTable &table,std::uint32_t rva,
                          std::pair<std::uint32_t,std::uint32_t> *window=nullptr) {
     std::size_t lo=0, hi=table.size()/12;
     while (lo < hi) {
         const auto mid = lo + (hi-lo)/2;
-        const auto begin=integer<std::uint32_t>(table.data()+mid*12);
+        const auto begin=integer<std::uint32_t>(table.row(mid));
         if (begin<=rva) {
             lo=mid+1;
             if (window) window->first=std::max(window->first,begin);
@@ -132,10 +129,10 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
     using Op=Image::FrameOp;
     const bool pushes_only=check==FrameCheck::Primary &&
         std::ranges::all_of(proof,[](const auto &op) {return op.kind==Op::Push;});
-    const auto table=runtime_table(image);
+    const RuntimeTable table(image);
     const auto next=next_runtime(table,site);
     if (!next) return {};
-    auto row_at=[&](std::size_t i) {return integer<RuntimeRow>(table.data()+12*i);};
+    auto row_at=[&](std::size_t i) {return integer<RuntimeRow>(table.row(i));};
     const auto row=row_at(next-1);
     if (row.begin>site || site>=row.end || row.end>image.pe.image_size || !row.unwind || (row.unwind&3) ||
         (next>=2 && row_at(next-2).end>row.begin) || (next<table.size()/12 && row_at(next).begin<row.end)) return {};
@@ -223,7 +220,7 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
 } // namespace
 
 bool throw_leaves_frame(const Image &image,std::uint32_t begin,std::uint32_t end) {
-    if (begin>=end || image.pe.exception.size%12 || runtime_table(image).size()!=image.pe.exception.size) return false;
+    if (begin>=end || image.pe.exception.size%12 || RuntimeTable(image).size()!=image.pe.exception.size) return false;
     const auto frame=fixed_layout(image,end-1,{},FrameCheck::Standalone);
     if (!frame || frame->row.begin!=begin || frame->row.end!=end || !image.contiguous_code(begin,end-begin)) return false;
     // Shrink-wrapped saves can extend the prologue across a branch or a
@@ -377,14 +374,14 @@ std::optional<Image::RuntimePiece> Image::handler_record(std::uint32_t begin,std
 }
 
 std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece &owner) const {
-    const auto table=runtime_table(*this);
+    const RuntimeTable table(*this);
     const auto pos=next_runtime(table,owner.entry);
     std::vector<RuntimePiece> candidates;
     if (!pos) return candidates;
     const auto index=pos-1;
     // Bound cold local lookups by 6 KiB of .pdata even on a multi-GiB PE.
     auto consider=[&](std::size_t i) {
-        const auto row=integer<RuntimeRow>(table.data()+12*i);
+        const auto row=integer<RuntimeRow>(table.row(i));
         if (row.begin==owner.entry) return;
         auto peer=handler_record(row.begin,row.end,row.unwind);
         if (peer && peer->handler==owner.handler && at(peer->handler_data)[0]==0xff && at(peer->handler_data)[1]!=0xff)
@@ -400,10 +397,10 @@ std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece 
 
 // Bound a forward check of the gap after a verified unwind row.
 std::optional<std::uint32_t> Image::preceding_runtime_end(std::uint32_t rva) const {
-    const auto table=runtime_table(*this);
+    const RuntimeTable table(*this);
     const auto next=next_runtime(table,rva);
     if (!next) return {};
-    const auto row=integer<RuntimeRow>(table.data()+(next-1)*12);
+    const auto row=integer<RuntimeRow>(table.row(next-1));
     if (row.begin>=row.end || row.end>rva) return {};
     const auto piece=runtime_piece(row.end-1);
     if (!piece || piece->end!=row.end) return {};
@@ -422,11 +419,11 @@ std::optional<std::uint32_t> Image::preceding_runtime_end(std::uint32_t rva) con
 bool Image::runtime_start(std::uint32_t rva,std::pair<std::uint32_t,std::uint32_t> &interior) const {
     if (rva>=interior.first && rva<interior.second) return false;
     if (!symbols) {
-        const auto table=runtime_table(*this);
+        const RuntimeTable table(*this);
         std::pair<std::uint32_t,std::uint32_t> window{0,UINT32_MAX};
         const auto pos=next_runtime(table,rva,&window);
         if (pos) {
-            const auto row=integer<RuntimeRow>(table.data()+(pos-1)*12);
+            const auto row=integer<RuntimeRow>(table.row(pos-1));
             if (row.begin<=rva && rva<row.end && !unwind_info(*this,row).parent) {
                 interior={std::max(window.first,row.begin+1),std::min(window.second,row.end)};
                 return rva==row.begin && row.end<=pe.image_size && !at(row.begin,true).empty();
@@ -457,10 +454,10 @@ std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const
         const auto [begin,end]=*range;
         return RuntimePiece{begin,end,begin,end};
     };
-    const auto table=runtime_table(*this);
+    const RuntimeTable table(*this);
     const auto lo=next_runtime(table,rva);
     if (!lo) return go_piece();
-    auto row_at = [&](std::size_t i) { return integer<RuntimeRow>(table.data() + i * 12); };
+    auto row_at = [&](std::size_t i) { return integer<RuntimeRow>(table.row(i)); };
     const auto selected = row_at(lo - 1);
     if (selected.begin>rva || rva>=selected.end) return go_piece();
     if (selected.end>pe.image_size || at(selected.begin,true).empty()) return {};
@@ -556,10 +553,10 @@ std::size_t Image::inferred_length(std::uint32_t start,std::size_t limit) const 
         if (boundary>start) limit=std::min<std::size_t>(limit,boundary-start);
     };
     shorten(pe.entry_rva);
-    const auto table=runtime_table(*this);
+    const RuntimeTable table(*this);
     const auto next=next_runtime(table,start);
     if (next<table.size()/12) {
-        const auto *row=table.data()+next*12;
+        const auto *row=table.row(next);
         const auto begin=integer<std::uint32_t>(row), end=integer<std::uint32_t>(row+4);
         if (begin<end && end<=pe.image_size && !at(begin,true).empty()) shorten(begin);
     }

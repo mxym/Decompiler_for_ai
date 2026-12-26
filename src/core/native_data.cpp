@@ -3,11 +3,118 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <map>
 
 namespace dfa::native {
+// Dump RVAs can be adjacent despite unrelated file offsets. Keep physical
+// mappings for byte offsets and searches, but provide a stable lookahead
+// across record boundaries when a decoder needs the next instruction.
+// Only the last window of a physical fragment needs this slow path.
+struct Image::DumpWindows {
+    struct Run { std::uint32_t first,end; std::size_t section; };
+    std::vector<Run> runs;
+    std::mutex lock;
+    std::map<std::uint32_t,std::vector<std::uint8_t>> buffers;
+    const Run *find(std::uint32_t rva) const {
+        const auto it=std::upper_bound(runs.begin(),runs.end(),rva,
+            [](auto ip,const auto &run){return ip<run.first;});
+        if (it==runs.begin() || it[-1].end<=rva) return nullptr;
+        return &it[-1];
+    }
+};
+
+void Image::prepare_dump_windows() {
+    if (dump->continued_to.empty()) return;
+    auto pages=std::make_shared<DumpWindows>();
+    const auto &s=pe.sections;
+    for (std::size_t i=0,j;i<s.size();i=j) {
+        j=i+1;
+        if (!s[i].raw_size) continue;
+        auto end=s[i].rva+s[i].raw_size;
+        while (j<s.size() && s[j].raw_size && s[j].rva==end && s[j].dump_section==s[i].dump_section)
+            end+=s[j++].raw_size;
+        if (j>i+1) pages->runs.push_back({s[i].rva,end,i});
+    }
+    if (!pages->runs.empty()) windows=std::move(pages);
+}
+
+std::uint32_t Image::available_end(std::uint32_t rva,std::size_t available) const {
+    if (windows)
+        if (const auto run=windows->find(rva)) return run->end;
+    return rva+static_cast<std::uint32_t>(available);
+}
+
+// A forward scan must not populate a permanent random-access
+// buffer at every page boundary. Never extend past the logical run.
+std::span<const std::uint8_t> Image::stream_at(std::uint32_t rva,std::uint32_t end,
+                                               std::span<std::uint8_t> scratch) const {
+    const auto raw=physical_at(rva);
+    if (raw.size()>=end-rva) return raw.first(end-rva);
+    if (raw.size()>=15 || raw.empty()) return raw;
+    const auto n=std::min<std::size_t>(end-rva,scratch.size());
+    auto it=std::upper_bound(pe.sections.begin(),pe.sections.end(),rva,
+                             [](auto ip,const auto &s){return ip<s.rva;})-1;
+    std::size_t copied=0;
+    while (copied<n && it!=pe.sections.end() && it->rva<=rva+copied) {
+        const auto delta=rva+copied-it->rva;
+        if (delta>=it->raw_size) break;
+        const auto size=std::min(n-copied,it->raw_size-delta);
+        std::memcpy(scratch.data()+copied,bytes.data()+it->raw_offset+delta,size);
+        copied+=size;
+        ++it;
+    }
+    return scratch.first(copied);
+}
+
+std::span<const std::uint8_t> Image::joined_at(std::uint32_t rva,std::span<const std::uint8_t> raw) const {
+    const auto run=windows->find(rva);
+    if (!run || run->end-rva<=raw.size()) return raw;
+    // Aligned tiles with one tile of lookahead guarantee that even a
+    // request for the final byte gets a full inferred-function window.
+    // No memory is allocated for holes or for unqueried joins.
+    const auto first=std::max(run->first,rva&~(lookahead-1u));
+    const auto count=std::min(run->end-first,lookahead*2);
+    std::lock_guard guard(windows->lock);
+    auto &buffer=windows->buffers[first];
+    if (buffer.empty()) {
+        // The run was formed only from adjacent, validated section pieces.
+        auto it=std::upper_bound(pe.sections.begin()+run->section,pe.sections.end(),first,
+                                 [](auto ip,const auto &section){return ip<section.rva;})-1;
+        buffer.reserve(count);
+        while (buffer.size()<count) {
+            const auto delta=first+buffer.size()-it->rva;
+            const auto n=std::min(it->raw_size-delta,count-buffer.size());
+            const auto *p=bytes.data()+it->raw_offset+delta;
+            buffer.insert(buffer.end(),p,p+n);
+            ++it;
+        }
+    }
+    return std::span<const std::uint8_t>(buffer).subspan(rva-first);
+}
+
+// read_dump_layout already verified ordering and absence of overlap.
+// Return the first physical piece of a run so an interior record boundary
+// cannot masquerade as the start of a leaf function.
+const PeSection *Image::dump_section_at(std::uint32_t rva,std::size_t size) const {
+    if (windows) if (const auto run=windows->find(rva))
+        return size<=run->end-rva ? &pe.sections[run->section] : nullptr;
+    const auto it=std::upper_bound(pe.sections.begin(),pe.sections.end(),rva,
+                                   [](auto ip,const auto &s){return ip<s.rva;});
+    if (it==pe.sections.begin()) return nullptr;
+    const auto &s=it[-1];
+    const auto delta=rva-s.rva;
+    return delta<s.vsize && size<=s.vsize-delta ? &s : nullptr;
+}
+
 const PeSection *Image::readonly_section(std::uint32_t rva, std::size_t size, bool allow_code) const {
     if (!size || size > pe.image_size || rva > pe.image_size - size) return nullptr;
     const auto end = std::uint64_t(rva) + size;
+    if (dump) {
+        const auto *s=dump_section_at(rva,size);
+        if (!s || (s->characteristics&0xc0000000u)!=0x40000000u ||
+            (!allow_code && (s->characteristics&0x20000000u)) || at(rva).size()<size) return nullptr;
+        return s;
+    }
     const PeSection *found = nullptr;
     for (const auto &s : pe.sections) {
         const auto virtual_size = s.vsize ? s.vsize : s.raw_size;
@@ -102,7 +209,7 @@ std::optional<std::uint64_t> Image::fixed_word(std::uint32_t rva,unsigned bits) 
     if (sysv_abi() || (bits!=32 && bits!=64)) return {};
     const auto *section=readonly_section(rva,bits/8);
     if (!section || !fixed_scalar(*this,rva,bits/8) || !loader_unchanged(rva,bits/8)) return {};
-    const auto *data=bytes.data()+section->raw_offset+(rva-section->rva);
+    const auto *data=windows ? at(rva).data() : bytes.data()+section->raw_offset+(rva-section->rva);
     return bits==32 ? value_at<std::uint32_t>(data) : value_at<std::uint64_t>(data);
 }
 

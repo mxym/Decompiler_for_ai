@@ -171,6 +171,7 @@ struct Image {
         if (minidump_file(data)) {
             dump=std::make_unique<DumpModule>(read_dump_module(data,module));
             pe=read_dump_layout(data,*dump,&import_directory,&xref_dirs);
+            if (pe.valid) prepare_dump_windows();
         } else if (!module.empty()) pe.error="--module requires a Windows minidump";
         else if (elf_magic(data)) symbols=load_elf(data,pe);
         else if (macho_magic(data)) symbols=load_macho(data,pe);
@@ -180,7 +181,25 @@ struct Image {
         }
     }
 
+    // Only a direct file span can be converted to an input-file offset.
+    static constexpr std::uint32_t lookahead=65536;
+    struct DumpWindows;
+    std::shared_ptr<DumpWindows> windows;
+    void prepare_dump_windows();
+    std::uint32_t available_end(std::uint32_t rva,std::size_t available) const;
+    const PeSection *dump_section_at(std::uint32_t rva,std::size_t size) const;
+    // Linear scans use short-lived storage at a record boundary.
+    std::span<const std::uint8_t> stream_at(std::uint32_t rva,std::uint32_t end,
+                                            std::span<std::uint8_t> scratch) const;
+    std::span<const std::uint8_t> joined_at(std::uint32_t rva,std::span<const std::uint8_t> raw) const;
+
     std::span<const std::uint8_t> at(std::uint32_t rva, bool executable = false) const {
+        const auto raw=physical_at(rva,executable);
+        if (!windows || raw.size()>=lookahead || raw.empty()) return raw;
+        return joined_at(rva,raw);
+    }
+
+    std::span<const std::uint8_t> physical_at(std::uint32_t rva, bool executable = false) const {
         if (rva >= pe.image_size)
             return {};
         // ELF, Mach-O and dump loaders reject overlaps and sort mappings.
@@ -209,6 +228,7 @@ struct Image {
     }
 
     bool contiguous_code(std::uint32_t start, std::size_t length) const {
+        if (windows) return at(start,true).size()>=length;
         const auto end = std::uint64_t(start) + length;
         return std::none_of(pe.sections.begin(), pe.sections.end(), [&](const auto &section) {
             return (section.characteristics & 0x20000000u) && section.rva > start && section.rva < end;
@@ -241,7 +261,7 @@ struct Image {
             if (offset < section.raw_offset || offset-section.raw_offset >= length) continue;
             const auto rva=section.rva+(offset-section.raw_offset);
             if (found || rva>=pe.image_size) return {};
-            const auto mapped=at(static_cast<std::uint32_t>(rva));
+            const auto mapped=physical_at(static_cast<std::uint32_t>(rva));
             if (mapped.empty() || mapped.data()!=bytes.data()+offset) return {};
             found=static_cast<std::uint32_t>(rva);
         }

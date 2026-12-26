@@ -198,7 +198,7 @@ std::string byte_directive(std::uint8_t byte) {
 }
 
 void assembly_span(const native::Image &image, std::span<const std::uint8_t> bytes, std::uint32_t start,
-                   std::uint32_t limit, bool linear, NativeAnswer &answer) {
+                   std::uint32_t limit, bool linear, NativeAnswer &answer, std::uint32_t logical_end=0) {
     const auto &config = native::intel_decoder();
     // Reuse the already formatted row only within this contiguous span.
     // A prefix picks a slot, but the complete instruction must match. Never
@@ -206,11 +206,26 @@ void assembly_span(const native::Image &image, std::span<const std::uint8_t> byt
     struct Prior { std::uint32_t row; unsigned length; };
     std::array<Prior,512> recent;
     if (linear) recent.fill({});
-    const auto data=bytes.data();
+    auto data=bytes.data();
+    std::array<std::uint8_t,256> scratch;
     const auto reserve=std::min<std::size_t>(limit,4096);
     if (answer.lines.capacity()<reserve) answer.lines.reserve(reserve);
     std::uint32_t pos = start;
-    while (!bytes.empty() && answer.lines.size() < limit) {
+    while ((!bytes.empty() || pos<logical_end) && answer.lines.size() < limit) {
+        // At most 15 bytes form an x86 instruction. Finish the tail of a
+        // physical record with the next virtual bytes before decoding it.
+        // The formatting cache only compares bytes in its current window.
+        if (bytes.size()<15 && pos<logical_end && bytes.size()<logical_end-pos) {
+            const auto window=image.stream_at(pos,logical_end,scratch);
+            if (window.size()<=bytes.size()) {
+                answer.error="missing bytes in captured instruction range";
+                return;
+            }
+            bytes=window;
+            data=bytes.data();
+            start=pos;
+            if (linear) recent.fill({});
+        }
         Prior *prior=nullptr;
         if (linear && bytes.size()>=4) {
             std::uint32_t prefix;
@@ -296,7 +311,7 @@ void assembly_span(const native::Image &image, std::span<const std::uint8_t> byt
         pos += instruction.length;
         bytes = bytes.subspan(instruction.length);
     }
-    answer.limited = !bytes.empty();
+    answer.limited = !bytes.empty() || pos<logical_end;
     if (answer.limited)
         answer.next_rva = pos;
 }
@@ -423,7 +438,10 @@ NativeAnswer linear_assembly(const native::Image &image, std::string_view select
         named = true;
         if (s.rva >= image.pe.image_size) continue;
         const auto n = std::min(s.file_bytes(image.bytes.size()), image.pe.image_size - s.rva);
-        if (n) ranges.emplace_back(s.rva, s.rva+n);
+        if (n) {
+            if (!image.windows || ranges.empty() || s.rva>=ranges.back().second)
+                ranges.emplace_back(s.rva,image.available_end(s.rva,n));
+        }
         else if (!image.symbols && s.virtual_bytes() && !missing) missing=&s;
     }
     NativeAnswer answer;
@@ -432,14 +450,14 @@ NativeAnswer linear_assembly(const native::Image &image, std::string_view select
         const auto split = selection.find("..");
         const auto start = image.resolve(selection.substr(0, split));
         if (!start) return address_error(image,selection.substr(0,split),"invalid linear assembly start");
-        const auto bytes = image.at(*start);
+        const auto bytes = image.physical_at(*start);
         if (bytes.empty()) {
             auto reason=missing_bytes(image,*start);
             return selection_error(reason.empty() ? "no file-backed bytes at start" : std::move(reason));
         }
-        auto end = *start + static_cast<std::uint32_t>(bytes.size());
+        auto end = image.available_end(*start,bytes.size());
         if (split != selection.npos) {
-            const auto boundary = mapped_end(image,selection.substr(split+2),*start,bytes);
+            const auto boundary = mapped_end(image,selection.substr(split+2),*start,bytes,end);
             if (!boundary)
                 return selection_error("range must fit one file-backed section; END is exclusive");
             end = *boundary;
@@ -457,7 +475,7 @@ NativeAnswer linear_assembly(const native::Image &image, std::string_view select
     for (std::size_t i = 0; i < ranges.size(); ++i) {
         const auto [lo, hi] = ranges[i];
         if (i && lo < ranges[i-1].second) return selection_error("overlapping section mappings");
-        if ((!image.dump && !unique_mapping(image,lo,hi)) || image.at(lo).size() < hi-lo)
+        if ((!image.dump && !unique_mapping(image,lo,hi)) || image.available_end(lo,image.physical_at(lo).size())<hi)
             return selection_error("ambiguous section mapping");
     }
     if (cursor && std::none_of(ranges.begin(), ranges.end(), [&](Range r){ return *cursor >= r.first && *cursor < r.second; }))
@@ -465,7 +483,8 @@ NativeAnswer linear_assembly(const native::Image &image, std::string_view select
     for (const auto &[lo, hi] : ranges) {
         if (cursor && *cursor >= hi) continue;
         const auto start = cursor ? std::max(*cursor, lo) : lo;
-        assembly_span(image, image.at(start).first(hi-start), start, limit, true, answer);
+        const auto window=image.physical_at(start);
+        assembly_span(image,window.first(std::min<std::size_t>(hi-start,window.size())),start,limit,true,answer,hi);
         if (answer.next_rva) {
             const auto addr = "0x" + native::hex_rva(*answer.next_rva);
             answer.next_address = all ? "all@" + addr :
@@ -1258,11 +1277,11 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 known=locations.known(pos) || pos==native::InstructionPosition::Interior;
             }
         }
-        const auto bytes = image.at(start, true);
+        const auto bytes = image.physical_at(start, true);
         if (bytes.empty() && !image.at(start).empty())
             return selection_error("+0x"+native::hex_rva(start)+" is non-executable data");
         if (bytes.empty()) return selection_error("address has no file-backed executable bytes");
-        assembly_span(image,bytes,start,limit,false,answer);
+        assembly_span(image,bytes,start,limit,false,answer,image.available_end(start,bytes.size()));
         locations.qualify(answer,known);
         if (start!=*rva) {
             if (!answer.scope.empty()) answer.scope+="; ";
@@ -1685,7 +1704,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                                     image.is_elf() ? "refs-v37-elf-switch" :
                                     image.coff && image.coff->has_go_section ? "refs-v61-pe-go-switch" :
                                     image.symbols ? "refs-v35-native-switch" : "refs-v61-switch";
-                if (image.dump) purpose+=":dump:"+std::to_string(image.dump->base);
+                if (image.dump) purpose+=(image.windows ? ":dump-runs:" : ":dump:")+std::to_string(image.dump->base);
                 else if (std::ranges::any_of(image.pe.sections,&PeSection::missing_raw_pointer))
                     purpose+=":missing-raw";
                 if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);

@@ -600,8 +600,25 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallT
     const U32 before=tile ? peer_tile/2 : peer_radius,after=tile ? 3*peer_tile/2 : peer_radius;
     const auto start=std::max(section->rva,anchor-std::min(before,anchor));
     auto bytes=image.at(start,true);
-    bytes=bytes.first(std::min<std::size_t>(bytes.size(),anchor-start+after));
+    const auto wanted=anchor-start+after;
+    bytes=bytes.first(std::min<std::size_t>(bytes.size(),wanted));
     if (bytes.size()<5 || !image.contiguous_code(start,bytes.size())) return {};
+    // A local decode window need not cover all prospective call sites.
+    // Retain the same peer radius across disjoint records in a dump.
+    std::vector<std::uint8_t> joined;
+    if (image.windows && bytes.size()<wanted) {
+        const auto n=std::min(wanted,image.available_end(start,bytes.size())-start);
+        if (bytes.size()<n) {
+            joined.reserve(n);
+            while (joined.size()<n) {
+                const auto part=image.at(start+static_cast<U32>(joined.size()),true);
+                if (part.empty()) return {};
+                const auto size=std::min(n-joined.size(),part.size());
+                joined.insert(joined.end(),part.data(),part.data()+size);
+            }
+            bytes=joined;
+        }
+    }
     const auto *p=bytes.data(),*limit=p+bytes.size()-4;
     // A single function can have dozens of repeated calls. Decode
     // each owner once while retaining a separate limit on site checks.

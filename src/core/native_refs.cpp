@@ -1,4 +1,5 @@
 #include "native_refs.hpp"
+#include "native_pdata.hpp"
 #include "native_decode.hpp"
 #include "native_exception.hpp"
 #include "native_cache.hpp"
@@ -57,7 +58,7 @@ void metadata_roots(const Image &image, Stats &s, Seed seed) {
         return rva && *rva ? image.at(*rva) : std::span<const std::uint8_t>{};
     };
     const auto &pdata = image.pe.exception;
-    const auto rows = image.at(pdata.rva);
+    const RuntimeTable rows(image);
     s.table_rows = pdata.size / 12;
     const auto count = std::min(std::size_t(s.table_rows), rows.size() / 12);
     ExceptionRootScan scan{image};
@@ -65,7 +66,7 @@ void metadata_roots(const Image &image, Stats &s, Seed seed) {
     std::vector<Image::RuntimePiece> pending_cleanups;
     if (pdata.size % 12 || (pdata.rva && !pdata.size)) s.issues |= BadPdata;
     for (; s.rows < count; ++s.rows) {
-        const auto *row = rows.data() + 12 * s.rows;
+        const auto *row = rows.row(s.rows);
         const auto start = read32(row), end = read32(row + 4);
         if (!start || start >= end || end > image.pe.image_size || !seed(start)) {
             s.issues |= BadPdata;
@@ -359,7 +360,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         if (section.characteristics & 0x20000000u) {
             text_rva = section.rva;
             if (section.raw_size && section.raw_offset < image.bytes.size())
-                text = image.at(text_rva, true);
+                text = image.physical_at(text_rva, true);
             break;
         }
     }
@@ -403,7 +404,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     };
     auto follow = [&](std::optional<std::uint32_t> dest, std::uint32_t ip, bool call) {
         if (!dest || !*dest) return false;
-        if (!(*dest >= text_rva && *dest - text_rva < text.size()) && image.at(*dest, true).empty()) return false;
+        if (!(*dest >= text_rva && *dest - text_rva < text.size()) && image.physical_at(*dest, true).empty()) return false;
         add(*dest, ip, call ? IndirectCall : IndirectJump);
         if (call) flow.root(*dest); else flow.branch(ip,*dest);
         enqueue(*dest);
@@ -533,6 +534,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         }
         return publish;
     };
+    std::array<std::uint8_t,256> scratch;
     auto walk = [&](std::uint32_t seed) {
         pending.push_back(seed);
         while (!pending.empty()) {
@@ -541,8 +543,9 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             if (ip >= image.pe.image_size || seen(ip))
                 continue;
             const auto delta = ip - text_rva;
-            const bool primary = ip >= text_rva && delta < text.size();
-            auto bytes = primary ? text.subspan(delta) : image.at(ip, true);
+            bool primary = ip >= text_rva && delta < text.size();
+            auto bytes = primary ? text.subspan(delta) : image.physical_at(ip, true);
+            const auto joined_end=image.windows ? image.available_end(ip,bytes.size()) : 0u;
             if (bytes.empty()) {
                 stats.issues |= UnmappedFlow;
                 continue;
@@ -550,7 +553,15 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             const auto path_start = ip;
             flow.touch(ip);
             auto previous = [&](std::uint32_t end) { return previous_start(end,path_start); };
-            while (!bytes.empty()) {
+            while (!bytes.empty() || ip<joined_end) {
+                if (bytes.size()<15 && ip<joined_end && bytes.size()<joined_end-ip) {
+                    // A long straight-line walk may exhaust the initial
+                    // window in the middle of an instruction. Keep the
+                    // visited and predecessor state across that seam.
+                    bytes=image.stream_at(ip,joined_end,scratch);
+                    primary=false;
+                    if (bytes.empty()) break;
+                }
                 if (page_id != ip >> bucket_shift) {
                     page_id = ip >> bucket_shift;
                     page = &visited.writable(page_id);
@@ -693,7 +704,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 bytes = bytes.subspan(decoded.length);
             }
             if (bytes.empty()) {
-                if (ip < image.pe.image_size && !image.at(ip, true).empty()) enqueue(ip);
+                if (ip < image.pe.image_size && !image.physical_at(ip, true).empty()) enqueue(ip);
                 else stats.issues |= UnmappedFlow;
             }
         }
@@ -703,7 +714,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         entries.mark(addr);
         flow.root(addr);
         if (seen(addr)) return true;
-        if (!(addr >= text_rva && addr - text_rva < text.size()) && image.at(addr, true).empty()) return false;
+        if (!(addr >= text_rva && addr - text_rva < text.size()) && image.physical_at(addr, true).empty()) return false;
         walk(addr);
         return true;
     };

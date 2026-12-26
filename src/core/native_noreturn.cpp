@@ -1,4 +1,5 @@
 #include "native_noreturn.hpp"
+#include "native_pdata.hpp"
 #include "native_decode.hpp"
 #include "native_unwind.hpp"
 #include "native_switch.hpp"
@@ -140,19 +141,20 @@ NoReturnCalls::NoReturnCalls(const Image &input,bool whole_image) : image(input)
     if (slots->exits.empty()) return;
     // The global walk sees hundreds of thousands of ordinary functions. Mark
     // potential branch proofs in one pass over unwind rows in address order.
-    auto rows=image.at(image.pe.exception.rva);
-    rows=rows.first(std::min<std::size_t>(image.pe.exception.size,rows.size()));
+    const RuntimeTable rows(image);
     std::span<const std::uint8_t> code;
     std::uint32_t base=0;
-    for (;rows.size()>=12;rows=rows.subspan(12)) {
+    for (std::size_t i=0;i<rows.size()/12;++i) {
+        const auto *row=rows.row(i);
         std::uint32_t start,end;
-        std::memcpy(&start,rows.data(),4);
-        std::memcpy(&end,rows.data()+4,4);
+        std::memcpy(&start,row,4);
+        std::memcpy(&end,row+4,4);
         if ((start&15) || end<=start || end>image.pe.image_size || end-start>wrapper_extent) continue;
         if (start<base || end-base>code.size()) {
             base=start;
-            code=image.at(start,true);
-            for (const auto &s : image.pe.sections)
+            code=image.physical_at(start,true);
+            if (image.windows && end-start>code.size()) code=image.at(start,true);
+            if (!image.dump) for (const auto &s : image.pe.sections)
                 if ((s.characteristics&0x20000000u) && s.rva>start && s.rva-start<code.size())
                     code=code.first(s.rva-start);
         }
