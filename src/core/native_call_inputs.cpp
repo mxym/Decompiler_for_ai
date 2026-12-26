@@ -5382,25 +5382,34 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         !probe.displaced && !probe.return_storage && !probe.indirect_return_storage && !probe.unknown_jump &&
         (!depth || probe.normal_exit);
     if (!depth && !image.sysv_abi() && !shared && (raw->primary.empty() || (layout && !layout->count)) &&
-        piece && !possible_handler && !result.inputs.count && !result.inputs.trial && !probe.input_conflict &&
+        piece && piece->win64_unwind && piece->entry_end==piece->end &&
+        !result.inputs.count && !result.inputs.trial && !probe.input_conflict &&
         !probe.inconsistent_decode && !probe.exhausted && !budget.cycles && n==extent &&
         image.readonly_section(target,n,true) && image.loader_unchanged(target,n)) {
-        if (!probe.normal_exit && n<=256 && (probe.empty_terminal() ||
+        if (!possible_handler && !probe.normal_exit && n<=256 && (probe.empty_terminal() ||
             ((probe.rejected_flow || probe.exit_seen) && empty_terminal_wrapper(image,target,bytes.first(n)))))
             result.inputs.empty_trial=true;
         // A nested C++ name can describe either a free function or a
         // method. No consumed entry position supports an empty list
         // only at an independently checked caller. Keep any implicit
         // receiver possible for all other sites and for nested probes.
-        else if (probe.physical_ready && probe.normal_exit && !probe.uncertain_flow && !probe.unknown_jump && !probe.direct_tail &&
-            !probe.open_tail && !probe.return_storage && !probe.indirect_return_storage &&
+        else if (probe.physical_ready && !probe.uncertain_flow && !probe.unknown_jump &&
+            (probe.normal_exit || (probe.exit_seen && (probe.open_tail || probe.direct_tail))) &&
+            (!possible_handler || (piece->handler && piece->handler_data && !probe.shared_stack &&
+             !probe.forwarded32 && !probe.forwarded64 && !probe.addressed_slots && !probe.rejected_flow)) &&
+            !probe.return_storage && !probe.indirect_return_storage &&
             !probe.self_call && !probe.stack_argument_address && !probe.stack_bytes && !probe.written_slots &&
             !probe.pending_vectors && !probe.scalar_vectors && !probe.require_home && !probe.scratch_homes &&
             !probe.reused_homes && !probe.padded_fallthrough && !probe.stored_inputs && !probe.returned_inputs &&
-            !(probe.frontier&(1u<<Probe::win[0])) && !probe.displaced &&
-            std::ranges::none_of(Probe::win,[&](auto reg){return probe.reads[reg];})) {
-            result.inputs.empty_trial=true;
-            result.inputs.closed_stack=true;
+            !probe.displaced && std::ranges::none_of(Probe::win,[&](auto reg){return probe.reads[reg];})) {
+            if (probe.normal_exit && !probe.open_tail && !probe.direct_tail &&
+                !(probe.frontier&(1u<<Probe::win[0]))) {
+                result.inputs.empty_trial=true;
+                result.inputs.closed_stack=true;
+            } else if (!probe.forwarded32 && !probe.forwarded64 && !probe.addressed_slots &&
+                       !probe.rejected_flow && !result.inputs.resolved && !result.inputs.encoded) {
+                result.inputs.empty_peers=true;
+            }
         }
     }
     // Even an anonymous leaf with an indirect exit may have a definite
@@ -6083,7 +6092,8 @@ CallInputs call_inputs(const Image &image,U32 target) {
     // Keep the single-word encoding and hot cache unchanged for
     // the common case. Longer layouts and declared scalar imports
     // need the full record. The compact scalar tag has no encoded bit.
-    if (result.trial || result.stack[8] || result.stack_floating || (result.encoded && result.vectors)) {
+    if (result.trial || result.stack[8] || result.stack_floating || result.empty_peers ||
+        (result.encoded && (result.vectors || result.empty_trial))) {
         std::lock_guard lock(cache.mutex);
         if (!cache.trials) cache.trials=std::make_unique<Image::InputSummaries::Trials>();
         cache.trial(index,target)={target,result};

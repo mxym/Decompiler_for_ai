@@ -81,6 +81,9 @@ struct CallInputs {
     // the caller to rule out any explicit preparation.
     bool empty_trial=false;
     WinCallTrial trial{};
+    // Only untouched arguments might escape to another routine. A
+    // reset here and matching independent callers are still required.
+    bool empty_peers=false;
 };
 
 struct EncodedInputs {

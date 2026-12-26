@@ -2847,6 +2847,16 @@ def check_local_layout(exe, path):
     assert inspect(integer, "ba04000000") == "sub_1000(entry.rcx,edx=4)"
     assert inspect("8b01 85c0 7406 ff2500010000 c3", "4889d9") == "sub_1000(rbx)"
     assert inspect("b825000000 c3", "") == "sub_1000()"
+    # Stores into independent fields or a local beyond the first
+    # argument slot do not prepare an input. A saved incoming value
+    # may still be forwarded into the first call in this function.
+    constant = "b825000000 c3"
+    for local in ("488903", "48890500000100", "4889442428", "ff5308 48894c2428"):
+        assert inspect(constant, local) == "sub_1000()", local
+    for setup in ("4889442420", "488944241c", "48894530", "4889442434",
+                  "48894c2428", "f20f114c2428", "488903 4889d9"):
+        line = inspect(constant, setup)
+        assert "sub_1000()" not in line, (setup, line)
     # The same C++ spelling can denote a static or instance member.
     # An untouched receiver and an explicitly supplied one differ.
     name = b"_ZN4demo4pingEv"
@@ -2899,6 +2909,78 @@ def check_local_layout(exe, path):
                  (integer, "4d89c4 " + pair), ("b825000000 c3", "31c9")):
         row = inspect(*case)
         assert "sub_1000(" not in row, (case, row)
+
+
+def check_empty_fanout(exe, path):
+    # A stream of independent guards has a long linear continuation.
+    # Expensive earlier exits must leave room for a short final proof.
+    start = bytes.fromhex("4883ec28")
+    child = start + b"\xff\x15" + struct.pack("<i", 0x2160-0x100a) + b"\xcc"
+    guards = 29
+    entry = 0x1010
+    continuation = b"\x90"*42 + bytes.fromhex("4883c428 c3")
+    first = entry + len(start) + guards*9 + len(continuation)
+    caller = bytearray(start)
+    for i in range(guards):
+        caller.extend(bytes([0x83, 0xf8, i, 0x0f]))
+        caller.extend(direct(0x84, entry+len(caller), first+i*6))
+    caller.extend(continuation)
+    for i in range(guards):
+        caller.extend(direct(0xe8, entry+len(caller), 0x1000) + b"\xcc")
+    data, _ = program([child, caller])
+    struct.pack_into("<I", data, 0x98+16, entry)
+    add_crt_import(data, "ucrtbase.dll", "abort")
+    data[0x480:0x488] = bytes.fromhex("01040100 04420000")
+    for i in range(2):
+        struct.pack_into("<I", data, 0x408+12*i, 0x2080)
+    path.write_bytes(data)
+    jobs = [f"explain call:rva:{first+i*6:x} 1" for i in range(guards)]
+    replies = run(exe, path, jobs, mode="--session-compact")
+    assert len(replies) == guards
+    assert all("sub_1000()" in text(row) for row in replies), replies
+
+
+def check_empty_peers(exe, path):
+    # An indirect call can receive untouched arguments. Require a reset
+    # here and at least two independent caller bodies with no setup.
+    reset = "ff 53 08"
+    frame = "01040100 04420000"
+
+    def inspect(*groups, body="ff1500000100", twice=False):
+        parts = [bytes.fromhex("4883ec28 " + body + " 4883c428 c3")]
+        points = []
+        for seq in groups:
+            start = 0x1000 + sum((len(p)+15)//16*16 for p in parts)
+            prefix = bytes.fromhex("4883ec28 " + seq)
+            pc = start + len(prefix)
+            points.append(f"explain call:rva:{pc:x} 1")
+            code = prefix + direct(0xe8, pc, 0x1000)
+            if twice:
+                code += direct(0xe8, pc+5, 0x1000)
+            parts.append(code + bytes.fromhex("4883c428 c3"))
+        data, entries = program(parts)
+        append_unwind(data, [frame]*len(parts))
+        struct.pack_into("<I", data, 0x98+16, entries[1])
+        path.write_bytes(data)
+        jobs = points + ["explain entry", points[0]]
+        replies = run(exe, path, jobs, mode="--session-compact")
+        row = text(replies[0])
+        assert row == text(replies[-1]), (groups, replies)
+        assert ("sub_1000()" in row) == ("sub_1000()" in text(replies[-2])), replies
+        return row
+
+    assert inspect(reset, reset) == "sub_1000()"
+    for args, opts in (((reset,), {}), ((reset,), dict(twice=True)),
+                       (("", reset, reset), {}), ((reset, "85c0 7403 "+reset), {}),
+                       ((reset+" 4889d9", reset, reset), {}),
+                       ((reset, reset), dict(body="488b01 ff1500000100")),
+                       ((reset, reset), dict(body="f30f58c1 ff1500000100")),
+                       ((reset, reset), dict(body="488b442450 ff1500000100"))):
+        line = inspect(*args, **opts)
+        assert "sub_1000()" not in line, (args, opts, line)
+    for setup in ("4889d9", "b101", "c744242007000000", "0f57c0", "f20f100b"):
+        line = inspect(reset, reset, reset+" "+setup)
+        assert "sub_1000()" not in line, (setup, line)
 
 
 def check_forwarded_stack_peers(exe, path):
@@ -6753,7 +6835,9 @@ def check_empty_terminal(exe, path):
     for opts in ({}, dict(through=False, symbol="abort"), dict(through=False, helper="31c9"),
                  dict(supply="488d0d 13000000"), dict(setup="4889c2 48c1ea3d 7501 90"),
                  # Only the taken edge enters a verified no-input terminal.
-                 dict(setup="488b4b18 4885c9 7405 4883c428 c3")):
+                 dict(setup="488b4b18 4885c9 7405 4883c428 c3"),
+                 # A nested branch can return without entering the loop.
+                 dict(setup="4889d9 85c0 740b 85d2 7502 ebfe 4883c428 c3")):
         valid, view = inspect(**opts)
         assert valid, (opts, view)
     for opts in (dict(supply="ba 07000000"), dict(supply="b1 03"), dict(supply="4889d9"),
@@ -7499,6 +7583,8 @@ if __name__ == "__main__":
         check_byte_import(exe, root / "byte-import.dll")
         check_import_budget(exe, root / "import-budget.dll")
         check_empty_terminal(exe, root / "empty-terminal.dll")
+        check_empty_peers(exe, root / "empty-peers.dll")
+        check_empty_fanout(exe, root / "empty-fanout.dll")
         check_import_extent(exe, root / "import-extent.dll")
         check_local_setup_before_gap(exe, root / "local-setup.dll")
         check_restored_register_exit(exe, root / "register-exit.dll")

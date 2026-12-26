@@ -179,7 +179,7 @@ bool flags_only(const ZydisDecodedInstruction &ins) {
 // the assignment group, a cycle or an unaccounted entry invalidates it.
 // Never use this proof on exceptional roots or through computed jumps.
 using Position=std::vector<FlowInstruction>::const_iterator;
-bool prior_reset(const Image &image,const PeerBody &code,Position start,U32 call) {
+bool prior_reset(const Image &image,const PeerBody &code,Position start,U32 call,bool *setup=nullptr) {
     if (code.dispatch || code.ops.size()>1024) return false;
     unsigned remaining=28,branches=4;
     const auto scan=[&](auto &self,Position pos)->bool {
@@ -224,6 +224,19 @@ bool prior_reset(const Image &image,const PeerBody &code,Position start,U32 call
                 continue;
             }
             if (pos->flow!=Flow::Next) return false;
+            // Empty trials use the same predecessor proof, but even a
+            // partial or vector preparation contradicts the empty group.
+            if (setup) for (unsigned i=0;i<ins.operand_count_visible;++i) {
+                const auto &v=ops[i];
+                if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                    const auto lane=xmm_id(v.reg.value);
+                    if (!slot(v.reg.value) && (lane<0 || lane>=4)) continue;
+                } else if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.base!=ZYDIS_REGISTER_RSP ||
+                           v.mem.disp.value>=40 || v.mem.disp.value+v.size/8<=32) continue;
+                *setup=true;
+                return false;
+            }
             if (ins.mnemonic==ZYDIS_MNEMONIC_NOP || ins.mnemonic==ZYDIS_MNEMONIC_TEST ||
                 ins.mnemonic==ZYDIS_MNEMONIC_CMP) continue;
             if (ins.operand_count_visible!=2) return false;
@@ -678,6 +691,14 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerEvide
     if (code.external_cleanups &&
         (!trial || (!trial->stack[0] && !(trial->vectors && trial->bits[3])))) return;
     if (trial) {
+        // An empty trial requires an actual returning call on every
+        // incoming path. The caller's own entry can forward arguments.
+        if (!*trial) {
+            bool setup=false;
+            if (prior_reset(image,code,it,pc,&setup) && ordinary) out.counts|=1u;
+            if (setup) out.counts|=2u;
+            return;
+        }
         stack_group(image,code,it,*trial,out);
         // Stack and scalar trials have their own cache and use no
         // integer reset counts.

@@ -2530,9 +2530,13 @@ public:
     // for the home area and every stack position. Reuse the prologue
     // proof within this function, never across an extent boundary.
     bool outgoing_area(Iter call,unsigned words) {
+        return code.partial.empty() && code.local_branches_known() && frame_covers(call,words);
+    }
+
+    bool frame_covers(Iter call,unsigned words) {
         if (!code.bound || *code.bound<=entry || code.windowed || code.fragment || code.inferred || code.overlap ||
-            !code.partial.empty() || code.ops.begin()->first!=entry || code.resume_rva ||
-            !code.local_branches_known() || call->second.non_branch_entry || call->second.remote_label)
+            code.ops.begin()->first!=entry || code.resume_rva ||
+            call->second.non_branch_entry || call->second.remote_label)
             return false;
         if (!frame_checked) {
             frame_checked=true;
@@ -2669,40 +2673,86 @@ public:
         return true;
     }
 
+    // Ordinary field writes and spills frequently separate two calls.
+    // This is only a check for a preparation at the current site. Leave
+    // the store in the body, even when it cannot supply an ABI input.
+    bool separate_store(const FunctionOp &op,Iter call) {
+        const auto &ins=op.ins;
+        if (ins.address_width!=64 || ins.operand_count_visible!=2 ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+        const auto &dst=op.ops[0];
+        if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.index!=ZYDIS_REGISTER_NONE ||
+            dst.actions!=ZYDIS_OPERAND_ACTION_WRITE || !dst.size || dst.size>128 ||
+            (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,op.ops))) return false;
+        const auto base=dst.mem.base;
+        if (base==ZYDIS_REGISTER_RIP) return true;
+        if (base!=ZYDIS_REGISTER_RSP)
+            return base!=ZYDIS_REGISTER_RBP && win64_nonvolatile_gpr(base);
+        const auto off=dst.mem.disp.value;
+        if (!frame_slot(dst,ins.address_width) || off<0 || off>INT32_MAX ||
+            !frame_covers(call,0) || off+dst.size/8>caller_frame->bytes) return false;
+        // The home area is scratch. Preserve any write intersecting
+        // the next argument, even if it also covers an adjacent local.
+        return off>=40 || off+dst.size/8<=32 || prologue_save(op);
+    }
+
     // No consumed arguments is weaker than a declared empty list.
     // Trace each predecessor to a previous call or the function entry.
     // Only computations already consumed by the caller before a branch
     // can explain a write in the integer bank. An assignment afterwards
     // or a short or conditional write still conflicts with the trial.
-    bool empty_setup(Iter at,unsigned &budget,bool terminal=false) {
+    bool empty_setup(Iter at,unsigned &shared,unsigned &alternatives,const CallInputs &layout) {
+        // Many independent cold arms can share one large function.
+        // Reserve a short walk per site so an earlier wide join cannot
+        // use up the allowance for even a direct guard at a later call.
+        unsigned budget=shared+80;
+        const bool terminal=layout.empty_trial && !layout.closed_stack;
+        const bool declared=layout.resolved && layout.encoded && !layout.corroborate && !layout.alternatives;
         unsigned left=32;
         // On a dedicated edge into a verified terminal routine, a setup
         // for the continuing arm is not part of the terminal block.
         const auto separate=[&](Iter test,U32 path) {
-            if (!terminal || !test->second.direct || !flag_branch(test->second.ins))
+            if ((!terminal && !declared) || !test->second.direct || !flag_branch(test->second.ins))
                 return false;
             const auto fall=test->first+test->second.ins.length;
             if (path!=fall && path!=*test->second.direct) return false;
             const auto other=path==fall ? *test->second.direct : fall;
-            auto it=code.ops.find(other);
-            for (unsigned i=0;i<40 && it!=code.ops.end() && budget;++i) {
-                if (it==test || it==at || it->first==path) return false;
-                --budget;
-                const auto &[pc,op]=*it;
-                const auto flow=op.as_flow(pc,image.pe.subsystem).flow;
-                if (flow==Flow::Call)
-                    return !op.linked() && (!op.direct || *op.direct!=pc+op.ins.length);
-                if (op.ins.mnemonic==ZYDIS_MNEMONIC_RET) return true;
-                if (flow==Flow::Conditional || flow==Flow::Next) {
-                    const auto next=pc+op.ins.length;
-                    if (++it==code.ops.end() || it->first!=next) return false;
-                } else if (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.direct)
-                    it=code.ops.find(*op.direct);
-                else return false;
+            // Follow either successor to an independent continuation.
+            // A diamond that merely rejoins before the same call proves
+            // nothing. The backward walk checks its incoming arms too.
+            std::array<U32,12> work{other};
+            unsigned size=1;
+            for (unsigned j=0;j<size;++j) {
+                // First follow the linear continuation through direct
+                // jumps. Alternate paths have a separate allowance.
+                auto &allowance=j ? alternatives : budget;
+                unsigned steps=j ? 20 : 40;
+                auto it=code.ops.find(work[j]);
+                while (it!=code.ops.end() && steps && allowance) {
+                    if (it==test || it==at || it->first==path) break;
+                    --allowance;
+                    --steps;
+                    const auto &[pc,op]=*it;
+                    const auto flow=op.as_flow(pc,image.pe.subsystem).flow;
+                    if (flow==Flow::Call) {
+                        if (!op.linked() && (!op.direct || *op.direct!=pc+op.ins.length)) return true;
+                        break;
+                    }
+                    if (op.ins.mnemonic==ZYDIS_MNEMONIC_RET) return true;
+                    if (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.direct) {
+                        it=code.ops.find(*op.direct);
+                        continue;
+                    }
+                    if (flow==Flow::Conditional && op.direct && flag_branch(op.ins) && size<work.size() &&
+                        std::find(work.begin(),work.begin()+size,*op.direct)==work.begin()+size)
+                        work[size++]=*op.direct;
+                    if (flow!=Flow::Conditional && flow!=Flow::Next) break;
+                    if (++it==code.ops.end() || it->first!=pc+op.ins.length) break;
+                }
             }
             return false;
         };
-        const auto scan=[&](auto &self,Iter pos,unsigned used,bool guarded) -> bool {
+        const auto scan=[&](auto &self,Iter pos,unsigned used,bool guarded,bool saved) -> bool {
             for (;;) {
                 if (!left || !budget) return false;
                 --left;
@@ -2715,13 +2765,13 @@ public:
                         const auto src=code.ops.find(edge->from);
                         if (src==code.ops.end() || !src->second.direct || !visible_data(src->second.ins) ||
                             (!separate(src,ip) && !self(self,src,used,guarded ||
-                                src->second.ins.meta.category==ZYDIS_CATEGORY_COND_BR)))
+                                src->second.ins.meta.category==ZYDIS_CATEGORY_COND_BR,saved)))
                             return false;
                         seen+=edge->count;
                     }
                     if (seen!=current.incoming) return false;
                 }
-                if (!fallthrough(pos)) return current.incoming || ip==entry;
+                if (!fallthrough(pos)) return current.incoming || (ip==entry && !saved && !layout.empty_peers);
                 const auto &[before,op]=*--pos;
                 const auto kind=op.as_flow(before,image.pe.subsystem).flow;
                 if (kind==Flow::Call) return pos!=at && !op.no_return && !op.linked() &&
@@ -2737,8 +2787,18 @@ public:
                 if (kind!=Flow::Next) return false;
                 if (m==ZYDIS_MNEMONIC_SUB && op.ins.operand_count_visible==2 &&
                     op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].reg.value==ZYDIS_REGISTER_RSP)
-                    return private_frame(pos).has_value();
-                if (!guarded) {
+                    return !saved && !layout.empty_peers && private_frame(pos).has_value();
+                if (!layout.empty_peers && separate_store(op,at)) {
+                    // An entry argument saved for later use can also
+                    // reach the first call unchanged.
+                    if (!declared && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                        const auto reg=op.ops[1].reg.value;
+                        const auto lane=xmm_id(reg);
+                        saved|=std::ranges::find(win,full(reg))!=std::end(win) || (lane>=0 && lane<4);
+                    }
+                    continue;
+                }
+                if (!guarded || layout.empty_peers) {
                     if (!scratch_step(op)) return false;
                     continue;
                 }
@@ -2768,7 +2828,9 @@ public:
                 used=(used&~writes)|reads;
             }
         };
-        return scan(scan,at,0,false);
+        const bool matched=scan(scan,at,0,false,false);
+        shared=std::min(shared,budget);
+        return matched;
     }
 
     bool other_preparation(Iter at,const CallInputs &inputs,std::span<const Reg> args,unsigned &budget,
@@ -3455,6 +3517,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         !code.windowed && code.partial.empty() && !unwind && !code.resume_rva;
     const bool window_inputs=code.window_incoming && !image.sysv_abi() && !code.overlap;
     unsigned peer_checks=24,scalar_imports=32,import_work=1024,empty_work=1024;
+    unsigned empty_alternatives=1024,empty_lookups=8,empty_peer_work=512;
     std::optional<bool> padded_extent,restored_exits;
     const auto verified_tail=[&] {
         if (!padded_extent) padded_extent=padded_call_extent(image,code,entry);
@@ -3553,13 +3616,27 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         const bool recursive_trial=recursive && input.trial.recursive && code.partial.empty() &&
             !code.overlap && code.jumps.empty() && (code.switches.empty() || code.switch_edges_closed) &&
             !op.non_branch_entry && (!op.incoming || !input.trial.peers);
-        if ((input.empty_trial || (input.resolved && input.closed_stack && !input.unresolved && !input.stack[0] &&
-             !image.sysv_abi() && !input.count && definitions.outgoing_area(call,0))) &&
-            code.bound && !code.inferred && !code.fragment && !code.windowed &&
-            !unwind && !code.resume_rva && code.local_branches_known() &&
-            !setup && op.direct && !recursive && !dwarf && !pdb &&
-            !input.count && !input.trial && prior==code.known_calls.end() &&
-            definitions.empty_setup(call,empty_work,input.empty_trial && !input.closed_stack)) {
+        if (!input.count && !input.trial && !input.stack[0] && (input.empty_trial ||
+             (input.resolved && input.closed_stack && !input.unresolved &&
+              !image.sysv_abi() && definitions.frame_covers(call,0)) ||
+             (input.empty_peers && definitions.outgoing_area(call,0))) &&
+            code.bound && !code.inferred && !code.fragment && (!code.windowed || code.window_incoming) &&
+            !unwind && !code.resume_rva && !setup && op.direct && !recursive && !dwarf && !pdb &&
+            prior==code.known_calls.end() &&
+            (code.local_branches_known() || (!code.overlap && !code.separate_cleanup &&
+             code.breakpoints!=FunctionCode::Breakpoints::Rejoined &&
+             (input.closed_stack || (input.empty_trial && code.jumps.empty() && code.switches.empty())))) &&
+            definitions.empty_setup(call,input.empty_peers ? empty_peer_work : empty_work,
+                                    empty_alternatives,input)) {
+            if (input.empty_peers) {
+                auto &support=saved->second.trial_support;
+                if (!support) {
+                    if (!empty_lookups) continue;
+                    --empty_lookups;
+                    support=win64_call_peers(image,*op.direct,&input.trial);
+                }
+                if (support->counts!=1 || !(support->repeated&1) || support->stack_seen) continue;
+            }
             site.observed=true;
             code.known_calls.emplace(call->first,std::move(site));
             row.kind=BodyRowKind::ForwardCall;
