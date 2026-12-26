@@ -58,8 +58,10 @@ class Orders:
         raw = len(data)-size
         data.extend(bytes((1, 0, 0, 0, 1, 5, 2, 0, 5, 0x32, 1, 0x30, 1, 9, 1, 0, 9, 0x42, 0, 0)))
         data.extend(bytes((1, 4, 1, 0, 4, 0xa2, 0, 0)))
+        # mov scratch,rsp followed by sub rsp,58h or push rbx / sub rsp,50h.
+        data.extend(bytes((1, 7, 1, 0, 7, 0xa2, 0, 0, 1, 8, 2, 0, 8, 0x92, 4, 0x30)))
         for offset in (8, 16):
-            struct.pack_into("<I", data, 0x98+240+40+offset, size+28)
+            struct.pack_into("<I", data, 0x98+240+40+offset, len(data)-raw)
         for i, at in enumerate(self.unwind):
             if at is not None:
                 struct.pack_into("<I", data, raw+i*12+8, pdata+size+at)
@@ -242,6 +244,62 @@ def check_returned_objects(exe, root):
         assert first["lines"][0]["text"] == f"{loaded}+0x4 read/write32 write@+{site+8:x}"+suffix, first
         assert second["lines"][0]["text"] == loaded+"+0x8 write64"+suffix, second
         assert raw["lines"][0]["rva"] == second["lines"][0]["rva"] == site+11
+
+
+def check_rsp_copies(exe, root):
+    """An entry-RSP copy stays distinct from the adjusted call frame."""
+    path = root/"entry_copies.dll"
+    pe = Orders()
+    cases = {}
+    getter = pe.add("48 8b 44 24 28 c3")
+    copied = pe.add("49 89 e3 48 83 ec 58 49 8b 43 28 8b 40 04 48 83 c4 58 c3", 28)
+    fifth = "*[entry_rsp+0x28]+0x4 read32"
+    cases[copied] = [(copied+11, fifth)]
+    outer, _ = pe.caller("48 89 54 24 20", copied, wide=True)
+    cases[outer] = [(copied+11, "arg2+0x4 read32")]
+
+    def case(prefix, want="", scratch="48 89 e0 ", push=False, valid=True, call=True):
+        setup = "53 48 83 ec 50 " if push else "48 83 ec 58 "
+        finish = "48 83 c4 50 5b c3" if push else "48 83 c4 58 c3"
+        code = bytearray.fromhex(scratch+setup+prefix)
+        site = pe.next+len(code)
+        if call:
+            code.extend(b"\xe8"+struct.pack("<i", getter-site-5))
+        code.extend(bytes.fromhex("8b 40 04 "+finish))
+        entry = pe.add(code, (36 if push else 28) if valid else None)
+        suffix = f" rax@+0x{site:x}" if call else ""
+        cases[entry] = [(site+(5 if call else 0), want+suffix)] if want else []
+
+    store = "48 89 50 c8 "
+    direct = "48 89 54 24 20 "
+    second = "arg2+0x4 read32"
+    case(store, second)
+    case(store, second, push=True)
+    case("49 89 53 c8", second, scratch="49 89 e3 ")
+    case("49 89 52 c8", second, scratch="49 89 e2 ")
+    case(store+"c6 40 d0 00", second)
+    case("48 8b 50 28 "+store, fifth)
+    case("48 8b 94 24 80 00 00 00 "+store, fifth, push=True)
+    case("48 8b 40 28", fifth, call=False)
+    case("48 89 50 10 48 8b 44 24 68", second, push=True, call=False)
+    case("48 89 50 28 48 8b 84 24 80 00 00 00", second, call=False)
+    case("48 89 d0 48 8b 84 24 80 00 00 00", fifth, call=False)
+    case(store, valid=False)
+    for sequence in (store+"c6 44 24 27 00", direct+"c6 40 cf 00", store+"c6 40 c8 00",
+                     "48 89 50 c0", "48 89 50 d0", "89 50 c8", "65 "+store, "67 "+store,
+                     "48 83 c0 08 "+store, "48 89 d0 "+store, "b0 00 "+store, "ff d1 "+store,
+                     "85 c9 74 03 48 89 d0 "+store, "85 c9 74 04 "+store):
+        case(sequence)
+    for sequence in ("c6 40 2f 00 48 8b 40 28", "c6 84 24 80 00 00 00 00 48 8b 40 28",
+                     "48 89 44 24 20 ff d1 48 8b 84 24 80 00 00 00", "67 48 8b 40 28",
+                     "65 48 8b 40 28", "b0 00 48 8b 40 28"):
+        case(sequence, call=False)
+    pe.write(path)
+    for mode in ("--session", "--session-compact"):
+        rows = session(exe, path, [f"fields {ip:x} 64" for ip in cases], mode=mode)
+        for (ip, want), row in zip(cases.items(), rows):
+            got = [(r["rva"], r["text"]) for r in row["lines"] if " write" not in r["text"]]
+            assert got == want, (hex(ip), want, row)
 
 
 def check_scalar_fields(exe, root):
@@ -485,6 +543,7 @@ if __name__ == "__main__":
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_stack_transfers(Path(sys.argv[1]).resolve(), Path(tmp))
         check_returned_objects(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_rsp_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_scalar_fields(Path(sys.argv[1]).resolve(), Path(tmp))
         check_field_comparisons(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] explicit Win64 object transfers, aliases and paging")
