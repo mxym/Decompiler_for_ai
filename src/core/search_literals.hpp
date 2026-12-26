@@ -214,10 +214,13 @@ public:
         allowance=budget;
         // Raw byte pairs are common in ordinary binary data. Smaller blocks
         // keep unrelated occurrences from admitting a whole 256 KiB range.
-        // Keep the full 8 KiB bitmap for dense 64 KiB blocks only when
-        // the allowance covers 1/8 of the selection.
+        // An 8 KiB dense bitmap costs 1/8 of a 64 KiB block or 1/16
+        // of a 128 KiB block. Choose the smallest grid that fits.
         // Fix the grid while any page is present, including pending jobs.
-        if (indexes[slot(LiteralKind::BytePairs)].empty()) pair_width=(last-first-1)/8<budget ? step/4 : step;
+        if (indexes[slot(LiteralKind::BytePairs)].empty()) {
+            const auto length=last-first-1;
+            pair_width=length/8<budget ? step/4 : length/16<budget ? step/2 : step;
+        }
         if (used+reserve<=allowance) return true;
         for (auto &pages:indexes) for (auto it=pages.begin();it!=pages.end();) {
             const auto page_size=blocks*it->second.width;

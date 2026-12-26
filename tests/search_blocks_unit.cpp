@@ -66,22 +66,27 @@ bool check_dense_pairs() {
     std::vector<std::uint8_t> data;
     // Every possible low-half pair is present, as are many high-half
     // pairs. No two consecutive bytes have their high bits set.
-    for (unsigned block=0;block<2;++block)
+    for (unsigned block=0;block<4;++block)
         for (unsigned j=0;j<128;++j) for (unsigned i=0;i<256;++i) {
             data.push_back(static_cast<std::uint8_t>(i));
             data.push_back(static_cast<std::uint8_t>(j));
         }
-    const auto check=[&](bool expected) {
+    // A short window of a larger artifact. Exercise each grid without
+    // allocating the rest of the selection.
+    data.resize(data.size()+LiteralIndex::overlap);
+    const auto check=[&](std::size_t length,unsigned expected) {
         LiteralIndex index;
-        if (!index.admit(0,data.size(),2u<<20)) return false;
-        index.observe(data,0,0,data.size(),data.size(),[](auto){return true;},nullptr,false,key.kind);
-        bool possible=false;
-        index.select(key,0,data.size(),[&](auto lo,auto hi){possible|=lo<unit && hi>=unit;});
-        return possible==expected && index.complete(data.size(),key.kind);
+        if (!index.admit(0,length,2u<<20)) return false;
+        index.observe(data,0,0,4*unit,length,[](auto){return true;},nullptr,false,key.kind);
+        unsigned mask=0;
+        index.select(key,0,4*unit,[&](auto lo,auto hi){
+            for (auto i=lo/unit;i<hi/unit;++i) mask|=1u<<i;
+        });
+        return mask==expected && !index.complete(length,key.kind);
     };
-    if (!key.byte_pairs() || !check(false)) return false;
-    data[unit-1]=data[unit]=0x80;
-    return check(true);
+    if (!key.byte_pairs() || !check(16u<<20,0) || !check(32u<<20,0) || !check(64u<<20,0)) return false;
+    data[2*unit-1]=data[2*unit]=0x80;
+    return check(16u<<20,0b0010) && check(32u<<20,0b0011) && check(64u<<20,0b1111);
 }
 
 bool check_byte_pairs() {
