@@ -6042,9 +6042,17 @@ CallInputs call_inputs(const Image &image,U32 target) {
             // pass. Keep identical physical layouts only, with the
             // stricter combined demand for fresh caller assignments.
             auto trial=more.trial;
+            const auto gaps=trial.required|result.trial.required;
             trial.required=result.trial.required;
+            // A read found on the retry can replace a relayed gap.
+            // Keep the assignment requirement from either walk, and
+            // allow forwarding only when both walks observed it.
+            trial.relayed=static_cast<std::uint8_t>((trial.relayed&~gaps)|(result.trial.relayed&gaps));
             if (!trial.stack[0] || trial!=result.trial) result.trial={};
-            else result.trial.required|=more.trial.required;
+            else {
+                result.trial.required|=more.trial.required;
+                result.trial.relayed&=more.trial.relayed;
+            }
         }
     }
     if (budget.constant_test) result=check_constant_paths(image,target,budget,initial,result);
