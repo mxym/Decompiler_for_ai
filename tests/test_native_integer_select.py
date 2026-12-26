@@ -49,6 +49,65 @@ def masks(exe, path):
         assert [yes, yes, no, no, no] == expected, (code, text)
 
 
+def conditional_moves(exe, path):
+    # Read the predicate once. Every physical source of a CMOV still
+    # appears, including repeated reads of the same address.
+    good = [
+        ("a8 01 480f45542438 4c0f45442430", "cmov(al & 1) rdx=[rsp+56],r8=[rsp+48]"),
+        ("4885c9 4d0f45d0 410f45d1", "cmov(rcx) r10=r8,edx=r9d"),
+        ("a8 01 480f445108 4c0f444108", "cmov(!(al & 1)) rdx=[rcx+8],r8=[rcx+8]"),
+        ("4885c9 480f4454f3e0", "cmov(!rcx) rdx=[rbx+rsi*8-32]"),
+        ("4883f9ff 480f4c542438 4c0f4c442430", "cmov(i64(rcx) < -1) rdx=[rsp+56],r8=[rsp+48]"),
+        ("6685c9 660f4503 660f455304", "cmov(cx) ax=[rbx],dx=[rbx+4]"),
+        ("84c9 0f4403 4c0f444b04", "cmov(!cl) eax=[rbx],r9=[rbx+4]"),
+        ("4885c0 480f4403 480f445308", "cmov(!rax) rax=[rbx],rdx=[rbx+8]"),
+        ("4183f804 480f44542438", "cmov(r8d == 4) rdx=[rsp+56]"),
+        ("85c9 0f49c3 440f49ca", "cmov(i32(ecx) >= 0) eax=ebx,r9d=edx"),
+    ]
+    relations = {2: ("u", "<"), 3: ("u", ">="), 4: ("", "=="), 5: ("", "!="),
+                 6: ("u", "<="), 7: ("u", ">"), 12: ("i", "<"), 13: ("i", ">="),
+                 14: ("i", "<="), 15: ("i", ">")}
+    for bits, cmp, a, b in [(8, "38d1", "cl", "dl"), (16, "6639d1", "cx", "dx"),
+                            (32, "39d1", "ecx", "edx"), (64, "4839d1", "rcx", "rdx")]:
+        for cc, (sign, op) in relations.items():
+            lhs, rhs = (f"{sign}{bits}({a})", f"{sign}{bits}({b})") if sign else (a, b)
+            ins = f"0f4{cc:x}"
+            good.append((cmp+f" 45{ins}c1 45{ins}d3 {ins}c3",
+                         f"cmov({lhs} {op} {rhs}) r8d=r9d,r10d=r11d,eax=ebx"))
+    bad = [
+        "4885c9 490f45d0 480f45c2",           # source overwritten
+        "4885c9 480f4513 480f4502",           # address overwritten
+        "4885c9 480f4513 480f4504d3",         # index overwritten
+        "4885c9 410f45d1 4c0f4502",           # address uses a wider alias
+        "4885c9 0f45d1 660f45d3",             # two writes to the same register
+        "85d2 7407 4885c9 480f4513 480f4503", # entry between moves
+        "4885c9 480f4513 480f4503 0f92c0",    # later SETcc
+        "4885c9 480f4513 480f4503 11d0",      # later ADC
+        "4885c9 480f4513 480f4403",           # opposite outcomes
+        "4885c9 67480f4513",                  # address size
+        "4885c9 64480f4513",                  # segment override
+        "4885c9 480f4515 00000000",           # RIP-relative reference
+        "483903 480f4513 480f4503",           # memory comparison
+    ]
+    blob, entries = program([guarded(code) for code, _ in good] + [guarded(code) for code in bad])
+    path.write_bytes(blob)
+    rows = query(exe, path, [f"explain rva:{ip:x} 64" for ip in entries])
+    for (code, expected), row in zip(good, rows):
+        text = listing(row)
+        assert text.splitlines()[1].strip() == expected, (code, expected, text)
+    for code, row in zip(bad, rows[len(good):]):
+        text = listing(row)
+        assert "cmov(" not in text and "cmov" in text, (code, text)
+    commands = ["explain entry 64", "decompile entry 64", "function-asm entry 64"]
+    compact, detail, raw = query(exe, path, commands)
+    assert listing(compact) == listing(rows[0])
+    assert listing(detail).count("cmovnz") == listing(raw).count("cmovnz") == 2
+    assert query(exe, path, commands[::-1])[::-1] == [compact, detail, raw]
+    page, sequence = query(exe, path, ["explain entry 1 1", "asm @1 3"])
+    assert page["lines"][0]["rva"] == sequence["lines"][0]["rva"] == entries[0]+5
+    assert [x["text"].split()[0] for x in sequence["lines"]] == ["test", "cmovnz", "cmovnz"]
+
+
 def cases(exe, path):
     good = [
         ("89 c8 f7 d8 0f 48 c1", "eax=u32(abs(i32(ecx)))"),
@@ -120,3 +179,4 @@ if __name__ == "__main__":
         executable = Path(sys.argv[1]).resolve()
         masks(executable, path)
         cases(executable, path)
+        conditional_moves(executable, path)

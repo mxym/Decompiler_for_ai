@@ -1,4 +1,5 @@
 #include "native_state_dispatch.hpp"
+#include "native_integer_select.hpp"
 #include "native_use.hpp"
 #include <algorithm>
 #include <array>
@@ -254,12 +255,8 @@ struct Decision {
     }
     static std::string reg(const Operand &a) { return ZydisRegisterGetString(a.reg.value); }
     bool compare(const FunctionOp &cmp,ZydisMnemonic branch) {
-        if (branch==ZYDIS_MNEMONIC_INVALID || !comparison_supported(cmp,branch)) return false;
-        const auto &a=cmp.ops[0],&b=cmp.ops[1];
-        const auto literal=immediate(b) ? std::optional<U>{b.imm.value.u&mask(a.size)} : std::nullopt;
-        const auto rhs=literal ? (*literal<1000 ? std::to_string(*literal) : "0x"+hex_rva(*literal)) : reg(b);
         for (bool take:{false,true}) {
-            auto text=comparison_condition(cmp.ins.mnemonic,branch,a.size,reg(a),rhs,literal,!take);
+            auto text=register_condition(cmp,branch,!take);
             if (!text) return false;
             tests[take]=std::move(*text);
         }

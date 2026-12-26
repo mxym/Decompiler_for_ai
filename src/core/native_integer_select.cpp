@@ -20,6 +20,7 @@ bool gpr(const Operand &a) {
 bool imm(const Operand &a) { return a.type==ZYDIS_OPERAND_TYPE_IMMEDIATE; }
 U mask(unsigned bits) { return ~U{}>>(64-bits); }
 std::string reg(const Operand &a) { return ZydisRegisterGetString(a.reg.value); }
+std::string integer(U v) { return v<1000 ? std::to_string(v) : "0x"+hex_rva(v); }
 std::string literal(U v,unsigned bits) {
     if (v==mask(bits)) return "-1";
     return v<=255 ? std::to_string(v) : "0x"+hex_rva(v);
@@ -72,7 +73,51 @@ bool plain(const FunctionOp &x) {
     return !x.names && !x.non_branch_entry && !x.folded && !x.no_return && !x.remote_label &&
            x.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && !(x.ins.attributes&prefixes);
 }
+}
 
+std::optional<std::string> register_condition(const FunctionOp &cmp,ZydisMnemonic branch,bool inverse) {
+    const auto &a=cmp.ops[0],&b=cmp.ops[1];
+    if ((cmp.ins.mnemonic!=ZYDIS_MNEMONIC_CMP && cmp.ins.mnemonic!=ZYDIS_MNEMONIC_TEST) ||
+        cmp.ins.operand_count_visible!=2 || cmp.object_inputs[0] || cmp.object_inputs[1] ||
+        !gpr(a) || (!imm(b) && !gpr(b)) || branch==ZYDIS_MNEMONIC_INVALID ||
+        !comparison_supported(cmp,branch)) return {};
+    const auto value=imm(b) ? std::optional<U>{b.imm.value.u&mask(a.size)} : std::nullopt;
+    auto left=reg(a),right=value ? integer(*value) : reg(b);
+    if (branch==ZYDIS_MNEMONIC_JZ || branch==ZYDIS_MNEMONIC_JNZ) {
+        const bool zero=(branch==ZYDIS_MNEMONIC_JZ)!=inverse;
+        if (cmp.ins.mnemonic==ZYDIS_MNEMONIC_TEST && left!=right) {
+            auto bits=left+" & "+right;
+            return zero ? "!("+bits+")" : bits;
+        }
+        if (cmp.ins.mnemonic==ZYDIS_MNEMONIC_TEST || value==0) return zero ? "!"+left : left;
+    }
+    return comparison_condition(cmp.ins.mnemonic,branch,a.size,std::move(left),std::move(right),value,inverse);
+}
+
+namespace {
+// An earlier destination cannot feed an address or source evaluated
+// later in a group. A load must remain an eager, ordered read.
+std::string select_source(const FunctionOp &x,unsigned written) {
+    const auto &v=x.ops[1];
+    const auto independent=[&](ZydisRegister r) {
+        const auto id=gpr_number(r);
+        return id>=0 && !(written&(1u<<id));
+    };
+    if (gpr(v) && independent(v.reg.value)) return reg(v);
+    if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        x.fixed_index || x.ins.address_width!=64 || !independent(v.mem.base) ||
+        (v.mem.segment!=ZYDIS_REGISTER_DS && v.mem.segment!=ZYDIS_REGISTER_SS)) return {};
+    auto address=std::string("[")+ZydisRegisterGetString(v.mem.base);
+    if (v.mem.index!=ZYDIS_REGISTER_NONE) {
+        if (!independent(v.mem.index)) return {};
+        address+="+";
+        address+=ZydisRegisterGetString(v.mem.index);
+        if (v.mem.scale>1) address+="*"+std::to_string(v.mem.scale);
+    }
+    const auto d=v.mem.disp.value;
+    if (d) address+=(d<0 ? "-" : "+")+integer(d<0 ? 0-static_cast<U>(d) : static_cast<U>(d));
+    return address+"]";
+}
 
 struct Rows {
     const Image &image;
@@ -96,6 +141,43 @@ struct Rows {
         if (n && (r.compact_label || x.incoming || x.loop_head ||
                   r.rva!=row(n-1).rva+row(n-1).op->ins.length)) return nullptr;
         return &x;
+    }
+
+    // CMOV reads memory on both outcomes and even a false dword
+    // selection clears its high half. Keep the operation explicit, with
+    // one predicate for adjacent moves of exactly the same polarity.
+    std::optional<Line> choices(const FunctionOp &cmp) const {
+        const auto *op=get(1);
+        if (!op || op->ins.meta.category!=ZYDIS_CATEGORY_CMOV) return {};
+        const auto m=op->ins.mnemonic;
+        const auto branch=branch_for_select(m);
+        const auto cond=register_condition(cmp,branch);
+        if (!cond) return {};
+        // Explicit signedness costs a cast on each register compared.
+        // Keep short runs where those casts outweigh the shared test.
+        const auto casts=branch==ZYDIS_MNEMONIC_JZ || branch==ZYDIS_MNEMONIC_JNZ ? 0u :
+                         cmp.ins.mnemonic==ZYDIS_MNEMONIC_CMP && gpr(cmp.ops[1]) ? 2u : 1u;
+        unsigned written=0;
+        auto text="cmov("+*cond+") ";
+        for (unsigned n=1;n<=6;++n) {
+            if (n>1) op=get(n);
+            if (!op || op->ins.mnemonic!=m || op->ins.operand_count_visible!=2 ||
+                op->object_inputs[0] || op->object_inputs[1]) return {};
+            const auto &dst=op->ops[0],&src=op->ops[1];
+            if (!gpr(dst) || dst.size!=src.size) return {};
+            const auto bit=1u<<gpr_number(dst.reg.value);
+            if (written&bit) return {};
+            const auto value=select_source(*op,written);
+            if (value.empty()) return {};
+            written|=bit;
+            if (n>1) text+=",";
+            text+=reg(dst)+"="+value;
+            if (!op->live_flags_after) {
+                if (n<=casts || (n==1 && gpr(src))) return {};
+                return Line{std::move(text),n+1};
+            }
+        }
+        return {};
     }
 
     // NEG sets SF from the truncated result. For INT_MIN the result
@@ -201,7 +283,10 @@ struct Rows {
         const auto *op=get(0);
         if (!op) return {};
         if (op->ins.mnemonic==ZYDIS_MNEMONIC_MOV) return magnitude(*op);
-        if (op->ins.mnemonic==ZYDIS_MNEMONIC_NEG || op->ins.mnemonic==ZYDIS_MNEMONIC_CMP) return borrow(*op);
+        if (op->ins.mnemonic==ZYDIS_MNEMONIC_NEG || op->ins.mnemonic==ZYDIS_MNEMONIC_CMP) {
+            if (auto line=borrow(*op)) return line;
+        }
+        if (op->ins.mnemonic==ZYDIS_MNEMONIC_TEST || op->ins.mnemonic==ZYDIS_MNEMONIC_CMP) return choices(*op);
         return {};
     }
 };
@@ -216,7 +301,7 @@ void compact_integer_selects(const Image &image,const FunctionCode &code,Functio
     for (std::size_t i=0;i<size;++i) {
         const auto id=ids.empty() ? i : ids[i];
         const auto &first=body.compact_at(id);
-        if (first.op && (first.op->ins.mnemonic==ZYDIS_MNEMONIC_CMP ||
+        if (first.op && (first.op->ins.mnemonic==ZYDIS_MNEMONIC_CMP || first.op->ins.mnemonic==ZYDIS_MNEMONIC_TEST ||
                          first.op->ins.mnemonic==ZYDIS_MNEMONIC_NEG || first.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV)) {
             if (auto line=Rows{image,code,body,ids,i,size}.simplify()) {
                 if (ids.empty()) {
