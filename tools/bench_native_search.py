@@ -28,13 +28,14 @@ DEFAULT_WORDS = (
 )
 
 
-def measure(executable, target, words, gpu):
+def measure(executable, target, words, gpu, region=""):
     results, durations = [], []
+    command = f"search-in {region} " if region else "search "
     with subprocess.Popen([executable.resolve(), target, "--session-compact", f"--gpu={gpu}"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
             for word in words:
-                request = ("search " + word + "\n").encode()
+                request = (command + word + "\n").encode()
                 start = perf_counter_ns()
                 proc.stdin.write(request)
                 proc.stdin.flush()
@@ -50,7 +51,7 @@ def measure(executable, target, words, gpu):
             raise RuntimeError("DFA session failed")
     ordered = sorted(durations)
     print(json.dumps({
-        "exe": executable.name, "gpu": gpu, "file_bytes": target.stat().st_size,
+        "exe": executable.name, "gpu": gpu, "file_bytes": target.stat().st_size, "region": region,
         "queries": len(words), "hits": sum(map(len,results)),
         "first_ms": round(durations[0],3), "total_ms": round(sum(durations),3),
         "median_ms": round(median(ordered),3), "p95_ms": round(ordered[ceil(len(ordered)*.95)-1],3),
@@ -66,12 +67,13 @@ def main():
     parser.add_argument("--baseline",type=Path)
     parser.add_argument("--gpu",choices=["off","auto","on"],default="auto")
     parser.add_argument("--words",type=Path)
+    parser.add_argument("--region",default="",help="section name or hexadecimal START..END file range")
     args=parser.parse_args()
     words=args.words.read_text(encoding="utf-8-sig").splitlines() if args.words else DEFAULT_WORDS
     if not words or not all(words) or len(set(words))!=len(words):
         parser.error("expected distinct nonempty search literals")
-    before=measure(args.baseline,args.input,words,args.gpu) if args.baseline else None
-    after=measure(args.executable,args.input,words,args.gpu)
+    before=measure(args.baseline,args.input,words,args.gpu,args.region) if args.baseline else None
+    after=measure(args.executable,args.input,words,args.gpu,args.region)
     if before is not None and before!=after:
         i=next(i for i,pair in enumerate(zip(before,after)) if pair[0]!=pair[1])
         raise RuntimeError(f"query {i+1} ({words[i]!r}) differs: {before[i]!r} vs {after[i]!r}")
