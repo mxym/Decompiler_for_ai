@@ -2,6 +2,7 @@
 #include "native_call_inputs.hpp"
 #include "native_decode.hpp"
 #include "native_entry_reads.hpp"
+#include "native_local.hpp"
 #include "native_stride.hpp"
 #include "native_use.hpp"
 #include "native_xref_decode.hpp"
@@ -4109,6 +4110,63 @@ static std::string local_register_writes(const Image &image,const FunctionCode &
     return out;
 }
 
+// A local spill can share an outgoing argument offset. Repeat a register
+// store only when the target reads those entry bytes before any transfer.
+// A read is evidence for this position, not a count or a parameter type.
+using StackReads=std::array<unsigned,CallWrites::store_count>;
+static StackReads read_stack_prefix(const Image &image,U32 target) {
+    StackReads result{};
+    const auto range=image.function_range(target);
+    if (!range || range->first!=target || target>=range->second ||
+        image.go_code(target) || image.vectorcall_entry(target)) return result;
+    auto bytes=image.at(target,true);
+    std::array<FlowInstruction,32> path;
+    const auto size=std::min<std::size_t>({bytes.size(),range->second-target,15*path.size()});
+    if (!size || !image.readonly_section(target,size,true)) return result;
+    bytes=bytes.first(size);
+    EntryReads reads(false);
+    auto live=reads.initial();
+    unsigned frames=0,remaining=128;
+    OriginCache cache;
+    for (unsigned n=0,off=0;n<path.size() && off<size && remaining;++n) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
+        if (!intel_decoder().read_data(bytes.subspan(off),ins,v)) break;
+        auto &op=path[n];
+        op={target+off,UINT32_MAX,ins.length};
+        EntryReads::Registers regs;
+        regs.frame_copies=frames;
+        const auto direct=reads.direct.size,count=reads.load_count();
+        if (!reads.inspect(image,op,live,ins,v,&regs)) break;
+        frames=EntryReads::frame_copies(ins,v,frames);
+        off+=ins.length;
+        if (reads.load_count()==count) continue;
+        const auto bits=reads.load(reads.direct.size!=direct ? direct : count).bits;
+        const StackBlock block{std::span(path).first(n+1)};
+        const auto source=stack_origin(image,target,{&block,1},n,{0,bits,0},remaining,cache);
+        if (!source || source->assumes_call_frame) continue;
+        const auto at=source->incoming_address;
+        if (at<40 || at%8 || at>=40+8*std::int64_t(result.size())) continue;
+        auto &width=result[(at-40)/8];
+        if (!width || width>bits) width=bits;
+    }
+    return result;
+}
+
+// Name the source at the store, even if the caller subsequently reuses
+// it. A vector copy describes low bits without implying a float type.
+static std::string stack_store_source(const FunctionOp &op) {
+    const auto *v=op.ops;
+    if (op.names || op.ins.operand_count_visible!=2 || v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        v[0].actions!=ZYDIS_OPERAND_ACTION_WRITE) return {};
+    const auto reg=v[1].reg.value;
+    if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && gpr_number(reg)>=0 && v[0].size==v[1].size)
+        return ZydisRegisterGetString(reg);
+    if (xmm_store_copy(op.ins,v) && (v[0].size==32 || v[0].size==64))
+        return std::string(ZydisRegisterGetString(reg))+".lo"+std::to_string(v[0].size);
+    return {};
+}
+
 // A one-line request can omit a separate XOR whose flags must survive,
 // or a setter before a stack spill. Keep those instructions in the body.
 // Label the physical write separately from proven arguments.
@@ -4298,6 +4356,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
             if (!text.empty()) write(pc,std::move(text));
         }
     }
+    std::optional<StackReads> stack_reads;
     for (unsigned i=0;i<writes.stack.size();++i) {
         if (!writes.stack[i] || writes.stack[i]>=row_start) continue;
         const auto store=code.ops.find(writes.stack[i]);
@@ -4306,10 +4365,17 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         const auto bits=v[0].size;
         const auto value=v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?
             std::optional{PreparedArguments::number(v[1].imm.value.u,bits).value} : stored_register(image,code,store,writes.verified_local);
-        if (value) {
-            if (saved_stores&(1u<<i)) focus.saved=true;
-            add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",call_number(*value));
+        std::string source;
+        if (value) source=call_number(*value);
+        else {
+            if (listing || landing) continue;
+            if (!stack_reads) stack_reads=read_stack_prefix(image,*at->second.direct);
+            if (!(*stack_reads)[i] || (*stack_reads)[i]>bits) continue;
+            source=stack_store_source(store->second);
+            if (source.empty()) continue;
         }
+        if (saved_stores&(1u<<i)) focus.saved=true;
+        add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",std::move(source));
     }
     if (!out.empty()) out+="]";
     return out;

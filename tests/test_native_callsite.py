@@ -2708,6 +2708,28 @@ def check_submitted_inputs(exe, root):
     joined, _ = select("85ff 740a c7442420 01010000 eb08 c7442420 01020000"+args, leaf)
     assert joined.endswith("u8(1))") and "257" not in joined and "513" not in joined, joined
 
+    # Ordinary spills can occupy the same offsets. With no complete
+    # signature, show the register at its store only for an actual entry
+    # read. The register need not retain that value until the call.
+    store = "4889742420 31f6 8b09"
+    read = "8b442428 ffd2 c3"
+    for load in (read, "554889e5 488b4530 ffd2 5d c3", "4889e0 8b4828 ffd2 c3",
+                 "4883ec28 8b442450 ffd2 4883c428 c3"):
+        row, _ = select(store, load)
+        assert "[prior mem64[rsp+32]=rsi@+0x1014]" in row and "sub_1000(" not in row, row
+    row, _ = select("4889742420 897c2428 8b09", "488b442428 8b4c2430 ffd2 c3")
+    assert "[prior mem64[rsp+32]=rsi@+0x1014,mem32[rsp+40]=edi@+0x1019]" in row, row
+    for prefix, width in (("f3", 32), ("f2", 64)):
+        row, _ = select(prefix+"0f11742420 0f57f6 8b09", prefix+"0f10442428 ffd2 c3")
+        assert f"[prior mem{width}[rsp+32]=xmm6.lo{width}@+0x1014]" in row, row
+    for load in ("8b442430 ffd2 c3", "ffd2 8b442428 c3", "4889442428 "+read,
+                 "8844242a "+read, "488903 "+read, "85c9 7401 c3 "+read,
+                 "488b4528 ffd2 c3", "488d442428 ffd2 c3"):
+        assert "[prior mem" not in select(store, load)[0], load
+    for write in ("89742420", "f30f11742420", "4889742420 88442421", "4889742420 8903",
+                  "4889742420 488d442420", "85ff 7405 4889742420", "4889742420 ffd3"):
+        assert "[prior mem" not in select(write+" 8b09", "488b442428 ffd2 c3")[0], write
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
