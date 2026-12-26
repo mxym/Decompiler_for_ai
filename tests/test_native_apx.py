@@ -71,6 +71,20 @@ def run(exe, root):
         ("62fd7e082e4b02", "vucomxsh xmm1, word ptr [r19+0x4]"),
         ("62d15a085c2498", "vsubss xmm4, xmm4, dword ptr [r8+r19*4]"),
         ("62d1db085c24d8", "vsubsd xmm4, xmm4, qword ptr [r8+r19*8]"),
+        ("66f3d5d0b8d9", "popcnt r19w, r17w"),
+        ("d598c9", "bswap r17"),
+        ("62ec7d0cf4d9", "{nf} tzcnt r19w, r17w"),
+        ("62f4fc0cf5c0", "{nf} lzcnt rax, rax"),
+        ("62eb7f08f0d92d", "rorx r19d, r17d, 0x2d"),
+        ("626c7d0861f4", "movbe r20w, r30w"),
+        ("62cc79086064e60b", "movbe r20w, word ptr [r30+r20*8+0xb]"),
+        ("62d976082a17", "vcvtsi2ss xmm2, xmm1, dword ptr [r31]"),
+        ("624986002aff", "vcvtsi2ss xmm31, xmm31, r31"),
+        ("62017e0878ff", "vcvttss2usi r31d, xmm31"),
+        ("62617f082cf8", "vcvttsd2si r31d, xmm0"),
+        ("62d977087b17", "vcvtusi2sd xmm2, xmm1, dword ptr [r31]"),
+        ("62727928580c92", "vpbroadcastd ymm9, dword ptr [rdx+r18*4]"),
+        ("62f251307e4c8af8", "vpermt2d ymm1, ymm21, dword ptr [rdx+r17*4-0x20]{1to8}"),
     )
     for first in range(0, len(forms), 6):
         group = forms[first:first+6]
@@ -220,6 +234,22 @@ def run(exe, root):
     assert ax["lines"][0]["text"] == "imul r17b" and "partial register write" in str(full)
     assert dx["lines"][0]["rva"] == 0x1002 and div["lines"][0]["text"] == "div r21d"
     assert len(flags["lines"]) == 1 and "always taken" not in str(flags)
+    # MOVBE exchanges bytes. It is not a copy, even for a register pair.
+    reversed_reg, reversed_store = query(
+        "d510b90000803f 62c47c0861c8 62e47c08614c2420 c3", "origin 100d,r8d", "origin 1015,mem32[rsp+32]")
+    assert reversed_reg["lines"] == [{"rva": 0x1007, "text": "movbe r8d, r17d"}]
+    assert not reversed_store["lines"]
+    # Compare physical operands even when the low four register bits match.
+    for op in ("31", "29"):
+        for both, prefix in ((True, "62ec"), (False, "62fc")):
+            branch, guard = query("31c0 " + prefix + "0410" + op + "c9 7401 c3 c3", "branch 1008", "guards 100a")
+            assert ("always taken" in str(branch)) == both
+            assert ("impossible edge" in str(guard)) == both
+    count, = query("31c0 f3d5d4b8db 7401 c3 c3", "branch 1007")
+    carry, = query("31c0 f3d5d4b8db 7201 c3 c3", "branch 1007")
+    keep, = query("31c0 626c7c0c88db 7401 c3 c3", "branch 1008")
+    assert "popcnt r27d, r19d" in str(count) and "always taken" not in str(count)
+    assert "never taken" in str(carry) and "always taken" in str(keep) and "xor eax" in str(keep)
     for raw, delta in (("62f4fc18fff2", 16), ("d50853", 8), ("66d50853", 8),
                        ("66d51053", 2), ("62f4fc18fff2 62f4ec188fc0", 0)):
         site = 0x1008 + len(bytes.fromhex(raw))

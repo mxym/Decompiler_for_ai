@@ -18,11 +18,13 @@ constexpr bool vector_move(unsigned op) {
     return op==0x10 || op==0x11 || op==0x28 || op==0x29 ||
            op==0x6e || op==0x6f || op==0x7e || op==0x7f || op==0xd6;
 }
+constexpr bool scalar_to_int(unsigned op) { return op==0x2c || op==0x2d || op==0x78 || op==0x79; }
 constexpr bool vector_body(unsigned map,unsigned op) {
     if ((map==1 || map==5) && (op==0x51 || op==0x58 || op==0x59 || (op>=0x5c && op<=0x5f))) return true;
     switch (map) {
-    case 1: return vector_move(op) || op==0xc4 || op==0xc5 || op==0x2e || op==0x2f;
-    case 2: return op>=0x7a && op<=0x7c;
+    case 1: return vector_move(op) || op==0xc4 || op==0xc5 || op==0x2e || op==0x2f ||
+                   scalar_to_int(op) || op==0x2a || op==0x7b;
+    case 2: return (op>=0x7a && op<=0x7c) || op==0x58 || op==0x59 || op==0x7e;
     case 3: return (op>=0x14 && op<=0x16) || op==0x20 || op==0x22;
     case 5: return op==0x6e || op==0x7e || op==0x2e || op==0x2f;
     default: return false;
@@ -34,18 +36,21 @@ struct Form {
     unsigned pos=0,extra=0;
     unsigned r=0,b=0,x=0,v=0;
     bool ndd=false,nf=false,ppx=false,pair=false,zu=false,cf=false,reverse=false;
-    bool enhanced=false,sae=false;
+    bool enhanced=false,sae=false,movbe=false,broadcast=false;
     int scc=-1;
     unsigned dfv=0;
 
     void put(unsigned byte) { body[pos++]=static_cast<std::uint8_t>(byte); }
-    bool rex2(Bytes code,unsigned mandatory) {
+    bool rex2(Bytes code,unsigned mandatory,bool count16) {
         const unsigned p=code[1],op=code[2];
         const bool escape=p&128;
-        if ((mandatory==0xf2 || mandatory==0xf3) && (!escape || !vector_move(op))) return false;
+        const bool count=escape && mandatory==0xf3 && (op==0xb8 || op==0xbc || op==0xbd);
+        if (count16 && !count) return false;
+        if ((mandatory==0xf2 || mandatory==0xf3) && !count && (!escape || !vector_move(op))) return false;
         if (escape) {
             if ((op&0xf0)!=0x40 && (op&0xf0)!=0x90 && op!=0xaf && op!=0xb6 && op!=0xb7 &&
-                op!=0xbe && op!=0xbf && !vector_move(op) && op!=0x18)
+                op!=0xbe && op!=0xbf && !vector_move(op) && op!=0x18 && !count &&
+                !((op&0xf8)==0xc8 && !mandatory))
                 return false;
             if (op==0x18 && (code.size()<4 || code[3]>=0xc0 || (code[3]&0x20))) return false;
         } else if ((op&0xf0)==0x50) ppx=p&8;
@@ -61,6 +66,7 @@ struct Form {
         r=(p>>2)&16;
         x=(p>>1)&16;
         b=p&16;
+        if (count16) put(0x66);
         if (mandatory) put(mandatory);
         put(0x40|(p&15));
         if (escape) put(0x0f);
@@ -86,19 +92,28 @@ struct Form {
         if (vector_body(map,op)) {
             // Original EVEX memory forms keep their compressed disp8*N.
             // Table 3.3 distinguishes X3 on a vector r/m operand from
-            // B4 on a GPR. Opcode C5 instead names a GPR in ModRM.reg.
-            const bool reg_gpr=map==1 && op==0xc5;
+            // B4 on a GPR. Scalar conversions may have a GPR on either side.
+            const bool reg_gpr=map==1 && (op==0xc5 || scalar_to_int(op));
+            if (map==1 && (scalar_to_int(op) || op==0x2a || op==0x7b) && pp<2) return false;
             // Intel AVX10.2 361050-004, 8.1-8.6. V(U)COMX and V(U)COMI
             // have matching operands and different EFLAGS truth tables.
             enhanced=(op==0x2e || op==0x2f) && pp>=2;
             if (enhanced) {
                 sae=(p2==0x18 && mr>=0xc0);
                 if (v || (!sae && p2!=8) || (map==5 && pp!=2) || (pp==3)!=bool(p1&128)) return false;
-            } else if ((!b && !x && !(r && reg_gpr)) || (p2&0x97)) return false;
+            } else {
+                if ((!b && !x && !(r && reg_gpr)) || (p2&0x87)) return false;
+                broadcast=p2&0x10;
+                if (broadcast && mr>=0xc0) return false;
+            }
             put(0x62); put((p0&~8u)|(reg_gpr ? 16u : 0)); put((p1|4)^(enhanced ? 2u : 0)); put(p2); put(op);
             return true;
         }
         nf=p2&4;
+        if (map==3 && op==0xf0 && pp==3 && p2==8 && !v) {
+            put(0xc4); put((p0&0xe0)|3); put(p1&~4u); put(op); // RORX
+            return true;
+        }
         if (map==2) {
             // VEX-promoted BMI. V names a register (not a new destination).
             if ((p2&0xf3) || (nf && pp) ||
@@ -109,6 +124,25 @@ struct Form {
         }
         if (map!=4 || (p2&0xe0)) return false;
         ndd=p2&16;
+        // Intel 355828-007, 3.1.2.3.1. The old count instructions
+        // may need both a size override and a mandatory F3 prefix.
+        const bool count=op==0x88 || op==0xf4 || op==0xf5;
+        movbe=op==0x60 || op==0x61;
+        if (count || movbe) {
+            if (pp>1 || ndd || v || (p2&3) || (movbe && nf)) return false;
+            if (pp) put(0x66);
+            if (count) put(0xf3);
+            put(0x40|((p1>>4)&8)|((~p0>>5)&7));
+            if (count) {
+                put(0x0f);
+                put(op==0x88 ? 0xb8 : op==0xf4 ? 0xbc : 0xbd);
+            } else {
+                // APX MOVBE also accepts register pairs. Reuse MOV
+                // operand layout but never treat it as a value copy.
+                put(op==0x60 ? 0x8b : 0x89);
+            }
+            return true;
+        }
         const bool select=(op&0xf0)==0x40;
         const bool set=select && pp==3;
         const bool test=op==0x84 || op==0x85 || ((op==0xf6 || op==0xf7) && group<2);
@@ -161,9 +195,11 @@ struct Form {
 
     bool build(Bytes bytes) {
         unsigned prefix=0,mandatory=0;
+        bool count16=false;
         while (prefix<bytes.size()) {
             const auto byte=bytes[prefix];
             if ((byte==0x66 || byte==0xf2 || byte==0xf3) && !mandatory) mandatory=byte;
+            else if (mandatory==0x66 && byte==0xf3) { mandatory=byte; count16=true; }
             else if (byte==0x67 && !pos) put(0x67);
             else break;
             ++prefix;
@@ -172,12 +208,13 @@ struct Form {
         if (code.size()<3) return false;
         unsigned first;
         if (code[0]==0xd5) {
-            if (!rex2(code,mandatory)) return false;
+            if (!rex2(code,mandatory,count16)) return false;
             first=3;
         } else if (code[0]==0x62 && code.size()>=6 && !mandatory) {
             if (!evex(code)) return false;
             first=5;
         } else return false;
+        if (pos>prefix+first) return false;
         extra=prefix+first-pos;
         for (auto byte:code.subspan(first)) put(byte);
         return true;
@@ -242,7 +279,7 @@ struct Form {
             } else if (op.reg.value>=ZYDIS_REGISTER_XMM0 && op.reg.value<=ZYDIS_REGISTER_ZMM31)
                 out.vectors|=1u<<ZydisRegisterGetId(op.reg.value);
         }
-        if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2) {
+        if (!movbe && ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2) {
             auto &move=out.move;
             move.bits=ops[0].size;
             if (ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && id(ops[1])>=0)
@@ -328,6 +365,7 @@ std::string memory(const Form &form,const ZydisDecodedInstruction &ins,const Zyd
 }
 
 std::string mnemonic(const Form &form,const ZydisDecodedInstruction &ins) {
+    if (form.movbe) return "movbe";
     if (form.scc>=0) {
         constexpr std::string_view conditions[]={"o","no","b","ae","e","ne","be","a",
                                                  "s","ns","t","f","l","ge","le","g"};
@@ -361,11 +399,17 @@ std::uint32_t possible_flags(const Form &form,const ZydisDecodedInstruction &ins
         constexpr auto unordered=1u<<0b11011,equal=1u<<0b11100,less=1u<<0b10001,greater=1u;
         return unordered|equal|(same ? 0 : less|greater);
     }
-    if (ins.mnemonic!=ZYDIS_MNEMONIC_CMP && ins.mnemonic!=ZYDIS_MNEMONIC_TEST) return UINT32_MAX;
+    const bool same=ins.operand_count_visible>=2 && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && form.id(ops[0])>=0 && form.id(ops[0])==form.id(ops[1]);
+    if (ins.mnemonic!=ZYDIS_MNEMONIC_CMP && ins.mnemonic!=ZYDIS_MNEMONIC_TEST) {
+        if (same && (ins.mnemonic==ZYDIS_MNEMONIC_SUB || ins.mnemonic==ZYDIS_MNEMONIC_XOR))
+            return known_flags(ops[0].size,0,0,false);
+        const auto &flags=*ins.cpu_flags;
+        return matching(flags.set_0|flags.set_1,flags.set_1);
+    }
     std::uint32_t computed=UINT32_MAX;
     if (ins.mnemonic==ZYDIS_MNEMONIC_TEST) computed=~(of|cf|(sf&zf));
-    else if (ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-             form.id(ops[0])==form.id(ops[1])) computed=known_flags(ops[0].size,0,0,false);
+    else if (same) computed=known_flags(ops[0].size,0,0,false);
     if (form.scc<0 || form.scc==10) return computed;
     // CCMP/CTEST copy default CF to PF. Keep both outcomes when the
     // source condition is unknown, including any correlations.
@@ -393,6 +437,8 @@ ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrit
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     if (!decoder.read(std::span(form.body).first(form.pos),ins,ops) || !ins.operand_count_visible ||
         (form.reverse && ins.operand_count_visible!=2) || ins.length+form.extra>15) return {};
+    if (form.broadcast && (ins.avx.broadcast.mode<ZYDIS_BROADCAST_MODE_1_TO_2 ||
+                           ins.avx.broadcast.mode>ZYDIS_BROADCAST_MODE_1_TO_64)) return {};
     ins.length=static_cast<std::uint8_t>(ins.length+form.extra);
     result.length=ins.length;
     if (ins.mnemonic==ZYDIS_MNEMONIC_CALL || ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
@@ -432,9 +478,10 @@ ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrit
         if (!text) continue;
         *text+=first ? " " : ", ";
         first=false;
-        if (op.type==ZYDIS_OPERAND_TYPE_MEMORY)
+        if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
             *text+=memory(form,ins,op,result.reference);
-        else if (op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            if (form.broadcast) *text+="{1to"+std::to_string(2u<<(ins.avx.broadcast.mode-ZYDIS_BROADCAST_MODE_1_TO_2))+"}";
+        } else if (op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
             const int id=form.id(op);
             if (id>=0) *text+=apx_gpr_name(id,op.size);
             else *text+=ZydisRegisterGetString(op.reg.value);
