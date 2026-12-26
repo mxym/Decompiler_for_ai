@@ -2756,6 +2756,23 @@ def check_submitted_inputs(exe, root):
         row, _ = select(head+" c6442420 07 8b09", byte)
         assert "[prior mem" not in row, row
 
+    # RAX is only the transfer register. Give the address at the store
+    # and keep its PC, including when RBP is just a physical register.
+    save = " 4889442420 31c0 8b09"
+    for address, source in (("488d442430", "rsp+48@+0x1019"),
+                            ("488d45e0 488bd9", "rbp-32@+0x101b"),
+                            ("488d442430 4889442428", "rsp+48@+0x101e")):
+        row, body = select(address+save, read)
+        assert row.endswith("[prior mem64[rsp+32]="+source+"]") and source not in body, (row, body)
+    for code in ("488d440c30", "67488d442430", "488d442430 4883ec10", "488d45e0 488be9",
+                 "488d442430 0f45c6", "488d442430 b401", "488d45e0 48f7e6", "488d45e0 87f0",
+                 "488d45e0 ffd3", "85ff 7405 488d442430", "488d442430 85d2 7402 8bf0"):
+        row, _ = select(code+save, read)
+        assert "mem64[rsp+32]=rax@+" in row, row
+    args = " 4989d9 4989f0 4c89e2 4c89e9"
+    row, _ = select("488d45e0"+save+args, "488b442428 01c8 01d0 4401c0 4401c8 c3")
+    assert row.endswith("mem64[rsp+32]=rbp-32@+0x1018)"), row
+
     # A closed layout can name an earlier register even after its
     # reuse. Different values *before* one store do not erase that
     # source, but two possible stores cannot share an address.

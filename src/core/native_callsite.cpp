@@ -4369,15 +4369,57 @@ static StackReads read_stack_prefix(const Image &image,U32 target) {
     return result;
 }
 
+// Express a scratch register in terms of the address still valid at
+// the store. RBP names the register here, not an assumed frame offset.
+static std::string stored_frame_source(const Image &image,const FunctionCode &code,
+                                      decltype(FunctionCode::ops)::const_iterator at,Reg reg) {
+    if (!code.local_branches_known() || code.overlap || code.fragment || code.resume_rva ||
+        (code.windowed && !code.window_incoming) || code.apx) return {};
+    unsigned changed=0;
+    for (unsigned n=0;n<12 && at!=code.ops.begin();++n) {
+        const auto &[next,use]=*at;
+        if (use.incoming || use.non_branch_entry || use.remote_label) break;
+        const auto &[ip,op]=*--at;
+        const auto &ins=op.ins;
+        if (std::uint64_t(ip)+ins.length!=next || op.names || !visible_data(ins) ||
+            fixed_width::literal_barrier(ins,image.pe.subsystem) ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
+        for (unsigned i=0;i<ins.operand_count_visible;++i) {
+            const auto &v=op.ops[i];
+            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
+                changed|=bit(v.reg.value);
+        }
+        if (!(changed&bit(reg))) continue;
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        if (ins.operand_count_visible!=2 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.reg.value!=reg ||
+            ins.mnemonic!=ZYDIS_MNEMONIC_LEA || dst.size!=64 || ins.address_width!=64 ||
+            src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.mem.index!=ZYDIS_REGISTER_NONE ||
+            (src.mem.base!=ZYDIS_REGISTER_RSP && src.mem.base!=ZYDIS_REGISTER_RBP) ||
+            (changed&bit(src.mem.base))) break;
+        std::string address=ZydisRegisterGetString(src.mem.base);
+        const auto offset=src.mem.disp.value;
+        if (offset>0) address+='+';
+        if (offset) address+=std::to_string(offset);
+        return address;
+    }
+    return {};
+}
+
 // Name the source at the store, even if the caller subsequently reuses
 // it. A vector copy describes low bits without implying a float type.
-static std::string stack_store_source(const FunctionOp &op) {
+static std::string stack_store_source(const Image &image,const FunctionCode &code,
+                                     decltype(FunctionCode::ops)::const_iterator store) {
+    const auto &op=store->second;
     const auto *v=op.ops;
     if (op.names || op.ins.operand_count_visible!=2 || v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
         v[0].actions!=ZYDIS_OPERAND_ACTION_WRITE) return {};
     const auto reg=v[1].reg.value;
-    if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && gpr_number(reg)>=0 && v[0].size==v[1].size)
+    if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && gpr_number(reg)>=0 && v[0].size==v[1].size) {
+        if (v[1].size==64)
+            if (auto frame=stored_frame_source(image,code,store,reg);!frame.empty()) return frame;
         return ZydisRegisterGetString(reg);
+    }
     if (xmm_store_copy(op.ins,v) && (v[0].size==32 || v[0].size==64))
         return std::string(ZydisRegisterGetString(reg))+".lo"+std::to_string(v[0].size);
     return {};
@@ -4597,7 +4639,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
             if (!stack_reads) stack_reads=read_stack_prefix(image,*at->second.direct);
             if (!(*stack_reads)[i] || (*stack_reads)[i]>bits) continue;
         }
-        auto source=value ? call_number(*value) : stack_store_source(store->second);
+        auto source=value ? call_number(*value) : stack_store_source(image,code,store);
         if (source.empty()) continue;
         if (saved_stores&(1u<<i)) focus.saved=true;
         add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",std::move(source));
@@ -4792,7 +4834,8 @@ static std::string scalar_argument(std::uint64_t value,unsigned bits) {
     return text.empty() ? std::string{} : "f"+std::to_string(bits)+"("+text+")";
 }
 
-static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned slot,const FunctionCode *focus=nullptr) {
+static std::string stack_argument(const Image &image,const FunctionCode::KnownCall &site,unsigned slot,
+                                  const FunctionCode *focus=nullptr) {
     using Value=FunctionCode::KnownCall::PreparedValue;
     auto bits=site.stack[slot];
     const auto location=[&] {
@@ -4804,7 +4847,7 @@ static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned s
         if (focus && kind==Value::Store) {
             const auto at=focus->ops.find(static_cast<U32>(raw));
             if (at!=focus->ops.end()) {
-                const auto source=stack_store_source(at->second);
+                const auto source=stack_store_source(image,*focus,at);
                 if (!source.empty()) return location()+"="+source+"@+0x"+hex_rva(raw);
             }
         }
@@ -5085,7 +5128,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 dst.mem.disp.value>=32 && dst.mem.disp.value%8==0) {
                 const auto slot=(dst.mem.disp.value-32)/8;
                 if (slot<static_cast<int>(observed->stack.size()) && dst.size==observed->stack[slot] &&
-                    input==stack_argument(*observed,static_cast<unsigned>(slot)))
+                    input==stack_argument(image,*observed,static_cast<unsigned>(slot)))
                     shown_stack|=1u<<slot;
             }
         }
@@ -5172,7 +5215,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 using Value=FunctionCode::KnownCall::PreparedValue;
                 const auto *value=observed->prepared_values ? &(*observed->prepared_values)[slot-4] : nullptr;
                 if (value && value->kind==Value::Number && value->write_bits==dst.size)
-                    input=stack_argument(*observed,slot-4,&code);
+                    input=stack_argument(image,*observed,slot-4,&code);
                 else if (value && value->kind==Value::Address && dst.size==64)
                     input="mem64[rsp+"+std::to_string(8*slot)+"]=rsp+"+std::to_string(value->value);
                 else if (input.starts_with("[")) input.insert(0,"mem"+std::to_string(dst.size));
@@ -5266,7 +5309,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (!joined.empty()) joined+=",";
             if (i<values.size()-4 && !values[4+i].empty()) joined+=values[4+i];
             else if (const auto scalar=selected ? focus->scalar(4+i) : std::string_view{}; !scalar.empty()) joined+=scalar;
-            else joined+=stack_argument(*observed,i,focus ? &code : nullptr);
+            else joined+=stack_argument(image,*observed,i,focus ? &code : nullptr);
         }
     }
     std::string text;
