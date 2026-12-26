@@ -65,7 +65,9 @@ class LiteralIndex {
             // survive, at a resolution chosen from this block's density.
             unsigned used=0;
             for (auto v:scratch.bits) used+=std::popcount(v);
-            unsigned n=small ? 512 : 1024;
+            // Dense byte-pair blocks can contain both halves of most
+            // folded buckets. Keep all 16 key bits in that case.
+            unsigned n=1024;
             if (used<2500) n=128;
             else if (used<(small ? 8192 : pairs ? 9000 : 14600)) n=256;
             else if (pairs && used<17000) n=512;
@@ -106,7 +108,6 @@ class LiteralIndex {
         std::uint64_t pending=0;  // Owned by the query thread.
         std::atomic<std::uint64_t> ready{0};
         bool busy(unsigned i) const { return (pending>>i)&1; }
-        std::size_t charge() const { return width<step ? sizeof(LiteralBits)/2 : sizeof(LiteralBits); }
     };
     // A queued job borrows the session mapping, never an I/O buffer.
     // Pages are stable map nodes and cannot be evicted while pending.
@@ -202,7 +203,7 @@ public:
             const auto done=page.ready.exchange(0,std::memory_order_acquire);
             page.pending&=~done;
             outstanding-=std::popcount(done);
-            used-=std::popcount(done)*page.charge();
+            used-=std::popcount(done)*sizeof(LiteralBits);
             publish(page,done);
         }
     }
@@ -213,8 +214,8 @@ public:
         allowance=budget;
         // Raw byte pairs are common in ordinary binary data. Smaller blocks
         // keep unrelated occurrences from admitting a whole 256 KiB range.
-        // At most 4 KiB per 64 KiB block leaves half the budget for
-        // printable grams when the allowance covers 1/8 of the selection.
+        // Keep the full 8 KiB bitmap for dense 64 KiB blocks only when
+        // the allowance covers 1/8 of the selection.
         // Fix the grid while any page is present, including pending jobs.
         if (indexes[slot(LiteralKind::BytePairs)].empty()) pair_width=(last-first-1)/8<budget ? step/4 : step;
         if (used+reserve<=allowance) return true;
@@ -268,7 +269,7 @@ public:
                 if (background->submit(job)) {
                     page.pending|=mask;
                     outstanding+=count;
-                    used+=count*page.charge();
+                    used+=count*sizeof(LiteralBits);
                     continue;
                 }
             }

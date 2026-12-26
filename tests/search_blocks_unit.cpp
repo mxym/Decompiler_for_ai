@@ -58,6 +58,32 @@ bool check_capture_slice() {
     return selected()==0b0000100 && index.complete(data.size());
 }
 
+bool check_dense_pairs() {
+    using namespace dfa::search_detail;
+    const std::string word="\xe8\x82\x80"; // Both encodings use consecutive high bytes.
+    const LiteralQuery key(word,Pattern(word,false,false),Pattern(word,false,true));
+    constexpr auto unit=LiteralIndex::step/4;
+    std::vector<std::uint8_t> data;
+    // Every possible low-half pair is present, as are many high-half
+    // pairs. No two consecutive bytes have their high bits set.
+    for (unsigned block=0;block<2;++block)
+        for (unsigned j=0;j<128;++j) for (unsigned i=0;i<256;++i) {
+            data.push_back(static_cast<std::uint8_t>(i));
+            data.push_back(static_cast<std::uint8_t>(j));
+        }
+    const auto check=[&](bool expected) {
+        LiteralIndex index;
+        if (!index.admit(0,data.size(),2u<<20)) return false;
+        index.observe(data,0,0,data.size(),data.size(),[](auto){return true;},nullptr,false,key.kind);
+        bool possible=false;
+        index.select(key,0,data.size(),[&](auto lo,auto hi){possible|=lo<unit && hi>=unit;});
+        return possible==expected && index.complete(data.size(),key.kind);
+    };
+    if (!key.byte_pairs() || !check(false)) return false;
+    data[unit-1]=data[unit]=0x80;
+    return check(true);
+}
+
 bool check_byte_pairs() {
     using namespace dfa::search_detail;
     const std::string word="Ab\xc5\x81\xe4\x85\xa1[X]";
@@ -189,7 +215,8 @@ bool check_literals() {
 
 int main() {
     using namespace dfa::search_detail;
-    if (!check_literals() || !check_byte_pairs() || !check_capture_slice() || !check_capture_misses()) {
+    if (!check_literals() || !check_byte_pairs() || !check_dense_pairs() || !check_capture_slice() ||
+        !check_capture_misses()) {
         std::fputs("literal mask mismatch or incomplete block exclusion\n",stderr);
         return 1;
     }
