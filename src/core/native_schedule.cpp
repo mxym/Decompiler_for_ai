@@ -405,7 +405,8 @@ struct Graph {
         };
         for (unsigned i=root;i<steps.size();++i) {
             auto &s=steps[i];
-            if (s.kind!=StepKind::Test || !row(i).op->comparisons || (!child(s.yes) && !child(s.no))) continue;
+            if (s.kind!=StepKind::Test || s.compound!=none || !row(i).op->comparisons ||
+                (!child(s.yes) && !child(s.no))) continue;
             Tree tree;
             std::array<unsigned,Tree::first_exit> positions;
             unsigned exits[2]={none,none};
@@ -711,7 +712,8 @@ struct Graph {
         for (auto i=root+1;i<n;++i) {
             auto &test=steps[i];
             if (separate_aligned && test.aligned) continue;
-            if (test.kind!=StepKind::Test || test.case_entry || test.no==test.yes || test.yes==i || test.no==i ||
+            if (test.kind!=StepKind::Test || test.compound!=none || test.case_entry ||
+                test.no==test.yes || test.yes==i || test.no==i ||
                 steps[test.yes].incoming<2 || steps[test.no].incoming<2) continue;
             const auto &r=row(i);
             const bool separate=!r.op->comparisons;
@@ -2471,8 +2473,10 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
         best->commit(keep);
         return best->cost;
     };
-    if (!restored.empty()) {
-        Graph direct{image,code,body,original,std::move(restored)};
+    if (!restored.steps.empty()) {
+        Graph direct{image,code,body,original,std::move(restored.steps)};
+        for (auto &expr:restored.predicates)
+            direct.predicates.push_back({{std::move(expr[0]),std::move(expr[1])}});
         direct.expressions=&expressions;
         if (const auto result_cost=arrange(direct)) {
             const auto raw=[](const BodyRow &r){return r.kind==Kind::Assembly || r.short_assembly();};

@@ -104,6 +104,27 @@ Effect access(const Image &image,std::uint32_t ip,const FunctionOp &op,Reg targe
     if (!args.data()) return Effect::Unproved;
     return operands(ins,args,target);
 }
+
+bool dispatch_definition(const FunctionCode &code,decltype(FunctionCode::ops)::const_iterator it,Reg target) {
+    const auto &[ip,op]=*it;
+    const auto &ins=op.ins;
+    if (op.no_return || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || !ins.operand_count_visible ||
+        op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || full(op.ops[0].reg.value)!=target) return false;
+    const auto dst=op.ops[0].reg.value;
+    // SBB r,r depends on CF alone. The prior contents cancel.
+    if (ins.mnemonic==ZYDIS_MNEMONIC_SBB && ins.operand_count_visible==2 && op.ops[0].size>=32 &&
+        op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==dst) return true;
+    // SETcc only defines one byte. A contiguous MOVZX back to the
+    // same enclosing register observes that new byte alone.
+    if (ins.meta.category!=ZYDIS_CATEGORY_SETCC || ins.operand_count_visible!=1) return false;
+    ++it;
+    if (it==code.ops.end() || std::uint64_t(ip)+ins.length!=it->first) return false;
+    const auto &ext=it->second;
+    const auto &a=ext.ops[0],&b=ext.ops[1];
+    return ext.ins.mnemonic==ZYDIS_MNEMONIC_MOVZX && ext.ins.operand_count_visible==2 &&
+           a.type==ZYDIS_OPERAND_TYPE_REGISTER && a.size>=32 && full(a.reg.value)==target &&
+           b.type==ZYDIS_OPERAND_TYPE_REGISTER && b.reg.value==dst;
+}
 } // namespace
 
 bool dead_after_branch(const Image &image,const FunctionCode &code,std::uint32_t branch_rva,Reg reg) {
@@ -112,7 +133,7 @@ bool dead_after_branch(const Image &image,const FunctionCode &code,std::uint32_t
            dead_from(image,code,branch_rva,reg);
 }
 
-template<unsigned MaxPaths=16>
+template<unsigned MaxPaths=16,bool dispatch=false>
 static bool dead_in_graph(const Image &image,const FunctionCode &code,std::uint32_t first,Reg reg,bool scalar_result) {
     const auto target=full(reg);
     if (target<ZYDIS_REGISTER_RAX || target>ZYDIS_REGISTER_R15 || target==ZYDIS_REGISTER_RSP ||
@@ -122,6 +143,13 @@ static bool dead_in_graph(const Image &image,const FunctionCode &code,std::uint3
     std::array<std::uint32_t,MaxPaths> work;
     work[0]=first;
     unsigned size=1,left=4*MaxPaths;
+    auto enqueue=[&](std::uint32_t ip) {
+        const auto end=work.begin()+size;
+        if (std::find(work.begin(),end,ip)!=end) return true;
+        if (size==work.size()) return false;
+        work[size++]=ip;
+        return true;
+    };
     for (unsigned n=0;n<size;++n) {
         auto i=code.ops.find(work[n]);
         if (i==code.ops.end()) return false;
@@ -129,17 +157,28 @@ static bool dead_in_graph(const Image &image,const FunctionCode &code,std::uint3
             if (!left) return false;
             --left;
             const auto &[ip,op]=*i;
+            if constexpr (dispatch) {
+                if (dispatch_definition(code,i,target)) break;
+            }
             const auto effect=access(image,ip,op,target,scalar_result,left);
             if (effect==Effect::Unproved) return false;
             if (effect==Effect::Dead) break;
             const auto kind=op.ins.meta.category;
             if (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) {
-                if (!op.direct || !op.destination) return false;
-                const auto end=work.begin()+size;
-                if (std::find(work.begin(),end,*op.direct)==end) {
-                    if (size==work.size()) return false;
-                    work[size++]=*op.direct;
+                if constexpr (dispatch) {
+                    if (kind==ZYDIS_CATEGORY_UNCOND_BR && !op.direct) {
+                        const auto table=code.switches.find(ip);
+                        if (table==code.switches.end()) return false;
+                        const auto &t=table->second;
+                        if (t.possible() || t.prefix || t.roots_only || !t.other_local.empty() ||
+                            t.targets.empty() || t.distinct_targets>MaxPaths) return false;
+                        bool complete=true;
+                        t.each_transfer([&](auto dest,unsigned){complete&=enqueue(dest);});
+                        if (!complete) return false;
+                        break;
+                    }
                 }
+                if (!op.direct || !op.destination || !enqueue(*op.direct)) return false;
                 if (kind==ZYDIS_CATEGORY_UNCOND_BR) break;
             }
             ++i;
@@ -231,6 +270,10 @@ bool dead_after_arm(const Image &image,const FunctionCode &code,std::uint32_t ip
     // A loop may revisit the entire dispatch before the next write.
     // Reserve this wider proof for compacting the selected layout.
     return code.partial.empty() && dead_in_graph<64>(image,code,ip,reg,false);
+}
+
+bool dead_after_dispatch(const Image &image,const FunctionCode &code,std::uint32_t ip,Reg reg) {
+    return code.partial.empty() && dead_in_graph<64,true>(image,code,ip,reg,false);
 }
 
 bool unused_in_case(const Image &image,const FunctionCode &code,std::uint32_t ip,Reg reg) {

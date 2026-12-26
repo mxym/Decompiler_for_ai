@@ -13,6 +13,10 @@ struct Step {
     bool leader=false,shared=false,case_entry=false,redirected=false,aligned=false;
 };
 
-std::vector<Step> state_dispatch(const Image &image,const FunctionCode &code,FunctionBody &body,
-                                std::span<const std::size_t> ids,std::span<const Step> steps,unsigned root);
+struct StateGraph {
+    std::vector<Step> steps;
+    std::vector<std::array<std::string,2>> predicates;
+};
+StateGraph state_dispatch(const Image &image,const FunctionCode &code,FunctionBody &body,
+                          std::span<const std::size_t> ids,std::span<const Step> steps,unsigned root);
 }

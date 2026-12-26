@@ -122,8 +122,8 @@ bool private_slots(const Image &image,const FunctionCode &code,std::span<const S
     return false;
 }
 
-// The only simulated values originate at one literal write. Copies,
-// translations and comparisons operate at the instruction's actual width.
+// Each path starts with known literals. Copies, translations and
+// comparisons operate at the instruction's actual width.
 struct Values {
     std::array<U,16> registers{};
     unsigned valid=0,written=0;
@@ -199,31 +199,171 @@ bool evaluate(const FunctionOp &op,Values &values,Flags &flags) {
         const auto value=values.get(b,ins.address_width);
         return value && values.put(a,ins.address_width,*value);
     }
+    if (m==ZYDIS_MNEMONIC_MOVZX && n==2 && number(a)>=0 && number(b)>=0 &&
+        b.size==8 && (b.reg.value<ZYDIS_REGISTER_AH || b.reg.value>ZYDIS_REGISTER_BH) &&
+        (values.valid&(1u<<number(b))))
+        return values.put(a,ins.address_width,values.registers[number(b)]&255);
     const auto x=values.get(a,ins.address_width);
     if (!x) return false;
     const auto bits=mask(a.size);
-    U y=n==2 && immediate(b) ? b.imm.value.u&bits : 0;
+    U y=0;
+    if (n==2) {
+        if (immediate(b)) y=b.imm.value.u&bits;
+        else if (auto other=values.get(b,ins.address_width)) y=*other;
+        else return false;
+    }
     U result;
     bool ordered=false;
-    if (n==2 && m==ZYDIS_MNEMONIC_TEST && number(a)>=0 && number(b)==number(a)) {
-        result=*x;
-        ordered=true;
-    } else if (n==2 && immediate(b) && (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_SUB)) {
+    if (n==2 && (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_AND ||
+                 m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR)) {
+        result=m==ZYDIS_MNEMONIC_OR ? (*x|y) : m==ZYDIS_MNEMONIC_XOR ? (*x^y) : (*x&y);
+        flags={result,0,result,U{1}<<(a.size-1),true};
+        return m==ZYDIS_MNEMONIC_TEST || values.put(a,ins.address_width,result);
+    } else if (n==2 && (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_SUB)) {
         result=(*x-y)&bits;
         ordered=true;
-    } else if (n==2 && immediate(b) && m==ZYDIS_MNEMONIC_ADD) result=(*x+y)&bits;
+    } else if (n==2 && m==ZYDIS_MNEMONIC_ADD) result=(*x+y)&bits;
+    else if (n==1 && m==ZYDIS_MNEMONIC_NOT) return values.put(a,ins.address_width,~*x);
+    else if (n==1 && m==ZYDIS_MNEMONIC_NEG) {
+        result=(0-*x)&bits;
+        flags={0,*x,result,U{1}<<(a.size-1),true};
+        return values.put(a,ins.address_width,result);
+    }
     else if (n==1 && m==ZYDIS_MNEMONIC_INC) result=(*x+1)&bits;
     else if (n==1 && m==ZYDIS_MNEMONIC_DEC) result=(*x-1)&bits;
     else return false;
     flags={*x,y,result,U{1}<<(a.size-1),ordered};
-    return m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST || values.put(a,ins.address_width,result);
+    return m==ZYDIS_MNEMONIC_CMP || values.put(a,ins.address_width,result);
 }
+
+// A two-way register assignment can select the next state without a Jcc.
+// Keep the condition in both polarities, then trace both literal results
+// independently. Nothing here reads memory or assumes an incoming value.
+struct Decision {
+    Values state[2];
+    std::array<std::string,2> tests;
+    std::vector<IP> path;
+    IP after=0;
+
+    bool assign(const Operand &dst,U no,U yes) {
+        return number(dst)>=0 && state[0].put(dst,64,no) && state[1].put(dst,64,yes);
+    }
+    bool available(const Operand &src) const {
+        return number(src)>=0 && enclosing64(src.reg.value)!=ZYDIS_REGISTER_RSP &&
+               !(state[0].written&(1u<<number(src)));
+    }
+    static std::string reg(const Operand &a) { return ZydisRegisterGetString(a.reg.value); }
+    bool compare(const FunctionOp &cmp,ZydisMnemonic branch) {
+        if (branch==ZYDIS_MNEMONIC_INVALID || !comparison_supported(cmp,branch)) return false;
+        const auto &a=cmp.ops[0],&b=cmp.ops[1];
+        const auto literal=immediate(b) ? std::optional<U>{b.imm.value.u&mask(a.size)} : std::nullopt;
+        const auto rhs=literal ? (*literal<1000 ? std::to_string(*literal) : "0x"+hex_rva(*literal)) : reg(b);
+        for (bool take:{false,true}) {
+            auto text=comparison_condition(cmp.ins.mnemonic,branch,a.size,reg(a),rhs,literal,!take);
+            if (!text) return false;
+            tests[take]=std::move(*text);
+        }
+        return true;
+    }
+    bool read(const FunctionCode &code,IP start,unsigned &budget) {
+        const FunctionOp *cmp=nullptr;
+        const Operand *copied=nullptr,*input=nullptr;
+        after=start;
+        for (auto it=code.ops.find(start);it!=code.ops.end() && path.size()<7 && budget;++it) {
+            --budget;
+            const auto &[ip,op]=*it;
+            if (ip!=after || !ordinary(op) || op.object_inputs[0] || op.object_inputs[1] || code.transfers.contains(ip) ||
+                (ip!=start && (op.incoming || op.loop_head))) return false;
+            path.push_back(ip);
+            after+=op.ins.length;
+            const auto &ins=op.ins;
+            const auto m=ins.mnemonic;
+            const auto n=ins.operand_count_visible;
+            const auto &a=op.ops[0],&b=op.ops[1];
+            if (!n || number(a)<0 || enclosing64(a.reg.value)==ZYDIS_REGISTER_RSP) return false;
+
+            // A private register copy can supply the input to NEG or a
+            // low-bit test. Evaluate the predicate on the original source.
+            if (ip==start && m==ZYDIS_MNEMONIC_MOV && n==2 && wide(a) && number(b)>=0 &&
+                available(b) && a.size==b.size) {
+                copied=&a;
+                input=&b;
+                continue;
+            }
+            if (copied && (a.reg.value!=copied->reg.value ||
+                (m!=ZYDIS_MNEMONIC_NEG && m!=ZYDIS_MNEMONIC_AND))) return false;
+            if (!cmp && m==ZYDIS_MNEMONIC_AND && n==2 && wide(a) && available(a) && immediate(b)) {
+                const auto bit=b.imm.value.u&mask(a.size);
+                if (!std::has_single_bit(bit)) return false;
+                const auto expr=reg(input ? *input : a)+" & "+(bit<=255 ? std::to_string(bit) : "0x"+hex_rva(bit));
+                tests={"!("+expr+")",expr};
+                return assign(a,0,bit);
+            }
+            if (!cmp && m==ZYDIS_MNEMONIC_NEG && n==1 && wide(a) && available(a)) {
+                const auto next=std::next(it);
+                if (next==code.ops.end() || next->first!=after || code.transfers.contains(after)) return false;
+                const auto &s=next->second;
+                if (!ordinary(s) || s.incoming || s.loop_head || s.ins.mnemonic!=ZYDIS_MNEMONIC_SBB ||
+                    s.ins.operand_count_visible!=2 || !wide(s.ops[0]) || number(s.ops[0])<0 ||
+                    number(s.ops[1])<0 || s.ops[0].reg.value!=s.ops[1].reg.value) return false;
+                path.push_back(after);
+                after+=s.ins.length;
+                const auto src=reg(input ? *input : a);
+                tests={"!"+src,src+" != 0"};
+                for (auto &v:state) v.written|=1u<<number(a);
+                return assign(s.ops[0],0,mask(s.ops[0].size));
+            }
+            if (!cmp && (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_CMP) && n==2 &&
+                available(a) && (immediate(b) || available(b))) {
+                cmp=&op;
+                continue;
+            }
+            if (wide(a) && (!cmp || m==ZYDIS_MNEMONIC_MOV)) {
+                if (auto value=direct_gpr_literal(ins,op.ops)) {
+                    if (!assign(a,*value,*value)) return false;
+                    continue;
+                }
+            }
+            if (!cmp) return false;
+            if (ins.meta.category==ZYDIS_CATEGORY_CMOV && n==2 && wide(a) && number(b)>=0) {
+                const auto x=state[0].get(a,64),y=state[0].get(b,64);
+                return x && y && *x!=*y && compare(*cmp,branch_for_select(m)) && assign(a,*x,*y);
+            }
+            if (m==ZYDIS_MNEMONIC_SBB && n==2 && wide(a) && number(b)>=0 && a.reg.value==b.reg.value)
+                return cmp->ins.mnemonic==ZYDIS_MNEMONIC_CMP && compare(*cmp,ZYDIS_MNEMONIC_JB) &&
+                       assign(a,0,mask(a.size));
+            if (ins.meta.category!=ZYDIS_CATEGORY_SETCC || n!=1 ||
+                (a.reg.value>=ZYDIS_REGISTER_AH && a.reg.value<=ZYDIS_REGISTER_BH) ||
+                !compare(*cmp,branch_for_select(m))) return false;
+            const auto index=number(a);
+            if (state[0].valid&(1u<<index)) {
+                for (unsigned k=0;k<2;++k) state[k].registers[index]=(state[k].registers[index]&~U{255})|k;
+                return true;
+            }
+            // SETcc alone leaves the rest of the register unchanged.
+            // A MOVZX of that exact byte supplies a full-width state.
+            const auto next=std::next(it);
+            if (next==code.ops.end() || next->first!=after || code.transfers.contains(after)) return false;
+            const auto &ext=next->second;
+            if (!ordinary(ext) || ext.incoming || ext.loop_head || ext.ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX ||
+                ext.ins.operand_count_visible!=2 || number(ext.ops[1])<0 ||
+                ext.ops[1].reg.value!=a.reg.value) return false;
+            path.push_back(after);
+            after+=ext.ins.length;
+            for (auto &v:state) v.written|=1u<<index;
+            return assign(ext.ops[0],0,1);
+        }
+        return false;
+    }
+};
 
 struct Route {
     unsigned seed,cut,target=none;
     IP header=0;
     std::vector<IP> removed;
     std::vector<Slot> cells;
+    unsigned alternate=none;
+    std::array<std::string,2> predicates;
 };
 
 struct Recovery {
@@ -258,12 +398,13 @@ struct Recovery {
         if (i==none || steps[i].incoming!=1 || steps[i].kind!=StepKind::Action ||
             row(i).kind!=Kind::Statement || row(i).op!=&op || row(i).compact_count!=1 ||
             row(i).count!=1 || row(i).saved_input || row(i).compact_exit() ||
-            op.incoming || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.ins.operand_count_visible!=2) return false;
+            op.incoming || op.ins.operand_count_visible!=2) return false;
         const auto &a=op.ops[0],&b=op.ops[1];
         auto other=[&](const Operand &arg) {
             return number(arg)>=0 && wide(arg) && enclosing64(arg.reg.value)!=ZYDIS_REGISTER_RSP &&
                    !(values.written&(1u<<number(arg)));
         };
+        if (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV) return other(a) && table_address(row(i).rva,op);
         if (!immediate(b) && !other(b)) return false;
         if (other(a)) return true;
         if (!frame_slot(a,op.ins.address_width) || !wide(a)) return false;
@@ -328,15 +469,46 @@ struct Recovery {
         auto literal=direct_gpr_literal(op.ins,op.ops);
         Values values;
         if (!values.put(op.ops[0],op.ins.address_width,literal ? *literal : op.ops[1].imm.value.u)) return {};
+        return trace(i,values,r.rva+op.ins.length,{r.rva},true);
+    }
+
+    std::optional<Route> follow_choice(unsigned i,IP &covered) {
+        const auto &r=row(i);
+        if (r.rva<covered || steps[i].kind!=StepKind::Action || !r.op || r.saved_input || r.compact_exit() ||
+            r.has_action() || r.projected_calls || r.conditional() || r.kind==Kind::Text) return {};
+        // CMP; MOV; MOV; CMOV can have a folded comparison whose row is
+        // anchored on the CMOV. Start at the comparison only when the
+        // first visible initializer immediately follows it.
+        auto start=r.rva;
+        const auto op=code.ops.find(start);
+        if (op!=code.ops.end() && op!=code.ops.begin() && op->second.ins.mnemonic==ZYDIS_MNEMONIC_MOV) {
+            const auto &[pc,prev]=*std::prev(op);
+            if (prev.folded && (prev.ins.mnemonic==ZYDIS_MNEMONIC_CMP || prev.ins.mnemonic==ZYDIS_MNEMONIC_TEST) &&
+                pc+prev.ins.length==start && at(pc)==none) start=pc;
+        }
+        Decision branch;
+        if (!branch.read(code,start,budget)) return {};
+        auto yes=trace(i,branch.state[1],branch.after,branch.path,false);
+        if (!yes) return {};
+        const auto no=trace(i,branch.state[0],branch.after,std::move(branch.path),false);
+        if (!no || no->header!=yes->header || no->target==yes->target) return {};
+        yes->alternate=no->target;
+        yes->predicates=std::move(branch.tests);
+        yes->removed.insert(yes->removed.end(),no->removed.begin(),no->removed.end());
+        yes->cells.insert(yes->cells.end(),no->cells.begin(),no->cells.end());
+        covered=branch.after;
+        return yes;
+    }
+
+    std::optional<Route> trace(unsigned i,Values values,IP pc,std::vector<IP> path,bool prefix) {
         Route route{i,i};
+        route.removed=std::move(path);
+        const bool choice=!prefix;
         Flags flags;
-        route.removed.push_back(r.rva);
-        auto pc=r.rva+op.ins.length;
-        bool prefix=true;
         unsigned length=0,written=0;
         for (unsigned hops=0;hops<96 && budget;++hops) {
             --budget;
-            it=code.ops.find(pc);
+            const auto it=code.ops.find(pc);
             if (it==code.ops.end() || !ordinary(it->second) || code.transfers.contains(pc)) break;
             const auto &x=it->second;
             const auto &ins=x.ins;
@@ -371,6 +543,9 @@ struct Recovery {
                     const auto bit=1u<<number(x.ops[0]);
                     values.written|=bit;
                     values.valid&=~bit;
+                } else if (choice && !route.header && m==ZYDIS_MNEMONIC_MOV &&
+                           ins.operand_count_visible==2 && immediate(x.ops[1]) && number(x.ops[0])>=0) {
+                    if (!values.put(x.ops[0],ins.address_width,x.ops[1].imm.value.u)) break;
                 } else if (m!=ZYDIS_MNEMONIC_NOP && !evaluate(x,values,flags)) break;
             }
             if (decision) {
@@ -390,7 +565,7 @@ struct Recovery {
         if (arm==code.ops.end() || flags_live_before(arm->second)) return {};
         while (written) {
             const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+std::countr_zero(written));
-            if (!dead_from(image,code,target,reg)) return {};
+            if (!dead_after_dispatch(image,code,target,reg)) return {};
             written&=written-1;
         }
         return route;
@@ -418,14 +593,23 @@ struct Recovery {
                 (op.ops[1].imm.value.u&mask(op.ops[0].size))==mask(op.ops[0].size));
     }
 
-    std::vector<Step> connect(std::span<const Route> routes) const {
-        std::vector<Step> out(steps.begin(),steps.end());
+    StateGraph connect(std::span<const Route> routes) const {
+        StateGraph result;
+        auto &out=result.steps;
+        out.assign(steps.begin(),steps.end());
         std::vector<IP> removed;
         std::vector<Slot> cells;
         std::vector<unsigned> targets;
         for (const auto &r:routes) {
             auto &s=out[r.seed];
-            s.kind=StepKind::Jump;
+            if (r.alternate==none) s.kind=StepKind::Jump;
+            else {
+                s.kind=StepKind::Test;
+                s.no=r.alternate;
+                s.compound=static_cast<unsigned>(result.predicates.size());
+                result.predicates.push_back(r.predicates);
+                targets.push_back(r.alternate);
+            }
             s.redirected=true;
             out[r.cut].yes=r.target;
             out[r.cut].redirected=true;
@@ -473,7 +657,8 @@ struct Recovery {
             const auto i=work[j];
             const auto &s=out[i];
             if (s.kind==StepKind::Skip || row(i).kind==Kind::SwitchPage ||
-                (s.kind!=StepKind::Jump && std::binary_search(removed.begin(),removed.end(),row(i).rva))) return {};
+                (s.kind!=StepKind::Jump && s.compound==none &&
+                 std::binary_search(removed.begin(),removed.end(),row(i).rva))) return {};
             for (auto v:{s.yes,s.no}) {
                 if (v==none) continue;
                 if (v>=out.size()) return {};
@@ -489,13 +674,13 @@ struct Recovery {
             if (!std::binary_search(removed.begin(),removed.end(),row(i).rva) && !default_exit(i)) return {};
             s.kind=StepKind::Skip;
         }
-        return out;
+        return result;
     }
 
-    std::vector<Step> run() {
+    StateGraph run() {
         unsigned seeds=0;
         for (unsigned i=root;i<steps.size();++i) seeds+=seed(i);
-        if (seeds<3 || seeds>256) return {};
+        if (!seeds || seeds>256) return {};
         anchors.reserve(steps.size());
         for (unsigned i=root;i<steps.size();++i) {
             if (steps[i].kind==StepKind::Skip) continue;
@@ -506,23 +691,38 @@ struct Recovery {
         for (unsigned i=root;i<steps.size() && budget;++i) if (seed(i)) {
             if (auto route=follow(i)) groups[route->header].push_back(std::move(*route));
         }
-        if (!budget) return {};
-        for (const auto &[header,group]:groups) {
-            if (group.size()<3 || std::ranges::count_if(group,[&](const Route &r) {
-                    return row(r.seed).rva>header;
-                })<2) continue;
-            if (auto out=connect(group);!out.empty()) return out;
+        if (!budget || groups.empty()) return {};
+        auto try_groups=[&](bool conditional)->StateGraph {
+            for (const auto &[header,group]:groups) {
+                if (group.size()<3 || std::ranges::count_if(group,[&](const Route &r) {
+                        return row(r.seed).rva>header;
+                    })<2) continue;
+                if (conditional && std::ranges::none_of(group,[](const Route &r){return r.alternate!=none;}))
+                    continue;
+                if (auto out=connect(group);!out.steps.empty()) return out;
+            }
+            return {};
+        };
+        if (auto graph=try_groups(false);!graph.steps.empty()) return graph;
+        IP covered=0;
+        for (unsigned i=root;i<steps.size() && budget;++i) {
+            if (auto route=follow_choice(i,covered)) {
+                if (++seeds>256) return {};
+                if (auto it=groups.find(route->header);it!=groups.end()) it->second.push_back(std::move(*route));
+            }
         }
+        if (budget) return try_groups(true);
         return {};
     }
 };
 }
 
-std::vector<Step> state_dispatch(const Image &image,const FunctionCode &code,FunctionBody &body,
-                                std::span<const std::size_t> ids,std::span<const Step> steps,unsigned root) {
+StateGraph state_dispatch(const Image &image,const FunctionCode &code,FunctionBody &body,
+                          std::span<const std::size_t> ids,std::span<const Step> steps,unsigned root) {
     if (!code.back_edge || !code.partial.empty() || code.overlap || code.fragment || code.windowed ||
         body.split_entry || !code.jumps.empty() || code.switches.size()>1 || code.ops.size()>2048 ||
-        !code.bound || code.inferred || code.separate_cleanup || !code.operand_names.empty()) return {};
+        code.separate_cleanup || !code.operand_names.empty() || code.ops.empty()) return {};
+    if ((!code.bound || code.inferred) && !exported_loop(image,code.ops.begin()->first,code)) return {};
     return Recovery{image,code,body,ids,steps,root}.run();
 }
 }

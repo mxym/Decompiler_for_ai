@@ -7,6 +7,7 @@
 #include "native_field_writes.hpp"
 #include "native_slot_writes.hpp"
 #include "native_stride.hpp"
+#include "native_use.hpp"
 #include "native_xmm.hpp"
 #include "native_xref_decode.hpp"
 #include <algorithm>
@@ -887,7 +888,9 @@ bool advances_pointer(const FunctionCode &code) {
     return advances;
 }
 
-bool exported_loop(const Image &image,U32 entry,const FunctionCode &code) {
+} // namespace
+
+bool exported_loop(const Image &image,std::uint32_t entry,const FunctionCode &code) {
     if (!code.partial.empty() || !code.jumps.empty() || code.ops.empty() || code.ops.begin()->first!=entry ||
         (!code.switches.empty() && !code.switch_edges_closed)) return false;
     const auto window=image.export_window(entry);
@@ -896,6 +899,7 @@ bool exported_loop(const Image &image,U32 entry,const FunctionCode &code) {
     return std::uint64_t(ip)+op.ins.length<=window->second && closed_leaf(image,code);
 }
 
+namespace {
 // One side of an entry test can pass an input to a helper while the
 // other reads the object locally. Keep explicit argument copies in the
 // two straight-line arms separate from registers just left live at CALL.
