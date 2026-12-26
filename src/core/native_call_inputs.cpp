@@ -523,6 +523,7 @@ InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity) {
     const bool lifetime=component=="C1" || component=="D1";
     const bool other_lifetime=component.starts_with('C') || component.starts_with('D');
     if ((nested ? parts<2 : parts!=1) || (other_lifetime && !lifetime)) return {};
+    if (component=="D1" && (count!=1 || View(positions[0],positions[1])!="v")) return {{},true};
     const bool conversion=component.starts_with("cv");
     object|=lifetime || conversion;
     const bool template_result=template_args && !lifetime && !conversion;
@@ -3943,6 +3944,7 @@ struct Probe {
     }
 
     CallInputs scalar_layout(const CallInputs &integer,unsigned observed) const {
+        if (shared_lifetime && extended) return {};
         if ((pending_vectors&~scalar_vectors) || (!extended && (scalar_vectors&~typed_vectors))) return {};
         const auto *declaration=extended ? extended : layout;
         // Keep an unencoded integer prefix available as partial evidence.
@@ -4005,16 +4007,25 @@ struct Probe {
     WinCallTrial scalar_trial(const CallInputs &integer,unsigned observed) const {
         if (input_conflict || inconsistent_decode || stack_argument_address || return_storage ||
             (high_reads&~low_reads) || (observed&scalar_vectors) || (pending_vectors&~scalar_vectors) ||
-            shared_lifetime || padded_fallthrough || (!stack_bytes && !scalar_vectors && !extended)) return {};
+            padded_fallthrough || (!stack_bytes && !scalar_vectors && !extended)) return {};
+        // A complete/base constructor pair has no hidden aggregate
+        // return. A possible VTT could still shift the arguments. Use
+        // only the fully observed bank and consecutive stack reads,
+        // matching every declared width and every local setter.
+        if (shared_lifetime && (!extended || extended->unknown_return || extended->optional_object ||
+            !stack_bytes || (observed|scalar_vectors)!=15 || (scalar_vectors&~typed_vectors) ||
+            written_slots || stack_overwrite || require_home || scratch_homes ||
+            (indirect_return_storage&~(1u<<win[0])))) return {};
         // Return storage can shift every argument by one. Use the same
         // independent scalar exit witness as for a register-only layout.
         const bool independent=unchanged_rax_exit || (!layout && !extended &&
             (independent_scalar_exit || (!returned_inputs && !return_entry_pointer)) &&
             (narrow_exit || !(indirect_return_storage&~field_exits)));
-        if (indirect_return_storage && (!independent || uncertain_flow || unknown_jump || open_tail ||
-            !normal_exit || direct_tail)) return {};
+        if (indirect_return_storage && !shared_lifetime &&
+            (!independent || uncertain_flow || unknown_jump || open_tail || !normal_exit || direct_tail)) return {};
         const bool partial=uncertain_flow || !normal_exit || direct_tail || open_tail ||
                            unknown_jump || self_call || bounded_callee;
+        if (shared_lifetime && partial) return {};
         // An incomplete edge can leave the register bank open.
         // Retain only a candidate backed by a normal return and
         // typed scalar consumers. Separate callers must agree, and
@@ -4059,7 +4070,7 @@ struct Probe {
         const unsigned receiver=decl && decl->optional_object && total==decl->count+1;
         if (named_gap) candidate.vectors|=static_cast<std::uint8_t>((decl->floating<<receiver)&missing);
         if (decl && (decl->count+receiver!=total || ((decl->floating<<receiver)&15)!=candidate.vectors)) return {};
-        candidate.required=static_cast<std::uint8_t>(missing&~candidate.vectors);
+        candidate.required=static_cast<std::uint8_t>(shared_lifetime ? observed : missing&~candidate.vectors);
         for (unsigned i=0;i<total;++i) {
             const auto declared=decl ? (receiver && !i ? 64u : decl->bits[i-receiver]) : 0u;
             if (i>=4) {
@@ -4640,7 +4651,8 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     if (encoding.incompatible) return {};
     const auto &layout=encoding.layout;
     const bool shared=!raw->alternate.empty();
-    if (!image.sysv_abi() && layout && layout->extended_win64() && (depth || shared)) return {};
+    if (!image.sysv_abi() && layout && layout->extended_win64() &&
+        (depth || (shared && layout->count<=4))) return {};
     if (shared && !layout) return {};
 
     const auto bytes=image.at(target,true);

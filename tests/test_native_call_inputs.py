@@ -4861,6 +4861,34 @@ def check_lifetime_aliases(exe, path):
         shown = view(body, names, setup)
         assert "sub_1040(" not in shown and "call +0x1040" in shown, shown
 
+    # A complete/base constructor pair with stack parameters. The last
+    # input supplies a callback. An extra caller slot (possible VTT
+    # shift), missing setter or disagreement in the body must veto it.
+    shared = tuple(name[:-1] + "PviyPvPy" for name in ctor)
+    six = ("48c744242809000000 48c744242007000000 "
+           "41b909000000 41b802000000 ba04000000 b901000000")
+    constructor = ("4883ec28 488911 44894108 4c894910 "
+                   "488b442450 48894118 ff542458 4883c428 c3")
+
+    def stacked(code=constructor, names=shared, setup=six):
+        return pe_call(exe, path, [bytes.fromhex(code)], setup, names, (0x1060, 0x1000), frame=0x38)
+
+    assert "sub_1060(1,4,2,9,u64(7),u64(9))" in stacked()
+    floats = tuple(name.replace("viy", "vfy") for name in shared)
+    mixed = constructor.replace("44894108", "f30f115108")
+    single = six.replace("41b802000000", "f30f1017")
+    assert "sub_1060(1,4,xmm2.f32,9,u64(7),u64(9))" in stacked(mixed, floats, single)
+    for change in ("b901000000", "ba04000000", "41b909000000", "48c744242007000000"):
+        assert "sub_1060(" not in stacked(setup=six.replace(change, ""))
+    for row in (stacked(setup="48c744243006000000 " + six),
+                stacked(constructor.replace("44894108", "")),
+                stacked(constructor.replace("488b442450", "488b442460")),
+                stacked(constructor.replace("ff542458", "488b442458 4889c8")),
+                stacked(names=tuple(name.replace("iy", "yy") for name in shared)),
+                stacked(names=tuple(name.replace("CounterC", "CounterD") for name in shared)),
+                stacked(mixed, floats, single.replace("f30f1017", "f20f1017"))):
+        assert "sub_1060(" not in row, row
+
     def export_case(coff_names):
         data = coff([(name, 0x40) for name in coff_names])
         head = bytes.fromhex("48 83 ec 28 " + prepared)
