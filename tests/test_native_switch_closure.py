@@ -574,6 +574,59 @@ def filtered_index(exe, root):
         check(at, patch, False)
 
 
+def paired_selectors(exe, root):
+    # Save CX and its zero extension separately. An alternative spelling
+    # loads a dword argument once, then saves the full zeroed register.
+    ordinary = "0f b7 c1 66 89 4c 24 2e 48 89 44 24 20"
+    word = "66 83 7c 24 2e 02"
+
+    def check(seed=ordinary, guard=word, repeat=None, state="full"):
+        data = fixture()
+        emit(data, 0, "48 83 ec 48 48 8d 3d f5 0f 00 00")
+        n = len(bytes.fromhex(seed))
+        assert n <= 21
+        emit(data, 0x0b, seed + " 90" * (21-n))
+        emit(data, 0x20, guard + " 77 48 48 8b 44 24 20 48 63 04 87 48 01 f8 ff e0")
+        for at in (0x40, 0x50, 0x70):
+            emit(data, at, f"b8 {at:02x}000000 48 83 c4 48 c3")
+        if repeat is not None:
+            back = (0x20-0x50-len(bytes.fromhex(repeat))-2) & 255
+            emit(data, 0x50, repeat + f" eb {back:02x}")
+        emit(data, 0x60, "e8 4b000000 48 83 c4 48 c3")
+        emit(data, 0xb0, "8b c1 c3")
+        emit(data, 0xc0, "89 11 c3")
+        struct.pack_into("<iii", data, 0x400, *(x-0x2000 for x in (0x1040, 0x1050, 0x1060)))
+        path = root / "paired.exe"
+        path.write_bytes(data)
+        output = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+            input=b"explain 1034[*] 8\nxref 1060\nexplain call:1060 1\nfunction-asm entry 128\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        table, refs, call, listing = map(json.loads, output.splitlines())
+        scope = table.get("scope", "")
+        assert scope.startswith("switch;") == (state == "full"), (seed, repeat, table)
+        assert scope.startswith("possible switch") == (state == "partial"), (seed, repeat, table)
+        assert ("partial" in listing["scope"]) == (state != "full"), listing
+        assert [r["rva"] for r in refs.get("lines", [])] == ([0x1034] if state == "full" else []), refs
+        assert ("error" not in call) == (state != "none"), (seed, repeat, call)
+
+    check()
+    check(repeat="")
+    check("48 8d 6c 24 10 0f b7 c1 66 89 4d 1e 48 89 44 24 20")
+    check("8b 44 24 78 48 89 44 24 20", "90 83 7c 24 78 02", "31 c0")
+    # Different source, uncleared high bits, short register overwrite,
+    # overlapping slot, a bypass and a potential alias before dispatch.
+    for seed in (ordinary.replace("4c", "54"), ordinary.replace("0f b7 c1", "48 89 c8"),
+                 ordinary.replace("48 89", "b4 01 48 89"), ordinary.replace("24 20", "24 2a"),
+                 "85 d2 74 11 " + ordinary, ordinary + " 89 11"):
+        check(seed, state="none")
+    for repeat in ("c6 44 24 26 01", "c6 44 24 2f 00", "31 ff", "eb d6"):
+        check(repeat=repeat, state="none")
+    # The first visit is proved. Unknown aliases on later visits leave
+    # the graph partial and must not publish a reverse jump edge.
+    for repeat in ("89 11", "e8 6b000000"):
+        check(repeat=repeat, state="partial")
+
+
 def guarded_tables(exe, root):
     path = root / "guarded.exe"
 
@@ -844,6 +897,7 @@ def run(exe, root):
     restored_tables(exe, root)
     guard_tables(exe, root)
     filtered_index(exe, root)
+    paired_selectors(exe, root)
     guarded_tables(exe, root)
     sibling_tables(exe, root)
     selector_calls(exe, root)

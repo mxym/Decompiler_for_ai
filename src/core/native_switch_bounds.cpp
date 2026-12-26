@@ -263,13 +263,13 @@ struct MemoryGuard {
         checked=true;
         maximum-=exclusive;
     }
-    void apply(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,Value &value) {
+    void apply(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,Value &value,bool copy) {
         if (!width || ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.mnemonic==ZYDIS_MNEMONIC_NOP) return;
         if (ins.operand_count_visible==2 && number(v[0])>=0) {
             const auto m=ins.mnemonic;
             if (checked && (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX) &&
-                v[0].size>=32 && field(v[1],ins.address_width) && v[1].size==width &&
-                v[1].mem.base==base && v[1].mem.segment==segment && v[1].mem.disp.value==displacement)
+                v[0].size>=32 && field(v[1],ins.address_width) && (copy || (v[1].size==width &&
+                v[1].mem.base==base && v[1].mem.segment==segment && v[1].mem.disp.value==displacement)))
                 value.constrain(maximum,64);
             else if ((m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_LEA) && number(v[0])!=number(base))
                 return;
@@ -282,6 +282,36 @@ struct ExtendedState : State {
     SavedCondition condition;
     MemoryGuard memory;
     static constexpr auto unknown=INT32_MIN;
+    // Track one narrow value and its exact zero extension. Once both
+    // copies reside in the frame, registers no longer witness identity.
+    // An unknown store on a later iteration can at most justify showing
+    // the initially proved destinations as conditional alternatives.
+    struct Pair {
+        std::int32_t narrow=unknown,wide=unknown;
+        std::int8_t source=-1,extended=-1;
+        std::uint8_t bits=0,stored=0;
+        bool possible=false;
+        bool operator==(const Pair &) const = default;
+        bool complete() const { return narrow!=unknown && wide!=unknown; }
+        bool overlaps(std::int32_t at,unsigned width) const {
+            const auto end=std::int64_t(at)+width/8;
+            return (narrow!=unknown && at<std::int64_t(narrow)+bits/8 && narrow<end) ||
+                   (wide!=unknown && at<std::int64_t(wide)+stored/8 && wide<end);
+        }
+        void alias(bool trial) {
+            if (trial && complete()) possible=true;
+            else *this={};
+        }
+        bool merge(const Pair &other) {
+            if (!bits || *this==other) return false;
+            auto next=other;
+            next.possible=possible;
+            if (next!=*this) *this={};
+            else if (possible) return false;
+            else possible=true;
+            return true;
+        }
+    } pair;
     std::array<std::uint32_t,16> lower{};
     std::array<Values,16> values{};
     // Low dword identity is preserved by either a 32- or 64-bit copy.
@@ -355,6 +385,7 @@ struct ExtendedState : State {
     }
     bool merge(const ExtendedState &other,unsigned back_edges,unsigned rows,const WidenLimits &limits) {
         bool changed=false;
+        changed|=pair.merge(other.pair);
         if (condition.byte>=0 && condition!=other.condition) { condition={}; changed=true; }
         if (memory.width && memory!=other.memory) { memory={}; changed=true; }
         if ((outcomes|other.outcomes)!=outcomes) { outcomes|=other.outcomes; changed=true; }
@@ -400,6 +431,60 @@ struct ExtendedState : State {
     std::int32_t location(const ZydisDecodedOperand &v,unsigned width) const {
         if (!frame_slot(v,width)) return unknown;
         return coordinate(v.mem.base,v.mem.disp.value);
+    }
+    bool paired_read(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) const {
+        return pair.complete() && memory.checked && memory.segment==ZYDIS_REGISTER_SS &&
+            memory.width==pair.bits && coordinate(memory.base,memory.displacement)==pair.narrow &&
+            ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2 && number(v[0])>=0 &&
+            v[1].size==pair.stored && location(v[1],ins.address_width)==pair.wide;
+    }
+    void observe_pair(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,bool trial) {
+        if (sp==unknown) { pair={}; return; }
+        const auto m=ins.mnemonic;
+        const auto mov=m==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2;
+        const auto dst=ins.operand_count_visible ? number(v[0]) : -1;
+        if (pair.bits) for (unsigned i=0;i<ins.operand_count;++i) {
+            const auto &op=v[i];
+            if (!(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                const auto at=location(op,ins.address_width);
+                if (i || !op.size || op.size%8 || bit_string_index(ins,v) ||
+                    (!mov && ins.meta.category!=ZYDIS_CATEGORY_LOGICAL &&
+                     ins.meta.category!=ZYDIS_CATEGORY_BINARY && !xmm_store_copy(ins,v))) {
+                    pair={}; return;
+                }
+                if (at==unknown) {
+                    pair.alias(trial && !frame_slot(op,ins.address_width)); return;
+                }
+                if (pair.overlaps(at,op.size)) { pair={}; return; }
+                if (pair.complete() || !mov || at<sp || std::int64_t(at)+op.size/8>0) return;
+                const auto src=number(v[1]);
+                if (src<0 || high_byte(v[1].reg.value)) return;
+                if (op.size==pair.bits && (src==pair.source || src==pair.extended)) pair.narrow=at;
+                if (src==pair.extended && op.size>pair.bits && op.size>=32) {
+                    pair.wide=at;
+                    pair.stored=static_cast<std::uint8_t>(op.size);
+                }
+                if (pair.complete()) pair.source=pair.extended=-1;
+                return;
+            }
+            const auto reg=number(op);
+            if (reg<0) continue;
+            if (reg==number(ZYDIS_REGISTER_RSP)) { pair={}; return; }
+            if (reg==pair.extended) pair.extended=-1;
+            if (reg==pair.source) pair.source=-1;
+        }
+        if (pair.complete() || dst<0 || v[0].size<32 ||
+            !(mov || m==ZYDIS_MNEMONIC_MOVZX) || v[1].size>32) return;
+        // MOV r32,[slot] and MOVZX both clear every untested high bit.
+        // A short register source can be saved after the extension.
+        const auto at=location(v[1],ins.address_width);
+        const auto src=number(v[1]);
+        if (at!=unknown && at>=sp && (at>=8 || std::int64_t(at)+v[1].size/8<=0))
+            pair={at,unknown,-1,static_cast<std::int8_t>(dst),static_cast<std::uint8_t>(v[1].size)};
+        else if (m==ZYDIS_MNEMONIC_MOVZX && src>=0 && !high_byte(v[1].reg.value))
+            pair={unknown,unknown,static_cast<std::int8_t>(src),static_cast<std::int8_t>(dst),
+                  static_cast<std::uint8_t>(v[1].size)};
     }
     // Only the isolated SpillTrial walk can set saved_index. The normal
     // closure drops every possible alias, even after a successful trial.
@@ -455,6 +540,7 @@ struct ExtendedState : State {
 // data, including through an argument pointer, fails that check.
 struct CallProofs {
     int trial=-1;
+    bool pairs=false,trial_pairs=false,used_trial=false;
     struct Preserved { bool slots=false,base=false; };
     std::map<std::uint32_t,Preserved> sites;
     std::map<std::uint64_t,bool> addresses;
@@ -503,17 +589,23 @@ void stack_effect(ExtendedState &s,const Image &image,std::uint32_t ip,const Zyd
     if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
         const bool normal=ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_width==64 &&
             !(ins.raw.imm[0].is_relative && !ins.raw.imm[0].value.s);
-        if (!normal || image.go_code(ip)) { s.sp=s.bp=unknown; s.slots={}; return; }
+        if (!normal || image.go_code(ip)) { s.sp=s.bp=unknown; s.slots={}; s.pair={}; return; }
         const auto reserved=image.sysv_abi() ? 0 : 32;
         // No red zone or Win64 home space value is kept across a call.
         for (auto &slot:s.slots) if (slot.at && slot.at<s.sp+reserved) slot={};
-        const bool live=std::any_of(s.slots.begin(),s.slots.end(),[](auto &slot) {return slot.at;});
+        const bool live=s.pair.complete() || std::any_of(s.slots.begin(),s.slots.end(),[](auto &slot) {return slot.at;});
         const auto kept=s.bp!=unknown || (live && !s.exposed) ? calls.check(image,ip,ins) : CallProofs::Preserved{};
         if (s.sp%16!=-8) s.slots={};
         else if (s.exposed || !kept.slots) s.possible_alias();
+        if (s.pair.bits) {
+            if (!s.pair.complete() || s.sp%16!=-8 || s.pair.narrow<s.sp+reserved || s.pair.wide<s.sp+reserved)
+                s.pair={};
+            else if (s.exposed || !kept.slots) s.pair.alias(calls.trial_pairs && ins.raw.imm[0].is_relative);
+        }
         if (!kept.base) s.bp=unknown;
         return;
     }
+    if (calls.pairs) s.observe_pair(ins,v,calls.trial_pairs);
     const bool push=m==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64;
     const bool pop=m==ZYDIS_MNEMONIC_POP && ins.operand_width==64 &&
         number(v[0])>=0 && v[0].reg.value!=ZYDIS_REGISTER_RSP;
@@ -847,7 +939,9 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
     Values values;
     int copy=-1;
     if constexpr (extended) {
-        s.memory.apply(ins,v,value);
+        const bool paired=calls.pairs && s.paired_read(ins,v);
+        if (paired && s.pair.possible) calls.used_trial=true;
+        s.memory.apply(ins,v,value,paired);
         if (ins.mnemonic==ZYDIS_MNEMONIC_DEC || ins.mnemonic==ZYDIS_MNEMONIC_INC) {
             result=number(v[0]);
             if (v[0].size==32) value.constrain(UINT32_MAX,64);
@@ -1575,6 +1669,8 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     if constexpr (std::is_same_v<S,ExtendedState>) { entry.sp=0; entry.exposed=false; }
     enqueue(start,entry);
     CallProofs calls;
+    calls.pairs=goal==Goal::Field || closing;
+    calls.trial_pairs=goal==Goal::Field && !targets.empty();
     if (goal==Goal::SpillTrial) calls.trial=static_cast<int>(index);
     // A direct helper can preserve the table register even before the
     // first dispatch. Never infer a new base from the return convention.
@@ -1963,7 +2059,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         dense=limit>0 && limit<=255 && !state.lower[index] &&
             (!domain.count || (domain.count>0 ? domain.size()==limit+1 : domain.items[0]>limit));
     }
-    return SwitchBound{address,limit,partial || goal==Goal::SpillTrial,taken_entry,dense};
+    return SwitchBound{address,limit,partial || calls.used_trial || goal==Goal::SpillTrial,taken_entry,dense};
 }
 
 std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint32_t end,
