@@ -567,11 +567,10 @@ bool unknown_effect(const ZydisDecodedInstruction &ins) {
     }
 }
 
-// Start at CMP to limit backward scans to actual comparison operands.
-// Keep the entire loaded value, allowing a wider comparison only after
-// proving how every additional bit was supplied.
-class FieldComparisons {
-    enum class Extend { None, Zero, Sign };
+// Start from actual comparison or mask operands. Keep the full
+// compared value. A register mask may also use a named low part.
+class IntegerFieldUses {
+    enum class Extend { None, Zero, Sign, Masked };
     struct Source {
         enum Kind { Unknown, Memory, Literal } kind=Unknown;
         U32 ip=0;
@@ -584,17 +583,20 @@ class FieldComparisons {
         unsigned bits;
         Extend extension;
         bool left;
+        ZydisMnemonic operation=ZYDIS_MNEMONIC_CMP;
+        Reg reg=ZYDIS_REGISTER_NONE;
     };
     std::multimap<U32,Check> loads;
-    std::map<unsigned,std::vector<Check>> fields;
-    unsigned budget=4096;
+    std::map<unsigned,std::vector<Check>> fields,masks;
+    unsigned comparisons=4096,operations=4096;
 
     static unsigned low(const ZydisDecodedOperand &v) {
         if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
             (v.reg.value>=ZYDIS_REGISTER_AH && v.reg.value<=ZYDIS_REGISTER_BH)) return 16;
         return slot(v.reg.value);
     }
-    Source origin(const Image &image,const FunctionCode &code,U32 site,unsigned bits,const ZydisDecodedOperand &arg) {
+    Source origin(const Image &image,const FunctionCode &code,U32 site,unsigned bits,
+                  const ZydisDecodedOperand &arg,bool use_mask=false,std::uint64_t live=UINT64_MAX) {
         if (arg.type==ZYDIS_OPERAND_TYPE_MEMORY && arg.mem.index==ZYDIS_REGISTER_NONE)
             return {Source::Memory,site};
         auto reg=low(arg);
@@ -611,6 +613,7 @@ class FieldComparisons {
             return true;
         };
         auto it=code.ops.find(site);
+        auto &budget=use_mask ? operations : comparisons;
         for (unsigned n=0;n<12 && budget && it!=code.ops.begin();++n) {
             --budget;
             if (it->second.incoming || it->second.non_branch_entry || it->second.remote_label) return {};
@@ -632,9 +635,15 @@ class FieldComparisons {
                 if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
                     slot(v.reg.value)!=reg) continue;
                 if (i || low(v)!=reg || ins.operand_count_visible!=2) return {};
-                if (v.size<width && (v.size!=32 || !extend(32,Extend::Zero))) return {};
                 const auto m=ins.mnemonic;
                 const auto &src=op.ops[1];
+                // A short MOV does not zero the rest of EAX. A later
+                // AND or TEST may nevertheless ignore every old bit.
+                if (use_mask && v.size<width && v.size<32 && !(live>>v.size) && extension==Extend::None &&
+                    m==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                    src.size==v.size && src.mem.index==ZYDIS_REGISTER_NONE)
+                    return {Source::Memory,ip,0,Extend::Masked};
+                if (v.size<width && (v.size!=32 || !extend(32,Extend::Zero))) return {};
                 auto literal=direct_gpr_literal(ins,op.ops);
                 if (!literal && m==ZYDIS_MNEMONIC_MOV && v.size<32 && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
                     literal=src.imm.value.u;
@@ -649,7 +658,8 @@ class FieldComparisons {
                 if (src.size<width && (m==ZYDIS_MNEMONIC_MOV ||
                     !extend(src.size,m==ZYDIS_MNEMONIC_MOVZX ? Extend::Zero : Extend::Sign))) return {};
                 if (src.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                    if (src.size!=width || src.mem.index!=ZYDIS_REGISTER_NONE) return {};
+                    if (src.mem.index!=ZYDIS_REGISTER_NONE || (src.size!=width &&
+                        !(use_mask && src.size>width && extension==Extend::None))) return {};
                     return {Source::Memory,ip,0,extension};
                 }
                 reg=low(src);
@@ -660,19 +670,33 @@ class FieldComparisons {
         return {};
     }
     void add(unsigned id,Check check) {
-        auto &out=fields[id];
+        auto &out=(check.operation==ZYDIS_MNEMONIC_CMP ? fields : masks)[id];
         if (out.size()<=4 && std::ranges::none_of(out,[&](const Check &seen) {
-            return seen.value==check.value && seen.bits==check.bits &&
+            return seen.operation==check.operation && seen.value==check.value && seen.bits==check.bits &&
                    seen.extension==check.extension && seen.left==check.left;
         })) out.push_back(check);
     }
 public:
     void observe(const Image &image,const FunctionCode &code,U32 site,const FunctionOp &op) {
         const auto &a=op.ops[0],&b=op.ops[1];
-        if (!budget || op.ins.operand_count_visible!=2 ||
+        if (op.ins.operand_count_visible!=2 ||
             (a.type!=ZYDIS_OPERAND_TYPE_REGISTER && b.type!=ZYDIS_OPERAND_TYPE_REGISTER)) return;
         const auto bits=a.size;
         if (bits!=8 && bits!=16 && bits!=32 && bits!=64) return;
+        const auto m=op.ins.mnemonic;
+        if (m!=ZYDIS_MNEMONIC_CMP) {
+            if (!operations || a.type!=ZYDIS_OPERAND_TYPE_REGISTER || b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+                (m!=ZYDIS_MNEMONIC_TEST && m!=ZYDIS_MNEMONIC_AND &&
+                 m!=ZYDIS_MNEMONIC_OR && m!=ZYDIS_MNEMONIC_XOR)) return;
+            const auto value=integer_literal(op);
+            if (!value) return;
+            const auto live=m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_AND ? *value : UINT64_MAX;
+            const auto from=origin(image,code,site,bits,a,true,live);
+            if (from.kind==Source::Memory)
+                loads.emplace(from.ip,Check{from.ip,site,site,*value,bits,from.extension,false,m,a.reg.value});
+            return;
+        }
+        if (!comparisons) return;
         const auto first=origin(image,code,site,bits,a);
         if (first.kind==Source::Unknown) return;
         Source second;
@@ -697,12 +721,26 @@ public:
         }
     }
     void append(std::string &text,unsigned id,const Field &field) const {
-        if (fields.empty() || field.pointer || field.overlap || field.storage || !field.label.empty()) return;
+        if ((fields.empty() && masks.empty()) || field.pointer || field.overlap || field.storage || !field.label.empty())
+            return;
+        if (const auto hit=masks.find(id);hit!=masks.end()) {
+            unsigned shown=0;
+            for (const auto &use:hit->second) {
+                if (shown++==4) { text+=" ..."; break; }
+                text.append("; ").append(ZydisMnemonicGetString(use.operation)).append(" ")
+                    .append(ZydisRegisterGetString(use.reg)).append(",0x").append(hex_rva(use.value))
+                    .append("@+").append(hex_rva(use.site));
+                if (use.extension==Extend::Masked) text+=" (upper bits masked)";
+                else if (use.extension!=Extend::None) text+=use.extension==Extend::Zero ? " (zext)" : " (sext)";
+                else if (use.bits<field.bits) text+=" (low)";
+                if (use.load!=field.first_read) text+=" load@+"+hex_rva(use.load);
+            }
+        }
         const auto hit=fields.find(id);
         if (hit==fields.end()) return;
         text+="; cmp";
         unsigned shown=0;
-        for (const auto &[load,site,definition,value,bits,extension,left]:hit->second) {
+        for (const auto &[load,site,definition,value,bits,extension,left,op,reg]:hit->second) {
             if (shown++==4) { text+=" ..."; break; }
             text+=" 0x"+hex_rva(value);
             if (site!=field.first_read) text+="@+"+hex_rva(site);
@@ -3146,7 +3184,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     std::vector<Field> fields;
     MaskedMoves masked;
     Stores stores;
-    FieldComparisons comparisons;
+    IntegerFieldUses integer_uses;
     FieldAssignments assignments;
     const bool show_checks=!go && !listing && !replay && !fn && !image.project &&
         !code.automatic_types && source.empty() && code.partial.empty();
@@ -3275,8 +3313,9 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     if (!initial && !listing) for (const auto &[ip,op]:code.ops) {
         if (choices && (op.non_branch_entry || op.remote_label || unknown_effect(op.ins))) choices=false;
         if (!sysv && !go) input_slots.observe(op);
-        if (show_checks && op.ins.mnemonic==ZYDIS_MNEMONIC_CMP)
-            comparisons.observe(image,code,ip,op);
+        if (show_checks && (op.ins.mnemonic==ZYDIS_MNEMONIC_CMP ||
+            (op.ins.operand_count_visible==2 && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)))
+            integer_uses.observe(image,code,ip,op);
         if (show_stores) {
             const auto kind=op.ins.meta.category;
             const bool branch=kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR;
@@ -3757,13 +3796,16 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 field.first_read=std::min(field.first_read,ip);
                 if (!named) {
                     if (show_checks && v.mem.index==ZYDIS_REGISTER_NONE && (path.root || path.parent!=Missing))
-                        comparisons.record(pos->second,ip,op,i);
+                        integer_uses.record(pos->second,ip,op,i);
                     const bool direct=!via && direct_input;
                     const bool numeric=direct || (!go && !fn && !image.project && source.empty() &&
                         v.mem.index==ZYDIS_REGISTER_NONE && (path.root || path.parent!=Missing));
                     const bool scalar=numeric && i && (v.size==32 || v.size==64) && m!=ZYDIS_MNEMONIC_MOV &&
                         scalar_read(image,ip,op,current,code.ops.end(),!listing,v.size,field.uses);
-                    if (!scalar && direct) field.uses.observe(ip,op,i);
+                    // MOVSX, MOVZX and a mask encoded at this access
+                    // describe these bytes even on a nested object or
+                    // through an already translated helper input.
+                    if (!scalar && (direct || (numeric && show_checks))) field.uses.observe(ip,op,i);
                     else if (!scalar && numeric) field.uses.other=std::min(field.uses.other,ip);
                 }
             }
@@ -4155,7 +4197,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (field.bits>=128) masked.append(text,id,field);
         if (show_stores) stores.append(text,id,field);
         if (show_values) assignments.append(image,entry,code,field,text,paths,fields,via!=nullptr);
-        if (show_checks) comparisons.append(text,id,field);
+        if (show_checks) integer_uses.append(text,id,field);
         output.push_back({field.ip,std::move(text)});
     }
     if (indexed_rows || listing || !order.empty())

@@ -1555,24 +1555,24 @@ def check(exe, root):
     pe("48 89 c8 45 85 c0 74 03 48 89 d0 80 48 04 0f c3")
     assert fields()==["one of {arg1, arg2}+0x4 read/write8"]  # no mask attributed to either base
     pe("f0 83 71 04 08 8b 41 08 83 e0 3f 09 51 0c c3")
-    # LOCK, a separate register use and a nonconstant mask stay plain.
-    assert fields()==["arg1+0x4 read/write32","arg1+0x8 read32","arg1+0xc read/write32"]
+    # A register operation does not turn the source into a memory write.
+    assert fields()==["arg1+0x4 read/write32","arg1+0x8 read32; and eax,0x3f@+1008","arg1+0xc read/write32"]
     pe("8b 01 80 61 01 f7 c3")
     assert fields()==["arg1+0x0 read32 overlap","arg1+0x1 read/write8 overlap"]
     pe("48 8b 01 80 48 04 0f c3")
-    assert fields()==["arg1+0x0 read64 ptr","*(arg1+0x0)+0x4 read/write8"]
+    assert fields()==["arg1+0x0 read64 ptr","*(arg1+0x0)+0x4 read/write8 rmw or mask 0xf"]
     pe("0f b6 01 f6 01 01 80 09 02 c3")
     assert fields()==["arg1+0x0 read/write8 write@+1006 zero-extended to 32; "
                       "test mask 0x1 @+1003; rmw or mask 0x2 @+1006"]
-    # A register-only extension following an ordinary load, a same-size
-    # MOVSXD and a forwarded callee observation are not direct evidence.
+    # The extension must occur at the read itself. This also applies
+    # inside a helper and when the base was loaded from a field.
     pe("8a 01 0f be c0 63 51 04 c3")
     assert fields()==["arg1+0x0 read8", "arg1+0x4 read32"]
     _,at=pe("0f be 01 c3","e9 ebffffff")
-    assert fields(at)==["arg1+0x0 read8"]
+    assert fields(at)==["arg1+0x0 read8 sign-extended to 32"]
     assert "possible callee accesses via +0x1000 at +0x1010" in query(f"--fields={at:x}")["scope"]
     pe("48 8b 01 0f b7 40 04 c3")
-    assert fields()==["arg1+0x0 read64 ptr","*(arg1+0x0)+0x4 read16"]
+    assert fields()==["arg1+0x0 read64 ptr","*(arg1+0x0)+0x4 read16 zero-extended to 32"]
     labels=root/"layout.dfa"
     pe("80 49 04 01 c3")
     labels.write_text("1000 void pack(Invoice* bill)\nInvoice+4 u8 state\n")

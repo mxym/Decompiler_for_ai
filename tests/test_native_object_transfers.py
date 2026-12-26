@@ -511,6 +511,47 @@ def check_field_comparisons(exe, root):
             assert row["lines"] and "; cmp " not in str(row), (hex(ip), row)
 
 
+def check_register_masks(exe, root):
+    """Do not confuse a register calculation with a change to object storage."""
+    path = root/"field_masks.dll"
+    pe = Orders()
+    cases = {}
+    negative = []
+
+    def case(body, text):
+        ip = pe.add(body+" c3")
+        cases[ip] = "arg1+0x4 "+text.format(*(f"{ip+i:x}" for i in range(80)))
+
+    case("8b 41 04 83 e0 f8", "read32; and eax,0xfffffff8@+{3}")
+    case("8b 41 04 89 c2 31 c0 80 e2 07", "read32; and dl,0x7@+{7} (low)")
+    case("48 8b 41 04 48 83 c8 20", "read64; or rax,0x20@+{4}")
+    case("0f b6 41 04 83 f0 20", "read8 zero-extended to 32; xor eax,0x20@+{4} (zext)")
+    case("0f be 41 04 83 e0 3f", "read8 sign-extended to 32; and eax,0x3f@+{4} (sext)")
+    case("8a 41 04 83 e0 3f", "read8; and eax,0x3f@+{3} (upper bits masked)")
+    case("66 8b 41 04 a9 00 40 00 00", "read16; test eax,0x4000@+{4} (upper bits masked)")
+    case("8b 41 04 8b 51 04 f6 c2 08", "read32; test dl,0x8@+{6} (low) load@+{3}")
+    case("8b 41 04 a8 07 83 f8 08", "read32; test al,0x7@+{3} (low); cmp 0x8@+{5}")
+    case("8b 41 04 85 d2 74 02 a8 01", "read32; test al,0x1@+{7} (low)")
+    case("8b 41 04 a8 01 a8 01 a8 02 a8 03 a8 04 a8 05",
+         "read32; test al,0x1@+{3} (low); test al,0x2@+{7} (low); "
+         "test al,0x3@+{9} (low); test al,0x4@+{11} (low) ...")
+    for code in (
+        "8a 41 04 25 ff 01 00 00", "8a 41 04 83 e0 f8", "8a 41 04 83 c8 3f",
+        "8a 41 04 83 f0 3f", "8a 41 04 a9 00 01 00 00", "8b 41 04 f6 c4 01",
+        "8b 41 04 b0 00 a8 07", "8b 41 04 85 d2 74 02 31 c0 a8 07",
+        "8b 41 04 e8 ff ff 01 00 a8 07", "8b 41 04 01 c8 a8 07",
+        "8b 41 04 "+"90 "*12+"a8 01", "8b 41 04 21 d0", "8b 41 04 f7 d0 a8 01",
+    ):
+        negative.append(pe.add(code+" c3"))
+    pe.write(path)
+    for mode in ("--session", "--session-compact"):
+        rows = session(exe, path, [f"fields {ip:x}" for ip in [*cases, *negative]], mode=mode)
+        for (ip, want), row in zip(cases.items(), rows):
+            assert [r["text"] for r in row["lines"]] == [want], (hex(ip), want, row)
+        for ip, row in zip(negative, rows[len(cases):]):
+            assert [r["text"] for r in row["lines"]] in (["arg1+0x4 read8"], ["arg1+0x4 read32"]), (hex(ip), row)
+
+
 def check(exe, root):
     path = root/"orders.dll"
     pe = Orders()
@@ -649,4 +690,5 @@ if __name__ == "__main__":
         check_field_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_scalar_fields(Path(sys.argv[1]).resolve(), Path(tmp))
         check_field_comparisons(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_register_masks(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] explicit Win64 object transfers, aliases and paging")

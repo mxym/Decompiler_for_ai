@@ -50,8 +50,22 @@ COMPARISONS = tuple(
 )
 
 
-def examples(compare=False):
-    child_offset, operations = (24, COMPARISONS) if compare else (40, OPS)
+MASKS = (
+    ("byte", "U", "p->kind & 0x2d", ((0, 8, 0x2d),)),
+    ("word", "U", "p->group & 0x492d", ((2, 16, 0x492d),)),
+    ("ident", "U", "p->id & 0x5a5a12cdu", ((4, 32, 0x5a5a12cd),)),
+    ("series", "unsigned long long", "p->series & 0xfffffffffffffff3ull", ((8, 64, 0xfffffffffffffff3),)),
+    ("test", "U", "(p->flags & 0x29) != 0", ((1, 8, 0x29),)),
+    ("set", "U", "p->id | 0x1523u", ((4, 32, 0x1523),)),
+    ("toggle", "U", "p->id ^ 0x100034u", ((4, 32, 0x100034),)),
+    ("raw", "U", "p->group", ()),
+    ("dynamic", "U", "p->id & p->group", ()),
+    ("compare", "U", "p->id == 0x1523u", ()),
+)
+
+
+def examples(compare=False, masks=False):
+    child_offset, operations = (24, MASKS if masks else COMPARISONS) if compare or masks else (40, OPS)
     for pos in (1, 2, 3, 4, 5, 6, 8, 12):
         root = f"arg{pos}" if pos <= 4 else f"*[entry_rsp+0x{pos*8:x}]"
         child = f"*({root}+0x{child_offset:x})"
@@ -69,11 +83,17 @@ def examples(compare=False):
                 yield name, body, want
 
 
-def observations(row, compare=False):
+def observations(row, compare=False, masks=False):
     result = set()
     for line in row["lines"]:
         text = line["text"]
         if " (first pass)" in text or " (if " in text:
+            continue
+        if masks:
+            width = re.search(r" read(?:/write)?(8|16|32|64)\b", text)
+            if width:
+                for val in re.findall(r"\b(?:and|or|xor|test) (?:mask |[a-z0-9]+,)0x([0-9a-f]+)", text):
+                    result.add((text.split()[0], int(width[1]), int(val, 16)))
             continue
         if compare:
             use = re.search(r" read(?:/write)?(8|16|32|64)\b.*?; cmp (.*)", text.split(" via ")[0])
@@ -87,8 +107,8 @@ def observations(row, compare=False):
     return result
 
 
-def check(exe, image, details, compare=False):
-    items = list(examples(compare))
+def check(exe, image, details, compare=False, masks=False):
+    items = list(examples(compare, masks))
     commands = "".join("fields "+name+" 64\n" for name, _, _ in items)
     rows = list(map(json.loads, subprocess.check_output(
         [exe, image, "--session", "--gpu=off"], input=commands.encode(), timeout=60).splitlines()))
@@ -96,7 +116,7 @@ def check(exe, image, details, compare=False):
         raise RuntimeError(f"{image}: missing, failed or truncated query")
     count = Counter()
     for (name, _, want), row in zip(items, rows):
-        observed = observations(row, compare)
+        observed = observations(row, compare, masks)
         count.update(matched=len(want & observed), missed=len(want-observed), extra=len(observed-want))
         if want:
             count.update(tasks=1, complete=int(want == observed))
@@ -118,17 +138,19 @@ def main():
     score.add_argument("images", type=Path, nargs="+")
     score.add_argument("--details", action="store_true")
     for action in (create, score):
-        action.add_argument("--compare", action="store_true", help="exercise integer constant comparisons")
+        kind = action.add_mutually_exclusive_group()
+        kind.add_argument("--compare", action="store_true", help="exercise integer constant comparisons")
+        kind.add_argument("--masks", action="store_true", help="exercise register and memory masks")
     args = parser.parse_args()
     if args.action == "generate":
         with args.source.open("x", encoding="ascii") as out:
-            out.write(INTEGER_HEADER if args.compare else HEADER)
-            for _, body, _ in examples(args.compare):
+            out.write(INTEGER_HEADER if args.compare or args.masks else HEADER)
+            for _, body, _ in examples(args.compare, args.masks):
                 out.write(body+"\n")
         return
     total = Counter()
     for image in args.images:
-        total.update(check(args.exe.resolve(), image, args.details, args.compare))
+        total.update(check(args.exe.resolve(), image, args.details, args.compare, args.masks))
     print("total", dict(total))
     if total["extra"]:
         raise SystemExit(1)
