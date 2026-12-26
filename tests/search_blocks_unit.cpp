@@ -5,6 +5,27 @@
 #include <random>
 
 namespace {
+bool check_capture_misses() {
+    using namespace dfa::search_detail;
+    CapturedMisses history("week-total");
+    // Split and rejoin proven-empty intervals, using an unaligned section
+    // end. The final starts could still match in the whole module.
+    history.remember(400,500,500,1000,19);
+    history.remember(100,200,500,1000,19);
+    if (history.through(123)!=200 || history.through(300)!=300 || history.through(450)!=481 ||
+        history.through(482)!=482) return false;
+    history.remember(200,400,1000,1000,19);
+    if (history.through(100)!=481 || history.through(99)!=99) return false;
+    history.remember(50,800,1000,1000,19);
+    history.remember(800,1000,1000,1000,19);
+    if (history.through(50)!=1000 || history.through(49)!=49) return false;
+    // Even at capacity, intervening starts must stay eligible.
+    for (std::size_t i=1000;i<2000;i+=2) history.remember(i,i+1,2000,2000,19);
+    for (std::size_t i=1001;i<2000;i+=2)
+        if (history.through(i)!=i) return false;
+    return true;
+}
+
 bool check_capture_slice() {
     using namespace dfa::search_detail;
     constexpr auto step=LiteralIndex::step;
@@ -168,7 +189,7 @@ bool check_literals() {
 
 int main() {
     using namespace dfa::search_detail;
-    if (!check_literals() || !check_byte_pairs() || !check_capture_slice()) {
+    if (!check_literals() || !check_byte_pairs() || !check_capture_slice() || !check_capture_misses()) {
         std::fputs("literal mask mismatch or incomplete block exclusion\n",stderr);
         return 1;
     }

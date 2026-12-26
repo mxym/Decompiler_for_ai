@@ -524,6 +524,14 @@ def check_fragmented_search(src, session, run):
     points = [offsets[pos-pos%page]+pos%page for pos, _ in positions]
     assert [h["offset"] for row in areas for h in row.get("hits", [])] == [
         want[0][0], *points, start, 0, want[3][0], want[4][0], want[0][0]], areas
+    # The two sections both miss. Reuse those results only where they
+    # cannot conceal a start spanning the section edge in the module.
+    turns = ["search-in .text July-total", "search-in .rdata July-total",
+             "search July-total", "search-next", "search-in 0..4 MDMP"]
+    replies = session(*(turns*2))
+    assert replies[:len(turns)] == replies[len(turns):], replies
+    assert [[h["offset"] for h in r["hits"]] for r in replies[:len(turns)]] == [
+        [], [], [start], [], [0]], replies
 
     # A short selection takes the serial path. Keep the context just
     # before the 1 MiB window, even if the match spans two physical runs.

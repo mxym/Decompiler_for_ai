@@ -124,4 +124,34 @@ struct CapturedLayout {
         return std::span(buffer).first(copied);
     }
 };
+
+// Remember only starts ruled out without using a previous match's cursor.
+// A section and the whole module can share these positions in CapturedLayout.
+// Keep the tail of a clipped selection eligible for longer, cross-section hits.
+struct CapturedMisses {
+    std::string word;
+    std::vector<std::pair<std::size_t,std::size_t>> spans;
+    explicit CapturedMisses(std::string_view text) : word(text) {}
+    std::size_t through(std::size_t pos) const {
+        const auto i=std::partition_point(spans.begin(),spans.end(),[&](auto r){return r.second<=pos;});
+        return i!=spans.end() && i->first<=pos ? i->second : pos;
+    }
+    void remember(std::size_t lo,std::size_t hi,std::size_t end,std::size_t total,std::size_t ahead) {
+        if (end<total) hi=std::min(hi,end-std::min(end,ahead));
+        if (lo>=hi) return;
+        auto first=std::partition_point(spans.begin(),spans.end(),[&](auto r){return r.second<lo;});
+        if (first==spans.end() || first->first>hi) {
+            if (spans.size()<256) spans.emplace(first,lo,hi);
+            return;
+        }
+        first->first=std::min(first->first,lo);
+        first->second=std::max(first->second,hi);
+        auto last=first+1;
+        while (last!=spans.end() && last->first<=first->second) {
+            first->second=std::max(first->second,last->second);
+            ++last;
+        }
+        spans.erase(first+1,last);
+    }
+};
 } // namespace dfa::search_detail

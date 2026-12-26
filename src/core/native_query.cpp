@@ -182,12 +182,23 @@ struct CapturedIndex {
     // here. Their plans are bounded by the capture, even when the caller
     // alternates among many sections. Numeric file ranges stay separate.
     std::map<std::string,CapturedRegion,std::less<>> regions;
+    std::list<CapturedMisses> history;
     // The background queue borrows layout. Join it before releasing layout.
     LiteralIndex literals;
     explicit CapturedIndex(const DumpModule &module) : layout(module) {}
     CapturedRegion *find(std::string_view name) {
         const auto it=regions.find(name);
         return it==regions.end() ? nullptr : &it->second;
+    }
+    CapturedMisses *prior(std::string_view word) {
+        if (word.size()>(16u<<10)) return nullptr;
+        const auto i=std::ranges::find(history,word,&CapturedMisses::word);
+        if (i!=history.end()) history.splice(history.begin(),history,i);
+        else {
+            history.emplace_front(word);
+            if (history.size()>64) history.pop_back();
+        }
+        return &history.front();
     }
 };
 
@@ -229,6 +240,7 @@ struct CapturedSearch {
     Pattern narrow,wide;
     LiteralQuery literal;
     std::optional<DeviceProbe> device;
+    CapturedMisses *prior=nullptr;
     std::string_view encoding;
     bool fold,learn=false;
     std::size_t cursor=0,chunk=0,remaining=0;
@@ -242,6 +254,7 @@ struct CapturedSearch {
           fold(ignore_case) {
         if (mode==GpuMode::On && view.ordered_runs && std::max(narrow.size(),wide.size())<=plan.step)
             device.emplace(narrow,wide,fold);
+        if (device || plan.chunks.size()>=16) prior=index.prior(word);
         if (literal.active()) {
             index.literals.collect();
             const auto budget=SessionSearch::literal_budget(SessionSearch::ReadMode::Parallel);
@@ -265,11 +278,19 @@ struct CapturedSearch {
     // After a short foreground probe, compare independent candidate starts.
     // A worker may see an overlapping match. Return to the ordered scan there.
     std::size_t first(std::span<const std::uint8_t> data,std::size_t ahead) {
+        // Ignore overlap suppression here. A section can start in the
+        // middle of a match that suppressed another occurrence elsewhere.
+        const std::array<std::size_t,2> empty{};
         const auto matches=[&](const CapturedWindow &part) {
-            return visit_pair(part.bytes,part.base,0,part.starts,{&narrow,&wide},next,fold,
+            return visit_pair(part.bytes,part.base,0,part.starts,{&narrow,&wide},empty,fold,
                               [](unsigned,std::size_t){return true;});
         };
         for (auto begin=chunk;begin<plan.chunks.size();) {
+            if (prior) {
+                const auto through=prior->through(origin+begin*plan.step);
+                if (through>=origin+plan.total) return plan.chunks.size();
+                begin=(through-origin)/plan.step;
+            }
             const auto count=device ? ((begin ? 4u : 1u)<<20)/plan.step : plan.batch;
             const auto end=device && begin<device->end ? device->end : std::min(begin+count,plan.chunks.size());
             const auto allow=eligible(begin,end);
@@ -306,7 +327,11 @@ struct CapturedSearch {
                     }
                     if (out.hits.empty() && (device || (chunk>=probe_end && plan.chunks.size()-chunk>=16 &&
                         ahead<=CapturedPlan::step && search_workers()>1))) {
-                        chunk=first(data,ahead);
+                        const auto pos=first(data,ahead);
+                        if (prior && pos>chunk)
+                            prior->remember(origin+chunk*plan.step,origin+std::min(pos*plan.step,plan.total),
+                                            origin+plan.total,index.layout.total,ahead);
+                        chunk=pos;
                         if (chunk==plan.chunks.size()) return;
                     }
                     const auto &part=plan.chunks[chunk++];
