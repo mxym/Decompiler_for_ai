@@ -2490,6 +2490,16 @@ struct Probe {
             case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_NOP:
             case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD:
                 break;
+            case ZYDIS_MNEMONIC_JMP: {
+                // A low-byte result can jump to a shared test. Stay
+                // inside this body and charge the hop to the same limit.
+                if (leaf_only || ins.operand_count_visible!=1 ||
+                    ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[0].imm.is_relative) return false;
+                const auto dest=std::int64_t(off)+ins.length+ops[0].imm.value.s;
+                if (dest<0 || std::uint64_t(dest)>=bytes.size()) return false;
+                off=static_cast<unsigned>(dest);
+                continue;
+            }
             default:return false;
             }
             off+=ins.length;

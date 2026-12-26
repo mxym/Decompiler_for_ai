@@ -3751,6 +3751,14 @@ def check_partial_sources(exe, path):
                          ("44 89 cd 40 0f 94 c5 40 84 ed 31 c0", False),
                          ("83 fa 03 44 88 09", True), ("83 fa 03 44 89 09", False),
                          ("83 fa 03 44 89 c8", False), ("0f 94 c0 41 0f b6 c1", False),
+                         # A local jump can reach the common flag setter.
+                         # It cannot hide a wide use or skip a flag read.
+                         ("eb 03 44 89 09 83 fa 03 41 0f b6 c1", True),
+                         ("e9 02000000 90 90 41 0f b6 c1 83 fa 03", True),
+                         ("eb 02 85 d2 0f 94 c0 41 0f b6 c1", False),
+                         ("eb 02 85 d2 83 fa 03 44 89 09", False),
+                         ("eb fe 83 fa 03 41 0f b6 c1", False),
+                         ("eb 7f 83 fa 03 41 0f b6 c1", False),
                          ("83 fa 03 74 03 44 89 09 41 0f b6 c1", False)):
         leaf = bytes.fromhex(prefix + after + " 5d c3")
         view = pe_call(exe, path, [leaf], "48 89 d9 ba 02000000")
