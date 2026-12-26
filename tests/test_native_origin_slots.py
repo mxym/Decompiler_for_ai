@@ -426,6 +426,46 @@ def check_stack_parts(exe, path):
         for answer in (direct, loaded):
             assert ("u64(0x12340000000000)" in str(answer))==known, answer
 
+    # A byte followed by seven bytes of a fixed vector, a middle patch
+    # and a read near the end of the load all need different slices.
+    header = "c6442420 54 0f11442421"
+    for load, stores, kind, expected in (
+        ("0f1005", header, "constant", 0x0706050403020154),
+        ("c5f81005", "c5f811442420 c6442423 aa", "constant", 0x08070605aa030201),
+        ("0f1005", "0f11442418 "+lo, "constant", 0x100f0e0d12345678),
+        ("f20f1005", "f20f11442424 "+lo, "constant", 0x0403020112345678),
+        ("0f1005", header, "writable", None),
+        ("0f1005", header, "relocation", None),
+        ("0f1005", header, "iat", None),
+        ("0f1005", header, "truncated", None),
+        ("650f1005", header, "constant", None),  # GS overrides the apparent address
+        ("0f1005", "660f6ec1 "+header, "constant", None),  # MOVD clears the high lanes
+        ("0f1005", "f30f10c1 "+header, "constant", None),  # MOVSS replaces the low lane
+        ("0f1005", "0f11442420 8901 "+lo, "constant", None),
+    ):
+        code = bytes.fromhex(frame+load)
+        code += struct.pack("<i", 0x2020-0x1000-len(code)-4)+bytes.fromhex(stores)
+        ip = 0x1000+len(code)
+        data, _ = program([code+bytes.fromhex(read+tail)])
+        data.extend(bytes(0x440-len(data)))
+        sh = 0x98+240+40
+        struct.pack_into("<I", data, sh+8, 0x28 if kind=="truncated" else 0x40)
+        struct.pack_into("<I", data, sh+16, 0x40)
+        struct.pack_into("<I", data, sh+36, 0xc0000040 if kind=="writable" else 0x40000040)
+        data[0x420:0x430] = bytes(range(1,17))
+        if kind=="relocation":
+            struct.pack_into("<II", data, 0x98+112+5*8, 0x2030,12)
+            struct.pack_into("<IIHH", data, 0x430, 0x2000,12,0xa024,0)
+        if kind=="iat":
+            struct.pack_into("<II", data, 0x98+112+12*8, 0x2020,8)
+        path.write_bytes(data)
+        direct, loaded = session(exe, path, f"origin {ip:x},mem64[rsp+32]", f"origin {ip+5:x},rax")
+        for answer in (direct, loaded):
+            if expected is None:
+                assert "u64(" not in str(answer), (kind, stores, answer)
+            else:
+                assert f"u64({expected:#x}) ; stores " in str(answer) and "from +0x1004" in str(answer), answer
+
 
 def check_stack_operand(exe, path):
     # Read at the selected PC, including a PC which itself changes the slot.
