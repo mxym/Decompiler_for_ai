@@ -76,7 +76,14 @@ Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> by
     }
     ZydisDecodedInstruction ins;
     if (!intel_decoder().read(bytes, ins, nullptr)) {
-        op.length=decode_apx(bytes).length;
+        const auto ext=decode_apx(bytes);
+        op.length=ext.length;
+        if (ext.transfer==ApxInstruction::Transfer::Call) op.flow=Flow::Call;
+        else if (ext.transfer==ApxInstruction::Transfer::Jump) op.flow=Flow::IndirectJump;
+        else if (ext.transfer==ApxInstruction::Transfer::AbsoluteJump) {
+            op.flow=Flow::Jump;
+            op.target=image.from_va(ext.absolute_target).value_or(missing);
+        }
         if (apx && op.length) *apx=true;
         return op;
     }

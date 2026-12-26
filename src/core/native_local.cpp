@@ -512,7 +512,7 @@ struct StackHistory {
             if (!opaque(op.ins)) return apply(decoder,image,ip,op,state,allow_abi,vector_stores,operand_slot,verified_calls);
         } else {
             ApxWrites effects;
-            if (decode_apx(image.at(ip,true),0,nullptr,&effects).length)
+            if (decode_apx_data(image.at(ip,true),0,nullptr,&effects).length)
                 return extended_write(state,effects,operand_slot);
         }
         frame={Frame::unknown,Frame::unknown,false}; regs={}; w.bytes=-1; return w;
@@ -1972,7 +1972,7 @@ public:
                 ApxWrites effects;
                 // Unrelated scalar instructions do not kill the XMM input.
                 // A vector write still needs a separate lane proof.
-                if (decode_apx(image.at(path[pos],true),0,nullptr,&effects).length && !(active&effects.vectors)) continue;
+                if (decode_apx_data(image.at(path[pos],true),0,nullptr,&effects).length && !(active&effects.vectors)) continue;
                 unknown("earlier vector sources unresolved");active=0;break;
             }
             if (opaque(op.ins)) {unknown("earlier vector sources unresolved");active=0;break;}
@@ -2082,7 +2082,7 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,st
     Instruction op;
     if (!decoder.read(image,ip,op)) {
         std::string text;
-        const auto apx=decode_apx(image.at(ip,true),image.pe.image_base+ip,&text);
+        const auto apx=decode_apx_data(image.at(ip,true),image.pe.image_base+ip,&text);
         if (!apx.length) { unresolved=true; return 0; }
         const auto changed=pending&apx.flags_written;
         const auto established=changed&apx.flags_defined;
@@ -2306,7 +2306,7 @@ std::optional<StackOrigin::Store::Literal> stored_literal(
         Instruction op;
         if (!decoder.read(image,ip,op)) {
             ApxWrites effects;
-            const auto ins=decode_apx(image.at(ip,true),image.pe.image_base+ip,nullptr,&effects);
+            const auto ins=decode_apx_data(image.at(ip,true),image.pe.image_base+ip,nullptr,&effects);
             if (!ins.length) break;
             if (const auto x=xmm_id(source.reg);x>=0) {
                 if (effects.vectors&(1u<<x)) break;
@@ -2379,7 +2379,7 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
         ApxWrites effects;
         std::string text;
         const auto &move=effects.move;
-        if (!decode_apx(image.at(ip,true),image.pe.image_base+ip,&text,&effects).length ||
+        if (!decode_apx_data(image.at(ip,true),image.pe.image_base+ip,&text,&effects).length ||
             !effects.memory || !move.bits || byte*8+read.bits>move.bits) return {};
         StackOrigin::Store store{{ip,{}},ZYDIS_REGISTER_NONE,{}};
         if (move.immediate) {
@@ -2428,7 +2428,7 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
         Instruction op;
         if (!decoder.read(image,it->ip,op)) {
             ApxWrites effects;
-            if (decode_apx(image.at(it->ip,true),0,nullptr,&effects).length!=it->length ||
+            if (decode_apx_data(image.at(it->ip,true),0,nullptr,&effects).length!=it->length ||
                 effects.writes(4) || effects.writes(5)) return Step::Unknown;
             continue;
         }
@@ -2488,7 +2488,7 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
         const auto byte=unsigned(start-write.address);
         if (!decoder.read(image,path[index],op)) {
             ApxWrites effects;
-            if (!decode_apx(image.at(path[index],true),0,nullptr,&effects).length ||
+            if (!decode_apx_data(image.at(path[index],true),0,nullptr,&effects).length ||
                 effects.move.source>=32 || byte*8+read.bits>effects.move.bits) return {};
             const auto id=effects.move.source;
             const auto reg=id<16 ? static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+id) : ZYDIS_REGISTER_NONE;
@@ -3097,7 +3097,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             ApxWrites effects;
             const auto bytes=image.at(previous,true);
             const auto va=image.pe.image_base+previous;
-            if (decode_apx(bytes,va,nullptr,&effects).length) {
+            if (decode_apx_data(bytes,va,nullptr,&effects).length) {
                 const unsigned id=extended ? extended.id : gpr_number(wanted);
                 if (!effects.writes(id)) continue;
                 const auto width=extended ? extended.bits : ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,wanted);

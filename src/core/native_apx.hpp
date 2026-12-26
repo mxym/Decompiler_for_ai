@@ -7,15 +7,19 @@
 #include <string_view>
 
 namespace dfa::native {
-// A checked, fall-through APX or AVX10.2 instruction. No reduced-register surrogate
+// A checked APX or AVX10.2 instruction. No reduced-register surrogate
 // or implicit memory effect may escape into the legacy operand walkers.
 struct ApxInstruction {
+    enum class Transfer : std::uint8_t { None, Call, Jump, AbsoluteJump };
     std::uint8_t length=0;
+    Transfer transfer=Transfer::None;
+    std::uint64_t absolute_target=0;
     bool address=false;
     std::optional<std::uint64_t> reference;
     std::uint32_t flags_written=0,flags_defined=0;
     std::uint32_t possible_flags=UINT32_MAX;
     bool enhanced_compare=false;
+    bool terminal() const { return transfer==Transfer::Jump || transfer==Transfer::AbsoluteJump; }
 };
 
 struct ApxMove {
@@ -44,4 +48,13 @@ std::string_view apx_gpr_name(unsigned id,unsigned bits);
 // including for unsupported APX forms and truncated immediates.
 ApxInstruction decode_apx(std::span<const std::uint8_t> bytes,std::uint64_t va=0,
                           std::string *text=nullptr,ApxWrites *writes=nullptr);
+// An established JMPABS edge changes only the instruction pointer.
+// Do not propagate a value, saved stack slot or flag across an
+// indirect transfer without an independent preservation proof.
+inline ApxInstruction decode_apx_data(std::span<const std::uint8_t> bytes,std::uint64_t va=0,
+                                     std::string *text=nullptr,ApxWrites *writes=nullptr) {
+    const auto op=decode_apx(bytes,va,text,writes);
+    return op.transfer==ApxInstruction::Transfer::None || op.transfer==ApxInstruction::Transfer::AbsoluteJump ?
+        op : ApxInstruction{};
+}
 } // namespace dfa::native

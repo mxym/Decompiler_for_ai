@@ -46,10 +46,24 @@ DecodedStep decode_step(const Image &image, const ZydisDecoder &decoder, std::sp
     ZydisDecodedInstruction ins;
     if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, &context, bytes.data(), bytes.size(), &ins))) {
         const auto apx=decode_apx(bytes,image.pe.image_base+ip);
-        if (apx.reference)
-            if (const auto target=image.from_va(*apx.reference)) add(*target,ip,apx.address ? Address : Memory);
         DecodedStep step;
         step.length=apx.length;
+        step.terminal=apx.terminal();
+        if (apx.transfer==ApxInstruction::Transfer::AbsoluteJump) {
+            if (const auto target=image.from_va(apx.absolute_target))
+                relative(ip,apx.length,std::int64_t(*target)-ip-apx.length,Jump);
+        } else {
+            // Never pass a high register number to the legacy register
+            // tracker. A fixed address still identifies the pointer slot.
+            if (apx.transfer==ApxInstruction::Transfer::Call) step.unresolved=IndirectCall;
+            if (apx.transfer==ApxInstruction::Transfer::Jump) step.unresolved=IndirectJump;
+            if (apx.reference) {
+                if (const auto target=image.from_va(*apx.reference)) {
+                    add(*target,ip,apx.address ? Address : Memory);
+                    if (step.unresolved!=Linear) step.slot=target;
+                }
+            }
+        }
         return step;
     }
     const auto category = ins.meta.category;

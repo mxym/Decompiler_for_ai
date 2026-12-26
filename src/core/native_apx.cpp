@@ -52,10 +52,11 @@ struct Form {
         else if ((op&0xf0)!=0xb0) {
             if (code.size()<4) return false;
             const unsigned group=(code[3]>>3)&7;
+            const bool near_transfer=op==0xff && !mandatory && (group==2 || group==4);
             if (!alu(op) && !group1(op) && !shifts(op) && op!=0x63 && op!=0x69 && op!=0x6b &&
                 op!=0x84 && op!=0x85 && (op&0xfc)!=0x88 && op!=0x8d &&
                 !((op==0xc6 || op==0xc7) && !group) && !((op==0xfe || op==0xff) && group<2) &&
-                op!=0xf6 && op!=0xf7) return false;
+                op!=0xf6 && op!=0xf7 && !near_transfer) return false;
         }
         r=(p>>2)&16;
         x=(p>>1)&16;
@@ -374,6 +375,17 @@ std::uint32_t possible_flags(const Form &form,const ZydisDecodedInstruction &ins
 } // namespace
 
 ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrites *writes) {
+    ApxInstruction result;
+    if (bytes.size()>=11 && bytes[0]==0xd5 && !(bytes[1]&0x88) && bytes[2]==0xa1) {
+        // Intel 355828-007, 3.1.3.3. This is a VA, not a relative
+        // immediate and not a memory reference. Neither 66 nor 67 is legal.
+        result.length=11;
+        result.transfer=ApxInstruction::Transfer::AbsoluteJump;
+        for (unsigned i=0;i<8;++i) result.absolute_target|=std::uint64_t(bytes[3+i])<<(i*8);
+        if (text) *text="jmpabs "+hexadecimal(result.absolute_target);
+        if (writes) *writes={};
+        return result;
+    }
     Form form;
     if (!form.build(bytes.first(std::min<std::size_t>(bytes.size(),15)))) return {};
     const auto &decoder=intel_decoder();
@@ -382,9 +394,12 @@ ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrit
     if (!decoder.read(std::span(form.body).first(form.pos),ins,ops) || !ins.operand_count_visible ||
         (form.reverse && ins.operand_count_visible!=2) || ins.length+form.extra>15) return {};
     ins.length=static_cast<std::uint8_t>(ins.length+form.extra);
-    ApxInstruction result;
     result.length=ins.length;
-    if (writes) *writes=form.effects(ins,ops);
+    if (ins.mnemonic==ZYDIS_MNEMONIC_CALL || ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
+        if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible!=1 || ops[0].size!=64) return {};
+        result.transfer=ins.mnemonic==ZYDIS_MNEMONIC_CALL ?
+            ApxInstruction::Transfer::Call : ApxInstruction::Transfer::Jump;
+    } else if (writes) *writes=form.effects(ins,ops);
     if (ins.cpu_flags && !form.nf) {
         const auto &flags=*ins.cpu_flags;
         result.flags_defined=flags.modified|flags.set_0|flags.set_1;

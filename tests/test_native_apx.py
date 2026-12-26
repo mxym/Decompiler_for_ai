@@ -107,6 +107,46 @@ def run(exe, root):
     inside, refs, branch = query("d518bd120000e875000000 c3", "explain call:1006 1",
                                  "xref call:1080", "branch 1006")
     assert "error" in inside and not refs["lines"] and "inside" in branch["error"]
+
+    # An indirect call retains its physical input and normal return edge.
+    # It supplies no direct-call claim and does not preserve prior flags.
+    for session in ("--session", "--session-compact"):
+        calls, before, after, branch, indirect, direct, refs = query(
+            "d51889c9 31c0 d510ffd1 7405 e86f000000 c3", "calls entry",
+            "origin 1006,r17", "origin 100a,r17", "branch 100a",
+            "explain call:1006 1", "explain call:100c 1", "xref call:1080", session=session)
+        assert calls["lines"][0]["rva"] == 0x1006 and calls["lines"][0]["text"] == "call r17"
+        assert "Win64 arg1" in str(before) and not after["lines"] and len(branch["lines"]) == 1
+        assert "always taken" not in str(branch) and "error" in indirect
+        assert direct["lines"][0]["rva"] == 0x100c and [v["rva"] for v in refs["lines"]] == [0x100c]
+
+        # The absolute jump skips one complete E8. Linear disassembly may
+        # display it, but reachable pages and the index must not include it.
+        code = "d500a11010004001000000 e870000000 e86b000000 c3"
+        asm, body, calls, edge, refs, wrong, target, linear = query(
+            code, "asm entry", "function-asm entry", "calls entry", "xref 1010", "xref call:1080",
+            "explain call:100b 1", "explain call:1010 1", "linear-asm entry 4", session=session)
+        assert asm["lines"] == [{"rva": 0x1000, "text": "jmpabs 0x140001010"}]
+        assert [v["rva"] for v in body["lines"]] == [0x1000, 0x1010, 0x1015]
+        assert [(row["rva"], row["text"]) for row in edge["lines"]] == [(0x1000, "jump")]
+        for page in calls, refs, target:
+            assert [v["rva"] for v in page["lines"]] == [0x1010], page
+        assert "error" in wrong and linear["lines"][1]["rva"] == 0x100b
+
+    for raw, op in (("d511ffe7", "jmp r31"), ("d530ff24ec", "jmp qword ptr [r20+r21*8]")):
+        ip = 0x1000 + len(raw)//2
+        asm, body, direct, refs = query(raw + "e8" + struct.pack("<I", 0x1080-ip-5).hex() + "c3",
+                                        "asm entry", "function-asm entry", f"explain call:{ip:x} 1", "xref call:1080")
+        assert asm["lines"] == body["lines"] == [{"rva": 0x1000, "text": op}]
+        assert "unresolved indirect jump" in body["scope"] and "error" in direct and not refs["lines"]
+    # RCX is not R17. A fixed RIP slot is separately identifiable.
+    alias, = query("48b98010004001000000 d510ffd1 c3", "xref 1080")
+    assert all("call" not in row["text"] for row in alias["lines"])
+    slot, pointed = query("d500ff1550100000 c3", "xref 2058", "xref 1080")
+    assert slot["lines"] == [{"rva": 0x1000, "text": "memory"}]
+    assert pointed["lines"] == [{"rva": 0x1000, "text": "indirect-call"}]
+    carried, = query("31c0 d500a11010004001000000 85c990 7401 c3 c3", "branch 1010")
+    assert "always taken" in str(carried) and carried["lines"][1]["rva"] == 0x1000
     for raw, survives in (("62fc641483c101", True), ("62eaec04f5c1", True), ("d50853", True),
                           ("d51539d5", False), ("62dcfc10d3e7", False), ("62eaec00f5c1", False)):
         ip = 0x1002 + len(raw)//2
@@ -124,7 +164,7 @@ def run(exe, root):
                             ("62ec1c0539d2", "74", True), ("62ec1c0539d2", "72", None),
                             ("d51039d2", "74", None), ("d55039d2", "74", True)):
         site = 0x1002 + len(raw)//2
-        branch, fall, target = query("31c0 " + raw + cc + "01 c3 c3",
+        branch, fall, target = query("85c0 " + raw + cc + "01 c3 c3",
                                      f"branch {site:x}", f"guards {site+2:x}", f"guards {site+3:x}")
         assert ("always taken" in str(branch)) == (result is True), branch
         assert ("never taken" in str(branch)) == (result is False), branch
@@ -239,7 +279,8 @@ def run(exe, root):
                 "62f4fc18fff4", "62f4dc18fff0", "62f4fc188fc0", "62f4fc18ff30",
                 "62f4740801d0", "62f47c1c11c1", "62f47c1839c1", "62f47c1cf7d1",
                 "62e17d0c93c8", "62f1ff282ec4", "62f1fe082ec4", "62f1ff182e04",
-                "d500e8", "d58085", "d500d5", "6762bc84108184fc4433221188776655"):
+                "d500e8", "d58085", "d500d5", "6762bc84108184fc4433221188776655",
+                "d508a10000000000000000", "66d500a10000000000000000", "67d500a10000000000000000"):
         ip = 0x1001+len(raw)//2
         asm, call, refs = query("55"+raw+"e8"+struct.pack("<I", 0x1080-ip-5).hex()+"c3",
                                 "function-asm entry", f"explain call:{ip:x} 1", "xref call:1080")
@@ -247,7 +288,8 @@ def run(exe, root):
         assert "error" in call and not refs["lines"], (raw, call, refs)
 
     # Bytes following a PE function are present, but not part of its tail.
-    for raw in ("62dcfc10fff7", "d518bd120000e875000000", "62bc84108184fc4433221188776655"):
+    for raw in ("62dcfc10fff7", "d518bd120000e875000000", "62bc84108184fc4433221188776655",
+                "d500a11010004001000000", "d530ff24ec"):
         for cut in range(1, len(raw)//2):
             full, partial = query("55"+raw+"c3", "asm 1001 1", "function-asm entry", end=0x1001+cut)
             assert full["lines"][0]["rva"] == 0x1001

@@ -249,6 +249,7 @@ void assembly_span(const native::Image &image, std::span<const std::uint8_t> byt
             const auto apx=native::decode_apx(bytes,image.pe.image_base+pos,&line);
             if (apx.length) {
                 answer.lines.push_back({pos,std::move(line)});
+                if (!linear && apx.terminal()) return;
                 if (apx.length>UINT32_MAX-pos) return;
                 pos+=apx.length;
                 bytes=bytes.subspan(apx.length);
