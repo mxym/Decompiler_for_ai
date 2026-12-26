@@ -4146,7 +4146,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         if (recursive || landing || listing) return {};
         return local_register_writes(image,code,at,row_start);
     }
-    unsigned wanted=15,wide=0,observed=0;
+    unsigned wanted=15,wide=0,observed=0,lanes=0,doubles=0;
     bool stack=true;
     if (const auto found=code.known_calls.find(call);found!=code.known_calls.end()) {
         const auto &site=found->second;
@@ -4160,8 +4160,21 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         }
         wanted=site.incomplete ? wanted&~(site.inputs|site.prepared|site.vectors) : 0;
         stack=site.incomplete && !site.stack[0];
+        // A positional XMM operand still names only a location. Keep
+        // its prior setter on the focused row unless the expression
+        // already supplies the scalar value.
+        if (!site.incomplete && !recursive && !listing && !landing) {
+            lanes=site.inputs&site.vectors;
+            doubles=site.wide&lanes;
+            if (lanes && site.prepared_values) {
+                using Call=FunctionCode::KnownCall;
+                for (unsigned i=0;i<4;++i)
+                    if ((*site.prepared_values)[Call::xmm_base+i].kind==Call::PreparedValue::Scalar)
+                        lanes&=~(1u<<i);
+            }
+        }
     }
-    if (!wide && !wanted && !observed && !stack) return {};
+    if (!wide && !wanted && !observed && !stack && !lanes) return {};
     CallWrites writes;
     // Cleanup calls have their own incoming state. Check only physical
     // GPR writes since the last possible entry, with no inherited frame.
@@ -4178,7 +4191,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // Direct self calls cannot establish their own signature. Their
     // preceding register assignments are still locally observable, just
     // like the stores above. Never turn these into positional arguments.
-    if (!landing) writes.vectors=wanted;
+    if (!landing) writes.vectors=wanted|lanes;
     const auto literals=nearby_call_literals(image,code,at,slots(image),wanted|observed,&writes);
     // Most calls need no frame pass. If a store through RBP may
     // alias a stack preparation, retry only the stack walk with a
@@ -4267,6 +4280,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         if (!pc || (unused&(1u<<i))) continue;
         if (!prior(pc)) continue;
         const auto source=nearby_xmm_literal(image,code,code.ops.find(pc));
+        if ((lanes&bit) && source.bits!=128 && source.bits!=((doubles&bit) ? 64u : 32u)) continue;
         if (!source.value) {
             pending_vectors|=1u<<i;
             continue;
@@ -4276,7 +4290,8 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
             add(pc,xmm_part({i,source.bits==32 ? 1u : 3u}),std::move(text));
     }
     if (pending_vectors) {
-        const auto used=read_entry_prefix<true>(image,*at->second.direct,pending_vectors);
+        const auto used=lanes ? lanes&pending_vectors :
+            read_entry_prefix<true>(image,*at->second.direct,pending_vectors);
         for (unsigned i=0;i<writes.xmm.size();++i) if (used&(1u<<i)) {
             const auto pc=writes.xmm[i];
             auto text=focused_vector_write(image,pc,code.ops.find(pc)->second);

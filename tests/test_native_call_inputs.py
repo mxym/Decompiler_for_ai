@@ -4158,21 +4158,26 @@ def check_scalar_constants(exe, path):
     for kind, width in (("f", 32), ("d", 64)):
         for number in (-0.0, 1.25, -37.5):
             assert selected(kind, number) == f"sub_1000(6,f{width}({number}))"
+        # Writable or relocated bytes support only the physical load.
+        # A later copy can still identify its immediate register source.
         for case in (dict(writable=True), dict(reloc=True)):
-            assert selected(kind, 1.25, **case) == f"sub_1000(6,xmm1.f{width})"
+            assert selected(kind, 1.25, **case) == (
+                f"sub_1000(6,xmm1.f{width}) [prior xmm1.lo{width}=[image+0x2020]@+0x1014]")
         for number in (float("inf"), float("nan")):
             assert selected(kind, number) == f"sub_1000(6,xmm1.f{width})"
         assert selected(kind, 1.25, setup="0f57c9") == f"sub_1000(6,f{width}(0))"
         name = f"xmm1.f{width}"
-        for copies in ("0f28f1 0f57c9 0f28ce 0f57f6", "c5f828f1 c5f057c9 c5f828ce",
-                       ("f3" if width == 32 else "f2") + "0f10f1 0f57c9 " +
-                       ("c5f2" if width == 32 else "c5f3") + "10ce"):
+        scalar = "f30f10f1 0f57c9 c5f210ce" if width == 32 else "f20f10f1 0f57c9 c5f310ce"
+        for copies, source in (("0f28f1 0f57c9 0f28ce 0f57f6", "xmm1=xmm6@+0x1022"),
+                               ("c5f828f1 c5f057c9 c5f828ce", "xmm1=xmm6@+0x1024"),
+                               (scalar, f"xmm1.lo{width}=xmm6.lo{width}@+0x1023")):
             assert selected(kind, -0.0, setup=copies) == f"sub_1000(6,f{width}(-0.0))"
-            assert selected(kind, 1.25, setup=copies, writable=True) == f"sub_1000(6,{name})"
+            assert selected(kind, 1.25, setup=copies, writable=True) == f"sub_1000(6,{name}) [prior {source}]"
         assert selected(kind, 1.25, setup="0f57f6 0f28ce") == f"sub_1000(6,f{width}(0))"
         for changed in ("0f28f1 0f58f0 0f28ce", "85db 7403 0f57c9 0f28f1 0f28ce",
                         "0f28f1 0f57f6 85db 7403 0f28f1 0f28ce"):
-            assert selected(kind, 1.25, setup=changed) == f"sub_1000(6,{name})"
+            pc = 0x101c + len(bytes.fromhex(changed)) - 3
+            assert selected(kind, 1.25, setup=changed) == f"sub_1000(6,{name}) [prior xmm1=xmm6@+0x{pc:x}]"
         if width == 64:
             assert selected(kind, 1.25, setup="0f28f1 f30f10f7 0f28ce") == "sub_1000(6,xmm1.f64)"
 
@@ -4762,6 +4767,41 @@ def check_stack_scalar_types(exe, path):
         entry = at + (len(peer) + 15) // 16 * 16
         result = pe_call(exe, path, [code, peer], setup, slots=(0x1000, entry), frame=0x38)
         assert "sub_1000(" in result and ("f32(1)" if numeric else "0x3f800000") in result, result
+
+
+def check_focused_scalar_sources(exe, path):
+    # Knowing a scalar's position and width does not tell us which
+    # assignment supplied it. Only the selected call needs this detail.
+    def selected(setup, body="f30f2cc1 0301 c3", tail="4889d9"):
+        head = bytes.fromhex("4883ec38 " + setup + " " + tail)
+        pc = 0x1010 + len(head)
+        caller = head + direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")
+        data, starts = program([bytes.fromhex(body), caller])
+        assert starts == [0x1000, 0x1010]
+        struct.pack_into("<I", data, 0x98 + 16, starts[1])
+        path.write_bytes(data)
+        focus = f"explain call:rva:{pc:x} 1"
+        first, whole, again = run(exe, path, [focus, "explain entry 64", focus], mode="--session-compact")
+        assert first["lines"] == again["lines"] and "[prior " not in text(whole)
+        return text(first)
+
+    load = "f30f104f04 "
+    for setup, expected in ((load, "xmm1.lo32=[rdi+4]"), ("0f28ce", "xmm1=xmm6"),
+                            ("660f6ecb", "xmm1.lo32=ebx"), ("f30f58ce 90", "addss xmm1, xmm6")):
+        assert selected(setup) == f"sub_1000(rbx,xmm1.f32) [prior {expected}@+0x1014]"
+    assert selected("f30f5ace", "f20f2cc1 0301 c3") == (
+        "sub_1000(rbx,xmm1.f64) [prior cvtss2sd xmm1, xmm6@+0x1014]")
+    assert selected(load + "f30f104f08") == "sub_1000(rbx,xmm1.f32) [prior xmm1.lo32=[rdi+8]@+0x1019]"
+    assert selected("0f57c0 f30f104f08", "f30f58c1 c3", "") == (
+        "sub_1000(f32(0),xmm1.f32) [prior xmm1.lo32=[rdi+8]@+0x1017]")
+    for setup in (load + "0f57c9", load + "0f28f1", load + "ffd3", "85c0 7405 " + load):
+        assert "[prior " not in selected(setup)
+
+    # The declaration retains the second position, but no instruction
+    # of the leaf uses XMM1. Do not add a setter for an unused scalar.
+    pe_call(exe, path, [bytes.fromhex("8b01 c3")], load + "4889d9", ("_Z5blendPjf",), (0x1060, 0x1000))
+    row = text(run(exe, path, ["explain call:rva:100c 1"])[0])
+    assert "blend(rbx,xmm1.f32)" in row and "[prior " not in row, row
 
 
 def check_nested_scalar(exe, path):
@@ -5588,8 +5628,20 @@ def check_math_import(exe, path):
         add_crt_import(data, module, symbol, **options)
         path.write_bytes(data)
         rows = run(exe, path, [*commands, "explain 1000", commands[0]], mode="--session-compact")
-        assert text(rows[0]) == text(rows[1]) == text(rows[-1]), rows
-        return text(rows[0])
+        first = text(rows[0])
+        assert first == text(rows[-1]), rows
+        # Only the layout is shared. Each load address is local to the
+        # selected caller, even when both rows use the same registers.
+        second = first
+        if "sub_1000(" in first:
+            for i, (ins, reg) in enumerate(zip(setup.split(), ("rbx", "rsi", "rdi"))):
+                if ins.startswith(("f2", "f3")):
+                    bits = 64 if ins.startswith("f2") else 32
+                    load = entries[-2] + 4 + 4 * i
+                    assert f"xmm{i}.lo{bits}=[{reg}]@+0x{load:x}" in first, rows
+                    second = second.replace(f"@+0x{load:x}", f"@+0x{load+32:x}")
+        assert text(rows[1]) == second, rows
+        return first
 
     crt = "api-ms-win-crt-math-l1-1-0.dll"
     for thunk in (False, True):
@@ -6407,6 +6459,7 @@ if __name__ == "__main__":
         check_scalar_home_slot(exe, root / "scalar-home-slot.dll")
         check_scalar_scratch(exe, root / "scalar-scratch.dll")
         check_stack_scalar_types(exe, root / "stack-scalar-types.dll")
+        check_focused_scalar_sources(exe, root / "focused-scalar-sources.dll")
         check_nested_scalar(exe, root / "nested-scalars.dll")
         check_scalar_preservation(exe, root / "preserved-lanes.dll")
         check_after_chained_rows(exe, root / "after-chain.dll")
