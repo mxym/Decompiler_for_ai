@@ -1143,6 +1143,7 @@ std::optional<Win64PointerFrame> checked_pointer_frame(const Image &image,U32 be
             for (unsigned i=frame.count+2;i<count;++i)
                 if (proof[i].value==static_cast<unsigned>(slot)) return {};
             saved|=1u<<(16+reg);
+            frame.first_save=std::min(frame.first_save,static_cast<unsigned>(slot));
             proof[count++]={Op::SaveXmm,offset,reg,static_cast<unsigned>(slot)};
         } else if (!bytes && !probed && op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH &&
             dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==64 && win64_nonvolatile_gpr(dst.reg.value)) {

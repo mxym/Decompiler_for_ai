@@ -653,8 +653,7 @@ using CopyPoint=TransferPoint<Copies>;
 // only once the worklist, including back edges, has converged.
 template<class State=Copies,class Code,class Locate,class Observe,class Preserve>
 bool propagate_copies(const Image &image,Code &code,U32 last,unsigned budget,
-                      Locate locate,Observe observe,Preserve preserve) {
-    State start;
+                      Locate locate,Observe observe,Preserve preserve,State start={}) {
     if constexpr (std::is_same_v<State,Copies>) {
         const auto args=slots(image);
         for (unsigned i=0;i<args.size();++i) start.regs[args[i]-ZYDIS_REGISTER_RAX]=i+1;
@@ -1557,6 +1556,7 @@ class CallDefinitions {
     std::optional<CallPeers> entry_peers;
     std::optional<Image::StackAllocation> caller_frame;
     bool frame_checked=false;
+    std::optional<Image::StackAllocation> extra_frame;
     std::optional<unsigned> private_slots;
     std::vector<std::pair<U32,unsigned>> leaf_masks,entry_uses;
     std::optional<std::vector<const FunctionOp *>> vector_saves;
@@ -2588,6 +2588,165 @@ public:
         return code.partial.empty() && code.local_branches_known() && frame_covers(call,words);
     }
 
+    // Available bytes below the saved part of the frame. Use the
+    // minimum at a join. A probe followed by SUB RSP,RAX grows the
+    // frame by an unknown amount, so do not credit any extra bytes.
+    struct CallArea {
+        U32 body=0;
+        // Zero leaves no free space but a later SUB can create it.
+        // A lost base is different and remains unknown across joins.
+        int bytes=-1;
+        U32 probe=0;
+        bool merge(const CallArea &other) {
+            const bool changed=bytes>other.bytes || (probe && probe!=other.probe);
+            bytes=std::min(bytes,other.bytes);
+            if (probe!=other.probe) probe=0;
+            return changed;
+        }
+        unsigned candidates(bool) const { return 0; }
+        void cross_call(unsigned target) { probe=target; }
+        static bool stack_write(const FunctionOp &op) {
+            const auto &ins=op.ins;
+            if (ins.meta.category==ZYDIS_CATEGORY_PUSH || ins.meta.category==ZYDIS_CATEGORY_POP ||
+                ins.mnemonic==ZYDIS_MNEMONIC_ENTER || ins.mnemonic==ZYDIS_MNEMONIC_LEAVE) return true;
+            for (unsigned i=0;i<ins.operand_count_visible;++i) {
+                const auto &arg=op.ops[i];
+                if (arg.type==ZYDIS_OPERAND_TYPE_REGISTER && (arg.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                    gpr_number(arg.reg.value)==4) return true;
+            }
+            return false;
+        }
+        void step(const Image &image,U32 ip,const FunctionOp &op) {
+            if (ip<body || bytes<0) return;
+            if (!stack_write(op)) {
+                if (probe) {
+                    if (!visible_data(op.ins)) probe=0;
+                    for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
+                        const auto &v=op.ops[i];
+                        if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                            gpr_number(v.reg.value)==0) probe=0;
+                    }
+                }
+                return;
+            }
+            const auto m=op.ins.mnemonic;
+            const auto &dst=op.ops[0],&src=op.ops[1];
+            const auto target=probe;
+            probe=0;
+            if (op.ins.operand_count_visible==2 && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                dst.reg.value==ZYDIS_REGISTER_RSP) {
+                if (target && m==ZYDIS_MNEMONIC_SUB && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    src.reg.value==ZYDIS_REGISTER_RAX && verified_probe_body(image,target)) return;
+                if (m==ZYDIS_MNEMONIC_AND && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                    std::has_single_bit(0-src.imm.value.u)) return;
+                if ((m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) &&
+                    src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                    const auto delta=src.imm.value.s;
+                    const auto space=std::int64_t(bytes)+(m==ZYDIS_MNEMONIC_SUB ? delta : -delta);
+                    if (space>=0 && space<=INT32_MAX) {
+                        bytes=static_cast<int>(space);
+                        return;
+                    }
+                }
+            }
+            bytes=-1;
+        }
+    };
+    using AreaPoint=TransferPoint<CallArea>;
+    std::optional<std::map<U32,AreaPoint>> call_areas;
+
+    // A tail-recursive jump must return to the first push with the
+    // original stack, not enter the prologue after its allocation.
+    bool restored_entry(U32 ip,const Image::StackAllocation &frame) const {
+        auto it=code.ops.find(ip);
+        auto previous=[&]() -> const FunctionOp * {
+            if (it==code.ops.begin() || it->second.incoming || it->second.non_branch_entry) return nullptr;
+            const auto after=it->first;
+            --it;
+            return it->first+it->second.ins.length==after ? &it->second : nullptr;
+        };
+        for (const auto &[at,op]:code.ops) {
+            if (at>=frame.body) break;
+            if (op.ins.mnemonic!=ZYDIS_MNEMONIC_PUSH) continue;
+            const auto *pop=previous();
+            if (!pop || pop->ins.mnemonic!=ZYDIS_MNEMONIC_POP || pop->ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                pop->ops[0].reg.value!=op.ops[0].reg.value) return false;
+        }
+        const auto *add=previous();
+        return add && add->ins.mnemonic==ZYDIS_MNEMONIC_ADD &&
+            add->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && add->ops[0].reg.value==ZYDIS_REGISTER_RSP &&
+            add->ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && add->ops[1].imm.value.u==frame.bytes;
+    }
+
+    // Most paths adjust RSP only during teardown. Allocate join state
+    // only if such a change can precede a call or an internal edge.
+    bool check_outgoing_stack(const Image::StackAllocation &frame) {
+        call_areas.reset();
+        const auto body=frame.body;
+        unsigned recursive=0;
+        bool exiting=false,dynamic=false;
+        U32 next=entry;
+        for (const auto &[ip,op]:code.ops) {
+            if (op.remote_label || op.indirect_entry || (ip!=entry && op.non_branch_entry) ||
+                (ip<body && ip!=next)) return false;
+            const auto &ins=op.ins;
+            next=ip+ins.length;
+            if (ip<body) {
+                if (next>body || (ip!=entry && op.incoming)) return false;
+                continue;
+            }
+            const auto kind=ins.meta.category;
+            if (kind==ZYDIS_CATEGORY_CALL) {
+                if (op.direct && *op.direct==next) return false;
+                recursive+=op.direct && *op.direct==entry;
+                dynamic|=exiting;
+                continue;
+            }
+            if (kind==ZYDIS_CATEGORY_UNCOND_BR && op.direct && *op.direct==entry && restored_entry(ip,frame)) {
+                ++recursive;
+                exiting=false;
+                continue;
+            }
+            if (kind==ZYDIS_CATEGORY_RET || (exiting && kind==ZYDIS_CATEGORY_UNCOND_BR &&
+                (op.direct ? (*op.direct<entry || *op.direct>=*code.bound) :
+                 ordinary_import_transfer(image,ip,ins,op.ops[0])))) {
+                exiting=false;
+                continue;
+            }
+            if (!exiting) exiting=CallArea::stack_write(op);
+            if (exiting && (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR)) dynamic=true;
+        }
+        if (recursive!=code.ops.begin()->second.incoming) return false;
+        if (!dynamic) return true;
+        if (!code.jumps.empty() || code.ops.size()>8192 || frame.outgoing()>INT32_MAX) return false;
+        auto &points=call_areas.emplace();
+        const auto locate=[&](U32 ip,const FunctionOp &) -> AreaPoint & {return points[ip];};
+        const auto probe=[&](U32 ip,const FunctionOp &op,unsigned) {
+            if (ip<body || !op.direct || op.linked()) return 0u;
+            return *op.direct;
+        };
+        return propagate_copies<CallArea>(image,code,*code.bound,static_cast<unsigned>(code.ops.size())*4+128,
+            locate,[](const FunctionOp &,const CallArea &){},probe,{body,static_cast<int>(frame.outgoing())});
+    }
+    bool space_at(Iter call,const Image::StackAllocation &frame,unsigned words) const {
+        const auto need=32+8*words;
+        if (call->first<frame.body || !frame.bytes) return false;
+        if (!call_areas) return frame.outgoing()>=need;
+        const auto at=call_areas->find(call->first);
+        return at!=call_areas->end() && at->second.reached && at->second.before.bytes>=static_cast<int>(need);
+    }
+
+    bool trial_area(Iter call,unsigned words,bool full) {
+        if (outgoing_area(call,words)) return !caller_frame->probe_call || full;
+        if (!full || caller_frame || !frame_checked || call->second.non_branch_entry ||
+            call->second.remote_label || !code.local_branches_known()) return false;
+        if (!extra_frame) {
+            extra_frame=verified_outgoing_space(image,code);
+            if (extra_frame->bytes && !check_outgoing_stack(*extra_frame)) extra_frame->bytes=0;
+        }
+        return space_at(call,*extra_frame,words);
+    }
+
     bool frame_covers(Iter call,unsigned words) {
         if (!code.bound || *code.bound<=entry || code.windowed || code.fragment || code.inferred || code.overlap ||
             code.ops.begin()->first!=entry || code.resume_rva ||
@@ -2598,16 +2757,18 @@ public:
             caller_frame=image.fixed_stack_allocation(*code.bound-1);
             if (!caller_frame) {
                 if (const auto fp=checked_pointer_frame(image,entry,*code.bound,&code))
-                    caller_frame=Image::StackAllocation{entry,fp->body,*code.bound,fp->bytes,fp->probe_call};
+                    caller_frame=Image::StackAllocation{entry,fp->body,*code.bound,fp->bytes,fp->probe_call,fp->first_save};
             }
             if (caller_frame && caller_frame->probe_call) {
                 const auto probe=code.ops.find(caller_frame->probe_call);
                 if (probe==code.ops.end() || !probe->second.direct ||
                     !preserved_probe_call(image,probe->first,*probe->second.direct,96)) caller_frame.reset();
             }
+            if (caller_frame && code.partial.empty() && !check_outgoing_stack(*caller_frame))
+                caller_frame.reset();
         }
         return caller_frame && caller_frame->begin==entry && caller_frame->body<=call->first &&
-               caller_frame->end==*code.bound && caller_frame->bytes>=32+8*words;
+               caller_frame->end==*code.bound && space_at(call,*caller_frame,words);
     }
 
     // A locally consumed address can still be the next argument. Look
@@ -2688,8 +2849,7 @@ public:
             !padded && call->second.direct && *call->second.direct!=entry &&
             (!integer || ((local|trial.relayed)&(1u<<(candidate.count-1)))) &&
             (!trial.site_only || !(candidate.required&~local)) &&
-            outgoing_area(call,count) &&
-            (!caller_frame->probe_call || full) &&
+            trial_area(call,count,full) &&
             (!count || candidate.vectors || local_definitions(call,candidate,15,true)) &&
             (!integer || !out.unresolved || !next_argument_used(call,candidate.count)) && relay();
         if (!local_only && (trial.site_only || (integer && !full))) return false;
@@ -3816,7 +3976,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         auto trial=input.trial;
         if (op.direct && !trial && input.caller_trial && !input.encoded && !input.required && !input.vectors &&
             !input.stack[0] && input.count && input.count<std::size(win) && !image.sysv_abi() && !recursive &&
-            !unwind && !dwarf && !pdb && definitions.outgoing_area(call,0)) {
+            !unwind && !dwarf && !pdb && definitions.trial_area(call,0,true)) {
             for (unsigned i=0;i<input.count;++i) trial.bits[i]=static_cast<std::uint8_t>(input.bits[i]);
             trial.peers=true;
         }

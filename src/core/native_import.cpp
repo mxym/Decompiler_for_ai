@@ -7,6 +7,7 @@
 #include "native_pdata.hpp"
 #include "native_xmm.hpp"
 #include <array>
+#include <bit>
 #include <cstring>
 
 namespace dfa::native {
@@ -119,12 +120,20 @@ UnwindInfo unwind_info(const Image &image, const RuntimeRow &row) {
 
 struct FixedLayout {
     RuntimeRow row;
-    unsigned prologue,alloc_end,bytes;
+    unsigned prologue,alloc_end,bytes,first_save;
 };
-enum class FrameCheck { Ordinary, Standalone, Cleanup, Cold, Primary, Probe };
+enum class FrameCheck { Ordinary, Standalone, Cleanup, Cold, Primary, Probe, Outgoing };
+
+std::optional<unsigned> save_position(const std::uint8_t *entry,unsigned op,unsigned &i,unsigned count) {
+    const bool wide=op==5 || op==9;
+    i+=wide ? 2 : 1;
+    if (i>count) return {};
+    return wide ? integer<std::uint32_t>(entry+2) : integer<std::uint16_t>(entry+2)*(op>=8 ? 16u : 8u);
+}
 std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,std::span<const Image::FrameOp> proof,
                                         FrameCheck check=FrameCheck::Ordinary) {
     const bool standalone=check==FrameCheck::Standalone;
+    const bool outgoing=check==FrameCheck::Outgoing;
     const bool cold=check==FrameCheck::Cold;
     using Op=Image::FrameOp;
     const bool pushes_only=check==FrameCheck::Primary &&
@@ -145,8 +154,8 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
     const auto frame=std::ranges::find(proof,Op::SetFrame,&Op::kind);
     const bool rbp=frame!=proof.end();
     const auto bias=rbp ? frame->value : 0u;
-    if (rbp && ((check!=FrameCheck::Ordinary && check!=FrameCheck::Cleanup) ||
-                bias>240 || (bias&15) || (bias && info[1]!=proof.back().end))) return {};
+    if (rbp && ((!outgoing && check!=FrameCheck::Ordinary && check!=FrameCheck::Cleanup) ||
+                bias>240 || (bias&15) || (bias && !outgoing && info[1]!=proof.back().end))) return {};
     if ((info[0]&7)!=1 || (info[0]>>3)>3 || info[3]!=(rbp ? 5+bias : 0) ||
         (!info[1])!=(cold || empty) ||
         (empty && (site!=row.begin || info[0]!=1 || info[2])) ||
@@ -156,10 +165,12 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
     } else {
         if (row.begin!=site || info[1]>row.end-row.begin || proof.size()>19u+rbp) return {};
         const bool handler=(info[0]>>3)!=0;
-        if (handler!=(check==FrameCheck::Cleanup || cold)) return {};
+        if (!outgoing && handler!=(check==FrameCheck::Cleanup || cold)) return {};
     }
     // A Win64 prologue saves at most eight integer and ten vector registers
-    // and makes one allocation. Match each decoded operation exactly once.
+    // and makes one allocation. For outgoing space we match only changes
+    // of the stack base and cap the available area at the first save.
+    // All other proofs still match each decoded operation exactly once.
     unsigned used=0,sub=0;
     for (const auto &op:proof) if (op.kind==Op::Allocate) sub=op.end;
     const auto match=[&](Op::Kind kind,unsigned end,unsigned reg,unsigned value) {
@@ -175,7 +186,7 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         }
         return false;
     };
-    unsigned alloc_end=0,bytes=0,previous=info[1]+1;
+    unsigned alloc_end=0,bytes=0,previous=info[1]+1,first_save=UINT32_MAX;
     bool previous_save=false;
     for (unsigned i=0;i<info[2];) {
         const auto *entry=info.data()+4+2*i++;
@@ -197,12 +208,10 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
             continue;
         }
         if (save) { // SAVE_NONVOL or SAVE_XMM128
-            const bool wide=op==5 || op==9, vector=op>=8;
-            i+=wide ? 2 : 1;
-            if (i>info[2]) return {};
-            const auto slot=wide ? integer<std::uint32_t>(entry+2) :
-                integer<std::uint16_t>(entry+2)*(vector ? 16u : 8u);
-            if (!match(vector ? Op::SaveXmm : Op::Save,end,arg,slot)) return {};
+            const auto slot=save_position(entry,op,i,info[2]);
+            if (!slot) return {};
+            first_save=std::min(first_save,*slot);
+            if (!outgoing && !match(op>=8 ? Op::SaveXmm : Op::Save,end,arg,*slot)) return {};
             continue;
         }
         if (bytes) return {};
@@ -215,9 +224,130 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         alloc_end=end;
     }
     if ((!bytes && !pushes_only) || used!=(1u<<proof.size())-1) return {};
-    return FixedLayout{row,info[1],alloc_end,bytes};
+    return FixedLayout{row,info[1],alloc_end,bytes,first_save};
 }
 } // namespace
+
+// For a caller with a complete local setup we only need the fixed
+// space below the first nonvolatile save. A contiguous chained record
+// may describe delayed saves, but must never change RSP or its owner.
+static bool chained_saves(const Image &image,const FixedLayout &head,std::uint32_t end,
+                          unsigned &space) {
+    if (head.row.end==end) return true;
+    if (head.row.end>end) return false;
+    const RuntimeTable table(image);
+    auto index=next_runtime(table,head.row.begin);
+    std::array<RuntimeRow,32> ancestors;
+    ancestors[0]=head.row;
+    const auto frame=image.at(head.row.unwind)[3];
+    unsigned n=1;
+    while (ancestors[n-1].end<end) {
+        if (n==ancestors.size() || index>=table.size()/12) return false;
+        const auto row=integer<RuntimeRow>(table.row(index++));
+        if (row.begin!=ancestors[n-1].end || row.begin>=row.end || row.end>end) return false;
+        const auto parent=unwind_info(image,row).parent;
+        if (!parent || std::find(ancestors.begin(),ancestors.begin()+n,*parent)==ancestors.begin()+n) return false;
+        const auto info=image.at(row.unwind);
+        if (info[3]!=frame || info[1]>row.end-row.begin) return false;
+        unsigned previous=info[1];
+        for (unsigned i=0;i<info[2];) {
+            const auto *record=info.data()+4+2*i++;
+            const unsigned op=record[1]&15;
+            if (record[0]>previous || (op!=4 && op!=5 && op!=8 && op!=9)) return false;
+            previous=record[0];
+            const auto slot=save_position(record,op,i,info[2]);
+            if (!slot) return false;
+            space=std::min(space,*slot);
+        }
+        ancestors[n++]=row;
+    }
+    return index>=table.size()/12 || integer<RuntimeRow>(table.row(index)).begin>=end;
+}
+
+// Separate from the local-variable and epilogue proofs. A register saved
+// in an incoming home slot, or a nonzero frame bias, need not change the
+// outgoing RSP. Check the physical changes once for all calls in this body.
+Image::StackAllocation verified_outgoing_space(const Image &image,const FunctionCode &code) {
+    if (!code.bound || code.ops.empty() || code.ops.size()>8192 || code.windowed || code.inferred ||
+        code.fragment || code.overlap || code.resume_rva || code.apx || !code.partial.empty() ||
+        !code.jumps.empty() || (!code.switches.empty() && !code.switch_edges_closed)) return {};
+    const auto begin=code.ops.begin()->first,end=*code.bound;
+    if (begin>=end || image.sysv_abi() || !image.contiguous_code(begin,end-begin)) return {};
+    using Op=Image::FrameOp;
+    std::array<Op,10> proof; // eight nonvolatile pushes, allocation, frame register
+    unsigned count=0,saved=0,size=0,requested=0;
+    bool established=false,probed=false;
+    auto next=begin;
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        const auto m=ins.mnemonic;
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        if (ip>=end || ins.length>end-ip || op.remote_label || op.indirect_entry ||
+            (ip!=begin && (op.non_branch_entry || (!size && op.incoming)))) return {};
+        const auto off=ip-begin+ins.length;
+        if (ip!=next) return {};
+        next=ip+ins.length;
+        if (!size) {
+            if (off>255 || count>=proof.size() ||
+                (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return {};
+            if (m==ZYDIS_MNEMONIC_PUSH && !probed && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                dst.size==64 && win64_nonvolatile_gpr(dst.reg.value)) {
+                const unsigned reg=gpr_number(dst.reg.value);
+                if (saved&(1u<<reg)) return {};
+                saved|=1u<<reg;
+                proof[count++]={Op::Push,off,reg,0};
+            } else if (m==ZYDIS_MNEMONIC_MOV && !probed && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                       dst.reg.value==ZYDIS_REGISTER_RBP && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                       src.reg.value==ZYDIS_REGISTER_RSP && (saved&(1u<<5)) && !established) {
+                proof[count++]={Op::SetFrame,off,5,0};
+                established=true;
+            } else if (!probed && !requested && m==ZYDIS_MNEMONIC_MOV &&
+                       dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                       (dst.reg.value==ZYDIS_REGISTER_EAX || dst.reg.value==ZYDIS_REGISTER_RAX) &&
+                       src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && src.imm.value.u>=4096 && src.imm.value.u<=INT32_MAX) {
+                requested=static_cast<unsigned>(src.imm.value.u);
+            } else if (requested && !probed && m==ZYDIS_MNEMONIC_CALL && op.direct && !op.destination &&
+                       ins.length==5 && ins.raw.imm[0].is_relative && verified_probe_body(image,*op.direct)) {
+                probed=true;
+            } else if ((m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) &&
+                       dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RSP) {
+                if (probed && m==ZYDIS_MNEMONIC_SUB && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    src.reg.value==ZYDIS_REGISTER_RAX) size=requested;
+                else if (!requested && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                    const auto bytes=m==ZYDIS_MNEMONIC_ADD ? 0-src.imm.value.u : src.imm.value.u;
+                    if (bytes>INT32_MAX) return {};
+                    size=static_cast<unsigned>(bytes);
+                }
+                if (size<32 || (size+8*std::popcount(saved))%16!=8) return {};
+                proof[count++]={Op::Allocate,off,0,size};
+            } else {
+                if (requested) return {};
+                if (m==ZYDIS_MNEMONIC_ENDBR64 || m==ZYDIS_MNEMONIC_NOP) continue;
+                // MSVC may home inputs, or set up an address relative
+                // to the old RSP. Neither is itself a stack adjustment.
+                if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA && !xmm_store_copy(ins,op.ops)) return {};
+                if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY && (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                    enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP)) return {};
+            }
+            continue;
+        }
+        if (count<proof.size() && !established &&
+            (saved&(1u<<5)) && m==ZYDIS_MNEMONIC_LEA && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            dst.reg.value==ZYDIS_REGISTER_RBP && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE && ins.address_width==64 &&
+            src.mem.disp.value>0 && src.mem.disp.value<=240 && src.mem.disp.value<=size &&
+            !(src.mem.disp.value&15) && !op.incoming) {
+            proof[count++]={Op::SetFrame,off,5,static_cast<unsigned>(src.mem.disp.value)};
+        }
+        break;
+    }
+    if (!size) return {};
+    const auto layout=fixed_layout(image,begin,std::span(proof).first(count),FrameCheck::Outgoing);
+    if (!layout) return {};
+    auto limit=layout->first_save;
+    if (!chained_saves(image,*layout,end,limit)) return {};
+    return {begin,begin+layout->alloc_end,end,layout->bytes,0,limit};
+}
 
 bool throw_leaves_frame(const Image &image,std::uint32_t begin,std::uint32_t end) {
     if (begin>=end || image.pe.exception.size%12 || RuntimeTable(image).size()!=image.pe.exception.size) return false;
@@ -317,7 +447,7 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
         if (!frame || frame->probe_call!=call) return {};
         return StackAllocation{owner->begin,frame->body,owner->end,frame->bytes,call};
     }
-    const auto &[row,prologue,alloc_end,bytes]=*layout;
+    const auto &[row,prologue,alloc_end,bytes,first_save]=*layout;
     const auto raw=at(row.begin,true);
     if (raw.size()<prologue || !contiguous_code(row.begin,prologue)) return {};
     const auto code=raw.first(prologue);
@@ -371,7 +501,7 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
         probed=probe;
     }
     if (!matched || probed || (at_probe && (!probe_call || probe_call!=call))) return {};
-    return StackAllocation{row.begin,row.begin+prologue,row.end,bytes,probe_call};
+    return StackAllocation{row.begin,row.begin+prologue,row.end,bytes,probe_call,first_save};
 }
 
 std::optional<Image::RuntimePiece> Image::handler_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const {

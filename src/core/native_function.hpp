@@ -575,8 +575,11 @@ std::string compact_operation(const Image &image,const FunctionCode &code,Functi
 struct Win64PointerFrame {
     std::array<ZydisRegister,8> saved{};
     std::uint32_t body=0,probe_call=0;
-    unsigned count=0,bytes=0,bias=0;
+    unsigned count=0,bytes=0,bias=0,first_save=UINT32_MAX;
 };
+// A validated outgoing area alone does not establish a frame pointer
+// for interpreting local variables. Zero bytes means no proof.
+Image::StackAllocation verified_outgoing_space(const Image &,const FunctionCode &);
 std::optional<Win64PointerFrame> checked_pointer_frame(const Image &,std::uint32_t start,
                                                        std::uint32_t end,const FunctionCode *code=nullptr);
 // Every unresolved register exit restores a verified Win64 frame.

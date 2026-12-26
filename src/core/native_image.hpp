@@ -101,7 +101,10 @@ struct Image {
     std::optional<RuntimePiece> runtime_piece(std::uint32_t rva) const;
     std::optional<std::uint32_t> preceding_runtime_end(std::uint32_t rva) const;
     bool runtime_start(std::uint32_t rva,std::pair<std::uint32_t,std::uint32_t> &interior) const;
-    struct StackAllocation { std::uint32_t begin, body, end, bytes, probe_call=0; };
+    struct StackAllocation {
+        std::uint32_t begin, body, end, bytes, probe_call=0, first_save=UINT32_MAX;
+        unsigned outgoing() const { return std::min(bytes,first_save); }
+    };
     // An in-prologue request must identify the verified probe call itself.
     std::optional<StackAllocation> fixed_stack_allocation(std::uint32_t call,bool at_probe=false) const;
     struct FrameOp {

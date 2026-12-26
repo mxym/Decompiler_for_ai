@@ -2995,6 +2995,93 @@ def check_local_layout(exe, path):
         assert "sub_1000(" not in row, (case, row)
 
 
+def check_outgoing_space(exe, path):
+    # The target has an open continuation. Only a verified, stable
+    # allocation and fresh setup can confirm its five physical inputs.
+    target = bytes.fromhex("8b442428 0301 03c2 4401c0 4401c8 85c0 7406 ff2500010000 c3")
+    args = bytes.fromhex("c744242007000000 4889d9 ba04000000 41b803000000 41b902000000")
+    entry = 0x1020
+
+    def inspect(start, unwind, end, gap="", chain="", recur=None, valid=True, restart=False):
+        prefix = bytes.fromhex(start)
+        code = prefix + bytes.fromhex(gap)
+        if recur is not None:
+            code += direct(0xe8, entry + len(code), entry + recur)
+        pc = entry + len(code) + len(args)
+        caller = code + args + direct(0xe8, pc, 0x1000) + bytes.fromhex(end)
+        if restart:
+            caller += direct(0xe9, entry + len(caller), entry)
+        data, starts = program([target, caller])
+        assert starts[1] == entry
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        if chain:
+            section = 0x98 + 240 + 40
+            size, rva, _, table = struct.unpack_from("<IIII", data, section + 8)
+            split = entry + len(prefix)
+            primary = struct.pack("<III", entry, split, rva + size + 12)
+            child = struct.pack("<III", split, entry + len(caller), rva + size + 12 + len(bytes.fromhex(unwind)))
+            data[table+12:table+24] = primary + child
+            data += bytes.fromhex(unwind + chain) + primary
+            struct.pack_into("<I", data, 0x98 + 140, size + 12)
+            struct.pack_into("<I", data, section + 8, len(data) - table)
+            struct.pack_into("<I", data, section + 16, len(data) - table)
+        else:
+            append_unwind(data, ["01000000", unwind])
+        path.write_bytes(data)
+        cmd = f"explain call:rva:{pc:x} 1"
+        one, whole, again = run(exe, path, [cmd, "explain entry", cmd], mode="--session-compact")
+        assert text(one) == text(again), (one, again)
+        for row in (one, whole):
+            assert ("sub_1000(" in text(row)) == valid, (start, unwind, gap, chain, recur, row)
+        if valid:
+            assert text(one).strip().replace("edx=", "") == "sub_1000(rbx,4,3,2,mem32[rsp+32]=7)", one
+
+    # Negative ADD, before-allocation RBP, and an entry reached again by CALL.
+    add = ("53 4883c480", "01050200 05f20130", "4881c480000000 5b c3")
+    inspect(*add)
+    inspect(add[0], add[1], "4881c480000000 5b", restart=True)
+    inspect(add[0], add[1], "4881c480000000 5f", restart=True, valid=False)
+    inspect(add[0], add[1], "4883c460 5b", restart=True, valid=False)
+    inspect("55 4889e5 53 4883ec38", "01090405 09620530 04030150", "4883c438 5b5d c3")
+    biased = ("55 4883ec40 488d6c2440", "010a0345 0a030572 01500000", "4883c440 5d c3")
+    inspect(*biased, recur=0)
+    inspect(*biased, recur=1, valid=False)
+    fixed = ("4883ec38", "01040100 04620000", "4883c438 c3")
+    for layout in (fixed, add):
+        for gap in ("55", "4889cc", "e800000000", "4829c4"):
+            inspect(*layout, gap=gap, valid=False)
+    # A call in a temporary allocation is fine. If an arm shrinks the
+    # frame, take the smaller available space regardless of visit order.
+    inspect(*fixed, gap="4883ec30 90 4883c430")
+    inspect(*fixed, gap="85c0 7404 4883c410")
+    inspect(*fixed, gap="4883e4c0")
+    inspect(*fixed, gap="4883e47f", valid=False)
+    inspect(*fixed, gap="4883ec10 4883c430", valid=False)
+    for gap in ("4883c420", "85c0 7404 4883c420", "85c0 7402 eb04 4883c420"):
+        inspect(*fixed, gap=gap, valid=False)
+    inspect(*add, gap="85c0 7404 4883c460", valid=False)
+    for desc in ("01050200 05e20130", "01050200 05f20150", "01050200 04f20130"):
+        inspect(add[0], desc, add[2], valid=False)
+
+    # A delayed nonvolatile save may share the SUB offset or occupy a
+    # chained range. Never count that slot in the outgoing area.
+    inspect("48895c2408 4883ec38", "01090300 09340800 09620000", "488b5c2440 4883c438 c3")
+    inspect("4883ec38 48895c2420", "01090300 09340400 04620000", "488b5c2420 4883c438 c3", valid=False)
+    inspect("4883ec38 48895c2430", "01090300 09340600 04620000", "488b5c2430 4883c438 c3")
+    # Some frames start with an XMM save at offset zero and allocate
+    # the entire outgoing area per call. A lost RSP cannot do that.
+    saved = ("55 4883ec20 488d6c2420 660f7f75e0", "010f0525 0f680000 0a030532 01500000",
+             "4883c430 660f6f75e0 4883c420 5d c3")
+    inspect(*saved, gap="4883ec30")
+    for gap in ("", "4883ec20", "4889cc 4883ec30", "85c0 7404 4883ec30"):
+        inspect(*saved, gap=gap, valid=False)
+    split = ("4883ec38", "01040100 04620000", "488b742430 4883c438 c3")
+    inspect(*split, gap="4889742430", chain="21050200 05640600")
+    inspect(*split, gap="4889742420", chain="21050200 05640400", valid=False)
+    inspect(*split, gap="4883ec10", chain="21040100 04120000", valid=False)
+    inspect(*split, gap="4889742430", chain="21050100 05640000", valid=False)
+
+
 def check_empty_fanout(exe, path):
     # A stream of independent guards has a long linear continuation.
     # Expensive earlier exits must leave room for a short final proof.
@@ -7700,6 +7787,7 @@ if __name__ == "__main__":
         check_anonymous_recursion(exe, root / "anonymous.dll")
         check_peer_setups(exe, root / "peers.dll")
         check_local_layout(exe, root / "local-layout.dll")
+        check_outgoing_space(exe, root / "outgoing-space.dll")
         check_forwarded_stack_peers(exe, root / "forwarded-stack-peers.dll")
         check_msvc_stack_peer(exe, root / "msvc-stack-peer.dll")
         check_peer_entries(exe, root / "peer-entries.dll")
