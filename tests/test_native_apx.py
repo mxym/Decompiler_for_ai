@@ -91,6 +91,11 @@ def run(exe, root):
         ("f2d5c42ce2", "cvttsd2si r28d, xmm2"),
         ("62fa6500b91c86", "vfmadd231ss xmm3, xmm19, dword ptr [r22+rax*4]"),
         ("62dae5089924c4", "vfmadd132sd xmm4, xmm3, qword ptr [r28+rax*8]"),
+        ("62a97aaf6f4ce4ff", "vmovdqu32 ymm17 {k7} {z}, ymmword ptr [r20+r28*8-0x20]"),
+        ("62697a2e7f7462ff", "vmovdqu32 ymmword ptr [r18+r20*2-0x20] {k6}, ymm30"),
+        ("626ab954397c54fc", "vpminsq zmm31 {k4}, zmm24, qword ptr [r20+r18*2-0x20]{1to8}"),
+        ("62c97a287a64a4fe", "vcvtudq2pd ymm20, xmmword ptr [r28+r20*4-0x20]"),
+        ("62aa79ae235c84fe", "vpmovsxwd ymm19 {k6} {z}, xmmword ptr [r20+r24*4-0x20]"),
     )
     for first in range(0, len(forms), 6):
         group = forms[first:first+6]
@@ -287,11 +292,18 @@ def run(exe, root):
     # K1 may suppress a memory update. Arithmetic, partial input writes
     # and numeric conversion do not preserve the original bit pattern.
     for code in ("c744242004030201 d510b80000803f 62e97d086ec8 62e17e09114c2408",
+                 "c744242004030201 d51889e1 b80000803f 62e17d086ec8 62e97e09114908",
                  "b90000803f b11a 660f6ef9 f30f117c2420", "b90000803f 660f6ef9 f30f58f9 f30f117c2420",
                  "d510b90000803f 62f96e082ac1 f30f11442420"):
         at = 0x1000 + len(bytes.fromhex(code))
         result, = query(code + " c3", f"origin {at:x},mem32[rsp+32]")
         assert "u32(" not in str(result), (code, result)
+    # A masked load can preserve the destination or zero individual lanes.
+    # Do not inherit an earlier value or assume the memory read happened.
+    for masked in ("62e97e09105108", "62e9ff8a105104"):
+        page, = query("d51889e1 62a16d00efd2 " + masked + " c3", "origin 1011,xmm18.f32")
+        assert page["lines"][0]["rva"] == 0x100a and "{k" in page["lines"][0]["text"], page
+        assert "unresolved" in str(page) and "vpxord" not in str(page), page
     # An NDD result goes to R19. R20 is an input.
     src, dst = query("d55889d4 62fce41083c410 c3", "origin 100b,r20", "origin 100b,r19")
     assert src["lines"][0]["rva"] == 0x1000 and dst["lines"][0]["rva"] == 0x1004
@@ -431,6 +443,7 @@ def run(exe, root):
                 "62f4fc18fff4", "62f4dc18fff0", "62f4fc188fc0", "62f4fc18ff30",
                 "62f4740801d0", "62f47c1c11c1", "62f47c1839c1", "62f47c1cf7d1",
                 "62e17d0c93c8", "62f1ff282ec4", "62f1fe082ec4", "62f1ff182e04",
+                "62e97e88105108", "62e97e89114908",
                 "d500e8", "d58085", "d500d5", "6762bc84108184fc4433221188776655",
                 "d508a10000000000000000", "66d500a10000000000000000", "67d500a10000000000000000"):
         ip = 0x1001+len(raw)//2
@@ -441,7 +454,7 @@ def run(exe, root):
 
     # Bytes following a PE function are present, but not part of its tail.
     for raw in ("62dcfc10fff7", "d518bd120000e875000000", "62bc84108184fc4433221188776655",
-                "d500a11010004001000000", "d530ff24ec"):
+                "d500a11010004001000000", "d530ff24ec", "62a97aaf6f4ce4ff"):
         for cut in range(1, len(raw)//2):
             full, partial = query("55"+raw+"c3", "asm 1001 1", "function-asm entry", end=0x1001+cut)
             assert full["lines"][0]["rva"] == 0x1001

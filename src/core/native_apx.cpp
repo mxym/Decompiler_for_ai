@@ -24,8 +24,10 @@ constexpr bool vector_body(unsigned map,unsigned op) {
     if ((map==1 || map==5) && (op==0x51 || op==0x58 || op==0x59 || (op>=0x5c && op<=0x5f))) return true;
     switch (map) {
     case 1: return vector_move(op) || op==0xc4 || op==0xc5 || op==0x2e || op==0x2f ||
-                   scalar_to_int(op) || op==0x2a || op==0x7b;
-    case 2: return (op>=0x7a && op<=0x7c) || op==0x58 || op==0x59 || op==0x7e ||
+                   scalar_to_int(op) || op==0x2a || op==0x7b || op==0x7a || op==0x5b || op==0xe6 ||
+                   op==0xda || op==0xde || op==0xea || op==0xee;
+    case 2: return (op>=0x20 && op<=0x25) || (op>=0x30 && op<=0x35) || (op>=0x38 && op<=0x3f) ||
+                   (op>=0x7a && op<=0x7c) || op==0x58 || op==0x59 || op==0x7e ||
                    (op>=0x96 && op<=0xbf && (op&15)>=6);
     case 3: return (op>=0x14 && op<=0x16) || op==0x20 || op==0x22;
     case 5: return op==0x6e || op==0x7e || op==0x2e || op==0x2f;
@@ -39,6 +41,8 @@ struct Form {
     unsigned r=0,b=0,x=0,v=0;
     bool ndd=false,nf=false,ppx=false,pair=false,zu=false,cf=false,reverse=false;
     bool enhanced=false,sae=false,movbe=false,broadcast=false;
+    unsigned mask=0;
+    bool zero_mask=false;
     int scc=-1;
     unsigned dfv=0;
 
@@ -99,7 +103,7 @@ struct Form {
             // Table 3.3 distinguishes X3 on a vector r/m operand from
             // B4 on a GPR. Scalar conversions may have a GPR on either side.
             const bool reg_gpr=map==1 && (op==0xc5 || scalar_to_int(op));
-            if (map==1 && (scalar_to_int(op) || op==0x2a || op==0x7b) && pp<2) return false;
+            if (map==1 && (scalar_to_int(op) || op==0x2a || op==0x7a || op==0x7b) && pp<2) return false;
             // Intel AVX10.2 361050-004, 8.1-8.6. V(U)COMX and V(U)COMI
             // have matching operands and different EFLAGS truth tables.
             enhanced=(op==0x2e || op==0x2f) && pp>=2;
@@ -107,7 +111,10 @@ struct Form {
                 sae=(p2==0x18 && mr>=0xc0);
                 if (v || (!sae && p2!=8) || (map==5 && pp!=2) || (pp==3)!=bool(p1&128)) return false;
             } else {
-                if ((!b && !x && !(r && reg_gpr)) || (p2&0x87)) return false;
+                if (!b && !x && !(r && reg_gpr)) return false;
+                mask=p2&7;
+                zero_mask=p2&0x80;
+                if ((zero_mask && !mask) || (mask && (mr>=0xc0 || reg_gpr))) return false;
                 broadcast=p2&0x10;
                 if (broadcast && mr>=0xc0) return false;
             }
@@ -252,6 +259,7 @@ struct Form {
     void vector_effect(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,ApxVector &q) const {
         // Vector numbers are already exact. Only use the legacy instruction
         // for the lane layout, then recover full GPR numbers by operand role.
+        if (mask) return;
         if (!q.lanes) {q.lanes=xmm_use_lanes(ins,ops,q.id);return;}
         if (ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(ops[0].reg.value)!=int(q.id)) return;
         const auto write=xmm_write(ins,ops,q.lanes);
@@ -359,6 +367,9 @@ struct Form {
             } else if (op.reg.value>=ZYDIS_REGISTER_XMM0 && op.reg.value<=ZYDIS_REGISTER_ZMM31)
                 out.vectors|=1u<<ZydisRegisterGetId(op.reg.value);
         }
+        // An unknown K1-K7 mask can suppress any memory update or
+        // select an old lane. Keep the clobber, never a proven copy.
+        if (mask) return out;
         if (!movbe && ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2) {
             auto &move=out.move;
             move.bits=ops[0].size;
@@ -527,6 +538,10 @@ ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrit
         (form.reverse && ins.operand_count_visible!=2) || ins.length+form.extra>15) return {};
     if (form.broadcast && (ins.avx.broadcast.mode<ZYDIS_BROADCAST_MODE_1_TO_2 ||
                            ins.avx.broadcast.mode>ZYDIS_BROADCAST_MODE_1_TO_64)) return {};
+    if (form.mask && (ins.operand_count_visible<3 || ops[1].encoding!=ZYDIS_OPERAND_ENCODING_MASK ||
+                      ins.avx.mask.reg!=ZYDIS_REGISTER_K0+form.mask ||
+                      ins.avx.mask.mode!=(form.zero_mask ? ZYDIS_MASK_MODE_ZEROING : ZYDIS_MASK_MODE_MERGING)))
+        return {};
     ins.length=static_cast<std::uint8_t>(ins.length+form.extra);
     result.length=ins.length;
     if (vector) form.vector_effect(ins,ops,*vector);
@@ -560,7 +575,14 @@ ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrit
     bool first=!form.ndd;
     for (unsigned i=0;i<ins.operand_count_visible;++i) {
         const auto &op=ops[form.reverse ? 1-i : i];
-        if (op.encoding==ZYDIS_OPERAND_ENCODING_MASK) continue; // explicitly unmasked
+        if (op.encoding==ZYDIS_OPERAND_ENCODING_MASK) {
+            if (text && form.mask) {
+                *text+=" {";
+                *text+=ZydisRegisterGetString(ins.avx.mask.reg);
+                *text+=form.zero_mask ? "} {z}" : "}";
+            }
+            continue;
+        }
         if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
             const bool extended_index=form.x && (ins.attributes&ZYDIS_ATTRIB_HAS_SIB);
             ZyanU64 absolute;
