@@ -205,13 +205,14 @@ struct CapturedSearch {
     struct DeviceProbe {
         GpuPatterns patterns;
         std::vector<GpuPatterns::Hit> hits;
+        std::vector<std::uint8_t> packed;
         std::size_t first=0,end=0;
         std::uint64_t mask=0;
         DeviceProbe(const Pattern &narrow,const Pattern &wide,bool fold)
             : patterns(*gpu::Device::get(GpuMode::On),{&narrow,&wide},fold,nullptr) {}
         std::uint64_t candidates(const CapturedLayout &layout,std::span<const std::uint8_t> data,
             std::size_t origin,std::size_t total,std::size_t begin,std::size_t stop,std::size_t ahead,
-            std::uint64_t eligible) {
+            std::uint64_t eligible,std::span<const CapturedPlan::Starts> bounds) {
             if (begin<end) return eligible&(mask>>(begin-first));
             first=begin;
             end=stop;
@@ -220,11 +221,50 @@ struct CapturedSearch {
             constexpr auto step=CapturedPlan::step;
             const auto skip=std::countr_zero(eligible);
             const auto last=std::min(stop,begin+std::bit_width(eligible));
-            const auto lo=(begin+skip)*step,starts=std::min(last*step,total)-lo;
-            const auto length=starts+std::min(ahead,total-lo-starts);
+            const auto lo=(begin+skip)*step+(bounds.empty() ? 0 : bounds[skip].lo);
+            const auto hi=bounds.empty() ? std::min(last*step,total) : (last-1)*step+bounds[last-begin-1].hi;
+            const auto starts=hi-lo,length=starts+std::min(ahead,total-hi);
+            if (!bounds.empty() && last>begin+skip+1) {
+                // Preserve the original right overlap of each range. A hit
+                // starting in the copied overlap belongs to neither slice.
+                struct Slice { std::size_t pos,starts,bytes,at; std::uint64_t bit; };
+                std::array<Slice,CapturedPlan::batch> slices;
+                std::size_t size=0,count=0;
+                for (auto bits=eligible;bits;bits&=bits-1) {
+                    const auto i=std::countr_zero(bits);
+                    const auto pos=(begin+i)*step+bounds[i].lo;
+                    const auto n=bounds[i].hi-bounds[i].lo;
+                    const auto bytes=n+std::min(ahead,total-pos-n);
+                    slices[count++]={pos,n,bytes,size,UINT64_C(1)<<i};
+                    size+=bytes;
+                }
+                // Upload a dense window directly. Compact only when the
+                // saved transfer pays for a second host-side copy.
+                if (size<length/2) {
+                    const auto retry=[&] { mask=eligible; return mask; };
+                    try { packed.resize(size); }
+                    catch (const std::bad_alloc &) { return retry(); }
+                    const auto parts=std::span(slices).first(count);
+                    for (const auto &s:parts) {
+                        const auto data_part=layout.filter_bytes(data,origin+s.pos,s.bytes);
+                        if (data_part.size()!=s.bytes) return retry();
+                        std::memcpy(packed.data()+s.at,data_part.data(),s.bytes);
+                    }
+                    if (!patterns.scan(packed,size,hits)) return retry();
+                    // GpuPatterns delivers sorted starts. Keep only starts
+                    // in the original intervals, including at a shared edge.
+                    auto part=parts.begin();
+                    for (auto hit:hits) {
+                        while (part!=parts.end() && hit[0]>=part->at+part->starts) ++part;
+                        if (part==parts.end()) break;
+                        if (hit[0]>=part->at) mask|=part->bit;
+                    }
+                    return mask;
+                }
+            }
             const auto bytes=layout.filter_bytes(data,origin+lo,length);
             if (bytes.size()!=length || !patterns.scan(bytes,starts,hits)) mask=eligible;
-            else for (auto hit:hits) mask|=UINT64_C(1)<<(skip+hit[0]/step);
+            else for (auto hit:hits) mask|=UINT64_C(1)<<((lo+hit[0])/step-begin);
             return mask&eligible;
         }
     };
@@ -291,17 +331,19 @@ struct CapturedSearch {
         };
         const bool filtered=literal.active() && index.literals.bytes();
         std::array<CapturedPlan::Starts,CapturedPlan::batch> starts;
-        const auto bounds=std::span(starts).first(filtered && !device ? plan.batch : 0u);
+        const auto bounds=std::span(starts).first(filtered ? plan.batch : 0u);
         for (auto begin=chunk;begin<plan.chunks.size();) {
             if (prior) {
                 const auto through=prior->through(origin+begin*plan.step);
                 if (through>=origin+plan.total) return plan.chunks.size();
                 begin=(through-origin)/plan.step;
             }
-            const auto count=device ? ((begin ? 4u : 1u)<<20)/plan.step : plan.batch;
+            // One foreground page for the first device answer. The mask
+            // allows later probes to cover more chunks in one transfer.
+            const auto count=!device || (filtered && begin) ? plan.batch : ((begin ? 4u : 1u)<<20)/plan.step;
             const auto end=device && begin<device->end ? device->end : std::min(begin+count,plan.chunks.size());
             const auto allow=filtered ? eligible(begin,end,bounds) : UINT64_MAX;
-            const auto mask=device ? device->candidates(index.layout,data,origin,plan.total,begin,end,ahead,allow) :
+            const auto mask=device ? device->candidates(index.layout,data,origin,plan.total,begin,end,ahead,allow,bounds) :
                 plan.candidates(index.pool,view,data,ahead,begin,true,matches,allow,bounds);
             const auto stop=mask ? begin+std::countr_zero(mask) : end;
             // A large CPU sweep can prepare the next query while the

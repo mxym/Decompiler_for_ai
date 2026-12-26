@@ -30,6 +30,13 @@ def check_capture_batches(run, mode, tmp):
     for pos, encoding in positions:
         raw = label.encode(encoding)
         data[pos:pos+len(raw)] = raw
+    # A clipped upload needs the bytes following its last candidate. The
+    # second real occurrence begins in a different, distant filter block.
+    extra = "service-hours"
+    near, far = 2*mib-len(header)-3, 4*mib-len(header)+1
+    for pos, encoding in [(near, "ascii"), (far, "utf-16le"), (768*page-3, "ascii")]:
+        raw = extra.encode(encoding)
+        data[pos:pos+len(raw)] = raw
     entries = [(BASE+0x2000+i*8192, data[i*page:(i+1)*page]) for i in range(count)]
     entries.insert(512, (0x2000, label.encode()))
     payload = dump([(BASE, "bill.exe")], [(BASE, header), *entries])
@@ -46,6 +53,11 @@ def check_capture_batches(run, mode, tmp):
     assert [row["hits"][0]["offset"] for row in rows[4:]] == [first, first+1], rows
     if mode == "on":
         assert 0 < int(re.search(r"\bsearch=(\d+)", trace)[1]) < 32, trace
+    prep = "".join(f"search-in .rdata missing-card-{i}\n" for i in range(4))
+    rows, _ = run(path, prep+f"search-in .rdata {extra}\nsearch-next\nsearch-next\n", "--native-limit=1")
+    assert [(h["offset"], h["encoding"]) for row in rows for h in row["hits"]] == [
+        (first+near, "ascii"), (first+far+len(label), "utf16le")], rows
+    assert not rows[-1]["limited"] and not rows[-1]["hits"], rows
 
 
 def check(exe, mode, tmp):
