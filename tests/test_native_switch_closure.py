@@ -938,6 +938,18 @@ def relative_inputs(exe, root):
     check(split=True)
     check("89 c9 89 c8")
 
+    # Fresh dword fields are variable sources. They still only give
+    # decoding roots, including when a branch precedes the load.
+    check("8b 01")
+    check("85 d2 74 3c 41 8b 06 4d 8b 66 10")
+    check("8b 41 10", split=True)
+    check("8b 01", arm=0x1031, valid=False)
+    check("8b 01", arm=0x1030, valid=False)
+    for index in ("8b 01 b0 01", "8b 01 83 e8 01", "8b 01 85 c0 74 3a",
+                  "67 8b 01", "64 8b 01", "8b 04 91", "8b 44 24 30",
+                  "8b 05 7a 0f 00 00", "48 8b 01"):
+        check(index, valid=False)
+
     check("8b 44 24 30 83 e8 05 48 89 44 24 20")
     check(end="48 89 44 24 20 89 54 24 1c ff 64 24 20")
     check(end="48 89 44 24 20 89 54 24 1d ff 64 24 20", valid=False)

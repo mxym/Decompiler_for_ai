@@ -991,14 +991,19 @@ std::optional<SwitchTable> relative_roots(const Image &image,Window w,std::span<
     const bool dword=extend.m==ZYDIS_MNEMONIC_MOV && reg(extend.a,32) && extend.b.size==32;
     const bool reload=extend.m==ZYDIS_MNEMONIC_MOV && reg(extend.a,64) && frame_slot(extend.b,extend.address_width);
     if (!byte && !dword && !reload && !normalized) return {};
+    // A direct dword field load clears the high half just like a
+    // register copy. Ignore branches before this fresh definition.
+    // Keep stack slots on the separate comparison/alias check below.
+    const bool field=dword && extend.address_width==64 && extend.b.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+        !frame_slot(extend.b,extend.address_width);
     unsigned extent=0;
-    if (std::any_of(w.begin()+(reload ? index : 0),w.end(),[](const auto &op) {
+    if (std::any_of(w.begin()+(reload || field ? index : 0),w.end(),[](const auto &op) {
             return range_branch(op.m) || op.m==ZYDIS_MNEMONIC_JZ || op.m==ZYDIS_MNEMONIC_JNZ;
         })) {
         if (bias || !frame_slot(extend.b,extend.address_width)) return {};
         extent=frame_extent(w,form->load,mem.index);
         if (!extent) return {};
-    } else if ((dword && (!reg(extend.b,32) || bias)) || (reload && bias)) return {};
+    } else if ((dword && !field && !reg(extend.b,32)) || ((dword || reload) && bias)) return {};
     const auto &jump=w.back();
     if (image.function_range(jump.ip)!=range) return {};
     std::int64_t addr;
