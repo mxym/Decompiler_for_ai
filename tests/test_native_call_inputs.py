@@ -1623,6 +1623,48 @@ def check_mixed_replay(exe, path):
     assert "sub_1000(" not in row, row
 
 
+def check_stack_cmov(exe, path):
+    # Select a local buffer or a pointer loaded from an object.
+    # Both continuations must reach a valid read of the fifth input.
+    def inspect(source="4c8b5908", choose="4d0f44d3", frame="20", read="418b12"):
+        body = bytes.fromhex("4883ec38 8b01 03c2 4401c0 4401c8 89442420 "
+                             f"4c8d5424{frame} {source} 85d2 {choose} {read} 03442460 03c2 4883c438 c3")
+        entry = 0x1000 + (len(body) + 15) // 16 * 16
+        setup = "c744242007000000 4889d9 ba04000000 41b803000000 41b902000000"
+        row = pe_call(exe, path, [body], setup, slots=(0x1000, entry), frame=0x38)
+        return "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in row
+
+    memory = "4c0f44542428"
+    assert inspect() and inspect("4c8b5908 4c895c2428", memory)
+    # Reject a saved entry pointer, another frame coordinate,
+    # escaped addresses, partial writes and a read of the return slot.
+    assert not inspect("48894c2428", memory)
+    assert not inspect("4c8d5c2428")
+    assert not inspect("4c8d5c2428 4c895c2428", memory)
+    assert not inspect("4989cb")
+    assert not inspect(choose="450f44d3")
+    assert not inspect(frame="40")
+    assert not inspect(read="418b5218")
+
+    # After an address escapes, the second pointer can also reach
+    # the frame. Only a direct call before any local use is safe.
+    def forwarded(gap="", source="4c8b5908 4c895c2428"):
+        code = bytes.fromhex("4883ec48 8b01 03c2 4401c0 4401c8 89442420 " + source +
+                             " 4c8d542420 4c89542430 488d4c2420 85d2 480f444c2428 " + gap)
+        tail = bytes.fromhex("03442470 4883c448 c3")
+        child = 0x1000 + (len(code) + 5 + len(tail) + 15) // 16 * 16
+        body = code + direct(0xe8, 0x1000 + len(code), child) + tail
+        setup = "c744242007000000 4889d9 ba04000000 41b803000000 41b902000000"
+        row = pe_call(exe, path, [body, bytes.fromhex("8b01 c3")], setup,
+                      slots=(0x1000, child + 16), frame=0x38)
+        return "sub_1000(" in row
+
+    assert forwarded() and forwarded("488b542420 480f44442428")
+    for gap in ("4c8b11", "4c8d11", "4889f1", "7401 90", "90 " * 10):
+        assert not forwarded(gap), gap
+    assert not forwarded(source="48894c2428")
+
+
 def check_repeated_stack_setup(exe, path):
     # The ordinary and deduplicated walks see the same slots. The
     # ordinary walk spends its helper allowance before the last call
@@ -5581,6 +5623,7 @@ if __name__ == "__main__":
         check_peer_arithmetic(exe, root / "peer-arithmetic.dll")
         check_scalar_homes(exe, root / "scalar-homes.dll")
         check_mixed_replay(exe, root / "mixed-replay.dll")
+        check_stack_cmov(exe, root / "stack-cmov.dll")
         check_biased_frame(exe, root / "biased-frame.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_late_helpers(exe, root / "late-helpers.dll")

@@ -2527,6 +2527,62 @@ struct Probe {
         return true;
     }
 
+    // In an escaped frame a selected pointer can itself point back
+    // into the frame. Use only the fact that the frame may be passed:
+    // no use of this register until a direct call consumes or kills it.
+    bool forwards_buffer(unsigned at,int reg) const {
+        if (!(initial_args&(1u<<reg))) return false;
+        for (unsigned i=0;i<8 && at<bytes.size();++i) {
+            Ins ins;
+            Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+            if (!intel_decoder().read(bytes.subspan(at),ins,ops)) return false;
+            at+=ins.length;
+            if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+                // A stack allocation helper has a different clobber set.
+                Ins sub;
+                return ins.raw.imm[0].is_relative && at<bytes.size() && !allocation_sub(at,sub,ops);
+            }
+            if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+            if (ins.operand_count_visible!=2 || (ins.mnemonic!=ZYDIS_MNEMONIC_MOV &&
+                ins.mnemonic!=ZYDIS_MNEMONIC_LEA && ins.meta.category!=ZYDIS_CATEGORY_CMOV) ||
+                ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(ops[0].reg.value)==4)
+                return false;
+            for (unsigned n=0;n<2;++n) {
+                const auto &op=ops[n];
+                if (op.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(op.reg.value)==reg) return false;
+                if (op.type==ZYDIS_OPERAND_TYPE_MEMORY && (gpr_number(op.mem.base)==reg ||
+                    gpr_number(op.mem.index)==reg)) return false;
+            }
+        }
+        return false;
+    }
+
+    // A local buffer may be selected against an ordinary pointer.
+    // Preserve the private coordinate on one path only. Do not turn
+    // a saved entry pointer or an earlier call result into a fresh
+    // pointer, and do not combine two different frame coordinates.
+    bool select_buffer(const State &s,const Operand &from,int dst) {
+        if (depth || unix_abi || layout || extended || shared_lifetime || leaf_only ||
+            dst==4 || s.stack[dst]<s.stack[4] || s.stack[dst]>=0 ||
+            s.values[dst].origin || s.call_results[dst] || s.aliases[dst]) return false;
+        if (from.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto id=gpr_number(from.reg.value);
+            if (id<0 || s.values[id].origin || s.call_results[id] ||
+                s.aliases[id] || s.stack[id]!=no_stack) return false;
+        } else if (from.type==ZYDIS_OPERAND_TYPE_MEMORY && from.mem.index==ZYDIS_REGISTER_NONE) {
+            const auto frame=stack_base(s,from.mem.base);
+            const auto at=std::int64_t(frame)+from.mem.disp.value;
+            if (frame==no_stack || at<s.stack[4] || at+8>0 || at%8) return false;
+            if (s.saved_count)
+                for (const auto &slot:s.saved)
+                    if (slot && slot.at<at+8 && at<slot.at+8) return false;
+        } else return false;
+        if (s.frame_escaped) return forwards_buffer(s.off,dst);
+        State taken=s;
+        taken.stack[dst]=no_stack;
+        return schedule(taken);
+    }
+
     bool update(State &s,const Ins &ins,const Operand *ops,ZeroBits &zeros) {
         const auto m=ins.mnemonic;
         if (!flags(s,ins)) return false;
@@ -2869,7 +2925,8 @@ struct Probe {
                 if (id>=0 && op.size==64) s.narrow_values&=~(1u<<id);
                 // One arm retains the entry bytes. A conditional stack
                 // replacement cannot be represented by one coordinate.
-                if (id>=0 && s.stack[id]!=no_stack) return false;
+                if (id>=0 && s.stack[id]!=no_stack && (i || op.size!=64 ||
+                    ins.meta.category!=ZYDIS_CATEGORY_CMOV || !select_buffer(s,ops[1],id))) return false;
                 continue;
             }
             if (id<0) {
@@ -3436,18 +3493,22 @@ struct Probe {
             stack_base(s,ops[1].mem.base)==no_stack && stack_base(s,ops[1].mem.index)==no_stack;
     }
 
+    bool allocation_sub(unsigned off,Ins &sub,Operand *ops) const {
+        return off<=255 && off+3<=bytes.size() && bytes[off]==0x48 &&
+            intel_decoder().read(bytes.subspan(off),sub,ops) && sub.mnemonic==ZYDIS_MNEMONIC_SUB &&
+            ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value==ZYDIS_REGISTER_RSP &&
+            ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value==ZYDIS_REGISTER_RAX;
+    }
+
     // The same fixed allocation proof used by stack lookups checks the
     // immediate size, CALL, SUB RSP,RAX and UNWIND_INFO together. Consume
     // the SUB here only after checking the helper preserves the ABI inputs.
     bool stack_allocation(State &s,const Ins &call) {
-        if (unix_abi || leaf_only || !call.raw.imm[0].is_relative || s.off>255 ||
-            bytes.size()-s.off<3 || bytes[s.off]!=0x48 || s.saved_count ||
-            extent>UINT32_MAX-base) return false;
+        if (unix_abi || leaf_only || !call.raw.imm[0].is_relative ||
+            s.saved_count || extent>UINT32_MAX-base) return false;
         Ins sub;
         Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(bytes.subspan(s.off),sub,ops) || sub.mnemonic!=ZYDIS_MNEMONIC_SUB ||
-            ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[0].reg.value!=ZYDIS_REGISTER_RSP ||
-            ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[1].reg.value!=ZYDIS_REGISTER_RAX) return false;
+        if (!allocation_sub(s.off,sub,ops)) return false;
         const auto dest=std::int64_t(base)+s.off+call.raw.imm[0].value.s;
         if (dest<=0 || dest>UINT32_MAX || (dest>=base && dest<base+extent)) return false;
         // The function's last byte can belong to a chained unwind
