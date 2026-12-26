@@ -317,6 +317,13 @@ struct ExtendedState : State {
     // Low dword identity is preserved by either a 32- or 64-bit copy.
     // It says nothing about an uncleared upper half at an address use.
     std::array<std::uint16_t,16> copies{};
+    // A zero extension may be hoisted before the compare that checks
+    // the source byte or word. Only those low bits are equal.
+    struct Extension {
+        int source=-1,destination=-1;
+        unsigned width=0;
+        bool operator==(const Extension &) const = default;
+    } extension;
     std::uint16_t selector=0;
     // Bit (CF*2 + ZF) denotes one possible combination of the flags.
     unsigned outcomes=15;
@@ -326,6 +333,8 @@ struct ExtendedState : State {
 
     unsigned aliases(unsigned reg) const { return copies[reg] | (1u<<reg); }
     void forget(unsigned reg) {
+        if (extension.source==static_cast<int>(reg) || extension.destination==static_cast<int>(reg))
+            extension={};
         // MOV and SETcc preserve flags. A surviving dword copy can
         // still witness a comparison against the overwritten register.
         if (compare.reg==static_cast<int>(reg)) {
@@ -386,6 +395,7 @@ struct ExtendedState : State {
     bool merge(const ExtendedState &other,unsigned back_edges,unsigned rows,const WidenLimits &limits) {
         bool changed=false;
         changed|=pair.merge(other.pair);
+        if (extension.width && extension!=other.extension) { extension={}; changed=true; }
         if (condition.byte>=0 && condition!=other.condition) { condition={}; changed=true; }
         if (memory.width && memory!=other.memory) { memory={}; changed=true; }
         if ((outcomes|other.outcomes)!=outcomes) { outcomes|=other.outcomes; changed=true; }
@@ -1005,6 +1015,9 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
                 s.lower[reg]=minimum;
                 s.values[reg]=values;
                 if (copy>=0) s.copy(reg,copy);
+                if (ins.mnemonic==ZYDIS_MNEMONIC_MOVZX && v[0].size>=32 && number(v[1])>=0 &&
+                    !high_byte(v[1].reg.value) && number(v[1])!=reg && (calls.selectors&(1u<<reg)))
+                    s.extension={number(v[1]),reg,v[1].size};
             }
         } else if (s.compare.reg==reg) s.compare={};
     }
@@ -1050,7 +1063,9 @@ bool constrain_comparison(ExtendedState &s,Compare &cmp,unsigned outcomes) {
         if (!above && !below) return s.select(s.aliases(cmp.reg),static_cast<std::uint32_t>(cmp.limit));
         if (operand.maximum>UINT32_MAX) return true;
     }
-    const auto group=s.aliases(cmp.reg);
+    auto group=s.aliases(cmp.reg);
+    if (s.extension.width>=cmp.width && s.extension.source==cmp.reg)
+        group|=1u<<s.extension.destination;
     for (unsigned i=0;i<s.regs.size();++i) if (group&(1u<<i)) {
         auto &lo=s.lower[i];
         auto &value=s.regs[i];
@@ -2266,10 +2281,11 @@ bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,s
 }
 
 bool nested_loop(const Image &image,Tables &tables,std::uint32_t start,std::uint32_t jump,
-                 std::span<const std::uint32_t> missing) {
+                 std::vector<std::uint32_t> &missing) {
     // A second dispatch may be reachable only through this loop's cases.
     // Keep both tables private until a fresh walk proves the complete graph.
-    // Bound this retry to a single additional table in the same runtime row.
+    // A small function may have two siblings in different arms. Limit
+    // larger rows to one such discovery and never recurse through xrefs.
     if (missing.empty() || image.symbols || image.go_code(start)) return false;
     const auto fn=image.function_range(jump);
     if (!fn || fn->first!=start || fn->second-start>65536) return false;
@@ -2277,16 +2293,21 @@ bool nested_loop(const Image &image,Tables &tables,std::uint32_t start,std::uint
         return !t.prefix && !t.roots_only && t.other_local.empty() && t.targets.size()<=1024;
     };
     if (!eligible(tables.begin()->second)) return false;
-    auto next=read_switch(image,missing,start,fn->second,SwitchView::Cases,&tables);
-    if (!next || !eligible(*next)) return false;
-    if (next->loop) next->partial_paths=true;
-    else if (next->possible() || !next->otherwise) return false;
-    tables.emplace(missing.back(),std::move(*next));
-    // A case of either table could enter the other after its guard.
-    for (const auto &[ip,t]:tables) for (const auto target:t.targets) {
-        if (target<start || target>=fn->second || skips_guard(tables,target)) return false;
+    const unsigned limit=fn->second-start<=16384 ? 3 : 2;
+    while (!missing.empty() && tables.size()<limit) {
+        auto next=read_switch(image,missing,start,fn->second,SwitchView::Cases,&tables);
+        if (!next || !eligible(*next)) return false;
+        if (next->loop) next->partial_paths=true;
+        else if (next->possible() || !next->otherwise) return false;
+        tables.emplace(missing.back(),std::move(*next));
+        // A case from any table could enter another after its guard.
+        for (const auto &[ip,t]:tables) for (const auto target:t.targets) {
+            if (target<start || target>=fn->second || skips_guard(tables,target)) return false;
+        }
+        missing.clear();
+        if (closed_tables(image,tables,start,jump,false,tables.size()<limit ? &missing : nullptr)) return true;
     }
-    return closed_tables(image,tables,start,jump,false);
+    return false;
 }
 } // namespace
 

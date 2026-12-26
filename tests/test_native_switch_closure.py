@@ -78,6 +78,48 @@ def copied_selector(exe, root):
     inspect(invalid, "none")
 
 
+def narrow_copies(exe, root):
+    # MOVZX runs in an earlier block. A guard on CX or CL may bound
+    # the extended copy only while both registers retain those bits.
+    path = root / "narrow-copies.exe"
+    for source, compare, branch, arm, valid in (
+            ("44 0f b7 d1", "66 83 f9", "", "c3", True),
+            ("44 0f b6 d1", "80 f9", "", "c3", True),
+            ("4c 0f b7 d1", "66 83 f9", "", "eb de", True),
+            ("44 0f b7 d1", "80 f9", "", "c3", False),
+            ("44 0f b6 d1", "80 fd", "", "c3", False),
+            ("44 0f b7 d2", "66 83 f9", "", "c3", False),
+            ("44 0f b7 d1", "66 83 f9", "b1 01", "c3", False),
+            ("44 0f b7 d1", "66 83 f9", "41 b2 08", "c3", False),
+            ("44 0f b7 d1", "66 83 f9", "", "66 89 d1 eb db", False),
+            ("44 0f b7 d1", "66 83 f9", "", "41 b2 08 eb db", False),
+            ("44 0f b7 d1", "66 83 f9", "45 85 d2 74 50", "c3", False)):
+        data = fixture()
+        setup = source + " 4c 8d 05 f5 0f 00 00 " + branch
+        emit(data, 0, setup + f" eb {0x1e-len(bytes.fromhex(setup)):02x}")
+        guard = bytes.fromhex(compare + " 02 77")
+        after = 0x21 + len(guard)
+        jump = 0x1007 + after
+        emit(data, 0x20, guard.hex() + f" {0x60-after:02x} 4b 63 04 90 4c 01 c0 ff e0")
+        emit(data, 0x40, arm)
+        for at in (0x48, 0x50, 0x60):
+            emit(data, at, "b8 01000000 c3")
+        struct.pack_into("<iii", data, 0x400, 0x1040-0x2000, 0x1048-0x2000, 0x1050-0x2000)
+        path.write_bytes(data)
+        commands = f"function-asm entry 64\nxref 1050\nexplain {jump:x}[*] 8\nexplain entry 64\n"
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(),
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        listing, refs, table, body = map(json.loads, result.splitlines())
+        assert ("partial" not in listing["scope"]) == valid, listing
+        assert ("switch (" in str(body["lines"])) == valid, body
+        assert (table.get("scope") == "switch; 3 slots") == valid, table
+        hits = [r["rva"] for r in refs["lines"] if r["text"] == "indirect-jump"]
+        assert hits == ([jump] if valid else []), refs
+        if valid:
+            assert [r["rva"] for r in table["lines"]] == [0x1040, 0x1048, 0x1050], table
+            assert "default:" not in str(body["lines"]), body
+
+
 def saved_selector(helper="test", spill="", change=""):
     data = fixture()
     struct.pack_into("<II", data, 0x98 + 136, 0x20d0, 36)
@@ -319,7 +361,7 @@ def nested_retry(exe, root):
     # may use its own guard and LEA, or share the outer base in R8.
     path = root / "nested-retry.exe"
 
-    def check(arm, target, valid, local=False):
+    def check(arm, target, valid, local=False, third=False):
         data = fixture()
         emit(data, 0, "48 8d 52 04 4c 8d 05 f5 ef ff ff 48 89 d3 45 85 c9 74 6c "
              "83 3b 01 77 f6 8b 03 41 8b 8c 80 00 20 00 00 49 03 c8 ff e1")
@@ -335,17 +377,29 @@ def nested_retry(exe, root):
             second = 0x1044
             emit(data, 0x30, "83 7b 04 01 77 3a 8b 43 04 41 8b 8c 80 08 20 00 00 49 03 c8 ff e1")
             emit(data, 0x50, "b8 07000000 c3")
-            emit(data, 0x60, arm)
+            emit(data, 0x60, "eb 1e" if third else arm)
             struct.pack_into("<II", data, 0x408, target, 0x1070)
+        if third:
+            struct.pack_into("<I", data, 0x4e4, 0x1100)
+            emit(data, 0x80, "83 7b 08 01 77 6a 8b 43 08 41 8b 8c 80 10 20 00 00 49 03 c8 ff e1")
+            emit(data, 0xb0, arm)
+            emit(data, 0xc0, "c3")
+            emit(data, 0xf0, "c3")
+            struct.pack_into("<II", data, 0x410, 0x10b0, 0x10c0)
         path.write_bytes(data)
         cmd = ("xref 1050\nxref 1070\nfunction-asm entry 64\nexplain 1025[*] 8\n"
                f"explain {second:x}[*] 8\nxref 1050\n")
+        if third:
+            cmd += "xref 10c0\nexplain 1094[*] 8\n"
         result = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=cmd.encode(),
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
-        outer, inner, listing, table, other, again = map(json.loads, result.splitlines())
+        outer, inner, listing, table, other, again, *extra = map(json.loads, result.splitlines())
         assert outer == again, (outer, again)
         assert ("partial" not in listing["scope"]) == valid, listing
-        for response, mapping, site in ((outer, table, 0x1025), (inner, other, second)):
+        rows = [(outer, table, 0x1025), (inner, other, second)]
+        if third:
+            rows.append((*extra, 0x1094))
+        for response, mapping, site in rows:
             hits = [r["rva"] for r in response["lines"] if r["text"] == "indirect-jump"]
             assert hits == ([site] if valid else []), (arm, target, response)
             assert (mapping.get("scope") == "switch; 2 slots") == valid, mapping
@@ -366,6 +420,11 @@ def nested_retry(exe, root):
     check("eb e3", 0x1060, False, local=True)           # bypass by jump
     check("e8 e0ffffff c3", 0x1060, False, local=True)  # bypass by call
     check("c3", 0x1035, False, local=True)              # bypass by case label
+    # The third table can introduce a new back edge into the first.
+    check("e9 59ffffff", 0x1060, True, third=True)
+    check("45 31 c0 e9 56ffffff", 0x1060, False, third=True)
+    check("e9 63ffffff", 0x1060, False, third=True)
+    check("ff e2", 0x1060, False, third=True)
 
 
 def copied_siblings(exe, root):
@@ -1100,6 +1159,7 @@ def run(exe, root):
     pointer_prefixes(exe, root)
     local_case_calls(exe, root)
     copied_selector(exe, root)
+    narrow_copies(exe, root)
     retry_default(exe, root)
     rva_retry(exe, root)
     nested_retry(exe, root)

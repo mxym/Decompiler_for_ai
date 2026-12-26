@@ -1472,7 +1472,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (detached && masked && (remap || !same_base) && computed && computed->maximum>=index.mask) computed.reset();
     if (state_loop && masked && computed && computed->maximum==UINT8_MAX) computed.reset();
     if (state_loop && !masked && (!computed || computed->maximum>255)) return {};
-    bool same_selector=false,separate=false;
+    bool same_selector=false,separate=false,narrow_copy=false;
     if (computed) {
         if (base_write>=0 && (detached || incoming || split_field || reload || normalized || split_guard))
             first=std::min(first,w[base_write].ip);
@@ -1566,7 +1566,8 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                 const auto check=value_before(w,compare,cmp.a.reg.value,low(cmp.a.size),first);
                 const auto subscript=value_before(w,selector_load,selector_reg,low(cmp.a.size),first);
                 separate=check!=subscript;
-                const bool copied=separate && relative32 && same_base && !remap && cmp.a.size==32;
+                const bool copied=separate && relative32 && same_base && !remap && cmp.a.size<=32;
+                narrow_copy=copied && cmp.a.size<32;
                 if (separate && ((!fixed && !copied) || check.definition>=0 || subscript.definition>=0)) return {};
                 // In a large function with several tables the local CMP
                 // already gives the exact extent. Probe one incoming path
@@ -1576,11 +1577,12 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                 // A path which bypasses the base definition must not hide
                 // an independently checked copy on another path. Only the
                 // case graph can recheck all entries and promote this probe.
-                if (!computed && copied && count<=256) {
+                if (!computed && copied && !narrow_copy && count<=256) {
                     computed=bounds({},true,ZydisRegisterGetId(cmp.a.reg.value));
                     needs_bound_proof=true;
                 }
                 if (!computed || computed->maximum>=count || (separate && computed->maximum+1!=count)) return {};
+                if (narrow_copy && !computed->dense) return {};
                 if (remap && computed->base!=*shared_origin) return {};
             }
             selector=ZydisRegisterGetString(cmp.a.reg.value);
@@ -1920,6 +1922,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
             break;
         }
         if (!closed || closed->base!=computed->base) return {};
+        if (narrow_copy && !closed->dense) return {};
         if ((incoming || split_field) && (closed->partial || !closed->dense)) return {};
         if (closed->partial && (split_guard || masked_loop || (remap && !shared_origin) || (!same_base && !fixed))) return {};
         if (proposed && *proposed && closed->maximum!=computed->maximum) return {};
