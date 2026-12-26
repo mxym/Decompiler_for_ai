@@ -3568,7 +3568,13 @@ struct Probe {
         }
         frame_only&=child.frame_only;
         const auto child_stores=mapped_origins(s,child.stored);
-        const auto child_return=mapped_origins(s,child.returned);
+        const auto rax=!depth && !layout && !extended && !shared_lifetime && !leaf_only && !s.after_self_call ?
+            child.rax : HelperRax::Unknown;
+        // A helper that leaves RAX alone cannot erase an earlier
+        // explicit destination echo. Track the alias even when it was
+        // the helper that wrote through the pointer.
+        const auto child_return=mapped_origins(s,child.returned)|
+            (rax==HelperRax::Unchanged ? pointer_origins(s,0) : 0u);
         s.separate=0;
         if (child.separate && (child_stores&child_return)) {
             // The same pointer in two distinct slots may still be written
@@ -3721,6 +3727,9 @@ struct Probe {
         }
         if (unix_abi || !child_inputs.resolved || child_inputs.bounded_body)
             candidates=s.passed_addresses;
+        // Keep a possible echo from an earlier opaque call distinct
+        // from the direct alias above.
+        if (rax==HelperRax::Unchanged) candidates|=s.call_results[0]&initial_args;
         for (unsigned i=0;i<child_inputs.count;++i) {
             if (child_inputs.vectors&(1u<<i)) continue;
             const auto v=s.values[slots[i]];
@@ -3751,6 +3760,12 @@ struct Probe {
             if (next) next->stop=true;
             return true;
         }
+        // The same width proof applies whether our RET follows or the
+        // helper returns directly to our caller. A partial AL write
+        // alone cannot establish this fact.
+        const bool narrow=!child_return && (rax==HelperRax::Narrow ||
+            (rax==HelperRax::Unchanged && !child.stored && (s.narrow_values&1u) &&
+             !s.values[0].origin && !s.call_results[0] && !s.aliases[0]));
         if (tail) {
             unverified_tail|=!child.returning_prefix || !child.inputs.resolved ||
                 child.inputs.bounded_body || child.inputs.unresolved || child.inputs.required ||
@@ -3767,8 +3782,11 @@ struct Probe {
             if (result_candidates((s.stored|s.forwarded_stores)&child_return&~s.separate)) return_storage=true;
             exit_seen=true;
             if (!child_inputs.resolved) uncertain_return=true;
-            possible_returns|=candidates;
-            indirect_return_storage|=result_candidates(s.stored&candidates);
+            if (narrow) narrow_exit=derived_width=true;
+            else {
+                possible_returns|=candidates;
+                indirect_return_storage|=result_candidates(s.stored&candidates);
+            }
             return true;
         }
         // A compiler can keep an entry value in a volatile register
@@ -3777,13 +3795,6 @@ struct Probe {
         unsigned spare=0;
         if (child.untouched && child_inputs.resolved && !child_inputs.unresolved)
             for (unsigned i=child_inputs.count;i<slots.size();++i) spare|=1u<<slots[i];
-        // Preserve just the known zero upper half, never a value, a
-        // pointer alias or a new candidate input. In particular AL by
-        // itself does not give this evidence before the call.
-        const bool narrow=!depth && !layout && !extended && !shared_lifetime && !leaf_only &&
-            !s.after_self_call && !child_return &&
-            (child.rax==HelperRax::Narrow || (child.rax==HelperRax::Unchanged && (s.narrow_values&1u) &&
-             !s.values[0].origin && !s.call_results[0] && !s.aliases[0]));
         s.field_result=0;
         s.preserved&=child.untouched&spare;
         for (unsigned reg=0;reg<16;++reg) if ((initial_args|1u|(3u<<10))&(1u<<reg)) {
@@ -4604,7 +4615,6 @@ struct Probe {
         if (depth!=1 || unix_abi || layout || shared_lifetime || possible_handler ||
             !normal_exit || unknown_jump || inconsistent_decode || bounded_callee ||
             stack_argument_address || return_storage || indirect_return_storage || returned_inputs ||
-            (!changed_rax && stored_inputs) ||
             extent!=bytes.size() || (changed_rax && (refine || wide_exit || tail_transfer)) ||
             !image.readonly_section(base,extent,true) || !image.loader_unchanged(base,extent))
             return HelperRax::Unknown;

@@ -4089,6 +4089,17 @@ def check_helper_return_width(exe, path):
     # of a separately returned status. The original alias still vetoes.
     assert integer in view(bytes.fromhex("ff01 8b01 c3"), status="488b01")
     assert "sub_1020(" not in view(bytes.fromhex("ff01 4889c8 c3"))
+    # A preserved RAX can still be the exact destination or the
+    # possible echo of an earlier call. Neither risk disappears at
+    # a helper that only reads or writes memory.
+    keep = bytes.fromhex("90 c3")
+    for helper in (keep, bytes.fromhex("ff01 c3")):
+        assert "sub_1020(" not in view(helper, other="31c0", status="4889c8")
+    assert integer in view(bytes.fromhex("8b01 c3"), other="31c0", status="4889c8")
+    assert integer in view(keep, other="31c0", status="4889c8", after="31c0")
+    opaque = dict(other="488b01", status="ff1500010000")
+    assert "sub_1020(" not in view(keep, **opaque)
+    assert integer in view(keep, after="31c0", **opaque)
     for op, valid in (("48c1e820", True), ("48c1e81f", False), ("48c1f820", False),
                       ("4825 ffff0000", True), ("4883e0ff", False), ("480fb6c2", True)):
         assert (integer in view(guarded, status="488b01 " + op)) == valid, op
@@ -4109,6 +4120,22 @@ def check_helper_return_width(exe, path):
     path.write_bytes(data)
     result, = run(exe, path, [f"explain {entry:x}"])
     assert "sub_1010(rbx,edx=4,3,2,mem32[rsp+32]=7)" in text(result), result
+
+    # A tail helper returns directly to the original caller. Its last
+    # write must establish the width on every returning path.
+    for final, valid in (("31c0", True), ("b001", False), ("4885c0 7402 31c0", False)):
+        helper = bytes.fromhex("4883ec28 8b01 ff15 00010000 " + final + " 4883c428 c3")
+        wrapper = bytes.fromhex("4883ec28 8b01 f30f2cc1 85c0 740b 8901 4883c428")
+        wrapper += direct(0xe9, 0x1020+len(wrapper), 0x1000) + bytes.fromhex("31c0 4883c428 c3")
+        setup = bytes.fromhex("4883ec48 4889d9 f30f100b")
+        caller = setup + direct(0xe8, 0x1040+len(setup), 0x1020) + bytes.fromhex("4883c448 c3")
+        data, entries = program([helper, wrapper, caller])
+        assert entries == [0x1000, 0x1020, 0x1040]
+        append_unwind(data, ("01000000", "01000000"))
+        struct.pack_into("<I", data, 0x98+16, 0x1040)
+        path.write_bytes(data)
+        result, = run(exe, path, ["explain 1040"])
+        assert ("sub_1020(rcx,xmm1.f32)" in text(result)) == valid, (final, result)
 
 
 def check_forwarded_scalar_reads(exe, path):
