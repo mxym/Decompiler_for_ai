@@ -66,7 +66,8 @@ def check(exe, root):
     path.write_bytes(data)
     first, second, whole = session(["fields entry 2", "next", "fields entry 20"])
     assert first + second == whole == [
-        (0x1000, "arg1[i*32]+0x0 read64 ptr"), (0x1003, "*(arg1[i*32]+0x0)+0x4 read16"),
+        (0x1000, "arg1[i*32]+0x0 read64 ptr"),
+        (0x1003, "*(arg1[i*32]+0x0)+0x4 read16 zero-extended to 32"),
         (0x1008, "arg1[i*32]+0x14 read/write32"), (0x100c, "arg1[i*32]+0x18 write32")], whole
 
     # A list header can make the raw displacement larger than one stride.
