@@ -112,7 +112,9 @@ struct Values {
     const Image &image;
     std::span<const FlowInstruction> code;
     OriginCache &cache;
+    const FlowInstruction *edge=nullptr;
     unsigned remaining=limit,definitions=0,stack_left=2*limit;
+    unsigned earlier=8;
     U32 described=UINT32_MAX;
 
     // Share the exact frame-slot and alias proof with origin. The extra
@@ -139,10 +141,14 @@ struct Values {
     Facts before(unsigned pos,ZydisRegister r) {
         const auto wanted=gpr_number(r);
         if (wanted<0 || wanted==4) return {};
-        while (pos && remaining) {
+        while (pos) {
             const auto &op=code[--pos];
-            if (op.flow!=Flow::Next) return {};
-            --remaining;
+            if (&op==edge) continue;
+            // Crossing the verified edge must not consume the budget
+            // reserved for the other operand in the current block.
+            auto &budget=edge && &op<edge ? earlier : remaining;
+            if (!budget || op.flow!=Flow::Next) return {};
+            --budget;
             ZydisDecodedInstruction ins;
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
             if (!intel_decoder().read_data(image.at(op.ip,true),ins,args) || ins.length!=op.length ||
@@ -219,6 +225,7 @@ struct Values {
         }
         for (auto pos=code.size()-1;pos && pending && remaining;--remaining) {
             const auto &op=code[--pos];
+            if (&op==edge) continue;
             if (op.flow!=Flow::Next || !intel_decoder().read_data(image.at(op.ip,true),ins,args) ||
                 ins.length!=op.length || fixed_width::literal_barrier(ins,image.pe.subsystem) ||
                 ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(ins.mnemonic)) break;

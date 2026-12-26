@@ -120,6 +120,15 @@ def check_branch_values(exe, root):
         ("ba 04000000 85 11 74", None, "edx=4"),
         ("31 d2 39 d0 75", None, "edx=0"),
         ("b8 03000000 b4 01 39 c8 72", None, "eax=0x103"),
+        # A single direct predecessor preserves the physical inputs.
+        # A join, counted loop, call or stack reload blocks the extension.
+        ("b8 03000000 85 c9 74 01 c3 83 f8 03 75", False, "eax=3"),
+        ("b8 03000000 85 c9 74 05 83 f8 03 75", False, "eax=3"),
+        ("b8 03000000 eb 01 cc 39 c8 72", None, "eax=3"),
+        ("b8 03000000 85 d2 74 02 31 c0 83 f8 03 75", None, ""),
+        ("b9 01000000 e2 01 c3 85 c9 74", None, ""),
+        ("b8 03000000 85 c9 74 01 c3 e8 00000000 83 f8 03 75", None, ""),
+        ("c7 44 24 08 04000000 85 c9 74 01 c3 83 7c 24 08 04 74", None, ""),
         ("b0 05 39 c8 72", None, ""),
         ("b8 03000000 e8 00000000 39 c8 72", None, ""),
         ("31 c9 ba 04000000 85 d1 74", True, "ecx=0"),
@@ -508,6 +517,9 @@ def check_float_branches(exe, root):
         ("0f 57 c9 f3 0f 10 cb 66 0f 2e c1 77", "xmm0.f64 > xmm1.f64", None),
         ("0f 57 c9 e8 00000000 0f 2e c1 77", "xmm0.f32 > xmm1.f32", None),
         ("85 d2 74 03 0f 57 c9 0f 2e c1 77", "xmm0.f32 > xmm1.f32", None),
+        ("0f 57 c9 85 d2 74 01 c3 0f 2e c1 77", "xmm0.f32 > 0", None),
+        ("0f 57 c9 85 d2 74 01 c3 0f 57 c0 0f 2e c1 7a", "isnan(0)", False),
+        ("0f 57 c9 85 d2 74 03 0f 28 ca 0f 2e c1 77", "xmm0.f32 > xmm1.f32", None),
     ]
     bodies = [bytes.fromhex(code+" 01 c3 c3") for code,_,_ in cases]
     data,starts = program(bodies)
