@@ -6504,10 +6504,14 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
     // Reserve one ordinary walk for each of the original eight
     // transfers. A large dispatch can consume more than before, but
     // cannot displace an already reachable small helper later on.
-    const unsigned protected_count=image.sysv_abi() ? 0u : std::min<unsigned>(8,static_cast<unsigned>(calls.size()));
+    // Extra stack transfers may use the remaining budget only after
+    // the original register transfers, including the unreserved tail.
+    const auto extra=std::ranges::find(calls,true,&FieldCall::additional);
+    const unsigned protected_count=image.sysv_abi() ? 0u : std::min<unsigned>(8,static_cast<unsigned>(extra-calls.begin()));
     const auto split=calls.begin()+protected_count;
     std::sort(calls.begin(),split,earlier);
-    std::sort(split,calls.end(),earlier);
+    std::sort(split,extra,earlier);
+    std::sort(extra,calls.end(),earlier);
     unsigned ordinary_budget=1024,budget=image.sysv_abi() ? ordinary_budget : 4096u;
     struct Group { std::size_t first,ordinary_end; std::uint32_t site,target; unsigned sites; };
     std::vector<Group> groups;
@@ -6551,7 +6555,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
                 budget-=allowance;
                 continue;
             }
-            if (!memo->limited && memo->inputs==call.inputs) {
+            if (!memo->limited && memo->inputs==call.inputs && memo->stack==call.stack) {
                 budget-=memo->visited;
                 if (!memo->rows.empty()) {
                     groups.push_back({out.size(),out.size()+memo->ordinary,call.ip,call.target,call.sites});
@@ -6599,7 +6603,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
             std::size_t bytes=0;
             for (const auto &row:rows) bytes+=row.text.size();
             if (bytes<=2048)
-                *memo={call.target,static_cast<unsigned>(code.ops.size()),false,call.inputs,rows,ordinary};
+                *memo={call.target,static_cast<unsigned>(code.ops.size()),false,call.inputs,rows,ordinary,call.stack};
         }
         if (rows.empty()) continue;
         groups.push_back({out.size(),out.size()+ordinary,call.ip,call.target,call.sites});
@@ -6642,6 +6646,13 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
                 const auto site=groups[group].site;
                 auto [it,fresh]=seen.try_emplace(out[i].text,i);
                 auto &item=sites[it->second];
+                // Two distinct instructions in one helper can use the
+                // same printed index register with different values.
+                // Adding a second helper must not hide either access.
+                if (!fresh && item.last==site && out[it->second].rva!=out[i].rva) {
+                    sites[i]={site,site,groups[group].sites,i>=groups[group].ordinary_end};
+                    continue;
+                }
                 if (fresh) {
                     item.first=site;
                     item.conditional=i>=groups[group].ordinary_end;

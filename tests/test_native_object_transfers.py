@@ -7,6 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from test_native_callsite import run as session
 from test_native_query import program
 
 
@@ -27,11 +28,14 @@ class Orders:
         self.next += (len(code)+15) & ~15
         return at
 
-    def caller(self, *parts, tail=False, valid=True, home=False):
+    def caller(self, *parts, tail=False, valid=True, home=False, wide=False):
         start = self.next
         code = bytearray() if tail else bytearray.fromhex("53 48 83 ec 20")
         if home:
             code = bytearray.fromhex("48 89 4c 24 08 48 83 ec 28")
+        if wide:
+            assert not home and not tail
+            code = bytearray.fromhex("48 83 ec 58")
         sites = []
         for part in parts:
             if isinstance(part, str):
@@ -41,9 +45,11 @@ class Orders:
                 sites.append(site)
                 code.append(0xe9 if tail else 0xe8)
                 code.extend(struct.pack("<i", part-site-5))
-        if not tail:
+        if wide:
+            code.extend(bytes.fromhex("48 83 c4 58 c3"))
+        elif not tail:
             code.extend(bytes.fromhex("48 83 c4 28 c3" if home else "48 83 c4 20 5b c3"))
-        proof = 12 if home else 0 if tail else 4
+        proof = 20 if wide else 12 if home else 0 if tail else 4
         return self.add(code, proof if valid else None), sites
 
     def write(self, path):
@@ -51,12 +57,110 @@ class Orders:
         pdata, size = struct.unpack_from("<II", data, 0x98+136)
         raw = len(data)-size
         data.extend(bytes((1, 0, 0, 0, 1, 5, 2, 0, 5, 0x32, 1, 0x30, 1, 9, 1, 0, 9, 0x42, 0, 0)))
+        data.extend(bytes((1, 4, 1, 0, 4, 0xa2, 0, 0)))
         for offset in (8, 16):
-            struct.pack_into("<I", data, 0x98+240+40+offset, size+20)
+            struct.pack_into("<I", data, 0x98+240+40+offset, size+28)
         for i, at in enumerate(self.unwind):
             if at is not None:
                 struct.pack_into("<I", data, raw+i*12+8, pdata+size+at)
         path.write_bytes(data)
+
+
+def check_stack_transfers(exe, root):
+    """Check both sides of a transfer, including the caller's return-address bias."""
+    path = root/"stack_transfers.dll"
+    pe = Orders()
+    read = "48 8b 44 24 28 8b 40 04 c3"
+    fifth = pe.add(read)
+    no_unwind = pe.add(read, None)
+    eighth = pe.add("48 8b 44 24 40 89 48 08 c3")
+    first = pe.add("8b 41 04 c3")
+    last = pe.add("48 8b 84 24 00 02 00 00 8b 40 04 c3")
+    beyond = pe.add("48 8b 84 24 08 02 00 00 8b 40 04 c3")
+    both = pe.add("8b 49 08 " + read)
+    two = pe.add("48 8b 54 24 30 8b 52 08 " + read)
+    bad = [pe.add(code + read) for code in (
+        "c6 44 24 2f 00 ", "85 c9 74 05 c6 44 24 28 00 ", "48 8d 4c 24 28 ", "41 89 12 ")]
+    conditional = pe.add("85 c9 74 02 31 d2 " + read)
+    temp = "48 83 ec 58 48 8b 8c 24 80 00 00 00 8b 51 04 "
+    finish = "89 14 04 48 8b 8c 24 80 00 00 00 89 51 08 48 83 c4 58 c3"
+    fixed = pe.add(temp+"b8 04 00 00 00 48 6b c0 07 "+finish, 20)
+    variable = pe.add(temp+"44 89 c0 "+finish, 20)
+    overlap = pe.add(temp+"b8 80 00 00 00 "+finish, 20)
+    indexed = pe.add("8b 04 91 ff c2 8b 04 91 c3")
+    helpers_end = pe.next
+    cases = {}
+
+    def case(setup, helper, *want, valid=True, tail=False):
+        entry, (site,) = pe.caller(setup, helper, valid=valid, tail=tail, wide=not tail)
+        cases[entry] = (site, list(want))
+        return entry
+
+    store = "48 89 54 24 20 "
+    save = "48 89 44 24 20 "
+    incoming = "48 8b 84 24 80 00 00 00 "
+    source = "*[entry_rsp+0x28]"
+    access = "arg2+0x4 read32"
+    case(store, fifth, access)
+    case("48 89 4c 24 20", fifth, "arg1+0x4 read32")
+    case("4c 89 44 24 20", fifth, "arg3+0x4 read32")
+    case("48 89 d0 48 0f 45 c2 "+save, fifth, access)
+    case("48 89 c8 48 0f 45 c2 "+save, fifth)
+    case(store, both, "arg1+0x8 read32", access)
+    case(store + "48 89 4c 24 28 ", two, "arg1+0x8 read32", access)
+    case("48 8d 42 18 " + save, conditional, "arg2+0x1c read32")
+    case("48 8b 42 10 48 8d 40 08 " + save, fifth, "*(arg2+0x10)+0xc read32")
+    case(store + "c6 44 24 28 00", fifth, access)
+    case("48 89 54 24 28", fifth, access, tail=True)
+    case(store, fifth, tail=True)
+    case("48 89 94 24 00 02 00 00", last, access, tail=True)
+    case("48 89 94 24 08 02 00 00", beyond, tail=True)
+    case(incoming + "48 8d 48 18 ", first, source+"+0x1c read32")
+    case(incoming + save, fifth, source+"+0x4 read32")
+    case(incoming + "48 8b 48 18 ", first, f"*({source}+0x18)+0x4 read32")
+    sample = case(incoming + "48 8b 40 18 48 85 c0 74 05 48 89 44 24 38 ", eighth)
+    # Only one arm stored a pointer. No evidence may cross that join.
+    case("85 c9 74 05 " + store, fifth)
+    passed = case(incoming + "48 8b 40 18 48 85 c0 74 0a 48 89 44 24 38 ", eighth,
+                  f"*({source}+0x18)+0x8 write32")
+    case(store, fixed, access, "arg2+0x8 write32")
+    for target in (variable, overlap):
+        case(store, target, access)
+    case(store, no_unwind)
+    case(store, fifth, valid=False)
+    for target in bad:
+        case(store, target)
+    for setup in ("89 54 24 20", "48 89 54 24 18", "48 89 54 24 28",
+                  "48 8b 42 10 48 89 42 10 " + save, "48 8b 44 d1 08 " + save,
+                  "48 8b 42 10 41 89 12 " + save, "48 8b 42 10 48 89 55 f8 " + save,
+                  store+"c6 44 24 27 00", store+"66 89 4c 24 1f", store+"ff d0",
+                  store+"48 83 ec 08 48 83 c4 08", store+"41 89 12"):
+        case(setup, fifth)
+    # The two loads use different values of EDX. Adding another helper
+    # must not coalesce their otherwise identical printed operands.
+    combo, sites = pe.caller(indexed, "48 8b 4c 24 30 48 89 4c 24 20", fifth, home=True)
+    pe.write(path)
+    for mode in ("--session", "--session-compact"):
+        answer, = session(exe, path, [f"fields {combo:x}"], mode=mode)
+        assert [(row["rva"], row["text"]) for row in answer["lines"]] == [
+            (indexed, f"arg1[rdx*4]+0x0 read32 via +0x{sites[0]:x}"),
+            (indexed+5, f"arg1[rdx*4]+0x0 read32 via +0x{sites[0]:x}"),
+            (fifth+5, f"arg1+0x4 read32 via +0x{sites[1]:x}")], answer
+        entries = list(cases) + list(reversed(cases))
+        rows = session(exe, path, [f"fields {ip:x} 64" for ip in entries], mode=mode)
+        for ip, row in zip(entries, rows):
+            site, expected = cases[ip]
+            via = [t["text"] for t in row["lines"] if t["rva"] < helpers_end]
+            assert [t.split(" via ")[0] for t in via] == expected, (hex(ip), expected, row)
+            if via:
+                assert f"+0x{site:x}" in str(row) or "scope_ref" in row, (hex(ip), row)
+        cmd = f"fields {passed:x}"
+        before, page, more, raw, after, other = session(
+            exe, path, [f"explain {passed:x}", cmd+" 1", "next", "asm @1 1", f"explain {passed:x}",
+                        f"fields {sample:x}"], mode=mode)
+        assert before == after and page["limited"] and len(more["lines"]) == 1, (page, more)
+        assert more["lines"][0]["rva"] == raw["lines"][0]["rva"] == eighth+5
+        assert all(line["rva"] >= helpers_end for line in other["lines"])
 
 
 def check(exe, root):
@@ -190,4 +294,5 @@ def check(exe, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_stack_transfers(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] explicit Win64 object transfers, aliases and paging")

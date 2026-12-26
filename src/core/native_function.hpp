@@ -189,10 +189,19 @@ struct FieldCall {
         std::int32_t offset=0;
         bool operator==(const Input &) const =default;
     };
+    // A Win64 transfer with a stack slot on either side. Both indices
+    // are physical, one-based positions. Source 0 denotes object_input.
+    struct StackInput {
+        unsigned position;
+        Input source;
+        bool operator==(const StackInput &) const =default;
+    };
     std::uint32_t caller,ip,target;
     std::array<Input,6> inputs{};
     unsigned sites=1,depth=0,object_input=0; // 1-based callee position of the loaded object
     std::string object{},record{};
+    std::vector<StackInput> stack{};
+    bool additional=false;
 };
 // Session-local summaries of one bounded PE helper. Never cache a
 // caller's transfer address, labels, typed operands or nested objects.
@@ -204,6 +213,7 @@ struct FieldCache {
         std::array<FieldCall::Input,6> inputs{};
         std::vector<NativeLine> rows;
         std::size_t ordinary=0;
+        std::vector<FieldCall::StackInput> stack{};
     };
     std::vector<Item> slots;
     Item &at(std::uint32_t target) {

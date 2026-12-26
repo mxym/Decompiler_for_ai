@@ -273,6 +273,9 @@ struct Path {
     unsigned input_bits=0;
     const Project *layout=nullptr;
     unsigned entry_slot=0;
+    static Path stack_input(unsigned id) {
+        return {"*[entry_rsp+0x"+hex_rva(8*id)+"]",{},Missing,0,true,false,0,nullptr,id};
+    }
     bool addressable() const {return !input_bits || input_bits==64;}
     std::string address() const {return reference ? "(&"+text+")" : text;}
     std::string select(const std::string &field) const {return text+(reference ? "." : "->")+field;}
@@ -1363,7 +1366,7 @@ class WinInputSlots {
         }
     };
     std::array<Pointer,4> inputs{};
-    std::vector<unsigned> declared;
+    std::vector<Pointer> origins;
     Values initial;
     std::array<I64,capacity> offsets{8,16,24,32};
     unsigned count=4;
@@ -1410,12 +1413,12 @@ class WinInputSlots {
     }
     unsigned index(I64 at) const {
         if (at>0 && at<=32 && at%8==0) return static_cast<unsigned>(at/8-1);
-        if (at<0 || observed || !declared.empty()) for (unsigned n=4;n<count;++n) if (offsets[n]==at) return n;
+        if (at<0 || observed || !origins.empty()) for (unsigned n=4;n<count;++n) if (offsets[n]==at) return n;
         return capacity;
     }
     bool argument_cell(I64 at) const {
         if (entry_slots) return (observed&slot_bit(at))!=0;
-        return at>=40 && at%8==0 && static_cast<std::size_t>(at/8)<=declared.size() && declared[at/8-1];
+        return at>=40 && at%8==0 && static_cast<std::size_t>(at/8)<=origins.size() && origins[at/8-1].path;
     }
     Id read(const Values &in,I64 at) const {
         if (in.incoming && (in.incoming&slot_bit(at)))
@@ -1644,8 +1647,21 @@ class WinInputSlots {
                 if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) out.regs[r]=0;
             }
             if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
-            const auto at=coordinate(v,ins.address_width,in,lea);
-            if (at==absent && (stack(v.mem.base) || stack(v.mem.index))) return {};
+            auto at=coordinate(v,ins.address_width,in,lea);
+            if (at==absent && (stack(v.mem.base) || stack(v.mem.index))) {
+                // A constant-indexed private temporary need not invalidate
+                // every saved input. Check the whole access, not merely
+                // the encoded displacement before applying the index.
+                if (!with_unwind || !allocation || lea || i>=ins.operand_count_visible ||
+                    v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.mem.segment!=ZYDIS_REGISTER_SS ||
+                    (v.mem.base!=ZYDIS_REGISTER_RSP && v.mem.base!=ZYDIS_REGISTER_RBP) ||
+                    v.mem.index==ZYDIS_REGISTER_NONE || stack(v.mem.index) || !v.size || v.size%8) return {};
+                if (!op.index_checked) resolve_index(image,code,code.ops.find(site.ip));
+                const auto base=base_of(v.mem.base,in);
+                if (!op.fixed_index || base==absent) return {};
+                at=base+op.index_displacement;
+                if (at<sp || at+v.size/8>sp+allocation) return {};
+            }
             if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
             if (bit_string_index(ins,op.ops)) return {};
             if (at!=absent) write(out,at,v.size,i==0 && mov ? value : 0);
@@ -1677,7 +1693,7 @@ class WinInputSlots {
     // entry. Require a declared or observed input and a closed set of
     // direct edges, ordinary returns and an unchanged stack coordinate.
     bool exported_leaf(const Image &image,U32 entry,const FunctionCode &code) const {
-        if ((declared.empty() && !(entry_slots && largest_sp>=40)) ||
+        if ((origins.empty() && !(entry_slots && largest_sp>=40)) ||
             !code.inferred || code.bound || code.ops.size()>64 ||
             !code.jumps.empty() || !code.switches.empty() ||
             !std::ranges::binary_search(image.executable_exports(),entry)) return false;
@@ -1799,10 +1815,10 @@ public:
             if (inputs[i].path) initial.regs[reg]=static_cast<Id>(i+1);
         }
     }
-    void declare(unsigned position,unsigned path) {
+    void declare(unsigned position,Pointer value) {
         // position is zero-based and includes floating argument slots.
-        declared.resize(position+1);
-        declared[position]=path;
+        if (origins.size()<=position) origins.resize(position+1);
+        origins[position]=value;
         initial.incoming|=std::uint64_t(1)<<(position-4);
     }
     // Cheap trigger for loads via a nonvolatile frame-address copy. An
@@ -1852,27 +1868,28 @@ public:
         // value. Make a root lazily. Only an actual dereference will
         // produce a row. This does not imply a source parameter number.
         if (entry_slots && id>4) {
-            if (declared.size()<id) declared.resize(id);
-            auto &path=declared[id-1];
+            if (origins.size()<id) origins.resize(id);
+            auto &path=origins[id-1].path;
             if (!path) {
                 path=static_cast<unsigned>(paths.size());
-                paths.push_back({"*[entry_rsp+0x"+hex_rva(8*id)+"]",{},Missing,0,true,false,0,nullptr,id});
+                paths.push_back(Path::stack_input(id));
             }
         }
         // A conditional read by itself cannot justify expanding callees.
         if (it->op->ins.mnemonic==ZYDIS_MNEMONIC_MOV && (!entry_slots || id<=4)) used=true;
-        return id<=4 ? inputs[id-1] : Pointer{declared[id-1]};
+        return id<=4 ? inputs[id-1] : origins[id-1];
     }
     bool recovered() const { return used; }
     bool may_use_home() const { return possible; }
 };
 
 // A nested argument must follow actual, unambiguous pointer loads. For
-// nontrivial callers require the entire chain to have been sampled in a
-// store-free part of the setup block immediately preceding the transfer.
+// nontrivial callers require the entire chain to have been sampled in
+// order after the last possible object write in the argument setup.
 bool loaded_object(unsigned path,std::size_t roots,std::span<const Path> paths,std::span<const Field> fields,
                    const std::map<unsigned,unsigned> &children,U32 first=0,U32 before=Missing) {
     while (path>roots) {
+        if (paths[path].root && paths[path].entry_slot) return true;
         const auto id=paths[path].parent;
         const auto child=children.find(id);
         if (child==children.end() || child->second!=path) return false;
@@ -1886,6 +1903,21 @@ bool loaded_object(unsigned path,std::size_t roots,std::span<const Path> paths,s
         path=f.path;
     }
     return true;
+}
+
+bool win_transfer_caller(const Image &image,U32 entry,const FunctionCode &code) {
+    if (!code.bound || (image.has_entry() && entry==image.pe.entry_rva) ||
+        !windows_user_subsystem(image.pe.subsystem)) return false;
+    const auto owner=image.runtime_piece(entry);
+    return owner && owner->win64_unwind && owner->entry==entry && owner->begin==entry &&
+           owner->entry_end==*code.bound;
+}
+bool win_transfer_target(const Image &image,U32 target,U32 limit) {
+    const auto piece=image.runtime_piece(target);
+    return piece && piece->win64_unwind && piece->entry==target && piece->begin==target &&
+           piece->entry_end>target && piece->entry_end-target<=limit &&
+           image.contiguous_code(target,piece->entry_end-target) && !image.go_code(target) &&
+           !image.vectorcall_entry(target);
 }
 
 // A PE caller can access local fields and still explicitly pass a whole
@@ -1940,9 +1972,6 @@ class WinObjectTransfers {
     }
 public:
     void observe(Iter it,const State &state,std::span<const Path> paths) {
-        const auto &op=it->second;
-        if (!op.direct || op.destination || op.no_return || op.ins.operand_width!=64 ||
-            op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || !op.ins.raw.imm[0].is_relative) return;
         Site site{it};
         bool any=false;
         for (unsigned i=0;i<site.values.size();++i) {
@@ -1957,11 +1986,7 @@ public:
     }
     void append(const Image &image,U32 entry,FunctionCode &code,std::span<const Path> paths,
                 std::span<const Field> fields,const std::map<unsigned,unsigned> &children) const {
-        if (sites.empty() || !code.field_calls.empty() || !code.bound ||
-            (image.has_entry() && entry==image.pe.entry_rva) || !windows_user_subsystem(image.pe.subsystem)) return;
-        const auto owner=image.runtime_piece(entry);
-        if (!owner || !owner->win64_unwind || owner->entry!=entry || owner->begin!=entry ||
-            owner->entry_end!=*code.bound) return;
+        if (sites.empty() || !code.field_calls.empty() || !win_transfer_caller(image,entry,code)) return;
         for (const auto &s:sites) {
             const auto ip=s.op->first,target=*s.op->second.direct;
             if ((target>=entry && target<*code.bound) || (image.has_entry() && target==image.pe.entry_rva)) continue;
@@ -1993,11 +2018,7 @@ public:
                 }
             }
             if (!any && !call.object_input) continue;
-            const auto piece=image.runtime_piece(target);
-            if (!piece || !piece->win64_unwind || piece->entry!=target || piece->begin!=target ||
-                piece->entry_end<=target || piece->entry_end-target>384 ||
-                !image.contiguous_code(target,piece->entry_end-target) || image.go_code(target) ||
-                image.vectorcall_entry(target)) continue;
+            if (!win_transfer_target(image,target,384)) continue;
             const auto prior=std::ranges::find_if(code.field_calls,[&](const FieldCall &other) {
                 return other.target==target && other.inputs==call.inputs &&
                        other.object_input==call.object_input && other.object==call.object;
@@ -2101,6 +2122,122 @@ struct LocalArea {
             }
         }
         return out;
+    }
+};
+
+using SavedPointers=std::map<std::pair<Reg,std::int64_t>,Pointer>;
+
+// A stack store alone says nothing about a helper's arguments. Preserve
+// the exact caller values, then require the helper to reload the same
+// eight bytes before using them as an address. A register can also carry
+// an object from the caller's incoming stack, including a subobject.
+class WinStackTransfers {
+    struct Value { unsigned position; Pointer pointer; };
+    struct Site { U32 ip,target; std::vector<Value> values{}; };
+    std::vector<Site> sites;
+    bool overflow=false;
+    // A non-null check may separate the child load from the call. Use
+    // the register and spill proofs for control flow. Also require every
+    // link in the sampled chain to follow the last possible object store.
+    static U32 clean_since(const Image &image,const FunctionCode &code,U32 ip,std::optional<LocalArea> &locals) {
+        if (code.back_edge) return ip;
+        auto it=code.ops.find(ip);
+        for (unsigned n=0;n<48 && it!=code.ops.begin();++n) {
+            const auto &[pc,op]=*--it;
+            if (op.non_branch_entry || op.remote_label || unknown_effect(op.ins) ||
+                op.ins.meta.category==ZYDIS_CATEGORY_CALL) break;
+            ZydisDecodedOperand tmp[ZYDIS_MAX_OPERAND_COUNT];
+            const auto all=data_operands(image,pc,op,tmp);
+            if (!all.data()) break;
+            for (const auto &v:all) {
+                if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if (!frame_slot(v,op.ins.address_width) || bit_string_index(op.ins,op.ops)) return ip;
+                if (v.mem.base==ZYDIS_REGISTER_RBP) {
+                    if (code.ops.size()>8192) return ip;
+                    if (!locals) locals=LocalArea::find(image,code,code.ops.begin()->first);
+                    if (!v.size || v.size>64 || !locals->contains(v.mem.base,v.mem.disp.value)) return ip;
+                }
+            }
+            ip=pc;
+        }
+        return ip;
+    }
+public:
+    void observe(Iter it,const State &state,const SavedPointers &saved,std::span<const Path> paths) {
+        const auto &[ip,op]=*it;
+        Site site{ip,*op.direct};
+        const auto add=[&](unsigned position,Pointer value) {
+            if (!value.path || (!paths[value.path].root && !value.load)) return;
+            if (sites.size()>=32 || site.values.size()>=8) { overflow=true; return; }
+            site.values.push_back({position,value});
+        };
+        for (unsigned i=0;i<4;++i) {
+            const auto value=state[slot(WinInputSlots::arguments[i])];
+            if (paths[value.path].entry_slot) add(i+1,value);
+        }
+        // The straight-line save map is cleared at a join, an RSP
+        // adjustment, an opaque write, or a call. CALL pushes the return
+        // address. A tail jump does not.
+        for (const auto &[cell,value]:saved) {
+            if (cell.first!=ZYDIS_REGISTER_RSP || cell.second%8) continue;
+            const auto pos=cell.second/8+(op.ins.mnemonic==ZYDIS_MNEMONIC_CALL ? 1 : 0);
+            if (pos>=5 && pos<=64) add(static_cast<unsigned>(pos),value);
+        }
+        if (!site.values.empty()) sites.push_back(std::move(site));
+    }
+
+    void append(const Image &image,U32 entry,FunctionCode &code,std::span<const Path> paths,
+                std::span<const Field> fields,const std::map<unsigned,unsigned> &children) const {
+        if (sites.empty() || !win_transfer_caller(image,entry,code)) return;
+        const auto original=code.field_calls.size();
+        std::optional<LocalArea> locals;
+        for (const auto &site:sites) {
+            const auto dst=site.target;
+            if ((dst>=entry && dst<*code.bound) || (image.has_entry() && dst==image.pe.entry_rva)) continue;
+            if (!win_transfer_target(image,dst,4096)) continue;
+            FieldCall call{entry,site.ip,dst};
+            U32 first=Missing;
+            for (const auto &[position,value]:site.values) {
+                const auto &path=paths[value.path];
+                const auto offset=static_cast<std::int32_t>(value.offset);
+                if (path.root) {
+                    if (value.path>4 && !path.entry_slot) continue;
+                    const auto source=path.entry_slot ? path.entry_slot : value.path;
+                    call.stack.push_back({position,{source,offset}});
+                } else if (!call.object_input && value.load) {
+                    if (first==Missing) first=clean_since(image,code,site.ip,locals);
+                    if (!loaded_object(value.path,4,paths,fields,children,first,site.ip)) continue;
+                    call.object=path.text;
+                    call.depth=path.depth;
+                    call.object_input=position;
+                    call.stack.push_back({position,{0,offset}});
+                }
+            }
+            if (call.stack.empty()) continue;
+            // Do not change the interpretation of a shared transfer.
+            // An individual site's root mapping can join its existing
+            // register walk. A child has its own type and depth checks.
+            const auto split=code.field_calls.begin()+original;
+            const auto existing=std::find_if(code.field_calls.begin(),split,[&](const FieldCall &c) {
+                return c.ip==site.ip && c.sites==1 && c.target==dst;
+            });
+            if (existing!=split && !call.object_input) {
+                existing->stack=std::move(call.stack);
+                continue;
+            }
+            const auto prior=std::find_if(split,code.field_calls.end(),[&](const FieldCall &c) {
+                return c.target==dst && c.stack==call.stack && c.object==call.object &&
+                       c.object_input==call.object_input;
+            });
+            if (prior!=code.field_calls.end()) {
+                ++prior->sites;
+                prior->ip=std::min(prior->ip,site.ip);
+            } else if (code.field_calls.size()-original<8) {
+                call.additional=true;
+                code.field_calls.push_back(std::move(call));
+            } else { code.field_limit=true; break; }
+        }
+        if (overflow && !code.field_calls.empty()) code.field_limit=true;
     }
 };
 
@@ -2707,6 +2844,20 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             root.layout=child_types.get();
     }
 
+    // Stack transfers use the caller's physical positions. Allocate
+    // distinct paths after all register roots and any loaded child.
+    const bool transferred=via && !sysv && !via->stack.empty();
+    const auto transferred_value=[&](const FieldCall::StackInput &arg) -> Pointer {
+        const auto [source,offset]=arg.source;
+        if (!source) return {static_cast<unsigned>(inputs.size()+1),offset};
+        if (source<=inputs.size()) return {source,offset};
+        auto p=std::ranges::find(paths,source,&Path::entry_slot);
+        const auto id=static_cast<unsigned>(p-paths.begin());
+        if (p==paths.end()) paths.push_back(Path::stack_input(source));
+        return {id,offset};
+    };
+    if (transferred) for (const auto &arg:via->stack)
+        if (arg.position<=inputs.size()) state[slot(inputs[arg.position-1])]=transferred_value(arg);
     const bool entry_slots=!via && !go && !sysv && !initial && !listing && !fn &&
         !image.project && !code.automatic_types && source.empty();
     WinInputSlots input_slots(state,extra && extra->probe==ConditionalFields::Probe::Home,entry_slots);
@@ -2714,10 +2865,12 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         for (unsigned i=4;i<fn->parameters.size() && i<64;++i) {
             const auto *arg=fn->input(i);
             if (!arg || arg->bits!=64 || arg->record().empty()) continue;
-            input_slots.declare(i,static_cast<unsigned>(paths.size()));
+            input_slots.declare(i,{static_cast<unsigned>(paths.size())});
             paths.push_back({arg->name,arg->record(),Missing,0,true,arg->reference(),64});
         }
     }
+    if (transferred) for (const auto &arg:via->stack)
+        if (arg.position>inputs.size()) input_slots.declare(arg.position-1,transferred_value(arg));
     // Count edges independently of any folded comparison labels in a cached
     // body. An unknown switch input or back-edge discards ambiguous values.
     std::map<U32,Edge> forward;
@@ -2794,14 +2947,14 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     std::optional<U32> next=entry;
     // Keep straight-line copies cheap. After a join, use a separate
     // bounded proof for exact input spills rather than trusting one arm.
-    using Slot=std::pair<Reg,std::int64_t>;
-    std::map<Slot,Pointer> saved;
+    SavedPointers saved;
     InputSpills spills;
     // One loaded object can be delegated by an otherwise trivial wrapper.
     // Save register provenance only. Discovery runs for fields queries.
     struct Handoff { U32 ip,target; unsigned input,prior_fields; Pointer value; };
     Handoff child_call{};
     WinObjectTransfers objects;
+    WinStackTransfers stack_transfers;
     bool wrapper=!go && !via && !code.inferred && code.ops.size()<=48 && !code.back_edge &&
                  code.partial.empty() && code.jumps.empty() && code.switches.empty();
     bool frame=false,tried_anchor=false;
@@ -3302,8 +3455,12 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 }
             }
         }
-        if (untyped_body && !sysv && !replay &&
-            (m==ZYDIS_MNEMONIC_CALL || m==ZYDIS_MNEMONIC_JMP)) objects.observe(current,state,paths);
+        if (untyped_body && !sysv && !replay && op.direct && !op.destination && !op.no_return &&
+            ins.operand_width==64 && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.raw.imm[0].is_relative &&
+            (m==ZYDIS_MNEMONIC_CALL || m==ZYDIS_MNEMONIC_JMP)) {
+            objects.observe(current,state,paths);
+            if (!listing) stack_transfers.observe(current,state,saved,paths);
+        }
         // Wrappers often pass a pointer on without touching it. Save just
         // the live input registers at a direct transfer. Discovery of the
         // callee is deferred to an explicit fields query. Return-object
@@ -3580,7 +3737,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         });
     output.insert(output.end(),std::make_move_iterator(slot_writes.begin()),std::make_move_iterator(slot_writes.end()));
     if (replay) return;
-    if (!output.empty()) {
+    const auto register_transfers=[&] {
+        if (output.empty()) return;
         if (!via && !alternatives.empty()) compact_unions(output);
         if (!input_fields) return;
         // A reload can reveal local accesses on either side of a real
@@ -3608,6 +3766,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         call.depth=path.depth;
         call.object_input=child_call.input;
         call.inputs[child_call.input-1].offset=static_cast<std::int32_t>(ptr.offset);
-    }
+    };
+    register_transfers();
+    stack_transfers.append(image,entry,code,paths,fields,children);
 }
 } // namespace dfa::native
