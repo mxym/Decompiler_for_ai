@@ -1293,6 +1293,7 @@ struct Probe {
     unsigned path_limit=refined_paths;
     std::vector<State> extra_paths;
     std::map<U32,SwitchTable> dispatches;
+    bool dispatch_replay=false;
     unsigned queued=0,next_path=0;
     std::array<std::uint64_t,retry_limit/64> starts{},covered{};
     // Each join sees only states at its instruction, in queue order.
@@ -1688,6 +1689,14 @@ struct Probe {
             table->each_transfer([&](auto target,unsigned){local&=target>=base && target-base<extent;});
             if (!local) return false;
             found=dispatches.emplace(ip,std::move(*table)).first;
+            // A local table can share its epilogue among many arms
+            // carrying different live inputs. Charge earlier work and
+            // extend the local walk only once, after proof.
+            if (dispatch_replay) {
+                path_limit=max_paths;
+                remaining+=refined_steps;
+                dispatch_replay=false;
+            }
         }
         State branch=s;
         found->second.each_transfer([&](auto target,unsigned) {
@@ -5185,6 +5194,13 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             extended->path_limit=Probe::max_paths;
             extended->remaining*=4;
         }
+        // Only a bounded root with a normal return can extend its
+        // existing retry if the indirect jump proves to be a local table.
+        extended->dispatch_replay=!whole && probe.can_refine && probe.unknown_jump && probe.normal_exit &&
+            !layout && !shared && !inferred_leaf && !probe.open_tail && !probe.self_call &&
+            !probe.indirect_return_storage && !probe.return_entry_pointer && !probe.stack_argument_address &&
+            piece && piece->entry_end==piece->end && n==extent && extent<=Probe::retry_limit &&
+            image.readonly_section(target,extent,true);
         if (verify_outgoing) extended->consumed_outgoing=~StackMask{};
         const auto more=extended->run();
         if (scalar_replay && !typed) {

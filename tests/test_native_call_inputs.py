@@ -4966,6 +4966,48 @@ def check_dispatch_inputs(exe, path):
         assert ("sub_1080(rcx)" if conflict else "sub_1080(entry.rcx)") in text(line), line
 
 
+def check_shared_switch_inputs(exe, path):
+    from test_native_switch_forms import fixture
+
+    # Each case copies a different incoming value to R10. The common
+    # tail has to be visited with all four origins to see the fifth slot
+    # and close the register layout. The default arm returns directly.
+    code = bytearray.fromhex("53 8b01 83f803 7738 89c0 4c8d1d")
+    code += struct.pack("<i", 0x2000-0x1000-len(code)-4)
+    code += bytes.fromhex("49630483 4c01d8 ffe0")
+    data = fixture(code)
+    struct.pack_into("<I", data, 0x98+240+8, 0x200)
+    data[0x240:0x244] = bytes.fromhex("31c0 5b c3")
+    cases = (0x1048, 0x1050, 0x1058, 0x1060)
+    struct.pack_into("<4i", data, 0x400, *(ip-0x2000 for ip in cases))
+    for ip,move in zip(cases, ("4989ca","4989d2","4d89c2","4d89ca")):
+        start = ip-0x1000+0x200
+        data[start:start+8] = bytes.fromhex(move) + direct(0xe9, ip+3, 0x1080)
+    dest = 0x11c0
+    setup = bytes.fromhex("4883ec38 c744242007000000 41b904000000 41b803000000 ba02000000 4889d9")
+    pc = dest+len(setup)
+    caller = setup + direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")
+    data[0x3c0:0x3c0+len(caller)] = caller
+    struct.pack_into("<II", data, 0x98+136, 0x20e0, 24)
+    struct.pack_into("<III", data, 0x4ec, dest, dest+len(caller), 0)
+    struct.pack_into("<I", data, 0x98+16, dest)
+    query = f"explain call:rva:{pc:x} 1"
+    for invalid, extra in ((False,False), (True,False), (False,True)):
+        variant = data.copy()
+        if invalid:
+            struct.pack_into("<i", variant, 0x40c, 0x1061-0x2000)
+        tail = b"\x90"*260 + bytes.fromhex("4489d0 03442430 " + ("03442438 " if extra else "") + "5bc3")
+        variant[0x280:0x280+len(tail)] = tail
+        struct.pack_into("<I", variant, 0x4e4, 0x1080+len(tail))
+        path.write_bytes(variant)
+        first, _, again = run(exe,path,[query,"guards 1000",query],mode="--session-compact")
+        assert first == again
+        if invalid or extra:
+            assert "sub_1000(" not in text(first), first
+        else:
+            assert text(first) == "sub_1000(rbx,edx=2,3,4,mem32[rsp+32]=7)", first
+
+
 def check_elf(exe, path):
     data = elf(0)
     strings = b"_Z8subtotaljh\0"
@@ -6480,6 +6522,7 @@ if __name__ == "__main__":
         check_scalar_preservation(exe, root / "preserved-lanes.dll")
         check_after_chained_rows(exe, root / "after-chain.dll")
         check_dispatch_inputs(exe, root / "dispatch.dll")
+        check_shared_switch_inputs(exe, root / "shared-switch.dll")
         check_elf(exe, root / "invoice.so")
         check_elf_entry_prefix(exe, root / "entry-prefix.so")
         check_elf_cutoff_prefix(exe, root / "cutoff-prefix.so")
