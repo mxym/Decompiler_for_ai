@@ -1693,6 +1693,39 @@ def check_local_index(exe, path):
     assert not inspect(shift, spill="48894c2428")
 
 
+def check_input_terminal(exe, path):
+    # One arm returns normally. Windows fast-fail terminates the other
+    # and consumes ECX. Bytes following it cannot add a sixth input.
+    front = "8b442428 0301 03c2 4401c0 4401c8 85c0 7401 c3 "
+    args = "c744242007000000 4889d9 ba04000000 41b803000000 41b902000000"
+
+    def inspect(subsystem=3, stop="b905000000 cd29", prefix=front, setup=args):
+        body = bytes.fromhex(prefix + stop + " 03442430 c3")
+        entry = 0x1000 + (len(body) + 15) // 16 * 16
+        put = bytes.fromhex("4883ec38 " + setup)
+        pc = entry + len(put)
+        data, entries = program([body, put + direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c438 c3")])
+        struct.pack_into("<I", data, 0x98 + 16, entries[1])
+        struct.pack_into("<H", data, 0x98 + 68, subsystem)
+        path.write_bytes(data)
+        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+        return text(row)
+
+    for subsystem in (2, 3):
+        row = inspect(subsystem)
+        assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in row, row
+    for subsystem in (0, 10):
+        assert "sub_1000(" not in inspect(subsystem)
+    for stop in ("cd2a", "cc", "0f0b", "b8cd290000 cc"):
+        assert "sub_1000(" not in inspect(stop=stop)
+
+    # Only the interrupt reads ECX. A local replacement of the code
+    # before the interrupt removes that evidence.
+    pair = dict(prefix="31c0 85d2 7401 c3 ", setup="b905000000 ba04000000")
+    assert "sub_1000(5,edx=4)" in inspect(stop="cd29", **pair)
+    assert "sub_1000(" not in inspect(**pair)
+
+
 def check_repeated_stack_setup(exe, path):
     # The ordinary and deduplicated walks see the same slots. The
     # ordinary walk spends its helper allowance before the last call
@@ -5653,6 +5686,7 @@ if __name__ == "__main__":
         check_mixed_replay(exe, root / "mixed-replay.dll")
         check_stack_cmov(exe, root / "stack-cmov.dll")
         check_local_index(exe, root / "local-index.dll")
+        check_input_terminal(exe, root / "input-terminal.dll")
         check_biased_frame(exe, root / "biased-frame.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_late_helpers(exe, root / "late-helpers.dll")

@@ -3742,6 +3742,14 @@ struct Probe {
                 zeros={};
                 continue;
             }
+            if (category==ZYDIS_CATEGORY_INTERRUPT && !depth && !unix_abi && !layout && !extended &&
+                !leaf_only && !shared_lifetime && windows_fastfail(ins,image.pe.subsystem)) {
+                // The Windows termination code comes from ECX. A stop
+                // on this arm does not imply a return on any other arm.
+                if (!read(s,ZYDIS_REGISTER_ECX,32)) return false;
+                exit_seen=true;
+                return true;
+            }
             if (category==ZYDIS_CATEGORY_INTERRUPT || category==ZYDIS_CATEGORY_SYSCALL ||
                 category==ZYDIS_CATEGORY_SYSRET || category==ZYDIS_CATEGORY_SYSTEM || category==ZYDIS_CATEGORY_SGX ||
                 category==ZYDIS_CATEGORY_VTX || terminal_instruction(ins,image.pe.subsystem)) return false;
