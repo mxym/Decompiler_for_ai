@@ -552,6 +552,11 @@ def check(exe, root):
     def body(answer):
         return "\n".join(row["text"] for row in answer["lines"])
 
+    assert query("--header")["pdb_path"] == str(external.resolve())
+    dll.write_bytes(image("bad\npath.pdb"))
+    assert "pdb_path" not in query("--header")
+    dll.write_bytes(image(external.resolve()))
+
     # Even an existing, matching absolute RSDS path outside the input
     # directory is ignored. A wrong GUID or either wrong age is ignored too.
     default = query("--explain=entry")

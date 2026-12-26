@@ -27,7 +27,7 @@ void help() {
     std::cout <<
         "dfa " DFA_VERSION " | static decompiler for AI\n"
         "dfa FILE [--explain=ADDR | --asm=ADDR | --function-asm=ADDR | --decompile=ADDR]\n"
-        "dfa FILE --xref=TARGET [--native-limit=N] [--native-skip=N] [--json]\n"
+        "dfa FILE --xref=TARGET [--native-limit=1..4096] [--native-skip=N] [--json]\n"
         "dfa FILE --calls=FUNCTION               Reachable calls made by one function\n"
         "dfa FILE --explain=call:ADDR            Body page containing this direct call instruction\n"
         "dfa FILE --explain=caller:ADDR[,N]      Nth direct call to ADDR and its body page (default 1)\n"
@@ -57,7 +57,9 @@ template<class T> T number(std::string_view value, T lo, T hi, std::string_view 
     T n{};
     const auto r = std::from_chars(value.data(), value.data() + value.size(), n);
     if (r.ec != std::errc{} || r.ptr != value.data() + value.size() || n < lo || n > hi)
-        throw std::invalid_argument("invalid " + std::string(name));
+        throw std::invalid_argument("invalid " + std::string(name) + " (expected decimal " +
+            std::to_string(lo) + ".." + std::to_string(hi) +
+            (name == "--native-limit" ? ", or all with --linear-asm)" : ")"));
     return n;
 }
 
@@ -107,7 +109,7 @@ Options parse(const std::vector<std::string> &args) {
         else if (arg == "--gpu=auto") o.gpu = GpuMode::Auto;
         else if (key == "--from" && !value.empty()) o.from = value;
         else if (key == "--native-limit" && value == "all") { o.all_rows = true; o.limit = 4096; }
-        else if (key == "--native-limit") { o.limit = u32(1, 4096); o.overview = false; }
+        else if (key == "--native-limit") { o.limit = u32(1, 4096); o.overview = false; o.all_rows = false; }
         else if (key == "--native-skip") { o.skip = u32(0); o.overview = false; }
         else if (arg == "--zip-list") o.list = true;
         else if (key == "--zip-skip") o.zip_skip = u32(0);

@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -10,6 +12,19 @@ struct PeSection {
     std::uint32_t rva = 0, vsize = 0;
     std::uint64_t raw_offset = 0;
     std::uint32_t raw_size = 0, characteristics = 0;
+    bool missing_raw_pointer = false;
+    std::uint32_t virtual_bytes() const { return vsize ? vsize : raw_size; }
+    std::uint32_t file_bytes(std::uint64_t size) const {
+        if (raw_offset >= size) return 0;
+        const auto available = size - raw_offset;
+        const auto n = vsize && vsize < raw_size ? vsize : raw_size;
+        return n > available ? static_cast<std::uint32_t>(available) : n;
+    }
+    std::string_view missing_reason(std::uint32_t offset) const {
+        if (missing_raw_pointer) return "raw_offset=0";
+        if (!raw_size) return "raw_size=0";
+        return offset >= raw_size ? "virtual tail" : "truncated section";
+    }
 };
 struct PeDirectoryInfo {
     bool present = false;
@@ -22,9 +37,17 @@ struct PeInfo {
     std::uint32_t entry_rva = 0, image_size = 0, headers_size = 0;
     std::uint64_t image_base = 0, overlay_offset = 0, overlay_size = 0;
     std::vector<PeSection> sections;
-    PeDirectoryInfo exception;
+    PeDirectoryInfo exception, debug;
     std::string error;
 };
+struct PeCodeView {
+    std::span<const std::uint8_t> guid;
+    std::uint32_t age;
+    std::string_view path;
+};
+// The returned views refer to the input mapping. Never follow the embedded path.
+std::optional<PeCodeView> read_pe_codeview(std::span<const std::uint8_t> data, const PeInfo &pe);
+std::string pe_section_label(const PeSection &section);
 PeInfo read_pe_layout(std::span<const std::uint8_t> data, PeDirectoryInfo *imports = nullptr,
                       PeXrefDirectories *xref = nullptr);
 } // namespace dfa

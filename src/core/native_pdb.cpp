@@ -47,33 +47,10 @@ bool identifier(View s) {
            std::all_of(s.begin()+1,s.end(),[&](char c){return alpha(c) || (c>='0' && c<='9');});
 }
 
-struct Identity {
-    Bytes guid;
-    U32 age;
-    View path;
-};
+using Identity=PeCodeView;
 std::optional<Identity> codeview(const Image &image) {
-    if (image.sysv_abi() || !image.pe.valid || !image.pe.pe64 || image.pe.machine!=0x8664) return {};
-    const auto file=image.bytes;
-    const auto pe=std::size_t(dword(file,0x3c)),opt=pe+24;
-    if (word(file,pe+20)<112+7*8 || dword(file,opt+108)<7) return {};
-    const auto pos=opt+112+6*8; // IMAGE_DIRECTORY_ENTRY_DEBUG
-    const U32 length=dword(file,pos+4);
-    if (!length || length%28 || length>28*1024) return {};
-    const auto dir=part(image.at(dword(file,pos)),0,length);
-    std::optional<Identity> result;
-    for (std::size_t i=0;i<length;i+=28) {
-        if (dword(dir,i+12)!=2) continue; // IMAGE_DEBUG_TYPE_CODEVIEW
-        const auto size=dword(dir,i+16),rva=dword(dir,i+20),offset=dword(dir,i+24);
-        if (size<25 || size>65536) continue;
-        auto cv=rva ? part(image.at(rva),0,size) : part(file,offset,size);
-        if (std::memcmp(cv.data(),"RSDS",4)) continue;
-        if (offset && cv.data()!=part(file,offset,size).data()) return {};
-        Identity id{part(cv,4,16),dword(cv,20),string_at(cv,24)};
-        if (result || !id.age || std::all_of(id.guid.begin(),id.guid.end(),[](auto x){return !x;})) return {};
-        result=id;
-    }
-    return result;
+    if (image.sysv_abi() || !image.pe.pe64 || image.pe.machine!=0x8664) return {};
+    return read_pe_codeview(image.bytes,image.pe);
 }
 
 // Only the final component of the linker-supplied name is useful. Do not

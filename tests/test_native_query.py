@@ -755,6 +755,56 @@ def check_explain_projected_e8_page(exe, tmp):
         assert ask(mode,"calls direct:1000","asm @2 1")[1]["lines"][0]["rva"]==0x1083
 
 
+def check_pe_coverage(exe, tmp):
+    path = Path(tmp) / "sections.exe"
+    sh = 0x98 + 240
+
+    def batch(*queries):
+        replies = subprocess.check_output([exe, path, "--session-compact"],
+                                          env=dict(os.environ, DFA_CACHE=str(Path(tmp) / "coverage-cache")),
+                                          input=("\n".join(queries) + "\n").encode())
+        result = list(map(json.loads, replies.splitlines()))
+        assert len(result) == len(queries), result
+        return result
+
+    def header():
+        return json.loads(subprocess.check_output([exe, path, "--header", "--json"]))
+
+    for size, pointer, reason in ((0, 0x200, "raw_size=0"), (0, 0, "raw_size=0"),
+                                  (0x100, 0, "raw_offset=0"), (0x100, 0x700, "truncated section")):
+        data = image()
+        struct.pack_into("<II", data, sh + 16, size, pointer)
+        path.write_bytes(data)
+        assert header()["unbacked_code"] == [dict(section=".text", rva=4096, bytes=256, reason=reason)]
+        rows = batch("decompile entry", "asm 1001", "linear-asm .text", "linear-asm 1004",
+                     "bytes va:140001000", "search-in .text MZ", "calls 1000", "explain 1000",
+                     "search-in .rdata hello", "bytes off:0 2")
+        for item in rows[:-2]:
+            assert reason in item.get("error", "") and ".text" in item["error"], item
+        assert all("error" not in item for item in rows[-2:]), rows
+        err = subprocess.run([exe, path, "--decompile=entry", "--json-errors"], capture_output=True)
+        assert err.returncode == 3 and reason in json.loads(err.stderr)["error"]["message"], err
+
+    data = image()
+    struct.pack_into("<I", data, sh+16, 0x80)
+    path.write_bytes(data)
+    assert header()["unbacked_code"][0]["rva"] == 0x1080
+    ok, blank, gap = batch("calls entry", "bytes 107f 1", "bytes 1080")
+    assert "lines" in ok and "error" not in blank and "virtual tail" in gap["error"], (ok, blank, gap)
+    for arg in ("5000", "-2", "0", "", "1.5"):
+        p = subprocess.run([exe, path, "--decompile=1000", "--native-limit="+arg], capture_output=True)
+        assert p.returncode == 2 and b"1..4096" in p.stderr and b"--linear-asm" in p.stderr, p
+
+    # A virtual-only data target is still a legitimate reference destination.
+    data = image()
+    struct.pack_into("<II", data, sh+40+16, 0, 0)
+    data[0x200:0x208] = bytes.fromhex("488d05 f90f0000 c3")
+    path.write_bytes(data)
+    assert "unbacked_code" not in header()
+    ref, gap = batch("xref 2000", "bytes 2000 1")
+    assert any(x["rva"] == 0x1000 for x in ref["lines"]) and "raw_size=0" in gap["error"], (ref, gap)
+
+
 def main():
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -762,6 +812,7 @@ def main():
         path.write_bytes(image())
         cache = Path(tmp) / "索引"
         os.environ["DFA_CACHE"] = str(cache)
+        check_pe_coverage(exe, tmp)
         check_xref_cases(exe, tmp, image)
         check_transfer_flags(exe, tmp, program)
         check_transfer_batches(exe, tmp, program)

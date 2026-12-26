@@ -43,11 +43,10 @@ std::optional<std::pair<std::size_t, std::size_t>> search_range(const native::Im
     } else if (image.pe.valid) {
         std::optional<std::pair<std::size_t,std::size_t>> selected;
         for (const auto &s : image.pe.sections)
-            if (s.name == where && s.raw_offset <= image.bytes.size()) {
+            if (s.name == where) {
                 if (selected) return {};
-                const auto length = std::min(s.raw_size, s.vsize ? s.vsize : s.raw_size);
-                selected = std::pair{std::size_t(s.raw_offset),
-                                 std::min<std::size_t>(length, image.bytes.size() - s.raw_offset)};
+                selected = std::pair{std::min<std::uint64_t>(s.raw_offset,image.bytes.size()),
+                                     std::size_t(s.file_bytes(image.bytes.size()))};
             }
         if (image.symbols) for (const auto &s:image.symbols->sections) {
             if (s.name!=where) continue;
@@ -207,6 +206,22 @@ NativeAnswer address_error(const native::Image &image,std::string_view address,s
     return selection_error(std::move(message));
 }
 
+// A virtual address may be a valid reference target without having any
+// bytes to decode. Only byte consumers need this diagnostic.
+std::string unmapped_section(const PeSection &s,std::uint32_t rva) {
+    return "+0x" + native::hex_rva(rva) + " " + pe_section_label(s) +
+        " has no file-backed bytes (" + std::string(s.missing_reason(rva-s.rva)) + ")";
+}
+
+std::string missing_bytes(const native::Image &image,std::uint32_t rva) {
+    if (image.symbols || rva>=image.pe.image_size) return {};
+    for (const auto &s:image.pe.sections) {
+        if (rva<s.rva || rva-s.rva>=s.virtual_bytes()) continue;
+        if (rva-s.rva>=s.file_bytes(image.bytes.size())) return unmapped_section(s,rva);
+    }
+    return {};
+}
+
 bool unique_mapping(const native::Image &image, std::uint32_t start, std::uint64_t end) {
     return std::count_if(image.pe.sections.begin(), image.pe.sections.end(), [&](const auto &s) {
         return s.rva < end && std::uint64_t(s.rva) + (s.vsize ? s.vsize : s.raw_size) > start;
@@ -250,14 +265,15 @@ NativeAnswer linear_assembly(const native::Image &image, std::string_view select
         named=true;
         if (s.size && image.at(s.rva).size()>=s.size) ranges.emplace_back(s.rva,s.rva+s.size);
     }
+    const PeSection *missing=nullptr;
     for (const auto &s : image.pe.sections) {
         if (all ? !(s.characteristics & 0x20000000u) : s.name != selection) continue;
         if (!all && named) return selection_error("ambiguous section name");
         named = true;
-        if (s.raw_offset >= image.bytes.size() || s.rva >= image.pe.image_size) continue;
-        const auto n = std::min<std::uint64_t>({s.vsize ? std::min(s.vsize,s.raw_size) : s.raw_size,
-            image.bytes.size() - s.raw_offset, image.pe.image_size - s.rva});
-        if (n) ranges.emplace_back(s.rva, static_cast<std::uint32_t>(s.rva + n));
+        if (s.rva >= image.pe.image_size) continue;
+        const auto n = std::min(s.file_bytes(image.bytes.size()), image.pe.image_size - s.rva);
+        if (n) ranges.emplace_back(s.rva, s.rva+n);
+        else if (!image.symbols && s.virtual_bytes() && !missing) missing=&s;
     }
     NativeAnswer answer;
     answer.scope = "linear sweep; may include data or padding";
@@ -266,7 +282,10 @@ NativeAnswer linear_assembly(const native::Image &image, std::string_view select
         const auto start = image.resolve(selection.substr(0, split));
         if (!start) return address_error(image,selection.substr(0,split),"invalid linear assembly start");
         const auto bytes = image.at(*start);
-        if (bytes.empty()) return selection_error("no file-backed bytes at start");
+        if (bytes.empty()) {
+            auto reason=missing_bytes(image,*start);
+            return selection_error(reason.empty() ? "no file-backed bytes at start" : std::move(reason));
+        }
         auto end = *start + static_cast<std::uint32_t>(bytes.size());
         if (split != selection.npos) {
             const auto boundary = mapped_end(image,selection.substr(split+2),*start,bytes);
@@ -281,7 +300,9 @@ NativeAnswer linear_assembly(const native::Image &image, std::string_view select
         ranges.emplace_back(*start, end);
     }
     std::sort(ranges.begin(), ranges.end());
-    if (ranges.empty()) return selection_error("no file-backed bytes in selection");
+    if (ranges.empty()) return selection_error(missing ? unmapped_section(*missing,missing->rva) :
+                                                "no file-backed bytes in selection");
+    if (all && missing) answer.scope+="; "+unmapped_section(*missing,missing->rva);
     for (std::size_t i = 0; i < ranges.size(); ++i) {
         const auto [lo, hi] = ranges[i];
         if (i && lo < ranges[i-1].second) return selection_error("overlapping section mappings");
@@ -312,7 +333,10 @@ NativeAnswer raw_bytes(const native::Image &image, std::string_view selection, s
     if (!start || (file && *start >= image.bytes.size())) return address_error(image,head,"unmapped byte address");
     auto bytes = file ? image.bytes.subspan(static_cast<std::size_t>(*start))
                       : image.at(static_cast<std::uint32_t>(*start));
-    if (bytes.empty()) return selection_error("no file-backed bytes at address");
+    if (bytes.empty()) {
+        auto reason=missing_bytes(image,static_cast<std::uint32_t>(*start));
+        return selection_error(reason.empty() ? "no file-backed bytes at address" : std::move(reason));
+    }
     const auto end = *start + bytes.size();
     auto stop = end;
     if (split != selection.npos) {
@@ -872,6 +896,9 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         rva=image.resolve(address);
     }
     if (!rva) return address_error(image,address,"invalid or unmapped address (entry, hex RVA, va:HEX or off:HEX)");
+    if (!image.symbols && image.at(*rva).empty()) {
+        if (auto reason=missing_bytes(image,*rva);!reason.empty()) return selection_error(std::move(reason));
+    }
     if (call_selector) {
         if (!from.empty()) return selection_error("call: already selects a body page");
         if (image.at(*rva,true).empty()) return native::no_call_page();
@@ -1448,6 +1475,11 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                         return err;
                     }
                     if (request.location.empty()) return selection_error("expected search text");
+                    if (!image.symbols && !range->second && !request.from.empty()) {
+                        for (const auto &s:image.pe.sections)
+                            if (s.name==request.from && s.virtual_bytes())
+                                return selection_error(unmapped_section(s,s.rva));
+                    }
                     if (!strings || *range != selected_bytes) {
                         selected_bytes = *range;
                         if (!search_index && range->second >= search_detail::BlockIndex::min_file) {

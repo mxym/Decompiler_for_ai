@@ -1,6 +1,7 @@
 #include "archive_cli.hpp"
 #include "cli_output.hpp"
 #include "dfa/pe.hpp"
+#include "dfa/zip_name.hpp"
 #include "dfa/preflight.hpp"
 #include <sstream>
 namespace dfa::cli {
@@ -33,6 +34,36 @@ static std::string pe_machine_name(std::uint16_t machine) {
 }
 static std::string elf_machine_name(std::uint16_t m){switch(m){case 3:return"x86";case 40:return"ARM";case 62:return"x86-64";case 183:return"AArch64";case 243:return"RISC-V";case 8:return"MIPS";default:return"EM_"+std::to_string(m);}}
 static std::string macho_cpu_name(std::int32_t c){auto u=static_cast<std::uint32_t>(c);switch(u){case 7:return"x86";case 0x01000007:return"x86_64";case 12:return"ARM";case 0x0100000c:return"arm64";case 0x0200000c:return"arm64_32";case 18:return"PowerPC";case 0x01000012:return"PowerPC64";default:{std::ostringstream o;o<<"CPU_0x"<<std::hex<<u;return o.str();}}}
+
+static void pe_metadata(std::span<const std::uint8_t> data,const PeInfo &pe,bool json,bool chinese) {
+    if (!pe.valid) return;
+    const auto cv=read_pe_codeview(data,pe);
+    if (cv && !cv->path.empty() && cv->path.size()<=2048 && zip_detail::valid_utf8(cv->path) &&
+        std::none_of(cv->path.begin(),cv->path.end(),[](unsigned char c){return c<32 || c==127;})) {
+        if (json) std::cout << ",\"pdb_path\":\"" << cli_json_escape(cv->path) << '"';
+        else std::cout << "  PDB " << cv->path;
+    }
+    unsigned count=0;
+    for (const auto &s:pe.sections) {
+        if (!(s.characteristics&0x20000000u) || s.rva>=pe.image_size) continue;
+        const auto actual=s.file_bytes(data.size());
+        const auto declared=std::min(s.virtual_bytes(),pe.image_size-s.rva);
+        if (actual>=declared) continue;
+        const auto name=pe_section_label(s);
+        const auto rva=s.rva+actual;
+        if (json) {
+            std::cout << (count ? "," : ",\"unbacked_code\":[") << "{\"section\":\""
+                      << cli_json_escape(name) << "\",\"rva\":" << rva
+                      << ",\"bytes\":" << declared-actual << ",\"reason\":\"" << s.missing_reason(actual) << "\"}";
+        } else if (count<4) {
+            std::cout << "  " << name << " +0x" << std::hex << rva << std::dec
+                      << (chinese ? " 无文件内容 (" : " no file bytes (") << s.missing_reason(actual) << ')';
+        }
+        ++count;
+    }
+    if (json && count) std::cout << ']';
+    if (!json && count>4) std::cout << "  +" << count-4;
+}
 
 void print_header(std::span<const std::uint8_t> data, bool json, bool chinese) {
     const auto hint = dfa::probe_preflight_header(data.first(std::min(data.size(),dfa::kPreflightPrefixBytes)),data.size());
@@ -86,6 +117,7 @@ void print_header(std::span<const std::uint8_t> data, bool json, bool chinese) {
             std::cout << ",\"confidence\":\"low\"";
         if (!machine.empty()) std::cout << ",\"machine\":\"" << cli_json_escape(machine) << "\"";
         if (!address_kind.empty()) std::cout << ",\"" << address_kind << "\":" << entry;
+        pe_metadata(data,pe,json,chinese);
         std::cout << "}\n";
     } else {
         std::cout << (chinese ? header_label_zh(format) : std::string_view(format)) << "  " << data.size() << (chinese ? " 字节" : " bytes");
@@ -93,6 +125,7 @@ void print_header(std::span<const std::uint8_t> data, bool json, bool chinese) {
         if (!machine.empty()) std::cout << "  " << machine;
         if (!address_kind.empty()) std::cout << "  " << (chinese ? header_label_zh(address_kind) : address_kind)
                                              << " 0x" << std::hex << entry << std::dec;
+        pe_metadata(data,pe,json,chinese);
         std::cout << '\n';
     }
 }

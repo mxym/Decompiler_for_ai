@@ -48,7 +48,14 @@ PeInfo read_pe_layout(std::span<const std::uint8_t> data, PeDirectoryInfo *impor
         sec.raw_size = word<std::uint32_t>(s + 16);
         sec.raw_offset = word<std::uint32_t>(s + 20);
         sec.characteristics = word<std::uint32_t>(s + 36);
-        raw_end = std::max(raw_end, std::uint64_t(sec.raw_offset) + sec.raw_size);
+        // A missing raw pointer cannot map the DOS header at a nonzero RVA.
+        // Preserve the virtual range for e.g. references into zero-fill data.
+        if (sec.rva && sec.raw_size && !sec.raw_offset) {
+            sec.missing_raw_pointer = true;
+            if (!sec.vsize) sec.vsize = sec.raw_size;
+            sec.raw_size = 0;
+        }
+        if (sec.raw_size) raw_end = std::max(raw_end, sec.raw_offset + sec.raw_size);
     }
     if (raw_end < data.size()) { pe.overlay_offset = raw_end; pe.overlay_size = data.size() - raw_end; }
     const auto count = std::min<std::uint32_t>(word<std::uint32_t>(h + dir_offset - 4), (optional_size - dir_offset) / 8);
@@ -59,9 +66,59 @@ PeInfo read_pe_layout(std::span<const std::uint8_t> data, PeDirectoryInfo *impor
         return {rva != 0 && size != 0, rva, size};
     };
     pe.exception = dir(3);
+    pe.debug = dir(6);
     if (imports) *imports = dir(1);
     if (xref) *xref = {dir(0), dir(9), dir(10), dir(12), dir(13), dir(5)};
     pe.valid = true;
     return pe;
+}
+std::string pe_section_label(const PeSection &section) {
+    auto name = section.name;
+    for (auto &c : name) if (static_cast<unsigned char>(c) < 32 || static_cast<unsigned char>(c) > 126) c = '?';
+    return name.empty() ? "<unnamed>" : name;
+}
+
+std::optional<PeCodeView> read_pe_codeview(std::span<const std::uint8_t> data, const PeInfo &pe) {
+    using Bytes = std::span<const std::uint8_t>;
+    const auto &debug = pe.debug;
+    if (!pe.valid || !debug.present || debug.size % 28 || debug.size > 28 * 1024) return {};
+    auto part = [&](std::uint64_t offset, std::uint32_t size) -> Bytes {
+        if (offset > data.size() || size > data.size() - offset) return {};
+        return data.subspan(static_cast<std::size_t>(offset), size);
+    };
+    auto mapped = [&](std::uint32_t rva, std::uint32_t size) -> Bytes {
+        if (rva >= pe.image_size || size > pe.image_size - rva) return {};
+        for (const auto &sec : pe.sections) {
+            if (rva < sec.rva) continue;
+            const auto length = sec.vsize ? std::min(sec.raw_size, sec.vsize) : sec.raw_size;
+            const auto delta = rva - sec.rva;
+            if (delta >= length) continue;
+            if (size > length - delta) return {};
+            return part(sec.raw_offset + delta, size);
+        }
+        return {};
+    };
+    const auto dir = mapped(debug.rva, debug.size);
+    std::optional<PeCodeView> result;
+    for (std::size_t i = 0; i < dir.size(); i += 28) {
+        const auto *p = dir.data() + i;
+        if (word<std::uint32_t>(p + 12) != 2) continue;
+        const auto size = word<std::uint32_t>(p + 16);
+        if (size < 25 || size > 65536) continue;
+        const auto rva = word<std::uint32_t>(p + 20), offset = word<std::uint32_t>(p + 24);
+        const auto cv = rva ? mapped(rva, size) : part(offset, size);
+        if (cv.empty()) return {};
+        if (std::memcmp(cv.data(), "RSDS", 4)) continue;
+        if (offset && cv.data() != part(offset, size).data()) return {};
+        const auto guid = cv.subspan(4, 16);
+        const auto age = word<std::uint32_t>(cv.data() + 20);
+        const auto path = cv.subspan(24);
+        const auto end = std::find(path.begin(), path.end(), 0);
+        if (result || !age || end == path.end() ||
+            std::all_of(guid.begin(), guid.end(), [](auto x){ return !x; })) return {};
+        result = PeCodeView{guid, age, {reinterpret_cast<const char *>(path.data()),
+                                       static_cast<std::size_t>(end - path.begin())}};
+    }
+    return result;
 }
 } // namespace dfa
