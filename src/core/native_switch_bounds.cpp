@@ -345,6 +345,9 @@ struct ExtendedState : State {
         }
     } extension;
     std::uint16_t selector=0;
+    // A full-width test can exclude zero while the low dword is zero.
+    // Do not use this fact for narrower reads or across any rewrite.
+    std::uint16_t nonzero64=0;
     // Bit (CF*2 + ZF) denotes one possible combination of the flags.
     unsigned outcomes=15;
     std::array<Spill,4> slots{};
@@ -368,6 +371,7 @@ struct ExtendedState : State {
         for (auto &slot:slots) slot.copies&=keep;
         copies[reg]=0;
         selector&=keep;
+        nonzero64&=keep;
         values[reg]={};
         lower[reg]=0;
     }
@@ -421,6 +425,7 @@ struct ExtendedState : State {
         if (memory.width && memory!=other.memory) { memory={}; changed=true; }
         if ((outcomes|other.outcomes)!=outcomes) { outcomes|=other.outcomes; changed=true; }
         if ((selector&other.selector)!=selector) { selector&=other.selector; changed=true; }
+        if (nonzero64&~other.nonzero64) { nonzero64&=other.nonzero64; changed=true; }
         for (unsigned i=0;i<regs.size();++i) {
             if ((copies[i]&other.copies[i])!=copies[i]) { copies[i]&=other.copies[i]; changed=true; }
             if (!values[i].count && lower[i]!=regs[i].low_maximum) continue;
@@ -818,6 +823,12 @@ std::uint32_t interval(const ExtendedState &s,const ZydisDecodedInstruction &ins
     const auto m=ins.mnemonic;
     const auto dst=number(v[0]);
     const auto src=ins.operand_count_visible>=2 ? number(v[1]) : -1;
+    if ((m==ZYDIS_MNEMONIC_TZCNT || m==ZYDIS_MNEMONIC_BSF) && src>=0 && v[1].size==width) {
+        // A zero operand gives TZCNT the extra value 'width' and leaves
+        // BSF undefined. Only the guarded nonzero domain gives 0..width-1.
+        if (s.lower[src] || (width==64 && (s.nonzero64&(1u<<src)))) value.constrain(width-1,64);
+        return 0;
+    }
     if (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX ||
         m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD) {
         if (src>=0 && !high_byte(v[1].reg.value) && s.regs[src].upper(v[1].size)<=mask(v[1].size))
@@ -1042,7 +1053,10 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
         s.regs[reg]=written ? value : Value{};
         if constexpr (extended) {
             if (!written || copy!=reg) s.forget(reg);
-            else if (s.compare.reg==reg && s.compare.width>v[0].size) s.compare={};
+            else {
+                s.nonzero64&=static_cast<std::uint16_t>(~(1u<<reg));
+                if (s.compare.reg==reg && s.compare.width>v[0].size) s.compare={};
+            }
             if (written) {
                 s.lower[reg]=minimum;
                 s.values[reg]=values;
@@ -1052,6 +1066,15 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
                     s.extension={number(v[1]),reg,v[1].size};
             }
         } else if (s.compare.reg==reg) s.compare={};
+    }
+    if constexpr (extended) {
+        // Logical operations set ZF from the result and clear CF and
+        // OF, just like a TEST of the destination against itself.
+        if (dst>=0 && v[0].size>=32 && (ins.mnemonic==ZYDIS_MNEMONIC_OR ||
+            ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_AND)) {
+            s.outcomes=3;
+            s.compare={dst,v[0].size,0};
+        }
     }
 }
 // The four flag combinations are kept separately from register facts.
@@ -1091,6 +1114,7 @@ bool constrain_comparison(ExtendedState &s,Compare &cmp,unsigned outcomes) {
     if (cmp.width<32) cmp.narrow=std::min(cmp.narrow,static_cast<std::uint32_t>(high));
     if (cmp.width==64) {
         operand.constrain(high,64);
+        if (low || (!equal && !cmp.limit)) s.nonzero64|=static_cast<std::uint16_t>(1u<<cmp.reg);
         // Only equality gives an exact low half when high bits remain.
         if (!above && !below) return s.select(s.aliases(cmp.reg),static_cast<std::uint32_t>(cmp.limit));
         if (operand.maximum>UINT32_MAX) return true;

@@ -298,6 +298,30 @@ def run(exe, root):
         struct.pack_into("<ii", data, 0x400, 0x1048 - 0x2000 - bias, 0x1050 - 0x2000 - bias)
         return data, 0x1000 + len(code) - (3 if combine.endswith("41 ff e0") else 2)
 
+    # A bit scan of a nonzero mask picks one of four groups. The fifth
+    # offset would be plausible if a zero mask could enter TZCNT.
+    groups = (0x1048, 0x1050, 0x1060, 0x1050)
+
+    def scanned(prefix, scan="f3 48 0f bc c1", shift=4):
+        code = bytearray.fromhex(prefix + " " + scan + " 89 c1 c1 e9") + bytes([shift])
+        code += bytes.fromhex("48 8d 15") + struct.pack("<i", 0x1000 - len(code) - 7)
+        code += bytes.fromhex("48 63 04 8a 48 01 d0 ff e0")
+        data = fixture(code)
+        struct.pack_into("<5i", data, 0x400, *(ip - 0x2000 for ip in groups + (0x1058,)))
+        return data, 0x1000 + len(code) - 2
+
+    for guard in ("48 85 c9 74 3b", "85 c9 74 3c", "48 83 f9 00 74 3a",
+                  "48 09 d1 74 3b c4 e2 e8 f3 c9 75 34"):
+        check(*scanned(guard), cases=groups)
+    check(*scanned("48 85 c9 74 3b", "48 0f bc c1"), cases=groups)
+    check(*scanned("85 c9 74 3c", "f3 0f bc c1", 3), cases=groups)
+    check(*scanned("", "48 0f bc c1"), valid=False)
+    check(*scanned("48 85 c9 74 3b", "f3 0f bc c1", 3), valid=False)
+    for guard in ("", "48 85 c9 75 3b", "48 85 d2 74 3b", "85 d2 74 05 48 85 c9 74 37",
+                  "48 85 c9 74 3b b1 00", "48 85 c9 74 3b 89 c9",
+                  "48 09 d1 74 3b c4 e2 f0 f3 c9 75 34"):
+        check(*scanned(guard), valid=False)
+
     # Clang -O0 saves the selector before SUB destroys it. The checked
     # register need not be the register reloaded on the in-range edge.
     save, restore = "48 89 4c 24 08", "48 8b 4c 24 08"
