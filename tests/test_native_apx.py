@@ -165,6 +165,36 @@ def run(exe, root):
     slot, pointed = query("d500ff1550100000 c3", "xref 2058", "xref 1080")
     assert slot["lines"] == [{"rva": 0x1000, "text": "memory"}]
     assert pointed["lines"] == [{"rva": 0x1000, "text": "indirect-call"}]
+    # A full register copy and an immutable slot preserve the pointer.
+    # The indirect transfer remains indirect even with a proved target.
+    load = "d518b98010004001000000 "
+    for prefix, call, name in ((load + "31c9", "d510ffd1", "r17"),
+                               ("d5488b0d50100000", "d510ffd1", "r17"),
+                               (load + "d55989cf d51089c9", "d511ffd7", "r31"),
+                               ("48b98010004001000000 d51889c9", "d510ffd1", "r17")):
+        at = 0x1000 + len(bytes.fromhex(prefix))
+        calls, refs, body, direct = query(prefix + call + "c3", "calls entry", "xref 1080",
+                                           "function-asm entry", f"explain call:{at:x} 1")
+        assert calls["lines"] == [{"rva": at, "text": f"call {name} -> +0x1080"}]
+        assert refs["lines"] == [{"rva": at, "text": "indirect-call"}]
+        assert calls["lines"][0] in body["lines"] and "error" in direct
+    code = "d5488d0d09000000 d510ffe1 e86f000000 e86a000000 c3"
+    for session in ("--session", "--session-compact"):
+        refs, calls, body, target = query(code, "xref 1080", "calls entry", "function-asm entry",
+                                          "explain call:1011 1", session=session)
+        assert [row["rva"] for row in body["lines"]] == [0x1000, 0x1008, 0x1011, 0x1016]
+        assert "jmp r17 -> +0x1011" in str(body)
+        for result in (refs, calls, target):
+            assert [row["rva"] for row in result["lines"]] == [0x1011], result
+    for clobber in ("d51089c9", "d510b138", "d5c844c9", "d51059", "90"*7):
+        body, refs = query(load + clobber + "d510ffe1 c3", "function-asm entry", "xref 1080")
+        assert not refs["lines"] and "unresolved indirect jump" in body["scope"]
+    # A second entry into the jump bypasses the assignment. Its known
+    # path still has a reference, but cannot certify a unique destination.
+    body, refs = query("85c9 740b " + load + "d510ffe1 c3", "function-asm entry", "xref 1080")
+    assert body["lines"][-1]["text"] == "jmp r17" and "unresolved indirect jump" in body["scope"]
+    assert refs["lines"] == [{"rva": 0x100f, "text": "indirect-jump"}]
+    assert "unresolved jumps" in refs["scope"]
     carried, = query("31c0 d500a11010004001000000 85c990 7401 c3 c3", "branch 1010")
     assert "always taken" in str(carried) and carried["lines"][1]["rva"] == 0x1000
     for raw, survives in (("62fc641483c101", True), ("62eaec04f5c1", True), ("d50853", True),

@@ -14,6 +14,7 @@ struct ApxInstruction {
     enum class Transfer : std::uint8_t { None, Call, Jump, AbsoluteJump };
     std::uint8_t length=0;
     Transfer transfer=Transfer::None;
+    std::uint8_t transfer_register=32;
     std::uint64_t absolute_target=0;
     bool address=false;
     std::optional<std::uint64_t> reference;

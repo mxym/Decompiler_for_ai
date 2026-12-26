@@ -482,6 +482,28 @@ std::vector<RelativeArmTable> relative_arm_tables(const Image &image,FunctionReg
     return found;
 }
 
+static std::optional<std::uint32_t> apx_transfer_target(
+    const Image &image,const FlowInstruction &op,const xref::TransferPaths &paths,xref::FilePointers &slots) {
+    const auto bytes=image.at(op.ip,true);
+    if (bytes.size()<op.length) return {};
+    const auto apx=decode_apx(bytes.first(op.length),image.pe.image_base+op.ip);
+    if (apx.length!=op.length || (apx.transfer!=ApxInstruction::Transfer::Call &&
+                                  apx.transfer!=ApxInstruction::Transfer::Jump)) return {};
+    if (apx.reference)
+        if (const auto slot=image.from_va(*apx.reference)) return slots.get(*slot);
+    if (apx.transfer_register>=32) return {};
+    // No operand can be carried across an entry or an incoming jump.
+    auto previous=[&](std::uint32_t at) {
+        bool edge=false;
+        if (paths.root(at) || !paths.predecessors(at,[&](auto){edge=true;}) || edge) return 0u;
+        return paths.previous(at);
+    };
+    auto producer=op.ip;
+    const auto target=xref::apx_register_target(apx.transfer_register,op.ip,image,slots,previous,producer);
+    if (target && *target && !image.physical_at(*target,true).empty()) return target;
+    return {};
+}
+
 TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
                              TransferNotes &notes,std::vector<std::uint32_t> &destinations,ByteTables *bytes,
@@ -523,7 +545,8 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             std::string origin;
             xref::DispatchInput info;
             bool field_candidate=false;
-            if (intel_decoder().read(image.at(op.ip,true),ins,args) && ins.operand_count_visible==1 &&
+            const auto code=image.at(op.ip,true);
+            if (intel_decoder().read(code,ins,args) && ins.operand_count_visible==1 &&
                 ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && args[0].size==64) {
                 const auto &v=args[0];
                 xref::PointerSource source;
@@ -569,6 +592,9 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                         if (!note.empty()) notes[op.ip]=std::move(note);
                     }
                 }
+            } else if (!code.empty() && (code[0]==0xd5 || code[0]==0x67)) {
+                if (const auto target=apx_transfer_target(image,op,paths,slots)) result.values.push_back(*target);
+                else result.complete=false;
             }
             info.site=op.ip;
             DispatchPreview preview;

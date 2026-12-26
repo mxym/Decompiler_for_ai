@@ -526,6 +526,11 @@ ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrit
         if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible!=1 || ops[0].size!=64) return {};
         result.transfer=ins.mnemonic==ZYDIS_MNEMONIC_CALL ?
             ApxInstruction::Transfer::Call : ApxInstruction::Transfer::Jump;
+        if (ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto reg=form.id(ops[0]);
+            if (reg<0 || reg>=32) return {};
+            result.transfer_register=static_cast<std::uint8_t>(reg);
+        }
     } else if (writes) *writes=form.effects(ins,ops);
     if (ins.cpu_flags && !form.nf) {
         const auto &flags=*ins.cpu_flags;

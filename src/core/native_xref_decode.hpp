@@ -18,6 +18,7 @@ struct DecodedStep {
     int frame = -1;
     std::int64_t displacement=0;
     bool indexed=false;
+    std::uint8_t apx_register=32;
 };
 
 inline bool indexed_pointer(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand &v) {
@@ -49,6 +50,7 @@ DecodedStep decode_step(const Image &image, const ZydisDecoder &decoder, std::sp
         DecodedStep step;
         step.length=apx.length;
         step.terminal=apx.terminal();
+        step.apx_register=apx.transfer_register;
         if (apx.transfer==ApxInstruction::Transfer::AbsoluteJump) {
             if (const auto target=image.from_va(apx.absolute_target))
                 relative(ip,apx.length,std::int64_t(*target)-ip-apx.length,Jump);

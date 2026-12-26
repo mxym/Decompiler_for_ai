@@ -1,6 +1,8 @@
 #pragma once
 
 #include "native_image.hpp"
+#include "native_apx.hpp"
+#include "native_decode.hpp"
 #include "native_xref_step.hpp"
 #include <cstring>
 #include <memory>
@@ -141,6 +143,61 @@ std::optional<std::uint32_t> register_target(unsigned reg, std::uint32_t ip, con
             const auto dest = static_cast<std::uint32_t>(rva);
             return op == 0x8d ? std::optional{dest} : slots.get(dest);
         }
+        break;
+    }
+    return {};
+}
+
+// REX2 transfers use physical register numbers 0..31. Never index the
+// legacy 16-register state with these numbers. Read each predecessor by
+// RVA, including when two consecutive instructions have disjoint storage.
+template<class Previous>
+std::optional<std::uint32_t> apx_register_target(unsigned reg,std::uint32_t site,const Image &image,
+        FilePointers &slots,Previous previous,std::uint32_t &producer) {
+    for (unsigned n=0;n<register_window && reg<32 && reg!=4;++n) {
+        const unsigned length=previous(site);
+        if (!length || length>15 || site<length) break;
+        site-=length;
+        const auto bytes=image.at(site,true);
+        if (bytes.size()<length) break;
+        const auto code=bytes.first(length);
+        if (const auto step=register_step(code);step.length==length) {
+            if (step.destination==static_cast<int>(reg)) {
+                if (step.copy_from<0) break;
+                reg=step.copy_from;
+            }
+            continue;
+        }
+        producer=site;
+        const auto va=image.pe.image_base+site;
+        if (code[0]==0xd5) {
+            ApxWrites writes;
+            const auto apx=decode_apx_data(code,va,nullptr,&writes);
+            if (apx.length!=length || apx.transfer!=ApxInstruction::Transfer::None) break;
+            if (!writes.writes(reg)) continue;
+            if (writes.conditional || writes.bits!=64) break;
+            if (apx.address && apx.reference) return image.from_va(*apx.reference);
+            const auto &move=writes.move;
+            if (move.bits!=64) break;
+            if (move.source<32) {reg=move.source;continue;}
+            if (move.immediate) return image.from_va(*move.immediate);
+            if (apx.reference)
+                if (const auto slot=image.from_va(*apx.reference)) return slots.get(*slot);
+            break;
+        }
+        // A preceding full copy can lead back into an ordinary register.
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (reg>=16 || !intel_decoder().read(code,ins,ops) || ins.length!=length ||
+            ins.operand_count_visible!=2 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            ops[0].reg.value!=ZYDIS_REGISTER_RAX+reg ||
+            (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_LEA)) break;
+        if (ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) return image.from_va(ops[1].imm.value.u);
+        if (ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || ops[1].mem.base!=ZYDIS_REGISTER_RIP ||
+            ops[1].mem.index!=ZYDIS_REGISTER_NONE || ops[1].mem.segment==ZYDIS_REGISTER_FS ||
+            ops[1].mem.segment==ZYDIS_REGISTER_GS) break;
+        const auto addr=image.from_va(va+length+ops[1].mem.disp.value);
+        if (addr) return ins.mnemonic==ZYDIS_MNEMONIC_LEA ? addr : slots.get(*addr);
         break;
     }
     return {};

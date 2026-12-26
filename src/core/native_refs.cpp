@@ -335,6 +335,8 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     xref::InstructionStarts entries(ranges);
     xref::TransferFlow flow(ranges,entries);
     std::vector<TransferSite> sites;
+    struct ApxSite { std::uint32_t producer,ip; bool call; };
+    std::vector<ApxSite> apx_sites;
     std::unordered_set<std::uint64_t> extra_edges;
     std::unordered_set<std::uint32_t> table_sites;
     struct SwitchProof { std::uint32_t begin,jump; bool partial; };
@@ -686,9 +688,14 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 }
                 if (decoded.unresolved==IndirectCall || decoded.unresolved==IndirectJump) {
                     const bool call=decoded.unresolved==IndirectCall;
+                    auto producer=ip;
                     if (decoded.slot) callee=slots.get(*decoded.slot);
+                    else if (decoded.apx_register<32)
+                        callee=xref::apx_register_target(decoded.apx_register,ip,image,slots,previous,producer);
                     const bool imported=decoded.slot && !callee && ordinary_import_slot(image,*decoded.slot);
-                    if (!imported && !follow(callee,ip,call) && (call || !follow_switch(ip,path_start))) {
+                    const bool followed=imported || follow(callee,ip,call);
+                    if (followed && decoded.apx_register<32) apx_sites.push_back({producer,ip,call});
+                    if (!followed && (call || !follow_switch(ip,path_start))) {
                         ++(call ? stats.unresolved_calls : stats.unresolved_jumps);
                         const bool global=decoded.slot && slots.writable(*decoded.slot);
                         const bool track=decoded.reg>=0 || decoded.frame>=0 || decoded.indexed || global;
@@ -807,6 +814,10 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             for (auto e:found) follow(e.target,e.source,e.call);
             if (!pending.empty()) walk(pending.back());
         }
+        // A later edge may bypass the verified producer. Its target is
+        // still real on the original path, but other paths remain open.
+        for (const auto &s:apx_sites)
+            if (last_entry(s.producer,s.ip)) ++(s.call ? stats.unresolved_calls : stats.unresolved_jumps);
         if (!relocated_immediates(image,seen,add)) stats.issues |= BadRelocations;
         if (!flow.available()) stats.stop=PredecessorIO;
         auto closed_export=[&](std::uint32_t jump,std::uint32_t alternate) {
