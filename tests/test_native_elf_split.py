@@ -284,7 +284,7 @@ def check_delegated(query):
     for name, expected in [
         ("loop", [(0x1020, "arg2+0x24 read32 (first pass)"),
                   (0x1027, "arg2+0x28 read64 (first pass)")]),
-        ("switch", [(0x1020, "arg2+0x24 read32"), (0x102f, "arg2+0x28 read32"),
+        ("switch", [(0x1020, "arg2+0x24 read32; cmp 0x2@+1023"), (0x102f, "arg2+0x28 read32"),
                     (0x1033, "arg2+0x2c read32"), (0x1037, "arg2+0x30 read32")]),
         ("open", []), ("empty", []),
     ]:

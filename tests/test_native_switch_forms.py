@@ -1241,7 +1241,9 @@ def run(exe, root):
             fields = json.loads(subprocess.check_output([exe, path, "--session", "--gpu=off"],
                                 input=b"fields 1000 128\n", timeout=20))
             suffix = " (first pass)" if loop and clobber else ""
-            expected = [(0x1003, "arg1+0x4 read8 zero-extended to 32"+suffix),
+            # CMP AL,3 consumes the byte loaded by MOVZX. A first-pass
+            # observation alone does not label a recurring comparison.
+            expected = [(0x1003, "arg1+0x4 read8 zero-extended to 32"+(suffix or "; cmp 0x3@+1008")),
                         (0x1048, "arg1+0x18 read32"+suffix)]
             if not loop and not clobber:
                 expected.append((0x1070, "arg1+0x28 read32"))
@@ -1259,7 +1261,7 @@ def run(exe, root):
                             input=b"fields 1000 128\n", timeout=20))
         suffix = " (first pass)" if back else ""
         assert [(v["rva"], v["text"]) for v in fields["lines"]] == [
-            (0x1003, "arg1+0x4 read8 zero-extended to 32"+suffix),
+            (0x1003, "arg1+0x4 read8 zero-extended to 32"+(suffix or "; cmp 0x3@+1008")),
             (0x1048, "arg1+0x18 read32"+suffix)], fields
 
     # GCC and Clang x86-64 PIE, with one symbol covering all case labels.
@@ -1499,7 +1501,8 @@ def run(exe, root):
         data[0x248:0x24b] = bytes.fromhex(update)
         data[0x250:0x254] = bytes.fromhex("8b 42 10 c3")
         suffix = "" if update.startswith("90") else initial
-        check_loop_fields(data, [(0x1010, selector + suffix), (0x1050, "arg2+0x10 read32" + suffix)])
+        check_loop_fields(data, [(0x1010, selector + (suffix or "; cmp 0x1@+1013")),
+                                 (0x1050, "arg2+0x10 read32" + suffix)])
         data[0x269] = 0x28  # restoration no longer matches the allocation
         check_loop_fields(data, [(0x1010, selector + initial)], partial=True)
 
