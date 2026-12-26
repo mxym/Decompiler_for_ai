@@ -708,7 +708,7 @@ struct FunctionLocations {
         }
         if (roots.empty()) return {};
         std::uint32_t sole=0;
-        auto result=session->secondary_local(primary,roots,at,mode,reg,limit,skip,sole,direct);
+        auto result=session->secondary_local(primary,roots,at,mode,reg,limit,skip,sole,direct,terse);
         if (!result || !result->error.empty()) return result;
         if (mode==NativeMode::Explain && sole && sole<=at) {
             auto page=native::explain_function(image,sole,owner.end,mode,limit,skip,nullptr,true,nullptr,
@@ -1674,7 +1674,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     if (owner && owner->handler && !image.at(owner->handler,true).empty()) {
                         FunctionLocations locations{image,flow,gpu,&recent,&index};
                         if (auto result=locations.secondary_evidence(*owner,&exceptions.get(*owner),*target,
-                                request.mode,{},request.limit,request.skip)) {
+                                request.mode,{},request.limit,request.skip,request.terse_blocks)) {
                             annotate(*result);
                             return std::move(*result);
                         }
@@ -1722,12 +1722,12 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 if (!flow)
                     flow.emplace(image, gpu);
                 const auto *saved=verified ? history.decoded(*range) : nullptr;
-                auto result = flow->guards(*range,*target,request.limit,request.skip,saved);
+                auto result = flow->guards(*range,*target,request.limit,request.skip,saved,request.terse_blocks);
                 if (request.from.empty() && !handler && result.lines.empty() && result.error.empty()) {
                     FunctionLocations locations{image,flow,gpu,&recent,&index};
                     if (const auto owner=image.runtime_piece(*target))
                         if (auto side=locations.secondary_evidence(*owner,nullptr,*target,request.mode,{},
-                                                                  request.limit,request.skip)) {
+                                                                  request.limit,request.skip,request.terse_blocks)) {
                             annotate(*side);
                             return std::move(*side);
                         }

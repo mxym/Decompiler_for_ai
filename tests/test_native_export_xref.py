@@ -206,7 +206,8 @@ def check_caller_evidence(exe, root):
             assert actual["lines"] == expected["lines"] and actual["lines"], actual
             assert actual["call"] == selected["call"]
         guard, via_call = ask(f"guards rva:{second:x}", "guards caller:1040,2")
-        assert via_call["lines"] == guard["lines"] and "test r8d" in guard["lines"][0]["text"]
+        expected = "r8d!=0" if mode == "--session-compact" else "test r8d"
+        assert via_call["lines"] == guard["lines"] and expected in guard["lines"][0]["text"]
         assert via_call["call"] == by_row["call"] and via_call["coverage"] == "partial"
         pending, result, ready = ask("xref call:1040 2 &", "origin caller:1040,2,edx", "wait")
         assert pending.get("pending") == "xref" and len(ready["lines"]) == 2
@@ -222,6 +223,47 @@ def check_caller_evidence(exe, root):
     item = json.loads(subprocess.check_output(
         [exe, path, "--origin=caller:1040,rdx", "--native-limit=1", "--native-skip=1", "--json"]))
     assert item["lines"] == tail["lines"] and item["call"] == selected["call"]
+
+
+def check_compact_guards(exe, root):
+    path = root / "integer-edges.dll"
+    cases = (
+        ("85 c9 74", "ecx==0", "ecx!=0"),
+        ("80 39 00 75", "mem8[rcx]!=0", "mem8[rcx]==0"),
+        ("83 f9 ff 7e", "i32(ecx)<=-1", "i32(ecx)>-1"),
+        ("66 41 83 fb ff 72", "u16(r11w)<0xffff", "u16(r11w)>=0xffff"),
+        ("44 39 d1 74", "ecx==r10d", "ecx!=r10d"),
+        ("66 41 f7 43 fc 00 80 75", "(mem16[r11-4]&0x8000)!=0", "(mem16[r11-4]&0x8000)==0"),
+        ("48 83 7c c1 e0 00 74", "mem64[rcx+rax*8-32]==0", "mem64[rcx+rax*8-32]!=0"),
+        ("f6 c1 80 78", "i8(cl&0x80)<0", "i8(cl&0x80)>=0"),
+        ("48 83 f9 80 7c", "i64(rcx)<-128", "i64(rcx)>=-128"),
+        ("84 cd 74", "(ch&cl)==0", "(ch&cl)!=0"),
+    )
+    raw = ("44 39 d1 7c", "85 41 08 74", "66 0f 2e c1 74", "85 c9 b9 07 00 00 00 75",
+           "3c 01 78", "83 f8 01 7a",
+           "65 83 39 00 74", "31 c0 74", "67 83 79 04 00 74", "39 c8 ff c1 76")
+    bodies = [bytes.fromhex(x+" 01 c3 c3") for x in (*[s for s, _, _ in cases], *raw)]
+    data, starts = program(bodies)
+    path.write_bytes(data)
+    edges = [(start+len(blob)-4, start+len(blob)-1) for blob, start in zip(bodies, starts)]
+    commands = "".join(f"guards {to:x}\nbranch @1\nasm @1 1\nguards {to-1:x}\n" for _, to in edges)
+    def run(mode):
+        answers = subprocess.check_output([exe, path, mode, "--gpu=off"], input=commands.encode(), timeout=30)
+        return list(map(json.loads, answers.splitlines()))
+    compact = run("--session-compact")
+    full = run("--session")
+    for i, ((branch_pc, to), start) in enumerate(zip(edges, starts)):
+        a, detail, asm, b = compact[4*i:4*i+4]
+        assert a["lines"][0]["rva"] == b["lines"][0]["rva"] == branch_pc
+        assert detail["lines"] == full[4*i+1]["lines"] and detail["lines"][0]["rva"] == branch_pc
+        assert asm["lines"] == full[4*i+2]["lines"] and asm["lines"][0]["rva"] == branch_pc
+        if i < len(cases):
+            _, yes, no = cases[i]
+            assert a["lines"][0]["text"] == f"taken: {yes} @0x{start:x} ->0x{to:x}", a
+            assert b["lines"][0]["text"] == f"fall-through: {no} @0x{start:x} else 0x{to:x}", b
+        else:
+            for item, other in ((a, full[4*i]), (b, full[4*i+3])):
+                assert other["lines"] == [dict(item["lines"][0], at=f"0x{branch_pc:x}")], other
 
 
 def check_direct_address_domain(exe, root):
@@ -283,3 +325,4 @@ if __name__ == "__main__":
         check_direct_calls(exe, root)
         check_direct_address_domain(exe, root)
         check_caller_evidence(exe, root)
+        check_compact_guards(exe, root)

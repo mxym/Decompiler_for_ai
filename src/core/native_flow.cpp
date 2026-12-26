@@ -1041,15 +1041,72 @@ std::size_t listing_bytes(const Code &code) {
     return size;
 }
 
+// A compact guard describes the condition for the *selected edge*.
+// Restrict this to an adjacent integer flag producer. If other instructions
+// intervene, keep the physical operands at their original use instead.
+std::string guard_condition(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,
+                            ZydisMnemonic branch,bool taken) {
+    const auto width=ops[0].size;
+    if (width!=8 && width!=16 && width!=32 && width!=64) return {};
+    // For a relational CMP on two non-literals, the Jcc carries the
+    // signedness more compactly than two explicit width conversions.
+    if (ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+        ((ins.mnemonic==ZYDIS_MNEMONIC_CMP && branch!=ZYDIS_MNEMONIC_JZ && branch!=ZYDIS_MNEMONIC_JNZ) ||
+         (ins.mnemonic==ZYDIS_MNEMONIC_TEST && ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY))) return {};
+    const auto operand=[&](const ZydisDecodedOperand &op) -> std::string {
+        if (op.size!=width) return {};
+        if (op.type==ZYDIS_OPERAND_TYPE_REGISTER) return ZydisRegisterGetString(op.reg.value);
+        const auto &m=op.mem;
+        if (op.type!=ZYDIS_OPERAND_TYPE_MEMORY || ins.address_width!=64 ||
+            m.type!=ZYDIS_MEMOP_TYPE_MEM || (m.segment!=ZYDIS_REGISTER_DS && m.segment!=ZYDIS_REGISTER_SS) ||
+            m.base<ZYDIS_REGISTER_RAX || m.base>ZYDIS_REGISTER_R15) return {};
+        auto value="mem"+std::to_string(width)+"["+ZydisRegisterGetString(m.base);
+        if (m.index!=ZYDIS_REGISTER_NONE) {
+            if (m.index<ZYDIS_REGISTER_RAX || m.index>ZYDIS_REGISTER_R15 || !m.scale) return {};
+            value+='+';
+            value+=ZydisRegisterGetString(m.index);
+            if (m.scale>1) value+="*"+std::to_string(m.scale);
+        }
+        if (m.disp.value>0) value+='+';
+        if (m.disp.value) value+=std::to_string(m.disp.value);
+        return value+"]";
+    };
+    auto left=operand(ops[0]);
+    if (left.empty()) return {};
+    std::optional<std::uint64_t> imm;
+    std::string right;
+    if (ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        imm=ops[1].imm.value.u & (UINT64_MAX>>(64-width));
+        right=*imm<10 ? std::to_string(*imm) : "0x"+hex_rva(*imm);
+    } else {
+        right=operand(ops[1]);
+        if (right.empty()) return {};
+    }
+    auto predicate=comparison_condition(ins.mnemonic,branch,width,std::move(left),std::move(right),imm,!taken);
+    if (!predicate) return {};
+    std::erase(*predicate,' ');
+    return std::move(*predicate);
+}
+
 // Trace a comparison's base at the point of use. Keep the instruction
 // addresses so that each step in a pointer chain is independently visible.
-void comparison_sources(const Image &image,std::span<const Op> block,NativeLine &writer) {
+void comparison_sources(const Image &image,std::span<const Op> block,NativeLine &writer,
+                        const Op &jump,ZydisMnemonic branch,const Choice *compact,bool &predicate) {
     if (block.size()>10) block=block.last(10);
     while (!block.empty() && block.back().ip>writer.rva) block=block.first(block.size()-1);
-    if (block.size()<2 || block.back().ip!=writer.rva) return;
+    if (block.empty() || block.back().ip!=writer.rva || (!compact && block.size()<2)) return;
     ZydisDecodedInstruction ins;
     ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     if (!intel_decoder().read(image.at(writer.rva,true),ins,args) || ins.operand_count_visible!=2) return;
+    if (compact && writer.rva+ins.length==jump.ip && jump.target!=missing) {
+        auto expr=guard_condition(ins,args,branch,compact->taken);
+        if (!expr.empty()) {
+            writer.text=std::move(expr)+" @0x"+hex_rva(writer.rva)+
+                (compact->taken ? " ->0x" : " else 0x")+hex_rva(jump.target);
+            predicate=true;
+        }
+    }
+    if (block.size()<2) return;
     const auto root=[](ZydisRegister r){return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r);};
     if (args[0].type==ZYDIS_OPERAND_TYPE_MEMORY || args[1].type==ZYDIS_OPERAND_TYPE_MEMORY) {
         const auto base=[](const ZydisDecodedOperand &arg) {
@@ -1106,6 +1163,7 @@ void comparison_sources(const Image &image,std::span<const Op> block,NativeLine 
 struct BranchDecision {
     std::optional<bool> taken;
     std::uint32_t via=missing;
+    bool predicate=false;
     bool via_taken=false;
     std::string basis() const {
         return via==missing ? "" : " via +0x"+hex_rva(via)+(via_taken ? " taken" : " fall-through");
@@ -1115,10 +1173,13 @@ struct BranchDecision {
 // Follow only flags still needed at the branch. At a join the same block
 // can be reached with different live flags, or through a loop on a later lap.
 NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,unsigned use,
-                            std::uint32_t entry,unsigned limit,BranchDecision *choice=nullptr) {
+                            std::uint32_t entry,unsigned limit,BranchDecision *choice=nullptr,const Choice *compact=nullptr) {
     using namespace xref::conditions;
     const auto ip=g.code.ops[use].ip;
-    auto out=local_query(image,NativeMode::Branch,ip,ip,{},limit);
+    // Guards already know the branch and destination. Collect just the
+    // producers, skipping the independent assembly/flag preview for branch.
+    NativeAnswer out;
+    if (!choice) out=local_query(image,NativeMode::Branch,ip,ip,{},limit);
     ZydisDecodedInstruction ins;
     if (!out.error.empty() || !intel_decoder().read(image.at(ip,true),ins,nullptr)) return out;
     BranchFlags flags(ins);
@@ -1193,7 +1254,11 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
         if (flags.writers.size()==1 && !flags.unresolved && !bounded &&
             (writer.mnemonic==ZYDIS_MNEMONIC_CMP || writer.mnemonic==ZYDIS_MNEMONIC_TEST)) {
             const auto first=g.blocks[block].first;
-            comparison_sources(image,std::span(g.code.ops).subspan(first,use-first),out.lines.back());
+            const bool simplify=compact && choice && !choice->taken.has_value() && writer.mask==flags.required &&
+                flag_branch(ins) && !g.code.overlapping && !image.project;
+            comparison_sources(image,std::span(g.code.ops).subspan(first,use-first),out.lines.back(),
+                               g.code.ops[use],ins.mnemonic,simplify ? compact : nullptr,
+                               (choice ? *choice : decision).predicate);
         }
     }
     out.scope=flags.writers.size()==1 ? "flag producer on a known predecessor path" : "flag sources on known predecessor paths";
@@ -3077,11 +3142,11 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
 }
 
 static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowRange range,
-                                   std::uint32_t target,unsigned limit,unsigned skip);
+                                   std::uint32_t target,unsigned limit,unsigned skip,bool compact);
 
 std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::span<const std::uint32_t> entries,
                       std::uint32_t target,NativeMode mode,std::string_view reg,unsigned limit,unsigned skip,
-                      std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries) {
+                      std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries,bool compact) {
     if (!range.end || entries.empty() || entries.size()>4096 || !std::is_sorted(entries.begin(),entries.end()) ||
         entries.front()<=range.start || entries.back()>=*range.end) return {};
     const auto &image=state->image;
@@ -3154,7 +3219,7 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
         if (!skip && limit) out.lines.push_back({target,"call +0x"+hex_rva(it->target)});
         return out;
     }
-    if (mode==NativeMode::Guards) return guard_evidence(image,graph,state->mode,range,target,limit,skip);
+    if (mode==NativeMode::Guards) return guard_evidence(image,graph,state->mode,range,target,limit,skip,compact);
     return local_evidence(image,graph,range,target,mode,reg,limit,false);
 }
 
@@ -3195,7 +3260,7 @@ static std::string case_guard(const GuardResult &result,const Choice &choice,con
 }
 
 static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowRange range,
-                                   std::uint32_t target,unsigned limit,unsigned skip) {
+                                   std::uint32_t target,unsigned limit,unsigned skip,bool compact) {
     NativeAnswer out;
     const auto dest = g.block_at(target);
     out.scope = "known intrafunction paths to +0x" + hex_rva(target);
@@ -3223,16 +3288,21 @@ static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowR
             continue;
         }
         auto text = std::string(c.direct_entry ? "direct " : c.before_retest ? "before retest " : "") +
-                    (c.taken ? "taken: " : "fall-through: ") +
-                    format_flow_instruction(image, op.ip, op.length, direct(op));
+                    (c.taken ? "taken: " : "fall-through: ");
         BranchDecision decision;
-        const auto evidence=branch_writers(g,image,c.block,b.last,range.start,3,&decision);
+        const auto evidence=branch_writers(g,image,c.block,b.last,range.start,2,&decision,compact ? &c : nullptr);
+        if (decision.predicate) {
+            text+=evidence.lines.front().text;
+            out.lines.push_back({op.ip,std::move(text),context});
+            continue;
+        }
+        text+=format_flow_instruction(image,op.ip,op.length,direct(op));
         if (decision.taken)
             text+=(*decision.taken==c.taken ? " ; fixed edge" : " ; impossible edge")+decision.basis();
-        for (std::size_t j=1;j<evidence.lines.size();++j)
-            text+=" ; +0x"+hex_rva(evidence.lines[j].rva)+" "+evidence.lines[j].text;
+        for (const auto &line:evidence.lines)
+            text+=" ; +0x"+hex_rva(line.rva)+" "+line.text;
         if (evidence.limited) text+=" ; more flag sources";
-        if (evidence.lines.size()>1 && (evidence.scope.find("unresolved")!=evidence.scope.npos ||
+        if (!evidence.lines.empty() && (evidence.scope.find("unresolved")!=evidence.scope.npos ||
                                        evidence.scope.find("budget")!=evidence.scope.npos)) text+=" ; other flag sources unknown";
         out.lines.push_back({op.ip, std::move(text),context});
     }
@@ -3240,8 +3310,8 @@ static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowR
 }
 
 NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip,
-                                 const FunctionCode *recent) {
-    auto answer=guard_evidence(state->image,state->control_flow(range,recent),state->mode,range,target,limit,skip);
+                                 const FunctionCode *recent,bool compact) {
+    auto answer=guard_evidence(state->image,state->control_flow(range,recent),state->mode,range,target,limit,skip,compact);
     state->trim();
     return answer;
 }
