@@ -340,10 +340,32 @@ def run(exe, root):
     assert src["lines"][0]["rva"] == 0x1000 and dst["lines"][0]["rva"] == 0x1004
     # Saving a pair does not define either source. Restoring defines both.
     before, sp, pop1, pop2 = query(
-        "31c0 62f4fc18fff2 62f4ec188fc0 c3",
-        "origin 1008,rax", "origin 1008,rsp", "origin 100e,rdx", "origin 100e,rax")
-    assert before["lines"][0]["rva"] == 0x1000 and sp["lines"][0]["rva"] == 0x1002
-    assert pop1["lines"] == pop2["lines"] == [{"rva": 0x1008, "text": "pop2p rdx, rax"}]
+        "55 31c0 62f4fc18fff2 62f4ec188fc0 5d c3",
+        "origin 1009,rax", "origin 1009,rsp", "origin 100f,rdx", "origin 100f,rax")
+    assert before["lines"][0]["rva"] == 0x1001 and sp["lines"][0]["rva"] == 0x1003
+    assert pop1["lines"][0] == pop2["lines"][0] == {"rva": 0x1009, "text": "pop2p rdx, rax"}
+    assert "entry rdx" in pop1["lines"][1]["text"] and pop2["lines"][-1]["rva"] == 0x1001
+
+    # PUSH2 saves its second operand at the lower address. POP2 reads
+    # that slot into its first operand. Integer, vector and memory queries
+    # must agree about both halves, including the PPX hint above.
+    pair = "55 b878563412 d510b901efcdab 62fc7c18fff1 "
+    lo, hi, cross, vector, integer, top, next_slot = query(
+        pair + "8b0c24 f20f10442408 62fc6c108fc3 5d c3",
+        "origin 1013,mem64[rsp+0]", "origin 1013,mem64[rsp+8]", "origin 1013,mem64[rsp+4]",
+        "origin 101c,xmm0.f64", "origin 101c,ecx", "origin 1022,r18", "origin 1022,r19")
+    assert "u64(0xabcdef01)" in str(lo) and "u64(0x12345678)" in str(hi)
+    assert not cross["lines"] and "unresolved" in str(cross)
+    assert integer["lines"][-1]["rva"] == top["lines"][-1]["rva"] == 0x1006
+    assert vector["lines"][-1]["rva"] == next_slot["lines"][-1]["rva"] == 0x1001
+    for write, expected in (("c744240478563412", (None, 0x1001)), ("48c744240801000000", (0x1006, 0x1013)),
+                            ("48890a", (None, None))):
+        code = pair + write + " 62fc6c108fc3"
+        ip = 0x1000 + len(bytes.fromhex(code))
+        pages = query(code + " 5dc3", f"origin {ip:x},r18", f"origin {ip:x},r19")
+        for page, source in zip(pages, expected):
+            rows = page["lines"]
+            assert (rows[-1]["rva"] if len(rows) > 1 else None) == source, page
     # AX from a byte multiply, then EDX:EAX from DIV. R17 and R21
     # are inputs. DIV leaves flags undefined.
     ax, full, dx, div, flags = query(
@@ -393,7 +415,12 @@ def run(exe, root):
         site = 0x1008 + len(bytes.fromhex(raw))
         slot, other = query("c74424200000803f " + raw + " c3",
                             f"origin {site:x},mem32[rsp+{32+delta}]", f"origin {site:x},mem32[rsp]")
-        assert slot["lines"] == [{"rva": 0x1000, "text": "u32(0x3f800000)"}] and not other["lines"]
+        assert slot["lines"] == [{"rva": 0x1000, "text": "u32(0x3f800000)"}]
+        if delta >= 4:
+            assert other["lines"][0]["rva"] == 0x1008 and "push" in other["lines"][0]["text"]
+            assert "u32(" not in str(other)
+        else:
+            assert not other["lines"]
     for raw in ("d54889cc", "d5588922", "62ecfc0c4411", "d5085c"):
         site = 0x1008 + len(bytes.fromhex(raw))
         blocked, = query("c74424200000803f " + raw + " c3", f"origin {site:x},mem32[rsp+32]")

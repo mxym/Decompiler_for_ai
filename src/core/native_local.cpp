@@ -548,10 +548,10 @@ struct StackHistory {
         for (auto mask=effects.gprs;mask;mask&=mask-1) regs.assign(std::countr_zero(mask),value);
         if (effects.writes(5)) frame.bp=value.slot();
         if (effects.stack_adjust && frame.sp!=Frame::unknown) {
-            // Record the whole save, without guessing a single source
-            // operand for both registers of a pair.
+            // Keep a pair as one write. Select its source only once the
+            // requested byte range is known, without crossing the slots.
             frame.sp+=effects.stack_adjust;
-            return effects.stack_adjust<0 ? Write{frame.sp,-effects.stack_adjust,-1} : Write{};
+            return effects.stack_adjust<0 ? Write{frame.sp,-effects.stack_adjust,0} : Write{};
         }
         if (effects.writes(4)) {
             const auto old=frame.sp;
@@ -1877,15 +1877,18 @@ class XmmTrace {
                 ApxWrites effects;
                 std::string formatted;
                 if (!decode_apx_data(image.at(ip,true),image.pe.image_base+ip,&formatted,&effects).length ||
-                    !effects.memory || effects.move.bits<length*8 || at!=w.address) return false;
-                if (effects.move.vector<32) {
-                    const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+effects.move.vector);
+                    !effects.memory) return false;
+                auto byte=static_cast<unsigned>(at-w.address);
+                const auto move=effects.stored_part(byte);
+                if (byte || move.bits<length*8) return false;
+                if (move.vector<32) {
+                    const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+move.vector);
                     spills.push_back({static_cast<unsigned>(def.index),slice>>begin,reg});
                     return true;
                 }
-                if (effects.move.source>=32) return false;
+                if (move.source>=32) return false;
                 emit(ip,"stack store: "+formatted);
-                physical_integer(def.index,effects.move.source,length*8,"value: ");
+                physical_integer(def.index,move.source,length*8,"value: ");
                 return true;
             }
             const auto &src=store.op[w.source];
@@ -2541,14 +2544,15 @@ std::optional<StackOrigin::Store::Literal> stored_literal(
 std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Image &image,std::uint32_t ip,
     const StackHistory::Write &w,std::int64_t start,const OriginScan::StackRead &read) {
     if (w.source<0) return {};
-    const auto byte=static_cast<unsigned>(start-w.address);
+    auto byte=static_cast<unsigned>(start-w.address);
     Instruction op;
     if (!decoder.read(image,ip,op)) {
         ApxWrites effects;
         std::string text;
-        const auto &move=effects.move;
         if (!decode_apx_data(image.at(ip,true),image.pe.image_base+ip,&text,&effects).length ||
-            !effects.memory || !move.bits || byte*8+read.bits>move.bits) return {};
+            !effects.memory) return {};
+        const auto move=effects.stored_part(byte);
+        if (!move.bits || byte*8+read.bits>move.bits) return {};
         StackOrigin::Store store{{ip,{}},ZYDIS_REGISTER_NONE,{}};
         if (move.immediate) {
             const auto value=(*move.immediate>>(byte*8))&fixed_width::low(read.bits);
@@ -2690,12 +2694,12 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
         // Some byte ranges have no register name. The complete GPR or
         // known zero vector lanes can still prove the requested bytes.
         Instruction op;
-        const auto byte=unsigned(start-write.address);
+        auto byte=unsigned(start-write.address);
         if (!decoder.read(image,path[index],op)) {
             ApxWrites effects;
-            if (!decode_apx_data(image.at(path[index],true),0,nullptr,&effects).length ||
-                byte*8+read.bits>effects.move.bits) return {};
-            const auto &move=effects.move;
+            if (!decode_apx_data(image.at(path[index],true),0,nullptr,&effects).length) return {};
+            const auto move=effects.stored_part(byte);
+            if (byte*8+read.bits>move.bits) return {};
             if (move.vector<32) {
                 const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+move.vector);
                 store->literal=stored_literal(decoder,image,path.first(index),reg,move.bits,byte);
@@ -3288,7 +3292,11 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         if (out.lines.size()==limit) {out.limited=true; return ZYDIS_REGISTER_NONE;}
         if (!decoder.read(image,ip,store)) {
             auto row=describe_store(decoder,image,ip,w,start,{0,bits,0});
-            if (!row) return ZYDIS_REGISTER_NONE;
+            if (!row) {
+                if (origin) origin->uncertain=true;
+                out.scope+="; stack value unresolved";
+                return ZYDIS_REGISTER_NONE;
+            }
             evidence(ip,std::move(row->line.text));
             if (egpr && !row->extended.empty()) *egpr=extended_part(row->extended);
             else if (origin && row->reg==ZYDIS_REGISTER_NONE && !row->literal) origin->uncertain=true;
@@ -3350,11 +3358,13 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 const auto &move=effects.move;
                 const auto copy=std::min(width,bits);
                 const auto &mem=effects.address;
-                if (move.bits && mem.base<32) {
+                const bool pop=effects.stack_adjust>0 && id!=4;
+                if (pop || (move.bits && mem.base<32)) {
                     const auto &frame=frame_at(pos);
-                    if (frame.memory!=Frame::unknown) {
+                    const auto slot=pop ? frame.sp : frame.memory;
+                    if (slot!=Frame::unknown) {
                         if (frame.assumes_call_frame) note_frame();
-                        const auto start=frame.memory+unsigned(high);
+                        const auto start=slot+(pop && id==effects.stack_next ? 8 : 0)+unsigned(high);
                         const auto def=stack->find(pos,start,copy,reaches_entry && frame.entry_coordinates);
                         if (def.index>=0) {
                             extended={};
@@ -3368,7 +3378,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         else {
                             if (origin) {
                                 origin->uncertain=true;
-                                if (def.reached_start && !reaches_entry) {
+                                if (!pop && def.reached_start && !reaches_entry) {
                                     origin->needs_stack_path=true;
                                     origin->stack_read=OriginScan::StackRead{
                                         static_cast<unsigned>(out.lines.size()-1),copy,unsigned(high)};
@@ -3378,7 +3388,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         }
                         return out;
                     }
-                    if (mem.base==4) {
+                    if (pop || mem.base==4) {
                         if (origin) origin->uncertain=true;
                         out.scope+="; stack frame unresolved";
                         return out;

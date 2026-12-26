@@ -47,9 +47,20 @@ struct ApxWrites {
     int stack_adjust=0;
     unsigned memory_bytes=0;
     bool memory=false,conditional=false,zero_upper=false,zero_result=false;
+    // Physical operands in increasing memory order, after a push or
+    // before a pop. These are not the source of the implicit RSP write.
+    unsigned stack_top=32,stack_next=32;
     ApxMove move;
     ApxAddress address;
     bool writes(unsigned id) const { return id<32 && (gprs&(1u<<id)); }
+    ApxMove stored_part(unsigned &byte) const {
+        if (stack_adjust>=0) return move;
+        ApxMove part;
+        part.source=byte<8 ? stack_top : stack_next;
+        if (byte>=8) byte-=8;
+        if (part.source<32) part.bits=bits;
+        return part;
+    }
 };
 
 // Query the low 128 bits of a physical vector register. A lane mask of

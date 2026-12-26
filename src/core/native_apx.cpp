@@ -318,14 +318,21 @@ struct Form {
             out.gprs=1u<<4;
             out.bits=ops[0].size;
             const int size=pair ? 16 : out.bits/8;
+            const auto reg=id(ops[0]);
+            // APX 355828-007, 9.1.3 and 9.3.3. PUSH2 saves V then B.
+            // POP2 reads V then B, starting from the lower address.
             if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
                 out.memory=true;
+                out.memory_bytes=size;
+                out.stack_top=reg;
+                if (pair) out.stack_next=v;
                 out.stack_adjust=-size;
             } else {
-                const auto dst=id(ops[0]);
-                out.gprs|=1u<<dst;
+                out.stack_top=pair ? v : reg;
+                if (pair) out.stack_next=reg;
+                out.gprs|=1u<<reg;
                 if (pair) out.gprs|=1u<<v;
-                if (dst!=4) out.stack_adjust=size; // POP RSP replaces the pointer
+                if (reg!=4) out.stack_adjust=size; // POP RSP replaces the pointer
             }
             return out;
         }
