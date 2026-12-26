@@ -4844,20 +4844,26 @@ static unsigned read_entry_prefix(const Image &image,U32 target,unsigned wanted)
     const auto size=std::min<std::size_t>({bytes.size(),range->second-target,window});
     if (!size || !image.readonly_section(target,size,true)) return 0;
     bytes=bytes.first(size);
-    struct Path { unsigned off,mask; };
+    struct Path { unsigned off,mask; bool basic_leaf; };
     std::array<Path,limit+1> todo;
-    todo[0]={0,wanted};
+    todo[0]={0,wanted,false};
     // Bits 0..3 are live inputs already visited at this instruction.
     // Mark interiors separately to reject conflicting branch boundaries.
-    constexpr std::uint8_t interior=0x80,branch_target=0x40;
+    constexpr std::uint8_t interior=0x80,branch_target=0x40,possible_subleaf=0x10;
     std::array<std::uint8_t,window> marks{};
     unsigned used=0,queued=1,budget=limit;
     while (queued && budget && used!=wanted) {
-        auto [off,mask]=todo[--queued];
+        auto [off,mask,basic_leaf]=todo[--queued];
         EntryReads inputs(false);
         while (off<size && budget) {
             if (marks[off]==interior) return 0;
-            mask&=~(used|marks[off]);
+            unsigned seen=marks[off];
+            // ECX may be read on an indexed path even if a basic
+            // CPUID leaf reached this instruction first. The reverse
+            // visit cannot supply a new read. Other inputs are unchanged.
+            if constexpr (!Vector)
+                if (!basic_leaf && !(seen&possible_subleaf)) seen&=~1u;
+            mask&=~(used|seen);
             if (!mask) break;
             --budget;
             ZydisDecodedInstruction ins;
@@ -4871,6 +4877,8 @@ static unsigned read_entry_prefix(const Image &image,U32 target,unsigned wanted)
                 }
             }
             marks[off]|=static_cast<std::uint8_t>(mask);
+            if constexpr (!Vector)
+                if (!basic_leaf && (mask&1u)) marks[off]|=possible_subleaf;
             if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) {
                 if (!ins.raw.imm[0].is_relative || ins.address_width!=64 || ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN ||
                     ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) break;
@@ -4878,13 +4886,15 @@ static unsigned read_entry_prefix(const Image &image,U32 target,unsigned wanted)
                 if (dest>=0 && std::uint64_t(dest)<size) {
                     if (marks[dest]==interior) return 0;
                     marks[dest]|=branch_target;
-                    todo[queued++]={static_cast<unsigned>(dest),mask};
+                    todo[queued++]={static_cast<unsigned>(dest),mask,basic_leaf};
                 }
                 if (ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) break;
             } else {
                 EntryReads::Live live{};
+                live.basic_leaf=basic_leaf;
                 for (unsigned i=0;i<4;++i) live[id(i)]=(mask>>i)&1u;
                 if (!inputs.inspect(image,{target+off,UINT32_MAX,ins.length},live,ins,v)) break;
+                basic_leaf=live.basic_leaf;
                 for (unsigned i=0;i<4;++i) if (mask&(1u<<i)) {
                     if (inputs.observed[id(i)]!=UINT32_MAX) used|=1u<<i;
                     if (!live[id(i)]) mask&=~(1u<<i);

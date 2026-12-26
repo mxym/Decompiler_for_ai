@@ -3050,6 +3050,10 @@ struct Probe {
             } else if (!clear && !borrow && !mask_constant && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                        (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
                 const auto reg=gpr_number(op.reg.value);
+                // CPUID leaves 0 and 1 have no ECX subleaf. Suppress
+                // only this implicit read, keeping all four outputs.
+                if (m==ZYDIS_MNEMONIC_CPUID && reg==1 &&
+                    (zeros.registers[0]&0xfffffffeu)==0xfffffffeu) continue;
                 if (!unix_abi && reg>=0 && s.stack[reg]!=no_stack && s.stack[reg]>=8 &&
                     m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST && !(move_to_home && i==1) &&
                     !(typed_vectors && ins.meta.category==ZYDIS_CATEGORY_CMOV && op.size==64 && dst>=0 &&

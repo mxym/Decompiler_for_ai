@@ -3024,6 +3024,54 @@ def check_empty_fanout(exe, path):
     assert all("sub_1000()" in text(row) for row in replies), replies
 
 
+def check_implicit_selector(exe, path):
+    # CPUID always writes ECX. Only some leaves take a subleaf input.
+    # Keep a possible selector when a path, conditional write or partial
+    # register makes EAX uncertain. An earlier ECX use still counts.
+    for code, reads in (
+            ("31c0", False), ("b801000000", False), ("31c0 90", False),
+            ("b807000000", True), ("b800010000", True), ("b000", True),
+            ("31c0 b407", True), ("31c0 0f45c6", True), ("31c0 89ca", True),
+            ("31c0 85db 7405 b807000000", True),
+            ("b807000000 85db 7402 31c0", True),
+            ("31c0 85db 7405 b801000000", False),
+            ("85db 7404 31c0 eb05 b801000000", False)):
+        target = bytes.fromhex("53 " + code + " 0fa2 89c8 5b c3")
+        start = 0x1000 + (len(target) + 15) // 16 * 16
+        pc = start + 4
+        caller = bytes.fromhex("4883ec28") + direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c428 c3")
+        data, _ = program([target, caller])
+        struct.pack_into("<I", data, 0x98 + 16, start)
+        path.write_bytes(data)
+        a, call, _, repeat = run(exe, path, ["guards 1000", f"explain call:rva:{pc:x} 1",
+                                             "explain 1000", "guards 1000"])
+        assert a == repeat and ("rcx@" in a["scope"]) == reads, (code, a, repeat)
+        if not reads:
+            assert "entry.ecx" not in text(call) and "sub_1000(ecx" not in text(call), (code, call)
+        elif code == "b807000000":
+            assert text(call) == "sub_1000(entry.ecx)", call
+
+    # In a partial caller, the local write is only shown when a path can
+    # consume ECX. Visiting a non-indexed leaf first must not suppress
+    # evidence from the other arm that reaches the same CPUID.
+    for first, second in ((0, 7), (7, 0), (7, 1), (1, 7), (0, 1), (1, 0)):
+        target = (bytes.fromhex("53 85db 7407 b8") + struct.pack("<I", first)
+                  + bytes.fromhex("eb05 b8") + struct.pack("<I", second) + bytes.fromhex("0fa2 89c8 5b c3"))
+        caller = bytes.fromhex("4883ec28 b935000000 89c5")
+        pc = 0x1020 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("ffe0")
+        data, starts = program([target, caller])
+        assert starts == [0x1000, 0x1020]
+        struct.pack_into("<I", data, 0x98 + 16, starts[1])
+        path.write_bytes(data)
+        one = f"explain call:rva:{pc:x} 1"
+        a, guards, _, repeat = run(exe, path, [one, "guards 1000", "explain entry", one])
+        reads = 7 in (first, second)
+        assert ("rcx@" in guards["scope"]) == reads, (first, second, guards)
+        assert text(a) == text(repeat)
+        assert ("[path mov ecx,53@+0x1024]" in text(a)) == reads, (first, second, a)
+
+
 def check_empty_peers(exe, path):
     # An indirect call can receive untouched arguments. Require a reset
     # here and at least two independent caller bodies with no setup.
@@ -7735,6 +7783,7 @@ if __name__ == "__main__":
         check_byte_import(exe, root / "byte-import.dll")
         check_import_budget(exe, root / "import-budget.dll")
         check_empty_terminal(exe, root / "empty-terminal.dll")
+        check_implicit_selector(exe, root / "implicit-selector.dll")
         check_empty_peers(exe, root / "empty-peers.dll")
         check_empty_fanout(exe, root / "empty-fanout.dll")
         check_import_extent(exe, root / "import-extent.dll")

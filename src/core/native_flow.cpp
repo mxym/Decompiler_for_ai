@@ -1943,8 +1943,9 @@ static std::string closed_entry_reads(const Graph &g,const Image &image,FlowRang
             if (target==missing) return false;
             auto &in=inputs[target];
             const auto before=in;
-            for (unsigned i=0;i<in.size();++i) in[i]|=live[i];
             const auto bit=UINT64_C(1)<<target;
+            if (seen&bit) in.merge(live);
+            else in=live;
             if (!(seen&bit) || before!=in) pending|=bit;
             seen|=bit;
             return true;
@@ -2099,7 +2100,7 @@ static void append_copy_use(std::string &out,const Graph &g,const Image &image,s
     EntryReads::Live live{};
     unsigned original=id;
     if (source) original=x<0 ? gpr_number(source->reg) : 16+xmm_id(source->reg);
-    if (original>=live.size()) return;
+    if (original>=live.lanes.size()) return;
     live[id]=live[original]=static_cast<std::uint8_t>(mask);
     auto append=[&](const PrefixRead &read) {
         if (read.via!=missing) out+="->fwd@+0x"+hex_rva(read.via);
@@ -2157,6 +2158,7 @@ static void append_copy_use(std::string &out,const Graph &g,const Image &image,s
 static void forwarded_reads(const Image &image,const Op &transfer,EntryReads::Live live,
                             std::array<PrefixRead,20> &used,unsigned &left,bool explicit_only) {
     EntryReads child(false);
+    live.basic_leaf=false;
     const auto full=child.initial();
     bool any=false;
     for (unsigned id=0;id<used.size();++id) {

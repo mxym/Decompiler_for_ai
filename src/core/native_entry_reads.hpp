@@ -80,14 +80,26 @@ struct EntryReads {
     // One bit per GPR byte or per 32-bit SIMD lane. Each join is a union:
     // the absence of an incoming read must hold on every explored path.
     // A local copy may be held in a non-argument XMM register.
-    using Live=std::array<std::uint8_t,32>;
+    struct Live {
+        std::array<std::uint8_t,32> lanes{};
+        // CPUID only ignores ECX here if every predecessor supplies
+        // a leaf with no subleaf selector (the basic leaves 0 or 1).
+        bool basic_leaf=false;
+        auto &operator[](unsigned i) { return lanes[i]; }
+        auto operator[](unsigned i) const { return lanes[i]; }
+        bool operator==(const Live &) const=default;
+        void merge(const Live &other) {
+            for (unsigned i=0;i<lanes.size();++i) lanes[i]|=other[i];
+            basic_leaf&=other.basic_leaf;
+        }
+    };
     explicit EntryReads(bool sysv)
         : gprs(sysv ? std::span<const unsigned>(unix_regs) : std::span<const unsigned>(win)),
           vectors(sysv ? 8 : 4) { observed.fill(UINT32_MAX); }
     Live initial() const {
         Live live{};
         for (auto id:gprs) live[id]=255;
-        std::fill_n(live.begin()+16,vectors,15);
+        std::fill_n(live.lanes.begin()+16,vectors,15);
         return live;
     }
     static unsigned bytes(ZydisRegister reg,unsigned bits) {
@@ -115,7 +127,7 @@ struct EntryReads {
             m==ZYDIS_MNEMONIC_XBEGIN || ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) return false;
         if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_VZEROUPPER) return true;
         if (m==ZYDIS_MNEMONIC_VZEROALL) {
-            std::fill_n(live.begin()+16,vectors,0);
+            std::fill_n(live.lanes.begin()+16,vectors,0);
             return true;
         }
         const bool clear=(m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) && ins.operand_count_visible==2 &&
@@ -163,7 +175,10 @@ struct EntryReads {
             // A positive prefix witness cannot rely on a skipped write.
             const bool writes=a.actions&(regs ? ZYDIS_OPERAND_ACTION_MASK_WRITE : ZYDIS_OPERAND_ACTION_WRITE);
             if (const auto id=gpr_number(r);id>=0) {
-                if (reads && !clear) read(id,bytes(r,a.size),i,r);
+                if (id==0 && (a.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
+                    live.basic_leaf=!i && std::uint32_t(direct_gpr_literal(ins,v).value_or(UINT64_MAX))<=1;
+                if (reads && !clear && !(id==1 && m==ZYDIS_MNEMONIC_CPUID && prior.basic_leaf))
+                    read(id,bytes(r,a.size),i,r);
                 if (writes) live[id]&=std::uint8_t(a.size>=32 ? 0u : ~bytes(r,a.size));
             } else if (const auto x=xmm_id(r);x>=0 && unsigned(x)<vectors && prior[16+x]) {
                 if (r>ZYDIS_REGISTER_XMM31 || i>=ins.operand_count_visible ||
