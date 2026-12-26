@@ -1868,9 +1868,9 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
     if (store.literal) return true;
     const bool block_only=use==StoreUse::BlockOnly;
     const bool show_prefix=block_only || use==StoreUse::Requested;
-    if (store.reg==ZYDIS_REGISTER_NONE || !remaining) return false;
+    if (!remaining || (store.reg==ZYDIS_REGISTER_NONE && store.extended.empty())) return false;
     const auto ip=store.line.rva;
-    const auto reg=ZydisRegisterGetString(store.reg);
+    const std::string_view reg=store.extended.empty() ? ZydisRegisterGetString(store.reg) : store.extended;
     const auto &ops=g.code.ops;
     const auto position=[&](std::uint32_t address) {
         return static_cast<unsigned>(std::lower_bound(ops.begin(),ops.end(),address,

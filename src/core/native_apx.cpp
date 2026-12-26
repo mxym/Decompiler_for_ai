@@ -241,9 +241,21 @@ struct Form {
             } else if (op.reg.value>=ZYDIS_REGISTER_XMM0 && op.reg.value<=ZYDIS_REGISTER_ZMM31)
                 out.vectors|=1u<<ZydisRegisterGetId(op.reg.value);
         }
-        if (out.gprs && ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2 &&
-            ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && id(ops[1])>=0)
-            out.copy_from=id(ops[1]);
+        if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2) {
+            auto &move=out.move;
+            move.bits=ops[0].size;
+            if (ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && id(ops[1])>=0)
+                move.source=id(ops[1]);
+            if (ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                move.immediate=ops[1].imm.value.u&(UINT64_MAX>>(64-move.bits));
+            const auto &mem=ops[out.memory ? 0 : 1];
+            if (mem.type==ZYDIS_OPERAND_TYPE_MEMORY && ins.address_width==64 &&
+                mem.mem.index==ZYDIS_REGISTER_NONE && !(x && (ins.attributes&ZYDIS_ATTRIB_HAS_SIB)) &&
+                mem.mem.type==ZYDIS_MEMOP_TYPE_MEM && gpr_number(mem.mem.base)>=0) {
+                move.base=gpr_number(mem.mem.base)|b;
+                move.displacement=mem.mem.disp.value;
+            }
+        }
         return out;
     }
 };

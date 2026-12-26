@@ -18,13 +18,22 @@ struct ApxInstruction {
     bool enhanced_compare=false;
 };
 
+struct ApxMove {
+    // Only exact integer MOVs. A base describes a single full-width GPR
+    // plus displacement. Indexed and address-size overridden forms omit it.
+    unsigned bits=0,source=32,base=32;
+    std::int64_t displacement=0;
+    std::optional<std::uint64_t> immediate;
+};
+
 // Physical destinations, including both POP2 results and the implicit RSP
 // update. A missing copy source does not imply a literal or a pure operation.
 struct ApxWrites {
     std::uint32_t gprs=0,vectors=0;
-    unsigned bits=0,copy_from=32;
+    unsigned bits=0;
     int stack_adjust=0;
     bool memory=false,conditional=false,zero_upper=false;
+    ApxMove move;
     bool writes(unsigned id) const { return id<32 && (gprs&(1u<<id)); }
 };
 

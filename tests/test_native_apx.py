@@ -194,6 +194,44 @@ def run(exe, root):
         blocked, = query("d510b90000803f " + raw + " c3", f"origin {site:x},r17")
         assert not blocked["lines"], (raw, blocked)
 
+    # Exact bytes of an R17 spill. Width is independent of whether these
+    # bits will be consumed as a double, two floats or an integer.
+    wide = "d518b9182d4454fb210940 "
+    spill = "d548894c2420 "
+    for code in (wide + spill, wide + "d54889c8 4889442420",
+                 "d518b9182d4454fb210940 488d442418 4989c0 d549894808"):
+        site = 0x1000 + len(bytes.fromhex(code))
+        pages = query(code + " c3", *(f"origin {site:x},mem{bits}[rsp+{offset}]"
+                                      for bits, offset in [(64, 32), (32, 36), (16, 35), (8, 33)]))
+        for page, text in zip(pages, ("u64(0x400921fb54442d18)", "u32(0x400921fb)", "u16(0xfb54)", "u8(45)")):
+            assert page["lines"][0]["text"] == text + " ; from +0x1000", page
+    for lead, value in (("d510b90000803f", "0x3f800000"), ("d518c7c1ffffffff", "0xffffffffffffffff"),
+                        ("48b8ffffffffffffffff d51089c1", "0xffffffff")):
+        site = 0x1006 + len(bytes.fromhex(lead))
+        page, = query(lead + spill + "c3", f"origin {site:x},mem64[rsp+32]")
+        assert f"u64({value})" in str(page), page
+    for load, reg in (("d5488b542420", "r18"), ("488b442420", "rax")):
+        site = 0x1011 + len(bytes.fromhex(load))
+        page, = query(wide + spill + load + " c3", f"origin {site:x},{reg}")
+        assert [v["rva"] for v in page["lines"]] == [0x1011, 0x100b, 0x1000], page
+    arg, incoming = query("d51089c9 d540894c2420 d5408b542420 d5488b4c2428 c3",
+                          "origin 1010,r18d", "origin 1016,r17")
+    assert "Win64 arg1" in str(arg) and "stack store:" in str(arg)
+    assert "Win64 arg5 slot" in str(incoming)
+    merged, = query("85c9 7509 d510b901000000 eb07 d510b902000000 d540894c2420 c3",
+                    "origin 101a,mem32[rsp+32]")
+    assert "2 possible inputs" in str(merged)
+    assert [v["rva"] for v in merged["lines"]] == [0x1014, 0x1004, 0x100d]
+    # Overlap and unknown aliases must hide the older full value. R20
+    # shares RSP's low encoding but has no proven stack coordinate.
+    for raw in ("d540884c2421", "d550894c2420", "d558894c9c08"):
+        site = 0x1011 + len(bytes.fromhex(raw))
+        page, = query(wide + spill + raw + " c3", f"origin {site:x},mem64[rsp+32]")
+        assert not page["lines"], page
+    partial, byte = query(wide + "d510b15a " + spill + " c3", "origin 1015,mem64[rsp+32]",
+                          "origin 1015,mem8[rsp+32]")
+    assert "u64(" not in str(partial) and "unresolved" in partial["scope"] and "u8(90)" in str(byte)
+
     # Reject bad U, LL, ND, NF, vvvv, stack registers, duplicate pop
     # destinations, reserved map/opcode combinations and overlong forms.
     for raw in ("62f4f818fff0", "62f4fc38fff0", "62f4fc08fff0", "62f4fc1cfff0",

@@ -146,6 +146,7 @@ struct StackOrigin {
         ZydisRegister reg;
         std::optional<Literal> literal;
         unsigned vector_bits=0;
+        std::string_view extended{};
     };
     std::vector<Store> stores;
     std::string incoming;
