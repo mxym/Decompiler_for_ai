@@ -513,8 +513,9 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
             continue;
         }
         const bool exact=local && frame_slot(v,ins.address_width);
+        const bool condition=write && stack_setcc(ins,v);
         if (!exact || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || !v.size ||
-            (write && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,op.ops))) {
+            (write && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !condition && !xmm_store_copy(ins,op.ops))) {
             if (write || (local && !exact)) writes.slots=0;
             continue;
         }
@@ -537,7 +538,7 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
                 setup.exclude_from(at);
                 continue;
             }
-            if (start==at && &v==operands.data() && ins.operand_count_visible==2 &&
+            if (start==at && &v==operands.data() && (condition || ins.operand_count_visible==2) &&
                 v.actions==ZYDIS_OPERAND_ACTION_WRITE) {
                 if (v.size==8 || v.size==16) {
                     setup.narrow|=1u<<i;

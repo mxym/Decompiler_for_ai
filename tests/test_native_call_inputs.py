@@ -3278,6 +3278,41 @@ def check_call_group_history(exe, path):
         assert text(body).count("ebp=eax") == 129
 
 
+def check_selected_flag_bytes(exe, path):
+    # A later XOR changes flags. Keep the exact condition writer PC,
+    # and consume only the byte produced there on every path.
+    def show(op, read="32"):
+        target = bytes.fromhex("8b01 01d0 4401c0 4401c8 " + read + "442428 c3")
+        caller = bytearray.fromhex("4883ec28 4889d9 89f2 4189f8 4589e1 " + op)
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c428 c3")
+        data, starts = program([target, caller])
+        assert starts == [0x1000, 0x1010]
+        struct.pack_into("<I", data, 0x98+16, 0x1010)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        a, b, asm, c = run(exe, path, [ask, "explain entry 32", "function-asm entry 32", ask],
+                            mode="--session-compact")
+        assert text(a) == text(c)
+        return text(a), text(b), asm["lines"]
+
+    prep = "85c0 0f95442420 31c0"
+    one, body, asm = show(prep)
+    assert one.endswith("mem8[rsp+32]=setnz@+0x1021)"), one
+    assert "mem8[rsp+32]=(eax != 0)" in body and "eax=0" in body
+    assert any(row["rva"] == 0x1021 and "setnz" in row["text"] for row in asm), asm
+    assert "setl@+0x101f" in show("0f9c442420 90")[0]
+    for read in ("6603", "03"):
+        assert "sub_1000(" not in show(prep, read)[0]
+        assert "sub_1000(" not in show("c744242001000000 " + prep, read)[0]
+    for invalid in ("85c0 7405 0f95442420 31c0", "85c0 0f95442421 31c0",
+                    "85c0 640f95442420 31c0", "85c0 670f95442420 31c0"):
+        v = show(invalid)[0]
+        assert "sub_1000(" not in v and "setnz@" not in v, v
+    replaced = show(prep + " c644242001")[0]
+    assert "setnz@" not in replaced and "mem8[rsp+32]=1" in replaced, replaced
+
+
 def check_open_copies(exe, path):
     # A possible returned object keeps the layout open. Quote only the
     # observed part of each input register, preserving clobbers and joins.
@@ -7156,6 +7191,7 @@ if __name__ == "__main__":
         check_call_group_history(exe, root / "group-history.dll")
         check_selected_copies(exe, root / "selected-copies.dll")
         check_open_copies(exe, root / "open-copies.dll")
+        check_selected_flag_bytes(exe, root / "flag-bytes.dll")
         check_cross_calls(exe, root / "cross-calls.dll")
         check_peer_save(exe, root / "peer-save.dll")
         check_window_literals(exe, root / "window-literals.dll")

@@ -117,6 +117,14 @@ inline bool frame_slot(const ZydisDecodedOperand &op,unsigned address_width) {
            (op.mem.base==ZYDIS_REGISTER_RSP || op.mem.base==ZYDIS_REGISTER_RBP) &&
            op.mem.index==ZYDIS_REGISTER_NONE && op.mem.segment==ZYDIS_REGISTER_SS;
 }
+// SETcc consumes flags but unconditionally defines exactly one byte.
+// Unlike a MOV it has no explicit right-hand operand.
+inline bool stack_setcc(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand &dst) {
+    return ins.operand_count_visible==1 && ins.meta.category==ZYDIS_CATEGORY_SETCC &&
+           ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+           !(ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) &&
+           dst.size==8 && dst.actions==ZYDIS_OPERAND_ACTION_WRITE && frame_slot(dst,ins.address_width);
+}
 inline bool same_frame_slot(const ZydisDecodedOperand &checked,const ZydisDecodedOperand &read,unsigned address_width) {
     return frame_slot(read,address_width) && read.size==checked.size && read.mem.base==checked.mem.base &&
            read.mem.disp.value==checked.mem.disp.value;

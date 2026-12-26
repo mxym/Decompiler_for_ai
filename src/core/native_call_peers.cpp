@@ -463,8 +463,8 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         const auto off=dst.mem.disp.value;
         // SETcc writes one byte unconditionally. Check its width like
         // a MOV, but it has no second operand to trace.
-        const bool flag=slots && ins.operand_count_visible==1 && ins.meta.category==ZYDIS_CATEGORY_SETCC &&
-            dst.size==8 && dst.mem.base==ZYDIS_REGISTER_RSP && off>=32 && off<group_end && off<stack_end &&
+        const bool flag=slots && stack_setcc(ins,dst) &&
+            dst.mem.base==ZYDIS_REGISTER_RSP && off>=32 && off<group_end && off<stack_end &&
             !(off%8) && (pending || (off==group_end-8 && !(written&~expected_stack)));
         if (ins.operand_count_visible!=2 && !flag) break;
         saw_setcc|=flag;

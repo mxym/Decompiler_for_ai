@@ -1381,8 +1381,8 @@ struct PreparedArguments {
 
         void store(PreparedArguments &out,U32 ip,const FunctionOp &op,unsigned slot,unsigned width,
                    unsigned changed,bool hidden) {
-            if (op.names || op.ins.operand_count_visible!=2) return out.record(slot,{});
-            const auto &src=op.ops[1];
+            if (op.names || (op.ins.operand_count_visible!=2 && !stack_setcc(op.ins,op.ops[0])))
+                return out.record(slot,{});
             // The reaching store supplies its width regardless of how
             // the target's argument layout was established.
             writes[slot]=static_cast<std::uint8_t>(op.ops[0].size);
@@ -1391,6 +1391,9 @@ struct PreparedArguments {
             // leave one unambiguous source at this instruction.
             auto &at=out.stores[slot];
             at=at && at!=ip ? UINT32_MAX : ip;
+            if (op.ins.operand_count_visible==1)
+                return out.record(slot,{},ZYDIS_REGISTER_NONE,writes[slot]);
+            const auto &src=op.ops[1];
             if (src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
                 return out.record(slot,number(src.imm.value.u,width,writes[slot]),ZYDIS_REGISTER_NONE,writes[slot]);
             if (src.type!=ZYDIS_OPERAND_TYPE_REGISTER) return out.record(slot,{});
@@ -3051,7 +3054,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                                 facts->record(std::countr_zero(set),{});
                             flow.stack_needed&=~mask;
                         } else if (flow.stack_needed&(1u<<slot)) {
-                            if (n || (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV &&
+                            if (n || (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !stack_setcc(op.ins,v) &&
                                 (v.size!=layout.stack[slot] || !xmm_store_copy(op.ins,op.ops))) ||
                                 v.actions!=ZYDIS_OPERAND_ACTION_WRITE || v.size<layout.stack[slot]) return true;
                             if (facts) flow.sources.store(*facts,ip,op,slot,layout.stack[slot],
@@ -4714,7 +4717,11 @@ static std::string stack_store_source(const Image &image,const FunctionCode &cod
                                      decltype(FunctionCode::ops)::const_iterator store,bool live=false) {
     const auto &op=store->second;
     const auto *v=op.ops;
-    if (op.names || op.ins.operand_count_visible!=2 || v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+    if (op.names) return {};
+    // Name the condition at the original writer. EFLAGS at the call
+    // can differ, so never turn it into a boolean at the call site.
+    if (stack_setcc(op.ins,v[0])) return ZydisMnemonicGetString(op.ins.mnemonic);
+    if (op.ins.operand_count_visible!=2 || v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
         v[0].type!=ZYDIS_OPERAND_TYPE_MEMORY || v[0].actions!=ZYDIS_OPERAND_ACTION_WRITE) return {};
     const auto reg=v[1].reg.value;
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && gpr_number(reg)>=0 && v[0].size==v[1].size) {
@@ -4947,12 +4954,13 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         if (writes.stack[i]>=row_start) {
             // This store is already in the selected row. Let its
             // assignment show the source without a second prior list.
-            if (!listing && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && bit(v[1].reg.value))
+            if (!listing && store->second.ins.operand_count_visible==2 &&
+                v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && bit(v[1].reg.value))
                 focus.grouped_store=true;
             continue;
         }
         const auto bits=v[0].size;
-        const auto value=v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?
+        const auto value=store->second.ins.operand_count_visible==2 && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?
             std::optional{PreparedArguments::number(v[1].imm.value.u,bits).value} : stored_register(image,code,store,writes.verified_local);
         if (!value || (!i && bits<32)) {
             if (listing || landing) continue;
