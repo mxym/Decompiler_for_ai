@@ -1664,53 +1664,110 @@ bool tail_adapter(const Image &im,std::uint32_t ip,std::uint32_t caller) {
     return false;
 }
 
-// Cold rows can end in a trap, a proven non-returning helper, or a few
-// immediate assignments and a direct jump to a shared local continuation.
+// Split error arms can allocate, construct and clean up before a terminal
+// call. Follow every ordinary fall-through. A bounded graph in a single
+// Win64 runtime row allows shared cleanup tails and loops. No jump may
+// enter the middle of an instruction or escape to an unchecked successor.
 bool cold_path(const Image &image,NoReturnCalls &exits,std::int64_t target,bool restored,
-               std::optional<std::uint32_t> &join,std::uint32_t caller) {
+               std::optional<std::uint32_t> &join,std::uint32_t caller,unsigned &fuel) {
     if (target<0 || target>=image.pe.image_size) return false;
-    auto ip=static_cast<std::uint32_t>(target);
-    const auto owner=image.runtime_piece(ip);
-    if (image.at(ip,true).empty()) return false;
-    if (restored && owner && ip==owner->entry && ip==owner->begin) return true;
+    const auto first=static_cast<std::uint32_t>(target);
+    const auto owner=image.runtime_piece(first);
+    if (image.at(first,true).empty()) return false;
+    if (restored && owner && first==owner->entry && first==owner->begin) return true;
     if (restored && !owner && !image.sysv_abi() &&
-        (!ordinary_import_thunk_name(image,ip).empty() ||
-         tail_adapter(image,ip,caller) || win64_leaf_exit(image,ip))) return true;
+        (!ordinary_import_thunk_name(image,first).empty() ||
+         tail_adapter(image,first,caller) || win64_leaf_exit(image,first))) return true;
     const auto end=owner ? owner->end : image.pe.image_size;
-    bool constants=true;
-    for (unsigned n=0;n<8 && ip<end;++n) {
+    const bool split=owner && !image.sysv_abi() && owner->entry!=caller && !image.go_code(first) &&
+        image.contiguous_code(owner->begin,end-owner->begin) && image.readonly_section(owner->begin,end-owner->begin,true);
+    struct Point { std::uint32_t ip,length; };
+    std::array<Point,64> points;
+    points[0]={first,0};
+    unsigned count=1,calls=0;
+    bool copies=true,terminal=false;
+    auto queue=[&](std::uint32_t at) {
+        if (at>=end) return false;
+        for (unsigned i=0;i<count;++i) {
+            if (at==points[i].ip) return true;
+            if (at>points[i].ip && at-points[i].ip<points[i].length) return false;
+        }
+        if (count==(split ? points.size() : 8u)) return false;
+        points[count++]={at,0};
+        return true;
+    };
+    for (unsigned n=0;n<count;++n) {
+        if (!fuel) return false;
+        --fuel;
+        const auto ip=points[n].ip;
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(image.at(ip,true),ins,v) || ins.length>end-ip) return false;
+        if (ip>=end || !intel_decoder().read(image.at(ip,true),ins,v) || ins.length>end-ip) return false;
+        points[n].length=ins.length;
+        const auto after=ip+ins.length;
+        for (unsigned i=0;i<count;++i) if (ip<points[i].ip && points[i].ip<after) return false;
         // A trap-only GCC cold arm may have no unwind row at all. Do not
         // cross into another function or infer a call contract in that case.
-        if (!owner && (image.runtime_piece(ip) || image.runtime_piece(ip+ins.length-1))) return false;
-        if (undefined_opcode(ins.mnemonic)) return true;
+        if (!owner && (image.runtime_piece(ip) || image.runtime_piece(after-1))) return false;
+        if (undefined_opcode(ins.mnemonic)) {
+            terminal=true;
+            continue;
+        }
         if (owner && ins.mnemonic==ZYDIS_MNEMONIC_CALL && ins.raw.imm[0].is_relative) {
-            const auto dest=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
-            return dest>=0 && dest<image.pe.image_size && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-                   ins.operand_width==64 && exits.ends_cold_arm(ip,static_cast<std::uint32_t>(dest));
-        }
-        if (n && n<4 && constants && owner && ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.raw.imm[0].is_relative) {
-            const auto dest=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
+            const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
+            if (dest<0 || dest>=image.pe.image_size || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                ins.operand_width!=64 || ++calls>8) return false;
+            const auto entry=static_cast<std::uint32_t>(dest);
+            const auto callee=image.runtime_piece(entry);
+            if (split && callee && (callee->entry==owner->entry || callee->entry==caller)) return false;
+            if (exits.ends_cold_arm(ip,entry)) {
+                terminal=true;
+                continue;
+            }
+            // A regular call is never the proof. Require an independent
+            // entry or an import stub and keep checking after it returns.
+            if (!split || image.at(entry,true).empty()) return false;
+            if (callee) {
+                if (entry!=callee->entry || entry!=callee->begin) return false;
+            } else if (ordinary_import_thunk_name(image,entry).empty()) return false;
+        } else if (owner && (ins.mnemonic==ZYDIS_MNEMONIC_JMP || ins.meta.category==ZYDIS_CATEGORY_COND_BR)) {
+            if (!ins.raw.imm[0].is_relative || ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) return false;
+            const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
             if (dest<0 || dest>=image.pe.image_size) return false;
-            join=static_cast<std::uint32_t>(dest);
-            return true;
+            const auto at=static_cast<std::uint32_t>(dest);
+            // Only a short linear shuffle may re-enter a known local
+            // continuation. require_join clears the entire incoming state.
+            if (!split || at<owner->begin || at>=end) {
+                if (!n || n>=4 || !copies || ins.mnemonic!=ZYDIS_MNEMONIC_JMP) return false;
+                join=at;
+                return true;
+            }
+            copies=false;
+            if (!queue(at)) return false;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_JMP) continue;
+        } else {
+            switch (ins.mnemonic) {
+            case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_NOP:
+            case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_MOVZX:
+            case ZYDIS_MNEMONIC_VZEROUPPER: break;
+            case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_XOR:
+            case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_IMUL:
+            case ZYDIS_MNEMONIC_VMOVD: case ZYDIS_MNEMONIC_MOVD:
+                if (!split) return false;
+                break;
+            default:
+                if (!split || !xmm_full_copy(ins)) return false;
+                break;
+            }
         }
-        constants&=ins.mnemonic==ZYDIS_MNEMONIC_MOV && number(v[0])>=0 && v[0].size>=32 &&
-                  number(v[0])!=number(ZYDIS_REGISTER_RSP) && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
-        // A folded narrow load before UD2, or vector cleanup and argument
-        // setup before a terminating call, cannot branch. Never use their
-        // effects to infer a returning continuation.
-        switch (ins.mnemonic) {
-        case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_NOP:
-        case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_MOVZX:
-        case ZYDIS_MNEMONIC_VZEROUPPER: break;
-        default: return false;
-        }
-        ip+=ins.length;
+        copies&=ins.operand_count_visible==2 && number(v[0])>=0 && v[0].size>=32 &&
+                number(v[0])!=number(ZYDIS_REGISTER_RSP) &&
+                ((ins.mnemonic==ZYDIS_MNEMONIC_MOV && (v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+                   (split && number(v[1])>=0))) || (split && (ins.mnemonic==ZYDIS_MNEMONIC_VMOVD ||
+                   ins.mnemonic==ZYDIS_MNEMONIC_MOVD) && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER));
+        if (!queue(after)) return false;
     }
-    return false;
+    return terminal;
 }
 
 } // namespace
@@ -1987,17 +2044,19 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         if (rejoined || joins.size()>=64) { partial=true; return; }
         joins.push_back(join);
     };
-    std::vector<std::uint32_t> tails;
+    unsigned fuel=std::clamp(2u*(end-start),16384u,192u*1024);
+    // A restored tail transfer is not an exit proof for an active frame.
+    std::array<std::vector<std::uint32_t>,2> tails;
     auto external=[&](std::int64_t target,bool restored) {
         if (probing || partial) return;
         if (leaf) { partial=true; return; }
-        if (restored && std::find(tails.begin(),tails.end(),target)!=tails.end()) return;
+        auto &closed=tails[restored];
+        if (std::find(closed.begin(),closed.end(),target)!=closed.end()) return;
         std::optional<std::uint32_t> join;
-        if (!cold_path(image,exits,target,restored,join,start)) { partial=true; return; }
+        if (!cold_path(image,exits,target,restored,join,start,fuel)) { partial=true; return; }
         if (join) require_join(*join);
-        else if (restored && tails.size()<32) tails.push_back(static_cast<std::uint32_t>(target));
+        else if (closed.size()<32) closed.push_back(static_cast<std::uint32_t>(target));
     };
-    unsigned fuel=std::clamp(2u*(end-start),16384u,192u*1024);
     for (std::size_t cursor=0;;) {
         if (cursor==work.size()) {
             if (rejoined || joins.empty()) break;

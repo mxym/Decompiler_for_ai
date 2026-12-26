@@ -1558,6 +1558,31 @@ def run(exe, root):
     emit(narrow, 0x90, "0f b7 04 25 78 00 00 00 c3 0f 0b")
     check(narrow, valid=False)
 
+    # A separate runtime row calls a returning helper, then optionally
+    # calls it again before trapping. The helper is a distinct entry.
+    cleanup = cold.copy()
+    emit(cleanup, 0x90, "b9 01 00 00 00 e8 36 00 00 00 85 c0 74 05 e8 2d 00 00 00 0f 0b")
+    emit(cleanup, 0xd0, "31 c0 c3")
+    struct.pack_into("<II", cleanup, 0x98+136, 0x20c0, 36)
+    struct.pack_into("<9I", cleanup, 0x4c0, 0x1000, 0x1081, 0, 0x1090, 0x10a5, 0,
+                     0x10d0, 0x10d3, 0)
+    assert not any(ip >= 0x1090 for ip in check(cleanup))
+    for at, code in ((0x9d, "01"), (0x9d, "06"), (0x9d, "07"), (0x9d, "f1"),
+                     (0x9e, "c3"), (0xa3, "c3"), (0x9e, "ff e0"), (0x95, "ff d0"),
+                     (0x96, "37"), (0x96, "f6 ff ff ff"), (0x96, "6f ff ff ff")):
+        damaged = cleanup.copy()
+        emit(damaged, at, code)
+        check(damaged, valid=False)
+    # A cleanup loop with a branch back to the test still has one exit.
+    loop = cleanup.copy()
+    emit(loop, 0x9c, "74 07 e8 2d 00 00 00 eb f5 0f 0b")
+    struct.pack_into("<I", loop, 0x4d0, 0x10a7)
+    check(loop)
+    for at, code in ((0xa4, "f6"), (0xa4, "62"), (0x9c, "eb 00"), (0xa5, "c3")):
+        damaged = loop.copy()
+        emit(damaged, at, code)
+        check(damaged, valid=False)
+
     # A small separate runtime row can set constants and return to an
     # existing continuation. No facts may be imported across that edge.
     emit(cold, 0x70, "75 06 eb d3")
@@ -1566,6 +1591,11 @@ def run(exe, root):
     struct.pack_into("<I", cold, 0x98 + 140, 24)
     struct.pack_into("<III", cold, 0x4ec, 0x1090, 0x1097, 0)
     check(cold)
+    copied = cold.copy()
+    emit(copied, 0x90, "48 89 fe eb e3")
+    check(copied)
+    emit(copied, 0x90, "48 89 fc")  # MOV RSP, RDI
+    check(copied, valid=False)
     # Re-entry past the guard, down a path requiring the old R8, or
     # at an unvisited address invalidates the joint proof.
     for back in (0xb7, 0xc9, 0xe0):
