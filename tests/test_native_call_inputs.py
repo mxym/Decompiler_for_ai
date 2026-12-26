@@ -717,7 +717,7 @@ def check_scalar_trials(exe, path):
 
     # Each caller has its own PE range. A different encounter order
     # must not change a callee trial or the evidence for this site.
-    def views(code, setups, focus=False, name=None):
+    def views(code, setups, focus=False, name=None, *, framed=False, after=""):
         parts = [bytes.fromhex(code)]
         sites = []
         for setup in setups:
@@ -725,9 +725,11 @@ def check_scalar_trials(exe, path):
             caller = bytes.fromhex("4883ec48 " + setup)
             sites.append(ip + len(caller))
             caller += direct(0xe8, sites[-1], 0x1000)
-            parts.append(caller + bytes.fromhex("4883c448 c3"))
+            parts.append(caller + bytes.fromhex(after + " 4883c448 c3"))
         data, entries = program(parts)
         struct.pack_into("<I", data, 0x98 + 16, entries[1])
+        if framed:
+            append_unwind(data, ["01000000"] + ["01040100 04820000"] * len(setups))
         if name:
             append_unwind(data, ("01000000",))
             symbols = coff([(name, 0)])
@@ -743,6 +745,37 @@ def check_scalar_trials(exe, path):
             cold = run(exe, path, commands[::-1], mode="--session-compact")
             assert results == [text(r) for r in reversed(cold)]
         return results
+
+    # The last physical store can survive the elimination of a
+    # callee load. Both the frame and two independent preparations
+    # must agree. No group can turn a caller's own spill into an input.
+    six = sixth + fifth + regs
+    five = fifth + regs
+    open_four = leaf.replace("8b442428", "31c0") + tail
+    for focus in (False, True):
+        rows = views(leaf + "c3", [six] * 2, focus=focus, framed=True)
+        assert all("sub_1000(" in row for row in rows), rows
+        if focus:
+            assert all(row.count("mem32[rsp+40]=9") == 1 and
+                       "mem32[rsp+32]=7,mem32[rsp+40]=9)" in row for row in rows), rows
+        rows = views(open_four, [five] * 2, focus=focus, framed=True)
+        assert all("sub_1000(" in row for row in rows), rows
+    for setups, after in (
+        ([six], ""),
+        ([six, six, five], ""),
+        ([six, "88442428 " + five], ""),
+        (["488d442428 " + six] * 2, ""),
+        ([six, six], "90" * 11 + " 837c242800"),
+        ([six, six], "85c0 7405 03442428 90"),
+        ([six, six], "488b442424"),
+    ):
+        rows = views(leaf + "c3", setups, focus=True, framed=True, after=after)
+        # A shorter caller may independently supply the five reads.
+        # It must never be used to certify the longer physical setup.
+        assert "sub_1000(" not in rows[0], rows
+        assert not any("sub_1000(" in row and "rsp+40" in row for row in rows), rows
+    rows = views(leaf + "c3", [six] * 2, focus=True)
+    assert not any("sub_1000(" in row for row in rows), rows
 
     # A partial path with a real return and independent callers. The
     # low double in XMM1 is consumed directly on the known path.
