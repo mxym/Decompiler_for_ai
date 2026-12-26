@@ -545,8 +545,10 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
     if (code.overlap || (code.fragment && !landing) || code.resume_rva) return result;
     if ((code.windowed && !code.window_incoming) || !code.partial.empty()) {
         if (!writes) return result;
+        // Partial windows may quote a direct instruction on the local
+        // path. No stack, frame or vector facts cross this boundary.
         if (!writes->verified_local && (!writes->path_literals || writes->slots ||
-            writes->addresses || writes->vectors || code.windowed)) return result;
+            writes->addresses || writes->vectors || code.partial.empty())) return result;
     }
     const auto begin=code.ops.begin();
     if (at==code.ops.end()) return result;

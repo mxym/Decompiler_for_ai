@@ -4287,7 +4287,7 @@ static unsigned read_entry_prefix(const Image &image,U32 target,unsigned wanted)
 static std::string local_register_writes(const Image &image,const FunctionCode &code,
         decltype(FunctionCode::ops)::const_iterator at,U32 row_start) {
     if (code.partial.empty() || code.overlap || code.fragment || code.resume_rva ||
-        code.windowed || code.apx || code.switch_limited) return {};
+        code.apx || code.switch_limited) return {};
     if (!code.partial.starts_with("unresolved indirect jump") &&
         !code.partial.starts_with("interrupt transfer") &&
         !code.partial.starts_with("table bounds proven on known paths only") &&
@@ -4390,9 +4390,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
                                  FocusedCall &focus,bool listing,U32 landing) {
     if (image.sysv_abi() || image.is_elf() || image.project || code.inferred ||
         code.automatic_types || code.ops.empty()) return {};
-    if (code.windowed) {
-        if (!code.window_incoming && !body.call_exits.value_or(false)) return {};
-    } else if (!code.bound) return {};
+    if (!code.windowed && !code.bound) return {};
     const auto at=code.ops.find(call);
     if (at==code.ops.end() || !at->second.direct || at->second.remote_label ||
         at->second.ins.length!=5 || *at->second.direct==call+5) return {};
@@ -4405,6 +4403,10 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // CALL. Keep these facts local to the selected row. A recursive
     // edge cannot independently establish its own argument layout.
     const bool recursive=at->second.destination!=nullptr;
+    if (code.windowed && !code.window_incoming && !body.call_exits.value_or(false)) {
+        if (recursive || landing || listing) return {};
+        return local_register_writes(image,code,at,row_start);
+    }
     // A full teardown at every indirect exit, or a separate check
     // of all dispatch spills across helper calls, can establish
     // local writes without turning a partial graph into a signature.

@@ -6358,9 +6358,9 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
             recent.splice(recent.begin(),recent,cached);
             // Keep the selector through one-row rendering. Translate the
             // local position back to the whole body exactly once for next.
-            if (format.require_call && limit==1 && !outline_count && !format.overview &&
-                !image.project && !image.sysv_abi() && range.end && window.code->windowed &&
-                (window.code->window_incoming || local_writes)) {
+            const bool single=format.require_call && limit==1 && !outline_count && !format.overview &&
+                !image.project && !image.sysv_abi() && range.end && window.code->windowed;
+            if (single && (window.code->window_incoming || local_writes)) {
                 if (local_writes) body.call_exits=true;
                 auto local=call_neighbours(image,*window.code,ops,labels,incoming,site_index,width);
                 auto scope=partial.empty() ? std::string{} : "; partial: "+partial;
@@ -6372,6 +6372,18 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
             }
             const auto row=direct_call_row(image,*window.code,body,format);
             if (!row && format.require_call) return no_call_page();
+            // An unresolved transfer outside this window may skip a
+            // setter. Keep the ordinary page and its partial scope.
+            // Only quote local writes before a directly selected row.
+            std::string path;
+            if (single && row && !partial.empty() && !incoming.empty() && incoming.size()==labels.size()) {
+                const auto &item=body.compact_rows.empty() ? body.rows[*row] : body.compact_at(body.compact_rows[*row]);
+                if (!item.has_action() && !item.projected_calls && item.op==&window.code->ops.at(format.call_site)) {
+                    auto local=call_neighbours(image,*window.code,ops,labels,incoming,site_index,width);
+                    FocusedCall focus;
+                    path=focused_call_literals(image,local ? *local : *window.code,body,format.call_site,item.rva,focus);
+                }
+            }
             format.call_site=UINT32_MAX;
             format.require_call=false;
             // Continue with normal whole-body pagination, including pages
@@ -6384,6 +6396,7 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
                 format.overview=false;
             }
             auto result=page(image,range,offsets,ops,switches,transfers,labels,incoming,partial,mode,limit,skip,format);
+            if (!path.empty() && result.lines.size()==1) result.lines.front().text+=path;
             if (seek) result.selected_page_skip=skip;
             return result;
         }

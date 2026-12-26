@@ -3238,13 +3238,15 @@ def check_window_row(exe, path):
 def check_window_literals(exe, path):
     # A branch in another window can bypass a local setter. Opening
     # the call first must agree with revisiting it after the entry.
-    def view(bypass=False, between="89 7c 24 30", late=False):
+    def view(bypass=False, between="89 7c 24 30", late=False, open_window=0):
         leaf = bytes.fromhex("48 83 ec 28 8b 01 03 02 44 01 c0 74 06 ff 15 20000000 48 83 c4 28 c3")
         base = 0x1020
         caller = bytearray.fromhex("48 83 ec 38 85 db")
         branch = base + len(caller)
         caller += b'\x00' * 6
-        caller += b'\x90' * 4300
+        if open_window:
+            caller += bytes.fromhex("75 02 ff e0")
+        caller += b'\x90' * (open_window or 4300)
         if late:
             for i in range(300):
                 caller += bytes.fromhex("41 b8 08000000 89 7c 24 30")
@@ -3258,6 +3260,11 @@ def check_window_literals(exe, path):
         struct.pack_into("<I", data, 0x98+16, base)
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
+        if open_window:
+            row, tail, _, repeat = run(exe, path, [ask, "next", "explain entry", ask], mode="--session-compact")
+            assert text(row) == text(repeat) and "partial: unresolved indirect jump" in row["scope"], row
+            assert tail["lines"][0]["rva"] == pc+5, tail
+            return text(row)
         row, _, repeat = run(exe, path, [ask, "explain entry", ask], mode="--session-compact")
         assert text(row) == text(repeat)
         return text(row)
@@ -3267,6 +3274,16 @@ def check_window_literals(exe, path):
         assert "r8d=39" not in view(True, late=late)
     for op in ("41 b0 04", "45 0f 44 c1", "ff d3", "45 87 c1"):
         assert "r8d=39" not in view(between=op)
+
+    # Both sides of a rendering boundary retain the same local quote.
+    # A possible indirect bypass prevents a global value claim. A known
+    # branch to the middle of the setup vetoes even that local quote.
+    for padding in (4088, 4089, 4090, 4300):
+        setter = 0x1030+padding
+        assert view(open_window=padding) == f"call +0x1000 [path mov r8d,39@+0x{setter:x}]"
+        assert view(True, open_window=padding) == "call +0x1000"
+    for op in ("41 b0 04", "45 0f 44 c1", "ff d3"):
+        assert "[path " not in view(between=op, open_window=4089)
 
 
 def check_late_calls(exe, path):
