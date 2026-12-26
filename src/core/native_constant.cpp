@@ -247,6 +247,17 @@ bool StoredLiteral::trace(const Image &image,std::uint32_t ip,const Ins &ins,
         if (&dst!=operands.data() || ins.operand_count_visible<2 ||
             (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return false;
         const auto &src=operands[1];
+        // MOVD/Q between a GPR and an XMM register preserves the bits.
+        // Require an independently selected scalar width. A full vector
+        // query does not acquire a floating type from an integer copy.
+        if ((bits==32 || bits==64) && ins.operand_count_visible==2 &&
+            src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            ((vector>=0 && gpr_number(src.reg.value)>=0) || (root>=0 && xmm_id(src.reg.value)>=0)) &&
+            (ins.mnemonic==ZYDIS_MNEMONIC_MOVQ || ins.mnemonic==ZYDIS_MNEMONIC_VMOVQ ||
+             (bits==32 && (ins.mnemonic==ZYDIS_MNEMONIC_MOVD || ins.mnemonic==ZYDIS_MNEMONIC_VMOVD)))) {
+            reg=src.reg.value;
+            return true;
+        }
         if (vector>=0) {
             const auto scalar=xmm_scalar_result_bits(ins);
             if (bits==128 && scalar) bits=scalar;

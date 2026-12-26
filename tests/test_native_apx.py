@@ -241,6 +241,27 @@ def run(exe, root):
     assert from_slot["scope"].startswith("xmm0.f32;")
     assert "stack store:" in str(from_slot) and "value: mov r17d, 0x3f800000" in str(from_slot)
     assert "xmm0[32..127]" not in str(from_slot)
+    # Reusing the physical register or the source vector after a spill
+    # cannot change the bits that the load obtains from the earlier store.
+    code = ("d510b90000803f 62e97d086ed1 d5488d642420 62e97e08111424 "
+            "d510b901000000 62e97d086ed1 62f97e08100424 c3")
+    result, slot = query(code, "origin 102e,xmm0.f32", "origin 102e,mem32[rsp+32]")
+    assert [row["rva"] for row in result["lines"]] == [0x1027, 0x1013, 0x1007, 0x1000], result
+    assert "u32(0x3f800000)" in str(slot) and "value: mov r17d, 0x3f800000" in str(result)
+    # Exact bit copies across the GPR/XMM boundary in both directions.
+    for code in ("b90000803f 660f6ef9 f30f117c2420", "b90000803f 660f6ef9 660f7ef8 89442420",
+                 "d510b80000803f 62e97d086ec8 62e17e08114c2408"):
+        at = 0x1000 + len(bytes.fromhex(code))
+        word, byte = query(code + " c3", f"origin {at:x},mem32[rsp+32]", f"origin {at:x},mem8[rsp+34]")
+        assert "u32(0x3f800000)" in str(word) and "u8(128)" in str(byte), code
+    # K1 may suppress a memory update. Arithmetic, partial input writes
+    # and numeric conversion do not preserve the original bit pattern.
+    for code in ("c744242004030201 d510b80000803f 62e97d086ec8 62e17e09114c2408",
+                 "b90000803f b11a 660f6ef9 f30f117c2420", "b90000803f 660f6ef9 f30f58f9 f30f117c2420",
+                 "d510b90000803f 62f96e082ac1 f30f11442420"):
+        at = 0x1000 + len(bytes.fromhex(code))
+        result, = query(code + " c3", f"origin {at:x},mem32[rsp+32]")
+        assert "u32(" not in str(result), (code, result)
     # An NDD result goes to R19. R20 is an input.
     src, dst = query("d55889d4 62fce41083c410 c3", "origin 100b,r20", "origin 100b,r19")
     assert src["lines"][0]["rva"] == 0x1000 and dst["lines"][0]["rva"] == 0x1004

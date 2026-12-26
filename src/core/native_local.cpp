@@ -457,6 +457,18 @@ bool fixed_memory_update(const ZydisDecodedInstruction &ins) {
     }
 }
 
+// Zydis exposes an explicit K0 for an unmasked EVEX scalar store.
+// Keep the actual source operand index. A conditional store through
+// K1..K7 does not establish that any requested byte was written.
+int stack_vector_source(const Instruction &op) {
+    if (xmm_store_copy(op.ins,op.op)) return 1;
+    if (op.ins.operand_count_visible==3 &&
+        (op.ins.mnemonic==ZYDIS_MNEMONIC_VMOVSS || op.ins.mnemonic==ZYDIS_MNEMONIC_VMOVSD) &&
+        op.op[0].type==ZYDIS_OPERAND_TYPE_MEMORY && op.op[0].actions==ZYDIS_OPERAND_ACTION_WRITE &&
+        op.op[1].encoding==ZYDIS_OPERAND_ENCODING_MASK && op.op[1].reg.value==ZYDIS_REGISTER_K0 &&
+        op.op[2].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(op.op[2].reg.value)>=0) return 2;
+    return -1;
+}
 struct StackHistory {
     struct Write {
         // A negative length is an unknown write, zero is no write.
@@ -510,7 +522,7 @@ struct StackHistory {
             slot={ip,has_bp,inspect_call(decoder,image,ip,ins,true,has_bp)};
         return slot.effect;
     }
-    static Write extended_write(State &state,const ApxWrites &effects,std::int64_t *operand_slot) {
+    static Write extended_write(State &state,const ApxWrites &effects,std::int64_t *operand_slot,bool vector_stores) {
         auto &[frame,regs]=state;
         const auto &move=effects.move;
         const auto address=regs.address(frame,effects.address);
@@ -539,6 +551,7 @@ struct StackHistory {
             return {};
         }
         if (!effects.memory) return {};
+        if (slot!=Frame::unknown && move.vector<32) return {slot,move.bits/8,vector_stores ? 1 : -1};
         if (slot==Frame::unknown || (!move.immediate && move.source>=32)) return {0,-1};
         return {slot,move.bits/8,1};
     }
@@ -554,7 +567,7 @@ struct StackHistory {
         } else {
             ApxWrites effects;
             if (decode_apx_data(image.at(ip,true),0,nullptr,&effects).length)
-                return extended_write(state,effects,operand_slot);
+                return extended_write(state,effects,operand_slot,vector_stores);
         }
         frame={Frame::unknown,Frame::unknown,false}; regs={}; w.bytes=-1; return w;
     }
@@ -631,7 +644,8 @@ struct StackHistory {
             const auto &v=op.op[n];
             if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
             if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                const bool copy=m==ZYDIS_MNEMONIC_MOV || xmm_store_copy(op.ins,op.op);
+                const int src=m==ZYDIS_MNEMONIC_MOV ? 1 : stack_vector_source(op);
+                const bool copy=src>=0;
                 // A register-indexed bit string or scatter can write
                 // beyond the nominal operand. Keep the full alias barrier.
                 if ((!copy && !fixed_memory_update(op.ins)) || n!=mem || !v.size || v.size%8 || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM)
@@ -641,8 +655,8 @@ struct StackHistory {
                 } else if (w.bytes) w.bytes=-1;
                 else {
                     const bool source=copy && (m==ZYDIS_MNEMONIC_MOV || vector_stores) && address.low==address.high &&
-                        n==0 && (v.actions&ZYDIS_OPERAND_ACTION_WRITE) && op.ins.operand_count_visible==2;
-                    w={address.low,address.high-address.low+v.size/8,source ? 1 : -1};
+                        n==0 && (v.actions&ZYDIS_OPERAND_ACTION_WRITE) && op.ins.operand_count_visible==src+1;
+                    w={address.low,address.high-address.low+v.size/8,source ? src : -1};
                     w.vector_slice=copy && xmm_full_copy(op.ins) && address.low==address.high &&
                         n==0 && v.size==128 && (v.actions&ZYDIS_OPERAND_ACTION_WRITE) &&
                         op.ins.operand_count_visible==2 && op.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -1851,8 +1865,13 @@ class XmmTrace {
                 ApxWrites effects;
                 std::string formatted;
                 if (!decode_apx_data(image.at(ip,true),image.pe.image_base+ip,&formatted,&effects).length ||
-                    !effects.memory || effects.move.bits<length*8 || at!=w.address ||
-                    effects.move.source>=32) return false;
+                    !effects.memory || effects.move.bits<length*8 || at!=w.address) return false;
+                if (effects.move.vector<32) {
+                    const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+effects.move.vector);
+                    spills.push_back({static_cast<unsigned>(def.index),slice>>begin,reg});
+                    return true;
+                }
+                if (effects.move.source>=32) return false;
                 emit(ip,"stack store: "+formatted);
                 physical_integer(def.index,effects.move.source,length*8,"value: ");
                 return true;
@@ -2048,6 +2067,24 @@ class XmmTrace {
         // These lanes are live before the call, even if the leaf also writes them.
         for (auto part:inputs) need(part.id,part.lanes);
     }
+    void spill_inputs(unsigned pos,const Instruction *op) {
+        bool noted=false;
+        for (auto it=spills.begin();it!=spills.end();) {
+            if (it->pos!=pos) {++it;continue;}
+            if (!noted) {
+                const auto ip=path[pos];
+                std::string text;
+                if (op) text=decoder.format(*op,image.pe.image_base+ip);
+                else decode_apx_data(image.at(ip,true),image.pe.image_base+ip,&text);
+                emit(ip,"stack store: "+text);
+                noted=true;
+            }
+            const auto id=xmm_id(it->source);
+            if (id>=0) need(id,it->lanes);
+            else integer(pos,it->source,"value: ");
+            it=spills.erase(it);
+        }
+    }
     void writer(unsigned pos,const Instruction &op,unsigned operand,unsigned id) {
         const unsigned wanted=live[id];
         auto write=operand==0 ? xmm_write(op.ins,op.op,wanted) : XmmWrite{};
@@ -2108,6 +2145,7 @@ public:
                 if (decode_apx_data(image.at(path[pos],true),0,nullptr,&effects).length) {
                     for (auto mask=active&effects.vectors;mask;mask&=mask-1)
                         extended_writer(pos,std::countr_zero(mask),effects.address);
+                    if (!spills.empty()) spill_inputs(pos,nullptr);
                     continue;
                 }
                 unknown("earlier vector sources unresolved");active=0;break;
@@ -2130,15 +2168,7 @@ public:
                     if (id>=0 && (before&(std::uint32_t{1}<<id)) && live[id]) writer(pos,op,i,id);
                 }
             }
-            bool noted=false;
-            for (auto it=spills.begin();it!=spills.end();) {
-                if (it->pos!=pos) {++it;continue;}
-                if (!noted) {emit(path[pos],"stack store: "+decoder.format(op,image.pe.image_base+path[pos]));noted=true;}
-                const auto id=xmm_id(it->source);
-                if (id>=0) need(id,it->lanes);
-                else integer(pos,it->source,"value: ");
-                it=spills.erase(it);
-            }
+            if (!spills.empty()) spill_inputs(pos,&op);
         }
         std::string incoming;
         for (;active;active&=active-1) {
@@ -2446,7 +2476,14 @@ std::optional<StackOrigin::Store::Literal> stored_literal(
             const auto ins=decode_apx_data(image.at(ip,true),image.pe.image_base+ip,nullptr,&effects);
             if (!ins.length) break;
             if (const auto x=xmm_id(source.reg);x>=0) {
-                if (effects.vectors&(1u<<x)) break;
+                if (!(effects.vectors&(1u<<x))) continue;
+                const auto &move=effects.move;
+                if (lanes || move.source>=32 || source.bits>64) break;
+                if (byte*8>=move.bits) return StackOrigin::Store::Literal{ip,0};
+                source.bits=std::min(source.bits,move.bits);
+                extended=move.source<16 ? 32 : move.source;
+                source.reg=extended<32 ? ZYDIS_REGISTER_NONE :
+                    static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+move.source);
                 continue;
             }
             const unsigned id=extended<32 ? extended : gpr_number(source.reg);
@@ -2465,6 +2502,11 @@ std::optional<StackOrigin::Store::Literal> stored_literal(
                 return StackOrigin::Store::Literal{ip,0};
             if (!move.bits || source.bits>64 || (move.bits<source.bits && move.bits<32)) break;
             source.bits=std::min(source.bits,move.bits);
+            if (move.vector<32) {
+                source.reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+move.vector);
+                extended=32;
+                continue;
+            }
             if (move.source<32) {
                 extended=move.source<16 ? 32 : move.source;
                 source.reg=extended<32 ? ZYDIS_REGISTER_NONE :
@@ -2523,6 +2565,9 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
             const auto value=(*move.immediate>>(byte*8))&fixed_width::low(read.bits);
             store.literal={{ip,value}};
             if (read.rsp_offset) text=stack_bits(value,read.bits);
+        } else if (move.vector<32 && read.rsp_offset && !byte && (read.bits==32 || read.bits==64)) {
+            store.reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+move.vector);
+            store.vector_bits=read.bits;
         } else if (move.source<16) {
             store.reg=register_part(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+move.source),read.bits,byte);
         } else if (move.source<32 && !byte) store.extended=apx_gpr_name(move.source,read.bits);
@@ -2545,7 +2590,7 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
         text=stack_bits(literal->value,read.bits);
     } else {
         if ((read.rsp_offset || read.vector_load) && !imm && !byte && (read.bits==32 || read.bits==64) &&
-            xmm_id(v.reg.value)>=0 && xmm_store_copy(op.ins,op.op)) {
+            xmm_id(v.reg.value)>=0 && stack_vector_source(op)==w.source) {
             reg=v.reg.value;
             vector_bits=read.bits;
         }
@@ -2651,7 +2696,8 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
     else if (!store->extended.empty())
         store->literal=stored_literal(decoder,image,path.first(index),ZYDIS_REGISTER_NONE,read.bits,0,0,
                                       extended_part(store->extended).id);
-    else if (!store->literal && write.source>=0) {
+    if (!store->literal && write.source>=0 &&
+        ((store->reg==ZYDIS_REGISTER_NONE && store->extended.empty()) || read.bits<32)) {
         // Some byte ranges have no register name. The complete GPR or
         // known zero vector lanes can still prove the requested bytes.
         Instruction op;
@@ -2659,13 +2705,21 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
         if (!decoder.read(image,path[index],op)) {
             ApxWrites effects;
             if (!decode_apx_data(image.at(path[index],true),0,nullptr,&effects).length ||
-                effects.move.source>=32 || byte*8+read.bits>effects.move.bits) return {};
-            const auto id=effects.move.source;
-            const auto reg=id<16 ? static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+id) : ZYDIS_REGISTER_NONE;
-            store->literal=stored_literal(decoder,image,path.first(index),reg,effects.move.bits,byte,0,id<16 ? 32 : id);
+                byte*8+read.bits>effects.move.bits) return {};
+            const auto &move=effects.move;
+            if (move.vector<32) {
+                const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+move.vector);
+                store->literal=stored_literal(decoder,image,path.first(index),reg,move.bits,byte);
+            } else if (move.source<32) {
+                const auto reg=move.source<16 ? static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+move.source) : ZYDIS_REGISTER_NONE;
+                store->literal=stored_literal(decoder,image,path.first(index),reg,move.bits,byte,0,move.source<16 ? 32 : move.source);
+            } else return {};
         } else if (const auto &src=op.op[write.source];
                    src.type==ZYDIS_OPERAND_TYPE_REGISTER && byte*8+read.bits<=src.size) {
-            if (write.vector_slice && src.size==128 && xmm_id(src.reg.value)>=0) {
+            if ((op.op[0].size==32 || op.op[0].size==64) && stack_vector_source(op)==write.source &&
+                byte*8+read.bits<=op.op[0].size) {
+                store->literal=stored_literal(decoder,image,path.first(index),src.reg.value,op.op[0].size,byte);
+            } else if (write.vector_slice && src.size==128 && xmm_id(src.reg.value)>=0) {
                 const auto first=byte/4,last=(byte*8+read.bits+31)/32;
                 store->literal=stored_literal(decoder,image,path.first(index),src.reg.value,src.size,0,
                                               (1u<<last)-(1u<<first));

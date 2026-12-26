@@ -354,6 +354,26 @@ struct Form {
                 move.source=id(ops[1]);
             if (ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
                 move.immediate=ops[1].imm.value.u&(UINT64_MAX>>(64-move.bits));
+        } else if (ins.operand_count_visible>=2) {
+            // EVEX may include an unmasked opmask operand between the
+            // destination and its source. No arithmetic or conversion.
+            const auto &src=ops[ins.operand_count_visible-1];
+            const auto m=ins.mnemonic;
+            const bool transfer=m==ZYDIS_MNEMONIC_MOVD || m==ZYDIS_MNEMONIC_VMOVD ||
+                                m==ZYDIS_MNEMONIC_MOVQ || m==ZYDIS_MNEMONIC_VMOVQ;
+            const bool scalar=m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_VMOVSS ||
+                              m==ZYDIS_MNEMONIC_MOVSD || m==ZYDIS_MNEMONIC_VMOVSD;
+            if (src.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                auto &move=out.move;
+                if (transfer && out.vectors && id(src)>=0 && (src.size==32 || src.size==64)) {
+                    move.bits=src.size;
+                    move.source=id(src);
+                } else if (((transfer && out.gprs) || ((transfer || scalar) && out.memory)) &&
+                           (ops[0].size==32 || ops[0].size==64) && xmm_id(src.reg.value)>=0) {
+                    move.bits=ops[0].size;
+                    move.vector=xmm_id(src.reg.value);
+                }
+            }
         }
         return out;
     }

@@ -24,8 +24,9 @@ struct ApxInstruction {
 };
 
 struct ApxMove {
-    // Only exact integer MOVs.
-    unsigned bits=0,source=32;
+    // Only bit-preserving moves. A source is a GPR, a scalar XMM
+    // slice, or an immediate. A memory read uses ApxWrites::address.
+    unsigned bits=0,source=32,vector=32;
     std::optional<std::uint64_t> immediate;
 };
 
