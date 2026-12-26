@@ -443,8 +443,11 @@ def run(exe, root):
         if delta >= 4:
             assert other["lines"][0]["rva"] == 0x1008 and "push" in other["lines"][0]["text"]
             assert "u32(" not in str(other)
+        elif delta == 2:
+            assert other["lines"] == [{"rva": 0x1008, "text": "low16: push r19w"}], other
+            assert "upper bits unresolved" in other["scope"]
         else:
-            assert not other["lines"]
+            assert not other["lines"], other
     for raw in ("d54889cc", "d5588922", "62ecfc0c4411", "d5085c"):
         site = 0x1008 + len(bytes.fromhex(raw))
         blocked, = query("c74424200000803f " + raw + " c3", f"origin {site:x},mem32[rsp+32]")
