@@ -2545,10 +2545,11 @@ static std::optional<BaseRelation> frame_relation_before(const Graph &g,const Im
             part.step=part.scan(image,ops.subspan(begin,end-begin),g.origin);
         if (part.step==BaseRelation::Step::Unknown) return false;
         base.assumes_call_frame|=part.assumes_call_frame;
+        base.lower_bound|=part.lower_bound;
         const auto delta=adjustment+part.offset;
         if (part.step==BaseRelation::Step::Established) {
-            if (base.offset!=INT64_MIN && base.offset!=delta) return false;
-            base.offset=delta;
+            if (base.offset!=INT64_MIN && base.offset!=delta) base.lower_bound=true;
+            base.offset=base.offset==INT64_MIN ? delta : std::min(base.offset,delta);
             return true;
         }
         if (ops[begin].ip==entry || g.predecessors(id).empty()) return false;
@@ -2557,7 +2558,13 @@ static std::optional<BaseRelation> frame_relation_before(const Graph &g,const Im
             --edges;
             const auto [it,fresh]=seen.try_emplace(pred,delta);
             if (fresh) todo.push_back(pred);
-            else if (it->second!=delta) return false;
+            else if (it->second!=delta) {
+                base.lower_bound=true;
+                if (delta<it->second) {
+                    it->second=delta;
+                    todo.push_back(pred);
+                }
+            }
         }
         return true;
     };
@@ -2585,9 +2592,27 @@ static std::optional<StackOrigin> frame_suffix(const Graph &g,const Image &image
         if (pos->flow==Flow::Call) { path=path.subspan(n); break; }
         first=static_cast<unsigned>(pos-ops.begin());
     }
-    if (first==missing || path.front()==entry) return {};
+    if (first==missing) return {};
+    // After alloca or stack alignment, RBP-RSP may have a known
+    // minimum but no exact value. Only use it to exclude aliases. Keep
+    // the real RSP store and all of its own reaching definitions.
+    if (const auto store=frame_store(image,path,read,g.origin)) {
+        const auto at=std::lower_bound(ops.begin(),ops.end(),path[store->index],
+            [](const Op &op,std::uint32_t pc){return op.ip<pc;});
+        if (at!=ops.end() && at->ip==path[store->index]) {
+            const auto base=frame_relation_before(g,image,entry,static_cast<unsigned>(at-ops.begin()),remaining);
+            if (base && base->offset>=store->minimum) {
+                auto origin=stack_path_origin(image,path.first(store->index+1),read,g.origin,INT64_MIN,portion);
+                if (origin) {
+                    origin->assumes_call_frame=base->assumes_call_frame;
+                    return origin;
+                }
+            }
+        }
+    }
+    if (path.front()==entry) return {};
     const auto base=frame_relation_before(g,image,entry,first,remaining);
-    if (!base) return {};
+    if (!base || base->lower_bound) return {};
     auto origin=stack_path_origin(image,path,read,g.origin,base->offset,portion);
     if (origin) origin->assumes_call_frame=base->assumes_call_frame;
     return origin;
@@ -2729,7 +2754,8 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
             if (pos!=ops.end() && pos->ip==ip) {
                 unsigned budget=4096;
                 const auto base=frame_relation_before(g,image,entry,static_cast<unsigned>(pos-ops.begin()),budget);
-                if (base && base->offset+*read->offset>=INT32_MIN && base->offset+*read->offset<=INT32_MAX) {
+                if (base && !base->lower_bound && base->offset+*read->offset>=INT32_MIN &&
+                    base->offset+*read->offset<=INT32_MAX) {
                     read->base=ZYDIS_REGISTER_RSP;
                     read->offset=static_cast<std::int32_t>(base->offset+*read->offset);
                     assumed=base->assumes_call_frame;

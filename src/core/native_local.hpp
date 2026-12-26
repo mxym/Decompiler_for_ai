@@ -174,9 +174,19 @@ struct BaseRelation {
     enum class Step { Unseen, Earlier, Established, Unknown };
     std::int64_t offset=INT64_MIN;
     bool assumes_call_frame=false;
+    bool lower_bound=false;
     Step step=Step::Unseen;
     Step scan(const Image &image,std::span<const FlowInstruction> code,OriginCache &cache);
 };
+// A direct RSP store followed only by disjoint RSP writes and writes
+// through RBP. The latter are disjoint if RBP-RSP reaches minimum.
+struct FrameStore {
+    unsigned index;
+    std::int64_t minimum;
+};
+std::optional<FrameStore> frame_store(const Image &image,std::span<const std::uint32_t> path,
+    const OriginScan::StackRead &read,OriginCache &cache);
+
 // An explicit query may retain a narrower low part or the predicate
 // behind a stored boolean. Inference callers require the full value.
 struct StackPortion {

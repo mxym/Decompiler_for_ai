@@ -1259,6 +1259,34 @@ def check_scalar_trials(exe, path):
         rows = views(bad, [full, full])
         assert not any("sub_1000(" in r for r in rows), (bad, rows)
 
+    # An earlier independent use survives a cutoff beyond the replay
+    # window. The possibly overwritten home alone proves no fourth input.
+    for use, expected in (("8b442428 4401c8", True), ("8b442428", False)):
+        code = escaped_home(local="488d4c2420", use=use)[:-2] + "83c007 " * 1450 + "c3"
+        rows = views(code, [full, full], focus=True)
+        assert all(("sub_1000(" in row) == expected for row in rows), rows
+        assert "sub_1000(" not in views(code, [full], focus=True)[0]
+
+    # A local store moves 16 bytes closer to entry SP per iteration.
+    # An open upper limit needs corroboration. A known crossing, even
+    # with the very same instruction, must invalidate the position.
+    start = leaf + "0f57c0 4883ec48 4c8d1424 "
+    loop = "4983c210 410f1142f0 4939d2 75f2 "
+    end = "4883c448 c3"
+    for bound, expected in (("", True), ("488d542440", True), ("488d542450", False),
+                            ("4983c240", False)):
+        rows = views(start + bound + loop + end, [full, full], focus=True)
+        assert all(("sub_1000(" in row) == expected for row in rows), (bound, rows)
+    assert "sub_1000(" not in views(start + loop + end, [full], focus=True)[0]
+    # The sixth parameter is first read on the third iteration.
+    later = ("488d542440 4c8d5c2430 4983c210 410f1142f0 4d39da 7504 03442478 4939d2 75e9 ")
+    rows = views(start + later + end, [six, six], focus=True)
+    assert all("sub_1000(" in row and "mem32[rsp+40]=9" in row for row in rows), rows
+    # Three ordinary paths can also arrive at a store 16 bytes apart.
+    join = "4983c220 85d2 740b 4585c0 740a 4983c220 eb04 4983c210 410f1102 "
+    rows = views(start + join + end, [full, full], focus=True)
+    assert not any("sub_1000(" in row for row in rows), rows
+
     complete = views(gap, [fifth + regs] * 2)
     assert all("sub_1000(" in x for x in complete), complete
     # Disjoint writes do not disturb an independently established
@@ -4246,6 +4274,90 @@ def check_pushed_allocation(exe, path):
         check(unsafe, valid=False)
 
 
+def variable_stack(exe, path, probe, guard):
+    # RBP is exactly entry RSP - 8. The extent below RBP can vary.
+    # The length is rounded to a 16-byte multiple before the page walk.
+    def image(helper=probe, *, prep="89c8 4883e0f0", gap="", step="4829c4", before="", tail="",
+              patch=(), origin=False):
+        helper = bytearray(helper)
+        if patch:
+            helper[patch[0]] = patch[1]
+        target = 0x1000 + (len(helper) + 15) // 16 * 16
+        head = bytes.fromhex("55 4883ec40 488d6c2440 " + prep)
+        if step:
+            head += direct(0xe8, target + len(head), 0x1000)
+        head += bytes.fromhex(" ".join([gap, step, before]))
+        if origin:
+            store = target + len(head)
+            head += bytes.fromhex("c744242007000000 " + tail)
+            at = target + len(head)
+            head += bytes.fromhex("ffd3")
+        else:
+            head += bytes.fromhex("8b4530 0301 03c2 4401c0 4401c8")
+        body = head + bytes.fromhex("4889ec 5d c3")
+        entry = target + (len(body) + 15) // 16 * 16
+        setup = bytes.fromhex("4883ec38 c7442420 09000000 4889d9 ba04000000 41b803000000 41b902000000")
+        pc = entry + len(setup)
+        caller = setup + direct(0xe8, pc, target) + bytes.fromhex("4883c438 c3")
+        data, offsets = program([helper, body, caller])
+        assert offsets == [0x1000, target, entry]
+        append_unwind(data, ["01000000", "010a0345 0a03 0572 0150 0000", "01040100 04620000"])
+        struct.pack_into("<I", data, 0x98+16, entry)
+        path.write_bytes(data)
+        return (store, at) if origin else (target, pc)
+
+    def match(expected, **case):
+        target, pc = image(**case)
+        ask = f"explain call:rva:{pc:x} 1"
+        first, whole, again = run(exe, path, [ask, "explain entry", ask], mode="--session-compact")
+        assert text(first) == text(again), (first, again)
+        for item in (first, whole):
+            line = text(item)
+            assert (f"sub_{target:x}(" in line) == expected, (case, line)
+            if expected:
+                assert "(rbx,edx=4,3,2,mem32[rsp+32]=9)" in line, line
+
+    align = dict(prep="", gap="4883e4e0", step="")
+    match(True)
+    match(True, helper=guard)
+    match(True, **align)
+    match(True, gap="8b19")
+    # A copied upper bound is still a bound. The four-byte read at
+    # offset 68 can end exactly at entry RSP. One byte more can alias.
+    for offset, expected in (("04", True), ("05", False)):
+        match(expected, before="4889e3 4883c340 8b43" + offset)
+    match(True, before="4c8d5c2440 458b13")
+    for instr in ("8b442470", "4889e3 8b4370", "c744247000000000", "488d642440"):
+        match(False, before=instr)
+    match(False, prep="89c8")
+    for gap in ("b001", "4883ec08", "85d2 480f45c1", "85d2 0f45c1", "48f7e2"):
+        match(False, gap=gap)
+    # Changed page step, branch landing, destructive touch or restore.
+    for patch in ((19, 8), (14, 24), (25, 1), (len(probe)-2, 0x5a)):
+        match(False, patch=patch)
+
+    def spill(expected, tail="c645e401", **case):
+        store, pc = image(origin=True, tail=tail, **case)
+        ask = f"origin rva:{pc:x},mem32[rsp+32]"
+        point = f"origin rva:{pc:x},mem32[rbp-32]"
+        first, other, again = run(exe, path, [ask, point, ask], mode="--session-compact")
+        assert first["lines"] == again["lines"]
+        if expected:
+            assert first["lines"] == [{"rva": store, "text": "u32(7)"}], first
+        else:
+            assert "u32(7)" not in text(first), (case, first)
+        # A floor of 64 cannot translate a distinct RBP query by 64.
+        assert "u32(7)" not in text(other), (case, other)
+
+    for case in ({}, align, dict(helper=guard)):
+        spill(True, **case)
+        spill(False, "c645e301", **case)
+    for tail in ("c645df01", "c645e401 88442423", "4889dd c645e401", "884600"):
+        spill(False, tail)
+    spill(False, gap="4889c8")
+    spill(False, patch=(25, 1))
+
+
 def check_stack_probe(exe, path):
     # Win64 stack probes save RCX and RAX during a page walk. The
     # allocation in the unwind table must match the code as well.
@@ -4310,6 +4422,7 @@ def check_stack_probe(exe, path):
         "4883ec10 4c891424 4c895c2408 4d31db 4c8d542418 4929c2 4d0f42d3 "
         "654c8b1c2510000000 4d39da 7316 664181e200f0 "
         "4d8d9b00f0ffff 41c60300 4d39da 75f0 4c8b1424 4c8b5c2408 4883c410 c3")
+    variable_stack(exe, path, probe, guard)
     target = 0x1000 + (len(guard) + 15) // 16 * 16
     head = bytes.fromhex("55 488dac24e0f0ffff b820100000")
     probe_site = target + len(head)

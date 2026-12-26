@@ -11,6 +11,8 @@ using WinStackWidths=std::array<std::uint8_t,16>;
 // The caller's allocation needs separate evidence. The page-touching
 // variant can write beyond the return address and two register saves.
 bool verified_probe_body(const Image &image,std::uint32_t target,bool *saves_only=nullptr);
+// A returned unsigned page walk also bounds the following SUB RSP,RAX.
+bool verified_stack_descent(const Image &image,std::uint32_t target);
 // Verify both the caller's fixed allocation and the helper's register
 // effects. This does not establish a general memory or flags contract.
 bool preserved_probe_call(const Image &image,std::uint32_t ip,std::uint32_t target,unsigned length);

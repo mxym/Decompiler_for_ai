@@ -2830,9 +2830,11 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
 BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowInstruction> code,OriginCache &cache) {
     const Decoder decoder(&cache);
     offset=0;
+    bool need_probe=false;
     for (auto it=code.rbegin();it!=code.rend();++it) {
         Instruction op;
         if (!decoder.read(image,it->ip,op)) {
+            if (need_probe) return Step::Unknown;
             ApxWrites effects;
             if (decode_apx_data(image.at(it->ip,true),0,nullptr,&effects).length!=it->length ||
                 effects.writes(4) || effects.writes(5)) return Step::Unknown;
@@ -2840,6 +2842,21 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
         }
         const auto &ins=op.ins;
         if (ins.length!=it->length || opaque(ins)) return Step::Unknown;
+        if (need_probe) {
+            // A single block guarantees no jump can bypass this call.
+            if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+                const auto target=std::int64_t(it->ip)+ins.length+ins.raw.imm[0].value.s;
+                if (!ins.raw.imm[0].is_relative || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                    ins.operand_width!=64 || target<=0 || target>UINT32_MAX ||
+                    !verified_stack_descent(image,static_cast<std::uint32_t>(target))) return Step::Unknown;
+                need_probe=false;
+            } else for (unsigned i=0;i<ins.operand_count;++i) {
+                const auto &v=op.op[i];
+                if (writes(v,ZYDIS_REGISTER_RAX) || writes(v,ZYDIS_REGISTER_RSP) ||
+                    writes(v,ZYDIS_REGISTER_RBP)) return Step::Unknown;
+            }
+            continue;
+        }
         if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
             if (call_to_next(ins)) return Step::Unknown;
             const auto effect=StackHistory::frame_effect(decoder,image,it->ip,ins,Frame{0,0});
@@ -2847,6 +2864,27 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
             if (effect.kind!=StackHistory::FrameEffect::Convention) return Step::Unknown;
             assumes_call_frame=true;
             continue;
+        }
+        if (ins.operand_count_visible==2 && op.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            op.op[0].reg.value==ZYDIS_REGISTER_RSP) {
+            const auto &src=op.op[1];
+            if (ins.mnemonic==ZYDIS_MNEMONIC_AND && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                std::has_single_bit(0-src.imm.value.u)) {
+                lower_bound=true;
+                continue;
+            }
+            if (!image.sysv_abi() && ins.mnemonic==ZYDIS_MNEMONIC_SUB &&
+                src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_RAX) {
+                lower_bound=need_probe=true;
+                continue;
+            }
+            if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                src.reg.value==ZYDIS_REGISTER_RBP) return Step::Established;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && stack_address_operand(op,src) &&
+                src.mem.base==ZYDIS_REGISTER_RBP && src.mem.index==ZYDIS_REGISTER_NONE) {
+                offset-=src.mem.disp.value;
+                return Step::Established;
+            }
         }
         // RBP can be established before nonvolatile saves and a fixed
         // allocation. Work backwards in coordinates at the block end.
@@ -2883,7 +2921,36 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
             return Step::Established;
         }
     }
-    return Step::Earlier;
+    return need_probe ? Step::Unknown : Step::Earlier;
+}
+
+std::optional<FrameStore> frame_store(const Image &image,std::span<const std::uint32_t> path,
+        const OriginScan::StackRead &read,OriginCache &cache) {
+    if (read.base!=ZYDIS_REGISTER_RSP || !read.offset || !read.bits || read.bits>64 ||
+        read.bits%8 || path.empty() || path.size()>128) return {};
+    const Decoder decoder(&cache);
+    const auto start=std::int64_t(*read.offset),end=start+read.bits/8;
+    auto minimum=INT64_MIN;
+    for (auto n=static_cast<unsigned>(path.size());n;--n) {
+        Instruction op;
+        if (!decoder.read(image,path[n-1],op) || opaque(op.ins) ||
+            op.ins.meta.category==ZYDIS_CATEGORY_CALL) return {};
+        for (unsigned i=0;i<op.ins.operand_count;++i) {
+            const auto &v=op.op[i];
+            if (writes(v,ZYDIS_REGISTER_RSP) || writes(v,ZYDIS_REGISTER_RBP)) return {};
+            if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            if (i || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || v.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+                !frame_slot(v,op.ins.address_width) || !v.size || v.size>64 || v.size%8) return {};
+            const auto at=v.mem.disp.value;
+            if (v.mem.base==ZYDIS_REGISTER_RBP) {
+                minimum=std::max(minimum,end-at);
+            } else if (at<end && at+v.size/8>start) {
+                if (at>start || at+v.size/8<end || minimum==INT64_MIN) return {};
+                return FrameStore{n-1,minimum};
+            }
+        }
+    }
+    return {};
 }
 
 struct StoreView { bool split=false,fields=false; };

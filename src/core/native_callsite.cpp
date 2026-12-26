@@ -2640,7 +2640,7 @@ public:
             if (op.ins.operand_count_visible==2 && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                 dst.reg.value==ZYDIS_REGISTER_RSP) {
                 if (target && m==ZYDIS_MNEMONIC_SUB && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                    src.reg.value==ZYDIS_REGISTER_RAX && verified_probe_body(image,target)) return;
+                    src.reg.value==ZYDIS_REGISTER_RAX && verified_stack_descent(image,target)) return;
                 if (m==ZYDIS_MNEMONIC_AND && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                     std::has_single_bit(0-src.imm.value.u)) return;
                 if ((m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) &&
