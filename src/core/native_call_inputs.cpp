@@ -3735,6 +3735,19 @@ struct Probe {
                 next.stop=next.fixed_import=false;
                 if (!transfer(s,ins,ops,tail,&next)) return false;
                 if (tail || next.stop) return true;
+                if (!depth && !unix_abi && !layout && !extended && !possible_handler && !cleanups &&
+                    !shared_lifetime && !leaf_only && bytes.size()==extent &&
+                    (s.off==extent || bytes[s.off]==0xcc) &&
+                    dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative) {
+                    // A boundary or breakpoint is only a candidate.
+                    // Require independent proof of no fall-through.
+                    const auto to=std::int64_t(base)+s.off+dest.imm.value.s;
+                    if (to>0 && to<=UINT32_MAX &&
+                        NoReturnCalls(image).stops(base+s.off-ins.length,static_cast<U32>(to))) {
+                        exit_seen=true;
+                        return true;
+                    }
+                }
                 s.facts.retain(nonvolatile);
                 call_end=s.off;
                 fixed_import=next.fixed_import;
@@ -4623,7 +4636,8 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         !result.inputs.count && !result.inputs.trial && !probe.input_conflict && !probe.inconsistent_decode &&
         !probe.normal_exit && !probe.exhausted && !budget.cycles && n==extent && n<=256 &&
         image.readonly_section(target,n,true) && image.loader_unchanged(target,n) &&
-        (probe.empty_terminal() || (probe.rejected_flow && empty_terminal_wrapper(image,target,bytes.first(n)))))
+        (probe.empty_terminal() || ((probe.rejected_flow || probe.exit_seen) &&
+                                    empty_terminal_wrapper(image,target,bytes.first(n)))))
         result.inputs.empty_trial=true;
     // Even an anonymous leaf with an indirect exit may have a definite
     // memory read before any branch. Pass only that positive witness,

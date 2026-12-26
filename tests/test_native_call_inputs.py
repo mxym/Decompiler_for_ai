@@ -1744,6 +1744,37 @@ def check_register_forwarding(exe, path):
         assert "sub_1010(" not in row, row
 
 
+def check_input_call_end(exe, path):
+    # One path returns after reading RCX. The other calls an independent
+    # helper. Only the helper's proven control flow can close this arm.
+    def inspect(helper="b905000000 cd29", after="cc", unwind=True, clear=True):
+        wrapper = bytes.fromhex("4883ec28 8b01 85c0 7405 4883c428 c3")
+        if clear:
+            wrapper += bytes.fromhex("31c9 31d2 4531c0 4531c9")
+        wrapper += direct(0xe8, 0x1010 + len(wrapper), 0x1000) + bytes.fromhex(after)
+        entry = 0x1010 + (len(wrapper) + 15) // 16 * 16
+        put = bytes.fromhex("4883ec28 4889d9")
+        pc = entry + len(put)
+        caller = put + direct(0xe8, pc, 0x1010) + bytes.fromhex("4883c428 c3")
+        data, entries = program([bytes.fromhex(helper), wrapper, caller])
+        struct.pack_into("<I", data, 0x98 + 16, entries[2])
+        if unwind:
+            table = len(data) - 36
+            data.extend(bytes.fromhex("01040100 04420000"))
+            struct.pack_into("<III", data, 0x98 + 240 + 40 + 8, 44, 0x2000, 44)
+            struct.pack_into("<I", data, table + 20, 0x2024)
+        path.write_bytes(data)
+        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+        return text(row)
+
+    for after in ("", "cc", "cc 030a c3"):
+        assert "sub_1010(rbx)" in inspect(after=after)
+    for helper in ("c3", "b8cd290000 c3", "85c9 7402 cd29 c3"):
+        assert "sub_1010(" not in inspect(helper)
+    assert "sub_1010(" not in inspect(unwind=False)
+    assert "sub_1010(" not in inspect(clear=False)
+
+
 def check_repeated_stack_setup(exe, path):
     # The ordinary and deduplicated walks see the same slots. The
     # ordinary walk spends its helper allowance before the last call
@@ -5706,6 +5737,7 @@ if __name__ == "__main__":
         check_local_index(exe, root / "local-index.dll")
         check_input_terminal(exe, root / "input-terminal.dll")
         check_register_forwarding(exe, root / "register-forwarding.dll")
+        check_input_call_end(exe, root / "input-call-end.dll")
         check_biased_frame(exe, root / "biased-frame.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_late_helpers(exe, root / "late-helpers.dll")
