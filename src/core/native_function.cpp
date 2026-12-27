@@ -3540,6 +3540,8 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
         auto after = ip + op.ins.length;
         unsigned nops = 1;
         if (entry_stack.left) entry_stack.step(body,ip,op);
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH && op.ops[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+            body.has_immediate_push=true;
         if (op.ins.mnemonic == ZYDIS_MNEMONIC_NOP && !(op.ins.attributes & special_prefix)) {
             while (next != code.ops.end() && next->first == after && !next->second.incoming &&
                    next->second.ins.mnemonic == ZYDIS_MNEMONIC_NOP && !(next->second.ins.attributes & special_prefix)) {
@@ -4334,7 +4336,8 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
         (call.preview_input && (!code.automatic_types || !code.operand_names.empty())) ||
         (call.compact_label && expression) || (!expression && call.indented!=use.indented) ||
         use.compact_label ||
-        use.compact_count!=1 || (use.kind!=Kind::Statement && use.kind!=Kind::Condition)) return {};
+        use.compact_count!=1 || (use.kind!=Kind::Statement && use.kind!=Kind::Condition &&
+        (use.kind!=Kind::Assembly || !use.op || use.op->ins.mnemonic!=ZYDIS_MNEMONIC_XCHG))) return {};
     const auto it=code.ops.find(use.rva);
     if (it==code.ops.begin() || it==code.ops.end() || &std::prev(it)->second!=&op ||
         std::prev(it)->first+op.ins.length!=use.rva || use.rva==*op.direct ||
@@ -4343,15 +4346,24 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     if (read.incoming || read.names || read.ins.operand_count_visible!=2 ||
         (read.ins.attributes&special_prefix)) return {};
     const auto &a=read.ops[0],&b=read.ops[1];
-    const bool copy=use.kind==Kind::Statement;
-    const auto &source=copy ? b : a;
+    const bool swap=read.ins.mnemonic==ZYDIS_MNEMONIC_XCHG;
+    const bool copy=use.kind==Kind::Statement || swap;
+    const bool reverse=swap && a.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        full_register(a.reg.value)==ZYDIS_REGISTER_RAX;
+    const auto &destination=reverse ? b : a;
+    const auto &source=copy && !reverse ? b : a;
     if (source.type!=ZYDIS_OPERAND_TYPE_REGISTER || full_register(source.reg.value)!=ZYDIS_REGISTER_RAX ||
         source.reg.value==ZYDIS_REGISTER_AH) return {};
     if (copy) {
-        if (read.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || use.region!=RegionForm::None || use.compact_exit() ||
-            a.type!=ZYDIS_OPERAND_TYPE_REGISTER || a.size!=b.size || a.size<32) return {};
-        const auto dst=full_register(a.reg.value);
+        if ((!swap && read.ins.mnemonic!=ZYDIS_MNEMONIC_MOV) || use.region!=RegionForm::None || use.compact_exit() ||
+            destination.type!=ZYDIS_OPERAND_TYPE_REGISTER || a.size!=b.size || a.size<32) return {};
+        const auto dst=full_register(destination.reg.value);
         if (dst<=ZYDIS_REGISTER_RAX || dst>ZYDIS_REGISTER_R15 || dst==ZYDIS_REGISTER_RSP) return {};
+        // A size-optimized result copy also writes the old destination
+        // into RAX. Elide that half only after proving it is dead.
+        if (swap && (expression || use.count!=1 || read.non_branch_entry || read.remote_label ||
+            read.loop_head || read.guard_end || !dead_from(image,code,use.rva+read.ins.length,ZYDIS_REGISTER_RAX)))
+            return {};
     } else {
         const auto &branch=*use.op;
         const auto m=branch.ins.mnemonic;
@@ -4424,7 +4436,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
             value.erase(0,where.size()+4);
             value+=" /* "+where+" */";
         }
-        if (!dead_from(image,code,use.rva+read.ins.length,source.reg.value)) {
+        if (!swap && !dead_from(image,code,use.rva+read.ins.length,source.reg.value)) {
             // Preserve the full result if a later instruction can use it.
             // An EAX assignment here would invent high-half zeroing.
             if (!copy || source.size!=64) return {};
@@ -4448,7 +4460,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     if (projected_at && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
         op.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && op.ins.opcode==0xe8)
         *projected_at=std::prev(it)->first;
-    if (copy) return setup+reg(a.reg.value)+"="+value;
+    if (copy) return setup+reg(destination.reg.value)+"="+value;
     if (kind==Projection::Operand) return value;
     return render_condition(image,code,use,true,{source.reg.value,std::move(value)},expression);
 }
@@ -5407,10 +5419,10 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 }
             }
             const auto &call=body.compact_at(id);
-            std::array<const BodyRow *,6> preceding{};
-            const auto n=std::min(kept,preceding.size());
+            std::array<const BodyRow *,8> preceding{};
+            const auto n=std::min(kept,body.has_immediate_push ? preceding.size() : std::size_t{6});
             CallArgumentValues prepared;
-            // At most six preceding rows per call. The scan never crosses
+            // Allow four PUSH/POP pairs. The scan never crosses
             // an earlier call, so a newly recognized site cannot spend the
             // allowance of a later, independent argument group.
             if (n && call.kind==BodyRowKind::ForwardCall) {
@@ -5451,8 +5463,10 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                     auto next=kept-n;
                     for (auto j=kept-n;j<kept;++j) {
                         const auto back=kept-1-j;
-                        if (prepared.remove_rows&(1u<<back)) saved|=preceding[back]->saved_input;
-                        else index[next++]=index[j];
+                        if (prepared.remove_rows&(1u<<back)) {
+                            saved|=preceding[back]->saved_input;
+                            if (preceding[back]->kind==BodyRowKind::Assembly) --raw;
+                        } else index[next++]=index[j];
                     }
                     kept=next;
                 }

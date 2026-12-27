@@ -2445,12 +2445,12 @@ public:
         if (!callee.supports(extra) || !(callee.wide&(1u<<extra))) return false;
         return win64_call_peers(image,entry).supports(extra);
     }
-    unsigned prepared(Iter call,const CallInputs &inputs,std::span<const Reg> args) {
+    unsigned prepared(Iter call,const CallInputs &inputs,std::span<const Reg> args,unsigned known=0) {
         if (!inputs.required || !code.partial.empty() || code.windowed || code.fragment || code.overlap) return 0;
         unsigned present=0;
         remaining=96;
         for (unsigned i=0;i<inputs.count && remaining && total;++i)
-            if ((inputs.required&(1u<<i)) && before(call,args[i],bytes(inputs.bits[i]),false,10)) present|=1u<<i;
+            if ((inputs.required&~known&(1u<<i)) && before(call,args[i],bytes(inputs.bits[i]),false,10)) present|=1u<<i;
         return present;
     }
 
@@ -2777,16 +2777,28 @@ public:
 
     // A locally consumed address can still be the next argument. Look
     // past the final moves, up to the preceding call or block boundary.
-    bool next_argument_used(Iter call,unsigned count) const {
+    bool next_argument_used(Iter call,unsigned count,unsigned uncertain) const {
         if (count>=std::size(win)) return false;
         const unsigned mask=bit(win[count]);
+        bool earlier=false;
+        unsigned possible=0;
+        for (unsigned i=count;i<std::size(win);++i)
+            if (uncertain&(1u<<i)) possible|=bit(win[i]);
         for (unsigned left=48;left && call!=code.ops.begin();--left) {
             if (call->second.incoming || !fallthrough(call)) break;
             const auto &[pc,op]=*--call;
             if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) break;
             if (!visible_data(op.ins)) continue;
-            for (unsigned i=0;i<op.ins.operand_count_visible;++i)
-                if (inputs(op.ops[i])&mask) return true;
+            // A literal POP can finish the ordinary competition scan.
+            // Behind it, check all still-open ordinals for an actual
+            // setter, even if an intervening position is forwarded.
+            earlier|=op.literal_pop;
+            for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
+                const auto &v=op.ops[i];
+                if (inputs(v)&mask) return true;
+                if (earlier && v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) && (bit(v.reg.value)&possible)) return true;
+            }
         }
         return false;
     }
@@ -2819,7 +2831,9 @@ public:
         // The local and forwarding checks may prove different positions.
         const auto local=local_definitions(call,candidate,required|trial.relayed,true);
         const bool full=(local&required)==required;
-        const unsigned inherited=!full && !integer ? required&~(prepared(call,candidate,regs)|local) : 0;
+        // A local definition already closes its ordinal. Reserve the
+        // shared path budget for the remaining forwarded positions.
+        const unsigned inherited=!full && !integer ? required&~(prepared(call,candidate,regs,local)|local) : 0;
         if (inherited) {
             // A subsequent stack read fixes the earlier ordinals. Do
             // not borrow entry values for a mandatory full setup, or
@@ -2855,7 +2869,7 @@ public:
             (!trial.site_only || !(candidate.required&~local)) &&
             trial_area(call,count,full) &&
             (!count || candidate.vectors || local_definitions(call,candidate,15,true)) &&
-            (!integer || !out.unresolved || !next_argument_used(call,candidate.count)) && relay();
+            (!integer || !out.unresolved || !next_argument_used(call,candidate.count,out.unresolved)) && relay();
         if (!local_only && (trial.site_only || (integer && !full))) return false;
         FunctionCode::KnownCall evidence;
         // The same ordinal may still be live in the integer bank
@@ -3671,7 +3685,11 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             }
             flow.used=(flow.used&~written)|read;
             flow.covered|=written;
-            if (frame_change || op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH || op.ins.mnemonic==ZYDIS_MNEMONIC_POP) {
+            // The old stack boundary still ends the search for optional
+            // extra positions. Cross a balanced pair when a required
+            // stack store, XMM setter or full-width GPR is outstanding.
+            if ((op.literal_pop && !flow.stack_needed && !flow.vectors_needed && !flow.partial_gpr) ||
+                frame_change || op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH || op.ins.mnemonic==ZYDIS_MNEMONIC_POP) {
                 // With an open extent, a different RSP epoch can place an
                 // earlier write in the outgoing slot. Only the entry's
                 // own private allocation ends this part of the proof.
@@ -3814,6 +3832,111 @@ Signature open_call_signature(const Image &image,U32 target,bool dwarf,bool pdb)
     return result;
 }
 
+static bool pushed_literal(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+    return ins.mnemonic==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64 &&
+        ins.operand_count_visible==1 && ops[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+        ((ins.opcode==0x6a && ins.length==2 && ins.raw.imm[0].size==8) ||
+         (ins.opcode==0x68 && ins.length==5 && ins.raw.imm[0].size==32));
+}
+
+static std::uint64_t pushed_number(const FunctionOp &push) {
+    const auto imm=push.ops[0].imm.value.u;
+    return static_cast<std::uint64_t>(push.ins.length==2 ? std::int8_t(imm) : std::int32_t(imm));
+}
+
+static bool popped_gpr(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+    return ins.mnemonic==ZYDIS_MNEMONIC_POP && ins.operand_count_visible==1 &&
+        ins.length<=2 && ins.opcode>=0x58 && ins.opcode<=0x5f &&
+        !(ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) &&
+        ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].size==64 &&
+        gpr_number(ops[0].reg.value)>=0 && ops[0].reg.value!=ZYDIS_REGISTER_RSP;
+}
+
+static bool between_stack_copies(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+    if (!visible_data(ins) || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+    for (unsigned i=0;i<ins.operand_count_visible;++i) {
+        const auto &v=ops[i];
+        if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(v.reg.value)==4) return false;
+        if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && ((v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
+            gpr_number(v.mem.base)==4 || gpr_number(v.mem.index)==4)) return false;
+    }
+    return true;
+}
+
+// The call walkers share register definitions, path joins and stack
+// aliases. Expose a matched PUSH/POP as [rsp-8]=imm; dst=imm for
+// this pass only. Keep both instruction addresses and lengths. The
+// cached assembly, entry state and subsequent queries use the originals.
+class StackImmediates {
+    struct Pair {
+        FunctionOp *push,*pop;
+        ZydisDecodedOperand literal;
+        ZyanU8 push_count,pop_count;
+    };
+    std::vector<Pair> pairs;
+
+    void match(FunctionOp &push,FunctionOp &pop) {
+        pairs.push_back({&push,&pop,push.ops[0],push.ins.operand_count,pop.ins.operand_count});
+        auto source=push.ops[0];
+        source.id=1;
+        source.size=64;
+        source.imm.value.u=pushed_number(push);
+        for (auto *op:{&push,&pop}) {
+            op->ins.mnemonic=ZYDIS_MNEMONIC_MOV;
+            op->ins.meta.category=ZYDIS_CATEGORY_DATAXFER;
+            op->ins.operand_count=op->ins.operand_count_visible=2;
+            op->ops[1]=source;
+        }
+        auto &slot=push.ops[0];
+        slot={};
+        slot.visibility=ZYDIS_OPERAND_VISIBILITY_EXPLICIT;
+        slot.actions=ZYDIS_OPERAND_ACTION_WRITE;
+        slot.size=64;
+        slot.type=ZYDIS_OPERAND_TYPE_MEMORY;
+        slot.mem.type=ZYDIS_MEMOP_TYPE_MEM;
+        slot.mem.segment=ZYDIS_REGISTER_SS;
+        slot.mem.base=ZYDIS_REGISTER_RSP;
+        slot.mem.disp.has_displacement=true;
+        slot.mem.disp.value=-8;
+        pop.literal_pop=true;
+    }
+public:
+    void apply(const Image &image,FunctionCode &code) {
+        for (auto it=code.ops.begin();it!=code.ops.end();++it) {
+            auto &push=it->second;
+            if (!pushed_literal(push.ins,push.ops) || push.names || push.folded) continue;
+            auto next=std::next(it);
+            auto end=it->first+push.ins.length;
+            for (unsigned left=8;left && next!=code.ops.end() && next->first==end;++next,--left) {
+                auto &op=next->second;
+                if (op.incoming || op.non_branch_entry || op.remote_label || op.names || op.folded) break;
+                if (popped_gpr(op.ins,op.ops)) {
+                    match(push,op);
+                    it=next;
+                    break;
+                }
+                if (op.as_flow(next->first,image.pe.subsystem).flow!=Flow::Next ||
+                    !between_stack_copies(op.ins,op.ops)) break;
+                end+=op.ins.length;
+            }
+        }
+    }
+    ~StackImmediates() {
+        for (const auto &[push,pop,literal,pushed,popped]:pairs) {
+            push->ins.mnemonic=ZYDIS_MNEMONIC_PUSH;
+            push->ins.meta.category=ZYDIS_CATEGORY_PUSH;
+            push->ins.operand_count=pushed;
+            push->ops[0]=literal;
+            pop->ins.mnemonic=ZYDIS_MNEMONIC_POP;
+            pop->ins.meta.category=ZYDIS_CATEGORY_POP;
+            pop->ins.operand_count=popped;
+            pop->literal_pop=false;
+            push->ins.operand_count_visible=pop->ins.operand_count_visible=1;
+            push->ops[1]=pop->ops[1]={};
+        }
+    }
+};
+
 // Layout and presentation have separate gates. A known callee may read
 // registers even when the caller's surrounding paths are incomplete.
 void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry,
@@ -3821,6 +3944,9 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                     const CallWindow *view=nullptr) {
     if (image.project || code.overlap || code.ops.empty()) return;
     const bool unwind=!roots.empty();
+    StackImmediates pairs;
+    if (body.has_immediate_push && !unwind && !image.sysv_abi() && !code.fragment && !code.windowed &&
+        code.bound && !code.inferred && code.local_branches_known() && code.partial.empty()) pairs.apply(image,code);
     const auto args=slots(image);
     const bool dwarf=image.debug && image.debug->available();
     const bool pdb=image.pdb && image.pdb->available();
@@ -5891,14 +6017,46 @@ CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &cod
     const auto args=slots(image).first(site.count);
     unsigned read_after=0,written_after=0;
     auto after=call.rva;
-    for (unsigned i=0;i<preceding.size();++i) {
+    unsigned matched=0;
+    for (unsigned i=0;i<preceding.size() && i-matched<6;++i) {
         const auto &row=*preceding[i];
-        if (row.kind!=BodyRowKind::Statement || row.region!=RegionForm::None || row.indented!=call.indented ||
-            row.compact_label || row.compact_count!=1 || row.count!=1 || row.compact_exit() ||
-            row.op->incoming || row.op->non_branch_entry || row.op->guard_end || row.op->loop_head ||
-            row.rva==code.ops.begin()->first || row.rva+row.op->ins.length!=after || code.transfers.contains(row.rva))
-            break;
+        const auto adjacent=[&](const BodyRow &r,U32 end) {
+            return r.op && r.region==RegionForm::None && r.indented==call.indented &&
+                !r.compact_label && r.compact_count==1 && r.count==1 && !r.compact_exit() &&
+                !r.op->incoming && !r.op->non_branch_entry && !r.op->remote_label &&
+                !r.op->guard_end && !r.op->loop_head && r.rva!=code.ops.begin()->first &&
+                r.rva+r.op->ins.length==end && !code.transfers.contains(r.rva);
+        };
+        if (!adjacent(row,after)) break;
         const auto &op=*row.op;
+        if (row.kind==BodyRowKind::Stack && i+1<preceding.size() && site.literals &&
+            popped_gpr(op.ins,op.ops) && call.op->direct && !site.sequence_setup && !code.windowed &&
+            !image.sysv_abi()) {
+            // The following PUSH or CALL overwrites the temporary slot.
+            // Preserve any register still needed by another statement
+            // or the caller's return, including a possible second result.
+            const auto &push=*preceding[i+1];
+            if (push.kind!=BodyRowKind::Assembly || !adjacent(push,row.rva) ||
+                !pushed_literal(push.op->ins,push.op->ops)) break;
+            const auto reg=op.ops[0].reg.value;
+            const auto pos=std::find(args.begin(),args.end(),reg);
+            if (pos==args.end()) break;
+            const auto idx=static_cast<unsigned>(pos-args.begin());
+            const auto mask=1u<<idx;
+            if (!(site.literals->mask&site.inputs&~(site.literals->stack_addresses|site.vectors)&mask) ||
+                site.literals->values[idx]!=pushed_number(*push.op)) break;
+            if (!(bit(reg)&(read_after|written_after)) &&
+                dead_from(image,code,call.rva+call.op->ins.length,reg)) {
+                result.values[idx]=call_literal(site,idx);
+                result.remove_rows|=3u<<i;
+            }
+            written_after|=bit(reg);
+            after=push.rva;
+            ++i;
+            ++matched;
+            continue;
+        }
+        if (row.kind!=BodyRowKind::Statement) break;
         const auto m=op.ins.mnemonic;
         if (op.ins.meta.category==ZYDIS_CATEGORY_CALL || op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
             address_hint(op.ins) || (op.ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;

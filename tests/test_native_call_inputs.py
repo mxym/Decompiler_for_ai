@@ -1935,7 +1935,7 @@ def check_tail_replacement(exe, path):
     incoming = "c644242005 c744242807000000 "
     regs = "4889d9 ba04000000 41b803000000 41b902000000"
 
-    def verify(before=front, ending=rewrite, target=child, stores=(incoming, incoming)):
+    def verify(before=front, ending=rewrite, target=child, stores=(incoming, incoming), unwind=False):
         bodies = [bytes.fromhex(target)]
         wrapper = 0x1000 + (len(bodies[0]) + 15) // 16 * 16
         code = bytes.fromhex(before + ending)
@@ -1948,6 +1948,8 @@ def check_tail_replacement(exe, path):
             bodies.append(put + direct(0xe8, pcs[-1], wrapper) + bytes.fromhex("4883c438 c3"))
         data, entries = program(bodies)
         struct.pack_into("<I", data, 0x98 + 16, entries[2])
+        if unwind:
+            append_unwind(data, ["01050200 0532 0130"])
         path.write_bytes(data)
         rows = run(exe, path, [f"explain call:rva:{pc:x} 1" for pc in pcs], mode="--session-compact")
         return [text(row) for row in rows]
@@ -1961,6 +1963,15 @@ def check_tail_replacement(exe, path):
                     dict(stores=(incoming, incoming + "89442430 "))):
         rows = verify(**options)
         assert not any("sub_1020(" in line for line in rows), (options, rows)
+
+    # A helper can leave register positions open at an indirect call
+    # while reading only known stack bytes on every returning path.
+    helper = "53 4883ec20 8b5c2450 035c2458 0319 01d3 4401c3 ff11 01d8 4883c420 5b c3"
+    shown = verify(target=helper, unwind=True)
+    assert all("sub_1020(" in line and "mem8[rsp+32]=5,mem32[rsp+40]=7)" in line for line in shown), shown
+    for rows in (verify(target=helper), verify(target=helper, unwind=True, ending="89442428"),
+                 verify(target=helper.replace("8b5c2450", "895c2450"), unwind=True)):
+        assert not any("sub_1020(" in line for line in rows), rows
 
 
 def check_stack_lanes(exe, path):
@@ -4229,6 +4240,141 @@ def check_repeated_call_window(exe, path):
         focused, raw, again = run(exe, path, [query, "asm @1 1", query], mode="--session-compact")
         assert text(focused) == text(again) == line, (focused, again)
         assert focused["lines"][0]["rva"] == raw["lines"][0]["rva"] == site, (focused, raw)
+
+
+def check_stack_immediates(exe, path):
+    # Size-optimized Win64 code often spells a register literal as
+    # PUSH imm8/imm32 and POP r64. Query both sides of the assembly
+    # view to check that value propagation preserves the real bytes.
+    def pair(setup, target="4889c8 4801d0 c3", register="rdx", after=""):
+        leaf = bytes.fromhex(target)
+        start = 0x1000 + ((len(leaf) + 15) & ~15)
+        prefix = bytes.fromhex("4883ec38 " + setup)
+        pc = start + len(prefix)
+        caller = prefix + direct(0xe8, pc, 0x1000) + bytes.fromhex(after + " 4883c438 c3")
+        data, locations = program([leaf, caller])
+        assert locations[-1] == start
+        struct.pack_into("<I", data, 0x98 + 16, start)
+        path.write_bytes(data)
+        focused = f"explain call:rva:{pc:x} 1"
+        full = f"explain rva:{start:x} 64"
+        first, body, origin, assembly, repeat, again = run(exe, path, [
+            focused, full, f"origin rva:{pc:x},{register}", f"function-asm rva:{start:x} 64",
+            focused, full])
+        assert first == repeat and body == again
+        assert any(line["rva"] == pc for line in assembly["lines"])
+        return tuple(map(text, (first, body, origin, assembly)))
+
+    for setup, literal in (("6a01 5a", "1"), ("6a80 5a", "0xffffffffffffff80"),
+                           ("6880000000 5a", "128"), ("6800000080 5a", "0xffffffff80000000")):
+        focused, body, origin, assembly = pair(setup)
+        assert focused == f"sub_1000(entry.rcx,{literal})", focused
+        assert "pop rdx\nstack store: push " in origin, origin
+        assert "push " in assembly and "pop rdx" in assembly, assembly
+    assert pair("6a20 31c9 5a")[0] == "sub_1000(0,32)"
+    assert pair("6a30 5a ffca")[0] == "sub_1000(entry.rcx,47)"
+    assert "mov ecx, 0x01" in pair("b901000000 51 5a")[2]
+    assert "stack store: mov [rsp], rax" in pair("6a30 48890424 5a")[2]
+    assert "stack store: push 0x30" in pair("6a30 5a 488b5424f8")[2]
+    # Alternate entries, stack-sensitive instructions and partial writes
+    # must prevent a literal from reaching the focused call.
+    for setup in ("85c0 7402 6a30 5a", "6a30 48890424 5a", "6a30 488d4c2420 5a",
+                  "666a30 665a", "6a30 5c", "6a30 9c 5a", "6a30 5a b201", "6a30 5a 31d2"):
+        shown = pair(setup)[0]
+        assert ",48)" not in shown, (setup, shown)
+
+    setup = "c744242007000000 6a10 4159 6a0b 4158 6a0d 5a 6a01 59"
+    focused, body, origin, assembly = pair(setup, "8b442428 0301 03c2 4401c0 4401c8 c3")
+    assert focused == "sub_1000(1,13,11,16,mem32[rsp+32]=7)", focused
+    assert "sub_1000(1,13,11,16,u32(7))" in body, body
+    assert "push 0x0D" in origin, origin
+    assert assembly.count("push ") == 4 and assembly.count("pop ") == 4, assembly
+
+    # Compact bodies can omit a dead temporary, but not a later read of it.
+    for op, reg in (("4893", "rbx"), ("4987c0", "r8"), ("4190", "r8d")):
+        focused, body, _, assembly = pair("6a01 59", "4889c8 c3", after=op + " 31c0")
+        suffix = "eax" if op == "4190" else "rax"
+        assert focused == f"{reg}=sub_1000(1).{suffix}", focused
+        assert focused in body and "push " not in body and "pop " not in body and "xchg " not in body, body
+        assert "push " in assembly and "pop rcx" in assembly and "xchg " in assembly, assembly
+        full, = run(exe, path, ["decompile rva:1010 32"])
+        assert "push " in text(full) and "xchg " in text(full), text(full)
+    live = pair("6a01 59", "4889c8 c3", after="4889c8")[1]
+    assert "push 1\npop rcx" in live and "rax=rcx" in live, live
+    # Keeping the old destination in RAX, swapping with memory, and
+    # partial exchanges all need both writes to remain visible.
+    for after in ("4893", "4893 4801d8", "48870424 31c0", "86f8 31c0", "4894 31c0", "4887da 31c0"):
+        focused, body, _, _ = pair("6a30 5a", after=after)
+        assert "xchg " in body and "=sub_1000" not in focused, (after, focused, body)
+    shown = pair(setup, "8b442428 0301 03c2 4401c0 4401c8 c3", after="31d2")[1]
+    assert "push " not in shown and "pop " not in shown and "sub_1000(1,13,11,16," in shown, shown
+
+
+def check_register_transfers(exe, path):
+    def probe(target, setup=""):
+        leaf = bytes.fromhex(target)
+        start = 0x1000 + ((len(leaf) + 15) & ~15)
+        prefix = bytes.fromhex("4883ec28 " + setup)
+        pc = start + len(prefix)
+        data, _ = program([leaf, prefix + direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c428 c3")])
+        struct.pack_into("<I", data, 0x98 + 16, start)
+        path.write_bytes(data)
+        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+        return text(row)
+
+    # Moving a value is not consumption. Both sides of an exchange
+    # retain their origins, with independent 32-bit zero extensions.
+    assert probe("4892 4889c8 c3") == "sub_1000(entry.rcx)"
+    assert probe("92 89c8 c3") == "sub_1000(entry.ecx)"
+    assert probe("4892 4801c8 c3") == "sub_1000(entry.rcx,entry.rdx)"
+    assert probe("92 4801c8 c3") == "sub_1000(entry.rcx,entry.edx)"
+    assert probe("4887d1 4889d0 4801c8 c3") == "sub_1000(entry.rcx,entry.rdx)"
+    assert probe("4c87c2 4889c8 4801d0 4c01c0 c3", "41b807000000 ba04000000") == (
+        "sub_1000(entry.rcx,edx=4,7)")
+    assert probe("488712 4889c8 c3") == "sub_1000(entry.rcx,entry.rdx)"
+    assert probe("4891 c3") == "sub_1000(entry.rcx)"
+    assert "sub_1000(" not in probe("4889c8 4991 c3")
+    assert probe("4891 488910 c3") == "call +0x1000 [in rcx=entry.rcx,rdx=entry.rdx]"
+    # A saturated OR doesn't need the old destination. A memory bit
+    # string uses the full index, even when a register test wraps it.
+    assert probe("4883caff 4889c8 c3") == "sub_1000(entry.rcx)"
+    assert probe("4883cafe 4889c8 c3") == "sub_1000(entry.rcx,entry.rdx)"
+    assert probe("89c8 0fa3d0 0f92c0 c3", "b201") == "sub_1000(entry.ecx,dl=1)"
+    assert "sub_1000(entry.rcx,edx)" in probe("89c8 0fa311 0f92c0 c3", "b201")
+    broadcast = "660f6eca 660f60c9 660f61c9 660f70c9{} 660fd609 c3"
+    assert probe(broadcast.format("00"), "b208") == "sub_1000(entry.rcx,dl=8)"
+    assert "sub_1000(entry.rcx,dx)" in probe(broadcast.format("55"), "b208")
+    # The only use of R8 is guarded by an impossible fallthrough in
+    # the first case. A partial update invalidates the zero proof.
+    guard = "4889c8 4831c9 {} 4885c9 7403 4c01c0 4801d0 c3"
+    assert probe(guard.format("")) == "sub_1000(entry.rcx,entry.rdx)"
+    assert probe(guard.format("80c101")) == "sub_1000(entry.rcx,entry.rdx,entry.r8)"
+
+    # The consumer of the third argument may be behind two transfers.
+    # A simple leaf reads the displaced register. Merely moving it to
+    # another ordinal or replacing it first supplies no such evidence.
+    def relay(leaf="8b01 c3", transfer="4889d1", incoming="4c89c2"):
+        bodies = [bytes.fromhex(leaf)]
+        for before, after, jump in (
+            ("53 4883ec20 4889cb " + transfer, "0303 4883c420 5b c3", False),
+            ("4531c0", "", True),
+            ("53 4883ec20 4889d3 " + incoming, "0303 4883c420 5b c3", False),
+            ("4883ec28 4889f9 4889da 4989f0", "4883c428 c3", False),
+        ):
+            start = 0x1000 + sum((len(body) + 15) & ~15 for body in bodies)
+            target = start - ((len(bodies[-1]) + 15) & ~15)
+            prefix = bytes.fromhex(before)
+            pc = start + len(prefix)
+            bodies.append(prefix + direct(0xe9 if jump else 0xe8, pc, target) + bytes.fromhex(after))
+        data, locations = program(bodies)
+        struct.pack_into("<I", data, 0x98 + 16, locations[-1])
+        path.write_bytes(data)
+        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+        return text(row)
+
+    assert relay() == "sub_1040(rdi,rdx=rbx,rsi)"
+    for wrong in (dict(leaf="31c0 c3"), dict(transfer="31c9"), dict(incoming="31d2")):
+        assert "sub_1040(" not in relay(**wrong), wrong
 
 
 def check_pushed_allocation(exe, path):
@@ -8056,6 +8202,8 @@ if __name__ == "__main__":
         check_focused_literals(exe, root / "focused-literals.dll")
         check_padded_writes(exe, root / "padded-writes.dll")
         check_frame_slots(exe, root / "frame-slots.dll")
+        check_stack_immediates(exe, root / "stack-immediates.dll")
+        check_register_transfers(exe, root / "register-transfers.dll")
         check_pushed_allocation(exe, root / "pushed-allocation.dll")
         check_stack_probe(exe, root / "stack-probe.dll")
         check_joined_inputs(exe, root / "joins.dll")

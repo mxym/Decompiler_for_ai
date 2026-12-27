@@ -4318,6 +4318,21 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 text += " (partial register write)";
             const bool supplies_base=next_is_base;
             evidence(previous,std::move(text));
+            // POP reads the old top of stack. Use the same reaching
+            // store and slice as a load, before advancing RSP.
+            if (!n && m==ZYDIS_MNEMONIC_POP && op.size==64 && root!=ZYDIS_REGISTER_RSP &&
+                (!origin || !origin->first_write_only)) {
+                const auto &frame=frame_at(pos);
+                if (frame.sp==Frame::unknown) return out;
+                const auto start=frame.sp+(wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH ? 1 : 0);
+                const auto def=stack->find(pos,start,width,false);
+                if (def.index<0) return out;
+                if (frame.assumes_call_frame) note_frame();
+                wanted=store_source(def.index,start,width,&extended);
+                if (wanted==ZYDIS_REGISTER_NONE && !extended) return out;
+                nback=seen-1-def.index;
+                break;
+            }
             // Continue on the prefix ending at the transfer, before any
             // later reuse of the XMM register. The remaining lanes belong
             // to this same history's entry, so its predecessor walk can

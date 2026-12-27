@@ -169,6 +169,7 @@ struct FunctionOp {
     bool index_checked : 1 = false;
     bool fixed_index : 1 = false;
     bool exit_stack : 1 = false;
+    bool literal_pop : 1 = false; // Temporary during the call input walk.
     bool scalar_input : 1 = false; // A same-block low-lane arithmetic or comparison read.
     // An intact integer input, used either as a memory base or as an
     // exact-width register read. A zero slot keeps the physical register.
@@ -551,6 +552,7 @@ struct FunctionBody {
     bool inline_assembly = false;
     bool choice_layout = false;
     bool has_short_assembly = false;
+    bool has_immediate_push = false;
     std::optional<bool> compact_assembly;
     bool uses_assembly(bool compact) const {
         return compact ? compact_assembly.value_or(inline_assembly || has_short_assembly) : inline_assembly;
