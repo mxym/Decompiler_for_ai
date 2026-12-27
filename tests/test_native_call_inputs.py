@@ -4369,7 +4369,11 @@ def check_register_transfers(exe, path):
         data, locations = program(bodies)
         struct.pack_into("<I", data, 0x98 + 16, locations[-1])
         path.write_bytes(data)
-        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+        outer = f"explain call:rva:{pc:x} 1"
+        inner = f"explain rva:{locations[1]:x} 8"
+        row, nested = run(exe, path, [outer, inner])
+        first, repeat = run(exe, path, [inner, outer])
+        assert row == repeat and nested == first, (row, repeat, nested, first)
         return text(row)
 
     assert relay() == "sub_1040(rdi,rdx=rbx,rsi)"

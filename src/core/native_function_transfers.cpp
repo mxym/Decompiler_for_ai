@@ -176,6 +176,47 @@ struct LocalPredecessors : CallPredecessors {
         }
         paths.saved_inputs=inputs;
     }
+    // A compiler may merge the final register JMP of many dispatches.
+    // Check each incoming leg against the same complete immutable byte
+    // table without growing the general value walk or its edge budget.
+    bool shared_dispatch(const Image &image,xref::FilePointers &slots,std::span<const FlowInstruction> ops,
+                         const xref::TransferPaths &paths,std::uint32_t site,xref::PointerSource input,
+                         xref::TransferTargets &result) const {
+        if (input.reg<0 || input.stack || paths.root(site) || !result.imports.empty()) return false;
+        const auto key=std::uint64_t(site)<<32;
+        auto first=std::lower_bound(edges.begin(),edges.end(),key);
+        const auto last=std::upper_bound(first,edges.end(),key|UINT32_MAX);
+        const bool fallthrough=paths.previous(site)!=0;
+        if (last-first<(fallthrough ? 1 : 2) || last-first>512) return false;
+        // Limit each proof to a straight prefix ending at the dispatch.
+        // Only site itself may have siblings, which we check separately.
+        auto leg=paths;
+        leg.decoded=nullptr;
+        leg.predecessors=[&](auto ip,const auto &) {
+            if (ip==site) return true;
+            bool branch=false;
+            return paths.predecessors(ip,[&](auto){branch=true;}) && !branch;
+        };
+        xref::TransferTargets joined;
+        auto check=[&](std::uint32_t ip) {
+            auto value=leg.resolve(image,slots,ip,input);
+            if (!value.complete || !value.byte_table || !value.imports.empty()) return false;
+            if (!joined.byte_table) joined=std::move(value);
+            else if (joined.byte_table!=value.byte_table) return false;
+            return true;
+        };
+        if (fallthrough && !check(site)) return false;
+        for (;first!=last;++first) {
+            const auto ip=static_cast<std::uint32_t>(*first);
+            const auto at=std::ranges::lower_bound(ops,ip,{},&FlowInstruction::ip);
+            if (at==ops.end() || at->ip!=ip || at->flow!=Flow::Jump || at->target!=site ||
+                !check(ip)) return false;
+        }
+        for (auto value:result.values)
+            if (!std::binary_search(joined.values.begin(),joined.values.end(),value)) return false;
+        result=std::move(joined);
+        return true;
+    }
     xref::TransferPaths paths(const Image &image,std::span<const FlowInstruction> ops) const {
         return {
             [this,ops](std::uint32_t ip)->unsigned {
@@ -655,6 +696,14 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                     field_candidate=!jump && evidence && image.xref_dirs.exports.present && ops.size()<=512;
                     result=paths.resolve(image,slots,op.ip,source,evidence ? &origin : nullptr,
                                          regions.initial.first,evidence ? &info : nullptr);
+                    // Even a fully enumerated join loses its selector-to-arm
+                    // mapping when its reaching definitions are merged.
+                    if (jump && !result.byte_table && !result.values.empty() &&
+                        (!result.complete || (render && jumps.contains(op.ip))) &&
+                        index.shared_dispatch(image,slots,ops,paths,op.ip,source,result)) {
+                        origin.clear();
+                        info={};
+                    }
                     if (render && jump && source.table && v.mem.index!=ZYDIS_REGISTER_NONE &&
                         origin.empty() && result.values.empty() && result.imports.empty()) {
                         auto note=indexed_jump_base(image,paths,regions.initial.first,op.ip,v.mem.base);

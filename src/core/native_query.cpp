@@ -1980,10 +1980,10 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
             if (!cache) {
                 // Coverage counters are stored alongside the edges. Invalidate
                 // older indexes even when a stronger proof keeps every target.
-                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v41-elf-go-switch" :
-                                    image.is_elf() ? "refs-v40-elf-switch" :
-                                    image.coff && image.coff->has_go_section ? "refs-v65-pe-go-switch" :
-                                    image.symbols ? "refs-v38-native-switch" : "refs-v65-switch";
+                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v42-elf-go-switch" :
+                                    image.is_elf() ? "refs-v41-elf-switch" :
+                                    image.coff && image.coff->has_go_section ? "refs-v66-pe-go-switch" :
+                                    image.symbols ? "refs-v39-native-switch" : "refs-v66-switch";
                 if (image.dump) purpose+=(image.windows ? ":dump-runs:" : ":dump:")+std::to_string(image.dump->base);
                 else if (std::ranges::any_of(image.pe.sections,&PeSection::missing_raw_pointer))
                     purpose+=":missing-raw";

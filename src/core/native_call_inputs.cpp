@@ -806,7 +806,7 @@ struct NestedInputs {
 
 struct Budget {
     static constexpr unsigned depth=6,target_limit=7;
-    struct Summary {U32 target; unsigned level; InputProbe probe;};
+    struct Summary {U32 target; unsigned level; InputProbe probe; U32 parent=UINT32_MAX;};
     NestedInputs *nested;
     unsigned dependencies=0;
     std::array<U32,depth> active{};
@@ -852,7 +852,7 @@ struct Budget {
     }
     unsigned probes=0;
     std::array<std::uint64_t,target_limit> unresolved{};
-    void remember(U32 target,const InputProbe &result,unsigned independent_level=0) {
+    void remember(U32 target,const InputProbe &result,unsigned independent_level=0,U32 parent=UINT32_MAX) {
         // Even an unresolved helper can consume the whole budget if
         // several arms repeat it. Reuse its observations (including any
         // stack requirements) only at the same depth and only when it
@@ -864,7 +864,7 @@ struct Budget {
             else if (probes<unresolved.size()) unresolved[probes++]=key;
         }
         if ((result.inputs.resolved || (independent_level && (result.stack_bytes || coalesce))) && count<closed.size())
-            closed[count++]={target,independent_level,result};
+            closed[count++]={target,independent_level,result,parent};
     }
 };
 
@@ -1341,6 +1341,7 @@ struct Probe {
     // Shared by all additional no-read proofs in one outer pass.
     unsigned silent_work=512;
     unsigned late_work=128,late_targets=4;
+    bool used_late_helper=false;
     unsigned untouched=0,untouched_xmm=0;
     unsigned nonvolatile=0;
     unsigned frontier=0;
@@ -3772,6 +3773,9 @@ struct Probe {
             // entry register passed straight to the next helper.
             if (depth && (v.origin==reg+1 || queued!=1 || s.off>48)) continue;
             --late_targets;
+            // At depth two the extra walk checks the active caller chain.
+            // Restrict reuse to the same parent, including on a root retry.
+            used_late_helper=true;
             Budget local{budget.nested};
             local.active=budget.active;
             local.targets=1;
@@ -5794,6 +5798,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
                                !windows_user_subsystem(image.pe.subsystem)))) return {};
     for (unsigned i=0;i<budget.count;++i) {
         const auto &prior=budget.closed[i];
+        if (prior.parent!=UINT32_MAX && (depth!=2 || prior.parent!=budget.active[1])) continue;
         if (prior.target==target && (prior.level==depth || (i>=budget.inherited && prior.probe.inputs.resolved)))
             return prior.probe;
     }
@@ -6279,8 +6284,11 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     if (depth && budget.cycles==previous_cycles) {
         const bool independent=!image.sysv_abi() && reusable && previous_dependencies==budget.dependencies &&
             budget.instructions && previous_work>budget.instructions;
-        budget.remember(target,result,independent ? depth : 0);
-        if (budget.nested && independent)
+        // A Budget and its retries share the same root. The intermediate
+        // parent is the only other ancestor of a depth-two late query.
+        const bool scoped=depth==2 && probe.used_late_helper;
+        budget.remember(target,result,independent ? depth : 0,scoped ? budget.active[1] : UINT32_MAX);
+        if (budget.nested && independent && !scoped)
             budget.nested->save(target,depth,previous_work-budget.instructions,result);
     }
     return result;

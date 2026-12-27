@@ -1040,12 +1040,14 @@ bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::ui
         // slots are accepted only in immutable sections. Explicit arithmetic
         // on an unrelated register (e.g. an interpreter PC) is harmless.
         if (m==ZYDIS_MNEMONIC_MOV && ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) continue;
-        if (ins.operand_count_visible<2 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+        if (!ins.operand_count_visible || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
         const auto dst=gpr(ops[0].reg.value);
         if (dst<0) return false;
         if ((defined || dst!=index) && (table || dst!=base) &&
             (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_XOR ||
-             m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR)) continue;
+             m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_INC ||
+             m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD)) continue;
+        if (ins.operand_count_visible<2) return false;
         const bool copy=ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr(ops[1].reg.value)>=0 && m==ZYDIS_MNEMONIC_MOV;
         if (!table && index<0 && dst==base && ops[0].size==64) {
             if (m==ZYDIS_MNEMONIC_ADD && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {

@@ -1463,6 +1463,63 @@ def run(exe, root):
     ).splitlines())
     assert "9 targets" in str(form) and target["lines"][0]["rva"] == 0x1028, (form, target)
 
+    # A bytecode cursor can move after MOVZX without changing the
+    # selector or table. Updating either live input invalidates the proof.
+    for step, valid in (("48 ff c6", True), ("48 ff ce", True),
+                        ("48 ff c0", False), ("48 ff ca", False)):
+        code = raw("0f b6 16 48 8d 05 f6 11 00 00 " + step + " 48 8b 04 d0 49 89 d5 ff e0")
+        scheduled[0x200:0x216] = code
+        path.write_bytes(scheduled)
+        cmd = b"function-asm entry 48\nexplain 1014[255] 4\nxref 1028\n"
+        form, target, refs = map(json.loads, subprocess.check_output(
+            [exe, path, "--session", "--gpu=off"], input=cmd, timeout=20
+        ).splitlines())
+        if valid:
+            assert "9 targets" in str(form) and target["lines"][0]["rva"] == 0x1028, (step, form, target)
+            assert [(v["rva"], v["text"]) for v in refs["lines"]] == [(0x1014, "indirect-jump")], refs
+        else:
+            assert "unresolved" in form["scope"] and "error" in target and not refs["lines"], (step, form, target, refs)
+
+    # More returning dispatch arms than fit in the ordinary predecessor
+    # walk. Each loads a fresh byte, then shares one physical JMP.
+    def shared_dispatch(count, corrupt):
+        body = bytearray()
+        starts = []
+        for i in range(count + 1):
+            starts.append(0x1000 + len(body))
+            body += raw("48 8d 05") + struct.pack("<i", 0x2010 - (starts[-1] + 7))
+            body += raw("48 63 d2 0f b6 16 48 ff c6 48 8b 04 d0 49 89 d5")
+            if i == 0:
+                jump = 0x1000 + len(body)
+                body += raw("ff e0")
+            else:
+                if i == count and corrupt:
+                    body += raw("48 89 c8")
+                body += b"\xe9" + struct.pack("<i", jump - (0x1000 + len(body) + 5))
+        buf, _ = pe_functions([body])
+        size = 16 + 8 * 256
+        struct.pack_into("<I", buf, section + 8, size)
+        struct.pack_into("<I", buf, section + 16, size)
+        buf.extend(bytes(4))
+        for i in range(256):
+            buf.extend(struct.pack("<Q", BASE + starts[1 + i % count]))
+        path.write_bytes(buf)
+        cmd = f"function-asm entry 12\nexplain {jump:x}[255] 1\n"
+        return list(map(json.loads, subprocess.check_output(
+            [exe, path, "--session", "--gpu=off"], input=cmd.encode(), timeout=20
+        ).splitlines())), starts[1 + 255 % count]
+
+    # Below the join limit the addresses can already be known, but a
+    # merged register definition can still lose the mapping by selector.
+    for count in (4, 72):
+        (page, target), expected = shared_dispatch(count, False)
+        destinations = ("+0x1019, +0x1035, +0x1051, +0x106d" if count == 4
+                        else f"table +0x2010[0..255], {count} targets")
+        assert page["lines"][6]["text"] == "jmp rax -> " + destinations, page
+        assert "unresolved" not in page["scope"] and target["lines"][0]["rva"] == expected, target
+        (page, target), _ = shared_dispatch(count, True)
+        assert "unresolved" in page["scope"] and "error" in target, (page, target)
+
     # Exclude adjacent real callbacks when an earlier byte comparison
     # allows only selectors 0 and 1.
     guarded = data.copy()
