@@ -49,7 +49,7 @@ guards 186a 3
 | 参数指向了哪些字段，读写多少位 | `--fields=RVA`。没有调试信息也能查偏移和嵌套指针，见[结构体访问](docs/CLI.md#结构体访问) |
 | 这个函数调用了谁 | `--calls=RVA`。相同的直接目标只列一次，导入跳板显示目标名。尾跳可用 `--function-asm=RVA` 查看 |
 | 哪里引用了某个地址或数据槽 | `--xref=RVA` |
-| UTF-8、UTF-16LE 字符串及其文件偏移 | `--search=TEXT --search-index --json` |
+| UTF-8、UTF-16LE 字符串、文件偏移和映像地址 | `--search=TEXT --search-index --json` |
 | 连续换词，或只搜指定段 | 会话内用 `search TEXT` 或 `search-in .rdata TEXT`，先返回第一批命中。`limited` 为真时用 `search-next` 继续 |
 | 哪些分支能走到一个指令地址 | `--guards=RVA`，返回分支方向及可核对的比较指令 |
 | Windows 转储中已采集的代码和数据 | `dfa app.dmp --header` 查看首个模块，`--header=modules` 列出基址，`--explain=va:地址` 自动选择所属模块。当前源码支持[另存模块快照和自有程序取样](docs/CLI.md#运行时镜像) |

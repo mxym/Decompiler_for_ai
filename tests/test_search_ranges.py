@@ -51,6 +51,74 @@ def session_hits(binary, path, words, *flags):
     return [json.loads(line)["hits"] for line in output.splitlines()]
 
 
+def check_image_locations(binary, tmp):
+    from test_native_query import image as pe
+    from test_native_elf import image as elf
+    from test_native_macho import image as macho
+
+    path = tmp / "orders.bin"
+
+    def one(*flags):
+        return json.loads(subprocess.check_output([binary, path, "--json", *flags], timeout=15))
+
+    def file_only(row):
+        assert row["at"] == f'off:0x{row["offset"]:x}', row
+        assert not {"rva", "va", "section", "segment"}.intersection(row), row
+
+    data = pe()
+    data[0x430:0x43a] = "hello".encode("utf-16le")
+    data[0x4fe:0x503] = b"hello"  # valid start but reaches raw padding
+    data.extend(bytes(8 << 20))
+    data[-5:] = b"hello"  # overlay
+    path.write_bytes(data)
+    hits = query(binary, path, ["hello"], "--search-index", "--gpu=off")
+    assert query(binary, path, ["hello"]) == hits
+    # An explicitly restricted search also clips its context at the section start.
+    selected = query(binary, path, ["hello"], "--search-in=.rdata")
+    assert selected == [dict(hits[0], context=hits[0]["context"][48:]), hits[1]], selected
+    assert [h["offset"] for h in hits] == [0x400, 0x430, 0x4fe, len(data)-5], hits
+    assert [h["at"] for h in hits[:2]] == ["str:0x400", "wstr:0x430"], hits
+    for h in hits[:2]:
+        assert (h["section"], h["rva"]) == (".rdata", 0x2000+h["offset"]-0x400), h
+        assert h["va"] == hex(0x140000000+h["rva"]), h
+    for h in hits[2:]:
+        file_only(h)
+    assert one("--bytes="+hits[1]["at"], "--native-limit=4")["bytes"] == "68 00 65 00"
+    inside = one("--search=ell", "--search-limit=1")
+    assert inside["at"] == "str:0x401" and inside["rva"] == 0x2001
+    assert one("--xref="+inside["at"])["lines"][0]["rva"] == 0x1005
+
+    # A short overlapping alias in either coordinate system must not
+    # contaminate unambiguous hits on either side, even in the same scan.
+    for virtual in (False, True):
+        data = pe()
+        data[0x410:0x415] = data[0x430:0x435] = b"hello"
+        struct.pack_into("<H", data, 0x86, 3)
+        alias = 0x98 + 240 + 2*40
+        struct.pack_into("<8sIIII", data, alias, b".alias", 3, 0x2012 if virtual else 0x2100,
+                         3, 0x500 if virtual else 0x412)
+        path.write_bytes(data)
+        first, middle, last = query(binary, path, ["hello"])
+        assert first["rva"] == 0x2000 and last["rva"] == 0x2030, (first, last)
+        file_only(middle)
+
+    # A high preferred VA must remain lossless in JavaScript. ELF
+    # section names describe a smaller range than the PT_LOAD segment.
+    data = elf(0xfeedface80000000)
+    data[0x310:0x314] = b"VAT\0"
+    path.write_bytes(data)
+    usd, vat = query(binary, path, ["USD", "VAT"])
+    assert usd["section"] == ".rodata" and usd["va"] == "0xfeedface80002000", usd
+    assert vat["segment"] == "LOAD2" and "section" not in vat and vat["rva"] == 0x2010, vat
+    assert one("--xref="+usd["at"])["lines"][0]["rva"] == 0x1005
+    path.write_bytes(macho())
+    row = one("--search=USD")
+    assert row["section"] == "__cstring" and row["rva"] == 0x400 and row["va"] == "0x100000400", row
+    path.write_bytes(b"hello raw")
+    row = one("--search=hello")
+    assert set(row) == {"file", "offset", "encoding", "needle", "context"}, row
+
+
 def check_sparse_rewrite(binary, path):
     if os.name != "nt":
         return
@@ -664,6 +732,7 @@ def main():
         check_partial_directory(binary, Path(tmp))
         check_session_filter(binary,Path(tmp),cache)
         check_hot_literals(binary,Path(tmp))
+        check_image_locations(binary,Path(tmp))
         # A long batch with a single change in the repeated prefix. Include a
         # hit starting inside a periodic window but changing only in its halo.
         record = "ab"*256

@@ -174,6 +174,9 @@ def check(exe, root):
         hits = list(map(json.loads, run("--search=invoice", "--json").stdout.splitlines()))
         assert len(hits) == 2 and any(hit["encoding"] == "utf16le" for hit in hits), hits
         assert all("heap" not in h["context"] and "DLL" not in h["context"] for h in hits), hits
+        for h, rva in zip(hits, [0x2000, 0x2080]):
+            assert (h["at"], h["rva"], h["va"]) == ("rva:"+hex(rva), rva, hex(BASE+rva)), h
+            assert h["section"] == ".rdata", h
         selected = run("--search=invoice", "--json", "--search-in=.rdata").stdout
         assert list(map(json.loads, selected.splitlines())) == hits
         a, b, gap = session("search invoice", "search-next", "search-in .text AB")
@@ -243,6 +246,8 @@ def check(exe, root):
         pair = query("--search=AB", "--search-in=.text")
         assert pair["needle"] == "AB" and pair["offset"] == data.index(b"\xc3 A")+2, pair
         assert query("--search=AB") == pair
+        assert pair["at"] == "rva:0x1007" and pair["section"] == ".text", pair
+        assert query("--bytes="+pair["at"], "--native-limit=2")["bytes"] == "41 42"
         assert query("--search=BA", "--search-in=.text")["offset"] == data.index(b"BA\xb8")
         whole, area, gone, more = session("search AB", "search-in .text AB", "search-in .rdata AB", "search AB")
         assert whole["hits"] == area["hits"] == more["hits"] and not gone["hits"], (whole, area, more)

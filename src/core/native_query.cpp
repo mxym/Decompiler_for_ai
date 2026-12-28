@@ -155,12 +155,6 @@ bool CapturedWindow::read(const SearchSelection &view,std::span<const std::uint8
     advance(view,starts);
     return true;
 }
-
-SearchSelection search_selection(std::span<const std::uint8_t> data,std::string_view where,std::string_view module) {
-    const native::Image image(data,module);
-    if (!module.empty() && !image.dump) return {{},image.pe.error};
-    return search_selection(image,where);
-}
 // SessionSearch caches results by physical file interval. Never insert
 // stitched data into that cache. Only the foreground advances the cursors
 // for non-overlapping matches and translates their RVAs into file offsets.

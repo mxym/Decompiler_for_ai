@@ -1,6 +1,7 @@
 #include "dfa/search.hpp"
 #include "dfa/minidump.hpp"
 #include "search_selection.hpp"
+#include "search_addresses.hpp"
 #include "search_captured.hpp"
 #include "search_parallel.hpp"
 #include "search_gpu_batch.hpp"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -42,7 +44,33 @@ int priority(const std::filesystem::path&p){
     if(e==".exe"||e==".elf"||e.empty())return 3;
     return 2;
 }
-std::string json_escape(std::string_view s){std::string o;for(unsigned char c:s){switch(c){case '\\':o+="\\\\";break;case '"':o+="\\\"";break;case '\n':o+="\\n";break;case '\r':o+="\\r";break;case '\t':o+="\\t";break;default:if(c<0x20){char b[7];std::snprintf(b,sizeof(b),"\\u%04x",c);o+=b;}else o+=char(c);}}return o;}
+void append_escaped(std::string &out,std::string_view s) {
+    std::size_t start=0;
+    for (std::size_t i=0;i<s.size();++i) {
+        const auto c=static_cast<unsigned char>(s[i]);
+        if (c>=0x20 && c!='"' && c!='\\') continue;
+        out.append(s.substr(start,i-start));
+        start=i+1;
+        out+='\\';
+        switch (c) {
+        case '\n': out+='n'; break;
+        case '\r': out+='r'; break;
+        case '\t': out+='t'; break;
+        case '"': case '\\': out+=s[i]; break;
+        default:
+            constexpr auto hex="0123456789abcdef";
+            out+="u00";
+            out+=hex[c>>4];
+            out+=hex[c&15];
+        }
+    }
+    out.append(s.substr(start));
+}
+void append_number(std::string &out,std::uint64_t value,int radix=10) {
+    char buf[24];
+    const auto end=std::to_chars(buf,buf+sizeof(buf),value,radix).ptr;
+    out.append(buf,end);
+}
 // Render valid Unicode at the same byte offsets used by the matcher.
 std::string search_context(std::span<const std::uint8_t> data, std::size_t at, std::size_t length,
                            std::size_t radius, std::string_view encoding, std::string *multilingual=nullptr) {
@@ -396,29 +424,104 @@ struct FileSearch {
     std::optional<MappedFile::Ranges> sparse_extents;
 #endif
 
+    // The hit formatter borrows the existing mapping throughout a file.
+    // A negative stream search needs no extra mapping or image parser.
+    std::optional<MappedFile> mapped;
+    std::optional<native::Image> layout;
+    std::optional<search_detail::HitLocations> locations;
+    std::string row;
+
+    const MappedFile &file_view() {
+        return mapped ? *mapped : mapped.emplace(path);
+    }
+    void prepare_locations() {
+        if (!layout) {
+            const auto &file=file_view();
+            if (!file.valid()) return;
+            const auto bytes=file.bytes();
+            if (!(bytes.size()>=2 && bytes[0]=='M' && bytes[1]=='Z') &&
+                !native::elf_magic(bytes) && !native::macho_magic(bytes)) return;
+            layout.emplace(bytes);
+        }
+        if (layout->pe.valid || layout->dump) locations.emplace(*layout,captured!=nullptr);
+    }
+    void append_location(std::uint64_t offset,std::size_t position,const Term &term) {
+        const auto loc=locations->find(offset,term.pattern.size(),
+            captured ? std::optional{static_cast<std::uint32_t>(position)} : std::nullopt);
+        if (options.json_lines) {
+            row+=",\"at\":\"";
+            if (!loc) row+="off:0x";
+            else if (layout->dump) row+="rva:0x";
+            else row+=term.encoding=="utf16le" ? "wstr:0x" : "str:0x";
+            append_number(row,loc && layout->dump ? loc->rva : offset,16);
+            row+='"';
+            if (!loc) return;
+            row+=",\"rva\":";
+            append_number(row,loc->rva);
+            row+=",\"va\":\"0x";
+            append_number(row,loc->va,16);
+            row+='"';
+            if (!loc->name.empty()) {
+                row+=loc->segment ? ",\"segment\":\"" : ",\"section\":\"";
+                append_escaped(row,loc->name);
+                row+='"';
+            }
+        } else if (!loc) row+=options.chinese_labels ? "  仅文件" : "  file-only";
+        else {
+            row+="  rva=0x";
+            append_number(row,loc->rva,16);
+            row+="  va=0x";
+            append_number(row,loc->va,16);
+            if (!loc->name.empty()) {
+                row+=loc->segment ? "  segment=" : "  section=";
+                row+=loc->name;
+            }
+        }
+    }
+
     void hit(std::size_t k, std::span<const std::uint8_t> bytes, std::size_t base, std::size_t pos) {
         const auto &term = plan.terms[k];
         const auto label = [&](const char *en, const char *zh) { return options.chinese_labels ? zh : en; };
         if (hit_prefix.empty()) {
+            prepare_locations();
             const auto name=path_utf8(path);
-            if (options.json_lines)
-                hit_prefix="{\"file\":\""+json_escape(name)+"\",\"offset\":";
-            else
-                hit_prefix=label("[HIT] ","[命中] ")+name+label("  off=0x","  偏移=0x");
+            if (options.json_lines) {
+                hit_prefix="{\"file\":\"";
+                append_escaped(hit_prefix,name);
+                hit_prefix+="\",\"offset\":";
+            } else hit_prefix=label("[HIT] ","[命中] ")+name+label("  off=0x","  偏移=0x");
         }
         std::string multilingual;
         const auto ctx=search_context(bytes,pos,term.pattern.size(),options.context,term.encoding,&multilingual);
         const auto offset=captured ? captured->offset(base+pos) : base+pos;
+        row=hit_prefix;
+        append_number(row,offset,options.json_lines ? 10 : 16);
+        if (locations) append_location(offset,base+pos,term);
         if (options.json_lines) {
-            std::cout<<hit_prefix<<offset<<",\"encoding\":\""<<term.encoding<<"\",\"needle\":\""
-                     <<json_escape(term.text)<<"\",\"context\":\""<<json_escape(ctx)<<'"';
-            if (!multilingual.empty()) std::cout<<",\"text_context\":\""<<json_escape(multilingual)<<'"';
-            std::cout<<"}\n";
+            row+=",\"encoding\":\"";
+            row+=term.encoding;
+            row+="\",\"needle\":\"";
+            append_escaped(row,term.text);
+            row+="\",\"context\":\"";
+            append_escaped(row,ctx);
+            if (!multilingual.empty()) {
+                row+="\",\"text_context\":\"";
+                append_escaped(row,multilingual);
+            }
+            row+="\"}\n";
         } else {
-            std::cout<<hit_prefix<<std::hex<<offset<<std::dec<<"  "<<term.encoding;
-            if (!options.extra_needles.empty()) std::cout<<label("  needle=\"","  搜索词=\"")<<json_escape(term.text)<<'"';
-            std::cout<<"  "<<(multilingual.empty()?ctx:multilingual)<<'\n';
+            row+="  ";
+            row+=term.encoding;
+            if (!options.extra_needles.empty()) {
+                row+=label("  needle=\"","  搜索词=\"");
+                append_escaped(row,term.text);
+                row+='"';
+            }
+            row+="  ";
+            row+=multilingual.empty()?ctx:multilingual;
+            row+='\n';
         }
+        std::cout.write(row.data(),static_cast<std::streamsize>(row.size()));
         ++stats.matches;
         if (stats.matches == 1)
             std::cout.flush();
@@ -570,7 +673,7 @@ struct FileSearch {
             // A sparse scan visits only allocated ranges. Those per-query ranges
             // cannot be saved as a complete, aligned block index for other words.
             if (!plan.matches_zeroes) {
-                MappedFile mapping(path);
+                const auto &mapping=file_view();
                 if (mapping.valid() && mapping.size() == length)
                     sparse_extents = mapping.allocated_ranges();
                 if (sparse_extents)
@@ -612,7 +715,7 @@ struct FileSearch {
         if (selected >= (8u<<20) && selected/ranges.size() >= (1u<<20))
             return read_windows(length, plan.max_size-1+options.context,
                                 [&](auto bytes, auto base, auto begin, auto end){ window(bytes, base, begin, end); }, &ranges);
-        MappedFile source(path);
+        const auto &source=file_view();
         if (!source.valid() || source.size()!=length) return false;
         for (const auto &[lo, hi] : ranges) {
             window(source.bytes(), 0, lo, hi);
@@ -961,7 +1064,12 @@ struct FileSearch {
 
     bool selected(const MappedFile &source) {
         const auto data=source.bytes();
-        const auto view=search_detail::search_selection(data,options.region,options.module);
+        layout.emplace(data,options.module);
+        if (!options.module.empty() && !layout->dump) {
+            stats.error=layout->pe.error;
+            return false;
+        }
+        const auto view=search_detail::search_selection(*layout,options.region);
         if (!view.error.empty()) {
             stats.error=view.error;
             return false;
@@ -986,14 +1094,14 @@ struct FileSearch {
     bool run(std::optional<std::size_t> length, bool single=true) {
         const bool restricted=!options.region.empty() || !options.module.empty();
         if (restricted || (single && length && *length>=search_detail::BlockIndex::min_file)) {
-            MappedFile source(path);
+            const auto &source=file_view();
             if (restricted) return source.valid() && selected(source);
             if (source.valid() && minidump_file(source.bytes())) return selected(source);
         }
         if (length && *length >= search_detail::BlockIndex::min_file) {
             if (!indexed(*length) && !stream(*length)) return false;
         } else {
-            MappedFile source(path);
+            const auto &source=file_view();
             if (!source.valid() || (length && *length!=source.size())) return false;
             length=source.size();
             if (single && minidump_file(source.bytes())) return selected(source);
@@ -1056,7 +1164,7 @@ struct FileSearch {
         if (starts.size()<=search_detail::search_workers() ||
             plan.max_size>block_size || options.context>block_size ||
             std::any_of(starts.begin(),starts.end(),[](auto r){return r.second-r.first>block_size;})) return false;
-        MappedFile source(path);
+        const auto &source=file_view();
         if (!source.valid() || source.size()!=length) return false;
         const auto bytes=source.bytes();
         if (!plan.workers) plan.workers.emplace();
@@ -1237,7 +1345,7 @@ struct FileSearch {
 #ifndef _WIN32
         if (!ranges && !plan.matches_zeroes) {
             if (!sparse_extents && !options.build_index) {
-                MappedFile mapping(path);
+                const auto &mapping=file_view();
                 if (mapping.valid() && mapping.size() == length)
                     sparse_extents = mapping.allocated_ranges();
             }
