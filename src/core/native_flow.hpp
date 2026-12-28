@@ -145,7 +145,7 @@ public:
     NativeAnswer guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip,
                         const FunctionCode *recent=nullptr,bool compact=false);
     NativeAnswer local(FlowRange range, std::uint32_t target, NativeMode mode, std::string_view reg, unsigned limit,
-                       bool function_entry,const FunctionCode *recent=nullptr);
+                       bool function_entry,const FunctionCode *recent=nullptr,bool terse=false);
     struct SecondaryAnchor {
         std::uint32_t start,sole;
         bool via_jump,local_only=false;

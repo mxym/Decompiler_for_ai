@@ -1172,9 +1172,12 @@ struct FunctionLocations {
         }
         if (!result->scope.empty()) result->scope+="; ";
         if (sole && paths && trusted_entries(*paths) &&
-            std::ranges::any_of(paths->paths,[&](const auto &p){return p.entry==sole || resumes_at(p,sole);}))
-            result->scope+=exception_label(*paths,sole,owner.entry);
-        else if (sole) result->scope+="via +0x"+native::hex_rva(sole);
+            std::ranges::any_of(paths->paths,[&](const auto &p){return p.entry==sole || resumes_at(p,sole);})) {
+            if (terse && mode==NativeMode::Branch && paths->gnu_roots &&
+                paths->format.find("unverified")==std::string::npos)
+                result->scope+="landing pad +0x"+native::hex_rva(sole);
+            else result->scope+=exception_label(*paths,sole,owner.entry);
+        } else if (sole) result->scope+="via +0x"+native::hex_rva(sole);
         else {
             result->scope+=direct.empty() ? "EH" : "secondary entries";
             if (paths && paths->format.find("unverified")!=std::string::npos)
@@ -1510,13 +1513,14 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
     }
     if (mode == NativeMode::Branch || mode == NativeMode::Origin) {
         auto containing = image.function_home(*rva,&handler);
-        bool abnormal=false;
+        const bool terse=mode==NativeMode::Branch && request.terse_blocks;
+        bool abnormal=false,normal_branch=false;
         if (handler) eh.at=*rva;
         if (handler && from.empty()) {
             eh.checked=true;
             const auto owner=*image.runtime_piece(*rva);
             const auto &paths=exceptions.get(owner);
-            if (auto result=locations.secondary_evidence(owner,&paths,*rva,mode,reg,limit)) {
+            if (auto result=locations.secondary_evidence(owner,&paths,*rva,mode,reg,limit,0,terse)) {
                 eh.handler=0;
                 return std::move(*result);
             }
@@ -1524,6 +1528,11 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 containing=std::pair{*ip,owner.end};
                 eh.at=*ip;
                 abnormal=true;
+            } else if (terse && trusted_entries(paths) && paths.format.find("unverified")==std::string::npos) {
+                // This is a query about the branch's own flags. Keep
+                // normal and exceptional predecessors distinct without
+                // repeating unrelated protected PC ranges on every row.
+                normal_branch=true;
             }
         }
         const auto reader=containing ? std::nullopt : index.reader_entry(*rva,request.reader_entries,request.selected_reader);
@@ -1553,16 +1562,20 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (!from.empty() || root) {
             if (!flow) flow.emplace(image,gpu);
             const auto *saved=history && entry && verified ? history->decoded(range) : nullptr;
-            auto result=flow->local(range,*rva,mode,reg,limit,entry,saved);
+            auto result=flow->local(range,*rva,mode,reg,limit,entry,saved,terse);
             if (from.empty() && containing && !handler && result.lines.empty() && result.error.empty()) {
                 if (const auto owner=image.runtime_piece(*rva))
-                    if (auto side=locations.secondary_evidence(*owner,nullptr,*rva,mode,reg,limit))
+                    if (auto side=locations.secondary_evidence(*owner,nullptr,*rva,mode,reg,limit,0,terse))
                         return std::move(*side);
             }
             if (mode==NativeMode::Branch && result.lines.empty() && result.error.empty()) {
-                auto instruction=native::local_query(image,mode,*rva,*rva,reg,limit);
+                auto instruction=native::branch_instruction(image,*rva,terse);
                 instruction.scope=std::move(result.scope);
                 result=std::move(instruction);
+            } else if (normal_branch && result.error.empty() && !result.lines.empty()) {
+                handler=0;
+                if (!result.scope.empty()) result.scope+="; ";
+                result.scope+="normal flow";
             }
             if (named && (reader || image.symbols) && from.empty() && result.error.empty()) {
                 if (!result.scope.empty()) result.scope+="; ";
@@ -1571,7 +1584,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             locations.qualify(result,verified,nearby);
             return result;
         }
-        return native::local_query(image,mode,*rva,*rva,reg,limit);
+        if (mode==NativeMode::Branch) return native::branch_instruction(image,*rva,terse);
+        return native::origin_query(image,*rva,*rva,reg,limit);
     }
     if (mode == NativeMode::Assembly) {
         // A literal can start in the immediate or displacement of a longer

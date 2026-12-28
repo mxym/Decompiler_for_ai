@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 from test_native_export_loop import exported, leaf, session
-from test_native_query import program
+from test_native_query import assert_branch_equivalent, program
 from test_native_elf import image as elf_image
 
 
@@ -259,7 +259,7 @@ def check_compact_guards(exe, root):
     for i, ((branch_pc, to), start) in enumerate(zip(edges, starts)):
         a, detail, asm, b = compact[4*i:4*i+4]
         assert a["lines"][0]["rva"] == b["lines"][0]["rva"] == branch_pc
-        assert detail["lines"] == full[4*i+1]["lines"] and detail["lines"][0]["rva"] == branch_pc
+        assert_branch_equivalent(full[4*i+1], detail, branch_pc, to)
         assert asm["lines"] == full[4*i+2]["lines"] and asm["lines"][0]["rva"] == branch_pc
         if i < len(cases):
             _, yes, no = cases[i]

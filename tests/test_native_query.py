@@ -149,6 +149,18 @@ def check_display_pages(exe, tmp, large):
         assert "return 0" in text,text
 
 
+def assert_branch_equivalent(full, compact, site, target):
+    """Keep the full branch evidence and the exact destination in the compact view."""
+    a, *tail = full["lines"]
+    mnemonic, address, predicate = a["text"].split(maxsplit=2)
+    assert a["rva"] == site and int(address, 16) == 0x140000000 + target, a
+    assert predicate.startswith("(taken when "), a
+    _, separator, proof = predicate.partition(" ; ")
+    first = dict(a, text=f"{mnemonic} +0x{target:x}" + separator + proof)
+    assert compact["lines"] == [first, *tail], (full, compact)
+    assert full["limited"] == compact["limited"] and full.get("next_skip") == compact.get("next_skip")
+
+
 def program(bodies):
     """An x64 PE with exact runtime-function extents and independently known entry RVAs."""
     offsets, text, table = [], bytearray(), bytearray()

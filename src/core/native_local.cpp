@@ -1480,7 +1480,7 @@ bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::u
     std::vector<OriginScan::StackInput> slots;
     if (capture) {arm.operand_inputs=&nested; arm.stack_operands=&slots;}
     const auto name=physical_name ? physical_name : ZydisRegisterGetString(r);
-    auto value=local_query(image,NativeMode::Origin,entry,ip,name,limit,prior,reaches_entry,&arm);
+    auto value=origin_query(image,entry,ip,name,limit,prior,reaches_entry,&arm);
     const auto pending=arm.pending.empty() ? ZYDIS_REGISTER_NONE : gpr(arm.pending);
     const bool forward=capture && pending!=ZYDIS_REGISTER_NONE && parent(pending)!=ZYDIS_REGISTER_RSP;
     if (capture) {
@@ -1551,7 +1551,7 @@ void register_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std
     const bool capture=scan && scan->operand_inputs;
     std::vector<OriginScan::StackInput> slots;
     if (capture) arm.stack_operands=&slots;
-    auto value=local_query(image,NativeMode::Origin,entry,use,ZydisRegisterGetString(input.reg),limit,prior,reaches_entry,&arm);
+    auto value=origin_query(image,entry,use,ZydisRegisterGetString(input.reg),limit,prior,reaches_entry,&arm);
     record_assumptions(image,out,scan,arm.assumptions);
     const auto root=arm.pending.empty() ? ZYDIS_REGISTER_NONE : gpr(arm.pending);
     const bool deferred=capture && root!=ZYDIS_REGISTER_NONE && parent(root)!=ZYDIS_REGISTER_RSP;
@@ -1652,7 +1652,7 @@ std::optional<NativeAnswer> register_call_inputs(const Decoder &decoder,const Im
     joined.callee_entry=scan.callee_entry;
     std::vector<OriginScan::OperandInput> inputs;
     if (scan.operand_inputs) joined.operand_inputs=&inputs;
-    auto result=local_query(image,NativeMode::Origin,entry,site.path[site.ret],ZydisRegisterGetString(wanted),
+    auto result=origin_query(image,entry,site.path[site.ret],ZydisRegisterGetString(wanted),
                             limit,std::span(history.begin(),end),site.reaches_entry,&joined);
     if (result.lines.empty() || !result.error.empty() || result.limited || !joined.pending.empty() ||
         ((joined.uncertain || joined.needs_operand_paths || joined.needs_stack_path) && !joined.partial_comparison)) return {};
@@ -1873,7 +1873,7 @@ void comparison_inputs(const Decoder &decoder,const Image &image,std::uint32_t e
         OriginScan source;
         source.first_write_only=true;
         const auto path=prior.first(at.base()-prior.begin()-1);
-        auto value=local_query(image,NativeMode::Origin,entry,flags.rva,name,1,path,reaches_entry,&source);
+        auto value=origin_query(image,entry,flags.rva,name,1,path,reaches_entry,&source);
         if (source.uncertain || value.lines.empty() || source.assumptions.callee_save) continue;
         const auto &row=value.lines.front();
         flags.text+=" ; "+std::string(name)+" at compare: +0x"+hex_rva(row.rva)+" "+row.text;
@@ -2215,7 +2215,7 @@ class XmmTrace {
                 source.callee_entry=true;
                 source.operand_inputs=&integer_inputs;
                 source.xmm_stack_inputs=&vector_slots;
-                auto value=local_query(image,NativeMode::Origin,site.path.front(),site.path[site.ret],"xmm0",limit,
+                auto value=origin_query(image,site.path.front(),site.path[site.ret],"xmm0",limit,
                                        std::span(site.path).first(site.ret),false,&source);
                 if (value.error.empty() && !value.lines.empty()) {
                     value.lines.front().text.insert(0,"callee: ");
@@ -3753,7 +3753,7 @@ static std::optional<NativeAnswer> conditional_returns(const Image &image,std::u
         if (++paths>4) return {};
         OriginScan arm(&parent_scan);
         arm.return_path=&route;
-        auto value=local_query(image,NativeMode::Origin,begin,use,ZydisRegisterGetString(reg),
+        auto value=origin_query(image,begin,use,ZydisRegisterGetString(reg),
                                64,through_call,reaches_entry,&arm);
         if (!route.defined || !route.count || value.lines.size()<2 || value.limited || !value.error.empty() ||
             arm.uncertain || arm.partial_comparison || !arm.pending.empty() || arm.needs_operand_paths || arm.needs_stack_path) {
@@ -3825,25 +3825,52 @@ bool valid_origin_operand(std::string_view name) {
     return gpr(name)!=ZYDIS_REGISTER_NONE || extended_part(name);
 }
 
-NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begin, std::uint32_t use,
+NativeAnswer branch_instruction(const Image &image,std::uint32_t ip,bool compact,ZydisDecodedInstruction *decoded) {
+    NativeAnswer out;
+    const Decoder decoder;
+    Instruction current;
+    const auto &ins=current.ins;
+    if (!decoder.read(image,ip,current)) {
+        out.error="invalid instruction at query address";
+        return out;
+    }
+    if (ins.meta.category!=ZYDIS_CATEGORY_COND_BR) {
+        out.error="address is not a conditional branch";
+        return out;
+    }
+    if (decoded) *decoded=ins;
+    // Plain Jcc already specifies the flag predicate. Preserve prefixes,
+    // other counter-based branches and destinations outside this image.
+    if (compact && xref::conditions::flag_branch(ins) && !ins.raw.prefix_count) {
+        const auto target=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
+        if (target>=0 && target<image.pe.image_size) {
+            out.lines.push_back({ip,std::string(ZydisMnemonicGetString(ins.mnemonic))+
+                                    " +0x"+hex_rva(static_cast<std::uint32_t>(target))});
+            return out;
+        }
+    }
+    auto text=decoder.format(current,image.pe.image_base+ip);
+    if (const auto pred=predicate(ins.mnemonic);!pred.empty())
+        text+="  (taken when "+std::string(pred)+")";
+    out.lines.push_back({ip,std::move(text)});
+    return out;
+}
+
+NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t use,
                          std::string_view reg, std::uint32_t limit,
                          std::optional<std::span<const std::uint32_t>> path, bool reaches_entry,OriginScan *origin) {
     NativeAnswer out;
     const Decoder decoder(origin ? origin->context.cache : nullptr);
     Instruction current;
     const bool legacy=decoder.read(image,use,current);
-    if (!legacy && (mode!=NativeMode::Origin || !decode_apx(image.at(use,true)).length)) {
+    if (!legacy && !decode_apx(image.at(use,true)).length) {
         out.error = "invalid instruction at query address";
         return out;
     }
-    if (mode == NativeMode::Branch && current.ins.meta.category != ZYDIS_CATEGORY_COND_BR) {
-        out.error = "address is not a conditional branch";
-        return out;
-    }
-    const auto vector=mode==NativeMode::Origin && reg.starts_with("xmm") ? xmm_query(reg) : std::nullopt;
-    auto wanted = mode == NativeMode::Origin && !vector ? gpr(reg) : ZYDIS_REGISTER_NONE;
+    const auto vector=reg.starts_with("xmm") ? xmm_query(reg) : std::nullopt;
+    auto wanted = !vector ? gpr(reg) : ZYDIS_REGISTER_NONE;
     auto extended=wanted==ZYDIS_REGISTER_NONE ? extended_part(reg) : ExtendedPart{};
-    if (mode == NativeMode::Origin && wanted == ZYDIS_REGISTER_NONE && !vector && !extended) {
+    if (wanted == ZYDIS_REGISTER_NONE && !vector && !extended) {
         if (stack_operand(reg)) out.scope=std::string(reg)+"; stack value unresolved";
         else out.error = "expected a lowercase GPR, xmm0..xmm31[.f32|.f64|.lo32|.lo64|.u128] or mem32[rsp+offset]";
         return out;
@@ -3853,21 +3880,6 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
     auto history=path.value_or(std::span<const std::uint32_t>{});
     if (history.size()>128) {history=history.last(128); reaches_entry=false;}
     const auto seen=static_cast<unsigned>(history.size());
-    if (mode == NativeMode::Branch) {
-        const auto pred = predicate(current.ins.mnemonic);
-        auto text = decoder.format(current, image.pe.image_base + use);
-        if (!pred.empty())
-            text += "  (taken when " + std::string(pred) + ")";
-        out.lines.push_back({use, std::move(text)});
-        if (!pred.empty()) {
-            if (auto flags=flag_producer(image,current.ins,history)) {
-                if (limit>1) out.lines.push_back(std::move(*flags));
-                else out.limited=true;
-                out.scope="flag producer on a known predecessor path";
-            }
-        }
-        return out;
-    }
     out.scope = path ? "known predecessor path" : "local fall-through definitions only";
     if (vector) {
         OriginScan scratch;
@@ -4130,7 +4142,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                     // translated back to its physical location at CALL.
                     const auto callee_reg=wanted==ZYDIS_REGISTER_EAX && site.route && site.route->zero_extend_al
                         ? ZYDIS_REGISTER_AL : wanted;
-                    auto value=local_query(image,mode,site.path.front(),site.path[site.ret],ZydisRegisterGetString(callee_reg),
+                    auto value=origin_query(image,site.path.front(),site.path[site.ret],ZydisRegisterGetString(callee_reg),
                                            limit,std::span(site.path).first(site.ret),false,&source);
                     const auto input=source.pending.empty() ? ZYDIS_REGISTER_NONE : gpr(source.pending);
                     if (value.lines.empty() || !value.error.empty()) return out;
@@ -4384,7 +4396,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                     out.lines.size()<limit) {
                     auto name=std::string(ZydisRegisterGetString(src.reg.value))+(bits==32 ? ".f32" : ".f64");
                     OriginScan child(origin);
-                    auto source=local_query(image,NativeMode::Origin,begin,previous,name,
+                    auto source=origin_query(image,begin,previous,name,
                         limit-out.lines.size(),history.first(pos),reaches_entry,&child);
                     // A vector predecessor request belongs to the conversion point,
                     // not the outer integer query. Keep the original writer if

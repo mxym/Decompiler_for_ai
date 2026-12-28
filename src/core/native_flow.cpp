@@ -1273,15 +1273,18 @@ static void extend_branch_inputs(const Graph &g,unsigned block,std::uint32_t ent
 // Follow only flags still needed at the branch. At a join the same block
 // can be reached with different live flags, or through a loop on a later lap.
 NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,unsigned use,
-                            std::uint32_t entry,unsigned limit,BranchDecision *choice=nullptr,const Choice *compact=nullptr) {
+                            std::uint32_t entry,unsigned limit,BranchDecision *choice=nullptr,const Choice *compact=nullptr,
+                            bool terse=false) {
     using namespace xref::conditions;
     const auto ip=g.code.ops[use].ip;
     // Guards already know the branch and destination. Collect just the
     // producers, skipping the independent assembly/flag preview for branch.
     NativeAnswer out;
-    if (!choice) out=local_query(image,NativeMode::Branch,ip,ip,{},limit);
     ZydisDecodedInstruction ins;
-    if (!out.error.empty() || !intel_decoder().read(image.at(ip,true),ins,nullptr)) return out;
+    if (!choice) {
+        out=branch_instruction(image,ip,terse,&ins);
+        if (!out.error.empty()) return out;
+    } else if (!intel_decoder().read(image.at(ip,true),ins,nullptr)) return out;
     BranchFlags flags(ins);
     if (!flags.required) return out;
     // Keep the original flag-source walk and its work bound. Intersect
@@ -1395,7 +1398,8 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
         if (!decision.taken && !decision.evidence.empty()) out.lines.back().text+=" ;"+decision.evidence;
     }
     if (choice) choice->complete_flags=!flags.unresolved && !bounded && !out.limited && !flags.writers.empty();
-    out.scope=flags.writers.size()==1 ? "flag producer on a known predecessor path" : "flag sources on known predecessor paths";
+    if (terse) out.scope=flags.writers.size()==1 ? "flags" : "flags on known paths";
+    else out.scope=flags.writers.size()==1 ? "flag producer on a known predecessor path" : "flag sources on known predecessor paths";
     if (flags.unresolved || bounded) out.scope+=bounded ? "; partial: flag search budget" : "; additional flag sources unresolved";
     return out;
 }
@@ -1438,7 +1442,7 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
         auto effect=loop_register_effect(image,cycle,reg);
         if (!effect.proved) return {};
         OriginScan source(g.origin);
-        auto out=local_query(image,NativeMode::Origin,entry,use,reg,UINT32_MAX,initial,known_entry,&source);
+        auto out=origin_query(image,entry,use,reg,UINT32_MAX,initial,known_entry,&source);
         const bool initial_unknown=source.uncertain || !source.pending.empty();
         if (!effect.update && out.lines.empty()) return {};
         out.scope=std::string(effect.update ? "loop-carried " : "loop invariant ")+std::string(reg)+" at +0x"+hex_rva(use);
@@ -1484,7 +1488,7 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
         // beforehand can hide the only row identifying a predecessor.
         scan.context.separate_inputs=true;
         scan.follow_xmm=follow_xmm;
-        auto source=local_query(image,NativeMode::Origin,entry,use,reg,UINT32_MAX,code,known_entry && !direct,&scan);
+        auto source=origin_query(image,entry,use,reg,UINT32_MAX,code,known_entry && !direct,&scan);
         if (!source.error.empty() || (direct && source.lines.empty())) return {};
         unresolved|=scan.uncertain || !scan.pending.empty() || !scan.xmm_pending.empty();
         if (direct) unresolved|=scan.stack_read.has_value() || scan.needs_stack_path || scan.needs_operand_paths;
@@ -1552,7 +1556,7 @@ void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uin
         attachments.clear();
         source.attachments=&attachments;
         const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+part.id);
-        auto rows=local_query(image,NativeMode::Origin,entry,use,ZydisRegisterGetString(reg),UINT32_MAX,path,
+        auto rows=origin_query(image,entry,use,ZydisRegisterGetString(reg),UINT32_MAX,path,
                               at_entry && known_entry,&source);
         unresolved|=source.uncertain || !rows.error.empty();
         assumptions.merge(source.assumptions);
@@ -1649,7 +1653,7 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
     auto add_entry=[&] {
         if (!known_entry) { out.unknown=true; return; }
         OriginScan scan(g.origin);
-        auto root=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span<const std::uint32_t>{},true,&scan);
+        auto root=origin_query(image,entry,use,reg,1,std::span<const std::uint32_t>{},true,&scan);
         if (root.lines.empty()) out.unknown=true;
         else {
             out.incoming=true;
@@ -1671,7 +1675,7 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
             remaining-=size;
             OriginScan scan(g.origin);
             scan.first_write_only=true;
-            auto source=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span(path).first(size),false,&scan);
+            auto source=origin_query(image,entry,use,reg,1,std::span(path).first(size),false,&scan);
             if (!source.lines.empty()) out.lines.push_back(std::move(source.lines.front()));
             out.unknown|=scan.uncertain || !source.error.empty();
             out.assumptions.merge(scan.assumptions);
@@ -1751,7 +1755,7 @@ std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uin
             const std::array path{row.rva};
             OriginScan scan(g.origin);
             scan.expand_operands=false;
-            auto one=local_query(image,NativeMode::Origin,entry,row.rva,wanted,1,path,false,&scan);
+            auto one=origin_query(image,entry,row.rva,wanted,1,path,false,&scan);
             --remaining;
             if (one.lines.size()!=1 || one.lines.front().text!=row.text) break;
             if (scan.stack_read && loads.size()<4) {
@@ -2336,7 +2340,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
     scan.expand_select=false;
     scan.expand_operands=false;
     scan.join_call_inputs=false;
-    auto source=local_query(image,NativeMode::Origin,entry,ip,reg,3,std::span(history).subspan(begin),reached,&scan);
+    auto source=origin_query(image,entry,ip,reg,3,std::span(history).subspan(begin),reached,&scan);
     if (!source.error.empty()) return false;
     auto &rows=source.lines;
     // A store can have a definite producer even if that producer reads
@@ -2402,7 +2406,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
         OriginScan prior(g.origin);
         prior.expand_select=prior.expand_operands=prior.join_call_inputs=false;
         const std::array path{writer};
-        auto one=local_query(image,NativeMode::Origin,entry,writer,scan.pending,1,path,false,&prior);
+        auto one=origin_query(image,entry,writer,scan.pending,1,path,false,&prior);
         if (!one.error.empty() || one.limited || one.lines.size()!=1 || one.lines.front().rva!=writer ||
             prior.possible_return || prior.needs_operand_paths ||
             (prior.uncertain && !prior.stack_read && (!show_prefix || !prior.defined_prefix))) break;
@@ -4111,7 +4115,7 @@ static std::optional<NativeAnswer> incoming_path(const Image &image,const Graph 
     if (edge==missing) return joined();
     OriginScan scan(g.origin);
     scan.expand_returns=true;
-    auto out=local_query(image,NativeMode::Origin,range.start,target,reg,limit,history.subspan(begin),entry,&scan);
+    auto out=origin_query(image,range.start,target,reg,limit,history.subspan(begin),entry,&scan);
     if (!out.error.empty()) return {};
     if (out.lines.empty()) return joined();
     constexpr std::string_view common="known predecessor path";
@@ -4133,7 +4137,7 @@ static bool padded_flow_exit(const Image &image,FlowRange range,const FlowListin
 }
 
 static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,std::uint32_t target,
-                                   NativeMode mode,std::string_view reg,unsigned limit,bool function_entry) {
+                                   NativeMode mode,std::string_view reg,unsigned limit,bool function_entry,bool terse) {
     auto block=g.block_at(target);
     if (block==missing) {
         NativeAnswer out;
@@ -4162,7 +4166,7 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
                 if (line.reader_entry==UINT32_MAX && reached(g.code,line.rva)) line.reader_entry=range.start;
     };
     if (mode==NativeMode::Branch) {
-        auto result=branch_writers(g,image,block,pos,range.start,limit);
+        auto result=branch_writers(g,image,block,pos,range.start,limit,nullptr,nullptr,terse);
         annotate(result);
         return result;
     }
@@ -4234,7 +4238,7 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
     source.report_partial_returns=mode==NativeMode::Origin && same_block_call &&
         image.is_elf() && image.sysv_abi() &&
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume;
-    auto result=local_query(image,mode,range.start,target,reg,limit,
+    auto result=origin_query(image,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);
     if (!fields.stores.empty()) {
         result.scope+="; stack read parts";
@@ -4291,8 +4295,8 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
 }
 
 NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMode mode,
-                                std::string_view reg, unsigned limit, bool function_entry,const FunctionCode *recent) {
-    return local_evidence(state->image,state->control_flow(range,recent),range,target,mode,reg,limit,function_entry);
+                                std::string_view reg, unsigned limit, bool function_entry,const FunctionCode *recent,bool terse) {
+    return local_evidence(state->image,state->control_flow(range,recent),range,target,mode,reg,limit,function_entry,terse);
 }
 
 static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowRange range,
@@ -4458,7 +4462,7 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
         return out;
     }
     if (mode==NativeMode::Guards) return guard_evidence(image,graph,state->mode,range,target,limit,skip,compact);
-    return local_evidence(image,graph,range,target,*mode,reg,limit,false);
+    return local_evidence(image,graph,range,target,*mode,reg,limit,false,compact);
 }
 
 // A repeated register is a constraint only when neither straight-line

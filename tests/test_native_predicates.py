@@ -1,12 +1,14 @@
 """Static x86-64 predicates and vector expressions. The fixtures are never executed."""
 from pathlib import Path
+import json
+import subprocess
 import re
 import struct
 import sys
 import tempfile
 
 from test_native_callsite import run, text
-from test_native_query import image as pe_image, program
+from test_native_query import assert_branch_equivalent, image as pe_image, program
 
 
 def views(exe, path, bodies):
@@ -43,9 +45,12 @@ def check_fixed_branches(exe, root):
                 bodies.append(bytes.fromhex(prefix)+bytes((k,0x70+cc,1,0xc3,0xc3)))
     blob, starts = program(bodies)
     path.write_bytes(blob)
-    replies = run(exe, path, [f"branch {ip+3:x}" for ip in starts])
-    for reply, want in zip(replies, expected):
-        assert verdict(reply) is want, (reply, want)
+    queries = [f"branch {ip+3:x}" for ip in starts]
+    replies = run(exe, path, queries)
+    compact = run(exe, path, queries, mode="--session-compact")
+    for ip, reply, brief, want in zip(starts, replies, compact, expected):
+        assert verdict(reply) is want and verdict(brief) is want, (reply, brief, want)
+        assert_branch_equivalent(reply, brief, ip+3, ip+6)
 
     # Reaching another Jcc constrains only unchanged flags. The same
     # consumer on two converging paths needs compatible outcomes on both.
@@ -81,6 +86,24 @@ def check_fixed_branches(exe, root):
     assert all("test byte ptr [rcx]" in text(rows[i]) for i in (0,1,3,4))
     assert rows[2]["lines"]+rows[3]["lines"] == rows[5]["lines"] and verdict(rows[2]) is True
     assert "lock and" in text(replies[-1]) and "lock and" in text(rows[-1])
+    compact = run(exe, path, [f"branch {at:x} 1", "next", f"branch {at:x}"], mode="--session-compact")
+    assert compact[0]["lines"] + compact[1]["lines"] == compact[2]["lines"], compact
+    assert compact[1]["lines"] == rows[3]["lines"] and verdict(compact[0]) is True
+
+    # A backwards near branch, a prefix, a counter branch, an
+    # out-of-image target and a non-branch cannot share one formatter.
+    blob, starts = program([bytes.fromhex("85 c9 " + code + " c3 c3") for code in
+                            ("0f 85 f8ffffff", "2e 75 01", "e3 01", "0f 85 0000feff", "90")])
+    path.write_bytes(blob)
+    queries = [f"branch {start+2:x}" for start in starts[:-1]]
+    full = run(exe, path, queries)
+    compact = run(exe, path, queries, mode="--session-compact")
+    assert compact[0]["lines"][0]["text"] == f"jnz +0x{starts[0]:x}", compact[0]
+    for a, b in zip(full[1:4], compact[1:4]):
+        assert a["lines"] == b["lines"], (a, b)
+    for mode in ("--session", "--session-compact"):
+        error = json.loads(subprocess.check_output([exe, path, mode], input=f"branch {starts[-1]+2:x}\n".encode()))
+        assert "conditional branch" in error["error"], error
 
 
 def check_branch_values(exe, root):
@@ -182,7 +205,9 @@ def check_branch_values(exe, root):
         assert [r["rva"] for r in full["lines"]] == [r["rva"] for r in brief["lines"]]
         # Only unknown, representable integer edges may switch to a
         # predicate. Literal verdicts and their supporting writes stay intact.
-        if not i%2 or cases[i//2][1] is not None:
+        if not i%2:
+            assert_branch_equivalent(full, brief, sites[i//2], sites[i//2]+3)
+        elif cases[i//2][1] is not None:
             assert text(full) == text(brief), (full, brief)
         else:
             assert "fixed edge" not in text(brief) and "impossible edge" not in text(brief)
