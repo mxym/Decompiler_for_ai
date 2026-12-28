@@ -1,6 +1,8 @@
 #include "native_switch.hpp"
+#include "native_call_inputs.hpp"
 #include "native_decode.hpp"
 #include "native_function.hpp"
+#include "native_integer.hpp"
 #include "native_noreturn.hpp"
 #include "native_unwind.hpp"
 #include "native_xmm.hpp"
@@ -34,9 +36,9 @@ struct Compare {
     std::uint64_t limit=0;
     bool operator==(const Compare &) const = default;
 };
-// An ordered case can expose several new states beyond the current
-// prefix. Keep actual byte-sized maxima for one revisit per existing
-// row. Neither the current prefix nor this budget is a selector bound.
+// Each arm can expose another state, even in the fast walk where
+// duplicates are removed. Keep byte-sized maxima for one revisit per
+// destination. This delays widening, never assumes an upper bound.
 bool widen(unsigned back_edges,std::uint64_t value,unsigned rows) {
     if (rows<=32 && value<=UINT8_MAX && back_edges<rows) return false;
     return back_edges>=6 || (back_edges>=4 && value>UINT8_MAX);
@@ -73,6 +75,9 @@ struct Parts {
 struct State {
     std::array<Value,16> regs{};
     std::array<Parts,16> parts{};
+    // -Oz materializes small constants with PUSH imm / POP reg.
+    // A single unchanged top word suffices across intervening tests.
+    std::optional<std::int32_t> pushed;
     Compare compare;
     unsigned restoring=0;
     // For these registers a nonnegative low dword implies zero high
@@ -112,6 +117,7 @@ struct State {
             extended32&=other.extended32;
             changed=true;
         }
+        if (pushed && pushed!=other.pushed) { pushed.reset(); changed=true; }
         if (compare.reg>=0 && compare!=other.compare) { compare={}; changed=true; }
         if (restoring && restoring!=other.restoring) { restoring=0; changed=true; }
         return changed;
@@ -361,6 +367,9 @@ struct ExtendedState : State {
     // Low dword identity is preserved by either a 32- or 64-bit copy.
     // It says nothing about an uncleared upper half at an address use.
     std::array<std::uint16_t,16> copies{};
+    // MOV r64,r64 keeps all address bits. A dword copy, even a write
+    // to the same register, only witnesses equality of the low half.
+    std::array<std::uint16_t,16> wide{};
     // A zero extension may be hoisted before the compare that checks
     // the source byte or word. Only those low bits are equal.
     struct Extension {
@@ -399,6 +408,12 @@ struct ExtendedState : State {
     bool exposed=true;
 
     unsigned aliases(unsigned reg) const { return copies[reg] | (1u<<reg); }
+    void forget_wide(unsigned reg) {
+        if (!wide[reg]) return;
+        const auto keep=static_cast<std::uint16_t>(~(1u<<reg));
+        for (auto &group:wide) group&=keep;
+        wide[reg]=0;
+    }
     void forget(unsigned reg) {
         if (input.reg==static_cast<int>(reg)) input={};
         if (difference.source==static_cast<int>(reg) || difference.destination==static_cast<int>(reg))
@@ -408,11 +423,11 @@ struct ExtendedState : State {
         // MOV and SETcc preserve flags. A surviving dword copy can
         // still witness a comparison against the overwritten register.
         if (compare.reg==static_cast<int>(reg)) {
-            if (compare.width<=32 && copies[reg]) {
-                for (unsigned i=0;i<copies.size();++i)
-                    if (copies[reg]&(1u<<i)) { compare.reg=static_cast<int>(i); break; }
-            } else compare={};
+            const auto live=compare.width==64 ? wide[reg] : copies[reg];
+            if (live) compare.reg=std::countr_zero(live);
+            else compare={};
         }
+        forget_wide(reg);
         const auto keep=static_cast<std::uint16_t>(~(1u<<reg));
         if (copies[reg]) for (auto &group:copies) group&=keep;
         for (auto &slot:slots) slot.copies&=keep;
@@ -422,8 +437,16 @@ struct ExtendedState : State {
         values[reg]={};
         lower[reg]=0;
     }
-    void copy(unsigned dst,unsigned src) {
-        if (dst==src) return;
+    void copy(unsigned dst,unsigned src,bool full) {
+        if (dst==src) {
+            if (!full) forget_wide(dst);
+            return;
+        }
+        if (full) {
+            const unsigned group=wide[src]|(1u<<src)|(1u<<dst);
+            for (unsigned i=0;i<wide.size();++i)
+                if (group&(1u<<i)) wide[i]=static_cast<std::uint16_t>(group & ~(1u<<i));
+        }
         const unsigned group=aliases(src)|(1u<<dst);
         for (unsigned i=0;i<copies.size();++i)
             if (group&(1u<<i)) copies[i]=static_cast<std::uint16_t>(group & ~(1u<<i));
@@ -477,6 +500,7 @@ struct ExtendedState : State {
         if (nonzero64&~other.nonzero64) { nonzero64&=other.nonzero64; changed=true; }
         for (unsigned i=0;i<regs.size();++i) {
             if ((copies[i]&other.copies[i])!=copies[i]) { copies[i]&=other.copies[i]; changed=true; }
+            if ((wide[i]&other.wide[i])!=wide[i]) { wide[i]&=other.wide[i]; changed=true; }
             if (!values[i].count && lower[i]!=regs[i].low_maximum) continue;
             const auto a=domain(i),b=other.domain(i);
             if (a==b) continue;
@@ -571,12 +595,12 @@ struct ExtendedState : State {
             pair={unknown,unknown,static_cast<std::int8_t>(src),static_cast<std::int8_t>(dst),
                   static_cast<std::uint8_t>(v[1].size)};
     }
-    // Only the isolated SpillTrial walk can set saved_index. The normal
-    // closure drops every possible alias, even after a successful trial.
+    // Only isolated spill trials can set saved_index. The normal closure
+    // drops every possible alias, even after a successful trial.
     void possible_alias() {
         for (auto &slot:slots) if (!slot.saved_index) slot={};
     }
-    void store(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,unsigned i,int trial) {
+    void store(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,unsigned i,int trial,unsigned witness) {
         const auto at=location(v[i],ins.address_width);
         const auto bits=v[i].size;
         // Reject unknown aliases, implicit writes and instructions whose
@@ -611,10 +635,10 @@ struct ExtendedState : State {
                 const auto limit=upper(src,bits);
                 if (limit>UINT32_MAX || limit>mask(bits)) return;
                 next.maximum=static_cast<std::uint32_t>(limit);
-                next.saved_index=src==trial && bits>=32 && limit<256;
+                next.saved_index=bits>=32 && ((src==trial && limit<256) || (copies[src]&witness));
                 if (bits>=32) next.copies=static_cast<std::uint16_t>(aliases(src));
                 if (value.upper(bits)<=mask(bits)) next.minimum=lower[src];
-                if (!next.minimum && next.maximum==mask(bits)) return;
+                if (!next.saved_index && !next.minimum && next.maximum==mask(bits)) return;
             }
         } else return;
         for (auto &slot:slots) if (!slot.at) { slot=next; break; }
@@ -640,7 +664,7 @@ struct CallProofs {
     struct Preserved { bool slots=false,base=false; };
     std::map<std::uint32_t,Preserved> sites;
     std::map<std::uint64_t,bool> addresses;
-    unsigned loop_bases=0,selectors=0;
+    unsigned loop_bases=0,selectors=0,witness=0;
     std::map<std::uint32_t,unsigned> helpers;
     bool untouched(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,unsigned reg) {
         if (!ins.raw.imm[0].is_relative || !ins.raw.imm[0].value.s ||
@@ -650,7 +674,11 @@ struct CallProofs {
         const auto key=static_cast<std::uint32_t>(target);
         if (const auto it=helpers.find(key);it!=helpers.end()) return it->second&(1u<<reg);
         if (helpers.size()>=16) return false;
-        const auto kept=direct_selector_untouched(image,ip,ins);
+        // A stack probe can save and restore input registers even in
+        // the middle of a function. Accept only a fully checked body,
+        // independent of the helper's name or its position in the frame.
+        const auto kept=verified_stack_descent(image,key) ? (0xffffu & ~(1u<<4)) :
+                        direct_selector_untouched(image,ip,ins);
         helpers.emplace(key,kept);
         return kept&(1u<<reg);
     }
@@ -710,10 +738,14 @@ void stack_effect(ExtendedState &s,const Image &image,std::uint32_t ip,const Zyd
         if (!kept.base) s.bp=unknown;
         return;
     }
-    if (calls.pairs) s.observe_pair(ins,v,calls.trial_pairs);
     const bool push=m==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64;
     const bool pop=m==ZYDIS_MNEMONIC_POP && ins.operand_width==64 &&
         number(v[0])>=0 && v[0].reg.value!=ZYDIS_REGISTER_RSP;
+    // Once both values are saved, a normal PUSH writes below the live
+    // frame. A POP into a GPR can only discard that bottom word. Keep
+    // entry-relative coordinates, and check both slots after adjusting SP.
+    if (calls.pairs && !((push || pop) && s.pair.complete() && s.sp!=unknown &&
+        s.pair.narrow>=s.sp && s.pair.wide>=s.sp)) s.observe_pair(ins,v,calls.trial_pairs);
     const auto dst=ins.operand_count_visible ? number(v[0]) : -1;
     const bool frame_dst=(dst==number(ZYDIS_REGISTER_RSP) || dst==number(ZYDIS_REGISTER_RBP)) && v[0].size==64;
     auto next_sp=s.sp,next_bp=s.bp;
@@ -721,7 +753,7 @@ void stack_effect(ExtendedState &s,const Image &image,std::uint32_t ip,const Zyd
         const auto &op=v[i];
         if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
             if (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) {
-                if (!push) s.store(ins,v,i,calls.trial);
+                if (!push) s.store(ins,v,i,calls.trial,calls.witness);
             } else if (m==ZYDIS_MNEMONIC_LEA && (!frame_dst || calls.local) &&
                        (s.coordinate(op.mem.base)!=unknown || s.coordinate(op.mem.index)!=unknown)) s.exposed=true;
             continue;
@@ -747,6 +779,7 @@ void stack_effect(ExtendedState &s,const Image &image,std::uint32_t ip,const Zyd
     s.bp=next_bp;
     s.sp=next_sp>0 ? unknown : next_sp;
     if (s.sp==unknown) s.input={};
+    if (s.pair.complete() && (s.sp==unknown || s.pair.narrow<s.sp || s.pair.wide<s.sp)) s.pair={};
     for (auto &slot:s.slots) if (s.sp==unknown || slot.at<s.sp) slot={};
 }
 
@@ -952,6 +985,32 @@ Values translated(const ExtendedState &s,const ZydisDecodedInstruction &ins,
         const auto src=number(v[1]);
         return src<0 ? Values{} : s.domain(dst).join(s.domain(src));
     }
+    // Evaluate non-linear operations for each *included* input.
+    // Dropping a single excluded value through a many-to-one function
+    // would wrongly exclude other inputs with the same output.
+    if (m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SAR ||
+        m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_IMUL ||
+        m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_NOT) {
+        const auto src=m==ZYDIS_MNEMONIC_IMUL ? number(v[1]) : static_cast<int>(dst);
+        if (src<0 || (width==64 && (m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR) &&
+                      s.regs[src].maximum>UINT32_MAX)) return {};
+        const auto inputs=s.domain(src);
+        if (inputs.count<=0) return {};
+        Values result;
+        for (unsigned i=0;i<inputs.size();++i) {
+            const auto x=inputs.items[i];
+            if (m==ZYDIS_MNEMONIC_NEG) result.insert(0u-x);
+            else if (m==ZYDIS_MNEMONIC_NOT) result.insert(~x);
+            else {
+                const unsigned rhs=m==ZYDIS_MNEMONIC_IMUL ? 2 : 1;
+                if (ins.operand_count_visible!=rhs+1 || v[rhs].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+                const auto folded=fixed_width::fold(m,width,x,v[rhs].imm.value.u);
+                if (!folded) return {};
+                result.insert(static_cast<std::uint32_t>(*folded));
+            }
+        }
+        return result;
+    }
     int src=static_cast<int>(dst);
     std::uint32_t add=0,keep=UINT32_MAX;
     if (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX) {
@@ -1031,6 +1090,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
     if (writes_flags) s.compare={};
     if constexpr (extended) stack_effect(s,image,ip,ins,v,calls);
     if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+        s.pushed.reset();
         s.compare={};
         if constexpr (extended) s.memory={};
         const bool all=image.go_code(ip);
@@ -1082,7 +1142,8 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
         const bool paired=calls.pairs && s.paired_read(ins,v);
         if (paired && s.pair.possible) calls.used_trial=true;
         s.memory.apply(ins,v,value,paired);
-        if (ins.mnemonic==ZYDIS_MNEMONIC_DEC || ins.mnemonic==ZYDIS_MNEMONIC_INC) {
+        if (ins.mnemonic==ZYDIS_MNEMONIC_DEC || ins.mnemonic==ZYDIS_MNEMONIC_INC ||
+            ins.mnemonic==ZYDIS_MNEMONIC_NEG || ins.mnemonic==ZYDIS_MNEMONIC_NOT) {
             result=number(v[0]);
             if (v[0].size==32) value.constrain(UINT32_MAX,64);
         }
@@ -1114,9 +1175,18 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
             }
         }
     }
+    if (s.pushed && ins.mnemonic==ZYDIS_MNEMONIC_POP && ins.operand_width==64 &&
+        number(v[0])>=0 && v[0].reg.value!=ZYDIS_REGISTER_RSP) {
+        result=number(v[0]);
+        minimum=static_cast<std::uint32_t>(*s.pushed);
+        value={static_cast<std::uint64_t>(*s.pushed),unknown_rva,minimum};
+    }
     for (unsigned i=0;i<ins.operand_count;++i) {
+        if (!(v[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
         const auto reg=number(v[i]);
-        if (reg<0 || !(v[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+        if (s.pushed && (v[i].type==ZYDIS_OPERAND_TYPE_MEMORY || reg==number(ZYDIS_REGISTER_RSP)))
+            s.pushed.reset();
+        if (reg<0) continue;
         const bool written=i==0 && reg==result;
         bool extended_value=written && value.maximum<=UINT32_MAX;
         if (written && v[0].size==64) {
@@ -1145,7 +1215,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
                 s.lower[reg]=minimum;
                 s.values[reg]=values;
                 if (reg==calls.reader && read>=8) s.input={read,reg};
-                if (copy>=0) s.copy(reg,copy);
+                if (copy>=0) s.copy(reg,copy,v[0].size==64 && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER);
                 if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && v[0].size==32 && ins.address_width==64 &&
                     v[1].mem.index==ZYDIS_REGISTER_NONE && v[1].mem.disp.value<0) {
                     const int base=number(v[1].mem.base);
@@ -1157,6 +1227,11 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
                     s.extension={number(v[1]),reg,v[1].size};
             }
         } else if (s.compare.reg==reg) s.compare={};
+    }
+    if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64 &&
+        v[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        if (ins.raw.imm[0].size==8) s.pushed=static_cast<std::int8_t>(ins.raw.imm[0].value.u);
+        if (ins.raw.imm[0].size==32) s.pushed=static_cast<std::int32_t>(ins.raw.imm[0].value.u);
     }
     if constexpr (extended) {
         // Logical operations set ZF from the result and clear CF and
@@ -1203,8 +1278,10 @@ bool constrain_comparison(ExtendedState &s,Compare &cmp,unsigned outcomes) {
     const auto high=above ? bits : cmp.limit-!equal;
     if (low>s.upper(cmp.reg,cmp.width)) return false;
     if (cmp.width==64) {
-        operand.constrain(high,64);
-        if (low || (!equal && !cmp.limit)) s.nonzero64|=static_cast<std::uint16_t>(1u<<cmp.reg);
+        const unsigned whole=s.wide[cmp.reg] | (1u<<cmp.reg);
+        for (auto live=whole;live;live&=live-1)
+            s.regs[std::countr_zero(live)].constrain(high,64);
+        if (low || (!equal && !cmp.limit)) s.nonzero64|=static_cast<std::uint16_t>(whole);
         // Only equality gives an exact low half when high bits remain.
         if (!above && !below) return s.select(s.aliases(cmp.reg),static_cast<std::uint32_t>(cmp.limit));
         if (operand.maximum>UINT32_MAX) return true;
@@ -1893,7 +1970,7 @@ bool skips_guard(const Tables &tables,std::uint32_t target,bool call=false) {
     return false;
 }
 
-enum class Goal { Base, CarriedBase, Probe, Bound, Field, Closure, SpillTrial };
+enum class Goal { Base, CarriedBase, Probe, Bound, Field, Closure, SpillTrial, Labels, SpillLabels };
 struct Query {
     Goal goal;
     std::uint32_t load,jump;
@@ -1937,10 +2014,13 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes,local_pairs,missing,indices]=query;
     auto *snapshot=!facts || !targets.empty() ? nullptr :
                    std::is_same_v<S,State> ? &facts->basic : &facts->extended;
-    const bool copied=checked>=0 && goal==Goal::Probe;
+    const bool spill_labels=goal==Goal::SpillLabels;
+    const bool copied=checked>=0 && (goal==Goal::Probe || spill_labels);
+    const bool labels=goal==Goal::Labels;
+    const bool partitioned=copied || labels;
     const bool closing=goal==Goal::Closure;
     const bool base_only=goal==Goal::Base || goal==Goal::CarriedBase;
-    const bool probing=base_only || goal==Goal::Probe;
+    const bool probing=base_only || goal==Goal::Probe || spill_labels;
     if (end<=start || end-start>192*1024 || index>=16 || base>fixed_switch_base) return {};
     const auto base_rva=[base](const auto &regs) {
         return base==fixed_switch_base ? 0u : regs[base].rva;
@@ -1958,10 +2038,10 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     auto *instructions=facts ? &facts->instructions : nullptr;
     if (instructions) instructions->select(start,end);
     std::vector<int> positions(end-start,-1);
-    // During a copied-selector probe keep paths lacking the base in a
-    // separate partition. A later LEA can move them back into the main
-    // set. The final bound and closure always merge every path as usual.
-    std::vector<int> uninitialized(copied ? end-start : 0,-1);
+    // Keep paths lacking the base separate for probes and for
+    // decoding labels. A later LEA can restore a concrete address.
+    // All actual switch proofs still merge every incoming path.
+    std::vector<int> uninitialized(partitioned ? end-start : 0,-1);
     std::vector<Point> local_points;
     auto &points=facts ? facts->points<S>() : local_points;
     points.clear();
@@ -1980,7 +2060,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     FunctionRegions regions{image,*owner,!leaf};
     auto include=[&](std::int64_t dest) {
         if (dest>=start && dest<end) return true;
-        if (copied || !image.is_elf() || dest<0 || dest>=image.pe.image_size) return false;
+        if (partitioned || !image.is_elf() || dest<0 || dest>=image.pe.image_size) return false;
         const auto old=regions.pieces.size();
         const auto span=regions.locate(static_cast<std::uint32_t>(dest),true);
         if (!span.second) return false;
@@ -2003,17 +2083,17 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     bool partial=false,rejoined=false;
     std::uint32_t taken_entry=0;
     auto checked_entry=[&](std::int64_t dest,const State &before,const State &taken) {
-        if (dest<0 || dest>load || load-dest>switch_entry_window) return;
+        if (dest<0 || dest>load || load-dest>switch_entry_window ||
+            (labels && base_rva(taken.regs)==unknown_rva)) return;
         const auto ip=static_cast<std::uint32_t>(dest);
         if (taken.regs[index].maximum<before.regs[index].maximum ||
             ((base==fixed_switch_base || taken.compare.width==8) && copied_bound(image,ip,load,index,before,taken)))
             taken_entry=std::max(taken_entry,ip);
     };
-    // Repeated field checks in a dispatch loop can have long shared
-    // suffixes. Visit their predecessors in address order so forward
-    // branches merge before replay. Keep breadth-first iteration for
-    // state machines, whose arms can expose one new state at a time.
-    const bool by_address=goal==Goal::Field || local_pairs;
+    // Merge forward branches before replaying long shared suffixes.
+    // Probes and joint closure retain their original discovery order,
+    // including state machines that expose a single row per pass.
+    const bool by_address=goal==Goal::Bound || goal==Goal::Field || local_pairs;
     auto later=[&](auto x,auto y) { return points[x].ip>points[y].ip; };
     auto schedule=[&](unsigned id) {
         work.push_back(id);
@@ -2023,7 +2103,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     auto enqueue=[&](std::uint32_t ip,const S &state,bool backward=false) {
         const auto at=offset(ip);
         if (at>=positions.size()) { partial=true; return; }
-        auto &id=copied && base_rva(state.regs)==unknown_rva ? uninitialized[at] : positions[at];
+        auto &id=partitioned && base_rva(state.regs)==unknown_rva ? uninitialized[at] : positions[at];
         if (id<0) {
             if (rejoined || points.size()>=65536) { partial=true; return; }
             id=static_cast<int>(points.size());
@@ -2031,7 +2111,13 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             schedule(id);
         } else {
             auto &p=points[id];
-            const unsigned rows=ordered ? static_cast<unsigned>(targets.size()) : 0;
+            // Conflicting concrete bases must be resolved together by
+            // the path walker. Do not keep the first arrival as a label.
+            if (labels && base_rva(p.state.regs)!=base_rva(state.regs)) {
+                partial=true;
+                return;
+            }
+            const unsigned rows=static_cast<unsigned>(targets.size());
             if (!p.state.merge(state,backward ? p.revisits : 0,rows,limits)) return;
             p.revisits+=backward;
             if (!p.queued) {
@@ -2053,6 +2139,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     calls.local=local_pairs;
     calls.trial_pairs=goal==Goal::Field && !targets.empty();
     if (goal==Goal::SpillTrial) calls.trial=static_cast<int>(index);
+    if (spill_labels) calls.witness=1u<<checked;
     // A direct helper can preserve the table register even before the
     // first dispatch. Never infer a new base from the return convention.
     if (closing) {
@@ -2127,12 +2214,15 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                     if (address==unknown_rva) continue;
                     if (s.compare.reg!=checked || s.compare.width!=32 || !(s.aliases(index)&(1u<<checked)))
                         return {};
+                    if (spill_labels && (s.lower[index]>1 || s.values[index].count)) return {};
                 }
             }
+            if (labels && address==unknown_rva) continue;
             if (address==unknown_rva) { retry=candidate; return {}; }
             if (base_only) return SwitchBound{address,0,true};
             if (s.regs[index].maximum>=65536) { retry=candidate; return {}; }
-            if (goal==Goal::Probe) return SwitchBound{address,static_cast<std::uint32_t>(s.regs[index].maximum),true};
+            if (goal==Goal::Probe || spill_labels)
+                return SwitchBound{address,static_cast<std::uint32_t>(s.regs[index].maximum),true};
         }
         const bool local=ip>=start && ip<end;
         const auto stop=local ? end : regions.locate(ip).second;
@@ -2487,15 +2577,18 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         snapshot->complete=true;
     }
     const auto limit=static_cast<std::uint32_t>(regs[index].maximum);
-    bool dense=false,guarded_nonzero=false;
+    bool dense=false,guarded_nonzero=false,sparse=false;
     if constexpr (std::is_same_v<S,ExtendedState>) {
         const auto &state=points[id].state;
         const auto &domain=state.values[index];
         dense=limit>0 && limit<=255 && !state.lower[index] &&
             (!domain.count || (domain.count>0 ? domain.size()==limit+1 : domain.items[0]>limit));
         guarded_nonzero=taken_entry && limit>=2 && limit<=255 && state.lower[index]==1 && !domain.count;
+        const auto set=state.domain(index);
+        sparse=set.count>0 && set.size()<limit+1;
     }
-    return SwitchBound{address,limit,partial || calls.used_trial || goal==Goal::SpillTrial,taken_entry,dense,guarded_nonzero};
+    return SwitchBound{address,limit,partial || calls.used_trial || goal==Goal::SpillTrial,
+                       taken_entry,dense,guarded_nonzero,sparse};
 }
 
 std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint32_t end,
@@ -2530,6 +2623,7 @@ std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint
             if (extra->maximum==result->maximum) {
                 if (result->partial || extra->guarded_nonzero) return extra;
                 result->dense=extra->dense;
+                result->sparse=extra->sparse;
             }
         }
     }
@@ -2698,6 +2792,23 @@ bool possible_spill_loop(const Image &image,std::uint32_t start,std::uint32_t en
     const auto trial=walk_once<ExtendedState>(image,start,end,known,
         {Goal::SpillTrial,loop.load,jump,loop.index,loop.base,table.targets},retry);
     return trial && trial->base==loop.address && trial->maximum<table.targets.size();
+}
+
+std::optional<SwitchBound> label_bound(const Image &image,std::uint32_t start,std::uint32_t end,
+        std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,
+        std::span<const std::uint32_t> targets,const Tables *known,int spilled) {
+    if (end-start>16384 || base>=16 || targets.size()>256) return {};
+    bool retry=false;
+    if (spilled>=0) {
+        if (spilled>=16 || !targets.empty() || image.go_code(jump)) return {};
+        return walk_once<ExtendedState>(image,start,end,known,
+            {Goal::SpillLabels,load,jump,index,base,{},true,spilled},retry);
+    }
+    auto bound=walk_once<ExtendedState>(image,start,end,known,
+        {Goal::Labels,load,jump,index,base,targets},retry);
+    if (!bound || bound->partial || !bound->dense || bound->taken_entry!=load ||
+        bound->maximum<2 || bound->maximum>=255 || (!targets.empty() && bound->maximum+1!=targets.size())) return {};
+    return bound;
 }
 
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,

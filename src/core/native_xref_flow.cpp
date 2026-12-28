@@ -6,6 +6,7 @@
 #include "native_function.hpp"
 #include "native_xref_decode.hpp"
 #include "native_xref_index.hpp"
+#include "native_value_bits.hpp"
 #include <bit>
 #include <type_traits>
 
@@ -399,6 +400,124 @@ struct FixedIndexBits {
         bits&=mask;
     }
 };
+
+// Never publish a prefix of a guarded table if a later slot fails.
+// A row shared by different tables may have several destinations.
+bool checked_rows(std::span<const std::pair<std::uint64_t,std::uint64_t>> ranges,
+                  const auto &read,const auto &publish) {
+    std::array<std::pair<unsigned,std::uint32_t>,256> checked;
+    unsigned count=0;
+    for (auto [base,rows]:ranges) {
+        if (count+std::popcount(rows)>checked.size()) return false;
+        for (;rows;rows&=rows-1) {
+            const auto i=std::countr_zero(rows);
+            const auto target=read(base,i);
+            if (!target) return false;
+            checked[count++]={i,*target};
+        }
+    }
+    for (unsigned k=0;k<count;++k) publish(checked[k].first,checked[k].second);
+    return count!=0;
+}
+
+// Fold only the straight-line suffix of an actual address index.
+// A predecessor join requires the ordinary path-sensitive resolver.
+// Every source read shares the same instruction budget, including
+// address arithmetic, partial writes and the saved value of a POP.
+struct IndexLiteral {
+    using Value=fixed_width::Facts;
+    const TransferPaths &path;
+    const Image &image;
+    TransferTargets &uses;
+    unsigned fuel=24;
+    bool address=false,join=false;
+
+    const TransferDecode::Data *previous(std::uint32_t &ip,TransferDecode::Data &local) {
+        uses.depends_on(ip);
+        if (!fuel || path.root(ip)) return nullptr;
+        const auto len=path.previous(ip);
+        if (len>ip || len>15) return nullptr;
+        bool incoming=false;
+        if (!path.predecessors(ip,[&](auto){incoming=true;})) return nullptr;
+        if (incoming) { join=true; return nullptr; }
+        if (!len) return nullptr;
+        --fuel;
+        ip-=len;
+        uses.depends_on(ip);
+        const auto bytes=image.at(ip,true);
+        const auto *d=path.decoded ? path.decoded->read(ip,bytes,local) :
+            intel_decoder().read_data(bytes,local.ins,local.ops) ? &local : nullptr;
+        // An ordinary Jcc leaves the GPRs unchanged on fall-through.
+        // A separately arriving branch was excluded above.
+        if (!d || d->ins.length!=len) return nullptr;
+        return !fixed_width::literal_barrier(d->ins,image.pe.subsystem) || flag_branch(d->ins) ? d : nullptr;
+    }
+
+    Value popped(std::uint32_t ip) {
+        TransferDecode::Data local;
+        while (const auto *d=previous(ip,local)) {
+            const auto &ins=d->ins;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64) {
+                const auto &op=d->ops[0];
+                if (op.type==ZYDIS_OPERAND_TYPE_REGISTER) return before(ip,op.reg.value);
+                if (op.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                    if (ins.raw.imm[0].size==8) return Value::exact(static_cast<std::int8_t>(op.imm.value.u));
+                    if (ins.raw.imm[0].size==32) return Value::exact(static_cast<std::int32_t>(op.imm.value.u));
+                }
+                return {};
+            }
+            for (unsigned k=0;k<ins.operand_count;++k) {
+                const auto &v=d->ops[k];
+                if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if (v.type==ZYDIS_OPERAND_TYPE_MEMORY ||
+                    (v.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr(v.reg.value)==4)) return {};
+            }
+        }
+        return {};
+    }
+
+    Value definition(std::uint32_t ip,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+        const auto &dst=ops[0];
+        if (!ins.operand_count_visible || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return {};
+        if (ins.mnemonic==ZYDIS_MNEMONIC_POP && dst.size==64 && ins.operand_width==64) return popped(ip);
+        if (address && ins.mnemonic==ZYDIS_MNEMONIC_LEA && dst.size==64)
+            if (const auto rva=static_address(image,ip,ins,ops[1]))
+                return Value::exact(image.pe.image_base+*rva);
+        if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && (dst.size==8 || dst.size==16)) {
+            const auto &src=ops[1];
+            const auto old=before(ip,dst.reg.value);
+            Value part;
+            if (src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) part=Value::exact(src.imm.value.u);
+            else if (src.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                const auto x=gpr(src.reg.value)==gpr(dst.reg.value) ? old : before(ip,src.reg.value);
+                part=x.slice(src.size,fixed_width::byte_shift(src.reg.value));
+            }
+            const auto shift=fixed_width::byte_shift(dst.reg.value);
+            const auto mask=value_mask(dst.size)<<shift;
+            return Value::bits((old.known&~mask)|((part.known<<shift)&mask),
+                               (old.value&~mask)|((part.value<<shift)&mask));
+        }
+        return fixed_width::gpr_definition(ins,ops,[&](ZydisRegister r,unsigned * = nullptr) {
+            return before(ip,r);
+        });
+    }
+
+    Value before(std::uint32_t ip,ZydisRegister reg) {
+        const auto id=gpr(reg);
+        if (id<0 || id==4) return {};
+        TransferDecode::Data local;
+        while (const auto *d=previous(ip,local)) {
+            const auto &ins=d->ins;
+            for (unsigned k=0;k<ins.operand_count;++k) {
+                const auto &dst=d->ops[k];
+                if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr(dst.reg.value)!=id ||
+                    !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                return k ? Value{} : definition(ip,ins,d->ops);
+            }
+        }
+        return {};
+    }
+};
 } // namespace
 
 // All incoming paths must agree before using a guard to exclude targets.
@@ -446,7 +565,8 @@ bool TransferPaths::literal_index(const Image &image,std::span<const std::uint32
     op.type=ZYDIS_OPERAND_TYPE_REGISTER;
     op.size=64;
     op.reg.value=index;
-    return path.constant(image,sequence.back(),op,result).has_value();
+    return IndexLiteral{path,image,result}.before(sequence.back(),index).full() ||
+           path.constant(image,sequence.back(),op,result).has_value();
 }
 
 // Recover literal scalar operands on a unique incoming path. Partial writes,
@@ -522,9 +642,9 @@ std::optional<std::uint64_t> TransferPaths::constant(const Image &image,std::uin
 
 // Track the table pointer and its selector on the same incoming path.
 // Combining their independent value sets would invent edges at a join.
-TransferPaths::RelativeInputs TransferPaths::relative_inputs(const Image &image,std::uint32_t at,
+TransferPaths::TableInputs TransferPaths::table_inputs(const Image &image,std::uint32_t at,
         ZydisRegister address,ZydisRegister index,TransferTargets &out,bool local,std::uint32_t arm,
-        std::uint32_t arm_base) const {
+        std::uint32_t arm_base,unsigned limit) const {
     struct Change {
         std::uint64_t add;
         unsigned scale,width;
@@ -576,7 +696,7 @@ TransferPaths::RelativeInputs TransferPaths::relative_inputs(const Image &image,
         std::uint16_t group=0,link=0;
         bool abi=false;
     };
-    RelativeInputs result;
+    TableInputs result;
     // Once a selector becomes a literal, earlier instructions can only
     // affect its table base and flags. Share that suffix for all small
     // literals with the exact same base expression and flag constraints.
@@ -618,9 +738,15 @@ TransferPaths::RelativeInputs TransferPaths::relative_inputs(const Image &image,
                 rows|=UINT64_C(1)<<value.value;
             }
             result.guarded_indices|=rows;
+            for (auto &[address,mask]:result.ranges) {
+                if (address!=p.base.value) continue;
+                mask|=rows;
+                return;
+            }
+            if (result.ranges.size()<8) result.ranges.emplace_back(p.base.value,rows);
+            else result.closed=false;
         } else result.closed=false;
     };
-    constexpr unsigned limit=8192;
     std::vector<Point> queue;
     queue.reserve(16);
     std::array<std::uint16_t,2048> heads{};
@@ -664,7 +790,10 @@ TransferPaths::RelativeInputs TransferPaths::relative_inputs(const Image &image,
         queue.push_back(p);
         head=static_cast<std::uint16_t>(queue.size());
     };
-    enqueue({at,UINT32_MAX,Term{gpr(address)},Term{gpr(index)}});
+    Term input{gpr(index)};
+    if (const auto value=IndexLiteral{*this,image,out}.before(at,index);value.full())
+        input.literal(value.value);
+    enqueue({at,UINT32_MAX,Term{gpr(address)},input});
     for (unsigned cursor=0;cursor<queue.size();++cursor) {
         const auto point=queue[cursor];
         out.depends_on(point.ip);
@@ -844,8 +973,15 @@ TransferPaths::RelativeInputs TransferPaths::relative_inputs(const Image &image,
                         term.transform(1,m==ZYDIS_MNEMONIC_INC ? UINT64_C(1) : UINT64_MAX);
                         return;
                     }
-                    if ((!choice && !(v.actions&ZYDIS_OPERAND_ACTION_WRITE)) || v.size<32 ||
-                        ins.operand_count_visible!=2) {term.reg=-2;return;}
+                    // At a join the entire selector may not be constant,
+                    // but each arm may materialize its own literal.
+                    auto fold=[&] {
+                        const auto x=IndexLiteral{*this,image,out}.definition(ip,ins,args).slice(term.width);
+                        if (x.full()) term.literal(x.value);
+                        else term.reg=-2;
+                    };
+                    if (!choice && !(v.actions&ZYDIS_OPERAND_ACTION_WRITE)) {term.reg=-2;return;}
+                    if (v.size<32 || ins.operand_count_visible!=2) return fold();
                     const auto &src=args[1];
                     term.width=std::min<unsigned>(term.width,v.size);
                     if (choice && !take) return;
@@ -890,7 +1026,7 @@ TransferPaths::RelativeInputs TransferPaths::relative_inputs(const Image &image,
                         term.literal(src.imm.value.u);
                     else if ((m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) &&
                              src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==v.reg.value) term.literal(0);
-                    else term.reg=-2;
+                    else fold();
                     return;
                 }
             };
@@ -947,7 +1083,7 @@ TransferPaths::RelativeInputs TransferPaths::relative_inputs(const Image &image,
 std::uint64_t TransferPaths::successor_rows(const Image &image,std::uint32_t entry,std::uint32_t load,
         std::uint32_t base,ZydisRegister table,ZydisRegister selector) const {
     TransferTargets scratch;
-    const auto inputs=relative_inputs(image,load,table,selector,scratch,false,entry,base);
+    const auto inputs=table_inputs(image,load,table,selector,scratch,false,entry,base);
     std::uint64_t rows=0;
     for (const auto &[address,index]:inputs.pairs)
         if (address==image.pe.image_base+base && index<64) rows|=UINT64_C(1)<<index;
@@ -966,6 +1102,44 @@ bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::ui
         table=image.from_va(static_cast<std::uint64_t>(field));
         if (!table || index<0) return false;
         field=0;
+    }
+    // An exact subscript needs only its own immutable slot. At a
+    // join keep the base and index paired along each incoming path.
+    // Never mix a base from one side with the row from the other.
+    if (index>=0 && stride==8) {
+        IndexLiteral expr{*this,image,out};
+        const auto row=expr.before(ip,memory.mem.index);
+        auto read=[&](std::uint64_t origin,std::uint64_t n) {
+            const auto slot=image.from_va(origin+stride*n+memory.mem.disp.value);
+            return slot ? slots.get(*slot) : std::nullopt;
+        };
+        auto publish=[&](std::uint64_t n,std::uint32_t target) {
+            if (std::find(out.values.begin(),out.values.end(),target)==out.values.end()) out.values.push_back(target);
+            if (n<=UINT32_MAX) out.selected.emplace_back(static_cast<std::uint32_t>(n),target);
+        };
+        auto select=[&](std::uint64_t origin,std::uint64_t n) {
+            if (const auto target=read(origin,n)) publish(n,*target);
+            else out.complete=false;
+        };
+        if (row.full()) {
+            expr.address=true;
+            const auto origin=table ? fixed_width::Facts::exact(0) : expr.before(ip,memory.mem.base);
+            if (origin.full()) {
+                select(origin.value,row.value);
+                return true;
+            }
+        }
+        if (expr.join) {
+            const auto inputs=table_inputs(image,ip,memory.mem.base,memory.mem.index,out,false,UINT32_MAX,0,128);
+            if (inputs.closed && inputs.base_known) {
+                if (inputs.guarded_indices && !checked_rows(inputs.ranges,read,publish)) {
+                    out.complete=false;
+                    return true;
+                }
+                for (auto [origin,n]:inputs.pairs) select(origin,n);
+                return true;
+            }
+        }
     }
     unsigned count=0;
     std::optional<std::uint64_t> selected;
@@ -1002,6 +1176,20 @@ bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::ui
                 guards[filters++]={rhs,condition,ops[0].size,stride,test,high_byte(ops[0].reg.value)};
             }
             condition=0;
+            continue;
+        }
+        // Size-optimized code can materialize unrelated constants with
+        // PUSH imm / POP reg even after the opcode and table are live.
+        // Neither operation changes flags. Account for the implicit stack
+        // pointer and the entire parent of a partial POP destination.
+        if (m==ZYDIS_MNEMONIC_PUSH || m==ZYDIS_MNEMONIC_POP) {
+            const auto needed=[&](int r) { return (!table && r==base) || (!defined && r==index); };
+            if (needed(gpr(ZYDIS_REGISTER_RSP)) || (m==ZYDIS_MNEMONIC_POP &&
+                (ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr(ops[0].reg.value)<0 ||
+                 needed(gpr(ops[0].reg.value))))) {
+                if (bounded) break;
+                return false;
+            }
             continue;
         }
         if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_LEA &&
@@ -2955,7 +3143,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                                      !path.empty() || path.abi || path.spill))) {out.complete=false;return;}
                         const bool relative=!rva && !mem.disp.value && mem.scale==4 && mem.index!=mem.base &&
                                             path.empty() && !path.abi;
-                        const auto inputs=relative_inputs(image,before,mem.base,mem.index,out,origin!=nullptr);
+                        const auto inputs=table_inputs(image,before,mem.base,mem.index,out,origin!=nullptr);
                         if (rva && out.complete && inputs.closed && inputs.base_known && !inputs.distinct &&
                             !inputs.guarded_indices && !inputs.abi_indices && inputs.pairs.size()==1 &&
                             inputs.base==image.pe.image_base && ip+ins.length==site) {
@@ -2970,25 +3158,18 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                             bool exact=inputs.closed;
                             if (exact && inputs.guarded_indices) {
                                 // Adjacent data can also look like a signed
-                                // displacement. Require full path coverage,
-                                // one base and valid in-function targets for
-                                // ALL allowed slots before publishing any.
+                                // displacement. Check only the rows each
+                                // path admitted for its own base, and
+                                // validate all of them before publication.
                                 const auto range=image.function_range(site);
-                                const auto table=inputs.base && !inputs.distinct && inputs.base_known
-                                                 ? image.from_va(*inputs.base) : std::nullopt;
-                                std::array<std::uint32_t,64> checked;
-                                exact=range && table && out.complete;
-                                for (auto rows=inputs.guarded_indices;exact && rows;rows&=rows-1) {
-                                    const auto i=std::countr_zero(rows);
-                                    const auto dest=conditional_target(image,slots,*range,*table,{},i);
-                                    if (!dest) exact=false;
-                                    else checked[i]=*dest;
-                                }
-                                if (exact) for (auto rows=inputs.guarded_indices;rows;rows&=rows-1) {
-                                    const auto i=std::countr_zero(rows);
-                                    accept(checked[i],false);
-                                    if (origin) out.selected.emplace_back(i,checked[i]);
-                                }
+                                exact=range && inputs.base_known && out.complete &&
+                                    checked_rows(inputs.ranges,[&](std::uint64_t va,unsigned row) {
+                                        const auto table=image.from_va(va);
+                                        return table ? conditional_target(image,slots,*range,*table,{},row) : std::nullopt;
+                                    },[&](unsigned row,std::uint32_t dest) {
+                                        accept(dest,false);
+                                        if (origin) out.selected.emplace_back(row,dest);
+                                    });
                             }
                             for (auto [va,value]:inputs.pairs) {
                                 const auto address=image.from_va(va);

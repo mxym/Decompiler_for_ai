@@ -1464,8 +1464,10 @@ def run(exe, root):
     assert "9 targets" in str(form) and target["lines"][0]["rva"] == 0x1028, (form, target)
 
     # A bytecode cursor can move after MOVZX without changing the
-    # selector or table. Updating either live input invalidates the proof.
+    # selector or table. The same holds when -Oz materializes a small
+    # constant via PUSH / POP. Updating either input invalidates the proof.
     for step, valid in (("48 ff c6", True), ("48 ff ce", True),
+                        ("6a 43 5b", True), ("6a 43 58", False), ("6a 43 5a", False),
                         ("48 ff c0", False), ("48 ff ca", False)):
         code = raw("0f b6 16 48 8d 05 f6 11 00 00 " + step + " 48 8b 04 d0 49 89 d5 ff e0")
         scheduled[0x200:0x216] = code
@@ -1477,6 +1479,11 @@ def run(exe, root):
         if valid:
             assert "9 targets" in str(form) and target["lines"][0]["rva"] == 0x1028, (step, form, target)
             assert [(v["rva"], v["text"]) for v in refs["lines"]] == [(0x1014, "indirect-jump")], refs
+        elif step == "6a 43 5a":
+            # POP replaces the byte index with the literal 67. No
+            # other slot (including 255) is a reachable successor.
+            assert any(v["text"].endswith(" -> +0x102e") for v in form["lines"]), form
+            assert "error" in target and not refs["lines"], (target, refs)
         else:
             assert "unresolved" in form["scope"] and "error" in target and not refs["lines"], (step, form, target, refs)
 

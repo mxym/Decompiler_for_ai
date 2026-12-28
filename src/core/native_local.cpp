@@ -1059,6 +1059,10 @@ std::optional<DirectBody> direct_body(const Image &image,std::uint32_t ip,const 
 std::optional<std::int64_t> fixed_sp_change(const Instruction &op,ZydisRegister result) {
     const auto m=op.ins.mnemonic;
     if (m==ZYDIS_MNEMONIC_PUSH || m==ZYDIS_MNEMONIC_POP) {
+        // The immediate is sign-extended to the stack operand size.
+        // Account for its space without treating it as a saved register.
+        if (m==ZYDIS_MNEMONIC_PUSH && op.ins.operand_width==64 &&
+            op.op[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) return -8;
         if (op.ins.operand_width==64 && op.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
             op.op[0].reg.value>=ZYDIS_REGISTER_RAX && op.op[0].reg.value<=ZYDIS_REGISTER_R15 &&
             op.op[0].reg.value!=ZYDIS_REGISTER_RSP && (m!=ZYDIS_MNEMONIC_POP || op.op[0].reg.value!=result))
@@ -1138,7 +1142,7 @@ static CallEffect branch_preservation(const Decoder &decoder,const Image &image,
                 const auto bytes=std::int64_t(p.depth)*8-*change;
                 if (bytes<0 || bytes>512 || (bytes&7)) return fallback;
                 const auto depth=static_cast<unsigned>(bytes/8);
-                if (m==ZYDIS_MNEMONIC_PUSH && (bit(a.reg.value)&p.regs))
+                if (m==ZYDIS_MNEMONIC_PUSH && a.type==ZYDIS_OPERAND_TYPE_REGISTER && (bit(a.reg.value)&p.regs))
                     p.copies|=UINT64_C(1)<<p.depth;
                 if (m==ZYDIS_MNEMONIC_POP) {
                     const auto dest=bit(a.reg.value);

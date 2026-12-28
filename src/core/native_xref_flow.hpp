@@ -139,15 +139,18 @@ private:
     void compared_target(const Image &image,std::uint32_t site,int reg,TransferTargets &out,DispatchInput *info) const;
     bool incoming(const Image &image,std::uint32_t &ip,bool &taken,ZydisDecodedInstruction &ins,
                   ZydisDecodedOperand *ops,TransferTargets &out,bool one_path=false) const;
-    struct RelativeInputs {
+    struct TableInputs {
         std::vector<std::pair<std::uint64_t,std::uint64_t>> pairs;
+        // Per-base bit sets for guarded paths, separate from exact
+        // literals. Validate the entire set before publishing a transfer.
+        std::vector<std::pair<std::uint64_t,std::uint64_t>> ranges;
         std::optional<std::uint64_t> base;
         bool closed=true,base_known=true,distinct=false;
         std::uint64_t guarded_indices=0,abi_indices=0;
     };
-    RelativeInputs relative_inputs(const Image &image,std::uint32_t ip,ZydisRegister address,ZydisRegister index,
+    TableInputs table_inputs(const Image &image,std::uint32_t ip,ZydisRegister address,ZydisRegister index,
                                    TransferTargets &out,bool local,std::uint32_t arm=UINT32_MAX,
-                                   std::uint32_t arm_base=0) const;
+                                   std::uint32_t arm_base=0,unsigned limit=8192) const;
     bool pointer_table(const Image &image,FilePointers &slots,std::uint32_t ip,const ZydisDecodedOperand &memory,
                        TransferTargets &out) const;
     std::uint32_t flag_states(const Image &image,std::uint32_t ip,std::uint32_t predicate,TransferTargets &out) const;

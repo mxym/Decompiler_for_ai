@@ -929,6 +929,8 @@ def paired_selectors(exe, root):
     check(repeat="")
     check("48 8d 6c 24 10 0f b7 c1 66 89 4d 1e 48 89 44 24 20")
     check("8b 44 24 78 48 89 44 24 20", "90 83 7c 24 78 02", "31 c0")
+    check(ordinary + " 6a 01 41 5f")
+    check(ordinary + " 6a 01 89 4c 24 28 58", state="none")
     # Different source, uncleared high bits, short register overwrite,
     # overlapping slot, a bypass and a potential alias before dispatch.
     for seed in (ordinary.replace("4c", "54"), ordinary.replace("0f b7 c1", "48 89 c8"),
@@ -1048,6 +1050,26 @@ def guarded_tables(exe, root):
         emit(data, 0x20, copy + " 49 63 04 80 4c 01 c0 ff e0")
         check(data, valid)
 
+    # The checked branch lands on the indexed load, or a qword copy
+    # survives a comparison of the original. A dword test of a qword,
+    # partial overwrite or a second unguarded arrival is insufficient.
+    for save, test, branch, valid in (
+            ("", "48 83 f9 02", "76", True),
+            ("48 89 d1", "48 83 fa 02", "76", True),
+            ("48 89 d1 49 89 ca", "49 83 fa 02", "76", True),
+            ("48 89 d1 89 d2", "48 83 fa 02", "76", False),
+            ("48 89 d1 b1 09", "48 83 fa 02", "76", False),
+            ("48 89 d1", "83 fa 02", "76", False),
+            ("48 89 d1", "48 83 fa 02", "7e", False),
+            ("", "48 83 f9 02", "76", False)):
+        data = sample("")
+        prefix = f"4c 8d 05 f9 0f 00 00 {save} {test} {branch}"
+        delta = 0x1f - len(bytes.fromhex(prefix))
+        bypass = f"eb {delta-2:02x}" if not valid and not save else "c3"
+        emit(data, 0, f"{prefix} {delta:02x} {bypass}")
+        emit(data, 0x20, "49 63 0c 88 4c 01 c1 ff e1")
+        check(data, valid)
+
     # The in-range branch reloads a field after skipping the other
     # path. A different address, partial check or unchecked back edge
     # must not establish a complete table or an unconditional call.
@@ -1072,10 +1094,36 @@ def guarded_tables(exe, root):
         emit(data, 0x40, retry)
         check(data, valid)
 
+    # A merged selector may come from a dword write or a sign-extended
+    # PUSH immediate. A stored-over word or a different stack depth must
+    # not supply a zero-extended index.
+    for before, valid in (("6a 02 59", True), ("68 01000000 85 d2 59", True),
+                          ("6a 02 88 14 24 59", False), ("6a 02 48 83 c4 08 59", False),
+                          ("6a 02 50 59", False), ("6a 02 74 01 50 59", True),  # ZF still set
+                          ("6a 02 85 db 74 01 50 59", False)):
+        data = sample("")
+        emit(data, 0, "85 d2 74 0c 89 d1 eb 18")
+        raw = bytes.fromhex(before)
+        emit(data, 0x10, before + f" eb {14-len(raw):02x}")
+        emit(data, 0x20, "83 f9 02 77 53 4c 8d 05 d4 0f 00 00 49 63 0c 88 4c 01 c1 ff e1")
+        check(data, valid)
+
+    # A stack-probe helper preserves a byte selector in R11. A modified
+    # copy with even a one-byte clobber fails the all-path check.
+    probe = ("51 50 48 3d 00100000 48 8d 4c 24 18 72 19 48 81 e9 00100000 "
+             "48 83 09 00 48 2d 00100000 48 3d 00100000 77 e7 48 29 c1 48 83 09 00 58 59 ")
+    for tail, valid in (("c3", True), ("41 b3 04 c3", False)):
+        data = sample("")
+        emit(data, 0, "44 0f b6 19 b8 10100000 e8 b2 00 00 00 eb 10")
+        emit(data, 0x20, "41 80 fb 02 77 52 4c 8d 05 d3 0f 00 00 4b 63 0c 98 4c 01 c1 ff e1")
+        emit(data, 0xc0, probe + tail)
+        check(data, valid)
+
     # Direct helper with more than one return. Even a conditional byte
     # write into the table base invalidates the preserved register.
     for leaf, valid in (("c3", True), ("41 b0 01 c3", False), ("45 31 c0 c3", False),
-                        ("ff d3 c3", False)):
+                        ("6a 08 58 c3", True), ("6a 08 41 58 c3", False),
+                        ("6a 08 c3", False), ("ff d3 c3", False)):
         data = sample("")
         struct.pack_into("<I", data, 0x98 + 140, 24)
         struct.pack_into("<III", data, 0x4ec, 0x1080, 0x10a0, 0)
@@ -1156,7 +1204,11 @@ def byte_roots(exe, root):
         first = 0x1000+len(code)
         jump = first-2
         slots = [0x1040, first, 0x1040]
-        if kind == "gap":
+        if kind in ("back", "off-by-one"):
+            slots[2] = 0x1050
+            emit(data, 0x3e, "31 d2")
+            emit(data, 0x50, "75 ee c3" if kind == "back" else "75 ef c3")
+        elif kind == "gap":
             slots.extend([0, 0x1060])
         elif kind == "middle":
             slots.append(first+1)
@@ -1188,6 +1240,8 @@ def byte_roots(exe, root):
 
     check(valid=True)
     check(kind="foreign", valid=True)
+    check(kind="back", valid=True)
+    check(kind="off-by-one")
     check(suffix="48 8d 79 20", valid=True)
     check(index="0f b6 c1 83 c0 fe", valid=True)
     check(index="0f b6 c2 8d 40 f0", valid=True)
@@ -1197,6 +1251,175 @@ def byte_roots(exe, root):
     for index in ("0f b7 01", "0f b6 01 b0 01", "0f b6 01 89 d0", "b9 01000000 0f b6 c1",
                   "31 c9 ff c1 0f b6 c1", "0f b6 01 83 c0 02"):
         check(index=index)
+
+
+def spilled_labels(exe, root):
+    path = root / "spilled-labels.exe"
+
+    def check(*, define="44 89 e3", update="", zero=0x1060, good=True, mutable=False):
+        data = fixture()
+        # A dword copy is saved as a qword across a possible alias.
+        # BSR separates the reload from the dispatch's local window.
+        head = bytes.fromhex("48 83 ec 38 41 89 cc " + define + " 48 89 5c 24 20")
+        head += bytes.fromhex("48 8d 4c 24 30 e8") + struct.pack("<i", 0x90-len(head)-10)
+        head += bytes.fromhex(update + " 4c 8b 6c 24 20 41 0f bd fc 41 83 fc 02 77")
+        head += bytes([0x60-len(head)-1])
+        head += bytes.fromhex("48 8d 15") + struct.pack("<i", 0x1000-len(head)-7)
+        head += bytes.fromhex("4a 63 04 aa 48 01 d0 ff e0")
+        data[0x200:0x200+len(head)] = head
+        emit(data, 0x50, "e8 4b 00 00 00 48 83 c4 38 c3")
+        emit(data, 0x60, "48 83 c4 38 c3")
+        emit(data, 0x70, "31 c0 48 83 c4 38 c3")
+        emit(data, 0x90, "c6 01 00 c3")
+        emit(data, 0xa0, "c3")
+        struct.pack_into("<3i", data, 0x400, zero-0x2000, -0xfb0, -0xf90)
+        if mutable:
+            struct.pack_into("<I", data, 0x98+240+40+36, 0xc0000040)
+        path.write_bytes(data)
+        commands = b"xref call:10a0 4\nfunction-asm entry 80\nxref 1050 4\n"
+        raw = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands,
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        refs, listing, edges = map(json.loads, raw.splitlines())
+        assert [x["rva"] for x in refs["lines"]] == ([0x1050] if good else []), refs
+        assert (0x1050 in [x["rva"] for x in listing["lines"]]) == good, listing
+        assert "partial" in listing["scope"] and not edges["lines"], (listing, edges)
+
+    check()
+    check(define="44 89 d3", good=False)
+    check(update="89 54 24 20", good=False)
+    check(update="c6 44 24 27 00", good=False)
+    check(update="41 ff c4", good=False)
+    check(zero=0x1070, good=False)
+    check(mutable=True, good=False)
+
+
+def split_bases(exe, root):
+    # A conditional path may initialize a table base that another path
+    # lacks. When both initialize it, the two bounds can also differ.
+    path = root / "split-bases.exe"
+
+    def check(alternate, pointer=False, *, narrow=False, broken=False, retry=False):
+        data = fixture()
+        emit(data, 0, "85 c9 74 0c")
+        if alternate == "unknown":
+            emit(data, 4, "eb 11")  # enter the guard without assigning R8
+        else:
+            table = 0x2000 if alternate == "same" else 0x2020
+            emit(data, 4, "4c 8d 05 " + struct.pack("<i", table-0x100b).hex() + " eb 0a")
+        emit(data, 0x10, "4c 8d 05 e9 0f 00 00 48 83 fa 02 76 03 c3")
+        if narrow:
+            # Base A can use just rows 0 and 1. Base B can use all three.
+            emit(data, 0xb, "eb 1f")
+            emit(data, 0x17, "48 83 fa 01 76 03 c3")
+            emit(data, 0x2c, "48 83 fa 02 76 ee c3")
+        if retry:
+            emit(data, 0x40, "48 89 ca eb db")  # overwrite RDX and bypass the guard
+        else:
+            emit(data, 0x40, "c3")
+        jump = 0x1020 if pointer else 0x1027
+        emit(data, 0x20, "41 ff 24 d0" if pointer else "49 63 0c 90 4c 01 c1 ff e1")
+        for at in (0x48, 0x60, 0x68, 0xb0):
+            emit(data, at, "c3")
+        emit(data, 0x50, "e8 5b000000 c3")
+        emit(data, 0x70, "e8 3b000000 c3")
+        for offset in (0, 32):
+            rows = [0x1040+offset, 0x1048+offset, 0x1050+offset]
+            if broken and offset:
+                rows[-1] = 0x3000
+            if pointer:
+                struct.pack_into("<3Q", data, 0x400+offset, *(0x140000000+ip for ip in rows))
+            else:
+                struct.pack_into("<3i", data, 0x400+offset, *(ip-0x2000-offset for ip in rows))
+        path.write_bytes(data)
+        commands = (f"xref call:10b0 16\nexplain {jump:x}[*] 16\nexplain {jump:x}[0] 3\n"
+                    "function-asm entry 64\nxref 1050 16\n")
+        output = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(),
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        refs, cases, zero, listing, edges = map(json.loads, output.splitlines())
+        calls = [r["rva"] for r in refs["lines"]]
+        if retry or broken:
+            assert not calls and not edges["lines"], (calls, edges)
+        elif alternate == "unknown":
+            assert calls == [0x1050] and not edges["lines"], (refs, edges)
+            assert "partial" in listing["scope"] and "conditional" in cases["scope"], (listing, cases)
+        elif alternate == "same":
+            assert calls == [0x1050] and "error" not in zero, (refs, zero)
+        else:
+            assert calls == ([0x1070] if narrow else [0x1050, 0x1070]), refs
+            assert "error" in zero, zero  # two distinct targets for the same subscript
+            expected = [(f"[{i}]", 0x1040+8*i+shift) for i in range(3) for shift in (0, 32)
+                        if i < 2 or shift or not narrow]
+            assert [(v["text"], v["rva"]) for v in cases["lines"]] == expected, cases
+            assert bool(edges["lines"]) != narrow, edges
+
+    check("unknown")
+    check("unknown", retry=True)
+    check("same")
+    for pointer in (False, True):
+        check("different", pointer)
+        check("different", pointer, narrow=True)
+        check("different", pointer, broken=True)
+
+
+def literal_rows(exe, root):
+    # Compute the same row in different registers and widths. An index
+    # may be constant on just one path, or just the first iteration.
+    path = root / "literal-rows.exe"
+
+    def check(expr, rows, pointer, *, guard=False, loop=False, mutable=False):
+        data = fixture()
+        code = bytes.fromhex(expr)
+        if guard:
+            code += bytes.fromhex("83 f8 03 77") + bytes([0x38 - len(code) - 5])
+            emit(data, 0x38, "c3")
+        code += bytes.fromhex("48 8d 15") + struct.pack("<i", 0x1000 - len(code) - 7)
+        code += bytes.fromhex("ff 24 c2" if pointer else "48 63 04 82 48 01 d0 ff e0")
+        data[0x200:0x200+len(code)] = code
+        jump = 0x1000 + len(code) - (3 if pointer else 2)
+        slots = [0x1040, 0x1048, 0x1050, 0x1058]
+        for ip in slots:
+            emit(data, ip-0x1000, "e8 " + struct.pack("<i", 0x10b0-ip-5).hex() + " c3")
+        if loop:
+            # Row k dispatches row k+1. Only the last calls the helper.
+            for n, ip in enumerate(slots[:-1]):
+                emit(data, ip-0x1000, f"b8 {n+1:02x}000000 eb {0x1102-ip-7:02x}")
+        emit(data, 0xb0, "c3")
+        if mutable:
+            struct.pack_into("<I", data, 0x98+240+40+36, 0xc0000040)
+        if pointer:
+            struct.pack_into("<4Q", data, 0x400, *(0x140000000+ip for ip in slots))
+        else:
+            struct.pack_into("<4i", data, 0x400, *(ip-0x2000 for ip in slots))
+        path.write_bytes(data)
+        cmds = f"xref call:10b0 12\nfunction-asm entry 80\nexplain {jump:x}[*] 8\nxref call:10b0 12\n"
+        output = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=cmds.encode(),
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        refs, body, cases, repeat = map(json.loads, output.splitlines())
+        selected = [slots[n] for n in rows]
+        assert refs == repeat
+        assert [r["rva"] for r in refs["lines"]] == (selected[-1:] if loop else selected), (expr, pointer, refs)
+        assert [r["rva"] for r in body["lines"] if r["rva"] in slots] == selected, (expr, pointer, body)
+        if selected:
+            assert [r["rva"] for r in cases["lines"]] == selected, (expr, pointer, cases)
+        else:
+            assert "error" in cases or "selector range unproven" in cases["scope"], (expr, pointer, cases)
+
+    for pointer in (False, True):
+        for expr in ("b8 03000000 ff c8 f3 aa", "b8 04000000 83 e0 0f 83 e8 02",
+                     "b9 04000000 8d 41 fe", "b8 feffffff f7 d8", "b8 fdffffff f7 d0",
+                     "31 c0 b0 02", "31 c0 b4 02 0f b6 c4", "b8 05000000 d1 e8",
+                     "b9 01000000 6b c1 02", "6a 02 58", "b8 27000000 83 f0 25"):
+            check(expr, [2], pointer)
+            check(expr, [2], pointer, guard=True)
+        for expr in ("b0 02", "6a 02 89 0c 24 58", "6a 02 48 83 c4 08 58",
+                     "b8 02000000 ac", "b8 02000000 f7 e9", "31 c0 b4 02"):
+            check(expr, [], pointer)
+        check("b8 02000000", [], pointer, mutable=True)
+        check("31 c0 84 c9 74 05 b8 02000000", [0, 2], pointer)
+        check("85 c9 75 07 b8 01000000 eb 05 b8 03000000", [1, 3], pointer)
+        check("85 c9 75 07 b8 01000000 eb 03 6a 03 58", [1, 3], pointer)
+        check("85 c9 75 07 b8 01000000 eb 07 b8 06000000 d1 e8", [1, 3], pointer)
+        check("31 c0", [0, 1, 2, 3], pointer, guard=True, loop=True)
 
 
 def relative_inputs(exe, root):
@@ -1225,7 +1448,14 @@ def relative_inputs(exe, root):
         emit(data, 0x30, "e8 5b 00 00 00 c3")
         emit(data, 0x40, "c3")
         emit(data, 0x90, "c3")
-        if split:
+        if split == "default":
+            # No fall-through label. The second table's first entry is
+            # the cold default reached by its own guard.
+            emit(data, 0x40, "83 f9 02 77 23 48 8d 1d c0 0f 00 00 48 63 0c 83 48 01 d9 ff e1")
+            struct.pack_into("<3i", data, 0x40c, *(ip-0x200c for ip in (0x1068, 0x1070, 0x1078)))
+            for pos in (0x68, 0x70, 0x78):
+                emit(data, pos, "c3")
+        elif split:
             # An adjacent table uses a different RIP base. Its entries
             # would also point inside this function with the wrong base.
             emit(data, 0x40, "48 8d 1d c5 0f 00 00 48 63 0c 83 48 01 d9 ff e1")
@@ -1250,9 +1480,27 @@ def relative_inputs(exe, root):
             assert [r["rva"] for r in cases["lines"]] == slots, cases
             assert "selector range unproven" in cases["scope"], cases
 
+    # The unsigned tag is checked before subtracting its first value
+    # modulo the input width. A matching run gives labels, no jump proof.
+    check("80 f9 f2 77 16 8d 41 10 0f b6 c0")
+    check("66 81 f9 f2 ff 77 16 8d 41 10 0f b7 c0")
+    check("80 f9 f3 73 16 8d 41 10 0f b6 c0")
+    check("80 f9 f2 77 16 80 c1 10 0f b6 c1")
+    check("80 f9 f2 77 16 80 e9 f0 0f b6 c1")
+    for index in ("80 f9 f1 77 16 8d 41 10 0f b6 c0",  # mismatched length
+                  "80 f9 f2 77 16 8d 42 10 0f b6 c0",  # different input
+                  "80 f9 f2 77 16 8d 41 10 0f b6 c4",  # high byte
+                  "80 f9 f2 77 18 89 d1 8d 41 10 0f b6 c0"):
+        check(index, valid=False)
+
     check()
     check(split=True)
+    check(split="default")
     check("89 c9 89 c8")
+    check("83 c0 e7")
+    check("83 e8 05")
+    check("b8 08000000 83 e8 05", valid=False)
+    check("31 c0 83 c0 e7", valid=False)
 
     # Fresh dword fields are variable sources. They still only give
     # decoding roots, including when a branch precedes the load.
@@ -1267,6 +1515,24 @@ def relative_inputs(exe, root):
         check(index, valid=False)
 
     check("8b 44 24 30 83 e8 05 48 89 44 24 20")
+    # An intervening string operation can write the counter or the
+    # destination implicitly. Only a surviving variable index qualifies.
+    check("89 c8 ff c8 f3 aa")
+    check("b8 03000000 ff c8 f3 aa", fixed=True, valid=False)
+    check("89 c8 ff c8 f3 ac", valid=False)
+    check("89 c8 ff c8 48 99")
+    check("89 c8 83 e0 0f 83 e8 02")
+    check("89 c8 83 e0 03 83 e8 02", valid=False)
+    check("89 c8 83 e0 0d 83 e8 02", valid=False)
+    check("b8 04000000 83 e0 0f 83 e8 02", fixed=True, valid=False)
+    check("48 8b 4c 24 30 8d 41 fc 48 89 44 24 28")
+    check("48 8b 4c 24 30 8d 41 fc 48 89 4c 24 28", valid=False)
+    check("48 8b 44 24 30 83 f8 02 77 63")
+    check("48 8b 44 24 30 83 f8 03 77 63", valid=False)
+    check("48 8b 44 24 30 83 f9 02 77 63", valid=False)
+    check(end="48 89 44 24 20 48 8d 59 08 48 ff c3 89 f2 ff 64 24 20")
+    check(end="48 89 44 24 20 48 8d 61 08 ff 64 24 20", valid=False)
+
     check(end="48 89 44 24 20 89 54 24 1c ff 64 24 20")
     check(end="48 89 44 24 20 89 54 24 1d ff 64 24 20", valid=False)
     check(end="48 89 44 24 20 89 11 ff 64 24 20", valid=False)
@@ -1380,6 +1646,9 @@ def run(exe, root):
     rva_origins(exe, root)
     alternate_copies(exe, root)
     byte_roots(exe, root)
+    split_bases(exe, root)
+    spilled_labels(exe, root)
+    literal_rows(exe, root)
     relative_inputs(exe, root)
     separated_cases(exe, root)
     restored_tables(exe, root)

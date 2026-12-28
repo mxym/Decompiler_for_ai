@@ -933,6 +933,23 @@ def run(exe, root):
         damaged[0x260:0x265] = bytes.fromhex(update)
         check(damaged, 0x1019, valid=False)
 
+    # A long chain of constant transitions can require one visit per
+    # state in the fast, deduplicated walk. Reordering the arms in the
+    # binary must not change the bound or expose the unused last slot.
+    chain = list(range(0x1020, 0x10f0, 16))
+    chain.remove(0x1050)
+    for order in (chain, chain[::-1], chain[::2] + chain[1::2]):
+        slots = order + [0x1050]
+        machine = data.copy()
+        struct.pack_into("<I", machine, 0x4e4, 0x10f0)
+        struct.pack_into(f"<{len(slots)+1}i", machine, 0x400,
+                         *(ip - 0x2000 for ip in (*slots, 0x1058)))
+        for value, ip in enumerate(order, 1):
+            struct.pack_into("<BIBi", machine, ip - 0x1000 + 0x200, 0xb9, value, 0xe9, 0x1010-ip-10)
+        check(machine, 0x1019, cases=slots)
+        struct.pack_into("<I", machine, order[-1] - 0x1000 + 0x201, 0x10000)
+        incomplete(machine)
+
     # Clang turns a Boolean state transition into ADD, scaled LEA,
     # ADC or OR. Each new arm reveals only the following state. The
     # eighth state must close before a complete switch can be published.
@@ -1231,8 +1248,12 @@ def run(exe, root):
     for literal in ("31 c0", "31 c0 0f b6 c0", "31 d2 0f b6 c2", "31 c9 88 c8 0f b6 c0",
                     "29 c0 0f b6 c0", "31 c0 0f b7 c0", "b8 01 00 01 00 0f b7 c0", "b8 01 00 00 00"):
         jump, _, (asm, one, _, _, _, local, _) = neighbors(prefix=literal)
-        assert "error" in one, one
         target = 0x1030 if literal.startswith("b8") else 0x1018
+        # Even a single known subscript can be selected, without
+        # inferring a general table from neighboring pointer data.
+        assert [(v["rva"], v["text"]) for v in one["lines"]] == [
+            (target, "[1]" if target == 0x1030 else "[0]")], one
+        assert not one["limited"] and "known indices" in one["scope"], one
         transfer = next(row for row in asm["lines"] if row["rva"] == jump)
         assert transfer["text"].endswith(f" -> +0x{target:x}"), transfer
         assert [r["rva"] for r in local["lines"]] == ([jump] if target == 0x1018 else []), local

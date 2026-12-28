@@ -93,6 +93,8 @@ struct SwitchBound {
     // An incoming guard narrows the full register. The resulting interval
     // starts at one, so slot zero can only be used as an alias.
     bool guarded_nonzero=false;
+    // A finite set of literal inputs is smaller than 0..maximum.
+    bool sparse=false;
 };
 // A whole-function walk can also establish bounds at sibling loads.
 // Keep only converged facts, scoped to the current function and table set.
@@ -122,6 +124,11 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
     std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
     const std::map<std::uint32_t,SwitchTable> *known=nullptr,bool probe=false,int checked=-1,
     SwitchFacts *facts=nullptr,bool field=false);
+// A conditional base can provide instruction labels only. Never
+// install a switch or an xref from a bound returned by this query.
+std::optional<SwitchBound> label_bound(const Image &,std::uint32_t start,std::uint32_t end,
+    std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
+    const std::map<std::uint32_t,SwitchTable> *known,int spilled=-1);
 using SwitchSequence = std::array<std::uint32_t,32>;
 constexpr std::uint32_t switch_entry_window = 1024;
 inline void note_switch_entry(std::map<std::uint32_t,SwitchTable> &tables, std::uint32_t target,
