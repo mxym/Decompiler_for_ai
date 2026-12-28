@@ -1092,7 +1092,7 @@ struct FunctionLocations {
     // the use. Build one graph for all the evidence already available.
     std::optional<NativeAnswer> secondary_evidence(const native::Image::RuntimePiece &owner,
             const native::ExceptionPaths *paths,std::uint32_t at,NativeMode mode,std::string_view reg,
-            unsigned limit,unsigned skip=0,bool terse=false) const {
+            unsigned limit,unsigned skip=0,bool terse=false,bool source_map=false) const {
         if (owner.begin!=owner.entry || owner.end!=owner.entry_end ||
             at<=owner.begin || at>=owner.end) return {};
         const native::FlowRange primary{owner.begin,owner.end};
@@ -1128,7 +1128,7 @@ struct FunctionLocations {
         if (!result->error.empty()) return result;
         if (mode==NativeMode::Explain && sole && sole<=at) {
             auto page=native::explain_function(image,sole,owner.end,mode,limit,skip,nullptr,true,nullptr,
-                                               {false,terse,at,{},true});
+                                               {false,terse,at,{},true,source_map});
             if (page.error.empty()) return page;
         }
         if (!result->scope.empty()) result->scope+="; ";
@@ -1900,7 +1900,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             *rva>=entry && *rva<*end && (primary_pe || (!handler && image.is_elf()));
         const native::BodyFormat format{request.overview && from.empty() && !case_index,
                                         request.terse_blocks,call_selector || hint ? *rva : UINT32_MAX,
-                                        request.direct_ref_target,call_selector};
+                                        request.direct_ref_target,call_selector,request.source_map};
         const auto wide_body=[&] {
             const auto *paths=call_selector && handler && primary_pe ? &exceptions.get(*owner) : nullptr;
             return flow->body(range,mode,limit,skip,format,paths);
@@ -2307,7 +2307,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                 if (const auto at=image.resolve(request.location)) {
                     if (const auto owner=image.runtime_piece(*at))
                         if (auto side=locations.secondary_evidence(*owner,owner->handler ? &exceptions.get(*owner) : nullptr,
-                                   *at,request.mode,{},request.limit,request.skip,request.terse_blocks)) {
+                                   *at,request.mode,{},request.limit,request.skip,request.terse_blocks,request.source_map)) {
                             result=std::move(*side);
                             eh={};
                         }

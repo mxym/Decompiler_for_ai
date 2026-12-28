@@ -1462,7 +1462,7 @@ ResumeSummary describe_table(const Image &image,FlowSession &flow,const Recovere
         if (row.incomplete) text+=" ...";
         else if (!row.returned && !row.trapped && row.jumps.empty() && row.writes.empty() && row.if_saved.empty() && !row.unknown)
             text+=" loop";
-        return NativeLine{targets[i],std::move(text),UINT32_MAX,false,static_cast<std::uint16_t>(value)};
+        return NativeLine{.rva=targets[i],.text=std::move(text),.state_value=static_cast<std::uint16_t>(value)};
     };
     auto describe=[&](bool short_form,bool child_calls) {
         auto scope=table.selector+" +0x"+hex_rva(table.start)+"[*]";

@@ -56,6 +56,7 @@ add_library(dfa_core STATIC
     src/core/native_unwind.cpp
     src/core/native_data.cpp
     src/core/native_function.cpp
+    src/core/native_sources.cpp
     src/core/native_function_transfers.cpp
     src/core/native_callback_writes.cpp
     src/core/native_dispatch_targets.cpp
@@ -182,7 +183,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         foreach(suite native_query native_apx runtime_image evidence_views search_ranges standalone native_elf native_elf_exits native_elf_split native_macho
                       native_project native_debug native_fields native_large_fields native_pdb native_coff native_go native_callsite native_call_inputs native_stride
                       native_alternatives native_paths native_rejoin native_dispatch native_state_dispatch native_integer_select native_flag_branch native_predicates native_loaded_conditions
-                      native_frame native_spills native_returns native_exit native_notes
+                      native_frame native_spills native_returns native_exit native_notes native_sources
                       native_slots native_stack_inputs native_object_transfers native_scalar_ssa native_integer_division native_outline native_switch_forms native_switch_matrix native_switch_closure native_resume native_export_loop native_export_xref native_seh native_throw_flow native_flow_values native_origin_joins native_origin_slots native_transfer_paths native_dispatch_targets)
             add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py" $<TARGET_FILE:dfa>)

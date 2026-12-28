@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_sources.hpp"
 #include "native_apx.hpp"
 #include "native_field_listing.hpp"
 #include "native_exception.hpp"
@@ -1840,7 +1841,7 @@ const Project *comments(const Image &image) {
 
 NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const FunctionCode &code, std::string scope,
                            std::size_t limit, std::size_t skip, bool operands, RecentFunction *recent, bool compact = false,
-                           FunctionBody *point = nullptr) {
+                           FunctionBody *point = nullptr,bool source_map=false) {
     NativeAnswer answer;
     answer.scope = "assembly" + scope;
     answer.resume_rva = code.resume_rva;
@@ -1918,6 +1919,7 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
                 if (auto note=notes->comment(ip);!note.empty()) group.append(" // ").append(note);
             }
         }
+        if (source_map && compact) map_assembly_row(answer,ip);
         after = ip + op.ins.length;
         block = terminal(op) || op.ins.meta.category == ZYDIS_CATEGORY_COND_BR;
     }
@@ -3062,6 +3064,13 @@ std::optional<SharedPrefix> shared_prefix(const Image &image,const FunctionCode 
     BodyRow guard{.rva=capture ? last.rva : head.rva,.kind=Kind::Text,
         .saved_input=bool(head.saved_input || last.saved_input),.indented=head.indented,
         .op=nullptr,.text="if ("+(capture ? "cond" : test)+") "+action};
+    if (body.track_sources) {
+        const auto id=[&](unsigned n) {return body.compact_rows.empty() ? pos+n : body.compact_rows[pos+n];};
+        body.include_source(common,id(longer ? 4 : 3));
+        body.include_source(common,id(1));
+        body.include_source(guard,id(0));
+        body.include_source(guard,id(longer ? 2 : 4));
+    }
     return SharedPrefix{std::move(common),std::move(guard),capture ? std::move(test) : std::string{}};
 }
 
@@ -3137,6 +3146,8 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                 // A jump to the test still enters at the same operation.
                 // Keep the label on the expression, never inside an arm.
                 if (label.compact_label) choice->text.insert(0,"L"+hex_rva(label.rva)+": ");
+                if (body.track_sources)
+                    for (unsigned n=0;n<used;++n) body.include_source(*choice,id_at(i+n));
                 ensure_index();
                 index[kept++]=body.rows.size()+body.alternatives.size();
                 body.alternatives.push_back(std::move(*choice));
@@ -3168,6 +3179,9 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                     row.saved_input|=label.saved_input;
                     if (distance==1) row.rva=label.rva;
                 }
+                body.include_source(row,id);
+                if (seeded) body.include_source(row,id_at(i+1));
+                body.include_source(row,id_at(i+distance));
                 row.kind=BodyRowKind::Text;
                 row.op=nullptr;
                 row.text=set ? dst+"="+(capture ? test : "("+test+")") :
@@ -3258,6 +3272,8 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                             row.saved_input|=mid.saved_input;
                             row.text.pop_back(); // opening brace
                             row.text+=text;
+                            body.include_source(row,action);
+                            if (!single) body.include_source(row,id_at(i+2));
                             // This action has already been rendered into
                             // the compound guard. Keep its own machine PC
                             // separate from any calls tested by the guard.
@@ -3271,6 +3287,8 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                             index[kept++]=id;
                             body.alternatives.push_back({.rva=mid.rva,.kind=BodyRowKind::Text,
                                 .saved_input=mid.saved_input,.op=nullptr,.text=std::move(text)});
+                            body.include_source(body.alternatives.back(),action);
+                            if (!single) body.include_source(body.alternatives.back(),id_at(i+2));
                         }
                         i+=single ? 2 : 3;
                         continue;
@@ -4556,6 +4574,8 @@ std::optional<BodyRow> loop_test(const Image &image,const FunctionCode &code,Fun
         pos=next;
     }
     if (pos==start) return {};
+    if (body.track_sources)
+        for (auto i=start;i<=pos;++i) body.include_source(result,id(i));
     result.text="while ("+expr+") {";
     return result;
 }
@@ -5395,6 +5415,8 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
         } else if (i+1<size && !code.windowed && first.kind==BodyRowKind::Statement &&
                    body.compact_at(id_at(i+1)).kind==BodyRowKind::Condition) {
             if (auto latch=advance_test(image,code,first,body.compact_at(id_at(i+1)))) {
+                body.include_source(*latch,id);
+                body.include_source(*latch,id_at(i+1));
                 id=body.rows.size()+body.alternatives.size();
                 body.alternatives.push_back(std::move(*latch));
                 ++i;
@@ -5448,7 +5470,10 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
             }
             if (result_used || (prepared.remove_rows && !text.empty())) {
                 if (call.compact_label) text.insert(0,"L"+hex_rva(call.rva)+": ");
-                bool saved=call.saved_input;
+                BodyRow merged{.rva=call.rva,.kind=BodyRowKind::Text,.saved_input=call.saved_input,
+                               .indented=call.indented,.op=nullptr,.text=std::move(text)};
+                body.include_source(merged,id);
+                if (result_used) body.include_source(merged,id_at(i+1));
                 if (prepared.remove_rows) {
                     if (projected_at!=UINT32_MAX) {
                         const auto known=code.known_calls.find(projected_at);
@@ -5464,7 +5489,8 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                     for (auto j=kept-n;j<kept;++j) {
                         const auto back=kept-1-j;
                         if (prepared.remove_rows&(1u<<back)) {
-                            saved|=preceding[back]->saved_input;
+                            merged.saved_input|=preceding[back]->saved_input;
+                            body.include_source(merged,index[j]);
                             if (preceding[back]->kind==BodyRowKind::Assembly) --raw;
                         } else index[next++]=index[j];
                     }
@@ -5473,8 +5499,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 const auto input=id;
                 const auto test=result_used ? id_at(i+1) : UINT32_MAX;
                 id=body.rows.size()+body.alternatives.size();
-                body.alternatives.push_back({.rva=call.rva,.kind=BodyRowKind::Text,.saved_input=saved,
-                    .indented=call.indented,.op=nullptr,.text=std::move(text)});
+                body.alternatives.push_back(std::move(merged));
                 body.project_call(body.alternatives.back(),projected_at,input,test);
                 if (result_used) ++i;
             }
@@ -5993,12 +6018,14 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 line.text=std::move(operand);
                 if (single) describe(line.text,false);
                 if (focus.saved) saved();
+                if (format.source_map) map_body_row(answer,code,body,row,true,line.text,&focus,format.call_site);
                 answer.scope+="; predicate operand";
                 return answer;
             }
         }
         if (i != first)
             line.text += '\n';
+        const auto row_start=line.text.size();
         if (row.indented)
             line.text.append(mode==NativeMode::Explain ? row.indented-unsigned(body.dedent) : 2u*row.indented,' ');
         // Keep new string evidence out of call projection, condition folding,
@@ -6089,6 +6116,9 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             describe(line.text,raw(row) || (row.has_action() && raw(body.compact_at(row.inline_action-1))));
         }
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
+        if (format.source_map)
+            map_body_row(answer,code,body,row,mode==NativeMode::Explain,std::string_view(line.text).substr(row_start),
+                         selected ? &focus : nullptr);
     }
     return answer;
 }
@@ -6380,6 +6410,10 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
     bool inline_asm=false;
     for (; n<windows; ++n) {
         auto cached=std::find_if(recent.begin(),recent.end(),[&](const Window &w){return w.range==range && w.index==n;});
+        if (cached!=recent.end() && format.source_map && !cached->function.body->track_sources) {
+            cached->index=SIZE_MAX;
+            cached=recent.end();
+        }
         if (cached==recent.end()) {
             // Windows crossed solely to count rows reuse a single tail slot.
             cached=std::find_if(recent.begin(),recent.end(),[](const Window &w){return w.index==SIZE_MAX;});
@@ -6448,6 +6482,7 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
             window.body.emplace(plan_body(image,code,range.start,false,
                 next<ops.size() ? std::optional{ops[next].ip} : std::nullopt,full ? &view : nullptr));
             CallFlags proof{image,{}};
+            window.body->track_sources=format.source_map;
             compact_labels(image,code,*window.body,proof);
             if (!image.go_code(range.start)) compact_first_uses(image,code,*window.body,proof,ops);
         }
@@ -6515,6 +6550,7 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
         auto slice=body_page(image,*window.code,body,{},mode,count,local,format);
         inline_asm|=body.uses_assembly(mode==NativeMode::Explain);
         for (auto &line:slice.lines) answer.lines.push_back(std::move(line));
+        for (auto &group:slice.sources) answer.sources.push_back(std::move(group));
         if (slice.preview_body_rows) {
             answer.preview_body_rows=requested-limit+*slice.preview_body_rows;
             answer.limited=true;
@@ -7312,7 +7348,9 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     std::array<std::byte, 4096> buffer;
     std::pmr::monotonic_buffer_resource storage(buffer.data(), buffer.size());
     FunctionCode local(&storage);
-    const bool fresh=!recent || !recent->matches(start,end,fragment,mode);
+    const bool fresh=!recent || !recent->matches(start,end,fragment,mode) ||
+        (format.source_map && ((recent->checked_leaf && !recent->mapped_leaf) ||
+         (recent->body && recent->body->alternatives_checked && !recent->body->track_sources)));
     if (fresh && recent)
         recent->reset(start);
     auto &code = recent ? *recent->code : local;
@@ -7403,7 +7441,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             }
         }
         auto result=assembly_page(fmt,image,code,std::move(detail),first!=skip ? limit : limit-outline,
-                                  first,compact || recent,recent,compact,point);
+                                  first,compact || recent,recent,compact,point,page.source_map);
         if (first!=skip) result.selected_page_skip=static_cast<std::uint32_t>(first);
         return result;
     };
@@ -7495,12 +7533,15 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     auto &leaf = recent ? recent->leaf : local_leaf;
     auto &detailed = recent ? recent->fields : local_fields;
     auto &compact_fields = recent ? recent->compact_fields : local_compact;
+    std::vector<NativeSourceMap> local_sources;
+    auto &leaf_sources=recent ? recent->leaf_sources : local_sources;
     if (!go && !fragment && (!recent || !recent->checked_leaf)) {
         auto &fields=detailed;
         // A known result selects the corresponding register class only.
         // For void functions a surviving scratch value is not a result.
         if (!no_result && !fp_width) {
-            leaf=pointer_return.empty() ? leaf_return(code,start,image.sysv_abi(),fields,&image,width) :
+            leaf=pointer_return.empty() ? leaf_return(code,start,image.sysv_abi(),fields,&image,width,
+                                                        format.source_map ? &leaf_sources : nullptr) :
                                          std::optional{pointer_return};
         }
         if (!leaf && !no_result && !width) {
@@ -7519,7 +7560,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             projected_call_result=leaf.has_value();
         }
         if (!no_result && !fp_width && !leaf && fields.empty())
-            leaf=scalar_flow(image,code,start,width,fields,compact_fields);
+            leaf=scalar_flow(image,code,start,width,fields,compact_fields,format.source_map ? &leaf_sources : nullptr);
         if (leaf && width<64) narrow_result=width;
         if (!image.sysv_abi() && (!fields.empty() || (leaf && (float_result.bits || leaf->find("arg")!=leaf->npos))) &&
             image.vectorcall_entry(start)) {
@@ -7535,8 +7576,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
         if (types && !compact_fields.empty())
             types->name_values(start,code,compact_fields,nullptr);
-        if (recent)
+        if (recent) {
             recent->checked_leaf = true;
+            recent->mapped_leaf = format.source_map;
+        }
     }
     const auto &fields=mode==NativeMode::Explain && !compact_fields.empty() ? compact_fields : detailed;
     const char *abi = image.sysv_abi() ? "assumes SysV integer arguments" : "assumes Win64 arguments";
@@ -7576,6 +7619,16 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             auto &line = answer.lines.emplace_back(NativeLine{fields[first].rva, {}});
             for (auto i = first; i < last; ++i) {
                 const auto &text = fields[i].text;
+                if (format.source_map) {
+                    std::span<const std::uint32_t> inputs;
+                    const auto view=unsigned(&fields==&compact_fields);
+                    if (view<leaf_sources.size() && leaf_sources[view].ends.size()==fields.size()) {
+                        const auto &map=leaf_sources[view];
+                        const auto begin=i ? map.ends[i-1] : 0;
+                        inputs=std::span(map.rvas).subspan(begin,map.ends[i]-begin);
+                    }
+                    map_scalar_row(answer,code,fields[i],inputs);
+                }
                 if (i > first) line.text += '\n';
                 if (!types || types!=image.project.get() || !compact_fields.empty() ||
                     !append_scalar_call(line.text,*types,start,code,fields,fields[i]))
@@ -7613,6 +7666,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         // compact passes, without allocating them on later pages.
         std::optional<CallFlags> proof;
         if (first_explain) {
+            body->track_sources=format.source_map;
             if (code.ops.begin()->first==start || (body->split_entry && !go)) {
                 layout_branches(image,code,*body,go);
                 if (go) compact_go_stack(image,code,*body);
@@ -7703,6 +7757,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (mode == NativeMode::Explain) {
             if (!skip && limit) {
                 answer.lines.push_back({start, expression});
+                if (format.source_map) map_expression_row(answer,code,expression,true,leaf_sources);
                 if (notes) notes->append_comments(answer.lines.back(),code,start,start,after);
             }
             return answer;
@@ -7717,6 +7772,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             for (auto i=first;i<last;++i) {
                 if (i>first) line.text+='\n';
                 line.text+=rows[i];
+                if (format.source_map) map_expression_row(answer,code,rows[i],i==1,leaf_sources);
                 if (!notes || i>1) continue;
                 const auto tail=std::uint64_t(start)+1;
                 notes->append_comments(line,code,start,i ? tail : start,i ? after : tail);
@@ -7743,7 +7799,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         (!image.symbols || (code.partial.empty() && code.switches.empty() &&
                             code.jumps.empty() && code.transfers.empty()));
     const BodyFormat page_format{count!=0,format.terse,hint || format.require_call ? format.call_site : UINT32_MAX,
-                                 format.direct_ref_target,format.require_call};
+                                 format.direct_ref_target,format.require_call,format.source_map};
     NativeAnswer answer;
     if (assembly) {
         const bool point=page_format.require_call && !skip && limit==1 && !count && !go &&

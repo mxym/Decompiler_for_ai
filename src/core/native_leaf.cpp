@@ -2248,7 +2248,7 @@ struct ScalarSlots {
     // escape, and no store or call can clobber the pointee. An optional
     // null arm never performs the read, even speculatively in the output.
     std::optional<std::string> spilled_read(const FunctionCode &code,unsigned width,
-                                            std::vector<NativeLine> &fields) const {
+                                            std::vector<NativeLine> &fields,NativeSourceMap *trace) const {
         // Only explicit projects expose the complete set of parameter names.
         // The automatic GPR map may omit e.g. a float named local1.
         if (code.automatic_types || !source_names.empty() || frame.body->second.incoming) return {};
@@ -2283,6 +2283,7 @@ struct ScalarSlots {
         };
 
         std::optional<std::uint32_t> guard;
+        auto nil_begin=end,nil_end=end;
         std::optional<std::int64_t> result;
         unsigned bits=0;
         const auto saved=[&](const auto &v) {
@@ -2323,6 +2324,8 @@ struct ScalarSlots {
             auto nil=on_null ? taken : start;
             const auto stop=on_null ? second_end : split;
             if (nil==stop) return {};
+            nil_begin=nil;
+            nil_end=stop;
             const auto &clear=nil->second;
             if (two(clear,ZYDIS_MNEMONIC_MOV) && saved(clear.ops[0]) && zero(clear.ops[1])) {
                 if (++nil!=stop) return {};
@@ -2346,6 +2349,7 @@ struct ScalarSlots {
         if (start==end || !two(start->second,ZYDIS_MNEMONIC_MOV) ||
             !copy(start->second.ops[1]) || !reg(start->second.ops[0],ZYDIS_REGISTER_RAX) ||
             ++start==end || start->second.incoming) return {};
+        const auto reload=std::prev(start);
         const auto read_ip=start->first;
         const auto &read=start->second;
         if (!two(read,ZYDIS_MNEMONIC_MOV)) return {};
@@ -2376,10 +2380,28 @@ struct ScalarSlots {
         if (guard) fields.push_back({*guard,"if (!"+arg->text+") return 0"});
         fields.push_back({read_ip,"local1 = mem"+std::to_string(bits)+"["+addr+"]"});
         fields.push_back({code.ops.rbegin()->first,"return "+answer});
+        if (trace) {
+            const auto append=[&](auto first,auto last) {
+                for (auto it=first;it!=last;++it) trace->rvas.push_back(it->first);
+            };
+            const auto finish=[&] { trace->ends.push_back(static_cast<std::uint32_t>(trace->rvas.size())); };
+            if (guard) {
+                trace->rvas.push_back(frame.body->first);
+                append(nil_begin,nil_end);
+                finish();
+            }
+            trace->rvas.push_back(frame.body->first);
+            trace->rvas.push_back(reload->first);
+            finish();
+            append(std::next(reload,2),end);
+            if (result) trace->rvas.push_back(std::prev(frame.restore)->first);
+            finish();
+        }
         return answer;
     }
 
-    std::optional<std::string> run(const Image &image,const FunctionCode &code,unsigned width,std::vector<NativeLine> &fields) {
+    std::optional<std::string> run(const Image &image,const FunctionCode &code,unsigned width,
+                                   std::vector<NativeLine> &fields,NativeSourceMap *trace) {
         if (types) {
             const auto &locals=types->local_variables();
             if (!locals.registers.empty()) return {};
@@ -2396,7 +2418,7 @@ struct ScalarSlots {
                 }
             }
         }
-        if (auto answer=spilled_read(code,width,fields)) return answer;
+        if (auto answer=spilled_read(code,width,fields,trace)) return answer;
         const auto reg=width==8 ? ZYDIS_REGISTER_AL : width==16 ? ZYDIS_REGISTER_AX :
                        width==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX;
         bool merged=false, joined_exit=false;
@@ -2422,7 +2444,16 @@ struct ScalarSlots {
                     result_ip=next->first;
                     break;
                 }
+                const auto first=it;
                 if (merged || !diamond(code,it,reg)) return {};
+                if (trace && it!=frame.restore) {
+                    // The join has one local binding for both arms. The
+                    // two possible definitions need not be consecutive.
+                    trace->ends.resize(rows.size()-1,0);
+                    for (auto src=first;src!=it;++src)
+                        if (src->second.ins.mnemonic!=ZYDIS_MNEMONIC_JMP) trace->rvas.push_back(src->first);
+                    trace->ends.push_back(static_cast<std::uint32_t>(trace->rvas.size()));
+                }
                 merged=true;
                 if (it==frame.restore) {
                     joined_exit=true;
@@ -2449,6 +2480,14 @@ struct ScalarSlots {
         auto result=read_reg(state,dword ? ZYDIS_REGISTER_EAX : reg);
         if (!result) return {};
         rows.push_back({result_ip,"return "+expression(*result)});
+        if (trace) {
+            // A single expression covers the evaluated frame body,
+            // including a diamond reduced to a common constant.
+            if (rows.size()==1)
+                for (auto it=frame.body;it!=frame.restore;++it)
+                    if (it->second.ins.mnemonic!=ZYDIS_MNEMONIC_JMP) trace->rvas.push_back(it->first);
+            trace->ends.resize(rows.size(),static_cast<std::uint32_t>(trace->rvas.size()));
+        }
         fields=std::move(rows);
         return expression(*result);
     }
@@ -2682,8 +2721,46 @@ bool word_equality_result(const FunctionCode &code,const State &s,const Function
            v.mem.index==ZYDIS_REGISTER_NONE && v.mem.disp.value>=0;
 }
 
+// Each row of a short expression owns the instructions actually visited
+// by its evaluator. Reads that become named temporaries are split out;
+// when a branch is retried with local rows, discard its failed trial.
+struct LeafSources {
+    using Word=std::uint32_t;
+    struct Part {std::size_t after,reads;};
+    std::vector<Word> path;
+    std::vector<Part> guards;
+
+    void publish(std::span<const NativeLine> fields,std::vector<NativeSourceMap> &output) {
+        NativeSourceMap group;
+        std::size_t first=0,row=0;
+        auto finish=[&] { group.ends.push_back(static_cast<Word>(group.rvas.size())); };
+        auto emit=[&](Part part) {
+            const auto begin=group.rvas.size();
+            for (std::size_t i=0;i<part.reads;++i) {
+                group.rvas.push_back(fields[row++].rva);
+                finish();
+            }
+            const auto end=group.rvas.size();
+            for (;first<part.after;++first) {
+                const auto ip=path[first];
+                if (std::find(group.rvas.begin()+begin,group.rvas.begin()+end,ip)==group.rvas.begin()+end)
+                    group.rvas.push_back(ip);
+            }
+            finish();
+            ++row;
+        };
+        for (auto guard:guards) {
+            if (row+guard.reads+1>=fields.size()) return;
+            emit(guard);
+        }
+        emit({path.size(),fields.empty() ? 0 : fields.size()-row-1});
+        output.push_back(std::move(group));
+    }
+};
+
 std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, State s, unsigned &fuel,
-                                    unsigned depth,std::vector<NativeLine> *fields=nullptr,BranchResult *proof=nullptr) {
+                                    unsigned depth,std::vector<NativeLine> *fields=nullptr,BranchResult *proof=nullptr,
+                                    LeafSources *sources=nullptr) {
     if (depth > 6)
         return {};
     const FunctionOp *first=nullptr,*last=nullptr;
@@ -2708,6 +2785,8 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             ip=next;
             continue;
         }
+        if (sources && m!=ZYDIS_MNEMONIC_NOP && m!=ZYDIS_MNEMONIC_ENDBR64)
+            sources->path.push_back(ip);
         if ((ins.attributes & (ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
                                ZYDIS_ATTRIB_HAS_BRANCH_TAKEN | ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN)) ||
             ins.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR)
@@ -2756,8 +2835,10 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             if (!pred)
                 return {};
             BranchResult left,right,combined;
-            auto yes = evaluate(code, *op.direct, s, fuel, depth + 1,nullptr,&left);
-            auto no = evaluate(code, next, s, fuel, depth + 1,nullptr,&right);
+            const auto split=sources ? sources->path.size() : 0;
+            auto yes = evaluate(code, *op.direct, s, fuel, depth + 1,nullptr,&left,sources);
+            const auto other=sources ? sources->path.size() : 0;
+            auto no = evaluate(code, next, s, fuel, depth + 1,nullptr,&right,sources);
             // If one arm needs temporaries, first return from the other
             // arm. The guarded loads stay below the branch in their actual
             // execution order, including both source operands of a CMOV.
@@ -2768,7 +2849,13 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 const auto &early=yes ? *yes : *no;
                 if (!test || test->size()+early.size()>240) return {};
                 std::vector<NativeLine> later;
-                auto value=evaluate(code,yes ? next : *op.direct,s,fuel,depth+1,&later);
+                if (sources) {
+                    auto &path=sources->path;
+                    if (yes) path.resize(other);
+                    else path.erase(path.begin()+split,path.begin()+other);
+                    sources->guards.push_back({path.size(),s.reads.size()-prior});
+                }
+                auto value=evaluate(code,yes ? next : *op.direct,s,fuel,depth+1,&later,nullptr,sources);
                 if (!value || later.empty() || later.size()>14) return {};
                 later.insert(later.begin(),NativeLine{ip,"if ("+*test+") return "+early});
                 if (!bind_prefix(s,prior,s.reads.size(),later) || later.size()>15) return {};
@@ -3491,7 +3578,8 @@ static bool byte_difference(const FunctionCode &code,const LeafFrame &frame,cons
 }
 
 std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,bool sysv,
-                                       std::vector<NativeLine> &fields,const Image *image,unsigned declared_width) {
+                                       std::vector<NativeLine> &fields,const Image *image,unsigned declared_width,
+                                       std::vector<NativeSourceMap> *sources) {
     if (!code.partial.empty() || code.ops.size()>64 || independent_result(code)) return {};
     const auto *types=code.automatic_types ? code.automatic_types.get() : (image ? image->project.get() : nullptr);
     const auto *named=types && std::any_of(code.ops.begin(),code.ops.end(),[](const auto &row) {
@@ -3506,7 +3594,11 @@ std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,b
         })) {
         if (const auto frame=ScalarFrame::find(code,*image,entry)) {
             ScalarSlots locals{*frame,types,entry,State(sysv,named,entry)};
-            if (auto result=locals.run(*image,code,declared_width,fields)) return result;
+            NativeSourceMap trace;
+            if (auto result=locals.run(*image,code,declared_width,fields,sources ? &trace : nullptr)) {
+                if (sources) sources->push_back(std::move(trace));
+                return result;
+            }
         }
     }
     unsigned fuel = 128;
@@ -3558,7 +3650,11 @@ std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,b
     state.direct_zx=state.input_names && (direct_zero_extension(code,frame,entry,declared_width) ||
                                           scaled_word_result(code,frame,state,declared_width) ||
                                           byte_difference(code,frame,state));
-    return evaluate(code,frame.body,std::move(state),fuel,0,&fields);
+    if (!sources) return evaluate(code,frame.body,std::move(state),fuel,0,&fields);
+    LeafSources path;
+    auto result=evaluate(code,frame.body,std::move(state),fuel,0,&fields,nullptr,&path);
+    if (result) path.publish(fields,*sources);
+    return result;
 }
 
 namespace {

@@ -17,7 +17,7 @@ struct Options {
     std::string address, from;
     std::uint32_t limit = default_native_limit, skip = 0;
     bool json = false, zh = false, compact = false, header = false, header_first = false;
-    bool all_rows = false, overview = true, paths = false, modules = false;
+    bool all_rows = false, overview = true, paths = false, modules = false, source_map = false;
     GpuMode gpu = GpuMode::Auto;
     SearchOptions search;
 };
@@ -35,6 +35,7 @@ void help() {
         "dfa FILE --explain=caller:ADDR[,N]      Nth direct call to ADDR and its body page (default 1)\n"
         "dfa FILE --origin=caller:ADDR[,N],OPERAND | --guards=caller:ADDR[,N]\n"
         "dfa FILE --fields=FUNCTION              Observed field offsets, widths and accesses\n"
+        "dfa FILE --source-map                 Instruction RVAs per pseudo-code row (JSON)\n"
         "dfa FILE --explain=FUNCTION[*]          States, possible calls and writes on return\n"
         "dfa FILE --explain=FUNCTION --from=ADDR   Start here (also with --decompile)\n"
         "dfa FILE --branch=ADDR | --origin=ADDR,OPERAND [--from=ADDR]  (rax, xmm1.f32, mem32[rsp+32], mem64[rbp-8])\n"
@@ -85,6 +86,7 @@ Options parse(const std::vector<std::string> &args) {
         const auto u64 = [&] { return number<std::uint64_t>(value, 1, UINT64_MAX, key); };
         if (arg == "--") literal = true;
         else if (arg == "--json") o.json = true;
+        else if (arg == "--source-map") o.json = o.source_map = true;
         else if (arg == "--json-errors") continue;
         else if (arg == "--header") o.header = true;
         else if (arg == "--header=paths") o.header = o.paths = true;
@@ -128,6 +130,12 @@ Options parse(const std::vector<std::string> &args) {
         else throw std::invalid_argument("unknown or incomplete option: " + std::string(arg));
     }
     if (o.path.empty()) throw std::invalid_argument("expected an input file or search directory");
+    if (o.source_map) {
+        if (o.mode==Mode::None && !o.header && o.search.needle.empty() && o.snapshot.empty())
+            mode(Mode::Explain,"entry");
+        if (o.mode!=Mode::Explain && o.mode!=Mode::Decompile && o.mode!=Mode::Session)
+            throw std::invalid_argument("--source-map requires --explain, --decompile or a session");
+    }
     if (o.modules && (o.paths || !o.search.module.empty()))
         throw std::invalid_argument("--header=modules cannot be combined with --module or --header=paths");
     if (o.header && (o.mode!=Mode::None || o.header_first))
@@ -272,8 +280,10 @@ int run(Options o, bool json_errors) {
                 cursor = page.next_address;
             }
         }
-        return stream ? read_native_addresses(lookup, o.mode, o.limit, o.skip, o.from, o.compact,o.overview)
-                      : lookup({o.mode, o.address, o.limit, o.skip, o.from,!o.json,o.overview});
+        if (stream) return read_native_addresses(lookup,o.mode,o.limit,o.skip,o.from,o.compact,o.overview,o.source_map);
+        NativeRequest request{o.mode,o.address,o.limit,o.skip,o.from,!o.json,o.overview};
+        request.source_map=o.source_map;
+        return lookup(request);
     }, o.gpu, o.search.ignore_case,o.project,o.search.module,o.address);
     if (!answer.error.empty()) throw std::runtime_error(answer.error);
     if (stream || o.all_rows) return 0;

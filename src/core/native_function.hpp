@@ -393,7 +393,7 @@ std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMn
 bool independent_result(const FunctionCode &code,bool include_jumps=false,bool include_conditions=false);
 std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry, bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image=nullptr,
-                                       unsigned declared_width=0);
+                                       unsigned declared_width=0,std::vector<NativeSourceMap> *sources=nullptr);
 std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv,
                                      std::vector<NativeLine> *compact);
 struct FloatResult { unsigned bits=0; bool file_constants=false; };
@@ -421,6 +421,8 @@ struct BodyRow {
     std::uint8_t indented = 0;
     RegionForm region = RegionForm::None;
     std::uint8_t result_bits = 0;
+    // One-based chain of original row IDs for merged expressions.
+    std::uint16_t source_rows = 0;
     union {
         // Conditional rows and compact JMP exits. A one-based row id,
         // never a pointer into a vector a layout pass could reallocate.
@@ -484,6 +486,17 @@ struct FunctionBody {
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
+    // Retain identities across vector moves, joins and reordered arms.
+    // Only an explicit mapping request allocates the links. Per-window
+    // plans have at most 4096 input instructions.
+    struct SourceLink { std::uint16_t input,previous; };
+    std::vector<SourceLink> source_links;
+    bool track_sources=false;
+    void include_source(BodyRow &row,std::size_t id) {
+        if (!track_sources || id>UINT16_MAX || source_links.size()>=UINT16_MAX) return;
+        source_links.push_back({static_cast<std::uint16_t>(id),row.source_rows});
+        row.source_rows=static_cast<std::uint16_t>(source_links.size());
+    }
     struct ProjectedCall { std::uint32_t site,previous,input,test; };
     std::vector<ProjectedCall> projected_e8_sites;
     // Replaying a compact call must preserve all expressions consumed
@@ -666,6 +679,9 @@ struct RecentFunction {
     FloatResult float_result;
     unsigned narrow_result=0;
     bool checked_leaf = false;
+    // A mapped request can follow ordinary requests through the C++ API.
+    bool mapped_leaf = false;
+    std::vector<NativeSourceMap> leaf_sources;
     std::optional<FunctionBody> body;
     // A cleanup call may be queried before planning the normal body.
     // The compact supplement omits bare transfers. IAT calls are selectable
@@ -690,6 +706,8 @@ struct RecentFunction {
         entry = start;
         verified_owner.reset();
         checked_leaf = false;
+        mapped_leaf = false;
+        leaf_sources.clear();
         float_result = {};
         narrow_result=0;
         leaf.reset();

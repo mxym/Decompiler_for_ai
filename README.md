@@ -24,6 +24,8 @@ explain caller:rva:2040 1
 
 只追第 2 处调用前的 RDX，可用 `origin caller:rva:2040,2,rdx`。只查到达这处的条件，用 `guards caller:rva:2040,2`。
 
+用当前源码构建的 `dfa program.exe --explain=entry --source-map` 可取得[每行伪代码对应的指令地址](docs/CLI.md#伪代码对应的指令)。默认输出省略这组地址。
+
 其他会话示例
 
 ```text

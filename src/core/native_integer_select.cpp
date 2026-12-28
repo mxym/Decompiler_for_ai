@@ -438,12 +438,15 @@ void compact_integer_selects(const Image &image,const FunctionCode &code,Functio
             bool single_loop=false;
             if (auto row=Rows{image,code,body,ids,i,size}.branch(distance,prior,single_loop)) {
                 if (single_loop) --kept;
+                if (body.track_sources)
+                    for (unsigned n=0;n<=distance;++n) body.include_source(*row,ids.empty() ? i+n : ids[i+n]);
                 append(std::move(*row));
                 i+=distance;
                 continue;
             }
             if (compare) {
                 if (auto pair=Rows{image,code,body,ids,i,size}.capture()) {
+                    body.include_source(pair->saved,id);
                     append(std::move(pair->saved));
                     for (unsigned n=1;n<pair->distance;++n) ids[kept++]=ids[i+n];
                     append(std::move(pair->branch));
@@ -458,8 +461,11 @@ void compact_integer_selects(const Image &image,const FunctionCode &code,Functio
                 if (line->keep_copy) ids[kept++]=id;
                 const auto &anchor=line->keep_copy ? body.compact_at(ids[i+1]) : first;
                 if (anchor.compact_label) line->text.insert(0,"L"+hex_rva(anchor.rva)+": ");
-                append({.rva=anchor.rva,.kind=Kind::Text,.indented=anchor.indented,
-                        .op=nullptr,.text=std::move(line->text)});
+                BodyRow merged{.rva=anchor.rva,.kind=Kind::Text,.indented=anchor.indented,
+                               .op=nullptr,.text=std::move(line->text)};
+                if (body.track_sources)
+                    for (unsigned n=line->keep_copy;n<line->count;++n) body.include_source(merged,ids[i+n]);
+                append(std::move(merged));
                 i+=line->count-1;
                 continue;
             }

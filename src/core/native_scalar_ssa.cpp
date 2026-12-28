@@ -450,6 +450,31 @@ struct CallSaves {
     }
 };
 
+// Folding a constant discards operands the renderer no longer needs.
+// Keep those edges separately so tracing cannot change value identity,
+// use counts or the decision to materialize a temporary.
+struct FoldSources {
+    struct Edge { Id a,b,from,previous; };
+    std::vector<Edge> edges;
+    std::vector<Id> first;
+    void link(Id id,Id a,Id b=0,Id from=0) {
+        if (first.size()<=id) first.resize(id+1);
+        edges.push_back({a,b,from,first[id]});
+        first[id]=static_cast<Id>(edges.size());
+    }
+    void append(std::vector<Id> &pending,Id id,Id root) const {
+        if (id>=first.size()) return;
+        for (auto link=first[id];link;) {
+            const auto &edge=edges[link-1];
+            if (edge.from<=root) {
+                pending.push_back(edge.a);
+                if (edge.b) pending.push_back(edge.b);
+            }
+            link=edge.previous;
+        }
+    }
+};
+
 struct Builder {
     const Image &image;
     const FunctionCode &code;
@@ -473,6 +498,7 @@ struct Builder {
     std::optional<U32> final_rdx_write;
     CallSaves saves;
     const FunctionOp *prior_accumulator=nullptr;
+    FoldSources *folds=nullptr;
     Id paired=0; // returned comparison of two ordered loads
     bool physical_return() const {return byte_predicate || prior_accumulator;}
     unsigned splits=0,merges=0,cmovs=0,effects=0,visits=0,return_width=0;
@@ -791,7 +817,9 @@ struct Builder {
         if (v.kind==Kind::Constant) {
             auto value=v.value;
             if (sign && (value&bit(v.width-1))) value|=~mask(v.width);
-            return literal(bits,value);
+            const auto result=literal(bits,value);
+            if (folds) folds->link(result,id);
+            return result;
         }
         if (bits<v.width) {
             if (v.kind==Kind::Extend || v.kind==Kind::Sign)
@@ -948,7 +976,11 @@ struct Builder {
         if (!a || !b) return 0;
         const auto &x=nodes[a],&y=nodes[b];
         if (x.kind==Kind::Constant && y.kind==Kind::Constant) {
-            if (auto value=fixed_width::fold(op,width,x.value,y.value)) return literal(width,*value);
+            if (auto value=fixed_width::fold(op,width,x.value,y.value)) {
+                const auto result=literal(width,*value);
+                if (folds) folds->link(result,a,b);
+                return result;
+            }
         }
         if (x.width==width && y.kind==Kind::Constant) {
             if (op==ZYDIS_MNEMONIC_AND && x.kind==Kind::Extend &&
@@ -1038,6 +1070,12 @@ struct Builder {
     Id select(Id cond,Id yes,Id no) {
         if (!yes || !no || !cond) return 0;
         if (yes==no) return yes;
+        const auto identical=[&](Id result) {
+            // A use before the join belongs to just one of the arms.
+            if (folds && nodes[yes].kind==Kind::Constant && nodes[no].kind==Kind::Constant)
+                folds->link(result,cond,result==yes ? no : yes,static_cast<Id>(nodes.size()));
+            return result;
+        };
         if (nodes[yes].width!=nodes[no].width) {
             if (std::min(nodes[yes].width,nodes[no].width)<32) return 0;
             // Widen at the assignment inside each arm. An Extend node
@@ -1046,11 +1084,11 @@ struct Builder {
             const auto low=wide==yes ? no : yes;
             if ((nodes[wide].kind==Kind::Extend && nodes[nodes[wide].a].width<=32 &&
                  same_bits(wide,low,32)) ||
-                (nodes[low].kind==Kind::Constant && constant(wide,nodes[low].value))) return wide;
+                (nodes[low].kind==Kind::Constant && constant(wide,nodes[low].value))) return identical(wide);
             return add({Kind::Select,64,pc,cond,yes,no});
         }
         const auto width=nodes[yes].width;
-        if (same_bits(yes,no,width)) return yes;
+        if (same_bits(yes,no,width)) return identical(yes);
         // A CMOV or a pure diamond can select one of the exact two
         // compared definitions. Never substitute a later read of memory.
         const auto &cmp=nodes[cond];
@@ -1790,11 +1828,70 @@ struct Builder {
     }
 };
 
+// The scalar plan can inline both sides of a selection, or keep one
+// value as a named assignment. Follow the value IDs that survived the
+// chosen rendering. A named value owns its own reads; don't repeat its
+// whole derivation at every use or follow a loop phi around the back edge.
+struct ScalarRows {
+    using Row=std::vector<U32>;
+    using View=std::vector<Row>;
+    const Builder &g;
+    View full,compact;
+    Row preceding;
+    std::vector<bool> bound;
+    std::vector<unsigned> seen;
+    std::vector<Id> pending;
+    unsigned stamp=0;
+
+    explicit ScalarRows(const Builder &builder) : g(builder),bound(g.nodes.size()),seen(g.nodes.size()) {}
+    void take(Row &into,Id root) {
+        if (!root) return;
+        ++stamp;
+        pending.push_back(root);
+        while (!pending.empty()) {
+            const auto id=pending.back();
+            pending.pop_back();
+            if (seen[id]==stamp || (id!=root && bound[id])) continue;
+            seen[id]=stamp;
+            if (g.folds) g.folds->append(pending,id,root);
+            const auto &n=g.nodes[id];
+            if (n.kind==Kind::Input) continue;
+            if (n.kind!=Kind::LoopPhi && n.kind!=Kind::Snapshot) into.push_back(n.ip);
+            if (n.a) pending.push_back(n.a);
+            if (n.kind==Kind::LoopPhi) continue;
+            if (n.b) pending.push_back(n.b);
+            if (n.c) pending.push_back(n.c);
+            if (n.kind==Kind::Call)
+                for (auto v:g.calls[n.value].regs) if (v) pending.push_back(v);
+        }
+    }
+    void line(Id value,Id named) {
+        take(full.emplace_back(),value);
+        if (named) bound[named]=true;
+    }
+    static void append(Row &out,const Row &in) { out.insert(out.end(),in.begin(),in.end()); }
+    void combine(std::size_t first,std::size_t other) {
+        append(full[first],full[other]);
+        full.erase(full.begin()+other);
+    }
+    void loop_row(std::initializer_list<Id> ids) {
+        auto &to=compact.emplace_back();
+        for (auto id:ids) take(to,id);
+    }
+    static void publish(const View &input,NativeSourceMap &map) {
+        for (const auto &r:input) {
+            append(map.rvas,r);
+            map.ends.push_back(static_cast<U32>(map.rvas.size()));
+        }
+    }
+};
+
 // Rendering is separate from value construction. Each materialized value
 // retains an instruction address for paging and the assembly view.
 struct Renderer {
     Builder &g;
     std::vector<NativeLine> rows;
+    std::unique_ptr<ScalarRows> sources;
     std::vector<std::string> text;
     unsigned next=0,indent=0;
     std::string result;
@@ -2127,6 +2224,12 @@ struct Renderer {
         out.push_back({v[guard].ip," if "+*found+" return "+text[ret]});
         out.push_back({v[done].ip,"}"});
         out.push_back({v.back().ip,"return "+text[count]});
+        if (sources) {
+            sources->loop_row({empty,phi.b,done});
+            sources->loop_row({load,guard});
+            sources->compact.emplace_back();
+            sources->loop_row({static_cast<Id>(v.size()-1)});
+        }
     }
 
     // A min/max reduction can start with the first element, then use
@@ -2244,11 +2347,24 @@ struct Renderer {
         out.push_back({v[body].ip," "+a+"="+rhs});
         out.push_back({v[end].ip,"}"});
         out.push_back({v.back().ip,"return "+a});
+        if (sources) {
+            sources->loop_row({seed});
+            sources->loop_row({head,guard,one,two,end});
+            sources->loop_row({body,second,third,fourth,phi.b});
+            sources->compact.emplace_back();
+            sources->loop_row({static_cast<Id>(v.size()-1)});
+        }
     }
 
     void compact(std::vector<NativeLine> &out) {
         if (terminal.phi && terminal.end+1==rows.size() && !terminal.assignments.empty()) {
             out.assign(rows.begin(),std::prev(rows.end()));
+            if (sources) {
+                auto &s=*sources;
+                s.compact.assign(s.full.begin(),std::prev(s.full.end()));
+                for (const auto &[i,level]:terminal.assignments)
+                    s.compact[i].push_back(g.nodes.back().ip);
+            }
             for (const auto &[i,level]:terminal.assignments)
                 out[i].text.replace(level,text[terminal.phi].size()+3,"return ");
             return;
@@ -2270,13 +2386,25 @@ struct Renderer {
         out.reserve(rows.size()-unsigned(r.guard && r.preceding_checks.empty())-2*unsigned(r.counter!=0));
         for (std::size_t i=0;i<rows.size();++i) {
             if (i==r.check) {
-                if (!r.preceding_checks.empty()) out.push_back({rows[i].rva,r.preceding_checks});
+                if (!r.preceding_checks.empty()) {
+                    out.push_back({rows[i].rva,r.preceding_checks});
+                    if (sources) sources->compact.push_back(sources->preceding);
+                }
                 continue;
             }
             if (i==r.init || i==r.update) continue;
             if (i==r.open) out.push_back({rows[i].rva,std::move(header)});
             else if (i==r.close) out.push_back({rows[i].rva,"}"});
             else out.push_back(rows[i]);
+            if (sources) {
+                auto &s=*sources;
+                if (i==r.open) {
+                    auto &header=s.compact.emplace_back();
+                    for (auto j:{r.init,r.open,r.update,r.close}) if (j<s.full.size()) s.append(header,s.full[j]);
+                    if (r.guard) s.take(header,r.guard);
+                } else if (i==r.close) s.compact.emplace_back();
+                else s.compact.push_back(s.full[i]);
+            }
         }
     }
 
@@ -2295,13 +2423,16 @@ struct Renderer {
         default:return " >> ";
         }
     }
-    void line(U32 ip,std::string s) {rows.push_back({ip,std::string(indent,' ')+std::move(s)});}
+    void line(U32 ip,std::string s,Id value=0,Id named=0) {
+        if (sources) sources->line(value,named);
+        rows.push_back({ip,std::string(indent,' ')+std::move(s)});
+    }
     bool tight() const {return (g.graph.multi_exit || g.accessor || g.direct_calls) && !g.types;}
     static std::string constant_text(Mask k) {return k<1000 ? std::to_string(k) : "0x"+hex_rva(k);}
     void bind(Id id,std::string value) {
         const auto &n=g.nodes[id];
         text[id]="v"+std::to_string(++next);
-        line(n.ip,text[id]+(tight() ? "=" : " = ")+value);
+        line(n.ip,text[id]+(tight() ? "=" : " = ")+value,id,id);
     }
     std::string call(const Node &n,bool positional) const {
         const auto &call=g.calls[n.value];
@@ -2439,12 +2570,12 @@ struct Renderer {
         while (forwarded[id]!=id && forwarded[id]) id=forwarded[id];
         return id==terminal.phi;
     }
-    void assign(Id id,U32 ip,const std::string &value) {
+    void assign(Id id,U32 ip,const std::string &value,Id source=0) {
         if (terminal_copy(id)) {
             terminal.assignments.emplace_back(rows.size(),indent);
             terminal.end=rows.size()+1;
         }
-        line(ip,text[id]+" = "+value);
+        line(ip,text[id]+" = "+value,source ? source : id,id);
     }
     // A nested diamond or load can bind directly to its only user.
     // Shared locals may also use the phi name within the same arm.
@@ -2534,10 +2665,11 @@ struct Renderer {
         auto &line=rows[header].text;
         line.pop_back();
         line.append(stmt,indent);
+        if (sources) sources->combine(header,rows.size()-1);
         rows.pop_back();
         return true;
     }
-    void branch(const Node &n) {
+    void branch(const Node &n,Id current) {
         const auto &region=g.branches[n.value];
         if (!region.effects) return;
         auto &part=layout[n.value];
@@ -2547,7 +2679,7 @@ struct Renderer {
             const auto cond=both || region.then_effects ? text[n.a] :
                 comparison(g.nodes[n.a],true).value_or("(!"+text[n.a]+")");
             part.first=rows.size();
-            line(n.ip,"if "+cond+" {");
+            line(n.ip,"if "+cond+" {",current);
             ++indent;
             for (const auto id:region.phis) if (g.nodes[id].uses)
                 text[id]=forwarded[id]!=id ? text[forwarded[id]] : "v"+std::to_string(++next);
@@ -2561,7 +2693,7 @@ struct Renderer {
             const bool direct=terminal_copy(id);
             returns|=direct;
             const auto input=n.kind==Kind::Else ? phi.b : phi.c;
-            if (forwarded[input]!=id) assign(id,g.nodes[input].ip,arm(phi,input));
+            if (forwarded[input]!=id) assign(id,g.nodes[input].ip,arm(phi,input),input);
             else if (direct && terminal.end!=rows.size()) terminal.phi=0;
         }
         if (n.kind==Kind::Else) {
@@ -2576,6 +2708,7 @@ struct Renderer {
             auto &line=rows[part.other].text;
             line.pop_back();
             line.append(rows[inner_first].text,indent);
+            if (sources) sources->combine(part.other,inner_first);
             rows.erase(rows.begin()+inner_first);
             for (auto &[i,level]:terminal.assignments) if (i>inner_first) {
                 --i;
@@ -2759,17 +2892,23 @@ struct Renderer {
             next_load=sink;
         }
         Renderer shorter{g};
+        if (sources) shorter.sources=std::make_unique<ScalarRows>(g);
         if (!shorter.render(read_plan) || shorter.rows.size()>rows.size() ||
             (!g.direct_calls && shorter.rows.size()==rows.size())) return;
         if (std::any_of(shorter.rows.begin(),shorter.rows.end(),[](const auto &r){return r.text.size()>136;}))
             return;
-        if (out.empty()) out=std::move(shorter.rows);
-        else if (shorter.terminal.phi) {
+        if (out.empty()) {
+            out=std::move(shorter.rows);
+            if (sources) sources->compact=std::move(shorter.sources->full);
+        } else if (shorter.terminal.phi) {
             // Re-prove direct returns against the new arm boundaries.
             std::vector<NativeLine> reduced;
             shorter.compact(reduced);
             if (!reduced.empty() && (reduced.size()<out.size() ||
-                (g.direct_calls && reduced.size()==out.size()))) out=std::move(reduced);
+                (g.direct_calls && reduced.size()==out.size()))) {
+                out=std::move(reduced);
+                if (sources) sources->compact=std::move(shorter.sources->compact);
+            }
         }
     }
 
@@ -2809,7 +2948,7 @@ struct Renderer {
         for (Id i=1;i<g.nodes.size();++i) {
             const auto &n=g.nodes[i];
             if (n.kind==Kind::Branch || n.kind==Kind::Else || n.kind==Kind::Join) {
-                branch(n);
+                branch(n,i);
                 continue;
             }
             if (!n.uses && n.kind!=Kind::Begin && n.kind!=Kind::End) continue;
@@ -2911,7 +3050,7 @@ struct Renderer {
                     assign(i,n.ip,read);
                 } else if (target && target<i) {
                     t=text[target];
-                    line(n.ip,t+" = "+read);
+                    line(n.ip,t+" = "+read,i,i);
                 } else if (target) {
                     // A pair of reads belongs to the first instruction in execution order.
                     if (!last_read || placement[last_read]!=target) last_read=i;
@@ -2933,7 +3072,7 @@ struct Renderer {
                     if (!low.empty()) rhs=std::move(low);
                 }
                 line(n.ip,"mem"+std::to_string(n.width)+"["+address(n.a)+
-                    (tight() ? "]=" : "] = ")+rhs);
+                    (tight() ? "]=" : "] = ")+rhs,i);
                 continue;
             }
             case Kind::Early: {
@@ -2949,7 +3088,9 @@ struct Renderer {
                     if (i==repeat.guard) {
                         repeat.check=guard_row;
                         repeat.preceding_checks=rows.back().text;
+                        if (sources) sources->preceding=sources->full.back();
                     }
+                    if (sources) sources->take(sources->full.back(),i);
                     guard_test+=" || "+term;
                     rows.back().text=std::string(indent,' ')+"if ("+guard_test+") return "+y;
                 } else {
@@ -2957,7 +3098,7 @@ struct Renderer {
                     if (i==repeat.guard) repeat.check=guard_row;
                     previous_guard=n.b;
                     guard_test=term;
-                    line(n.ip,"if "+x+" return "+y);
+                    line(n.ip,"if "+x+" return "+y,i);
                 }
                 continue;
             }
@@ -2968,7 +3109,7 @@ struct Renderer {
                 const bool positional=g.direct_calls && !placement.empty();
                 auto expr=call(n,positional);
                 if (n.uses==1) {
-                    line(n.ip,std::move(expr));
+                    line(n.ip,std::move(expr),i);
                     continue;
                 }
                 if (!positional) expr+=n.width==32 ? ".eax" : ".rax";
@@ -2998,7 +3139,7 @@ struct Renderer {
                 if (i==repeat.counter) repeat.init=rows.size();
                 if (increments[i]) {
                     t="v"+std::to_string(++next);
-                    line(n.ip,"u"+std::to_string(n.width)+" "+t+"="+low(n.a,n.width));
+                    line(n.ip,"u"+std::to_string(n.width)+" "+t+"="+low(n.a,n.width),i,i);
                 } else bind(i,x);
                 continue;
             case Kind::Snapshot:
@@ -3006,7 +3147,7 @@ struct Renderer {
                 continue;
             case Kind::Accumulator:
                 t=n.value==2 ? "rdx" : (n.width==64 ? "rax" : "eax");
-                line(n.ip,t+"="+x);
+                line(n.ip,t+"="+x,i,i);
                 continue;
             case Kind::Begin:
                 repeat.open=rows.size();
@@ -3022,11 +3163,12 @@ struct Renderer {
                 if (header) {
                     rows.back().text=std::string(indent-1,' ')+"while "+*test+" {";
                     rows.back().rva=n.ip;
+                    if (sources) sources->take(sources->full.back(),i);
                 } else {
                     // A preceding observation must still run on the
                     // final failed test. Keep the explicit break.
                     if (repeat.indexed) repeat.count=0;
-                    line(n.ip,"if "+*test+" break");
+                    line(n.ip,"if "+*test+" break",i);
                 }
                 continue;
             }
@@ -3045,10 +3187,17 @@ struct Renderer {
                 }
                 if (updated==1) line(read_ip(i),left+" = "+right);
                 else if (updated) line(n.ip,"("+left+") = ("+right+")");
+                if (sources && updated) {
+                    for (auto v:loop.phis) {
+                        const auto &p=g.nodes[v];
+                        if (!increments[v] && p.uses && p.b!=v && (placement.empty() || placement[p.b]!=v))
+                            sources->take(sources->full.back(),p.b);
+                    }
+                }
                 for (auto p:loop.order) {
                     const auto &op=g.nodes[g.nodes[p].b];
                     if (extremum(op)) {
-                        line(op.ip,text[p]+"="+minmax(op));
+                        line(op.ip,text[p]+"="+minmax(op),g.nodes[p].b);
                         continue;
                     }
                     const auto rhs=increments[p];
@@ -3057,19 +3206,19 @@ struct Renderer {
                                 unit && op.op==ZYDIS_MNEMONIC_SUB ? std::string("--") :
                                 compound(op.op)+low(rhs,op.width);
                     if (p==repeat.counter) repeat.update=rows.size();
-                    line(op.ip,text[p]+update);
+                    line(op.ip,text[p]+update,g.nodes[p].b);
                 }
                 --indent;
                 repeat.close=rows.size();
-                line(n.ip,n.a ? "} while "+x : "}");
+                line(n.ip,n.a ? "} while "+x : "}",n.a ? i : 0);
                 continue;
             }
             case Kind::Return:
                 result=x;
                 if (g.physical_return()) {
-                    if (g.byte_predicate) line(value.ip,"al="+x);
+                    if (g.byte_predicate) line(value.ip,"al="+x,ret);
                     line(n.ip,"ret");
-                } else line(direct ? value.ip : read_ip(i),"return "+x);
+                } else line(direct ? value.ip : read_ip(i),"return "+x,i);
                 continue;
             default:return false;
             }
@@ -3097,7 +3246,7 @@ struct Renderer {
 
 std::optional<std::string> scalar_flow(const Image &image,const FunctionCode &code,U32 entry,
                                       unsigned result_width,std::vector<NativeLine> &rows,
-                                      std::vector<NativeLine> &compact) {
+                                      std::vector<NativeLine> &compact,std::vector<NativeSourceMap> *sources) {
     if (code.ops.size()<5 || code.ops.size()>256 || !code.switches.empty() || !code.jumps.empty() ||
         !code.transfers.empty() || code.resume_rva || !rows.empty() || !code.partial.empty()) return {};
     const auto *types=code.automatic_types ? code.automatic_types.get() : image.project.get();
@@ -3112,9 +3261,12 @@ std::optional<std::string> scalar_flow(const Image &image,const FunctionCode &co
     auto frame=ScalarFrame::find(code,image,entry,true);
     if (!frame || independent_result(code)) return {};
     Builder s{image,code,*frame,types,entry,image.sysv_abi()};
+    FoldSources folds;
+    if (sources) s.folds=&folds;
     if (!s.prepare(result_width) || !s.build(result_width)) return {};
     s.live_values();
     Renderer render{s};
+    if (sources) render.sources=std::make_unique<ScalarRows>(s);
     if (!render.render()) return {};
     if (s.register_only && render.rows.size()>default_native_limit) return {};
     render.compact(compact);
@@ -3122,6 +3274,11 @@ std::optional<std::string> scalar_flow(const Image &image,const FunctionCode &co
     render.compact_reads(compact);
     if (s.accessor && s.cells.empty() && compact.empty() &&
         (!s.byte_predicate || render.rows.size()+1>=code.ops.size())) return {};
+    if (sources) {
+        sources->resize(2);
+        if (render.rows.size()==render.sources->full.size()) ScalarRows::publish(render.sources->full,(*sources)[0]);
+        if (compact.size()==render.sources->compact.size()) ScalarRows::publish(render.sources->compact,(*sources)[1]);
+    }
     rows=std::move(render.rows);
     // Like field_stores, publish physical assignments without claiming
     // a C result type or the contents of the entire return register.

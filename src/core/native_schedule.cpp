@@ -72,8 +72,13 @@ struct Graph {
         // Test step numbers. Each source CALL is the action immediately
         // before that test, regardless of the merged predicate's polarity.
         std::vector<unsigned> calls;
+        // Physical steps, not necessarily contiguous or in address order.
+        std::vector<unsigned> sources;
     };
     std::vector<Compound> predicates;
+    // (representative, physical copy). Keep this on the candidate graph:
+    // several layouts may be tried against the same input rows.
+    std::vector<std::pair<unsigned,unsigned>> duplicates;
     struct Dispatch {
         unsigned tail;
         std::vector<unsigned> targets;
@@ -230,7 +235,7 @@ struct Graph {
         struct Arm { std::uint64_t key; unsigned begin,end; };
         ZydisRegister selector;
         std::vector<Arm> arms;
-        std::vector<unsigned> actions;
+        std::vector<unsigned> actions,tests;
     };
     std::vector<Choice> choices;
 
@@ -322,7 +327,8 @@ struct Graph {
             if (join==i) continue;
             std::array<bool,Tree::first_exit+1> reached{};
             reached[fallback]=true;
-            Choice choice{tree.reg,{},{}};
+            Choice choice{tree.reg,{},{},{}};
+            if (body.track_sources) choice.tests=region;
             if (visited.empty()) visited.resize(steps.size());
             // Shared straight-line tails may be repeated in the display
             // but are charged only one incoming edge per physical source.
@@ -459,6 +465,7 @@ struct Graph {
             if (!original) original.emplace(*this);
             for (unsigned j=0;j<tree.size;++j) {
                 auto &v=steps[positions[j]];
+                if (body.track_sources) pair.sources.push_back(positions[j]);
                 --steps[v.yes].incoming;
                 --steps[v.no].incoming;
                 s.redirected|=v.redirected;
@@ -577,6 +584,19 @@ struct Graph {
                 // Preserve the identities of all projected tests across
                 // merges and polarity changes. Only the chosen layout will
                 // publish them as anchors on a final row.
+                if (body.track_sources) {
+                    auto include=[&](unsigned pos) {
+                        const auto part=steps[pos].compound;
+                        if (part==none) pair.sources.push_back(pos);
+                        else {
+                            const auto &rows=predicates[part].sources;
+                            pair.sources.insert(pair.sources.end(),rows.begin(),rows.end());
+                        }
+                    };
+                    include(i);
+                    if (input) pair.sources.push_back(j-1);
+                    include(j);
+                }
                 if (a.compound!=none) pair.calls=std::move(predicates[a.compound].calls);
                 if (b.compound!=none) {
                     const auto &right=predicates[b.compound].calls;
@@ -739,6 +759,7 @@ struct Graph {
                 auto &x=steps[a];
                 auto &y=steps[b];
                 y.shared=true;
+                if (body.track_sources) duplicates.emplace_back(b,a);
                 x.kind=StepKind::Skip;
                 x.yes=b;
                 x.no=none;
@@ -810,6 +831,7 @@ struct Graph {
                 continue;
             }
             if (!original) original.emplace(*this);
+            if (body.track_sources) duplicates.emplace_back(slot,i);
             steps[slot].leader=steps[slot].shared=true;
             s.kind=StepKind::Skip;
             s.yes=slot;
@@ -2083,6 +2105,21 @@ struct Layout {
             body.alternatives.push_back(std::move(r));
             return id;
         };
+        // Remap only the rows a winning graph has actually combined.
+        // A later dispatch layout can still discard all these alternatives.
+        std::vector<std::size_t> revised;
+        if (!g.duplicates.empty()) {
+            revised.assign(g.steps.size(),SIZE_MAX);
+            for (const auto &[pos,other]:g.duplicates) {
+                auto &slot=revised[pos];
+                if (slot==SIZE_MAX) slot=add(g.row(pos));
+                body.include_source(body.compact_at(slot),g.id(other));
+            }
+        }
+        const auto row_id=[&](unsigned pos) {
+            return !revised.empty() && revised[pos]!=SIZE_MAX ? revised[pos] : g.id(pos);
+        };
+        const auto row=[&](unsigned pos)->const BodyRow & { return body.compact_at(row_id(pos)); };
         std::vector<std::uint8_t> skip;
         if (returns) {
             skip.resize(g.steps.size());
@@ -2102,31 +2139,39 @@ struct Layout {
                 if (!inserted && l.item!=Item::Omit && g.row(l.pos).rva>=g.after_prologue) {
                     inserted=true;
                     const auto ip=g.row(g.restores.front().first).rva;
-                    body.compact_rows.push_back(add({.rva=ip,.kind=Kind::Text,.op=nullptr,.text=g.on_ret}));
+                    BodyRow restore{.rva=ip,.kind=Kind::Text,.op=nullptr,.text=g.on_ret};
+                    if (body.track_sources)
+                        for (const auto &site:g.restores)
+                            for (auto j=site.first;j<g.blocks[site.block].tail;++j)
+                                body.include_source(restore,row_id(j));
+                    body.compact_rows.push_back(add(std::move(restore)));
                 }
             }
             const auto level=static_cast<std::uint8_t>(l.level);
             if (l.item==Item::Omit) continue;
             if (l.item==Item::Copy && g.steps[l.pos].kind==StepKind::Choice) {
                 const auto &choice=g.choices[g.steps[l.pos].compound];
-                auto text=[&](unsigned at,unsigned indent,std::string value) {
-                    body.compact_rows.push_back(add({.rva=at,.kind=Kind::Text,.indented=static_cast<std::uint8_t>(indent),
-                                                     .op=nullptr,.text=std::move(value)}));
+                auto text=[&](unsigned at,unsigned indent,std::string value,std::span<const unsigned> steps={}) {
+                    BodyRow r{.rva=at,.kind=Kind::Text,.indented=static_cast<std::uint8_t>(indent),
+                              .op=nullptr,.text=std::move(value)};
+                    if (body.track_sources) for (auto step:steps) body.include_source(r,row_id(step));
+                    body.compact_rows.push_back(add(std::move(r)));
                 };
-                text(g.row(l.pos).rva,level,"switch ("+std::string(ZydisRegisterGetString(choice.selector))+") {");
+                text(g.row(l.pos).rva,level,"switch ("+std::string(ZydisRegisterGetString(choice.selector))+") {",
+                     choice.tests);
                 for (const auto &arm:choice.arms) {
                     const auto &first=g.row(choice.actions[arm.begin]);
                     auto key=std::to_string(arm.key)+" =>";
                     if (arm.end==arm.begin+2) {
                         auto update=dispatch_update(g.image,g.code,first,g.row(choice.actions[arm.begin+1]));
                         if (!update.empty()) {
-                            text(first.rva,level+1,key+" "+update);
+                            text(first.rva,level+1,key+" "+update,std::span(choice.actions).subspan(arm.begin,2));
                             continue;
                         }
                     }
                     text(first.rva,level+1,std::move(key));
                     for (unsigned j=arm.begin;j<arm.end;++j) {
-                        auto action=g.row(choice.actions[j]);
+                        auto action=row(choice.actions[j]);
                         action.indented=level+2;
                         body.compact_rows.push_back(add(std::move(action)));
                     }
@@ -2135,20 +2180,25 @@ struct Layout {
                 continue;
             }
             if (l.item==Item::Copy && level==g.row(l.pos).indented) {
-                body.compact_rows.push_back(g.id(l.pos));
+                body.compact_rows.push_back(row_id(l.pos));
                 continue;
             }
             const auto ip=g.row(l.pos).rva;
             BodyRow r{.rva=ip,.kind=Kind::Text,.indented=level,.op=nullptr,.text={}};
             switch (l.item) {
-            case Item::Copy: r=g.row(l.pos); break;
+            case Item::Copy: r=row(l.pos); break;
             case Item::Label:
                 r.rva=g.blocks[l.target].ip;
                 r.text="L"+hex_rva(r.rva)+":";
                 break;
             case Item::Goto:
-                r.text=g.shortcut(l.target) ? g.restores[g.blocks[l.target].shortcut].action :
-                    "goto L"+hex_rva(g.blocks[l.target].ip);
+                if (g.shortcut(l.target)) {
+                    const auto &exit=g.blocks[l.target];
+                    const auto &site=g.restores[exit.shortcut];
+                    if (exit.first!=site.first) body.include_source(r,row_id(exit.first));
+                    body.include_source(r,row_id(exit.tail));
+                    r.text=site.action;
+                } else r.text="goto L"+hex_rva(g.blocks[l.target].ip);
                 break;
             case Item::Status: {
                 const auto &exit=g.blocks[l.target];
@@ -2157,6 +2207,9 @@ struct Layout {
                 else if (exit.yes==none) r.text=g.row(exit.tail).result_bits ? g.status(exit) : status_return(write);
                 else r.text=g.status(write,g.row(g.blocks[exit.yes].tail),g.result_source);
                 r.saved_input=write.saved_input;
+                body.include_source(r,row_id(exit.first));
+                const auto last=exit.yes==none ? exit.tail : g.blocks[exit.yes].tail;
+                if (last!=exit.first) body.include_source(r,row_id(last));
                 break;
             }
             case Item::Break: r.text="break"; break;
@@ -2168,7 +2221,14 @@ struct Layout {
             case Item::Omit: break;
             case Item::Test: break;
             }
+            if (body.track_sources && r.source_rows && g.steps[l.pos].kind==StepKind::Jump)
+                body.include_source(r,row_id(l.pos));
             const auto pair=g.steps[l.pos].compound;
+            if (body.track_sources && (l.chained || l.form!=Form::None)) {
+                if (pair!=none && g.steps[l.pos].kind==StepKind::Test) {
+                    for (auto step:g.predicates[pair].sources) body.include_source(r,row_id(step));
+                } else if (l.chained) body.include_source(r,row_id(l.pos));
+            }
             if (pair!=none && g.steps[l.pos].kind==StepKind::Test && (l.chained || l.form!=Form::None))
                 for (auto test:g.predicates[pair].calls) {
                     const auto site=g.row(test).predicate_call(g.code,&g.row(test-1));
@@ -2185,6 +2245,9 @@ struct Layout {
                                        pred ? pred->expr : nullptr);
                 if (!r.text.empty()) {
                     r.saved_input=left.saved_input || right.saved_input || (pred ? pred->saved : g.row(l.pos).saved_input);
+                    if (!pred) body.include_source(r,row_id(l.pos));
+                    body.include_source(r,row_id(lines[i+1].pos));
+                    body.include_source(r,row_id(lines[i+3].pos));
                     body.compact_rows.push_back(add(std::move(r)));
                     i+=4;
                     continue;
@@ -2209,7 +2272,7 @@ struct Layout {
                     (latch ? ")" : l.item==Item::Test ? ") {" : ") "+r.text);
             } else if (l.form!=Form::None) {
                 const auto action=l.item==Item::Test ? 0u : static_cast<unsigned>(add(std::move(r))+1);
-                r=g.row(l.pos);
+                r=row(l.pos);
                 r.text.clear();
                 r.structure(l.form);
                 r.inline_action=action;

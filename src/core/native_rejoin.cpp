@@ -1407,6 +1407,8 @@ struct Guards {
             }
             if (j>end) {
                 ensure_order();
+                if (body.track_sources)
+                    for (auto k=i;k<j;++k) body.include_source(r,id(k));
                 r.text="if ("+text+") ret";
                 order[kept]=body.rows.size()+body.alternatives.size();
                 body.alternatives.push_back(std::move(r));
@@ -1417,6 +1419,7 @@ struct Guards {
                     ensure_order();
                     auto &gate=copy(i);
                     gate.bare_exit=true;
+                    body.include_source(gate,id(i+1));
                     gate.text.clear();
                 }
                 if (kept!=i) order[kept]=order[i];

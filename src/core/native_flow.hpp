@@ -44,6 +44,7 @@ struct BodyFormat {
     // A list hint may fall back to the entry. An explicit call: query
     // must find the actual instruction and its unique row.
     bool require_call=false;
+    bool source_map=false;
 };
 inline constexpr std::string_view no_call_row="no verified direct call row at this address";
 inline NativeAnswer no_call_page() {

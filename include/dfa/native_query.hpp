@@ -22,8 +22,17 @@ struct NativeLine {
     std::uint32_t reader_entry = UINT32_MAX;
     // Internal. A grouped page has already placed its per-instruction notes.
     bool comments_rendered = false;
+    // The optional source groups follow the order of marked lines.
+    bool has_sources = false;
     // Internal, meaningful only in a state summary.
     std::uint16_t state_value = 0;
+};
+
+// One group per rendered block. Each newline-separated text row owns
+// the RVAs up to its exclusive end. Empty rows have no instruction.
+struct NativeSourceMap {
+    std::vector<std::uint32_t> rvas;
+    std::vector<std::uint32_t> ends;
 };
 
 struct NativeAnswer {
@@ -62,6 +71,7 @@ struct NativeAnswer {
     // does not change the row limit, row numbers, or continuation offset.
     bool caller_lookup = false;
     std::optional<NativeLine> selected_call = std::nullopt;
+    std::vector<NativeSourceMap> sources;
     std::uint32_t rows_consumed(std::uint32_t limit) const {
         return preview_body_rows.value_or(limit-outline_rows);
     }
@@ -84,6 +94,9 @@ struct NativeRequest {
     bool direct_calls = false;
     std::uint64_t direct_call_owner = 0;
     std::optional<std::uint32_t> direct_ref_target = std::nullopt;
+
+    // Collect addresses only for rendered pseudo-code on this request.
+    bool source_map = false;
 
     bool selects_caller() const {
         return (mode==NativeMode::Explain || mode==NativeMode::Origin || mode==NativeMode::Guards) &&

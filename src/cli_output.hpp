@@ -91,7 +91,8 @@ inline void compact_field_sites(std::span<dfa::NativeLine> lines) {
     }
 }
 
-inline void write_native_lines(std::span<const dfa::NativeLine> lines, bool json, bool address=false, bool comma=false) {
+inline void write_native_lines(std::span<const dfa::NativeLine> lines, bool json, bool address=false, bool comma=false,
+                               std::span<const dfa::NativeSourceMap> sources={}) {
     if (lines.empty()) return;
     constexpr std::size_t chunk=64u<<10;
     std::string buffer;
@@ -113,7 +114,25 @@ inline void write_native_lines(std::span<const dfa::NativeLine> lines, bool json
             }
             buffer+=",\"text\":\"";
             append_json_text(buffer,line.text);
-            buffer+="\"}";
+            buffer+='"';
+            if (line.has_sources && !sources.empty()) {
+                const auto &group=sources.front();
+                sources=sources.subspan(1);
+                buffer+=",\"src\":[";
+                std::size_t begin=0;
+                for (std::size_t i=0;i<group.ends.size();++i) {
+                    if (i) buffer+=',';
+                    buffer+='[';
+                    for (auto j=begin;j<group.ends[i];++j) {
+                        if (j!=begin) buffer+=',';
+                        number(group.rvas[j],10);
+                    }
+                    buffer+=']';
+                    begin=group.ends[i];
+                }
+                buffer+=']';
+            }
+            buffer+='}';
         } else {
             buffer+="+0x";
             number(line.rva,16);
@@ -180,7 +199,7 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
         return;
     }
     std::cout << "{\"lines\":[";
-    write_native_lines(answer.lines,true,mixed && !prior_scope && site_rows(mode));
+    write_native_lines(answer.lines,true,mixed && !prior_scope && site_rows(mode),false,answer.sources);
     std::cout << "],\"limited\":" << (answer.limited ? "true" : "false");
     if (answer.outline_rows) std::cout << ",\"outline_rows\":" << answer.outline_rows;
     if (answer.selected_call) {
@@ -517,7 +536,7 @@ struct SessionPage {
 };
 
 inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup, dfa::NativeMode mode, std::uint32_t limit,
-                                         std::uint32_t skip, std::string_view from, bool compact,bool overview) {
+                                         std::uint32_t skip, std::string_view from, bool compact,bool overview,bool source_map) {
     std::string prior_scope;
     SessionAddresses previous;
     std::optional<SessionPage> page;
@@ -629,6 +648,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                 } else {
                     request.reader_entries=previous.reader_entries;
                     request.terse_blocks=compact;
+                    request.source_map=source_map;
                     result=lookup(request);
                 }
                 if (mode == dfa::NativeMode::Session && result.error.empty())

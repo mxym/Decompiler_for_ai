@@ -184,5 +184,5 @@ struct ScalarFrame {
 // Failure never publishes a prefix of a partially translated function.
 std::optional<std::string> scalar_flow(const Image &,const FunctionCode &,std::uint32_t entry,
                                        unsigned result_width,std::vector<NativeLine> &rows,
-                                       std::vector<NativeLine> &compact);
+                                       std::vector<NativeLine> &compact,std::vector<NativeSourceMap> *sources);
 } // namespace dfa::native

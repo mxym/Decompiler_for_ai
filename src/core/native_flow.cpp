@@ -4031,7 +4031,7 @@ NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit,
     auto result=state->body_pages.page(state->image,range,fn.offsets,{code,fn.predecessors},
                                        mode,limit-count,skip,
                                        {count!=0,format.terse,focus ? format.call_site : UINT32_MAX,
-                                        format.direct_ref_target,format.require_call},count,
+                                        format.direct_ref_target,format.require_call,format.source_map},count,
                                        point && fn.call_exits.value_or(false));
     if (count && result.error.empty() && !result.selected_page_skip) {
         result.lines.insert(result.lines.begin(),fn.outline->begin(),fn.outline->end());
