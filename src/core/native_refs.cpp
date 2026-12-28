@@ -366,6 +366,29 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     std::vector<SwitchProof> switch_proofs;
     struct DeferredSwitch { std::uint32_t ip; std::size_t site; std::uint32_t version=0; };
     std::vector<DeferredSwitch> deferred_switches;
+    // A page update schedules all jumps on that page, even if the new
+    // instruction is in a different function. Reuse a failed table probe
+    // only when its exact predecessor sequence and table graph agree.
+    // The last address plus successive instruction lengths is lossless.
+    struct FailedProbe {
+        std::uint32_t jump,version;
+        std::uint8_t count;
+        std::array<std::uint8_t,std::tuple_size_v<SwitchSequence>-1> lengths;
+        bool matches(std::span<const std::uint32_t> ips,std::uint32_t graph) const {
+            if (count!=ips.size() || jump!=ips.back() || version!=graph) return false;
+            for (std::size_t i=1;i<ips.size();++i)
+                if (ips[i]-ips[i-1]!=lengths[i-1]) return false;
+            return true;
+        }
+        void record(std::span<const std::uint32_t> ips,std::uint32_t graph) {
+            jump=ips.back();
+            version=graph;
+            count=static_cast<std::uint8_t>(ips.size());
+            for (std::size_t i=1;i<ips.size();++i)
+                lengths[i-1]=static_cast<std::uint8_t>(ips[i]-ips[i-1]);
+        }
+    };
+    std::vector<FailedProbe> failures;
     NoReturnCalls exit_calls(image,true);
     const bool check_exits=image.is_elf() || windows_user_subsystem(image.pe.subsystem) || !image.nonreturning_imports().empty();
     std::vector<std::uint32_t> pending;
@@ -501,9 +524,21 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             fact_owner=owner;
         }
         facts.version=known ? cached->second->version : 0;
-        auto table=switch_at(image,jump,start,end,[&](auto ip){return previous_start(ip,path_start);},
-                             SwitchView::Destinations,known,&facts);
-        if (!table) return false;
+        SwitchSequence sequence;
+        const auto ips=switch_window(sequence,jump,start,[&](auto ip){return previous_start(ip,path_start);});
+        // Collisions only evict. A provisional table rejected by the
+        // visited-boundary checks below depends on more than this window.
+        const auto key=(jump*0x9e3779b9u)>>(32-14);
+        if (retry && (!known || facts.version) && !failures.empty() && failures[key].matches(ips,facts.version))
+            return false;
+        auto table=read_switch(image,ips,start,end,SwitchView::Destinations,known,&facts);
+        if (!table) {
+            if (ips.size()>=3 && (!known || facts.version)) {
+                if (failures.empty()) failures.resize(1u<<14);
+                failures[key].record(ips,facts.version);
+            }
+            return false;
+        }
         // A local label needs to agree with the instructions already
         // reached, even when the bytes at the label decode on their own.
         if (table->roots_only) for (auto dest:table->targets) {

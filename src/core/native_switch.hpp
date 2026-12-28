@@ -102,7 +102,7 @@ struct SwitchFacts {
     struct Workspace;
     std::unique_ptr<Workspace> work;
     std::uint32_t version=0;
-    enum class Scope { Index, Function };
+    enum class Scope { Index, Function, Scratch };
     Scope scope;
     explicit SwitchFacts(Scope scope=Scope::Index);
     void adding(const SwitchTable &table);
@@ -123,7 +123,7 @@ std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
     const std::map<std::uint32_t,SwitchTable> *known=nullptr,bool probe=false,int checked=-1,
-    SwitchFacts *facts=nullptr,bool field=false);
+    SwitchFacts *facts=nullptr,unsigned field_limit=0);
 // A conditional base can provide instruction labels only. Never
 // install a switch or an xref from a bound returned by this query.
 std::optional<SwitchBound> label_bound(const Image &,std::uint32_t start,std::uint32_t end,
@@ -148,11 +148,8 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
                                        SwitchFacts *facts=nullptr);
 
 template<class Previous>
-std::optional<SwitchTable> switch_at(const Image &image, std::uint32_t jump, std::uint32_t start,
-                                     std::uint32_t end, Previous previous, SwitchView view=SwitchView::Cases,
-                                     const std::map<std::uint32_t,SwitchTable> *known=nullptr,
-                                     SwitchFacts *facts=nullptr) {
-    SwitchSequence seq;
+std::span<const std::uint32_t> switch_window(SwitchSequence &seq,std::uint32_t jump,std::uint32_t start,
+                                             Previous previous) {
     auto i=seq.size()-1;
     seq[i]=jump;
     while (i) {
@@ -161,6 +158,15 @@ std::optional<SwitchTable> switch_at(const Image &image, std::uint32_t jump, std
         const auto prior=seq[i]-length;
         seq[--i]=prior;
     }
-    return read_switch(image,std::span(seq).subspan(i),start,end,view,known,facts);
+    return std::span(seq).subspan(i);
+}
+
+template<class Previous>
+std::optional<SwitchTable> switch_at(const Image &image, std::uint32_t jump, std::uint32_t start,
+                                     std::uint32_t end, Previous previous, SwitchView view=SwitchView::Cases,
+                                     const std::map<std::uint32_t,SwitchTable> *known=nullptr,
+                                     SwitchFacts *facts=nullptr) {
+    SwitchSequence seq;
+    return read_switch(image,switch_window(seq,jump,start,previous),start,end,view,known,facts);
 }
 }

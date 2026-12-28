@@ -618,7 +618,8 @@ void group_aliases(SwitchTable &table,std::span<const std::uint32_t> starts,bool
 struct BoundQuery {
     std::uint32_t load,jump;
     unsigned index,base;
-    bool probe,field;
+    bool probe;
+    unsigned field_limit;
     int checked;
     std::vector<std::uint32_t> rows;
     std::optional<SwitchBound> result;
@@ -1752,17 +1753,27 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         const unsigned subscript=ZydisRegisterGetId(selector_reg);
         const unsigned origin=fixed && !remap ? fixed_switch_base : ZydisRegisterGetId(selector_base);
         if (labels_only) return label_bound(image,start,end,bound_ip,w[jump].ip,subscript,origin,targets,known,checked);
+        // A detached field needs a complete, dense bound. A full
+        // byte can still supply all 256 entries when the walk is also
+        // needed to recover a missing base. Keep that path available.
+        unsigned field_limit=0;
+        if (field_proof) {
+            field_limit=targets.empty() ? 256u : 65536u;
+            if (targets.empty() && split_field && index.mask==255 && local_address(base_write) &&
+                producer(w,load,mem.mem.base).definition==base_write) field_limit=255;
+        }
         for (const auto &q:queries) {
             if (q.load==bound_ip && q.jump==w[jump].ip && q.index==subscript && q.base==origin &&
-                q.probe==probe && q.field==field_proof && q.checked==checked &&
+                q.probe==probe && q.field_limit==field_limit && q.checked==checked &&
                 std::equal(q.rows.begin(),q.rows.end(),targets.begin(),targets.end())) return q.result;
         }
         // The shared snapshot contains maxima and bases, not the taken
         // edge witnessing a bound on a detached copy or load.
         auto result=switch_bound(image,start,end,bound_ip,w[jump].ip,subscript,origin,targets,known,probe,checked,
-                                 relative32 && same_base && !remap && !copied_byte && !split_load ? facts : nullptr,field_proof);
+                                 (closing || field_proof || (relative32 && same_base && !remap &&
+                                  !copied_byte && !split_load)) ? facts : nullptr,field_limit);
         if (targets.size()<=256)
-            queries.push_back({bound_ip,w[jump].ip,subscript,origin,probe,field_proof,checked,
+            queries.push_back({bound_ip,w[jump].ip,subscript,origin,probe,field_limit,checked,
                                {targets.begin(),targets.end()},result});
         return result;
     };

@@ -1929,6 +1929,8 @@ struct SwitchFacts::Workspace {
     std::vector<Point<State>> small;
     std::vector<Point<ExtendedState>> large;
     std::vector<std::uint32_t> pending;
+    std::vector<int> positions;
+    std::vector<std::uint8_t> boundaries;
     template<class S> auto &points() {
         if constexpr (std::is_same_v<S,State>) return small;
         else return large;
@@ -1984,6 +1986,8 @@ struct Query {
     LocalSpills *local_pairs=nullptr;
     std::vector<std::uint32_t> *missing=nullptr;
     FrameIndices *indices=nullptr;
+    unsigned field_limit=0;
+    bool capture=false;
 };
 
 // A taken edge can land on MOVZX esi,ax immediately before JMP [rsi*8+...].
@@ -2011,8 +2015,9 @@ bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsig
 template<class S>
 std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std::uint32_t end,
                                     const Tables *known,const Query &query,bool &retry) {
-    const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes,local_pairs,missing,indices]=query;
-    auto *snapshot=!facts || !targets.empty() ? nullptr :
+    const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes,local_pairs,
+                missing,indices,field_limit,capture]=query;
+    auto *snapshot=!capture || !facts || !targets.empty() ? nullptr :
                    std::is_same_v<S,State> ? &facts->basic : &facts->extended;
     const bool spill_labels=goal==Goal::SpillLabels;
     const bool copied=checked>=0 && (goal==Goal::Probe || spill_labels);
@@ -2037,7 +2042,9 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     using Point=SwitchFacts::Workspace::Point<S>;
     auto *instructions=facts ? &facts->instructions : nullptr;
     if (instructions) instructions->select(start,end);
-    std::vector<int> positions(end-start,-1);
+    std::vector<int> local_positions;
+    auto &positions=facts ? facts->positions : local_positions;
+    positions.assign(end-start,-1);
     // Keep paths lacking the base separate for probes and for
     // decoding labels. A later LEA can restore a concrete address.
     // All actual switch proofs still merge every incoming path.
@@ -2054,7 +2061,9 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     auto &work=facts ? facts->pending : local_work;
     work.clear();
     work.reserve(points.capacity());
-    std::vector<std::uint8_t> boundaries(end-start);
+    std::vector<std::uint8_t> local_boundaries;
+    auto &boundaries=facts ? facts->boundaries : local_boundaries;
+    boundaries.assign(end-start,0);
     // Pack corroborated secondary FDEs after the primary one. The address
     // gap is neither mapped nor charged to the worklist or state vectors.
     FunctionRegions regions{image,*owner,!leaf};
@@ -2197,6 +2206,9 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         }
         if (!fuel--) return {};
         if (closing && partial) { retry=conditional; return {}; }
+        // A partial incoming graph cannot prove a field reload. A
+        // second pass with candidate slots has its own closure rules.
+        if (partial && goal==Goal::Field && targets.empty()) return {};
         if (by_address) std::pop_heap(work.begin(),work.end(),later);
         auto &point=points[by_address ? work.back() : work[cursor++]];
         if (by_address) work.pop_back();
@@ -2221,6 +2233,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             if (address==unknown_rva) { retry=candidate; return {}; }
             if (base_only) return SwitchBound{address,0,true};
             if (s.regs[index].maximum>=65536) { retry=candidate; return {}; }
+            if (field_limit && s.regs[index].maximum>=field_limit) return {};
             if (goal==Goal::Probe || spill_labels)
                 return SwitchBound{address,static_cast<std::uint32_t>(s.regs[index].maximum),true};
         }
@@ -2631,7 +2644,7 @@ std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint
 }
 
 bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,std::uint32_t last,bool padded,
-                   std::vector<std::uint32_t> *missing=nullptr) {
+                   std::vector<std::uint32_t> *missing=nullptr,SwitchFacts::Workspace *scratch=nullptr) {
     std::uint32_t jump=0;
     for (const auto &[ip,table]:tables) {
         if (!table.possible() || table.checked_local_domain()) continue;
@@ -2645,6 +2658,7 @@ bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,s
         !(image.is_elf() && FunctionRegions{image,*fn,true}.locate(last,true).second))) return false;
     Query query{Goal::Closure,first,jump,0,0,{}};
     query.missing=missing;
+    query.facts=scratch;
     if (padded) {
         // The enclosing extent still has a fall-through. An independently
         // checked NOP gap can only take it out of this local graph.
@@ -2671,8 +2685,11 @@ bool nested_loop(const Image &image,Tables &tables,std::uint32_t start,std::uint
     };
     if (!eligible(tables.begin()->second)) return false;
     const unsigned limit=fn->second-start<=16384 ? 4 : 2;
+    // All siblings refer to the same immutable bytes. Reuse decodes
+    // and worklist storage, never a bound or a miss from another graph.
+    SwitchFacts scratch{SwitchFacts::Scope::Scratch};
     while (!missing.empty() && tables.size()<limit) {
-        auto next=read_switch(image,missing,start,fn->second,SwitchView::Closure,&tables);
+        auto next=read_switch(image,missing,start,fn->second,SwitchView::Closure,&tables,&scratch);
         if (!next || !eligible(*next)) return false;
         if (next->loop) next->partial_paths=true;
         else if (next->possible() || !next->otherwise) return false;
@@ -2682,7 +2699,8 @@ bool nested_loop(const Image &image,Tables &tables,std::uint32_t start,std::uint
             if (target<start || target>=fn->second || skips_guard(tables,target)) return false;
         }
         missing.clear();
-        if (closed_tables(image,tables,start,jump,false,tables.size()<limit ? &missing : nullptr)) return true;
+        if (closed_tables(image,tables,start,jump,false,tables.size()<limit ? &missing : nullptr,scratch.work.get()))
+            return true;
     }
     return false;
 }
@@ -2813,10 +2831,19 @@ std::optional<SwitchBound> label_bound(const Image &image,std::uint32_t start,st
 
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
-    const Tables *known,bool probe,int checked,SwitchFacts *facts,bool field) {
-    if (field) {
+    const Tables *known,bool probe,int checked,SwitchFacts *facts,unsigned field_limit) {
+    if (field_limit) {
         bool retry=false;
-        return walk_once<ExtendedState>(image,start,end,known,{Goal::Field,load,jump,index,base,targets},retry);
+        Query query{Goal::Field,load,jump,index,base,targets};
+        query.field_limit=field_limit;
+        // Private stack and memory facts are not interchangeable with
+        // ordinary bounds. Reuse only immutable instruction decodes and
+        // scratch capacity. The merge state starts empty on every walk.
+        if (facts && !image.is_elf()) {
+            if (!facts->work) facts->work=std::make_unique<SwitchFacts::Workspace>();
+            query.facts=facts->work.get();
+        }
+        return walk_once<ExtendedState>(image,start,end,known,query,retry);
     }
     if (checked>=0) {
         if (checked>=16 || base>=16 || end-start>16*1024) return {};
@@ -2835,6 +2862,9 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
     if (facts && !probe && !image.is_elf() && base<16) {
         if (!facts->work) facts->work=std::make_unique<SwitchFacts::Workspace>();
         query.facts=facts->work.get();
+        if (facts->scope==SwitchFacts::Scope::Scratch)
+            return walk(image,start,end,known,query);
+        query.capture=true;
         if (facts->exits_only(targets))
             if (auto hit=query.facts->lookup(load,jump,index,base)) return hit;
         if (targets.empty()) {
