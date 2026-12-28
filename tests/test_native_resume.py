@@ -250,7 +250,11 @@ def check_sparse(exe, root):
         emit(data, target, "c3")
         struct.pack_into("<i", data, 0x400+4*i, offset-0x1000)
     emit(data, offset+5, "c6 46 04 01 48 83 c4 20 5e c3")
-    page, = inspect(exe, root, data, "explain entry[*] 16")
+    front, last, direct, page = inspect(
+        exe, root, data, "explain entry", "explain @4 2", "explain entry[6] 2", "explain entry[*] 16")
+    assert "preview" in front["scope"] and front["next_skip"] == 0, front
+    assert front["lines"] == page["lines"][:3] + page["lines"][-1:], front
+    assert last["lines"] == direct["lines"] and last["lines"], (last, direct)
     assert len(page["lines"]) == 7, page
     assert page["lines"][0]["text"] == "[0] +0x10d0 +calls[1] -> 1", page
     assert page["lines"][6]["text"] == "[6] +0x10dc -> 1", page

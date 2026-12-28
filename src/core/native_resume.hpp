@@ -18,7 +18,8 @@ struct ResumeSummary {
     std::uint32_t entry=0,jump=0;
     bool overview=false;
     std::string scope,selector;
-    std::vector<NativeLine> rows;
+    std::vector<NativeLine> rows,front;
+    std::string front_scope;
     NativeAnswer page(unsigned limit,unsigned skip,bool preview=false) const;
 };
 bool possible_resume(const Image &,FlowRange);

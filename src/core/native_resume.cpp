@@ -761,7 +761,7 @@ std::string callee_name(const Image &image,Word ip) {
 }
 
 std::string describe_calls(const Image &image,std::span<const CallSet> sets,std::size_t current,
-                           std::map<Word,std::string> &names,std::span<const Word> values) {
+                           std::map<Word,std::string> &names,std::span<const Word> values,unsigned characters) {
     const auto &calls=sets[current];
     const auto shared=calls.shared(sets,current);
     const auto common=shared<sets.size() ? std::span<const Wide>(sets[shared].sorted) : std::span<const Wide>{};
@@ -769,7 +769,7 @@ std::string describe_calls(const Image &image,std::span<const CallSet> sets,std:
     std::size_t left=calls.order.size()-common.size();
     for (const auto id:calls.order) {
         if (std::binary_search(common.begin(),common.end(),id)) continue;
-        if (text.size()>=256) {
+        if (text.size()>=characters) {
             text+=" +"+std::to_string(left)+" more";
             break;
         }
@@ -789,9 +789,7 @@ std::string describe_calls(const Image &image,std::span<const CallSet> sets,std:
     return text;
 }
 
-std::string write_values(const Row &row) {
-    std::vector<Word> values;
-    for (const auto &w:row.writes) values.push_back(w.value);
+std::string number_list(std::vector<Word> values) {
     std::sort(values.begin(),values.end());
     values.erase(std::unique(values.begin(),values.end()),values.end());
     std::string out;
@@ -809,6 +807,13 @@ std::string write_values(const Row &row) {
             out+=std::to_string(values[i]);
         }
     }
+    return out;
+}
+
+std::string write_values(const Row &row) {
+    std::vector<Word> values;
+    for (const auto &w:row.writes) values.push_back(w.value);
+    auto out=number_list(std::move(values));
     if (row.unknown) out+=out.empty() ? "?" : ",?";
     return out;
 }
@@ -1007,11 +1012,11 @@ ResumeSummary describe_table(const Image &image,FlowSession &flow,const Recovere
     for (const auto &row:rows) sets.emplace_back(row);
     std::map<Word,std::string> names;
     const bool nested=add_nested_calls(image,flow,table,names);
-    for (Word i=0;i<targets.size();++i) {
+    auto render=[&](Word i,unsigned characters) {
         const auto &row=rows[i];
         const auto value=table.value(i);
         auto text="["+std::to_string(value)+"]"+table.retained[i];
-        if (auto calls=describe_calls(image,sets,i,names,table.values);!calls.empty()) text+=" "+calls;
+        if (auto calls=describe_calls(image,sets,i,names,table.values,characters);!calls.empty()) text+=" "+calls;
         if (auto writes=write_values(row);!writes.empty()) text+=" -> "+writes;
         if (row.returned) text+=" ret";
         if (row.trapped) text+=" stop";
@@ -1022,15 +1027,55 @@ ResumeSummary describe_table(const Image &image,FlowSession &flow,const Recovere
         if (row.incomplete) text+=" ...";
         else if (!row.returned && !row.trapped && row.jumps.empty() && row.writes.empty() && !row.unknown)
             text+=" loop";
-        summary.rows.push_back({targets[i],std::move(text),UINT32_MAX,false,static_cast<std::uint16_t>(value)});
+        return NativeLine{targets[i],std::move(text),UINT32_MAX,false,static_cast<std::uint16_t>(value)};
+    };
+    auto describe=[&](bool short_form,bool child_calls) {
+        auto scope=table.selector+" +0x"+hex_rva(table.start)+"[*]";
+        if (table.jump) {
+            if (!short_form) scope+=" via +0x"+hex_rva(table.jump);
+            scope+=", "+std::to_string(targets.size())+" slots";
+        } else scope+=", tested values only";
+        scope+="; possible calls -> writes on return";
+        if (child_calls) scope+="; {callee calls}";
+        if (table.prefix) scope+="; selector range unproven";
+        if (call!=missing) scope+="; callee of +0x"+hex_rva(call);
+        return scope;
+    };
+    summary.scope=describe(false,nested);
+    summary.rows.reserve(rows.size());
+    std::size_t total=0;
+    for (Word i=0;i<rows.size();++i) total+=summary.rows.emplace_back(render(i,256)).text.size();
+    // The implicit first page is for navigation. Keep the initial and
+    // last active arms, fold trap-only rows by number, then spend any
+    // remaining space on intermediate states. Explicit pages never change.
+    if (summary.overview && (rows.size()>4 || total>180)) {
+        std::vector<Word> active,stops;
+        for (Word i=0;i<rows.size();++i) {
+            const auto &row=rows[i];
+            if (row.trapped && !row.incomplete && !row.returned && !row.unknown &&
+                row.jumps.empty() && row.writes.empty() && row.calls.size()<=1) stops.push_back(i);
+            else active.push_back(i);
+        }
+        if (active.size()>4) {
+            active[3]=active.back();
+            active.resize(4);
+        }
+        total=0;
+        for (auto i:active) total+=summary.rows[i].text.size();
+        const bool brief=total>180;
+        if (brief) names.clear();
+        total=0;
+        for (auto i:active)
+            total+=summary.front.emplace_back(brief ? render(i,48) : summary.rows[i]).text.size();
+        while (total>180 && summary.front.size()>2) {
+            const auto drop=summary.front.end()-2;
+            total-=drop->text.size();
+            summary.front.erase(drop);
+        }
+        summary.front_scope=describe(true,nested && !brief);
+        if (!stops.empty()) summary.front_scope+="; stop["+number_list(stops)+"]";
+        if (summary.front.size()+stops.size()<rows.size()) summary.front_scope+="; preview";
     }
-    summary.scope=table.selector+" +0x"+hex_rva(table.start)+"[*]";
-    if (table.jump) summary.scope+=" via +0x"+hex_rva(table.jump)+", "+std::to_string(targets.size())+" slots";
-    else summary.scope+=", tested values only";
-    summary.scope+="; possible calls -> writes on return";
-    if (nested) summary.scope+="; {callee calls}";
-    if (table.prefix) summary.scope+="; selector range unproven";
-    if (call!=missing) summary.scope+="; callee of +0x"+hex_rva(call);
     return summary;
 }
 
@@ -1101,12 +1146,14 @@ std::optional<ResumeSummary> summarize_resume(const Image &image,FlowSession &fl
 
 NativeAnswer ResumeSummary::page(unsigned limit,unsigned skip,bool preview) const {
     NativeAnswer out;
-    out.scope=scope;
-    const auto first=std::min<std::size_t>(skip,rows.size());
-    const auto end=first+std::min<std::size_t>(limit,rows.size()-first);
-    out.lines.assign(rows.begin()+first,rows.begin()+end);
+    const bool short_form=preview && !front.empty();
+    const auto &lines=short_form ? front : rows;
+    out.scope=short_form ? front_scope : scope;
+    const auto first=std::min<std::size_t>(skip,lines.size());
+    const auto end=first+std::min<std::size_t>(limit,lines.size()-first);
+    out.lines.assign(lines.begin()+first,lines.begin()+end);
     out.state_origin=jump ? jump : entry;
-    out.limited=end<rows.size();
+    out.limited=end<lines.size();
     if (preview) {
         // State navigation is a preview, never a body offset. As with
         // switch outlines, next must start at the first unseen body row.

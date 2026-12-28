@@ -35,6 +35,7 @@ void help() {
         "dfa FILE --explain=caller:ADDR[,N]      Nth direct call to ADDR and its body page (default 1)\n"
         "dfa FILE --origin=caller:ADDR[,N],OPERAND | --guards=caller:ADDR[,N]\n"
         "dfa FILE --fields=FUNCTION              Observed field offsets, widths and accesses\n"
+        "dfa FILE --explain=FUNCTION[*]          States, possible calls and writes on return\n"
         "dfa FILE --explain=FUNCTION --from=ADDR   Start here (also with --decompile)\n"
         "dfa FILE --branch=ADDR | --origin=ADDR,OPERAND [--from=ADDR]  (rax, xmm1.f32, mem32[rsp+32], mem64[rbp-8])\n"
         "dfa FILE --guards=ADDR [--from=ENTRY]   Branch edges leading to an instruction\n"
