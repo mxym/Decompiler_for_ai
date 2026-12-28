@@ -178,6 +178,27 @@ class CallAnchors:
             return insn.address
         return None
 
+    def source_call(self, entry, sources, target):
+        """Require a single, independently decoded direct call on the row."""
+        end = self.ranges.get(entry)
+        if not end or not isinstance(sources, list) or not 0 < len(sources) <= 512:
+            return None
+        found = None
+        start = entry
+        for pc in sources:
+            if type(pc) is not int or not start <= pc < end:
+                return None
+            data = self.pe.get_data(pc, min(15, end - pc))
+            insn = next(self.disassembler.disasm(data, pc, count=1), None)
+            if insn is None:
+                return None
+            start = pc + insn.size
+            if insn.group(capstone.CS_GRP_CALL):
+                if found is not None or self.direct_call(insn) != pc or call_target(self.pe, pc) != target:
+                    return None
+                found = pc
+        return found
+
     def call(self, anchor, next_anchor):
         """Find a direct call before another transfer or claimed display row."""
         if not self.start <= anchor < self.end:
@@ -265,9 +286,11 @@ class CallAnchors:
 
 
 class Session:
-    def __init__(self, executable, binary, error_log, compact=False):
+    def __init__(self, executable, binary, error_log, compact=False, source_map=False):
         mode = "--session-compact" if compact else "--session"
-        self.process = subprocess.Popen([str(executable), str(binary), mode, "--gpu=off"],
+        self.source_map = source_map
+        options = ["--source-map"] if source_map else []
+        self.process = subprocess.Popen([str(executable), str(binary), mode, "--gpu=off", *options],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_log)
 
     def query(self, entry, limit, skip):
@@ -287,12 +310,31 @@ def body(response):
     return [line for item in response.get("lines", []) for line in item["text"].splitlines()]
 
 
+def source_rows(page):
+    # A statement can span blocks, including blocks at lower RVAs.
+    # Coordinates identify instructions, never an execution order.
+    rows = {}
+    offset = 0
+    for item in page.get("lines", []):
+        count = len(item["text"].splitlines())
+        sources = item.get("src")
+        if isinstance(sources, list) and len(sources) == count:
+            for i, values in enumerate(sources):
+                rows[offset + i] = values
+        elif "src" in item:
+            for i in range(count):
+                rows[offset + i] = None
+        offset += count
+    return rows
+
+
 def get_function(session, anchors, entry, diagnostics):
     rendered = []
     raw = []
     text = []
     all_claims = []
     source_pages = []
+    mapped = defaultdict(list)
     error_seen = False
     start = 0
     while True:
@@ -305,10 +347,21 @@ def get_function(session, anchors, entry, diagnostics):
         text.extend(lines)
         candidates = {}
         row_addresses = {}
+        sources = source_rows(page) if getattr(session, "source_map", False) else {}
         for i, line in enumerate(lines):
             forms = row_calls(line, anchors.export_names)
-            if forms:
-                candidates[i] = forms
+            if not forms:
+                continue
+            machine, complete, named, _ = forms
+            if i in sources and len(machine) + len(complete) == 1:
+                term, = machine or complete
+                pc = anchors.source_call(entry, sources[i], term[0])
+                if pc is not None:
+                    mapped[pc].append((term, named))
+                else:
+                    diagnostics["unverified_source_call"] += 1
+                continue
+            candidates[i] = forms
         # Multi-line responses use a single source address for the page. Query
         # the line and its neighboring source rows using the public pagination.
         for i in sorted({j for i in candidates for j in (i, i + 1) if j < len(lines)}):
@@ -402,17 +455,33 @@ def get_function(session, anchors, entry, diagnostics):
             diagnostics["folded_complete_call"] += len(complete)
         raw.extend((call, target, kind) for target, kind in machine)
         rendered.extend((call, target, count, expr) for target, count, expr in complete)
+    # The optional source map may supply one physical site per row.
+    # Repeated claims are ambiguous. Do not choose the most complete
+    # expression or consult expected arguments to disambiguate.
+    if mapped:
+        other = {row[0] for row in rendered + raw}
+        if mapped.keys() & other:
+            rendered = [row for row in rendered if row[0] not in mapped]
+            raw = [row for row in raw if row[0] not in mapped]
+        for pc, claims in mapped.items():
+            if len(claims) != 1 or pc in other:
+                diagnostics["overlapping_source_calls"] += 1
+                continue
+            (term, named), = claims
+            diagnostics["source_calls"] += 1
+            diagnostics["named_export_attribution"] += named
+            (raw if len(term) == 2 else rendered).append((pc, *term))
     # Keep a usable first page even if a later attempt could not be read.
     state = "failed" if error_seen and not text else "ok"
     return [entry, state, raw, "\n".join(text), rendered]
 
 
-def export(executable, binary, entries, output, unique_export_names=False, compact=False):
+def export(executable, binary, entries, output, unique_export_names=False, compact=False, source_map=False):
     anchors = CallAnchors(binary, unique_names=unique_export_names)
     diagnostics = Counter()
     temporary = output.with_suffix(output.suffix + ".tmp")
     with output.with_suffix(".stderr.log").open("wb") as error_log:
-        session = Session(executable, binary, error_log, compact)
+        session = Session(executable, binary, error_log, compact, source_map)
         try:
             with temporary.open("w", encoding="utf-8") as result:
                 for entry in entries:
@@ -434,10 +503,12 @@ def main():
     cli.add_argument("--unique-export-names", action="store_true",
                      help="Attribute exact public PE export names to their independently decoded E8 targets")
     cli.add_argument("--session-compact", action="store_true", help="Score the AI session body")
+    cli.add_argument("--source-map", action="store_true",
+                     help="Verify single calls from mapped instruction RVAs, independently of display order")
     args = cli.parse_args()
     export(args.executable.resolve(strict=True), args.binary.resolve(strict=True),
            json.loads(args.entries.read_text(encoding="utf-8")), args.output, args.unique_export_names,
-           args.session_compact)
+           args.session_compact, args.source_map)
 
 
 if __name__ == "__main__":

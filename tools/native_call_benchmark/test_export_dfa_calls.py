@@ -16,7 +16,7 @@ class ConditionalExports(unittest.TestCase):
     names = (("valid", 0x1100), ("visit", 0x1200))
     mixed = "if rax && valid(rcx,u32(7)).al && sub_1200(rdi,rdx=r12).eax {"
 
-    def extract(self, line=None, *, names=None, code=None, boundary=None, disagree=False):
+    def extract(self, line=None, *, names=None, code=None, boundary=None, disagree=False, sources=None):
         data = bytes.fromhex(code or self.code)
         rows = [{"rva": 0x1000, "text": line or self.mixed}]
         if boundary is not None:
@@ -28,7 +28,10 @@ class ConditionalExports(unittest.TestCase):
                 if disagree and skip == 1:
                     return {"lines": []}
                 return {"lines": rows[skip:skip + 1]}
-            return {"lines": [{"rva": entry, "text": "\n".join(r["text"] for r in rows)}]}
+            item = {"rva": entry, "text": "\n".join(r["text"] for r in rows)}
+            if sources is not None:
+                item["src"] = sources
+            return {"lines": [item]}
 
         anchors = CallAnchors.__new__(CallAnchors)
         anchors.start, anchors.end = 0x1000, 0x2000
@@ -38,7 +41,7 @@ class ConditionalExports(unittest.TestCase):
         anchors.disassembler.detail = True
         anchors.pe = SimpleNamespace(get_data=lambda pc, n: data[pc - 0x1000:pc - 0x1000 + n])
         diag = Counter()
-        record = get_function(SimpleNamespace(query=query), anchors, 0x1000, diag)
+        record = get_function(SimpleNamespace(query=query, source_map=sources is not None), anchors, 0x1000, diag)
         self.assertEqual(record[3], "\n".join(r["text"] for r in rows))
         return record[2], record[4], diag
 
@@ -90,6 +93,35 @@ class ConditionalExports(unittest.TestCase):
                 raw, calls, diag = self.extract(**options)
                 self.assertEqual((raw, calls), ([], []))
                 self.assertEqual(diag["unverified_multiple_calls"], 1)
+
+    def test_mapped_call_on_a_reordered_or_folded_row(self):
+        for line in ("valid(rcx)", "while !eax || valid(rcx).al {",
+                     "if r8d && valid(rcx).al {", "edx=5; valid(rcx)"):
+            with self.subTest(line=line):
+                sources = [[0x1004, 0x1009], [0x1000], [0x1016]]
+                raw, calls, diag = self.extract(line, boundary=0x1000, sources=sources)
+                self.assertEqual(raw, [])
+                self.assertEqual(calls, [(0x1004, 0x1100, 1, "valid(rcx)")])
+                self.assertEqual(diag["source_calls"], 1)
+
+    def test_mapped_calls_reject_ambiguous_or_invalid_coordinates(self):
+        for group in ([], [0x1000], [0x1004, 0x100d], [0x1004, 0x1005],
+                      [0x1004, 0x1004], [0x100d], [0x1004, 0x1017],
+                      [0x1004, 0x1000], [None], 0x1004):
+            with self.subTest(group=group):
+                raw, calls, diag = self.extract("valid(rcx)", sources=[group, []])
+                self.assertEqual((raw, calls), ([], []))
+                self.assertEqual(diag["unverified_source_call"], 1)
+        self.assertEqual(self.extract("valid(rcx)", sources=[[0x1004]])[:2], ([], []))
+        indirect = self.code.replace("e8ee010000", "ffd0909090")
+        self.assertEqual(self.extract("valid(rcx)", code=indirect,
+                                      sources=[[0x1004, 0x100d], []])[:2], ([], []))
+
+    def test_mapped_conflicting_rows_do_not_choose_an_answer(self):
+        raw, calls, diag = self.extract("valid(rcx)\nvalid(rdx)",
+                                        sources=[[0x1004], [0x1004], []])
+        self.assertEqual((raw, calls), ([], []))
+        self.assertEqual(diag["overlapping_source_calls"], 1)
 
     def test_reject_nonsequential_expressions(self):
         for form in ("valid(visit(rcx))", "valid(rcx)+visit(rdx)",
