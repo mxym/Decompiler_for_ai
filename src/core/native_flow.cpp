@@ -3255,13 +3255,17 @@ const FlowListing *FlowSession::body_listing(FlowRange range,bool prepare) {
 
 namespace {
 InstructionPosition instruction_position(const Image &image,FlowRange range,const Code &code,
-                                         std::uint32_t address,std::uint32_t *interior_start=nullptr) {
+                                         std::uint32_t address,std::uint32_t *interior_start=nullptr,
+                                         InstructionNeighbors *nearby=nullptr) {
     if (interior_start && code.overlapping) return InstructionPosition::Unknown;
+    if (code.overlapping) nearby=nullptr;
     const auto &ops=code.ops;
     const auto absent=code.partial.empty() ? InstructionPosition::Unreached : InstructionPosition::Unknown;
     const auto it=std::upper_bound(ops.begin(),ops.end(),address,[](auto ip,const auto &op){return ip<op.ip;});
+    if (nearby && it!=ops.end()) nearby->observe(address,it->ip);
     if (it!=ops.begin()) {
         const auto &op=it[-1];
+        if (nearby) nearby->observe(address,op.ip);
         const auto delta=address-op.ip;
         if (!delta) return InstructionPosition::Start;
         if (delta<op.length) {
@@ -3289,6 +3293,7 @@ InstructionPosition instruction_position(const Image &image,FlowRange range,cons
         if (ip==address) return InstructionPosition::Start;
         const auto op=decode(image,ip,tail,-1);
         if (!op.length || next_known-ip<op.length) break;
+        if (nearby) nearby->observe(address,ip);
         if (address-ip<op.length) {
             if (interior_start) *interior_start=ip;
             return InstructionPosition::Interior;
@@ -3302,8 +3307,17 @@ InstructionPosition instruction_position(const Image &image,FlowRange range,cons
 }
 } // namespace
 
-InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start) {
-    return instruction_position(state->image,range,state->function_for(range).code,address,interior_start);
+std::string InstructionNeighbors::note() const {
+    if (previous==UINT32_MAX && next==UINT32_MAX) return {};
+    std::string out="; decoded";
+    if (previous!=UINT32_MAX) out+=" +0x"+hex_rva(previous);
+    if (next!=UINT32_MAX) out+=(previous==UINT32_MAX ? " +0x" : ", +0x")+hex_rva(next);
+    return out;
+}
+
+InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start,
+                                          InstructionNeighbors *nearby) {
+    return instruction_position(state->image,range,state->function_for(range).code,address,interior_start,nearby);
 }
 
 NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent,
@@ -3857,7 +3871,16 @@ std::optional<NativeAnswer> FlowSession::table_cases(FlowRange range,std::uint32
     return out;
 }
 
-std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,std::uint32_t at,std::uint32_t index) {
+std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,std::uint32_t at,
+                                                                std::uint32_t index,std::string &error) {
+    auto missing_case=[&](std::string reason) -> std::optional<CaseTarget> {
+        error="case "+std::to_string(index)+" "+reason;
+        return {};
+    };
+    auto outside=[&](std::size_t count,bool partial) {
+        if (!count) return missing_case("not among recovered indices");
+        return missing_case(std::string(partial ? "outside known slots 0.." : "outside 0..")+std::to_string(count-1));
+    };
     auto &code=case_listing(range,at);
     const auto *table=switch_by_address(code.switches,at);
     if (!table) {
@@ -3869,7 +3892,9 @@ std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,
                                           [](auto choice,auto key){return choice.first<key;});
             if (it!=known.end() && it->first==index) {
                 // The same index can select different tables on two paths.
-                if (it+1!=known.end() && it[1].first==index) return {};
+                if (it+1!=known.end() && it[1].first==index)
+                    return missing_case("has multiple targets (+0x"+hex_rva(it->second)+", +0x"+
+                                        hex_rva(it[1].second)+(it+2!=known.end() && it[2].first==index ? ", ...)" : ")"));
                 if (reached(code,it->second)) return CaseTarget{it->second,slots.preview.count!=0};
                 if (range.end && (it->second<range.start || it->second>=*range.end)) {
                     const auto piece=state->image.runtime_piece(it->second);
@@ -3877,7 +3902,11 @@ std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,
                         return CaseTarget{it->second,slots.preview.count!=0,false,true};
                 }
             }
-            if (index>=slots.preview.count && slots.preview.count<xref::relative_preview) return {};
+            if (index>=slots.preview.count && slots.preview.count<xref::relative_preview) {
+                if (it!=known.end() && it->first==index)
+                    return missing_case("target +0x"+hex_rva(it->second)+" not decoded");
+                return outside(slots.preview.count,true);
+            }
             xref::FilePointers pointers(state->image);
             if (auto dest=xref::conditional_target(state->image,pointers,slots.function,slots.base,code.ops,index)) {
                 const bool guarded=index<64 && (slots.guarded_indices&(UINT64_C(1)<<index));
@@ -3891,17 +3920,21 @@ std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,
                                   slots.preview.remapped>=0 && index==unsigned(slots.preview.remapped)
                                       ? slots.preview.replacement : -1};
             }
-            return {};
+            return missing_case("has no verified target");
         }
         const auto direct=code.byte_tables.find(at);
-        if (direct==code.byte_tables.end() || index>=256) return {};
+        if (direct==code.byte_tables.end()) {
+            error="no switch table recovered at +0x"+hex_rva(at);
+            return {};
+        }
+        if (index>=256) return outside(256,false);
         // Retain just the verified base, even for hundreds of dispatch sites
         // sharing a table. Re-read the requested slot on explicit selection.
         const auto target=xref::FilePointers(state->image).get(direct->second+index*8);
-        if (!target || !reached(code,*target)) return {};
+        if (!target || !reached(code,*target)) return missing_case("has no verified target");
         return CaseTarget{*target,false};
     }
-    if (index>=table->targets.size()) return {};
+    if (index>=table->targets.size()) return outside(table->targets.size(),table->prefix || table->possible());
     const auto target=table->targets[index];
     if (reached(code,target)) return CaseTarget{target,table->possible()};
     if (range.end && (target<range.start || target>=*range.end)) {
@@ -3911,7 +3944,7 @@ std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,
         if ((!piece || piece->entry!=range.start) && !state->image.at(target,true).empty())
             return CaseTarget{target,table->possible(),false,true};
     }
-    return {};
+    return missing_case("target +0x"+hex_rva(target)+" not decoded");
 }
 
 bool FlowSession::switch_default(FlowRange range,std::uint32_t target) {
@@ -4089,11 +4122,12 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
     auto block=g.block_at(target);
     if (block==missing) {
         NativeAnswer out;
-        if (instruction_position(image,range,g.code,target)==InstructionPosition::Interior) {
-            out.error="address inside a decoded instruction";
+        InstructionNeighbors nearby;
+        if (instruction_position(image,range,g.code,target,nullptr,&nearby)==InstructionPosition::Interior) {
+            out.error="address inside a decoded instruction"+nearby.note();
             return out;
         }
-        out.scope="target not reached at an instruction boundary";
+        out.scope="target not reached at an instruction boundary"+nearby.note();
         if (!g.code.partial.empty()) out.scope+="; partial: "+g.code.partial;
         return out;
     }

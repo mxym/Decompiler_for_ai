@@ -1332,21 +1332,24 @@ def split_bases(exe, root):
                 struct.pack_into("<3i", data, 0x400+offset, *(ip-0x2000-offset for ip in rows))
         path.write_bytes(data)
         commands = (f"xref call:10b0 16\nexplain {jump:x}[*] 16\nexplain {jump:x}[0] 3\n"
-                    "function-asm entry 64\nxref 1050 16\n")
+                    "function-asm entry 64\nxref 1050 16\n"
+                    f"explain {jump:x}[3] 1\n")
         output = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(),
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
-        refs, cases, zero, listing, edges = map(json.loads, output.splitlines())
+        refs, cases, zero, listing, edges, past = map(json.loads, output.splitlines())
         calls = [r["rva"] for r in refs["lines"]]
         if retry or broken:
             assert not calls and not edges["lines"], (calls, edges)
         elif alternate == "unknown":
             assert calls == [0x1050] and not edges["lines"], (refs, edges)
             assert "partial" in listing["scope"] and "conditional" in cases["scope"], (listing, cases)
+            assert "outside known slots 0..2" in past.get("error", ""), past
         elif alternate == "same":
             assert calls == [0x1050] and "error" not in zero, (refs, zero)
+            assert "outside 0..2" in past.get("error", ""), past
         else:
             assert calls == ([0x1070] if narrow else [0x1050, 0x1070]), refs
-            assert "error" in zero, zero  # two distinct targets for the same subscript
+            assert zero.get("error") == "case 0 has multiple targets (+0x1040, +0x1060)", zero
             expected = [(f"[{i}]", 0x1040+8*i+shift) for i in range(3) for shift in (0, 32)
                         if i < 2 or shift or not narrow]
             assert [(v["text"], v["rva"]) for v in cases["lines"]] == expected, cases
@@ -1355,6 +1358,10 @@ def split_bases(exe, root):
     check("unknown")
     check("unknown", retry=True)
     check("same")
+    commands = b"explain entry[0] 2\n"
+    plain = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"], input=commands,
+        env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+    assert json.loads(plain).get("error") == "no switch table recovered at +0x1000", plain
     for pointer in (False, True):
         check("different", pointer)
         check("different", pointer, narrow=True)

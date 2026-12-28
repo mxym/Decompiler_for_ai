@@ -367,7 +367,7 @@ def check_history(exe, path):
     # the verified entry retains both arms, unlike the fragment above.
     _, _, error, origin, gate = session(
         exe, path, "explain 1000", "calls 1000", "origin 100e,rax", "origin 1016,rax 64 0 1000",
-        "guards 100d 1 0 1000", errors=("address inside a decoded instruction",))
+        "guards 100d 1 0 1000", errors=("address inside a decoded instruction; decoded +0x100d, +0x1011",))
     assert "error" in error and origin == cold[5] and gate == cold[1]
 
     # The first call is on the normal path. The second belongs to an

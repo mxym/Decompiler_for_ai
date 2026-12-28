@@ -619,7 +619,8 @@ def check_explain_cases(exe, directory, program):
         where=tail+15
         bad,valid,again=session([f"{mode} {start:x} 2 0 {where+1:x}",f"{mode} {start:x} 2 0 {where:x}",
                                  f"{mode} {start:x} 2 0 {where+1:x}"])
-        assert all("inside a decoded instruction" in x.get("error","") for x in (bad,again)),(bad,again)
+        assert all("inside a decoded instruction" in x.get("error","") and f"decoded +0x{where:x}" in x["error"]
+                   for x in (bad,again)),(bad,again)
         assert "r8" in content(valid) and "unverified" not in valid["scope"],valid
         # No path continues across RET. Neither decoding order nor repeating
         # a guess makes either of these conflicting interpretations verified.

@@ -22,6 +22,16 @@ struct FlowRange {
     bool large_assembly() const { return end && *end-start > 4096; }
 };
 enum class InstructionPosition { Unknown, Unreached, Start, Interior, Fallthrough };
+// Nearby starts already decoded in this graph. A gap between them
+// carries no promise of fall-through or a unique interpretation.
+struct InstructionNeighbors {
+    std::uint32_t previous=UINT32_MAX,next=UINT32_MAX;
+    void observe(std::uint32_t at,std::uint32_t ip) {
+        if (ip<at && at-ip<=32) previous=ip;
+        if (ip>at && ip-at<=32) next=ip;
+    }
+    std::string note() const;
+};
 struct BatchFunction {
     std::string address;
     std::optional<FlowRange> range;
@@ -100,7 +110,8 @@ public:
     NativeAnswer assembly(FlowRange range, unsigned limit, unsigned skip,const FunctionCode *recent=nullptr);
     // The view remains valid until the next flow query in this session.
     const FlowListing *body_listing(FlowRange range,bool prepare);
-    InstructionPosition position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start=nullptr);
+    InstructionPosition position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start=nullptr,
+                                 InstructionNeighbors *nearby=nullptr);
     NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent=nullptr,
                        bool direct_only=false,const ExceptionPaths *paths=nullptr);
     NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, BodyFormat format,
@@ -115,7 +126,7 @@ public:
     DispatchMappings dispatch_mappings(FlowRange range,std::uint32_t at);
     CallCases call_cases(FlowRange range,std::uint32_t at,std::optional<std::uint64_t> input);
     std::optional<NativeAnswer> table_cases(FlowRange range,std::uint32_t at,unsigned limit,unsigned skip);
-    std::optional<CaseTarget> case_target(FlowRange range,std::uint32_t at,std::uint32_t index);
+    std::optional<CaseTarget> case_target(FlowRange range,std::uint32_t at,std::uint32_t index,std::string &error);
     bool switch_default(FlowRange range,std::uint32_t target);
     NativeAnswer assembly_batch(const std::vector<BatchFunction> &functions, unsigned limit, unsigned skip);
     NativeAnswer guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip,

@@ -1062,7 +1062,8 @@ struct FunctionLocations {
     std::uint64_t selected_reader=0;
 
     native::InstructionPosition position(native::FlowRange range,std::uint32_t at,
-                                         std::uint32_t *interior_start=nullptr) const {
+                                         std::uint32_t *interior_start=nullptr,
+                                         native::InstructionNeighbors *nearby=nullptr) const {
         using Position=native::InstructionPosition;
         if (recent) for (const auto &fn:*recent) {
             if (fn.verified_owner!=range || !fn.code || fn.code->overlap) continue;
@@ -1073,13 +1074,17 @@ struct FunctionLocations {
                 if (it->first==at) return Position::Start;
                 if (at-it->first<it->second.ins.length) {
                     if (interior_start) *interior_start=it->first;
+                    if (nearby) {
+                        nearby->observe(at,it->first);
+                        if (++it!=ops.end()) nearby->observe(at,it->first);
+                    }
                     return Position::Interior;
                 }
             }
             if (fn.code->resume_rva==at) return Position::Fallthrough;
         }
         if (!session) session.emplace(image,gpu);
-        return session->position(range,at,interior_start);
+        return session->position(range,at,interior_start,nearby);
     }
     static bool known(native::InstructionPosition position) {
         return position==native::InstructionPosition::Start || position==native::InstructionPosition::Fallthrough;
@@ -1177,10 +1182,10 @@ struct FunctionLocations {
         }
         return found;
     }
-    static void qualify(NativeAnswer &answer,bool verified) {
+    static void qualify(NativeAnswer &answer,bool verified,const native::InstructionNeighbors &nearby={}) {
         if (verified || !answer.error.empty()) return;
         if (!answer.scope.empty()) answer.scope+="; ";
-        answer.scope+="partial: starting instruction boundary unverified";
+        answer.scope+="partial: starting instruction boundary unverified"+nearby.note();
     }
     std::optional<std::uint32_t> nearby_image_entry(std::uint32_t at) const {
         const auto start=image.pe.entry_rva;
@@ -1198,11 +1203,11 @@ struct FunctionLocations {
         return nearby_image_entry(at);
     }
     std::optional<native::FlowRange> select(std::uint32_t at,const std::optional<native::Image::RuntimePiece> &owner,
-                                            bool indexed=false) const {
+                                            bool indexed=false,native::InstructionNeighbors *nearby=nullptr) const {
         if (owner && image.is_elf() && (indexed || at!=owner->entry)) {
             if (const auto primary=native::primary_elf_frame(image,owner->begin,owner->end)) {
                 const native::FlowRange range{primary->first,primary->second};
-                const auto boundary=position(range,at);
+                const auto boundary=position(range,at,nullptr,nearby);
                 if (boundary==native::InstructionPosition::Start) return range;
                 if (boundary==native::InstructionPosition::Interior) return {};
             }
@@ -1210,14 +1215,15 @@ struct FunctionLocations {
         if (owner) return native::FlowRange{owner->entry,owner->entry_end};
         if (const auto start=candidate(at); start && *start!=at) {
             const native::FlowRange inferred{*start,{}};
-            const auto boundary=position(inferred,at);
+            const auto boundary=position(inferred,at,nullptr,nearby);
             if (boundary==native::InstructionPosition::Start) return inferred;
             if (boundary==native::InstructionPosition::Interior) return {};
         }
         return native::FlowRange{at,{}};
     }
     const char *fragment_error(native::FlowRange range,std::uint32_t at,
-                               const std::optional<native::Image::RuntimePiece> &piece,bool &verified) const {
+                               const std::optional<native::Image::RuntimePiece> &piece,bool &verified,
+                               native::InstructionNeighbors &nearby) const {
         constexpr auto outside="--from must point to executable bytes within the selected function range";
         const bool split=range.end && piece && piece->entry!=range.start && image.is_elf() &&
             native::primary_elf_frame(image,piece->begin,piece->end)==std::pair{range.start,*range.end};
@@ -1231,7 +1237,7 @@ struct FunctionLocations {
             span=image.inferred_length(range.start,delta+1);
             if (delta>span) return outside;
         }
-        const auto boundary=position(range,at);
+        const auto boundary=position(range,at,nullptr,&nearby);
         if (boundary==native::InstructionPosition::Interior) return "--from points inside a decoded instruction";
         if (split && boundary!=native::InstructionPosition::Start) return outside;
         verified=known(boundary) || (piece && piece->begin==at);
@@ -1458,6 +1464,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (image.at(*rva,true).empty()) return native::no_call_page();
     }
     FunctionLocations locations{image,flow,gpu,recent,&index,request.reader_entries,request.selected_reader};
+    native::InstructionNeighbors nearby;
     if (mode==NativeMode::Handlers) {
         if (image.at(*rva,true).empty()) return selection_error("address has no executable file bytes");
         if (auto fn=image.runtime_piece(*rva)) return handler_page(exceptions.get(*fn,true),*rva,fn->entry,limit,skip);
@@ -1495,9 +1502,9 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             verified=anchor==*at;
             if (anchor && *at!=*anchor) {
                 const native::FlowRange range{*anchor,source ? std::optional{source->second} : std::nullopt};
-                const auto boundary=locations.position(range,*at);
+                const auto boundary=locations.position(range,*at,nullptr,&nearby);
                 if (boundary==native::InstructionPosition::Interior)
-                    return selection_error("--from points inside a decoded instruction");
+                    return selection_error("--from points inside a decoded instruction"+nearby.note());
                 verified=locations.known(boundary);
             }
             if (*at>*rva && (!source || source!=containing)) return selection_error("invalid --from code address");
@@ -1524,7 +1531,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 if (!result.scope.empty()) result.scope+="; ";
                 result.scope+=(reader ? "reader entry +0x" : "symbol entry +0x")+native::hex_rva(*named);
             }
-            locations.qualify(result,verified);
+            locations.qualify(result,verified,nearby);
             return result;
         }
         return native::local_query(image,mode,*rva,*rva,reg,limit);
@@ -1560,8 +1567,9 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
     if (mode == NativeMode::Explain || mode == NativeMode::Decompile || mode == NativeMode::FunctionAssembly ||
         mode == NativeMode::Calls || mode == NativeMode::Fields || mode == NativeMode::Ghidra) {
         const auto owner=image.runtime_piece(*rva);
-        const auto selected=locations.select(*rva,owner,list_mappings || case_index.has_value() || select_mapping);
-        if (!selected) return selection_error("address inside a decoded instruction");
+        const auto selected=locations.select(*rva,owner,list_mappings || case_index.has_value() || select_mapping,&nearby);
+        if (!selected) return selection_error("address inside a decoded instruction"+nearby.note());
+        nearby={};
         // A naked byte address cannot certify its own instruction boundary.
         if (call_selector && !owner && selected->start==*rva && locations.candidate(*rva)!=rva)
             return native::no_call_page();
@@ -1800,8 +1808,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             std::optional<std::uint32_t> at;
             if (case_index) {
                 if (!flow) flow.emplace(image,gpu);
-                const auto dest=flow->case_target(*selected,*rva,*case_index);
-                if (!dest) return selection_error("case index outside a recovered switch table");
+                const auto dest=flow->case_target(*selected,*rva,*case_index,answer.error);
+                if (!dest) return answer;
                 at=dest->ip;
                 alternate_case=dest->alternate_entry;
                 separate_case=dest->separate;
@@ -1825,8 +1833,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 end.reset();
                 handler=piece && piece->handler && !image.at(piece->handler,true).empty() ? piece->handler : 0;
                 if (handler) exceptions.get(*piece);
-            } else if (const auto error=locations.fragment_error(*selected,*at,piece,verified)) {
-                return selection_error(error);
+            } else if (const auto error=locations.fragment_error(*selected,*at,piece,verified,nearby)) {
+                return selection_error(error+nearby.note());
             }
             if (!verified && piece && handler) {
                 const auto &paths=exceptions.get(*piece);
@@ -1897,7 +1905,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : wide_body();
         }
         if (!result.error.empty()) check_truncated_entry(image,range,result);
-        locations.qualify(result,verified);
+        locations.qualify(result,verified,nearby);
         if (conditional && result.error.empty())
             result.scope+=replacement>=0 ? "; raw slot "+std::to_string(*case_index)+", input remapped to index "+std::to_string(replacement)+" on decoded path" :
                           abi_from>=0 ? "; possible after index "+std::to_string(abi_from)+", assuming ABI register preservation" :
@@ -2193,6 +2201,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                 }
                 std::uint32_t handler=0;
                 bool verified=true;
+                native::InstructionNeighbors nearby;
                 auto range = resolve_range(request.from.empty() ? request.location : request.from,handler);
                 if (!target || !range || image.at(*target, true).empty()) {
                     return address_error(image,!target || request.from.empty() ? request.location : request.from,
@@ -2204,9 +2213,9 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                     const auto anchor=range->end ? std::optional{range->start} : locations.candidate(at);
                     verified=anchor==at;
                     if (anchor && at!=*anchor) {
-                        const auto boundary=locations.position({*anchor,range->end},at);
+                        const auto boundary=locations.position({*anchor,range->end},at,nullptr,&nearby);
                         if (boundary==native::InstructionPosition::Interior)
-                            return selection_error("--from points inside a decoded instruction");
+                            return selection_error("--from points inside a decoded instruction"+nearby.note());
                         verified=locations.known(boundary);
                     }
                     const auto dest = range->end ? image.function_home(*target) : std::nullopt;
@@ -2243,7 +2252,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                             return std::move(*side);
                         }
                 }
-                FunctionLocations::qualify(result,verified);
+                FunctionLocations::qualify(result,verified,nearby);
                 annotate(result,{handler},request.location);
                 return result;
             }

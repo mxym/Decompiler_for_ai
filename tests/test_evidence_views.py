@@ -808,10 +808,21 @@ def check(exe, root):
         address="1008,eax" if mode=="origin" else "1008"
         middle,=session(f"{mode} {address} 8 0 1003\n")
         assert "inside a decoded instruction" in middle.get("error",""),middle
+        assert "decoded +0x1002, +0x1008" in middle["error"],middle
     good,neighboring=session(f"explain entry 8 0 1002\nexplain entry 8 0 {neighbor:x}\n")
     assert "fragment" in good["scope"] and "selected function range" in neighboring["error"]
     padding,=session("explain entry 8 0 100a\n")
-    assert "not reached" in padding["error"]
+    assert "not reached" in padding["error"] and "decoded +0x1008" in padding["error"],padding
+    # Selecting bytes in a skipped range remains explicit. The hint
+    # may use the two known boundaries, never another guess in the gap.
+    gap, _ = program([bytes.fromhex("eb 04 41 89 01 c3 31 c0 c3")])
+    path.write_bytes(gap)
+    cold,first,second,again=session("explain entry 8 0 1003\nexplain entry 8 0 1002\n"
+                                    "decompile entry 8 0 1003\nexplain entry 8 0 1003\n")
+    for page in (cold,first,second,again):
+        assert "boundary unverified; decoded +0x1000, +0x1006" in page["scope"],page
+    assert cold==again and cold["lines"][0]["rva"]==0x1003,cold
+    path.write_bytes(blob)
     batch=query("--function-asm=entry,1002,1003")["functions"]
     assert batch[0]["answer"]==batch[1]["answer"] and "error" in batch[2]["answer"]
     assert query("--asm=1003","--native-limit=1")["lines"][0]["rva"]==0x1003
