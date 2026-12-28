@@ -1,5 +1,6 @@
 #pragma once
 #include "native_flow.hpp"
+#include <array>
 
 namespace dfa::native {
 // A physical table index is not necessarily a state. Require a read of
@@ -23,5 +24,13 @@ struct ResumeSummary {
     NativeAnswer page(unsigned limit,unsigned skip,bool preview=false) const;
 };
 bool possible_resume(const Image &,FlowRange);
-std::optional<ResumeSummary> summarize_resume(const Image &,FlowSession &,FlowRange);
+// Per image, for short child descriptions only. Never reuse a child's
+// reduced walk as its own full state page or for reachability.
+struct ResumeChild {
+    std::uint32_t entry=UINT32_MAX;
+    std::array<std::uint32_t,10> calls{};
+    unsigned count=0;
+    bool more=false;
+};
+std::optional<ResumeSummary> summarize_resume(const Image &,FlowSession &,FlowRange,std::vector<ResumeChild> &);
 } // namespace dfa::native

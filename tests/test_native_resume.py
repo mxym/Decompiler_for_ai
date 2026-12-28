@@ -266,7 +266,14 @@ def check_nested(exe, root):
         if field == 0x0c:
             assert "if u8[rcx+0xc]=2" in row and "+0x10d0 -> 1" in row, row
         else:
-            assert "jmp@+0x1042" in row and "+0x10d0" not in row, row
+            assert "via?@+0x1042" in row and "+0x10d0 -> 1" in row and " if u8" not in row, row
+    # Reading an assumed inner table adds no verified parent CALL. An
+    # interior byte in the same table invalidates the conditional walk.
+    table, refs = inspect(exe, root, data, "explain entry[*]", "xref call:10d0")
+    assert not refs.get("lines"), refs
+    struct.pack_into("<i", data, 0x448, 0x104d-0x2040)
+    broken, = inspect(exe, root, data, "explain entry[*]")
+    assert "jmp@+0x1042" in broken["lines"][3]["text"] and "+0x10d0" not in str(broken), broken
 
     # A child poll keeps its own writes. Expose its calls once, without
     # replacing the direct parent destination or mixing the state numbers.
@@ -277,6 +284,94 @@ def check_nested(exe, root):
     parent, child = inspect(exe, root, data, "explain entry[*]", "explain 1080[*]")
     assert "+0x1080{+0x10f0} -> 3" in parent["lines"][0]["text"], parent
     assert "+0x10f0 -> 7" in child["lines"][0]["text"], child
+
+    # An additional level shares the definitions across the page.
+    struct.pack_into("<I", data, 0x98+240+8, 0x200)
+    struct.pack_into("<I", data, 0x98+280+8, 0x200)
+    struct.pack_into("<II", data, 0x98+136, 0x20e0, 36)
+    struct.pack_into("<III", data, 0x4f8, 0x1100, 0x1152, 0)
+    data[0x300:0x400] = compared()[0x200:0x300]
+    emit(data, 0xb0, "e8 4b 00 00 00")
+    page, inner, leaf, repeat = inspect(exe, root, data, "explain entry[*]", "explain 1080[*]",
+                                        "explain 1100[*]", "explain entry[*]")
+    assert page == repeat, (page, repeat)
+    assert "+0x1100{+0x11f0}" in inner["lines"][0]["text"] and "-> 7" in inner["lines"][0]["text"], inner
+    assert "+0x11f0 -> 7" in leaf["lines"][0]["text"], leaf
+    assert "+0x1080{+0x1100}" in page["scope"] and "+0x1100{+0x11f0}" in page["scope"], page
+    assert page["lines"][0]["text"] == "[0] +0x1080 -> 3", page
+
+
+def saved_object(store="48 89 10", reload="48 8b 4c 24 20", suffix="", disp=0x20):
+    data, jump, _ = resume(prefix="56 48 83 ec 30 48 89 ce")
+    emit(data, jump+2-0x1000, "c6 46 04 03 48 83 c4 30 5e c3")
+    emit(data, 0x30, f"48 89 74 24 {disp:02x} 48 8b 46 10 " + store + " " + reload +
+         " c6 41 04 01 " + suffix + " 48 83 c4 30 5e c3")
+    struct.pack_into("<iii", data, 0x404, 0x1060-0x2000, 0x1068-0x2000, 0x1030-0x2000)
+    emit(data, 0x60, "0f 0b")
+    emit(data, 0x68, "0f 0b")
+    return data
+
+
+def check_spills(exe, root):
+    def text(**changes):
+        page, = inspect(exe, root, saved_object(**changes), "explain entry[*]")
+        return page["lines"][3]["text"]
+
+    assert "-> 1 if spill intact" in text()
+    assert "-> 1 if spill intact" in text(reload="48 8b 54 24 20 48 89 d1")
+    assert text(store="90") == "[3] -> 1"
+    assert text(suffix="c6 46 04 02") == "[3] -> 2"
+    for change in (dict(store="48 89 10 c6 44 24 22 00"),  # one byte inside the slot
+                   dict(store="48 89 14 04"),              # unknown stack index
+                   dict(reload="48 8b 4c 24 10", disp=0x10),  # home space
+                   dict(reload="8b 4c 24 20"),             # partial pointer
+                   dict(store="48 89 10 48 8d 4c 24 20 e8 8a 00 00 00"),
+                   dict(store="48 8d 4c 24 23 e8 8d 00 00 00")):  # address passed to a call
+        assert "->" not in text(**change), change
+
+
+def aggregate(copy, result="48 89 f8"):
+    data, jump, _ = resume(prefix="56 57 48 83 ec 70 48 89 d6 48 89 cf", source="0f b6 42 04")
+    code = "c6 46 04 03 " + copy + " " + result + " 48 83 c4 70 5f 5e c3"
+    emit(data, jump+2-0x1000, code)
+    emit(data, 0x68, "c6 46 04 03 48 83 c4 70 5f 5e c3")
+    emit(data, 0x72, "0f 0b")
+    emit(data, 0x76, "0f 0b")
+    struct.pack_into("<iii", data, 0x404, 0x1072-0x2000, 0x1076-0x2000, 0x1068-0x2000)
+    return data
+
+
+def check_results(exe, root):
+    # A result buffer is distinct only as an explicit assumption. The
+    # pointer receiving the result must be the actual RAX at RET.
+    writes = "48 89 0f 48 89 4f 08"
+    copies = "48 89 07 48 89 fb 48 83 c7 08 48 8d 74 24 20 b9 0a 00 00 00 f3 48 a5"
+    bottom = "31 d2 48 89 44 d4 20 48 ff c2 48 83 fa 0a 75 f2 "
+    top = "31 d2 48 83 fa 0a 74 0a 48 89 44 d4 20 48 ff c2 eb f0 "
+    for code, result in ((writes, "48 89 f8"), (bottom + copies, "48 89 d8"),
+                         (top + copies, "48 89 d8")):
+        data = aggregate(code, result)
+        page, = inspect(exe, root, data, "explain entry[*]")
+        assert page["lines"][0]["text"] == "[0] -> 3", page
+        assert "assumes separate result buffer" in page["scope"], page
+    for code, result in ((writes, "48 89 f0"), ("48 89 07", "48 89 f8"),
+                         (writes + " 48 89 04 02", "48 89 f8"),
+                         (writes + " c6 46 04 00", "48 89 f8")):
+        page, = inspect(exe, root, aggregate(code, result), "explain entry[*]")
+        assert not page.get("lines") or "-> 3" not in page["lines"][0]["text"], page
+
+
+    # A post-call loop is not another use of the callee. Do not follow
+    # it when the back edge can reach the call or the prefix instead.
+    data, _, _ = resume()
+    secondary(data, 0x98)
+    emit(data, 0x80, "48 83 ec 28 e8 77 ff ff ff 31 c9 ff c1 83 f9 08 75 f9 48 83 c4 28 c3 cc")
+    wrapper, direct, default = inspect(exe, root, data, "explain 1080[*]", "explain entry[*]", "explain 1080")
+    assert wrapper["lines"] == direct["lines"] and "callee of +0x1084" in wrapper["scope"], wrapper
+    assert "writes on return" not in default["scope"], default
+    emit(data, 0x91, "f2")
+    back, = inspect(exe, root, data, "explain 1080[*]")
+    assert not back.get("lines"), back
 
 
 def check_sparse(exe, root):
@@ -320,4 +415,6 @@ if __name__ == "__main__":
         check_roots(exe, root)
         check_views(exe, root)
         check_nested(exe, root)
+        check_spills(exe, root)
+        check_results(exe, root)
         check_sparse(exe, root)

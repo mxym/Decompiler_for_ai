@@ -2910,6 +2910,7 @@ struct FlowSession::State {
     // instruction contexts are retained when the request changes.
     std::optional<FlowRange> state_range;
     std::optional<ResumeSummary> summary;
+    std::vector<ResumeChild> children;
     // Projections serve calls, assembly and local predecessor walks.
     // Keep them separate from complete listings used to certify
     // reachability, select cases and replay full bodies.
@@ -3773,7 +3774,7 @@ DispatchMappings FlowSession::dispatch_mappings(FlowRange range,std::uint32_t at
 
 const ResumeSummary *FlowSession::entry_states(FlowRange range) {
     if (!state->state_range || *state->state_range!=range) {
-        state->summary=summarize_resume(state->image,*this,range);
+        state->summary=summarize_resume(state->image,*this,range,state->children);
         state->state_range=range;
     }
     return state->summary ? &*state->summary : nullptr;
