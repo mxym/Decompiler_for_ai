@@ -64,6 +64,57 @@ def resume(write="c6 46 04 03", scheduled="", prefix="56 48 83 ec 20 48 89 ce", 
     return data, 0x1000 + init - 2, 0x1000 + call
 
 
+def paired(reverse=False, gap=0x40, change=""):
+    # Two separately selected dispatches, in either physical table order.
+    # With the wrong base the neighbor's entries still point into .text.
+    data = fixture()
+    raw = 0x3200
+    table = 0x4000
+    opt = 0x98
+    data[0x200:] = b"\xcc" * (raw - 0x200) + bytearray(512)
+    struct.pack_into("<I", data, opt+56, 0x5000)
+    struct.pack_into("<III", data, opt+240+8, 0x3000, 0x1000, 0x3000)
+    struct.pack_into("<IIII", data, opt+280+8, 0x100, table, 512, raw)
+    struct.pack_into("<II", data, opt+136, table+0xe0, 12)
+    struct.pack_into("<III", data, raw+0xe0, 0x1000, 0x1000+gap+0x40, 0)
+    emit(data, 0, "45 85 c0 0f 85 " + struct.pack("<i", gap-9).hex())
+    sites = []
+    for n, off in enumerate((gap, 9) if reverse else (9, gap)):
+        start = 0x1000 + off
+        base = table + n*16
+        load = bytes.fromhex("0f b6 41 04 48 8d 15") + struct.pack("<i", base-start-11)
+        load += bytes.fromhex("48 63 04 82")
+        if n and change == "before":
+            load += bytes.fromhex("4c 89 c2 90 90 90 90")
+        load += bytes.fromhex("48 01 c2" if n and change == "sum" else "48 01 d0")
+        if n and change == "after":
+            load += bytes.fromhex("4c 89 c2 90 90 90 90")
+        sites.append(start+len(load))
+        load += bytes.fromhex("ff e2" if n and change == "sum" else "ff e0")
+        emit(data, off, load.hex())
+        for i in range(4):
+            target = start+len(load)+4*i
+            emit(data, target-0x1000, "c3")
+            struct.pack_into("<i", data, raw+16*n+4*i, target-base)
+    return data, sites
+
+
+def check_pair_order(exe, root):
+    for reverse, gap, change in ((True, 0x40, ""), (False, 0x2200, ""),
+                                 (False, 0x40, "after"), (False, 0x40, "sum"),
+                                 (False, 0x40, "before")):
+        data, sites = paired(reverse, gap, change)
+        first, second = inspect(exe, root, data, *(f"explain {s:x}[*] 16" for s in sites))
+        if change == "before":
+            # Overwriting the base before ADD invalidates the second use.
+            # No justification for trimming the first conditional prefix.
+            assert len(first["lines"]) > 4 and not second.get("lines"), (first, second)
+            continue
+        for answer, site in zip((first, second), sites):
+            assert [line["rva"] for line in answer["lines"]] == [
+                site + 2 + 4*i for i in range(4)], answer
+
+
 def check_tables(exe, root):
     for guard, adjacent, size in ((False, True, 8), (False, False, 9), (True, True, 9)):
         site = 0x1017 if guard else 0x1012
@@ -265,6 +316,7 @@ if __name__ == "__main__":
         exe = Path(sys.argv[1]).resolve()
         root = Path(directory)
         check_tables(exe, root)
+        check_pair_order(exe, root)
         check_roots(exe, root)
         check_views(exe, root)
         check_nested(exe, root)

@@ -923,11 +923,11 @@ struct RelativeRun {
 using DirectLabels=std::bitset<8192>;
 RelativeRun relative_run(const Image &image,std::uint32_t start,std::uint32_t end,
                          std::uint32_t table,unsigned count,DirectLabels *direct=nullptr,
-                         std::uint32_t scan_end=UINT32_MAX) {
+                         std::uint32_t scan_end=UINT32_MAX,std::uint32_t begin=0) {
     RelativeRun run{count};
     if ((count<4 && !direct) || start>=end || start>=scan_end) return run;
     const auto bytes=image.at(start,true);
-    const auto limit=std::min<std::size_t>({bytes.size(),end-start,scan_end-start,8192u});
+    const auto limit=std::min<std::size_t>({bytes.size(),end-start,scan_end-start,std::size_t(begin)+8192});
     const auto offsets=image.at(table);
     if (offsets.size()<4*count) return run;
     const auto label_base=scan_end<end ? scan_end : start;
@@ -938,8 +938,9 @@ RelativeRun relative_run(const Image &image,std::uint32_t start,std::uint32_t en
     std::array<std::uint32_t,12> checked;
     unsigned n=0,from=0,depth=0;
     std::int64_t fallback=-1;
-    ZydisRegister base=ZYDIS_REGISTER_NONE;
-    for (unsigned offset=0;offset<limit;) {
+    ZydisRegister base=ZYDIS_REGISTER_NONE,loaded=ZYDIS_REGISTER_NONE;
+    unsigned overwritten=0;
+    for (unsigned offset=begin;offset<limit;) {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
         const auto ip=start+offset;
@@ -969,17 +970,28 @@ RelativeRun relative_run(const Image &image,std::uint32_t start,std::uint32_t en
                 continue;
             }
         }
-        if (base==ZYDIS_REGISTER_NONE) continue;
-        for (unsigned i=0;i<ins.operand_count;++i)
-            if (reg(ops[i]) && parent(ops[i].reg.value)==base &&
-                (ops[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) base=ZYDIS_REGISTER_NONE;
-        if (base==ZYDIS_REGISTER_NONE) continue;
-        if (ins.meta.category==ZYDIS_CATEGORY_CALL && !nonvolatile_gpr(base,image.sysv_abi())) {
-            base=ZYDIS_REGISTER_NONE;
-            continue;
+        if (base==ZYDIS_REGISTER_NONE && !n) continue;
+        // The table base is needed until the sum consumes it. The sum
+        // may overwrite the base itself, and independent argument setup
+        // after the sum need not preserve that old value until the JMP.
+        if (base!=ZYDIS_REGISTER_NONE) {
+            for (unsigned i=0;i<ins.operand_count;++i)
+                if (reg(ops[i]) && parent(ops[i].reg.value)==base &&
+                    (ops[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+                    overwritten=n;
+                    base=ZYDIS_REGISTER_NONE;
+                    break;
+                }
+            if (ins.meta.category==ZYDIS_CATEGORY_CALL && !nonvolatile_gpr(base,image.sysv_abi())) {
+                base=ZYDIS_REGISTER_NONE;
+                n=0;
+                continue;
+            }
         }
-        if (op.m==ZYDIS_MNEMONIC_MOVSXD && indexed_load(op) &&
+        if (base!=ZYDIS_REGISTER_NONE && op.m==ZYDIS_MNEMONIC_MOVSXD && indexed_load(op) &&
             op.b.mem.base==base && !op.b.mem.disp.value) {
+            loaded=base;
+            overwritten=static_cast<unsigned>(sequence.size());
             n=0;
             sequence[n++]=op;
             continue;
@@ -989,7 +1001,7 @@ RelativeRun relative_run(const Image &image,std::uint32_t start,std::uint32_t en
             sequence[n]=op;
             const Window suffix{sequence.data(),n+1u};
             if (auto use=dispatch(suffix,n);use && use->load==0 && !use->pointers &&
-                !use->displacement && use->origin==base) {
+                !use->displacement && use->origin==loaded && unsigned(use->sum)<=overwritten) {
                 // A second use of overlapping storage is not enough.
                 // Require a target at the following instruction, or
                 // slot zero equal to this dispatch's checked default.
@@ -1017,11 +1029,60 @@ RelativeRun relative_run(const Image &image,std::uint32_t start,std::uint32_t en
                 }
             }
             base=ZYDIS_REGISTER_NONE;
+            n=0;
         } else if (n+1<sequence.size() && !range_branch(op.m) &&
                    (modeled(op.m) || scheduled_write(ins,ops))) sequence[n++]=op;
         else n=0;
     }
     return run;
+}
+
+// The next physical table can be used *before* this jump, or many
+// blocks later. A byte match is only a negative filter. Verify the LEA
+// boundary in one instruction stream, then require the complete second
+// dispatch using the normal decoder. Carry a few prior instructions for
+// a checked default immediately preceding the table load.
+unsigned local_preview_slots(const Image &image,std::uint32_t after,std::uint32_t end,
+                             std::uint32_t table,unsigned count) {
+    if (count<4 || count>256 || !after) return count;
+    const auto owner=image.function_range(after-1);
+    if (!owner || owner->second!=end || end-owner->first>65536)
+        return relative_run(image,after,end,table,count).size;
+    const auto start=owner->first;
+    const auto bytes=image.at(start,true);
+    const auto length=end-start;
+    if (length<7 || bytes.size()<length || !image.contiguous_code(start,length))
+        return relative_run(image,after,end,table,count).size;
+
+    const auto *p=bytes.data()+1;
+    const auto *stop=bytes.data()+length-5;
+    std::array<std::uint32_t,12> history;
+    unsigned decoded=0,cursor=0,attempts=0;
+    while (p<stop && count>=4) {
+        const auto *lea=static_cast<const std::uint8_t *>(std::memchr(p,0x8d,stop-p));
+        if (!lea) break;
+        p=lea+1;
+        if ((lea[-1]&0xf8)!=0x48 || (lea[1]&0xc7)!=5) continue;
+        const auto at=static_cast<unsigned>(lea-bytes.data()-1);
+        const auto address=std::int64_t(start)+at+7+table_delta(lea+2,4,true);
+        if (address<=table || address-table>=4*count || (address&3)) continue;
+        if (++attempts>16) break;
+        if (at>=after-start && cursor<after-start) {
+            cursor=after-start;
+            decoded=0;
+        }
+        while (cursor<at) {
+            ZydisDecodedInstruction ins;
+            if (!intel_decoder().read(bytes.subspan(cursor,length-cursor),ins,nullptr) || !ins.length)
+                return std::min(count,relative_run(image,after,end,table,count).size);
+            history[decoded++%history.size()]=cursor;
+            cursor+=ins.length;
+        }
+        if (cursor!=at) continue;
+        const auto first=decoded<history.size() ? (decoded ? history[0] : cursor) : history[decoded%history.size()];
+        count=relative_run(image,start,end,table,count,nullptr,end,first).size;
+    }
+    return count;
 }
 
 // A tail word from another function's table can still point inside this
@@ -2373,8 +2434,8 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
 
 unsigned relative_preview_slots(const Image &image,std::uint32_t after,std::uint32_t end,
                                 std::uint32_t table,unsigned count) {
-    const auto local=relative_run(image,after,end,table,count);
-    return separate_function_table(image,end,table,local.size);
+    const auto local=local_preview_slots(image,after,end,table,count);
+    return separate_function_table(image,end,table,local);
 }
 
 void SwitchTable::append_pointer_targets(std::string &out) const {
