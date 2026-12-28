@@ -236,7 +236,10 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
         if (!pending.empty()) code.has_targets=true;
         else if (!summary.complete) {
             issue("unresolved indirect jump");
-            if (end && !code.fragment) code.conditional_jump=summary.conditional_jump;
+            if (end && !code.fragment) {
+                code.conditional_jump=summary.conditional_jump;
+                code.abi_edges=summary.abi_edges;
+            }
         }
     }
     local_call_entries(code,call_entries);
@@ -294,6 +297,7 @@ bool replay_listing(const Image &image,std::uint32_t start,std::uint32_t end,
     code.bound=end;
     code.partial=source.partial;
     code.conditional_jump=source.conditional_jump;
+    code.abi_edges=source.abi_edges;
     code.switch_limited=source.switch_limited;
     code.has_targets=targets;
     code.switches=source.switches;

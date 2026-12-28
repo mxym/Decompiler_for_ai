@@ -395,12 +395,18 @@ def shared_byte_routes(exe, path):
     # its own targets. A copy of the table bytes at each instruction
     # would make the large case exceed the normal edge-expansion budget.
     for count, change in ((6, ""), (166, ""), (9, "base"), (8, "index"), (5, "mutable"),
-                          (8, "recursive"), (74, "recursive"), (6, "interior")):
+                          (8, "recursive"), (74, "recursive"), (6, "interior"),
+                          (98, "schedule"), (10, "copy"), (10, "alias-call"),
+                          (7, "partial"), (6, "implicit"), (9, "cmov"), (9, "alias-low"),
+                          (6, "alias-cut"), (8, "short"), (7, "moved")):
         entry = 0x1010
         home, unwind, end = FRAME
-        recursive = change in ("recursive", "interior")
+        ordinary = change in ("", "schedule", "copy")
+        recursive = change in ("recursive", "interior", "alias-call")
         if recursive:
             home, unwind, end = B("53 4883ec40"), "01050200 0572 0130", B("4883c440 5b c3")
+        if change=="alias-call":
+            home, unwind, end = B("41 56 53 4883ec38"), "01070300 0762 0330 02e0 0000", B("4883c438 5b 41 5e c3")
         code = bytearray(home+B("488d1d" if recursive else "488d15")+bytes(4))
         jumps = []
         destinations = []
@@ -410,13 +416,29 @@ def shared_byte_routes(exe, path):
             if change=="recursive" and count>64:
                 code += b"\x90"*130
             if i==count-1 and recursive:
-                callee = entry if change=="recursive" else entry+len(home)
+                if change=="alias-call":
+                    code += B("49 89 de 31 db")  # keep the table in R14
+                callee = entry if change!="interior" else entry+len(home)
                 code += direct(0xe8, entry+len(code), callee)
+                if change=="alias-call":
+                    code += B("4c 89 f3")
             if i==count-1 and change=="base":
                 code += B("89ca")
             code += B("0fb606")
-            if i==count-1 and change=="index":
-                code += B("89c8")
+            if change=="schedule":
+                # Intervening constants, a cursor increment and balanced
+                # stack traffic do not redefine either input.
+                code += B("48 ff c6 49 b8 4433221100000000 6a 07 41 59 31 c9")
+            elif change in ("copy", "alias-low", "alias-cut", "short"):
+                # Different lifetimes for the table and selector copies.
+                code += B("49 89 d2 31 d2 41 89 c3 31 c0")
+                if i==count-1:
+                    code += {"alias-low": B("41 b2 01"), "alias-cut": B("45 89 d2"),
+                             "short": B("66 41 89 cb")}.get(change, b"")
+                code += B("4c 89 d2 44 89 d8")
+            elif i==count-1:
+                code += {"index": B("89c8"), "partial": B("b4 01"), "implicit": B("f7 e1"),
+                         "cmov": B("0f 45 c1"), "moved": B("6a 00 58")}.get(change, b"")
             jumps.append(entry+len(code))
             code += B("ff24c3" if recursive else "ff24c2")
         last = entry+len(code)
@@ -442,27 +464,184 @@ def shared_byte_routes(exe, path):
             struct.pack_into("<I", data, section+36, 0xc0000040)
         path.write_bytes(data)
         commands = [f"xref {last:x} 256", "function-asm entry 4"]
-        if not change:
+        if ordinary:
             commands += [f"explain {jumps[-1]:x}[{count-1}] 1", f"explain call:rva:{call:x} 1"]
-        if change=="recursive":
+        if recursive and change!="interior":
             commands += [f"explain {jumps[-1]:x}[*] 4", f"explain {jumps[-1]:x}[{count-1}] 1",
                          f"explain call:rva:{call:x} 1"]
         refs, listing, *views = run(exe, path, commands)
         known = {row["rva"] for row in refs["lines"] if row["text"]=="indirect-jump"}
-        if change=="recursive":
+        if recursive and change!="interior":
             assert jumps[-1] not in known and jumps[0] in known, (known, jumps)
             assert "Win64 ABI" in views[0]["scope"] and len(views[0]["lines"])==4, views
             assert "Win64 ABI" in views[1]["scope"] and views[1]["lines"][0]["rva"]==last, views
             expected = "u32(7)" if count>64 else "mem32[rsp+32]=7"
             assert NAME in text(views[2]) and expected in text(views[2]), views[2]
             continue
-        if change:
+        if not ordinary:
             assert jumps[-1] not in known, (change, known)
             continue
         assert known==set(jumps), (count, len(known), sorted(set(jumps)-known)[:4])
         assert "unresolved indirect jump" not in listing["scope"], listing
         assert views[0]["lines"][0]["rva"]==last, views[0]
         assert NAME in text(views[1]) and "rsp+32]=7" in text(views[1]), views[1]
+
+
+def alias_rows(exe, path):
+    # Distinct literal selectors merge before a single relative load.
+    # One path crosses a non-leaf call with the selector in ESI.
+    home, unwind, end = B("56 4883ec40"), "01050200 0572 0160", B("4883c440 5e c3")
+    helper = B("56 4889ce 4883ec20") + direct(0xe8, 0x1018, 0x1000) + B("4883c420 5e c3")
+    entry = 0x1030
+    for change in ("", "new", "interior", "indirect", "unknown", "open", "window"):
+        code = bytearray(home)
+        if change=="open":
+            code += B("85 d2 75 02 ff e3")
+        if change=="window":
+            code += b"\x90"*4608
+        if change=="indirect":
+            indirect = len(code)
+            code += B("48 8d 05")+bytes(4)+B("ff d0")
+        if change=="interior":
+            inside = entry+len(code)
+            code += bytes(5)
+        pending = []
+        for i in range(5):
+            if i<4:
+                code += B("83 ff")+bytes([i])+B("75")+bytes([12 if i==3 else 7])
+            code += B("be")+struct.pack("<I", i)
+            if i==3:
+                code += direct(0xe8, entry+len(code), 0x1010)
+            if i<4:
+                pending.append(len(code))
+                code += B("eb 00")
+        if change=="unknown":
+            code[-5:]=B("89 ce 90 90 90")
+        for pc in pending:
+            code[pc+1]=len(code)-pc-2
+        code += B("40 0f b6 c6 48 8d 0d")+bytes(4)
+        after = entry+len(code)
+        code += B("48 63 04 81 48 01 c8")
+        jump = entry+len(code)
+        code += B("ff e0")
+        dest = entry+len(code)
+        if change=="interior":
+            code[inside-entry:inside-entry+5] = direct(0xe8, inside, dest)
+        if change=="indirect":
+            struct.pack_into("<i", code, indirect+3, dest-entry-indirect-7)
+        code += VIA+REGS
+        call = entry+len(code)
+        code += direct(0xe8, call, 0x1000)+end
+        targets = [dest]
+        for i in range(4):
+            targets.append(entry+len(code))
+            code += B("31 c0")+end
+        data, offsets = program([LEAF, helper, code])
+        assert offsets[-1]==entry
+        append_unwind(data, ["01000000", "01080200 0832 0160", unwind])
+        section = 0x98+240+40
+        base, size, raw = struct.unpack_from("<III", data, section+12)
+        table = base+len(data)-raw
+        struct.pack_into("<i", data, 0x200+after-4-0x1000, table-after)
+        for index in (0, 1, 2, 4 if change=="new" else 0, 3):
+            data += struct.pack("<i", targets[index]-table)
+        size = len(data)-raw
+        struct.pack_into("<III", data, section+8, size, base, size)
+        struct.pack_into("<I", data, 0x98+16, entry)
+        path.write_bytes(data)
+        queries = [f"explain call:rva:{call:x} 1", f"explain {jump:x}[3] 2",
+                   f"xref {targets[4]:x} 8", "function-asm entry 1"]
+        result, row, refs, body = run(exe, path, queries, mode="--session-compact")
+        good = change in ("", "window")
+        answer = text(result)
+        assert (NAME in answer)==good, (change, result)
+        if good:
+            assert ("u32(7)" if change=="window" else "rsp+32]=7") in answer, result
+        assert "assuming ABI" in row["scope"], (change, row)
+        assert "unresolved indirect jump" in body["scope"], (change, body)
+        assert not any(edge["text"]=="indirect-jump" for edge in refs["lines"]), (change, refs)
+
+
+def masked_rows(exe, path):
+    # A mask covers 16 words. Only 10 of them form a pointer array.
+    entry = 0x1010
+    home, end = B("41 54 4883ec40"), B("4883c440 41 5c c3")
+    for change in ("", "added", "split", "writable", "alias", "later"):
+        code = bytearray(home+B("4c 8d 25")+bytes(4)+B("89 c8 83 e0 0f"))
+        jump = entry+len(code)
+        code += B("41 ff 24 c4")
+        dest = entry+len(code)
+        code += VIA + REGS
+        call = entry+len(code)
+        code += direct(0xe8, call, 0x1000)+end
+        targets = [dest]
+        for i in range(9):
+            targets.append(entry+len(code))
+            code += B("b8")+struct.pack("<I", i)+end
+        data, offsets = program([LEAF, code])
+        assert offsets[-1]==entry
+        append_unwind(data, ["01000000", "01060200 0672 02c0"])
+        section = 0x98+240+40
+        base, size, raw = struct.unpack_from("<III", data, section+12)
+        va = struct.unpack_from("<Q", data, 0x98+24)[0]
+        data += bytes(-size%8)
+        table = base+len(data)-raw
+        after = entry+len(home)+7
+        struct.pack_into("<i", data, 0x200+after-4-0x1000, table-after)
+        fixups = [0xa000+(table%4096)+i*8 for i in range(10)]
+        words = [va+x for x in targets]+[0]*6
+        if change=="added":
+            fixups += [fixups[0]+12*8, 0]
+            words[12]=va+0x1000
+        if change=="split":
+            fixups += [fixups[0]+12*8+1, 0]
+        if change=="alias":
+            fixups += [fixups[0]+12*8]*2
+        if change=="later":
+            words[13]=va+dest
+        data += struct.pack("<16Q", *words)
+        reloc = base+len(data)-raw
+        length = 8+2*len(fixups)
+        data += struct.pack("<II", table&~4095, length)+struct.pack(f"<{len(fixups)}H", *fixups)
+        struct.pack_into("<II", data, 0x98+152, reloc, length)
+        size = len(data)-raw
+        struct.pack_into("<III", data, section+8, size, base, size)
+        struct.pack_into("<I", data, 0x98+16, entry)
+        if change=="writable":
+            struct.pack_into("<I", data, section+36, 0xc0000040)
+        path.write_bytes(data)
+        outside = change in ("later", "writable")
+        commands = ["explain entry 64"] if outside else [
+            f"explain call:rva:{call:x} 1", f"explain {jump:x}[*] 20", "function-asm entry 1"]
+        result, *pages = run(exe, path, commands, mode="--session-compact")
+        assert (NAME in text(result))==(change in ("", "added")), (change, result)
+        if not outside:
+            assert len(pages[0]["lines"])==10, (change, pages[0])
+            assert "selector range unproven" in pages[1]["scope"], (change, pages[1])
+
+
+def restored_tails(exe, path):
+    # Prove local predecessors independently of the tail destination.
+    # The short constant moves may have unrelated instructions between
+    # PUSH and POP, or may straddle a merge.
+    home, unwind = B("53 4883ec40"), "01050200 0572 0130"
+    tail = B("4883c440 5b ff e0")
+    for before, finish, expected in (
+        ("6a 04 89 c9 5a", tail, True),
+        ("6a 04 6a 07 59 5b", tail, True),
+        ("6a 04 85c0 7402 89c9 5a", tail, True),
+        ("6a 04 85c0 7401 5a", tail, False),
+        ("6a 04", tail, False),
+        ("6a 04 59", B("4883c438 5b ffe0"), False),
+        ("6a 04 59", B("4883c440 5f ffe0"), False),
+        ("6a 04 59", B("4883c440 5b ffe4"), False),
+        ("6a 04 59", B("4883c440 5b ff2424"), False),
+        ("6a 04 59", B("4883c440 5b ff640710"), False),
+        ("6a 04 59", B("4883c440 5b ff6010"), True),
+    ):
+        value = view(exe, path, LEAF, [VIA+REGS], frame=(home, unwind, b""),
+                     after=B(before)+finish)
+        assert (NAME in value[0])==expected, (before, finish, value)
 
 
 def fixed_writes(exe, path):
@@ -838,7 +1017,8 @@ def main(exe):
     with tempfile.TemporaryDirectory() as tmp:
         for test in (addresses, joins, overlap, local_ranges, sources, ordinals, entries, folded_setup,
                      agreement, exits, fixed_writes, consumed_lanes, vector_sources, output_copies,
-                     entry_allocations, recursive_sources, shared_byte_routes, continuation_and_homes,
+                     entry_allocations, recursive_sources, shared_byte_routes, alias_rows, masked_rows,
+                     restored_tails, continuation_and_homes,
                      full_store_width, frame_variants, dynamic_frames, wide_and_windowed):
             test(exe, Path(tmp)/(test.__name__+".exe"))
 

@@ -2269,12 +2269,20 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                     // A later local label could mean a hole in a larger table.
                     if (fixed || guard>=0 || remap || computed || width!=8 ||
                         selector_begin>=v.ip || *table_base<0 || *table_base>=image.pe.image_size) return {};
-                    if (prior_slots ? prior_slots->pointer_slots!=i :
-                        !xref::relocated_pointer_run(image,static_cast<std::uint32_t>(table),i)) return {};
+                    if (prior_slots && prior_slots->pointer_slots!=i) return {};
+                    const auto checked=prior_slots && prior_slots->masked_extent>=count ?
+                        count : xref::relocated_pointer_run(image,static_cast<std::uint32_t>(table),i,count);
+                    if (!checked) return {};
                     for (unsigned j=i+1;j<count;++j) {
                         const auto later=image.from_va(xref::load_word<std::uint64_t>(bytes.data()+8*j));
                         if (later && *later>=start && *later<end) return {};
                     }
+                    // The suffix is not a case list. Its immutable words
+                    // can still exclude a return into this function. Keep
+                    // the full checked extent for the final mask proof.
+                    if (view==SwitchView::Cases && !image.sysv_abi() && !image.is_elf() &&
+                        checked==count && !image.symbols)
+                        out.masked_extent=count;
                     slots=count=i;
                     out.prefix=out.partial_paths=true;
                     out.loop=SwitchTable::Loop{selector_begin,v.ip,static_cast<std::uint32_t>(*table_base),
@@ -2434,6 +2442,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (labels_only) {
         if (out.distinct_targets<2 || !out.other_local.empty()) return {};
         out.roots_only=out.partial_paths=out.prefix=true;
+        out.masked_extent=0;
         out.loop.reset();
     }
     if (out.roots_only && (starts.empty() || starts.front()<start || starts.back()>=end)) return {};

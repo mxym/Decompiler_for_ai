@@ -62,6 +62,7 @@ struct FlowListing : AssemblyListing {
     // Discovery itself was complete. Only the switch selector domain
     // is uncertain. Display and replay must retain that qualification.
     bool switch_limited=false;
+    bool abi_edges=false;
     std::vector<std::uint32_t> labels, incoming;
     std::map<std::uint32_t, SwitchTable> switches;
     JumpEdges jumps;
@@ -103,6 +104,10 @@ std::vector<RelativeArmTable> relative_arm_tables(const Image &image,FunctionReg
 struct TransferSummary {
     bool complete;
     std::uint32_t conditional_jump=0;
+    // The Win64 caller walk may reuse all known jump edges. Any
+    // additional ABI-dependent row repeats an existing destination.
+    // No interior entry may come from an indirect call in this mode.
+    bool abi_edges=false;
 };
 void append_conditional_jump(std::string &scope,std::uint32_t site);
 TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
@@ -318,6 +323,7 @@ struct FunctionCode {
     enum class Breakpoints : std::uint8_t { Unknown, Final, Rejoined };
     Breakpoints breakpoints = Breakpoints::Unknown;
     bool switch_limited = false;
+    bool abi_edges = false;
     bool switch_edges_closed = false;
     bool separate_cleanup = false;
     // A one-byte breakpoint may resume at the following instruction.

@@ -81,6 +81,9 @@ struct DispatchInput {
     std::uint32_t guard=0,equal_arm=0;
     // Local preview only. No graph walker may use these as successors.
     std::uint32_t abi_byte_table=0;
+    // Every ABI-only row aliases a destination already proved by a
+    // different path. No additional edge may be published from this.
+    bool same_local_targets=false;
 };
 struct TransferTargets {
     std::vector<std::uint32_t> values;
@@ -153,7 +156,7 @@ private:
         // literals. Validate the entire set before publishing a transfer.
         std::vector<std::pair<std::uint64_t,std::uint64_t>> ranges;
         std::optional<std::uint64_t> base;
-        bool closed=true,base_known=true,distinct=false;
+        bool closed=true,base_known=true,distinct=false,abi_covered=false;
         std::uint64_t guarded_indices=0,abi_indices=0;
     };
     TableInputs table_inputs(const Image &image,std::uint32_t ip,ZydisRegister address,ZydisRegister index,

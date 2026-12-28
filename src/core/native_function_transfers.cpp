@@ -638,7 +638,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
     }
     xref::FilePointers slots(image);
     auto analyze=[&] {
-        bool all_exits=true;
+        bool all_exits=true,all_local=true,indirect_call=false;
         std::uint32_t conditional_jump=0;
         notes.clear();
         if (bytes) bytes->clear();
@@ -647,6 +647,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             if (!candidate(op)) continue;
             decoded.next_site();
             const bool jump=op.flow==Flow::IndirectJump;
+            indirect_call|=!jump;
             ZydisDecodedInstruction ins;
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
             xref::TransferTargets result;
@@ -719,7 +720,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                 if (bytes) (*bytes)[op.ip]={info.abi_byte_table,true};
                 if (!conditional_jump) conditional_jump=op.ip;
                 notes[op.ip].text+=" -> table +0x"+hex_rva(info.abi_byte_table)+"[0..255] (Win64 ABI)";
-                all_exits=false;
+                all_local=all_exits=false;
                 continue;
             }
             info.site=op.ip;
@@ -797,7 +798,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             }
             if (result.values.empty() && result.imports.empty()) {
                 if (render && !origin.empty() && (origin!="entry.rax" || !notes.contains(op.ip))) notes[op.ip].text+=" ; via "+origin;
-                if (jump) all_exits=false;
+                if (jump) all_local=all_exits=false;
                 continue;
             }
             if (!jump && call_entries) {
@@ -810,6 +811,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             }
             if (jump) {
                 all_exits &= result.complete;
+                all_local &= result.complete || info.same_local_targets;
                 for (auto target:result.values) {
                     if (!regions.locate(target).second) continue;
                     auto &known=jumps[op.ip];
@@ -846,7 +848,24 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             else if (!result.first_if.empty()) text+=" ; first if "+result.first_if;
             if (!origin.empty()) text+=" ; via "+origin;
         }
-        return TransferSummary{all_exits,conditional_jump};
+        // Discovery temporarily treats candidate table slots as roots,
+        // even when a register jump later accounts for them. Keep them
+        // as barriers for ordinary queries. In the ABI projection every
+        // root must already have a real edge, with no possible local
+        // indirect call sharing the root.
+        if (!all_exits && all_local && destinations.empty() && call_entries && !call_entries->empty()) {
+            if (indirect_call) all_local=false;
+            else {
+                std::vector<std::uint32_t> reached;
+                for (const auto &[source,targets]:jumps)
+                    reached.insert(reached.end(),targets.begin(),targets.end());
+                std::sort(reached.begin(),reached.end());
+                all_local=std::ranges::all_of(*call_entries,[&](auto ip) {
+                    return std::binary_search(reached.begin(),reached.end(),ip);
+                });
+            }
+        }
+        return TransferSummary{all_exits,conditional_jump,!all_exits && all_local};
     };
     // An indirect call into already-decoded code contributes a new root.
     // Repeat only when an earlier proof could have crossed such a root.

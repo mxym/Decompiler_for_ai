@@ -25,7 +25,10 @@ struct SwitchTable {
     // A checked local label can start decoding without asserting that
     // this jump has an unconditional edge to it in the reverse index.
     bool roots_only = false;
-    bool local_complete = false; // Checked the entire byte domain.
+    bool local_complete = false; // Checked every local successor.
+    // Immutable pointer words checked through the full selector mask.
+    // The non-pointer suffix supplies no additional local destination.
+    unsigned masked_extent = 0;
     // Local alternatives beyond the displayed prefix can invalidate
     // argument aliases. They are not additional cases or xref evidence.
     std::vector<std::uint32_t> other_local;

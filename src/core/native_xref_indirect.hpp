@@ -15,7 +15,9 @@ template<class T> inline T load_word(const std::uint8_t *p) {
     return value;
 }
 
-bool relocated_pointer_run(const Image &image,std::uint32_t first,unsigned count);
+// Zero for an invalid run. A valid prefix returns its length, or
+// the full extent when all later fixups also preserve word boundaries.
+unsigned relocated_pointer_run(const Image &image,std::uint32_t first,unsigned count,unsigned extent);
 
 // Read an initial pointer only from an unambiguous, read-only data section.
 // Loader-written slots can initially contain addresses inside this same image.

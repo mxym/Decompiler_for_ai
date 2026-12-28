@@ -4,6 +4,7 @@
 #include "native_value_bits.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <map>
 #include <vector>
 
@@ -17,20 +18,21 @@ using Sites=std::vector<ThreadedSite>;
 
 // Repeated dispatches can each have hundreds of predecessors. Instead
 // of exploring their cross product, prove a loop invariant in a small
-// projection of the owner. Track one table register and the byte load
-// immediately before the transfer. No value at function entry is known.
+// projection of the owner. Track the table address and all GPRs still
+// carrying a zero-extended byte. No value at function entry is known.
 struct State {
     U32 address=0;
-    Reg index=ZYDIS_REGISTER_NONE;
-    bool strict=false;
+    unsigned bytes=0,aliases=0,proved=0;
 
     bool merge(const State &other) {
         const auto before=*this;
-        if (address!=other.address) address=0;
-        strict&=other.strict && address!=0;
-        if (index!=other.index) index=ZYDIS_REGISTER_NONE;
-        return address!=before.address || strict!=before.strict || index!=before.index;
+        aliases=address==other.address ? aliases&other.aliases : 0;
+        if (!aliases) address=0;
+        proved&=other.proved&aliases;
+        bytes&=other.bytes;
+        return before!=*this;
     }
+    bool operator==(const State &) const =default;
 };
 
 Reg byte_load(const Ins &ins,const Operand *v) {
@@ -41,6 +43,43 @@ Reg byte_load(const Ins &ins,const Operand *v) {
         v[1].mem.type!=ZYDIS_MEMOP_TYPE_MEM || v[1].mem.base==ZYDIS_REGISTER_RIP ||
         v[1].mem.base==ZYDIS_REGISTER_NONE || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) return ZYDIS_REGISTER_NONE;
     return enclosing64(v[0].reg.value);
+}
+
+unsigned bit(Reg r) {
+    const auto id=gpr_number(r);
+    return id<0 || id==4 ? 0 : 1u<<id;
+}
+
+Reg byte_copy(const Ins &ins,const Operand *v) {
+    if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.operand_count_visible!=2 ||
+        v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[0].size<32 ||
+        v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return ZYDIS_REGISTER_NONE;
+    return enclosing64(v[1].reg.value);
+}
+
+// Gate the owner walk on a nearby definition. The backward slice just
+// avoids scanning unrelated indirect jumps. The graph independently
+// checks every incoming path, including entries after the apparent load.
+bool nearby_byte(const Image &image,const TransferPaths &paths,U32 ip,Reg wanted) {
+    for (unsigned depth=0;depth<16;++depth) {
+        const auto size=paths.previous(ip);
+        if (!size || size>ip) return false;
+        ip-=size;
+        Ins ins;
+        Operand v[ZYDIS_MAX_OPERAND_COUNT];
+        if (!intel_decoder().read_data(image.at(ip,true),ins,v) || ins.length!=size ||
+            ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE) return false;
+        for (unsigned i=0;i<ins.operand_count;++i) {
+            if (v[i].type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
+                enclosing64(v[i].reg.value)!=wanted) continue;
+            if (i) return false;
+            if (byte_load(ins,v)==wanted) return true;
+            wanted=byte_copy(ins,v);
+            if (!bit(wanted)) return false;
+            break;
+        }
+    }
+    return false;
 }
 
 struct Dispatch {
@@ -66,7 +105,7 @@ struct Dispatch {
     std::map<U32,ThreadedSite> sites;
     std::map<U32,SwitchTable> switches;
     enum class Preservation { Unknown, Abi, Strict };
-    std::map<U32,Preservation> calls;
+    std::map<std::pair<U32,Reg>,Preservation> calls;
     unsigned fuel=0;
 
     bool push(U32 ip,const State &s,bool branch=false) {
@@ -91,19 +130,19 @@ struct Dispatch {
     // Reuse the same call summaries for every use of a helper. Check
     // even a conditional route for a write that contradicts the ABI.
     // Only a strict proof can contribute a successor or an xref.
-    Preservation preserved(U32 ip,const Ins &ins) {
+    Preservation preserved(U32 ip,const Ins &ins,Reg saved) {
         using P=Preservation;
         if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64) return P::Unknown;
-        if (!ins.raw.imm[0].is_relative) return win64_nonvolatile_gpr(base) ? P::Abi : P::Unknown;
+        if (!ins.raw.imm[0].is_relative) return win64_nonvolatile_gpr(saved) ? P::Abi : P::Unknown;
         const auto dest=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
         if (dest<=0 || dest>=image.pe.image_size) return P::Unknown;
-        const auto key=static_cast<U32>(dest);
+        const auto key=std::pair{static_cast<U32>(dest),saved};
         if (const auto it=calls.find(key);it!=calls.end()) return it->second;
-        if (calls.size()>=128) return P::Unknown;
-        const bool proved=direct_call_preserves(image,ip,ins,base,false) ||
-            (direct_selector_untouched(image,ip,ins)&(1u<<gpr_number(base)));
-        const auto how=proved ? P::Strict : win64_nonvolatile_gpr(base) &&
-            direct_call_preserves(image,ip,ins,base,true) ? P::Abi : P::Unknown;
+        if (calls.size()>=512) return P::Unknown;
+        const bool proved=direct_call_preserves(image,ip,ins,saved,false) ||
+            (direct_selector_untouched(image,ip,ins)&(1u<<gpr_number(saved)));
+        const auto how=proved ? P::Strict : win64_nonvolatile_gpr(saved) &&
+            direct_call_preserves(image,ip,ins,saved,true) ? P::Abi : P::Unknown;
         calls.emplace(key,how);
         return how;
     }
@@ -132,8 +171,11 @@ struct Dispatch {
     bool transfer(U32 ip,const Ins &ins,const Operand *v,State state) {
         const auto cat=ins.meta.category;
         const auto next=ip+ins.length;
-        const auto reg=state.index;
-        state.index=ZYDIS_REGISTER_NONE;
+        const auto sources=state.bytes;
+        // A condition may have excluded byte values. Do not export a
+        // full-domain claim through it, a call or a table dispatch.
+        if (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_CALL ||
+            (cat==ZYDIS_CATEGORY_UNCOND_BR && !ins.raw.imm[0].is_relative)) state.bytes=0;
         if (ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR || ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN ||
             ins.mnemonic==ZYDIS_MNEMONIC_XABORT || ins.mnemonic==ZYDIS_MNEMONIC_XEND ||
             ins.mnemonic==ZYDIS_MNEMONIC_INT3 || cat==ZYDIS_CATEGORY_INTERRUPT) return false;
@@ -144,29 +186,34 @@ struct Dispatch {
             if (ins.raw.imm[0].is_relative) {
                 const auto target=std::int64_t(next)+ins.raw.imm[0].value.s;
                 // LOOP also changes its implicit counter register.
-                if (cond && base==ZYDIS_REGISTER_RCX &&
+                if (cond && (state.aliases&bit(ZYDIS_REGISTER_RCX)) &&
                     (ins.mnemonic==ZYDIS_MNEMONIC_LOOP || ins.mnemonic==ZYDIS_MNEMONIC_LOOPE ||
-                     ins.mnemonic==ZYDIS_MNEMONIC_LOOPNE)) state={};
+                     ins.mnemonic==ZYDIS_MNEMONIC_LOOPNE)) {
+                    state.aliases&=~bit(ZYDIS_REGISTER_RCX);
+                    state.proved&=state.aliases;
+                    if (!state.aliases) state.address=0;
+                }
                 if (target>=start && target<end && !push(static_cast<U32>(target),state,true)) return false;
                 return !cond || push(next,state);
             }
             if (cond || ins.mnemonic!=ZYDIS_MNEMONIC_JMP || ins.operand_count_visible!=1) return false;
             if (!indexed_pointer(ins,v[0]) || v[0].mem.base!=base || v[0].mem.scale!=8)
                 return separate(ip,state);
-            if (!state.address || reg==ZYDIS_REGISTER_NONE || reg!=v[0].mem.index || reg==base) return false;
+            if (!(state.aliases&bit(base)) || v[0].mem.index==base || !(sources&bit(v[0].mem.index))) return false;
             const auto at=std::int64_t(state.address)+v[0].mem.disp.value;
             if (at<=0 || at>=image.pe.image_size) return false;
             const auto table=static_cast<U32>(at);
             auto [it,added]=domains.try_emplace(table);
             auto &group=it->second;
             if (domains.size()>8 || sites.size()>1024) return false;
-            sites[ip]={ip,table,state.strict};
+            const bool strict=(state.proved&bit(base))!=0;
+            sites[ip]={ip,table,strict};
             // Only strictly reachable tables are allowed to seed
             // successors. A weak incoming path to that same table can
             // subsequently invalidate a previously proven loop fact.
             if (added) group.in=state;
-            else if (!group.in.merge(state) && (group.visited || !state.strict)) return true;
-            if (!state.strict && !group.visited) return true;
+            else if (!group.in.merge(state) && (group.visited || !strict)) return true;
+            if (!strict && !group.visited) return true;
             group.visited=true;
             const auto *data=slots.byte_table(table);
             if (!data) return false;
@@ -181,27 +228,45 @@ struct Dispatch {
                 // fresh activation. A call into the body does not.
                 if (!ins.raw.imm[0].value.s || (to>start && to<end)) return false;
             }
-            if (state.address) {
-                const auto how=preserved(ip,ins);
-                if (how==Preservation::Unknown) state.address=0;
-                state.strict&=how==Preservation::Strict;
+            // Copies may cross different helpers. An ABI-only proof
+            // for a saved copy must not certify a later restore.
+            for (auto mask=state.aliases;mask;mask&=mask-1) {
+                const auto id=std::countr_zero(mask);
+                const auto how=preserved(ip,ins,static_cast<Reg>(ZYDIS_REGISTER_RAX+id));
+                if (how==Preservation::Unknown) state.aliases&=~(1u<<id);
+                if (how!=Preservation::Strict) state.proved&=~(1u<<id);
             }
+            if (!state.aliases) state.address=0;
             return push(next,state);
         }
         if (fixed_width::literal_barrier(ins,image.pe.subsystem)) return false;
-        state.index=byte_load(ins,v);
+        const auto source=bit(byte_copy(ins,v));
+        const bool copy=source && v[0].size==64 && (state.aliases&source);
+        const bool proved=(state.proved&source)!=0;
         for (unsigned i=0;i<ins.operand_count;++i) {
             const auto &dst=v[i];
-            if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
-                enclosing64(dst.reg.value)!=base) continue;
-            if (!i && ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                dst.size==64 && v[1].reg.value==base) continue;
-            state.address=0;
-            if (!i && ins.mnemonic==ZYDIS_MNEMONIC_LEA && dst.size==64 && ins.address_width==64 &&
-                v[1].type==ZYDIS_OPERAND_TYPE_MEMORY && v[1].mem.base==ZYDIS_REGISTER_RIP)
-                state.address=static_address(image,ip,ins,v[1]).value_or(0);
-            state.strict=state.address!=0;
+            if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            // Includes implicit and partial writes (AH, MUL, CMOV).
+            const auto keep=~bit(dst.reg.value);
+            state.bytes&=keep;
+            state.aliases&=keep;
+            state.proved&=keep;
         }
+        if (copy) {
+            state.aliases|=bit(v[0].reg.value);
+            if (proved) state.proved|=bit(v[0].reg.value);
+        } else if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && v[0].reg.value==base && ins.address_width==64 &&
+                   v[1].type==ZYDIS_OPERAND_TYPE_MEMORY && v[1].mem.base==ZYDIS_REGISTER_RIP) {
+            if (const auto at=static_address(image,ip,ins,v[1]);at && *at) {
+                if (*at!=state.address) state.aliases=state.proved=0;
+                state.address=*at;
+                state.aliases|=bit(base);
+                state.proved|=bit(base);
+            }
+        }
+        if (!state.aliases) state.address=0;
+        if (sources&source) state.bytes|=bit(v[0].reg.value);
+        else state.bytes|=bit(byte_load(ins,v));
         return push(next,state);
     }
 
@@ -256,12 +321,7 @@ bool TransferPaths::threaded_table(const Image &image,FilePointers &slots,U32 si
     if (!cache || cache->version!=revision || site<cache->start || site>=cache->end || cache->reg!=base) {
         // No new owner scan for a plain register jump, a word table,
         // a fixed index, or a byte table the usual walk already solved.
-        const auto length=previous(site);
-        if (!length || length>site) return false;
-        Ins ins;
-        Operand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(image.at(site-length,true),ins,v) || ins.length!=length ||
-            byte_load(ins,v)!=index) return false;
+        if (!nearby_byte(image,*this,site,index)) return false;
         const auto owner=image.runtime_piece(site);
         if (!owner || !owner->win64_unwind || owner->begin!=owner->entry ||
             owner->end!=owner->entry_end || owner->end<=owner->begin || owner->handler ||

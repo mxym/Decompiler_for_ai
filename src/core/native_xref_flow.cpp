@@ -697,6 +697,7 @@ TransferPaths::TableInputs TransferPaths::table_inputs(const Image &image,std::u
         bool abi=false;
     };
     TableInputs result;
+    bool by_convention=false;
     // Once a selector becomes a literal, earlier instructions can only
     // affect its table base and flags. Share that suffix for all small
     // literals with the exact same base expression and flag constraints.
@@ -710,6 +711,7 @@ TransferPaths::TableInputs TransferPaths::table_inputs(const Image &image,std::u
     auto append=[&](std::uint64_t va,std::uint64_t selector,bool abi) {
         if (abi) {
             if (selector<64) result.abi_indices|=UINT64_C(1)<<selector;
+            else result.closed=false;
             return;
         }
         const auto pair=std::pair{va,selector};
@@ -832,7 +834,7 @@ TransferPaths::TableInputs TransferPaths::table_inputs(const Image &image,std::u
                         // A calling convention can justify an interactive
                         // case query, never a confirmed edge in the index.
                         if (local && nonvolatile_gpr(r,image.sysv_abi()) && direct_call_preserves(image,ip,ins,r,true)) {
-                            result.closed=false;
+                            by_convention=true;
                             if (term==&next.base) result.base_known=false;
                             next.abi=true;
                         } else term->reg=-2;
@@ -1077,6 +1079,11 @@ TransferPaths::TableInputs TransferPaths::table_inputs(const Image &image,std::u
         }
     }
     result.closed &= !result.pairs.empty() || result.guarded_indices;
+    if (by_convention) {
+        result.abi_covered=result.closed && result.base_known && !result.distinct &&
+                           result.abi_indices && !result.guarded_indices;
+        result.closed=false;
+    }
     return result;
 }
 
@@ -3239,6 +3246,26 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                                 info.loop_base=args[0].reg.value==a && ip+ins.length==site &&
                                                !input.stack && !input.table && input.reg==gpr(a);
                                 info.index=gpr(mem.index);
+                                // Only the caller's ABI projection can use
+                                // this proof. Require a single producer of the
+                                // jump target and every literal row accounted
+                                // for. A new destination would add predecessors
+                                // and require a fresh closure, so reject it.
+                                if (inputs.abi_covered && info.loop_base && sole && at==site && fallthrough &&
+                                    out.complete && !path.spill && out.imports.empty() &&
+                                    out.selected.size()==inputs.pairs.size() && !image.sysv_abi()) {
+                                    if (const auto range=image.function_range(site)) {
+                                        bool repeats=true;
+                                        for (auto rows=inputs.abi_indices;rows;rows&=rows-1) {
+                                            const auto dest=conditional_target(image,slots,*range,*address,{},std::countr_zero(rows));
+                                            if (!dest || std::find(out.values.begin(),out.values.end(),*dest)==out.values.end()) {
+                                                repeats=false;
+                                                break;
+                                            }
+                                        }
+                                        info.same_local_targets=repeats;
+                                    }
+                                }
                             }
                         }
                         describe(path,std::move(expr),info);

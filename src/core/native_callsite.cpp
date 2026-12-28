@@ -5765,7 +5765,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     if (!recursive && !code.windowed && !code.partial.empty() && !body.call_exits) {
         body.call_exits=restored_caller_writes(image,code) ||
             (!code.overlap && !code.fragment && !code.resume_rva && !code.switch_limited &&
-             code.jumps.empty() && switch_call_writes(image,code.switches,code.partial,
+             !code.switches.empty() && code.jumps.empty() && switch_call_writes(image,code.switches,code.partial,
                                                        code.ops.begin()->first,*code.bound));
     }
     const bool restored=!recursive && body.call_exits.value_or(false);

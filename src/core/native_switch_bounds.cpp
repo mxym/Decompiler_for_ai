@@ -1562,7 +1562,10 @@ struct Frame {
                     std::find(f.saved.begin(),f.saved.begin()+f.count,v[0].reg.value)!=f.saved.begin()+f.count) return {};
                 f.saved[f.count++]=v[0].reg.value;
                 proof[used++]={Op::Push,ip-start,static_cast<unsigned>(number(v[0])),0};
-            } else if (ins.mnemonic==ZYDIS_MNEMONIC_SUB) {
+            } else if (ins.mnemonic==ZYDIS_MNEMONIC_SUB ||
+                       (ins.mnemonic==ZYDIS_MNEMONIC_ADD && 0-rsp_change(ins,v)==layout->bytes)) {
+                // fixed_stack_allocation also verifies SUB RSP,RAX
+                // after a stack probe and ADD RSP,negative immediate.
                 proof[used++]={Op::Allocate,ip-start,0,layout->bytes};
             } else if (xmm_store_copy(ins,v)) {
                 proof[used++]={Op::SaveXmm,ip-start,static_cast<unsigned>(xmm_id(v[1].reg.value)),
@@ -1591,21 +1594,25 @@ struct Frame {
                 if (n!=prologue+ip-begin) return 0;
                 return ip+ins.length==body ? active : n+ins.length;
             }
-            // Track a bounded number of temporary SysV argument slots
-            // below the fixed allocation. The state merges by equality,
-            // so bypassing a cleanup cannot certify a tail transfer.
+            // Besides SysV argument slots, size-optimized code uses
+            // PUSH imm / POP reg as a short move. Track the depth
+            // through scheduling and joins, never across a Win64 call.
             constexpr unsigned max_slots=32;
             if (n>=active-max_slots) {
                 const auto slots=active-n;
                 if (ins.meta.category==ZYDIS_CATEGORY_CALL)
-                    return (bytes+8*(count+slots))%16==8 && (!primary_frame || bytes>=32) &&
+                    return (bytes+8*(count+slots))%16==8 && (!primary_frame || (!slots && bytes>=32)) &&
                            ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
                            ins.operand_width==64 ? n : 0;
                 if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64)
-                    return !primary_frame && slots<max_slots ? n-1 : 0;
-                const bool discard=ins.mnemonic==ZYDIS_MNEMONIC_POP && number(v[0])>=0 &&
-                    v[0].size==64 && v[0].reg.value!=ZYDIS_REGISTER_RSP && !nonvolatile_gpr(v[0].reg.value,!primary_frame);
-                if (slots && discard) return n+1;
+                    return slots<max_slots && (!primary_frame || v[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                        ? n-1 : 0;
+                const bool pop=ins.mnemonic==ZYDIS_MNEMONIC_POP && number(v[0])>=0 &&
+                    v[0].size==64 && v[0].reg.value!=ZYDIS_REGISTER_RSP;
+                const bool discard=pop && !nonvolatile_gpr(v[0].reg.value,!primary_frame);
+                if (slots && pop && (discard || (primary_frame &&
+                    std::find(saved.begin(),saved.begin()+count,v[0].reg.value)!=saved.begin()+count)))
+                    return n+1;
                 if (slots && ins.mnemonic==ZYDIS_MNEMONIC_ADD && number(v[0])>=0 &&
                     v[0].reg.value==ZYDIS_REGISTER_RSP && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                     v[1].imm.value.u<=8*slots && !(v[1].imm.value.u%8))
@@ -2650,6 +2657,9 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             if (loop.base!=fixed_switch_base && regs[loop.base].rva!=loop.address) { retry=candidate; return {}; }
             // For entries before the local guard, read_switch has already
             // checked the selector (including guarded memory reloads).
+            if (table.masked_extent && regs[loop.index].maximum>=table.masked_extent) {
+                retry=candidate; return {};
+            }
             if ((loop.header==loop.load || loop.copied) && regs[loop.index].maximum>=table.targets.size()) {
                 retry=candidate; return {};
             }
@@ -2893,13 +2903,15 @@ bool closed_switch_loop(const Image &image,std::uint32_t start,std::uint32_t jum
 bool switch_call_writes(const Image &image,const std::map<std::uint32_t,SwitchTable> &tables,
                         std::string_view partial,std::uint32_t start,std::uint32_t end) {
     const bool pairs=partial=="table bounds proven on known paths only";
-    if (image.sysv_abi() || image.is_elf() || tables.empty() ||
+    if (image.sysv_abi() || image.is_elf() || (tables.empty() && partial!="unresolved indirect jump") ||
         (!pairs && partial!="unresolved indirect jump" &&
          partial!="unresolved indirect jump, table bounds proven on known paths only")) return false;
     for (const auto &[ip,table]:tables)
         if (table.prefix || table.roots_only || !table.other_local.empty() ||
             (table.possible() && !table.loop)) return false;
-    Query query{Goal::Closure,start,tables.begin()->first,0,0,{}};
+    // Without a dispatch table the entry identifies the same primary
+    // frame. Every unlisted jump must then be a restored tail.
+    Query query{Goal::Closure,start,tables.empty() ? start : tables.begin()->first,0,0,{}};
     if (pairs) {
         LocalSpills spills;
         query.local_pairs=&spills;
@@ -3052,8 +3064,15 @@ bool switch_coverage(const Image &image,Tables &tables,std::string &partial,
     const bool padded=partial=="extent ends at fall-through";
     if ((partial.empty() || partial=="interrupt transfer" || padded) &&
         closed_tables(image,tables,first,last,padded)) {
-        // A conditional prefix can establish the hoisted base again
-        // on all known edges, but cannot close the rest of the graph.
+        // A bounded pointer run can be complete for local predecessors
+        // without proving which indices are valid source cases. The
+        // joint walk rechecked the base and mask at every table read.
+        for (auto &[ip,table]:tables) {
+            if (table.prefix && table.loop && table.masked_extent && !table.roots_only &&
+                table.pointer_slots && table.pointer_slots<table.masked_extent)
+                table.local_complete=true;
+        }
+        // Other conditional prefixes cannot close the graph.
         const bool subset=std::any_of(tables.begin(),tables.end(),[](const auto &entry) {
             return entry.second.prefix && !entry.second.checked_local_domain();
         });

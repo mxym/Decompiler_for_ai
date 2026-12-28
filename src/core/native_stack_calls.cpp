@@ -989,7 +989,7 @@ struct Caller {
     Image::StackAllocation frame{};
     LocalSlots locals;
     int bias=outside;
-    bool padded=false,checked_loops=false;
+    bool padded=false,checked_loops=false,project_roots=false;
     std::map<U32,const std::vector<U32> *> conditional;
     std::vector<Point> ops;
     struct Common {
@@ -1040,7 +1040,7 @@ struct Caller {
         std::string_view partial=window ? window->listing.partial : code.partial;
         if ((window ? window->listing.switch_limited : code.switch_limited) && partial.empty()) return false;
         if (!switches().empty() && jumps().empty() &&
-            (partial=="table bounds proven on known paths only" ||
+            (partial=="unresolved indirect jump" || partial=="table bounds proven on known paths only" ||
              partial=="unresolved indirect jump, table bounds proven on known paths only")) {
             checked_loops=switch_call_writes(image,switches(),partial,entry,frame.end);
             return checked_loops;
@@ -1072,7 +1072,13 @@ struct Caller {
         if (partial!="unresolved indirect jump") return false;
         if (shared_domains()) return true;
         conditional.clear();
-        return !window && restored_register_exits(image,code);
+        if ((window ? window->listing.abi_edges : code.abi_edges) && !jumps().empty()) {
+            project_roots=true;
+            return true;
+        }
+        if (!window && restored_register_exits(image,code)) return true;
+        return switches().empty() && jumps().empty() &&
+            switch_call_writes(image,switches(),partial,entry,frame.end);
     }
 
     bool frame_at_entry() {
@@ -1083,7 +1089,7 @@ struct Caller {
         } else if (code.windowed) {
             if (!window || (!code.window_incoming && window->listing.partial.empty()) ||
                 window->listing.overlapping || window->listing.apx ||
-                !window->listing.call_entries.empty() || window->listing.resume ||
+                (!window->listing.call_entries.empty() && !window->listing.abi_edges) || window->listing.resume ||
                 window->listing.ops.empty() || window->listing.ops.front().ip!=entry ||
                 window->listing.ops.size()>65536) return false;
         } else if (window || !code.bound || code.ops.empty() || code.ops.begin()->first!=entry ||
@@ -1221,6 +1227,10 @@ struct Caller {
         } else if (window) {
             const auto &list=window->listing;
             if (list.incoming.size()!=list.labels.size()) return false;
+            if (!project_roots && !list.call_entries.empty()) return false;
+            std::vector<U32> roots=list.call_entries;
+            std::sort(roots.begin(),roots.end());
+            auto root=roots.begin();
             ops.reserve(list.ops.size());
             auto label=list.labels.begin();
             for (auto &op:list.ops) {
@@ -1228,15 +1238,21 @@ struct Caller {
                 const auto count=label!=list.labels.end() && *label==op.ip ? list.incoming[label-list.labels.begin()] : 0;
                 // Never mix a page's rewritten operands or names into
                 // an index shared with other windows.
-                ops.push_back({op,nullptr,0,count});
+                while (root!=roots.end() && *root<op.ip) ++root;
+                const auto provisional=root!=roots.end() && *root==op.ip;
+                ops.push_back({op,nullptr,0,provisional ? 0u : count});
             }
         } else {
             ops.reserve(code.ops.size());
             for (const auto &[ip,op]:code.ops) {
-                if ((op.non_branch_entry && ip!=entry) || op.remote_label) return false;
+                // Only discard discovery's extra labels for already
+                // accounted jumps. Actual direct interior calls are
+                // rejected below, including calls to the same address.
+                const bool provisional=project_roots && op.indirect_entry;
+                if ((op.non_branch_entry && ip!=entry && !provisional) || op.remote_label) return false;
                 auto flow=op.as_flow(ip,image.pe.subsystem);
                 flow.interrupt=op.ins.meta.category==ZYDIS_CATEGORY_INTERRUPT && !op.no_return;
-                ops.push_back({flow,&op,0,op.incoming});
+                ops.push_back({flow,&op,0,provisional ? 0u : op.incoming});
             }
         }
         group_edges();

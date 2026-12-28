@@ -408,7 +408,10 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             code.labels.insert(code.labels.end(),todo.begin(),todo.end());
             if (todo.empty() && !summary.complete) {
                 issue("unresolved indirect jump");
-                if (r.end) code.conditional_jump=summary.conditional_jump;
+                if (r.end) {
+                    code.conditional_jump=summary.conditional_jump;
+                    code.abi_edges=summary.abi_edges && entries.empty();
+                }
             }
         }
     }
@@ -4030,7 +4033,8 @@ NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit,
     // separately for every call or for each of its rendering windows.
     const bool point=format.require_call && limit==1 && !skip && !count && !state->image.project;
     if (point && range.end && !fn.call_exits && !code.partial.empty() && !code.incoming.empty() &&
-        code.incoming.size()==code.labels.size() && code.jumps.empty() && code.call_entries.empty())
+        !code.switches.empty() && code.incoming.size()==code.labels.size() && code.jumps.empty() &&
+        code.call_entries.empty())
         fn.call_exits=switch_call_writes(state->image,code.switches,code.partial,range.start,*range.end);
     const auto before=fn.predecessors.storage_bytes();
     auto result=state->body_pages.page(state->image,range,fn.offsets,{code,fn.predecessors},

@@ -2389,23 +2389,33 @@ std::string relative_targets(const Image &image,FilePointers &slots,FunctionRegi
 }
 } // namespace
 
-bool relocated_pointer_run(const Image &image,std::uint32_t first,unsigned count) {
-    if (first<16 || (first&7) || count<2 || count>256 ||
-        std::uint64_t(first)+(count+1)*8>image.pe.image_size) return false;
+unsigned relocated_pointer_run(const Image &image,std::uint32_t first,unsigned count,unsigned extent) {
+    if (first<16 || (first&7) || count<2 || count>256 || extent<=count ||
+        std::uint64_t(first)+std::uint64_t(extent)*8>image.pe.image_size) return 0;
     // Require exactly one DIR64 per pointer. Reject a run cut out of
     // another array, partial overlap, or another fixup in a boundary word.
     const auto end=first+count*8;
+    bool local=extent<=256;
+    const auto limit=local ? first+extent*8 : end+8;
     std::bitset<256> seen;
-    const bool valid=relocation_entries(image,(first-15)&~4095u,(end+7)&~4095u,
+    unsigned pointers=0;
+    const bool valid=relocation_entries(image,(first-15)&~4095u,(limit-1)&~4095u,
         [&](std::uint32_t ip,unsigned type) {
-            if (ip<first-15 || ip>=end+8) return true;
-            if (ip<first || ip>=end || (ip&7) || type!=10) return false;
+            if (ip<first-15 || ip>=limit) return true;
+            if (ip<first || (ip>=end && ip<end+8)) return false;
             const auto n=(ip-first)/8;
-            if (seen.test(n)) return false;
+            if ((ip&7) || type!=10 || seen.test(n)) {
+                // A bad suffix cannot justify a closed local graph,
+                // but does not invalidate the verified prefix.
+                local=false;
+                return ip>=end;
+            }
             seen.set(n);
+            pointers+=ip<end;
             return true;
         });
-    return valid && seen.count()==count;
+    if (!valid || pointers!=count) return 0;
+    return local ? extent : count;
 }
 
 bool valid_arm(const Image &image,FunctionRegions::Span function,std::span<const FlowInstruction> ops,std::uint32_t ip) {
