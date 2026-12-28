@@ -77,7 +77,7 @@ python "$bench/run_modules.py" dfa $dfa $manifest "$data/candidate"
 python "$bench/score_modules.py" $manifest "$data/measure" "$data/candidate-report" --dfa-captures "$data/candidate" --check-gaps $dfa
 ```
 
-- `summary.json` 记录总量、项目等权均值、每个文件的结果和可选的补查。每组仅统计有合格样本的项目，缺失整份采集会中止评分。补查不改变原分数。
+- `summary.json` 记录总量、项目等权均值、每个文件的结果和可选的补查。每组仅统计有合格样本的项目，缺失整份采集会中止评分。补查不改变原分数。`--check-gaps` 还会用缺失的条件分支地址查询 `function-asm`，单独统计首 4,096 行中地址和目标均匹配的条件跳转。
 - `per_image.csv` 每个文件、每个工具一行。分母为零表示该文件无相应测试点。`differences.csv` 保留调用、引用、分支、跳表和实参未匹配处的 RVA。
 - `measure_session.py` 逐文件、逐类命令启动 DFA 精简会话，统计首屏请求和 JSON 回复的总 token。用 `measure_call_values.py` 另测指定调用点的常量追问。
 - 对照样本的编译器记录只用于校验、选取问题或评分。请将工具输出、数据库、日志、原文件及调试信息留在本地。

@@ -32,10 +32,18 @@ struct InstructionNeighbors {
     }
     std::string note() const;
 };
+// The address identifying the selected code can differ from the text
+// of the query, e.g. a switch selector or a dispatch through a wrapper.
+struct HandlerSite {
+    std::uint32_t handler=0;
+    std::optional<std::uint32_t> at;
+    bool checked=false,shared=false,via_jump=false,local_only=false;
+};
+
 struct BatchFunction {
     std::string address;
     std::optional<FlowRange> range;
-    std::uint32_t handler = 0;
+    HandlerSite context;
 };
 struct BodyFormat {
     bool overview=false,terse=false;
@@ -138,6 +146,12 @@ public:
                         const FunctionCode *recent=nullptr,bool compact=false);
     NativeAnswer local(FlowRange range, std::uint32_t target, NativeMode mode, std::string_view reg, unsigned limit,
                        bool function_entry,const FunctionCode *recent=nullptr);
+    struct SecondaryAnchor {
+        std::uint32_t start,sole;
+        bool via_jump,local_only=false;
+    };
+    std::optional<SecondaryAnchor> secondary_anchor(FlowRange range,std::span<const std::uint32_t> entries,
+        std::uint32_t target,std::span<const std::uint32_t> direct_entries);
     // The supplied handlers or external branch targets are independent
     // entries in one runtime range. They inherit no normal-entry state.
     std::optional<NativeAnswer> secondary_local(FlowRange range,std::span<const std::uint32_t> entries,

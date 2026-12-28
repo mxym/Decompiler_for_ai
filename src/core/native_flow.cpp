@@ -2906,6 +2906,7 @@ struct FlowSession::State {
     // A handler graph never replaces or certifies the normal listing.
     std::unique_ptr<FunctionView> handlers;
     bool table_view=false;
+    Graph *secondary_graph(FlowRange,std::span<const std::uint32_t> entries,bool slots);
     // Bound a session's state cache to one summary. No flow views or
     // instruction contexts are retained when the request changes.
     std::optional<FlowRange> state_range;
@@ -4298,7 +4299,7 @@ static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowR
                                    std::uint32_t target,unsigned limit,unsigned skip,bool compact);
 
 struct ExternalRoots {
-    std::uint32_t sole;
+    std::uint32_t sole,first;
     bool from_jump;
 };
 
@@ -4312,13 +4313,15 @@ static std::optional<ExternalRoots> external_roots(const Graph &graph,FlowRange 
     std::vector<bool> seen(graph.blocks.size());
     seen[dest]=true;
     unsigned count=0;
-    std::uint32_t sole_entry=0;
+    std::uint32_t sole_entry=0,first=target;
     bool from_jump=false;
+    const bool stop_at_trap=slot_roots || graph.code.partial.find("interrupt transfer")!=std::string::npos;
     for (std::size_t i=0;i<pending.size();++i) {
         const auto block=pending[i];
         const auto ip=graph.code.ops[graph.blocks[block].first].ip;
         if (ip==range.start) return {};
-        if (slot_roots) {
+        first=std::min(first,ip);
+        if (stop_at_trap) {
             // An unrelated slot can terminate at a trap. No selected
             // path may depend on resuming execution past an interrupt.
             for (auto n=graph.blocks[block].first;n<=graph.blocks[block].last;++n) {
@@ -4340,18 +4343,14 @@ static std::optional<ExternalRoots> external_roots(const Graph &graph,FlowRange 
         }
     }
     if (!count) return {};
-    return ExternalRoots{count==1 ? sole_entry : 0,from_jump};
+    return ExternalRoots{count==1 ? sole_entry : 0,first,from_jump};
 }
 
-std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::span<const std::uint32_t> entries,
-                      std::uint32_t target,std::optional<NativeMode> mode,std::string_view reg,unsigned limit,unsigned skip,
-                      std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries,bool compact,
-                      std::vector<std::uint32_t> *slot_roots) {
+Graph *FlowSession::State::secondary_graph(FlowRange range,std::span<const std::uint32_t> entries,bool slots) {
     if (!range.end || entries.empty() || entries.size()>4096 || !std::is_sorted(entries.begin(),entries.end()) ||
         entries.front()<=range.start || entries.back()>=*range.end) return {};
-    const auto &image=state->image;
-    auto &saved=state->handlers;
-    if (!saved || saved->range!=range || state->table_view!=bool(slot_roots) ||
+    auto &saved=handlers;
+    if (!saved || saved->range!=range || table_view!=slots ||
         !std::ranges::equal(saved->graph->entries,entries)) {
         // Decode all roots in a common address space to catch overlapping
         // instructions, including edges from a higher-address handler.
@@ -4364,10 +4363,10 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
         // ordinary branches after the selected slot. Inferring a second
         // transfer here would silently add another selector condition.
         auto listing=discover(image,range,bytes,{},max_bytes/sizeof(Op),image.contiguous_code(range.start,bytes.size()),
-                              !slot_roots,false,TransferView::Edges,nullptr,entries);
+                              !slots,false,TransferView::Edges,nullptr,entries);
         if (listing.ops.empty() || listing.overlapping || listing.resume ||
             !listing.call_entries.empty() || listing_bytes(listing)>max_bytes) return {};
-        if (slot_roots) {
+        if (slots) {
             // A sibling can stop at an indirect jump or a trap. Keep
             // decode errors and truncated paths out of this view.
             for (std::string_view rest=listing.partial;!rest.empty();) {
@@ -4379,7 +4378,7 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
             }
             // This reduced graph omits the primary graph's indirect
             // successors. Do not reinterpret any of their instructions.
-            const auto &primary=state->function_for(range).code.ops;
+            const auto &primary=function_for(range).code.ops;
             auto known=primary.begin();
             for (const auto &op:listing.ops) {
                 while (known!=primary.end() && known->ip<op.ip && op.ip-known->ip>=known->length) ++known;
@@ -4387,24 +4386,61 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
                 if (op.ip!=known->ip && (known->ip<op.ip || known->ip-op.ip<op.length)) return {};
             }
         } else if (!listing.partial.empty() && listing.partial!="unresolved indirect jump" &&
-                   listing.partial!="table bounds proven on known paths only" &&
+                   listing.partial!="interrupt transfer" && listing.partial!="table bounds proven on known paths only" &&
                    !padded_flow_exit(image,range,listing)) return {};
         auto view=std::make_unique<FunctionView>();
         view->range=range;
         view->code=std::move(listing);
-        view->graph=std::make_unique<Graph>(view->code,state->origin);
+        view->graph=std::make_unique<Graph>(view->code,origin);
         for (auto ip:entries) if (view->graph->block_at(ip)==missing) return {};
         view->graph->entries.assign(entries.begin(),entries.end());
         saved=std::move(view);
-        state->table_view=slot_roots!=nullptr;
+        table_view=slots;
     }
-    auto &graph=*saved->graph;
+    return saved->graph.get();
+}
+
+std::optional<FlowSession::SecondaryAnchor> FlowSession::secondary_anchor(FlowRange range,
+        std::span<const std::uint32_t> entries,std::uint32_t target,std::span<const std::uint32_t> jumps) {
+    const auto *g=state->secondary_graph(range,entries,false);
+    if (!g) return {};
+    const auto roots=external_roots(*g,range,target,jumps,nullptr);
+    if (!roots) return {};
+    // A page beginning at a higher address cannot follow jumps
+    // below its start. Keep the entry attribution, but decode the
+    // common part without importing any one predecessor's state.
+    auto block=g->block_at(target);
+    // A known path still certifies the instructions within this
+    // block. Other, open paths preclude a unique entry attribution.
+    if (!g->code.partial.empty())
+        return SecondaryAnchor{g->code.ops[g->blocks[block].first].ip,0,roots->from_jump,true};
+    if (roots->sole && roots->first==roots->sole)
+        return SecondaryAnchor{roots->sole,roots->sole,roots->from_jump};
+    while (!g->external(block) && !g->call_entry(block,range.start)) {
+        const auto parents=g->predecessors(block);
+        if (parents.size()!=1 || parents.front()>=block) break;
+        const auto &prior=g->code.ops[g->blocks[parents.front()].last];
+        if (prior.interrupt || prior.flow==Flow::Conditional) break;
+        block=parents.front();
+    }
+    return SecondaryAnchor{g->code.ops[g->blocks[block].first].ip,roots->sole,roots->from_jump};
+}
+
+std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::span<const std::uint32_t> entries,
+                      std::uint32_t target,std::optional<NativeMode> mode,std::string_view reg,unsigned limit,unsigned skip,
+                      std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries,bool compact,
+                      std::vector<std::uint32_t> *slot_roots) {
+    const auto &image=state->image;
+    auto *joint=state->secondary_graph(range,entries,slot_roots!=nullptr);
+    if (!joint) return {};
+    auto &graph=*joint;
     const bool conditional=graph.code.partial=="table bounds proven on known paths only";
     if (conditional && mode==NativeMode::Explain) return {};
     const auto roots=external_roots(graph,range,target,direct_entries,slot_roots);
     if (!roots) return {};
     if (!mode) return NativeAnswer{};
-    sole_entry=graph.code.partial=="unresolved indirect jump" || conditional ? 0 : roots->sole;
+    sole_entry=graph.code.partial=="unresolved indirect jump" ||
+               graph.code.partial=="interrupt transfer" || conditional ? 0 : roots->sole;
     if (mode==NativeMode::Explain) {
         // Only an actual incoming branch can extend normal CALL coverage.
         // A landing pad alone requires the separate protected-call proof.

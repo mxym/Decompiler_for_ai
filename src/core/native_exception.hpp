@@ -37,6 +37,7 @@ struct ExceptionRootScan {
     explicit ExceptionRootScan(const Image &im) : image(im) {}
     ExceptionPaths get(const Image::RuntimePiece &piece,bool known_gnu);
     ExceptionPaths describe(const Image::RuntimePiece &piece,bool details);
+    std::vector<std::uint32_t> split_entries(const Image::RuntimePiece &cold);
 private:
     Language identify(const Image::RuntimePiece &piece);
     const Image &image;
@@ -56,7 +57,16 @@ struct ExceptionCache {
         }
         return paths;
     }
+    std::span<const std::uint32_t> split_entries(const Image::RuntimePiece &cold) {
+        if (cold.entry!=split_entry) {
+            incoming=scan.split_entries(cold);
+            split_entry=cold.entry;
+        }
+        return incoming;
+    }
 private:
+    std::uint32_t split_entry=0;
+    std::vector<std::uint32_t> incoming;
     ExceptionRootScan scan;
     std::optional<std::uint32_t> entry;
     std::uint32_t data=0;

@@ -3102,6 +3102,13 @@ def check_outgoing_space(exe, path):
     for desc in ("01050200 05e20130", "01050200 05f20150", "01050200 04f20130"):
         inspect(add[0], desc, add[2], valid=False)
 
+    # SUB imm32 and ADD imm8 with the sign bit set both reserve 128
+    # bytes. Match the PUSH itself too, including its end offset.
+    for start, end in ((add[0], "05"), ("53 4881ec80000000", "08")):
+        for count, saves, valid in (("02", "0130", True), ("02", "0150", False),
+                                    ("02", "0230", False), ("01", "0000", False)):
+            inspect(start, f"01{end}{count}00 {end}f2{saves}", add[2], valid=valid)
+
     # A delayed nonvolatile save may share the SUB offset or occupy a
     # chained range. Never count that slot in the outgoing area.
     inspect("48895c2408 4883ec38", "01090300 09340800 09620000", "488b5c2440 4883c438 c3")

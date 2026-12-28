@@ -1953,6 +1953,68 @@ ExceptionPaths ExceptionRootScan::get(const Image::RuntimePiece &fn,bool known_g
     }
     return read_paths(image,fn,lang,known_gnu,PathMode::Roots);
 }
+std::vector<std::uint32_t> ExceptionRootScan::split_entries(const Image::RuntimePiece &cold) {
+    std::vector<std::uint32_t> entries;
+    const auto lang=identify(cold);
+    if (lang!=Language::Gnu && lang!=Language::GnuC) return entries;
+    unsigned left=2048,walks=8;
+    // A raw displacement is a cheap reason to inspect a possible
+    // sibling. Only edges reached in its actual listing count.
+    const auto possible_edge=[&](const Image::RuntimePiece &owner) {
+        auto bytes=image.at(owner.begin,true);
+        bytes=bytes.first(std::min<std::size_t>(owner.end-owner.begin,bytes.size()));
+        for (unsigned i=0;i+2<=bytes.size();++i) {
+            if (bytes[i]==0xeb || (bytes[i]&0xf0)==0x70) {
+                const auto to=std::int64_t(owner.begin)+i+2+std::bit_cast<std::int8_t>(bytes[i+1]);
+                if (to>=cold.begin && to<cold.end) return true;
+            }
+            if (i+5>bytes.size() || (bytes[i]!=0xe9 && !(i && bytes[i-1]==0x0f && (bytes[i]&0xf0)==0x80))) continue;
+            std::int32_t delta;
+            std::memcpy(&delta,bytes.data()+i+1,4);
+            const auto to=std::int64_t(owner.begin)+i+5+delta;
+            if (to>=cold.begin && to<cold.end) return true;
+        }
+        return false;
+    };
+    for (const auto &owner:image.split_frames(cold)) {
+        const auto paths=read_paths(image,owner,lang,false,PathMode::Roots);
+        if (!paths.gnu_roots) continue;
+        bool linked=false;
+        for (const auto &p:paths.paths) {
+            if (!left--) return {};
+            const auto jump=landing_jump(image,p.entry,owner.end);
+            if (!jump || *jump<cold.begin || *jump>=cold.end) continue;
+            linked=true;
+            if (*jump>cold.begin) entries.push_back(*jump);
+        }
+        // A normal branch or a switch can share the cold record
+        // with cleanups. Never infer fallthrough past a noreturn call.
+        if (!walks || owner.end-owner.begin>65536 || (!linked && !possible_edge(owner))) continue;
+        --walks;
+        const auto code=peer_listing(image,{owner.begin,owner.end},&paths);
+        if (code.overlapping || code.resume || code.switch_limited) continue;
+        for (const auto &[ip,table]:code.switches) {
+            if (table.possible() || table.prefix || table.roots_only || ip<owner.begin || ip>=owner.end) continue;
+            table.each_transfer([&](std::uint32_t dest,unsigned) {
+                if (dest>cold.begin && dest<cold.end) entries.push_back(dest);
+            });
+        }
+        for (const auto &op:code.ops) {
+            if ((op.flow!=Flow::Jump && op.flow!=Flow::Conditional) ||
+                op.target<=cold.begin || op.target>=cold.end ||
+                op.ip<owner.begin || op.ip>=owner.end) continue;
+            const auto raw=image.at(op.ip,true);
+            ZydisDecodedInstruction branch;
+            if (intel_decoder().read(raw,branch,nullptr) && branch.length==op.length &&
+                branch.raw.imm[0].is_relative && branch.mnemonic!=ZYDIS_MNEMONIC_XBEGIN &&
+                std::int64_t(op.ip)+branch.length+branch.raw.imm[0].value.s==op.target)
+                entries.push_back(op.target);
+        }
+    }
+    std::sort(entries.begin(),entries.end());
+    entries.erase(std::unique(entries.begin(),entries.end()),entries.end());
+    return entries;
+}
 NativeAnswer ExceptionPaths::page(unsigned limit,unsigned skip) const {
     NativeAnswer answer;
     answer.scope=format;

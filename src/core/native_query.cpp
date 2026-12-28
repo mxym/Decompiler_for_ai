@@ -1039,13 +1039,7 @@ std::string exception_label(const native::ExceptionPaths &paths,std::uint32_t at
     return result;
 }
 
-// The address identifying the selected code can differ from the text
-// of the query, e.g. a switch selector or a dispatch through a wrapper.
-struct HandlerSite {
-    std::uint32_t handler=0;
-    std::optional<std::uint32_t> at;
-    bool checked=false;
-};
+using native::HandlerSite;
 
 struct FunctionLocations {
     const native::Image &image;
@@ -1055,6 +1049,7 @@ struct FunctionLocations {
     const native::ReferenceIndex *index = nullptr;
     std::span<const std::uint64_t> reader_entries{};
     std::uint64_t selected_reader=0;
+    native::ExceptionCache *exceptions=nullptr;
 
     native::InstructionPosition position(native::FlowRange range,std::uint32_t at,
                                          std::uint32_t *interior_start=nullptr,
@@ -1087,27 +1082,23 @@ struct FunctionLocations {
     static bool unlisted(native::InstructionPosition position) {
         return position==native::InstructionPosition::Unreached || position==native::InstructionPosition::Unknown;
     }
-    // A shared cleanup or a split cold range may have several independent
-    // entries. Consider higher roots too, since they can branch back to
-    // the use. Build one graph for all the evidence already available.
-    std::optional<NativeAnswer> secondary_evidence(const native::Image::RuntimePiece &owner,
-            const native::ExceptionPaths *paths,std::uint32_t at,NativeMode mode,std::string_view reg,
-            unsigned limit,unsigned skip=0,bool terse=false,bool source_map=false) const {
-        if (owner.begin!=owner.entry || owner.end!=owner.entry_end ||
-            at<=owner.begin || at>=owner.end) return {};
-        const native::FlowRange primary{owner.begin,owner.end};
-        if (!unlisted(position(primary,at))) return {};
+    std::vector<std::uint32_t> incoming_jumps(const native::Image::RuntimePiece &owner,
+                                              const native::ExceptionPaths *paths) const {
         std::vector<std::uint32_t> direct;
         if (index && !image.symbols && owner.win64_unwind)
             direct=index->external_entries(image,owner.begin,owner.end);
-        const auto conditional=[&]() -> std::optional<NativeAnswer> {
-            // A single PE runtime range establishes the byte extent
-            // even when the function has no unwind program.
-            if (image.symbols || !session || !image.pe.pe64 || image.pe.machine!=0x8664 ||
-                image.go_code(owner.entry)) return {};
-            return session->conditional_local(primary,at,mode,reg,limit,skip,terse);
-        };
-        if (mode==NativeMode::Explain && direct.empty()) return conditional();
+        if (exceptions && paths && paths->gnu_roots && !image.symbols && owner.win64_unwind) {
+            const auto split=exceptions->split_entries(owner);
+            if (!split.empty()) {
+                direct.insert(direct.end(),split.begin(),split.end());
+                std::sort(direct.begin(),direct.end());
+                direct.erase(std::unique(direct.begin(),direct.end()),direct.end());
+            }
+        }
+        return direct;
+    }
+    static std::vector<std::uint32_t> secondary_entries(const native::Image::RuntimePiece &owner,
+            const native::ExceptionPaths *paths,const std::vector<std::uint32_t> &direct) {
         auto roots=direct;
         if (paths && trusted_entries(*paths)) {
             const auto add=[&](auto ip) {
@@ -1121,6 +1112,54 @@ struct FunctionLocations {
             std::sort(roots.begin(),roots.end());
             roots.erase(std::unique(roots.begin(),roots.end()),roots.end());
         }
+        return roots;
+    }
+    // Only redirect a body page when the selected instruction is
+    // outside the primary graph. A shared destination is decoded as a
+    // fragment, never with one landing pad's values or frame state.
+    std::optional<std::uint32_t> exception_page(const native::Image::RuntimePiece &owner,
+            const native::ExceptionPaths &paths,std::uint32_t at,HandlerSite &eh) const {
+        if (at==owner.entry || !trusted_entries(paths)) return {};
+        if (owner.begin!=owner.entry || owner.end!=owner.entry_end ||
+            at<=owner.begin || at>=owner.end) return exception_root(owner,paths,at);
+        eh.checked=true;
+        eh.at=at;
+        for (const auto &p:paths.paths) if (p.entry==at || resumes_at(p,at)) return at;
+        const native::FlowRange primary{owner.begin,owner.end};
+        if (!session) session.emplace(image,gpu);
+        if (!unlisted(session->position(primary,at))) return {};
+        const auto direct=incoming_jumps(owner,&paths);
+        const auto roots=secondary_entries(owner,&paths,direct);
+        if (roots.empty()) return {};
+        if (const auto site=session->secondary_anchor(primary,roots,at,direct)) {
+            eh.local_only=site->local_only;
+            eh.shared=!site->sole;
+            eh.via_jump=site->via_jump;
+            eh.at=site->sole ? site->sole : site->start;
+            return site->start;
+        }
+        return {};
+    }
+    // A shared cleanup or a split cold range may have several independent
+    // entries. Consider higher roots too, since they can branch back to
+    // the use. Build one graph for all the evidence already available.
+    std::optional<NativeAnswer> secondary_evidence(const native::Image::RuntimePiece &owner,
+            const native::ExceptionPaths *paths,std::uint32_t at,NativeMode mode,std::string_view reg,
+            unsigned limit,unsigned skip=0,bool terse=false,bool source_map=false) const {
+        if (owner.begin!=owner.entry || owner.end!=owner.entry_end ||
+            at<=owner.begin || at>=owner.end) return {};
+        const native::FlowRange primary{owner.begin,owner.end};
+        if (!unlisted(position(primary,at))) return {};
+        const auto direct=incoming_jumps(owner,paths);
+        const auto conditional=[&]() -> std::optional<NativeAnswer> {
+            // A single PE runtime range establishes the byte extent
+            // even when the function has no unwind program.
+            if (image.symbols || !session || !image.pe.pe64 || image.pe.machine!=0x8664 ||
+                image.go_code(owner.entry)) return {};
+            return session->conditional_local(primary,at,mode,reg,limit,skip,terse);
+        };
+        if (mode==NativeMode::Explain && direct.empty()) return conditional();
+        const auto roots=secondary_entries(owner,paths,direct);
         if (roots.empty()) return conditional();
         std::uint32_t sole=0;
         auto result=session->secondary_local(primary,roots,at,mode,reg,limit,skip,sole,direct,terse);
@@ -1461,7 +1500,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (!from.empty()) return selection_error("call: already selects a body page");
         if (image.at(*rva,true).empty()) return native::no_call_page();
     }
-    FunctionLocations locations{image,flow,gpu,recent,&index,request.reader_entries,request.selected_reader};
+    FunctionLocations locations{image,flow,gpu,recent,&index,request.reader_entries,request.selected_reader,&exceptions};
     native::InstructionNeighbors nearby;
     if (mode==NativeMode::Handlers) {
         if (image.at(*rva,true).empty()) return selection_error("address has no executable file bytes");
@@ -1777,8 +1816,12 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 }
             }
             if (*rva!=entry && !(cleanup && call_selector)) {
-                if (auto ip=locations.exception_root(*owner,exceptions.get(*owner),*rva)) {
-                    eh.at=*ip;
+                const auto &paths=exceptions.get(*owner);
+                const bool page=primary && !call_selector && (body || mode==NativeMode::FunctionAssembly);
+                const auto ip=page ? locations.exception_page(*owner,paths,*rva,eh) :
+                                     locations.exception_root(*owner,paths,*rva);
+                if (ip) {
+                    if (!page) eh.at=*ip;
                     start=*ip;
                     end=owner->end;
                 }
@@ -2058,7 +2101,13 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                         std::optional<std::uint32_t> row;
                         if (point && !root && result.lines.size()==1)
                             row=result.selected_call ? result.selected_call->rva : result.lines.front().rva;
-                        label=exception_label(paths,root.value_or(*at),owner->entry,row);
+                        if (eh.shared) {
+                            if (eh.local_only) label=eh.via_jump ? "secondary path" : "EH path";
+                            else label=eh.via_jump ? "shared secondary block" : "shared EH block";
+                            if (paths.format.find("unverified")!=std::string::npos)
+                                label+="; personality unverified";
+                        } else if (eh.via_jump) label="via +0x"+native::hex_rva(*at);
+                        else label=exception_label(paths,root.value_or(*at),owner->entry,row);
                     }
                 }
                 result.scope+=label.empty() ? "exception paths not traversed (handler +0x"+native::hex_rva(handler)+")" : label;
@@ -2170,16 +2219,19 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                 }
                 request.selected_reader=0;
             }
-            auto resolve_range = [&](std::string_view text,std::uint32_t &handler) -> std::optional<native::FlowRange> {
+            auto resolve_range = [&](std::string_view text,HandlerSite &eh) -> std::optional<native::FlowRange> {
                 const auto at = image.resolve(text);
                 if (!at || image.at(*at, true).empty())
                     return {};
                 const auto owner=image.runtime_piece(*at);
                 if (owner) {
                     if (owner->handler && !image.at(owner->handler,true).empty()) {
-                        handler=owner->handler;
-                        FunctionLocations locations{image,flow,gpu,&recent,&index,request.reader_entries,request.selected_reader};
-                        if (auto ip=locations.exception_root(*owner,exceptions.get(*owner),*at))
+                        eh.handler=owner->handler;
+                        FunctionLocations locations{image,flow,gpu,&recent,&index,request.reader_entries,request.selected_reader,&exceptions};
+                        const auto &paths=exceptions.get(*owner);
+                        const auto ip=batch ? locations.exception_page(*owner,paths,*at,eh) :
+                                              locations.exception_root(*owner,paths,*at);
+                        if (ip)
                             return native::FlowRange{*ip,owner->end};
                     }
                     return native::FlowRange{owner->entry,owner->entry_end};
@@ -2196,9 +2248,9 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                 while (true) {
                     const auto comma = list.find(',');
                     const auto address = list.substr(0, comma);
-                    std::uint32_t handler=0;
-                    const auto range=resolve_range(address,handler);
-                    functions.push_back({std::string(address),range,handler});
+                    HandlerSite context;
+                    const auto range=resolve_range(address,context);
+                    functions.push_back({std::string(address),range,context});
                     if (comma == list.npos)
                         break;
                     if (functions.size() == 4096) {
@@ -2218,7 +2270,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                             if (!message.empty()) item.error=std::move(message);
                         }
                     }
-                    annotate(item,{functions[i].handler},item.requested_address);
+                    annotate(item,functions[i].context,item.requested_address);
                 }
                 return result;
             }
@@ -2227,7 +2279,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                 if (target && request.from.empty() && !image.at(*target,true).empty()) {
                     const auto owner=image.runtime_piece(*target);
                     if (owner && owner->handler && !image.at(owner->handler,true).empty()) {
-                        FunctionLocations locations{image,flow,gpu,&recent,&index};
+                        FunctionLocations locations{image,flow,gpu,&recent,&index,{},0,&exceptions};
                         if (auto result=locations.secondary_evidence(*owner,&exceptions.get(*owner),*target,
                                 request.mode,{},request.limit,request.skip,request.terse_blocks)) {
                             annotate(*result);
@@ -2235,10 +2287,11 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                         }
                     }
                 }
-                std::uint32_t handler=0;
+                HandlerSite scope;
                 bool verified=true;
                 native::InstructionNeighbors nearby;
-                auto range = resolve_range(request.from.empty() ? request.location : request.from,handler);
+                auto range = resolve_range(request.from.empty() ? request.location : request.from,scope);
+                const auto handler=scope.handler;
                 if (!target || !range || image.at(*target, true).empty()) {
                     return address_error(image,!target || request.from.empty() ? request.location : request.from,
                                          "invalid guards target or function start");
@@ -2306,7 +2359,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
             auto result = query_image(image,path,request,evidence ? UINT32_MAX : request.limit,mode==NativeMode::Session ? &history : nullptr,
                                       flow,gpu,eh,exceptions,index,lookup,call_selector);
             if (call_selector && request.from.empty() && result.error==native::no_call_row) {
-                FunctionLocations locations{image,flow,gpu,&recent,&index};
+                FunctionLocations locations{image,flow,gpu,&recent,&index,{},0,&exceptions};
                 if (const auto at=image.resolve(request.location)) {
                     if (const auto owner=image.runtime_piece(*at))
                         if (auto side=locations.secondary_evidence(*owner,owner->handler ? &exceptions.get(*owner) : nullptr,

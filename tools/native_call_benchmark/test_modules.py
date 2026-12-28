@@ -9,7 +9,7 @@ import unittest
 from measure_fields import c_fields, dfa_fields
 from measure_session import summary as session_summary
 from run_modules import collect, digest, load, prepare, save, spread
-from score_modules import code_reference, rate_summary, run, search_reference, stats
+from score_modules import code_reference, rate_summary, run, search_reference, stats, targeted_jump
 from switch_reference import tables
 
 
@@ -35,6 +35,17 @@ class ModuleTests(unittest.TestCase):
         self.assertEqual(rate_summary(rows, "strict", "dfa"),
                          dict(matched=900, count=904, macro=0.25, projects=2))
         self.assertIsNone(rate_summary(rows[-1:], "strict", "dfa")["macro"])
+
+    def test_targeted_jump(self):
+        def found(*lines):
+            return targeted_jump({"lines": [dict(rva=pc, text=ins) for pc, ins in lines]},
+                                 0x1020, 0x1050)
+
+        self.assertTrue(found((0x1010, "test eax, eax"), (0x1020, "jz +0x1050")))
+        self.assertTrue(found((0x1020, "loopne +0x1050")))
+        self.assertFalse(found((0x1018, "jnz +0x1050"), (0x1020, "jnz +0x1051")))
+        for ins in ("jmp +0x1050", "jnz +0x10501", "call +0x1050", "jmp rax ; jnz +0x1050"):
+            self.assertFalse(found((0x1020, ins)))
 
     def test_queries(self):
         self.assertEqual(spread(range(10), 3), [0, 4, 9])

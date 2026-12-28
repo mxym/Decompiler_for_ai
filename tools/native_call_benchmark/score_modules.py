@@ -329,6 +329,19 @@ def export_csv(path, reports):
                                  s["strict_zero_targets"], s["strict_targets"], *(s[k] for k in COSTS)])
 
 
+def targeted_jump(reply, pc, target):
+    """A decoded conditional instruction at the requested address, with its own target."""
+    if reply.get("error"):
+        return False
+    for row in reply.get("lines", ()):
+        if row.get("rva") != pc:
+            continue
+        match = re.match(r"(?:j(?!mp)\w+|loop\w*)\s+\+0x([\da-fA-F]+)\b", row["text"])
+        if match and int(match[1], 16) == target:
+            return True
+    return False
+
+
 def inspect_gaps(directory, executable, details, encoder):
     """Follow up by PC only after scoring. Never give list credit for a second query."""
     from export_dfa_calls import CallAnchors, body
@@ -337,7 +350,7 @@ def inspect_gaps(directory, executable, details, encoder):
     todo = defaultdict(lambda: defaultdict(set))
     for row in details:
         name, tool, metric, status = row[:4]
-        if tool == "dfa" and metric in ("calls", "xref") and status == "missing":
+        if tool == "dfa" and metric in ("calls", "xref", "jcc") and status == "missing":
             todo[name][tuple(row[-2:])].add(metric)
     stats = Counter()
     files = {}
@@ -348,10 +361,18 @@ def inspect_gaps(directory, executable, details, encoder):
         with session(executable, binary, encoder) as ask:
             for (pc, target), metrics in sorted(sites.items()):
                 packet = dict(ns=[], tokens=[], errors=[])
+                if "jcc" in metrics:
+                    # A branch-only view can decode a raw instruction in
+                    # a gap. Demand an actual row in the selected graph.
+                    reply = ask(packet, f"function-asm rva:{pc:x} 4096")
+                    counts["jcc"] += 1
+                    counts["jcc_resolved"] += int(targeted_jump(reply, pc, target))
+                    if len(metrics) == 1:
+                        continue
                 reply = ask(packet, f"explain call:rva:{pc:x} 1")
                 resolved = len(matches(reply, target, anchors.export_names)) == 1
                 eh = any("EH " in line for line in body(reply))
-                for metric in sorted(metrics):
+                for metric in sorted(metrics - {"jcc"}):
                     counts[metric] += 1
                     counts[metric + "_resolved"] += int(resolved)
                     counts[metric + "_eh"] += int(resolved and eh)

@@ -293,7 +293,141 @@ def shared_pads(count):
     return data
 
 
+def cleanup_fragments(exe, path):
+    # Two independent pads enter the same branch, one from above it
+    # in memory. A query inside the join must not inherit ECX=7 or 9.
+    def pads(early, late):
+        data = gnu_invoice()
+        data[0x212:0x241] = bytes.fromhex("4883c430 5b c3").ljust(0x2f, b"\xcc")
+        data[0x218:0x21f] = bytes.fromhex("b907000000 eb01")
+        data[0x220:0x22d] = bytes.fromhex("85c9 7403 8b4104 4883c430 5b c3")
+        data[0x230:0x237] = bytes.fromhex("b909000000 ebe9")
+        data[0x44c:0x458] = bytes((255, 255, 1, 8, 13, 5, early, 0, 18, 4, late, 0))
+        return data
+
+    def addresses(row):
+        return [x["rva"] for x in row["lines"]]
+
+    for early, late, start, label in ((0x18, 0x30, 0x1020, "shared EH block"),
+                                      (0, 0x30, 0x1020, "landing pad +0x1030"),
+                                      (0x18, 0x18, 0x1018, "landing pad +0x1018")):
+        path.write_bytes(pads(early, late))
+        commands = ["function-asm 1022 16", "function-asm entry 16", "explain 1022 16",
+                    "decompile 1022 16", "function-asm entry,1022 16", "function-asm 1022 16",
+                    "function-asm 1023 16", "function-asm 1022 1", "next"]
+        raw, normal, explained, body, batch, again, middle, first, more = run(exe, path, commands)
+        assert raw == again and 0x1022 in addresses(raw) and addresses(raw)[0] == start, raw
+        assert addresses(normal)[0] == 0x1000 and 0x1022 not in addresses(normal), normal
+        assert addresses(middle)[0] == 0x1000, middle
+        assert first["lines"] + more["lines"] == raw["lines"][:2], (first, more)
+        assert batch["functions"][1]["answer"]["lines"] == raw["lines"], batch
+        for row in (raw, explained, body, batch["functions"][1]["answer"]):
+            assert row["lines"] and label in row["scope"] and "normal flow" not in row["scope"], row
+            if start == 0x1020:
+                assert 0x1018 not in addresses(row) and 0x1030 not in addresses(row), row
+
+    # An ordinary incoming edge takes precedence over either handler.
+    data = pads(0x18, 0x30)
+    data[0x212:0x214] = bytes.fromhex("eb0c")
+    path.write_bytes(data)
+    normal, = run(exe, path, ["function-asm 1022 16"])
+    assert addresses(normal)[0] == 0x1000 and 0x1022 in addresses(normal), normal
+
+    # The second pad jumps into the middle of a distinct unwind
+    # record. No reference query or cached index is needed.
+    split = pads(0x18, 0x30)
+    split[0x200:0x218] = bytes.fromhex(
+        "53 4883ec30 e896000000 e891000000 4883c430 5b c3").ljust(24, b"\xcc")
+    split[0x440:0x448] = bytes.fromhex("19050200 05520130")
+    split[0x450:0x458] = bytes.fromhex("05 05 18 00 0a 05 30 00")
+    split[0x218:0x21a] = bytes.fromhex("eb36")
+    split[0x230:0x232] = bytes.fromhex("eb26")
+    split[0x250:0x269] = bytes.fromhex(
+        "4883c430 5b c3 cccc 85c9 7403 8b4104 4883c430 5b c3").ljust(25, b"\xcc")
+    split[0x4c0:0x4d4] = bytes.fromhex("19000300 00340600 00620000 d0100000 ffff0100")
+    path.write_bytes(split)
+    raw, normal, branch, full, batch, refs, replay = run(exe, path, [
+        "function-asm 105a", "function-asm 1050", "branch 105a", "explain 105a",
+        "function-asm 105a,1050", "xref 1058", "function-asm 105a"])
+    assert addresses(normal)[0] == 0x1050 and 0x105a not in addresses(normal), normal
+    assert 0x1030 in addresses(refs) and replay == raw, (refs, raw, replay)
+    assert 0x105a in addresses(raw) and 0x105a in addresses(branch), (raw, branch)
+    for row in (raw, full, branch, batch["functions"][0]["answer"]):
+        assert "via +0x1058" in row["scope"] and row["lines"], row
+    # A hot conditional branch can use a different entry than the
+    # landing pad that establishes the hot/cold relationship.
+    guarded = split.copy()
+    guarded[0x20f:0x217] = bytes.fromhex("7447 4883c430 5b c3")
+    guarded[0x456] = 0
+    path.write_bytes(guarded)
+    selected, = run(exe, path, ["function-asm 105a"])
+    assert addresses(selected)[0] == 0x1058, selected
+    # A direct jump remains sufficient on its own. Replacing the
+    # hot CALL with an early return leaves only unreachable bytes.
+    guarded[0x452] = 0
+    path.write_bytes(guarded)
+    selected, = run(exe, path, ["function-asm 105a"])
+    assert addresses(selected)[0] == 0x1058, selected
+    guarded[0x205] = 0xc3
+    path.write_bytes(guarded)
+    untouched, = run(exe, path, ["function-asm 105a"])
+    assert addresses(untouched)[0] == 0x1050, untouched
+
+    # The end of SUB is not the end of a frame with XMM saves.
+    # Both unwind records and the real stack displacement must match.
+    vector = split.copy()
+    vector[0x200:0x220] = bytes.fromhex(
+        "53 4883ec30 0f29742420 e891000000 0f28742420 4883c430 5b c3").ljust(32, b"\xcc")
+    vector[0x440:0x458] = bytes.fromhex(
+        "190a0400 0a680200 05520130 d0100000 ffff0104 0a053000")
+    vector[0x4c0:0x4d8] = bytes.fromhex(
+        "19000500 00680200 00340600 00620000 d0100000 ffff0100")
+    vector[0x25f:0x26a] = bytes.fromhex("0f28742420 4883c430 5b c3")
+    struct.pack_into("<I", vector, 0x410, 0x106a)
+    for offset in (None, 0x209, 0x445, 0x4c5, 0x4c6):
+        trial = vector.copy()
+        if offset:
+            trial[offset] ^= 1
+        path.write_bytes(trial)
+        selected, = run(exe, path, ["function-asm 105a"])
+        assert (0x105a in addresses(selected)) == (offset is None), (offset, selected)
+
+    # Equivalent signed short allocation and its combined synthetic
+    # frame. A wrong sign disagrees even if the unwind codes match.
+    add = split.copy()
+    add[0x201:0x205] = bytes.fromhex("4883c480")
+    for start in (0x20f, 0x250, 0x25f):
+        add[start:start+4] = bytes.fromhex("4883ec80")
+    add[0x445] = 0xf2
+    add[0x4c2] = 4
+    add[0x4c6] = 0x10
+    add[0x4c9:0x4cc] = bytes.fromhex("011100")
+    for op in (0x80, 0x7f):
+        add[0x204] = op
+        path.write_bytes(add)
+        selected, = run(exe, path, ["function-asm 105a"])
+        assert (0x105a in addresses(selected)) == (op == 0x80), selected
+
+    # A trap on another path cannot lend state or invalidate the
+    # verified compare. Crossing the trap itself cannot certify it.
+    trap = pads(0x18, 0x30)
+    trap[0x212] = 0xcc
+    path.write_bytes(trap)
+    raw, branch = run(exe, path, ["function-asm 1022", "branch 1022"])
+    assert 0x1022 in addresses(raw) and 0x1022 in addresses(branch), (raw, branch)
+
+    # Matching frame alone, matching address alone, malformed metadata
+    # and another personality cannot supply a landing-pad entry.
+    for offset, value in ((0x231, 0x1e), (0x4c6, 5), (0x4c9, 0x52), (0x456, 0), (0x4cc, 0xb0)):
+        broken = split.copy()
+        broken[offset] = value
+        path.write_bytes(broken)
+        row, = run(exe, path, ["function-asm 105a"])
+        assert addresses(row)[0] == 0x1050 and 0x105a not in addresses(row), (offset, row)
+
+
 def check(exe, root):
+    cleanup_fragments(exe, root/"fragments.dll")
     path = root/"invoice.dll"
 
     def query(data, *commands):
