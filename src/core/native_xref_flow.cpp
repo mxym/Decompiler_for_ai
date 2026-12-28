@@ -2161,15 +2161,33 @@ std::string TransferPaths::guarded_callback(const Image &image,FilePointers &slo
     // caller's comparisons, but truncate before computing the table index.
     const auto start=requested ? ((*requested&value_mask(width))+delta)&mask : bounded ? first : 0;
     if (start>UINT32_MAX) return {};
-    const auto end=requested ? start : bounded ? bound : relative_preview-1;
+    auto end=requested ? start : bounded ? bound : relative_preview-1;
     bool partial=!bounded || shown>width;
+    // For a bare forwarded field, use the callee's table boundary.
+    // A checked caller or an explicit expression can name sparse rows
+    // beyond a preview and must still be evaluated independently.
+    std::array<std::uint32_t,relative_preview> prefix;
+    const bool preview=!requested && !start && selector.member && !count && allowed==UINT64_MAX;
+    if (preview) {
+        unsigned n=0;
+        for (;n<=end;++n) {
+            const auto dest=conditional_target(image,slots,*fn,base,{},n);
+            if (!dest || *dest<jump+dispatch.length) break;
+            prefix[n]=*dest;
+        }
+        if (!n) return {};
+        if (n>=4) n=relative_preview_slots(image,jump+dispatch.length,fn->second,base,n);
+        if (!n) return {};
+        partial|=n<=end;
+        end=n-1;
+    }
     for (auto pos=start;pos<=end;++pos) {
         const auto i=static_cast<std::uint32_t>(pos);
         const auto value=requested.value_or((i-delta)&mask);
         const auto narrowed=value&value_mask(width);
         if (narrowed<lower || narrowed>upper || (value&~allowed) || (!requested && value!=narrowed)) continue;
         if (std::any_of(rules.begin(),rules.begin()+count,[&](const auto &rule){return !rule.accepts(value);})) continue;
-        const auto dest=conditional_target(image,slots,*fn,base,{},i);
+        const auto dest=preview ? std::optional{prefix[i]} : conditional_target(image,slots,*fn,base,{},i);
         if (!dest || *dest<jump+dispatch.length) {
             partial=true;
             // An unconstrained byte field is only a storage width.

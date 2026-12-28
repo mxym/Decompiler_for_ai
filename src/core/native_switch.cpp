@@ -1,4 +1,5 @@
 #include "native_switch.hpp"
+#include "native_resume.hpp"
 #include "native_decode.hpp"
 #include "native_noreturn.hpp"
 #include "native_unwind.hpp"
@@ -1023,6 +1024,32 @@ RelativeRun relative_run(const Image &image,std::uint32_t start,std::uint32_t en
     return run;
 }
 
+// A tail word from another function's table can still point inside this
+// function when decoded using the old base. For a new base at row i the
+// real target would be exactly 4*i bytes higher. Probe only owners in this
+// small collision window and require a second, fully matched dispatch.
+// This is a limit on a speculative prefix, never on a proved selector.
+unsigned separate_function_table(const Image &image,std::uint32_t end,std::uint32_t table,unsigned count) {
+    if (count<4 || count>256 || end>=image.pe.image_size) return count;
+    const auto offsets=image.at(table);
+    if (offsets.size()<4*count) return count;
+    std::uint32_t first=0,last=0;
+    unsigned budget=4;
+    for (unsigned i=1;i<count && budget;++i) {
+        const auto shifted=std::int64_t(table)+4*i+table_delta(offsets.data()+4*i,4,true);
+        if (shifted<end || shifted-end>=4*i || shifted>=image.pe.image_size ||
+            (shifted>=first && shifted<last)) continue;
+        const auto next=image.runtime_piece(static_cast<std::uint32_t>(shifted));
+        if (!next || next->begin<end || next->entry!=next->begin) continue;
+        first=next->begin;
+        last=next->end;
+        --budget;
+        const auto stop=first+std::min<std::uint32_t>(last-first,4*count+64);
+        count=relative_run(image,first,last,table,count,nullptr,stop).size;
+    }
+    return count;
+}
+
 // A spilled branch target can be consumed directly by JMP [rsp+k].
 // Allow disjoint stack saves between the store and the load. Do not
 // feed a synthesized register jump into the ordinary edge resolver.
@@ -1280,10 +1307,14 @@ std::optional<SwitchTable> relative_roots(const Image &image,Window w,std::span<
     const bool separate=std::find(labels.begin(),labels.begin()+forward,after)==labels.begin()+forward;
     if ((forward<used || separate) && after-range.first<=8192)
         used=relative_run(image,range.first,range.second,table,used,&direct,after).size;
-    const auto run=relative_run(image,after,range.second,table,used,&direct);
+    auto run=relative_run(image,after,range.second,table,used,&direct);
+    if (!extent) run.size=separate_function_table(image,range.second,table,run.size);
     if (run.size>forward || (gap && run.size==contiguous) || run.size==n ||
         (extent && run.size!=extent) || run.size<2 ||
         (masked && run.size+static_cast<unsigned>(bias)>extend.b.imm.value.u+1)) return {};
+    std::array<std::uint32_t,256> physical,fallthrough;
+    std::copy_n(labels.begin(),run.size,physical.begin());
+    unsigned pending=0;
     std::sort(labels.begin(),labels.begin()+run.size);
     const auto last=std::unique(labels.begin(),labels.begin()+run.size);
     if ((!extent && labels.front()!=after && labels.front()!=run.repeat_end && !direct.test(0)) ||
@@ -1305,7 +1336,10 @@ std::optional<SwitchTable> relative_roots(const Image &image,Window w,std::span<
             // Fall-through labels can also be explicit branch targets,
             // including backward jumps from later cases. The common
             // instruction stream must still land on the exact byte.
-            if (!boundary && (ip-after>=direct.size() || !direct.test(ip-after))) return {};
+            if (!boundary && (ip-after>=direct.size() || !direct.test(ip-after))) {
+                if ((!field && !byte && !word) || bias || physical[0]!=after) return {};
+                fallthrough[pending++]=ip;
+            }
             ++next;
         }
         const auto cat=ins.meta.category;
@@ -1314,6 +1348,10 @@ std::optional<SwitchTable> relative_roots(const Image &image,Window w,std::span<
                      cat==ZYDIS_CATEGORY_CALL || ins.mnemonic==ZYDIS_MNEMONIC_INT3;
         ip+=ins.length;
     }
+    // A resumable function can enter directly after ordinary field
+    // initialization. Alignment alone is not evidence for such an entry.
+    if (pending && !corroborate_resume_labels(image,{range,jump.ip,load.ip,unsigned(gpr_number(mem.index)),extend.ip},
+            std::span(physical).first(run.size),std::span(fallthrough).first(pending))) return {};
     SwitchTable out{load.ip,{},base>=0 ? std::min(extend.ip,w[base].ip) : extend.ip,{},{}};
     out.prefix=out.partial_paths=out.roots_only=true;
     out.targets.assign(labels.begin(),last);
@@ -2335,7 +2373,8 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
 
 unsigned relative_preview_slots(const Image &image,std::uint32_t after,std::uint32_t end,
                                 std::uint32_t table,unsigned count) {
-    return relative_run(image,after,end,table,count).size;
+    const auto local=relative_run(image,after,end,table,count);
+    return separate_function_table(image,end,table,local.size);
 }
 
 void SwitchTable::append_pointer_targets(std::string &out) const {
@@ -2364,7 +2403,7 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     std::array<Instruction,std::tuple_size_v<SwitchSequence>> decoded;
     if (ips.empty() || ips.size()>decoded.size()) return {};
     unsigned first=static_cast<unsigned>(ips.size());
-    bool guard=false,extended=false,scheduled_update=false;
+    bool guard=false,extended=false,scheduled_update=false,pushed_constant=false;
     unsigned independent=0;
     std::optional<SwitchTable> provisional;
     std::vector<BoundQuery> queries;
@@ -2419,6 +2458,24 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
             // hoisted LEA or a zero-extending write from the dispatch.
             // Only follow its fall-through and retain alternate-entry checks.
             const auto m=ins.mnemonic;
+            // A size-optimized constant assignment can sit between the
+            // completed address calculation and a register jump. Keep the
+            // pair out of ordinary bound proofs and stack reasoning.
+            if (m==ZYDIS_MNEMONIC_POP && i && i+2==ips.size() && ip+ins.length==ips[i+1] &&
+                reg(ops[0],64) && ops[0].reg.value!=ZYDIS_REGISTER_RSP && reg(decoded[i+1].a,64) &&
+                ops[0].reg.value!=decoded[i+1].a.reg.value && ips[i-1]>=start && ips[i-1]<ip &&
+                view!=SwitchView::Inputs && view!=SwitchView::Local) {
+                const auto bytes=image.at(ips[i-1],true);
+                const auto length=ip-ips[i-1];
+                if (bytes.size()>=length && ((length==2 && bytes[0]==0x6a) || (length==5 && bytes[0]==0x68))) {
+                    decoded[i]={ip,m,ins.length,ins.address_width,ops[0],ops[1]};
+                    decoded[i-1]={ips[i-1],ZYDIS_MNEMONIC_PUSH,length,64,{},{}};
+                    first=i-1;
+                    pushed_constant=true;
+                    continue;
+                }
+            }
+            if (pushed_constant && !modeled(m)) break;
             const bool signed_split=guard && m==ZYDIS_MNEMONIC_JNLE && upper_guard(decoded[i+1].m);
             const bool earlier=signed_split || (guard && (before_guard(m,ops) || range_branch(m)));
             // A separate equality test may split two consumers of an
@@ -2490,6 +2547,10 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     const Window sequence{decoded.data(),ips.size()};
     const auto local=sequence.subspan(first);
     if (local.empty()) return {};
+    if (pushed_constant) {
+        if (!known && view!=SwitchView::Destinations) return {};
+        return relative_roots(image,local,ips,{start,end},known);
+    }
     if (frame_slot(local.back().a,local.back().address_width)) {
         if (view==SwitchView::Local || view==SwitchView::Inputs) return {};
         if ((!known && view!=SwitchView::Destinations) ||
