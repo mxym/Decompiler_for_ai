@@ -1,5 +1,6 @@
 #include "search_blocks.hpp"
 #include "search_extents.hpp"
+#include "search_launch.hpp"
 #include <chrono>
 #include <cstdio>
 #include <random>
@@ -220,6 +221,9 @@ bool check_literals() {
 
 int main() {
     using namespace dfa::search_detail;
+    // The same remaining region can finish too soon on a faster host.
+    static_assert(!SearchLaunch::useful(1,1,40) && SearchLaunch::useful(20,1,40));
+    static_assert(!SearchLaunch::useful(500,2,0) && !SearchLaunch::useful(500,0,2));
     if (!check_literals() || !check_byte_pairs() || !check_dense_pairs() || !check_capture_slice() ||
         !check_capture_misses()) {
         std::fputs("literal mask mismatch or incomplete block exclusion\n",stderr);
