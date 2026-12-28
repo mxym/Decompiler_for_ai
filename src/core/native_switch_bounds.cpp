@@ -2135,7 +2135,19 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     // including state machines that expose a single row per pass.
     const bool by_address=goal==Goal::Bound || goal==Goal::Field || local_pairs;
     auto later=[&](auto x,auto y) { return points[x].ip>points[y].ip; };
+    // A fall-through usually runs immediately. Store the next minimum
+    // outside the heap instead of sifting it to the top, then removing
+    // it on the next iteration. Equal addresses keep the old ordering.
+    unsigned ready=UINT32_MAX;
     auto schedule=[&](unsigned id) {
+        if (by_address) {
+            if (ready==UINT32_MAX) {
+                if (work.empty() || later(work.front(),id)) {
+                    ready=id;
+                    return;
+                }
+            } else if (later(ready,id)) std::swap(ready,id);
+        }
         work.push_back(id);
         if (by_address) std::push_heap(work.begin(),work.end(),later);
     };
@@ -2223,7 +2235,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         else if (closed.size()<32) closed.push_back(static_cast<std::uint32_t>(target));
     };
     for (std::size_t cursor=0;;) {
-        if (cursor==work.size()) {
+        if (cursor==work.size() && ready==UINT32_MAX) {
             if (rejoined || joins.empty()) break;
             // Cold returns and breakpoint continuations may only rejoin a
             // previously reachable boundary outside any table proof. Forget
@@ -2235,21 +2247,26 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                     if (join>it->second.proof_start) return {};
                 enqueue(join,{});
             }
-            if (cursor==work.size()) break;
+            if (cursor==work.size() && ready==UINT32_MAX) break;
         }
         if (!fuel--) return {};
         if (closing && partial) { retry=conditional; return {}; }
         // A partial incoming graph cannot prove a field reload. A
         // second pass with candidate slots has its own closure rules.
         if (partial && goal==Goal::Field && targets.empty()) return {};
-        if (by_address) std::pop_heap(work.begin(),work.end(),later);
-        auto &point=points[by_address ? work.back() : work[cursor++]];
-        if (by_address) work.pop_back();
+        auto current=ready;
+        if (current!=UINT32_MAX) ready=UINT32_MAX;
+        else if (by_address) {
+            std::pop_heap(work.begin(),work.end(),later);
+            current=work.back();
+            work.pop_back();
+        } else current=work[cursor++];
+        auto &point=points[current];
         const auto ip=point.ip;
         const auto at=offset(ip);
         point.queued=false;
-        auto s=point.state;
         if (!closing && !returning && ip==load) {
+            const auto &s=point.state;
             // Merging may lose the base or weaken a bound, never recover it.
             const auto address=base_rva(s.regs);
             if constexpr (std::is_same_v<S,ExtendedState>) {
@@ -2337,6 +2354,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         const auto after=ip+ins.length;
         const auto cat=ins.meta.category;
         if (returning) {
+            auto s=point.state;
             if (cat==ZYDIS_CATEGORY_RET) {
                 if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
                     ins.operand_width!=64 || ins.operand_count_visible || s.regs[index].maximum>UINT16_MAX) return {};
@@ -2381,6 +2399,21 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                         return {};
             }
         }
+        // A first, straight-line successor owns a fresh state. Construct
+        // it directly from the predecessor and update it in place. Merges,
+        // conditional edges and the indexed read retain the full path below.
+        if (goal==Goal::Bound && ip!=load && local && after<stop && !rejoined &&
+            (cat==ZYDIS_CATEGORY_DATAXFER || cat==ZYDIS_CATEGORY_BINARY || cat==ZYDIS_CATEGORY_LOGICAL ||
+             cat==ZYDIS_CATEGORY_SHIFT || cat==ZYDIS_CATEGORY_CMOV || cat==ZYDIS_CATEGORY_SETCC) &&
+            positions[at+ins.length]<0 && points.size()<65536 && points.size()<points.capacity()) {
+            const auto id=static_cast<unsigned>(points.size());
+            auto &successor=points.emplace_back(point.state,after,true);
+            positions[at+ins.length]=static_cast<int>(id);
+            update(successor.state,image,ip,ins,ops,calls);
+            schedule(id);
+            continue;
+        }
+        auto s=point.state;
         if constexpr (std::is_same_v<S,ExtendedState>) {
             // Snapshot copies of the checked index *before* MOVSXD can
             // replace it. Only the straight-line dispatch may use them.

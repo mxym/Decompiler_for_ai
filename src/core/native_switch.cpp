@@ -2600,6 +2600,18 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
             const bool repeated=signed_split || (earlier && upper_guard(m) && decoded[i+1].m==m);
             if ((earlier || packed) && !extended && !repeated) {
                 const Window local{decoded.data()+first,ips.size()-first};
+                // INC/DEC of the compared dword itself clears the high
+                // half. Include the producer before resorting to a walk
+                // over the whole function for the truncated suffix.
+                if (counter && view==SwitchView::Destinations && !image.symbols && local.size()>=3 &&
+                    local.front().m==ZYDIS_MNEMONIC_CMP && reg(local.front().a,32) &&
+                    local.front().a.reg.value==ops[0].reg.value && upper_guard(local[1].m) && !image.go_code(ip)) {
+                    decoded[i]={ip,m,ins.length,ins.address_width,ops[0],ops[1]};
+                    auto complete=prove(Window{decoded.data()+i,ips.size()-i});
+                    if (complete && complete->proof_start==ip && complete->compare==local.front().ip &&
+                        !complete->possible() && !complete->roots_only && complete->otherwise)
+                        return complete;
+                }
                 auto local_proof=prove(local);
                 if (local_proof && (!provisional || !local_proof->partial_paths))
                     provisional=std::move(local_proof);

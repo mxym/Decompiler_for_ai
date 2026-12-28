@@ -565,6 +565,35 @@ def copied_siblings(exe, root):
             assert (mapping.get("scope") == "switch; 3 slots") == valid, mapping
 
 
+def counter_entry(exe, root):
+    # On the fall-through path INC/DEC clears the upper 32 bits.
+    # An edge straight to CMP must independently establish them.
+    path = root / "counter-entry.exe"
+    for opcode in ("c1", "c9"):
+        for setup, valid in (("8b ca", True), ("0f b6 0a", True), ("0f b7 ca", True),
+                             ("8b 0a", True), ("48 89 d1", False), ("90 90", False),
+                             ("48 8b 0a", False), ("89 d1 48 0f ba e9 25", False)):
+            body = bytearray(b"\xcc" * 128)
+            code = bytes.fromhex(setup + " 45 85 c0 74 02 ff " + opcode + " 83 f9 03 77 27")
+            base = len(code)
+            code += b"\x48\x8d\x05" + struct.pack("<i", 0x60 - base - 7)
+            code += bytes.fromhex("48 63 0c 88 48 01 c1 ff e1")
+            body[:len(code)] = code
+            body[base+0x27] = 0xc3
+            body[0x40:0x44] = b"\xc3" * 4
+            struct.pack_into("<4i", body, 0x60, -32, -31, -30, -29)
+            path.write_bytes(program([body])[0])
+            result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                input=b"xref 1040 8\nfunction-asm entry 1\n",
+                env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+            answer, listing = map(json.loads, result.splitlines())
+            assert ("unresolved jumps" not in answer["scope"]) == valid, (setup, opcode, answer)
+            assert ("partial" not in listing["scope"]) == valid, (setup, opcode, listing)
+            # Even when the bypass is open the original path still leads here.
+            hits = [v["rva"] for v in answer["lines"] if v["text"] == "indirect-jump"]
+            assert hits == [0x1000 + base + 14], answer
+
+
 def joint_dispatches(exe, root):
     # The index is copied before an unconditional branch, but the
     # guard compares the original low byte. Some sites instead receive
@@ -1754,6 +1783,7 @@ def run(exe, root):
     guarded_tables(exe, root)
     sibling_tables(exe, root)
     joint_dispatches(exe, root)
+    counter_entry(exe, root)
     selector_calls(exe, root)
     pointer_prefixes(exe, root)
     local_case_calls(exe, root)

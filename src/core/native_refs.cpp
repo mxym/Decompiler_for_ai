@@ -878,15 +878,26 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             if (last_entry(s.producer,s.ip)) ++(s.call ? stats.unresolved_calls : stats.unresolved_jumps);
         if (!relocated_immediates(image,seen,add)) stats.issues |= BadRelocations;
         if (!flow.available()) stats.stop=PredecessorIO;
-        auto closed_export=[&](std::uint32_t jump,std::uint32_t alternate) {
-            if (image.symbols || !image.xref_dirs.exports.present) return false;
+        auto recheck_switch=[&](std::uint32_t first,std::uint32_t jump,std::uint32_t alternate) {
+            if (image.symbols) return false;
+            // An alternate edge may target the comparison, bypassing
+            // the local dword update. Recheck just those entries after
+            // the index has finished tracing predecessors.
+            const bool bypass=alternate>first && [&] {
+                ZydisDecodedInstruction ins;
+                ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+                return intel_decoder().read(image.at(first,true),ins,ops) && ins.length==alternate-first &&
+                    (ins.mnemonic==ZYDIS_MNEMONIC_INC || ins.mnemonic==ZYDIS_MNEMONIC_DEC) &&
+                    ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].size==32;
+            }();
+            if (!bypass && !image.xref_dirs.exports.present) return false;
             auto fn=image.function_range(jump);
             if (!fn) fn=image.export_window(jump);
             if (!fn) return false;
             const auto [start,end]=*fn;
             const auto &exports=image.executable_exports();
-            if (end<=start || end-start>65536 || !std::binary_search(exports.begin(),exports.end(),start) ||
-                image.go_code(start) ||
+            const bool exported=std::binary_search(exports.begin(),exports.end(),start);
+            if (end<=start || end-start>65536 || (!exported && !bypass) || image.go_code(start) ||
                 !image.readonly_section(start,end-start,true) || !image.contiguous_code(start,end-start)) return false;
             // Keep the existing table budget. Without the original destinations
             // there is no basis for comparing a second, ordered interpretation.
@@ -896,6 +907,13 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             if (site!=jump || indexed.prefix || indexed.targets.empty() ||
                 indexed.targets.front()<start || indexed.targets.back()>=end ||
                 !flow.single_entry_switch(image,visited,start,end,jump)) return false;
+            if (bypass && alternate==indexed.compare && !indexed.partial_paths) {
+                auto from_guard=switch_at(image,jump,start,end,[&](auto ip){return previous_start(ip,alternate);},
+                                          SwitchView::Destinations);
+                if (from_guard && from_guard->proof_start==alternate && !from_guard->possible() &&
+                    !from_guard->roots_only && from_guard->targets==indexed.targets) return true;
+            }
+            if (!exported) return false;
             auto ordered=switch_at(image,jump,start,end,[&](auto ip){return previous_start(ip,0);});
             if (!ordered || !ordered->loop || ordered->prefix || ordered->proof_start!=indexed.proof_start ||
                 ordered->partial_paths!=indexed.partial_paths) return false;
@@ -914,7 +932,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         };
         for (const auto &[first,jump,partial]:switch_proofs) {
             const auto alternate=last_entry(first,jump);
-            if ((partial || alternate) && !closed_export(jump,alternate)) ++stats.unresolved_jumps;
+            if ((partial || alternate) && !recheck_switch(first,jump,alternate)) ++stats.unresolved_jumps;
         }
     } catch (const xref::BitmapStorageError &) {
         stats.stop = BitmapIO;
