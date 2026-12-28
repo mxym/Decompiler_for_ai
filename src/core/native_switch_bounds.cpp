@@ -32,9 +32,6 @@ struct Compare {
     int reg=-1;
     unsigned width=0;
     std::uint64_t limit=0;
-    // A narrow guard proves only the checked subregister until a MOVZX
-    // materializes it. Invalidate this fact together with the comparison.
-    std::uint32_t narrow=UINT32_MAX;
     bool operator==(const Compare &) const = default;
 };
 // An ordered case can expose several new states beyond the current
@@ -48,13 +45,45 @@ bool widen(unsigned back_edges,std::uint64_t value,unsigned rows) {
 // growing counter. A hint is never an assumption. Every incoming
 // value must fit and the entire body is reprocessed after widening.
 using WidenLimits=std::array<std::uint32_t,16>;
+// A loop can check BP once, then use MOVZX on each trip. The local
+// comparison flags expire on the next arithmetic operation, but the
+// bound on BP survives until BP is changed. It says nothing about EBP.
+struct Parts {
+    std::uint16_t word=UINT16_MAX;
+    std::uint8_t byte=UINT8_MAX;
+    void constrain(unsigned width,std::uint64_t high) {
+        if (width==16 && high<word) word=static_cast<std::uint16_t>(high);
+        if (high<byte) byte=static_cast<std::uint8_t>(high);
+    }
+    bool operator==(const Parts &) const = default;
+    bool merge(Parts added,std::uint32_t previous,std::uint32_t incoming,unsigned edges,unsigned rows) {
+        if (*this==Parts{} && added==Parts{}) return false;
+        // Join a checked word on one edge with a bounded dword on
+        // another (e.g. a case resets the state with XOR ebx,ebx).
+        auto joined=*this;
+        joined.constrain(16,previous);
+        added.constrain(16,incoming);
+        if (added.word>joined.word) joined.word=widen(edges,added.word,rows) ? UINT16_MAX : added.word;
+        if (added.byte>joined.byte) joined.byte=widen(edges,added.byte,rows) ? UINT8_MAX : added.byte;
+        if (*this==joined) return false;
+        *this=joined;
+        return true;
+    }
+};
 struct State {
     std::array<Value,16> regs{};
+    std::array<Parts,16> parts{};
     Compare compare;
     unsigned restoring=0;
     // For these registers a nonnegative low dword implies zero high
     // bits. A 32-bit compare alone never establishes that relation.
     unsigned extended32=0;
+    std::uint64_t upper(unsigned i,unsigned width) const {
+        const auto high=regs[i].upper(width);
+        if (width==16) return std::min<std::uint64_t>(high,parts[i].word);
+        if (width==8) return std::min<std::uint64_t>(high,parts[i].byte);
+        return high;
+    }
     void narrow(unsigned i,std::uint64_t limit) {
         auto &reg=regs[i];
         reg.constrain(limit,32);
@@ -66,6 +95,7 @@ struct State {
         for (unsigned i=0;i<regs.size();++i) {
             auto &old=regs[i];
             const auto &added=other.regs[i];
+            changed|=parts[i].merge(other.parts[i],old.low_maximum,added.low_maximum,back_edges,rows);
             if (old.maximum<added.maximum) {
                 const auto fallback=added.maximum<=limits[i] ? limits[i] : UINT64_MAX;
                 old.maximum=widen(back_edges,added.maximum,rows) ? fallback : added.maximum;
@@ -578,9 +608,7 @@ struct ExtendedState : State {
             const auto &value=regs[src];
             if (bits==64 && value.rva!=unknown_rva) next.rva=value.rva;
             else {
-                auto limit=value.upper(bits);
-                if (bits<32 && compare.reg==src && compare.width==bits)
-                    limit=std::min<std::uint64_t>(limit,compare.narrow);
+                const auto limit=upper(src,bits);
                 if (limit>UINT32_MAX || limit>mask(bits)) return;
                 next.maximum=static_cast<std::uint32_t>(limit);
                 next.saved_index=src==trial && bits>=32 && limit<256;
@@ -746,20 +774,20 @@ Value assigned(const State &s,const Image &image,std::uint32_t ip,const ZydisDec
         if (imm) value.maximum=literal;
         else {
             if (src>=0 && high_byte(v[1].reg.value)) {
-                value.maximum=s.regs[src].upper(32)>>8;
+                value.maximum=s.upper(src,16)>>8;
             } else if (src>=0) {
                 value=s.regs[src];
-                value.maximum=value.upper(v[1].size);
-                if (s.compare.reg==src && s.compare.width==v[1].size && v[1].size<32)
-                    value.maximum=std::min<std::uint64_t>(value.maximum,s.compare.narrow);
+                value.maximum=s.upper(src,v[1].size);
             }
             if (v[1].size<width) value.maximum=std::min(value.maximum,mask(v[1].size));
         }
         break;
     case ZYDIS_MNEMONIC_MOVSX:
     case ZYDIS_MNEMONIC_MOVSXD:
-        if (src>=0 && v[1].size<64 && s.regs[src].upper(v[1].size)<(UINT64_C(1)<<(v[1].size-1)))
-            value.maximum=s.regs[src].upper(v[1].size);
+        if (src>=0 && v[1].size<64) {
+            const auto high=high_byte(v[1].reg.value) ? s.upper(src,16)>>8 : s.upper(src,v[1].size);
+            if (high<(UINT64_C(1)<<(v[1].size-1))) value.maximum=high;
+        }
         break;
     case ZYDIS_MNEMONIC_LEA: {
         const auto &m=v[1].mem;
@@ -1012,6 +1040,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
             if (!all && (calls.selectors&(1u<<i)) && s.regs[i].maximum<=UINT32_MAX &&
                 calls.untouched(image,ip,ins,i)) continue;
             s.regs[i]={};
+            s.parts[i]={};
             s.extended32&=~(1u<<i);
             if constexpr (extended) s.forget(i);
         }
@@ -1024,6 +1053,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
         auto &value=s.regs[reg];
         value.maximum=(value.maximum&~UINT64_C(255))+1;
         value.low_maximum=(value.low_maximum&~255u)+1;
+        s.parts[reg]={UINT16_MAX,1};
         value.rva=unknown_rva;
         if constexpr (extended) { s.memory={}; s.forget(reg); }
         if (s.compare.reg==reg) s.compare={};
@@ -1100,6 +1130,11 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
         if (extended_value) s.extended32|=1u<<reg;
         else s.extended32&=~(1u<<reg);
         s.regs[reg]=written ? value : Value{};
+        // Propagate only unchanged low bits. A write to AH, a conditional
+        // write or an implicit output also invalidates an old word guard.
+        const int from=written && ins.mnemonic==ZYDIS_MNEMONIC_MOV ? number(v[1]) : -1;
+        if (from>=0 && v[0].size>=16 && v[0].size==v[1].size) s.parts[reg]=s.parts[from];
+        else s.parts[reg]={};
         if constexpr (extended) {
             if (!written || copy!=reg) s.forget(reg);
             else {
@@ -1166,8 +1201,7 @@ bool constrain_comparison(ExtendedState &s,Compare &cmp,unsigned outcomes) {
     if ((!below && !equal && cmp.limit==bits) || (!above && !equal && !cmp.limit)) return false;
     const auto low=below ? UINT64_C(0) : cmp.limit+!equal;
     const auto high=above ? bits : cmp.limit-!equal;
-    if (low>operand.upper(cmp.width)) return false;
-    if (cmp.width<32) cmp.narrow=std::min(cmp.narrow,static_cast<std::uint32_t>(high));
+    if (low>s.upper(cmp.reg,cmp.width)) return false;
     if (cmp.width==64) {
         operand.constrain(high,64);
         if (low || (!equal && !cmp.limit)) s.nonzero64|=static_cast<std::uint16_t>(1u<<cmp.reg);
@@ -1187,6 +1221,7 @@ bool constrain_comparison(ExtendedState &s,Compare &cmp,unsigned outcomes) {
         auto &lo=s.lower[i];
         auto &value=s.regs[i];
         auto &set=s.values[i];
+        if (cmp.width<32) s.parts[i].constrain(cmp.width,high);
         const bool whole=cmp.width>=32 || value.low_maximum<=bits;
         if (set.count>0) {
             Values filtered;
@@ -1254,15 +1289,16 @@ bool refine(State &s,ZydisMnemonic branch,bool taken) {
     const bool below=branch==ZYDIS_MNEMONIC_JB || branch==ZYDIS_MNEMONIC_JBE;
     if (!below && branch!=ZYDIS_MNEMONIC_JNB && branch!=ZYDIS_MNEMONIC_JNBE) return true;
     auto &operand=s.regs[cmp.reg];
-    const auto high=operand.upper(cmp.width);
+    const auto high=s.upper(cmp.reg,cmp.width);
     const bool inclusive=branch==ZYDIS_MNEMONIC_JBE || branch==ZYDIS_MNEMONIC_JNBE;
     if (taken!=below) return inclusive ? high>cmp.limit : high>=cmp.limit;
     if (!inclusive && !cmp.limit) return false;
     if (cmp.width<32) {
-        cmp.narrow=static_cast<std::uint32_t>(cmp.limit-!inclusive);
+        const auto limit=cmp.limit-!inclusive;
+        s.parts[cmp.reg].constrain(cmp.width,limit);
         // A narrow comparison also bounds the entire index if its upper
         // bits are already zero (e.g. MOVZX eax,byte ptr [...]; CMP al,N).
-        if (operand.maximum<=mask(cmp.width)) operand.constrain(cmp.narrow,64);
+        if (operand.low_maximum<=mask(cmp.width)) s.narrow(cmp.reg,limit);
     } else if (cmp.width==32) s.narrow(cmp.reg,cmp.limit-!inclusive);
     else operand.constrain(cmp.limit-!inclusive,cmp.width);
     return true;
@@ -1882,7 +1918,7 @@ bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsig
     if (cmp.reg<0 || load<=dest || load-dest>15) return false;
     if (cmp.width==32) {
         if (after.regs[cmp.reg].low_maximum>=before.regs[cmp.reg].low_maximum) return false;
-    } else if (cmp.width>=32 || cmp.narrow>=before.compare.narrow) return false;
+    } else if (cmp.width>=32 || after.upper(cmp.reg,cmp.width)>=before.upper(cmp.reg,cmp.width)) return false;
     ZydisDecodedInstruction ins;
     ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     return intel_decoder().read(image.at(dest,true),ins,v) && ins.length==load-dest &&

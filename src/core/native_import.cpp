@@ -504,13 +504,14 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
     return StackAllocation{row.begin,row.begin+prologue,row.end,bytes,probe_call,first_save};
 }
 
-std::optional<Image::RuntimePiece> Image::handler_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const {
-    if (!begin || begin>=end || end>pe.image_size) return {};
-    const auto info=unwind_info(*this,{begin,end,unwind});
+RuntimeTable::Metadata RuntimeTable::metadata(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const {
+    if (!begin || begin>=end || end>image.pe.image_size) return {};
+    const auto info=unwind_info(image,{begin,end,unwind});
+    if (info.parent) return {true,{}};
     if (!info.handler || !info.data) return {};
-    const auto header=at(info.data);
-    if (header.size()<4 || at(begin,true).empty()) return {};
-    return RuntimePiece{begin,end,begin,end,info.handler,info.data,info.flags,true};
+    const auto header=image.at(info.data);
+    if (header.size()<4 || image.at(begin,true).empty()) return {};
+    return {false,Image::RuntimePiece{begin,end,begin,end,info.handler,info.data,info.flags,true}};
 }
 
 std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece &owner) const {
@@ -523,7 +524,7 @@ std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece 
     auto consider=[&](std::size_t i) {
         const auto row=integer<RuntimeRow>(table.row(i));
         if (row.begin==owner.entry) return;
-        auto peer=handler_record(row.begin,row.end,row.unwind);
+        const auto peer=table.metadata(row.begin,row.end,row.unwind).handler;
         if (peer && peer->handler==owner.handler && at(peer->handler_data)[0]==0xff && at(peer->handler_data)[1]!=0xff)
             candidates.push_back(*peer);
     };

@@ -351,34 +351,74 @@ unsigned bucket_shift(Window w,int compare,const Bits &index,std::uint32_t &firs
     return amount;
 }
 
-// A compiler may recompute a biased selector on the in-range edge.
-// Only LEA is repeatable here. Equal memory addresses would not make
-// two loads equal, and RIP itself changes between the instructions.
-bool same_index(Window w,const Bits &a,const Bits &b) {
+// The guard and the load can recompute the same biased index in
+// different registers. Compare the low bits actually used, after
+// proving that the full address index has no unaccounted high bits.
+// A register copy can carry a common input across the guard. A second
+// memory load, or even a partial write to a source, is a new definition.
+struct SelectorSum {
+    ZydisRegister base=ZYDIS_REGISTER_NONE,term=ZYDIS_REGISTER_NONE;
+    int scale=0;
+    std::uint64_t displacement=0;
+};
+std::optional<SelectorSum> selector_sum(const Instruction &op,std::uint64_t mask) {
+    if (!reg(op.a) || high_byte(op.a.reg.value) || (mask&~low(op.a.size))) return {};
+    if (op.m==ZYDIS_MNEMONIC_LEA && op.address_width==64) {
+        const auto &m=op.b.mem;
+        if ((m.base!=ZYDIS_REGISTER_NONE && ZydisRegisterGetClass(m.base)!=ZYDIS_REGCLASS_GPR64) ||
+            (m.index!=ZYDIS_REGISTER_NONE && ZydisRegisterGetClass(m.index)!=ZYDIS_REGCLASS_GPR64)) return {};
+        return SelectorSum{m.base,m.index,m.index==ZYDIS_REGISTER_NONE ? 0 : m.scale,
+                           static_cast<std::uint64_t>(m.disp.value)&mask};
+    }
+    if (op.m!=ZYDIS_MNEMONIC_ADD && op.m!=ZYDIS_MNEMONIC_SUB) return {};
+    const bool subtract=op.m==ZYDIS_MNEMONIC_SUB;
+    SelectorSum result{parent(op.a.reg.value)};
+    if (reg(op.b,op.a.size) && !high_byte(op.b.reg.value)) {
+        result.term=parent(op.b.reg.value);
+        result.scale=subtract ? -1 : 1;
+    } else if (op.b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        const auto imm=op.b.imm.value.u;
+        result.displacement=(subtract ? 0-imm : imm)&mask;
+    } else return {};
+    return result;
+}
+
+bool same_index(Window w,const Bits &a,const Bits &b,std::uint32_t &first) {
     if (a==b) return true;
-    if (a.definition<0 || b.definition<0 || a.mask!=b.mask) return false;
-    const auto &x=w[a.definition],&y=w[b.definition];
-    if (x.m!=ZYDIS_MNEMONIC_LEA || y.m!=x.m || x.address_width!=64 || y.address_width!=64 ||
-        x.a.size<32 || x.a.size!=y.a.size || (a.mask&~low(x.a.size))) return false;
-    const auto &u=x.b.mem,&v=y.b.mem;
-    const auto same=[&](ZydisRegister reg) {
-        return reg==ZYDIS_REGISTER_NONE || (ZydisRegisterGetClass(reg)==ZYDIS_REGCLASS_GPR64 &&
-            writer(w,a.definition,reg)==writer(w,b.definition,reg));
+    if (a.definition<0 || b.definition<0 || a.mask!=b.mask || !a.mask) return false;
+    const auto x=selector_sum(w[a.definition],a.mask);
+    if (!x) return false;
+    const auto y=selector_sum(w[b.definition],b.mask);
+    if (!y || x->scale!=y->scale || x->displacement!=y->displacement) return false;
+    auto begin=first;
+    const auto same=[&](ZydisRegister p,ZydisRegister q) {
+        if (p==ZYDIS_REGISTER_NONE || q==ZYDIS_REGISTER_NONE) return p==q;
+        if (p==q && writer(w,a.definition,p)==writer(w,b.definition,q)) return true;
+        // A sparse mask after addition cannot also mask its inputs.
+        // A changed low bit could carry into a bit that was retained.
+        if (a.mask&(a.mask+1)) return false;
+        const auto left=value_before(w,a.definition,p,a.mask,begin);
+        return left==value_before(w,b.definition,q,a.mask,begin);
     };
-    return u.base==v.base && u.index==v.index && u.scale==v.scale && u.disp.value==v.disp.value &&
-        same(u.base) && same(u.index);
+    if (!same(x->base,y->base) || (x->scale && !same(x->term,y->term))) {
+        if (x->scale!=1) return false;
+        begin=first;
+        if (!same(x->base,y->term) || !same(x->term,y->base)) return false;
+    }
+    first=begin;
+    return true;
 }
 
 bool checked_index(Window w,int compare,const Bits &index,unsigned count,std::uint32_t &first) {
     const auto &op=w[compare].a;
     if (high_byte(op.reg.value)) return false;
     const auto checked=value_before(w,compare,op.reg.value,low(op.size),first);
-    if (same_index(w,checked,index)) return true;
+    if (same_index(w,checked,index,first)) return true;
     // Narrowing an already bounded operand is exact if the retained low
     // bits hold the entire accepted interval. Do not admit extra high bits.
-    if (index.definition==checked.definition && index.source==checked.source &&
-        !(index.mask & ~checked.mask) && !(index.mask & (index.mask+1)) && count-1<=index.mask)
-        return true;
+    if (index.mask!=checked.mask && !(index.mask & ~checked.mask) &&
+        !(index.mask & (index.mask+1)) && count-1<=index.mask &&
+        same_index(w,{checked.definition,checked.source,index.mask},index,first)) return true;
     if (index.definition<0) return false;
     const auto &ext=w[index.definition];
     // Clang narrows the comparison after a full-width logical shift.
@@ -402,7 +442,7 @@ bool checked_index(Window w,int compare,const Bits &index,unsigned count,std::ui
     // through it. A load must be that very definition, not a second
     // read of the same address.
     const auto source=value_before(w,index.definition+1,ext.a.reg.value,low(ext.b.size),first);
-    return same_index(w,source,value_before(w,compare,op.reg.value,low(ext.b.size),first));
+    return same_index(w,source,value_before(w,compare,op.reg.value,low(ext.b.size),first),first);
 }
 
 // The first operand at 'at' either compares a memory value or saves the

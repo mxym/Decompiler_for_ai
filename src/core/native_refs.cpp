@@ -65,12 +65,35 @@ void metadata_roots(const Image &image, Stats &s, Seed seed) {
     std::unordered_set<std::uint32_t> gnu_handlers;
     std::vector<Image::RuntimePiece> pending_cleanups;
     if (pdata.size % 12 || (pdata.rva && !pdata.size)) s.issues |= BadPdata;
+    std::uint32_t previous_end=0,group_end=0;
     for (; s.rows < count; ++s.rows) {
         const auto *row = rows.row(s.rows);
         const auto start = read32(row), end = read32(row + 4);
-        if (!start || start >= end || end > image.pe.image_size || !seed(start)) {
+        if (!start || start >= end || end > image.pe.image_size) {
+            previous_end=group_end=0;
             s.issues |= BadPdata;
-        } else if (auto fn=image.handler_record(start,end,read32(row+8))) {
+            continue;
+        }
+        // MSVC may start a chained unwind row on embedded jump-table
+        // data. Only the primary is an entry for a verified contiguous
+        // group. Real branches, exports and EH roots still seed any
+        // interior address. Keep separate cold pieces and broken chains.
+        const bool adjacent=start==previous_end;
+        previous_end=end;
+        if (adjacent && end<=group_end) continue;
+        group_end=0;
+        const auto meta=rows.metadata(start,end,read32(row+8));
+        if (adjacent && meta.chained) {
+            const auto group=image.runtime_piece(start);
+            if (group && group->win64_unwind && group->begin<start && group->end>=end) {
+                group_end=group->end;
+                continue;
+            }
+        }
+        if (!seed(start)) {
+            previous_end=0;
+            s.issues |= BadPdata;
+        } else if (const auto &fn=meta.handler) {
             // A handler or continuation can lie inside its owner's .pdata row.
             // Seed it separately without inventing an ordinary control-flow edge.
             const bool known=gnu_handlers.contains(fn->handler);

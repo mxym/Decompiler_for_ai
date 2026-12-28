@@ -198,6 +198,51 @@ def check_xref_cases(exe, tmp, image):
     def line(ip, kind):
         return {"rva": ip, "text": kind}
 
+    # A contiguous CHAININFO row can start on data. The first slot
+    # spells JS 1092, landing inside the following function's JA. Walking
+    # it would invent a branch and lose the second switch and its CALL.
+    data = fresh()
+    directories(data, 3, 0x2040, 36)
+    primary = (0x1000, 0x1080, 0x2080)
+    struct.pack_into("<9I", data, 0x440, *primary, 0x1080, 0x108c, 0x2090, 0x108c, 0x10f0, 0x2080)
+    data[0x480] = 1
+    struct.pack_into("<4I", data, 0x490, 0x21, *primary)
+    for entry, table in ((0x1000, 0x1080), (0x108c, 0x2000)):
+        block = bytes.fromhex("8b c1 83 f8 02 77 50")
+        block += relative(b"\x48\x8d\x15", entry + len(block), 0)
+        block += bytes.fromhex("8b 84 82") + struct.pack("<I", table)
+        block += bytes.fromhex("48 03 c2 ff e0")
+        code(data, entry, block)
+        code(data, entry + 0x57, b"\xc3")
+    code(data, 0x1080, struct.pack("<3I", 0x1078, 0x1070, 0x1060))
+    struct.pack_into("<3I", data, 0x400, 0x10c0, 0x10d0, 0x10e0)
+    for target in (0x1060, 0x1070, 0x1078, 0x10c0, 0x10e0, 0x10f0):
+        code(data, target, b"\xc3")
+    code(data, 0x10d0, relative(b"\xe8", 0x10d0, 0x10f0) + b"\xc3")
+    answers = query(data, "embedded-chain", "1092", "1078", "10d0", "10f0")
+    assert [a["lines"] for a in answers] == [[], [line(0x1018, "indirect-jump")],
+            [line(0x10a4, "indirect-jump")], [line(0x10d0, "call")]], answers
+
+    # Keep actual branch/metadata roots, discontiguous fragments and
+    # unverified chains. An ordinary adjacent row remains independent.
+    code(data, 0x1000, b"\xc3")
+    code(data, 0x1080, relative(b"\xe8", 0x1080, 0x10f0) + b"\xc3")
+    for mode in ("branch", "detached", "damaged", "independent", "entry"):
+        changed = data.copy()
+        if mode == "branch":
+            code(changed, 0x1000, b"\xeb\x7e")
+        elif mode == "detached":
+            for offset in (0x444, 0x498):
+                struct.pack_into("<I", changed, offset, 0x107f)
+        elif mode == "damaged":
+            struct.pack_into("<I", changed, 0x49c, 0x2084)
+        elif mode == "independent":
+            changed[0x490] = 1
+        else:
+            struct.pack_into("<I", changed, 0x98 + 16, 0x1080)
+        calls, = query(changed, "chain-" + mode, "10f0")
+        assert calls["lines"] == [line(0x1080, "call"), line(0x10d0, "call")], (mode, calls)
+
     # One run is invalid as UTF-8 but valid as UTF-16LE. Another contains
     # an unpaired surrogate only at the even alignment. Exact references
     # and a separate string after the terminator must survive both misses.

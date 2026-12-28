@@ -18,6 +18,11 @@ public:
         if (image.windows && length<dir.size)
             length=std::min(dir.size,image.available_end(dir.rva,head.size())-dir.rva);
     }
+    struct Metadata {
+        bool chained=false;
+        std::optional<Image::RuntimePiece> handler;
+    };
+    Metadata metadata(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const;
     std::size_t size() const { return length; }
     const std::uint8_t *row(std::size_t i) const {
         const auto offset=i*12;

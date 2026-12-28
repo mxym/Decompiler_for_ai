@@ -63,6 +63,67 @@ def run(exe, root):
                                                   input=b"explain entry 128\n", timeout=20))
         assert "unresolved indirect jump" in page["scope"] and "switch (" not in str(page["lines"]), page
 
+    # The guard and the table load need not read the same register.
+    # Compare the actual low bits of both computations, including the
+    # definitions reaching each input. Use a different register for
+    # the image base, as well as an overlapping load destination.
+    repeated = (0x1048, 0x1050, 0x1060)
+
+    def recomputed(guard, index, valid=True):
+        code = bytearray.fromhex(guard)
+        code += bytes([0x77, 0x40 - len(code) - 2])
+        code += bytes.fromhex(index + " 48 8d 15")
+        code += struct.pack("<i", -(0x1000 + len(code) + 4))
+        code += bytes.fromhex("8b 84 82 00 20 00 00 48 03 c2 ff e0")
+        data = fixture(code)
+        struct.pack_into("<3I", data, 0x400, *repeated)
+        check(data, 0x1000 + len(code) - 2, valid=valid, cases=repeated if valid else ())
+
+    word = "0f b7 c1 66 29 d0 66 83 f8 02"
+    recomputed(word, "66 29 d1 0f b7 c1")
+    recomputed("0f b6 c1 28 d0 3c 02", "28 d1 0f b6 c1")
+    recomputed("8b c1 2b c2 83 f8 02", "29 d1 8b c1")
+    recomputed("8b c1 2b c2 83 f8 02", "66 29 d1 0f b7 c1")
+    recomputed("8d 41 d7 66 83 f8 02", "66 83 e9 29 0f b7 c1")
+    recomputed("8d 04 11 83 f8 02", "01 ca 8b c2")
+    for index in ("66 29 d1 8b c1",               # live high bits
+                  "66 01 d1 0f b7 c1",            # plus instead of minus
+                  "66 29 d9 0f b7 c1",            # another subtrahend
+                  "b6 00 66 29 d1 0f b7 c1",      # overwrite DH
+                  "b1 00 66 29 d1 0f b7 c1"):     # overwrite CL
+        recomputed(word, index, False)
+    recomputed("8d 41 d7 66 83 f8 02", "66 83 e9 28 0f b7 c1", False)
+    recomputed("8b 01 2b c2 83 f8 02", "8b 01 2b c2", False)
+
+    # A loop induction compare replaces flags but keeps nonvolatile
+    # subregisters intact. One clobbering path reopens the dispatch.
+    def narrow_loop(compare, extend, back, partial=False):
+        code = bytearray.fromhex(compare)
+        code += bytes([0x77, 0x40 - len(code) - 2])
+        code += bytes.fromhex("4c 8d 3d")
+        code += struct.pack("<i", -(0x1000 + len(code) + 4))
+        header = len(code)
+        code += bytes.fromhex(extend + " 41 8b 84 87 00 20 00 00 49 03 c7 ff e0")
+        data = fixture(code)
+        struct.pack_into("<3I", data, 0x400, *repeated)
+        tail = bytes.fromhex(back)
+        tail += bytes([0x72, (header - 0x48 - len(tail) - 2) & 255, 0xc3])
+        assert len(tail) <= 8
+        data[0x248:0x248+len(tail)] = tail
+        if partial:
+            incomplete(data)
+        else:
+            check(data, 0x1000 + len(code) - 2, cases=repeated)
+
+    narrow_loop("66 83 fd 02", "0f b7 c5", "83 f9 04")
+    narrow_loop("80 fb 02", "0f b6 c3", "83 f9 04")
+    narrow_loop("66 83 fb 02", "0f b7 c3", "b7 01 83 f9 04", True)
+    narrow_loop("80 fb 02", "0f b6 c3", "b3 05 83 f9 04", True)
+
+    narrow_loop("66 83 fd 02", "0f b7 c5", "ff d6 83 f9 04")
+    narrow_loop("66 83 fa 02", "0f b7 c2", "ff d6 83 f9 04", True)
+    narrow_loop("66 83 fb 02", "0f b7 c3", "31 db 83 f9 04")
+
     # MSVC /O2 lowers a sparse classification to two tables rooted at
     # __ImageBase. Slot 2 is a plausible code address but has no selector.
     targets = (0x1048, 0x1050, 0x1058, 0x1060)
