@@ -3853,7 +3853,7 @@ std::optional<NativeAnswer> FlowSession::table_cases(FlowRange range,std::uint32
         if (slots->conditional_base) out.scope+="; assumes table base +0x"+hex_rva(slots->base);
     } else if (bytes!=code.byte_tables.end()) {
         count=256;
-        out.scope="byte dispatch";
+        out.scope=bytes->second.abi ? "byte dispatch (Win64 ABI)" : "byte dispatch";
     } else if (slots && !slots->selected.empty()) {
         count=slots->selected.size();
         out.scope=code.partial.empty() ? "known indices" : "known indices, other paths unresolved";
@@ -3875,7 +3875,7 @@ std::optional<NativeAnswer> FlowSession::table_cases(FlowRange range,std::uint32
                 detail=" ; "+std::string(slots->preview.input)+"=0x"+hex_rva(slots->preview.bias+i);
             if (slots->preview.remapped==static_cast<int>(index))
                 detail+=" ; input remapped to index "+std::to_string(slots->preview.replacement);
-        } else if (bytes!=code.byte_tables.end()) dest=pointers.get(bytes->second+index*8);
+        } else if (bytes!=code.byte_tables.end()) dest=pointers.get(bytes->second.base+index*8);
         else if (slots) {
             index=slots->selected[i].first;
             dest=slots->selected[i].second;
@@ -3944,9 +3944,9 @@ std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,
         if (index>=256) return outside(256,false);
         // Retain just the verified base, even for hundreds of dispatch sites
         // sharing a table. Re-read the requested slot on explicit selection.
-        const auto target=xref::FilePointers(state->image).get(direct->second+index*8);
+        const auto target=xref::FilePointers(state->image).get(direct->second.base+index*8);
         if (!target || !reached(code,*target)) return missing_case("has no verified target");
-        return CaseTarget{*target,false};
+        return CaseTarget{.ip=*target,.alternate_entry=false,.abi_table=direct->second.abi};
     }
     if (index>=table->targets.size()) return outside(table->targets.size(),table->prefix || table->possible());
     const auto target=table->targets[index];

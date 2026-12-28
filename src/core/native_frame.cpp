@@ -1167,15 +1167,19 @@ std::optional<Win64PointerFrame> checked_pointer_frame(const Image &image,U32 be
                 !verified_probe_body(image,static_cast<U32>(target))) return {};
             frame.probe_call=ip;
             probed=true;
-        } else if (!bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_SUB &&
+        } else if (!bytes && (op.ins.mnemonic==ZYDIS_MNEMONIC_SUB || op.ins.mnemonic==ZYDIS_MNEMONIC_ADD) &&
                    dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RSP &&
                    (saved&(1u<<5))) {
-            if (probed && src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_RAX)
+            if (probed && op.ins.mnemonic==ZYDIS_MNEMONIC_SUB &&
+                src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_RAX)
                 bytes=requested;
-            else if (!requested && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-                     src.imm.value.u && src.imm.value.u<=INT32_MAX)
-                bytes=static_cast<unsigned>(src.imm.value.u);
-            else return {};
+            else if (!requested && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                // ADD rsp,-128 fits a sign-extended byte. Its unwind
+                // record still has to describe the same allocation.
+                const auto amount=op.ins.mnemonic==ZYDIS_MNEMONIC_ADD ? 0-src.imm.value.u : src.imm.value.u;
+                if (!amount || amount>INT32_MAX) return {};
+                bytes=static_cast<unsigned>(amount);
+            } else return {};
             proof[count++]={Op::Allocate,offset,0,bytes};
         } else if (bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA &&
                    dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RBP &&

@@ -705,7 +705,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                         info={};
                     }
                     if (render && jump && source.table && v.mem.index!=ZYDIS_REGISTER_NONE &&
-                        origin.empty() && result.values.empty() && result.imports.empty()) {
+                        origin.empty() && result.values.empty() && result.imports.empty() && !info.abi_byte_table) {
                         auto note=indexed_jump_base(image,paths,regions.initial.first,op.ip,v.mem.base);
                         if (!note.empty()) notes[op.ip].text=std::move(note);
                     }
@@ -713,6 +713,14 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             } else if (!code.empty() && (code[0]==0xd5 || code[0]==0x67)) {
                 if (const auto target=apx_transfer_target(image,op,paths,slots)) result.values.push_back(*target);
                 else result.complete=false;
+            }
+            if (render && jump && info.abi_byte_table && !result.complete &&
+                result.values.empty() && result.imports.empty() && !jumps.contains(op.ip)) {
+                if (bytes) (*bytes)[op.ip]={info.abi_byte_table,true};
+                if (!conditional_jump) conditional_jump=op.ip;
+                notes[op.ip].text+=" -> table +0x"+hex_rva(info.abi_byte_table)+"[0..255] (Win64 ABI)";
+                all_exits=false;
+                continue;
             }
             info.site=op.ip;
             DispatchPreview preview;
@@ -817,7 +825,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             if (call_reg!=ZYDIS_REGISTER_NONE && result.complete && result.values.empty() && result.imports.size()==1)
                 note.register_import=local_import_load(image,paths,op,call_reg,result.imports.front());
             if (result.byte_table && result.complete) {
-                if (bytes && jump) (*bytes)[op.ip]=*result.byte_table;
+                if (bytes && jump) (*bytes)[op.ip]={*result.byte_table,false};
                 if (result.values.size()>8) {
                     text+=" -> table +0x"+hex_rva(*result.byte_table)+"[0..255], "+std::to_string(result.values.size())+" targets";
                     continue;
@@ -853,6 +861,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
         if (entries.size()==old) return complete;
         if (pass==3) return {false};
         paths.saved_inputs={};
+        ++paths.revision;
         // A new root can invalidate a prior constant-operand proof.
         decoded={};
         for (auto ip:entries)

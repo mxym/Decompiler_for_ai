@@ -117,6 +117,23 @@ inline bool frame_slot(const ZydisDecodedOperand &op,unsigned address_width) {
            (op.mem.base==ZYDIS_REGISTER_RSP || op.mem.base==ZYDIS_REGISTER_RBP) &&
            op.mem.index==ZYDIS_REGISTER_NONE && op.mem.segment==ZYDIS_REGISTER_SS;
 }
+// These two read/modify/write operations have no dependency on the
+// previous contents of memory. This predicate concerns data flow only:
+// the actual operation, including its flags and faults, must stay intact.
+// Require the decoded operand itself to carry the full-width result.
+inline bool fixed_memory_assignment(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+    if ((ins.mnemonic!=ZYDIS_MNEMONIC_AND && ins.mnemonic!=ZYDIS_MNEMONIC_OR) ||
+        ins.operand_count_visible!=2 || ins.address_width!=64 ||
+        ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+    const auto &dst=ops[0],&src=ops[1];
+    if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        dst.actions!=(ZYDIS_OPERAND_ACTION_READ|ZYDIS_OPERAND_ACTION_WRITE) ||
+        (dst.size!=8 && dst.size!=16 && dst.size!=32 && dst.size!=64) ||
+        src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+    const auto mask=UINT64_MAX>>(64-dst.size);
+    return (src.imm.value.u&mask)==(ins.mnemonic==ZYDIS_MNEMONIC_AND ? 0u : mask);
+}
 // SETcc consumes flags but unconditionally defines exactly one byte.
 // Unlike a MOV it has no explicit right-hand operand.
 inline bool stack_setcc(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand &dst) {

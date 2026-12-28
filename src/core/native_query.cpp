@@ -1745,6 +1745,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         auto start = entry;
         auto end=selected->end;
         bool verified=true;
+        bool abi_table=false;
         bool alternate_case=false, external_default=false, separate_case=false, conditional=false, guarded_index=false, abi_index=false;
         std::uint32_t conditional_base=0;
         int abi_from=-1,replacement=-1;
@@ -1838,6 +1839,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 conditional=dest->conditional;
                 guarded_index=dest->guarded_index;
                 abi_index=dest->abi_index;
+                abi_table=dest->abi_table;
                 abi_from=dest->abi_from;
                 replacement=dest->replacement;
                 conditional_base=dest->conditional_base;
@@ -1939,6 +1941,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         }
         if (!result.error.empty()) check_truncated_entry(image,range,result);
         locations.qualify(result,verified,nearby);
+        if (abi_table && result.error.empty()) result.scope+="; table base assumes Win64 ABI";
         if (conditional && result.error.empty())
             result.scope+=replacement>=0 ? "; raw slot "+std::to_string(*case_index)+", input remapped to index "+std::to_string(replacement)+" on decoded path" :
                           abi_from>=0 ? "; possible after index "+std::to_string(abi_from)+", assuming ABI register preservation" :
@@ -2021,10 +2024,10 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
             if (!cache) {
                 // Coverage counters are stored alongside the edges. Invalidate
                 // older indexes even when a stronger proof keeps every target.
-                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v45-elf-go-switch" :
-                                    image.is_elf() ? "refs-v44-elf-switch" :
-                                    image.coff && image.coff->has_go_section ? "refs-v70-pe-go-switch" :
-                                    image.symbols ? "refs-v42-native-switch" : "refs-v70-switch";
+                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v46-elf-go-switch" :
+                                    image.is_elf() ? "refs-v45-elf-switch" :
+                                    image.coff && image.coff->has_go_section ? "refs-v71-pe-go-switch" :
+                                    image.symbols ? "refs-v43-native-switch" : "refs-v71-switch";
                 if (image.dump) purpose+=(image.windows ? ":dump-runs:" : ":dump:")+std::to_string(image.dump->base);
                 else if (std::ranges::any_of(image.pe.sections,&PeSection::missing_raw_pointer))
                     purpose+=":missing-raw";

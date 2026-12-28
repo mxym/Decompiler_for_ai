@@ -150,7 +150,8 @@ struct EntryReads {
                     if (const auto id=gpr_number(base);id>=0) read(id,bytes(base,ins.address_width),i,base);
                 // Positive stack witnesses only. Consider plain scalar
                 // loads, not bit strings, prefetches or masked accesses.
-                if (i>=ins.operand_count_visible || !(a.actions&ZYDIS_OPERAND_ACTION_READ) ||
+                if ((!i && fixed_memory_assignment(ins,v)) || i>=ins.operand_count_visible ||
+                    !(a.actions&ZYDIS_OPERAND_ACTION_READ) ||
                     !a.size || a.size>64 || a.size%8) continue;
                 const bool frame=frame_slot(a,ins.address_width) &&
                     (a.mem.base==ZYDIS_REGISTER_RBP || a.mem.disp.value>=(vectors==4 ? 40 : 8));

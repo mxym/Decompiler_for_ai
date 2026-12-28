@@ -1,4 +1,5 @@
 #include "native_call_inputs.hpp"
+#include "native_stack_calls.hpp"
 #include "native_call_predecessors.hpp"
 #include "native_exception.hpp"
 #include "native_function.hpp"
@@ -33,7 +34,7 @@ unsigned slot(ZydisRegister reg) {
 // can therefore invalidate a group in its own arm, without discarding
 // independent call sites in other arms. Do not rely on a table prefix.
 bool closed(const FlowListing &code) {
-    if (code.overlapping || !code.partial.empty() || code.resume || code.switch_limited ||
+    if (code.apx || code.overlapping || !code.partial.empty() || code.resume || code.switch_limited ||
         !code.jumps.empty() || !code.call_entries.empty()) return false;
     for (const auto &[ip,table]:code.switches)
         if (table.possible() || table.prefix || !table.other_local.empty()) return false;
@@ -300,6 +301,13 @@ struct PeerEvidence : CallPeers {
     bool plain_stack=false;
 };
 
+// A scan can meet several calls in the same peer. Reuse the complete
+// graph once, then release it before advancing to the next body. Only
+// the compact evidence survives in the image cache.
+struct PeerGroup : PeerEvidence {
+    std::shared_ptr<const StackCallCache> projection;
+};
+
 // A caller may use the first outgoing slot to preserve a live pointer
 // across a call. The identical register must be stored last and loaded
 // first, with no alternate entry between. This is only counterevidence
@@ -542,7 +550,8 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             }
             continue;
         }
-        if (dst.actions!=ZYDIS_OPERAND_ACTION_WRITE || dst.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+        const bool fixed=fixed_memory_assignment(ins,ops);
+        if ((!fixed && dst.actions!=ZYDIS_OPERAND_ACTION_WRITE) || dst.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
             dst.mem.index!=ZYDIS_REGISTER_NONE) break;
         const auto off=dst.mem.disp.value;
         // SETcc writes one byte unconditionally. Check its width like
@@ -601,7 +610,7 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             continue;
         }
         if (off%8 || !frame_slot(dst,ins.address_width) || !dst.size ||
-            (!flag && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops))) return;
+            (!flag && !fixed && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops))) return;
         const auto ordinal=static_cast<unsigned>((off-32)/8);
         if (dst.size>64) {
             // An aligned start and whole slots are required even for
@@ -679,7 +688,7 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
     }
 }
 
-void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerEvidence &out,unsigned &guarded,
+void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup &out,unsigned &guarded,
              bool ordinary,const WinCallTrial *trial) {
     auto it=std::lower_bound(code.ops.begin(),code.ops.end(),pc,
         [](const auto &op,U32 at){return op.ip<at;});
@@ -697,6 +706,27 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerEvide
             bool setup=false;
             if (prior_reset(image,code,it,pc,&setup) && ordinary) out.counts|=1u;
             if (setup) out.counts|=2u;
+            return;
+        }
+        if ((trial->holes || trial->projected) && trial->stack[0]) {
+            // A longer group from any caller still vetoes this trial.
+            // A positive sparse witness must be closed over all
+            // branches and agree at the skipped offsets themselves.
+            PeerEvidence local;
+            stack_group(image,code,it,*trial,local);
+            out.stack_seen|=local.stack_seen;
+            const auto n=std::ranges::find(trial->stack,0)-trial->stack.begin();
+            const auto expected=1u<<(n-1);
+            if (!trial->holes && (local.stack_repeated&expected)) {
+                out.stack_repeated|=expected;
+                out.plain_stack|=local.plain_stack;
+                return;
+            }
+            if (!code.dispatch && !code.external_cleanups && !(out.stack_seen>>n) &&
+                confirm_stack_peer(image,code.ops,pc,*trial,out.stack_seen,out.projection)) {
+                out.stack_seen|=expected;
+                out.stack_repeated|=expected;
+            }
             return;
         }
         stack_group(image,code,it,*trial,out);
@@ -827,14 +857,14 @@ PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCa
     const auto expected=trial && trial->stack[0] ? 1u<<(std::find(trial->stack.begin(),
         trial->stack.end(),0)-trial->stack.begin()-1) : 0u;
     const unsigned registers=trial ? integer_group(*trial) : 0u;
-    unsigned owners=12,remaining=48,candidates=256;
+    unsigned owners=12,remaining=48,candidates=256,projection_budget=4096;
     // Expensive owners do not displace the existing set of small peers.
     // Each is visited once in this scan. Cache hits cost the same
     // allowance so that the query order cannot change the evidence.
     unsigned extended=6,extra_sites=24,extra_bytes=PeerBodies::extended_bytes;
     unsigned guarded=0,prior=0,repeated=0,prior_stack=0;
     bool prior_scalar=false,prior_plain=false;
-    PeerEvidence group;
+    PeerGroup group;
     U32 last=UINT32_MAX;
     PeerBodies::Body listing;
     ExceptionRootScan exceptions(image);
@@ -879,6 +909,20 @@ PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCa
         }
         if (listing) {
             observe(image,*listing,pc,target,group,guarded,ordinary,trial);
+            // The short reverse scan can stop at a join or at a
+            // distant definition. A complete forward projection of
+            // this owner can still establish one independent setup.
+            if (trial && trial->projected && *trial && !expected && !listing->dispatch &&
+                !listing->external_cleanups && !listing->transfer(pc) && !group.stack_seen &&
+                (registers ? !((group.counts|repeated)&registers) :
+                              !group.scalar_repeated && !result.scalar_repeated) &&
+                (group.projection || listing->ops.size()<=projection_budget)) {
+                if (!group.projection) projection_budget-=static_cast<unsigned>(listing->ops.size());
+                if (confirm_register_peer(image,listing->ops,pc,*trial,group.projection)) {
+                    if (registers) group.counts|=registers;
+                    else group.scalar_repeated=true;
+                }
+            }
             result.stack_seen|=group.stack_seen;
             result.unpaired_stack|=group.unpaired_stack;
             result.stack_repeated|=prior_stack&group.stack_repeated;

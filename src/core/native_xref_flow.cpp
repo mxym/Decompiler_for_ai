@@ -76,7 +76,7 @@ std::optional<TransferFlow::Run> TransferFlow::pack(std::vector<Page> pages) {
     if (!run.mapping.map_written(file.get(),offset*sizeof(std::uint64_t))) return std::nullopt;
     return run;
 }
-bool TransferFlow::predecessors(std::uint32_t ip,const std::function<void(std::uint32_t)> &visit) {
+bool TransferFlow::predecessors(std::uint32_t ip,const std::function<void(std::uint32_t)> &visit,unsigned limit) {
     // Every recorded branch destination is marked when it is enqueued. Most
     // intermediate instructions in a backward trace have only fall-through.
     if (!(entries.resident_word(ip).value_or(UINT64_MAX)&(UINT64_C(1)<<(ip%64)))) return true;
@@ -90,7 +90,7 @@ bool TransferFlow::predecessors(std::uint32_t ip,const std::function<void(std::u
     auto read=[&](std::span<const std::uint64_t> edges) {
         auto it=std::lower_bound(edges.begin(),edges.end(),std::uint64_t(ip)<<32);
         for (;it!=edges.end() && (*it>>32)==ip;++it) {
-            if (++count>64) return false;
+            if (++count>limit) return false;
             visit(static_cast<std::uint32_t>(*it));
         }
         return true;
@@ -1840,6 +1840,13 @@ TransferTargets TransferFlow::resolve(const Image &image,FilePointers &slots,std
     }
     TransferPaths paths{previous,[&](auto ip){return (roots.word(ip)&(UINT64_C(1)<<(ip%64)))!=0;},
                         [&](auto ip,const auto &visit){return predecessors(ip,visit);}};
+    if (input.table) {
+        paths.revision=version;
+        paths.enters=[this](auto ip,auto start,auto end) {
+            bool other=false;
+            return !predecessors(ip,[&](auto from){other|=from<start || from>=end;},1024) || other;
+        };
+    }
     return paths.resolve(image,slots,site,input);
 }
 
@@ -2407,6 +2414,8 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
             if (out.values.empty()) out.complete=false;
             return out;
         }
+        if (ins.mnemonic==ZYDIS_MNEMONIC_JMP && mem.scale==8 && out.values.empty() &&
+            out.imports.empty() && threaded_table(image,slots,site,ops[0],out,dispatch)) return out;
         if (mem.index!=ZYDIS_REGISTER_NONE || !initial.load(mem.disp.value)) {
             out.complete=false;
             return out;

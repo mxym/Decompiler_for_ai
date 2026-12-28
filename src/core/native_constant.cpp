@@ -564,13 +564,14 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
         }
         const bool exact=local && frame_slot(v,ins.address_width);
         const bool condition=write && stack_setcc(ins,v);
+        const bool fixed=write && &v==operands.data() && fixed_memory_assignment(ins,op.ops);
         if (!exact || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || !v.size ||
-            (write && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !condition && !xmm_store_copy(ins,op.ops))) {
+            (write && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !fixed && !condition && !xmm_store_copy(ins,op.ops))) {
             if (write || (local && !exact)) writes.slots=0;
             continue;
         }
         if (write && start>=32 && start<32+8*std::int64_t(writes.stack.size()) && start%8==0 &&
-            v.size>=32 && v.size<=64 && v.actions==ZYDIS_OPERAND_ACTION_WRITE)
+            v.size>=32 && v.size<=64 && (fixed || v.actions==ZYDIS_OPERAND_ACTION_WRITE))
             setup.initialized|=1u<<((start-32)/8);
         // Test only overlapping slots. A frame local far outside the
         // setup doesn't need a loop over the entire tracking window.
@@ -589,7 +590,7 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
                 continue;
             }
             if (start==at && &v==operands.data() && (condition || ins.operand_count_visible==2) &&
-                v.actions==ZYDIS_OPERAND_ACTION_WRITE) {
+                (fixed || v.actions==ZYDIS_OPERAND_ACTION_WRITE)) {
                 if (v.size==8 || v.size==16) {
                     setup.narrow|=1u<<i;
                     setup.initialized|=1u<<i;

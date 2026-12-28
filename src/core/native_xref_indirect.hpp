@@ -6,6 +6,7 @@
 #include "native_xref_step.hpp"
 #include <cstring>
 #include <memory>
+#include <vector>
 
 namespace dfa::native::xref {
 template<class T> inline T load_word(const std::uint8_t *p) {
@@ -18,6 +19,11 @@ bool relocated_pointer_run(const Image &image,std::uint32_t first,unsigned count
 
 // Read an initial pointer only from an unambiguous, read-only data section.
 // Loader-written slots can initially contain addresses inside this same image.
+struct ThreadedSite {
+    std::uint32_t ip,table;
+    bool strict;
+};
+
 class FilePointers {
     const Image &image;
     bool executable_target;
@@ -30,6 +36,18 @@ class FilePointers {
         unsigned distinct;
     };
     std::unique_ptr<ByteTable> last_table;
+
+    // A byte table may be reached by many independent control-flow
+    // paths. Its contents and the proof that a register contains its
+    // address are different caches. The latter depends on the roots
+    // of the current graph, including local calls discovered on retry.
+    struct Threaded {
+        std::uint32_t start=0,end=0,version=0;
+        ZydisRegister reg=ZYDIS_REGISTER_NONE;
+        std::vector<ThreadedSite> sites;
+    };
+    std::unique_ptr<Threaded> dispatch;
+    friend struct TransferPaths;
 
     std::optional<std::uint32_t> read(std::uint32_t slot,bool code_only,bool writable=false,bool location=false) {
         const auto &iat = image.xref_dirs.iat;

@@ -2549,7 +2549,12 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
             }
             if (pushed_constant && !modeled(m)) break;
             const bool signed_split=guard && m==ZYDIS_MNEMONIC_JNLE && upper_guard(decoded[i+1].m);
-            const bool earlier=signed_split || (guard && (before_guard(m,ops) || range_branch(m)));
+            // A 32-bit CMOVcc clears the high half on *both* outcomes.
+        // Keep it as a new opaque definition before the guard. It
+        // is not a copy of either source, nor a range proof by itself.
+        const bool select32=ins.meta.category==ZYDIS_CATEGORY_CMOV && reg(ops[0],32) &&
+            gpr_number(ops[0].reg.value)>=0 && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY;
+        const bool earlier=signed_split || (guard && (select32 || before_guard(m,ops) || range_branch(m)));
             // A separate equality test may split two consumers of an
             // already masked selector. Only follow the fall-through here.
             // The taken side needs a proof over its actual predecessors.

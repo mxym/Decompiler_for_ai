@@ -31,7 +31,10 @@ struct TransferNote {
 };
 using TransferNotes=std::map<std::uint32_t,TransferNote>;
 using CallbackNotes=std::map<std::uint32_t,std::string>;
-using ByteTables=std::map<std::uint32_t,std::uint32_t>; // jump RVA -> 256 immutable pointer slots
+// All 256 pointer slots are immutable. The table register can
+// additionally depend on preservation across calls.
+struct ByteDispatch { std::uint32_t base; bool abi; };
+using ByteTables=std::map<std::uint32_t,ByteDispatch>;
 using JumpEdges=std::map<std::uint32_t,std::vector<std::uint32_t>>;
 struct ConditionalTable {
     std::uint32_t base;
@@ -301,6 +304,7 @@ struct FunctionCode {
     std::map<std::uint32_t,KnownCall> known_calls;
     TransferNotes transfers;
     JumpEdges jumps;
+    ByteTables byte_tables;
     std::string partial;
     std::uint32_t conditional_jump=0;
     std::optional<std::uint32_t> bound, resume_rva;
@@ -604,6 +608,9 @@ struct Win64PointerFrame {
 // A validated outgoing area alone does not establish a frame pointer
 // for interpreting local variables. Zero bytes means no proof.
 Image::StackAllocation verified_outgoing_space(const Image &,const FunctionCode &);
+// Windowed calls can use a raw prefix when their own graph checks
+// every edge into the prologue. Biased frames need a separate proof.
+Image::StackAllocation outgoing_prefix(const Image &,std::uint32_t start,std::uint32_t end);
 std::optional<Win64PointerFrame> checked_pointer_frame(const Image &,std::uint32_t start,
                                                        std::uint32_t end,const FunctionCode *code=nullptr);
 // Every unresolved register exit restores a verified Win64 frame.

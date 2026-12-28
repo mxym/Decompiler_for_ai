@@ -11,6 +11,9 @@ using WinStackWidths=std::array<std::uint8_t,16>;
 // The caller's allocation needs separate evidence. The page-touching
 // variant can write beyond the return address and two register saves.
 bool verified_probe_body(const Image &image,std::uint32_t target,bool *saves_only=nullptr);
+// One final PUSH RAX can reserve eight bytes without making RAX
+// an ABI input. The actual saves and unwind row must agree.
+bool verified_push_allocation(const Image &,std::uint32_t begin,std::uint32_t end,std::uint32_t next,int sp);
 // A returned unsigned page walk also bounds the following SUB RSP,RAX.
 bool verified_stack_descent(const Image &image,std::uint32_t target);
 // Verify both the caller's fixed allocation and the helper's register
@@ -32,9 +35,44 @@ struct WinCallTrial {
     // Explicitly re-routed incoming values (including an addressed
     // copy of a register). Each must also arrive at this call.
     std::uint8_t relayed=0;
+    // A named, fully observed lifetime operation may be reached
+    // through an ABI-preserving wrapper without any register moves.
+    std::uint8_t forwardable=0;
+    // Interior stack positions supplied by a caller rather than read
+    // at the target. A second caller must agree on each write width.
+    std::uint16_t holes=0;
+    // An independent, full preparation was already verified in the
+    // current owner. A matching projection must come from another.
+    bool projected=false;
     bool open() const {return peers || site_only;}
     bool operator==(const WinCallTrial &) const = default;
     explicit operator bool() const {return bits[0]!=0;}
+};
+
+// A read of the caller's stack is useful even if the function's
+// prototype cannot be closed. Zeroes are gaps, not implicit qwords.
+// This never authorizes folding a call or picking a return convention.
+// Only the physical call-site check may consume it.
+struct WinStackUse {
+    std::array<std::uint8_t,4> bits{};
+    WinStackWidths stack{};
+    std::uint16_t floating=0;
+    std::uint8_t count=0,vectors=0,untyped=0,relayed=0;
+    // The callee may have additional uses, or a def-use conflict needs
+    // independent resolution before its reads can be used at all.
+    bool open=false,recheck=false,check_return=false;
+    // A compatible symbol can constrain a gap but cannot supply its
+    // value. Such positions need actual assignments at this call.
+    bool declared=false;
+    std::uint8_t setters=0;
+    std::uint16_t gaps=0,dword_records=0;
+    // A stopped entry walk can request a second projection. This
+    // marker itself contains no evidence of an outgoing stack slot.
+    bool discover=false;
+    // A pointer written by the callee may be its return storage.
+    // Its physical input survives, its source-level ordinal does not.
+    bool physical=false;
+    explicit operator bool() const {return count!=0 || discover;}
 };
 
 // Scalar input locations at a particular target. Unencoded widths are
@@ -82,10 +120,15 @@ struct CallInputs {
     // A terminal path with no live entry arguments still requires
     // the caller to rule out any explicit preparation.
     bool empty_trial=false;
+    // At an otherwise empty entry, the low return byte does not
+    // retain an incoming register on any ordinary exit. Only useful
+    // if the caller actually consumes the result.
+    bool fresh_result=false;
     WinCallTrial trial{};
     // Only untouched arguments might escape to another routine. A
     // reset here and matching independent callers are still required.
     bool empty_peers=false;
+    WinStackUse stack_use{};
 };
 
 struct EncodedInputs {
@@ -107,6 +150,8 @@ struct InputEncoding {
 std::string_view complete_lifetime_alias(std::string_view first,std::string_view second,bool macho);
 InputEncoding msvc_scalar_inputs(std::string_view raw);
 InputEncoding call_input_encoding(const Image &image,std::uint32_t target);
+// Call-site checks need both banks and must reject shared names.
+InputEncoding win64_site_encoding(const Image &,std::uint32_t target);
 CallInputs call_inputs(const Image &image,std::uint32_t target);
 // Only pass a verified, ordinary Win64 import linkage.
 CallInputs scalar_import_inputs(std::string_view linkage);

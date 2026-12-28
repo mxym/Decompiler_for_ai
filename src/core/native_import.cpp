@@ -223,7 +223,10 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         if (!bytes || (bytes&7) || !match(Op::Allocate,end,0,bytes)) return {};
         alloc_end=end;
     }
-    if ((!bytes && !pushes_only) || used!=(1u<<proof.size())-1) return {};
+    // A frame pointer established after the pushes may anchor
+    // per-call allocations with no fixed outgoing space at all.
+    const bool anchored=outgoing && rbp && !bias && frame==proof.end()-1;
+    if ((!bytes && !pushes_only && !anchored) || used!=(1u<<proof.size())-1) return {};
     return FixedLayout{row,info[1],alloc_end,bytes,first_save};
 }
 } // namespace
@@ -267,25 +270,33 @@ static bool chained_saves(const Image &image,const FixedLayout &head,std::uint32
 // Separate from the local-variable and epilogue proofs. A register saved
 // in an incoming home slot, or a nonzero frame bias, need not change the
 // outgoing RSP. Check the physical changes once for all calls in this body.
-Image::StackAllocation verified_outgoing_space(const Image &image,const FunctionCode &code) {
-    if (!code.bound || code.ops.empty() || code.ops.size()>8192 || code.windowed || code.inferred ||
-        code.fragment || code.overlap || code.resume_rva || code.apx || !code.partial.empty() ||
-        !code.jumps.empty() || (!code.switches.empty() && !code.switch_edges_closed)) return {};
-    const auto begin=code.ops.begin()->first,end=*code.bound;
+static Image::StackAllocation outgoing_space(const Image &image,std::uint32_t begin,
+                                            std::uint32_t end,const FunctionCode *code) {
     if (begin>=end || image.sysv_abi() || !image.contiguous_code(begin,end-begin)) return {};
     using Op=Image::FrameOp;
     std::array<Op,10> proof; // eight nonvolatile pushes, allocation, frame register
     unsigned count=0,saved=0,size=0,requested=0;
     bool established=false,probed=false;
+    std::uint32_t probe_call=0;
+    FunctionOp raw;
+    auto at=code ? code->ops.begin() : decltype(code->ops.begin()){};
     auto next=begin;
-    for (const auto &[ip,op]:code.ops) {
+    while (next<end) {
+        const auto ip=next;
+        const FunctionOp *decoded=&raw;
+        if (code) {
+            if (at==code->ops.end()) break;
+            if (at->first!=ip) return {};
+            decoded=&at->second;
+            ++at;
+        } else if (!intel_decoder().read(image.at(ip,true),raw.ins,raw.ops)) return {};
+        const auto &op=*decoded;
         const auto &ins=op.ins;
         const auto m=ins.mnemonic;
         const auto &dst=op.ops[0],&src=op.ops[1];
         if (ip>=end || ins.length>end-ip || op.remote_label || op.indirect_entry ||
             (ip!=begin && (op.non_branch_entry || (!size && op.incoming)))) return {};
         const auto off=ip-begin+ins.length;
-        if (ip!=next) return {};
         next=ip+ins.length;
         if (!size) {
             if (off>255 || count>=proof.size() ||
@@ -306,8 +317,13 @@ Image::StackAllocation verified_outgoing_space(const Image &image,const Function
                        (dst.reg.value==ZYDIS_REGISTER_EAX || dst.reg.value==ZYDIS_REGISTER_RAX) &&
                        src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && src.imm.value.u>=4096 && src.imm.value.u<=INT32_MAX) {
                 requested=static_cast<unsigned>(src.imm.value.u);
-            } else if (requested && !probed && m==ZYDIS_MNEMONIC_CALL && op.direct && !op.destination &&
-                       ins.length==5 && ins.raw.imm[0].is_relative && verified_probe_body(image,*op.direct)) {
+            } else if (requested && !probed && m==ZYDIS_MNEMONIC_CALL &&
+                       ins.length==5 && ins.raw.imm[0].is_relative) {
+                const auto target=std::int64_t(next)+ins.raw.imm[0].value.s;
+                if (target<=0 || target>UINT32_MAX || (target>=begin && target<end) ||
+                    (code && (!op.direct || *op.direct!=target || op.destination)) ||
+                    !verified_probe_body(image,static_cast<std::uint32_t>(target))) return {};
+                probe_call=ip;
                 probed=true;
             } else if ((m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) &&
                        dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RSP) {
@@ -337,6 +353,10 @@ Image::StackAllocation verified_outgoing_space(const Image &image,const Function
             src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE && ins.address_width==64 &&
             src.mem.disp.value>0 && src.mem.disp.value<=240 && src.mem.disp.value<=size &&
             !(src.mem.disp.value&15) && !op.incoming) {
+            // The outgoing-size check does not verify XMM save
+            // addresses relative to a biased frame. Address users
+            // need the stronger checked_pointer_frame proof.
+            if (!code) return {};
             proof[count++]={Op::SetFrame,off,5,static_cast<unsigned>(src.mem.disp.value)};
         }
         break;
@@ -346,7 +366,62 @@ Image::StackAllocation verified_outgoing_space(const Image &image,const Function
     if (!layout) return {};
     auto limit=layout->first_save;
     if (!chained_saves(image,*layout,end,limit)) return {};
-    return {begin,begin+layout->alloc_end,end,layout->bytes,0,limit};
+    return {begin,begin+layout->alloc_end,end,layout->bytes,code ? 0u : probe_call,limit};
+}
+
+Image::StackAllocation outgoing_prefix(const Image &image,std::uint32_t begin,std::uint32_t end) {
+    const auto fixed=outgoing_space(image,begin,end,nullptr);
+    if (fixed.bytes || begin>=end || image.sysv_abi()) return fixed;
+
+    // A dynamic frame can consist solely of nonvolatile pushes,
+    // optional alignment space and MOV RBP,RSP. Verify every
+    // operation against unwind data. The anchor itself provides
+    // zero outgoing bytes: later SUBs establish individual areas.
+    using Op=Image::FrameOp;
+    std::array<Op,10> proof;
+    unsigned saved=0,count=0,bytes=0;
+    FunctionOp step;
+    for (auto ip=begin;ip<end && count<proof.size();) {
+        const auto &ins=step.ins;
+        if (!intel_decoder().read(image.at(ip,true),step.ins,step.ops) ||
+            !ins.length || ins.length>end-ip || ins.address_width!=64 ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return {};
+        ip+=ins.length;
+        const auto off=ip-begin;
+        if (off>255) return {};
+        if (ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64 || ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        const auto &a=step.ops[0],&b=step.ops[1];
+        if (!ins.operand_count_visible || a.type!=ZYDIS_OPERAND_TYPE_REGISTER || a.size!=64) return {};
+        if (!bytes && ins.mnemonic==ZYDIS_MNEMONIC_PUSH && win64_nonvolatile_gpr(a.reg.value)) {
+            const unsigned id=gpr_number(a.reg.value);
+            if (saved&(1u<<id)) return {};
+            saved|=1u<<id;
+            proof[count++]={Op::Push,off,id,0};
+        } else if (!bytes && ins.mnemonic==ZYDIS_MNEMONIC_PUSH && a.reg.value==ZYDIS_REGISTER_RAX) {
+            bytes=8;
+            proof[count++]={Op::Allocate,off,0,bytes};
+        } else if (!bytes && ins.mnemonic==ZYDIS_MNEMONIC_SUB && a.reg.value==ZYDIS_REGISTER_RSP &&
+                   b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && b.imm.value.u && b.imm.value.u<=INT32_MAX) {
+            bytes=static_cast<unsigned>(b.imm.value.u);
+            proof[count++]={Op::Allocate,off,0,bytes};
+        } else if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && a.reg.value==ZYDIS_REGISTER_RBP &&
+                   b.type==ZYDIS_OPERAND_TYPE_REGISTER && b.reg.value==ZYDIS_REGISTER_RSP &&
+                   (saved&(1u<<5)) && (bytes+8u*std::popcount(saved))%16==8) {
+            proof[count++]={Op::SetFrame,off,5,0};
+            const auto checked=fixed_layout(image,begin,std::span(proof).first(count),FrameCheck::Outgoing);
+            if (!checked || checked->row.end!=end || checked->prologue!=off ||
+                checked->first_save!=UINT32_MAX || !image.contiguous_code(begin,off)) return {};
+            return {begin,ip,end,bytes,0,0};
+        } else return {};
+    }
+    return {};
+}
+
+Image::StackAllocation verified_outgoing_space(const Image &image,const FunctionCode &code) {
+    if (!code.bound || code.ops.empty() || code.ops.size()>8192 || code.windowed || code.inferred ||
+        code.fragment || code.overlap || code.resume_rva || code.apx || !code.partial.empty() ||
+        !code.jumps.empty() || (!code.switches.empty() && !code.switch_edges_closed)) return {};
+    return outgoing_space(image,code.ops.begin()->first,*code.bound,&code);
 }
 
 bool throw_leaves_frame(const Image &image,std::uint32_t begin,std::uint32_t end) {

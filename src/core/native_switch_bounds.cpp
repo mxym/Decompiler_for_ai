@@ -3088,4 +3088,22 @@ bool switch_coverage(const Image &image,Tables &tables,std::string &partial,
     }
     return clean && (prefix || unknown);
 }
+
+bool input_switch_local(const SwitchTable &table,std::uint32_t start,std::uint32_t end,bool nested) {
+    if ((table.possible() && (nested || !table.loop)) || table.prefix || table.roots_only ||
+        !table.other_local.empty() || table.targets.empty() || table.distinct_targets>256) return false;
+    bool local=true;
+    table.each_transfer([&](std::uint32_t pc,unsigned){local&=pc>=start && pc<end;});
+    return local;
+}
+
+bool close_input_switches(const Image &image,std::map<std::uint32_t,SwitchTable> &tables,
+                          std::uint32_t start,bool nested) {
+    const auto pending=[](const auto &it){return it.second.possible();};
+    if (std::ranges::none_of(tables,pending)) return true;
+    if (nested) return false;
+    std::string partial;
+    switch_coverage(image,tables,partial,start,tables.rbegin()->first);
+    return std::ranges::none_of(tables,pending);
+}
 } // namespace dfa::native

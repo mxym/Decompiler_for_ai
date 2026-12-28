@@ -79,6 +79,8 @@ struct DispatchInput {
     bool nested=false,loop_base=false,spill=false;
     std::array<std::uint16_t,3> descriptor{};
     std::uint32_t guard=0,equal_arm=0;
+    // Local preview only. No graph walker may use these as successors.
+    std::uint32_t abi_byte_table=0;
 };
 struct TransferTargets {
     std::vector<std::uint32_t> values;
@@ -113,6 +115,12 @@ struct TransferPaths {
     bool capture_record=false;
     TransferDecode *decoded=nullptr;
     bool edges_only=false;
+    std::uint32_t revision=0;
+    // The global walk can also see incoming edges from other
+    // functions. A local graph already carries its independent roots.
+    std::function<bool(std::uint32_t,std::uint32_t,std::uint32_t)> enters;
+    bool threaded_table(const Image &,FilePointers &,std::uint32_t site,
+                        const ZydisDecodedOperand &,TransferTargets &,DispatchInput *) const;
     // A literal on even one incoming path is reason to defer to the
     // ordinary transfer resolver, before inferring a table from storage.
     static bool literal_index(const Image &image,std::span<const std::uint32_t> sequence,ZydisRegister index);
@@ -195,6 +203,6 @@ private:
     std::future<std::optional<Run>> packing;
     static std::optional<Run> pack(std::vector<Page> pages);
     bool spill();
-    bool predecessors(std::uint32_t ip,const std::function<void(std::uint32_t)> &visit);
+    bool predecessors(std::uint32_t ip,const std::function<void(std::uint32_t)> &visit,unsigned limit=64);
 };
 } // namespace dfa::native::xref

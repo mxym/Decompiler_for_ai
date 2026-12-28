@@ -170,4 +170,10 @@ std::optional<SwitchTable> switch_at(const Image &image, std::uint32_t jump, std
     SwitchSequence seq;
     return read_switch(image,switch_window(seq,jump,start,previous),start,end,view,known,facts);
 }
+
+// The ABI walk and the independent read audit must agree on locality.
+// A provisional selector stays private until all entries have been seen.
+bool input_switch_local(const SwitchTable &,std::uint32_t start,std::uint32_t end,bool nested);
+bool close_input_switches(const Image &,std::map<std::uint32_t,SwitchTable> &,
+                          std::uint32_t start,bool nested);
 }

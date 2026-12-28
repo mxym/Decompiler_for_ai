@@ -6,6 +6,7 @@
 #include "native_pe_runtime.hpp"
 #include "native_switch.hpp"
 #include "native_stack_amount.hpp"
+#include "native_stack_reads.hpp"
 #include "native_value_bits.hpp"
 #include "native_decode.hpp"
 #include "native_xmm.hpp"
@@ -42,14 +43,17 @@ struct StackMask {
     unsigned slots() const {
         return high ? 8+(std::bit_width(high)+7)/8 : (std::bit_width(low)+7)/8;
     }
+    std::uint8_t width(unsigned i) const {
+        const auto used=unsigned((i<8 ? low : high)>>(8*(i%8)))&255u;
+        return used ? static_cast<std::uint8_t>(8*std::bit_ceil(unsigned(std::bit_width(used)))) : 0;
+    }
     // Holes, including between the two words, cannot establish a
     // contiguous prefix. Preserve the highest consumed byte per slot.
     bool layout(WinStackWidths &out) const {
         const unsigned count=slots();
         for (unsigned i=0;i<count;++i) {
-            const auto used=unsigned((i<8 ? low : high)>>(8*(i%8)))&255u;
-            if (!used) return false;
-            out[i]=static_cast<std::uint8_t>(8*std::bit_ceil(static_cast<unsigned>(std::bit_width(used))));
+            out[i]=width(i);
+            if (!out[i]) return false;
         }
         return true;
     }
@@ -826,6 +830,42 @@ struct Budget {
     // summaries and out of every ordinary prototype decision.
     WinCallTrial context;
     std::uint16_t context_floating=0;
+    WinStackUse stack_use;
+    void refine_stack(WinStackUse more,bool independent) {
+        if (!independent || !more) {
+            stack_use={};
+            return;
+        }
+        if (stack_use) {
+            // A second walk can add uses. It cannot pick the more
+            // convenient bank, lose a direct read or shrink a slot.
+            for (unsigned i=0;i<4;++i) {
+                if (!stack_use.bits[i]) continue;
+                const auto bit=1u<<i;
+                if (((more.vectors^stack_use.vectors)&bit) || !more.bits[i] ||
+                    (!(stack_use.relayed&bit) && (more.bits[i]<stack_use.bits[i] || (more.relayed&bit)))) {
+                    stack_use={};
+                    return;
+                }
+            }
+            for (unsigned i=0;i<stack_use.count;++i) {
+                if (more.stack[i]<stack_use.stack[i]) {
+                    stack_use={};
+                    return;
+                }
+            }
+            if (more.declared!=stack_use.declared ||
+                (more.declared && (more.count!=stack_use.count || more.floating!=stack_use.floating))) {
+                stack_use={};
+                return;
+            }
+            more.recheck|=stack_use.recheck;
+            more.check_return|=stack_use.check_return;
+            // An extension can disprove an apparent output address
+            // by reaching a scalar exit or reading the old object.
+        }
+        stack_use=more;
+    }
     // Order retries by positive evidence. A missing position in one
     // pass cannot disprove a read in another. Incompatible banks must
     // not be merged, even when both give the same argument count.
@@ -1380,6 +1420,7 @@ struct Probe {
     bool uses_fixed_import=false;
     unsigned stored_inputs=0;
     unsigned direct_stores=0;
+    unsigned output_echo=(1u<<1)|(1u<<2),prior_contents=0;
     unsigned returned_inputs=0;
     unsigned possible_returns=0;
     bool return_storage=false;
@@ -1392,7 +1433,7 @@ struct Probe {
     U32 rax_tail=0,rax_branch=0;
     bool literal_exit=false;
     bool independent_scalar_exit=false;
-    bool unchanged_rax_exit=false;
+    bool unchanged_rax_exit=false,inherited_result=false;
     bool partial_rax_exit=false;
     bool input_conflict=false;
     bool physical_ready=false;
@@ -1850,12 +1891,7 @@ struct Probe {
             // A shared selector or hoisted base can be proved only
             // after all arms have been discovered. Keep those rows
             // private until the full graph has checked every entry.
-            if (!table || (table->possible() && (depth || !table->loop)) || table->prefix ||
-                table->roots_only || !table->other_local.empty() ||
-                table->targets.empty() || table->distinct_targets>256) return false;
-            bool local=true;
-            table->each_transfer([&](auto target,unsigned){local&=target>=base && target-base<extent;});
-            if (!local) return false;
+            if (!table || !input_switch_local(*table,base,base+extent,depth!=0)) return false;
             found=dispatches.emplace(ip,std::move(*table)).first;
             // A local table can share its epilogue among many arms
             // carrying different live inputs. Charge earlier work and
@@ -2299,6 +2335,10 @@ struct Probe {
         }
         if (frame==no_stack) {
             const auto reg=gpr_number(op.mem.base);
+            if (!depth && !unix_abi && !address && (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
+                const auto via=pointer_origins(s,reg)|pointer_origins(s,gpr_number(op.mem.index));
+                prior_contents|=via&~(s.stored|s.forwarded_stores);
+            }
             if (depth==1 && !address && width==64 && reg>=0 && queued==1 &&
                 (op.actions&ZYDIS_OPERAND_ACTION_READ) && op.mem.segment!=ZYDIS_REGISTER_FS &&
                 op.mem.segment!=ZYDIS_REGISTER_GS && s.values[reg].origin==reg+1 &&
@@ -2735,6 +2775,54 @@ struct Probe {
         return true;
     }
 
+    // A fixed-size string copy from a private local to a caller
+    // destination is a real output write. Account for the complete
+    // region before retiring RCX, RSI and RDI. A conditional or
+    // unbounded copy cannot establish a hidden result convention.
+    bool copy_local(State &s,const Ins &ins,ZeroBits &zeros) {
+        if (ins.address_width!=64 || s.unknown_direction || s.bounded(4) ||
+            s.bounded(6) || s.bounded(7) || zeros.repeat<0 ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_LOCK))) return false;
+        if (!zeros.repeat) return true;
+        const auto unit=int(ins.operand_width/8);
+        const auto start=s.stack[6];
+        if (unit<1 || unit>8 || start==no_stack || start<s.stack[4] || start>=0 ||
+            zeros.repeat>-start/unit || s.stack[7]!=no_stack) return false;
+        const auto end=start+zeros.repeat*unit;
+        if (s.scratch && start<scratch_at+8 && end>scratch_at) return false;
+        const auto output=pointer_origins(s,7);
+        if (!std::has_single_bit(output) || !s.values[7].origin || s.values[7].bytes!=255 ||
+            output!=(1u<<(s.values[7].origin-1))) return false;
+        // The implicit address operand is a real consumer, even
+        // when RDI was saved before a call and the result is scalar.
+        if (!observe(s.values[7],255)) return false;
+        if (s.frame_escaped) expose_home(s);
+        s.stored|=output;
+        direct_stores|=output;
+        stored_inputs|=output;
+        s.separate&=~output;
+        frame_only=first_cell_only=false;
+        s.stack[6]=end;
+        s.stack[1]=no_stack;
+        constexpr unsigned changed=(1u<<1)|(1u<<6)|(1u<<7);
+        for (const auto i:{1,6,7}) {
+            s.values[i]={};
+            s.aliases[i]=s.call_results[i]=0;
+            zeros.registers[i]=0;
+        }
+        // RDI advances, so a subsequent copy from it no longer
+        // returns the original pointer.
+        s.facts.retain(~changed);
+        s.preserved&=~changed;
+        s.copies&=~changed;
+        untouched&=~changed;
+        s.narrow_values=(s.narrow_values&~changed)|(1u<<1);
+        zeros.registers[1]=UINT64_MAX;
+        zeros.reloaded&=~changed;
+        zeros.repeat=0;
+        return true;
+    }
+
     enum class UpperUse { Live, Dead, ReturnOnly, Unknown };
 
     // Stale bytes above bit 7 cannot affect parity or auxiliary carry.
@@ -2890,44 +2978,8 @@ struct Probe {
     // then track the surviving entry bytes until they are overwritten.
     bool pushed_allocation(State &s) {
         if (s.bounded(4)) return false;
-        if (leaf_only || unix_abi || s.frame_escaped || s.off>21 ||
-            s.scratch || !s.off || s.off>bytes.size()) return false;
-        using Op=Image::FrameOp;
-        std::array<Op,10> proof;
-        unsigned count=0,seen=0;
-        unsigned off=0;
-        while (off<s.off) {
-            Ins ins;
-            Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-            if (!intel_decoder().read(bytes.subspan(off,s.off-off),ins,ops)) return false;
-            const bool start=!off;
-            off+=ins.length;
-            if (start && ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64) continue;
-            if (ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || ins.operand_width!=64 ||
-                ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
-            if (off==s.off) {
-                if (ops[0].reg.value!=ZYDIS_REGISTER_RAX || s.stack[4]!=-8*int(count)) return false;
-                proof[count++]={Op::Allocate,off,0,8};
-                break;
-            }
-            const auto id=gpr_number(ops[0].reg.value);
-            if (id<0 || id==4 || !(nonvolatile&(1u<<id)) || (seen&(1u<<id)) || count>=8) return false;
-            seen|=1u<<id;
-            proof[count++]={Op::Push,off,static_cast<unsigned>(id),0};
-        }
-        if (seen&(1u<<5)) {
-            Ins ins;
-            Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-            if (off<bytes.size() && intel_decoder().read(bytes.subspan(off),ins,ops) &&
-                ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value==ZYDIS_REGISTER_RBP &&
-                ((ins.mnemonic==ZYDIS_MNEMONIC_MOV && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                  ops[1].reg.value==ZYDIS_REGISTER_RSP) ||
-                 (ins.mnemonic==ZYDIS_MNEMONIC_LEA && ins.address_width==64 &&
-                  ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[1].mem.base==ZYDIS_REGISTER_RSP &&
-                  ops[1].mem.index==ZYDIS_REGISTER_NONE && !ops[1].mem.disp.value)))
-                proof[count++]={Op::SetFrame,off+ins.length,5,0};
-        }
-        if (!image.matches_frame(base,base+extent,std::span(proof).first(count))) return false;
+        if (leaf_only || unix_abi || s.frame_escaped || s.scratch || s.off>bytes.size()) return false;
+        if (!verified_push_allocation(image,base,base+extent,base+s.off,s.stack[4])) return false;
         scratch_at=s.stack[4]-8;
         s.scratch=255;
         return true;
@@ -3138,6 +3190,13 @@ struct Probe {
             ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
             ops[0].size==ops[1].size && (ops[0].size==64 || ops[0].size==32))
             return exchange(s,ops,zeros);
+        if (!unix_abi && ins.meta.category==ZYDIS_CATEGORY_STRINGOP && (ins.attributes&ZYDIS_ATTRIB_HAS_REP) &&
+            (m==ZYDIS_MNEMONIC_MOVSB || m==ZYDIS_MNEMONIC_MOVSW ||
+             m==ZYDIS_MNEMONIC_MOVSD || m==ZYDIS_MNEMONIC_MOVSQ) &&
+            s.stack[6]!=no_stack && s.stack[7]==no_stack) {
+            allocation.reset();
+            return copy_local(s,ins,zeros);
+        }
         if (!unix_abi && s.stack[7]!=no_stack && (ins.attributes&ZYDIS_ATTRIB_HAS_REP) &&
             (m==ZYDIS_MNEMONIC_STOSQ || m==ZYDIS_MNEMONIC_STOSD ||
              m==ZYDIS_MNEMONIC_STOSW || m==ZYDIS_MNEMONIC_STOSB)) {
@@ -3349,9 +3408,18 @@ struct Probe {
                         continue;
                     }
                 }
-                if (!memory(s,base+s.off-ins.length,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
+                // An absorbing immediate still updates flags, but does
+                // not use any entry bytes. Change only the projection
+                // handed to the memory data-flow walk.
+                const auto fixed=!i && fixed_memory_assignment(ins,ops);
+                Operand written;
+                if (fixed) {
+                    written=op;
+                    written.actions=ZYDIS_OPERAND_ACTION_WRITE;
+                }
+                if (!memory(s,base+s.off-ins.length,fixed ? written : op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
                             (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,
-                            scalar || scalar_store || (!depth && scalar_stack_read) || fixed_read || lane || indexed_local,
+                            scalar || scalar_store || (!depth && (scalar_stack_read || fixed)) || fixed_read || lane || indexed_local,
                             index<0 ? UINT64_MAX : ~zeros.registers[index],update || scalar_store,
                             m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST,block,scalar_source,
                             scalar_stack_read && !indexed)) return false;
@@ -4500,6 +4568,7 @@ struct Probe {
                     input_conflict=true;
                 }
                 const auto v=s.values[0];
+                inherited_result|=v.origin && (v.bytes&1u);
                 // A byte or word copied into EAX can carry stale upper
                 // bytes of a nonvolatile register. Treat this exit as open,
                 // never as a use, a return-width proof or an alias proof.
@@ -4526,7 +4595,9 @@ struct Probe {
                 const auto returned=pointer_origins(s,0);
                 returned_inputs|=returned;
                 const unsigned separate=(s.copies&1) ? s.separate : 0;
-                if (result_candidates((s.stored|s.forwarded_stores)&returned&~separate)) return_storage=true;
+                const auto output=result_candidates((s.stored|s.forwarded_stores)&returned&~separate);
+                if (output) return_storage=true;
+                output_echo&=std::has_single_bit(returned) && !s.call_results[0] ? output : 0u;
                 if (s.call_results[0]) {
                     uncertain_return=true;
                     possible_returns|=s.call_results[0]&initial_args;
@@ -4999,6 +5070,9 @@ struct Probe {
         if (decl && (decl->count+receiver!=total || ((decl->floating<<receiver)&15)!=candidate.vectors)) return {};
         const bool require_bank=shared_lifetime || full_trial || named_float;
         candidate.required=static_cast<std::uint8_t>(require_bank ? observed : missing&~candidate.vectors);
+        if (decl && shared_lifetime && stack_bytes && !missing && !full_trial &&
+            !partial && !written_slots && !scalar_vectors && normal_exit)
+            candidate.forwardable=static_cast<std::uint8_t>(observed);
         for (unsigned i=0;i<total;++i) {
             const auto declared=decl ? (receiver && !i ? 64u : decl->bits[i-receiver]) : 0u;
             if (i>=4) {
@@ -5063,12 +5137,7 @@ struct Probe {
 
     bool closed_dispatches() {
         for (unsigned i=0;i<queued;++i) note_switch_entry(dispatches,base+path(i).off);
-        const auto pending=[](const auto &it){return it.second.possible();};
-        if (std::ranges::none_of(dispatches,pending)) return true;
-        if (depth) return false;
-        std::string partial;
-        switch_coverage(image,dispatches,partial,base,dispatches.rbegin()->first);
-        return std::ranges::none_of(dispatches,pending);
+        return close_input_switches(image,dispatches,base,depth!=0);
     }
 
     // The ordinary walk treats a computed jump as an exit. A retry
@@ -5081,9 +5150,16 @@ struct Probe {
             input_conflict || return_storage || indirect_return_storage || self_call || stack_argument_address ||
             scalar_vectors || pending_vectors || high_reads || padded_fallthrough || written_slots ||
             unknown_jump || stack_bytes!=before.stack_bytes) return false;
+        // A replay can close the table and consume all four register
+        // inputs while leaving the return type unresolved. The exact
+        // same bank remains evidence at independently checked sites.
+        const bool full=prior.bits[3] && !prior.stack[0] && !stack_bytes &&
+            !exhausted && !uncertain_flow && !rejected_flow && normal_exit && before.normal_exit &&
+            !open_tail && !direct_tail && !possible_handler && !require_home && !scratch_homes &&
+            !return_entry_pointer && !returned_inputs && !unchanged_rax_exit;
         // An open suffix is not evidence for a short bank. Both walks
         // must already have a normal return and an open tail.
-        if (!exhausted || !prior.bits[3]) {
+        if (!full && (!exhausted || !prior.bits[3])) {
             if (!prior.bits[1] || !before.normal_exit || !normal_exit || !before.open_tail || !open_tail ||
                 stack_bytes || prior.stack[0] || possible_handler || require_home || scratch_homes ||
                 before.returned_inputs!=returned_inputs || return_entry_pointer!=before.return_entry_pointer)
@@ -5093,7 +5169,13 @@ struct Probe {
             const auto id=win[i];
             if (reads[id]!=prior.bits[i] || before.reads[id]!=reads[id] || exposed_reads[i]) return false;
         }
-        return closed_dispatches();
+        if (closed_dispatches()) return true;
+        // A local spill walk can validate the transfers for this
+        // trial even when a global switch cannot be published. Both
+        // projections must independently consume the full bank, and
+        // the ordinary caller and peer tests still apply.
+        return full && switch_call_writes(image,dispatches,"table bounds proven on known paths only",
+                                          base,base+extent);
     }
 
     // A longer window may directly consume a narrow lane of an
@@ -5164,12 +5246,24 @@ struct Probe {
             prior.helper_bits[i]=static_cast<std::uint8_t>((typed_vectors&(1u<<i)) ? scalar_reads[i] : reads[slots[i]]);
     }
 
+    // Distinguish a uniform output address from incidental reuse of
+    // RAX on a single arm. A receiver read before its first write, or a
+    // path returning a scalar, contradicts a fresh result destination.
+    // This gate affects the site display only. It cannot remove an
+    // input or supply a result type to users of the general summary.
+    bool output_destination() const {
+        return stack_bytes && normal_exit && (output_echo&direct_stores&~prior_contents) &&
+            !independent_scalar_exit && !unchanged_rax_exit && !partial_rax_exit &&
+            !unknown_jump && !open_tail && !direct_tail && !self_call;
+    }
+
     // A function can return its destination pointer or leave a branch
     // unresolved while still proving specific entry reads. Preserve the
     // ABI positions for a caller with a real frame and matching writes.
     // Do not infer an object/return type or satisfy a nested query here.
     WinCallTrial physical_candidate() const {
         if (!physical_ready || depth || unix_abi || layout || extended || shared_lifetime || leaf_only ||
+            output_destination() ||
             (high_reads&~low_reads) || stack_argument_address || reused_homes || scratch_homes ||
             (pending_vectors&~scalar_vectors) || (scalar_vectors&~typed_vectors) ||
             (!normal_exit && !exhausted && !open_tail && !direct_tail) ||
@@ -5214,7 +5308,128 @@ struct Probe {
         return trial;
     }
 
+    // Match the observed storage first. A nested Itanium name can
+    // describe a static member or a member with an implicit receiver.
+    // The last live stack position fixes the shift. Never infer a
+    // receiver merely because the caller left a pointer in RCX.
+    bool match_declaration(WinStackUse &use) const {
+        if (!extended || !use.count || !use.stack[use.count-1]) return false;
+        const auto &decl=*extended;
+        const unsigned total=4+use.count;
+        const unsigned shift=decl.optional_object && decl.count+1==total;
+        if (decl.count+shift!=total || (shift && use.bits[0]!=64)) return false;
+        const auto floating=decl.floating<<shift;
+        // An omitted result type never authorizes shifting an output
+        // pointer into an ordinary argument. Keep only physical uses.
+        if (decl.unknown_return && output_destination())
+            use.physical=true;
+        for (unsigned i=0;i<total;++i) {
+            const unsigned bit=1u<<i;
+            const auto declared=i<shift ? 64u : decl.bits[i-shift];
+            const bool vector=(floating&bit)!=0;
+            auto &width=i<4 ? use.bits[i] : use.stack[i-4];
+            if (i<4 && (width || (use.vectors&bit)) && vector!=bool(use.vectors&bit)) return false;
+            if (i>=4 && !vector && (use.floating&(bit>>4))) return false;
+            // An opaque record has one position but no byte or scalar
+            // class from its spelling. Require an independent use.
+            if (!declared) {
+                // Enums and small records can occupy an integer
+                // dword. Accept a machine width only if there is
+                // both a direct read and a matching submission.
+                if (vector || (width!=64 && width!=32)) return false;
+                if (width==32) {
+                    if (i<4) {
+                        if (use.relayed&bit) return false;
+                        use.setters|=static_cast<std::uint8_t>(bit);
+                    } else use.dword_records|=static_cast<std::uint16_t>(bit>>4);
+                }
+                continue;
+            }
+            if (!width) {
+                if (use.physical) return false;
+                if (i<4) use.setters|=static_cast<std::uint8_t>(bit);
+                else use.gaps|=static_cast<std::uint16_t>(bit>>4);
+            } else if (vector) {
+                if (declared!=width) return false;
+            } else if (width>declared && !(width==32 && declared<32)) return false;
+            width=static_cast<std::uint8_t>(std::max<unsigned>(declared,width));
+        }
+        use.declared=true;
+        use.vectors=static_cast<std::uint8_t>(floating&15);
+        use.floating=static_cast<std::uint16_t>(floating>>4);
+        use.untyped=0;
+        return true;
+    }
+
+    // Keep the uses at function entry separate from an ABI decision.
+    // In particular a late failed path, an unused interior argument and
+    // a missing scalar type are three different observations. An open
+    // summary is never offered to recursive analysis as a prototype.
+    WinStackUse stack_use() const {
+        if (depth || unix_abi || layout || shared_lifetime || leaf_only ||
+            inconsistent_decode || (high_reads&~low_reads) ||
+            (written_slots && std::bit_width(written_slots)>stack_bytes.slots()) ||
+            (stack_overwrite && !normal_exit)) return {};
+        if (!stack_bytes && (!uncertain_flow || stack_overwrite || written_slots || self_call ||
+            !(input_conflict || exhausted || rejected_flow || open_tail || direct_tail))) return {};
+        WinStackUse use;
+        use.discover=!stack_bytes;
+        use.count=static_cast<std::uint8_t>(stack_bytes.slots());
+        use.vectors=static_cast<std::uint8_t>(scalar_vectors);
+        use.untyped=static_cast<std::uint8_t>(scalar_vectors&~typed_vectors);
+        use.open=uncertain_flow || !normal_exit || open_tail || direct_tail || unknown_jump ||
+            bounded_callee || self_call || possible_handler;
+        use.recheck=input_conflict || stack_argument_address || addressed_slots || stack_overwrite ||
+            (pending_vectors&~scalar_vectors) || reused_homes || scratch_homes || require_home;
+        use.physical=output_destination();
+        use.check_return=!use.physical && !independent_scalar_exit && !literal_exit &&
+            (indirect_return_storage || partial_rax_exit || (return_storage && !normal_exit));
+        if (padded_fallthrough) {
+            // An unclosed continuation can still have an ordinary
+            // returning arm. Its positive inputs need a separate check.
+            use.recheck=true;
+            use.open=true;
+        }
+        for (unsigned i=0;i<use.count;++i) {
+            const auto width=stack_bytes.width(i);
+            // A read of a high field alone does not prove the lower
+            // bytes of an integer. Keep such a slot out of this pass.
+            if (width && (StackMask::bytes(8*i,width/8)&~stack_bytes)) return {};
+            use.stack[i]=width;
+        }
+        use.floating=static_cast<std::uint16_t>(stack_scalars.mask(use.stack));
+        for (unsigned i=0;i<4;++i) {
+            const auto reg=win[i];
+            auto bits=reads[reg];
+            if (scalar_vectors&(1u<<i)) {
+                if (bits) return {};
+                if (!scalar_reads[i] && extended && (pending_vectors&(1u<<i))) {
+                    // A full-register transport may have no typed
+                    // consumer inside the body. The declaration and
+                    // a real producer must still agree on this bank.
+                    use.recheck=true;
+                } else if (scalar_reads[i]!=32 && scalar_reads[i]!=64) return {};
+                bits=scalar_reads[i];
+            } else if (!bits && !(conditional_inputs&(1u<<reg))) {
+                if ((forwarded64|restored_wide)&(1u<<reg)) bits=64;
+                else if ((forwarded32|restored_inputs)&(1u<<reg)) bits=32;
+                bits=std::max(bits,unsigned(passed_homes[i]));
+                if (bits) use.relayed|=1u<<i;
+            }
+            use.bits[i]=static_cast<std::uint8_t>(bits);
+        }
+        // The first operation can materialize the address of an
+        // incoming slot. That can stop the general walk before any
+        // argument register is read. Let the byte audit start at entry
+        // only if this caller actually prepared a stack argument.
+        if (use.discover && std::ranges::count(use.bits,0)>2 &&
+            !(input_conflict && rejected_flow && extent<=8192)) return {};
+        if (extended && !match_declaration(use)) return {};
+        return use;
+    }
+
     void revise_context(Budget &work,bool independent=true) const {
+        work.refine_stack(stack_use(),independent);
         const auto trial=physical_candidate();
         if (trial) {
             const auto floating=trial.stack[0] ? static_cast<std::uint16_t>(stack_scalars.mask(trial.stack)) : 0;
@@ -5222,7 +5437,8 @@ struct Probe {
         } else if (work.context) {
             // Even an incomplete replay can contradict the prior bank.
             auto &prior=work.context;
-            if (inconsistent_decode || stack_argument_address || (scalar_vectors&~prior.vectors) ||
+            if (inconsistent_decode || stack_argument_address || (prior.stack[0] && output_destination()) ||
+                (scalar_vectors&~prior.vectors) ||
                 std::max(stack_bytes.slots(),unsigned(std::bit_width(written_slots)))>
                     std::ranges::count_if(prior.stack,[](auto bits){return bits!=0;})) prior={};
             for (unsigned i=0;prior && i<4;++i) {
@@ -5871,6 +6087,9 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         !result.inputs.trial && !result.inputs.caller_trial && piece && piece->win64_unwind &&
         piece->entry_end==piece->end)
         probe.revise_context(budget);
+    else if (!depth && result.inputs.trial.stack[0] && !result.inputs.encoded &&
+             piece && piece->win64_unwind && piece->entry_end==piece->end)
+        budget.refine_stack(probe.stack_use(),true);
     result.deferred_stop=probe.deferred_stop && !probe.input_conflict && !probe.inconsistent_decode &&
         !probe.displaced && !probe.return_storage && !probe.indirect_return_storage && !probe.unknown_jump &&
         (!depth || probe.normal_exit);
@@ -5905,6 +6124,12 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             }
         }
     }
+    if (!depth && !image.sysv_abi() && !shared && !result.inputs.count &&
+        result.inputs.closed_stack && (result.inputs.resolved || result.inputs.empty_trial) &&
+        probe.normal_exit && !probe.inherited_result && !probe.uncertain_flow && !probe.returned_inputs &&
+        !probe.input_conflict && !probe.partial_rax_exit && !probe.open_tail && !probe.direct_tail &&
+        !probe.inconsistent_decode && !probe.exhausted)
+        result.inputs.fresh_result=true;
     // Even an anonymous leaf with an indirect exit may have a definite
     // memory read before any branch. Pass only that positive witness,
     // never its open register bank or the suffix of its stack.
@@ -6136,6 +6361,8 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         if (piece && piece->win64_unwind && piece->entry_end==piece->end && !result.inputs.resolved &&
             !result.inputs.trial && !result.inputs.encoded && !result.inputs.caller_trial)
             extended->revise_context(budget,!extra.cycles);
+        else if (budget.stack_use && result.inputs.trial.stack[0])
+            budget.refine_stack(extended->stack_use(),!extra.cycles);
         if (return_replay) {
             if (!more.inputs.trial || extra.cycles || extended->uncertain_flow || extended->exhausted ||
                 extended->unknown_jump || extended->bounded_callee || extended->self_call ||
@@ -6188,6 +6415,11 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
                 if (now && Budget::covers(now,result.inputs.trial) && !(result.inputs.stack_floating&~floating))
                     budget.include(now,static_cast<std::uint16_t>(floating));
             }
+            // The independent replay found a route that can pass a
+            // different argument bank. Do not reintroduce the discarded
+            // trial through the less restrictive site projection.
+            if (extended->unknown_jump || extended->inconsistent_decode || extra.cycles)
+                budget.stack_use={};
             result.inputs.trial={};
         }
         const auto &trial=more.inputs.trial;
@@ -6344,6 +6576,51 @@ CallInputs check_constant_paths(const Image &image,U32 target,Budget &budget,
 
 } // namespace
 
+bool verified_push_allocation(const Image &image,U32 base,U32 end,U32 next,int sp) {
+    if (next<=base || next>end || next-base>21 || image.sysv_abi()) return false;
+    const auto after=next-base;
+    auto bytes=image.at(base,true);
+    bytes=bytes.first(std::min<std::size_t>(end-base,bytes.size()));
+    if (after>bytes.size()) return false;
+    using Op=Image::FrameOp;
+    std::array<Op,10> proof;
+    unsigned count=0,seen=0;
+    unsigned off=0;
+    while (off<after) {
+        Ins ins;
+        Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(bytes.subspan(off,after-off),ins,ops)) return false;
+        const bool start=!off;
+        off+=ins.length;
+        if (start && ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64) continue;
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || ins.operand_width!=64 ||
+            ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+        if (off==after) {
+            if (ops[0].reg.value!=ZYDIS_REGISTER_RAX || sp!=-8*int(count)) return false;
+            proof[count++]={Op::Allocate,off,0,8};
+            break;
+        }
+        const auto id=gpr_number(ops[0].reg.value);
+        if (id<0 || id==4 || !win64_nonvolatile_gpr(ops[0].reg.value) || (seen&(1u<<id)) || count>=8) return false;
+        seen|=1u<<id;
+        proof[count++]={Op::Push,off,static_cast<unsigned>(id),0};
+    }
+    if (seen&(1u<<5)) {
+        Ins ins;
+        Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (off<bytes.size() && intel_decoder().read(bytes.subspan(off),ins,ops) &&
+            ins.operand_count_visible==2 && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            ops[0].reg.value==ZYDIS_REGISTER_RBP &&
+            ((ins.mnemonic==ZYDIS_MNEMONIC_MOV && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+              ops[1].reg.value==ZYDIS_REGISTER_RSP) ||
+             (ins.mnemonic==ZYDIS_MNEMONIC_LEA && ins.address_width==64 &&
+              ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[1].mem.base==ZYDIS_REGISTER_RSP &&
+              ops[1].mem.index==ZYDIS_REGISTER_NONE && !ops[1].mem.disp.value)))
+            proof[count++]={Op::SetFrame,off+ins.length,5,0};
+    }
+    return count && image.matches_frame(base,end,std::span(proof).first(count));
+}
+
 bool verified_stack_descent(const Image &image,std::uint32_t target) {
     return !image.sysv_abi() && descending_probe(image,target);
 }
@@ -6360,6 +6637,12 @@ bool preserved_probe_call(const Image &image,U32 ip,U32 target,unsigned length) 
         (target>=own->begin && target<own->end)) return false;
     const auto frame=image.fixed_stack_allocation(ip,true);
     return frame && frame->begin==own->begin && preserving_stack_helper(image,target,length);
+}
+
+InputEncoding win64_site_encoding(const Image &image,U32 target) {
+    const auto name=linkage_name(image,target);
+    if (!name || !name->alternate.empty() || image.sysv_abi()) return {{},true};
+    return input_encoding(image,target,name->primary);
 }
 
 InputEncoding call_input_encoding(const Image &image,U32 target) {
@@ -6380,6 +6663,11 @@ struct Image::InputSummaries {
     struct TrialSlot {U32 key=0; CallInputs inputs;};
     using Trials=std::array<TrialSlot,2048>;
     std::unique_ptr<Trials> trials;
+    // This projection depends on the entry bytes alone. It must never
+    // contain a caller's submission or a speculative parameter count.
+    struct ReadSlot {U32 key=0; unsigned allowance=0,cost=0; WinEntryReads reads{};};
+    using ReadCache=std::array<ReadSlot,1024>;
+    std::unique_ptr<ReadCache> reads;
     std::mutex mutex;
 
     // Adjacent cells absorb collisions without growing the primary
@@ -6406,6 +6694,35 @@ struct Image::InputSummaries {
         return (*trials)[index&(trials->size()-1)];
     }
 };
+
+WinEntryReads cached_stack_reads(const Image &image,U32 target,unsigned &work) {
+    if (!target || !work) return {};
+    std::call_once(image.inputs_once,[&]{image.input_summaries=std::make_shared<Image::InputSummaries>();});
+    auto &cache=*image.input_summaries;
+    // A helper prefix and a complete entry inspection have different
+    // work limits, including for delayed switch arms. Neither result
+    // may depend on which query populated the cache first.
+    const auto allowance=std::min(work,win64_read_limit);
+    const auto index=((target^(target>>12)^allowance)*2654435761u)>>22;
+    {
+        std::lock_guard lock(cache.mutex);
+        if (!cache.reads) cache.reads=std::make_unique<Image::InputSummaries::ReadCache>();
+        const auto &slot=(*cache.reads)[index];
+        if (slot.key==target && slot.allowance==allowance) {
+            // Charge the same work even on a hit: query order cannot
+            // change which sites fit in the caller's budget.
+            work-=slot.cost;
+            return slot.reads;
+        }
+    }
+    const auto before=work;
+    const auto reads=win64_stack_reads(image,target,work);
+    if (allowance==win64_read_limit || allowance==win64_helper_limit) {
+        std::lock_guard lock(cache.mutex);
+        (*cache.reads)[index]={target,allowance,before-work,reads};
+    }
+    return reads;
+}
 
 CallInputs scalar_import_inputs(std::string_view linkage) {
     CallEnd end=CallEnd::Returns;
@@ -6492,6 +6809,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
             result.closed_stack=true;
             widths&=~win_closed_stack;
         }
+        if (!prefix && !result.count) result.fresh_result=(widths&1u)!=0;
         for (unsigned i=0;i<(prefix ? result.bits.size() : result.count);++i) {
             const auto width=widths%5;
             result.bits[i]=width ? 4u<<width : 0;
@@ -6521,6 +6839,8 @@ CallInputs call_inputs(const Image &image,U32 target) {
         const auto &more=candidate.inputs;
         if (budget.context && retry.context)
             budget.include(retry.context,retry.context_floating,!retry.cycles);
+        if (budget.stack_use || retry.stack_use)
+            budget.refine_stack(retry.stack_use,!retry.cycles);
         // The retry can confirm both a forwarded read and a returned
         // pointer alias. Preserve them together as physical evidence,
         // without replacing an existing caller trial.
@@ -6620,10 +6940,22 @@ CallInputs call_inputs(const Image &image,U32 target) {
     }
     // A second consistency check can withdraw an earlier trial.
     if (!result.trial.stack[0] && !result.stack[0]) result.stack_floating=0;
+    if (budget.stack_use && !result.resolved && !result.trial && !result.encoded &&
+        !result.caller_trial && !result.empty_trial && !result.bounded_body &&
+        !forward && !budget.cycles && !result.alternatives) {
+        const auto &use=budget.stack_use;
+        bool compatible=result.count<=use.bits.size() && !(result.vectors&~use.vectors);
+        for (unsigned i=0;compatible && i<result.count;++i)
+            if (result.bits[i] && ((result.vectors^use.vectors)&(1u<<i) ||
+                (use.bits[i] && result.bits[i]>use.bits[i]))) compatible=false;
+        for (unsigned i=0;compatible && i<result.stack.size();++i)
+            if (result.stack[i]>use.stack[i]) compatible=false;
+        if (compatible) result.stack_use=use;
+    }
     // Keep the single-word encoding and hot cache unchanged for
     // the common case. Longer layouts and declared scalar imports
     // need the full record. The compact scalar tag has no encoded bit.
-    if (result.trial || result.stack[8] || result.stack_floating || result.empty_peers ||
+    if (result.trial || result.stack_use || result.stack[8] || result.stack_floating || result.empty_peers ||
         (result.encoded && (result.vectors || result.empty_trial))) {
         std::lock_guard lock(cache.mutex);
         if (!cache.trials) cache.trials=std::make_unique<Image::InputSummaries::Trials>();
@@ -6675,6 +7007,8 @@ CallInputs call_inputs(const Image &image,U32 target) {
     // The spare count tag is private to this process-local memo. It is
     // emitted only for unencoded, unclosed and strictly observed widths.
     const bool prefix=result.entry_reads!=0;
+    // No base-five digits are needed with zero positions.
+    if (!prefix && !result.count && result.fresh_result) widths|=1u;
     const auto value=(std::uint64_t(target)<<32)|(prefix ? 7 : result.count)|(widths<<3)|
         ((prefix ? result.entry_reads : result.required)<<17)|
         (missing<<23)|(unsigned(result.resolved)<<29)|(unsigned(result.encoded)<<30)|

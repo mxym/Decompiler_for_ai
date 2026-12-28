@@ -188,6 +188,15 @@ def run(exe, root):
         struct.pack_into("<H", data, 0x98+68, subsystem)
         data[0x240:0x247] = bytes.fromhex(stop+" 48 89 d0 eb bf")
         check(data, jump, valid=valid, cases=cases if valid else ())
+    # A conditional dword definition clears the upper half whether or
+    # not the move fires. A word and a qword do not establish that bound.
+    for select, valid in (("0f 42 c1", True), ("0f 45 c2", True), ("0f 4c 02", True),
+                          ("66 0f 42 c1", False), ("48 0f 42 c1", False)):
+        displacement = 0x40 - len(bytes.fromhex(select)) - 5
+        guard = select + f" 83 f8 05 77 {displacement:02x}"
+        check(*compressed(guard=guard, copy=""), valid=valid, cases=cases if valid else ())
+    # A check of ECX cannot bound a later choice of EAX.
+    check(*compressed(guard="89 c8 83 f9 05 77 39", copy="0f 42 c2"), valid=False)
     # The sign extension is implicit in CBW/CWDE/CDQE. Only the
     # checked nonnegative interval may use the low source bits as
     # the complete index. CBW alone leaves the upper 48 bits of RAX.

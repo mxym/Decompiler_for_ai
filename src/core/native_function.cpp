@@ -232,7 +232,7 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
         flow.reserve(code.ops.size());
         for (const auto &[ip,op]:code.ops) flow.push_back(op.as_flow(ip,image.pe.subsystem));
         const auto summary=function_transfer_notes(image,regions,flow,code.switches,code.jumps,code.transfers,pending,
-                                                    nullptr,nullptr,&call_entries,view);
+                                                    &code.byte_tables,nullptr,&call_entries,view);
         if (!pending.empty()) code.has_targets=true;
         else if (!summary.complete) {
             issue("unresolved indirect jump");
@@ -298,6 +298,7 @@ bool replay_listing(const Image &image,std::uint32_t start,std::uint32_t end,
     code.has_targets=targets;
     code.switches=source.switches;
     code.jumps=source.jumps;
+    code.byte_tables=source.byte_tables;
     code.transfers=source.transfers;
     local_call_entries(code,source.call_entries);
     return true;
@@ -6477,8 +6478,12 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
                     if (auto op=code.ops.find(*it);op!=code.ops.end())
                         op->second.incoming=std::max(op->second.incoming,incoming[it-labels.begin()]);
             const auto next=(n+1)*width;
-            const bool full=code.window_incoming && range.end && !image.sysv_abi() &&
-                !listing.overlapping && !listing.resume && !listing.switch_limited && listing.call_entries.empty();
+            // Keep partial owner graphs available to the stack-specific
+            // proof. Other call analyses still require window_incoming.
+            const bool full=range.end && !image.sysv_abi() && !listing.overlapping &&
+                !listing.resume && listing.call_entries.empty() &&
+                ((code.window_incoming && !listing.switch_limited) ||
+                 (code.windowed && !partial.empty() && labels.size()==incoming.size()));
             window.body.emplace(plan_body(image,code,range.start,false,
                 next<ops.size() ? std::optional{ops[next].ip} : std::nullopt,full ? &view : nullptr));
             CallFlags proof{image,{}};
