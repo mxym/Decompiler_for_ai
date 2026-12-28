@@ -14,6 +14,7 @@
 #include "search_selection.hpp"
 #include "native_local.hpp"
 #include "native_refs.hpp"
+#include "native_resume.hpp"
 #include "native_unwind.hpp"
 #include "native_xref_decode.hpp"
 #include "dfa/mapped_file.hpp"
@@ -1403,6 +1404,9 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                          const native::CallerLookup &lookup,bool call_selector=false) {
     NativeAnswer answer;
     auto *recent=history ? &history->functions : nullptr;
+    // Recursive case and callback selection changes the owner. A callee
+    // without a handler must not inherit one from the requesting wrapper.
+    eh={};
     auto &handler=eh.handler;
     const auto mode=request.mode;
     const auto location=request.location,from=request.from;
@@ -1577,6 +1581,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 }
                 const auto cases=flow->call_cases(*selected,*rva,caller_value);
                 if (cases.rows.empty()) {
+                    if (list_mappings && *rva==selected->start)
+                        if (const auto *states=flow->entry_states(*selected)) return states->page(limit,skip);
                     const auto rows=native::callback_bindings(image,*flow,*selected,*rva,lookup);
                     if (rows.empty()) return selection_error("no conditional mappings at this transfer");
                     auto describe=[&](const native::CallbackBinding &row,bool selected_target=false) {
@@ -1803,6 +1809,28 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             if (case_index) {
                 if (!flow) flow.emplace(image,gpu);
                 const auto dest=flow->case_target(*selected,*rva,*case_index,answer.error);
+                if (!dest && *rva==entry) {
+                    if (const auto *states=flow->entry_states(*selected);states && (!states->jump || states->jump!=entry)) {
+                        auto child=request;
+                        child.reader_entries={};
+                        child.selected_reader=0;
+                        if (states->jump) {
+                            const auto arm="0x"+native::hex_rva(states->jump)+"["+std::to_string(*case_index)+"]";
+                            child.location=arm;
+                            return query_image(image,path,child,limit,history,flow,gpu,eh,exceptions,index,lookup);
+                        }
+                        const auto arm=std::ranges::find(states->rows,*case_index,&NativeLine::state_value);
+                        if (arm==states->rows.end()) return selection_error("state not among tested values");
+                        const auto home="0x"+native::hex_rva(states->entry);
+                        const auto first="0x"+native::hex_rva(arm->rva);
+                        const auto condition="; if "+states->selector+"="+std::to_string(*case_index);
+                        child.location=home;
+                        child.from=first;
+                        auto selected_arm=query_image(image,path,child,limit,history,flow,gpu,eh,exceptions,index,lookup);
+                        if (selected_arm.error.empty()) selected_arm.scope+=condition;
+                        return selected_arm;
+                    }
+                }
                 if (!dest) return answer;
                 at=dest->ip;
                 alternate_case=dest->alternate_entry;
@@ -1843,6 +1871,17 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             return native::decompile(image, path, start, limit, skip);
         const native::FlowRange range{start,end};
         const bool whole=selected->end && start==entry && from.empty() && !case_index;
+        if (whole && *rva==entry && mode==NativeMode::Explain && request.overview && !skip &&
+            limit==default_native_limit && !call_selector && !request.direct_call_owner &&
+            !request.direct_ref_target && !image.project && native::possible_resume(image,range)) {
+            if (!flow) flow.emplace(image,gpu);
+            if (const auto *states=flow->entry_states(range);states && states->overview) {
+                // The overview has no single execution point at which to
+                // attach handler ranges. They remain on the selected body.
+                eh={};
+                return states->page(limit,0,true);
+            }
+        }
         const native::FlowListing *listing=nullptr;
         if (whole && mode==NativeMode::Fields && flow && (image.is_elf() || range.large_assembly())) {
             listing=flow->body_listing(range,false);

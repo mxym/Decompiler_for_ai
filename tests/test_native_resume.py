@@ -131,9 +131,137 @@ def check_roots(exe, root):
         assert [l["rva"] for l in refs["lines"]] == ([0x1058] if condition == "75" else []), refs
 
 
+def secondary(data, end):
+    struct.pack_into("<II", data, 0x98 + 136, 0x20e0, 24)
+    struct.pack_into("<III", data, 0x4ec, 0x1080, 0x1000 + end, 0)
+
+
+def compared(at=0, selector="83 f8 07"):
+    data = fixture()
+    emit(data, at, "56 48 83 ec 20 48 89 ce 0f b6 41 04 85 c0 74 10 " + selector +
+         " 75 3b 8b 4e 08 eb 16")
+    emit(data, at+0x20, "8b 06 89 46 08 8b 4e 08 eb 06")
+    emit(data, at+0x30, "e8" + struct.pack("<i", 0xf0 - at - 0x35).hex() +
+         " c6 46 04 07 48 83 c4 20 5e c3")
+    emit(data, at+0x50, "0f 0b")
+    emit(data, 0xf0, "c3")
+    return data
+
+
+def check_views(exe, root):
+    data, jump, call = resume("48 c1 e8 3f 8d 14 00 fe c2 88 56 04")
+    for compact in (True, False):
+        first, following, explicit, half, tail, picked, same, raw, direct, asm, old = inspect(
+            exe, root, data, "explain entry", "next", "explain entry 12",
+            "explain entry[*] 2", "next", "decompile @2 6", "decompile entry[3] 6",
+            f"decompile {jump:x}[3] 6", "explain entry[*]", "asm @4 1",
+            f"explain {jump:x}[*] 8", compact=compact)
+        assert "u8[rcx+0x4]" in first["scope"] and "selector range unproven" in first["scope"], first
+        assert first["outline_rows"] == 4 and first["next_skip"] == 0, first
+        assert following["lines"] == explicit["lines"] and "outline_rows" not in following
+        assert first["lines"] == direct["lines"] == half["lines"] + tail["lines"]
+        assert half["next_skip"] == 2 and not tail["limited"] and not direct["limited"]
+        assert [line["text"] for line in direct["lines"]] == [
+            "[0] +0x10d0 -> 1,3", "[1] stop", "[2] stop", "[3] +0x10d0 -> 1,3"], direct
+        assert raw["lines"] == same["lines"] == picked["lines"], (raw, same, picked)
+        assert "selector range unproven" in picked["scope"]
+        assert asm["lines"][0]["rva"] == jump+7, asm
+        assert [l["text"] for l in old["lines"]] == [f"[{i}]" for i in range(4)]
+    secondary(data, 0x8e)
+    emit(data, 0x80, "48 83 ec 28 e8 77 ff ff ff 48 83 c4 28 c3")
+    wrapper, arm, inner = inspect(exe, root, data, "explain 1080[*]", "explain 1080[0] 3",
+                                  "explain entry[0] 3")
+    assert wrapper["lines"] == direct["lines"] and "callee of +0x1084" in wrapper["scope"], wrapper
+    assert arm["lines"] == inner["lines"], arm
+    secondary(data, 0x93)
+    emit(data, 0x89, "e8 72 ff ff ff 48 83 c4 28 c3")
+    multiple, = inspect(exe, root, data, "explain 1080[*]")
+    assert not multiple.get("lines"), multiple
+
+    # Explicitly checked switches keep their guard and default on the
+    # ordinary first page, even if an arm modifies the discriminant.
+    data = neighbor(True)
+    emit(data, 0x19, "c6 41 04 01 c3")
+    head, = inspect(exe, root, data, "explain entry")
+    assert "switch" in str(head["lines"]) and "writes on return" not in head["scope"], head
+
+    # Both arms reach the very same code. The selector, not the RVA,
+    # distinguishes their last writes.
+    data, jump, _ = resume()
+    struct.pack_into("<i", data, 0x408, jump+7-0x2000)
+    emit(data, jump+7-0x1000, "80 7e 04 02 74 06 c6 46 04 03 eb 04 c6 46 04 01 48 83 c4 20 5e c3")
+    alias, = inspect(exe, root, data, "explain entry[*]")
+    a, b = alias["lines"][2:4]
+    assert a["rva"] == b["rva"] and a["text"] == "[2] -> 1" and b["text"] == "[3] -> 3", alias
+
+
+def check_nested(exe, root):
+    # Nested dispatches reuse a scalar written on the same path as the
+    # outer state. A different member or an intervening call invalidates it.
+    data, jump, _ = resume()
+    emit(data, jump+2-0x1000, "c6 46 0c 02 c6 46 04 03 48 83 c4 20 5e c3")
+    emit(data, 0x30, "0f b6 46 0c 48 8d 0d 05 10 00 00 48 63 04 81 48 01 c8 ff e0")
+    emit(data, 0x44, "0f 0b")
+    emit(data, 0x48, "0f 0b")
+    emit(data, 0x4c, "e8 7f 00 00 00 c6 46 04 01 48 83 c4 20 5e c3")
+    emit(data, 0x60, "0f 0b")
+    emit(data, 0x68, "0f 0b")
+    struct.pack_into("<iii", data, 0x404, 0x1060-0x2000, 0x1068-0x2000, 0x1030-0x2000)
+    struct.pack_into("<iii", data, 0x440, 0x1044-0x2040, 0x1048-0x2040, 0x104c-0x2040)
+    for field in (0x0c, 0x0d):
+        data[0x21e] = field
+        table, = inspect(exe, root, data, "explain entry[*]")
+        row = table["lines"][3]["text"]
+        if field == 0x0c:
+            assert "if u8[rcx+0xc]=2" in row and "+0x10d0 -> 1" in row, row
+        else:
+            assert "jmp@+0x1042" in row and "+0x10d0" not in row, row
+
+    # A child poll keeps its own writes. Expose its calls once, without
+    # replacing the direct parent destination or mixing the state numbers.
+    data, jump, call = resume()
+    secondary(data, 0xd2)
+    data[0x280:0x300] = compared(0x80)[0x280:0x300]
+    emit(data, call-0x1000, "e8" + struct.pack("<i", 0x1080-call-5).hex())
+    parent, child = inspect(exe, root, data, "explain entry[*]", "explain 1080[*]")
+    assert "+0x1080{+0x10f0} -> 3" in parent["lines"][0]["text"], parent
+    assert "+0x10f0 -> 7" in child["lines"][0]["text"], child
+
+
+def check_sparse(exe, root):
+    tested, second, selected, first, unknown, default = inspect(
+        exe, root, compared(), "explain entry[*] 1", "next", "explain @1 2",
+        "explain entry[7] 2", "explain entry[3]", "explain entry")
+    assert "tested values only" in tested["scope"], tested
+    assert tested["lines"] == [{"rva": 0x1020, "text": "[0] +0x10f0 -> 7"}], tested
+    assert second["lines"] == [{"rva": 0x1015, "text": "[7] +0x10f0 -> 7"}], second
+    assert selected["lines"] == first["lines"] and "if u8[rcx+0x4]=7" in selected["scope"], selected
+    assert unknown.get("error") == "state not among tested values", unknown
+    assert "writes on return" not in default["scope"], default
+    wrong, = inspect(exe, root, compared(selector="83 fa 07"), "explain entry[*]")
+    assert not wrong.get("lines"), wrong
+
+    # Long chains reuse only a later row's exact set of calls. The link
+    # says nothing about the order of the calls or the branch predicates.
+    data, jump, _ = resume()
+    for i in range(7):
+        offset, target = jump+2-0x1000+5*i, 0xd0+2*i
+        emit(data, offset, "e8" + struct.pack("<i", target-offset-5).hex())
+        emit(data, target, "c3")
+        struct.pack_into("<i", data, 0x400+4*i, offset-0x1000)
+    emit(data, offset+5, "c6 46 04 01 48 83 c4 20 5e c3")
+    page, = inspect(exe, root, data, "explain entry[*] 16")
+    assert len(page["lines"]) == 7, page
+    assert page["lines"][0]["text"] == "[0] +0x10d0 +calls[1] -> 1", page
+    assert page["lines"][6]["text"] == "[6] +0x10dc -> 1", page
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         exe = Path(sys.argv[1]).resolve()
         root = Path(directory)
         check_tables(exe, root)
         check_roots(exe, root)
+        check_views(exe, root)
+        check_nested(exe, root)
+        check_sparse(exe, root)

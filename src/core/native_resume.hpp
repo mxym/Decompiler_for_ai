@@ -1,5 +1,5 @@
 #pragma once
-#include "native_image.hpp"
+#include "native_flow.hpp"
 
 namespace dfa::native {
 // A physical table index is not necessarily a state. Require a read of
@@ -12,4 +12,15 @@ struct ResumeSite {
 };
 bool corroborate_resume_labels(const Image &,ResumeSite site,std::span<const std::uint32_t> targets,
                                std::span<const std::uint32_t> fallthrough);
+
+// Conditional on a table index, never a source of verified edges.
+struct ResumeSummary {
+    std::uint32_t entry=0,jump=0;
+    bool overview=false;
+    std::string scope,selector;
+    std::vector<NativeLine> rows;
+    NativeAnswer page(unsigned limit,unsigned skip,bool preview=false) const;
+};
+bool possible_resume(const Image &,FlowRange);
+std::optional<ResumeSummary> summarize_resume(const Image &,FlowSession &,FlowRange);
 } // namespace dfa::native

@@ -14,6 +14,7 @@
 #include "native_local.hpp"
 #include "native_noreturn.hpp"
 #include "native_outline.hpp"
+#include "native_resume.hpp"
 #include "native_xref_step.hpp"
 #include "native_xref_indirect.hpp"
 #include <algorithm>
@@ -2905,6 +2906,10 @@ struct FlowSession::State {
     // A handler graph never replaces or certifies the normal listing.
     std::unique_ptr<FunctionView> handlers;
     bool table_view=false;
+    // Bound a session's state cache to one summary. No flow views or
+    // instruction contexts are retained when the request changes.
+    std::optional<FlowRange> state_range;
+    std::optional<ResumeSummary> summary;
     // Projections serve calls, assembly and local predecessor walks.
     // Keep them separate from complete listings used to certify
     // reachability, select cases and replay full bodies.
@@ -3764,6 +3769,14 @@ DispatchMappings FlowSession::dispatch_mappings(FlowRange range,std::uint32_t at
     const auto &tables=state->function_for(range).code.conditional_tables;
     const auto it=tables.find(at);
     return it!=tables.end() ? it->second.preview.mappings : DispatchMappings{};
+}
+
+const ResumeSummary *FlowSession::entry_states(FlowRange range) {
+    if (!state->state_range || *state->state_range!=range) {
+        state->summary=summarize_resume(state->image,*this,range);
+        state->state_range=range;
+    }
+    return state->summary ? &*state->summary : nullptr;
 }
 
 CallCases FlowSession::call_cases(FlowRange range,std::uint32_t at,std::optional<std::uint64_t> input) {

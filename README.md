@@ -43,6 +43,7 @@ guards 186a 3
 | 想了解什么 | 命令 |
 | --- | --- |
 | 函数做什么，尽量少看文本 | `--explain=RVA` |
+| [按状态展开函数](docs/CLI.md#按状态展开函数)，看各入口的调用和返回写入 | `"--explain=入口[*]"`，再用 `"--explain=入口[3]"` 看状态 3 |
 | 指令、寄存器或确切的操作数 | `--asm=RVA` 或 `--function-asm=RVA` |
 | 顺序看完整汇编，或核对原始字节 | `--linear-asm=起点..终点`、`--bytes=地址`。整个代码段可用 `--linear-asm=.text --native-limit=all` 导出 |
 | 函数的条件、循环和返回值 | `--decompile=RVA` |

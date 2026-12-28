@@ -22,6 +22,8 @@ struct NativeLine {
     std::uint32_t reader_entry = UINT32_MAX;
     // Internal. A grouped page has already placed its per-instruction notes.
     bool comments_rendered = false;
+    // Internal, meaningful only in a state summary.
+    std::uint16_t state_value = 0;
 };
 
 struct NativeAnswer {
@@ -40,6 +42,9 @@ struct NativeAnswer {
     std::string next_address;
     std::string byte_dump;
     unsigned outline_rows = 0;
+    // A state row is a conditional expression, even when two rows point
+    // to one instruction. Session @N must keep the physical selector.
+    std::uint32_t state_origin = UINT32_MAX;
     std::vector<std::uint64_t> reader_entries;
     // A branch overview can stop before a long switch listing. Its next
     // page starts at the first unshown body row, even if the preview is empty.

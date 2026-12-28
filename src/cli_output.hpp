@@ -307,10 +307,16 @@ inline std::string parse_session_row(std::string_view row, dfa::NativeRequest &r
 }
 
 struct SessionAddresses {
-    struct Address { std::uint64_t n; std::string_view prefix; std::uint32_t entry=UINT32_MAX; };
+    struct Address {
+        std::uint64_t n;
+        std::string_view prefix;
+        std::uint32_t entry=UINT32_MAX;
+        std::uint16_t state=0;
+    };
     std::vector<Address> rows;
     std::vector<std::uint64_t> reader_entries;
     unsigned outline_rows = 0;
+    std::uint32_t state_origin=UINT32_MAX;
     bool first_fragment_anchor=false;
     std::uint64_t direct_call_owner = 0;
     std::optional<std::uint32_t> direct_ref_target = std::nullopt;
@@ -326,6 +332,7 @@ struct SessionAddresses {
         direct_ref_target=answer.direct_ref_target;
         if (!answer.reader_entries.empty()) reader_entries=std::move(answer.reader_entries);
         outline_rows=answer.outline_rows;
+        state_origin=answer.state_origin;
         first_fragment_anchor=fragment && !outline_rows && !answer.lines.empty() &&
                               answer.lines.front().rva==*fragment;
         offsets = mode == dfa::NativeMode::Search || mode == dfa::NativeMode::SearchNext;
@@ -334,7 +341,7 @@ struct SessionAddresses {
         for (const auto &line : answer.lines) {
             const auto entry=line.reader_entry==UINT32_MAX && selected && (selected>>32)==line.rva ?
                 static_cast<std::uint32_t>(selected) : line.reader_entry;
-            rows.push_back({line.rva, {},entry});
+            rows.push_back({line.rva,{},entry,line.state_value});
         }
         for (const auto &function : answer.functions)
             for (const auto &line : function.lines) rows.push_back({line.rva, {}});
@@ -362,7 +369,7 @@ struct SessionAddresses {
     }
     std::string expand(std::string_view input, dfa::NativeMode mode, std::string &storage, std::string_view &out,
                        std::optional<std::uint64_t> *outline_fragment=nullptr,std::uint64_t *selected_reader=nullptr,
-                       bool use_remembered_fragment=false) const {
+                       bool use_remembered_fragment=false,bool follow_state=false) const {
         // A row reference occupies an entire address token, including the
         // endpoints of a range or elements of a comma-separated function list.
         while (!input.empty()) {
@@ -376,6 +383,14 @@ struct SessionAddresses {
                 if (r.ec!=std::errc{} || r.ptr!=number.data()+number.size() || !i || i>rows.size())
                     return "row reference outside the previous result";
                 const auto &address=rows[i-1];
+                if (follow_state && state_origin!=UINT32_MAX && body && end==input.npos && storage.empty() && number==token) {
+                    char hex[8];
+                    storage="0x";
+                    storage.append(hex,std::to_chars(hex,hex+sizeof(hex),state_origin,16).ptr);
+                    storage+="["+std::to_string(address.state)+"]";
+                    out=storage;
+                    return {};
+                }
                 if (outline_fragment && body && end==input.npos && storage.empty() && number==token &&
                     (i<=outline_rows || (use_remembered_fragment && mode==dfa::NativeMode::Explain &&
                                          i==1 && first_fragment_anchor)))
@@ -571,7 +586,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         if (request.location.find('@')!=request.location.npos) {
                             std::optional<std::uint64_t> fragment;
                             result.error=previous.expand(request.location,request.mode,location,request.location,&fragment,&request.selected_reader,
-                                                         !request.skip && request.from.empty());
+                                                         !request.skip && request.from.empty(),!call_selector && request.from.empty());
                             if (fragment && !call_selector && request.from.empty()) {
                                 request.from=request.location;
                                 if (!request.skip) fragment_anchor=fragment;

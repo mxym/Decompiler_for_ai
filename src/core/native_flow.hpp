@@ -52,6 +52,7 @@ inline NativeAnswer no_call_page() {
     return answer;
 }
 struct FlowListing;
+struct ResumeSummary;
 struct ExceptionPaths;
 struct FunctionCode;
 struct DispatchMappings {
@@ -125,6 +126,8 @@ public:
     };
     DispatchMappings dispatch_mappings(FlowRange range,std::uint32_t at);
     CallCases call_cases(FlowRange range,std::uint32_t at,std::optional<std::uint64_t> input);
+    // Valid until the next entry_states call.
+    const ResumeSummary *entry_states(FlowRange range);
     std::optional<NativeAnswer> table_cases(FlowRange range,std::uint32_t at,unsigned limit,unsigned skip);
     std::optional<CaseTarget> case_target(FlowRange range,std::uint32_t at,std::uint32_t index,std::string &error);
     bool switch_default(FlowRange range,std::uint32_t target);
