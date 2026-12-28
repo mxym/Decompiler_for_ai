@@ -399,11 +399,41 @@ def check_sparse(exe, root):
     front, last, direct, page = inspect(
         exe, root, data, "explain entry", "explain @4 2", "explain entry[6] 2", "explain entry[*] 16")
     assert "preview" in front["scope"] and front["next_skip"] == 0, front
-    assert front["lines"] == page["lines"][:3] + page["lines"][-1:], front
     assert last["lines"] == direct["lines"] and last["lines"], (last, direct)
     assert len(page["lines"]) == 7, page
     assert page["lines"][0]["text"] == "[0] +0x10d0 +calls[1] -> 1", page
     assert page["lines"][6]["text"] == "[6] +0x10dc -> 1", page
+
+    def standalone(i):
+        calls = ",".join(f"+0x{0x10d0 + 2*j:x}" for j in range(i, 7))
+        return dict(page["lines"][i], text=f"[{i}] {calls} -> 1")
+
+    # The omitted middle row cannot be the target of a preview link.
+    assert front["lines"] == page["lines"][:2] + [standalone(2), page["lines"][-1]], front
+    for compact in (False, True):
+        one, two, pair, more, shifted, full = inspect(
+            exe, root, data, "explain entry[*] 1", "next", "explain entry[*] 2", "next",
+            "decompile entry[*] 2 1", "explain entry[*] 16", compact=compact)
+        assert one["lines"] == [standalone(0)] and two["lines"] == [standalone(1)], (one, two)
+        assert pair["lines"] == [page["lines"][0], standalone(1)], pair
+        assert more["lines"] == [page["lines"][2], standalone(3)], more
+        assert shifted["lines"] == [page["lines"][1], standalone(2)], shifted
+        assert full["lines"] == page["lines"], full
+
+    # A page cutting through repeated slots can use another visible
+    # subset or an equivalent row, in either direction, without a cycle.
+    slots = struct.unpack_from("<7i", data, 0x400)
+    struct.pack_into("<7i", data, 0x400, *(slots[i] for i in (0, 1, 2, 3, 0, 1, 2)))
+    all_slots, forward, backward = inspect(
+        exe, root, data, "explain entry[*] 7", "explain entry[*] 2", "explain entry[*] 3 2")
+    assert all_slots["lines"][0]["text"] == "[0] +calls[4] -> 1", all_slots
+    assert forward["lines"] == [page["lines"][0], standalone(1)], forward
+    assert backward["lines"][:2] == [page["lines"][2], standalone(3)], backward
+    assert backward["lines"][2]["text"] == "[4] +0x10d0,+0x10d2 +calls[2] -> 1", backward
+    struct.pack_into("<7i", data, 0x400, *(slots[i] for i in (0, 0, 0, 1, 2, 3, 4)))
+    twins, = inspect(exe, root, data, "explain entry[*] 2")
+    assert twins["lines"][0]["text"] == "[0] +calls[1] -> 1", twins
+    assert twins["lines"][1]["text"] == "[1]" + standalone(0)["text"][3:], twins
 
 
 if __name__ == "__main__":

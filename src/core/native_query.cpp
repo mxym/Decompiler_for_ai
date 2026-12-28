@@ -1582,7 +1582,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 const auto cases=flow->call_cases(*selected,*rva,caller_value);
                 if (cases.rows.empty()) {
                     if (list_mappings && *rva==selected->start)
-                        if (const auto *states=flow->entry_states(*selected)) return states->page(limit,skip);
+                        if (const auto *states=flow->entry_states(*selected)) return states->page(image,limit,skip);
                     const auto rows=native::callback_bindings(image,*flow,*selected,*rva,lookup);
                     if (rows.empty()) return selection_error("no conditional mappings at this transfer");
                     auto describe=[&](const native::CallbackBinding &row,bool selected_target=false) {
@@ -1879,7 +1879,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 // The overview has no single execution point at which to
                 // attach handler ranges. They remain on the selected body.
                 eh={};
-                return states->page(limit,0,true);
+                return states->page(image,limit,0,true);
             }
         }
         const native::FlowListing *listing=nullptr;

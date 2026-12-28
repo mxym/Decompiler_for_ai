@@ -1055,13 +1055,13 @@ bool corroborate_resume_labels(const Image &image,ResumeSite site,std::span<cons
     });
 }
 
-namespace {
 // Share only exact subsets of calls, never suffixes of the code itself.
 // A link strictly reduces the set size, or points forward for equal sets.
 // Even a cyclic state machine therefore has an acyclic representation.
-struct CallSet {
+struct ResumeCallSet {
     std::vector<Wide> order,sorted;
-    explicit CallSet(const Row &row) {
+    std::size_t peer=SIZE_MAX,offset=0,length=0;
+    explicit ResumeCallSet(const Row &row) {
         for (auto [ip,target]:row.calls)
             order.push_back(target==missing ? (Wide{1}<<32)|ip : target);
         sorted=order;
@@ -1078,13 +1078,15 @@ struct CallSet {
             });
         }
     }
-    std::size_t shared(std::span<const CallSet> sets,std::size_t current) const {
+    std::size_t shared(std::span<const ResumeCallSet> sets,std::size_t current,
+                       std::span<const Word> visible={}) const {
         auto best=sets.size();
         // For a short list, spelling out the names is cheaper to read.
         if (sorted.size()<3) return best;
         std::size_t count=1;
-        for (auto j=sets.size();j>0;) {
-            const auto &other=sets[--j].sorted;
+        for (auto pos=visible.empty() ? sets.size() : visible.size();pos>0;--pos) {
+            const auto j=visible.empty() ? pos-1 : visible[pos-1];
+            const auto &other=sets[j].sorted;
             if ((j<=current && other.size()==sorted.size()) || other.size()<=count || other.size()>sorted.size() ||
                 !std::includes(sorted.begin(),sorted.end(),other.begin(),other.end())) continue;
             count=other.size();
@@ -1094,6 +1096,13 @@ struct CallSet {
         return best;
     }
 };
+
+struct ResumeSummary::Paging {
+    std::vector<ResumeCallSet> sets;
+    std::map<Word,std::string> names;
+};
+
+namespace {
 std::string callee_name(const Image &image,Word ip) {
     auto name=image.display_name(ip,40);
     if (name.empty()) name=import_thunk_name(image,ip,true);
@@ -1101,10 +1110,9 @@ std::string callee_name(const Image &image,Word ip) {
     return name;
 }
 
-std::string describe_calls(const Image &image,std::span<const CallSet> sets,std::size_t current,
-                           std::map<Word,std::string> &names,std::span<const Word> values,unsigned characters) {
+std::string describe_calls(std::span<const ResumeCallSet> sets,std::size_t current,std::size_t shared,
+                           Word label,unsigned characters,const auto &name) {
     const auto &calls=sets[current];
-    const auto shared=calls.shared(sets,current);
     const auto common=shared<sets.size() ? std::span<const Wide>(sets[shared].sorted) : std::span<const Wide>{};
     std::string text;
     std::size_t left=calls.order.size()-common.size();
@@ -1121,13 +1129,9 @@ std::string describe_calls(const Image &image,std::span<const CallSet> sets,std:
             text+="call@+0x"+hex_rva(ip);
             continue;
         }
-        auto [it,fresh]=names.try_emplace(ip);
-        if (fresh) it->second=callee_name(image,ip);
-        text+=it->second;
+        text+=name(ip);
     }
-    if (!common.empty())
-        text+=(text.empty() ? "+calls[" : " +calls[")+std::to_string(values.empty() ?
-            static_cast<Word>(shared) : values[shared])+"]";
+    if (!common.empty()) text+=(text.empty() ? "+calls[" : " +calls[")+std::to_string(label)+"]";
     return text;
 }
 
@@ -1438,12 +1442,13 @@ ResumeSummary describe_table(const Image &image,FlowSession &flow,const Recovere
     summary.selector=table.selector;
     const auto &targets=table.targets;
     const auto &rows=table.rows;
-    std::vector<CallSet> sets;
+    std::vector<ResumeCallSet> sets;
     sets.reserve(rows.size());
     for (const auto &row:rows) sets.emplace_back(row);
-    std::map<Word,std::string> names;
+    std::map<Word,std::string> names,brief_names;
     const auto nested=nested_calls(image,flow,table,names,children);
-    auto render=[&](Word i,unsigned characters) {
+    bool linked=false;
+    auto render=[&](Word i,std::size_t peer,bool brief,bool full) {
         const auto &row=rows[i];
         const auto value=table.value(i);
         auto text="["+std::to_string(value)+"]"+table.retained[i];
@@ -1451,7 +1456,19 @@ ResumeSummary describe_table(const Image &image,FlowSession &flow,const Recovere
             text+=" via?@+0x"+hex_rva(row.via.front());
             if (row.via.size()>1) text+=" (+"+std::to_string(row.via.size()-1)+")";
         }
-        if (auto calls=describe_calls(image,sets,i,names,table.values,characters);!calls.empty()) text+=" "+calls;
+        const auto label=peer<sets.size() ? table.value(static_cast<Word>(peer)) : 0;
+        auto calls=describe_calls(sets,i,peer,label,brief ? 48 : 256,[&](Word ip) -> const std::string & {
+            auto [it,fresh]=(brief ? brief_names : names).try_emplace(ip);
+            if (fresh) it->second=callee_name(image,ip);
+            return it->second;
+        });
+        if (full && peer<sets.size()) {
+            linked=true;
+            sets[i].peer=peer;
+            sets[i].offset=text.size()+1;
+            sets[i].length=calls.size();
+        }
+        if (!calls.empty()) text+=" "+calls;
         if (auto writes=write_values(row);!writes.empty()) text+=" -> "+writes;
         if (row.returned) text+=" ret";
         if (row.trapped) text+=" stop";
@@ -1481,10 +1498,11 @@ ResumeSummary describe_table(const Image &image,FlowSession &flow,const Recovere
     summary.scope=describe(false,true);
     summary.rows.reserve(rows.size());
     std::size_t total=0;
-    for (Word i=0;i<rows.size();++i) total+=summary.rows.emplace_back(render(i,256)).text.size();
+    for (Word i=0;i<rows.size();++i)
+        total+=summary.rows.emplace_back(render(i,sets[i].shared(sets,i),false,true)).text.size();
     // The implicit first page is for navigation. Keep the initial and
     // last active arms, fold trap-only rows by number, then spend any
-    // remaining space on intermediate states. Explicit pages never change.
+    // remaining space on intermediate states. Explicit pages contain all rows in range.
     if (summary.overview && (rows.size()>4 || total+nested.size()>180)) {
         std::vector<Word> active,stops;
         for (Word i=0;i<rows.size();++i) {
@@ -1497,22 +1515,27 @@ ResumeSummary describe_table(const Image &image,FlowSession &flow,const Recovere
             active[3]=active.back();
             active.resize(4);
         }
-        total=0;
-        for (auto i:active) total+=summary.rows[i].text.size();
-        const bool brief=total>180;
-        if (brief) names.clear();
-        total=0;
-        for (auto i:active)
-            total+=summary.front.emplace_back(brief ? render(i,48) : summary.rows[i]).text.size();
-        while (total>180 && summary.front.size()>2) {
-            const auto drop=summary.front.end()-2;
-            total-=drop->text.size();
-            summary.front.erase(drop);
+        // The preview may skip even a middle row. Select peers again
+        // from the visible set on every change to the layout.
+        bool brief=false;
+        for (;;) {
+            total=0;
+            summary.front.clear();
+            for (auto i:active) {
+                const auto peer=sets[i].shared(sets,i,active);
+                total+=summary.front.emplace_back(render(i,peer,brief,false)).text.size();
+            }
+            if (total<=180) break;
+            if (!brief) brief=true;
+            else if (active.size()>2) active.erase(active.end()-2);
+            else break;
         }
         summary.front_scope=describe(true,!brief && total+nested.size()<=180);
         if (!stops.empty()) summary.front_scope+="; stop["+number_list(stops)+"]";
         if (summary.front.size()+stops.size()<rows.size()) summary.front_scope+="; preview";
     }
+    if (linked)
+        summary.paging=std::make_shared<ResumeSummary::Paging>(std::move(sets),std::move(names));
     return summary;
 }
 
@@ -1592,14 +1615,30 @@ std::optional<ResumeSummary> summarize_resume(const Image &image,FlowSession &fl
     return {};
 }
 
-NativeAnswer ResumeSummary::page(unsigned limit,unsigned skip,bool preview) const {
+NativeAnswer ResumeSummary::page(const Image &image,unsigned limit,unsigned skip,bool preview) const {
     NativeAnswer out;
-    const bool short_form=preview && !front.empty();
+    const bool short_form=preview && !front.empty() && !skip && limit>=front.size();
     const auto &lines=short_form ? front : rows;
     out.scope=short_form ? front_scope : scope;
     const auto first=std::min<std::size_t>(skip,lines.size());
     const auto end=first+std::min<std::size_t>(limit,lines.size()-first);
     out.lines.assign(lines.begin()+first,lines.begin()+end);
+    if (!short_form && paging && (first || end<rows.size())) {
+        // Only redo off-page links. Another visible row can share the
+        // same calls, including an exact copy of the omitted peer.
+        const auto visible=std::span(paging->sets).subspan(first,end-first);
+        for (std::size_t i=0;i<visible.size();++i) {
+            const auto &set=visible[i];
+            if (set.peer==SIZE_MAX || (first<=set.peer && set.peer<end)) continue;
+            const auto peer=set.shared(visible,i);
+            const auto label=peer<visible.size() ? out.lines[peer].state_value : 0;
+            const auto calls=describe_calls(visible,i,peer,label,256,[&](Word ip) {
+                const auto it=paging->names.find(ip);
+                return it==paging->names.end() ? callee_name(image,ip) : it->second;
+            });
+            out.lines[i].text.replace(set.offset,set.length,calls);
+        }
+    }
     out.state_origin=jump ? jump : entry;
     out.limited=end<lines.size();
     if (preview) {
