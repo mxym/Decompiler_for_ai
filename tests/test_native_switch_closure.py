@@ -565,6 +565,94 @@ def copied_siblings(exe, root):
             assert (mapping.get("scope") == "switch; 3 slots") == valid, mapping
 
 
+def joint_dispatches(exe, root):
+    # The index is copied before an unconditional branch, but the
+    # guard compares the original low byte. Some sites instead receive
+    # an independently checked secondary result in RDX.
+    def sample(count, helpers=(), arm="31 d2 c3", last="ret", word=False, leaf=False):
+        end = count * 64
+        body = bytearray(b"\xcc" * end + b"\xc3" * 5 + b"\xff\xe7")
+        helper = bytes.fromhex("85 c9 74 04 0f b6 11 c3 " + arm)
+        data, (_, callee) = program([body, helper])
+        if leaf:
+            struct.pack_into("<I", data, 0x98 + 140, 12)
+        section = 0x98 + 240 + 40
+        _, rva, _, raw = struct.unpack_from("<IIII", data, section + 8)
+        size = 64 + count * 16
+        struct.pack_into("<III", data, section + 8, size, rva, size)
+        data.extend(bytes(raw + size - len(data)))
+        sites, guards = [], []
+        for i in range(count):
+            at, table = i * 64, rva + 64 + i * 16
+            if i in helpers:
+                code = b"\xe8" + struct.pack("<i", callee - 0x1000 - at - 5)
+                code += bytes.fromhex("66 83 fa 03" if word else "80 fa 03")
+                lea = bytes.fromhex("4c 8d 05")
+                lookup = bytes.fromhex("49 63 0c 90 4c 01 c1")
+            else:
+                code = bytes.fromhex("44 0f b6 56 01 41 0f b6 ca eb 01 cc 41 80 fa 03")
+                lea = bytes.fromhex("48 8d 15")
+                lookup = bytes.fromhex("48 63 0c 8a 48 01 d1")
+            code += b"\x0f\x87" + struct.pack("<i", 64 - len(code) - 6)
+            guards.append(at + len(code))
+            code += bytes.fromhex("49 ff c7") + lea
+            code += struct.pack("<i", table - 0x1000 - at - len(code) - 4) + lookup
+            sites.append(0x1000 + at + len(code))
+            code += b"\xff\xe1"
+            body[at:at + len(code)] = code
+            target = at + 64
+            if i == count - 1:
+                target = {"back": 0, "skip": guards[0], "mid": guards[0]+1,
+                          "open": end+5, "ret": end}[last]
+            labels = (end+2, end+1, end+2, target)
+            struct.pack_into("<4i", data, raw + 64 + 16*i, *(0x1000 + pos - table for pos in labels))
+        data[512:512+len(body)] = body
+        path = root / "joint.exe"
+        path.write_bytes(data)
+        queries = [f"xref {0x1001+end:x} 64", f"xref {0x1002+end:x} 64", "function-asm entry 1"]
+        queries += [f"explain {site:x}[*] 4" for site in sites]
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            input=("\n".join(queries)+"\n").encode(), env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        one, two, body_view, *tables = map(json.loads, result.splitlines())
+        return sites, (one, two), body_view, tables
+
+    # Leaf helpers often have no PE runtime row. A tail leaving the
+    # window or a stack write cannot borrow the proof from another exit.
+    for arm, valid in (("31 d2 c3", True), ("31 d2 50 c3", False), ("eb 7c", False),
+                       ("b2 01 c3", False), ("0f b6 11 e8 01 00 00 00 c3 c3", False)):
+        sites, refs, listing, _ = sample(1, (0,), arm, leaf=True)
+        assert ("partial" not in listing["scope"]) == valid, (arm, listing)
+        for reply in refs:
+            hits = [v["rva"] for v in reply["lines"] if v["text"] == "indirect-jump"]
+            assert hits == (sites if valid else []), (arm, reply)
+
+    for last in ("ret", "back", "skip", "mid", "open"):
+        valid = last in ("ret", "back")
+        sites, refs, listing, tables = sample(7, last=last)
+        assert ("partial" not in listing["scope"]) == valid, (last, listing)
+        for reply in refs:
+            hits = [v["rva"] for v in reply["lines"] if v["text"] == "indirect-jump"]
+            assert hits == (sites if valid else []), (last, reply)
+        if valid:
+            assert all(t.get("scope") == "switch; 4 slots" for t in tables), tables
+
+    # Every normal exit must supply zero high bits. The same word
+    # result works for CMP DX but cannot be bounded by CMP DL.
+    for arm, word, valid in (("31 d2 c3", False, True), ("0f b7 11 c3", True, True),
+                              ("0f b7 11 c3", False, False), ("b2 00 c3", False, False),
+                              ("ba 00 01 00 00 c3", False, False), ("ff e2", False, False),
+                              ("0f b6 11 48 0f ba ea 25 c3", False, False)):
+        sites, refs, listing, tables = sample(7, (2, 5), arm, word=word)
+        assert ("partial" not in listing["scope"]) == valid, (arm, word, listing)
+        for reply in refs:
+            hits = [v["rva"] for v in reply["lines"] if v["text"] == "indirect-jump"]
+            assert hits == (sites if valid else []), (arm, word, reply)
+        if valid:
+            for table in tables:
+                assert table["scope"] == "switch; 4 slots", table
+                assert [v["rva"] for v in table["lines"]][:3] == [0x11c2, 0x11c1, 0x11c2], table
+
+
 def sibling_tables(exe, root):
     # Separate incoming bounds, separate table bases. All five dispatches
     # normally end at the same two terminal instructions. The third table
@@ -1665,6 +1753,7 @@ def run(exe, root):
     local_spills(exe, root)
     guarded_tables(exe, root)
     sibling_tables(exe, root)
+    joint_dispatches(exe, root)
     selector_calls(exe, root)
     pointer_prefixes(exe, root)
     local_case_calls(exe, root)

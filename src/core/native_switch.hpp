@@ -46,6 +46,7 @@ struct SwitchTable {
         std::uint32_t header,load,address;
         unsigned index,base;
         bool copied=false;
+        bool operator==(const Loop &) const = default;
     };
     std::optional<Loop> loop;
     template<class Visit> void each_transfer(Visit visit) const {
@@ -68,8 +69,6 @@ struct SwitchTable {
 // partial listing. An alternate entry or a missing edge forbids replay.
 bool switch_coverage(const Image &image,std::map<std::uint32_t,SwitchTable> &tables,std::string &partial,
                      std::uint32_t first,std::uint32_t last);
-// The reverse index sees a single ordered table before visiting its arms.
-bool closed_switch_loop(const Image &,std::uint32_t start,std::uint32_t jump,SwitchTable &table);
 
 unsigned relative_preview_slots(const Image &,std::uint32_t after,std::uint32_t end,
                                 std::uint32_t table,unsigned count);
@@ -110,6 +109,8 @@ struct SwitchFacts {
     void clear_walk();
     bool exits_only(std::span<const std::uint32_t> targets) const;
 };
+// The reverse index sees a single ordered table before visiting its arms.
+bool closed_switch_loop(const Image &,std::uint32_t start,std::uint32_t jump,SwitchTable &table,SwitchFacts *facts);
 // An unknown tail can still separate a local call preparation from
 // later control flow. Never turn this proof into a known jump target.
 bool switch_call_writes(const Image &image,const std::map<std::uint32_t,SwitchTable> &tables,

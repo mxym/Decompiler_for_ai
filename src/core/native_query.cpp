@@ -2023,8 +2023,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                 // older indexes even when a stronger proof keeps every target.
                 std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v45-elf-go-switch" :
                                     image.is_elf() ? "refs-v44-elf-switch" :
-                                    image.coff && image.coff->has_go_section ? "refs-v69-pe-go-switch" :
-                                    image.symbols ? "refs-v42-native-switch" : "refs-v69-switch";
+                                    image.coff && image.coff->has_go_section ? "refs-v70-pe-go-switch" :
+                                    image.symbols ? "refs-v42-native-switch" : "refs-v70-switch";
                 if (image.dump) purpose+=(image.windows ? ":dump-runs:" : ":dump:")+std::to_string(image.dump->base);
                 else if (std::ranges::any_of(image.pe.sections,&PeSection::missing_raw_pointer))
                     purpose+=":missing-raw";

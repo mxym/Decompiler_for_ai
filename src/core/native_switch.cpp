@@ -2410,16 +2410,16 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         out.pointer_base=static_cast<std::uint32_t>(table);
         out.pointer_slots=slots;
     }
-    // A sibling dispatch can be the sole missing edge. Require both
-    // table reads to close together before showing either count.
+    // Sibling dispatches can provide the missing edges. Check all
+    // their table reads together before publishing a count.
     if ((incoming || scheduled_bound) && out.partial_paths && !closing) {
-        if (!out.loop || !closed_switch_loop(image,start,w[jump].ip,out)) return {};
+        if (!out.loop || !closed_switch_loop(image,start,w[jump].ip,out,facts)) return {};
         out.partial_paths=false;
     }
     if (view==SwitchView::Destinations && !labels_only && (retry_default || carried || (copied_loop && out.possible()))) {
         // Check every case back edge before publishing a reverse edge.
         // The index keeps distinct targets, so do this before deduplication.
-        if (closed_switch_loop(image,start,w[jump].ip,out)) out.partial_paths=false;
+        if (closed_switch_loop(image,start,w[jump].ip,out,facts)) out.partial_paths=false;
         else {
             if (retry_default) return {};
             out.roots_only=true;
