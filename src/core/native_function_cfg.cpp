@@ -8,6 +8,108 @@
 namespace dfa::native {
 using U32=std::uint32_t;
 
+namespace {
+// Instruction windows need physical incoming counts. The block graph
+// also distinguishes proven selections from possible indirect edges.
+template<class Source,class Transfer,class Close>
+void cfg_dispatches(const CFGIncoming::Tables &tables,const CFGIncoming::Targets &jumps,
+                    bool include_tables,bool aliases,Source source,Transfer transfer,Close close) {
+    for (const auto &[ip,targets]:jumps) {
+        const auto from=source(ip);
+        if (from) for (auto dest:targets) transfer(*from,dest,1u,false);
+    }
+    if (!include_tables) return;
+    for (const auto &[ip,table]:tables) {
+        const auto from=source(ip);
+        if (!from) continue;
+        const auto proven=!table.possible() && !table.roots_only;
+        bool complete=proven && !table.targets.empty() && table.other_local.empty() && !table.prefix;
+        table.each_transfer([&](auto dest,unsigned count) {
+            if (!transfer(*from,dest,count,proven)) complete=false;
+        });
+        if (aliases) for (auto dest:table.other_local) transfer(*from,dest,0u,false);
+        if (complete) close(*from);
+    }
+}
+
+template<class Call,class Branch>
+void cfg_direct(std::span<const FlowInstruction> ops,Call call,Branch branch) {
+    for (const auto &op:ops) {
+        if (op.target==UINT32_MAX) continue;
+        if (op.flow==Flow::Call) call(op);
+        else if (op.flow==Flow::Jump || op.flow==Flow::Conditional) branch(op);
+    }
+}
+}
+
+void CFGIncoming::collect(const Tables &tables,const Targets &jumps,bool include_tables) {
+    cfg_dispatches(tables,jumps,include_tables,false,[](U32 ip){return std::optional{ip};},
+        [&](U32 from,U32 to,U32 n,bool){edges.push_back({to,from,n});return true;},[](U32){});
+    std::ranges::sort(edges,{},[](const auto &e){return std::pair{e.to,e.from};});
+    std::size_t n=0;
+    for (const auto &edge:edges) {
+        if (n && edges[n-1].to==edge.to && edges[n-1].from==edge.from)
+            edges[n-1].count+=edge.count;
+        else edges[n++]=edge;
+    }
+    edges.resize(n);
+}
+
+void CFGIncoming::build(const FunctionCode &code) {
+    edges.clear();
+    entries.clear();
+    for (const auto &[ip,op]:code.ops) {
+        if (!op.destination || !op.direct) continue;
+        const auto kind=op.ins.meta.category;
+        if (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR)
+            edges.push_back({*op.direct,ip,1});
+    }
+    collect(code.switches,code.jumps,code.switch_edges_closed);
+}
+
+void CFGIncoming::build(U32 entry,std::span<const FlowInstruction> ops,const Tables &tables,
+                        const Targets &jumps,std::span<const U32> indirect) {
+    entries.assign(1,entry);
+    edges.clear();
+    cfg_direct(ops,[&](const auto &op){entries.push_back(op.target);},
+                   [&](const auto &op){edges.push_back({op.target,op.ip,1});});
+    add_roots(indirect);
+    collect(tables,jumps,true);
+}
+
+void CFGIncoming::add_roots(std::span<const U32> more) {
+    entries.insert(entries.end(),more.begin(),more.end());
+    std::ranges::sort(entries);
+    entries.erase(std::unique(entries.begin(),entries.end()),entries.end());
+}
+
+unsigned CFGCursor::previous(U32 ip) {
+    if (pos && ops[pos-1].ip==ip) --pos;
+    else if (pos==ops.size() || ops[pos].ip!=ip)
+        pos=static_cast<std::size_t>(std::ranges::lower_bound(ops,ip,{},&FlowInstruction::ip)-ops.begin());
+    if (!pos) return 0;
+    const auto &prev=ops[pos-1];
+    return !prev.stops() && ip-prev.ip==prev.length ? prev.length : 0;
+}
+
+std::span<const CFGIncoming::Edge> CFGCursor::into(U32 ip) {
+    if (!edge_known || ip!=edge_ip) {
+        edge_known=true;
+        edge_ip=ip;
+        sources=index.into(ip);
+    }
+    return sources;
+}
+
+bool CFGCursor::root(U32 ip,const Image &image) {
+    if (!root_known || root_ip!=ip) {
+        root_known=true;
+        root_ip=ip;
+        is_root=index.root(ip) || ip==image.pe.entry_rva || image.runtime_start(ip,interior);
+    }
+    return is_root;
+}
+
 FunctionCFG::FunctionCFG(const FlowListing &code,std::shared_ptr<const CFGExceptionEdges> eh,
                          std::optional<FlowRange> range,std::span<const U32> secondary,CFGPartition partition)
     : instructions(code.ops),entries(secondary.begin(),secondary.end()),call_roots(code.call_entries),
@@ -99,11 +201,10 @@ void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::spa
             if (mark(edge.target)) exception_roots.push_back(edge.target);
         normalize(exception_roots);
     }
-    for (const auto &op:instructions) {
-        if (op.target==absent || op.target<instructions.front().ip || op.target>instructions.back().ip) continue;
-        if (op.flow==Flow::Call && op.target!=op.ip+op.length) call_roots.push_back(op.target);
-        if (op.flow==Flow::Jump || op.flow==Flow::Conditional) mark(op.target);
-    }
+    cfg_direct(instructions,[&](const auto &op) {
+        if (op.target>=instructions.front().ip && op.target<=instructions.back().ip &&
+            op.target!=op.ip+op.length) call_roots.push_back(op.target);
+    },[&](const auto &op){mark(op.target);});
     normalize(call_roots);
     std::erase_if(call_roots,[&](auto ip){return !mark(ip);});
     const auto connected=[&](unsigned i) {
@@ -141,33 +242,19 @@ void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::spa
 
     struct Transfer { unsigned source,dest,count; };
     std::vector<Transfer> transfers;
-    for (const auto &[ip,targets]:code.jumps) {
-        const auto source=block_at(ip);
-        if (source==absent) continue;
-        for (auto address:targets) {
+    cfg_dispatches(code.switches,code.jumps,true,partition.alias_paths,
+        [&](U32 ip) -> std::optional<unsigned> {
+            const auto source=block_at(ip);
+            return source==absent ? std::nullopt : std::optional{source};
+        },[&](unsigned source,U32 address,unsigned count,bool proven) {
             const auto dest=block_at(address);
-            if (dest!=absent) transfers.push_back({source,dest,0});
-        }
-    }
-    for (const auto &[ip,table]:code.switches) {
-        const auto source=block_at(ip);
-        if (source==absent) continue;
-        const auto proven=!table.possible() && !table.roots_only;
-        bool closed=proven && !table.targets.empty() && table.other_local.empty() && !table.prefix;
-        table.each_transfer([&](auto address,unsigned count) {
-            const auto dest=block_at(address);
-            if (dest!=absent) transfers.push_back({source,dest,proven ? count : 0});
-            else closed=false;
-        });
-        if (partition.alias_paths) for (auto address:table.other_local) {
-            const auto dest=block_at(address);
-            if (dest!=absent) transfers.push_back({source,dest,0});
-        }
-        if (closed) blocks[source].exit=Exit::None;
-    }
-    // Field projections use the first physical slot as their witness.
-    // Keep the table order even when case bodies were laid out backwards
-    // or several non-adjacent slots share a destination.
+            if (dest==absent) return false;
+            transfers.push_back({source,dest,proven ? count : 0});
+            return true;
+        },[&](unsigned source){blocks[source].exit=Exit::None;});
+
+    // Alias-sensitive propagation preserves table order. Other
+    // consumers use canonical block order.
     std::vector<unsigned> prior;
     if (partition.alias_paths && !transfers.empty()) {
         std::ranges::stable_sort(transfers,{},&Transfer::source);

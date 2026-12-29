@@ -871,7 +871,7 @@ struct Audit {
     unsigned link_limit=1+work/16;
     std::map<U32,SwitchTable> tables;
     std::optional<WinEntryReads> prefix;
-    bool late_index=false;
+    bool late_index=false,padded_import=false,base_status=false;
     std::map<U32,Entry> deferred;
     std::map<U32,int> recursive;
     bool recursive_conflict=false,other_transfer=false;
@@ -2116,6 +2116,7 @@ struct Audit {
             queued[ip-first]=0;
             Entry s=entries.find(ip)->second;
             ExponentTest test;
+            bool fixed=false;
             for (;;) {
                 if (ip>=end || !work) {
                     reads.complete=false;
@@ -2156,6 +2157,11 @@ struct Audit {
                 }
                 const auto next=ip+ins.length;
                 const auto kind=ins.meta.category;
+                if (fixed && next==end && ins.mnemonic==ZYDIS_MNEMONIC_NOP) {
+                    padded_import=true;
+                    break;
+                }
+                fixed=false;
                 test.step(reads,s.lanes,ins,v);
                 if ((kind==ZYDIS_CATEGORY_RET && s.extra_xmm.returned()) ||
                     (kind==ZYDIS_CATEGORY_CALL && s.extra_xmm.transferred())) {
@@ -2171,6 +2177,11 @@ struct Audit {
                     s.copies[0].consume(reads,255);
                     reads.return_lanes|=static_cast<std::uint16_t>(VectorOrigins::read(s.lanes.regs[0],15));
                     reads.return_kinds|=s.lanes.kinds[0];
+                    // A recursive result or a copy of an incoming
+                    // position cannot witness a local status return.
+                    if (s.before_self)
+                        base_status=(!reads.independent_return || base_status) &&
+                            (s.scalar&1u) && s.copies[0].source==Copies{}.source;
                     reads.independent_return|=s.before_self;
                     reads.prior_contents|=s.prior_contents;
                     reads.modified|=s.modified;
@@ -2221,6 +2232,9 @@ struct Audit {
                         access(s,ins,v,0,s.address(ins,v[0]));
                     WinImportResult result{};
                     const bool trusted=imported(s,ins,v,next,result);
+                    fixed=trusted && !depth && !path && !owner && next<end &&
+                        end-next<=ZYDIS_MAX_INSTRUCTION_LENGTH && v[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                        v[0].mem.base==ZYDIS_REGISTER_RIP;
                     if (!trusted) {
                         forward(s,ins,next);
                         for (auto id:EntryReads::win) s.copies[id].consume(reads,255,false);
@@ -2317,6 +2331,18 @@ struct Audit {
     }
     void walk(const Entry &start,unsigned depth=0) {
         traverse(start,depth);
+        if (padded_import) {
+            // A CRT assertion can return. Do not close the graph at
+            // that call, even if all other paths returned normally.
+            if (reads.complete && !reads.conflict && reads.self_call && base_status && !late_index &&
+                !prefix && deferred.empty() && tables.empty() && work>=64) {
+                work-=64;
+                const auto piece=image.runtime_piece(first);
+                reads.padded_import=piece && piece->win64_unwind && !piece->handler_flags &&
+                    piece->entry_end==end && padded_runtime_exit(image,first,end);
+            }
+            reads.complete=false;
+        }
         if (links && reads.complete && !reads.conflict) {
             auto &edges=links->edges;
             for (const auto &[pc,submission]:submissions) {

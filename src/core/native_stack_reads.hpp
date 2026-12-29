@@ -60,6 +60,9 @@ struct WinEntryReads {
     std::uint16_t scalar_conflict=0;
     std::uint8_t typed=0;
     bool complete=false,normal=false,scalar_result=false,conflict=false;
+    // The sole open boundary is an ordinary fixed import followed
+    // by alignment. This is never an exit or an absence proof.
+    bool padded_import=false;
     // Every normal exit has its own full accumulator value. Even
     // this does not exclude a pass-through XMM0 without a matching
     // accumulator use at the precise caller, with no vector use.

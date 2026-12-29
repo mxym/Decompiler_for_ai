@@ -2204,8 +2204,8 @@ bool separate_object(const State &s,const WinStackUse &use,unsigned slot) {
 // A byte seen in a transport is not by itself the witness for a
 // missing position. Require a live path to a real consumer, including
 // through saves and reloads. Copies can be wider than that use.
-bool observed_bank(const WinStackUse &use,const WinEntryReads &audit,unsigned must_use) {
-    if (!audit.complete || !audit.normal || audit.conflict ||
+bool observed_positions(const WinStackUse &use,const WinEntryReads &audit,unsigned must_use) {
+    if (!audit.normal || audit.conflict ||
         audit.returned_storage || use.physical || !use.count || use.untyped || use.gaps) return false;
     for (unsigned i=0;i<4;++i) {
         const auto bit=1u<<i;
@@ -3299,32 +3299,54 @@ struct WinStackCalls::Index {
     // Start with actual entry reads and an independently reachable
     // normal return. Require each self edge (including those outside
     // this display window) to support that same physical assignment.
-    std::optional<bool> recursion;
-    bool all_self_calls(const FunctionCode &code,const CallWindow *window,U32 entry,
+    std::vector<U32> self_sites;
+    bool all_self_calls(const Image &image,const FunctionCode &code,const CallWindow *window,U32 entry,
                         const CallInputs &in,const WinStackUse &use,const WinEntryReads &audit) {
-        if (recursion) return *recursion;
-        recursion=false;
-        const auto indirect=use.relayed|in.trial.required|in.required;
-        if (!audit.independent_return || use.open || use.setters || !observed_bank(use,audit,indirect))
+        const bool padded=audit.padded_import && use.open;
+        const auto partial=std::string_view(window ? window->listing.partial : code.partial);
+        if ((!padded && (!audit.complete || use.open || !partial.empty())) || !audit.independent_return ||
+            use.setters || !observed_positions(use,audit,padded ? 15u : use.relayed|in.trial.required|in.required))
             return false;
-        unsigned count=0;
-        const auto supports=[&](U32 ip) {
-            const auto it=submissions->find(ip);
-            if (it==submissions->end() || ++count>128) return false;
-            Binding proof{use};
-            return proof.match(it->second,in,use.vectors) && !proof.missing && !proof.holes;
-        };
-        if (window) {
-            if (!window->listing.partial.empty()) return false;
-            for (const auto &op:window->listing.ops)
-                if (op.flow==Flow::Call && op.target==entry && !supports(op.ip)) return false;
-        } else {
-            if (!code.partial.empty()) return false;
-            for (const auto &[ip,op]:code.ops)
-                if (op.ins.meta.category==ZYDIS_CATEGORY_CALL && op.direct==entry && !supports(ip)) return false;
+        if (padded) {
+            if (partial!="extent ends at fall-through" || !audit.self_call || !audit.scalar_result ||
+                audit.escaped || audit.indexed || audit.typed || audit.floating ||
+                audit.bytes!=audit.needed || audit.gpr!=audit.demanded ||
+                use.vectors || use.floating || use.relayed) return false;
+            for (unsigned i=0;i<4;++i) if (width(audit.demanded[i])!=use.bits[i]) return false;
+            for (unsigned i=0;i<use.count;++i) if (width(audit.needed[i])!=use.stack[i]) return false;
         }
-        recursion=count!=0;
-        return *recursion;
+        // Cache only immutable CFG coordinates. A failed or successful
+        // proof of one layout is never an answer about another layout.
+        if (self_sites.empty()) {
+            const auto ops=window ? std::span<const FlowInstruction>(window->listing.ops) :
+                function_cfg(image,code).instructions;
+            for (const auto &op:ops) if (op.flow==Flow::Call && op.target==entry) {
+                self_sites.push_back(op.ip);
+                if (self_sites.size()>128) break;
+            }
+        }
+        if (self_sites.empty() || self_sites.size()>128) return false;
+        for (const auto ip:self_sites) {
+            const auto it=submissions->find(ip);
+            if (it==submissions->end()) return false;
+            const auto &state=it->second;
+            Binding proof{use};
+            if (!proof.match(state,in,use.vectors) || proof.missing || proof.holes) return false;
+            if (padded && (!proof.independent(state) || state.duplicates ||
+                state.assigned!=15 || state.recent!=15 || state.common!=15)) return false;
+        }
+        if (!padded) return true;
+        // A padded continuation remains open. Require independent
+        // agreement from two other owners and no competing extent.
+        if (!stack_peers) return false;
+        --stack_peers;
+        WinCallTrial trial;
+        trial.bits=use.bits;
+        trial.stack=use.stack;
+        trial.required=15;
+        trial.projected=trial.consumed_bank=trial.peers=true;
+        const auto other=win64_trial_peers(image,entry,trial,entry);
+        return other.supports_stack(use.count) && other.stack_seen==(1u<<(use.count-1));
     }
 
     bool accepts(const Image &image,U32 target,U32 entry,const WinCallTrial &trial,unsigned count,
@@ -3347,11 +3369,11 @@ struct WinStackCalls::Index {
 
     bool consumers(const Image &image,U32 entry,U32 target,const Binding &proof,unsigned required) {
         auto extra=inputs(image,target,true);
-        if (!extra) return false;
+        if (!extra || !extra->complete) return false;
         const auto &use=proof.use;
-        if (!observed_bank(use,*extra,required)) {
+        if (!observed_positions(use,*extra,required)) {
             win64_integer_consumers(image,*extra,required&~use.vectors,forward_work);
-            if (!observed_bank(use,*extra,required)) return false;
+            if (!observed_positions(use,*extra,required)) return false;
         }
         const auto disputed=proof.competing;
         if (!disputed) return true;
@@ -3583,7 +3605,7 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
             win64_addressed_reads(image,*audit,use.stack,index->address_work))
             binding.addressed=binding.peer=true;
         if (!audit || !corroborate(use,*audit)) return false;
-        if (self && !index->all_self_calls(code,window,entry,layout,use,*audit)) return false;
+        if (self && !index->all_self_calls(image,code,window,entry,layout,use,*audit)) return false;
         binding.restrict_lanes(s,*audit);
     }
     if (!self) binding.continuation(image,code,pc,s,index->locals);

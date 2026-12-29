@@ -1623,13 +1623,12 @@ Reload stack_reload(const Image &image,const FunctionCode &code,decltype(Functio
 // separate from the callee's direct evidence of a physical register read.
 class CallDefinitions {
     using Iter=decltype(FunctionCode::ops)::const_iterator;
-    struct Edge { U32 to,from,count; };
     const Image &image;
     const FunctionCode &code;
     const U32 entry;
     FunctionBody *body;
     const CallWindow *window;
-    std::vector<Edge> edges;
+    CFGIncoming incoming_edges;
     bool indexed=false;
     unsigned total=1024,remaining=0,call_checks=16;
     unsigned join_work=128;
@@ -1656,24 +1655,12 @@ class CallDefinitions {
         return std::ranges::find(*vector_saves,&op)!=vector_saves->end();
     }
 
-    void index_edges() {
-        if (indexed) return;
-        indexed=true;
-        for (const auto &[ip,op]:code.ops) {
-            const auto kind=op.ins.meta.category;
-            if (op.destination && op.direct &&
-                (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR)) edges.push_back({*op.direct,ip,1});
-        }
-        if (code.switch_edges_closed) for (const auto &[ip,table]:code.switches)
-            table.each_transfer([&](U32 to,U32 count){edges.push_back({to,ip,count});});
-        for (const auto &[ip,targets]:code.jumps)
-            for (const auto to:targets) edges.push_back({to,ip,1});
-        std::sort(edges.begin(),edges.end(),[](const Edge &a,const Edge &b){return a.to<b.to;});
-    }
-
     auto edges_into(U32 ip) {
-        index_edges();
-        return std::lower_bound(edges.begin(),edges.end(),ip,[](const Edge &e,U32 to){return e.to<to;});
+        if (!indexed) {
+            incoming_edges.build(code);
+            indexed=true;
+        }
+        return incoming_edges.into(ip);
     }
 
     // Conditional and switch predecessors can be in another rendering
@@ -1687,27 +1674,25 @@ class CallDefinitions {
         auto &index=window->sources;
         if (!index.prepare_window(entry,graph)) return false;
         const auto root=[&](U32 ip) {
-            return ip==image.pe.entry_rva || std::binary_search(index.entries.begin(),index.entries.end(),ip);
+            return ip==image.pe.entry_rva || index.incoming.root(ip);
         };
         if (root(target)) return false;
         struct Source {U32 position,steps;};
         std::array<Source,branch_preparation_budget> pending;
         unsigned count=0,work=branch_preparation_budget;
         const auto enqueue=[&](U32 to,unsigned expected,unsigned steps,bool remote) {
-            const auto &edges=index.edges;
-            auto it=std::lower_bound(edges.begin(),edges.end(),std::uint64_t(to)<<32);
-            for (;it!=edges.end() && U32(*it>>32)==to;++it) {
+            for (const auto &edge:index.incoming.into(to)) {
                 if (!work) return false;
                 --work;
-                const auto from=static_cast<U32>(*it);
+                const auto from=edge.from;
                 if (remote) {
                     const auto known=code.ops.find(from);
                     if (known!=code.ops.end() && known->second.destination && known->second.direct==to &&
                         (known->second.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
                          known->second.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR)) continue;
                 }
-                if (!expected) return false;
-                --expected;
+                if (!edge.count || edge.count>expected) return false;
+                expected-=edge.count;
                 const auto src=std::ranges::lower_bound(graph.ops,from,{},&FlowInstruction::ip);
                 if (src==graph.ops.end() || src->ip!=from) return false;
                 if (src->flow==Flow::IndirectJump) {
@@ -1977,12 +1962,11 @@ class CallDefinitions {
                 continue;
             }
             const bool falls=fallthrough(pos);
-            auto edge=edges_into(ip);
             unsigned n=0;
-            for (;edge!=edges.end() && edge->to==ip;++edge) {
-                const auto from=code.ops.find(edge->from);
+            for (const auto &edge:edges_into(ip)) {
+                const auto from=code.ops.find(edge.from);
                 if (from==code.ops.end() || !path(from,reg,need,moved,depth-1)) return false;
-                n+=edge->count;
+                n+=edge.count;
             }
             return n==op.incoming && (n || falls) && (!falls || path(std::prev(pos),reg,need,moved,depth-1));
         }
@@ -2369,10 +2353,10 @@ public:
                     if (roots.empty() && !joined && !falls && writes.complete(layout.count) && confirmed()) return true;
                     if (code.windowed || at==code.ops.begin() || !join_work) return false;
                     unsigned count=0;
-                    for (auto edge=edges_into(at->first);edge!=edges.end() && edge->to==at->first;++edge) {
+                    for (const auto &edge:edges_into(at->first)) {
                         if (!left || !join_work) return false;
                         --join_work;
-                        const auto from=code.ops.find(edge->from);
+                        const auto from=code.ops.find(edge.from);
                         // A compiler can place an arm after the shared
                         // call. Require every path, including that arm,
                         // to reach its own assignment and returning call.
@@ -2388,13 +2372,13 @@ public:
                             // its destination without assigning a slot.
                             if (!code.switch_edges_closed || source.ins.mnemonic!=ZYDIS_MNEMONIC_JMP ||
                                 source.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
-                            const auto table=code.switches.find(edge->from);
+                            const auto table=code.switches.find(edge.from);
                             if (table==code.switches.end() || table->second.possible() ||
                                 table->second.prefix || table->second.roots_only ||
                                 !table->second.other_local.empty()) return false;
                         }
                         if (!self(self,from,writes,left,true)) return false;
-                        count+=edge->count;
+                        count+=edge.count;
                     }
                     if (count!=current.incoming) return false;
                     if (!falls) return true;
@@ -2632,16 +2616,16 @@ public:
                 if (here.incoming) {
                     if (!paths || ip==entry) return found;
                     unsigned seen=0;
-                    for (auto e=edges_into(ip);e!=edges.end() && e->to==ip;++e) {
-                        const auto from=code.ops.find(e->from);
-                        if (from==code.ops.end() || e->from>=ip) return found;
+                    for (const auto &edge:edges_into(ip)) {
+                        const auto from=code.ops.find(edge.from);
+                        if (from==code.ops.end() || edge.from>=ip) return found;
                         const auto &branch=from->second;
                         if (branch.destination!=&here || !branch.direct || *branch.direct!=ip ||
                             !visible_data(branch.ins) || (!flag_branch(branch.ins) && !relative_jump(branch.ins)))
                             return found;
                         pending&=self(self,from,pending);
                         if (!pending) return found;
-                        seen+=e->count;
+                        seen+=edge.count;
                     }
                     if (seen!=here.incoming) return found;
                     if (!fallthrough(pos)) return found|pending;
@@ -3283,13 +3267,13 @@ public:
                 if (current.non_branch_entry || current.remote_label) return false;
                 if (current.incoming) {
                     unsigned seen=0;
-                    for (auto edge=edges_into(ip);edge!=edges.end() && edge->to==ip;++edge) {
-                        const auto src=code.ops.find(edge->from);
+                    for (const auto &edge:edges_into(ip)) {
+                        const auto src=code.ops.find(edge.from);
                         if (src==code.ops.end() || !src->second.direct || !visible_data(src->second.ins) ||
                             (!separate(src,ip) && !self(self,src,used,guarded ||
                                 src->second.ins.meta.category==ZYDIS_CATEGORY_COND_BR,saved)))
                             return false;
-                        seen+=edge->count;
+                        seen+=edge.count;
                     }
                     if (seen!=current.incoming) return false;
                 }
@@ -3525,8 +3509,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                 !flow.stack_write && redundant(after,flow,left)) return false;
             if (current.incoming) {
                 unsigned n=0;
-                for (auto e=edges_into(after);e!=edges.end() && e->to==after;++e) {
-                    const auto from=code.ops.find(e->from);
+                for (const auto &edge:edges_into(after)) {
+                    const auto from=code.ops.find(edge.from);
                     if (from==code.ops.end()) return true;
                     auto branch=flow;
                     if (!visible_data(from->second.ins)) {
@@ -3535,7 +3519,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                         if (facts) branch.sources.finish(*facts);
                     }
                     if (self(self,from,left,branch)) return true;
-                    n+=e->count;
+                    n+=edge.count;
                 }
                 if (n!=current.incoming) {
                     if (n>current.incoming || flow.conflict() || flow.stack_write ||
@@ -4463,8 +4447,14 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         if (reused && !confirmed && (!other_budget || !input.resolved || !input.count || input.required ||
             input.unresolved || input.alternatives || input.bounded_body || input.encoded ||
             input.corroborate || input.caller_trial)) continue;
+        // Only the complete self-edge check in WinStackCalls can
+        // admit inputs at an aligned, open import boundary. The
+        // caller stays partial and no recursive prototype is saved.
+        const bool checked_self_stack=recursive && bound && input.stack[0] && site.observed &&
+            !site.incomplete && site.prepared==15 && code.partial=="extent ends at fall-through";
         if (recursive && (!input.resolved || input.unresolved || !input.count ||
-            (!input.encoded && (input.bounded_body || input.required || !code.partial.empty())))) continue;
+            (!input.encoded && (input.bounded_body || input.required ||
+                               (!code.partial.empty() && !checked_self_stack))))) continue;
         if (input.count>args.size() || (!input.count && !(input.encoded && input.resolved))) continue;
         if (op.direct && !reused && !confirmed && !setup && !dwarf && !pdb && !input.vectors &&
             definitions.forwards_extra(call,input,*op.direct))
@@ -5392,8 +5382,8 @@ bool CallDefinitions::sources_before(Iter start,Reg initial,Step step,Incoming i
                 if (seen&(1u<<id)) break;
                 seen|=1u<<id;
                 unsigned count=0;
-                for (auto e=edges_into(ip);e!=edges.end() && e->to==ip;++e) {
-                    const auto from=code.ops.find(e->from);
+                for (const auto &edge:edges_into(ip)) {
+                    const auto from=code.ops.find(edge.from);
                     if (from==code.ops.end() || pending.size()>=budget ||
                         from->second.ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN) return {};
                     // LOOP can write RCX on the taken edge.
@@ -5402,7 +5392,7 @@ bool CallDefinitions::sources_before(Iter start,Reg initial,Step step,Incoming i
                         if (jump.mnemonic!=ZYDIS_MNEMONIC_JMP && !flag_branch(jump)) return false;
                     }
                     pending.emplace_back(from,reg);
-                    count+=e->count;
+                    count+=edge.count;
                 }
                 if (count!=op.incoming) return {};
             }

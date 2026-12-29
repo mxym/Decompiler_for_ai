@@ -124,6 +124,7 @@ FOLDS = {
     "loop-inputs": ("FunctionCFG", "graph.first_iteration(*cfg,slots ? &repeats : nullptr)"),
     "stack-path": ("MemoryTrace", "history.writes.cover(last+1,use,consume)"),
     "forwarded-reads": ("AbiEquation", "solve_abi(root,budget,Demand::update)"),
+    "dispatch-predecessors": ("FunctionCFG", "CFGCursor cursor(index,ops);"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

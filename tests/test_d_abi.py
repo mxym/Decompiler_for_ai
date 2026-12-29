@@ -4,7 +4,7 @@ import struct
 import sys
 import tempfile
 
-from test_native_call_inputs import append_unwind, direct
+from test_native_call_inputs import add_crt_import, append_unwind, direct
 from test_native_callsite import run, text
 from test_native_query import program
 from test_native_stack_calls import B, FIFTH, FRAME, LEAF, REGS, fork, view
@@ -197,7 +197,68 @@ def disputed_lanes(exe, path):
         assert ("sub_1000(" in row) == (child == "31c0 c3"), (child, row)
 
 
+def padded_self(exe, path):
+    frame, end = B("4883ec38"), B("4883c438 c3")
+    setup = FIFTH+REGS
+
+    def inspect(*, peers=(setup, setup), group=setup, sibling=None, body=B("8b442460 0301 03c2 4401c0 4401c8"),
+                fill=b"\x90", tail=b"\x90", provider="ucrtbase.dll", symbol="_assert",
+                base=B("31c0"), **options):
+        leave = base+end
+        start = frame+body+B("85c0 75")+bytes([len(leave)])+leave+B("83f801 74")
+        extra = 0 if sibling is None else len(sibling)+5
+        start += bytes([len(group)+5+extra+len(end)])+group
+        pc = 0x1000+len(start)
+        root = start+direct(0xe8, pc, 0x1000)
+        if sibling is not None:
+            root += sibling
+            root += direct(0xe8, 0x1000+len(root), 0x1000)
+        stub = B("41b805000000 488d1530000000 488d0d35000000")
+        root += end+stub
+        root += b"\x90"*(-(len(root)+6+len(tail)+3)%16)
+        slot = 0x1000+len(root)
+        root += B("ff15")+struct.pack("<i", 0x2160-slot-6)+tail
+        parts = [root]
+        for other in peers:
+            prefix = frame+other
+            site = 0x1000+sum((len(p)+15)//16*16 for p in parts)+len(prefix)
+            parts.append(prefix+direct(0xe8, site, 0x1000)+end)
+        data, entries = program(parts)
+        gap = entries[1]-0x1000-len(root)
+        assert gap > 0
+        data[0x200+len(root):0x200+len(root)+gap] = fill*gap
+        append_unwind(data, ["01040100 04620000"]*len(parts))
+        add_crt_import(data, provider, symbol, **options)
+        struct.pack_into("<I", data, 0x98+16, entries[1])
+        path.write_bytes(data)
+        exact = f"explain call:rva:{pc:x} 1"
+        whole = "explain 1000 128"
+        first, full, again = map(text, run(exe, path, [exact, whole, exact], mode="--session-compact"))
+        assert first == again
+        assert ("sub_1000(" in first) == ("sub_1000(" in full), (first, full)
+        if "sub_1000(" in first:
+            assert "falls through to" in full and "noreturn" not in full, full
+            assert "mem32[rsp+32]=7" in first, first
+            return True
+        return False
+
+    # Padding after a returning import does not close the graph. Each
+    # self call needs a complete group and two separate outside owners.
+    assert inspect()
+    assert inspect(sibling=setup)
+    assert inspect(symbol="_wassert", tail=B("6690"))
+    for change in (dict(peers=(setup,)), dict(peers=(setup, REGS)),
+                   dict(peers=(setup, B("c744242809000000")+setup)),
+                   dict(group=FIFTH+REGS[:-6]), dict(sibling=FIFTH+REGS[:-6]),
+                   dict(group=setup+B("660f6ed0")), dict(fill=b"\xcc"), dict(tail=b"\xcc"),
+                   dict(provider="other.dll"), dict(delayed=True), dict(writable=True),
+                   dict(body=B("8b442460 0301 03c2 4401c0")), dict(base=B("89c8")),
+                   dict(base=B("8b442460")), dict(base=B("498bc1"))):
+        assert not inspect(**change), change
+
+
 def win64(exe, path):
+    padded_self(exe, path)
     consumed_cycles(exe, path)
     disputed_lanes(exe, path)
     result_aliases(exe, path)

@@ -6,34 +6,14 @@
 #include "native_pointer_returns.hpp"
 
 namespace dfa::native {
-void CallPredecessors::index(std::uint32_t entry,std::span<const FlowInstruction> ops,
-                             const std::map<std::uint32_t,SwitchTable> &switches,const JumpEdges &jumps,
-                             std::span<const std::uint32_t> indirect_calls) {
-    if (!entries.empty()) return;
-    entries.push_back(entry);
-    entries.insert(entries.end(),indirect_calls.begin(),indirect_calls.end());
-    for (const auto &op:ops) {
-        if (op.target==UINT32_MAX) continue;
-        if (op.flow==Flow::Call) entries.push_back(op.target);
-        else if (op.flow==Flow::Jump || op.flow==Flow::Conditional)
-            edges.push_back((std::uint64_t(op.target)<<32)|op.ip);
-    }
-    for (const auto &[ip,table]:switches)
-        table.each_transfer([&](auto target,unsigned){edges.push_back((std::uint64_t(target)<<32)|ip);});
-    for (const auto &[ip,targets]:jumps)
-        for (auto target:targets) edges.push_back((std::uint64_t(target)<<32)|ip);
-    std::sort(entries.begin(),entries.end());
-    std::sort(edges.begin(),edges.end());
-    edges.erase(std::unique(edges.begin(),edges.end()),edges.end());
-}
-
 // A long straight-line body costs no more address entries than a short
 // one. Charge branches and calls, including physical switch destinations.
 // A refused window index must not rescan a dense body at every call site.
 bool CallPredecessors::prepare_window(std::uint32_t entry,const FlowListing &graph) {
-    if (!entries.empty()) return true;
-    if (window_limited) return false;
-    window_limited=true;
+    // Callback pages can materialize this projection first. They do not
+    // pay the window's traversal budget on behalf of later queries.
+    if (window!=Window::Unchecked) return window==Window::Allowed;
+    window=Window::Limited;
     std::size_t room=65536;
     for (const auto &[ip,table]:graph.switches) {
         const auto n=table.aliases.empty() ? table.targets.size() : table.aliases.size();
@@ -49,211 +29,119 @@ bool CallPredecessors::prepare_window(std::uint32_t entry,const FlowListing &gra
         if (!room) return false;
         --room;
     }
-    index(entry,graph.ops,graph.switches,graph.jumps,graph.call_entries);
-    window_limited=false;
+    if (!incoming.ready()) incoming.build(entry,graph.ops,graph.switches,graph.jumps,graph.call_entries);
+    window=Window::Allowed;
     return true;
 }
 
 namespace {
-struct LocalPredecessors : CallPredecessors {
-    struct Incoming {
-        std::uint32_t first=0;
-        std::uint8_t count=0,previous=0;
-        mutable std::uint8_t root=0;
-    };
-    struct Run {
-        std::uint32_t base=0,length=0,offset=0;
-    };
-    mutable Run hot;
-    mutable std::vector<Run> runs;
-    mutable std::vector<Incoming> incoming;
-    mutable std::pair<std::uint32_t,std::uint32_t> interior{};
-    mutable unsigned probes=0;
-
-    Incoming *record_at(std::uint32_t ip) const {
-        if (ip-hot.base>=hot.length) {
-            if (runs.empty()) return nullptr;
-            const auto it=std::upper_bound(runs.begin(),runs.end(),ip,
-                [](auto key,const Run &run) { return key<run.base; });
-            if (it==runs.begin() || ip-it[-1].base>=it[-1].length) return nullptr;
-            hot=it[-1];
-        }
-        return &incoming[hot.offset+(ip-hot.base)];
-    }
-
-    // A compiler can put a cold arm into a distant section. Keep direct
-    // lookups inside each piece, without allocating a table over the gap.
-    void cache_edges(std::span<const FlowInstruction> ops) const {
-        if (ops.empty() || edges.size()>UINT32_MAX) return;
-        const auto base=ops.front().ip;
-        auto length=std::uint64_t(ops.back().ip)-base+1;
-        const auto limit=std::min<std::size_t>(ops.size()*8,4*1024*1024);
-        if (length>limit) {
-            std::vector<Run> pieces;
-            length=0;
-            auto first=base;
-            for (std::size_t i=1;i<=ops.size();++i) {
-                if (i<ops.size() && ops[i].ip-ops[i-1].ip<=64) continue;
-                const auto size=std::uint64_t(ops[i-1].ip)-first+1;
-                if (size>limit-length || pieces.size()==256) return;
-                pieces.push_back({first,static_cast<std::uint32_t>(size),static_cast<std::uint32_t>(length)});
-                length+=size;
-                if (i<ops.size()) first=ops[i].ip;
-            }
-            runs=std::move(pieces);
-            hot=runs.front();
-        } else hot={base,static_cast<std::uint32_t>(length),0};
-        incoming.resize(static_cast<std::size_t>(length));
-        for (std::size_t i=1;i<ops.size();++i) {
-            const auto &prev=ops[i-1];
-            if (!prev.stops() && ops[i].ip-prev.ip>=prev.length)
-                if (auto *rec=record_at(prev.ip+prev.length)) rec->previous=prev.length;
-        }
-        for (std::size_t i=0;i<edges.size();++i) {
-            auto *rec=record_at(static_cast<std::uint32_t>(edges[i]>>32));
-            if (!rec) continue;
-            if (!rec->count) rec->first=static_cast<std::uint32_t>(i);
-            if (rec->count<=64) ++rec->count;
-        }
-    }
-    LocalPredecessors(std::uint32_t entry,std::span<const FlowInstruction> ops,
-                      const std::map<std::uint32_t,SwitchTable> &switches,const JumpEdges &jumps,
-                      std::span<const std::uint32_t> indirect_calls={},CallPredecessors saved={})
-        :CallPredecessors(std::move(saved)) {
-        index(entry,ops,switches,jumps,indirect_calls);
-    }
-    // Save a long walk per call in generated visitors. Only accept an
-    // unconditional copy in a straight-line prologue, with no redefinition
-    // in the body. POP is harmless only in an uninterrupted exit sequence.
-    void saved_inputs(const Image &image,std::span<const FlowInstruction> ops,xref::TransferPaths &paths) const {
-        if (ops.empty() || image.symbols || !std::binary_search(entries.begin(),entries.end(),ops.front().ip) ||
-            image.go_code(ops.front().ip)) return;
-        const auto fn=image.function_range(ops.front().ip);
-        if (!fn || fn->first!=ops.front().ip || ops.back().ip>=fn->second ||
-            (image.pe.entry_rva>fn->first && image.pe.entry_rva<fn->second)) return;
-        const auto extra=std::upper_bound(entries.begin(),entries.end(),fn->first);
-        if (extra!=entries.end() && *extra<fn->second) return;
-        const auto edge=std::lower_bound(edges.begin(),edges.end(),std::uint64_t(fn->first)<<32);
-        const auto first_target=edge==edges.end() ? UINT32_MAX : static_cast<std::uint32_t>(*edge>>32);
-        decltype(paths.saved_inputs) inputs{};
-        unsigned clean=(1u<<1)|(1u<<2)|(1u<<8)|(1u<<9);
-        bool prologue=true;
-        unsigned active=0;
-        auto next=fn->first;
-        for (std::size_t i=0;i<ops.size();++i) {
-            const auto &op=ops[i];
-            prologue &= op.ip==next && op.ip<first_target && op.flow==Flow::Next;
-            if (!prologue && !active) return;
-            next=op.ip+op.length;
-            ZydisDecodedInstruction ins;
-            ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data(image.at(op.ip,true),ins,v) || ins.length!=op.length) return;
-            for (unsigned j=0;j<ins.operand_count;++j) {
-                if (v[j].type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v[j].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                const auto dst=gpr_number(v[j].reg.value);
-                if (dst<0) continue;
-                clean&=~(1u<<dst);
-                if (!win64_nonvolatile_gpr(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+dst))) continue;
-                if (prologue && !j && ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[0].size==64 &&
-                    v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(v[1].reg.value)==ZYDIS_REGCLASS_GPR64) {
-                    const auto src=ZydisRegisterGetId(v[1].reg.value);
-                    if (src<16 && (clean&(1u<<src))) {
-                        inputs[dst]={next,src};
-                        active|=1u<<dst;
-                        continue;
-                    }
+// Save a long walk per call in generated visitors. Only accept an
+// unconditional copy in a straight-line prologue, with no redefinition
+// in the body. POP is harmless only in an uninterrupted exit sequence.
+void saved_inputs(const CFGIncoming &index,const Image &image,std::span<const FlowInstruction> ops,
+                  xref::TransferPaths &paths) {
+    if (ops.empty() || image.symbols || !index.root(ops.front().ip) ||
+        image.go_code(ops.front().ip)) return;
+    const auto fn=image.function_range(ops.front().ip);
+    if (!fn || fn->first!=ops.front().ip || ops.back().ip>=fn->second ||
+        (image.pe.entry_rva>fn->first && image.pe.entry_rva<fn->second)) return;
+    if (index.other_root(fn->first,fn->second)) return;
+    const auto first_target=index.first_target(fn->first);
+    decltype(paths.saved_inputs) inputs{};
+    unsigned clean=(1u<<1)|(1u<<2)|(1u<<8)|(1u<<9);
+    bool prologue=true;
+    unsigned active=0;
+    auto next=fn->first;
+    for (std::size_t i=0;i<ops.size();++i) {
+        const auto &op=ops[i];
+        prologue &= op.ip==next && op.ip<first_target && op.flow==Flow::Next;
+        if (!prologue && !active) return;
+        next=op.ip+op.length;
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
+        if (!intel_decoder().read_data(image.at(op.ip,true),ins,v) || ins.length!=op.length) return;
+        for (unsigned j=0;j<ins.operand_count;++j) {
+            if (v[j].type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v[j].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            const auto dst=gpr_number(v[j].reg.value);
+            if (dst<0) continue;
+            clean&=~(1u<<dst);
+            if (!win64_nonvolatile_gpr(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+dst))) continue;
+            if (prologue && !j && ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[0].size==64 &&
+                v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(v[1].reg.value)==ZYDIS_REGCLASS_GPR64) {
+                const auto src=ZydisRegisterGetId(v[1].reg.value);
+                if (src<16 && (clean&(1u<<src))) {
+                    inputs[dst]={next,src};
+                    active|=1u<<dst;
+                    continue;
                 }
-                if (!(active&(1u<<dst))) continue;
-                if (!j && ins.mnemonic==ZYDIS_MNEMONIC_POP) {
-                    auto n=i+1;
-                    while (n<ops.size() && ops[n].ip==ops[n-1].ip+ops[n-1].length && n-i<=16 &&
-                           ops[n].flow==Flow::Next) ++n;
-                    if (n<ops.size() && ops[n].ip==ops[n-1].ip+ops[n-1].length && ops[n].flow==Flow::Stop) continue;
-                }
-                active&=~(1u<<dst);
-                inputs[dst]={};
             }
+            if (!(active&(1u<<dst))) continue;
+            if (!j && ins.mnemonic==ZYDIS_MNEMONIC_POP) {
+                auto n=i+1;
+                while (n<ops.size() && ops[n].ip==ops[n-1].ip+ops[n-1].length && n-i<=16 &&
+                       ops[n].flow==Flow::Next) ++n;
+                if (n<ops.size() && ops[n].ip==ops[n-1].ip+ops[n-1].length && ops[n].flow==Flow::Stop) continue;
+            }
+            active&=~(1u<<dst);
+            inputs[dst]={};
         }
-        paths.saved_inputs=inputs;
     }
-    // A compiler may merge the final register JMP of many dispatches.
-    // Check each incoming leg against the same complete immutable byte
-    // table without growing the general value walk or its edge budget.
-    bool shared_dispatch(const Image &image,xref::FilePointers &slots,std::span<const FlowInstruction> ops,
-                         const xref::TransferPaths &paths,std::uint32_t site,xref::PointerSource input,
-                         xref::TransferTargets &result) const {
-        if (input.reg<0 || input.stack || paths.root(site) || !result.imports.empty()) return false;
-        const auto key=std::uint64_t(site)<<32;
-        auto first=std::lower_bound(edges.begin(),edges.end(),key);
-        const auto last=std::upper_bound(first,edges.end(),key|UINT32_MAX);
-        const bool fallthrough=paths.previous(site)!=0;
-        if (last-first<(fallthrough ? 1 : 2) || last-first>512) return false;
-        // Limit each proof to a straight prefix ending at the dispatch.
-        // Only site itself may have siblings, which we check separately.
-        auto leg=paths;
-        leg.decoded=nullptr;
-        leg.predecessors=[&](auto ip,const auto &) {
-            if (ip==site) return true;
-            bool branch=false;
-            return paths.predecessors(ip,[&](auto){branch=true;}) && !branch;
-        };
-        xref::TransferTargets joined;
-        auto check=[&](std::uint32_t ip) {
-            auto value=leg.resolve(image,slots,ip,input);
-            if (!value.complete || !value.byte_table || !value.imports.empty()) return false;
-            if (!joined.byte_table) joined=std::move(value);
-            else if (joined.byte_table!=value.byte_table) return false;
-            return true;
-        };
-        if (fallthrough && !check(site)) return false;
-        for (;first!=last;++first) {
-            const auto ip=static_cast<std::uint32_t>(*first);
-            const auto at=std::ranges::lower_bound(ops,ip,{},&FlowInstruction::ip);
-            if (at==ops.end() || at->ip!=ip || at->flow!=Flow::Jump || at->target!=site ||
-                !check(ip)) return false;
-        }
-        for (auto value:result.values)
-            if (!std::binary_search(joined.values.begin(),joined.values.end(),value)) return false;
-        result=std::move(joined);
+    paths.saved_inputs=inputs;
+}
+// A compiler may merge the final register JMP of many dispatches.
+// Check each incoming leg against the same complete immutable byte
+// table without growing the general value walk or its edge budget.
+bool shared_dispatch(const CFGIncoming &index,const Image &image,xref::FilePointers &slots,std::span<const FlowInstruction> ops,
+                     const xref::TransferPaths &paths,std::uint32_t site,xref::PointerSource input,
+                     xref::TransferTargets &result) {
+    if (input.reg<0 || input.stack || paths.root(site) || !result.imports.empty()) return false;
+    const auto edges=index.into(site);
+    const bool fallthrough=paths.previous(site)!=0;
+    if (edges.size()<(fallthrough ? 1u : 2u) || edges.size()>512) return false;
+    // Limit each proof to a straight prefix ending at the dispatch.
+    // Only site itself may have siblings, which we check separately.
+    auto leg=paths;
+    leg.decoded=nullptr;
+    leg.predecessors=[&](auto ip,const auto &) {
+        if (ip==site) return true;
+        bool branch=false;
+        return paths.predecessors(ip,[&](auto){branch=true;}) && !branch;
+    };
+    xref::TransferTargets joined;
+    auto check=[&](std::uint32_t ip) {
+        auto value=leg.resolve(image,slots,ip,input);
+        if (!value.complete || !value.byte_table || !value.imports.empty()) return false;
+        if (!joined.byte_table) joined=std::move(value);
+        else if (joined.byte_table!=value.byte_table) return false;
         return true;
+    };
+    if (fallthrough && !check(site)) return false;
+    for (const auto &edge:edges) {
+        const auto ip=edge.from;
+        const auto at=std::ranges::lower_bound(ops,ip,{},&FlowInstruction::ip);
+        if (at==ops.end() || at->ip!=ip || at->flow!=Flow::Jump || at->target!=site ||
+            !check(ip)) return false;
     }
-    xref::TransferPaths paths(const Image &image,std::span<const FlowInstruction> ops) const {
-        return {
-            [this,ops](std::uint32_t ip)->unsigned {
-                // A single site can traverse a large loop. Pay for the
-                // dense predecessor map only when the walk lasts, and
-                // never expand a large listing just for a single probe.
-                if (incoming.empty() && ops.size()>=32 && ops.size()<=4096 && ++probes==64)
-                    cache_edges(ops);
-                if (const auto *rec=record_at(ip)) return rec->previous;
-                const auto it=std::lower_bound(ops.begin(),ops.end(),ip,[](const auto &op,auto key){return op.ip<key;});
-                if (it==ops.begin() || it[-1].stops() || ip-it[-1].ip!=it[-1].length) return 0;
-                return it[-1].length;
-            },
-            [this,&image](std::uint32_t ip) {
-                const auto *memo=record_at(ip);
-                if (memo && memo->root) return memo->root==1;
-                bool root=std::binary_search(entries.begin(),entries.end(),ip) || ip==image.pe.entry_rva;
-                if (!root) root=image.runtime_start(ip,interior);
-                if (memo) memo->root=root ? 1 : 2;
-                return root;
-            },
-            [this](std::uint32_t ip,const auto &visit) {
-                if (const auto *rec=record_at(ip)) {
-                    for (unsigned i=0;i<rec->count && i<64;++i)
-                        visit(static_cast<std::uint32_t>(edges[rec->first+i]));
-                    return rec->count<=64;
-                }
-                auto it=std::lower_bound(edges.begin(),edges.end(),std::uint64_t(ip)<<32);
-                for (unsigned n=0;it!=edges.end() && (*it>>32)==ip;++it) {
-                    if (++n>64) return false;
-                    visit(static_cast<std::uint32_t>(*it));
-                }
-                return true;
+    for (auto value:result.values)
+        if (!std::binary_search(joined.values.begin(),joined.values.end(),value)) return false;
+    result=std::move(joined);
+    return true;
+}
+xref::TransferPaths transfer_paths(const Image &image,CFGCursor &cursor) {
+    return {
+        [&](std::uint32_t ip){return cursor.previous(ip);},
+        [&](std::uint32_t ip){return cursor.root(ip,image);},
+        [&](std::uint32_t ip,const auto &visit) {
+            const auto sources=cursor.into(ip);
+            unsigned seen=0;
+            for (const auto &edge:sources) {
+                if (++seen>64) return false;
+                visit(edge.from);
             }
-        };
-    }
-};
+            return true;
+        }
+    };
+}
 
 // For JMP [base+index*scale+disp] the effective address is already
 // visible. Only name the base if all incoming paths agree on its entry
@@ -332,8 +220,10 @@ std::string indexed_jump_base(const Image &image,const xref::TransferPaths &path
 
 std::uint64_t conditional_successor_rows(const Image &image,std::span<const FlowInstruction> arm,
         std::uint32_t entry,std::uint32_t load,std::uint32_t base,ZydisRegister table,ZydisRegister selector) {
-    const LocalPredecessors index(entry,arm,{},{});
-    return index.paths(image,arm).successor_rows(image,entry,load,base,table,selector);
+    CFGIncoming index;
+    index.build(entry,arm,{},{});
+    CFGCursor cursor(index,arm);
+    return transfer_paths(image,cursor).successor_rows(image,entry,load,base,table,selector);
 }
 
 CallbackNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
@@ -363,14 +253,15 @@ CallbackNotes callback_page(const Image &image,std::uint32_t entry,const FlowLis
         }
     };
     if (code.ops.size()<=16384) {
-        LocalPredecessors index(entry,code.ops,code.switches,code.jumps,code.call_entries,std::move(saved));
-        auto paths=index.paths(image,code.ops);
+        auto &index=saved.incoming;
+        if (!index.ready()) index.build(entry,code.ops,code.switches,code.jumps,code.call_entries);
+        CFGCursor cursor(index,code.ops);
+        auto paths=transfer_paths(image,cursor);
         xref::TransferDecode decoded;
         paths.decoded=&decoded;
         collect(paths);
         // Bound even a single view with a switch containing many aliases.
-        if (more && index.storage_bytes()<=512u*1024u) saved=std::move(index);
-        else saved={};
+        if (!more || saved.storage_bytes()>512u*1024u) saved={};
     } else {
         auto boundary=[&](std::uint32_t ip) {
             if (std::binary_search(code.labels.begin(),code.labels.end(),ip) || ip==image.pe.entry_rva) return true;
@@ -450,9 +341,10 @@ void captured_callback(const Image &image,xref::FilePointers &slots,const FlowLi
         if (++op==end || op->ip!=next) return;
     }
     if (op==end || op->flow!=Flow::Call || op->target==UINT32_MAX) return;
-    LocalPredecessors index(home,code.ops,code.switches,code.jumps,code.call_entries);
-    index.cache_edges(code.ops);
-    auto paths=index.paths(image,code.ops);
+    CFGIncoming index;
+    index.build(home,code.ops,code.switches,code.jumps,code.call_entries);
+    CFGCursor cursor(index,code.ops);
+    auto paths=transfer_paths(image,cursor);
     paths.capture_record=true;
     auto value=[&](std::int64_t offset)->std::uint32_t {
         auto proof=paths.resolve(image,slots,op->ip,{4,true,false,offset});
@@ -528,8 +420,10 @@ std::vector<RelativeArmTable> relative_arm_tables(const Image &image,FunctionReg
         std::span<const FlowInstruction> ops,std::span<const std::uint32_t> entries,
         std::span<const std::uint32_t> sites) {
     if (ops.empty() || sites.empty()) return {};
-    LocalPredecessors index(function.first,ops,{},{},entries);
-    auto paths=index.paths(image,ops);
+    CFGIncoming index;
+    index.build(function.first,ops,{},{},entries);
+    CFGCursor cursor(index,ops);
+    auto paths=transfer_paths(image,cursor);
     xref::TransferDecode decoded;
     paths.decoded=&decoded;
     xref::FilePointers slots(image);
@@ -648,16 +542,16 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
         }
     }
     const std::span<const std::uint32_t> extra=call_entries ? std::span(*call_entries) : std::span<std::uint32_t>{};
-    LocalPredecessors index(regions.initial.first,ops,switches,jumps,extra);
-    auto paths=index.paths(image,ops);
+    CFGIncoming index;
+    index.build(regions.initial.first,ops,switches,jumps,extra);
+    CFGCursor cursor(index,ops);
+    auto paths=transfer_paths(image,cursor);
     xref::TransferDecode decoded;
     paths.decoded=&decoded;
     paths.edges_only=!render;
     // Amortize a single register-write pass across many transfers.
-    if (ops.size()>192 && std::count_if(ops.begin(),ops.end(),candidate)>=8) {
-        index.cache_edges(ops);
-        index.saved_inputs(image,ops,paths);
-    }
+    if (ops.size()>192 && std::count_if(ops.begin(),ops.end(),candidate)>=8)
+        saved_inputs(index,image,ops,paths);
     xref::FilePointers slots(image);
     auto analyze=[&] {
         bool all_exits=true,all_local=true,indirect_call=false;
@@ -741,7 +635,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                     // mapping when its reaching definitions are merged.
                     if (jump && !result.byte_table && !result.values.empty() &&
                         (!result.complete || (render && jumps.contains(op.ip))) &&
-                        index.shared_dispatch(image,slots,ops,paths,op.ip,source,result)) {
+                        shared_dispatch(index,image,slots,ops,paths,op.ip,source,result)) {
                         origin.clear();
                         info={};
                     }
@@ -952,11 +846,8 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
         ++paths.revision;
         // A new root can invalidate a prior constant-operand proof.
         decoded={};
-        for (auto ip:entries)
-            if (auto *rec=index.record_at(ip)) rec->root=1;
-        index.entries.insert(index.entries.end(),entries.begin(),entries.end());
-        std::sort(index.entries.begin(),index.entries.end());
-        index.entries.erase(std::unique(index.entries.begin(),index.entries.end()),index.entries.end());
+        index.add_roots(entries);
+        cursor.reset_roots();
     }
 }
 } // namespace dfa::native

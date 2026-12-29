@@ -1,5 +1,6 @@
 #pragma once
 #include "native_function.hpp"
+#include "native_function_cfg.hpp"
 
 namespace dfa::native {
 // The peer walk accepts only a complete body within this instruction budget.
@@ -10,9 +11,9 @@ void remember_peer_overflow(const Image &image,FlowRange range);
 // page gets fresh operand, traversal and root caches for its own evidence.
 struct StackCallCache;
 struct CallPredecessors {
-    std::vector<std::uint64_t> edges;
-    std::vector<std::uint32_t> entries;
-    bool window_limited=false;
+    CFGIncoming incoming;
+    enum class Window { Unchecked, Allowed, Limited };
+    Window window=Window::Unchecked;
     // A page-independent projection of the verified function graph.
     // The session discards it together with this immutable listing.
     std::shared_ptr<const StackCallCache> stack_calls;
@@ -20,11 +21,8 @@ struct CallPredecessors {
 
     bool prepare_window(std::uint32_t entry,const FlowListing &graph);
 
-    void index(std::uint32_t entry,std::span<const FlowInstruction> ops,
-               const std::map<std::uint32_t,SwitchTable> &switches,const JumpEdges &jumps,
-               std::span<const std::uint32_t> indirect_calls);
     std::size_t storage_bytes() const {
-        return edges.capacity()*sizeof(std::uint64_t)+entries.capacity()*sizeof(std::uint32_t)+stack_bytes;
+        return incoming.storage_bytes()+stack_bytes;
     }
 };
 

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -11,6 +12,62 @@ namespace dfa::native {
 struct MicroIR;
 struct KnownCache;
 struct StackCache;
+
+// Sparse incoming transfers for instruction windows and unfinished
+// listings. This is the address projection of the same edges as the
+// block graph. An incoming edge outside a window must remain visible.
+// Multiplicity counts physical switch slots, never independent proofs.
+struct SwitchTable;
+struct CFGIncoming {
+    using Tables=std::map<std::uint32_t,SwitchTable>;
+    using Targets=std::map<std::uint32_t,std::vector<std::uint32_t>>;
+    struct Edge { std::uint32_t to,from,count; };
+    void build(const FunctionCode &code);
+    void build(std::uint32_t entry,std::span<const FlowInstruction> ops,
+               const Tables &switches,const Targets &jumps,std::span<const std::uint32_t> indirect={});
+    void add_roots(std::span<const std::uint32_t> more);
+    bool root(std::uint32_t ip) const { return std::binary_search(entries.begin(),entries.end(),ip); }
+    bool ready() const { return !entries.empty(); }
+    bool other_root(std::uint32_t low,std::uint32_t high) const {
+        const auto pos=std::upper_bound(entries.begin(),entries.end(),low);
+        return pos!=entries.end() && *pos<high;
+    }
+    std::uint32_t first_target(std::uint32_t at) const {
+        const auto pos=std::ranges::lower_bound(edges,at,{},&Edge::to);
+        return pos==edges.end() ? UINT32_MAX : pos->to;
+    }
+    std::span<const Edge> into(std::uint32_t ip) const {
+        const auto begin=std::ranges::lower_bound(edges,ip,{},&Edge::to);
+        if (begin==edges.end() || begin->to!=ip) return {};
+        return {begin,std::upper_bound(begin,edges.end(),ip,[](auto to,const Edge &e){return to<e.to;})};
+    }
+    std::size_t storage_bytes() const {
+        return edges.capacity()*sizeof(Edge)+entries.capacity()*sizeof(std::uint32_t);
+    }
+private:
+    void collect(const Tables &tables,const Targets &jumps,bool include_tables);
+    std::vector<Edge> edges;
+    std::vector<std::uint32_t> entries;
+};
+
+// A cursor belongs to one query. Backward walks normally stay within
+// the same block. Track the last instruction and its adjacent source
+// range instead of allocating by byte distance between cold arms.
+struct CFGCursor {
+    const CFGIncoming &index;
+    std::span<const FlowInstruction> ops;
+    unsigned previous(std::uint32_t ip);
+    std::span<const CFGIncoming::Edge> into(std::uint32_t ip);
+    bool root(std::uint32_t ip,const Image &image);
+    void reset_roots() { root_known=false; }
+    CFGCursor(const CFGIncoming &index,std::span<const FlowInstruction> ops):index(index),ops(ops) {}
+private:
+    std::size_t pos=0;
+    std::pair<std::uint32_t,std::uint32_t> interior{};
+    std::uint32_t root_ip=0,edge_ip=0;
+    bool root_known=false,is_root=false,edge_known=false;
+    std::span<const CFGIncoming::Edge> sources;
+};
 
 // A protected range can contain many instructions. Keep one record per
 // [begin,end) interval instead of materializing the interval x instruction

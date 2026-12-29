@@ -1,6 +1,7 @@
 // Independent reachability oracle for the two CFG projections.
 #include "native_function.hpp"
 #include "native_function_cfg.hpp"
+#include "native_call_predecessors.hpp"
 #include <array>
 #include <stdexcept>
 
@@ -82,6 +83,52 @@ void graphs() {
     }
 }
 
+void projections() {
+    FlowListing code;
+    code.ops={{10,UINT32_MAX,3,Flow::Next},{13,90,2,Flow::Conditional},
+              {15,UINT32_MAX,3,Flow::IndirectJump},{90,12,5,Flow::Call},
+              {95,UINT32_MAX,1,Flow::Stop},{0xeffffff0,UINT32_MAX,4,Flow::Next}};
+    code.call_entries={95,95};
+    auto &table=code.switches[15];
+    table.targets={10,90};
+    table.aliases={{10,5,4},{90,7,11}};
+    table.other_local={95};
+    code.jumps[80]={90};
+    CallPredecessors page;
+    require(page.prepare_window(10,code),"short listing");
+    auto &index=page.incoming;
+    const auto edges=index.into(90);
+    require(edges.size()==3 && edges[0].from==13 && edges[1].from==15 &&
+            edges[1].count==7 && edges[2].from==80,"local, physical, outside");
+    require(index.root(10) && index.root(12) && index.root(95) && index.into(95).empty(),
+            "calls and alternative roots");
+    CFGCursor view(index,code.ops);
+    for (unsigned pass=0;pass<3;++pass) {
+        require(view.previous(95)==5 && view.previous(90)==0 && view.previous(15)==2 &&
+                view.previous(13)==3 && !view.previous(10),"backwards");
+        require(!view.previous(14) && !view.previous(18) && !view.previous(0xeffffff0) &&
+                view.previous(0xeffffff4)==4 && !view.previous(0xeffffff5),"gaps and interiors");
+        require(view.into(90).size()==3 && view.into(90).size()==3 && view.into(15).empty(),
+                "source cursor");
+    }
+    index.add_roots(std::array<std::uint32_t,2>{90,95});
+    require(index.root(90) && index.other_root(12,95),"discovered call root");
+
+    // Preparing an index for an earlier callback query cannot buy a
+    // larger window. A repeated destination is one source, many slots.
+    FlowListing dense;
+    dense.switches[10].targets.assign(65537,32);
+    CallPredecessors cold,warm;
+    warm.incoming.build(10,dense.ops,dense.switches,dense.jumps);
+    require(warm.incoming.into(32).size()==1 && warm.incoming.into(32)[0].count==65537,"physical count");
+    require(!cold.prepare_window(10,dense) && !warm.prepare_window(10,dense),"equal window budget");
+    cold.incoming.build(10,dense.ops,dense.switches,dense.jumps);
+    require(!cold.prepare_window(10,dense) && !warm.prepare_window(10,dense),"repeat after callback");
+    dense.switches[10].targets.pop_back();
+    CallPredecessors exact;
+    require(exact.prepare_window(10,dense) && exact.prepare_window(10,dense),"inclusive window bound");
+}
+
 void partition() {
     FlowListing listing;
     listing.ops={{3,200,1,Flow::Call},{4,UINT32_MAX,1,Flow::Next},{5,UINT32_MAX,1,Flow::IndirectJump},
@@ -103,6 +150,7 @@ void partition() {
 }
 
 int main() {
+    projections();
     partition();
     graphs();
 }
