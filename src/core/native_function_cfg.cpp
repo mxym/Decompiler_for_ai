@@ -337,6 +337,20 @@ const MicroIR &FunctionCFG::micro_ir() const {
     return *micro;
 }
 
+std::vector<bool> FunctionCFG::reaching(unsigned sink) const {
+    if (sink>=blocks.size()) return {};
+    std::vector<bool> seen(blocks.size());
+    std::vector<unsigned> pending{sink};
+    seen[sink]=true;
+    for (std::size_t i=0;i<pending.size();++i) {
+        for (auto id:predecessors(pending[i])) if (!seen[id]) {
+            seen[id]=true;
+            pending.push_back(id);
+        }
+    }
+    return seen;
+}
+
 std::vector<unsigned> FunctionCFG::acyclic_order(unsigned root) const {
     if (root>=blocks.size() || !predecessors(root).empty()) return {};
     std::vector<unsigned> remaining(blocks.size());

@@ -11,6 +11,7 @@ std::string_view libstdcpp_throw_abi(std::string_view name);
 bool throw_leaves_frame(const Image &image,std::uint32_t begin,std::uint32_t end);
 std::string exit_import_label(const Image &image,std::uint32_t slot);
 
+struct FlowInstruction;
 // Ordinary function walks share target proofs within an image. Whole-image
 // PE walks keep their own page filters and two result bits per target.
 class NoReturnCalls {
@@ -48,7 +49,7 @@ class NoReturnCalls {
     std::int64_t transfer_slot(std::uint32_t ip, bool jump) const;
     Stop through_slot(std::uint32_t ip, bool jump) const;
     std::int64_t elf_slot(std::uint32_t ip, std::optional<std::uint32_t> direct) const;
-    bool elf_wrapper(std::uint32_t entry) const;
+    bool elf_wrapper(std::uint32_t entry,std::int64_t witness=-1) const;
     bool elf_runtime_exit(std::uint32_t entry) const;
     const NoReturnImports::Definition *elf_definition(std::int64_t slot) const;
     enum class ElfEnd : std::uint8_t { Unknown=1, Imported, Closed };
@@ -71,7 +72,8 @@ public:
     BranchExit branch_exit(std::uint32_t target,unsigned &budget);
     bool ends_switch_arm(std::uint32_t target);
     bool ends_cold_arm(std::uint32_t ip, std::uint32_t direct);
-    bool elf_exit_site(std::uint32_t ip, std::optional<std::uint32_t> direct,unsigned length);
+    bool elf_exit_site(std::uint32_t ip,std::optional<std::uint32_t> direct,unsigned length,
+                       const FlowInstruction *peer=nullptr);
 };
 
 // An in-body call may end an arm immediately before a separate branch
@@ -79,6 +81,6 @@ public:
 // alignment NOPs has no effects but stays visible in assembly.
 struct FunctionCode;
 struct FlowListing;
-void mark_closed_joins(const Image &image,std::uint32_t entry,FunctionCode &code);
-void mark_closed_joins(const Image &image,std::uint32_t entry,FlowListing &code);
+void mark_closed_joins(const Image &image,std::uint32_t entry,FunctionCode &code,bool discovered);
+void mark_closed_joins(const Image &image,std::uint32_t entry,FlowListing &code,bool discovered);
 }

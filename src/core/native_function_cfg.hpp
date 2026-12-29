@@ -185,6 +185,9 @@ struct FunctionCFG {
     bool partition_valid=true;
     unsigned index_at(std::uint32_t ip) const;
     unsigned block_at(std::uint32_t ip) const;
+    // All blocks from which this sink can be reached on ordinary
+    // edges. An interior source is valid up to the end of its block.
+    std::vector<bool> reaching(unsigned sink) const;
     std::vector<unsigned> acyclic_order(unsigned root) const;
     bool external(unsigned block) const;
     bool call_entry(unsigned block,std::uint32_t entry) const;

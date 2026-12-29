@@ -367,13 +367,18 @@ std::int64_t NoReturnCalls::elf_slot(std::uint32_t ip,std::optional<std::uint32_
 // Both bodies have exact independent boundaries. A local helper must be
 // one straight-line block ending in a versioned, process-terminating
 // import. An exception transfer is insufficient: a local catch may return.
-bool NoReturnCalls::elf_wrapper(std::uint32_t entry) const {
+bool NoReturnCalls::elf_wrapper(std::uint32_t entry,std::int64_t witness) const {
     if (slots->exits.empty()) return false;
     const auto range=image.function_range(entry);
     if (!range || range->first!=entry || range->second-entry>128 ||
         (entry<elf_caller.second && elf_caller.first<range->second)) return false;
     auto bytes=code_at(entry);
     if (bytes.size()<range->second-entry) return false;
+    if (witness>=0) {
+        const auto frame=plain_elf_frame(image,entry,range->second);
+        if (!frame || !frame->standard_cfa || !image.readonly_section(entry,range->second-entry,true) ||
+            !image.loader_unchanged(entry,range->second-entry)) return false;
+    }
     bytes=bytes.first(range->second-entry);
     const auto gpr=[](const ZydisDecodedOperand &v) {
         if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || v.size<32) return false;
@@ -399,8 +404,8 @@ bool NoReturnCalls::elf_wrapper(std::uint32_t entry) const {
                 target=static_cast<std::uint32_t>(address);
             }
             const auto slot=elf_slot(ip,target);
-            if (bytes.empty()) return classify(slot)==Stop::Exit;
-            if (caught || !slots->begin_catch || *slots->begin_catch!=slot) return false;
+            if (bytes.empty()) return (witness<0 || slot==witness) && classify(slot)==Stop::Exit;
+            if (witness>=0 || caught || !slots->begin_catch || *slots->begin_catch!=slot) return false;
             caught=true;
             continue;
         }
@@ -1111,10 +1116,10 @@ bool NoReturnCalls::ends_cold_arm(std::uint32_t ip,std::uint32_t direct) {
 }
 
 // A process exit can also end a block in a cluster of different
-// exit paths. Certify the import at this instruction. Neither a name,
-// an ordinary wrapper nor an unwinding helper suffices for this proof.
-bool NoReturnCalls::elf_exit_site(std::uint32_t ip, std::optional<std::uint32_t> direct,
-                                  unsigned length) {
+// exit paths. A wrapper needs the same verified termination slot at
+// the caller's independently decoded frame end. A name is insufficient.
+bool NoReturnCalls::elf_exit_site(std::uint32_t ip,std::optional<std::uint32_t> direct,
+                                  unsigned length,const FlowInstruction *peer) {
     const auto code=code_at(ip);
     if (code.size()<length || !image.loader_unchanged(ip,length)) return false;
     if (direct) {
@@ -1122,9 +1127,18 @@ bool NoReturnCalls::elf_exit_site(std::uint32_t ip, std::optional<std::uint32_t>
             std::int64_t(ip)+5+xref::detail::signed32(code.data()+1)!=*direct) return false;
     } else if (length!=6 || code[0]!=0xff || code[1]!=0x15) return false;
     const auto slot=elf_slot(ip,direct);
-    if (slot<0) return false;
     if (!slots) slots=&image.nonreturning_imports();
-    return classify(slot)==Stop::Exit;
+    if (slot>=0) return classify(slot)==Stop::Exit;
+    if (!direct || !peer || peer->ip<=ip || peer->length!=5 || peer->target==UINT32_MAX ||
+        !peer->no_return || peer->flow!=Flow::Call || !elf_exit_site(peer->ip,peer->target,peer->length)) return false;
+    const auto caller=image.function_range(ip);
+    if (!caller || caller->second-peer->ip!=peer->length || !plain_elf_frame(image,caller->first,caller->second))
+        return false;
+    if (elf_caller!=*caller) {
+        elf_caller=*caller;
+        elf_pads_known=false;
+    }
+    return elf_wrapper(*direct,elf_slot(peer->ip,peer->target));
 }
 
 bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct) {
@@ -1218,9 +1232,17 @@ struct ExitSite {
 };
 
 template<class Code>
-void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool bounded) {
+void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool bounded,bool discovered) {
     if (!image.is_elf() || code.ops.size()<2 || code.ops.size()>12288) return;
-    const bool complete=bounded && code.partial.empty();
+    // Only selector uncertainty may be retried. Prefixes, guessed targets,
+    // secondary roots and unrelated gaps cannot witness an exit.
+    const bool trial=discovered && bounded && !code.partial.empty() && code.jumps.empty() &&
+        !code.switches.empty() && std::ranges::all_of(code.switches,[](const auto &row) {
+            const auto &t=row.second;
+            return !t.prefix && !t.roots_only && t.other_local.empty() && !t.targets.empty() &&
+                (!t.possible() || t.loop);
+        });
+    const bool complete=bounded && (trial || code.partial.empty());
     constexpr auto listing=std::is_same_v<Code,FlowListing>;
     const auto item=[&](const auto &it) {
         if constexpr (listing) return *it;
@@ -1240,10 +1262,10 @@ void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool bo
     };
     // A possible table with an open local domain supplies no proof of
     // reachability. Do not count a guessed continuation as a live arm.
-    const auto open=std::ranges::any_of(code.switches,[](const auto &item) {
+    const auto open=!trial && std::ranges::any_of(code.switches,[](const auto &item) {
         return item.second.possible() && !item.second.checked_local_domain();
     });
-    const bool local=!open && (code.partial.empty() || code.switch_limited);
+    const bool local=!open && (trial || code.partial.empty() || code.switch_limited);
     std::array<std::vector<ExitSite>,5> levels;
     enum : unsigned { Local, Repeated, Imported, Padded, Direct };
     const auto tail=item(code.ops.rbegin());
@@ -1294,7 +1316,8 @@ void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool bo
             }
         }
         if (!bounded || call.ip<entry || !calls.elf_exit_site(call.ip,
-                direct ? std::optional{call.target} : std::nullopt,call.length) || address>=frame_end()) continue;
+                direct ? std::optional{call.target} : std::nullopt,call.length,
+                complete && !open ? &tail : nullptr) || address>=frame_end()) continue;
         if (gap && !image.loader_unchanged(call.ip,static_cast<unsigned>(address-call.ip))) continue;
         const bool corroborated=same_tail && direct && call.target==tail.target && tail.ip>call.ip &&
                                 *exact_end-tail.ip==tail.length;
@@ -1306,6 +1329,7 @@ void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool bo
     // The listing adapter borrows the current ops. Do not write a
     // no_return bit until the last consumer of this snapshot has gone.
     std::vector<unsigned> accepted;
+    std::vector<std::uint32_t> sites;
     {
         const CFGPartition partition{entry,{},true};
         const auto cfg=[&]() -> FunctionCFG {
@@ -1358,6 +1382,22 @@ void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool bo
                     accepted.push_back(site.index);
             }
         }
+        if (trial) {
+            sites.reserve(accepted.size());
+            for (auto at:accepted) sites.push_back(cfg.instructions[at].ip);
+        }
+    }
+    if (trial) {
+        // All continuations still need independent predecessors. Recheck
+        // every table read on exactly this set of cuts before publishing
+        // either result. On failure use the ordinary partial-graph rules.
+        std::ranges::sort(sites);
+        std::string partial;
+        if (!sites.empty()) switch_coverage(image,code.switches,partial,entry,tail.ip,sites);
+        if (sites.empty() || !partial.empty())
+            return refine_exit_joins(image,entry,code,bounded,false);
+        code.switch_limited=false;
+        code.partial.clear();
     }
     if constexpr (listing) {
         for (auto at:accepted) code.ops[at].no_return=true;
@@ -1374,13 +1414,13 @@ void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool bo
 }
 }
 
-void mark_closed_joins(const Image &image,std::uint32_t entry,FlowListing &code) {
+void mark_closed_joins(const Image &image,std::uint32_t entry,FlowListing &code,bool discovered) {
     if (code.labels.size()<2 || code.overlapping || code.resume) return;
-    refine_exit_joins(image,entry,code,true);
+    refine_exit_joins(image,entry,code,true,discovered);
 }
 
-void mark_closed_joins(const Image &image,std::uint32_t entry,FunctionCode &code) {
+void mark_closed_joins(const Image &image,std::uint32_t entry,FunctionCode &code,bool discovered) {
     if (!code.has_targets || code.overlap || code.resume_rva || code.fragment) return;
-    refine_exit_joins(image,entry,code,!code.inferred && !code.windowed);
+    refine_exit_joins(image,entry,code,!code.inferred && !code.windowed,discovered);
 }
 } // namespace dfa::native

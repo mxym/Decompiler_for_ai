@@ -38,11 +38,6 @@ namespace dfa::native {
 namespace {
 constexpr std::uint32_t missing = UINT32_MAX;
 using Op = FlowInstruction;
-void target_of(Op &op, std::int64_t delta, const Image &image) {
-    const auto target = std::int64_t(op.ip) + op.length + delta;
-    if (target >= 0 && target < image.pe.image_size)
-        op.target = static_cast<std::uint32_t>(target);
-}
 Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> bytes, int descriptor,bool *apx=nullptr) {
     Op op{ip};
     if (descriptor > 0) {
@@ -59,7 +54,7 @@ Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> by
             const bool short_disp = kind == 2 || kind == 4;
             const auto delta = short_disp ? static_cast<std::int8_t>(bytes[op.length - 1])
                                           : xref::detail::signed32(bytes.data() + op.length - 4);
-            target_of(op, delta, image);
+            set_flow_target(op,delta,image);
         }
         return op;
     }
@@ -76,7 +71,7 @@ Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> by
                 op.flow = step.kind == xref::Jump   ? Flow::Jump
                           : step.kind == xref::Call ? Flow::Call
                                                     : Flow::Conditional;
-                target_of(op, step.displacement, image);
+                set_flow_target(op,step.displacement,image);
             }
             return op;
         }
@@ -94,20 +89,7 @@ Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> by
         if (apx && op.length) *apx=true;
         return op;
     }
-    op.length = ins.length;
-    const auto cat = ins.meta.category;
-    op.no_return=windows_fastfail(ins,image.pe.subsystem);
-    op.interrupt = cat == ZYDIS_CATEGORY_INTERRUPT && !op.no_return;
-    if (cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR || cat == ZYDIS_CATEGORY_CALL) {
-        op.flow = cat == ZYDIS_CATEGORY_CALL      ? Flow::Call
-                  : cat == ZYDIS_CATEGORY_COND_BR ? Flow::Conditional
-                  : ins.raw.imm[0].is_relative    ? Flow::Jump
-                                                  : Flow::IndirectJump;
-        if (ins.raw.imm[0].is_relative)
-            target_of(op, ins.raw.imm[0].value.s, image);
-    } else if (terminal_instruction(ins,image.pe.subsystem))
-        op.flow = Flow::Stop;
-    return op;
+    return decoded_flow(image,ip,ins);
 }
 
 class Predecoder {
@@ -517,6 +499,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     if (!entries.empty())
         std::erase_if(code.call_entries,[&](auto ip){return std::binary_search(entries.begin(),entries.end(),ip);});
     code.labels.insert(code.labels.end(),code.call_entries.begin(),code.call_entries.end());
+    const bool discovered=code.partial.empty();
     if (!code.switches.empty()) {
         for (const auto dest : code.labels) note_switch_entry(code.switches,dest);
         for (const auto dest : code.call_entries) note_switch_entry(code.switches,dest,true);
@@ -531,7 +514,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     // other edges or replace a continuation inside the instruction budget.
     if (reached_entry && !code.resume) code.resume=regions.initial.second;
     if (!listing_only || (r.end && image.is_elf())) std::sort(code.labels.begin(),code.labels.end());
-    if (r.end && image.is_elf()) mark_closed_joins(image,r.start,code);
+    if (r.end && image.is_elf()) mark_closed_joins(image,r.start,code,discovered);
     if (listing_only) {
         // The packed assembly cache retains transfer notes, not the table.
         for (const auto &[ip,table]:code.switches)

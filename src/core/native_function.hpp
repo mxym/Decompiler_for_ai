@@ -63,6 +63,29 @@ struct ConditionalTable {
 std::uint64_t conditional_successor_rows(const Image &image,std::span<const FlowInstruction> arm,
     std::uint32_t entry,std::uint32_t load,std::uint32_t base,ZydisRegister table,ZydisRegister selector);
 using ConditionalTables=std::map<std::uint32_t,ConditionalTable>;
+inline Flow instruction_flow(const ZydisDecodedInstruction &ins,std::uint16_t subsystem) {
+    const auto cat=ins.meta.category;
+    if (cat==ZYDIS_CATEGORY_CALL) return Flow::Call;
+    if (cat==ZYDIS_CATEGORY_COND_BR) return Flow::Conditional;
+    if (cat==ZYDIS_CATEGORY_UNCOND_BR) return ins.raw.imm[0].is_relative ? Flow::Jump : Flow::IndirectJump;
+    return terminal_instruction(ins,subsystem) ? Flow::Stop : Flow::Next;
+}
+inline void set_flow_target(FlowInstruction &op, std::int64_t delta, const Image &image) {
+    const auto target = std::int64_t(op.ip) + op.length + delta;
+    if (target >= 0 && target < image.pe.image_size)
+        op.target = static_cast<std::uint32_t>(target);
+}
+inline FlowInstruction decoded_flow(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins) {
+    const auto subsystem=image.pe.subsystem;
+    const bool fast=windows_fastfail(ins,subsystem);
+    FlowInstruction op{ip,UINT32_MAX,ins.length,instruction_flow(ins,subsystem),
+                       ins.meta.category==ZYDIS_CATEGORY_INTERRUPT && !fast,fast};
+    if (ins.raw.imm[0].is_relative &&
+        (op.flow==Flow::Jump || op.flow==Flow::Conditional || op.flow==Flow::Call))
+        set_flow_target(op,ins.raw.imm[0].value.s,image);
+    return op;
+}
+
 struct AssemblyListing {
     std::vector<FlowInstruction> ops;
     TransferNotes transfers;
@@ -205,12 +228,7 @@ struct FunctionOp {
     std::uint32_t exit_import=0;
 
     FlowInstruction as_flow(std::uint32_t ip,std::uint16_t subsystem) const {
-        const auto cat=ins.meta.category;
-        const auto flow=cat==ZYDIS_CATEGORY_CALL ? Flow::Call :
-            cat==ZYDIS_CATEGORY_COND_BR ? Flow::Conditional :
-            cat==ZYDIS_CATEGORY_UNCOND_BR ? (ins.raw.imm[0].is_relative ? Flow::Jump : Flow::IndirectJump) :
-            terminal_instruction(ins,subsystem) ? Flow::Stop : Flow::Next;
-        return {ip,direct.value_or(UINT32_MAX),ins.length,flow,false,no_return};
+        return {ip,direct.value_or(UINT32_MAX),ins.length,instruction_flow(ins,subsystem),false,no_return};
     }
 };
 

@@ -6999,7 +6999,8 @@ namespace {
 // Direct queries and a bounded, single-hop delegate need the same local
 // targets. Never infer a field from a jump table before checking coverage.
 void finish_transfers(const Image &image,std::uint32_t start,FunctionCode &code,bool replayed=false) {
-    const bool clean=(code.partial.empty() || code.switch_limited) && !code.overlap && !code.fragment;
+    const bool discovered=code.partial.empty();
+    const bool clean=(discovered || code.switch_limited) && !code.overlap && !code.fragment;
     if (!replayed && !code.switches.empty()) {
         for (const auto &[ip,op] : code.ops)
             if (op.direct) note_switch_entry(code.switches,*op.direct);
@@ -7014,6 +7015,8 @@ void finish_transfers(const Image &image,std::uint32_t start,FunctionCode &code,
         code.switch_limited=switch_coverage(image,code.switches,code.partial,
             code.ops.contains(start) ? start : code.ops.begin()->first,code.ops.rbegin()->first) && image.is_elf();
     }
+    link_targets(code);
+    if (!replayed && code.bound && image.is_elf()) mark_closed_joins(image,start,code,discovered);
     if (!code.switches.empty()) {
         std::uint32_t low=UINT32_MAX;
         for (auto it=code.switches.rbegin();it!=code.switches.rend();++it) {
@@ -7027,8 +7030,6 @@ void finish_transfers(const Image &image,std::uint32_t start,FunctionCode &code,
                     std::all_of(table.other_local.begin(),table.other_local.end(),[&](auto ip){return code.ops.contains(ip);}));
             });
     }
-    link_targets(code);
-    if (!replayed && code.bound && image.is_elf()) mark_closed_joins(image,start,code);
 }
 
 // A missing successor can change a join anywhere in the helper. Keep

@@ -85,7 +85,7 @@ bool keep_closed_dispatch(const Image &,const std::map<std::uint32_t,SwitchTable
 // True only if an unproved selector domain is the sole reason for a
 // partial listing. An alternate entry or a missing edge forbids replay.
 bool switch_coverage(const Image &image,std::map<std::uint32_t,SwitchTable> &tables,std::string &partial,
-                     std::uint32_t first,std::uint32_t last);
+                     std::uint32_t first,std::uint32_t last,std::span<const std::uint32_t> exits={});
 
 unsigned relative_preview_slots(const Image &,std::uint32_t after,std::uint32_t end,
                                 std::uint32_t table,unsigned count);

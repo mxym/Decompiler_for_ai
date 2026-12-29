@@ -1,7 +1,8 @@
 #include "native_switch.hpp"
 #include "native_resume.hpp"
 #include "native_decode.hpp"
-#include "native_flow.hpp"
+#include "native_function.hpp"
+#include "native_function_cfg.hpp"
 #include "native_noreturn.hpp"
 #include "native_unwind.hpp"
 #include "native_xref_flow.hpp"
@@ -784,35 +785,44 @@ bool cold_cases(const Image &image,FunctionRegions::Span home,const Image::Runti
     return first==last;
 }
 
-// A compiler can place many small enum tables consecutively. In such
-// a run even 256 readable code pointers are not proof that the current
-// byte dispatch owns all of them. Check the exact next table user and
-// the instruction boundaries in both functions. This limits the slots
-// we display. It never proves the possible values of the selector.
-class TableOwner {
-    using Span=FunctionRegions::Span;
-    static constexpr unsigned limit=32768;
-    std::bitset<limit> starts;
-    Span region{};
-public:
+// Physical evidence can bound storage, never prove a selector domain.
+// Accumulate a single compact instruction stream. Edges into immediates
+// stay out of the CFG, including on backward branches and table aliases.
+struct TableStream {
+    FlowListing code;
+    bool aligned(std::uint32_t ip) const {
+        return std::ranges::binary_search(code.ops,ip,{},&FlowInstruction::ip);
+    }
+    const FlowInstruction &append(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins) {
+        auto &row=code.ops.emplace_back(decoded_flow(image,ip,ins));
+        // A possible resume is not evidence for a neighboring table.
+        if (row.interrupt) row.flow=Flow::Stop;
+        return row;
+    }
+};
+
+struct PointerBoundary {
+    TableStream stream;
     std::uint32_t uses=0,nearest=0;
-    bool scan(const Image &image,Span range,std::uint32_t address,unsigned distance) {
+    bool scan(const Image &image,FunctionRegions::Span range,std::uint32_t address,unsigned distance) {
         const auto [start,end]=range;
-        if (end<=start || end-start>limit || !image.readonly_section(start,end-start,true)) return false;
-        region=range;
-        auto code=image.at(start,true);
-        if (code.size()<end-start) return false;
-        code=code.first(end-start);
-        starts.reset();
+        if (end<=start || end-start>32768 || !image.readonly_section(start,end-start,true) ||
+            !image.contiguous_code(start,end-start)) return false;
+        auto bytes=image.at(start,true);
+        if (bytes.size()<end-start) return false;
+        bytes=bytes.first(end-start);
+        stream.code.ops.clear();
+        stream.code.ops.reserve((end-start)/4+1);
         uses=0;
         nearest=distance;
         for (auto ip=start;ip<end;) {
             ZydisDecodedInstruction ins;
             ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-            if (!intel_decoder().read(code.subspan(ip-start),ins,ops)) return false;
-            starts.set(ip-start);
-            if (ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-                pointer_load(ins.address_width,ops[0]) && ops[0].mem.base==ZYDIS_REGISTER_NONE) {
+            if (!intel_decoder().read(bytes.subspan(ip-start),ins,ops)) return false;
+            const auto &row=stream.append(image,ip,ins);
+            if (row.flow==Flow::IndirectJump && ins.mnemonic==ZYDIS_MNEMONIC_JMP &&
+                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && pointer_load(ins.address_width,ops[0]) &&
+                ops[0].mem.base==ZYDIS_REGISTER_NONE) {
                 const auto slot=image.from_va(static_cast<std::uint64_t>(ops[0].mem.disp.value));
                 if (slot && *slot>address && *slot-address<nearest) {
                     nearest=*slot-address;
@@ -824,19 +834,34 @@ public:
         return true;
     }
     bool label(std::uint32_t ip) const {
-        return ip>region.first && ip<region.second && starts[ip-region.first];
+        return ip>stream.code.ops.front().ip && stream.aligned(ip);
     }
-    // Discard jump-shaped data following a RET. A neighboring dispatch
-    // can be reached from the function entry or through an earlier case.
-    bool reached(const Image &image,std::span<const std::uint32_t> labels={}) const {
+    // The consuming JMP ends its block. Each case can be an interior
+    // instruction of a reaching block. Never follow a CALL into its target.
+    bool reached(std::span<const std::uint32_t> cases={},
+                 const std::map<std::uint32_t,SwitchTable> *known=nullptr,
+                 std::uint32_t jump=0,std::uint32_t address=0) const {
         if (!uses) return false;
-        std::bitset<limit> visited;
-        return direct_path(image,region,{uses,uses+1},labels,limit,[&](auto ip) {
-            const auto at=ip-region.first;
-            if (!starts[at] || visited[at]) return false;
-            visited.set(at);
-            return true;
-        });
+        const FunctionCFG cfg(stream.code);
+        const auto live=cfg.reaching(cfg.block_at(uses));
+        if (live.empty()) return false;
+        if (live.front()) return true;
+        const auto feeds=[&](std::uint32_t ip) {
+            const auto block=cfg.block_at(ip);
+            return block!=FunctionCFG::absent && live[block];
+        };
+        if (std::ranges::any_of(cases,feeds)) return true;
+        if (!known) return false;
+        unsigned left=1024;
+        for (const auto &[ip,t]:*known) {
+            // A third table can supply the root. Conditional dependencies
+            // may only proceed in increasing storage address order.
+            if (ip==jump || ip==uses || (t.possible() && (!t.prefix || t.pointer_base>=address))) continue;
+            if (t.targets.size()>left) break;
+            left-=static_cast<unsigned>(t.targets.size());
+            if (std::ranges::any_of(t.targets,feeds)) return true;
+        }
+        return false;
     }
 };
 
@@ -856,7 +881,7 @@ unsigned adjacent_slots(const Image &image,std::uint32_t jump,FunctionRegions::S
     }
     // A whole local byte table can be shared at different offsets.
     if (count<2 || count==labels.size()) return 0;
-    TableOwner owner;
+    PointerBoundary owner;
     if (!owner.scan(image,range,address,count*8+1) || (jump!=range.first && !owner.label(jump)) ||
         (!owner.uses && !foreign)) return 0;
     if (!owner.uses) owner.nearest=count*8;
@@ -875,25 +900,14 @@ unsigned adjacent_slots(const Image &image,std::uint32_t jump,FunctionRegions::S
             const auto second=pointers.get(address+8*(n+1));
             if (!second || !owner.label(*second)) return 0;
         }
-        if (!owner.reached(image,std::span(labels).first(n))) {
-            // The second dispatch can sit in a case of a third table.
-            // Prefix dependencies may only proceed in address order.
-            if (!known) return 0;
-            std::vector<std::uint32_t> roots;
-            for (const auto &[ip,t]:*known) {
-                if (ip==jump || ip==owner.uses || (t.possible() && (!t.prefix || t.pointer_base>=address))) continue;
-                if (t.targets.size()>1024-roots.size()) break;
-                roots.insert(roots.end(),t.targets.begin(),t.targets.end());
-            }
-            if (roots.empty() || !owner.reached(image,roots)) return 0;
-        }
+        if (!owner.reached(std::span(labels).first(n),known,jump,address)) return 0;
     } else {
         if (!foreign || std::uint64_t(address)+8*(n+2)>image.pe.image_size) return 0;
         const auto next=image.function_range(*foreign);
         if (!next || (next->first<range.second && range.first<next->second)) return 0;
         const auto second=pointers.get(address+8*(n+1));
         if (!second || !owner.scan(image,*next,address,n*8+1) || owner.nearest!=n*8 ||
-            !owner.label(*foreign) || !owner.label(*second) || !owner.reached(image)) return 0;
+            !owner.label(*foreign) || !owner.label(*second) || !owner.reached()) return 0;
     }
     return n;
 }
@@ -964,17 +978,46 @@ struct RelativeRun {
     unsigned size;
     std::uint32_t repeat_end=0;
 };
-using DirectLabels=std::bitset<8192>;
+// Preserve the instruction boundaries already decoded to separate
+// neighboring tables. Only an independently bounded distant case can
+// require more than the short relative scan.
+struct RelativeBoundaries : TableStream {
+    static constexpr unsigned reach=8192;
+    std::uint32_t first,next;
+    bool boundary=true;
+    explicit RelativeBoundaries(std::uint32_t at) : first(at),next(at) {}
+    void observe(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins) {
+        const auto &op=append(image,ip,ins);
+        if (ip<first) return;
+        if (boundary) code.labels.push_back(ip);
+        next=ip+op.length;
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_NOP)
+            boundary=op.flow==Flow::Conditional || op.flow==Flow::Jump || op.flow==Flow::IndirectJump ||
+                op.flow==Flow::Call || ins.meta.category==ZYDIS_CATEGORY_RET || ins.mnemonic==ZYDIS_MNEMONIC_INT3;
+    }
+    bool through(const Image &image,std::uint32_t end,std::uint32_t last) {
+        if (last>=end || last<first || !image.contiguous_code(first,last-first+1) ||
+            !image.readonly_section(first,last-first+1,true)) return false;
+        if (next>last) return true;
+        const auto bytes=image.at(first,true);
+        if (bytes.size()<=last-first) return false;
+        while (next<=last) {
+            ZydisDecodedInstruction ins;
+            if (!intel_decoder().read(bytes.subspan(next-first),ins,nullptr) || ins.length>end-next) return false;
+            observe(image,next,ins);
+        }
+        return true;
+    }
+};
 RelativeRun relative_run(const Image &image,std::uint32_t start,std::uint32_t end,
-                         std::uint32_t table,unsigned count,DirectLabels *direct=nullptr,
+                         std::uint32_t table,unsigned count,RelativeBoundaries *direct=nullptr,
                          std::uint32_t scan_end=UINT32_MAX,std::uint32_t begin=0) {
     RelativeRun run{count};
     if ((count<4 && !direct) || start>=end || start>=scan_end) return run;
     const auto bytes=image.at(start,true);
-    const auto limit=std::min<std::size_t>({bytes.size(),end-start,scan_end-start,std::size_t(begin)+8192});
+    const auto limit=std::min<std::size_t>({bytes.size(),end-start,scan_end-start,std::size_t(begin)+RelativeBoundaries::reach});
     const auto offsets=image.at(table);
     if (offsets.size()<4*count) return run;
-    const auto label_base=scan_end<end ? scan_end : start;
     // A table base may be hoisted out of a loop. Keep its candidate
     // while walking the instruction stream, but require the actual
     // indexed load, matching ADD and register jump in a short suffix.
@@ -990,11 +1033,7 @@ RelativeRun relative_run(const Image &image,std::uint32_t start,std::uint32_t en
         const auto ip=start+offset;
         if (!intel_decoder().read_data(bytes.subspan(offset,limit-offset),ins,ops)) break;
         offset+=ins.length;
-        if (direct && ins.raw.imm[0].is_relative &&
-            (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR)) {
-            const auto at=std::int64_t(start)+offset+ins.raw.imm[0].value.s-label_base;
-            if (at>=0 && at<static_cast<std::int64_t>(direct->size())) direct->set(static_cast<std::size_t>(at));
-        }
+        if (direct) direct->observe(image,ip,ins);
         const Instruction op{ip,ins.mnemonic,ins.length,ins.address_width,ops[0],ops[1]};
         if (op.m==ZYDIS_MNEMONIC_CMP) {
             checked[0]=ip;
@@ -1085,7 +1124,7 @@ RelativeRun relative_run(const Image &image,std::uint32_t start,std::uint32_t en
 // follow its JMP. Only fence a conditional run. Never reinterpret or
 // discard slots already proved by an explicit range check.
 unsigned partition_labels(const Image &image,std::uint32_t after,std::uint32_t end,
-                          std::uint32_t table,unsigned count,unsigned second=0) {
+                          std::uint32_t table,unsigned count,unsigned second=0,std::span<const FlowInstruction> known={}) {
     if (count<4 || count>256 || !after) return count;
     const auto owner=image.function_range(after-1);
     if (!owner || owner->second!=end || end-owner->first>65536) return count;
@@ -1100,10 +1139,16 @@ unsigned partition_labels(const Image &image,std::uint32_t after,std::uint32_t e
     // in the stream that actually contains the dispatch instruction.
     std::bitset<65536> heads;
     for (unsigned at=0;at<size;) {
-        ZydisDecodedInstruction ins;
-        if (!intel_decoder().read(code.subspan(at,size-at),ins,nullptr) || !ins.length) return count;
+        while (!known.empty() && known.front().ip<start+at) known=known.subspan(1);
         heads.set(at);
-        at+=ins.length;
+        if (!known.empty() && known.front().ip==start+at) {
+            at+=known.front().length;
+            known=known.subspan(1);
+        } else {
+            ZydisDecodedInstruction ins;
+            if (!intel_decoder().read(code.subspan(at,size-at),ins,nullptr) || !ins.length) return count;
+            at+=ins.length;
+        }
     }
     if (after<end && !heads.test(after-start)) return count;
     auto at=[&](unsigned i) {return std::int64_t(table)+table_delta(offsets.data()+4*i,4,true);};
@@ -1379,13 +1424,22 @@ std::optional<Instruction> earlier_index(const Image &image,std::span<const std:
     return {};
 }
 
-// The storage width of an enum is not its domain. A physical run of
-// same-function displacements can supply independent decoding roots.
-// It cannot establish a default edge or a complete set of predecessors.
-std::optional<SwitchTable> relative_roots(const Image &image,Window w,std::span<const std::uint32_t> ips,
-                                          FunctionRegions::Span range,
-                                          const std::map<std::uint32_t,SwitchTable> *known) {
-    if (w.size()<4 || !reg(w.back().a,64)) return {};
+// Keep unproved storage out of selector proofs. Both table formats
+// borrow the same suffix and use the same physical instruction stream.
+struct ConditionalSlots {
+    const Image &image;
+    Window w;
+    std::span<const std::uint32_t> ips;
+    FunctionRegions::Span range;
+    SwitchView view;
+    const std::map<std::uint32_t,SwitchTable> *known;
+    std::optional<SwitchTable> relative() const;
+    std::optional<SwitchTable> pointers() const;
+};
+
+// Same-function displacements only supply independent decoding roots.
+std::optional<SwitchTable> ConditionalSlots::relative() const {
+    if ((!known && view!=SwitchView::Destinations) || w.size()<4 || !reg(w.back().a,64)) return {};
     const auto form=dispatch(w,static_cast<int>(w.size())-1);
     if (!form || form->pointers || form->displacement || form->address>=0) return {};
     const auto &load=w[form->load];
@@ -1520,14 +1574,14 @@ std::optional<SwitchTable> relative_roots(const Image &image,Window w,std::span<
     // Table order need not match code order. When a suffix points
     // backwards, require a separate indexed dispatch for that suffix.
     // A back edge in this table still disqualifies the whole run.
-    DirectLabels direct;
+    RelativeBoundaries stream(after);
     const bool separate=std::find(labels.begin(),labels.begin()+forward,after)==labels.begin()+forward;
     if ((forward<used || separate) && after-range.first<=8192)
-        used=relative_run(image,range.first,range.second,table,used,&direct,after).size;
-    auto run=relative_run(image,after,range.second,table,used,&direct);
+        used=relative_run(image,range.first,range.second,table,used,&stream,after).size;
+    auto run=relative_run(image,after,range.second,table,used,&stream);
     if (!extent) {
         run.size=separate_function_table(image,range.second,table,run.size);
-        run.size=partition_labels(image,after,range.second,table,run.size);
+        run.size=partition_labels(image,after,range.second,table,run.size,0,stream.code.ops);
     }
     if (run.size>forward || (gap && run.size==contiguous) || (run.size==n && !fenced) ||
         (extent && run.size!=extent) || run.size<2 ||
@@ -1537,59 +1591,25 @@ std::optional<SwitchTable> relative_roots(const Image &image,Window w,std::span<
     unsigned pending=0;
     std::sort(labels.begin(),labels.begin()+run.size);
     const auto last=std::unique(labels.begin(),labels.begin()+run.size);
-    if ((!extent && labels.front()!=after && labels.front()!=run.repeat_end && !direct.test(0)) ||
-        last-labels.begin()<(byte && !extent ? 2 : 3) || last[-1]-after>(guarded ? 65536u : 8192u)) return {};
-
-    // Verify label alignment against a single instruction stream, not
-    // by decoding each proposed target in isolation. Only accept block
-    // starts, including successors of calls that may not return.
-    const auto code=image.at(after,true);
-    if (code.size()<=last[-1]-after || !image.contiguous_code(after,last[-1]-after+1) ||
-        !image.readonly_section(after,last[-1]-after+1,true)) return {};
-    // For an independently sized table the last case may be a distant
-    // default block. Remember direct branches from the verified stream
-    // beyond relative_run's short search, including backward ones.
-    std::bitset<256> incoming;
-    const bool extended=guarded && last[-1]-after>=direct.size();
-    auto next=labels.begin();
-    bool boundary=true;
-    for (auto ip=after;next!=last;) {
-        if (ip>*next || ip>=range.second) return {};
-        ZydisDecodedInstruction ins;
-        if (!intel_decoder().read(code.subspan(ip-after),ins,nullptr) || ins.length>range.second-ip) return {};
-        if (ip==*next) {
-            // Fall-through labels can also be explicit branch targets,
-            // including backward jumps from later cases. The common
-            // instruction stream must still land on the exact byte.
-            if (!boundary && (ip-after>=direct.size() || !direct.test(ip-after))) {
-                if (!extended && ((!field && !byte && !word) || bias || physical[0]!=after)) return {};
-                fallthrough[pending++]=ip;
-            }
-            ++next;
-        }
-        const auto cat=ins.meta.category;
-        if (extended && ins.raw.imm[0].is_relative &&
-            (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR)) {
-            const auto dst=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
-            if (dst>=labels.front() && dst<=last[-1]) {
-                const auto at=std::lower_bound(labels.begin(),last,static_cast<std::uint32_t>(dst));
-                if (at!=last && *at==dst) incoming.set(at-labels.begin());
-            }
-        }
-        if (ins.mnemonic!=ZYDIS_MNEMONIC_NOP)
-            boundary=cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR ||
-                     cat==ZYDIS_CATEGORY_CALL || ins.mnemonic==ZYDIS_MNEMONIC_INT3;
-        ip+=ins.length;
-    }
-    if (extended && pending) {
-        unsigned unproved=0;
-        for (unsigned n=0;n<pending;++n) {
-            const auto label=fallthrough[n];
-            const auto at=std::lower_bound(labels.begin(),last,label);
-            if (!incoming.test(at-labels.begin())) fallthrough[unproved++]=label;
-        }
-        pending=unproved;
-        if (pending && physical[0]!=after) return {};
+    if (last-labels.begin()<(byte && !extent ? 2 : 3) ||
+        last[-1]-after>(guarded ? 65536u : RelativeBoundaries::reach) ||
+        !stream.through(image,range.second,last[-1])) return {};
+    CFGIncoming incoming;
+    incoming.build(after,stream.code.ops,{},{});
+    if (!extent && labels.front()!=after && labels.front()!=run.repeat_end && incoming.into(after).empty()) return {};
+    const bool extended=guarded && last[-1]-after>=RelativeBoundaries::reach;
+    for (auto it=labels.begin();it!=last;++it) {
+        const auto ip=*it;
+        if (!stream.aligned(ip)) return {};
+        if (std::ranges::binary_search(stream.code.labels,ip)) continue;
+        // A direct arrival can justify a fall-through boundary, including
+        // a backward branch from a later case. A remote target cannot
+        // borrow a short prefix's unverified instruction stream.
+        const auto refs=incoming.into(ip);
+        if (ip-after<RelativeBoundaries::reach ? !refs.empty() : extended &&
+            std::ranges::any_of(refs,[&](const auto &e) {return e.from>=after;})) continue;
+        if (physical[0]!=after || (!extended && ((!field && !byte && !word) || bias))) return {};
+        fallthrough[pending++]=ip;
     }
     // A resumable function can enter directly after ordinary field
     // initialization. Alignment alone is not evidence for such an entry.
@@ -1604,10 +1624,7 @@ std::optional<SwitchTable> relative_roots(const Image &image,Window w,std::span<
 
 // Keep this last. A proven branch, mask or constant must never be
 // widened merely because another indexed jump uses adjacent storage.
-std::optional<SwitchTable> adjacent_table(const Image &image,Window w,std::span<const std::uint32_t> ips,
-    FunctionRegions::Span range,
-    SwitchView view,const std::map<std::uint32_t,SwitchTable> *known) {
-    if (w.empty()) return {};
+std::optional<SwitchTable> ConditionalSlots::pointers() const {
     const auto &jump=w.back();
     if (!pointer_load(jump.address_width,jump.a) || jump.a.mem.base!=ZYDIS_REGISTER_NONE) return {};
     const auto address=image.from_va(static_cast<std::uint64_t>(jump.a.mem.disp.value));
@@ -3015,16 +3032,13 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     const Window sequence{decoded.data(),ips.size()};
     const auto local=sequence.subspan(first);
     if (local.empty()) return {};
-    if (pushed_constant) {
-        if (!known && view!=SwitchView::Destinations) return {};
-        return relative_roots(image,local,ips,{start,end},known);
-    }
+    const ConditionalSlots fallback{image,local,ips,{start,end},view,known};
+    if (pushed_constant) return fallback.relative();
     if (frame_slot(local.back().a,local.back().address_width) &&
         address_definition(local,static_cast<int>(local.size())-1,local.back().a)<0) {
-        if (view==SwitchView::Local || view==SwitchView::Inputs) return {};
-        if ((!known && view!=SwitchView::Destinations) ||
-            !spilled_jump(local,decoded[ips.size()-1].a)) return {};
-        return relative_roots(image,local,ips,{start,end},known);
+        if (view==SwitchView::Local || view==SwitchView::Inputs ||
+            (!known && view!=SwitchView::Destinations) || !spilled_jump(local,decoded[ips.size()-1].a)) return {};
+        return fallback.relative();
     }
     auto result=prove(local);
     if (provisional && (!result || result->partial_paths)) return provisional;
@@ -3033,10 +3047,7 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     // without assigning the unrelated branch as the switch default.
     if (!result && independent && ips.size()-independent>=5)
         result=prove(sequence.subspan(independent));
-    if (view==SwitchView::Local || view==SwitchView::Inputs) return result;
-    if (!result && (known || view==SwitchView::Destinations))
-        result=relative_roots(image,local,ips,{start,end},known);
-    if (!result) return adjacent_table(image,sequence.subspan(first),ips,{start,end},view,known);
-    return result;
+    if (result || view==SwitchView::Local || view==SwitchView::Inputs) return result;
+    return reg(local.back().a,64) ? fallback.relative() : fallback.pointers();
 }
 } // namespace dfa::native

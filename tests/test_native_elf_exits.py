@@ -204,7 +204,7 @@ def check_wrappers(query):
     assert "42" in str(body) or "0x2a" in str(body), body
 
 
-def closed_frames(*helpers, trailer="", personality=False, writable=False, imports=None, caller=None):
+def closed_frames(*helpers, trailer="", personality=False, writable=False, imports=None, caller=None, spacing=32):
     # An indexed FDE per body. The first function calls 1020 after a push.
     data = image(0) if imports is None else invoice(**imports)
     ph = 3 if imports is None else 5
@@ -230,8 +230,8 @@ def closed_frames(*helpers, trailer="", personality=False, writable=False, impor
     for i, text in enumerate(rows):
         code = bytes.fromhex(text)
         off = header + 8 + len(cie) + i*24
-        rva = 0x1000 + 32*i
-        data[0x200+i*32:0x200+i*32+len(code)] = code
+        rva = 0x1000 + spacing*i
+        data[0x200+i*spacing:0x200+i*spacing+len(code)] = code
         struct.pack_into("<ii", data, 0x30c+i*8, rva-0x2000, off)
         rules = b"\x04"+struct.pack("<i", 0xec-off-17) if personality else b"\x00"
         if code[0] in (0x50, 0x55):
@@ -336,6 +336,62 @@ def check_closed_joins(query):
         data = closed_frames(direct, caller=caller)
         raw, calls = query(data, b"function-asm 1000\ncalls 1000\n")
         assert "noreturn" not in str((raw, calls)), (raw, calls)
+
+
+def exit_dispatch(helper=True, gap="66 90", terminal=True, peer=True, independent=True, **options):
+    # The slow arm destroys the hoisted base before calling a terminal
+    # helper. Its apparent continuation is another case with a back edge.
+    code = bytearray.fromhex("53 48 8d 1d")
+    code += struct.pack("<i", 0x20c0 - 0x1008)
+    code += bytes.fromhex("89 f8 85 ff 75 02 89 f0")
+    guard = len(code)
+    code += bytes.fromhex("83 f8 02 77 00 48 63 0c 83 48 01 d9 ff e1")
+    cold = len(code)
+    code += bytes.fromhex("31 db e8")
+    code += struct.pack("<i", (0x40 if helper else 0x50) - len(code) - 4)
+    code += bytes.fromhex(gap)
+    again = len(code)
+    code += bytes.fromhex("89 f0 eb")
+    code += bytes([(guard - len(code) - 1) & 255])
+    done = len(code)
+    code += bytes.fromhex("5b c3")
+    code[guard+4] = len(code) - guard - 5
+    if peer:
+        code += b"\xe8"
+        code += struct.pack("<i", 0x50 - len(code) - 4)
+    else:
+        code += bytes.fromhex("5b c3")
+    assert len(code) <= 64
+    leaf = "50 e8 0a000000" + ("" if terminal else " 58 c3")
+    data = closed_frames(leaf, caller=code.hex(), imports=options, spacing=64)
+    struct.pack_into("<3i", data, 0x3c0, *(v - 0x10c0 for v in (cold, again if independent else done, done)))
+    return data
+
+
+def check_exit_dispatch(query):
+    cmds = [b"function-asm 1000 64", b"switches 1000 8", b"calls 1000 8", b"explain 1000 64",
+            b"explain 101c[*] 8"]
+    for opts, closed in (
+            ({}, True), (dict(helper=False), True), (dict(gap="90"), True),
+            (dict(gap="89 c0"), False),  # The gap can change upper bits.
+            (dict(peer=False), False),   # No corroborating import in caller.
+            (dict(independent=False), False),  # Case lacks an independent predecessor.
+            (dict(name="ordinary"), False), (dict(terminal=False), False),
+            (dict(info=0x22), False)):
+        data = exit_dispatch(**opts)
+        views = query(data, b"\n".join(cmds)+b"\n")
+        assert query(data, b"\n".join(reversed(cmds))+b"\n") == views[::-1], (opts, views)
+        raw, catalog, calls, body, cases = views
+        for view in (raw, catalog, calls, body):
+            assert ("partial" not in view["scope"]) == closed, (opts, view)
+        assert len(catalog["lines"]) == 1 and catalog["lines"][0]["rva"] == 0x101c, catalog
+        assert catalog["lines"][0]["text"].startswith(("switch " if closed else "possible ") +
+                                                     "eax[0..2] default "), catalog
+        assert ("noreturn" in next(r["text"] for r in raw["lines"] if r["rva"] == 0x1020)) == closed, raw
+        if closed:
+            shift = len(bytes.fromhex(opts.get("gap", "66 90")))
+            assert [r["rva"] for r in cases["lines"]] == [0x101e, 0x1025+shift, 0x1029+shift], cases
+            assert cases["scope"] == "switch; 3 slots", cases
 
 
 def check_same_frame_import_joins(query):
@@ -600,6 +656,7 @@ def check(exe, root):
     check_closed_frames(query)
     check_closed_joins(query)
     check_same_frame_import_joins(query)
+    check_exit_dispatch(query)
     check_detached_joins(query)
     check_version_lists(query)
     check_imported_tails(query)

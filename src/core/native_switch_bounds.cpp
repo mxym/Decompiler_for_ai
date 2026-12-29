@@ -1973,6 +1973,7 @@ struct Query {
     unsigned field_limit=0;
     bool capture=false;
     SwitchFacts::Memo::Budget *budget=nullptr;
+    std::span<const std::uint32_t> exit_sites{};
 };
 
 // A taken edge can land on MOVZX esi,ax immediately before JMP [rsi*8+...].
@@ -2000,7 +2001,7 @@ bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsig
 std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std::uint32_t end,
                                     const Tables *known,const Query &query) {
     const auto [goal,load,jump,index,base,targets,ordered,checked,facts,final_nop,local_writes,local_pairs,
-                missing,indices,field_limit,capture,budget]=query;
+                missing,indices,field_limit,capture,budget,exit_sites]=query;
     auto *snapshot=capture && facts && targets.empty() ? &facts->summary : nullptr;
     const bool spill_labels=goal==Goal::SpillLabels;
     const bool copied=checked>=0 && (goal==Goal::Probe || spill_labels);
@@ -2562,7 +2563,8 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                 }
                 if (adjacent) terminal=exits.ends_cold_arm(ip,*target);
             }
-            if (terminal || exits.stops(ip,target)) continue;
+            if (terminal || exits.stops(ip,target) || (closing && !exit_sites.empty() &&
+                std::ranges::binary_search(exit_sites,ip))) continue;
             if (closing && target && !image.is_elf() &&
                 arms.get(*target,[&]{return exits.ends_switch_arm(*target);})) continue;
         }
@@ -2741,7 +2743,8 @@ std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint
 }
 
 bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,std::uint32_t last,bool padded,
-                   std::vector<std::uint32_t> *missing=nullptr,SwitchFacts::Workspace *scratch=nullptr) {
+                   std::vector<std::uint32_t> *missing=nullptr,SwitchFacts::Workspace *scratch=nullptr,
+                   std::span<const std::uint32_t> exits={}) {
     std::uint32_t jump=0;
     for (const auto &[ip,table]:tables) {
         if (!table.possible() || table.checked_local_domain()) continue;
@@ -2756,6 +2759,7 @@ bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,s
         !FunctionRegions{image,*fn,framed}.locate(last,true).second)) return false;
     Query query{Goal::Closure,first,jump,0,0,{}};
     query.missing=missing;
+    query.exit_sites=exits;
     query.facts=scratch;
     if (padded) {
         // The enclosing extent still has a fall-through. An independently
@@ -3006,11 +3010,11 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
 }
 
 bool switch_coverage(const Image &image,Tables &tables,std::string &partial,
-                     std::uint32_t first,std::uint32_t last) {
+                     std::uint32_t first,std::uint32_t last,std::span<const std::uint32_t> exits) {
     const bool clean=partial.empty();
     const bool padded=partial=="extent ends at fall-through";
     if ((partial.empty() || partial=="interrupt transfer" || padded) &&
-        closed_tables(image,tables,first,last,padded)) {
+        closed_tables(image,tables,first,last,padded,nullptr,nullptr,exits)) {
         // A bounded pointer run can be complete for local predecessors
         // without proving which indices are valid source cases. The
         // joint walk rechecked the base and mask at every table read.

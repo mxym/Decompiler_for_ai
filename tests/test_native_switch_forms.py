@@ -1203,6 +1203,15 @@ def run(exe, root):
         slots = list(first)+(126 if full else 1)*[0x1060, 0x1068]
         if change == "unreachable":
             data[0x250:0x254] = bytes.fromhex("c3 90 90 90")
+        elif change == "call-target":
+            # A CALL into the candidate is not a control-flow predecessor.
+            data[0x250:0x258] = bytes.fromhex("e8 03000000 c3 90 90")
+        elif change == "trap":
+            data[0x250:0x258] = bytes.fromhex("cc 90 90 90 90 90 90 90")
+        elif change == "cycle":
+            data[0x250:0x258] = bytes.fromhex("eb 02 90 90 eb fa 90 90")
+        elif change == "loop-exit":
+            data[0x250:0x258] = bytes.fromhex("85 ff 74 04 eb fa 90 90")
         elif change == "middle":
             slots[1] += 1
         elif change == "foreign-middle":
@@ -1246,7 +1255,10 @@ def run(exe, root):
         assert [r["rva"] for r in remote["lines"]] == [0x1058], remote
         accesses = [r["text"] for r in fields["lines"] if r["rva"] >= 0x1018]
         assert accesses == (["arg1+0x10 read32", "arg1+0x14 read32"][:1 if shared else 2] if full else [])
-    for change in ("unreachable", "middle", "foreign-middle", "different-base", "misaligned", "hole"):
+    _, slots, (_, page, rest, _, _, _, _) = neighbors(change="loop-exit")
+    assert [r["rva"] for r in page["lines"] + rest["lines"]] == list(slots)
+    for change in ("unreachable", "call-target", "trap", "cycle", "middle", "foreign-middle",
+                   "different-base", "misaligned", "hole"):
         _, _, (asm, one, _, _, _, local, _) = neighbors(change=change)
         assert "error" in one and "unresolved indirect jump" in asm["scope"] and not local["lines"], change
     for change in ("extra-local", "bypass"):
