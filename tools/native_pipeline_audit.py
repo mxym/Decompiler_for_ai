@@ -65,7 +65,7 @@ value local returned-effects bool preserved_on_returns(
 value flow register-joins Definitions reaching_definitions(
 value flow register-loops loop_origin(
 value flow stack-predecessors void joined_stack(
-value flow vector-joins class VectorInputs
+value flow vector-joins struct Work { unsigned block; XmmPart part; };
 value use register-liveness dead_in_graph(
 value integer_select integer-select void compact_integer_selects(
 value stride prefix-graph struct PrefixGraph {
@@ -113,6 +113,7 @@ FOLDS = {
     "input-bank": ("AbiEquation", "solve_abi(root,budget,BankProof::update)"),
     "owner-bank": ("AbiEquation", "unused_bank(image,owner,out,out.through,integer,work,Scope::Site)"),
     "register-joins": ("BraunSSA", "origin_definitions(*g.cfg,g.origin,image,"),
+    "vector-joins": ("BraunSSA", "BraunSSA ssa(cfg,entry,before,remaining,image,reg,"),
 }
 MOVED = {}
 

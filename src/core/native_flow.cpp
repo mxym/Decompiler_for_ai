@@ -12,6 +12,7 @@
 #include "native_function.hpp"
 #include "native_function_cfg.hpp"
 #include "native_micro_ir.hpp"
+#include "native_register_ssa.hpp"
 #include "native_call_predecessors.hpp"
 #include "native_local.hpp"
 #include "native_noreturn.hpp"
@@ -1613,13 +1614,8 @@ std::optional<NativeAnswer> joined_paths(const FlowAnalysis &g,const Image &imag
 // same block and lanes adds no evidence, including around loop back edges.
 void xmm_predecessors(const FlowAnalysis &g,const Image &image,unsigned header,std::uint32_t entry,
                       std::span<const XmmPart> live,bool known_entry,NativeAnswer &out,const OriginScan &query) {
-    struct Work { unsigned block; XmmPart part; };
-    std::vector<Work> todo;
-    std::unordered_map<unsigned,unsigned> visited;
-    const auto entry_block=g.cfg->block_at(entry);
     const auto use=g.code.ops[g.cfg->blocks[header].first].ip;
-    constexpr unsigned max_states=128,max_ops=1024;
-    unsigned remaining=max_ops;
+    unsigned remaining=std::min(65536u,origin_join_work(*g.cfg)*2);
     bool bounded=false,unresolved=false;
     OriginAssumptions assumptions;
     struct Evidence {std::uint32_t use; unsigned sequence; NativeLine line;};
@@ -1651,36 +1647,52 @@ void xmm_predecessors(const FlowAnalysis &g,const Image &image,unsigned header,s
         }
         return source.xmm_pending;
     };
-    auto enqueue=[&](unsigned block,XmmPart part) {
-        if (block==entry_block) {
+    // Only enqueue a new operand when a physical instruction consumes
+    // another register or lane. BraunSSA owns predecessor search and
+    // phi elimination, including cycles through unchanged registers.
+    struct Operand { unsigned before; XmmPart part; };
+    std::vector<Operand> operands;
+    std::unordered_map<std::uint64_t,unsigned> requested;
+    const auto enqueue=[&](unsigned before,XmmPart part) {
+        auto &seen=requested[std::uint64_t(before)*32+part.id];
+        const auto lanes=part.lanes&~seen;
+        if (!lanes) return;
+        seen|=lanes;
+        operands.push_back({before,{part.id,lanes}});
+    };
+    const auto &cfg=*g.cfg;
+    for (auto part:live) enqueue(cfg.blocks[header].first,part);
+    std::vector<std::uint32_t> path;
+    for (std::size_t i=0;i<operands.size();++i) {
+        const auto [before,part]=operands[i];
+        if (!remaining) {bounded=true;break;}
+        --remaining;
+        const SSARegister reg{SSARegister::Bank::LowVector,part.id,part.lanes};
+        // A call or an extended instruction needs the full prefix for
+        // saved lanes, mask inputs and frame-relative spills. Resolve it
+        // in the same transfer function as a linear vector query.
+        BraunSSA ssa(cfg,entry,before,remaining,image,reg,
+                     [](unsigned,const MicroOp &){return BraunSSA::Step::Write;});
+        const auto inputs=ssa.sources();
+        bounded|=ssa.bounded();
+        unresolved|=inputs.unresolved;
+        if (inputs.from_entry) {
             if (known_entry) scan(part,{},true);
             else unresolved=true;
         }
-        const auto pred=g.cfg->predecessors(block);
-        if ((pred.empty() && block!=entry_block) || g.cfg->external(block) || g.cfg->call_entry(block,entry)) unresolved=true;
-        for (auto id:pred) {
-            const auto key=id*32+part.id;
-            const auto it=visited.find(key);
-            const auto next=part.lanes&~(it==visited.end() ? 0u : it->second);
-            if (!next) continue;
-            if (todo.size()>=max_states) {bounded=true;break;}
-            visited[key]|=next;
-            todo.push_back({id,{part.id,next}});
+        for (auto pos:inputs.writers) {
+            const auto first=cfg.blocks[cfg.owner[pos]].first;
+            const auto length=pos-first+1;
+            const auto size=std::min(length,remaining);
+            if (!size) {bounded=true;break;}
+            remaining-=size;
+            path.clear();
+            path.reserve(size);
+            for (auto j=pos+1-size;j<=pos;++j) path.push_back(cfg.instructions[j].ip);
+            const auto next=scan(part,path,false);
+            if (size<length && !next.empty()) {bounded=true;continue;}
+            for (auto input:next) enqueue(first,input);
         }
-    };
-    for (const auto part:live) enqueue(header,part);
-    for (std::size_t i=0;i<todo.size();++i) {
-        const auto [block,part]=todo[i];
-        const auto &b=g.cfg->blocks[block];
-        std::array<std::uint32_t,128> path;
-        const auto length=b.last-b.first+1;
-        const auto size=std::min<unsigned>({length,remaining,static_cast<unsigned>(path.size())});
-        if (!size) {bounded=true; break;}
-        for (unsigned j=0;j<size;++j) path[j]=g.code.ops[b.last+1-size+j].ip;
-        remaining-=size;
-        const auto next=scan(part,std::span(path).first(size),false);
-        if (size<length && !next.empty()) {bounded=true;continue;}
-        for (auto input:next) enqueue(block,input);
     }
     std::sort(found.begin(),found.end(),[](const Evidence &a,const Evidence &b) {
         if (a.use!=b.use) return a.use<b.use;
@@ -4476,10 +4488,10 @@ static NativeAnswer local_evidence(const Image &image,FlowAnalysis &g,FlowRange 
         source.complete_return=function_entry && reached && !join && repeats.empty() &&
             g.code.partial.empty() && !g.cfg->has_extra_entry(range.start) && g.cfg->blocks.size()==1 &&
             !g.code.switch_limited && target==ops.back().ip && ops.front().ip==range.start;
-        // A vector predecessor belongs to the transfer point, never
-        // to a later integer use. Require a complete local prefix for
-        // the SysV handoff; its separate CVTT path checks local closure.
-        source.follow_xmm=function_entry && (!image.sysv_abi() || (image.is_elf() && reached && !join)) &&
+        // Convert at the source instruction. The handoff traces only
+        // its prefix, so later writes at the integer use cannot flow
+        // backwards into the FP or bit-copy operand.
+        source.follow_xmm=function_entry && (!image.sysv_abi() || image.is_elf()) &&
             !image.go_code(range.start);
     }
     VectorInputs inputs(g,image,range.start);

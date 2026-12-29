@@ -433,8 +433,8 @@ def check_cvtt_sources(exe, directory):
         ("memory", "f3 0f 2c 07 c3", "eax",
          [(0, "cvttss2si eax, [rdi]")], None),
     )
-    # Both XMM definitions are recoverable only from the conversion's
-    # own query. Never replay this pending lane at the integer query site.
+    # Querying the conversion result must preserve both operands proved
+    # at the conversion, including the arm that supplied each one.
     code = bytes.fromhex("85 d2 74 06 66 0f 6e c7 eb 04 66 0f 6e c6 f3 0f 2c c0 c3")
     data = elf_image(0)
     struct.pack_into("<Q", data, 24, 0)
@@ -444,12 +444,14 @@ def check_cvtt_sources(exe, directory):
     path = directory / "cvtt_join.so"
     path.write_bytes(data)
     for compact in (False, True):
-        scalar, vector, first, end = session(
+        scalar, vector, *pages, end = session(
             exe, path, "origin 1012,eax", "origin 100e,xmm0.f32",
-            "origin 1012,eax 1", "next", compact=compact, errors=("no next page",))
-        assert scalar["lines"] == [{"rva": 0x100e, "text": "cvttss2si eax, xmm0"}], scalar
-        assert scalar["scope"] == "known predecessor path" and not scalar["limited"], scalar
-        assert first["lines"] == scalar["lines"] and end["error"] == "no next page"
+            "origin 1012,eax 1", *["next"]*5, compact=compact, errors=("no next page",))
+        assert scalar["lines"] == [{"rva": 0x100e, "text": "cvttss2si eax, xmm0"}] + vector["lines"], scalar
+        assert "control-flow join" in scalar["scope"] and not scalar["limited"], scalar
+        assert "entry edi (SysV integer arg1)" in str(scalar) and "entry esi (SysV integer arg2)" in str(scalar)
+        assert all(x["limited"] for x in pages[:-1]) and not pages[-1]["limited"]
+        assert [p["lines"][0] for p in pages] == scalar["lines"] and end["error"] == "no next page"
         assert [(row["rva"], row["text"]) for row in vector["lines"] if "movd" in row["text"]] == [
             (0x1004, "via +0x1004: movd xmm0, edi"), (0x100a, "via +0x100a: movd xmm0, esi")], vector
 

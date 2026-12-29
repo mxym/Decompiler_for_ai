@@ -71,9 +71,20 @@ def check(exe, path):
                                      f"origin {use:x},xmm0.f32", f"origin {end:x},rcx")
         writes = [(0x1006, "mov r12, [rax]"), (0x100b, "mov r12, [rsp+0x20]")]
         assert [(r["rva"], r["text"].split(" ;")[0]) for r in direct["lines"]] == writes, direct
-        for source in ([lane, copy] if pe else [lane]):
+        for source in (lane, copy):
             evidence = [(r["rva"], r["text"]) for r in source["lines"] if r["text"].startswith("base")]
             assert evidence == [(ip, "base(2): " + op) for ip, op in writes], source
+    # Both writers are separated from a low lane conversion by thousands
+    # of joins. Reusing XMM0 after conversion must not alter its operand.
+    for padding in ("", "0f57c0"):
+        branches = "85d2 7406 660f6ec1 eb04 660f6ec2 " + diamond*1450
+        conversion = 0x1000 + len(bytes.fromhex(branches))
+        end = fixture(path, branches + "f30f2cc0 " + padding)
+        result, lane = session(exe, path, f"origin {end:x},eax", f"origin {conversion:x},xmm0.f32")
+        for answer in (result, lane):
+            assert [r["rva"] for r in answer["lines"] if "movd xmm0" in r["text"]] == [0x1004, 0x100a], answer
+            assert "xorps" not in str(answer) and "budget" not in answer["scope"], answer
+        assert result["lines"][0]["rva"] == conversion, result
     # A definition at the very end of the straight-line budget is
     # visible. A single extra instruction must never imply a fresh input.
     for count in (65535, 65536):
