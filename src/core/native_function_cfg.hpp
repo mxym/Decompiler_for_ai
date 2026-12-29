@@ -207,28 +207,37 @@ struct FunctionCFG {
     // at each branch. The graph supplies boundaries, edges and fuel,
     // including repeated visits on loops with concrete bounds.
     enum class Route { Reject, Fall, Taken, Done };
+    // A state split within a block (for example, a conditional move)
+    // may resume at a frozen instruction index. This neither marks an
+    // entry nor adds an incoming edge to the underlying graph. A fall
+    // off the listing is distinct from a consumer-confirmed stop.
+    template<class Transfer>
+    Route project_from(unsigned first,unsigned &work,Transfer transfer) const {
+        if (first>=owner.size()) return Route::Reject;
+        for (;;) {
+            const auto &b=blocks[owner[first]];
+            auto next=b.fall;
+            for (auto i=first;i<=b.last;++i) {
+                if (!work) return Route::Reject;
+                --work;
+                const auto route=transfer(i,instructions[i]);
+                if (route==Route::Done || route==Route::Reject) return route;
+                if (route==Route::Taken) {
+                    if (i!=b.last || b.taken==absent) return Route::Reject;
+                    next=b.taken;
+                } else if (instructions[i].stops()) return Route::Reject;
+            }
+            if (next==absent) return Route::Fall;
+            first=blocks[next].first;
+        }
+    }
     template<class Transfer>
     bool project(std::uint32_t entry,unsigned &work,Transfer transfer) const {
-        auto block=block_at(entry);
-        if (block==absent || instructions[blocks[block].first].ip!=entry) return false;
-        while (block!=absent) {
-            const auto &b=blocks[block];
-            auto next=b.fall;
-            for (auto i=b.first;i<=b.last;++i) {
-                if (!work) return false;
-                --work;
-                const auto &op=instructions[i];
-                const auto route=transfer(op);
-                if (route==Route::Done) return true;
-                if (route==Route::Reject) return false;
-                if (route==Route::Taken) {
-                    if (i!=b.last || b.taken==absent) return false;
-                    next=b.taken;
-                } else if (op.stops()) return false;
-            }
-            block=next;
-        }
-        return false;
+        const auto i=index_at(entry);
+        if (i==absent || blocks[owner[i]].first!=i) return false;
+        return project_from(i,work,[&](unsigned,const FlowInstruction &op) {
+            return transfer(op);
+        })==Route::Done;
     }
     const MicroIR &micro_ir() const;
     KnownCache &known_cache() const;

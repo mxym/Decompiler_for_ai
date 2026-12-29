@@ -2513,6 +2513,29 @@ struct Binding {
         return true;
     }
 
+    // A callee can have an unclassified result on one arm and a
+    // receiver check followed by a non-writing return on another.
+    // Resolve only the result-buffer ambiguity of an already matched
+    // group. Preserve its exact widths and its open extent.
+    bool tested_receiver(const State &s,const WinEntryReads &audit,const WinStackUse &in) const {
+        if (!in.check_return || in.physical || !in.open || in.declared || in.discover || in.recheck ||
+            in.vectors || in.floating || in.relayed || in.bits!=use.bits || in.stack!=use.stack ||
+            !audit.tested_receiver_exit || !audit.independent_return || !(audit.prior_contents&1) ||
+            audit.modified || audit.self_call || audit.escaped || audit.indexed ||
+            audit.bytes!=audit.needed || peer || !s.reset || s.assigned!=15 || s.duplicates ||
+            s.frame_unknown || s.unbounded_store || s.escaped || s.argument(use.count).possible ||
+            !independent(s) || !observed_positions(in,audit,1)) return false;
+        for (unsigned i=0;i<4;++i) {
+            const auto &r=s.regs[i];
+            if (r.fresh<use.bits[i] || r.written<32 || r.vector_live) return false;
+        }
+        for (unsigned i=0;i<use.count;++i) {
+            const auto &cell=s.argument(i);
+            if (cell.aliased || cell.bits!=use.stack[i]) return false;
+        }
+        return true;
+    }
+
     bool independent(const State &s) const {
         return !s.unplaced(use.count) && prepared(s);
     }
@@ -3715,6 +3738,8 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
             if (!index->consumers(image,entry,target,binding,required)) return false;
         }
     }
+    if (use.physical && !self && audit && binding.tested_receiver(s,*audit,layout.stack_use))
+        use.physical=false;
     binding.apply(s,layout,call);
     if (use.physical && !self) {
         // Optional hints cannot spend another site's proof budget.

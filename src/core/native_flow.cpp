@@ -348,6 +348,8 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         if (input_tables && code.switches.size()>=*input_tables) return false;
         const auto span=regions.locate(jump);
         const bool local=span==regions.initial;
+        const bool nested=input_kind==LocalBody::Nested;
+        const auto projection=nested ? SwitchView::Destinations : SwitchView::Inputs;
         auto table=switch_at(image,jump,span.first,span.second,[&](auto ip) {
             for (unsigned n=1;n<=std::min(ip-span.first,15u);++n) {
                 const auto status=local ? visited.status(ip-r.start-n) : remote.status(ip-n);
@@ -355,11 +357,11 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 if (input_tables && !status) break;
             }
             return 0u;
-        },input_tables ? SwitchView::Inputs : SwitchView::Cases,&code.switches,
+        },input_tables ? projection : SwitchView::Cases,&code.switches,
             local && !input_tables ? &facts : nullptr);
         if (!table) return false;
         if (input_tables) {
-            if (!input_switch_local(*table,span.first,span.second,false) || table->distinct_targets>budget)
+            if (!input_switch_local(*table,span.first,span.second,nested) || table->distinct_targets>budget)
                 return false;
         } else if (!table->roots_only) facts.adding(*table);
         table->each_transfer([&](auto target,unsigned) {
@@ -375,9 +377,18 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         } else code.switches.emplace(jump,std::move(*table));
         return true;
     };
+    // A short must-proof needs evidence on both sides of each fork.
+    // Visit the pending blocks in breadth-first order so a long suffix
+    // cannot spend the entire prefix before the other arm is decoded.
+    const bool branches=input_kind==LocalBody::Branches;
+    std::size_t head=0;
     while (!todo.empty()) {
-        auto ip = todo.back();
-        todo.pop_back();
+        auto ip=branches ? todo[head++] : todo.back();
+        if (!branches) todo.pop_back();
+        else if (head==todo.size()) {
+            todo.clear();
+            head=0;
+        }
         const auto span = regions.locate(ip,true);
         const bool local = span == regions.initial;
         if (split && !local && span.second) budget=split_landing_budget;
@@ -409,14 +420,18 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 conflict(marks,ip,at,op.length);
                 break;
             }
-            if (op.flow==Flow::Call && !input_tables) {
-                op.no_return=exit_calls.stops(op.ip,op.target==missing ? std::nullopt : std::optional{op.target});
+            if (op.flow==Flow::Call && (!input_tables || cleanups)) {
+                if (!input_tables)
+                    op.no_return=exit_calls.stops(op.ip,op.target==missing ? std::nullopt : std::optional{op.target});
                 if (cleanups) {
                     auto *row=split && !local ? &split->row(image,span) : nullptr;
                     auto &calls=row ? row->calls : primary;
                     if (auto target=calls.activate(ip,std::uint64_t(ip)+op.length)) {
-                        code.labels.push_back(target);
-                        todo.push_back(target);
+                        if (input_tables && (target<span.first || target>=span.second)) calls.partial=true;
+                        else {
+                            code.labels.push_back(target);
+                            todo.push_back(target);
+                        }
                     }
                     if (calls.invalid || calls.partial) {
                         issue("partial protected call");
@@ -451,6 +466,10 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             if (op.stops())
                 break;
             ip += op.length;
+            if (branches && op.flow==Flow::Conditional && ip<span.second) {
+                todo.push_back(ip);
+                break;
+            }
             if (ip == span.second) {
                 if (!input_tables && regions.locate(ip).second) todo.push_back(ip);
                 else if (regions.ends_at_entry()) {
@@ -4981,11 +5000,13 @@ void collect_split_landing_pads(const Image &image,FlowRange range,ExceptionPath
 }
 
 FlowListing discover_local_body(const Image &image,FlowRange range,unsigned budget,unsigned input_tables,
-                                LocalBody kind) {
+                                LocalBody kind,const ExceptionPaths *cleanups) {
     if (!range.end || *range.end<=range.start || !budget) return {};
+    if (cleanups && (kind!=LocalBody::Direct || !cleanups->gnu_roots || !cleanups->cleanup_only))
+        return {};
     const auto bytes=extent(image,range,0);
     return discover(image,range,bytes,{},budget,image.contiguous_code(range.start,bytes.size()),
-                    input_tables!=0,false,TransferView::Edges,nullptr,{},nullptr,input_tables,kind);
+                    input_tables!=0,false,TransferView::Edges,cleanups,{},nullptr,input_tables,kind);
 }
 
 FlowListing peer_listing(const Image &image,FlowRange range,const ExceptionPaths *cleanups) {

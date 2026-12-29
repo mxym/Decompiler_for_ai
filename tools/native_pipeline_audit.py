@@ -149,6 +149,7 @@ FOLDS = {
     "returned-effects": ("AbiEquation", "} else if (!abi_inputs(cfg,0,count,Depth{},credit,run)) return {};"),
     "adjacent-table": ("FunctionCFG", "const auto live=cfg.reaching(cfg.block_at(uses));"),
     "relative-roots": ("CFGIncoming", "incoming.build(after,stream.code.ops,{},{});"),
+    "probed-allocation": ("InputValues", "r={.zero=r.zero,.checked=exact};"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

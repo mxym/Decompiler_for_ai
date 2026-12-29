@@ -470,7 +470,7 @@ std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMn
                                                 std::optional<std::uint64_t> immediate={},bool inverse=false);
 // A leaf rejects a CALL before inspecting its target. Direct bodies
 // can include an unselected cold call, but never expand its callee.
-enum class LocalBody { Leaf, Direct };
+enum class LocalBody { Leaf, Direct, Nested, Branches };
 bool discover_local_body(const Image &image,std::uint32_t start,std::uint32_t end,FunctionCode &out,
                          unsigned budget,LocalBody kind);
 // The direct input projection preserves the ordinary edge at every
@@ -478,8 +478,11 @@ bool discover_local_body(const Image &image,std::uint32_t start,std::uint32_t en
 // first CALL and counts that instruction in its incomplete prefix.
 // Nonlocal transfers stay at the boundary. Table candidates require a
 // separate check of selector coverage before their facts can be used.
+// Nested inputs require an unconditional selector. Verified cleanup
+// entries are activated only by a covered call, never as normal edges.
+// Branches shares a bounded prefix between the two arms of a conditional.
 FlowListing discover_local_body(const Image &image,FlowRange range,unsigned budget,unsigned input_tables,
-                                LocalBody kind=LocalBody::Direct);
+                                LocalBody kind=LocalBody::Direct,const ExceptionPaths *cleanups=nullptr);
 bool independent_result(const FunctionCode &code,bool include_jumps=false,bool include_conditions=false);
 std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry, bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image=nullptr,

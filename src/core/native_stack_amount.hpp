@@ -7,212 +7,229 @@
 #include <bit>
 #include <cstdint>
 #include <optional>
-#include <span>
 
 namespace dfa::native {
 
-// A verified page walk establishes SP' = SP - size. If size
-// and an index came from the same bounded value X, keep
-//   size >= a*X + lo,  index <= b*X + hi
-// to bound SP' + index*scale. A mask or narrowing that might
-// wrap starts a fresh value. This small replay runs at probes only.
-class ProbedAllocation {
+// A straight-line input transfer knows bits, sizes and copies of an
+// amount checked by a page walk. Compute all three from the same old
+// operands before changing the destination. No fact crosses a join.
+struct InputValues {
     using Ins=ZydisDecodedInstruction;
     using Operand=ZydisDecodedOperand;
-public:
+    using Bits=std::uint64_t;
     static constexpr unsigned stack_limit=1u<<20;
-    struct Forward { unsigned from=0,to=0; };
-private:
+
+    // size >= rate*X + lo and index <= rate*X + hi. A mask that
+    // could wrap starts a fresh X. A zero source denotes a constant.
     struct Form {
         unsigned source=0,rate=0;
         int lo=0,hi=0;
-        unsigned maximum=UINT32_MAX;
-        bool known() const { return maximum<=stack_limit; }
+        unsigned maximum=UINT32_MAX,first=0;
+        bool known() const {return maximum<=stack_limit;}
         Form add(int delta,unsigned scale=1) const {
             if (!known() || !scale || scale>8 || rate>stack_limit/scale ||
                 delta<0 || unsigned(delta)>stack_limit ||
                 maximum>(stack_limit-unsigned(delta))/scale) return {};
             return {source,rate*scale,lo*int(scale)+delta,hi*int(scale)+delta,
-                    maximum*scale+unsigned(delta)};
+                    maximum*scale+unsigned(delta),first};
         }
-        Form mask(std::uint64_t bits,unsigned fresh) const {
-            if (!bits || !maximum) return {0,0,0,0,0};
+        Form mask(Bits bits,unsigned at) const {
+            const Form fresh{at,1,0,0,static_cast<unsigned>(bits),at};
+            if (!bits || !maximum) return {0,0,0,0,0,maximum ? at : first};
             const auto lost=(bits&(0-bits))-1;
-            if (known() && lost<=stack_limit &&
-                !(fixed_width::low(std::bit_width(maximum))&~(bits|lost))) {
-                auto value=*this;
-                if (!(rate&lost)) {
-                    value.lo&=~int(lost);
-                    value.hi&=~int(lost);
-                } else {
-                    // All possible low bits are congruent to lo
-                    // modulo gcd(rate,alignment).
-                    const auto step=rate&(0u-rate);
-                    const auto drop=unsigned(lost)+1-step+(unsigned(lo)&(step-1));
-                    if (lo<int(drop)) return {fresh,1,0,0,maximum&~unsigned(lost)};
-                    value.lo-=int(drop);
-                }
-                value.maximum&=~unsigned(lost);
+            if (!known() || lost>stack_limit || (fixed_width::low(std::bit_width(maximum))&~(bits|lost)))
+                return bits<=stack_limit ? fresh : Form{};
+            auto value=*this;
+            if (!(rate&lost)) {
+                value.lo&=~int(lost);
+                value.hi&=~int(lost);
+            } else {
+                // All low bits agree modulo gcd(rate,alignment).
+                const auto step=rate&(0u-rate);
+                const auto drop=unsigned(lost)+1-step+(unsigned(lo)&(step-1));
+                if (lo<int(drop)) return {at,1,0,0,maximum&~unsigned(lost),at};
+                value.lo-=int(drop);
                 value.hi=std::min(value.hi,int(value.maximum));
-                return value;
             }
-            return bits<=stack_limit ? Form{fresh,1,0,0,unsigned(bits)} : Form{};
+            value.maximum&=~unsigned(lost);
+            return value;
         }
     };
-    struct Index { unsigned scale; int adjust; };
-    std::array<Index,16> indices;
-    unsigned live=0,bases=0,mirrors=0,minimum=0;
-public:
-    bool active() const { return bases || mirrors; }
-    void changed_sp() { mirrors=0; }
-    int begin_area() {
-        bases=1u<<4;
-        return int(minimum);
-    }
-    void reset() { live=bases=minimum=mirrors=0; }
-    bool amount(int id) const { return id>=0 && (mirrors&(1u<<id)); }
-    void capture(std::span<const std::uint8_t> bytes,std::span<const std::uint64_t> starts,
-                 unsigned begin,unsigned end,Forward jump) {
-        reset();
-        mirrors=1;
-        std::array<Form,16> values{};
-        std::array<std::uint64_t,16> literals{};
-        unsigned at=begin;
-        // The entry is the current linear walk, never another
-        // predecessor. Skip a long prefix using marked boundaries.
-        if (end-begin>160) {
-            at=end-160;
-            while (at<end && !(starts[at/64]&(std::uint64_t{1}<<(at%64)))) ++at;
+    struct Index {
+        unsigned scale=0;
+        int adjust=0;
+        Index add(unsigned delta) const {
+            if (!scale || delta>stack_limit) return {};
+            const auto extra=adjust+int(delta*scale);
+            return extra>int(8*stack_limit) ? Index{} : Index{scale,extra};
         }
-        while (at<end) {
-            if (at>=jump.from && at<jump.to) {
-                at=jump.to;
-                continue;
+    };
+    struct Value {
+        Bits zero=0,literal=0;
+        unsigned written=0,identity=0;
+        Form size;
+        Index index;
+        bool checked=false,base=false;
+    };
+    std::array<Value,16> registers{};
+    unsigned minimum=0,reloaded=0;
+    int repeat=-1;
+
+    static unsigned offset(ZydisRegister r) {
+        return r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH ? 8 : 0;
+    }
+    Bits operand(const Operand &v) const {
+        if (v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) return ~v.imm.value.u;
+        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) return 0;
+        const auto id=gpr_number(v.reg.value);
+        if (id<0) return 0;
+        return (registers[id].zero>>offset(v.reg.value))&fixed_width::low(v.size);
+    }
+    Value result(const Ins &ins,const Operand *ops,int dst,int copy,bool clear,unsigned at) {
+        Value out;
+        if (clear) {
+            out.zero=UINT64_MAX;
+            return out;
+        }
+        if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return out;
+        if (ins.operand_count_visible==1 && ins.meta.category==ZYDIS_CATEGORY_SETCC) out.zero=~Bits{1};
+        if (ins.operand_count_visible!=2) return out;
+        const auto &src=ops[1];
+        const auto width=ops[0].size;
+        const bool full=(width==32 || width==64) && ins.address_width==64;
+        const bool immediate=src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
+        const auto bits=immediate ? src.imm.value.u&fixed_width::low(width) : 0u;
+        const auto &old=registers[dst];
+        if (full && copy>=0) {
+            auto &from=registers[copy];
+            out.index=from.index;
+            if (width==64) {
+                // Equal identity requires a chain of complete copies.
+                // A post-probe copy also carries the checked amount.
+                if (!from.identity) from.identity=16*at+unsigned(copy);
+                out.identity=from.identity;
+                out.checked=from.checked;
+                out.base=from.base;
             }
-            Ins ins;
-            Operand ops[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data_selected(bytes.subspan(at,end-at),ins,ops)) {
-                reset();
-                mirrors=1;
-                return;
-            }
-            at+=ins.length;
-            if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
-                values={};
-                literals={};
-                mirrors=1;
-                continue;
-            }
-            Form next;
-            std::uint64_t literal=0;
-            int copy=-1;
-            const auto m=ins.mnemonic;
-            if (ins.operand_count_visible==2 && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                (ops[0].size==32 || ops[0].size==64) && (ops[0].actions&ZYDIS_OPERAND_ACTION_WRITE) &&
-                ins.address_width==64) {
-                const auto dst=gpr_number(ops[0].reg.value);
-                const auto &src=ops[1];
-                const auto width=ops[0].size;
-                if (dst>=0 && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-                    const auto value=src.imm.value.u&fixed_width::low(width);
-                    if (m==ZYDIS_MNEMONIC_MOV) literal=value;
-                    if (m==ZYDIS_MNEMONIC_AND) next=values[dst].mask(value,at);
-                    else if (m==ZYDIS_MNEMONIC_SHL && value<=3) next=values[dst].add(0,1u<<value);
-                    else if (value<=stack_limit) {
-                        if (m==ZYDIS_MNEMONIC_ADD) next=values[dst].add(int(value));
-                        else if (m==ZYDIS_MNEMONIC_MOV) next={0,0,int(value),int(value),unsigned(value)};
-                    }
-                } else if (dst>=0 && src.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                    const int id=gpr_number(src.reg.value);
-                    if (id>=0 && src.size==width && m==ZYDIS_MNEMONIC_MOV) {
-                        next=values[id];
-                        literal=literals[id]&fixed_width::low(width);
-                        if (width==64) copy=id;
-                    } else if (id>=0 && m==ZYDIS_MNEMONIC_AND && literals[id]) {
-                        next=values[dst].mask(literals[id]&fixed_width::low(width),at);
-                    }
-                } else if (dst>=0 && m==ZYDIS_MNEMONIC_LEA && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
-                    src.mem.disp.value>=0 && src.mem.disp.value<=stack_limit) {
-                    const auto base=gpr_number(src.mem.base),index=gpr_number(src.mem.index);
-                    const auto disp=int(src.mem.disp.value);
-                    if (base>=0 && src.mem.index==ZYDIS_REGISTER_NONE) next=values[base].add(disp);
-                    if (index>=0 && src.mem.base==ZYDIS_REGISTER_NONE) next=values[index].add(disp,src.mem.scale);
+        }
+        if (immediate && width==64 && (ins.mnemonic==ZYDIS_MNEMONIC_ADD ||
+            ins.mnemonic==ZYDIS_MNEMONIC_SUB || ins.mnemonic==ZYDIS_MNEMONIC_AND)) out.base=old.base;
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_LEA: {
+            const auto &mem=src.mem;
+            const auto base=gpr_number(mem.base),index=gpr_number(mem.index);
+            if (full && base>=0 && mem.index==ZYDIS_REGISTER_NONE) {
+                if (width==64) out.base=registers[base].base;
+                if (mem.disp.value>=0 && mem.disp.value<=stack_limit) {
+                    out.index=registers[base].index.add(unsigned(mem.disp.value));
+                    out.size=registers[base].size.add(int(mem.disp.value));
                 }
             }
-            for (unsigned i=0;i<ins.operand_count;++i) {
-                if (ops[i].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                    !(ops[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                const int id=gpr_number(ops[i].reg.value);
-                if (id<0) continue;
-                values[id]=i ? Form{} : next;
-                literals[id]=i ? 0 : literal;
-                const bool same=!i && amount(copy);
-                if (!id) {
-                    if (!same) mirrors=1;
-                    if (!i && copy>=0) mirrors|=1u<<copy;
-                } else if (same) mirrors|=1u<<id;
-                else mirrors&=~(1u<<id);
+            if (full && index>=0 && mem.base==ZYDIS_REGISTER_NONE &&
+                mem.disp.value>=0 && mem.disp.value<=stack_limit)
+                out.size=registers[index].size.add(int(mem.disp.value),mem.scale);
+            if (ins.address_width!=64 || mem.disp.value<0 || mem.disp.value>INT32_MAX) break;
+            const auto maximum=[&](ZydisRegister r,int id)->Bits {
+                if (r==ZYDIS_REGISTER_NONE) return 0;
+                return id>=0 ? ~registers[id].zero : UINT64_MAX;
+            };
+            const auto a=maximum(mem.base,base),b=maximum(mem.index,index);
+            if (a<=UINT32_MAX && b<=UINT32_MAX) {
+                const auto last=a+b*mem.scale+mem.disp.value;
+                out.zero=last ? ~fixed_width::low(std::bit_width(last)) : UINT64_MAX;
             }
+            break;
         }
-        const auto &size=values[0];
-        if (!size.known()) return;
-        minimum=(unsigned(size.lo)+15u)&~15u;
-        if (!size.source) return;
-        for (unsigned i=0;i<values.size();++i) {
-            const auto &v=values[i];
-            if (size.source!=v.source || !v.rate || size.rate<v.rate) continue;
-            const auto scale=std::min(8u,size.rate/v.rate);
-            indices[i]={scale,int(minimum)+int(scale)*v.hi-size.lo};
-            live|=1u<<i;
+        case ZYDIS_MNEMONIC_MOV:
+            out.zero=operand(src);
+            if (full && immediate) {
+                out.literal=bits;
+                out.written=at;
+                if (bits<=stack_limit) out.size={0,0,int(bits),int(bits),unsigned(bits),at};
+            } else if (full && copy>=0 && src.size==width) {
+                out.size=registers[copy].size;
+                out.literal=registers[copy].literal&fixed_width::low(width);
+                out.written=registers[copy].written;
+            }
+            break;
+        case ZYDIS_MNEMONIC_MOVZX: out.zero=operand(src)|~fixed_width::low(src.size); break;
+        case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD:
+            out.zero=operand(src)&fixed_width::low(src.size);
+            break;
+        case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: {
+            if (!full || !immediate) break;
+            const auto shift=unsigned(bits)&(width-1u);
+            if (ins.mnemonic==ZYDIS_MNEMONIC_SHL && bits<=3) out.size=old.size.add(0,1u<<bits);
+            if (shift) out.zero=ins.mnemonic==ZYDIS_MNEMONIC_SHL ?
+                (operand(ops[0])<<shift)|fixed_width::low(shift) :
+                (operand(ops[0])>>shift)|~fixed_width::low(width-shift);
+            break;
+        }
+        case ZYDIS_MNEMONIC_ADD:
+            if (full && immediate && bits<=stack_limit) {
+                out.index=old.index.add(unsigned(bits));
+                out.size=old.size.add(int(bits));
+            }
+            break;
+        case ZYDIS_MNEMONIC_AND:
+            out.zero=operand(ops[0])|operand(src);
+            if (full && immediate) out.size=old.size.mask(bits,at);
+            else if (full && src.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                const auto id=gpr_number(src.reg.value);
+                if (id>=0 && registers[id].literal) {
+                    out.size=old.size.mask(registers[id].literal&fixed_width::low(width),at);
+                    out.size.first=std::min(out.size.first,registers[id].written);
+                }
+            }
+            break;
+        case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: out.zero=operand(ops[0])&operand(src); break;
+        default: break;
+        }
+        return out;
+    }
+    void write(const Operand &op,int id,Value result) {
+        if (op.size>=32) result.zero|=~fixed_width::low(op.size);
+        else {
+            const auto shift=offset(op.reg.value);
+            const auto lane=fixed_width::low(op.size)<<shift;
+            result.zero=(registers[id].zero&~lane)|((result.zero<<shift)&lane);
+        }
+        registers[id]=result;
+    }
+    // A verified page walk checks RAX. Freeze only facts whose complete
+    // derivation lies within the former 160-byte allocation window.
+    void check(unsigned end) {
+        const auto first=end>160 ? end-160+1 : 1u;
+        const auto size=registers[0].size;
+        const auto identity=registers[0].identity;
+        minimum=size.known() && size.first>=first ? (unsigned(size.lo)+15u)&~15u : 0u;
+        for (unsigned i=0;i<registers.size();++i) {
+            auto &r=registers[i];
+            const auto value=r.size;
+            const auto exact=!i || (identity/16>=first && identity==r.identity);
+            r={.zero=r.zero,.checked=exact};
+            if (size.first<first || value.first<first || !size.source ||
+                size.source!=value.source || !value.rate || size.rate<value.rate) continue;
+            const auto scale=std::min(8u,size.rate/value.rate);
+            r.index={scale,int(minimum)+int(scale)*value.hi-size.lo};
         }
     }
-    // SP and its copies are stored as bounds incorporating minimum.
-    // Return another upper bound. It is never an exact stack address.
+    bool amount(int id) const { return id>=0 && registers[id].checked; }
+    int begin_area() {
+        for (auto &r:registers) r.base=false;
+        registers[4].base=true;
+        return int(minimum);
+    }
+    void changed_sp() {
+        for (auto &r:registers) r.checked=false;
+    }
     std::optional<int> upper(int frame,const Operand &op) const {
         const auto base=gpr_number(op.mem.base),index=gpr_number(op.mem.index);
-        if (base<0 || index<0 || frame< -int(stack_limit) || !(bases&(1u<<base)) || !(live&(1u<<index)) ||
-            !op.mem.scale || op.mem.scale>indices[index].scale) return {};
-        const auto at=frame+op.mem.disp.value+indices[index].adjust;
+        if (base<0 || index<0 || frame< -int(stack_limit) || !registers[base].base || !op.mem.scale ||
+            op.mem.scale>registers[index].index.scale) return {};
+        const auto at=frame+op.mem.disp.value+registers[index].index.adjust;
         if (at< -int(stack_limit) || at>0) return {};
         return int(at);
-    }
-    void write(int id,unsigned i,const Ins &ins,const Operand *ops,int copy_src) {
-        const auto m=ins.mnemonic;
-        const bool fixed=!i && ops[i].size==64 && ins.operand_count_visible==2 &&
-            ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-            (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND);
-        const int copy=i || ops[i].size!=64 ? -1 :
-            m==ZYDIS_MNEMONIC_LEA && ops[1].mem.index==ZYDIS_REGISTER_NONE ?
-            gpr_number(ops[1].mem.base) : copy_src;
-        // An unsigned, possibly truncated, index plus K is
-        // at most its previous value plus K. A partial register
-        // write has no such property.
-        int index=i ? -1 : copy_src;
-        unsigned delta=0;
-        if (!i && ops[i].size>=32 && live) {
-            if (m==ZYDIS_MNEMONIC_ADD && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-                ops[1].imm.value.u<=stack_limit) {
-                index=id;
-                delta=unsigned(ops[1].imm.value.u);
-            } else if (m==ZYDIS_MNEMONIC_LEA && ops[1].mem.index==ZYDIS_REGISTER_NONE &&
-                ops[1].mem.disp.value>=0 && ops[1].mem.disp.value<=stack_limit) {
-                index=gpr_number(ops[1].mem.base);
-                delta=unsigned(ops[1].mem.disp.value);
-            }
-        }
-        const auto bit=1u<<id;
-        mirrors&=~bit;
-        if (index>=0 && (live&(1u<<index))) {
-            auto value=indices[index];
-            value.adjust+=int(delta*value.scale);
-            if (value.adjust>int(8*stack_limit)) live&=~bit;
-            else {
-                indices[id]=value;
-                live|=bit;
-            }
-        } else live&=~bit;
-        if (copy>=0 && (bases&(1u<<copy))) bases|=bit;
-        else if (!fixed) bases&=~bit;
     }
 };
 

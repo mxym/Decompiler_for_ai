@@ -90,6 +90,10 @@ struct WinEntryReads {
     // Do not change the conservative physical-only ABI classification.
     std::uint8_t buffer_exclusions=0;
     bool independent_return=false;
+    // A normal path tests the original receiver, then returns with
+    // the entry accumulator untouched and no outgoing memory write.
+    // Only a matched stack submission may use this storage veto.
+    bool tested_receiver_exit=false;
     // Original values still in argument locations on entry to a
     // nested call. They may be forwarded even without a local read.
     std::uint8_t through=0,prior_contents=0,modified=0;

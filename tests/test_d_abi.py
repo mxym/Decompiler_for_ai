@@ -4,7 +4,7 @@ import struct
 import sys
 import tempfile
 
-from test_native_call_inputs import add_crt_import, append_unwind, direct
+from test_native_call_inputs import add_crt_import, append_unwind, direct, pe_call
 from test_native_callsite import run, text
 from test_native_query import program
 from test_native_stack_calls import B, FIFTH, FRAME, LEAF, REGS, fork, view
@@ -628,16 +628,29 @@ def duplicate_double(exe, path):
     assert "xmm0 = 0" in off and "base:" not in off, off
 
 
+def table_call(exe, path, body, target_unwind, setup, destinations):
+    table, caller = 0x2018, 0x1200
+    pre, unwind, post = FRAME
+    setup = pre+setup
+    site = caller+len(setup)
+    call = setup+direct(0xe8, site, 0x1000)+post
+    query = f"explain call:rva:{site:x} 1"
+    data, starts = program([body, call])
+    assert starts == [0x1000, caller]
+    struct.pack_into("<I", data, 0x98+16, caller)
+    data += struct.pack("<4i", *(dest-table for dest in destinations))
+    struct.pack_into("<III", data, 0x98+240+48, 40, 0x2000, 40)
+    append_unwind(data, [target_unwind, unwind])
+    path.write_bytes(data)
+    first, _, again = map(text, run(exe, path, [query, "explain 1000", query], mode="--session-compact"))
+    assert first == again
+    return first
+
 def deferred_inputs(exe, path):
     # The ordinary exit and a jump table share a tail. Two
     # selectors alias one arm. Only the last case reads position five
     # and carries its value through R10 to that already reached tail.
     table, caller = 0x2018, 0x1200
-    pre, unwind, post = FRAME
-    setup = pre+REGS+FIFTH
-    site = caller+len(setup)
-    call = setup+direct(0xe8, site, 0x1000)+post
-    query = f"explain call:rva:{site:x} 1"
 
     def check(last=0x1060, case="4d89ca 4403542430", branch=0x1080):
         body = bytearray(b"\xcc"*512)
@@ -650,16 +663,8 @@ def deferred_inputs(exe, path):
             body[at:at+len(move)] = move
         tail = b"\x90"*265+B("4489d0 5bc3")
         body[0x80:0x80+len(tail)] = tail
-        data, starts = program([body, call])
-        assert starts == [0x1000, caller]
-        struct.pack_into("<I", data, 0x98+16, caller)
-        data += struct.pack("<4i", *(dest-table for dest in (0x1050, 0x1040, 0x1050, last)))
-        struct.pack_into("<III", data, 0x98+240+48, 40, 0x2000, 40)
-        append_unwind(data, ["01010100 01300000", unwind])
-        path.write_bytes(data)
-        first, _, again = map(text, run(exe, path, [query, "explain 1000", query], mode="--session-compact"))
-        assert first == again
-        return first
+        return table_call(exe, path, body, "01010100 01300000", REGS+FIFTH,
+                          (0x1050, 0x1040, 0x1050, last))
 
     assert check() == "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)"
     for changed in (dict(last=0x1061), dict(last=caller), dict(last=0x5000), dict(branch=0x1008),
@@ -667,7 +672,122 @@ def deferred_inputs(exe, path):
         assert "sub_1000(" not in check(**changed), changed
 
 
+def receiver_exit(exe, path):
+    # Two arms share a RET. Only one tests a member of the original
+    # receiver. The other leaves RAX alone regardless of the test case.
+    # An opaque call after a write on a switch arm may echo RCX. An
+    # indexed store on a different arm blocks full frame analysis.
+    def check(probe, setup=B("ff13")+FIFTH+REGS):
+        body = bytearray(b"\xcc"*512)
+
+        def block(at, code, jump, to=0x50):
+            segment = B(code+" "+jump)
+            segment += struct.pack("b", to-at-len(segment)-1)
+            body[at:at+len(segment)] = segment
+            return at+len(segment)
+
+        pos = block(0, "4883ec28 4989ca 4989d3 4585c0 4d85c9 837c245000", "74", 0x40)
+        pos = block(pos, probe, "75")
+        pos = block(pos, "ff4108 4489c0 83f803", "77")
+        head = B("89c0 4c8d1d")
+        head += struct.pack("<i", 0x2018-0x1000-pos-len(head)-4)+B("49630483 4c01d8 ffe0")
+        assert pos+len(head) <= 0x40
+        body[pos:pos+len(head)] = head
+        block(0x40, "90", "eb")
+        body[0x50:0x55] = B("4883c428 c3")
+        block(0x68, "488911 ff1500010000", "eb")
+        block(0x78, "488904cc", "eb")
+        block(0x88, "4889c8", "eb")
+        return table_call(exe, path, body, "01040100 04420000", setup,
+                          (0x1068, 0x1078, 0x1088, 0x1050))
+
+    for probe in ("833900", "41833a00", "41833a00 48895c2410"):
+        assert check(probe) == "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)"
+    # Testing RDX, storing through RCX, writing AL, conditionally
+    # writing RAX and implicitly using it must all defeat this proof.
+    for probe in ("833a00", "41833a00 8911", "41833a00 88d0", "41833a00 4889c8",
+                  "41833a00 480f44c1", "41833a00 4899"):
+        assert "sub_1000(" not in check(probe), probe
+    for setup in (FIFTH+REGS, B("ff13")+fork(FIFTH)+REGS, B("ff13")+FIFTH+REGS[:-6],
+                  B("ff13")+FIFTH+B("c744242809000000")+REGS):
+        assert "sub_1000(" not in check("41833a00", setup), setup
+
+def killed_inputs(exe, path):
+    # CMOV keeps R8's upper bytes in R9D. Three diamonds share one
+    # long suffix that consumes only R9B. Replaying the suffix from
+    # each arm would exhaust the 48-instruction allowance.
+    def check(arm="6690", branches=3, pad=12, read="410fb6c1"):
+        side = B(arm)
+        diamond = B("4584c9 74")+bytes([len(side)])+side
+        body = B("8b01 41b000 4531c9 85d2 450f45c8")
+        body += diamond*branches+B("90")*pad+B(read+" c3")
+        caller = 0x1000+(len(body)+15)//16*16
+        return pe_call(exe, path, [body], "4889d9 ba02000000", slots=(0x1000, caller))
+
+    assert "sub_1000(rbx,edx=2)" in check()
+    # A nonterminating arm, a memory address, a high-byte read, and
+    # exhaustion of either bound cannot certify an overwrite.
+    for changed in (dict(arm="ebfe"), dict(arm="418b01"), dict(arm="448909"),
+                    dict(read="410fb7c1"), dict(branches=4), dict(pad=43)):
+        value = check(**changed)
+        assert "sub_1000(rbx,edx=2,r8d)" in value, (changed, value)
+
+
+def checked_amount(exe, path):
+    # The page walker checks RAX. Redistributing that exact value after
+    # the call is a valid source for SUB RSP even if RAX is overwritten.
+    helper = B("5150 483d00100000 488d4c2418 7219 4881e900100000 "
+               "48830900 482d00100000 483d00100000 77e7 4829c1 48830900 5859c3")
+
+    def case(gap, *, pad=0, displacement="48"):
+        body = B("55 4883ec40 488d6c2440 4189ca 4183e27f 428d049513000000 83e0f0") + B("90")*pad
+        body += direct(0xe8, 0x1040+len(body), 0x1000)
+        body += B(gap+" 4c29dc 4989e3 43895493"+displacement)
+        body += B("8b4530 0301 03c2 4401c0 4401c8 4889ec 5d c3")
+        owner = 0x1040+(len(body)+15)//16*16
+        head = B("4883ec38 c744242009000000 4889d9 ba04000000 41b803000000 41b902000000")
+        pc = owner+len(head)
+        data, offsets = program([helper, body, head+direct(0xe8, pc, 0x1040)+B("4883c438 c3")])
+        assert offsets == [0x1000, 0x1040, owner]
+        append_unwind(data, ["01000000", "010a0345 0a03 0572 0150 0000", "01040100 04620000"])
+        struct.pack_into("<I", data, 0x98+16, owner)
+        path.write_bytes(data)
+        ask = f"explain call:rva:{pc:x} 1"
+        one, whole, again = map(text, run(exe, path, [ask, "explain entry", ask],
+                                         mode="--session-compact"))
+        assert one == again and one in whole, (one, whole, again)
+        return "sub_1040(rbx,edx=4,3,2,mem32[rsp+32]=9)" in one
+
+    for gap in ("4989c3 31c0", "4989c3 31c0 4c89d8", "4993 31c0", "4c8d18 31c0"):
+        assert case(gap), gap
+        assert not case(gap, displacement="49"), gap
+    for gap in ("4189c3", "4193", "4989c3 41b301", "4989c3 4585c0 4d0f45d8", "4989c3 4983c310",
+                "4989c3 4883ec10", "4989c3 85d2 7403 41b301"):
+        assert not case(gap), gap
+    # Fifteen bytes from the first mask through the rounding operation.
+    assert case("4989c3", pad=145)
+    assert not case("4989c3", pad=146)
+
+
+def balanced_kills(exe, path):
+    # A long continuation after a full overwrite cannot consume the
+    # budget needed to verify an overwrite on the other branch.
+    def check(arm):
+        first = B("8b01 41b000 4531c9 85d2 450f45c8 4584c9")
+        long = B("4531c9") + B("90")*52 + B("c3")
+        body = first + B("74") + bytes([len(long)]) + long + B(arm+" c3")
+        caller = 0x1000+(len(body)+15)//16*16
+        return pe_call(exe, path, [body], "4889d9 ba02000000", slots=(0x1000, caller))
+
+    assert "sub_1000(rbx,edx=2)" in check("4531c9")
+    assert "sub_1000(rbx,edx=2,r8d)" in check("410fb7c1")
+
+
 def win64(exe, path):
+    balanced_kills(exe, path)
+    checked_amount(exe, path)
+    killed_inputs(exe, path)
+    receiver_exit(exe, path)
     deferred_inputs(exe, path)
     duplicate_double(exe, path)
     compared_relay(exe, path)

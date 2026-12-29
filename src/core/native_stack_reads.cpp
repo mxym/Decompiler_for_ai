@@ -678,6 +678,10 @@ struct Entry {
         if (mask&(1u<<EntryReads::win[0])) original_first=false;
     }
     bool pristine=true;
+    // Existential path facts. A witness must keep the receiver test
+    // and the absence of a result definition on the very same path.
+    enum : Byte { Clean=1,Tested=2 };
+    Byte receiver_exit=0;
     U32 address_call=0;
     bool escaped=false,nonhome_escape=false,before_self=true;
     void capture(int pos) {
@@ -725,6 +729,7 @@ struct Entry {
         intact&=other.intact;
         original_first|=other.original_first;
         pristine&=other.pristine;
+        receiver_exit|=other.receiver_exit;
         if (address_call!=other.address_call) address_call=0;
         home&=other.home;
         outgoing&=other.outgoing;
@@ -2221,6 +2226,47 @@ struct EntryFlow {
         return !reads.conflict;
     }
 
+    // A Win64 result-buffer function must place the destination in
+    // RAX. A direct return after testing the receiver, without even a
+    // conditional write to RAX, cannot implement that contract. Keep
+    // this positive exit distinct from any scalar-result inference.
+    static void test_receiver(Entry &s,const MicroOp &op) {
+        const auto &ins=*op.ins;
+        const auto m=ins.mnemonic;
+        const auto regs=op.gprs();
+        if (((regs.written|regs.read)&win64_abi.result_gpr) ||
+            ins.meta.category==ZYDIS_CATEGORY_CALL || micro::opaque(ins)) {
+            s.receiver_exit=0;
+            return;
+        }
+        if (m==ZYDIS_MNEMONIC_PUSH) return;
+        if (op.memory().writes) {
+            // Permit a private scalar or vector save, never an
+            // implicit, indexed or externally visible assignment.
+            const auto &v=op.operands[0];
+            if (ins.operand_count_visible!=2 || v.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+                v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+                v.mem.base!=ZYDIS_REGISTER_RSP || v.mem.index!=ZYDIS_REGISTER_NONE ||
+                !v.size || v.size%8 || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) ||
+                (m!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,op.operands.data()))) {
+                s.receiver_exit=0;
+                return;
+            }
+            const auto pos=s.address(ins,v);
+            if (pos==none || pos==unknown || pos<s.relative[4] || pos+int(v.size/8)>0)
+                s.receiver_exit=0;
+            return;
+        }
+        if ((m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) || ins.address_width!=64 ||
+            ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) return;
+        for (const auto &v:op.operands) {
+            if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+                v.actions!=ZYDIS_OPERAND_ACTION_READ || v.mem.index!=ZYDIS_REGISTER_NONE) continue;
+            const auto base=gpr_number(v.mem.base);
+            if (base>=0 && s.result_alias[base]==1) s.receiver_exit=Entry::Tested;
+        }
+    }
+
     using Route=FunctionCFG::Route;
     Route instruction(unsigned i,Entry &s,ExponentTest &test,bool &fixed) {
         const auto &cfg=graph();
@@ -2252,6 +2298,7 @@ struct EntryFlow {
             reads.conflict=true;
             return Route::Reject;
         }
+        if (s.receiver_exit && kind!=ZYDIS_CATEGORY_RET) test_receiver(s,operation);
         if (kind==ZYDIS_CATEGORY_RET) {
             if (s.relative[4]!=0 || ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
                 ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible) {
@@ -2259,6 +2306,7 @@ struct EntryFlow {
                 return Route::Reject;
             }
             s.copies[0].consume(reads,255);
+            reads.tested_receiver_exit|=(s.receiver_exit&Entry::Tested)!=0;
             reads.return_lanes|=static_cast<std::uint16_t>(VectorOrigins::read(s.lanes.regs[0],15));
             reads.return_kinds|=s.lanes.kinds[0];
             // A recursive result or a copy of an incoming
@@ -2577,6 +2625,7 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
         audit.echo_position=classify;
     }
     Entry start;
+    if (!owner && !path && !copies && !classify) start.receiver_exit=Entry::Clean;
     if (bounded_indices) start.indices.emplace();
     start.live=audit.registers.initial();
     start.lanes.start(classify);
