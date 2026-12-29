@@ -8,6 +8,11 @@ namespace dfa::native {
 // Extra work only after a verified jump into an inherited cold frame.
 // The same budget covers all siblings and all nested landing pads.
 inline constexpr unsigned split_landing_budget=16384;
+std::uint32_t exception_key(const Image &,const Image::RuntimePiece &);
+// A fragment or a secondary piece does not own the primary landing edges.
+inline bool primary_range(const Image::RuntimePiece &p,std::uint32_t start,std::optional<std::uint32_t> end) {
+    return p.entry==start && p.begin==start && p.end==end && p.entry_end==end;
+}
 struct CFGExceptionEdges;
 struct ExceptionPaths {
     struct Path {

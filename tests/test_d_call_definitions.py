@@ -375,6 +375,220 @@ def joined_field_slots(exe, path):
             assert accesses == ([expected] if expected else []), (hex(ip), row)
 
 
+def pointer_joins(exe, path):
+    from test_native_object_transfers import Orders
+    from test_sys_core_dataflow import session, text
+
+    pe, cases = Orders(), {}
+    read = "arg1+0x10 read32"
+
+    # The continuation follows the hot arm physically. Its only other
+    # predecessor has a higher address and jumps over the return.
+    def cold(hot, other, use="8b4010 c3", before=""):
+        a, b, c = B(hot), B(other), B(use)
+        branch = B(before + " 4585c0 75") + bytes((len(a)+len(c),))
+        return pe.add(branch + a + c + b + B("eb") + struct.pack("b", -2-len(b)-len(c)))
+
+    cases[cold("4889c8", "4889c8")] = [read]
+    cases[cold("4889c8", "4889d0")] = ["one of {arg1, arg2}+0x10 read32"]
+    for conflict in ("31c0", "b401", "4889d0 6689c0"):
+        cases[cold("4889c8", conflict)] = []
+    at = cold("4889c8", "4889c8", use="4585c9 480f45c2 8b4010 c3")
+    cases[at] = [f"(cmovnz@+0x{at+11:x} ? arg2+0x10 : arg1+0x10) read32"]
+    cases[cold("90", "90", before="488b4108")] = ["arg1+0x8 read64 ptr", "*(arg1+0x8)+0x10 read32"]
+    at = cold("488b4108", "488b4108")
+    cases[at] = ["arg1+0x8 read64", f"one of {{load@+0x{at+5:x}, load@+0x{at+13:x}}} *(arg1+0x8)+0x10 read32"]
+
+    # The CALL has its own entry at the load. Only the conditional
+    # branch executes MOV RAX,RCX before falling through to it.
+    cases[pe.add("85d2 7406 e804000000 c3 4889c8 8b4010 c3")] = []
+    for update, expected in (("ffc2", [read]), ("b401", [])):
+        cases[pe.add("4889c8 85d2 7405 " + update + " 75fc 90 8b4010 c3")] = expected
+    pe.write(path)
+    queries = [f"fields {ip:x}" for ip in cases]
+    for compact in (False, True):
+        rows = session(exe, path, *queries, *reversed(queries), compact=compact)
+        for (ip, expected), row, warm in zip(cases.items(), rows, reversed(rows)):
+            assert text(row) == expected == text(warm), (hex(ip), row)
+
+
+def local_inputs(exe, path):
+    from test_native_object_transfers import Orders
+    from test_native_origin_joins import session, text
+    from test_sys_cleanup_exit import shared_landing
+
+    pe, cases = Orders(), {}
+    # Two local CALLs and an ordinary predecessor. Capture the inputs
+    # before each CALL, never the callee's outgoing volatile values.
+    def call_pair(a="", b="", ordinary="", read="8b4110"):
+        first, second, normal = map(B, (a, b, ordinary))
+        body = B("4585c0 74") + bytes([17+len(first)+len(second)])
+        body += B("4585c9 74") + bytes([len(first)+6])
+        for before, gap in ((first, len(second)+6), (second, 0)):
+            body += before+b"\xe8"+struct.pack("<i", gap+1+len(normal))+b"\xc3"
+        return pe.add(body+normal+B(read+" c3"))
+
+    arg1 = ["arg1+0x10 read32"]
+    cases[call_pair()] = arg1
+    cases[call_pair("4889c8", "4889c8", "4889c8", "8b4010")] = arg1
+    for change in ("4889d1", "31c9", "b501"):
+        cases[call_pair(a=change)] = []
+        cases[call_pair(b=change)] = []
+        cases[call_pair(ordinary=change)] = []
+    cases[call_pair("4889c8", "", "4889c8", "8b4010")] = []
+    pe.write(path)
+    queries = [f"fields {ip:x}" for ip in cases]
+    for compact in (False, True):
+        rows = session(exe, path, *queries, *reversed(queries), compact=compact)
+        for (ip, expected), row, warm in zip(cases.items(), rows, reversed(rows)):
+            assert text(row) == expected == text(warm), (hex(ip), row)
+
+    # An exceptional entry bypasses the ordinary MOV EDX,5. A shared
+    # read exposes its dynamic address on the normal edge only.
+    shared = ["arg1[rdx*4]+0x8 read64 [normal path]"]
+    for landing, prefix, load, expected in (
+            (False, "", "", ["arg1+0x1c read64"]), (True, "", "", shared),
+            (True, "ba05000000 eb00", "", shared),  # later read through RAX
+            (True, "4883c430 5bc3 90", "", []),     # EH-only
+            (True, "85c0 7403 4889d1", "", []),     # conflicting ordinary arms
+            (True, "31c9 909090 eb00", "", []),     # ordinary arm clears RCX
+            (True, "4883c120 90 eb00", "488b4110 90", ["arg1+0x30 read64 [normal path]"]),
+            (True, "4883e920 90 eb00", "", ["arg1[rdx*4]-0x18 read64 [normal path]"]),
+            (True, "4881c1 ffffff7f", "", []),       # displacement exceeds INT32_MAX
+            (True, "ba05000000 eb00", "488b448908", [])):  # RCX is also the index
+        data = shared_landing(landing)
+        if prefix:
+            data[0x20a:0x211] = B(prefix)
+            data[0x216:0x21b] = B("8b4010 9090")
+        if load:
+            data[0x211:0x216] = B(load)
+        path.write_bytes(data)
+        for compact in (False, True):
+            cold, = session(exe, path, "fields 1000", compact=compact)
+            for view in ("explain 1000", "function-asm 1000"):
+                _, fields, handlers = session(exe, path, view, "fields 1000", "handlers 1000", compact=compact)
+                assert cold == fields, (prefix, cold, fields)
+                assert bool(handlers["lines"]) == landing, handlers
+            local = [row["text"] for row in cold["lines"] if 0x1011 <= row["rva"] < 0x1021]
+            assert local == expected, (prefix, cold)
+
+
+def landing_wrappers(exe, path):
+    from test_native_origin_joins import session
+    from test_native_throw_flow import branch
+    from test_sys_cleanup_exit import shared_landing
+
+    # Keep the CALL at +1074 while changing how the wrapper supplied RCX.
+    # The observed load is at +1011 in the callee, regardless of query order.
+    for setup, root, shift in (("", "arg1", 0), ("4889d1", "arg2", 0), ("488d4920", "arg1", 32),
+                               ("31c9", "", 0), ("488b4908", "", 0)):
+        prefix = B(setup)
+        start = 0x1070-len(prefix)
+        code = B("4883ec28")+prefix+branch(0xe8, 0x1074, 0x1000)+B("4883c428 c3")
+        for landing in (False, True):
+            data = shared_landing(landing)
+            struct.pack_into("<I", data, 0x98+16, 0x10c0)
+            data[start-0xe00:start-0xe00+len(code)] = code
+            struct.pack_into("<II", data, 0x98+136, 0x2000, 24)
+            struct.pack_into("<III", data, 0x40c, start, start+len(code), 0x2060)
+            data[0x460:0x468] = B("0104010004420000")
+            path.write_bytes(data)
+
+            def site(page):
+                return [row["text"] for row in page["lines"] if row["rva"] == 0x1011]
+
+            def read(base, offset=0):
+                if landing:
+                    return [f"{base}[rdx*4]+0x{8+offset:x} read64 [normal path]"]
+                return [f"{base}+0x{28+offset:x} read64"]
+
+            queries = (f"fields {start:x}", "fields 1000", "explain 1000", "function-asm 1000")
+            for compact in (False, True):
+                parent, callee, *_ = session(exe, path, *queries, compact=compact)
+                *_, other, warm = session(exe, path, *reversed(queries), compact=compact)
+                assert parent == warm and callee == other, (parent, warm, callee, other)
+                assert site(callee) == read("arg1"), callee
+                if root:
+                    assert site(parent) == read(root, shift), parent
+                    assert "via +0x1000 at +0x1074" in parent["scope"], parent
+                elif landing or setup == "31c9":
+                    assert not site(parent), parent
+                else:
+                    assert site(parent) == ["*(arg1+0x8)+0x1c read64 via +0x1074"], parent
+
+
+def ordinary_blocks(exe, path):
+    from test_native_origin_joins import session
+    from test_native_throw_flow import branch
+    from test_sys_cleanup_exit import shared_landing
+
+    prologue = B("56 53 4883ec28 4889cb 4889d6 48c74310 00000000")
+
+    def check(code, handlers, arg, disp=16, backedge=False):
+        data = shared_landing()
+        struct.pack_into("<I", data, 0x98+16, 0x10c0)
+        read = 0x1000+len(code)
+        code += B("488b43") + bytes([disp])
+        if backedge:
+            code += B("85c0 75f8")
+        code += B("4883c428 5b 5e c3")
+        unwind = B("19 06 03 00 06 42 02 30 01 60 00 00 d0100000 ffff01")
+        unwind += bytes([len(handlers), *handlers])
+        data[0x200:0x200+len(code)] = code
+        data[0x440:0x440+len(unwind)] = unwind
+        struct.pack_into("<III", data, 0x400, 0x1000, 0x1000+len(code), 0x2040)
+        path.write_bytes(data)
+        for compact in (False, True):
+            cold_page, _, warm = session(exe, path, "fields 1000", "explain 1000",
+                                         "fields 1000", compact=compact)
+            assert cold_page == warm, (code.hex(), cold_page, warm)
+
+            def at(pc):
+                return [r["text"] for r in warm["lines"] if r["rva"] == pc]
+
+            assert at(0x100c) == ["arg1+0x10 write64; store 0x0"], warm
+            expected = [f"arg{arg}+0x10 read64 [normal path]"] if arg else []
+            assert at(read) == expected, (code.hex(), warm)
+
+    # Keep RBX and RSI as separate roots through the protected call.
+    # Only the normal return reaches 'before'. The handler joins at 'after'.
+    cold = "4889c6 eb03 909090"
+    for before, after, arg in (
+            ("4889f3", "85c0 7403 4889c6", 2),  # taken and fall-through agree
+            ("4889f3", "85c0 7503 4889c6", 2),
+            ("", "85c0 7405 4889f3 eb03 4889f3", 2),  # two independent copies
+            ("", "85c0 7505 4889f3 eb03 4889f3", 2),
+            ("", "85c0 7405 4889f3 eb03 4889c6", 0),  # different roots
+            ("", "85c0 7505 4889c6 eb03 4889f3", 0),
+            ("", "85c0 7405 4889f3 eb03 4889c3", 0),  # one arm overwritten
+            ("", "85c0 7505 4889c3 eb03 4889f3", 0),
+            ("85c0 7403", "4889c6", 0),              # one arm bypasses the landing
+            ("4889f3", "85c0 7405 e87b000000", 0),   # one arm crosses another CALL
+            ("4889de 4883c310", "85c0 7403 4889f3", 0),  # same origin, different offsets
+            ("4883c310 4889de", "85c0 7503 4889f3", 1),
+            ("4889f3", "", 2), ("4889f3", "4889c6", 2), ("4889f3", cold, 2),
+            ("", "4889f3", 2), ("", cold, 1), ("4883c310", cold, 1),
+            ("85c0 7405 4889f3 eb03 4889f3", "4889c6", 2),
+            ("85c0 7403 4889f3", "4889c6", 0),  # conflicting ordinary predecessors
+            ("4889f3", "4889c3", 0), ("4889f3", "b701", 0),  # RBX and BH writes
+            ("4889f3", "488b1b", 0),            # no second dereference
+            ("4889f3", "call", 0)):
+        code = prologue + branch(0xe8, 0x1014, 0x10a0) + B(before)
+        landing = len(code)
+        code += branch(0xe8, 0x1000+landing, 0x10a0) if after == "call" else B(after)
+        check(code, [20, 5, landing, 0], arg, 0 if before.startswith("4883c310") else 16)
+
+    # A backedge not yet processed cannot supply the same witness.
+    code = prologue + branch(0xe8, 0x1014, 0x10a0) + B("4889c6")
+    check(code, [20, 5, 25, 0], 0, backedge=True)
+
+    # Identical RBX values reached through distinct landing pads are
+    # not a single normal-return condition. One shared landing is.
+    code = prologue + B("85c0 7407") + branch(0xe8, 0x1018, 0x10a0) + B("eb06")
+    code += branch(0xe8, 0x101f, 0x10a0) + B("90")
+    check(code, [24, 5, 29, 0, 31, 5, 36, 0], 0)
+    check(code, [24, 5, 37, 0, 31, 5, 37, 0], 1)
+
 def field_transfers(exe, path):
     from test_native_object_transfers import Orders
     from test_sys_core_dataflow import session, text
@@ -511,6 +725,10 @@ if __name__ == "__main__":
         shared_preparation(sys.argv[1], Path(tmp) / "setup.dll")
         field_assignments(sys.argv[1], Path(tmp) / "field-assignments.dll")
         joined_field_slots(sys.argv[1], Path(tmp) / "joined-fields.dll")
+        pointer_joins(sys.argv[1], Path(tmp) / "pointer-joins.dll")
+        local_inputs(sys.argv[1], Path(tmp) / "local-inputs.dll")
+        landing_wrappers(sys.argv[1], Path(tmp) / "landing-wrappers.dll")
+        ordinary_blocks(sys.argv[1], Path(tmp) / "ordinary-blocks.dll")
         field_transfers(sys.argv[1], Path(tmp) / "field-transfers.dll")
         stack_suffix(sys.argv[1], Path(tmp) / "suffix.dll")
         sparse_stack(sys.argv[1], Path(tmp) / "sparse.dll")

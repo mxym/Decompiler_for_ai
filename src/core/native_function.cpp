@@ -7055,6 +7055,15 @@ bool retain_entry_prefix(std::uint32_t entry,FunctionCode &code) {
     return true;
 }
 
+void attach_exception_graph(FunctionCode &code,std::optional<std::uint32_t> end,
+                            const ExceptionPaths *exception_paths) {
+    if (!code.cfg_eh && exception_paths && !code.fragment && !code.inferred &&
+        !code.windowed && !code.overlap && code.bound==end) {
+        code.cfg_eh=exception_paths->graph_edges();
+        if (code.cfg_eh) code.cfg.reset();
+    }
+}
+
 // Walk at most one direct hop for wrappers, a single loaded object or
 // an explicit copy on one side of the first branch.
 // A callee row stays anchored to the actual access.
@@ -7082,6 +7091,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
     struct Group { std::size_t first,ordinary_end; std::uint32_t site,target; unsigned sites; };
     std::vector<Group> groups;
     std::string incomplete;
+    ExceptionCache children(image);
     std::pmr::unsynchronized_pool_resource storage;
     for (unsigned i=0;i<calls.size();++i) {
         const auto &call=calls[i];
@@ -7096,7 +7106,8 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
         std::optional<std::uint32_t> end;
         if (call.depth && image.has_entry() && call.target==image.pe.entry_rva) continue;
         bool bounded_pe=false;
-        if (const auto piece=image.runtime_piece(call.target)) {
+        const auto piece=image.runtime_piece(call.target);
+        if (piece) {
             const auto begin=call.depth ? piece->entry : piece->begin;
             end=call.depth ? piece->entry_end : piece->end;
             if (begin!=call.target || *end<=call.target) continue;
@@ -7163,6 +7174,8 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
             // A truncated answer must not satisfy a later complete walk.
             memo=nullptr;
         }
+        if (piece && primary_range(*piece,call.target,end) && exception_key(image,*piece))
+            attach_exception_graph(code,end,&children.get(*piece));
         const auto ordinary=types.bind(image,call.target,code,&call);
         auto &rows=*code.observations;
         if (memo && rows.size()<=24) {
@@ -7740,11 +7753,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
         finish_transfers(image,start,code,replayed);
     }
-    if (!code.cfg_eh && exception_paths && !code.fragment && !code.inferred &&
-        !code.windowed && !code.overlap && code.bound==end) {
-        code.cfg_eh=exception_paths->graph_edges();
-        if (code.cfg_eh) code.cfg.reset();
-    }
+    attach_exception_graph(code,end,exception_paths);
     if (large && (code.apx || code.ops.size()>4096 || (code.resume_rva && code.ops.size()==4096))) {
         *large=true;
         return {};

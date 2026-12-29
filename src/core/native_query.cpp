@@ -702,13 +702,6 @@ NativeAnswer caller_instruction(const native::Image &image,native::ReferenceInde
 // The annotation key identifies *metadata*, not necessarily an IP. A
 // language-specific data area belongs to its FDE. In particular it must
 // never seed the executable graph just because a personality is shared.
-std::uint32_t exception_key(const native::Image &image,const native::Image::RuntimePiece &piece) {
-    if (image.is_elf()) {
-        if (const auto f=native::elf_eh_frame(image,piece.entry,piece.entry_end)) return f->lsda;
-        return 0;
-    }
-    return piece.handler && !image.at(piece.handler,true).empty() ? piece.handler : 0;
-}
 using ExceptionPath=native::ExceptionPaths::Path;
 // Only the owner of a complete physical range may contribute exception
 // edges. A fragment selected with --from has a different entry contract.
@@ -716,8 +709,7 @@ const native::ExceptionPaths *graph_paths(const native::Image &image,native::Flo
                                           native::ExceptionCache &cache) {
     if (!range.end) return nullptr;
     const auto owner=image.runtime_piece(range.start);
-    if (!owner || owner->entry!=range.start || owner->begin!=range.start ||
-        owner->end!=range.end || owner->entry_end!=range.end || !exception_key(image,*owner)) return nullptr;
+    if (!owner || !primary_range(*owner,range.start,range.end) || !exception_key(image,*owner)) return nullptr;
     return &cache.get(*owner);
 }
 
@@ -1635,8 +1627,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         bool closed_switch=false;
         std::uint32_t conditional_base=0;
         int abi_from=-1,replacement=-1;
-        const bool primary=owner && owner->entry==entry && owner->begin==entry &&
-            owner->entry_end==end && owner->end==end;
+        const bool primary=owner && primary_range(*owner,entry,end);
         if (handler && !case_index && from.empty()) {
             eh.at=*rva;
             eh.checked=true;
@@ -1824,13 +1815,14 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (closed_switch && start!=entry && end==selected->end && flow) {
             if (const auto *parent=flow->body_listing(*selected,false)) arm={parent,entry};
         }
+        // Field observations share the cached function graph with body and
+        // assembly queries. Attach the same landing edges before the first read.
         bool large=false;
         auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,
                                               whole && mode!=NativeMode::Fields ? &large : nullptr,
                                               format,listing,
                                               history ? &history->helpers : nullptr,
-                                              handler && owner && owner->entry==start && owner->begin==start &&
-                                              owner->end==end && owner->entry_end==end && mode!=NativeMode::Fields
+                                              handler && owner && primary_range(*owner,start,end)
                                                   ? &exceptions.get(*owner) : nullptr,arm);
         if (large) {
             if (recent) {

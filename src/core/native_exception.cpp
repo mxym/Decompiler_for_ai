@@ -1,4 +1,5 @@
 #include "native_exception.hpp"
+#include "native_elf.hpp"
 #include "native_function_cfg.hpp"
 #include "native_decode.hpp"
 #include "native_function.hpp"
@@ -12,6 +13,14 @@
 #include <unordered_set>
 
 namespace dfa::native {
+std::uint32_t exception_key(const Image &image,const Image::RuntimePiece &piece) {
+    if (image.is_elf()) {
+        if (const auto f=elf_eh_frame(image,piece.entry,piece.entry_end)) return f->lsda;
+        return 0;
+    }
+    return piece.handler && !image.at(piece.handler,true).empty() ? piece.handler : 0;
+}
+
 // A directory page holds cheap layout tests, not decoded handlers.
 // A cache collision replaces the entire immutable page. The same row
 // order and budget of eight candidate walks per shape apply on every hit.

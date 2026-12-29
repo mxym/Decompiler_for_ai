@@ -291,6 +291,18 @@ def joint_consumers(data):
                                       "source[source.root()].kind==BraunSSA::Kind::Write",
                                       "carried(value,call.ip)", "!bind_stack(site,call)")):
             shared["stack-transfers"] = "BraunSSA"
+    # JoinedBases still records alternatives and CMOV labels. Check the
+    # field walker for private edge counting and loop propagation.
+    old_edges = ("struct Edge { State state", "void arrive(Edge &", "forward_order(",
+                 "indirect_edges(", "State stable_inputs(", "edge.arrivals!=edge.expected")
+    joins = ("loops.arrange(image,code,entry,", "loops.join(code,entry,ip,n,", "loops.stable(image,code,entry,ip,",
+             "cfg->successors(from,", "for (const auto src:cfg->predecessors(id))",
+             "count_extra(cfg->switch_edges[i].second,count-1)", "result.external=cfg->external(id)",
+             "cfg->call_entry(id,entry)", "result.count!=op.incoming", "loops.local_call(ip,op,state,paths)",
+             "writes[id]|=active&decoded.gprs().written", "changes[user->order]|=value",
+             "abi_blocks<AbiDirection::Forward,unsigned>(*cfg,count,fuel.remaining,advance)")
+    if not any(w in layout for w in old_edges) and all(w in layout for w in joins):
+        shared["pointer-joins"] = "FunctionCFG"
     return shared
 
 
