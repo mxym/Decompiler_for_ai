@@ -96,6 +96,9 @@ struct AssemblyListing {
 struct FlowListing : AssemblyListing {
     bool overlapping=false;
     bool apx=false;
+    // Different arms can hit these independently, including before
+    // another arm exhausts the instruction budget (resume).
+    bool malformed=false, truncated=false;
     // Discovery itself was complete. Only the switch selector domain
     // is uncertain. Display and replay must retain that qualification.
     bool switch_limited=false;

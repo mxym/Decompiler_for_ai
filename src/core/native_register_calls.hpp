@@ -44,6 +44,10 @@ struct WinRegisterSetup {
     // Definite preparations surviving the split on *all* arms.
     // A use on even one arm, a partial setter or a call kills it.
     Byte continuous=0;
+    // A pending argument may be a local address on one branch and
+    // have no setter on another. This is never a positive submission.
+    Byte dereferenced=0;
+    bool unset_arm=false,partial_stack=false;
     Byte next_scalar=0;
     // Other physical lanes consumed together with XMM0 in the
     // numeric operation at the unique continuation of this site.
@@ -85,7 +89,4 @@ struct WinRegisterUse {
     bool match(const WinRegisterSetup &,bool &check_peers,unsigned redirected=0) const;
     bool scalar_continuation(const WinRegisterSetup &,const WinEntryReads &) const;
 };
-
-WinRegisterUse win64_register_use(const Image &,std::uint32_t target,
-                                  const CallInputs &,const WinEntryReads &);
 } // namespace dfa::native

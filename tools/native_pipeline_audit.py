@@ -154,8 +154,11 @@ FOLDS = {
     "stored-width": ("AbiInputs", "abi_inputs(cfg,0,unsigned(cfg.blocks.size())"),
     "returned-objects": ("PointerEffects", "pointers.project(image,target,work).returned"),
     "call-history": ("CallFootprint", "if (!joined(cfg,credit,SavedInput::Addresses{})) saved->prefix(decoder,cfg.instructions);"),
+    "constant-paths": ("AbiAlternatives", "variants.delay(other,held,capacity())"),
+    "register-arguments": ("RegisterProjection", "if (!proof.resolve(r,&request)) return {};"),
 }
 MOVED = {
+    "nested-inputs": ("call_inputs", "AbiAlternatives<State> variants;"),
     # The dense walk used a vector between the fixed array and MemoryTrace.
     "stack-history": ("local", "std::vector<Write> writes;"),
 }

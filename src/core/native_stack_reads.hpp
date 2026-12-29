@@ -1,6 +1,7 @@
 #pragma once
 #include "native_call_inputs.hpp"
 #include "Zydis.h"
+#include <bit>
 #include <memory>
 #include <string>
 
@@ -19,6 +20,7 @@ struct WinImportRegisters {
     void call(bool fixed);
 };
 struct WinReadLinks;
+struct WinRegisterUse;
 // Independently verifiable pre-write uses, indexed by physical
 // position. The bitmaps describe bytes for integers and stack slots,
 // 32-bit lanes for the low part of each scalar vector argument.
@@ -42,6 +44,10 @@ struct WinEntryReads {
     // Direct GPR dereference at offset zero before a write or call
     // can change the pointee. Only for a checked by-address relay.
     std::array<std::uint8_t,4> pointed_bits{};
+    // A direct memory load from the untouched first GPR. Unlike
+    // pointed_bits, a field displacement is allowed. No byte width of
+    // the pointee can be inferred from this witness.
+    bool first_load=false;
     // A full original argument stored through a different argument,
     // directly or after one intact relay into a verified helper.
     std::uint8_t stored_inputs=0;
@@ -73,6 +79,14 @@ struct WinEntryReads {
     // this does not exclude a pass-through XMM0 without a matching
     // accumulator use at the precise caller, with no vector use.
     bool integer_exits=false,touches_xmm0=false;
+    // Before each potential relay the receiver was replaced by a
+    // whole pointer load rooted at RIP. A single direct result call
+    // with the same evidence in RAX can also reach every normal exit.
+    bool image_receiver=false;
+    std::uint32_t return_call=0;
+    bool local_receiver() const {
+        return image_receiver && !scalar_result && !(through&1) && integer_exits && !return_lanes;
+    }
     // A low status byte can corroborate TEST AL only. The remaining
     // bytes never become evidence for an EAX or RAX consumer.
     std::uint8_t status_bytes=0;
@@ -119,6 +133,19 @@ struct WinEntryReads {
     // still produce a fresh scalar of that precision.
     unsigned returned_scalar(unsigned ordinal) const;
     std::shared_ptr<const WinReadLinks> links;
+
+    // A physical width is a contiguous power-of-two low-byte prefix.
+    // A mask with holes can describe reads within an already established
+    // nominal argument, but cannot prove a complete physical setter.
+    static unsigned physical_width(unsigned bytes) {
+        if (!bytes || (bytes&(bytes+1u))) return 0;
+        const auto length=std::bit_width(bytes);
+        return std::has_single_bit(unsigned(length)) ? 8u*length : 0;
+    }
+    WinRegisterUse register_inputs(const Image &,std::uint32_t target,const CallInputs &) const;
+    bool corroborate(WinStackUse &) const;
+    bool observed_positions(const WinStackUse &,unsigned must_use,bool exact_integer=false,
+                            unsigned checked_scalar=0) const;
 };
 
 inline constexpr unsigned win64_read_limit=2048;
@@ -142,11 +169,14 @@ WinEntryReads win64_stack_reads(const Image &,std::uint32_t target,unsigned &wor
 WinEntryReads win64_unframed_return(const Image &,std::uint32_t target,unsigned &work);
 // Resolve only direct forwarding edges needed by a register-only
 // question. The original cache never contains transitive evidence.
-void win64_forwarded_reads(const Image &,WinEntryReads &,unsigned &work);
+void win64_forwarded_reads(const Image &,WinEntryReads &,unsigned &work,bool check_void=false);
+bool win64_scalar_relay(const Image &,const WinEntryReads &,WinStackUse &,unsigned &work);
 // Only prove consumption of missing integer bytes. No inference
 // of count or stack width from the register transport itself.
 void win64_check_suffix(const Image &,std::uint32_t target,CallInputs &);
-void win64_integer_consumers(const Image &,WinEntryReads &,unsigned required,unsigned &work);
+enum class WinConsumer { Closed, FirstLoad };
+void win64_integer_consumers(const Image &,WinEntryReads &,unsigned required,unsigned &work,
+                             WinConsumer mode=WinConsumer::Closed);
 bool win64_addressed_reads(const Image &,WinEntryReads &,const WinStackWidths &,unsigned &work,
                            unsigned relay=0);
 struct WinResultUse {
@@ -159,6 +189,7 @@ bool win64_empty_chain(const Image &,std::uint32_t owner,const WinEntryReads &,b
 // owner is the outer caller. The low nibble identifies GPRs, the
 // high nibble XMM ordinals in the callee's entry bank. This excludes
 // consumers only, and never proves a caller assignment or a count.
+bool win64_no_receiver(const Image &,std::uint32_t owner,const WinEntryReads &,bool repeated,unsigned &work);
 bool win64_unused_bank(const Image &,std::uint32_t owner,const WinEntryReads &,
                        std::uint8_t mask,unsigned &work);
 WinEntryReads cached_stack_reads(const Image &,std::uint32_t target,unsigned &work);

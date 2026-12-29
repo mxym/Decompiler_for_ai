@@ -38,12 +38,13 @@ namespace dfa::native {
 namespace {
 constexpr std::uint32_t missing = UINT32_MAX;
 using Op = FlowInstruction;
-Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> bytes, int descriptor,bool *apx=nullptr) {
+Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> bytes, int descriptor,FlowListing *listing=nullptr) {
     Op op{ip};
     if (descriptor > 0) {
         op.length = descriptor & 15;
         const unsigned kind = descriptor >> 4;
         if (op.length > bytes.size()) {
+            if (listing) listing->truncated=true;
             op.length = 0;
             return op;
         }
@@ -77,7 +78,8 @@ Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> by
         }
     }
     ZydisDecodedInstruction ins;
-    if (!intel_decoder().read(bytes, ins, nullptr)) {
+    const auto status=ZydisDecoderDecodeInstruction(&intel_decoder().decoder,nullptr,bytes.data(),bytes.size(),&ins);
+    if (!ZYAN_SUCCESS(status)) {
         const auto ext=decode_apx(bytes);
         op.length=ext.length;
         if (ext.transfer==ApxInstruction::Transfer::Call) op.flow=Flow::Call;
@@ -86,7 +88,11 @@ Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> by
             op.flow=Flow::Jump;
             op.target=image.from_va(ext.absolute_target).value_or(missing);
         }
-        if (apx && op.length) *apx=true;
+        if (listing) {
+            if (op.length) listing->apx=true;
+            else if (bytes.empty() || status==ZYDIS_STATUS_NO_MORE_DATA) listing->truncated=true;
+            else listing->malformed=true;
+        }
         return op;
     }
     return decoded_flow(image,ip,ins);
@@ -378,8 +384,8 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         return true;
     };
     // A short must-proof needs evidence on both sides of each fork.
-    // Visit the pending blocks in breadth-first order so a long suffix
-    // cannot spend the entire prefix before the other arm is decoded.
+    // Interleave pending successors by instruction. Either arm can
+    // contain a long linear tail before its next transfer.
     const bool branches=input_kind==LocalBody::Branches;
     std::size_t head=0;
     while (!todo.empty()) {
@@ -411,7 +417,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             auto window = local && contiguous ? bytes.subspan(at) : image.at(ip, true);
             window = window.first(std::min<std::size_t>(window.size(), span.second - ip));
             auto op = decode(image, ip, window, local && at < hints.size() && hints.size() - at >= 15 ? int(hints[at]) : -1,
-                             &code.apx);
+                             &code);
             if (!op.length) {
                 issue("invalid or truncated instruction");
                 break;
@@ -466,7 +472,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             if (op.stops())
                 break;
             ip += op.length;
-            if (branches && op.flow==Flow::Conditional && ip<span.second) {
+            if (branches && !todo.empty() && ip<span.second) {
                 todo.push_back(ip);
                 break;
             }

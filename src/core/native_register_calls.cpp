@@ -47,10 +47,172 @@ bool agrees(const EncodedInputs &decl,const WinEntryReads &reads,
     }
     return true;
 }
+
+// A physical register can be a direct consumer, a transport, or an
+// unrelated live alternative at the same ordinal. Use one projection
+// of the entry audit for register-only and stack-bearing calls. Keep
+// the contiguous low-byte tests separate from the nominal type width.
+struct RegisterProjection {
+    WinRegisterUse use;
+    Byte routed=0,extension=0,untyped=0;
+    Byte seen=0,witnessed=0,exact=0;
+
+    struct Prefix {
+        const CallInputs &in;
+        bool known,observed,outlined,declared,available;
+    };
+
+    bool resolve(const WinEntryReads &r,const Prefix *prefix=nullptr,unsigned checked_scalar=0) {
+        const bool stack=!prefix;
+        const auto source=use.vectors;
+        if (!stack) use.vectors=0;
+        const bool numeric=prefix && prefix->observed && r.normal && !r.indexed && !r.returned_storage;
+        const bool classify=numeric && !prefix->declared && !prefix->in.entry_reads &&
+                            !prefix->in.stack_use.check_return;
+        const bool echo=classify && r.typed && !r.modified && !r.self_call && !r.untraced &&
+                        !prefix->outlined && !prefix->in.count;
+        const bool route=prefix && prefix->observed && !prefix->declared && !prefix->known &&
+                         !prefix->in.trial;
+        for (unsigned i=0;i<4;++i) {
+            const auto bit=static_cast<Byte>(1u<<i);
+            unsigned width=use.bits[i];
+            bool fp=source&bit;
+            auto integer=unsigned(r.gpr[i]|(stack ? 0 : r.demanded[i]));
+            // Only a full home reload at the next hop can explain an
+            // interior permutation. It cannot establish a final ordinal.
+            if (route && !integer && !width && i && i+1<prefix->in.count &&
+                (prefix->in.unresolved&bit) && r.routed[i]==255 && (r.through&bit)) {
+                integer=255;
+                routed|=bit;
+            }
+            // A return copy needs a distinct numeric exit. An exponent
+            // test on a bit copy still needs a typed caller definition.
+            const auto echoed=echo ? r.returned_scalar(i) : 0u;
+            const auto lanes=echoed ? (echoed==32 ? 1u : 3u) : r.xmm[i];
+            if ((integer && lanes) || (width && (fp ? integer : lanes))) return false;
+            const bool classified=classify && !r.numeric[i] && lanes==r.consumed[i] &&
+                ((lanes==1 && r.exponent[i]==1) || (lanes==3 && r.exponent[i]==2));
+            if (!width && (integer || lanes)) {
+                fp=lanes!=0;
+                if (stack) {
+                    if (fp) {
+                        use.vectors|=bit;
+                        if (!(r.typed&bit)) untyped|=bit;
+                        // The caller and a separate peer must establish
+                        // the precision of an unconsumed whole copy.
+                        if (lanes==15 && !r.consumed[i]) {untyped|=bit;continue;}
+                    }
+                } else {
+                    if (i>use.count || (fp && !(r.typed&bit) && !classified && !echoed)) return false;
+                    if (prefix->known || prefix->in.trial) {
+                        const auto downstream=bit<<(fp ? 4 : 0);
+                        if (!prefix->observed || i!=use.count || prefix->declared ||
+                            (prefix->known && !prefix->in.corroborate) ||
+                            (!(r.downstream&downstream) && !classified)) return false;
+                        extension|=bit;
+                    } else if (!prefix->available) return false;
+                }
+                width=fp ? (lanes==1 ? 32u : lanes==3 ? 64u : 0u) :
+                      stack ? WinEntryReads::physical_width(integer) : read_width(integer);
+                if (!width) return false;
+            }
+            if (!width) continue;
+            if (fp) {
+                const auto mask=width==32 ? 1u : 3u;
+                if ((width!=32 && width!=64) || (r.consumed[i]&~mask)) return false;
+                use.vectors|=bit;
+                const bool tested=(checked_scalar&r.closed_classifier&bit) && !r.numeric[i] &&
+                                  r.exponent[i]==width/32 && lanes==r.consumed[i];
+                if (lanes && ((r.typed&bit) || tested)) {
+                    use.demanded|=bit;
+                    if (lanes==mask) {seen|=bit;witnessed|=bit;}
+                } else if (echoed && echoed==width) {
+                    use.return_copy|=bit;
+                    use.demanded|=bit;
+                } else if (classified && width==32u*r.exponent[i]) {
+                    use.classified|=bit;
+                    use.demanded|=bit;
+                } else if (numeric && prefix->known && !prefix->in.trial &&
+                           !(r.through&bit) && (source&bit) && r.consumed[i]==mask)
+                    use.scalar_copies|=bit;
+            } else if (stack) {
+                const auto raw=WinEntryReads::physical_width(r.gpr[i]);
+                const auto actual=WinEntryReads::physical_width(r.demanded[i]);
+                if (raw==width || actual==width) seen|=bit;
+                if (actual<=width && actual>=std::min(width,32u)) witnessed|=bit;
+                if (!r.consumed[i] && actual==width && (!r.gpr[i] || raw==width)) exact|=bit;
+            } else {
+                const auto actual=read_width(r.demanded[i]);
+                if (actual>width && !(width<32 && actual==32)) return false;
+                if (actual) use.demanded|=bit;
+                else if ((routed&bit) || ((r.through&bit) && r.gpr[i] && read_width(r.gpr[i])==width))
+                    use.relayed|=bit;
+            }
+            use.bits[i]=static_cast<Byte>(width);
+            use.count=static_cast<Byte>(std::max(i+1,unsigned(use.count)));
+        }
+        return true;
+    }
+};
 } // namespace
 
-WinRegisterUse win64_register_use(const Image &image,std::uint32_t target,const CallInputs &in,
-                                  const WinEntryReads &r) {
+bool WinEntryReads::corroborate(WinStackUse &use) const {
+    if (conflict || (use.recheck && !normal) || (use.discover && (!normal || !complete))) return false;
+    if (!scalar_result && (returned_storage || (use.check_return && !complete))) use.physical=true;
+    RegisterProjection proof;
+    proof.use.bits=use.bits;
+    proof.use.vectors=use.vectors;
+    if (!proof.resolve(*this)) return false;
+    use.bits=proof.use.bits;
+    use.vectors=proof.use.vectors;
+    use.untyped|=proof.untyped;
+    for (unsigned i=0;i<bytes.size();++i) {
+        const auto observed=physical_width(bytes[i]);
+        if (!observed && bytes[i]) return false;
+        if (use.declared) {
+            if (observed>use.stack[i] || ((floating&~use.floating)&(1u<<i))) return false;
+            if (observed) use.gaps&=static_cast<std::uint16_t>(~(1u<<i));
+            else if (use.recheck && use.stack[i] && !(use.gaps&(1u<<i))) return false;
+            continue;
+        }
+        if (use.recheck && use.stack[i]>observed) return false;
+        if (observed>use.stack[i]) {
+            if (use.stack[i] || !use.open) return false;
+            use.stack[i]=static_cast<Byte>(observed);
+            if (floating&(1u<<i)) use.floating|=1u<<i;
+            use.count=std::max(use.count,static_cast<Byte>(i+1));
+        }
+    }
+    if (complete && normal) use.open=false;
+    return true;
+}
+
+// A byte seen in a transport is not by itself the witness for a
+// missing position. Require a live path to a real consumer, including
+// through saves and reloads. Copies can be wider than that use.
+bool WinEntryReads::observed_positions(const WinStackUse &use,unsigned must_use,bool exact_integer,
+                                       unsigned checked_scalar) const {
+    if (!normal || conflict || returned_storage || use.physical || !use.count || use.untyped || use.gaps)
+        return false;
+    RegisterProjection proof;
+    proof.use.bits=use.bits;
+    proof.use.vectors=use.vectors;
+    if (!proof.resolve(*this,nullptr,checked_scalar) || proof.use.bits!=use.bits || proof.use.vectors!=use.vectors ||
+        ((proof.witnessed&must_use)|(proof.seen&~must_use))!=15) return false;
+    if (exact_integer && (proof.exact!=15 || bytes!=needed)) return false;
+    for (unsigned i=0;i<bytes.size();++i) {
+        const auto bits=physical_width(bytes[i]);
+        if (i>=use.count) {
+            if (bytes[i] || (exact_integer && use.stack[i])) return false;
+        } else if (!use.stack[i] || !bits || (bits!=use.stack[i] &&
+            (exact_integer || bits>=32 || use.stack[i]!=32 || (use.floating&(1u<<i))))) return false;
+    }
+    return true;
+}
+
+WinRegisterUse WinEntryReads::register_inputs(const Image &image,std::uint32_t target,
+                                             const CallInputs &in) const {
+    const auto &r=*this;
     if (in.count>4 || in.unsupported_vectors || in.alternatives || in.stack[0] || in.trial.stack[0] || in.trial.recursive ||
         in.stack_use.count || in.stack_use.physical || in.bounded_body || r.conflict ||
         (r.self_call && !r.self_inputs[0]) ||
@@ -87,89 +249,16 @@ WinRegisterUse win64_register_use(const Image &image,std::uint32_t target,const 
     if ((in.entry_reads || in.stack_use.check_return) &&
         !((observed || (prefix && symbol.layout && (r.prior_contents&1))) &&
           (r.scalar_result || (r.prior_contents&1)))) return {};
-    WinRegisterUse use;
+    RegisterProjection proof;
+    const RegisterProjection::Prefix request{in,known,observed,outlined,
+        in.encoded || symbol.layout.has_value(),observed || prefix};
+    auto &use=proof.use;
     use.count=static_cast<Byte>(in.count);
-    const auto vector_mask=trial ? trial.vectors : in.vectors;
-    Byte extension=0;
-    Byte routed=0;
-    for (unsigned i=0;i<4;++i) {
-        const auto bit=1u<<i;
-        unsigned width=trial ? trial.bits[i] : in.bits[i];
-        bool fp=(vector_mask&bit)!=0;
-        auto integer=unsigned(r.gpr[i]|r.demanded[i]);
-        // A hole between consumed integer arguments can be forwarded
-        // through a permutation in a helper. Demand an exact full
-        // home reload into the outgoing bank at a second direct hop.
-        // This never establishes a new final ordinal.
-        if (!integer && !width && i && i+1<in.count && (in.unresolved&bit) &&
-            !known && !trial && !in.encoded && !symbol.layout && observed &&
-            r.routed[i]==255 && (r.through&bit)) {
-            integer=255;
-            routed|=static_cast<Byte>(bit);
-        }
-        // An exact return copy is evidence only together with a
-        // distinct numeric exit. It cannot override a prototype, a
-        // competing integer read, an open path or another precision.
-        const auto echoed=observed && r.normal && r.typed && !r.indexed && !r.modified &&
-            !r.self_call && !r.untraced && !r.returned_storage && !outlined && !in.encoded &&
-            !in.count && !in.entry_reads && !in.stack_use.check_return && !symbol.layout ?
-            r.returned_scalar(i) : 0u;
-        const auto lanes=echoed ? (echoed==32 ? 1u : 3u) : r.xmm[i];
-        if ((integer && lanes) || (width && (fp ? integer : lanes))) return {};
-        // A low-lane integer bit copy plus an exponent test still
-        // needs a typed definition of the same precision at the
-        // call. Neither a raw shuffle nor a second precision counts.
-        const bool classified=observed && r.normal && !r.indexed && !r.returned_storage &&
-            !r.numeric[i] && !in.encoded && !symbol.layout && !in.entry_reads &&
-            !in.stack_use.check_return && lanes==r.consumed[i] &&
-            ((lanes==1 && r.exponent[i]==1) || (lanes==3 && r.exponent[i]==2));
-        if (!width && (integer || lanes)) {
-            // No invention of a tail in a closed prototype. A
-            // scalar XMM position needs a numeric consumer.
-            fp=lanes!=0;
-            if (known || (trial && !trial.bits[i])) {
-                // A closed numeric consumer in a direct helper can
-                // extend a corroboration-only prefix. Never replace a
-                // declared layout or fill an intervening hole.
-                const auto downstream=bit<<(fp ? 4 : 0);
-                if (!observed || i!=use.count || in.encoded || symbol.layout ||
-                    (known && !in.corroborate) || (!(r.downstream&downstream) && !classified)) return {};
-                extension|=static_cast<Byte>(bit);
-            } else if (!observed && !prefix) return {};
-            if (fp && !(r.typed&bit) && !classified && !echoed) return {};
-            width=fp ? (lanes==1 ? 32u : lanes==3 ? 64u : 0u) : read_width(integer);
-            if (!width || i>use.count) return {};
-        }
-        if (!width) continue;
-        if (fp) {
-            if ((width!=32 && width!=64) || (r.consumed[i]&~(width==32 ? 1u : 3u))) return {};
-            use.vectors|=static_cast<Byte>(bit);
-            if (lanes && (r.typed&bit)) use.demanded|=static_cast<Byte>(bit);
-            else if (echoed && echoed==width) {
-                use.return_copy|=static_cast<Byte>(bit);
-                use.demanded|=static_cast<Byte>(bit);
-            }
-            else if (classified && width==32u*r.exponent[i]) {
-                use.classified|=static_cast<Byte>(bit);
-                use.demanded|=static_cast<Byte>(bit);
-            }
-            // A scalar store or lane transport has a width but no
-            // numeric interpretation on its own. Keep that evidence
-            // distinct for comparison with a typed caller definition.
-            else if (known && !trial && observed && r.normal && !r.indexed &&
-                     !r.returned_storage && !(r.through&bit) && (in.vectors&bit) &&
-                     r.consumed[i]==(width==32 ? 1 : 3))
-                use.scalar_copies|=static_cast<Byte>(bit);
-        } else {
-            const auto actual=read_width(r.demanded[i]);
-            if (actual>width && !(width<32 && actual==32)) return {};
-            if (actual) use.demanded|=static_cast<Byte>(bit);
-            else if ((routed&bit) || ((r.through&bit) && r.gpr[i] && read_width(r.gpr[i])==width))
-                use.relayed|=static_cast<Byte>(bit);
-        }
-        use.bits[i]=static_cast<Byte>(width);
-        use.count=std::max(use.count,static_cast<Byte>(i+1));
-    }
+    use.vectors=trial ? trial.vectors : in.vectors;
+    if (trial) use.bits=trial.bits;
+    else std::copy_n(in.bits.begin(),4,use.bits.begin());
+    if (!proof.resolve(r,&request)) return {};
+    const auto extension=proof.extension,routed=proof.routed;
     const auto all=(1u<<use.count)-1;
     for (unsigned i=0;i<use.count;++i) if (!use.bits[i]) return {};
     Byte setters=0;
@@ -238,7 +327,7 @@ WinRegisterUse win64_register_use(const Image &image,std::uint32_t target,const 
                       !r.returned_storage && !in.entry_reads && !in.stack_use.check_return;
     use.corroborated=use.demanded==all && (observed || (prefix && use.declared) || direct);
     if (!use.count) {
-        if (in.ambiguous_empty && !use.declared) return {};
+        if (in.ambiguous_empty && (!use.declared || use.receiver)) return {};
         if (in.audit_empty_vectors && (!observed || r.through)) return {};
         if (in.empty_trial && !in.closed_stack) return {};
         if (!r.normal && !in.empty_peers && !use.precise) return {};
@@ -266,7 +355,7 @@ WinRegisterUse win64_register_use(const Image &image,std::uint32_t target,const 
         use.empty_function=confirmed_empty && !r.through && in.encoded && known &&
             symbol.layout && !symbol.layout->count && !symbol.layout->optional_object &&
             !symbol.layout->qualified_member;
-        use.peers=in.empty_peers || (!use.closed && !use.precise && !confirmed_empty);
+        use.peers=in.empty_peers || in.receiver_trial || (!use.closed && !use.precise && !confirmed_empty);
     } else {
         const bool supported=(use.demanded|use.relayed)==all;
         if (!outlined && (!supported || (!observed && !prefix))) return {};

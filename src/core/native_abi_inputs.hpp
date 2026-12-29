@@ -3,6 +3,7 @@
 #include "native_function_cfg.hpp"
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 namespace dfa::native {
 // Several indirect transfers may have the exact same successor set.
@@ -227,4 +228,73 @@ bool abi_inputs(const FunctionCFG &cfg,unsigned start,unsigned count,State initi
     if (inputs) *inputs=std::move(before);
     return true;
 }
+
+// Some input proofs require a disjunction of *real* arrivals. Joining
+// addresses from one path with stores from another can invent a return
+// alias. Keep only incomparable states, keyed by frozen instruction index.
+// A state already projected may cover a new arrival but cannot be weakened.
+template<class State>
+class AbiAlternatives {
+    struct Input { unsigned at; State value; };
+    std::vector<Input> inputs,delayed;
+    std::vector<std::vector<unsigned>> starts;
+    unsigned cursor=0;
+public:
+    unsigned size() const {return static_cast<unsigned>(inputs.size());}
+    const State &source() const {return inputs[cursor-1].value;}
+    template<class Visit> void entries(Visit visit) const {
+        for (const auto &i:inputs) visit(i.at);
+    }
+    bool reached(unsigned i) const {return !starts[i].empty();}
+    template<class Domain>
+    bool covered(unsigned i,const State &state,Domain &domain) {
+        for (auto n:starts[i])
+            if (domain.merge(inputs[n].value,state,n<cursor)) return true;
+        return false;
+    }
+    // A domain can postpone one side of a proved branch. Both phases
+    // share the same arrivals and the same work and storage limits.
+    bool delay(unsigned i,const State &state,unsigned limit) {
+        if (i>=starts.size() || size()+delayed.size()>=limit) return false;
+        delayed.push_back({i,state});
+        return true;
+    }
+    template<class Domain>
+    bool arrive(unsigned i,const State &state,Domain &domain) {
+        if (i>=starts.size()) return false;
+        if (reached(i)) {
+            if (!domain.compatible(inputs[starts[i].front()].value,state)) return false;
+            if (covered(i,state,domain)) return true;
+        }
+        if (size()+delayed.size()>=domain.capacity()) return domain.cutoff(state);
+        starts[i].push_back(size());
+        inputs.push_back({i,state});
+        return true;
+    }
+    // A trace runs forward to its first completed transfer. Side exits
+    // and back edges enter the same finite set. Linear facts belong to
+    // this one trace and therefore never leak into a queued entry.
+    template<class Domain>
+    bool project(const FunctionCFG &cfg,unsigned start,const State &initial,Domain &domain) {
+        starts.resize(cfg.instructions.size());
+        if (!arrive(start,initial,domain)) return false;
+        while (cursor<size() || !delayed.empty()) {
+            if (cursor==size()) {
+                domain.feasible();
+                for (const auto &row:std::exchange(delayed,{}))
+                    if (!arrive(row.at,row.value,domain)) return false;
+                continue;
+            }
+            const auto i=cursor++;
+            const auto first=inputs[i].at;
+            auto trace=domain.begin(inputs[i].value);
+            auto work=static_cast<unsigned>(cfg.instructions.size())-first;
+            const auto end=cfg.project_from(first,work,[&](unsigned at,const FlowInstruction &op) {
+                return domain.step(trace,at,op);
+            });
+            if (!domain.finish(trace,end)) return false;
+        }
+        return true;
+    }
+};
 } // namespace dfa::native

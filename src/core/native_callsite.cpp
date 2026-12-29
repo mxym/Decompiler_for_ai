@@ -4261,7 +4261,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             const auto frame=image.runtime_piece(entry);
             if (frame && !frame->handler_flags && frame->end==*code.bound) {
                 const auto reads=cached_stack_reads(image,entry,trial_work);
-                const auto use=win64_register_use(image,entry,input,reads);
+                const auto use=reads.register_inputs(image,entry,input);
                 if (use.valid && use.self_scalar && use.count==input.count) {
                     input={};
                     input.count=use.count;

@@ -772,18 +772,615 @@ def checked_amount(exe, path):
 def balanced_kills(exe, path):
     # A long continuation after a full overwrite cannot consume the
     # budget needed to verify an overwrite on the other branch.
-    def check(arm):
+    def check(arm, reverse):
         first = B("8b01 41b000 4531c9 85d2 450f45c8 4584c9")
         long = B("4531c9") + B("90")*52 + B("c3")
-        body = first + B("74") + bytes([len(long)]) + long + B(arm+" c3")
+        short = B(arm+" c3")
+        fall, taken = (short, long) if reverse else (long, short)
+        body = first + B("74") + bytes([len(fall)]) + fall + taken
         caller = 0x1000+(len(body)+15)//16*16
         return pe_call(exe, path, [body], "4889d9 ba02000000", slots=(0x1000, caller))
 
-    assert "sub_1000(rbx,edx=2)" in check("4531c9")
-    assert "sub_1000(rbx,edx=2,r8d)" in check("410fb7c1")
+    for reverse in (False, True):
+        assert "sub_1000(rbx,edx=2)" in check("4531c9", reverse)
+        assert "sub_1000(rbx,edx=2,r8d)" in check("410fb7c1", reverse)
+
+
+def bounded_decode(exe, path):
+    # Two matching callers can independently support a bounded input
+    # bank. They cannot explain a malformed stream on a sibling edge.
+    prefix = B("89c8 01d0 4401c0 85c0 7501 c3 4531c9 660fefc0 660fefc9 660fefd2 660fefdb")
+    long = B("90")*1100 + B("31c0 c3")
+    setup = B("53 4883ec30 41b807000000 ba02000000 b903000000")
+    caller = setup + bytes(5) + B("4883c430 5b c3")
+    # The short arm can be the taken target or reached via a fallthrough
+    # jump. The long arm exceeds the ordinary and refined prefix budgets.
+    for branch in ("0f84", "7405 e9"):
+        start = prefix + B(branch) + struct.pack("<i", len(long)) + long
+        for last in ("31c0 c3", "0f3f", "0f"):
+            data, locs = program([B("c3"), start+B(last), caller, caller])
+            for address in locs[2:]:
+                pc = address + len(setup)
+                offset = pc-0x1000+512
+                data[offset:offset+5] = direct(0xe8, pc, locs[1])
+            append_unwind(data, ["01000000", "01000000"])
+            path.write_bytes(data)
+            commands = [f"explain {x:x}" for x in locs[2:]]
+            for ordered in (commands, commands[::-1]):
+                rows = list(map(text, run(exe, path, [*ordered, ordered[0]])))
+                assert rows[0] == rows[1] == rows[2], rows
+                if last == "31c0 c3":
+                    assert "sub_1010(3,edx=2,7)" in rows[0], rows
+                else:
+                    assert "sub_1010(" not in rows[0] and "r8d=7" in rows[0], rows
+
+
+def guarded_arrivals(exe, path):
+    # Each fork has an extra R8D consumer. The reduced projection
+    # can remove it only when every feasible arrival rules it out.
+    def result(code, arm):
+        body = B("89c8 01d0 " + code + " " + arm)
+        caller = 0x1000 + (len(body)+15)//16*16
+        return pe_call(exe, path, [body], "b907000000 ba04000000", slots=(0x1000, caller))
+
+    for arm in ("7403 4401c0 c3", "7501 c3 4401c0 c3"):
+        for code in ("4189d2 41c1e208 4584d2",          # low byte shifted out
+                     "4189d2 4183e207 41f6c208",       # only bit 3 tested
+                     "85c9 7405 4531d2 eb03 4531d2 4585d2",
+                     "4531d2 4585d2 7403 4401c0 4531d2 4585d2"):
+            row = result(code, arm)
+            assert "sub_1000(7,edx=4)" in row, (code, arm, row)
+        for code in ("4189d2 41c1e207 4584d2",          # one live bit
+                     "4189d2 4183e20f 41f6c208",
+                     "4189d2 4183e207 41b208 41f6c208",
+                     "41ba00010000 41b200 4585d2"):
+            row = result(code, arm)
+            assert "sub_1000(7,edx=4,r8d)" in row, (code, arm, row)
+        for join in ("4531d2 eb03 41b201", "41b201 eb03 4531d2"):
+            row = result("85c9 7405 " + join + " 4585d2", arm)
+            assert "sub_1000(7,edx=4)" not in row, (join, arm, row)
+
+
+def saved_above_arguments(exe, path):
+    # An entry value saved above the outgoing dword can be restored
+    # into unrelated registers. Two other caller bodies must agree
+    # about the stack extent, even if this owner contains more sites.
+    def case(*, save="4c89442428", left="4c8b542428 4c01d0", right="488b542428 4839da 7602 31c0",
+             peers=2, reverse=False, competing=False, child="", prep=""):
+        before, unwind, end = FRAME
+        parts, sites = [LEAF], []
+        fall, taken = B(left)+end, B(right)+end
+        if child:
+            parts.append(B(child))
+            target, owner = program(parts+[B("c3")])[1][1:]
+            pc = owner+len(before+B(save)+FIFTH+REGS)+5+4+(len(taken) if reverse else 0)
+            fall = B(prep)+direct(0xe8,pc+len(B(prep)),target)+fall
+        index = len(parts)
+        if reverse:
+            fall, taken = taken, fall
+        arms = B("85c0 74") + bytes([len(fall)]) + fall + taken
+        for i in range(peers+1):
+            start = program(parts+[B("c3")])[1][-1]
+            extra = B("48c744242809000000") if competing and i == peers else b""
+            prefix = before + (B(save) if not i else extra) + FIFTH + REGS
+            pc = start + len(prefix)
+            parts.append(prefix + direct(0xe8, pc, 0x1000) + (end if i else arms))
+            sites.append(pc)
+        data, entries = program(parts)
+        struct.pack_into("<I", data, 0x98+16, entries[index])
+        append_unwind(data, ["01000000"]*index + [unwind]*(peers+1))
+        path.write_bytes(data)
+        exact = f"explain call:rva:{sites[0]:x} 1"
+        full = f"explain {entries[index]:x} 128"
+        peer = f"explain {entries[-1]:x} 128"
+        commands = [peer, full, exact] if reverse else [exact, full, peer]
+        rows = list(map(text, run(exe, path, commands + commands[::-1], mode="--session-compact")))
+        assert rows == rows[::-1], rows
+        focused = rows[2] if reverse else rows[0]
+        assert ("sub_1000(" in focused) == ("sub_1000(" in rows[1]), rows
+        return focused
+
+    for reverse in (False, True):
+        assert "mem32[rsp+32]=7)" in case(reverse=reverse)
+        # The other arm supplies the comparison witness. This arm must
+        # still reload the saved version, not a whole or partial overwrite
+        # through a copy of RSP. Test both sides of the eight-byte range.
+        for alias, ok in (("4989e3 49894328", False), ("4989e3 41894326", False),
+                          ("4989e3 4189432e", False), ("4989e3 49894320", True),
+                          ("4989e3 49894330", True), ("4c8d5c2430 498943f8", False),
+                          ("4c8d5c2430 49894308", True), ("4989e3 41b328 49894328", False),
+                          ("4989e3 490fbb4320", False),
+                          ("4989e3 4885c0 7404 4983c308 49894328", False)):
+            row = case(left=alias+" 4c8b542428 4c01d0", reverse=reverse)
+            assert ("sub_1000(" in row) == ok, (alias, row)
+        # A later CALL pushes another return address. Its home writes
+        # are disjoint, but [callee RSP+48] aliases [caller RSP+40].
+        for prep, child, ok in (("", "c3", True), ("", "4889442408 c3", True),
+                                ("4889442430", "c3", True), ("4889442428", "c3", False),
+                                ("", "4889442430 c3", False), ("", "8944242e c3", False),
+                                ("", "ffe0", False), ("", "ffd0 c3", False),
+                                ("488d4c2428", "488901 c3", False),
+                                ("488d4c242b", "8901 c3", False),
+                                ("488d44242a 4889442420", "488b4c2428 8901 c3", False),
+                                ("4883c410 4883ec10", "c3", False)):
+            row = case(prep=prep, child=child, reverse=reverse)
+            assert ("sub_1000(" in row) == ok, (prep, child, row)
+        for left, ok in (("4c8b542428 4c8b5c2430 4d01da", True), ("4c8b542428", False),
+                         ("4c8b542428 448b5c2430 4d01da", False)):
+            row = case(save="4c89442428 4c894c2430", left=left,
+                       right="488b542428 488b4c2430 488902 488901", reverse=reverse)
+            assert ("sub_1000(" in row) == ok, (left, row)
+    for bad in (dict(peers=1), dict(peers=3, competing=True), dict(save="4489442428"),
+                dict(save="4c89442428 488d742429"), dict(left=""), dict(left="448b542428"),
+                dict(left="48c744242801000000 4c8b542428"), dict(left="75fe 4c8b542428"),
+                dict(left="4883ec10 4c8b542428 4883c410"), dict(right="488b542428"),
+                dict(right="488b542428 4839da 7600 31c0"), dict(right="488b542428 4839d2 7602 31c0"),
+                dict(right="488b542428 4885d2 7202 31c0"),
+                dict(right="488b542428 4889c2 488902")):
+        row = case(**bad)
+        assert "sub_1000(" not in row, (bad, row)
+
+
+def classified_helper(exe, path, head, leaf, prep, count, reverse, offset=0):
+    tail = B("0303 4883c420 5b c3")
+    start = 0x1000 + ((len(head)+5+len(tail)+15)//16)*16
+    wrapper = head + direct(0xe8, 0x1000+len(head), start+offset) + tail
+    parts, pcs = [wrapper, B(leaf)], []
+    before, unwind, end = FRAME
+    for _ in range(count):
+        prefix = before + prep
+        pc = program(parts+[B("c3")])[1][-1] + len(prefix)
+        parts.append(prefix + direct(0xe8, pc, 0x1000) + end)
+        pcs.append(pc)
+    data, entries = program(parts)
+    struct.pack_into("<I", data, 0x98+16, entries[2])
+    append_unwind(data, ["01050200 0532 0130", "01000000"]+[unwind]*count)
+    table = struct.unpack_from("<I", data, 0x98+240+40+20)[0]
+    data[table+12:table+12*(count+1)] = data[table+24:table+12*(count+2)]
+    struct.pack_into("<I", data, 0x98+140, 12*(count+1))
+    path.write_bytes(data)
+    commands = [f"explain call:rva:{pc:x} 1" for pc in pcs]
+    commands += [f"explain {entry:x} 128" for entry in entries[2:]]
+    if reverse:
+        commands.reverse()
+    rows = list(map(text, run(exe, path, commands + commands[::-1], mode="--session-compact")))
+    assert rows == rows[::-1], rows
+    return rows[:len(commands)]
+
+
+def unframed_classifier(exe, path):
+    # A Win64 entry in an independently delimited alignment gap has
+    # no .pdata row. Only the scalar after a whole-register copy reaches
+    # the exponent test. Preserve the normal peer and producer checks.
+    classifier = "66480f7ec0 48c1e834 25ff070000 3dff070000 7402 31c0 c3"
+
+    def case(leaf=classifier, prep="ff5308 4889d9 f20f100e", move="0f28c1",
+             count=2, reverse=False, offset=0):
+        head = B("53 4883ec20 4889cb") + B(move) + B("31d2")
+        return classified_helper(exe, path, head, leaf, B(prep), count, reverse, offset)
+
+    for reverse in (False, True):
+        for branch in ("7402", "7502"):
+            rows = case(classifier.replace("7402", branch), reverse=reverse)
+            assert all("sub_1000(" in row and ",xmm1.f64)" in row for row in rows), rows
+    reject = [dict(count=1), dict(prep="ff5308 4889d9 f30f100e"), dict(prep="ff5308 4889d9 0f28ce"),
+              dict(prep="ff5308 4889d9 f20f100e 660f7eca"), dict(move="0fc6c101"),
+              dict(leaf="90 "+classifier, offset=1)]
+    for prefix in ("ffd1", "4889c3", "4883ec10 4883c410", "488901", "0f28f2", "0f28c2"):
+        reject.append(dict(leaf=prefix+" "+classifier))
+    for old, new in (("c3", "0f"), ("7402", "7400"), ("7402", "747f"), ("c3", "c20800"),
+                     ("c3", "ffe1"), ("c3", "66c3"), ("e834", "e833"), ("3dff", "3dfe")):
+        reject.append(dict(leaf=classifier.replace(old, new)))
+    for bad in reject:
+        rows = case(**bad)
+        assert all("sub_1000(" not in row for row in rows), (bad, rows)
+
+
+def checked_scalar_stack(exe, path):
+    # Register ordinals two through four reach a direct leaf at
+    # unrelated positions. The wrapper itself consumes the stack dword.
+    leaf = "66480f7ec0 48c1e834 25ff070000 3dff070000 7402 31c0 01d0 4401c0 4401c8 c3"
+    guard = "66480f7ef3 4889da 48c1ea20 4189d0 4181e00000f07f 4181f80000f07f"
+    compare = "660f2ef6"
+
+    def case(*, child=leaf, integer="4489c2 4589c8", relay="0f28c1", check=guard,
+             test=compare, branch=0x75, parity=0x7a, bypass=False, extra="", copy="660f6fce",
+             count=2, reverse=False):
+        head = B("53 4883ec20 4889cb 448b542450") + B(relay + " " + integer + " 4589d1")
+        submit = B(extra) + FIFTH + B("4889f1") + B(copy) + REGS[8:]
+        observe = B(test) + bytes([parity, len(submit)+5])
+        classify = B(check) + bytes([branch, len(observe)]) + observe
+        before = B("66480f6ef2") + (B("85c974")+bytes([len(classify)]) if bypass else b"")
+        return classified_helper(exe, path, head, child, before+classify+submit, count, reverse)
+
+    for reverse in (False, True):
+        rows = case(reverse=reverse)
+        assert all("sub_1000(" in row and ",xmm1.f64,3,2," in row for row in rows), rows
+    # A preceding unplaced write excludes this owner from corroboration.
+    for count in (2, 3):
+        rows = case(count=count, extra="41b311 410103")
+        assert all(("sub_1000(" in row) == (count == 3) for row in rows), rows
+    single = "660f7ec0 c1e817 25ff000000 3dff000000 7402 31c0 01d0 4401c0 4401c8 c3"
+    guard32 = "660f7ef3 89da c1ea17 81e2ff000000 81faff000000"
+    for parity in (0x7a, 0x7b):
+        rows = case(child=single, check=guard32, test="0f2ef6", parity=parity)
+        assert all("sub_1000(" in row and ",xmm1.f32,3,2," in row for row in rows), rows
+    for child, copied, name in ((leaf, "f20f100e", "f64"), (single, "f30f100e", "f32")):
+        rows = case(child=child, copy=copied)
+        assert all("sub_1000(" in row and f",xmm1.{name},3,2," in row for row in rows), rows
+    reject = [dict(count=1), dict(copy="f30f100e"), dict(child=single, copy="f20f100e"),
+              dict(child=single), dict(check=guard32, test="0f2ef6"), dict(test="660f2ef7"), dict(test="0f2ef6"),
+              dict(test="0f57f6 660f2ef6"), dict(test="660f2ef6 85c0"),
+              dict(test="660f2ef6 90"), dict(parity=0x74), dict(branch=0x74),
+              dict(bypass=True), dict(extra="ffd0"), dict(extra="66480f6ef7"),
+              dict(extra="ba05000000"), dict(copy="660f6fcf"),
+              dict(copy="660f6fce 660f70c901"), dict(relay="660f70c101"),
+              dict(integer="4489c2 4589c8 31d2"), dict(integer="4489c2 4589c8 b201"),
+              dict(check=guard.replace("ea20", "ea1f")), dict(check=guard.replace("4189d0", "664189d0")),
+              dict(check=guard.replace("e00000f07f", "e00000e07f")),
+              dict(check=guard.replace("f80000f07f", "f80000d07f")),
+              dict(child=leaf.replace("e834", "e833")), dict(child=leaf.replace("4401c0", "90")),
+              dict(child=leaf.replace("01d0", "4801d0")), dict(child=leaf.replace("7402", "7400"))]
+    for bad in reject:
+        rows = case(**bad)
+        assert all("sub_1000(" not in row for row in rows), (bad, rows)
+
+def sibling_vetoes(exe, path):
+    # One opaque predecessor does not erase concrete counterevidence
+    # on another. Repeat each case in both physical and query orders.
+    frame, end = B("4883ec28"), B("4883c428 c3")
+    reset = B("ff5308")
+    target = frame + B("ff1500000100") + end
+
+    def check(left, right, expect, fall=False):
+        suffix = right if fall else right + B("eb00")
+        branches = B("85ff74") + bytes([len(left)+2]) + left + bytes([0xeb, len(suffix)]) + suffix
+        parts = [target]
+        asks = []
+        for group in (reset, reset, branches):
+            entry = 0x1000 + sum((len(body)+15) & ~15 for body in parts)
+            pc = entry + len(frame+group)
+            parts.append(frame + group + direct(0xe8, pc, 0x1000) + end)
+            asks.append(f"explain call:rva:{pc:x} 1")
+        data, entries = program(parts)
+        append_unwind(data, ["01040100 04420000"]*len(parts))
+        struct.pack_into("<I", data, 0x98+16, entries[1])
+        path.write_bytes(data)
+        for jobs in (asks, asks[::-1]):
+            replies = run(exe, path, jobs+jobs[:1], mode="--session-compact")
+            assert text(replies[0]) == text(replies[-1]), replies
+            row = text(replies[jobs.index(asks[0])])
+            assert ("sub_1000()" in row) == expect, (left, right, expect, row)
+
+    check(reset, reset, True)
+    opaque = B("0fc8")
+    for setup in ("89c1", "f20f1003", "c744242401000000"):
+        arg = reset + B(setup)
+        check(opaque, arg, False)
+        check(arg, opaque, False)
+        check(opaque, arg, False, fall=True)
+
+
+def sibling_stack_origins(exe, path):
+    # Both submissions reuse RAX after the first store. The saved
+    # physical position must outlive the temporary register's value.
+    target = B("8b442428 4803442430 0301 03c2 4401c0 4401c8 85d2 7406 ff2500010000 c3")
+    low = B("8b442470 89442420")
+    high = B("488b442478 4889442428")
+
+    def check(sequence, valid):
+        parts, asks = [target], []
+        for body in (low + high, sequence):
+            start = 0x1000 + sum((len(op)+15) & ~15 for op in parts)
+            prefix = B("4883ec48") + body
+            call = start + len(prefix)
+            asks.append(f"explain call:rva:{call:x} 1")
+            parts.append(prefix + direct(0xe8, call, 0x1000) + B("4883c448 c3"))
+        data, entries = program(parts)
+        append_unwind(data, ["01000000"] + ["01040100 04820000"]*2)
+        struct.pack_into("<I", data, 0x98+16, entries[1])
+        path.write_bytes(data)
+        for jobs in (asks, asks[::-1]):
+            replies = run(exe, path, jobs + jobs[:1], mode="--session-compact")
+            row = text(replies[jobs.index(asks[0])])
+            assert text(replies[0]) == text(replies[-1]), replies
+            assert ("sub_1000(" in row) == valid, (sequence, row)
+            if valid:
+                assert "entry.slot5.u32,entry.slot6.u64" in row, row
+
+    check(high + low, True)
+    for prefix in (low + low, B("8b442470 b400 89442420"), B("8b442471 89442420"),
+                   B("8b442470 89442474 89442420"), B("8b442470 89c3 895c2420")):
+        check(prefix + high, False)
+
+
+def copied_call(exe, path):
+    def check(target, *, first="4889cb", submit="8b442460 89442420", trailing="837b0800",
+              outer="c744242007000000 41b902000000 41b803000000 4889f2 4889d9",
+              main="", reverse=False, helpers=()):
+        parts = [target, *helpers]
+        before = B("53 4883ec30 " + first + " " + submit)
+        wrapper = 0x1000 + sum((len(p) + 15) & ~15 for p in parts)
+        site = wrapper + len(before)
+        parts.append(before + direct(0xe8, site, 0x1000) + B(trailing + " 4883c430 5b c3"))
+        caller = wrapper + ((len(parts[-1]) + 15) & ~15)
+        body = FRAME[0] + B(main + " " + outer)
+        peer = caller + len(body)
+        parts.append(body + direct(0xe8, peer, 0x1000 if helpers else wrapper) + FRAME[2])
+        data, _ = program(parts)
+        layouts = (["01040100 04620000"] + ["01040100 04420000"] * 2 + ["01000000"] * 2
+                   if helpers else ["01000000"])
+        append_unwind(data, layouts + ["01050200 05520130", FRAME[1]])
+        struct.pack_into("<I", data, 0x98 + 16, caller)
+        path.write_bytes(data)
+        calls = [f"explain call:rva:{pc:x} 1" for pc in (site, peer)]
+        if reverse:
+            calls.reverse()
+        replies = run(exe, path, calls + calls[::-1], mode="--session-compact")
+        assert text(replies[0]) == text(replies[-1]) and text(replies[1]) == text(replies[-2]), replies
+        return text(replies[1 if reverse else 0])
+
+    # The target reads the old object, then updates it and returns
+    # the pointer. All four GPRs and the fifth argument travel intact.
+    receiver = "8b442428 0301 0302 4401c0 4401c8 894104 4889c8 c3"
+    target = B(receiver)
+    for reverse in (False, True):
+        row = check(target, reverse=reverse)
+        assert row == "sub_1000(entry.rcx,entry.rdx,entry.r8d,entry.r9d,entry.slot5.u32)", row
+    wrong = [dict(outer=""), dict(outer="c744242007000000 41b902000000 41b803000000 4889d9"),
+             dict(main="c744242809000000"), dict(first="4889cb b108"), dict(trailing="90"),
+             dict(submit="8b442468 89442420"), dict(submit="8b442460 b001 89442420"),
+             dict(submit="c744246004000000 8b442460 89442420"), dict(submit="8b442460 89442420 89442428"),
+             dict(submit="8b442460 89442420 89542424"), dict(submit="8b442460 89442420 0f57c0")]
+    for options in wrong:
+        row = check(target, **options)
+        assert "sub_1000(" not in row, (options, row)
+
+    row = check(B(receiver.replace("0301", "90")))
+    assert "sub_1000(" not in row, row
+
+    # On one arm RCX survives only in a home across a call with a
+    # frame address. The other arm forwards an intact register copy.
+    # Both helpers can bypass their calls. Only the final load proves
+    # that the first input is actually consumed as a pointer.
+    def chain(body="8b4120 c3", restore="4c89d9", redirect="4c89d9", **options):
+        head = B("4883ec38 4989cb 4c89c1 8b442460 0301 01d0 410301 85c07514 4c895c2440 488d542420")
+        resume = B("4c8b5c2440 85c07408 " + restore)
+        end = B("b807000000 4883c438 c3")
+        helper = 0x1000 + ((len(head + resume + end) + 10 + 15) & ~15)
+        tail = B("4883ec28 4989cb 4c89c1 85d27408 " + redirect)
+        helpers = [tail + direct(0xe8, pc + len(tail), pc + 32) + B("4883c428 c3")
+                   for pc in (helper, helper + 32)]
+        helpers.extend([B(body), B("890a c3")])
+        prefix = head + direct(0xe8, 0x1000 + len(head), helper + 80) + resume
+        callee = prefix + direct(0xe8, 0x1000 + len(prefix), helper) + end
+        return check(callee, helpers=helpers, first="4889cb 4189d2 4d89c2 4d89cb", **options)
+
+    for reverse in (False, True):
+        row = chain(reverse=reverse)
+        assert row == "sub_1000(entry.rcx,entry.edx,entry.r8,entry.r9,entry.slot5.u32)", row
+    for options in (dict(outer=""), dict(restore="4c89c1"), dict(redirect="4c89c1"),
+                    dict(body="488d4120 c3"), dict(body="85d27403 8b4120 c3"),
+                    dict(body="894108 8b4120 c3"), dict(body="b101 8b4120 c3"),
+                    dict(body="89c9 8b4120 c3")):
+        row = chain(**options)
+        assert "sub_1000(" not in row, (options, row)
+
+
+def helper_frontier(exe, path):
+    # A local variable index stops the input transfer. The independent
+    # byte projection still sees the return and any later stack inputs.
+    # The final helper can leave one credit, exactly none, or be cut short.
+    def check(last=470, before="", after="", *, single=False, reverse=False):
+        setup = B("53 4883ec30 ff13 4889d9") + (b"" if single else B("4889fa"))
+        caller = setup + bytes(5) + B("4883c430 5b c3")
+        head = B("53 4883ec40 4889cb") + (b"" if single else B("4885db 4801d3")) + B(before)
+        indexed = b"" if single else B("4889c2 8b448430")
+        body = head + bytes(20) + indexed + B(after+" 4889d8 4883c440 5b c3")
+        helpers = [B("90")*n + B("31c0 c3") for n in (470, 470, 470, last)]
+        data, locs = program([B("c3"), body, caller, caller, *helpers])
+
+        def call(pc, target):
+            pos = pc - 0x1000 + 512
+            data[pos:pos+5] = direct(0xe8, pc, target)
+
+        for i, at in enumerate(locs[4:]):
+            call(locs[1]+len(head)+5*i, at)
+        for at in locs[2:4]:
+            call(at+len(setup), locs[1])
+        append_unwind(data, ["01000000", "01050200 0572 0130"] +
+                      ["01050200 0552 0130"]*2 + ["01000000"]*4)
+        path.write_bytes(data)
+        jobs = [f"explain {at:x}" for at in locs[2:4]]
+        if reverse:
+            jobs.reverse()
+        first, other, repeat = run(exe, path, jobs+jobs[:1], mode="--session-compact")
+        a, b = text(first), text(other)
+        assert a == text(repeat) and ("sub_1010(" in a) == ("sub_1010(" in b), (a, b)
+        return a
+
+    # The nonvolatile copy is first consumed at the return. The paid
+    # suffix must run even when the last child depleted the shared work.
+    assert "sub_1010(rbx)" in check(single=True)
+    for n in (102, 103, 104, 470):
+        assert "sub_1010(rbx,rdx=rdi)" in check(n, reverse=n % 2 != 0)
+    for late in ("48035c2468", "488344246801", "f30f10442468", "0f3f"):
+        assert "sub_1010(" not in check(after=late), late
+    assert "sub_1010(" not in check(before="4c89442430", after="48035c2430")
+
+
+def declared_home_test(exe, path):
+    # The helper can alter RCX's home. Testing the original slot after
+    # that call cannot substitute for an independent caller assignment.
+    def call(test, save="894c2430", setup="b907000000 ba03000000", name="_ZN4Pill6insertEii"):
+        body = B("4883ec28 " + save + " 85d2 488d4c2420 ff1500000100 " +
+                 test + " b801000000 4883c428 c3")
+        return pe_call(exe, path, [body], setup, names=[name], slots=(0x1040, 0x1000))
+
+    for test in ("f644243002", "66837c243000", "807c243000"):
+        assert "insert(7,edx=3)" in call(test), test
+    for test in ("f644243102", "48837c243000", "804c243002", "f644243002 448b442450"):
+        assert "insert(" not in call(test), test
+    for opts in (dict(setup="ba03000000"), dict(save="884c2430"), dict(name="_ZN4Pill6insertEiz")):
+        assert "insert(" not in call("f644243002", **opts), opts
+
+
+def receiver_relays(exe, path):
+    # A void declaration can still carry a receiver. The first helper
+    # has a real child beyond the short scan. Its own unused inputs and
+    # those of every other helper must not hide a distant consumer.
+    frame, tail = B("4883ec28"), B("4883c428 c3")
+    unwind = "01040100 04420000"
+    reset, other = B("ff13"), B("ff5308")
+    filler = B("90")*470 + B("31c0 c3")
+    symbol = b"_ZN4Pill6insertEv\0"
+
+    def aligned(body):
+        return (len(body)+15) & ~15
+
+    def check(groups, valid, late="31c0 c3"):
+        body = frame
+        child = frame + B("90")*512
+        remote = 0x1030 + aligned(child + B("e800000000") + tail) + 3*aligned(filler)
+        child += direct(0xe8, 0x1030+len(child), remote) + tail
+        children = [child, filler, filler, filler]
+        loc = 0x1030
+        for helper in children:
+            body += direct(0xe8, 0x1000+len(body), loc)
+            loc += aligned(helper)
+        body += B("b801000000") + tail
+        assert 0x1000+aligned(body) == 0x1030 and loc == remote
+        parts = [body, *children, B("90")*520+B(late)]
+        jobs = []
+        for setup in groups:
+            begin = 0x1000 + sum(map(aligned, parts))
+            code = FRAME[0] + setup
+            pc = begin + len(code)
+            parts.append(code + direct(0xe8, pc, 0x1000) + FRAME[2])
+            jobs.append(f"explain call:rva:{pc:x} 1")
+        data, entries = program(parts)
+        append_unwind(data, [unwind]*2+["01000000"]*4+[FRAME[1]]*len(jobs))
+        struct.pack_into("<I", data, 0x98+16, entries[6])
+        struct.pack_into("<II", data, 0x8c, len(data), 1)
+        data.extend(struct.pack("<IIIhHBBI", 0, 4, 0, 1, 0x20, 2, 0, 4+len(symbol)))
+        data.extend(symbol)
+        path.write_bytes(data)
+        for order in (jobs, jobs[::-1]):
+            rows = run(exe, path, order+order[:1], mode="--session-compact")
+            assert text(rows[0]) == text(rows[-1]), rows
+            values = [text(rows[order.index(job)]) for job in jobs]
+            assert ["Pill::insert()" in line for line in values] == valid, (late, groups, values)
+
+    # A tested pointer in only one arm can never become a witness.
+    # Its presence requires two other independently closed owners.
+    split = reset + fork(B("4c8b03 41803800 7401 90"), other)
+    check([reset], [True])
+    check([reset, other], [True, True])
+    for late in ("4489c0 c3", "4489c8 c3", "8b442428 c3", "ffe0", "0f",
+                 "4c89442418 488d4c2418 ff13 c3", "48894c2408 488d4c2408 ff13 c3"):
+        check([reset, other], [False]*2, late)
+    check([reset, split], [False, False])
+    for reverse in (False, True):
+        groups = [reset, other, split]
+        if reverse:
+            groups.reverse()
+        check(groups, [g != split for g in groups])
+        for late in ("8bc1 c3", "8bc2 c3", "4489c0 c3", "4489c8 c3", "660f7ed0 c3"):
+            check(groups, [False]*3, late)
+    # Real submissions veto even two matching owners. This includes
+    # a high byte of the first slot and a setter after the last test.
+    for setup in ("b101", "4989d8", "4889da 4885d2 7401 90", "4989d9 4d85c9 7401 90", "0f57c0", "88442427", "4889e3 884327",
+                  "4c8b03 41803800 7401 90", "4c8b03 41803800 7401 90 4989f8"):
+        check([other, reset+B(setup), reset], [False]*3, "31c0 c3")
+
+
+def image_receivers(exe, path):
+    # Each caller has its own register reset. The first callee can
+    # still use an implicit receiver after the short inspection ends.
+    reset, other = B("ff13"), B("ff5308")
+    source = "4c8b15f9ffffff 498b02"
+    owners = [reset, other, reset]
+
+    def check(valid, *, groups=owners, before=source, after="", late="31c0 c3", tail=False, length=520):
+        prefix = B("4883ec28 " + before)
+        helper = B("90")*length + B(late)
+        children = [helper]
+        end = B(after+" 4883c428") + (B("e900000000") if tail else B("c3"))
+        target = 0x1000 + ((len(prefix)+5+len(end)+15) & ~15)
+        body = prefix + direct(0xe8, 0x1000+len(prefix), target)
+        if tail:
+            pc = 0x1000 + len(body) + len(end) - 5
+            end = end[:-5] + direct(0xe9, pc, target+((len(helper)+15) & ~15))
+            children.append(B("488b01 c3"))
+        rows = view(exe, path, body+end, groups, children=children,
+                    target_unwind="01040100 04420000", linkage="_ZN4Pill6insertEv")
+        assert ["Pill::insert()" in row for row in rows] == valid, (before, after, late, rows)
+
+    # A single scalar-producing helper supplies the unmodified RAX
+    # across all exits. A possible overwrite of even AL kills it.
+    check([True]*3)
+    check([True]*3, before=source+" 85db 7404 41c60201")
+    check([False], groups=owners[:1])
+    for after in ("b008", "480f45c3", "4898"):
+        check([False]*3, after=after)
+    for before in ("488b03", "4c8b15f9ffffff 4c0f45d3 498b02",
+                   source+" 85db 7405", source+" 85db 7403 488b06"):
+        check([False]*3, before=before)
+    for late in ("8bc1 c3", "8bc2 c3", "4489c0 c3", "4489c8 c3", "8b442428 c3", "c3"):
+        check([False]*3, late=late)
+
+    # A local RCX can be consumed by the helper before another local
+    # RCX is passed to the tail. An inconclusive sibling never counts
+    # towards the independent owners, or receives their answer.
+    def local(valid, groups, late="488b01 c3", before=source+" 488b08"):
+        check(valid, groups=groups, before=before, after="488b0df9ffffff", late=late, tail=True)
+
+    mixed = reset + fork(B("488b0b 4885c9 7401 90"), other)
+    for reverse in (False, True):
+        groups = [*owners, mixed]
+        if reverse:
+            groups.reverse()
+        local([g != mixed for g in groups], groups)
+        for before in (source+" b001 488b08", "4c8b15ffffff7f 498b02 488b08", source+" 488b01 488b08"):
+            local([False]*4, groups, before=before)
+        for late in ("488b01 480302 c3", "488b01 490300 c3", "488b01 490301 c3"):
+            local([False]*4, groups, late=late)
+        for setup in ("4889d9", "b101", "4989d9", "0f57c0", "88442423"):
+            local([False]*4, [reset+B(setup) if g == mixed else g for g in groups])
+
+    # The same potential high inputs survive a full local RCX even
+    # when the direct path bypasses the sibling projection. Both
+    # proof paths must cover reads beyond the short helper scan.
+    for before, tail in (("488b03 488b08", True), (source+" 488b08", False)):
+        suffix = "488b0df9ffffff" if tail else "488b03"
+
+        def declared(valid, late, length=520):
+            check([valid]*2, groups=owners[:2], before=before, after=suffix,
+                  late=late, tail=tail, length=length)
+
+        declared(True, "488b01 c3")
+        declared(True, "488b01 c3", 2045)  # One entry step remains.
+        declared(False, "488b01 c3", 2046)
+        for late in ("488b01 480302 c3", "488b01 490300 c3", "488b01 490301 c3",
+                     "488b01 f20f58ca c3", "488b01 4803442428 c3", "0f"):
+            declared(False, late)
+        for late in ("488b01 c3", "488b01 490301 c3"):
+            declared(False, late, 2048)
 
 
 def win64(exe, path):
+    image_receivers(exe, path)
+    receiver_relays(exe, path)
+    helper_frontier(exe, path)
+    declared_home_test(exe, path)
+    copied_call(exe, path)
+    sibling_stack_origins(exe, path)
+    sibling_vetoes(exe, path)
+    checked_scalar_stack(exe, path)
+    unframed_classifier(exe, path)
+    saved_above_arguments(exe, path)
+    guarded_arrivals(exe, path)
+    bounded_decode(exe, path)
     balanced_kills(exe, path)
     checked_amount(exe, path)
     killed_inputs(exe, path)

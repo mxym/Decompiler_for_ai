@@ -6,6 +6,20 @@ namespace dfa::native {
 struct CallInputs;
 struct WinCallTrial;
 
+// A single full-width GPR copy at an exact outgoing RSP offset.
+// Save and reload evidence must agree on the physical register.
+inline ZydisRegister win64_rsp_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,
+                                    bool load,std::int64_t offset) {
+    if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.operand_count_visible!=2 || ins.address_width!=64 ||
+        (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return ZYDIS_REGISTER_NONE;
+    const auto &mem=ops[load],&reg=ops[!load];
+    if (mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.size!=64 || mem.mem.base!=ZYDIS_REGISTER_RSP ||
+        mem.mem.index!=ZYDIS_REGISTER_NONE || mem.mem.disp.value!=offset ||
+        reg.type!=ZYDIS_OPERAND_TYPE_REGISTER || reg.size!=64 || gpr_number(reg.reg.value)<0)
+        return ZYDIS_REGISTER_NONE;
+    return reg.reg.value;
+}
+
 // A copy into a nonvolatile position can save an argument while
 // leaving it available at the next call, just like a stack spill.
 inline bool preserved_destination(const ZydisDecodedOperand &dst) {
@@ -56,10 +70,13 @@ bool guarded_stack_reload(const Image &,const FunctionCode &,std::uint32_t pc,
                           std::uint32_t writer,unsigned offset,unsigned bits,int frame_base);
 
 struct StackCallCache;
-enum class RegisterPeer { Unknown, Group, Pointer, Competing };
-RegisterPeer confirm_register_peer(const Image &,std::span<const FlowInstruction>,std::uint32_t pc,
+struct FunctionCFG;
+enum class RegisterPeer { Unknown, Group, Pointer, Competing, Split };
+RegisterPeer confirm_register_peer(const Image &,const FunctionCFG &,std::uint32_t pc,
                                    const WinCallTrial &,std::shared_ptr<const StackCallCache> &cache);
-bool confirm_stack_peer(const Image &,std::span<const FlowInstruction>,std::uint32_t pc,
+bool confirm_forwarded_peer(const Image &,const FunctionCFG &,std::uint32_t pc,const WinCallTrial &,
+                            unsigned count,std::shared_ptr<const StackCallCache> &cache);
+bool confirm_stack_peer(const Image &,const FunctionCFG &,std::uint32_t pc,
                         const WinCallTrial &,unsigned &seen,std::shared_ptr<const StackCallCache> &cache);
 
 // One analysis per caller. The function's register and stack evidence

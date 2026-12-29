@@ -8,6 +8,10 @@ namespace dfa::native {
 struct Image;
 using WinStackWidths=std::array<std::uint8_t,16>;
 
+// An anonymous direct target with no unwind row. This is only a
+// search window. A consumer must still close every local control edge.
+unsigned win64_leaf_window(const Image &,std::uint32_t target,unsigned &work);
+
 // The caller's allocation needs separate evidence. The page-touching
 // variant can write beyond the return address and two register saves.
 bool verified_probe_body(const Image &image,std::uint32_t target,bool *saves_only=nullptr);
@@ -147,6 +151,9 @@ struct CallInputs {
     // Only untouched arguments might escape to another routine. A
     // reset here and matching independent callers are still required.
     bool empty_peers=false;
+    // A qualified void list can still have an implicit object.
+    // Repeated callers alone cannot certify a hidden receiver.
+    bool receiver_trial=false;
     WinStackUse stack_use{};
     // An ordinary four-position Win64 layout cannot describe a live
     // read of XMM4 or XMM5. Do not retry with a shorter physical prefix.
@@ -215,6 +222,9 @@ struct CallPeers {
     bool scalar_repeated=false,scalar_longer=false;
     // At least one integer peer's stack group lacks a matching save/reload.
     bool unpaired_stack=false;
+    // A conditional preparation at one site cannot certify any
+    // other. Keep that ambiguity even after a confirmed reset.
+    bool split_empty=false;
     // A closed caller matching the requested register or stack group.
     // It may appear in both windows and can count only once.
     std::uint32_t matching_owner=0;

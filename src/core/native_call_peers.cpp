@@ -1,3 +1,6 @@
+#include "native_abi.hpp"
+#include "native_abi_arm.hpp"
+#include "native_register_ssa.hpp"
 #include "native_call_inputs.hpp"
 #include "native_stack_calls.hpp"
 #include "native_call_predecessors.hpp"
@@ -21,13 +24,8 @@ using U32=std::uint32_t;
 // Require a run of independent writes to slots [0,n). A computed branch
 // into the middle or an instruction overlapping the E8 cannot contribute.
 unsigned slot(ZydisRegister reg) {
-    switch (enclosing64(reg)) {
-    case ZYDIS_REGISTER_RCX:return 1;
-    case ZYDIS_REGISTER_RDX:return 2;
-    case ZYDIS_REGISTER_R8:return 4;
-    case ZYDIS_REGISTER_R9:return 8;
-    default:return 0;
-    }
+    const auto n=win64_abi.ordinal(gpr_number(reg));
+    return n<0 ? 0u : 1u<<n;
 }
 
 // Discovery adds every destination of a closed switch to labels. It
@@ -46,9 +44,9 @@ bool complete_edges(const FlowListing &code) {
 // Remember unclosed graphs too. Proving a large caller has an open
 // exit can cost more than the other callers in the entire search.
 // Neither decision depends on the target or the query order.
-struct PeerBody {
-    std::vector<FlowInstruction> ops;
-    std::vector<U32> labels,linked;
+struct PeerBody : FlowListing {
+    std::vector<U32> linked;
+    U32 end=0;
     bool dispatch=false,external_cleanups=false,local_only=false;
     bool transfer(U32 pc) const {
         return std::binary_search(linked.begin(),linked.end(),pc);
@@ -149,6 +147,7 @@ struct PeerBodies {
             } else return {};
         }
         auto out=std::make_shared<PeerBody>();
+        out->end=owner.end;
         out->local_only=local;
         out->dispatch=!code.switches.empty();
         out->external_cleanups=paths.msvc_roots;
@@ -192,131 +191,6 @@ struct PeerBodies {
     }
 };
 
-bool flags_only(const ZydisDecodedInstruction &ins) {
-    return ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
-        ((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
-         (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80));
-}
-
-// A join before the first assignment may have a different returning
-// call on each arm. Inspect each predecessor separately. A branch into
-// the assignment group, a cycle or an unaccounted entry invalidates it.
-// Never use this proof on exceptional roots or through computed jumps.
-using Position=std::vector<FlowInstruction>::const_iterator;
-bool prior_reset(const Image &image,const PeerBody &code,Position start,U32 call,bool *setup=nullptr) {
-    if (code.dispatch || code.ops.size()>1024) return false;
-    unsigned remaining=28,branches=4;
-    const auto scan=[&](auto &self,Position pos)->bool {
-        while (pos!=code.ops.begin() && remaining) {
-            --remaining;
-            const auto prev=std::prev(pos);
-            const bool falls=prev->ip+prev->length==pos->ip && !prev->stops();
-            if (std::binary_search(code.labels.begin(),code.labels.end(),pos->ip)) {
-                if (!branches || (falls && pos==start)) return false;
-                --branches;
-                bool found=false;
-                for (auto src=code.ops.begin();src!=code.ops.end();++src) {
-                    if (src->target!=pos->ip) continue;
-                    // Block order is arbitrary. Follow a later predecessor
-                    // too. A cycle without a reset exhausts the branch
-                    // budget, and this very call cannot reset its own group.
-                    if (src==pos || (src->flow!=Flow::Jump && src->flow!=Flow::Conditional) ||
-                        code.transfer(src->ip)) return false;
-                    if (src->flow==Flow::Conditional) {
-                        ZydisDecodedInstruction branch;
-                        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-                        if (!intel_decoder().read(image.at(src->ip,true),branch,ops) ||
-                            branch.length!=src->length || !flags_only(branch)) return false;
-                    }
-                    if (!self(self,src)) return false;
-                    found=true;
-                }
-                if (!found) return false;
-                if (!falls) return true;
-            } else if (!falls) return false;
-            pos=prev;
-            if (pos->flow==Flow::Call)
-                return pos->ip!=call && !pos->no_return &&
-                    pos->target!=pos->ip+pos->length && !code.transfer(pos->ip);
-            ZydisDecodedInstruction ins;
-            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-            if (!intel_decoder().read(image.at(pos->ip,true),ins,ops) || ins.length!=pos->length ||
-                ins.address_width!=64 || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)))
-                return false;
-            if (pos->flow==Flow::Conditional) {
-                if (!flags_only(ins)) return false;
-                continue;
-            }
-            if (pos->flow!=Flow::Next) return false;
-            // Empty trials use the same predecessor proof, but even a
-            // partial or vector preparation contradicts the empty group.
-            if (setup) for (unsigned i=0;i<ins.operand_count_visible;++i) {
-                const auto &v=ops[i];
-                if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                    const auto lane=xmm_id(v.reg.value);
-                    if (!slot(v.reg.value) && (lane<0 || lane>=4)) continue;
-                } else if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.base!=ZYDIS_REGISTER_RSP ||
-                           v.mem.disp.value>=40 || v.mem.disp.value+v.size/8<=32) continue;
-                *setup=true;
-                return false;
-            }
-            if (ins.mnemonic==ZYDIS_MNEMONIC_NOP || ins.mnemonic==ZYDIS_MNEMONIC_TEST ||
-                ins.mnemonic==ZYDIS_MNEMONIC_CMP) continue;
-            if (ins.operand_count_visible!=2) return false;
-            const auto &dst=ops[0];
-            if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || !win64_nonvolatile_gpr(dst.mem.base) ||
-                    dst.mem.base==ZYDIS_REGISTER_RBP || dst.mem.index!=ZYDIS_REGISTER_NONE) return false;
-                continue;
-            }
-            if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(dst.reg.value)<0 ||
-                enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP || slot(dst.reg.value)) return false;
-            switch (ins.mnemonic) {
-            case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVSX:
-            case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_AND:
-            case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_XOR:
-            case ZYDIS_MNEMONIC_OR: break;
-            default:return false;
-            }
-        }
-        return false;
-    };
-    return scan(scan,start);
-}
-
-// A store through RBP may be a private local interleaved with the
-// outgoing arguments. Verify the frame against the unwind record, then
-// require an uninterrupted path from its establishment to this call.
-std::optional<Win64PointerFrame> peer_frame(const Image &image,const PeerBody &code,Position call,unsigned end) {
-    const auto entry=code.ops.front().ip;
-    if (code.dispatch || code.external_cleanups || call-code.ops.begin()>32) return {};
-    const auto owner=image.runtime_piece(call->ip);
-    if (!owner || owner->begin!=entry || owner->handler_flags) return {};
-    const auto frame=checked_pointer_frame(image,entry,owner->end);
-    if (!frame || frame->body>call->ip || frame->bias<end) return {};
-    for (auto it=code.ops.begin();it!=call;++it) {
-        if (it->ip+it->length!=std::next(it)->ip) return {};
-        if (it->ip<frame->body) continue;
-        if (it->flow!=Flow::Next && it->flow!=Flow::Conditional) return {};
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-        if (!intel_decoder().read_data(image.at(it->ip,true),ins,ops) || ins.length!=it->length ||
-            ins.address_width!=64 || (it->flow==Flow::Conditional && !flags_only(ins))) return {};
-        for (unsigned i=0;i<ins.operand_count;++i) {
-            const auto &v=ops[i];
-            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
-                const auto dst=enclosing64(v.reg.value);
-                if (dst==ZYDIS_REGISTER_RBP || dst==ZYDIS_REGISTER_RSP) return {};
-            }
-            if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && v.type==ZYDIS_OPERAND_TYPE_MEMORY &&
-                (v.mem.index==ZYDIS_REGISTER_RBP || (v.mem.base==ZYDIS_REGISTER_RBP &&
-                 (v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.disp.value+frame->bias<end)))) return {};
-        }
-    }
-    return frame;
-}
-
 // Only two groups independent of frame spills and SETcc may skip the
 // original caller window. A newly proved match near the target must
 // not hide a conflicting longer group near a distant caller.
@@ -329,108 +203,160 @@ struct PeerEvidence : CallPeers {
 // the compact evidence survives in the image cache.
 struct PeerGroup : PeerEvidence {
     std::shared_ptr<const StackCallCache> projection;
+    std::unique_ptr<FunctionCFG> cfg;
+
+    const FunctionCFG &graph(const PeerBody &code) {
+        const auto start=code.ops.front().ip;
+        if (!cfg) cfg=std::make_unique<FunctionCFG>(code,nullptr,FlowRange{start,code.end},
+                                                  std::span<const U32>{},CFGPartition{start});
+        return *cfg;
+    }
 };
 
-// A caller may use the first outgoing slot to preserve a live pointer
-// across a call. The identical register must be stored last and loaded
-// first, with no alternate entry between. This is only counterevidence
-// to an extra slot. It can never supply a position in a proposed layout.
-bool first_slot_save(const Image &image,const PeerBody &code,Position call,const WinCallTrial &trial) {
-    if (call==code.ops.begin() || call+1==code.ops.end() || call->no_return ||
-        code.transfer(call->ip) || call[-1].ip+call[-1].length!=call->ip ||
-        call->ip+call->length!=call[1].ip ||
-        std::binary_search(code.labels.begin(),code.labels.end(),call->ip) ||
-        std::binary_search(code.labels.begin(),code.labels.end(),call[1].ip)) return false;
-    ZydisRegister saved=ZYDIS_REGISTER_NONE;
-    for (int load=0;load<=1;++load) {
-        const auto &op=call[load ? 1 : -1];
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (op.flow!=Flow::Next || !intel_decoder().read(image.at(op.ip,true),ins,ops) ||
-            ins.length!=op.length || ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.operand_count_visible!=2 ||
-            ins.address_width!=64 || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
-        const auto &mem=ops[load];
-        const auto &reg=ops[1-load];
-        if (mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.size!=64 || mem.mem.base!=ZYDIS_REGISTER_RSP ||
-            mem.mem.index!=ZYDIS_REGISTER_NONE || mem.mem.disp.value!=32 ||
-            reg.type!=ZYDIS_OPERAND_TYPE_REGISTER || reg.size!=64) return false;
-        if (load) return saved==reg.reg.value;
-        saved=reg.reg.value;
-        const auto pos=slot(saved);
-        if (!pos || trial.bits[std::countr_zero(pos)]!=64) return false;
-    }
-    return false;
+using Position=std::vector<FlowInstruction>::const_iterator;
+
+// A peer may reach a setup through several returning calls. Query the
+// last reset on the shared graph, exactly as for a register definition.
+// Only the raw phi inputs retain cycles and non-branch entries. They
+// cannot be discharged by a trivial loop phi with a single reset.
+enum class ResetSource { Unknown, Setup, Returned };
+ResetSource reset_sources(const Image &image,const PeerBody &code,PeerGroup &group,Position start,U32 call) {
+    if (code.dispatch || code.ops.size()>1024 || start==code.ops.begin()) return ResetSource::Unknown;
+    const auto &cfg=group.graph(code);
+    const auto at=static_cast<unsigned>(start-code.ops.begin());
+    const auto &prev=start[-1];
+    if (!cfg.partition_valid || (start->ip!=call && !prev.stops() && prev.ip+prev.length==start->ip &&
+        std::ranges::binary_search(code.labels,start->ip))) return ResetSource::Unknown;
+    bool setup=false;
+    using Step=BraunSSA::Step;
+    const auto classify=[&](unsigned i) {
+        const auto &row=cfg.instructions[i];
+        if (row.ip==call || row.interrupt || row.no_return || code.transfer(row.ip)) return Step::Barrier;
+        if (row.flow==Flow::Call) return row.target!=row.ip+row.length ? Step::Write : Step::Barrier;
+        const auto op=cfg.micro_ir().read(image,row.ip,row.length);
+        if (!op || op.ins->address_width!=64 ||
+            (op.ins->attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return Step::Barrier;
+        const auto &ins=*op.ins;
+        if (row.flow==Flow::Jump || row.flow==Flow::Conditional)
+            return row.target!=row.ip && (row.flow==Flow::Jump || abi_flag_branch(ins)) ? Step::Pass : Step::Barrier;
+        if (row.flow!=Flow::Next) return Step::Barrier;
+        // A partial assignment, a vector setter or any overlap of the
+        // first outgoing slot can contradict an empty submission.
+        for (const auto &v:op.operands) {
+            if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                const auto lane=xmm_id(v.reg.value);
+                if (!slot(v.reg.value) && (lane<0 || lane>=4)) continue;
+            } else if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.base!=ZYDIS_REGISTER_RSP ||
+                       v.mem.disp.value>=40 || v.mem.disp.value+v.size/8<=32) continue;
+            setup=true;
+            return Step::Barrier;
+        }
+        if (ins.mnemonic==ZYDIS_MNEMONIC_NOP || ins.mnemonic==ZYDIS_MNEMONIC_TEST ||
+            ins.mnemonic==ZYDIS_MNEMONIC_CMP) return Step::Pass;
+        if (ins.operand_count_visible!=2) return Step::Barrier;
+        const auto &dst=op.operands[0];
+        if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY)
+            return ins.mnemonic==ZYDIS_MNEMONIC_MOV && win64_nonvolatile_gpr(dst.mem.base) &&
+                dst.mem.base!=ZYDIS_REGISTER_RBP && dst.mem.index==ZYDIS_REGISTER_NONE ? Step::Pass : Step::Barrier;
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(dst.reg.value)<0 ||
+            enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP || slot(dst.reg.value)) return Step::Barrier;
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVSX:
+        case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_AND:
+        case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_XOR:
+        case ZYDIS_MNEMONIC_OR: return Step::Pass;
+        default:return Step::Barrier;
+        }
+    };
+    unsigned work=28,labels=4;
+    const auto entry=code.ops.front().ip;
+    const auto marked=[&](unsigned id) {
+        return std::ranges::binary_search(code.labels,cfg.instructions[cfg.blocks[id].first].ip);
+    };
+    const BraunSSA::View use{cfg.owner[at],at,cfg.block_at(entry),
+        [&](unsigned id){const auto &b=cfg.blocks[id];return std::pair{b.first,b.last+1};},
+        [&](unsigned id) {
+            if (marked(id)) {
+                if (!labels) return std::span<const unsigned>{};
+                --labels;
+            }
+            return cfg.predecessors(id);
+        },
+        [&](unsigned id){return cfg.external(id) || cfg.call_entry(id,entry);}};
+    const BraunSSA defs(use,work,classify);
+    if (setup) return ResetSource::Setup;
+    if (start->ip==call || defs.bounded()) return ResetSource::Unknown;
+    bool ok=true;
+    const bool closed=defs.project(1,work,[&](unsigned,unsigned block,unsigned depths) {
+        if (marked(block)) depths<<=1;
+        if (depths&~31u) ok=false;
+        return depths&31u;
+    },[&](const BraunSSA::Value &v,unsigned){ok&=v.kind==BraunSSA::Kind::Write;});
+    return closed && ok ? ResetSource::Returned : ResetSource::Unknown;
 }
 
-// A wrapper can leave the whole integer bank unchanged. Require each
-// outgoing slot to be a same-width copy of the corresponding incoming
-// slot. This is corroboration only for positions the target already
-// consumed, never a setter for an unobserved register.
-bool forwarded_group(const Image &image,const PeerBody &code,Position call,const WinCallTrial &trial,unsigned slots) {
-    if (code.dispatch || call-code.ops.begin()>32 || trial.required || trial.vectors ||
-        std::ranges::find(trial.bits,0)!=trial.bits.end()) return false;
+// A store through RBP may be a private local interleaved with the
+// outgoing arguments. Verify the frame against the unwind record, then
+// require an uninterrupted path from its establishment to this call.
+std::optional<Win64PointerFrame> peer_frame(const Image &image,const PeerBody &code,Position call,
+                                               unsigned end,const FunctionCFG &cfg) {
+    const auto entry=code.ops.front().ip;
+    if (code.dispatch || code.external_cleanups || call-code.ops.begin()>32) return {};
     const auto owner=image.runtime_piece(call->ip);
-    if (!owner || owner->handler_flags) return false;
-    const auto frame=image.fixed_stack_allocation(call->ip);
-    if (!frame || frame->begin!=code.ops.front().ip || frame->probe_call || frame->bytes<32+8*slots) return false;
-    // Index by physical register to kill aliases on every write. The
-    // store must still read the exact slice loaded (e.g. AL vs AH).
-    struct Copy {ZydisRegister reg; unsigned mask;};
-    std::array<Copy,16> copies{};
-    unsigned written=0;
-    OriginCache cache;
-    for (auto it=code.ops.begin();it!=call;++it) {
-        if (it->ip+it->length!=std::next(it)->ip || it->flow!=Flow::Next) return false;
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(image.at(it->ip,true),ins,ops) || ins.length!=it->length ||
-            ins.address_width!=64 || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
-        // The fixed frame checker limits the prologue instructions.
-        // A MOV within that prologue can still replace an input.
-        if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV) {
-            if (it->ip<frame->body || ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
-            return false;
+    if (!owner || owner->begin!=entry || owner->handler_flags) return {};
+    const auto frame=checked_pointer_frame(image,entry,owner->end);
+    if (!frame || frame->body>call->ip || frame->bias<end) return {};
+    using Route=FunctionCFG::Route;
+    auto work=unsigned(call-code.ops.begin())+1;
+    const auto valid=cfg.project(entry,work,[&](const FlowInstruction &row) {
+        if (row.ip==call->ip) return Route::Done;
+        if (row.ip<frame->body) return Route::Fall;
+        const auto op=cfg.micro_ir().read(image,row.ip,row.length);
+        if (!op || op.ins->address_width!=64 || (op.gprs().written&((1u<<4)|(1u<<5))) ||
+            (row.flow!=Flow::Next && (row.flow!=Flow::Conditional || !abi_flag_branch(*op.ins))))
+            return Route::Reject;
+        if (op.ins->mnemonic==ZYDIS_MNEMONIC_LEA) {
+            const auto &mem=op.operands[1].mem;
+            if (mem.index==ZYDIS_REGISTER_RBP || (mem.base==ZYDIS_REGISTER_RBP &&
+                (mem.index!=ZYDIS_REGISTER_NONE || mem.disp.value+frame->bias<end))) return Route::Reject;
         }
-        const auto &dst=ops[0],&src=ops[1];
-        if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-            const auto reg=gpr_number(dst.reg.value);
-            if (reg<0 || reg==4 || slot(dst.reg.value)) return false;
-            copies[reg]={};
-            if (it->ip<frame->body || src.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
-                !frame_slot(src,ins.address_width) || src.mem.base!=ZYDIS_REGISTER_RSP ||
-                src.mem.disp.value<std::int64_t(frame->bytes)+40) continue;
-            const auto row=static_cast<unsigned>(it-code.ops.begin());
-            const StackBlock block{std::span(code.ops).first(row+1)};
-            unsigned remaining=StackBlock::single_read_work(row);
-            const auto from=stack_origin(image,frame->begin,{&block,1},row,{0,src.size,0},remaining,cache);
-            if (!from || from->incoming.empty() || !from->stores.empty() || from->assumes_call_frame) continue;
-            const auto offset=from->incoming_address-40;
-            if (offset<0 || offset>=8*slots || offset%8) continue;
-            if (trial.stack[offset/8]==src.size) copies[reg]={dst.reg.value,1u<<(offset/8)};
-        } else {
-            if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || !frame_slot(dst,ins.address_width) ||
-                dst.mem.base!=ZYDIS_REGISTER_RSP) return false;
-            const auto off=dst.mem.disp.value;
-            if (it->ip<frame->body || off>=32+8*slots) continue;
-            if (off<32 || off%8 || src.type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
-            const auto reg=gpr_number(src.reg.value);
-            const auto bit=1u<<((off-32)/8);
-            if (reg<0 || copies[reg].reg!=src.reg.value || copies[reg].mask!=bit || (written&bit)) return false;
-            written|=bit;
-        }
-    }
-    return written==(1u<<slots)-1 && std::none_of(call,code.ops.end(),[&](const auto &op) {
-        return (op.flow==Flow::Jump || op.flow==Flow::Conditional) && op.target==frame->begin;
+        return Route::Fall;
     });
+    return valid ? frame : std::nullopt;
 }
 
-// Count independently prepared stack ranges. Only the nearest writes to
-// one RSP epoch count. A store seen on another path, behind a call, or
-// through a possibly aliasing address cannot fill a gap in this group.
-void stack_group(const Image &image,const PeerBody &code,Position it,const WinCallTrial &trial,PeerEvidence &out) {
+// A direct call may simultaneously need integer reset evidence and a
+// veto for an unexpected stack argument. Both use the same physical
+// setters. The longer stack window cannot extend the integer suffix.
+void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup &owner,unsigned &guarded,
+             bool ordinary,const WinCallTrial *requested) {
+    auto it=std::lower_bound(code.ops.begin(),code.ops.end(),pc,
+        [](const auto &op,U32 at){return op.ip<at;});
+    if (it==code.ops.end() || it->ip!=pc || it->length!=5 || it->flow!=Flow::Call ||
+        it->target!=target || code.transfer(pc)) return;
+    // A separate cleanup funclet cannot bypass the local setup. Keep
+    // register-only evidence to a complete mixed four-position group,
+    // never an integer reset or a potentially open suffix.
+    if (code.external_cleanups &&
+        (!requested || (!requested->stack[0] && !(requested->vectors && requested->bits[3])))) return;
+    if (requested) {
+        if (requested->projected && requested->saved_site==pc) return;
+        // A short competing assignment in the original target
+        // interval always vetoes an empty trial. Only the caller CFG
+        // can supply positive evidence, including a genuine reset.
+        if (!*requested) {
+            if (reset_sources(image,code,owner,it,pc)==ResetSource::Setup) owner.counts|=2u;
+            return;
+        }
+    }
     const auto call=it;
+    const WinCallTrial empty{};
+    const auto &trial=requested ? *requested : empty;
+    const bool projected=trial.stack[0] && (trial.holes || trial.projected);
     std::optional<Win64PointerFrame> frame;
     bool saw_setcc=false;
+    auto saved=ZYDIS_REGISTER_NONE;
     unsigned written=0,integer=0,vectors=0,consumed=0,seen=0;
     constexpr auto stack_end=32+8*static_cast<int>(WinStackWidths{}.size());
     // Only the first adjacent extra slot is needed to establish a
@@ -443,23 +369,77 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
     bool widths=true,full_required=true,older=false,interrupted=false,split_integer=false;
     const auto label=std::upper_bound(code.labels.begin(),code.labels.end(),it->ip);
     const auto start=label==code.labels.begin() ? 0u : *std::prev(label);
-    for (unsigned steps=0;steps<32 && it!=code.ops.begin() && it->ip>start;++steps) {
+    auto first_write=call,begin=call;
+    unsigned prefix=0,wide=0,read=0;
+    bool reset=false,conditional=false,dependent=false;
+    // A scratch move or comparison may precede the setup but may not
+    // connect it to older assignments.
+    const auto setter=[&](const MicroOp &op) {
+        const auto &ins=*op.ins;
+        if (it->flow==Flow::Conditional) {
+            if (!prefix || !abi_flag_branch(ins)) return false;
+            conditional=true;
+            return true;
+        }
+        if (ins.operand_count_visible!=2) return false;
+        const auto &dst=op.operands[0],&src=op.operands[1];
+        if (ins.mnemonic==ZYDIS_MNEMONIC_TEST || ins.mnemonic==ZYDIS_MNEMONIC_CMP) return true;
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size<32 ||
+            gpr_number(dst.reg.value)<0 || enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP) return false;
+        const auto bit=slot(dst.reg.value);
+        const bool clear=ins.mnemonic==ZYDIS_MNEMONIC_XOR && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            dst.reg.value==src.reg.value;
+        if (!clear && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_LEA &&
+            ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX &&
+            ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD) return false;
+        if (!bit) return true;
+        if (prefix && first_write!=begin) return false;
+        if ((read|prefix)&bit) {
+            prefix=0;
+            return false;
+        }
+        if (src.type==ZYDIS_OPERAND_TYPE_MEMORY) read|=slot(src.mem.base)|slot(src.mem.index);
+        else if (!clear && src.type==ZYDIS_OPERAND_TYPE_REGISTER) read|=slot(src.reg.value);
+        // MOV RCX,[RCX] supplies a new pointer but inherits its
+        // address. Record the physical slots without crediting an
+        // independent reset to this group.
+        dependent|=(read&bit)!=0;
+        prefix|=bit;
+        if (dst.size==64) wide|=bit;
+        first_write=it;
+        return true;
+    };
+    bool counting=!slots && !trial.vectors,stack=bool(requested) && pc>start;
+    const auto &ir=owner.graph(code).micro_ir();
+    bool rejected=false;
+    for (unsigned steps=0;steps<32 && it!=code.ops.begin();++steps) {
+        counting&=steps<12;
+        stack&=it->ip>start;
+        if (!counting && !stack) break;
         const auto next=it->ip;
         const auto &op=*--it;
-        // The last incoming label bounds this scan. On the fallthrough
-        // of an ordinary Jcc, earlier setters in the same run still
-        // reach the call. A bypass edge would be a later label.
-        const bool condition=op.flow==Flow::Conditional && slots;
-        if (op.ip+op.length!=next || (op.flow!=Flow::Next && !condition)) break;
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(image.at(op.ip,true),ins,ops) || ins.length!=op.length ||
-            ins.address_width!=64 || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
-        if (condition) {
+        if (op.ip+op.length!=next) break;
+        if (op.flow==Flow::Call) {
+            reset=counting && !op.no_return && op.target!=next && !code.transfer(op.ip);
+            break;
+        }
+        if (op.flow!=Flow::Next && op.flow!=Flow::Conditional) break;
+        const auto physical=ir.read(image,op.ip,op.length);
+        if (!physical || physical.ins->address_width!=64 ||
+            (physical.ins->attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
+        if (counting) {
+            counting=setter(physical);
+            if (counting) begin=it;
+        }
+        if (!stack) continue;
+        const auto &ins=*physical.ins;
+        const auto *ops=physical.operands.data();
+        if (op.flow==Flow::Conditional) {
+            if (!slots) {stack=false;continue;}
             // Do not grow an already complete group across the guard.
             // A value saved for its failure arm can occupy the next slot.
             const auto expected=(1u<<slots)-1;
-            if ((written&expected)==expected || !flags_only(ins) || op.target==next) break;
+            if ((written&expected)==expected || !abi_flag_branch(ins) || op.target==next) break;
             continue;
         }
         if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
@@ -577,6 +557,7 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         if ((!fixed && dst.actions!=ZYDIS_OPERAND_ACTION_WRITE) || dst.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
             dst.mem.index!=ZYDIS_REGISTER_NONE) break;
         const auto off=dst.mem.disp.value;
+        if (!steps && !slots && !trial.vectors) saved=win64_rsp_copy(ins,ops,false,win64_abi.shadow);
         // SETcc writes one byte unconditionally. Check its width like
         // a MOV, but it has no second operand to trace.
         const bool flag=slots && stack_setcc(ins,dst) &&
@@ -589,7 +570,7 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             // corroborate the trial. Retain the first extra slot as a veto.
             if (dst.mem.base!=ZYDIS_REGISTER_RBP || !pending || trial.vectors || (written&~expected_stack) ||
                 start>code.ops.front().ip || ins.mnemonic!=ZYDIS_MNEMONIC_MOV || !dst.size || dst.size>64) break;
-            if (!frame) frame=peer_frame(image,code,call,group_end);
+            if (!frame) frame=peer_frame(image,code,call,group_end,owner.graph(code));
             if (!frame || op.ip<frame->body || off+frame->bias<group_end ||
                 off+frame->bias+dst.size/8>frame->bytes) break;
             interrupted=true;
@@ -633,7 +614,7 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             continue;
         }
         if (off%8 || !frame_slot(dst,ins.address_width) || !dst.size ||
-            (!flag && !fixed && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops))) return;
+            (!flag && !fixed && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops))) {rejected=true;break;}
         const auto ordinal=static_cast<unsigned>((off-32)/8);
         if (dst.size>64) {
             // An aligned start and whole slots are required even for
@@ -642,13 +623,13 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             // A block copy can also initialize a local object beside
             // the arguments. Require independent callee evidence for
             // every position before counting it, even for a veto.
-            if (dst.size%64 || ops[1].size!=dst.size || !xmm_store_copy(ins,ops)) return;
+            if (dst.size%64 || ops[1].size!=dst.size || !xmm_store_copy(ins,ops)) {rejected=true;break;}
             if (off+dst.size/8>stack_end || !trial.stack[ordinal+dst.size/64-1]) {
                 widths=false;
                 continue;
             }
             const auto id=xmm_id(ops[1].reg.value);
-            if (id<0 || (id>=6 && id<=15)) return;
+            if (id<0 || (id>=6 && id<=15)) {rejected=true;break;}
             const auto mask=((1u<<(dst.size/64))-1u)<<ordinal;
             if ((mask&~written) && id<4) stack_xmm|=1u<<id;
             written|=mask;
@@ -666,172 +647,77 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         }
         written|=1u<<ordinal;
     }
-    if (trial.vectors && (trial.peers || trial.typed_setup) && !trial.stack[0] && !written) {
+    if (prefix && !(prefix&(prefix+1)) && start<=first_write->ip) {
+        const auto count=1u<<std::bit_width(prefix);
+        owner.counts|=count;
+        if (wide&std::bit_floor(prefix)) owner.wide|=count;
+        if (!dependent) {
+            if (reset && start<begin->ip) (conditional ? guarded : owner.fresh)|=count;
+            else if (ordinary && !(guarded&count) &&
+                     reset_sources(image,code,owner,first_write,pc)==ResetSource::Returned) guarded|=count;
+        }
+    }
+    if (!requested) return;
+    if (!rejected && trial.vectors && (trial.peers || trial.typed_setup) && !trial.stack[0] && !written) {
         unsigned expected=0;
         for (unsigned i=0;i<trial.bits.size();++i) if (trial.bits[i]) expected|=1u<<i;
-        if (widths && vectors==trial.vectors && (integer|vectors)==expected) out.scalar_repeated=true;
+        if (widths && vectors==trial.vectors && (integer|vectors)==expected) owner.scalar_repeated=true;
         // Another complete group which continues at the next
         // ordinal keeps an open candidate from closing too early.
         if (trial.peers && (vectors&expected)==trial.vectors && (integer&expected)==(expected^trial.vectors) &&
-            ((integer|vectors)&(expected+1))) out.scalar_longer=true;
+            ((integer|vectors)&(expected+1))) owner.scalar_longer=true;
     }
     if (written&addressed) {
         // Retain independent lower slots as possible conflicts.
         written&=(1u<<std::countr_zero(addressed))-1;
         widths=false;
     }
-    if (!written || (written&(written+1))) return;
-    if (std::popcount(integer|vectors)<2) {
-        // Verify only the slots read by the target. An adjacent extra
-        // write in this group is a veto, even if it stores a constant.
+    bool matched=false;
+    const auto positions=std::popcount(integer|vectors);
+    if (rejected || (written&(written+1)) || (split_integer && integer!=15 && positions>=2)) written=0;
+    if (written && positions<2) {
+        // A wrapper may supply everything from its own entry. Require
+        // the shared projection's exact same-position copy for every
+        // slot. An extra write still vetoes a shorter trial.
         if (slots && written>=expected_stack && !integer && !vectors && !needs_integer && widths &&
-            start==code.ops.front().ip && forwarded_group(image,code,call,trial,static_cast<unsigned>(slots))) {
-            out.stack_seen|=std::bit_floor(written);
-            if (written==expected_stack) out.stack_repeated|=std::bit_floor(written);
+            start==code.ops.front().ip && !code.dispatch && !code.external_cleanups &&
+            call-code.ops.begin()<=32 && confirm_forwarded_peer(image,owner.graph(code),pc,trial,
+                                                               static_cast<unsigned>(slots),owner.projection))
+            matched=written==expected_stack;
+        else written=0;
+    } else if (written) {
+        if (!slots && !trial.vectors && !owner.unpaired_stack) {
+            // Only the immediately adjacent inverse pair can explain a
+            // first-slot save. It never supplies a missing position.
+            const auto reg=slot(saved);
+            const auto paired=[&] {
+                if (!reg || trial.bits[std::countr_zero(reg)]!=64 || call->no_return ||
+                    call+1==code.ops.end() || call[1].flow!=Flow::Next ||
+                    pc+call->length!=call[1].ip || std::ranges::binary_search(code.labels,call[1].ip)) return false;
+                const auto load=ir.read(image,call[1].ip,call[1].length);
+                return load && win64_rsp_copy(*load.ins,load.operands.data(),true,win64_abi.shadow)==saved;
+            };
+            owner.unpaired_stack=trial.bits[3] || (integer&8) || vectors || !paired();
         }
-        return;
+        // Interrupted groups need all four positions. A mismatched
+        // bank or a narrow setter may veto, but never supplies a gap.
+        matched=widths && (!interrupted || (integer==(15u^trial.vectors) &&
+            (!trial.vectors || full_required))) && vectors==trial.vectors &&
+            !((trial.required|needs_integer)&~integer);
     }
-    // Even a longer interrupted group must be supported by all four
-    // registers. Partial setups can contain unrelated adjacent spills.
-    if (split_integer && integer!=15) return;
+    // Sparse positions always require a complete projection, as do
+    // calls with supporting definitions outside this physical suffix.
     const auto highest=std::bit_floor(written);
-    out.stack_seen|=highest;
-    if (!slots && !trial.vectors && !out.unpaired_stack)
-        out.unpaired_stack=trial.bits[3] || (integer&8) || vectors || !first_slot_save(image,code,call,trial);
-    // Only a compatible, full-width group can corroborate an
-    // otherwise unobserved register. Keep longer groups as vetoes.
-    // After unrelated work require independent definitions for all
-    // four ordinals. For a mixed bank a short GPR setter in a gap
-    // can be part of a split aggregate, not a separate pointer.
-    if (interrupted && trial.vectors && !full_required) return;
-    if (widths && (!interrupted || integer==(15u^trial.vectors)) &&
-        vectors==trial.vectors && !((trial.required|needs_integer)&~integer)) {
-        out.stack_repeated|=highest;
-        if (!frame && !saw_setcc && written==expected_stack) out.plain_stack=true;
+    owner.stack_seen|=highest;
+    if (matched && (!projected || (!trial.holes && written==expected_stack))) {
+        owner.stack_repeated|=highest;
+        owner.plain_stack|=(integer || vectors) && !frame && !saw_setcc && written==expected_stack;
+    } else if (projected && !code.dispatch && !code.external_cleanups && !(owner.stack_seen>>slots) &&
+               confirm_stack_peer(image,owner.graph(code),pc,trial,owner.stack_seen,owner.projection)) {
+        const auto expected=1u<<(slots-1);
+        owner.stack_seen|=expected;
+        owner.stack_repeated|=expected;
     }
-}
-
-void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup &out,unsigned &guarded,
-             bool ordinary,const WinCallTrial *trial) {
-    auto it=std::lower_bound(code.ops.begin(),code.ops.end(),pc,
-        [](const auto &op,U32 at){return op.ip<at;});
-    if (it==code.ops.end() || it->ip!=pc || it->length!=5 || it->flow!=Flow::Call ||
-        it->target!=target || code.transfer(pc)) return;
-    // A separate cleanup funclet cannot bypass the local setup. Keep
-    // register-only evidence to a complete mixed four-position group,
-    // never an integer reset or a potentially open suffix.
-    if (code.external_cleanups &&
-        (!trial || (!trial->stack[0] && !(trial->vectors && trial->bits[3])))) return;
-    if (trial) {
-        if (trial->projected && trial->saved_site==pc) return;
-        // A short competing assignment in the original target
-        // interval always vetoes an empty trial. Only the caller CFG
-        // can supply positive evidence, including a genuine reset.
-        if (!*trial) {
-            bool setup=false;
-            prior_reset(image,code,it,pc,&setup);
-            if (setup) out.counts|=2u;
-            return;
-        }
-        if ((trial->holes || trial->projected) && trial->stack[0]) {
-            // A longer group from any caller still vetoes this trial.
-            // A positive sparse witness must be closed over all
-            // branches and agree at the skipped offsets themselves.
-            PeerEvidence local;
-            stack_group(image,code,it,*trial,local);
-            out.stack_seen|=local.stack_seen;
-            const auto n=std::ranges::find(trial->stack,0)-trial->stack.begin();
-            const auto expected=1u<<(n-1);
-            if (!trial->holes && (local.stack_repeated&expected)) {
-                out.stack_repeated|=expected;
-                out.plain_stack|=local.plain_stack;
-                return;
-            }
-            if (!code.dispatch && !code.external_cleanups && !(out.stack_seen>>n) &&
-                confirm_stack_peer(image,code.ops,pc,*trial,out.stack_seen,out.projection)) {
-                out.stack_seen|=expected;
-                out.stack_repeated|=expected;
-            }
-            return;
-        }
-        stack_group(image,code,it,*trial,out);
-        // Stack and scalar trials have their own cache and use no
-        // integer reset counts.
-        if (trial->stack[0] || trial->vectors) return;
-    }
-    unsigned written=0,wide=0,read=0;
-    bool reset=false,conditional=false,dependent=false;
-    auto start=pc,first_write=pc;
-    auto group=it;
-    // A scratch move or comparison may separate a call from the next
-    // setup. Look past it for a reset, but don't extend a contiguous
-    // group with older writes (e.g. mov rdx,[...]; mov r14,rdx).
-    for (unsigned steps=0;it!=code.ops.begin() && steps<12;++steps) {
-        const auto &op=*--it;
-        if (op.ip+op.length!=start) break;
-        if (op.flow==Flow::Call) {
-            reset=!op.no_return && op.target!=start && !code.transfer(op.ip);
-            break;
-        }
-        if (op.flow!=Flow::Next && op.flow!=Flow::Conditional) break;
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(image.at(op.ip,true),ins,ops) || ins.length!=op.length ||
-            ins.address_width!=64 ||
-            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
-        if (op.flow==Flow::Conditional) {
-            // A flag-only branch can skip this call. Its fallthrough
-            // still has the same register definitions. Reject LOOP,
-            // XBEGIN and any edge into the setup (labels checked below).
-            if (!written || !flags_only(ins)) break;
-            conditional=true;
-            start=op.ip;
-            continue;
-        }
-        if (ins.operand_count_visible!=2) break;
-        const auto &dst=ops[0],&src=ops[1];
-        if (ins.mnemonic==ZYDIS_MNEMONIC_TEST || ins.mnemonic==ZYDIS_MNEMONIC_CMP) {
-            start=op.ip;
-            continue;
-        }
-        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size<32 ||
-            gpr_number(dst.reg.value)<0 || enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP) break;
-        const auto bit=slot(dst.reg.value);
-        const bool clear=ins.mnemonic==ZYDIS_MNEMONIC_XOR && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-            dst.reg.value==src.reg.value;
-        if (!clear && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_LEA &&
-            ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX &&
-            ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD) break;
-        if (!bit) {
-            start=op.ip;
-            continue;
-        }
-        if (written && first_write!=start) break;
-        if ((read|written)&bit) return;
-        if (src.type==ZYDIS_OPERAND_TYPE_MEMORY) read|=slot(src.mem.base)|slot(src.mem.index);
-        else if (!clear && src.type==ZYDIS_OPERAND_TYPE_REGISTER) read|=slot(src.reg.value);
-        // MOV RCX,[RCX] supplies a new pointer but inherits its
-        // address. Record the physical slots without crediting an
-        // independent reset to this group.
-        dependent|=(read&bit)!=0;
-        written|=bit;
-        if (dst.size==64) wide|=bit;
-        first_write=start=op.ip;
-        group=it;
-    }
-    if (!written || (written&(written+1))) return;
-    for (auto pos=std::lower_bound(code.labels.begin(),code.labels.end(),start);
-         pos!=code.labels.end() && *pos<=pc;++pos) {
-        const auto label=*pos;
-        if (first_write<label && label<=pc) return;
-        if (start<=label && label<=first_write) reset=false;
-    }
-    const auto count=std::bit_width(written);
-    out.counts|=1u<<count;
-    if (wide&(1u<<(count-1))) out.wide|=1u<<count;
-    if (dependent) return;
-    if (reset) (conditional ? guarded : out.fresh)|=1u<<count;
-    else if (ordinary && !(guarded&(1u<<count)) && prior_reset(image,code,group,pc)) guarded|=1u<<count;
 }
 
 // Sample a bounded neighborhood only for ambiguous outer calls. Raw E8
@@ -889,9 +775,9 @@ PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCa
     unsigned extended=6,extra_sites=24,extra_bytes=PeerBodies::extended_bytes;
     unsigned guarded=0,prior=0,repeated=0,prior_stack=0;
     bool prior_scalar=false,prior_plain=false;
-    PeerGroup group;
     U32 last=UINT32_MAX;
     PeerBodies::Body listing;
+    PeerGroup group;
     ExceptionRootScan exceptions(image);
     while (p<limit && candidates && (remaining || extra_sites || (trial && (owners || extended)))) {
         p=static_cast<const std::uint8_t *>(std::memchr(p,0xe8,limit-p));
@@ -936,27 +822,32 @@ PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCa
             if (listing->local_only && (!trial || !trial->projected || !*trial)) continue;
             // An additional remote window for an empty declaration
             // uses the complete projection for both matches and vetoes.
-            if (!window.size || !trial || *trial)
+            const bool local=trial && !*trial && trial->site_only;
+            if (!local && (!window.size || !trial || *trial))
                 observe(image,*listing,pc,target,group,guarded,ordinary,trial);
             // The short reverse scan can stop at a join or at a
             // distant definition. A complete forward projection of
             // this owner can still establish one independent setup.
             // A projected empty group can also disprove a prior
             // match. Inspect later submissions even after two owners.
+            bool verified=false;
             if (trial && (*trial ? trial->projected : ordinary) && !expected && !listing->dispatch &&
                 !listing->external_cleanups && !listing->transfer(pc) && !group.stack_seen &&
                 (!*trial || (registers ? !((group.counts|repeated)&registers) :
                               !group.scalar_repeated && !result.scalar_repeated)) &&
                 (group.projection || listing->ops.size()<=projection_budget)) {
                 if (!group.projection) projection_budget-=static_cast<unsigned>(listing->ops.size());
-                const auto proof=confirm_register_peer(image,listing->ops,pc,*trial,group.projection);
+                const auto proof=confirm_register_peer(image,group.graph(*listing),pc,*trial,group.projection);
+                verified=proof!=RegisterPeer::Unknown;
                 if (proof==RegisterPeer::Group) {
                     if (!*trial) group.counts|=1u;
                     else if (registers) group.counts|=registers;
                     else group.scalar_repeated=true;
                 } else if (proof==RegisterPeer::Pointer) result.pointer_owner=last;
                 else if (proof==RegisterPeer::Competing) group.counts|=2u;
+                else if (proof==RegisterPeer::Split) result.split_empty=true;
             }
+            if (local && !verified) observe(image,*listing,pc,target,group,guarded,ordinary,trial);
             result.stack_seen|=group.stack_seen;
             result.unpaired_stack|=group.unpaired_stack;
             // This is part of the trial key for both windows. Charge
@@ -1117,6 +1008,7 @@ CallPeers win64_trial_peers(const Image &image,U32 target,const WinCallTrial &tr
         result.stack_seen|=next.stack_seen;
         result.unpaired_stack|=next.unpaired_stack;
         result.scalar_longer|=next.scalar_longer;
+        result.split_empty|=next.split_empty;
         if (count) {
             result.stack_repeated|=next.stack_repeated;
             if (distinct) result.stack_repeated|=1u<<(count-1);
