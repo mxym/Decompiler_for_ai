@@ -138,6 +138,7 @@ FOLDS = {
     "outgoing-stack": ("AbiEquation", "return abi_inputs<State>(cfg,0,unsigned(cfg.blocks.size()),State{},ordinary.remaining,advance,"),
     "register-ssa": ("BraunSSA", "if (!g.graph.schedule(program,g.code.back_edge,!g.types && !g.has_call)) return false;"),
     "cleanup-control": ("CFGProtectedCalls", "if (!pads.seed([&](const CFGExceptionEdges::Edge &edge) {"),
+    "fixed-read": ("LiveInput", "const auto pair=incoming_observations("),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

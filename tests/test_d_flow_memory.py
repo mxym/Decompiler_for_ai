@@ -151,6 +151,56 @@ def mixed_exits(exe, path):
         assert not text(field) and ("partial" in field["scope"]) == (not prefix), field
 
 
+def incoming_reads(exe, path):
+    from test_sys_core_dataflow import program
+    # All inputs are physical observations. No signature or debug
+    # information is supplied, including on the wider accesses.
+    pairs = (
+        ("0fb6442428 0fb6442428 01c8", 8, 5),
+        ("0fb7442428 0fb7442428 01c8", 16, 5),
+        ("488b442428 488b442428 4801c8", 64, 5),
+        ("448b542428 8b442428 4531d2 01c8", 32, 5),  # independent XOR after the second read
+        ("448b542428 8b442428 4589ca 01c8", 32, 5),
+        ("8b442428 0f1fc0 8b442428 01c8", 32, 7),  # encoded ModR/M registers are padding
+    )
+    blocked = (
+        "8b442428 8d08 8b442428 01c8",             # LEA uses the prior pointer
+        "448b542428 8b442428 664589ca 01c8",         # low word only
+        "448b542428 8b442428 4401d0 4589ca 01c8",   # old value still used
+        "448b542428 450fb6ca 4589ca 8b442428 01c8", # earlier byte copy
+        "488b442428 488b442428 488b542428 4801d0",   # additional memory effect
+    )
+    bodies = [code for code, _, _ in pairs] + list(blocked)
+    data, entries = program([b"\xc3"] + [bytes.fromhex(code+" c3") for code in bodies])
+    path.write_bytes(data)
+    for compact in (False, True):
+        commands = []
+        for ip in entries[1:len(pairs)+1]:
+            commands.extend((f"explain {ip:x} 1", "asm @1 1", f"explain {ip:x} 1 1", "asm @1 1",
+                             f"decompile {ip:x} 8", f"explain {ip:x} 1"))
+        commands.extend(f"explain {ip:x} 16" for ip in entries[len(pairs)+1:])
+        replies = session(exe, path, *commands, compact=compact)
+        for i, row in enumerate(replies):
+            if "scope_ref" in row:
+                assert compact and i and row.pop("scope_ref") == "prev"
+                row["scope"] = replies[i-1]["scope"]
+        rows = iter(replies)
+        for ip, (_, width, delta) in zip(entries[1:], pairs):
+            a, first, b, second, full, warm = (next(rows) for _ in range(6))
+            assert a == warm and a["limited"] and not b["limited"], (a, b)
+            marker = f"mem{width}[rsp+40]"
+            assert text(a)[0].replace(" ", "") == "v1="+marker, a
+            assert marker in text(b)[0].replace(" ", ""), b
+            assert text(full)[0].replace(" ", "").count(marker) == 2 and "arg5" not in str(full), full
+            for page, raw, where in ((a, first, ip), (b, second, ip+delta)):
+                assert page["lines"][0]["rva"] == raw["lines"][0]["rva"] == where, (page, raw)
+                assert "[rsp+0x28]" in text(raw)[0], raw
+        rest = list(rows)
+        assert len(rest) == len(blocked)
+        assert all("v1=mem" not in str(item).replace(" ", "") for item in rest), rest
+        assert text(rest[-1])[0].replace(" ", "").replace("0x28", "40").count("[rsp+40]") == 3, rest[-1]
+
+
 def scheduled_values(exe, path):
     from test_sys_core_dataflow import program
 
@@ -680,6 +730,7 @@ if __name__ == "__main__":
             if ext == ".dll":
                 call_spills(exe, path)
                 mixed_exits(exe, path)
+                incoming_reads(exe, path)
             scheduled_values(exe, path)
             packed_reads(exe, path)
             scalar_calls(exe, path)

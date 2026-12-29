@@ -109,6 +109,9 @@ bool clears(const MicroOp &op) {
 
 MicroRegisters MicroOp::gprs() const {
     MicroRegisters result;
+    // WIDENOP can expose both a memory shape and an encoded GPR.
+    // Neither is a data operand, including in register-only encodings.
+    if (ins->mnemonic==ZYDIS_MNEMONIC_NOP) return result;
     const bool reset=clears(*this);
     for (const auto &v:operands) {
         if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && !address_hint(*ins)) {
@@ -128,7 +131,7 @@ MicroRegisters MicroOp::gprs() const {
 
 MicroAccess MicroOp::gpr(unsigned id) const {
     MicroAccess out;
-    if (id>=16) return out;
+    if (id>=16 || ins->mnemonic==ZYDIS_MNEMONIC_NOP) return out;
     const bool reset=clears(*this);
     for (unsigned i=0;i<operands.size();++i) {
         const auto &v=operands[i];
