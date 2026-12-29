@@ -1,3 +1,4 @@
+#include "native_abi_body.hpp"
 #include "native_abi_inputs.hpp"
 #include "native_abi_arm.hpp"
 #include "native_abi_returns.hpp"
@@ -184,6 +185,9 @@ struct Slot {
     Byte entry=0; // original Win64 ordinal saved without conversion
     bool possible:1=false,used:1=false,mixed:1=false,aliased:1=false,forwarded:1=false,scalar:1=false,same_input:1=false;
     bool operator==(const Slot &) const = default;
+    bool exact(unsigned width) const {
+        return bits==width && writer && !mixed && !used && !aliased;
+    }
 
     void clobber(bool low=false) {
         const bool prior=possible,alias=aliased;
@@ -1789,8 +1793,7 @@ struct Submission : State {
             return false;
         for (unsigned i=0;i<n;++i) {
             const auto &arg=argument(i);
-            if (!arg.same_input || !arg.writer || arg.mixed || arg.used || arg.aliased ||
-                arg.bits!=widths[i]) return false;
+            if (!arg.same_input || !arg.exact(widths[i])) return false;
         }
         return true;
     }
@@ -2043,7 +2046,7 @@ struct WinSubmissions {
                 if (op.target==end || (op.target>entry && op.target<frame.end)) return false;
                 // Keep an overflow witness. Count even sites with no
                 // usable state, so a missing submission still vetoes.
-                if (!peer && op.target==entry && self_sites.size()<=128) self_sites.push_back(op.ip);
+                if (op.target==entry && self_sites.size()<=128) self_sites.push_back(op.ip);
             }
             if (!point.interrupt) continue;
             const auto bytes=image.at(op.ip,true);
@@ -2313,9 +2316,9 @@ struct WinSubmissions {
 
 // There is one placement per ordinal on Win64. Never concatenate
 // register banks or let a store decide the floating-point convention.
-WinStackUse proposal(const CallInputs &in,bool self=false) {
+WinStackUse proposal(const CallInputs &in,bool recursion=false) {
     if (in.encoded || in.alternatives || in.bounded_body || in.caller_trial || in.empty_trial ||
-        in.count>4 || (!self && in.trial.recursive)) return {};
+        in.count>4 || (!recursion && in.trial.recursive)) return {};
     if (in.stack_use) return in.stack_use;
     WinStackUse use;
     if (in.trial && in.trial.stack[0]) {
@@ -2376,9 +2379,7 @@ struct Binding {
                 return false;
         }
         for (unsigned i=0;i<use.count;++i) {
-            const auto &slot=s.argument(i);
-            if (!slot.writer || slot.bits!=use.stack[i] || slot.used || slot.mixed || slot.aliased)
-                return false;
+            if (!s.argument(i).exact(use.stack[i])) return false;
         }
         return !s.argument(use.count).possible;
     }
@@ -2636,15 +2637,20 @@ struct Binding {
     // Never substitute a possible incoming value for a definition
     // lost on a branch or at an intervening call. The entire stack
     // group must consist of distinct, unambiguous submissions.
-    bool incoming_group(const State &s) {
+    enum class IntegerGroup { Prefix, Caller, Recursion };
+    bool integer_group(const State &s,IntegerGroup kind) {
         const auto n=unsigned(use.count);
-        if (!n || n>slots || !s.closed || s.skew || s.room<first+8*n || s.reset ||
-            s.frame_unknown || s.unplaced(n) || s.unbounded_store || s.duplicates ||
+        if (!n || n>slots || !s.closed || s.skew || s.room<first+8*n || s.unbounded_store || s.duplicates ||
             use.vectors || use.floating || use.untyped || use.gaps || use.setters ||
             use.declared || use.discover || use.physical || use.relayed || use.check_return ||
             (s.argument(n).possible && !separate_object(s,use,n))) return false;
         const unsigned incoming=s.original()&~s.assigned;
-        if (!incoming || incoming==15 || (incoming&(incoming+1))) return false;
+        if (kind==IntegerGroup::Prefix && (!incoming || incoming==15 || (incoming&(incoming+1)))) return false;
+        if (kind==IntegerGroup::Recursion) {
+            // A closed entry audit fixes the extent. Require fresh
+            // setters after any earlier possible alias on every arm.
+            if (incoming || s.common!=15 || s.recent!=15) return false;
+        } else if ((incoming && s.reset) || s.frame_unknown || s.unplaced(n)) return false;
         const auto group=15u^incoming;
         if ((s.assigned&15u)!=group || s.continuous!=group) return false;
         for (unsigned i=0;i<4;++i) {
@@ -2657,8 +2663,7 @@ struct Binding {
         }
         for (unsigned i=0;i<n;++i) {
             const auto &cell=s.argument(i);
-            if (!cell.writer || cell.used || cell.mixed || cell.aliased ||
-                (cell.bits!=32 && cell.bits!=64) || cell.bits!=use.stack[i] ||
+            if (!cell.exact(use.stack[i]) || (cell.bits!=32 && cell.bits!=64) ||
                 separate_object(s,use,i)) return false;
         }
         fresh=group;
@@ -3008,7 +3013,7 @@ bool confirm_stack_peer(const Image &image,const FunctionCFG &cfg,U32 pc,
     if (trial.consumed_bank && !trial.holes && trial.projected && trial.required==15 &&
         !ops.empty() && !(image.has_entry() && image.pe.entry_rva==ops.front().ip) &&
         !image.vectorcall_entry(ops.front().ip) && !image.go_code(ops.front().ip) &&
-        binding.incoming_group(s)) return true;
+        binding.integer_group(s,Binding::IntegerGroup::Prefix)) return true;
     if (!binding.match(s,input) || std::popcount(binding.fresh)<2) return false;
     if ((!trial.holes || (trial.holes&(1u<<(n-1)))) && !binding.independent(s)) return false;
     for (auto mask=unsigned(trial.holes);mask;mask&=mask-1) {
@@ -3490,13 +3495,14 @@ struct WinStackCalls::Index {
     // Start with actual entry reads and an independently reachable
     // normal return. Require each self edge (including those outside
     // this display window) to support that same physical assignment.
-    bool all_self_calls(const Image &image,const FunctionCode &code,const CallWindow *window,U32 entry,
+    bool all_self_calls(const Image &image,const FunctionCode &code,const CallWindow *window,U32 entry,U32 target,
                         const CallInputs &in,const WinStackUse &use,const WinEntryReads &audit) {
-        const bool padded=audit.padded_import && use.open;
+        const bool external=target!=entry;
+        const bool padded=!external && audit.padded_import && use.open;
         const auto partial=std::string_view(window ? window->listing.partial : code.partial);
+        const auto required=padded || external ? 15u : use.relayed|in.trial.required|in.required;
         if ((!padded && (!audit.complete || use.open || !partial.empty())) || !audit.independent_return ||
-            use.setters || !audit.observed_positions(use,padded ? 15u : use.relayed|in.trial.required|in.required))
-            return false;
+            use.setters || !audit.observed_positions(use,required,external)) return false;
         if (padded) {
             if (partial!="extent ends at fall-through" || !audit.self_call || !audit.scalar_result ||
                 audit.escaped || audit.indexed || audit.typed || audit.floating ||
@@ -3505,18 +3511,39 @@ struct WinStackCalls::Index {
             for (unsigned i=0;i<4;++i) if (WinEntryReads::physical_width(audit.demanded[i])!=use.bits[i]) return false;
             for (unsigned i=0;i<use.count;++i) if (WinEntryReads::physical_width(audit.needed[i])!=use.stack[i]) return false;
         }
-        const auto &self_sites=snapshot->self_sites;
-        if (self_sites.empty() || self_sites.size()>128) return false;
-        for (const auto ip:self_sites) {
-            const auto it=snapshot->submissions.find(ip);
-            if (it==snapshot->submissions.end()) return false;
+        std::shared_ptr<const StackCallCache> body;
+        if (external) {
+            // An outside caller has no snapshot of the self edges.
+            // Use the same bounded projection as an independent peer,
+            // after proving every input from a non-recursive consumer.
+            if (!audit.self_call || audit.escaped || audit.indexed || audit.saved_home ||
+                audit.bytes!=audit.local_stack || audit.floating || audit.typed || audit.scalar_slots ||
+                in.trial.stack!=use.stack ||
+                in.trial.bits!=use.bits || !extra_work || stack_peers<2) return false;
+            const auto piece=image.runtime_piece(target);
+            if (!piece || piece->entry!=target || piece->begin!=target || piece->handler_flags ||
+                piece->entry_end!=piece->end || piece->end<=target || piece->end-target>65536) return false;
+            --stack_peers;
+            const auto credit=std::min(extra_work,win64_read_limit);
+            const auto listing=AbiBody::read(image,{target,piece->end},credit,LocalBody::Direct,0);
+            extra_work-=std::min(credit,std::max(1u,unsigned(listing->ops.size())));
+            if (!listing->ordinary(image) || std::ranges::any_of(listing->graph->blocks,
+                    [](const auto &block){return block.exit==FunctionCFG::Exit::Tail;})) return false;
+            project_peer(image,*listing->graph,false,body);
+        }
+        const auto &source=external ? *body : *snapshot;
+        if (source.self_sites.empty() || source.self_sites.size()>128) return false;
+        for (const auto ip:source.self_sites) {
+            const auto it=source.submissions.find(ip);
+            if (it==source.submissions.end()) return false;
             const auto &state=it->second;
             Binding proof{use};
+            if (external && !proof.integer_group(state,Binding::IntegerGroup::Recursion)) return false;
             if (!proof.match(state,in,use.vectors) || proof.missing || proof.holes) return false;
             if (padded && (!proof.independent(state) || state.duplicates ||
                 state.assigned!=15 || state.recent!=15 || state.common!=15)) return false;
         }
-        if (!padded) return true;
+        if (!padded && !external) return true;
         // A padded continuation remains open. Require independent
         // agreement from two other owners and no competing extent.
         if (!stack_peers) return false;
@@ -3526,7 +3553,11 @@ struct WinStackCalls::Index {
         trial.stack=use.stack;
         trial.required=15;
         trial.projected=trial.consumed_bank=trial.peers=true;
-        const auto other=win64_trial_peers(image,entry,trial,entry);
+        if (external) trial.excluded_owner=target;
+        const auto other=win64_trial_peers(image,target,trial,entry);
+        // A recursive owner never votes for itself. Even a complete
+        // audit at this site cannot erase a competing longer group.
+        if (external) return !(other.stack_seen>>use.count);
         return other.supports_stack(use.count) && other.stack_seen==(1u<<(use.count-1));
     }
 
@@ -3739,10 +3770,7 @@ struct WinStackCalls::Index {
             !code.local_dispatch_closed() || !s.closed || s.skew || s.duplicates || s.unbounded_store ||
             s.unknown_submission || s.continuous!=group || s.recent!=group || s.common!=group ||
             s.argument(use.count).possible) return false;
-        for (unsigned i=0;i<use.count;++i) {
-            const auto &v=s.argument(i);
-            if (!v.writer || v.mixed || v.used || v.aliased || v.bits!=use.stack[i]) return false;
-        }
+        for (unsigned i=0;i<use.count;++i) if (!s.argument(i).exact(use.stack[i])) return false;
         for (unsigned i=0;i<4;++i) {
             const auto bit=1u<<i;
             const auto &r=s.regs[i];
@@ -3787,7 +3815,7 @@ struct WinStackCalls::Index {
         U32 earliest=pc;
         for (unsigned i=0;i<use.count;++i) {
             const auto &v=s.argument(i);
-            if (!v.writer || v.mixed || v.used || v.aliased || v.bits!=use.stack[i]) return false;
+            if (!v.exact(use.stack[i])) return false;
             earliest=std::min(earliest,v.writer);
         }
         U64 mask=0;
@@ -3907,7 +3935,7 @@ struct WinStackCalls::Index {
             trial.recursive || trial.relayed || trial.holes || trial.forwardable || trial.typed_setup ||
             !use.open || use.recheck || layout.encoded || layout.required || layout.entry_reads ||
             (image.has_entry() && image.pe.entry_rva==entry) || image.go_code(entry) ||
-            image.vectorcall_entry(entry) || !binding.incoming_group(s) ||
+            image.vectorcall_entry(entry) || !binding.integer_group(s,Binding::IntegerGroup::Prefix) ||
             !(trial.required&~binding.fresh)) return false;
         const auto piece=image.runtime_piece(target);
         if (!piece || piece->handler_flags) return false;
@@ -4068,15 +4096,23 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
     const bool self=target==entry;
     if (it->second.destination && (!self || code.ops.begin()->first!=entry ||
         it->second.destination!=&code.ops.begin()->second)) return false;
-    Binding binding{proposal(layout,self)};
+    const bool external=!self && layout.trial.recursive;
+    Binding binding{proposal(layout,true)};
     auto &use=binding.use;
     if (!target || !use || image.vectorcall_entry(target)) return false;
     if (!index) index=std::make_unique<Index>(image,code,window,entry);
     const auto at=index->snapshot->submissions.find(pc);
     if (at==index->snapshot->submissions.end()) return false;
     const auto &s=at->second;
+    if (external && (window || code.windowed || code.overlap || code.fragment || code.inferred ||
+        !code.bound || code.resume_rva || it->second.no_return || it->second.incoming ||
+        layout.stack_use || layout.required || layout.entry_reads || layout.trial.required ||
+        layout.trial.holes || layout.trial.typed_setup || layout.trial.site_only ||
+        (image.has_entry() && (image.pe.entry_rva==entry || image.pe.entry_rva==target)) ||
+        abi_at(image,entry).id!=AbiId::Win64 || abi_at(image,target).id!=AbiId::Win64 ||
+        !binding.integer_group(s,Binding::IntegerGroup::Caller))) return false;
     std::optional<WinEntryReads> audit;
-    if (self || use.recheck || use.check_return || use.discover || binding.needs_lanes(s) ||
+    if (self || external || use.recheck || use.check_return || use.discover || binding.needs_lanes(s) ||
         (use.open && (s.unplaced(use.count) || s.argument(use.count).possible))) {
         const auto *owner=self && !window && (!code.switches.empty() || !code.jumps.empty()) ? &code : nullptr;
         audit=index->inputs(image,target,false,owner);
@@ -4093,7 +4129,13 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
             }
         }
         if (!audit || !audit->corroborate(use)) return false;
-        if (self && !index->all_self_calls(image,code,window,entry,layout,use,*audit)) return false;
+        if ((self || external) && !index->all_self_calls(image,code,window,entry,target,layout,use,*audit))
+            return false;
+        if (external) {
+            if (!binding.match(s,layout) || binding.peer || binding.holes || binding.missing) return false;
+            binding.apply(s,layout,call);
+            return true;
+        }
         binding.restrict_lanes(s,*audit);
         // Identical peer setups do not override a direct contradiction
         // between a scalar producer and a closed downstream consumer.

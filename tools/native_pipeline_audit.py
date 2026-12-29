@@ -232,12 +232,34 @@ def joint_consumers(data):
              "for (const auto &item:std::span(sites.owners).first(sites.count))",
              "result.repeated|=result.counts&group.counts;", "at->flow==Flow::Call && at->target==target;")
     proofs = ("Win64Setup::before(image,cfg,call,", "Win64Setup::store(ins,ops)",
-              "local.project({image,code,window,entry}", "saved->project({image,empty,nullptr,",
-              "self_sites=snapshot->self_sites")
+              "local.project({image,code,window,entry}", "saved->project({image,empty,nullptr,")
+    recursive = ("project_peer(image,*listing->graph,false,body);", "source=external ? *body : *snapshot;",
+                 "for (const auto ip:source.self_sites)", "source.submissions.find(ip)",
+                 "proof.integer_group(state,Binding::IntegerGroup::Recursion)")
+    proofs += recursive if "IntegerGroup::Recursion" in stack else ("self_sites=snapshot->self_sites",)
     if (not any(w in peers for w in private) and "n<8 && register_work && at!=code.ops.begin()" not in stack and
             all(w in peers for w in paths) and all(w in stack for w in proofs) and
             "struct Win64Setup {" in setup and "cfg.micro_ir().read(image,line.ip,line.length)" in setup):
         shared["sibling-calls"] = "Win64Setup"
+    # Both the local and recursive frame consumers used to schedule
+    # their own walks. The fixed-frame entry still exposes its old API.
+    frames = data.get(filename("frame"), "")
+    prefix = data.get(filename("import"), "")
+    old_frame = ("std::vector<It> pending{entry}", "std::map<U32,Frame> joins;",
+                 "bool closing=false,returned=false,calls=false;", "std::array<Op,10> proof;",
+                 "bool plain_recursion(", "unsigned recursive_input(")
+    frame_uses = ("struct FrameInput : Frame", "const auto &cfg=function_cfg(image,code);",
+                  "Frame::operator==(other)", "switch (visit(it,state,replay))",
+                  "abi_inputs(cfg,0,n,initial,unsigned(code.ops.size()),transfer) && visited==n",
+                  "frame_paths(image,code,recursive.pointer,visit)", "frame_paths(image,code,0,visit)",
+                  "Win64Prologue proof;", "proof.allocate(next-entry,n)")
+    prefix_uses = ("switch (read_prefix(image,begin,end,code,use,p))",
+                   "read_prefix(image,begin,end,&code,PrefixUse::Preparation,p)",
+                   "read_prefix(image,begin,end,code,use,p)!=PrefixKind::Pointer")
+    if (not any(w in frames for w in old_frame) and all(w in frames for w in frame_uses) and
+            all(w in prefix for w in prefix_uses) and "struct Win64Prologue {" in data.get(filename("frame.hpp"), "") and
+            "return win64_prepared_saves(image,code,entry,ip+op.ins.length);" in calls):
+        shared["frame-access"] = "AbiArrivals"
     return shared
 
 

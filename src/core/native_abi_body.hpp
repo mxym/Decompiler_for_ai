@@ -15,6 +15,8 @@ struct AbiBody final : FlowListing {
     FlowRange range;
     std::optional<FunctionCFG> graph;
 
+    bool ordinary(const Image &) const;
+
     AbiBody(const AbiBody &)=delete;
     AbiBody &operator=(const AbiBody &)=delete;
     static Ptr read(const Image &,FlowRange,unsigned credit,LocalBody,unsigned tables,

@@ -4,6 +4,7 @@
 #include "native_abi_scalar.hpp"
 #include "native_liveness.hpp"
 #include "native_stack_reads.hpp"
+#include "native_stack_calls.hpp"
 #include "native_stack_mask.hpp"
 #include "native_stack_scalars.hpp"
 #include "native_winapi.hpp"
@@ -166,9 +167,13 @@ struct Copies {
     // register move can transport the original full pointer, and
     // every predecessor must agree on the same ordinal.
     Byte full=0,low=0,saved_in=0;
-    bool first_copy=false;
+    // Captured refers to one intact, aligned dword/qword load. A
+    // partial kill, conditional overwrite or disagreeing predecessor
+    // cannot be combined with a surviving half from another path.
+    bool first_copy:1=false,captured:1=false;
     bool operator==(const Copies &) const = default;
     void join(const Copies &other) {
+        captured&=other.captured && source==other.source;
         for (unsigned i=0;i<source.size();++i) source[i]|=other.source[i];
         full&=other.full;
         first_copy|=other.first_copy;
@@ -178,15 +183,23 @@ struct Copies {
     void kill(unsigned mask) {
         if (mask) {full=0;first_copy=false;}
         if (mask&15) low=saved_in=0;
-        for (unsigned i=0;i<source.size();++i) if (lane[i]&mask) source[i]=0;
+        for (unsigned i=0;i<source.size();++i) if ((lane[i]&mask) && source[i]) {
+            captured=false;
+            source[i]=0;
+        }
     }
-    void load(unsigned slot,unsigned mask) {
+    void load(unsigned slot,unsigned mask,bool original=false) {
+        captured=original && slot<16 && (mask==15 || mask==255);
         full=low=saved_in=0;
         first_copy=false;
         for (unsigned i=0;i<source.size();++i)
             if (lane[i]&mask) source[i]=1u<<slot;
     }
-    void consume(WinEntryReads &reads,unsigned mask,bool direct=true) const {
+    void consume(WinEntryReads &reads,unsigned mask,bool direct=true,bool local=false) const {
+        if (captured && direct && local && (source.front()&65535u)) {
+            const Byte whole=source.back() ? 255 : 15;
+            if ((mask&whole)==whole) reads.local_stack[std::countr_zero(source.front())]|=whole;
+        }
         for (unsigned i=0;i<source.size();++i) {
             if (!(lane[i]&mask)) continue;
             for (auto m=source[i]&65535u;m;m&=m-1)
@@ -1144,6 +1157,12 @@ struct EntryFlow {
         return true;
     }
 
+    static bool local_integer(const Entry &s,const Ins &ins) {
+        const auto kind=ins.meta.category;
+        return !s.frame_exposed && (kind==ZYDIS_CATEGORY_BINARY || kind==ZYDIS_CATEGORY_LOGICAL ||
+                                    kind==ZYDIS_CATEGORY_SHIFT);
+    }
+
     // Copying a register does not itself make its upper bits live.
     // Process reads before kills (including when source and dest are
     // the same). A conditional write cannot discard a live old lane.
@@ -1187,7 +1206,10 @@ struct EntryFlow {
                 }
                 for (const auto reg:{a.mem.base,a.mem.index}) {
                     if (const auto id=gpr_number(reg);id>=0) {
-                        s.copies[id].consume(reads,EntryReads::address_bytes(ins,v,reg));
+                        const bool access=m!=ZYDIS_MNEMONIC_LEA &&
+                            (a.actions&(ZYDIS_OPERAND_ACTION_READ|ZYDIS_OPERAND_ACTION_WRITE));
+                        s.copies[id].consume(reads,EntryReads::address_bytes(ins,v,reg),true,
+                                             !s.frame_exposed && access);
                         // A write to one member says nothing about old
                         // contents of another. For a return-buffer hint
                         // require direct write-only uses of the pointer.
@@ -1221,7 +1243,9 @@ struct EntryFlow {
                         if (!spill || pos<8 || pos>=base_slot || pos%8 || a.size!=64)
                             reads.buffer_exclusions|=s.result_alias[id];
                     }
-                    s.copies[id].consume(reads,mask,!spill);
+                    const bool fixed=pair && v[0].reg.value==v[1].reg.value &&
+                        (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_SBB);
+                    s.copies[id].consume(reads,mask,!spill,!fixed && local_integer(s,ins));
                 }
             }
         }
@@ -1244,7 +1268,7 @@ struct EntryFlow {
                 s.copies[id].kill(a.size>=32 ? 255u : EntryReads::bytes(a.reg.value,a.size));
             else {
                 s.copies[id].full=s.copies[id].low=s.copies[id].saved_in=0;
-                s.copies[id].first_copy=false;
+                s.copies[id].first_copy=s.copies[id].captured=false;
             }
         }
         if (source>=0) s.copies[dest]=moved;
@@ -1514,9 +1538,13 @@ struct EntryFlow {
             if (v.actions&ZYDIS_OPERAND_ACTION_READ) reads.bytes[i]|=live;
             const auto dst=m==ZYDIS_MNEMONIC_MOV && op==1 && v.size>=32 && !(pos%8) &&
                 live==mask && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ? gpr_number(ops[0].reg.value) : -1;
-            if (dst>=0) s.copies[dst].load(i,live);
-            else if (!op && !(pos%8)) reads.needed[i]|=static_cast<Byte>(live&tested_bytes(ins,ops));
-            else reads.needed[i]|=live;
+            if (dst>=0) s.copies[dst].load(i,live,s.pristine && !s.escaped);
+            else {
+                const auto used=static_cast<Byte>(!op && !(pos%8) ? live&tested_bytes(ins,ops) : live);
+                reads.needed[i]|=used;
+                if (!(pos%8) && used==mask && (v.actions&ZYDIS_OPERAND_ACTION_READ) &&
+                    s.pristine && !s.escaped && local_integer(s,ins)) reads.local_stack[i]|=used;
+            }
             if (!(pos%8) && (v.size==32 || v.size==64) && (mask&s.bytes[i])==mask &&
                 real_memory_source(ins,v.size)) reads.floating|=1u<<i;
         }
@@ -1986,16 +2014,6 @@ struct EntryFlow {
         return local && std::ranges::binary_search(local->labels,pc);
     }
 
-    MicroOp previous(U32 &pc) const {
-        const auto &cfg=graph();
-        const auto i=cfg.index_at(pc);
-        if (!i || i==FunctionCFG::absent) return {};
-        const auto &op=cfg.instructions[i-1];
-        if (op.ip+op.length!=pc) return {};
-        pc=op.ip;
-        return cfg.micro_ir().read(image,op.ip,op.length);
-    }
-
     // A self edge cannot establish its own input count. Independently
     // verify only the re-submission: a straight fall-through sequence
     // since a different call, no jump into the sequence, a full plain
@@ -2004,47 +2022,38 @@ struct EntryFlow {
     std::array<Byte,4> recursive_bank(U32 pc,int sp) {
         if (sp==unknown || sp==none || !win64_abi.call_frame(sp)) return {};
         std::array<Byte,4> bank{};
-        const auto stop=work-std::min(work,win64_helper_limit);
-        while (pc>first && work>stop && !joins(pc)) {
-            --work;
-            const auto operation=previous(pc);
-            if (!operation) return {};
-            const auto &ins=*operation.ins;
-            const auto *ops=operation.operands.data();
-            if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
-                if (!ins.raw.imm[0].is_relative || !ins.raw.imm[0].value.s ||
-                    ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || !bank[0]) return {};
-                const auto dest=std::int64_t(pc)+ins.length+ins.raw.imm[0].value.s;
-                if (dest<=0 || dest>UINT32_MAX || (dest>=first && dest<end)) return {};
-                return bank;
-            }
-            if (ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || terminal_instruction(ins,image.pe.subsystem))
-                return {};
+        const auto &cfg=graph();
+        const auto scan=[&](const Win64Setup &op) {
+            const auto &ins=op.ins;
+            if (terminal_instruction(ins,image.pe.subsystem)) return false;
             for (unsigned i=0;i<ins.operand_count;++i) {
-                const auto &op=ops[i];
-                if (!(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                    const auto &m=op.mem;
+                const auto &v=op.ops[i];
+                if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                    const auto &m=v.mem;
                     if (m.base!=ZYDIS_REGISTER_RSP || m.index!=ZYDIS_REGISTER_NONE || ins.address_width!=64 ||
                         m.segment==ZYDIS_REGISTER_FS || m.segment==ZYDIS_REGISTER_GS || m.disp.value<40 ||
-                        !op.size || m.disp.value>-sp-int(op.size/8)) return {};
-                } else if (op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                    if (xmm_id(op.reg.value)>=0) return {};
-                    const auto id=gpr_number(op.reg.value);
-                    if (id==4) return {};
-                    const auto it=std::ranges::find(EntryReads::win,id);
-                    if (it==std::end(EntryReads::win)) continue;
-                    if (i || op.actions!=ZYDIS_OPERAND_ACTION_WRITE || (op.size!=32 && op.size!=64) ||
-                        ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.operand_count_visible!=2 ||
-                        (ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                         (ops[1].reg.value==op.reg.value || gpr_number(ops[1].reg.value)==4))) return {};
-                    auto &width=bank[it-std::begin(EntryReads::win)];
-                    if (width) return {};
-                    width=static_cast<Byte>(op.size);
+                        !v.size || m.disp.value>-sp-int(v.size/8)) return false;
+                } else if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                    const auto id=gpr_number(v.reg.value);
+                    if (id==4 || xmm_id(v.reg.value)>=0) return false;
+                    const auto ordinal=win64_abi.ordinal(id);
+                    if (ordinal<0) continue;
+                    if (i || !op.integer_move() || bank[ordinal]) return false;
+                    bank[ordinal]=static_cast<Byte>(v.size);
                 }
             }
-        }
-        return {};
+            return true;
+        };
+        const auto *call=Win64Setup::before(image,cfg,cfg.index_at(pc),win64_helper_limit,work,
+                                            scan,nullptr,local.get());
+        if (!call || !bank[0]) return {};
+        const auto source=cfg.micro_ir().read(image,call->ip,call->length);
+        if (!source || !source.ins->raw.imm[0].is_relative || !source.ins->raw.imm[0].value.s ||
+            source.ins->meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return {};
+        const auto dest=std::int64_t(call->ip)+call->length+source.ins->raw.imm[0].value.s;
+        if (dest<=0 || dest>UINT32_MAX || (dest>=first && dest<end)) return {};
+        return bank;
     }
 
     // A self-recursive reduction may keep its accumulator in a
@@ -2066,47 +2075,46 @@ struct EntryFlow {
         std::vector<Save> stores;
         unsigned assigned=0,homes=0;
         auto start=pc;
-        while (start>first && !joins(start)) {
-            if (work<=stop) return 0;
-            --work;
-            const auto operation=previous(start);
-            if (!operation) return 0;
-            const auto &ins=*operation.ins;
-            const auto *v=operation.operands.data();
-            if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        const auto scan=[&](const Win64Setup &op) {
+            const auto &ins=op.ins;
+            const auto *v=op.ops;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) return true;
+            if (ins.operand_count_visible!=2 || (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_LOCK)))
+                return false;
             const auto &a=v[0],&b=v[1];
-            if (ins.operand_count_visible!=2 || b.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                a.actions!=ZYDIS_OPERAND_ACTION_WRITE || (a.size!=32 && a.size!=64) ||
-                (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_LOCK))) return 0;
+            if (b.type!=ZYDIS_OPERAND_TYPE_REGISTER || a.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+                (a.size!=32 && a.size!=64)) return false;
             const auto id=gpr_number(b.reg.value);
             if (a.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || id<0 || id==4 || a.reg.value==b.reg.value)
-                    return 0;
-                const auto to=gpr_number(a.reg.value);
-                const auto j=std::ranges::find(EntryReads::win,to);
-                if (j==std::end(EntryReads::win)) return 0;
-                const auto i=j-std::begin(EntryReads::win);
-                if (bank[i]!=a.size || (assigned&(1u<<i))) return 0;
+                const auto i=win64_abi.ordinal(op.destination());
+                if (id<0 || i<0 || !op.integer_move() || bank[i]!=a.size || (assigned&(1u<<i))) return false;
                 assigned|=1u<<i;
-                continue;
+                return true;
             }
             if (!frame_slot(a,ins.address_width) || a.mem.base!=ZYDIS_REGISTER_RSP ||
                 (id<0 ? !xmm_store_copy(ins,v) : ins.mnemonic!=ZYDIS_MNEMONIC_MOV || id==4) ||
-                a.mem.disp.value<32 || a.mem.disp.value>INT_MAX-8) return 0;
+                a.mem.disp.value<32 || a.mem.disp.value>INT_MAX-8) return false;
             const int off=static_cast<int>(a.mem.disp.value);
-            if (off%int(a.size/8)) return 0;
+            if (off%int(a.size/8)) return false;
             if (unsigned(off)+a.size/8>frame->outgoing()) {
                 const auto pos=sp+off;
-                if (pos<8 || pos>=base_slot || pos%8 || a.size!=64) return 0;
+                if (pos<8 || pos>=base_slot || pos%8 || a.size!=64) return false;
                 const auto i=unsigned(pos/8-1);
-                if (i>=2 || id!=int(EntryReads::win[i]) || bank[i]!=64) return 0;
+                if (i>=2 || id!=int(EntryReads::win[i]) || bank[i]!=64) return false;
                 homes|=1u<<i;
             }
             for (const auto &prev:stores)
                 if (prev.reg==b.reg.value || (prev.off<off+int(a.size/8) && off<prev.off+int(prev.bits/8)))
-                    return 0;
+                    return false;
             stores.push_back({b.reg.value,off,a.size});
-        }
+            return true;
+        };
+        Win64Setup::before(image,cfg,site,win64_helper_limit,work,[&](const Win64Setup &op) {
+            if (!scan(op)) return false;
+            start=op.flow.ip;
+            return true;
+        },nullptr,local.get());
+        if (start>first && !joins(start)) return 0;
         const auto head=cfg.block_at(start);
         if (head>=aliases.size() || !assigned || (assigned&homes)) return 0;
         for (unsigned i=0;i<4;++i) {
@@ -2150,43 +2158,37 @@ struct EntryFlow {
         return 0;
     }
 
-    Byte recursive_width() {
-        if (other_transfer || reads.return_lanes || reads.modified || reads.terminated || reads.escaped ||
-            reads.typed || !reads.complete || !reads.normal || !reads.independent_return ||
-            std::ranges::any_of(reads.bytes,[](Byte v) {return v!=0;})) return 0;
+    void check_recursive() {
+        if (recursive.empty() || recursive_conflict || !reads.complete || !reads.normal ||
+            !reads.independent_return || reads.local_escape || reads.nonhome_escape || reads.conflict ||
+            reads.indexed || reads.returned_storage ||
+            std::ranges::any_of(reads.bytes,[](Byte v){return v!=0;})) return;
+        // A post-call bank requires a different call. Without one,
+        // only a matched reduction can witness the recursive inputs.
         std::array<Byte,4> bank{};
-        for (unsigned i=0;i<4;++i) {
-            if (reads.xmm[i] || reads.consumed[i] || reads.gpr[i]!=reads.demanded[i]) return 0;
-            if (!reads.gpr[i]) continue;
-            if (i && !bank[i-1]) return 0;
-            if (reads.gpr[i]!=255 && reads.gpr[i]!=15) return 0;
-            bank[i]=reads.gpr[i]==255 ? 64 : 32;
+        if (!other_transfer) {
+            if (reads.return_lanes || reads.modified || reads.terminated || reads.escaped || reads.typed) return;
+            for (unsigned i=0;i<4;++i) {
+                if (reads.xmm[i] || reads.consumed[i] || reads.gpr[i]!=reads.demanded[i]) return;
+                if (!reads.gpr[i]) continue;
+                if ((i && !bank[i-1]) || (reads.gpr[i]!=255 && reads.gpr[i]!=15)) return;
+                bank[i]=reads.gpr[i]==255 ? 64 : 32;
+            }
         }
         unsigned width=0;
         for (const auto &[pc,sp]:recursive) {
-            const auto bits=recursive_scalar(pc,sp,bank);
-            if (!bits || (width && width!=bits)) return 0;
-            width=bits;
+            if (other_transfer) {
+                const auto group=recursive_bank(pc,sp);
+                if (!group[0] || (bank[0] && bank!=group)) return;
+                bank=group;
+            } else {
+                const auto bits=recursive_scalar(pc,sp,bank);
+                if (!bits || (width && width!=bits)) return;
+                width=bits;
+            }
         }
         reads.self_inputs=bank;
-        return static_cast<Byte>(width);
-    }
-
-    void check_recursive() {
-        if (recursive.empty() || recursive_conflict || !reads.complete || !reads.normal ||
-            !reads.independent_return || reads.local_escape || reads.nonhome_escape ||
-            reads.conflict || reads.indexed || reads.returned_storage) return;
-        if (!other_transfer) {
-            reads.self_scalar=recursive_width();
-            if (reads.self_scalar) return;
-        }
-        std::array<Byte,4> common{};
-        for (const auto &[pc,sp]:recursive) {
-            const auto bank=recursive_bank(pc,sp);
-            if (!bank[0] || (common[0] && common!=bank)) return;
-            common=bank;
-        }
-        reads.self_inputs=common;
+        reads.self_scalar=static_cast<Byte>(width);
     }
 
     // A verified unwind boundary plus the shared no-return proof can

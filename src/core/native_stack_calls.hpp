@@ -20,6 +20,13 @@ struct Win64Setup {
         const auto id=gpr_number(ops[0].reg.value);
         return id==4 ? -1 : id;
     }
+    bool integer_move() const {
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.operand_count_visible!=2) return false;
+        const auto &to=ops[0],&from=ops[1];
+        return to.type==ZYDIS_OPERAND_TYPE_REGISTER && to.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+            (to.size==32 || to.size==64) && (from.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            (from.reg.value!=to.reg.value && gpr_number(from.reg.value)!=4));
+    }
     enum class Store { Unknown, Fixed, Flag, Move, Vector };
     static Store store(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops);
 
@@ -27,14 +34,18 @@ struct Win64Setup {
     // CALL can be a reset boundary but is never crossed. Rendered rows
     // keep their own operands and additional entry barriers. A raw
     // owner instead supplies physical operand data from the graph.
+    // A local entry audit stops *before* spending at a branch target
+    // or the entry itself, and checks prefixes at the physical use.
     template<class Visit>
     static const FlowInstruction *before(const Image &image,const FunctionCFG &cfg,unsigned at,
-                                         unsigned limit,unsigned &work,Visit visit,const FunctionCode *code=nullptr) {
+                                         unsigned limit,unsigned &work,Visit visit,const FunctionCode *code=nullptr,
+                                         const FlowListing *local=nullptr) {
         const auto rows=cfg.instructions;
         if (at>=rows.size()) return nullptr;
         decltype(code->ops)::const_iterator decoded{};
         if (code) decoded=code->ops.find(rows[at].ip);
         for (unsigned depth=0;depth<limit && work;++depth) {
+            if (local && (!at || std::ranges::binary_search(local->labels,rows[at].ip))) break;
             --work;
             if (!at) break;
             const auto &line=rows[--at];
@@ -52,8 +63,8 @@ struct Win64Setup {
                 if (!visit(Win64Setup{line,source,source->ins,source->ops,at,depth})) break;
             } else {
                 const auto op=cfg.micro_ir().read(image,line.ip,line.length);
-                if (!op || op.ins->address_width!=64 ||
-                    (op.ins->attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) ||
+                if (!op || (!local && (op.ins->address_width!=64 ||
+                    (op.ins->attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)))) ||
                     !visit(Win64Setup{line,nullptr,*op.ins,op.operands.data(),at,depth})) break;
             }
         }

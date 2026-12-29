@@ -5102,7 +5102,10 @@ struct InputTransfer : InputConclusion {
         // own arguments. Establish a real non-recursive return and direct
         // consumers of every slot. An open layout still requires an
         // independent caller and the current site's preparation proof.
-        candidate.recursive=self_call && independent_return && normal_exit && stack_bytes &&
+        // Omitting the recursive flag must never turn a cycle with
+        // no independent return into an ordinary caller-backed trial.
+        if (self_call && !independent_return) return {};
+        candidate.recursive=self_call && normal_exit && stack_bytes &&
             !missing && !scalar_vectors && !unknown_jump && !indirect_return_storage &&
             !layout && !extended && !exhausted;
         // For a closed recursion the body itself gives an independent
@@ -6980,6 +6983,17 @@ void AbiBody::Return::operator()(AbiBody *p) const noexcept {
     slots.front().swap(evicted);
 }
 
+bool AbiBody::ordinary(const Image &image) const {
+    if (!graph || resume || malformed || truncated || apx || !partial.empty() || !call_entries.empty() ||
+        !switches.empty() || !jumps.empty() || switch_limited ||
+        std::ranges::any_of(ops,[](const auto &op){return op.flow==Flow::IndirectJump;}) ||
+        std::ranges::any_of(graph->blocks,[](const auto &b){return b.exit==FunctionCFG::Exit::Unresolved;}))
+        return false;
+    const auto piece=image.runtime_piece(range.start);
+    return piece && piece->entry==range.start && piece->begin==range.start && piece->end==range.end &&
+        piece->entry_end==piece->end && !piece->handler_flags && !piece->handler && !piece->handler_data;
+}
+
 AbiBody::Ptr AbiBody::read(const Image &image,FlowRange range,unsigned credit,LocalBody kind,
                            unsigned tables,const ExceptionPaths *cleanups) {
     // Direct, nested and interleaved discovery differ only at a
@@ -6997,17 +7011,8 @@ AbiBody::Ptr AbiBody::read(const Image &image,FlowRange range,unsigned credit,Lo
         }
     }
     Ptr p(new AbiBody(discover_local_body(image,range,credit,tables,kind,cleanups),range,cleanups));
-    if (plain && p->graph && p->ops.size()<=win64_relay_limit && !p->resume && !p->malformed &&
-        !p->truncated && !p->apx && p->partial.empty() && p->call_entries.empty() &&
-        p->switches.empty() && p->jumps.empty() && !p->switch_limited &&
-        std::ranges::none_of(p->ops,[](const auto &op){return op.flow==Flow::IndirectJump;}) &&
-        std::ranges::none_of(p->graph->blocks,[](const auto &b){return b.exit==FunctionCFG::Exit::Unresolved;})) {
-        const auto piece=image.runtime_piece(range.start);
-        if (piece && piece->entry==range.start && piece->begin==range.start &&
-            piece->end==range.end && piece->entry_end==piece->end &&
-            !piece->handler_flags && !piece->handler && !piece->handler_data)
-            p.get_deleter().cache=image.input_summaries;
-    }
+    if (plain && p->ops.size()<=win64_relay_limit && p->ordinary(image))
+        p.get_deleter().cache=image.input_summaries;
     return p;
 }
 

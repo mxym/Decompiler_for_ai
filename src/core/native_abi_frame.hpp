@@ -8,16 +8,8 @@ namespace dfa::native {
 // Validate the same physical prologue for a caller and its direct
 // helpers. Only the pointer-frame proof establishes a usable RBP bias.
 // Graph users separately reject edges into the allocated prefix.
-inline Image::StackAllocation win64_frame_prefix(const Image &image,std::uint32_t entry,
-                                                std::uint32_t end,int *bias=nullptr) {
-    if (end<=entry) return {};
-    if (auto f=image.fixed_stack_allocation(end-1)) return *f;
-    if (auto fp=checked_pointer_frame(image,entry,end)) {
-        if (bias) *bias=static_cast<int>(fp->bias);
-        return {entry,fp->body,end,fp->bytes,fp->probe_call,fp->first_save};
-    }
-    return outgoing_prefix(image,entry,end);
-}
+Image::StackAllocation win64_frame_prefix(const Image &image,std::uint32_t entry,
+                                           std::uint32_t end,int *bias=nullptr);
 
 // The conventional nonvolatile bank is usable only behind a real
 // allocation. An unwind extent alone can also describe a broken leaf.
@@ -39,8 +31,13 @@ struct AbiFrame {
             return none;
         return int(base+disp);
     }
+    int coordinate(ZydisRegister r) const {
+        return r==ZYDIS_REGISTER_RSP ? sp : r==ZYDIS_REGISTER_RBP ? bp : none;
+    }
     int address(const ZydisDecodedOperand &a) const {
-        return offset(a.mem.base==ZYDIS_REGISTER_RSP ? sp : bp,a.mem.disp.value);
+        if (a.type!=ZYDIS_OPERAND_TYPE_MEMORY || a.mem.index!=ZYDIS_REGISTER_NONE ||
+            (a.mem.type!=ZYDIS_MEMOP_TYPE_AGEN && !frame_slot(a,64))) return none;
+        return offset(coordinate(a.mem.base),a.mem.disp.value);
     }
     bool step(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,bool caller=false) {
         const auto m=ins.mnemonic;
@@ -64,11 +61,9 @@ struct AbiFrame {
                 if (!i && ins.operand_count_visible==2 && a.size==64) {
                     const auto &b=v[1];
                     if (m==ZYDIS_MNEMONIC_MOV && b.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                        if (b.reg.value==ZYDIS_REGISTER_RSP) value=sp;
-                        if (b.reg.value==ZYDIS_REGISTER_RBP) value=bp;
-                    } else if (m==ZYDIS_MNEMONIC_LEA && ins.address_width==64 && b.type==ZYDIS_OPERAND_TYPE_MEMORY &&
-                               b.mem.index==ZYDIS_REGISTER_NONE &&
-                               (b.mem.base==ZYDIS_REGISTER_RSP || b.mem.base==ZYDIS_REGISTER_RBP)) {
+                        value=coordinate(b.reg.value);
+                    } else if (m==ZYDIS_MNEMONIC_LEA && ins.address_width==64 &&
+                               !(ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) {
                         value=address(b);
                     } else if (id==4 && (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
                                b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ins.raw.imm[0].size<=32) {

@@ -1576,7 +1576,118 @@ def peer_setup_limits(exe, path):
         assert ("sub_1000(" in row) == (n == 6), (n, row)
 
 
+def recursive_entry(exe, path):
+    setup = FIFTH + REGS
+    passed = B("8b442470 89442420")
+    start, unwind, end = FRAME
+
+    def case(*, group=setup, other=b"", outer=passed, extra=b"", reverse=False,
+             reads=B("8b442470 0301 03c2 4401c0 4401c8"), base=True, helper=None):
+        body = start + reads
+        if base:
+            body += B("85c0 75") + bytes([2 + len(end)]) + B("31c0") + end
+        body += B("4889442430")
+        sites = []
+        for arm in ([group, other] if other else [group]):
+            body += arm
+            sites.append(0x1000 + len(body))
+            body += direct(0xe8, sites[-1], 0x1000)
+        parts = [body + B("03442430") + end]
+        calls = []
+        for prefix in [outer] + ([extra] if extra else []):
+            pc = 0x1000 + sum((len(p) + 15) & ~15 for p in parts) + len(start + prefix)
+            calls.append(pc)
+            parts.append(start + prefix + direct(0xe8, pc, 0x1000) + end)
+        if helper:
+            target = 0x1000 + sum((len(p) + 15) & ~15 for p in parts)
+            pos = parts[0].index(B("e800000000"))
+            parts[0] = parts[0][:pos] + direct(0xe8, 0x1000+pos, target) + parts[0][pos+5:]
+            parts.append(helper)
+        data, entries = program(parts + [B("31c0 c3")])
+        struct.pack_into("<I", data, 0x98 + 16, entries[-1])
+        append_unwind(data, [unwind]*(1+len(calls)) + ["01000000"]*(1+bool(helper)))
+        path.write_bytes(data)
+        commands = [f"explain call:rva:{pc:x} 1" for pc in calls + sites]
+        if reverse:
+            commands.reverse()
+        rows = list(map(text, run(exe, path, commands + commands[::-1], mode="--session-compact")))
+        assert rows == rows[::-1], rows
+        return rows[len(commands)-1 if reverse else 0]
+
+    # An internal save above a gap does not extend an ordinary
+    # five-input target. Require real uses at entry and every self edge
+    # to provide its own bank. The outside caller may keep its original
+    # registers on all predecessors, or set RCX on its own.
+    expected = "sub_1000(entry.rcx,entry.edx,entry.r8d,entry.r9d,entry.slot5.u32)"
+    longer = B("c744242809000000") + setup
+    for reverse in (False, True):
+        assert case(reverse=reverse) == case(other=setup, reverse=reverse) == expected
+        assert case(outer=setup, reverse=reverse) == "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)"
+        assert case(outer=B("4889d9")+passed, reverse=reverse) == expected.replace("entry.rcx", "rbx")
+        for change in (dict(base=False), dict(group=REGS, other=setup), dict(other=REGS),
+                       dict(group=longer), dict(other=longer), dict(extra=longer),
+                       dict(group=setup+B("660f6ed0")), dict(other=setup+B("89442421")),
+                       dict(group=FIFTH+REGS[:-6]), dict(group=B("88442420")+REGS),
+                       dict(outer=B("ff13")+passed), dict(outer=passed+B("b101")),
+                       dict(outer=passed+fork(B("89442420"))), dict(outer=fork(passed)),
+                       dict(outer=fork(B("31d2"))+passed), dict(outer=passed+B("488d4c2420")),
+                       dict(reads=B("8b442470 0301 03c2 4401c0")),
+                       dict(reads=B("8b442470 0301 03c2 4401c0 4401c8 03442478"))):
+            row = case(**change, reverse=reverse)
+            assert "sub_1000(" not in row, (change, row)
+
+        # The helper receives rsp+32 and writes +80, which overlaps
+        # the original fifth input. A later load cannot witness that
+        # input, even with a complete fresh group at the caller.
+        bank = B("8b01 03c2 4401c0 4401c8")
+        packet = B("488d4c2420 e800000000 03442470")
+        helper = B("c7415007000000 31c0 c3")
+        for change in (dict(reads=bank+packet, helper=helper),
+                       dict(reads=bank+B("448b542470 4489542430")),
+                       dict(reads=bank+B("448b542470"), group=B("4489542420")+REGS),
+                       dict(reads=bank+B("8b442470 b000 01d0")),
+                       dict(reads=bank+B("8b442470 85d2 7404 b000 eb02 b400 01d0")),
+                       dict(reads=bank+B("8b442470 0f45c2 01d0")),
+                       dict(reads=bank+B("8b442470 a9ff000000 89c8")),
+                       dict(reads=bank+B("8b442470 39c0 89c8"))):
+            for outer in (passed, setup):
+                row = case(**change, reverse=reverse, outer=outer)
+                assert "sub_1000(" not in row, (change, row)
+        # An actual early use is independent of a later reload. A
+        # register captured before a possible aliasing write stays live.
+        assert case(reads=bank+B("03442470")+packet, helper=helper, reverse=reverse) == expected
+        assert case(reads=bank+B("448b542470 8903 4401d0"), reverse=reverse) == expected
+
+
+def recursive_reset(exe, path):
+    end = B("4883c438")
+    info = "01040100 04620000"
+    prefix = B("4883ec38 4889d0 4589c1 4801c8 7405") + end + B("c3") + B("90")*512
+    prefix += B("48894c2428 4489442430 4585c9")
+    setters = B("4889c2 448b442430 488b4c2428")
+
+    def check(n, before=b""):
+        first = 0x1000 + len(prefix) + len(before) + 6
+        bank = B("90")*n + setters
+        block = first + 5 + len(bank)
+        helper = (block+5+len(end)+5+15) & ~15
+        arm = direct(0xe8, first, helper) + bank + direct(0xe8, block, 0x1000)
+        target = prefix + before + B("0f84") + struct.pack("<I", len(arm)) + arm + end
+        target += direct(0xe9, 0x1000+len(target), helper+16)
+        tail = B("4883ec38 4c89442450 4c894c2458 4c8d4c2450 4c894c2428")
+        tail += direct(0xe8, helper+16+len(tail), helper) + end + B("c3")
+        groups = [REGS[:8]+fork(B("90"))+REGS[8:14], REGS[:14], REGS[8:14]]
+        rows = chain_view(exe, path, [(target, info), (B("31c0 c3"), "01000000"), (tail, info)], groups)
+        return ["sub_1000(" in row for row in rows]
+    # The preceding CALL costs one step after the three setters.
+    # A branch bypassing that CALL cannot share its reset.
+    assert check(188) == [True]*3
+    assert check(189) == check(185, B("740b")) == [False]*3
+
+
 def win64(exe, path):
+    recursive_reset(exe, path)
+    recursive_entry(exe, path)
     peer_windows(exe, path)
     peer_setup_limits(exe, path)
     sibling_limits(exe, path)

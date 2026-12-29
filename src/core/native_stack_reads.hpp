@@ -38,6 +38,10 @@ struct WinEntryReads {
     // Lanes consumed after register transports. They may refine an
     // oversized load only in a closed walk with no address escape.
     WinStackWidths needed{};
+    // Bytes read before possible aliasing whose values reach a local
+    // arithmetic, comparison or address use before a call. Forwarding
+    // and saving alone never establish an independent consumer.
+    WinStackWidths local_stack{};
     // Physical reads include transports. This mask counts the
     // incoming GPR bytes that reach a real consumer as well.
     std::array<std::uint8_t,4> demanded{};

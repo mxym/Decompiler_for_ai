@@ -9,6 +9,7 @@
 #include "native_stack_calls.hpp"
 #include "native_decode.hpp"
 #include "native_entry_reads.hpp"
+#include "native_frame.hpp"
 #include "native_local.hpp"
 #include "native_register_calls.hpp"
 #include "native_stride.hpp"
@@ -1576,7 +1577,8 @@ class CallDefinitions {
     unsigned peer_work=256;
     std::optional<CallPeers> entry_peers;
     std::optional<Image::StackAllocation> caller_frame;
-    bool frame_checked=false;
+    bool frame_checked=false,pointer_checked=false;
+    std::optional<Win64PointerFrame> pointer;
     std::optional<Image::StackAllocation> extra_frame;
     std::optional<unsigned> private_slots;
     DirectLeafCache leaves;
@@ -2241,53 +2243,8 @@ public:
     // the outgoing argument area.
     std::optional<unsigned> private_frame(Iter at) const {
         const auto &[ip,op]=*at;
-        if (ip-entry>32 || op.incoming || op.non_branch_entry || op.remote_label ||
-            op.ins.mnemonic!=ZYDIS_MNEMONIC_SUB || op.ins.operand_count_visible!=2 ||
-            op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].reg.value!=ZYDIS_REGISTER_RSP) return {};
-        const auto &size=op.ops[1];
-        const bool probe=size.type==ZYDIS_OPERAND_TYPE_REGISTER && size.reg.value==ZYDIS_REGISTER_RAX;
-        if (!probe && (size.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || size.imm.value.s<32 ||
-                       size.imm.value.s>4096)) return {};
-        bool based=false,verified=false;
-        auto bytes=probe ? std::uint64_t{} : size.imm.value.u;
-        auto next=entry;
-        unsigned depth=0,pushed=0;
-        for (auto it=code.ops.begin();it!=at;++it) {
-            const auto &[addr,step]=*it;
-            if (addr!=next || step.incoming || step.non_branch_entry || step.remote_label) return {};
-            next+=step.ins.length;
-            if (addr==entry && step.ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64) continue;
-            const auto &dst=step.ops[0],&src=step.ops[1];
-            if (step.ins.mnemonic==ZYDIS_MNEMONIC_MOV && dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                if (!based && (pushed&bit(ZYDIS_REGISTER_RBP)) && dst.reg.value==ZYDIS_REGISTER_RBP &&
-                    src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_RSP) {
-                    based=true;
-                    continue;
-                }
-                if (!probe || bytes || (dst.reg.value!=ZYDIS_REGISTER_EAX && dst.reg.value!=ZYDIS_REGISTER_RAX) ||
-                    src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || src.imm.value.u<32 ||
-                    src.imm.value.u>INT32_MAX) return {};
-                bytes=src.imm.value.u;
-                continue;
-            }
-            // A verified page probe preserves the incoming arguments.
-            // It cannot act as the ordinary reset for the first call.
-            if (probe && bytes && next==ip && step.ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
-                step.direct && !step.linked() && !step.no_return && !code.transfers.contains(addr)) {
-                const auto owner=image.runtime_piece(addr);
-                if (!owner || owner->begin!=entry || !preserved_probe_call(image,addr,*step.direct,96)) return {};
-                verified=true;
-                continue;
-            }
-            if (step.ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || step.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                step.ops[0].size!=64 || !win64_nonvolatile_gpr(step.ops[0].reg.value)) return {};
-            const auto saved=bit(step.ops[0].reg.value);
-            if (pushed&saved) return {};
-            pushed|=saved;
-            depth+=8;
-        }
-        if (next!=ip || probe!=verified || (depth+bytes)%16!=8) return {};
-        return pushed;
+        if (ip-entry>32 || op.ins.mnemonic!=ZYDIS_MNEMONIC_SUB || op.ins.operand_count_visible!=2) return {};
+        return win64_prepared_saves(image,code,entry,ip+op.ins.length);
     }
 
     // A returning call invalidates spare volatile inputs. When a branch
@@ -2831,6 +2788,16 @@ public:
         return space_at(call,*extra_frame,words);
     }
 
+    // One optional, instruction-checked RBP coordinate per caller.
+    const Win64PointerFrame *pointer_frame() {
+        if (!pointer_checked) {
+            pointer_checked=true;
+            if (!image.sysv_abi() && !code.inferred && !code.windowed && code.bound && !code.ops.empty())
+                pointer=checked_pointer_frame(image,code.ops.begin()->first,*code.bound,&code);
+        }
+        return pointer ? &*pointer : nullptr;
+    }
+
     bool frame_covers(Iter call,unsigned words) {
         if (!code.bound || *code.bound<=entry || code.windowed || code.fragment || code.inferred || code.overlap ||
             code.ops.begin()->first!=entry || code.resume_rva ||
@@ -2839,10 +2806,9 @@ public:
         if (!frame_checked) {
             frame_checked=true;
             caller_frame=image.fixed_stack_allocation(*code.bound-1);
-            if (!caller_frame) {
-                if (const auto fp=checked_pointer_frame(image,entry,*code.bound,&code))
-                    caller_frame=Image::StackAllocation{entry,fp->body,*code.bound,fp->bytes,fp->probe_call,fp->first_save};
-            }
+            if (caller_frame) pointer_checked=true; // Ordinary unwind records have no RBP anchor.
+            else if (const auto fp=pointer_frame())
+                caller_frame=Image::StackAllocation{entry,fp->body,*code.bound,fp->bytes,fp->probe_call,fp->first_save};
             if (caller_frame && caller_frame->probe_call) {
                 const auto probe=code.ops.find(caller_frame->probe_call);
                 if (probe==code.ops.end() || !probe->second.direct ||
@@ -3055,7 +3021,7 @@ public:
     // address can designate the beginning of a multi-slot object.
     unsigned local_stack_slots() const {
         if (code.ops.size()>8192) return ~0u;
-        const auto fp=checked_pointer_frame(image,entry,*code.bound,&code);
+        const AbiFrame frame{0,pointer ? static_cast<int>(pointer->bias) : AbiFrame::none};
         constexpr unsigned slots=WinStackWidths{}.size();
         unsigned used=0;
         for (const auto &[ip,op]:code.ops) {
@@ -3068,10 +3034,9 @@ public:
                 if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
                     (!address && !(v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) ||
                     (!i && fixed_memory_assignment(op.ins,op.ops))) continue;
-                if (v.mem.base!=ZYDIS_REGISTER_RSP && (!fp || v.mem.base!=ZYDIS_REGISTER_RBP)) continue;
-                if (v.mem.index!=ZYDIS_REGISTER_NONE || op.ins.address_width!=64) return ~0u;
-                auto pos=v.mem.disp.value;
-                if (v.mem.base==ZYDIS_REGISTER_RBP) pos+=fp->bias;
+                if (frame.coordinate(v.mem.base)==AbiFrame::none) continue;
+                const std::int64_t pos=frame.address(v);
+                if (pos==AbiFrame::none || op.ins.address_width!=64) return ~0u;
                 if (pos>=32+8*slots) continue;
                 const auto first=pos<32 ? 0u : static_cast<unsigned>(pos-32)/8;
                 if (address) {
@@ -3113,33 +3078,28 @@ public:
         const int offset=32+8*static_cast<int>(count);
         if (!outgoing_area(call,count+1)) return false;
         unsigned width=0;
-        auto it=call;
-        for (unsigned left=16;left && work;--left) {
-            --work;
-            if (it->second.incoming || it->second.non_branch_entry || it->second.remote_label ||
-                !fallthrough(it)) break;
-            const auto &[pc,op]=*--it;
-            const auto &ins=op.ins;
-            if (pc<caller_frame->body || ins.meta.category==ZYDIS_CATEGORY_CALL) break;
-            if (address_hint(ins) || ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER) continue;
+        const auto conflict=[&] {width=0;return false;};
+        const auto &cfg=function_cfg(image,code);
+        Win64Setup::before(image,cfg,cfg.index_at(call->first),16,work,[&](const Win64Setup &step) {
+            const auto &ins=step.ins;
+            if (step.flow.ip<caller_frame->body) return false;
+            if (address_hint(ins) || ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER) return true;
             if (!visible_data(ins) || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) ||
-                ins.address_width!=64) break;
+                ins.address_width!=64) return false;
             for (unsigned j=0;j<ins.operand_count_visible;++j) {
-                const auto &v=op.ops[j];
+                const auto &v=step.ops[j];
                 if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && full(v.reg.value)==ZYDIS_REGISTER_RSP &&
-                    (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return false;
+                    (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return conflict();
                 if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.base!=ZYDIS_REGISTER_RSP) continue;
-                if (v.mem.index!=ZYDIS_REGISTER_NONE) return false;
+                if (v.mem.index!=ZYDIS_REGISTER_NONE) return conflict();
                 const auto off=v.mem.disp.value;
                 if (off>=offset+8 || off+v.size/8<=offset) continue;
-                if (j || width || off!=offset || !v.size || v.size>64) return false;
-                if (!fixed_memory_assignment(ins,op.ops) &&
-                    (v.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
-                     (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,op.ops) && !stack_setcc(ins,v))))
-                    return false;
+                if (j || width || off!=offset || !v.size || v.size>64 ||
+                    Win64Setup::store(ins,step.ops)==Win64Setup::Store::Unknown) return conflict();
                 width=v.size;
             }
-        }
+            return true;
+        },&code);
         if (!width) return false;
         if (!private_slots) private_slots=local_stack_slots();
         if (*private_slots&(1u<<count)) return false;
@@ -3293,20 +3253,6 @@ public:
                            CompetingInputs *conflict=nullptr);
 };
 
-// A fresh write to another ABI register or the first outgoing stack
-// slot can establish a layout conflict. Retain the physical sequence
-// when a stack store initializes a temporary passed through a register.
-// A compiler may interleave private spills relative to RBP with the
-// outgoing argument group. If the base has crossed a call, require
-// the physical allocation and frame bias to match the unwind record.
-// This only proves separation, never a reaching argument or a value.
-unsigned biased_frame_size(const Image &image,const FunctionCode &code,U32 base) {
-    if (!base || base>240 || (base&15) || image.sysv_abi() || code.inferred ||
-        code.windowed || !code.bound || code.ops.empty()) return 0;
-    const auto frame=checked_pointer_frame(image,code.ops.begin()->first,*code.bound,&code);
-    return frame && frame->bias==base ? frame->bytes : 0;
-}
-
 // Logical XOR has no element conversion. Compilers can use XORPS for
 // a double sign change (or XORPD for a float). The immutable low mask
 // must match the scalar width already established by the callee.
@@ -3328,6 +3274,9 @@ static bool scalar_sign_toggle(const Image &image,U32 ip,const FunctionOp &op,co
            image.fixed_word(*addr,bits)==(std::uint64_t{1}<<(bits-1));
 }
 
+// A fresh write to another ABI register or the first outgoing stack
+// slot can establish a layout conflict. Retain the physical sequence
+// when a stack store initializes a temporary passed through a register.
 bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::span<const Reg> args,unsigned &budget,
                                         bool padded_extent,bool follow_branches,FunctionCode::KnownCall *site,const WinCallTrial *trial,
                                         CompetingInputs *conflict) {
@@ -3381,7 +3330,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     const unsigned next=open && layout.count<args.size() ?
         bit(args[layout.count]) | (1u<<(16+layout.count)) : 0u;
     std::optional<PreparedArguments> facts;
-    std::optional<U32> frame_base,allocation;
+    std::optional<U32> frame_base;
     bool indirect_store=false;
     // Normalize aliases only for a verified stack prefix. For a
     // register-only call a local at RBP may be a saved register or
@@ -3619,9 +3568,12 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                                     !v.size || v.size%8 || v.size>128 || v.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
                                     (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(op.ins,op.ops))) return true;
                                 const auto base=*frame_base&~FrameCopies::saved;
-                                if (!allocation) allocation=biased_frame_size(image,code,base);
+                                // Crossing a call requires the biased physical
+                                // frame proof, even for a disjoint spill.
+                                const auto fp=pointer_frame();
                                 const auto slot=offset+base;
-                                if (!*allocation || slot<first+8 || slot+v.size/8>*allocation) return true;
+                                if (!base || !fp || fp->bias!=base || slot<first+8 || slot+v.size/8>fp->bytes)
+                                    return true;
                             }
                             flow.spill_blocked=true;
                             continue;
@@ -3658,10 +3610,9 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                             flow.stack_needed&=~mask;
                         } else if (flow.stack_needed&(1u<<slot)) {
                             if (n || v.size<layout.stack[slot]) return true;
-                            if (!fixed_memory_assignment(op.ins,op.ops) &&
-                                ((op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !stack_setcc(op.ins,v) &&
-                                  (v.size!=layout.stack[slot] || !xmm_store_copy(op.ins,op.ops))) ||
-                                 v.actions!=ZYDIS_OPERAND_ACTION_WRITE)) return true;
+                            const auto store=Win64Setup::store(op.ins,op.ops);
+                            if (store==Win64Setup::Store::Unknown ||
+                                (store==Win64Setup::Store::Vector && v.size!=layout.stack[slot])) return true;
                             if (facts) flow.sources.store(*facts,ip,op,slot,layout.stack[slot],
                                                           flow.changed_pointers,flow.hidden_writes);
                             // A GPR can supply an outgoing stack slot

@@ -15,6 +15,7 @@
 #include "native_decode.hpp"
 #include "native_elf.hpp"
 #include "native_flow.hpp"
+#include "native_frame.hpp"
 #include "native_function.hpp"
 #include "native_integer.hpp"
 #include "native_noreturn.hpp"
@@ -5399,57 +5400,43 @@ struct SavedInput {
     // the primary unwind record and all normal exits agree on a
     // private PUSH or full XMM save. Neither a known overlap nor taking
     // the address of that save can be repaired by this fallback.
-    std::vector<Image::FrameOp> prologue;
+    Win64Prologue prologue;
     std::int64_t private_slot=Frame::unknown,bottom=0,saves=0;
     unsigned through=0,save_instruction=UINT32_MAX;
     std::uint32_t end=0;
-    bool escaped=false,conditional=false,anchored=false,variable_return=false;
+    bool escaped=false,conditional=false,variable_return=false;
     std::optional<bool> frame_matches;
     void observe_prologue(unsigned index,const Instruction &op,const StackTransfer::State &state,const Def &row) {
-        using Op=Image::FrameOp;
-        const auto m=op.ins.mnemonic;
         if (index!=through || index>graph->blocks.front().last) return;
         const auto off=graph->instructions[index].ip-graph->instructions.front().ip+op.ins.length;
+        through=UINT32_MAX;
+        if (off>255) return;
+        const auto m=op.ins.mnemonic;
         const auto &dst=op.op[0],&src=op.op[1];
-        const auto pushed=m==ZYDIS_MNEMONIC_PUSH && dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==64 ?
-            unsigned(gpr_number(dst.reg.value)) : UINT32_MAX;
-        const bool allocate=(m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) && row.store.bytes>0 &&
-            dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RSP &&
-            src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
-        const bool anchor=m==ZYDIS_MNEMONIC_MOV && op.ins.operand_count_visible==2 &&
-            dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RBP &&
-            src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_RSP;
-        if (off>255) through=UINT32_MAX;
-        else if (pushed<16 && bottom==saves && (win64_abi.preserved_gpr()&(1u<<pushed))) {
-            prologue.push_back({Op::Push,off,pushed,0});
-            if (!vector && pushed==wanted) {
-                private_slot=row.store.address;
-                save_instruction=index;
-            }
-            saves=bottom=state.frame.sp;
-            ++through;
-        } else if (anchor) {
-            prologue.push_back({Op::SetFrame,off,5,0});
-            anchored=true;
-            ++through;
-        } else if (bottom==saves && (allocate || (pushed==0 && row.store.bytes==8))) {
-            // A volatile PUSH can reserve one word. It is an allocation
-            // only if UWOP_ALLOC_SMALL describes that exact instruction.
-            prologue.push_back({Op::Allocate,off,0,static_cast<unsigned>(row.store.bytes)});
-            bottom=state.frame.sp;
-            ++through;
-        } else if (bottom<saves && row.store.bytes==16 && row.store.vector_slice &&
-                   dst.mem.base==ZYDIS_REGISTER_RSP && dst.mem.index==ZYDIS_REGISTER_NONE &&
-                   row.store.address>=bottom && row.store.address+16<=saves &&
-                   src.reg.value>=ZYDIS_REGISTER_XMM6 && src.reg.value<=ZYDIS_REGISTER_XMM15) {
-            prologue.push_back({Op::SaveXmm,off,unsigned(xmm_id(src.reg.value)),unsigned(row.store.address-bottom)});
-            if (vector && row.save==wanted) {
-                private_slot=row.store.address;
-                save_instruction=index;
-            }
-            ++through;
-        } else if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) ++through;
-        else through=UINT32_MAX;
+        const bool push=m==ZYDIS_MNEMONIC_PUSH && dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==64;
+        const bool padding=push && dst.reg.value==ZYDIS_REGISTER_RAX;
+        bool valid;
+        if (!prologue.frame.bytes && push && !padding && win64_nonvolatile_gpr(dst.reg.value))
+            valid=prologue.push(off,dst.reg.value);
+        else if (copy_stack_base(op.ins,op.op))
+            valid=prologue.anchor(off,0);
+        else if (const auto n=padding ? 8u : immediate_frame_bytes(op.ins,op.op);
+                 !prologue.frame.bytes && n && n==row.store.bytes)
+            valid=prologue.allocate(off,n); // PUSH RAX must match an actual UWOP_ALLOC_SMALL.
+        else if (row.store.bytes==16 && row.store.vector_slice && dst.mem.base==ZYDIS_REGISTER_RSP &&
+                 dst.mem.index==ZYDIS_REGISTER_NONE && row.store.address>=bottom && row.store.address+16<=saves &&
+                 src.reg.value>=ZYDIS_REGISTER_XMM6 && src.reg.value<=ZYDIS_REGISTER_XMM15)
+            valid=prologue.spill(off,xmm_id(src.reg.value),unsigned(row.store.address-bottom));
+        else if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) valid=true;
+        else return;
+        saves=-8*std::int64_t(prologue.frame.count);
+        bottom=saves-prologue.frame.bytes;
+        if (!valid || state.frame.sp!=bottom) {frame_matches=false;return;}
+        if ((push && !padding && !vector && dst.reg.value==reg) || (vector && row.store.vector_slice && row.save==wanted)) {
+            private_slot=row.store.address;
+            save_instruction=index;
+        }
+        through=index+1;
     }
     // A loop can forget the exact address of a cursor while every
     // incoming path still starts inside the same local allocation.
@@ -5519,13 +5506,13 @@ struct SavedInput {
         }
         for (const auto &arg:std::span(op.op).first(op.ins.operand_count_visible)) {
             const auto stack_base=[&](ZydisRegister r) {
-                return parent(r)==ZYDIS_REGISTER_RSP || (anchored && parent(r)==ZYDIS_REGISTER_RBP);
+                return parent(r)==ZYDIS_REGISTER_RSP || (prologue.based() && parent(r)==ZYDIS_REGISTER_RBP);
             };
             if (arg.type==ZYDIS_OPERAND_TYPE_REGISTER && stack_base(arg.reg.value) &&
                 (arg.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && !fixed_sp_change(op,ZYDIS_REGISTER_NONE)) {
                 const auto copy=m==ZYDIS_MNEMONIC_MOV && v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     v.size==64 && (local(state.frame.value(parent(arg.reg.value))) ||
-                                   (anchored && v.reg.value==ZYDIS_REGISTER_RBP));
+                                   (prologue.based() && v.reg.value==ZYDIS_REGISTER_RBP));
                 if (!copy) escaped=true;
             }
             if (m==ZYDIS_MNEMONIC_LEA && arg.type==ZYDIS_OPERAND_TYPE_MEMORY &&
@@ -5539,7 +5526,7 @@ struct SavedInput {
                 if (!incoming && !local(base,arg.mem.disp.value)) escaped=true;
             }
         }
-        if (!anchored && state.frame.bp!=Frame::unknown && !local(state.frame.bp)) escaped=true;
+        if (!prologue.based() && state.frame.bp!=Frame::unknown && !local(state.frame.bp)) escaped=true;
         row.gprs=static_cast<std::uint16_t>(writes);
         if ((m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX ||
              m==ZYDIS_MNEMONIC_MOVSXD) && v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -5573,12 +5560,12 @@ struct SavedInput {
         input.moving=(input.moving&~writes)|moving;
     }
     bool checked_saves() {
-        if (escaped || prologue.empty() || !graph->predecessors(0).empty()) return false;
+        if (escaped || !prologue.count || !graph->predecessors(0).empty()) return false;
         if (!frame_matches) {
             const auto entry=graph->instructions.front().ip;
-            frame_matches=anchored || prologue.back().kind==Image::FrameOp::SaveXmm ?
-                image.matches_frame(entry,end,prologue) :
-                image.matches_primary_frame(entry,entry+prologue.back().end,prologue);
+            const auto ops=prologue.proof();
+            frame_matches=prologue.based() || ops.back().kind==Image::FrameOp::SaveXmm ?
+                image.matches_frame(entry,end,ops) : image.matches_primary_frame(entry,entry+ops.back().end,ops);
         }
         return *frame_matches;
     }
@@ -6004,10 +5991,7 @@ struct SavedInput {
                 if (row.pointer) area.indirect.push_back(i);
                 if (row.array_read && include(i,1,root)) area.reads.push_back(i);
             }
-            auto upper=saved.saves;
-            for (const auto &save:saved.prologue)
-                if (save.kind==Image::FrameOp::SaveXmm || save.kind==Image::FrameOp::Save)
-                    upper=std::min(upper,saved.bottom+save.value);
+            const auto upper=std::min(saved.saves,saved.bottom+saved.prologue.frame.first_save);
             const auto lower=saved.bottom+root-1;
             if (area.reads.empty() || lower>=upper || spill_end>lower) return false;
             area.cells={lower,unsigned(upper-lower)*8};

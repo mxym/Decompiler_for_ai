@@ -2,7 +2,7 @@
 #include "native_elf.hpp"
 #include "native_exception.hpp"
 #include "native_image.hpp"
-#include "native_function.hpp"
+#include "native_frame.hpp"
 #include "native_noreturn.hpp"
 #include "native_pe_runtime.hpp"
 #include "native_pdata.hpp"
@@ -175,14 +175,6 @@ std::optional<FrameKey> frame_key(std::span<const std::uint8_t> info) {
     return key;
 }
 
-unsigned immediate_frame_bytes(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
-    if ((ins.mnemonic!=ZYDIS_MNEMONIC_SUB && ins.mnemonic!=ZYDIS_MNEMONIC_ADD) ||
-        v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[0].reg.value!=ZYDIS_REGISTER_RSP ||
-        v[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return 0;
-    const auto n=ins.mnemonic==ZYDIS_MNEMONIC_SUB ? v[1].imm.value.u : 0-v[1].imm.value.u;
-    return n<=INT32_MAX ? static_cast<unsigned>(n) : 0;
-}
-
 // Keep PUSH identity and instruction boundaries even when the caller
 // only asks for fixed stack space. Matching the allocated byte count
 // alone would let damaged unwind data certify outgoing arguments.
@@ -332,148 +324,183 @@ static bool chained_saves(const Image &image,const FixedLayout &head,std::uint32
     return index>=table.size()/12 || integer<RuntimeRow>(table.row(index)).begin>=end;
 }
 
-// Separate from the local-variable and epilogue proofs. A register saved
-// in an incoming home slot, or a nonzero frame bias, need not change the
-// outgoing RSP. Check the physical changes once for all calls in this body.
-static Image::StackAllocation outgoing_space(const Image &image,std::uint32_t begin,
-                                            std::uint32_t end,const FunctionCode *code) {
-    if (begin>=end || image.sysv_abi() || !image.contiguous_code(begin,end-begin)) return {};
-    using Op=Image::FrameOp;
-    std::array<Op,10> proof; // eight nonvolatile pushes, allocation, frame register
-    unsigned count=0,saved=0,size=0,requested=0;
-    bool established=false,probed=false;
-    std::uint32_t probe_call=0;
+namespace {
+using U32=std::uint32_t;
+enum class PrefixUse { Outgoing, CallFrame, Pointer, EarlyPointer, Preparation };
+enum class PrefixKind { Invalid, Outgoing, Dynamic, Pointer, Prepared };
+
+// A MOV after pushes and optional alignment may be the entire
+// prologue. Validate that exact boundary before reading a later SUB
+// as a fixed allocation. Dynamic space provides no outgoing bytes.
+bool dynamic_anchor(const Image &image,U32 begin,U32 end,Win64Prologue prefix,unsigned off) {
+    if (!prefix.aligned() || !prefix.anchor(off,0)) return false;
+    const auto layout=fixed_layout(image,begin,prefix.proof(),FrameCheck::Outgoing);
+    return layout && layout->row.end==end && layout->prologue==off &&
+           layout->first_save==UINT32_MAX && image.contiguous_code(begin,off);
+}
+
+// One physical walk. Borrow decoded operations if present, retaining
+// their entry marks. A raw prefix cannot justify an RBP bias unless
+// the pointer proof also checks the vector saves and the unwind row.
+PrefixKind read_prefix(const Image &image,U32 begin,U32 end,const FunctionCode *code,
+                       PrefixUse use,Win64Prologue &p) {
+    if (begin>=end || image.sysv_abi()) return {};
+    const bool outgoing=use==PrefixUse::Outgoing || use==PrefixUse::CallFrame;
+    const bool prepare=use==PrefixUse::Preparation;
+    bool pointer=!outgoing && !prepare;
+    bool strict=use==PrefixUse::CallFrame,dynamic=outgoing && !code;
+    auto &f=p.frame;
+    unsigned requested=0;
     FunctionOp raw;
     auto at=code ? code->ops.begin() : decltype(code->ops.begin()){};
-    auto next=begin;
-    while (next<end) {
-        const auto ip=next;
-        const FunctionOp *decoded=&raw;
+    for (auto ip=begin;ip<end && p.count<p.steps.size();) {
+        const FunctionOp *row=&raw;
         if (code) {
             if (at==code->ops.end()) break;
-            if (at->first!=ip) return {};
-            decoded=&at->second;
-            ++at;
-        } else if (!intel_decoder().read(image.at(ip,true),raw.ins,raw.ops)) return {};
-        const auto &op=*decoded;
+            if (at->first!=ip) {
+                if (pointer) break;
+                return {};
+            }
+            row=&(at++)->second;
+        } else if (!intel_decoder().read(image.at(ip,true),raw.ins,raw.ops)) {
+            if (pointer) break;
+            return {};
+        }
+        const auto &op=*row;
         const auto &ins=op.ins;
         const auto m=ins.mnemonic;
         const auto &dst=op.ops[0],&src=op.ops[1];
-        if (ip>=end || ins.length>end-ip || op.remote_label || op.indirect_entry ||
-            (ip!=begin && (op.non_branch_entry || (!size && op.incoming)))) return {};
-        const auto off=ip-begin+ins.length;
-        next=ip+ins.length;
-        if (!size) {
-            if (off>255 || count>=proof.size() ||
-                (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return {};
-            if (m==ZYDIS_MNEMONIC_PUSH && !probed && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                dst.size==64 && win64_nonvolatile_gpr(dst.reg.value)) {
-                const unsigned reg=gpr_number(dst.reg.value);
-                if (saved&(1u<<reg)) return {};
-                saved|=1u<<reg;
-                proof[count++]={Op::Push,off,reg,0};
-            } else if (m==ZYDIS_MNEMONIC_MOV && !probed && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                       dst.reg.value==ZYDIS_REGISTER_RBP && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                       src.reg.value==ZYDIS_REGISTER_RSP && (saved&(1u<<5)) && !established) {
-                proof[count++]={Op::SetFrame,off,5,0};
-                established=true;
-            } else if (!probed && !requested && m==ZYDIS_MNEMONIC_MOV &&
-                       dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                       (dst.reg.value==ZYDIS_REGISTER_EAX || dst.reg.value==ZYDIS_REGISTER_RAX) &&
-                       src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && src.imm.value.u>=4096 && src.imm.value.u<=INT32_MAX) {
-                requested=static_cast<unsigned>(src.imm.value.u);
-            } else if (requested && !probed && m==ZYDIS_MNEMONIC_CALL &&
-                       ins.length==5 && ins.raw.imm[0].is_relative) {
-                const auto target=std::int64_t(next)+ins.raw.imm[0].value.s;
-                if (target<=0 || target>UINT32_MAX || (target>=begin && target<end) ||
-                    (code && (!op.direct || *op.direct!=target || op.destination)) ||
-                    !verified_probe_body(image,static_cast<std::uint32_t>(target))) return {};
-                probe_call=ip;
-                probed=true;
-            } else if ((m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) &&
-                       dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RSP) {
-                if (probed && m==ZYDIS_MNEMONIC_SUB && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                    src.reg.value==ZYDIS_REGISTER_RAX) size=requested;
-                else if (!requested) size=immediate_frame_bytes(ins,op.ops);
-                if (size<32 || (size+8*std::popcount(saved))%16!=8) return {};
-                proof[count++]={Op::Allocate,off,0,size};
-            } else {
-                if (requested) return {};
-                if (m==ZYDIS_MNEMONIC_ENDBR64 || m==ZYDIS_MNEMONIC_NOP) continue;
-                // MSVC may home inputs, or set up an address relative
-                // to the old RSP. Neither is itself a stack adjustment.
+        if (pointer && f.bytes && p.based() && !xmm_store_copy(ins,op.ops)) break;
+        if (!ins.length || ins.length>end-ip || op.remote_label) return {};
+        if (outgoing && !pointer) {
+            if (op.indirect_entry || (ip!=begin && (op.non_branch_entry || (!f.bytes && op.incoming)))) return {};
+        } else if (op.incoming || op.non_branch_entry || (pointer && op.names)) return {};
+        const auto next=ip+ins.length,off=next-begin;
+        const bool special=ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT);
+        if ((!f.bytes || pointer) && (special || off>255)) return {};
+        dynamic&=!special && ins.address_width==64 && off<=255;
+        const bool copy=copy_stack_base(ins,op.ops);
+        if (dynamic && copy && dynamic_anchor(image,begin,end,p,off)) {
+            f.body=next;
+            return PrefixKind::Dynamic;
+        }
+        const bool pad=m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64;
+        if (f.bytes) {
+            if (pointer && p.based()) {
+                if (dst.size!=128 || !frame_slot(dst,ins.address_width) || dst.mem.base!=ZYDIS_REGISTER_RBP) return {};
+                const auto slot=dst.mem.disp.value+f.bias;
+                if (slot<0 || slot>=f.bytes || !p.spill(off,xmm_id(src.reg.value),unsigned(slot))) return {};
+            } else if (const auto bias=p.bias(op); bias && *bias && ip-begin==p.proof().back().end &&
+                                                  p.anchor(off,*bias)) {
+                if (special) return {};
+                if (code && !pointer) break;
+                if (!pointer && !strict) return {};
+                pointer=true;
+            } else if (pointer) return {};
+            else if (!dynamic || !pad) break;
+        } else if (!f.probe_call && m==ZYDIS_MNEMONIC_PUSH &&
+                   dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==64) {
+            if (dynamic && dst.reg.value==ZYDIS_REGISTER_RAX) {
+                if (!p.allocate(off,8)) return {};
+            } else if (!p.push(off,dst.reg.value)) return {};
+        } else if (!f.probe_call && copy && use!=PrefixUse::Pointer && p.anchor(off,0)) {
+            strict=dynamic=false;
+        } else if (!requested && m==ZYDIS_MNEMONIC_MOV && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                   (dst.reg.value==ZYDIS_REGISTER_EAX || dst.reg.value==ZYDIS_REGISTER_RAX) &&
+                   src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && src.imm.value.u>=(prepare ? 32u : 4096u) &&
+                   src.imm.value.u<=INT32_MAX) {
+            requested=unsigned(src.imm.value.u);
+            dynamic=false;
+        } else if (requested && !f.probe_call && m==ZYDIS_MNEMONIC_CALL && ins.length==5 &&
+                   ins.raw.imm[0].is_relative) {
+            const auto target=std::int64_t(next)+ins.raw.imm[0].value.s;
+            if (target<=0 || target>UINT32_MAX || (target>=begin && target<end) ||
+                (code && (!op.direct || *op.direct!=target || op.destination))) return {};
+            if (prepare) {
+                const auto owner=image.runtime_piece(ip);
+                if (!owner || owner->begin!=begin || op.linked() || op.no_return || code->transfers.contains(ip) ||
+                    !preserved_probe_call(image,ip,U32(target),96)) return {};
+            } else if (!verified_probe_body(image,U32(target))) return {};
+            f.probe_call=ip;
+        } else if ((m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) &&
+                   dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RSP) {
+            if (requested && (!f.probe_call || m!=ZYDIS_MNEMONIC_SUB ||
+                src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.reg.value!=ZYDIS_REGISTER_RAX)) return {};
+            const auto n=requested ? requested : immediate_frame_bytes(ins,op.ops);
+            if (!p.allocate(off,n) || !p.aligned()) return {};
+            if (prepare) {
+                if (next!=end || m!=ZYDIS_MNEMONIC_SUB || n<32 || (!requested && n>4096)) return {};
+                return PrefixKind::Prepared;
+            }
+        } else {
+            if (requested || (!outgoing && !(prepare && ip==begin && m==ZYDIS_MNEMONIC_ENDBR64))) return {};
+            strict=false;
+            if (!pad) {
+                // Homes and address calculations do not themselves
+                // prove either the frame base or argument preservation.
+                dynamic=false;
                 if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA && !xmm_store_copy(ins,op.ops)) return {};
                 if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY && (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
                     enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP)) return {};
             }
-            continue;
         }
-        if (count<proof.size() && !established &&
-            (saved&(1u<<5)) && m==ZYDIS_MNEMONIC_LEA && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-            dst.reg.value==ZYDIS_REGISTER_RBP && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
-            src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE && ins.address_width==64 &&
-            src.mem.disp.value>0 && src.mem.disp.value<=240 && src.mem.disp.value<=size &&
-            !(src.mem.disp.value&15) && !op.incoming) {
-            // The outgoing-size check does not verify XMM save
-            // addresses relative to a biased frame. Address users
-            // need the stronger checked_pointer_frame proof.
-            if (!code) return {};
-            proof[count++]={Op::SetFrame,off,5,static_cast<unsigned>(src.mem.disp.value)};
-        }
-        break;
+        ip=next;
+        f.body=next;
     }
-    if (!size) return {};
-    const auto layout=fixed_layout(image,begin,std::span(proof).first(count),FrameCheck::Outgoing);
+    if (!f.bytes || !p.aligned()) return {};
+    if (pointer) {
+        if (!p.based() || (!image.matches_frame(begin,end,p.proof()) &&
+                           !image.matches_cleanup_frame(begin,end,p.proof()))) return {};
+        return PrefixKind::Pointer;
+    }
+    return outgoing && f.bytes>=32 ? PrefixKind::Outgoing : PrefixKind::Invalid;
+}
+
+Image::StackAllocation outgoing_space(const Image &image,U32 begin,U32 end,const FunctionCode *code,
+                                      PrefixUse use=PrefixUse::Outgoing,int *bias=nullptr) {
+    Win64Prologue p;
+    const auto &f=p.frame;
+    switch (read_prefix(image,begin,end,code,use,p)) {
+    case PrefixKind::Dynamic:
+        return {begin,f.body,end,f.bytes,0,0,0,8*f.count};
+    case PrefixKind::Pointer:
+        if (bias) *bias=static_cast<int>(f.bias);
+        return {begin,f.body,end,f.bytes,f.probe_call,f.first_save,0,8*f.count};
+    case PrefixKind::Outgoing:
+        break;
+    default: return {};
+    }
+    if (!image.contiguous_code(begin,end-begin)) return {};
+    const auto layout=fixed_layout(image,begin,p.proof(),FrameCheck::Outgoing);
     if (!layout) return {};
     auto limit=layout->first_save;
     if (!chained_saves(image,*layout,end,limit)) return {};
-    return {begin,begin+layout->alloc_end,end,layout->bytes,code ? 0u : probe_call,limit};
+    return {begin,begin+layout->alloc_end,end,layout->bytes,code ? 0u : f.probe_call,limit,0,8*f.count};
+}
+} // namespace
+
+std::optional<unsigned> win64_prepared_saves(const Image &image,const FunctionCode &code,U32 begin,U32 end) {
+    Win64Prologue p;
+    if (read_prefix(image,begin,end,&code,PrefixUse::Preparation,p)!=PrefixKind::Prepared) return {};
+    return p.pushed;
 }
 
-Image::StackAllocation outgoing_prefix(const Image &image,std::uint32_t begin,std::uint32_t end) {
-    const auto fixed=outgoing_space(image,begin,end,nullptr);
-    if (fixed.bytes || begin>=end || image.sysv_abi()) return fixed;
+std::optional<Win64PointerFrame> checked_pointer_frame(const Image &image,U32 begin,U32 end,
+                                                       const FunctionCode *code,FrameAnchor anchor) {
+    Win64Prologue p;
+    const auto use=anchor==FrameAnchor::AnyVerified ? PrefixUse::EarlyPointer : PrefixUse::Pointer;
+    if (read_prefix(image,begin,end,code,use,p)!=PrefixKind::Pointer) return {};
+    return p.frame;
+}
 
-    // A dynamic frame can consist solely of nonvolatile pushes,
-    // optional alignment space and MOV RBP,RSP. Verify every
-    // operation against unwind data. The anchor itself provides
-    // zero outgoing bytes: later SUBs establish individual areas.
-    using Op=Image::FrameOp;
-    std::array<Op,10> proof;
-    unsigned saved=0,count=0,bytes=0;
-    FunctionOp step;
-    for (auto ip=begin;ip<end && count<proof.size();) {
-        const auto &ins=step.ins;
-        if (!intel_decoder().read(image.at(ip,true),step.ins,step.ops) ||
-            !ins.length || ins.length>end-ip || ins.address_width!=64 ||
-            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return {};
-        ip+=ins.length;
-        const auto off=ip-begin;
-        if (off>255) return {};
-        if (ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64 || ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
-        const auto &a=step.ops[0],&b=step.ops[1];
-        if (!ins.operand_count_visible || a.type!=ZYDIS_OPERAND_TYPE_REGISTER || a.size!=64) return {};
-        if (!bytes && ins.mnemonic==ZYDIS_MNEMONIC_PUSH && win64_nonvolatile_gpr(a.reg.value)) {
-            const unsigned id=gpr_number(a.reg.value);
-            if (saved&(1u<<id)) return {};
-            saved|=1u<<id;
-            proof[count++]={Op::Push,off,id,0};
-        } else if (!bytes && ins.mnemonic==ZYDIS_MNEMONIC_PUSH && a.reg.value==ZYDIS_REGISTER_RAX) {
-            bytes=8;
-            proof[count++]={Op::Allocate,off,0,bytes};
-        } else if (!bytes && (bytes=immediate_frame_bytes(ins,step.ops))!=0) {
-            proof[count++]={Op::Allocate,off,0,bytes};
-        } else if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && a.reg.value==ZYDIS_REGISTER_RBP &&
-                   b.type==ZYDIS_OPERAND_TYPE_REGISTER && b.reg.value==ZYDIS_REGISTER_RSP &&
-                   (saved&(1u<<5)) && (bytes+8u*std::popcount(saved))%16==8) {
-            proof[count++]={Op::SetFrame,off,5,0};
-            const auto checked=fixed_layout(image,begin,std::span(proof).first(count),FrameCheck::Outgoing);
-            if (!checked || checked->row.end!=end || checked->prologue!=off ||
-                checked->first_save!=UINT32_MAX || !image.contiguous_code(begin,off)) return {};
-            return {begin,ip,end,bytes,0,0};
-        } else return {};
-    }
-    return {};
+Image::StackAllocation outgoing_prefix(const Image &image,U32 begin,U32 end) {
+    return outgoing_space(image,begin,end,nullptr);
+}
+
+Image::StackAllocation win64_frame_prefix(const Image &image,U32 begin,U32 end,int *bias) {
+    if (end<=begin) return {};
+    if (auto f=image.fixed_stack_allocation(end-1)) return *f;
+    return outgoing_space(image,begin,end,nullptr,PrefixUse::CallFrame,bias);
 }
 
 Image::StackAllocation verified_outgoing_space(const Image &image,const FunctionCode &code) {
@@ -524,51 +551,24 @@ bool Image::matches_cleanup_frame(std::uint32_t begin,std::uint32_t end,std::spa
 }
 
 namespace {
-struct FrameSaves {
-    using FrameOp=Image::FrameOp;
-    std::array<FrameOp,19> proof;
-    unsigned count=0,pushed=0,xmm=0;
-
-    bool decode(const Image &image,const Image::StackAllocation &frame,bool strict);
-};
-bool FrameSaves::decode(const Image &image,const Image::StackAllocation &frame,bool strict) {
-    if (frame.bytes>UINT32_MAX-64) return false;
-    unsigned used=0;
-    bool allocated=false;
-    for (auto ip=frame.begin;ip<frame.body;) {
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(image.at(ip,true),ins,v) || ins.length>frame.body-ip) return false;
-        ip+=ins.length;
-        const auto end=ip-frame.begin;
-        if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
-            const unsigned id=ZydisRegisterGetId(v[0].reg.value);
-            if (allocated || id>=16 || (used&(1u<<id)) || count>=8) return false;
-            used|=1u<<id;
-            proof[count++]={FrameOp::Push,end,id,0};
-        } else if (ins.mnemonic==ZYDIS_MNEMONIC_SUB || ins.mnemonic==ZYDIS_MNEMONIC_ADD) {
-            if (allocated) return false;
-            allocated=true;
-            pushed=count;
-            proof[count++]={FrameOp::Allocate,end,0,frame.bytes};
-        } else if (xmm_store_copy(ins,v)) {
-            // XMM saves after SUB keep their offset in the split
-            // record. Verify unique registers and disjoint slots,
-            // as well as the memory operand checked by the prologue.
-            if (!allocated || count==proof.size()) return false;
-            const auto id=unsigned(v[1].reg.value-ZYDIS_REGISTER_XMM0);
-            const auto slot=static_cast<unsigned>(v[0].mem.disp.value);
-            if (id<6 || id>15 || (xmm&(1u<<id)) || (slot&15) || frame.bytes<16 ||
-                slot>frame.bytes-16) return false;
-            for (auto i=pushed+1;i<count;++i) if (proof[i].value==slot) return false;
-            xmm|=1u<<id;
-            proof[count++]={FrameOp::SaveXmm,end,id,slot};
-        } else if (allocated || (strict && ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64 &&
-                                 ins.mnemonic!=ZYDIS_MNEMONIC_NOP)) return false;
+// Optional projection of the same decoded prefix. A failed save proof
+// does not invalidate the weaker allocation or skip its work charge.
+struct FrameCapture {
+    bool strict,valid=true;
+    Win64Prologue saves;
+    void observe(unsigned off,unsigned allocation,const ZydisDecodedInstruction &ins,
+                 const ZydisDecodedOperand *v) {
+        if (!valid) return;
+        if (allocation) valid=saves.allocate(off,allocation) && saves.aligned();
+        else if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) valid=saves.push(off,v[0].reg.value);
+        else if (xmm_store_copy(ins,v))
+            valid=saves.spill(off,xmm_id(v[1].reg.value),unsigned(v[0].mem.disp.value));
+        else valid=!saves.frame.bytes && (!strict || ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64 ||
+                                         ins.mnemonic==ZYDIS_MNEMONIC_NOP);
     }
-    const auto depth=frame.bytes+8*pushed;
-    return allocated && depth%16==8;
-}
+};
+
+std::optional<Image::StackAllocation> physical_allocation(const Image &,U32 call,bool at_probe,FrameCapture *);
 
 struct FrameChain {
     std::set<std::uint32_t> entries;
@@ -580,13 +580,13 @@ struct FrameChain {
 // range. No branch may enter partway through a restore sequence. A
 // direct tail with a distinct frame is checked in turn, with the same
 // work account. Unsupported stack changes cannot protect a scalar.
-bool vector_exits(const Image &image,const Image::StackAllocation &frame,const FrameSaves &saves,
+bool vector_exits(const Image &image,const Image::StackAllocation &frame,const Win64Prologue &saves,
                   unsigned &work,std::uint32_t &tail,unsigned &mask,FrameChain &chain) {
     const auto n=frame.end-frame.body;
     if (!n || n>std::uint64_t(work)*ZYDIS_MAX_INSTRUCTION_LENGTH) return false;
     std::vector<std::uint8_t> marks(n);
     bool released=false,terminal=false;
-    unsigned restored=0,left=saves.pushed;
+    unsigned restored=0,left=saves.frame.count;
     for (auto ip=frame.body;ip<frame.end;) {
         if (!work) return false;
         --work;
@@ -607,7 +607,7 @@ bool vector_exits(const Image &image,const Image::StackAllocation &frame,const F
         if (released && left) {
             if (m!=ZYDIS_MNEMONIC_POP || ins.operand_width!=64 ||
                 a.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                unsigned(gpr_number(a.reg.value))!=saves.proof[--left].reg) return false;
+                unsigned(gpr_number(a.reg.value))!=saves.steps[--left].reg) return false;
             continue;
         }
         if (flow==Flow::Jump || flow==Flow::Conditional || flow==Flow::Stop) {
@@ -625,7 +625,7 @@ bool vector_exits(const Image &image,const Image::StackAllocation &frame,const F
                        ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64) return false;
             if (!released) return false;
             released=false;
-            left=saves.pushed;
+            left=saves.frame.count;
             restored=0;
             terminal=true;
             continue;
@@ -634,7 +634,7 @@ bool vector_exits(const Image &image,const Image::StackAllocation &frame,const F
         if (m==ZYDIS_MNEMONIC_ADD && a.type==ZYDIS_OPERAND_TYPE_REGISTER &&
             a.reg.value==ZYDIS_REGISTER_RSP && b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
             b.imm.value.s==frame.bytes) {
-            if (restored!=saves.xmm) return false;
+            if (restored!=saves.xmm()) return false;
             released=true;
             continue;
         }
@@ -643,9 +643,8 @@ bool vector_exits(const Image &image,const Image::StackAllocation &frame,const F
             b.mem.base==ZYDIS_REGISTER_RSP && a.reg.value>=ZYDIS_REGISTER_XMM6 &&
             a.reg.value<=ZYDIS_REGISTER_XMM15) {
             const auto id=unsigned(a.reg.value-ZYDIS_REGISTER_XMM0);
-            const auto match=std::find_if(saves.proof.begin()+saves.pushed+1,saves.proof.begin()+saves.count,
-                [&](const auto &s) {return s.reg==id && b.mem.disp.value==s.value;});
-            if (match!=saves.proof.begin()+saves.count) {
+            const auto spills=saves.proof().subspan(saves.frame.count+1);
+            if (std::ranges::any_of(spills,[&](const auto &s){return s.reg==id && b.mem.disp.value==s.value;})) {
                 restored|=1u<<id;
                 continue;
             }
@@ -676,11 +675,11 @@ bool vector_exits(const Image &image,const Image::StackAllocation &frame,const F
             // including calls reached on just one branch.
             const auto kept=win64_private_call_mask(image,here,work);
             if (!kept) return false;
-            mask&=(kept>>16)|saves.xmm;
+            mask&=(kept>>16)|saves.xmm();
             continue;
         }
         if (!win64_frame_data(ins)) return false;
-        if (m==ZYDIS_MNEMONIC_VZEROALL) mask&=saves.xmm;
+        if (m==ZYDIS_MNEMONIC_VZEROALL) mask&=saves.xmm();
         ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
         const auto operands=data_operands(image,here,op,all);
         if (!operands.data()) return false;
@@ -689,13 +688,13 @@ bool vector_exits(const Image &image,const Image::StackAllocation &frame,const F
                 if (gpr_number(operand.reg.value)==4) return false;
                 const auto reg=xmm_id(operand.reg.value);
                 if (reg>=6 && reg<16 && (operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
-                    mask&=~(1u<<reg)|saves.xmm;
+                    mask&=~(1u<<reg)|saves.xmm();
                 continue;
             }
             if (operand.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
             const auto write=operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
             if (gpr_number(operand.mem.base)!=4) {
-                if (write && saves.xmm) return false;
+                if (write && saves.xmm()) return false;
                 if (write) chain.private_writes=false;
                 continue;
             }
@@ -722,14 +721,14 @@ unsigned win64_restored_scalars(const Image &image,std::uint32_t target,unsigned
             fn->end!=fn->entry_end || fn->handler_flags || image.go_code(target) ||
             !image.readonly_section(target,fn->end-target,true) ||
             !image.loader_unchanged(target,fn->end-target)) return 0;
-        const auto frame=image.fixed_stack_allocation(fn->end-1);
+        FrameCapture capture{true};
+        const auto frame=physical_allocation(image,fn->end-1,false,&capture);
         if (!frame || frame->begin!=target || frame->end!=fn->end || frame->probe_call ||
             (frame->first_save!=UINT32_MAX && frame->first_save>=frame->bytes) || frame->body-target>work)
             return 0;
         work-=frame->body-target;
-        FrameSaves saves;
-        if (!saves.decode(image,*frame,true) ||
-            !image.matches_frame(target,fn->end,std::span(saves.proof).first(saves.count))) return 0;
+        const auto &saves=capture.saves;
+        if (!capture.valid || !image.matches_frame(target,fn->end,saves.proof())) return 0;
         target=0;
         if (!vector_exits(image,*frame,saves,work,target,mask,chain) ||
             (chain.recursive && !chain.private_writes)) return 0;
@@ -747,42 +746,43 @@ bool Image::matches_cold_frame(std::uint32_t site,const RuntimePiece &cold) cons
     if (!owner || owner->entry!=owner->begin || owner->entry_end!=owner->end ||
         owner->handler!=cold.handler || owner->handler_flags!=cold.handler_flags || !owner->handler_data ||
         (cold.begin<owner->end && owner->begin<cold.end)) return false;
-    const auto frame=fixed_stack_allocation(site);
-    FrameSaves saves;
-    if (!frame || frame->begin!=owner->begin || frame->end!=owner->end || !saves.decode(*this,*frame,false))
-        return false;
-    auto &[proof,count,pushed,xmm]=saves;
-    const auto depth=frame->bytes+8*pushed;
-    const auto ops=std::span(proof).first(count);
-    if (!matches_cleanup_frame(owner->begin,owner->end,ops)) return false;
+    FrameCapture capture{};
+    const auto frame=physical_allocation(*this,site,false,&capture);
+    auto &saves=capture.saves;
+    if (!frame || frame->begin!=owner->begin || frame->end!=owner->end || !capture.valid ||
+        !matches_cleanup_frame(owner->begin,owner->end,saves.proof())) return false;
+    const auto pushed=saves.frame.count,depth=frame->bytes+8*pushed;
+    auto &proof=saves.steps;
     for (unsigned i=0;i<pushed;++i)
         proof[i]={FrameOp::Save,0,proof[i].reg,depth-8*(i+1)};
     proof[pushed]={FrameOp::Allocate,0,0,depth};
-    for (unsigned i=pushed+1;i<count;++i) proof[i].end=0;
-    const auto layout=fixed_layout(*this,cold.begin,ops,FrameCheck::Cold);
-    return layout && layout->row.end==cold.end && (pushed || xmm || inherited_landing(*this,*owner,cold));
+    for (unsigned i=pushed+1;i<saves.count;++i) proof[i].end=0;
+    const auto layout=fixed_layout(*this,cold.begin,saves.proof(),FrameCheck::Cold);
+    return layout && layout->row.end==cold.end && (pushed || saves.xmm() || inherited_landing(*this,*owner,cold));
 }
 
 // A bounded lookup for a fixed Win64 frame when the caller's entry lies
 // outside the local history. Corroborate its allocation against the actual
 // prologue. Saved registers above the allocation are excluded from the span.
-std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_t call,bool at_probe) const {
+namespace {
+std::optional<Image::StackAllocation> physical_allocation(const Image &image,U32 call,bool at_probe,FrameCapture *capture) {
+    using StackAllocation=Image::StackAllocation;
     PushOffsets pushes;
-    const auto layout=fixed_layout(*this,call,{},at_probe ? FrameCheck::Probe : FrameCheck::Ordinary,&pushes);
+    const auto layout=fixed_layout(image,call,{},at_probe ? FrameCheck::Probe : FrameCheck::Ordinary,&pushes);
     if (!layout) {
         // A nonzero frame register needs the concrete saves, allocation,
         // SET_FPREG and any vector spills checked against the unwind row.
         // Accept only the one probe actually decoded in that prologue.
-        if (!at_probe || !call || sysv_abi()) return {};
-        const auto owner=runtime_piece(call);
+        if (!at_probe || !call || image.sysv_abi()) return {};
+        const auto owner=image.runtime_piece(call);
         if (!owner || !owner->win64_unwind || owner->begin!=owner->entry || call-owner->begin>=255) return {};
-        const auto frame=checked_pointer_frame(*this,owner->begin,owner->end);
+        const auto frame=checked_pointer_frame(image,owner->begin,owner->end);
         if (!frame || frame->probe_call!=call) return {};
         return StackAllocation{owner->begin,frame->body,owner->end,frame->bytes,call};
     }
     const auto &[row,prologue,alloc_end,bytes,first_save]=*layout;
-    const auto raw=at(row.begin,true);
-    if (raw.size()<prologue || !contiguous_code(row.begin,prologue)) return {};
+    const auto raw=image.at(row.begin,true);
+    if (raw.size()<prologue || !image.contiguous_code(row.begin,prologue)) return {};
     const auto code=raw.first(prologue);
     bool matched=false,loaded_size=false,probed=false,saved_rbp=false;
     unsigned written=0,pushed=0;
@@ -851,6 +851,7 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
                 dst.mem.disp.value<0 || std::uint64_t(dst.mem.disp.value)+16>bytes) return {};
             protect(frame.stack_pointer()+dst.mem.disp.value,16);
         } else if (!probe && ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64 && ins.mnemonic!=ZYDIS_MNEMONIC_NOP) return {};
+        if (capture) capture->observe(off,off==alloc_end ? bytes : 0,ins,ops);
         // GCC can interleave the size load with saves of nonvolatile
         // registers. The PUSH form validated above leaves RAX untouched.
         if (ins.mnemonic!=ZYDIS_MNEMONIC_PUSH)
@@ -865,6 +866,12 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
     frame.probe_call=probe_call;
     frame.pushed=pushed;
     return frame;
+}
+
+} // namespace
+
+std::optional<Image::StackAllocation> Image::fixed_stack_allocation(U32 call,bool at_probe) const {
+    return physical_allocation(*this,call,at_probe,nullptr);
 }
 
 RuntimeTable::Metadata RuntimeTable::metadata(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const {

@@ -1122,6 +1122,16 @@ def qualified_frames(exe, path):
     from test_native_call_inputs import append_unwind
     from test_sys_core_dataflow import program
 
+    # An ordinary volatile XMM spill ends the verified prologue. An
+    # unrecorded nonvolatile save or overlap with pushed RBX is unsafe.
+    prefix = bytes.fromhex("4883ec48 488d4c2420 bb15000000")
+    bodies, expected = [], []
+    for store, safe in (("0f29442420", True), ("0f29742420", False), ("0f11442421", False)):
+        helper = bytes.fromhex("53 4883ec30 " + store + " 31db 8801 4883c430 5b c3")
+        bodies.extend([prefix + bytes.fromhex("e800000000 4883c448 c3"), helper])
+        expected.append((len(prefix), safe, False))
+    saved_origin_cases(exe, path, bodies, expected, ["01040100 04820000", "01050200 0552 0130"])
+
     # A Win64 handler prevents a normal-path proof. A qualified ABI
     # answer needs matching unwind codes and the untouched incoming RBX.
     for first, saved in (("", 3), ("89cb", 3), ("88cf", 3), ("4889cb", 3), ("", 5)):

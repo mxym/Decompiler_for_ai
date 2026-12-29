@@ -198,6 +198,53 @@ def cold_assignments(exe, path):
             assert ("sub_1000(rbx,edx)" in text(answer)) == (extra < 0), (extra, answer)
 
 
+def home_and_vector_saves(exe, path):
+    # RBX is saved before both PUSH RSI and the 64-byte allocation.
+    # The home moves from +8 to +80. The XMM6 slot stays at +32.
+    def hidden(records="0a72 0660 05340a00", home="50", vector="20", spill="02", extra=""):
+        head = B("48895c2408 56 4883ec40 0f29742420")
+        body = B("4889cb 4889d6 0f28f1 4801f3 4889d8 " + extra)
+        tail = B(f"0f287424{vector} 488b5c24{home} 4883c440 5e c3")
+        data, _ = program([head + body + tail])
+        append_unwind(data, [f"010f0600 0f68{spill}00 " + records])
+        path.write_bytes(data)
+        brief, full = run(exe, path, ["explain 1000 128", "decompile 1000 128"])
+        assert "push(rsi)" in text(full)
+        return "push" not in text(brief)
+
+    assert hidden()
+    assert hidden("0a340a00 0a72 0660")  # Home recorded at the end of SUB.
+    assert not hidden("0a72 0660 05340900")
+    assert not hidden(home="48")
+    assert not hidden(vector="30")
+    assert not hidden(spill="03")
+    assert not hidden(extra="8844242f")
+
+
+def recursive_frames(exe, path):
+    # On first entry RCX has already been replaced. On the back edge
+    # it may still address the private qword passed to this invocation.
+    setup, send = B("53 4883ec30 488b01 89f1"), B("488d4c2420 4889442420")
+    for use, after, valid in (("4889cb", B("89d1"), True), ("4889cb", B("90"), False),
+                              ("488b19", B("90"), True), ("488b5908", B("90"), False),
+                              ("4889cb", B("66b90100"), False),
+                              ("4889cb", fork(B("89d1"), B("89f1")), True),
+                              ("4889cb", fork(B("89d1"), B("90")), False),
+                              ("4889cb", fork(B("90"), B("89f1")), False)):
+        test = B(use + " 4885c0 74")
+        start = 0x1001 + len(setup + test)
+        arm = send + direct(0xe8, start + len(send), 0x1000) + after
+        arm += bytes([0xeb, 256 - len(test) - len(arm) - 3])
+        body = setup + test + bytes([len(arm)]) + arm + B("31c0 4883c430 5b c3")
+        data, _ = program([body])
+        append_unwind(data, ["01050200 0552 0130"])
+        path.write_bytes(data)
+        brief, full, again = run(exe, path, ["explain 1000 128", "decompile 1000 128", "explain 1000 128"])
+        assert brief == again and "push(rbx)" in text(full)
+        assert ("push" not in text(brief)) == valid, (use, after, brief)
+        assert ("rsp=entry.rsp-56" in brief["scope"]) == valid, brief
+
+
 def shared_preparation(exe, path):
     # Four independent guards reconverge before the only argument.
     # Every path must reach the reset with no competing setter.
@@ -247,6 +294,20 @@ def submissions(exe, path, target, *setups):
     cold, full, repeat = run(exe, path, [focus, f"explain {starts[-1]:x} 128", focus], mode="--session-compact")
     assert text(cold) == text(repeat)
     return text(cold), text(full)
+
+
+def stack_suffix(exe, path):
+    from test_native_stack_calls import LEAF, FIFTH, SIXTH, REGS
+
+    # The callee consumes five arguments. A sixth must be corroborated
+    # by a second caller, remain live and fit the 16-step setup window.
+    peer = FIFTH + B("8364242800") + REGS
+    for middle, valid in ((B("90")*10, True), (B("90")*11, False),
+                          (B("c644242b01"), False), (B("c644242c01"), True),
+                          (B("8b442428"), False), (B("85ff 7401 90"), False)):
+        first = SIXTH + middle + FIFTH + REGS
+        row, _ = view(exe, path, LEAF, [first, peer])
+        assert ("sub_1000(" in row and "mem32[rsp+40]=9)" in row) == valid, row
 
 
 def sparse_stack(exe, path):
@@ -303,5 +364,8 @@ if __name__ == "__main__":
         competing_writes(sys.argv[1], Path(tmp) / "windows.dll")
         joined_windows(sys.argv[1], Path(tmp) / "joined.dll")
         cold_assignments(sys.argv[1], Path(tmp) / "cold.dll")
+        home_and_vector_saves(sys.argv[1], Path(tmp) / "homes.dll")
+        recursive_frames(sys.argv[1], Path(tmp) / "recursive.dll")
         shared_preparation(sys.argv[1], Path(tmp) / "setup.dll")
+        stack_suffix(sys.argv[1], Path(tmp) / "suffix.dll")
         sparse_stack(sys.argv[1], Path(tmp) / "sparse.dll")
