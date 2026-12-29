@@ -36,16 +36,51 @@ struct ScalarSchedule {
     }
     static unsigned initial(unsigned lane) {return lane+1;}
 
+    // The one-block form needs no predecessor storage. Consume a lane
+    // before redefining it. A writer gets a name only on its first use.
+    struct LinearName {unsigned owner=0,value=0;};
+    static bool linear(std::span<LinearName> names,unsigned end,const auto &access,const auto &consume) {
+        bool valid=true;
+        for (unsigned at=1;at<end && valid;++at) {
+            access(at,[&](unsigned lane) {
+                auto &name=names[lane];
+                if (name.owner==at || !consume(at,lane,name)) valid=false;
+            },[&](unsigned lane){names[lane]={at};});
+        }
+        return valid;
+    }
+
     // Ask once for all live-ins of a location. The synthetic use's
     // ordered inputs keep each request distinct even if its value is
     // trivial. The shared Braun solver visits each predecessor exit at
     // most once per lane, including on loop back edges.
     bool bind(unsigned lanes,unsigned instructions,const auto &access) {
-        struct Variable {std::vector<unsigned> reads,writes;};
-        std::vector<Variable> variables(lanes);
         values.reserve(lanes+events.size()+1);
         for (unsigned lane=0;lane<lanes;++lane) values.push_back({lane,0});
         const auto root=static_cast<unsigned>(events.size());
+        bool straight=true;
+        for (unsigned i=1;i<root && straight;++i)
+            straight=events[i].parents[0]==i-1 && events[i].parents[1]==absent;
+        if (straight) {
+            std::vector<LinearName> names(lanes);
+            return linear(names,root,[&](unsigned at,const auto &use,const auto &write) {
+                access(events[at],use,write);
+            },[&](unsigned at,unsigned lane,LinearName &name) {
+                if (!name.value) {
+                    if (!name.owner) name.value=initial(lane);
+                    else {
+                        name.value=static_cast<unsigned>(values.size());
+                        values.push_back({lane,name.owner});
+                        events[name.owner].outputs.push_back(name.value);
+                    }
+                }
+                events[at].inputs.push_back(name.value);
+                values[name.value].last=at;
+                return true;
+            });
+        }
+        struct Variable {std::vector<unsigned> reads,writes;};
+        std::vector<Variable> variables(lanes);
         for (unsigned i=1;i<root;++i) {
             access(events[i],[&](unsigned lane){variables[lane].reads.push_back(i);},
                              [&](unsigned lane){variables[lane].writes.push_back(i);});
@@ -142,5 +177,31 @@ struct ScalarSchedule {
         }
         return true;
     }
+};
+
+// The renderer chooses the materialization boundaries. Traverse unbound
+// SSA operands once per row, even when a low lane or a copied address
+// occurs several times. The visitor can decline an over-budget trace.
+struct ScalarEvidence {
+    std::vector<bool> bound;
+    std::vector<unsigned> seen,pending;
+    unsigned stamp=0;
+    explicit ScalarEvidence(std::size_t count) : bound(count),seen(count) {}
+    bool walk(unsigned root,const auto &visit,bool first_use=false) {
+        if (!root) return true;
+        ++stamp;
+        pending.clear();
+        pending.push_back(root);
+        while (!pending.empty()) {
+            const auto id=pending.back();
+            pending.pop_back();
+            if (seen[id]==stamp || (id!=root && bound[id])) continue;
+            seen[id]=stamp;
+            if (first_use) bound[id]=true;
+            if (!visit(id,pending)) return false;
+        }
+        return true;
+    }
+    bool complete() const {return std::find(seen.begin()+1,seen.end(),0u)==seen.end();}
 };
 } // namespace dfa::native

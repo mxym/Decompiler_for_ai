@@ -7928,10 +7928,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                                          std::optional{pointer_return};
         }
         if (!leaf && !no_result && !width) {
-            leaf=float_leaf(image,code,start,float_result,fields);
+            leaf=float_leaf(image,code,start,float_result,fields,format.maps_input() ? &leaf_sources : nullptr);
             if (fp_width && float_result.bits!=fp_width) {
                 leaf.reset();
                 fields.clear();
+                leaf_sources.clear();
                 float_result={};
             }
         }
@@ -7951,6 +7952,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             leaf.reset();
             fields.clear();
             compact_fields.clear();
+            leaf_sources.clear();
             float_result={};
         }
         if (types && pointer_return.empty() && !float_result.bits) {
@@ -8209,7 +8211,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     else if (!body->candidate_bits) scope+=result_scope;
     if (assembly && !go && !fragment && !result_known && !image.project && !code.automatic_types &&
         !format.require_call && !(exception_paths && exception_paths->gnu_roots)) {
-        const auto program=ordered_scalars(image,code,start);
+        const auto program=ordered_scalars(image,code,start,float_result);
         if (!program.rows.empty()) {
             std::string detail;
             if (program.fp_bits) detail="; XMM0.f"+std::to_string(program.fp_bits)+" low lane";

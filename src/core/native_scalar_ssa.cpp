@@ -2394,40 +2394,31 @@ struct ScalarRows {
     const ScalarNodes &g;
     View full,compact;
     Row preceding;
-    std::vector<bool> bound;
-    std::vector<unsigned> seen;
-    std::vector<Id> pending;
-    unsigned stamp=0;
+    ScalarEvidence evidence;
 
-    explicit ScalarRows(const ScalarNodes &builder) : g(builder),bound(g.nodes.size()),seen(g.nodes.size()) {}
+    explicit ScalarRows(const ScalarNodes &builder) : g(builder),evidence(g.nodes.size()) {}
     void take(Row &into,Id root) {
-        if (!root) return;
-        ++stamp;
-        pending.push_back(root);
-        while (!pending.empty()) {
-            const auto id=pending.back();
-            pending.pop_back();
-            if (seen[id]==stamp || (id!=root && bound[id])) continue;
-            seen[id]=stamp;
+        evidence.walk(root,[&](Id id,auto &pending) {
             if (g.folds) g.folds->append(pending,id,root);
             const auto &n=g.nodes[id];
-            if (n.kind==Kind::Input) continue;
+            if (n.kind==Kind::Input) return true;
             if (n.kind!=Kind::LoopPhi && n.kind!=Kind::Snapshot) into.push_back(n.ip);
             if (n.kind==Kind::Lookup) {
                 const auto &covered=g.dispatch->selections.at(n.ip).covered;
                 into.insert(into.end(),covered.begin(),covered.end());
             }
             if (n.a) pending.push_back(n.a);
-            if (n.kind==Kind::LoopPhi) continue;
+            if (n.kind==Kind::LoopPhi) return true;
             if (n.b) pending.push_back(n.b);
             if (n.c) pending.push_back(n.c);
             if (n.kind==Kind::Call)
                 for (auto v:g.calls[n.value].regs) if (v) pending.push_back(v);
-        }
+            return true;
+        });
     }
     void line(Id value,Id named) {
         take(full.emplace_back(),value);
-        if (named) bound[named]=true;
+        if (named) evidence.bound[named]=true;
     }
     static void append(Row &out,const Row &in) { out.insert(out.end(),in.begin(),in.end()); }
     void combine(std::size_t first,std::size_t other) {

@@ -461,10 +461,17 @@ std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry, 
                                        unsigned declared_width=0,std::vector<NativeSourceMap> *sources=nullptr);
 std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv,
                                      std::vector<NativeLine> *compact);
-struct FloatResult { unsigned bits=0; bool file_constants=false; };
+struct FloatingProjection;
+struct FloatResult {
+    unsigned bits=0;
+    bool file_constants=false;
+    std::shared_ptr<const FloatingProjection> projection;
+    std::size_t storage_bytes() const;
+};
 unsigned floating_written(const FunctionOp &op,unsigned prior,unsigned width);
 std::optional<std::string> float_leaf(const Image &image, const FunctionCode &code, std::uint32_t entry,
-                                      FloatResult &result,std::vector<NativeLine> &fields);
+                                      FloatResult &result,std::vector<NativeLine> &fields,
+                                      std::vector<NativeSourceMap> *sources=nullptr);
 std::string ordered_float_condition(const FunctionOp &select,const std::string &a,const std::string &b);
 struct ScalarProgram {
     std::vector<NativeLine> rows;
@@ -472,7 +479,7 @@ struct ScalarProgram {
     unsigned fp_bits=0,gpr_bits=0;
     bool file_constants=false;
 };
-ScalarProgram ordered_scalars(const Image &,const FunctionCode &,std::uint32_t start);
+ScalarProgram ordered_scalars(const Image &,const FunctionCode &,std::uint32_t start,FloatResult &);
 // Rows refer to decoded instructions owned by this function's arena.
 enum class BodyRowKind : std::uint8_t {
     Text, Statement, CallSetup, ForwardCall, ReturnValue, FloatReturn, Assembly, ShortAssembly, Vector,

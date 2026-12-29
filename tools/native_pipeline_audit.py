@@ -140,6 +140,8 @@ FOLDS = {
     "cleanup-control": ("CFGProtectedCalls", "if (!pads.seed([&](const CFGExceptionEdges::Edge &edge) {"),
     "fixed-read": ("LiveInput", "const auto pair=incoming_observations("),
     "sysv-variadic": ("FunctionCFG", "if (!cfg.project(entry,remaining,[&](const auto &op) {"),
+    "floating-leaf": ("FloatingProjection", "const auto *plan=floating_projection(image,code,entry,result,work);"),
+    "ordered-scalars": ("FloatingProjection", "const auto *plan=floating_projection(image,code,start,result,work);"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.
