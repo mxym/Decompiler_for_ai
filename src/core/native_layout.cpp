@@ -2458,7 +2458,8 @@ struct InputSpills {
     std::map<Location,std::map<U32,Pointer>> stores;
     std::set<U32> input_writes;
     std::optional<LocalArea> area;
-    unsigned budget=0;
+    enum class Use { Reload, Argument };
+    unsigned budget=0,submission_budget=0;
     bool checked=false;
 
     void remember(U32 ip,Reg base,std::int64_t offset,Pointer value) {
@@ -2484,28 +2485,33 @@ struct InputSpills {
         }
         return true;
     }
-    Pointer reload(const Image &image,FunctionCode &code,U32 entry,U32 ip,Reg base,std::int64_t offset) {
+    Pointer reload(const Image &image,FunctionCode &code,U32 entry,U32 ip,Reg base,std::int64_t offset,
+                   Use purpose=Use::Reload) {
         const auto found=stores.find({base,offset});
         if (found==stores.end()) return {};
         const auto &cfg=function_cfg(image,code);
         if (!checked) {
             checked=true;
             if (!complete(code,cfg,entry)) return {};
-            budget=static_cast<unsigned>(std::clamp<std::size_t>(12*cfg.instructions.size(),8192,65536));
+            budget=submission_budget=static_cast<unsigned>(std::clamp<std::size_t>(12*cfg.instructions.size(),8192,65536));
         }
-        if (!budget) return {};
+        auto &work=purpose==Use::Reload ? budget : submission_budget;
+        if (!work) return {};
         bool touched_input=false;
         const MemoryUse use{offset,64};
         const auto definition=[&](unsigned pos) -> MemoryDef {
             const auto &item=cfg.instructions[pos];
             if (item.flow==Flow::Call) return MemoryDef::barrier();
-            const auto op=micro_op(image,code,item.ip,code.ops.at(item.ip));
+            const auto &row=code.ops.at(item.ip);
+            if (purpose==Use::Argument && (row.non_branch_entry || row.remote_label || row.indirect_entry))
+                return MemoryDef::barrier();
+            const auto op=micro_op(image,code,item.ip,row);
             if (!op || micro::opaque(*op.ins) || op.gpr(4).written || op.gpr(slot(base)).written)
                 return MemoryDef::barrier();
             MemoryDef write;
             for (const auto &v:op.operands) {
                 if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                if (&v==op.operands.data() && input_writes.contains(item.ip)) {
+                if (purpose==Use::Reload && &v==op.operands.data() && input_writes.contains(item.ip)) {
                     if (!area) area=LocalArea::find(image,code,entry);
                     if (area->contains(base,offset)) { touched_input=true; continue; }
                 }
@@ -2519,7 +2525,7 @@ struct InputSpills {
             }
             return write;
         };
-        const MemorySSA ssa(cfg,entry,cfg.index_at(ip),budget,use,definition);
+        const MemorySSA ssa(cfg,entry,cfg.index_at(ip),work,use,definition);
         if (ssa.bounded()) return {};
         const auto sources=ssa.sources();
         if (sources.unresolved || sources.from_entry) return {};
@@ -2532,6 +2538,23 @@ struct InputSpills {
         // Even a write disjoint from the private spill can change the
         // parent object of a nested pointer.
         return touched_input && match.load ? Pointer{} : match;
+    }
+
+    // A CALL or tail transfer reads the same physical bytes as a
+    // reload. Only examine slots for which the forward pass recorded
+    // an actual pointer store. Never borrow the ordinary load budget.
+    void arguments(const Image &image,FunctionCode &code,U32 entry,Iter it,SavedPointers &saved) {
+        const auto &op=it->second;
+        if (op.non_branch_entry || op.indirect_entry || op.remote_label) return;
+        const auto first=op.ins.mnemonic==ZYDIS_MNEMONIC_CALL ? win64_abi.caller_stack() : win64_abi.entry_stack();
+        auto slot=stores.lower_bound({ZYDIS_REGISTER_RSP,first});
+        for (;slot!=stores.end() && (!checked || submission_budget);++slot) {
+            const auto &[base,offset]=slot->first;
+            if (base!=ZYDIS_REGISTER_RSP || offset>=first+8*(64-4)) break;
+            if (offset%8 || saved.contains(slot->first)) continue;
+            const auto value=reload(image,code,entry,it->first,base,offset,Use::Argument);
+            if (value.path) saved.emplace(slot->first,value);
+        }
     }
 };
 
@@ -2568,7 +2591,11 @@ struct FieldTransfers : FieldCaller {
         return (target<entry || target>=*code.bound) && (!image.has_entry() || target!=image.pe.entry_rva);
     }
 
-    void observe(Iter it,const State &state,const SavedPointers &saved,bool physical) {
+    void observe(Iter it,const State &state,SavedPointers &saved,bool physical) {
+        // The straight-line map is reset at joins, then discarded at
+        // this transfer. The return projection uses the same snapshot.
+        if (physical && acyclic && code.has_targets && !spills.stores.empty() && eligible() &&
+            external(*it->second.direct)) spills.arguments(image,code,entry,it,saved);
         Site site{it};
         const auto add=[&](unsigned position,Pointer value) {
             if (!value.path || paths[value.path].result || (!paths[value.path].root && !value.load)) return;

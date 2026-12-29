@@ -321,6 +321,60 @@ def field_assignments(exe, path):
             assert text(row) == want == text(warm), (hex(ip), row)
 
 
+def joined_field_slots(exe, path):
+    from test_native_object_transfers import Orders
+    from test_sys_core_dataflow import session, text
+
+    pe = Orders()
+    fifth = pe.add("488b442428 8b4004 c3")
+    identity = pe.add("488b442428 c3")
+    store, child, save = B("4889542420"), B("488b4210"), B("4889442420")
+    source = "arg2+0x4 read32"
+    cases = {}
+
+    def case(prefix, expected, cold=b""):
+        for target, after in ((fifth, b""), (identity, B("8b4804"))):
+            before, end = prefix, after
+            if cold:
+                # Address order: jump to cold setup, CALL, skip cold
+                # arm, cold setup, jump back to CALL, restore stack.
+                before += bytes((0xeb, len(after)+7))
+                end += bytes((0xeb, len(cold)+2)) + cold + B("eb") + struct.pack("b", -9-len(cold)-len(after))
+            entry, (site,) = pe.caller(before.hex(), target, end.hex(), wide=True)
+            if expected == "child":
+                evidence = f" via +0x{site:x}" if target == fifth else f" rax@+0x{site:x} base@+0x{entry+4:x}"
+                cases[entry] = "*(arg2+0x10)+0x4 read32" + evidence
+            else:
+                cases[entry] = (source + (f" rax@+0x{site:x}" if target == identity else "")) if expected else ""
+
+    case(store + fork(B("90")), True)
+    case(fork(store, store), True)
+    case(fork(store), False)
+    case(fork(store, B("48894c2420")), False)
+    case(child + fork(save, save), "child")
+    case(fork(child + save, child + save), False)
+    case(b"", True, store)
+    case(b"", False, store + B("c644242700"))
+    case(store + fork(B("c644242800")), True)
+    for conflict in ("668944241f", "c644242700", "4883ec08 4883c408", "ffd0", "41c60001"):
+        case(store + fork(B(conflict)), False)
+    case(store + B("85c9 75fc 85d2 7401 90"), False)
+    case(store + B("85c9 7507 e802000000 eb05"), False)
+    # A tail jump uses the existing return address.
+    for offset in (32, 40):
+        entry, _ = pe.caller(f"48895424{offset:02x} 85c9 7401 90", fifth, tail=True)
+        cases[entry] = source if offset == 40 else ""
+
+    pe.write(path)
+    queries = [f"fields {ip:x}" for ip in cases]
+    for compact in (False, True):
+        rows = session(exe, path, *queries, *reversed(queries), compact=compact)
+        for (ip, expected), row, warm in zip(cases.items(), rows, reversed(rows)):
+            assert text(row) == text(warm), row
+            accesses = [line for line in text(row) if "+0x4 read32" in line]
+            assert accesses == ([expected] if expected else []), (hex(ip), row)
+
+
 def field_transfers(exe, path):
     from test_native_object_transfers import Orders
     from test_sys_core_dataflow import session, text
@@ -456,6 +510,7 @@ if __name__ == "__main__":
         recursive_frames(sys.argv[1], Path(tmp) / "recursive.dll")
         shared_preparation(sys.argv[1], Path(tmp) / "setup.dll")
         field_assignments(sys.argv[1], Path(tmp) / "field-assignments.dll")
+        joined_field_slots(sys.argv[1], Path(tmp) / "joined-fields.dll")
         field_transfers(sys.argv[1], Path(tmp) / "field-transfers.dll")
         stack_suffix(sys.argv[1], Path(tmp) / "suffix.dll")
         sparse_stack(sys.argv[1], Path(tmp) / "sparse.dll")
