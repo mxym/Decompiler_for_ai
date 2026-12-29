@@ -180,7 +180,9 @@ struct CFGOrder {
     std::vector<bool> in_loop;
     bool cyclic=false;
 
-    bool prepare(const FunctionCFG &cfg,unsigned root);
+    // A private exit mask can suppress ordinary successors for a
+    // hypothetical call effect. EH roots never propagate as normal edges.
+    bool prepare(const FunctionCFG &cfg,unsigned root,std::span<const std::uint8_t> exits={});
     std::span<const unsigned> successors(unsigned id) const {
         return std::span(edges).subspan(offsets[id],offsets[id+1]-offsets[id]);
     }

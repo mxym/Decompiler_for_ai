@@ -321,15 +321,15 @@ std::vector<unsigned> FunctionCFG::acyclic_order(unsigned root) const {
     return result;
 }
 
-bool CFGOrder::prepare(const FunctionCFG &cfg,unsigned root) {
+bool CFGOrder::prepare(const FunctionCFG &cfg,unsigned root,std::span<const std::uint8_t> exits) {
     const auto count=cfg.blocks.size();
-    if (root>=count || !offsets.empty()) return false;
+    if (root>=count || !offsets.empty() || (!exits.empty() && exits.size()!=count)) return false;
     offsets.reserve(count+1);
     edges.reserve(cfg.parents.size());
     schedule.reserve(count);
     offsets.push_back(0);
     for (unsigned i=0;i<count;++i) {
-        cfg.successors(i,[&](unsigned dest) {edges.push_back(dest);});
+        if (exits.empty() || !exits[i]) cfg.successors(i,[&](unsigned dest) {edges.push_back(dest);});
         offsets.push_back(static_cast<unsigned>(edges.size()));
     }
     in_loop.resize(count);

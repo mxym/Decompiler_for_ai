@@ -315,6 +315,53 @@ def check_same_frame_import_joins(query):
         assert (("noreturn" in str(calls)) == bool(expected)), calls
 
 
+def check_detached_joins(query):
+    # An ordinary path reaches the load beyond a run of true NOPs.
+    # A preserved register or flag change in the gap is a continuation.
+    for gap, imports, closed in (
+            ("90", {}, True), ("66 90 0f 1f 40 00", {}, True),
+            ("0f 1f 40 00", dict(name="ordinary"), False),
+            ("89 c0", {}, False), ("f8", {}, False), ("f3 90", {}, False)):
+        d = 5 + len(bytes.fromhex(gap))
+        caller = f"50 85 f6 75 {d:02x} e8 46 00 00 00 {gap} 8b 47 14 59 c3"
+        data = closed_frames(caller=caller, imports=imports)
+        cmds = (b"function-asm 1000", b"calls 1000", b"explain 1000 80")
+        raw, calls, body = query(data, b"\n".join(cmds)+b"\n")
+        assert [body, calls, raw] == query(data, b"\n".join(reversed(cmds))+b"\n")
+        positions = {line["rva"] for line in raw["lines"]}
+        assert {0x1005, 0x100a, 0x1005+d} <= positions, (gap, raw)
+        for view in (raw, calls, body):
+            assert ("noreturn" in str(view)) == closed, (gap, view)
+    # Padding plus a self-loop is not an independent predecessor.
+    data = closed_frames(caller="50 e8 4a000000 66 90 85 c0 75 fc 59 c3", imports={})
+    assert "noreturn" not in str(query(data, b"function-asm 1000\ncalls 1000\n"))
+    # The ordinary arm survives even in an LSDA frame. An invalid LSDA
+    # cannot be treated as a plain zR record and used to certify the cut.
+    for pad, known, closed in ((15, True, True), (40, True, False), (15, False, False)):
+        caller = "50 85 f6 75 05 e8 46000000 8b 47 14 59 c3 59 c3"
+        data = closed_frames(caller=caller, imports={}, personality=True)
+        data[0x3ec:0x3f4] = bytes([0xff, 0xff, 1, 4, 5, 5, pad, 0])
+        # Independent, dynamically named personality, separate from
+        # the versioned exit import and its relocation.
+        symbol = b"__gxx_personality_v0\0" if known else b"foreign_personality\0"
+        data[0x648:0x648+len(symbol)] = symbol
+        data[0x240] = 0xc3
+        struct.pack_into("<Q", data, 0x428, 0x48+len(symbol))
+        struct.pack_into("<IBBHQQ", data, 0x548, 0x48, 0x12, 0, 1, 0x1040, 1)
+        struct.pack_into("<7I", data, 0x670, 1, 4, 1, 0, 2, 3, 0)
+        struct.pack_into("<H", data, 0x696, 1)
+        struct.pack_into("<H", data, 16, 2)
+        struct.pack_into("<Q", data, 0x3f8, 0x1040)
+        raw, calls, body, handlers = query(
+            data, b"function-asm 1000\ncalls 1000\nexplain 1000 80\nhandlers 1000\n")
+        for page in (raw, calls, body):
+            assert ("noreturn" in str(page)) == closed, (pad, page, handlers)
+        if closed:
+            assert handlers["scope"] == "ELF LSDA" and handlers["lines"][0]["rva"] == 0x100f, handlers
+        elif not known:
+            assert "unverified" in handlers["scope"], handlers
+
+
 def check_call_groups(query):
     # Only the last call has a proven terminal position. The other sites
     # must keep their continuation, even past the callback preview limit.
@@ -499,6 +546,7 @@ def check(exe, root):
     check_closed_frames(query)
     check_closed_joins(query)
     check_same_frame_import_joins(query)
+    check_detached_joins(query)
     check_version_lists(query)
     check_marked_plt(query)
     check_packed_relocations(query)

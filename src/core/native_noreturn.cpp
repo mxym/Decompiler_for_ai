@@ -4,6 +4,8 @@
 #include "native_unwind.hpp"
 #include "native_switch.hpp"
 #include "native_function.hpp"
+#include "native_function_cfg.hpp"
+#include <type_traits>
 #include "native_exception.hpp"
 #include "native_elf.hpp"
 #include "native_xref_step.hpp"
@@ -1108,22 +1110,6 @@ bool NoReturnCalls::ends_cold_arm(std::uint32_t ip,std::uint32_t direct) {
     return elf_end(direct)==ElfEnd::Closed && plain_elf_frame(image,elf_caller.first,elf_caller.second).has_value();
 }
 
-// Confirm the already decoded terminal call with the same import model
-// used at an exact function end. Local wrappers and unwinding imports
-// do not qualify to sever another call's in-body fall-through.
-bool NoReturnCalls::same_frame_exit_tail(std::uint32_t entry, const FlowInstruction &tail) {
-    if (!tail.no_return || tail.flow!=Flow::Call || tail.length!=5 || tail.target==UINT32_MAX)
-        return false;
-    const auto fn=image.function_range(entry);
-    if (!fn || fn->first!=entry || tail.ip<entry || tail.ip>=fn->second || fn->second-tail.ip!=5 ||
-        fn->second-entry>elf_extent || !image.readonly_section(entry,fn->second-entry,true) ||
-        !plain_elf_frame(image,entry,fn->second)) return false;
-    const auto slot=elf_slot(tail.ip,tail.target);
-    if (slot<0) return false;
-    if (!slots) slots=&image.nonreturning_imports();
-    return classify(slot)==Stop::Exit;
-}
-
 // A process exit can also end a block in a cluster of different
 // exit paths. Certify the import at this instruction. Neither a name,
 // an ordinary wrapper nor an unwinding helper suffices for this proof.
@@ -1223,143 +1209,154 @@ bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct)
 }
 
 namespace {
-// A separate branch into the continuation is only a candidate. A self
-// loop there, or a cycle formed by several continuations, is insufficient.
-// Rewalk the existing listing after removing *all* candidate fall-throughs.
-// Never change the set of instructions or start decoding a new range.
-class ClosedJoins {
-    const Image &image;
-    NoReturnCalls calls;
-    std::vector<unsigned> sites;
-    unsigned budget=256;
-    std::optional<bool> exact_import;
-    std::vector<unsigned> imported_sites;
-    std::optional<std::uint32_t> exact_end;
-    std::vector<unsigned> exits;
-public:
-    explicit ClosedJoins(const Image &image) : image(image),calls(image) {}
-    bool empty() const { return sites.empty() && imported_sites.empty() && exits.empty(); }
-    void consider(unsigned index,const FlowInstruction &op,
-                  std::uint32_t entry,const FlowInstruction &tail,bool complete) {
-        const auto ip=op.ip;
-        const auto target=op.target;
-        const bool direct=target!=UINT32_MAX;
-        if (direct && op.length==5 && budget) {
-            --budget;
-            if (calls.ends_cold_arm(ip,target)) {
-                sites.push_back(index);
-                return;
-            }
-            if (tail.no_return && tail.flow==Flow::Call && target==tail.target && entry<=ip && ip<tail.ip) {
-                if (!exact_import) exact_import=calls.same_frame_exit_tail(entry,tail);
-                if (*exact_import) {
-                    imported_sites.push_back(index);
-                    return;
-                }
-            }
-        }
-        if (!complete || ip<entry ||
-            !calls.elf_exit_site(ip,direct ? std::optional{target} : std::nullopt,op.length)) return;
-        if (!exact_end) {
-            exact_end=0;
-            const auto fn=image.function_range(entry);
-            if (fn && fn->first==entry && fn->second>entry &&
-                image.readonly_section(entry,fn->second-entry,true) &&
-                plain_elf_frame(image,entry,fn->second))
-                exact_end=fn->second;
-        }
-        if (ip<*exact_end && *exact_end-ip>op.length) exits.push_back(index);
-    }
-
-    template<class Code>
-    bool apply_sites(std::uint32_t entry,const Code &code,std::span<FlowInstruction> ops,
-                     std::span<const unsigned> sites) const {
-        if (sites.empty()) return false;
-        for (auto i:sites) ops[i].no_return=true;
-        std::vector<bool> seen(ops.size());
-        std::vector<unsigned> ready;
-        auto queue=[&](std::uint32_t target) {
-            const auto it=std::lower_bound(ops.begin(),ops.end(),target,
-                [](const auto &op,auto at){return op.ip<at;});
-            if (it==ops.end() || it->ip!=target) return;
-            const auto id=static_cast<unsigned>(it-ops.begin());
-            if (!seen[id]) {
-                seen[id]=true;
-                ready.push_back(id);
-            }
-        };
-        queue(entry);
-        for (std::size_t n=0;n<ready.size();++n) {
-            const auto i=ready[n];
-            const auto &op=ops[i];
-            if (op.flow==Flow::Conditional || op.flow==Flow::Jump) queue(op.target);
-            if (op.flow==Flow::IndirectJump) {
-                if (const auto t=code.switches.find(op.ip);t!=code.switches.end() &&
-                    (!t->second.possible() || t->second.checked_local_domain()))
-                    t->second.each_transfer([&](auto dest,unsigned){queue(dest);});
-                if (const auto j=code.jumps.find(op.ip);j!=code.jumps.end())
-                    for (auto dest:j->second) queue(dest);
-            }
-            if (!op.stops() && i+1<ops.size() && ops[i+1].ip-op.ip==op.length && !seen[i+1]) {
-                seen[i+1]=true;
-                ready.push_back(i+1);
-            }
-        }
-        if (ready.size()==ops.size()) return true;
-        for (auto i:sites) ops[i].no_return=false;
-        return false;
-    }
-
-    template<class Code>
-    bool apply(std::uint32_t entry,const Code &code,std::span<FlowInstruction> ops) const {
-        const auto local=apply_sites(entry,code,ops,sites);
-        // A new import candidate must not roll back the old local proof.
-        const auto imported=apply_sites(entry,code,ops,imported_sites);
-        return apply_sites(entry,code,ops,exits) || imported || local;
-    }
+// A callee proof applies to the call, not to code that happens to follow
+// it. Cut the candidate fall-throughs together and demand independent
+// reachability from the real entry. A self-loop or a cycle between
+// continuations cannot justify its own inputs.
+struct ExitSite {
+    unsigned index,join;
 };
+
+template<class Code>
+void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool complete) {
+    if (!image.is_elf() || code.ops.size()<2 || code.ops.size()>12288 ||
+        (!code.partial.empty() && !code.switch_limited)) return;
+    constexpr auto listing=std::is_same_v<Code,FlowListing>;
+    const auto item=[&](const auto &it) {
+        if constexpr (listing) return *it;
+        else return it->second.as_flow(it->first,image.pe.subsystem);
+    };
+    const auto incoming=[&](const auto &it) {
+        if constexpr (listing) return std::ranges::binary_search(code.labels,it->ip);
+        else return it->second.incoming;
+    };
+    const auto nop=[&](const auto &it) {
+        if constexpr (!listing) return it->second.ins.mnemonic==ZYDIS_MNEMONIC_NOP;
+        else {
+            ZydisDecodedInstruction ins;
+            return intel_decoder().read(image.at(it->ip,true),ins,nullptr) &&
+                   ins.length==it->length && ins.mnemonic==ZYDIS_MNEMONIC_NOP;
+        }
+    };
+    // A possible table with an open local domain supplies no proof of
+    // reachability. Do not count a guessed continuation as a live arm.
+    for (const auto &[ip,table]:code.switches)
+        if (table.possible() && !table.checked_local_domain()) return;
+    std::array<std::vector<ExitSite>,4> levels;
+    const auto tail=item(code.ops.rbegin());
+    const bool same_tail=complete && code.switches.empty() && code.jumps.empty() &&
+                          tail.no_return && tail.flow==Flow::Call && tail.length==5;
+    NoReturnCalls calls(image);
+    std::optional<std::uint32_t> exact_end;
+    const auto frame_end=[&]() {
+        if (exact_end) return *exact_end;
+        exact_end=0;
+        const auto fn=image.function_range(entry);
+        if (!fn || fn->first!=entry || fn->second<=entry ||
+            !image.readonly_section(entry,fn->second-entry,true)) return 0u;
+        if (!plain_elf_frame(image,entry,fn->second)) {
+            if (!elf_eh_frame(image,entry,fn->second) || !plain_elf_frame(image,entry,fn->second,true))
+                return 0u;
+            // Accept an exact language frame only with validated EH
+            // metadata. Keep all exceptional exits. No landing pad by
+            // itself can prove the normal successor below.
+            const auto paths=elf_exception_paths(image,entry,fn->second);
+            if (!paths.gnu_roots || paths.split_incomplete ||
+                paths.format.find("unverified")!=std::string::npos) return 0u;
+        }
+        exact_end=fn->second;
+        return *exact_end;
+    };
+    unsigned local_budget=256,index=0;
+    for (auto it=code.ops.begin();it!=code.ops.end();++it,++index) {
+        const auto call=item(it);
+        if (call.flow!=Flow::Call || call.no_return || (call.length!=5 && call.length!=6)) continue;
+        auto dest=std::next(it);
+        auto address=std::uint64_t(call.ip)+call.length;
+        unsigned join=index+1;
+        while (dest!=code.ops.end() && item(dest).ip==address && !incoming(dest) &&
+               complete && item(dest).flow==Flow::Next && nop(dest)) {
+            address+=item(dest).length;
+            ++dest;
+            ++join;
+        }
+        if (dest==code.ops.end() || address==entry || item(dest).ip!=address || !incoming(dest)) continue;
+        const bool direct=call.target!=UINT32_MAX;
+        const bool gap=join!=index+1;
+        if (!gap && direct && call.length==5 && local_budget) {
+            --local_budget;
+            if (calls.ends_cold_arm(call.ip,call.target)) {
+                levels[0].push_back({index,join});
+                continue;
+            }
+        }
+        if (!complete || call.ip<entry || !calls.elf_exit_site(call.ip,
+                direct ? std::optional{call.target} : std::nullopt,call.length) || address>=frame_end()) continue;
+        if (gap && !image.loader_unchanged(call.ip,static_cast<unsigned>(address-call.ip))) continue;
+        const bool corroborated=same_tail && direct && call.target==tail.target && tail.ip>call.ip &&
+                                *exact_end-tail.ip==tail.length;
+        levels[gap ? 3 : corroborated ? 1 : 2].push_back({index,join});
+    }
+    if (std::ranges::all_of(levels,[](const auto &v){return v.empty();})) return;
+
+    // The listing adapter borrows the current ops. Do not write a
+    // no_return bit until the last consumer of this snapshot has gone.
+    std::vector<unsigned> accepted;
+    {
+        const CFGPartition partition{entry,{},true};
+        const auto cfg=[&]() -> FunctionCFG {
+            if constexpr (listing) return FunctionCFG(code,{},std::nullopt,{},partition);
+            else return FunctionCFG(code,image.pe.subsystem,{},partition);
+        }();
+        const auto root=cfg.block_at(entry);
+        if (root==FunctionCFG::absent) return;
+        std::vector<std::uint8_t> cuts(cfg.blocks.size());
+        for (const auto &group:levels) {
+            if (group.empty()) continue;
+            // Local and same-target proofs survive a failed later group.
+            for (auto site:group) cuts[cfg.owner[site.index]]=1;
+            CFGOrder normal;
+            bool covers=normal.prepare(cfg,root,cuts);
+            if (!covers && &group==&levels.back()) {
+                // A cut can detach a run of alignment NOPs. These are
+                // retained in raw assembly, but cannot witness a join.
+                std::vector<bool> covered(cfg.blocks.size());
+                for (auto id:normal.schedule) covered[id]=true;
+                for (auto site:group)
+                    for (unsigned i=site.index+1;i<site.join;++i) {
+                        const auto block=cfg.owner[i];
+                        if (cfg.blocks[block].last<site.join) covered[block]=true;
+                    }
+                covers=std::ranges::all_of(covered,[](bool ok){return ok;});
+            }
+            for (auto site:group) {
+                if (covers) accepted.push_back(site.index);
+                else cuts[cfg.owner[site.index]]=0;
+            }
+        }
+    }
+    if constexpr (listing) {
+        for (auto at:accepted) code.ops[at].no_return=true;
+    } else if (!accepted.empty()) {
+        std::ranges::sort(accepted);
+        auto it=code.ops.begin();
+        unsigned current=0;
+        for (auto at:accepted) {
+            std::advance(it,at-current);
+            it->second.no_return=true;
+            current=at;
+        }
+    }
+}
 }
 
 void mark_closed_joins(const Image &image,std::uint32_t entry,FlowListing &code) {
-    if (!image.is_elf() || code.labels.size()<2 || code.ops.size()>12288 || code.overlapping ||
-        code.resume || (!code.partial.empty() && !code.switch_limited)) return;
-    ClosedJoins joins(image);
-    for (unsigned i=0;i+1<code.ops.size();++i) {
-        const auto &op=code.ops[i];
-        if (op.flow!=Flow::Call || op.no_return || (op.length!=5 && op.length!=6)) continue;
-        const auto next=code.ops[i+1].ip;
-        if (next!=entry && next-op.ip==op.length && std::binary_search(code.labels.begin(),code.labels.end(),next))
-            joins.consider(i,op,entry,
-                code.partial.empty() && code.switches.empty() && code.jumps.empty()
-                    ? code.ops.back() : FlowInstruction{},code.partial.empty());
-    }
-    joins.apply(entry,code,code.ops);
+    if (code.labels.size()<2 || code.overlapping || code.resume) return;
+    refine_exit_joins(image,entry,code,code.partial.empty());
 }
 
 void mark_closed_joins(const Image &image,std::uint32_t entry,FunctionCode &code) {
-    if (!image.is_elf() || !code.has_targets || code.ops.size()>12288 || code.overlap || code.resume_rva ||
-        code.fragment || (!code.partial.empty() && !code.switch_limited)) return;
-    ClosedJoins joins(image);
-    unsigned i=0;
-    for (auto it=code.ops.begin();it!=code.ops.end();++it,++i) {
-        const auto &[ip,op]=*it;
-        if (op.ins.meta.category!=ZYDIS_CATEGORY_CALL || op.no_return ||
-            (op.ins.length!=5 && op.ins.length!=6)) continue;
-        const auto next=std::next(it);
-        if (next!=code.ops.end() && next->first!=entry && next->first-ip==op.ins.length && next->second.incoming) {
-            const bool complete=!code.inferred && !code.windowed && code.partial.empty();
-            joins.consider(i,op.as_flow(ip,image.pe.subsystem),entry,
-                complete && code.switches.empty() && code.jumps.empty()
-                    ? code.ops.rbegin()->second.as_flow(code.ops.rbegin()->first,image.pe.subsystem)
-                    : FlowInstruction{},complete);
-        }
-    }
-    if (joins.empty()) return;
-    std::vector<FlowInstruction> ops;
-    ops.reserve(code.ops.size());
-    for (const auto &[ip,op]:code.ops) ops.push_back(op.as_flow(ip,image.pe.subsystem));
-    if (!joins.apply(entry,code,ops)) return;
-    i=0;
-    for (auto &[ip,op]:code.ops) op.no_return=ops[i++].no_return;
+    if (!code.has_targets || code.overlap || code.resume_rva || code.fragment) return;
+    refine_exit_joins(image,entry,code,!code.inferred && !code.windowed && code.partial.empty());
 }
 } // namespace dfa::native

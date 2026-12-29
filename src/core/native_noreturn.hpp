@@ -72,11 +72,11 @@ public:
     bool ends_switch_arm(std::uint32_t target);
     bool ends_cold_arm(std::uint32_t ip, std::uint32_t direct);
     bool elf_exit_site(std::uint32_t ip, std::optional<std::uint32_t> direct,unsigned length);
-    bool same_frame_exit_tail(std::uint32_t entry, const struct FlowInstruction &tail);
 };
 
 // An in-body call may end an arm immediately before a separate branch
-// target. Keep the target and every other decoded instruction reachable.
+// target. Keep all executable instructions reachable. An isolated run of
+// alignment NOPs has no effects but stays visible in assembly.
 struct FunctionCode;
 struct FlowListing;
 void mark_closed_joins(const Image &image,std::uint32_t entry,FunctionCode &code);
