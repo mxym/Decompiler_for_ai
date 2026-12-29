@@ -2,7 +2,7 @@
 #include "native_micro_ir.hpp"
 #include "native_register_ssa.hpp"
 #include "native_scalar_coverage.hpp"
-#include "native_abi_summary.hpp"
+#include "native_abi_inputs.hpp"
 #include "native_runtime_contract.hpp"
 #include "native_memory_ssa.hpp"
 #include "native_abi.hpp"
@@ -47,15 +47,13 @@ struct OriginCache::Data {
         std::int64_t start=0,bytes=-1;
         RuntimeWrite runtime=RuntimeWrite::Unknown;
         bool all_below=false;
+        std::uint32_t gap_start=0,gap_end=0;
+        bool accepts_alias=false;
     };
-    struct Call {
-        std::uint32_t ip=UINT32_MAX;
-        bool has_bp=false;
-        FrameEffect effect;
-    };
+    using Frames=AbiSummaryCache<FrameEffect,7>;
+    std::unique_ptr<Frames> calls;
     static constexpr unsigned call_bits=6;
     static unsigned index(std::uint32_t ip,unsigned width) {return (ip*2654435769u)>>(32-width);}
-    std::array<Call,1u<<call_bits> calls;
     struct Leaf {
         std::uint32_t entry=UINT32_MAX;
         unsigned untouched=0;
@@ -401,10 +399,19 @@ struct CallWalk {
     std::array<std::uint32_t,4> entries;
     unsigned remaining=128;
 };
+// One physical CALL owns the frozen instructions used by its effect,
+// value and caller-alias queries. Never retain a caller's incoming state.
 struct CalleeProjection {
-    std::pmr::monotonic_buffer_resource storage;
-    FunctionCode code{&storage};
-    bool complete=false;
+    struct Frozen {
+        std::pmr::monotonic_buffer_resource storage;
+        FunctionCode code{&storage};
+    };
+    static constexpr unsigned allowance=65536;
+    AbiBudget work{allowance};
+    std::unique_ptr<Frozen> view;
+    bool requested=false,complete=false,cacheable=true;
+    const FunctionCode *code() const {return view ? &view->code : nullptr;}
+    const FunctionCode *read(const Image &,std::uint32_t ip,const ZydisDecodedInstruction &call);
 };
 struct CallSite {
     std::span<const std::uint32_t> caller;
@@ -417,10 +424,10 @@ struct CallSite {
     std::int64_t low_sp=0;
     bool returned=false,conditional=false,framed_leaf=false;
     const BoundReturn *selected=nullptr;
-    std::unique_ptr<CalleeProjection> projection;
+    CalleeProjection projection;
     bool project=false;
     const FunctionCode *leaf() const {
-        return selected ? &selected->code : projection ? &projection->code : nullptr;
+        return selected ? &selected->code : projection.code();
     }
     std::span<const std::uint32_t> steps() const {
         return selected ? selected->path : std::span<const std::uint32_t>(path).first(ret+1);
@@ -432,13 +439,8 @@ CallEffect call_effect(const Decoder &,const Image &,std::uint32_t,const ZydisDe
                        unsigned result_bytes=0,CallSite *site=nullptr,CallWalk *walk=nullptr,unsigned depth=0,
                        bool check_save=false);
 bool fixed_data_write(const Image &,std::uint32_t,const Instruction &,const ZydisDecodedOperand &);
-struct LeafWrites {
-    // Relative to RSP on callee entry. Include the pushed return address.
-    std::int64_t low=0,high=8,first_out=INT64_MAX;
-    bool prove(const Decoder &,const Image &,std::uint32_t,const ZydisDecodedInstruction &,
-               const StackRegisters *caller=nullptr,std::int64_t caller_sp=0);
-};
-
+std::optional<OriginCache::Data::FrameEffect> closed_call_frame(const Decoder &,const Image &,CalleeProjection &,
+        std::uint32_t ip,const ZydisDecodedInstruction &,const StackRegisters *caller=nullptr,std::int64_t caller_sp=0);
 std::optional<OriginCache::Data::FrameEffect> bounded_stack_effect(const Decoder &,const Image &,std::uint32_t,
     const ZydisDecodedInstruction &,bool);
 
@@ -590,18 +592,20 @@ struct StackTransfer {
     using FrameEffect=OriginCache::Data::FrameEffect;
     // Supply no caller history. The footprint includes nested return
     // addresses and is relative to RSP immediately before CALL.
-    static FrameEffect inspect_call(const Decoder &decoder,const Image &image,std::uint32_t ip,
-                                    const Instruction &op,bool has_sp,bool has_bp) {
+    static FrameEffect inspect_call(const Decoder &outer,const Image &image,std::uint32_t ip,
+                                    const Instruction &op,bool has_sp,bool has_bp,CalleeProjection &projection) {
         const auto &ins=op.ins;
+        auto decoder=outer;
+        if (has_sp) {
+            if (const auto bound=closed_call_frame(decoder,image,projection,ip,ins)) return *bound;
+            if (const auto *leaf=projection.code()) decoder.leaf=leaf;
+        }
         CallWalk walk;
         CallSite site({},ip,false);
         if (call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_NONE,0,&site,&walk)==CallEffect::Preserved) {
             const bool drop=has_bp && call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_RBP)!=CallEffect::Preserved;
             return {drop ? FrameEffect::DropBase : FrameEffect::Private,site.low_sp-8,8-site.low_sp};
         }
-        LeafWrites leaf;
-        if (has_sp && leaf.prove(decoder,image,ip,ins))
-            return {FrameEffect::Private,leaf.low-8,leaf.high-leaf.low};
         if (has_sp && ins.raw.imm[0].is_relative && !image.sysv_abi()) {
             if (const auto effect=bounded_stack_effect(decoder,image,ip,ins,has_bp)) return *effect;
         }
@@ -609,19 +613,32 @@ struct StackTransfer {
             const auto effect=runtime_write(decoder,image,ip,op);
             if (effect!=RuntimeWrite::Unknown) return {FrameEffect::Convention,0,-1,effect};
         }
+        FrameEffect fallback;
         if (ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-            call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_RBP)!=CallEffect::Unproved) return {FrameEffect::Convention};
-        return {};
+            call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_RBP)!=CallEffect::Unproved)
+            fallback.kind=FrameEffect::Convention;
+        // An incoming address can only refine a closed projection. A
+        // nested CALL or an unfinished edge stays opaque for every path.
+        fallback.accepts_alias=projection.complete;
+        return fallback;
     }
     static FrameEffect frame_effect(const Decoder &decoder,const Image &image,std::uint32_t ip,
-                                    const Instruction &op,const Frame &frame) {
+                                    const Instruction &op,const Frame &frame,CalleeProjection &projection) {
         const bool has_sp=frame.sp!=Frame::unknown,has_bp=frame.bp!=Frame::unknown;
         if (!has_sp || !decoder.cache || ip==UINT32_MAX)
-            return inspect_call(decoder,image,ip,op,has_sp,has_bp);
-        auto &slot=decoder.cache->calls[OriginCache::Data::index(ip,OriginCache::Data::call_bits)];
-        if (slot.ip!=ip || slot.has_bp!=has_bp)
-            slot={ip,has_bp,inspect_call(decoder,image,ip,op,true,has_bp)};
-        return slot.effect;
+            return inspect_call(decoder,image,ip,op,has_sp,has_bp,projection);
+        auto &memo=decoder.cache->calls;
+        if (!memo) memo=std::make_unique<OriginCache::Data::Frames>();
+        const AbiTarget key{ip,abi_at(image,ip).id};
+        const auto initial=projection.work.remaining;
+        // Restore the same allowance before any caller-specific retry,
+        // even on a hit from a different physical predecessor.
+        const auto mode=initial*2+unsigned(has_bp);
+        if (const auto *saved=memo->find(key,mode,projection.work.remaining)) return *saved;
+        const auto effect=inspect_call(decoder,image,ip,op,true,has_bp,projection);
+        if (projection.cacheable && projection.work.remaining)
+            memo->store(key,mode,initial-projection.work.remaining,effect);
+        return effect;
     }
     // A call may use the return slot, everything below the caller RSP
     // (including the SysV red zone) and any home area. Model the gap
@@ -764,24 +781,15 @@ struct StackTransfer {
                 }
             }
             if (verified_calls) {regs={}; frame.bp=Frame::unknown; return w;}
-            const auto effect=allow_abi ? frame_effect(decoder,image,ip,op,frame) : FrameEffect{};
+            CalleeProjection projection;
+            auto effect=allow_abi ? frame_effect(decoder,image,ip,op,frame,projection) : FrameEffect{};
             if (effect.runtime!=RuntimeWrite::Unknown) return runtime_effect(state,effect.runtime,abi_at(image,ip));
             // The cached summary cannot depend on incoming aliases. Retry
             // an opaque footprint with this path's actual frame pointers.
             // A different predecessor must start with its own values.
-            if (allow_abi && effect.bytes<0 && !image.sysv_abi() && frame.sp!=Frame::unknown &&
-                op.ins.raw.imm[0].is_relative &&
-                std::ranges::any_of(win64_abi.gprs,[&](auto id){ return regs.values[id].kind==StackValue::Offset; })) {
-                LeafWrites leaf;
-                if (leaf.prove(decoder,image,ip,op.ins,&regs,frame.sp)) {
-                    regs={};
-                    w={frame.sp-8+leaf.low,leaf.high-leaf.low,-1};
-                    if (leaf.first_out>8 && leaf.first_out!=INT64_MAX && leaf.first_out-leaf.low<=UINT32_MAX) {
-                        w.gap_start=static_cast<std::uint32_t>(8-leaf.low);
-                        w.gap_end=static_cast<std::uint32_t>(leaf.first_out-leaf.low);
-                    }
-                    return w;
-                }
+            if (effect.accepts_alias && frame.sp!=Frame::unknown &&
+                std::ranges::any_of(abi_at(image,ip).gprs,[&](auto id){return regs.values[id].slot()!=Frame::unknown;})) {
+                if (const auto exact=closed_call_frame(decoder,image,projection,ip,op.ins,&regs,frame.sp)) effect=*exact;
             }
             regs={};
             if (effect.bytes>0) {
@@ -789,6 +797,8 @@ struct StackTransfer {
                 else w.bytes=-1;
                 if (effect.kind==FrameEffect::DropBase) frame.bp=Frame::unknown;
                 w.all_below=effect.all_below;
+                w.gap_start=effect.gap_start;
+                w.gap_end=effect.gap_end;
                 if (effect.kind==FrameEffect::Convention || w.all_below) frame.assumes_call_frame=true;
             } else if (effect.kind==FrameEffect::Convention && frame.entry_coordinates) {
                 // A conforming call preserves the frame coordinates.
@@ -1164,6 +1174,30 @@ std::optional<DirectBody> direct_body(const Image &image,std::uint32_t ip,const 
     return DirectBody{start,bound};
 }
 
+const FunctionCode *CalleeProjection::read(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call) {
+    if (requested) return code();
+    requested=true;
+    if (call.mnemonic!=ZYDIS_MNEMONIC_CALL || call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        call.operand_width!=64 || !call.raw.imm[0].is_relative || !call.raw.imm[0].value.s ||
+        opaque(call) || image.go_code(ip)) return nullptr;
+    auto body=direct_body(image,ip,call,16384);
+    if (!body) body=direct_body(image,ip,call);
+    if (!body || image.go_code(body->start)) return nullptr;
+    auto part=std::make_unique<Frozen>();
+    const auto &leaf=part->code;
+    const auto end=body->start+static_cast<unsigned>(body->size);
+    const bool closed=discover_local_body(image,body->start,end,part->code,4096,LocalBody::Leaf);
+    if (!closed && leaf.ops.size()>=4096) cacheable=false;
+    // Discovery can follow a separately owned cold region. A local
+    // read may borrow only instruction boundaries in the exact
+    // loader-checked span. A stopped prefix is never a return proof.
+    if (leaf.ops.empty() || leaf.ops.begin()->first!=body->start || leaf.bound!=end || leaf.overlap ||
+        std::uint64_t(leaf.ops.rbegin()->first)+leaf.ops.rbegin()->second.ins.length>end) return nullptr;
+    view=std::move(part);
+    complete=closed;
+    return &leaf;
+}
+
 std::optional<std::int64_t> fixed_sp_change(const Instruction &op,ZydisRegister result) {
     const auto m=op.ins.mnemonic;
     if (m==ZYDIS_MNEMONIC_PUSH || m==ZYDIS_MNEMONIC_POP) {
@@ -1324,20 +1358,9 @@ CallEffect call_effect(const Decoder &outer,const Image &image,std::uint32_t ip,
         // Use discovery once for the conditional proof and all subsequent
         // operand reads. Preserve the old straight-call checks when a
         // callee has an unsupported transfer or a nested call.
-        auto body_view=std::make_unique<CalleeProjection>();
-        auto &part=*body_view;
-        const auto longer=direct_body(image,ip,call,16384);
-        const auto size=static_cast<unsigned>(longer ? longer->size : body->size);
-        const auto end=body->start+size;
-        part.complete=discover_local_body(image,body->start,end,part.code,4096,LocalBody::Leaf);
-        // Discovery can follow a separately owned cold region. A local
-        // read may borrow only instruction boundaries in the exact
-        // loader-checked span. A stopped prefix is never a return proof.
-        if (!part.code.ops.empty() && part.code.ops.begin()->first==body->start && part.code.bound==end &&
-            !part.code.overlap && std::uint64_t(part.code.ops.rbegin()->first)+part.code.ops.rbegin()->second.ins.length<=end) {
-            site->projection=std::move(body_view);
-            decoder.leaf=&part.code;
-            if (part.complete && part.code.has_targets && std::ranges::any_of(part.code.ops,[](const auto &row) {
+        if (const auto *leaf=site->projection.read(image,ip,call)) {
+            decoder.leaf=leaf;
+            if (site->projection.complete && leaf->has_targets && std::ranges::any_of(leaf->ops,[](const auto &row) {
                     return row.second.ins.meta.category==ZYDIS_CATEGORY_COND_BR;
                 })) {
                 site->conditional=true;
@@ -2853,75 +2876,135 @@ std::optional<std::uint32_t> direct_pointer_getter(const Image &image,std::uint3
     return {};
 }
 
-// A saved pointer above Win64 shadow space could still overlap a later
-// argument. Check every write of a straight-line leaf, including accesses
-// through its frame pointer, and prove that it restores both stack bases.
-bool LeafWrites::prove(const Decoder &decoder,const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,
-                       const StackRegisters *caller,std::int64_t caller_sp) {
-    if (call.mnemonic!=ZYDIS_MNEMONIC_CALL || !call.raw.imm[0].is_relative || image.go_code(ip) ||
-        call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.operand_width!=64 || opaque(call)) return false;
-    const auto body=direct_body(image,ip,call);
-    if (!body || image.go_code(body->start)) return false;
-    const bool sysv=image.sysv_abi();
+namespace {
+// The actual caller offsets are inputs to this proof, never properties of
+// the callee alone. Merging different addresses forgets the alias and a
+// later store through it becomes a barrier. Different stack depths or BP
+// save locations cannot establish even a common coordinate system.
+struct FrameInput {
     StackTransfer::State state;
+    std::int64_t save=Frame::unknown;
+    bool valid=true;
+    bool merge(const FrameInput &rhs) {
+        if (!valid) return false;
+        const auto change=state.merge(rhs.state);
+        valid=rhs.valid && save==rhs.save && change!=StackTransfer::State::Merge::Incompatible;
+        return !valid || change!=StackTransfer::State::Merge::Same;
+    }
+};
+
+// The union includes the return address and every possible local write.
+// Keep the gap before an independently verified caller output disjoint.
+// A repeated block can only enlarge the region already charged to it.
+std::optional<StackTransfer::FrameEffect> closed_call_frame(const Decoder &outer,const Image &image,
+        CalleeProjection &projection,std::uint32_t ip,const ZydisDecodedInstruction &call,
+        const StackRegisters *caller,std::int64_t caller_sp) {
+    auto &work=projection.work;
+    const auto *leaf=projection.read(image,ip,call);
+    if (!work.spend(1+(leaf ? static_cast<unsigned>(leaf->ops.size()) : 0)) ||
+        !leaf || !projection.complete) return {};
+    const auto entry=leaf->ops.begin()->first;
+    const auto &cfg=function_cfg(image,*leaf);
+    if (cfg.blocks.empty() || cfg.has_extra_entry(entry)) return {};
+    const auto &abi=abi_at(image,entry);
+    constexpr auto word=std::int64_t(AbiDescriptor::word);
+    std::int64_t low=0,high=word,first_out=INT64_MAX,ceiling=abi.entry_stack();
+    FrameInput initial;
     if (caller) {
-        // Only the actual register inputs of this call. Convert caller
-        // offsets to the callee's post-CALL stack coordinate system.
-        if (sysv || caller_sp==Frame::unknown) return false;
-        for (unsigned i:{1u,2u,8u,9u}) {
-            const auto &value=caller->values[i];
-            if (value.kind==StackValue::Offset && value.low==value.high)
-                state.regs.values[i]=value.shifted(8-caller_sp);
+        if (abi.id==AbiId::Unknown || caller_sp==Frame::unknown || caller_sp>0) return {};
+        ceiling=word-caller_sp;
+        for (const auto id:abi.gprs) {
+            const auto &value=caller->values[id];
+            if (value.slot()!=Frame::unknown) initial.state.regs.values[id]=value.shifted(word-caller_sp);
         }
     }
-    auto &sp=state.frame.sp;
-    auto saved_bp=Frame::unknown;
-    for (unsigned off=0,steps=0;off<body->size && steps<64;++steps) {
-        const auto at=body->start+off;
-        Instruction op;
-        const auto &ins=op.ins;
-        if (!decoder.read(image,at,op) || (off+=ins.length)>body->size || opaque(ins)) return false;
-        const auto m=ins.mnemonic;
-        if (m==ZYDIS_MNEMONIC_RET)
-            return !sp && saved_bp==Frame::unknown && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-                   !ins.operand_count_visible && ins.operand_width==64;
-        if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || ins.meta.category==ZYDIS_CATEGORY_CALL ||
-            ins.meta.category==ZYDIS_CATEGORY_RET || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
-            ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || terminal_instruction(ins,image.pe.subsystem)) return false;
-        const bool bp=ins.operand_count_visible && op.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                      op.op[0].reg.value==ZYDIS_REGISTER_RBP;
-        const bool restoring=bp && m==ZYDIS_MNEMONIC_POP;
-        if (restoring && (sp!=saved_bp || ins.operand_width!=64)) return false;
-        if (saved_bp==Frame::unknown) {
-            for (unsigned i=0;i<ins.operand_count;++i) if (writes(op.op[i],ZYDIS_REGISTER_RBP)) return false;
-        }
-        const auto before=sp;
-        const auto w=StackTransfer::apply(decoder,image,at,op,state,false,false,nullptr,false);
-        if (sp==Frame::unknown || sp>0 || w.bytes<0) return false;
-        if (w.bytes) {
-            const auto end=w.address+w.bytes;
-            const bool own=w.address>=std::min(before,sp)-(sysv ? 128 : 0) && end<=0;
-            if (!own) {
-                if (sysv || w.address<8 || (end>40 && (!caller || end>8-caller_sp))) return false;
-                first_out=std::min(first_out,w.address);
+    auto decoder=outer;
+    decoder.leaf=leaf;
+    bool returns=false;
+    const auto transfer=[&](unsigned id,FrameInput &input) {
+        const auto &block=cfg.blocks[id];
+        if (!input.valid || !work.spend(block.last-block.first+1)) return false;
+        auto &state=input.state;
+        auto &save=input.save;
+        auto &sp=state.frame.sp;
+        for (unsigned pos=block.first;pos<=block.last;++pos) {
+            const auto &line=cfg.instructions[pos];
+            Instruction op;
+            const auto &ins=op.ins;
+            if (!decoder.read(image,line.ip,op) || ins.length!=line.length || opaque(ins)) return false;
+            const auto m=ins.mnemonic;
+            if (line.flow==Flow::Stop) {
+                if (m!=ZYDIS_MNEMONIC_RET || sp || save!=Frame::unknown || ins.operand_count_visible ||
+                    ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64) return false;
+                returns=true;
+                return true;
             }
-            if (saved_bp!=Frame::unknown && w.overlaps(saved_bp,saved_bp+8)) return false;
-            low=std::min(low,w.address);
-            high=std::max(high,end);
+            if (line.flow==Flow::Jump || line.flow==Flow::Conditional) {
+                if (!ins.raw.imm[0].is_relative || (line.flow==Flow::Conditional && predicate(m).empty()))
+                    return false;
+                continue;
+            }
+            if (line.flow!=Flow::Next || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
+                terminal_instruction(ins,image.pe.subsystem)) return false;
+            const bool bp=ins.operand_count_visible && op.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                          op.op[0].reg.value==ZYDIS_REGISTER_RBP;
+            const bool restoring=bp && m==ZYDIS_MNEMONIC_POP;
+            if (restoring && (sp!=save || ins.operand_width!=64)) return false;
+            const MicroOp micro{&ins,std::span(op.op).first(ins.operand_count),{}};
+            if (save==Frame::unknown && micro.gpr(5).written) return false;
+            const auto before=sp;
+            const auto write=StackTransfer::apply(decoder,image,line.ip,op,state,false,false,nullptr,false);
+            if (sp==Frame::unknown || sp>0 || write.bytes<0) return false;
+            if (write.bytes) {
+                const auto end=write.address+write.bytes;
+                const bool own=write.address>=std::min(before,sp)-abi.red_zone && end<=0;
+                if (!own) {
+                    if (write.address<word || end>ceiling) return false;
+                    first_out=std::min(first_out,write.address);
+                }
+                if (save!=Frame::unknown && write.overlaps(save,save+word)) return false;
+                low=std::min(low,write.address);
+                high=std::max(high,end);
+            }
+            if (restoring) save=Frame::unknown;
+            if (bp && m==ZYDIS_MNEMONIC_PUSH) {
+                if (save!=Frame::unknown || ins.operand_width!=64) return false;
+                save=sp;
+            }
+            if (save!=Frame::unknown && sp>save) return false;
         }
-        if (restoring) saved_bp=Frame::unknown;
-        if (bp && m==ZYDIS_MNEMONIC_PUSH) {
-            if (saved_bp!=Frame::unknown || ins.operand_width!=64) return false;
-            saved_bp=sp;
+        return block.exit==FunctionCFG::Exit::None;
+    };
+    const auto count=static_cast<unsigned>(cfg.blocks.size());
+    if (count==1 && !cfg.may_repeat) {
+        if (!transfer(0,initial)) return {};
+    } else {
+        bool rejected=false;
+        const auto run=[&](unsigned block,FrameInput &input) {
+            if (transfer(block,input)) return true;
+            rejected=true;
+            return false;
+        };
+        if (!abi_inputs(cfg,0,count,initial,work.remaining,run)) {
+            if (!rejected) projection.cacheable=false; // interrupted graph solve
+            return {};
         }
-        if (saved_bp!=Frame::unknown && sp>saved_bp) return false;
     }
-    return false;
+    if (!returns) return {};
+    using Effect=StackTransfer::FrameEffect;
+    Effect result{Effect::Private,low-word,high-low};
+    if (first_out>word && first_out!=INT64_MAX && first_out-low<=UINT32_MAX) {
+        result.gap_start=static_cast<std::uint32_t>(word-low);
+        result.gap_end=static_cast<std::uint32_t>(first_out-low);
+    }
+    return result;
 }
+} // namespace
 
 bool win64_private_inputs_safe(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call) {
     static const Decoder decoder;
-    return !image.sysv_abi() && LeafWrites{}.prove(decoder,image,ip,call);
+    CalleeProjection projection;
+    return !image.sysv_abi() && closed_call_frame(decoder,image,projection,ip,call).has_value();
 }
 
 std::optional<OriginScan::StackRead> stack_operand(std::string_view name) {
@@ -3178,7 +3261,8 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
         }
         if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
             if (call_to_next(ins)) return Step::Unknown;
-            const auto effect=StackTransfer::frame_effect(decoder,image,it->ip,op,Frame{0,0});
+            CalleeProjection projection;
+            const auto effect=StackTransfer::frame_effect(decoder,image,it->ip,op,Frame{0,0},projection);
             if (effect.kind==StackTransfer::FrameEffect::Private) continue;
             if (effect.kind!=StackTransfer::FrameEffect::Convention) return Step::Unknown;
             assumes_call_frame=true;
@@ -4522,8 +4606,8 @@ struct ReturnProjection {
 static std::optional<NativeAnswer> returned_candidates(const Image &image,std::uint32_t begin,std::uint32_t use,
         std::span<const std::uint32_t> through_call,bool reaches_entry,ZydisRegister reg,OriginScan &parent_scan,
         const CallSite &site,bool allow_partial,bool &partial) {
-    if (!site.projection || !site.projection->complete) return {};
-    const auto &code=site.projection->code;
+    if (!site.projection.complete) return {};
+    const auto &code=*site.projection.code();
     const auto caller=static_cast<unsigned>(through_call.size());
     AbiBudget work{65536u+4*std::min(caller,65536u)};
     ReturnProjection returns(function_cfg(image,code),work);

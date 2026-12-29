@@ -145,6 +145,7 @@ FOLDS = {
     "index-bounds": ("KnownFacts", "auto fact=fixed_width::written_gpr(op,access,read,load,true,true);"),
     "read-paths": ("AbiEquation", "abi_inputs<Entry>(cfg,cfg.block_at(first),unsigned(cfg.blocks.size()),start,credit,"),
     "returns": ("ScalarCoverage", "ReturnProjection returns(function_cfg(image,code),work);"),
+    "callee-writes": ("AbiEquation", "if (!abi_inputs(cfg,0,count,initial,work.remaining,run)) {"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

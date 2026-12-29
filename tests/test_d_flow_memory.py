@@ -113,6 +113,59 @@ def call_spills(exe, path):
         assert not text(field) and len(text(reg)) == 1, (leaf, field, reg)
 
 
+def callee_frames(exe, path):
+    from test_sys_core_abi import framed_elf
+    from test_sys_core_dataflow import program
+
+    win = path.suffix == ".dll"
+    mov, lea, adjust, store = (("4889c8", "488d01", "488d41", "8911") if win else
+                               ("4889f8", "488d07", "488d47", "8917"))
+
+    def install(body, ptr, slot=32):
+        prefix = bytes.fromhex(f"4883ec68 c74424{slot:02x} 78563412 488d{'4c' if win else '7c'}24{ptr:02x}")
+        end = bytes.fromhex(f"8b5424{slot:02x} 4883c468 c3")
+        entry, helper = 0x1000, 0x1040
+        use = entry + len(prefix) + 5
+        caller = prefix + b"\xe8" + struct.pack("<i", helper-use) + end
+        if win:
+            data, starts = program([caller.ljust(64, b"\xcc"), body])
+            assert starts == [entry, helper]
+        else:
+            data = framed_elf({entry: caller, helper: body})
+        path.write_bytes(data)
+        return use, helper
+
+    # Both incoming aliases designate the same caller object. A later
+    # loop iteration can change its address, including by one byte.
+    joined = f"85d2 7405 {mov} eb03 {lea} 8910"
+    for body, ptr, known in (
+            (joined, 36, True), (joined, 35, False),
+            (joined, 104, False),                 # beyond the caller allocation
+            (f"85d2 7402 {store}", 48, True),
+            (f"{mov} 8910 {adjust}00 ffca 75f6", 48, True),
+            (f"{mov} 8910 {adjust}f0 ffca 75f6", 48, False),
+            (f"85d2 7405 {mov} eb04 {adjust}f3 8910", 48, False),
+            ("85d2 7403 884500", 48, False),       # saved BP changed
+            ("85d2 7404 4883ec08", 48, False),     # incompatible depths
+            ("90 "*160 + store, 48, True)):
+        use, helper = install(bytes.fromhex("55 4889e5 " + body + " 5d c3"), ptr)
+        query = f"origin {use:x},mem32[rsp+32]"
+        direct, via, _, warm = session(exe, path, query, f"origin {use+4:x},edx",
+                                       f"function-asm {helper:x} 8", query, compact=True)
+        assert direct == warm and not direct["limited"], direct
+        assert text(direct) == (["u32(0x12345678)"] if known else []), (body, direct)
+        assert [row["rva"] for row in via["lines"]] == ([use, 0x1004] if known else [use]), via
+        assert ("stack value unresolved" in via["scope"]) != known, via
+
+    # A home store is distinct from the pushed return address. Its gap
+    # cannot hide even one byte of overlap with the queried dword.
+    if win:
+        for slot, known in ((12, True), (13, False), (16, False), (20, True)):
+            use, _ = install(bytes.fromhex("85d2 7404 89542418 c3"), 48, slot)
+            value, = session(exe, path, f"origin {use:x},mem32[rsp+{slot}]")
+            assert bool(value["lines"]) == known, (slot, value)
+
+
 def mixed_exits(exe, path):
     from test_native_query import image
 
@@ -734,6 +787,7 @@ if __name__ == "__main__":
             scheduled_values(exe, path)
             packed_reads(exe, path)
             scalar_calls(exe, path)
+            callee_frames(exe, path)
             scalar_operands(exe, path)
             scalar_reads(exe, path)
             reuse(exe, path)
