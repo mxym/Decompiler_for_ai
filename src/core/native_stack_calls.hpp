@@ -1,10 +1,65 @@
 #pragma once
 #include "native_function.hpp"
 #include "native_decode.hpp"
+#include "native_function_cfg.hpp"
+#include "native_micro_ir.hpp"
 
 namespace dfa::native {
 struct CallInputs;
 struct WinCallTrial;
+
+struct Win64Setup {
+    const FlowInstruction &flow;
+    const FunctionOp *row;
+    const ZydisDecodedInstruction &ins;
+    const ZydisDecodedOperand *ops;
+    unsigned index,depth;
+
+    int destination() const {
+        if (ins.operand_count_visible!=2 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return -1;
+        const auto id=gpr_number(ops[0].reg.value);
+        return id==4 ? -1 : id;
+    }
+    enum class Store { Unknown, Fixed, Flag, Move, Vector };
+    static Store store(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops);
+
+    // Inspect contiguous predecessors in the frozen graph. A preceding
+    // CALL can be a reset boundary but is never crossed. Rendered rows
+    // keep their own operands and additional entry barriers. A raw
+    // owner instead supplies physical operand data from the graph.
+    template<class Visit>
+    static const FlowInstruction *before(const Image &image,const FunctionCFG &cfg,unsigned at,
+                                         unsigned limit,unsigned &work,Visit visit,const FunctionCode *code=nullptr) {
+        const auto rows=cfg.instructions;
+        if (at>=rows.size()) return nullptr;
+        decltype(code->ops)::const_iterator decoded{};
+        if (code) decoded=code->ops.find(rows[at].ip);
+        for (unsigned depth=0;depth<limit && work;++depth) {
+            --work;
+            if (!at) break;
+            const auto &line=rows[--at];
+            if (std::uint64_t(line.ip)+line.length!=rows[at+1].ip) break;
+            const FunctionOp *source=nullptr;
+            if (code) {
+                if (decoded==code->ops.end() || decoded==code->ops.begin() || decoded->second.incoming ||
+                    decoded->second.non_branch_entry || decoded->second.remote_label || line.stops()) break;
+                source=&(--decoded)->second;
+                if (decoded->first!=line.ip || source->ins.length!=line.length) break;
+            }
+            if (line.flow==Flow::Call) return &line;
+            if (line.flow!=Flow::Next && line.flow!=Flow::Conditional) break;
+            if (source) {
+                if (!visit(Win64Setup{line,source,source->ins,source->ops,at,depth})) break;
+            } else {
+                const auto op=cfg.micro_ir().read(image,line.ip,line.length);
+                if (!op || op.ins->address_width!=64 ||
+                    (op.ins->attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) ||
+                    !visit(Win64Setup{line,nullptr,*op.ins,op.operands.data(),at,depth})) break;
+            }
+        }
+        return nullptr;
+    }
+};
 
 // A single full-width GPR copy at an exact outgoing RSP offset.
 // Save and reload evidence must agree on the physical register.
@@ -37,9 +92,13 @@ inline bool pushed_literal(const ZydisDecodedInstruction &ins,const ZydisDecoded
          (ins.opcode==0x68 && ins.length==5 && ins.raw.imm[0].size==32));
 }
 
+inline std::uint64_t pushed_number(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+    const auto imm=ops[0].imm.value.u;
+    return static_cast<std::uint64_t>(ins.length==2 ? std::int8_t(imm) : std::int32_t(imm));
+}
+
 inline std::uint64_t pushed_number(const FunctionOp &push) {
-    const auto imm=push.ops[0].imm.value.u;
-    return static_cast<std::uint64_t>(push.ins.length==2 ? std::int8_t(imm) : std::int32_t(imm));
+    return pushed_number(push.ins,push.ops);
 }
 
 inline bool popped_gpr(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
@@ -70,7 +129,6 @@ bool guarded_stack_reload(const Image &,const FunctionCode &,std::uint32_t pc,
                           std::uint32_t writer,unsigned offset,unsigned bits,int frame_base);
 
 struct StackCallCache;
-struct FunctionCFG;
 enum class RegisterPeer { Unknown, Group, Pointer, Competing, Split };
 RegisterPeer confirm_register_peer(const Image &,const FunctionCFG &,std::uint32_t pc,
                                    const WinCallTrial &,std::shared_ptr<const StackCallCache> &cache);

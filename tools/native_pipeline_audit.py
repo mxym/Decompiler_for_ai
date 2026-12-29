@@ -218,6 +218,26 @@ def joint_consumers(data):
                 "search.paths.project(cfg,search);" in arm and "std::array<Path,12>" not in arm and
                 "return abi_sibling(" in calls and "return abi_sibling(" in data.get(filename("stack_calls"), "")):
             shared["nested-inputs"] = "AbiArrivals"
+    # The peer sampler is an index, not a second source of setup facts.
+    # Both near and distant queries must consult the same projection.
+    peers = data.get(filename("call_peers"), "")
+    stack = data.get(filename("stack_calls"), "")
+    setup = data.get(filename("stack_calls.hpp"), "")
+    private = ("PeerEvidence nearby(", "steps<32 && it!=code.ops.begin()",
+               "observe(image,*listing,pc,target,")
+    paths = ("Win64Setup::before(image,cfg,index,", "Win64Setup::store(ins,ops)",
+             "confirm_forwarded_peer(image,owner.graph(code)", "confirm_stack_peer(image,owner.graph(code)",
+             "confirm_register_peer(image,group.graph(*listing)", "cached_peers(image,target,&trial,window)",
+             "sites=slot.sites;", "slot.window==window && slot.target==target",
+             "for (const auto &item:std::span(sites.owners).first(sites.count))",
+             "result.repeated|=result.counts&group.counts;", "at->flow==Flow::Call && at->target==target;")
+    proofs = ("Win64Setup::before(image,cfg,call,", "Win64Setup::store(ins,ops)",
+              "local.project({image,code,window,entry}", "saved->project({image,empty,nullptr,",
+              "self_sites=snapshot->self_sites")
+    if (not any(w in peers for w in private) and "n<8 && register_work && at!=code.ops.begin()" not in stack and
+            all(w in peers for w in paths) and all(w in stack for w in proofs) and
+            "struct Win64Setup {" in setup and "cfg.micro_ir().read(image,line.ip,line.length)" in setup):
+        shared["sibling-calls"] = "Win64Setup"
     return shared
 
 

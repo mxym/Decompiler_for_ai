@@ -1484,7 +1484,101 @@ def sibling_limits(exe, path):
         assert ask(forks(n, repeats)) == (n <= 11), (n, repeats)
 
 
+def peer_windows(exe, path):
+    frame = B("4881ec88010000")
+    leave = B("4881c488010000 c3")
+    args = FIFTH+REGS
+    longer = B("c744242809000000")+args
+    leaf = B("8b442428 0301 03c2 4401c0 4401c8 85d2 7406 ff2500010000 c3")
+
+    def probe(groups, padding=0, embedded=0, large=False):
+        # A MOVABS immediate can contain an E8/rel32 byte match. It
+        # consumes sampling credit, but never provides a verified site.
+        def hidden_calls(start, count):
+            body = bytearray()
+            for _ in range(count):
+                body += B("48b8")+direct(0xe8, start+len(body)+2, 0x1000)+bytes(3)
+            return body
+
+        parts = [leaf+hidden_calls(0x1000+len(leaf), padding)]
+        commands = []
+        for group, hidden in [(args, False), *groups]:
+            start = 0x1000+sum((len(b)+15)//16*16 for b in parts)
+            setup = frame
+            if commands:
+                if large:
+                    setup += B("6690")*2040
+                setup += hidden_calls(start+len(setup), embedded)
+            setup += group
+            if hidden:
+                setup += B("48b8")
+            pc = start+len(setup)
+            parts.append(setup+direct(0xe8, pc, 0x1000)+(bytes(3) if hidden else b"")+leave)
+            commands.append(f"explain {start:x} 128")
+        data, entries = program(parts)
+        struct.pack_into("<I", data, 0x98+16, entries[1])
+        path.write_bytes(data)
+        replies = []
+        for order in (commands, commands[::-1]):
+            result = run(exe, path, [*order, commands[0]], mode="--session-compact")
+            replies.append(text(result[-1]))
+        assert replies[0] == replies[1], replies
+        return "sub_1000(" in replies[0]
+
+    real, fake = (args, False), (args, True)
+    assert probe([(FIFTH+b"\x90"*27+REGS, False)])
+    assert not probe([(FIFTH+b"\x90"*28+REGS, False)])
+    assert not probe([(FIFTH+B("ff13")+REGS, False)])
+    assert not probe([fake])
+    for order in ([real, (longer, True)], [(longer, True), real]):
+        assert probe(order)
+    assert not probe([real, (longer, False)])
+    assert not probe([(longer, False), real])
+
+    # The selected caller consumes one ordinary site, one owner and
+    # one candidate. Large callers have their own 24-site allowance.
+    for n in (0, 1):
+        assert probe([real], padding=254+n) == (n == 0)
+        assert probe([real], embedded=46+n) == (n == 0)
+        assert probe([real], embedded=23+n, large=True) == (n == 0)
+        assert probe([fake]*(10+n)+[real]) == (n == 0)
+
+
+def peer_setup_limits(exe, path):
+    # Three physical setters and nine tests exactly fill the 12-row
+    # prefix. The outer owner cannot establish an unseen third input.
+    leaf = B("488b01 480302 c3")
+    before = B("575653 4883ec20 4889ce 4889d7")
+    after = B("0f57c0 480306 4883c420 5b5e5f c3")
+    setup = B("4883ec38 4d89f8 4c89ea 4889d9")
+    end = B("4883c438 c3")
+    for n in (9, 10):
+        parts = [B("c3"), leaf, before+direct(0xe8, 0x1020+len(before), 0x1010)+after]
+        for target in (0x1010, 0x1020):
+            prefix = setup+(B("85c0")*n if target == 0x1010 else b"")
+            p = 0x1000+sum((len(b)+15)//16*16 for b in parts)
+            parts.append(prefix+direct(0xe8, p+len(prefix), target)+end)
+        data, entries = program(parts)
+        assert entries[2] == 0x1020
+        path.write_bytes(data)
+        case = "explain 1020 64"
+        other = f"explain {entries[-1]:x} 64"
+        a, _, c = map(text, run(exe, path, [case, other, case]))
+        assert a == c and ("sub_1010(rcx,rdx,r8)" in a) == (n == 9), (n, a, c)
+
+    # The reload plus six NOPs and XOR fit the eight-row local proof.
+    target = B("488b01 4803c2 4401c0 85ff 7404 4889c8c3 31c0c3")
+    reload = B("48894c2420 85ff 7401 9090 488b4c2420")
+    full = B("4889d9 4889fa 41b803000000")
+    for n in (6, 7):
+        group = reload+b"\x90"*n+B("4531c0")
+        row = view(exe, path, target, [group, full, full])[0]
+        assert ("sub_1000(" in row) == (n == 6), (n, row)
+
+
 def win64(exe, path):
+    peer_windows(exe, path)
+    peer_setup_limits(exe, path)
     sibling_limits(exe, path)
     residual_flags(exe, path)
     body_cache_orders(exe, path)

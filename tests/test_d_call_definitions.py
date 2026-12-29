@@ -227,23 +227,72 @@ def shared_preparation(exe, path):
         x, y = bytes.fromhex(left), bytes.fromhex(right)
         branch = bytes((0x85, 0xff, 0x74, len(x)+2)) + x + bytes((0xeb, len(y))) + y
         other = bytes.fromhex(prefix) + branch + bytes.fromhex("85ff 7401 90 " * 2 + fifth)
-        arms = [bytes.fromhex("4883ec48") + setup for setup in (first, other)]
-        data, (callee, src, dst) = program([target] + [arm + bytes.fromhex("0000000000 4883c448 c3")
-                                                       for arm in arms])
-        struct.pack_into("<I", data, 0x98 + 16, src)
-        for start, arm in zip((src, dst), arms):
-            pc = start + len(arm)
-            off = 0x200 + pc - 0x1000
-            data[off:off+5] = direct(0xe8, pc, callee)
-        append_unwind(data, ["01000000"] + ["01040100 04820000"] * 2)
-        path.write_bytes(data)
-        focus = f"explain call:rva:{pc:x} 1"
-        hot, full, repeat = run(exe, path, [focus, f"explain {dst:x} 128", focus], mode="--session-compact")
-        assert text(hot) == text(repeat)
-        for view in (hot, full):
-            assert ("sub_1000(" in text(view)) == valid, (left, right, view)
+        for view in submissions(exe, path, target, first, other):
+            assert ("sub_1000(" in view) == valid, (left, right, view)
             if valid:
-                assert "mem32[rsp+32]=7" in text(view), view
+                assert "mem32[rsp+32]=7" in view, view
+
+
+def submissions(exe, path, target, *setups):
+    arms = [bytes.fromhex("4883ec48") + setup for setup in setups]
+    data, starts = program([target] + [arm + bytes.fromhex("0000000000 4883c448 c3") for arm in arms])
+    struct.pack_into("<I", data, 0x98 + 16, starts[1])
+    for start, arm in zip(starts[1:], arms):
+        pc = start + len(arm)
+        off = 0x200 + pc - 0x1000
+        data[off:off+5] = direct(0xe8, pc, starts[0])
+    append_unwind(data, ["01000000"] + ["01040100 04820000"] * len(arms))
+    path.write_bytes(data)
+    focus = f"explain call:rva:{pc:x} 1"
+    cold, full, repeat = run(exe, path, [focus, f"explain {starts[-1]:x} 128", focus], mode="--session-compact")
+    assert text(cold) == text(repeat)
+    return text(cold), text(full)
+
+
+def sparse_stack(exe, path):
+    # The callee reads RCX, R9D and the fifth slot. It never sees a
+    # value in RDX or R8, so the physical list must remain sparse.
+    load = "8b442428 "
+    prefix = "4889d9 41b902000000 "
+    fifth = "c7442420 07000000 "
+    join = "85ff 7401 90 "
+
+    def sparse(setup, source=load):
+        target = bytes.fromhex(source + "0301 4401c8 c3")
+        cold, full = submissions(exe, path, target, bytes.fromhex(prefix + setup))
+        assert "sub_1000(" not in cold + full
+        return cold
+
+    assert "[in rcx,r9d=2,mem32[rsp+32]=7@+0x101d]" in sparse(fifth + join)
+    for extra in ("c644242301", "4889442421", "89442428", "ffd6", "488903", "664489442420"):
+        assert "mem32[rsp+32]" not in sparse(fifth + extra + join), extra
+    for source in ("0fb6442429 ", "8b442430 ", "c744242801000000 8b442428 "):
+        assert "mem32[rsp+32]" not in sparse(fifth + join, source), source
+
+    # Equal values can meet at a join, independent stores cannot share
+    # one writer IP. A bypassed store cannot supply any stack fact.
+    split = "85db740a " + fifth
+    assert "mem32[rsp+32]=7]" in sparse(split + "eb08 " + fifth + "90")
+    assert "mem32[rsp+32]]" in sparse(split + "eb08 c7442420 08000000 90")
+    assert "mem32[rsp+32]" not in sparse(split + "eb01 90 90")
+
+    # Independent writers may agree on a live register without
+    # identifying a unique store. The store widths must agree too.
+    same = B("89442420")
+    target = B(load + "0301 4401c8 c3")
+    for right, suffix, valid in ((same, b"", True), (same, B("b001"), False),
+                                 (same, B("0f45c7"), False), (same + B("89f0"), b"", False),
+                                 (B("89742420"), b"", False), (B("4889442420"), b"", False)):
+        setup = B(prefix) + fork(same, right) + suffix + B("90")
+        for page in submissions(exe, path, target, setup):
+            call = next(line for line in page.splitlines() if "call +0x1000" in line)
+            assert ("mem32[rsp+32]=eax]" if valid else "mem32[rsp+32]]") in call, call
+
+    pointer = bytes.fromhex("488b442428 480301 4c01c8 c3")
+    setup = bytes.fromhex("4889d9 4989f1 488d442438 4889442420 " + join)
+    cold, full = submissions(exe, path, pointer, setup)
+    assert "[in rcx,r9,mem64[rsp+32]=rsp+56@+0x101f]" in cold, cold
+    assert "[in rcx,r9,mem64[rsp+32]=rsp+56]" in full, full
 
 
 if __name__ == "__main__":
@@ -255,3 +304,4 @@ if __name__ == "__main__":
         joined_windows(sys.argv[1], Path(tmp) / "joined.dll")
         cold_assignments(sys.argv[1], Path(tmp) / "cold.dll")
         shared_preparation(sys.argv[1], Path(tmp) / "setup.dll")
+        sparse_stack(sys.argv[1], Path(tmp) / "sparse.dll")

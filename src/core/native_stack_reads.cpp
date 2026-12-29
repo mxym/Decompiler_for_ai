@@ -2732,17 +2732,17 @@ WinEntryReads win64_stack_reads(const Image &image,U32 target,unsigned &work,con
     return inspect_reads(image,target,work,owner,nullptr,nullptr);
 }
 
-Byte win64_residual_inputs(const Image &image,U32 ip,const FunctionOp &op,Byte pending) {
-    const auto name=ordinary_call(image,ip,op.ins,op.ops);
+Byte win64_residual_inputs(const Image &image,U32 ip,const Ins &ins,const Operand *ops,Byte pending) {
+    const auto name=ordinary_call(image,ip,ins,ops);
     if (!name.empty()) return fixed_win64_rax_result(name) ? 0 : 255;
     // Only a direct, separately framed ordinary call may intervene.
     // It cannot create a new proof or pass a concrete register value
     // through to the next site. In particular an unknown indirect call
     // or a possible multi-register return must invalidate the boundary.
-    if (pending==255 || op.ins.operand_count_visible!=1 || op.ins.length!=5 ||
-        op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-        op.ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !op.ops[0].imm.is_relative) return 255;
-    const auto dest=std::int64_t(ip)+op.ins.length+op.ops[0].imm.value.s;
+    if (pending==255 || ins.operand_count_visible!=1 || ins.length!=5 ||
+        ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[0].imm.is_relative) return 255;
+    const auto dest=std::int64_t(ip)+ins.length+ops[0].imm.value.s;
     if (dest<=0 || dest>UINT32_MAX) return 255;
     const auto target=static_cast<U32>(dest);
     const auto owner=image.runtime_piece(target);

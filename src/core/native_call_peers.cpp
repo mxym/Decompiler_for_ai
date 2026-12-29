@@ -8,6 +8,7 @@
 #include "native_function.hpp"
 #include "native_local.hpp"
 #include "native_xmm.hpp"
+#include "native_xref_step.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -329,12 +330,9 @@ std::optional<Win64PointerFrame> peer_frame(const Image &image,const PeerBody &c
 // A direct call may simultaneously need integer reset evidence and a
 // veto for an unexpected stack argument. Both use the same physical
 // setters. The longer stack window cannot extend the integer suffix.
-void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup &owner,unsigned &guarded,
+void observe(const Image &image,const PeerBody &code,Position it,PeerGroup &owner,unsigned &guarded,
              bool ordinary,const WinCallTrial *requested) {
-    auto it=std::lower_bound(code.ops.begin(),code.ops.end(),pc,
-        [](const auto &op,U32 at){return op.ip<at;});
-    if (it==code.ops.end() || it->ip!=pc || it->length!=5 || it->flow!=Flow::Call ||
-        it->target!=target || code.transfer(pc)) return;
+    const auto pc=it->ip;
     // A separate cleanup funclet cannot bypass the local setup. Keep
     // register-only evidence to a complete mixed four-position group,
     // never an integer reset or a potentially open suffix.
@@ -371,21 +369,20 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
     const auto start=label==code.labels.begin() ? 0u : *std::prev(label);
     auto first_write=call,begin=call;
     unsigned prefix=0,wide=0,read=0;
-    bool reset=false,conditional=false,dependent=false;
+    bool conditional=false,dependent=false;
     // A scratch move or comparison may precede the setup but may not
     // connect it to older assignments.
-    const auto setter=[&](const MicroOp &op) {
-        const auto &ins=*op.ins;
+    const auto setter=[&](const Win64Setup &op) {
+        const auto &ins=op.ins;
         if (it->flow==Flow::Conditional) {
             if (!prefix || !abi_flag_branch(ins)) return false;
             conditional=true;
             return true;
         }
         if (ins.operand_count_visible!=2) return false;
-        const auto &dst=op.operands[0],&src=op.operands[1];
+        const auto &dst=op.ops[0],&src=op.ops[1];
         if (ins.mnemonic==ZYDIS_MNEMONIC_TEST || ins.mnemonic==ZYDIS_MNEMONIC_CMP) return true;
-        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size<32 ||
-            gpr_number(dst.reg.value)<0 || enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP) return false;
+        if (dst.size<32 || op.destination()<0) return false;
         const auto bit=slot(dst.reg.value);
         const bool clear=ins.mnemonic==ZYDIS_MNEMONIC_XOR && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
             dst.reg.value==src.reg.value;
@@ -410,39 +407,33 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
         return true;
     };
     bool counting=!slots && !trial.vectors,stack=bool(requested) && pc>start;
-    const auto &ir=owner.graph(code).micro_ir();
+    const auto &cfg=owner.graph(code);
     bool rejected=false;
-    for (unsigned steps=0;steps<32 && it!=code.ops.begin();++steps) {
-        counting&=steps<12;
+    const auto index=unsigned(call-code.ops.begin());
+    constexpr unsigned prefix_limit=12;
+    const auto window=stack ? 32u : prefix_limit;
+    unsigned left=window;
+    const auto *stop=Win64Setup::before(image,cfg,index,window,left,[&](const Win64Setup &physical) {
+        counting&=physical.depth<prefix_limit;
         stack&=it->ip>start;
-        if (!counting && !stack) break;
+        if (!counting && !stack) return false;
         const auto next=it->ip;
-        const auto &op=*--it;
-        if (op.ip+op.length!=next) break;
-        if (op.flow==Flow::Call) {
-            reset=counting && !op.no_return && op.target!=next && !code.transfer(op.ip);
-            break;
-        }
-        if (op.flow!=Flow::Next && op.flow!=Flow::Conditional) break;
-        const auto physical=ir.read(image,op.ip,op.length);
-        if (!physical || physical.ins->address_width!=64 ||
-            (physical.ins->attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
+        it=code.ops.begin()+physical.index;
         if (counting) {
             counting=setter(physical);
             if (counting) begin=it;
         }
-        if (!stack) continue;
-        const auto &ins=*physical.ins;
-        const auto *ops=physical.operands.data();
+        if (!stack) return counting;
+        const auto &op=physical.flow;
+        const auto &ins=physical.ins;
+        const auto *ops=physical.ops;
         if (op.flow==Flow::Conditional) {
-            if (!slots) {stack=false;continue;}
+            if (!slots) {stack=false;return true;}
             // Do not grow an already complete group across the guard.
             // A value saved for its failure arm can occupy the next slot.
-            const auto expected=(1u<<slots)-1;
-            if ((written&expected)==expected || !abi_flag_branch(ins) || op.target==next) break;
-            continue;
+            return (written&expected_stack)!=expected_stack && abi_flag_branch(ins) && op.target!=next;
         }
-        if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) return true;
         // A complete group must not grow across an instruction we
         // would otherwise stop at. For an incomplete setup,
         // VZEROUPPER leaves the low XMM lanes and GPRs untouched.
@@ -453,20 +444,20 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
         if (pending && (ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER ||
             (!(stored_gpr&1) && (ins.mnemonic==ZYDIS_MNEMONIC_CDQE || ins.mnemonic==ZYDIS_MNEMONIC_CWDE)))) {
             interrupted=true;
-            continue;
+            return true;
         }
         if (!ins.operand_count_visible || ins.mnemonic==ZYDIS_MNEMONIC_PUSH ||
-            ins.mnemonic==ZYDIS_MNEMONIC_POP || ins.mnemonic==ZYDIS_MNEMONIC_XCHG) break;
+            ins.mnemonic==ZYDIS_MNEMONIC_POP || ins.mnemonic==ZYDIS_MNEMONIC_XCHG) return false;
         const auto &dst=ops[0];
         if (!(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
-            if (ins.mnemonic==ZYDIS_MNEMONIC_TEST || ins.mnemonic==ZYDIS_MNEMONIC_CMP) continue;
-            break;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_TEST || ins.mnemonic==ZYDIS_MNEMONIC_CMP) return true;
+            return false;
         }
         const bool clear=dst.type==ZYDIS_OPERAND_TYPE_REGISTER && ins.operand_count_visible==2 &&
             (ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
             ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value==dst.reg.value;
         if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-            if (enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP) break;
+            if (enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP) return false;
             const auto reg=slot(dst.reg.value);
             const auto id=xmm_id(dst.reg.value);
             // LEA can pass a local buffer either in a register or
@@ -483,7 +474,7 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
                     case ZYDIS_MNEMONIC_ADD:case ZYDIS_MNEMONIC_SUB:case ZYDIS_MNEMONIC_AND:
                     case ZYDIS_MNEMONIC_OR:case ZYDIS_MNEMONIC_XOR:case ZYDIS_MNEMONIC_SHL:
                     case ZYDIS_MNEMONIC_SHR:case ZYDIS_MNEMONIC_SAR:
-                    case ZYDIS_MNEMONIC_INC:case ZYDIS_MNEMONIC_DEC:interrupted=true;continue;
+                    case ZYDIS_MNEMONIC_INC:case ZYDIS_MNEMONIC_DEC:interrupted=true;return true;
                     default:break;
                     }
                 }
@@ -495,22 +486,22 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
                 }
                 stored_gpr&=~source;
             }
-            if (older) continue;
+            if (older) return true;
             // A temporary that supplied a proved stack slot is not
             // another argument of the same ordinal. It cannot stand
             // in for the matching register in the other bank. A later
             // write, if present, was checked before we saw the store.
             if (reg && (reg&stack_gpr&trial.vectors)) {
-                if (clear || dst.actions==ZYDIS_OPERAND_ACTION_WRITE) continue;
-                break;
+                if (clear || dst.actions==ZYDIS_OPERAND_ACTION_WRITE) return true;
+                return false;
             }
             if (id>=0 && id<4 && (stack_xmm&(1u<<id)) && !(trial.vectors&(1u<<id))) {
                 const unsigned bit=1u<<id;
                 if (trial.required&bit) widths=false;
                 needs_integer|=bit;
                 if (!(dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
-                    (dst.actions==ZYDIS_OPERAND_ACTION_WRITE || xmm_write(ins,ops,15).zero==15)) continue;
-                break;
+                    (dst.actions==ZYDIS_OPERAND_ACTION_WRITE || xmm_write(ins,ops,15).zero==15)) return true;
+                return false;
             }
             // A conditional or read/modify/write destination cannot
             // establish a fresh register. It does not invalidate the
@@ -519,7 +510,7 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
                 !(id>=0 && id<4 && (trial.vectors&(1u<<id)))) {
                 if ((trial.vectors&reg) || (id>=0 && id<4 && !(trial.vectors&(1u<<id))))
                     widths=false;
-                break;
+                return false;
             }
             // Check even the positions already read by the target. A
             // conflicting class or a narrow last write cannot support a
@@ -537,7 +528,7 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
                 // A scratch input of the final scalar computation can
                 // share an ordinal with a separately prepared integer.
                 // Never use it to fill a missing position.
-                if ((consumed&flag) && !(trial.vectors&flag) && (integer&flag)) continue;
+                if ((consumed&flag) && !(trial.vectors&flag) && (integer&flag)) return true;
                 const auto width=trial.bits[id];
                 const auto effect=xmm_write(ins,ops,width==32 ? 1u : 3u);
                 if (!(trial.vectors&flag) || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
@@ -551,70 +542,74 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
                 }
                 vectors|=flag;
             }
-            continue;
+            return true;
         }
-        const bool fixed=fixed_memory_assignment(ins,ops);
-        if ((!fixed && dst.actions!=ZYDIS_OPERAND_ACTION_WRITE) || dst.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
-            dst.mem.index!=ZYDIS_REGISTER_NONE) break;
+        using Store=Win64Setup::Store;
+        const auto store=Win64Setup::store(ins,ops);
+        if ((store!=Store::Fixed && dst.actions!=ZYDIS_OPERAND_ACTION_WRITE) ||
+            dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.index!=ZYDIS_REGISTER_NONE) return false;
+        const bool copy=store==Store::Move || store==Store::Vector;
         const auto off=dst.mem.disp.value;
-        if (!steps && !slots && !trial.vectors) saved=win64_rsp_copy(ins,ops,false,win64_abi.shadow);
+        if (!physical.depth && !slots && !trial.vectors) saved=win64_rsp_copy(ins,ops,false,win64_abi.shadow);
         // SETcc writes one byte unconditionally. Check its width like
         // a MOV, but it has no second operand to trace.
-        const bool flag=slots && stack_setcc(ins,dst) &&
+        const bool flag=slots && store==Store::Flag &&
             dst.mem.base==ZYDIS_REGISTER_RSP && off>=32 && off<group_end && off<stack_end &&
             !(off%8) && (pending || (off==group_end-8 && !(written&~expected_stack)));
-        if (ins.operand_count_visible!=2 && !flag) break;
+        if (ins.operand_count_visible!=2 && !flag) return false;
         saw_setcc|=flag;
         if (dst.mem.base!=ZYDIS_REGISTER_RSP) {
             // Only cross a fixed local when the current group cannot yet
             // corroborate the trial. Retain the first extra slot as a veto.
             if (dst.mem.base!=ZYDIS_REGISTER_RBP || !pending || trial.vectors || (written&~expected_stack) ||
-                start>code.ops.front().ip || ins.mnemonic!=ZYDIS_MNEMONIC_MOV || !dst.size || dst.size>64) break;
+                start>code.ops.front().ip || ins.mnemonic!=ZYDIS_MNEMONIC_MOV || !dst.size || dst.size>64) return false;
             if (!frame) frame=peer_frame(image,code,call,group_end,owner.graph(code));
             if (!frame || op.ip<frame->body || off+frame->bias<group_end ||
-                off+frame->bias+dst.size/8>frame->bytes) break;
+                off+frame->bias+dst.size/8>frame->bytes) return false;
             interrupted=true;
-            continue;
+            return true;
         }
-        if (off<32) break;
+        if (off<32) return false;
         // A disjoint copy can split an integer setup. An extra slot
         // is a veto when the whole longer group is already present.
         // Do not grow an isolated spill into such a group.
         if (off>=group_end && pending && !trial.vectors && written && !older &&
             std::popcount(integer)<2 && (!(written&~expected_stack) || !(written&(written+1))) &&
-            (ins.mnemonic==ZYDIS_MNEMONIC_MOV || xmm_store_copy(ins,ops))) {
+            copy) {
             split_integer=true;
-            continue;
+            return true;
         }
         if (off>=stack_end) {
             // Spills beyond the entire tracked area do not occupy
             // a scalar register. Do not skip the first extra slot.
             if (!slots && trial.vectors && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
-                (dst.size==32 || dst.size==64) && !(off%8)) continue;
+                (dst.size==32 || dst.size==64) && !(off%8)) return true;
             if (pending && (!written || trial.vectors) && off>=group_end &&
-                (ins.mnemonic==ZYDIS_MNEMONIC_MOV || xmm_store_copy(ins,ops))) {
+                copy) {
                 interrupted=true;
-                continue;
+                return true;
             }
-            break;
+            return false;
         }
         if (off>=group_end) {
-            if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops)) break;
+            if (!copy) return false;
             // An older setup will count only if all four registers match.
             if (pending && trial.vectors && written && std::popcount(integer|vectors)<2) {
                 interrupted=true;
-                continue;
+                return true;
             }
             // Older scratch registers cannot corroborate the group.
             // Keep scanning for a conflicting store in its next slot.
             if (written) {
-                if (std::popcount(integer|vectors)<2) break;
+                if (std::popcount(integer|vectors)<2) return false;
                 older=true;
             }
-            continue;
+            return true;
         }
-        if (off%8 || !frame_slot(dst,ins.address_width) || !dst.size ||
-            (!flag && !fixed && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops))) {rejected=true;break;}
+        if (off%8 || !frame_slot(dst,ins.address_width) || !dst.size || store==Store::Unknown) {
+            rejected=true;
+            return false;
+        }
         const auto ordinal=static_cast<unsigned>((off-32)/8);
         if (dst.size>64) {
             // An aligned start and whole slots are required even for
@@ -623,17 +618,17 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
             // A block copy can also initialize a local object beside
             // the arguments. Require independent callee evidence for
             // every position before counting it, even for a veto.
-            if (dst.size%64 || ops[1].size!=dst.size || !xmm_store_copy(ins,ops)) {rejected=true;break;}
+            if (dst.size%64 || ops[1].size!=dst.size || store!=Store::Vector) {rejected=true;return false;}
             if (off+dst.size/8>stack_end || !trial.stack[ordinal+dst.size/64-1]) {
                 widths=false;
-                continue;
+                return true;
             }
             const auto id=xmm_id(ops[1].reg.value);
-            if (id<0 || (id>=6 && id<=15)) {rejected=true;break;}
+            if (id<0 || (id>=6 && id<=15)) {rejected=true;return false;}
             const auto mask=((1u<<(dst.size/64))-1u)<<ordinal;
             if ((mask&~written) && id<4) stack_xmm|=1u<<id;
             written|=mask;
-            continue;
+            return true;
         }
         if (!(written&(1u<<ordinal))) {
             if (dst.size<trial.stack[ordinal]) widths=false;
@@ -646,7 +641,10 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
             }
         }
         written|=1u<<ordinal;
-    }
+        return true;
+    });
+    const bool reset=stop && counting && window-left<=prefix_limit && !stop->no_return &&
+        stop->target!=stop->ip+stop->length && !code.transfer(stop->ip);
     if (prefix && !(prefix&(prefix+1)) && start<=first_write->ip) {
         const auto count=1u<<std::bit_width(prefix);
         owner.counts|=count;
@@ -694,7 +692,7 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
                 if (!reg || trial.bits[std::countr_zero(reg)]!=64 || call->no_return ||
                     call+1==code.ops.end() || call[1].flow!=Flow::Next ||
                     pc+call->length!=call[1].ip || std::ranges::binary_search(code.labels,call[1].ip)) return false;
-                const auto load=ir.read(image,call[1].ip,call[1].length);
+                const auto load=cfg.micro_ir().read(image,call[1].ip,call[1].length);
                 return load && win64_rsp_copy(*load.ins,load.operands.data(),true,win64_abi.shadow)==saved;
             };
             owner.unpaired_stack=trial.bits[3] || (integer&8) || vectors || !paired();
@@ -737,8 +735,19 @@ struct PeerWindow {
     bool operator==(const PeerWindow &) const=default;
 };
 
-PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallTrial *trial,PeerWindow window={}) {
-    PeerEvidence result;
+// Candidate positions are immutable across width, class and excluded-owner
+// trials. Even a match inside an immediate pays the original sampling cost.
+// This index carries no decoded instructions, input evidence or owner votes.
+struct PeerSites {
+    static constexpr unsigned small=12,large=6,common=48,extra=24;
+    struct Owner {Image::RuntimePiece piece; unsigned begin,end; bool ordinary;};
+    std::array<Owner,small+large> owners;
+    // A trial may retain the first site in each remaining owner.
+    std::array<U32,common+extra+small+large> sites;
+    unsigned count=0;
+};
+
+std::shared_ptr<const PeerSites> candidates_for(const Image &image,U32 target,PeerWindow window,bool trial) {
     const auto *section=image.readonly_section(window.size ? window.start : target,1,true);
     if (!section || !(section->characteristics&0x20000000u)) return {};
     const auto start=window.size ? window.start : std::max(section->rva,target-std::min(target,peer_radius));
@@ -763,28 +772,17 @@ PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCa
         }
     }
     const auto *p=bytes.data(),*limit=p+bytes.size()-4;
-    // A single function can have dozens of repeated calls. Decode
-    // each owner once while retaining a separate limit on site checks.
-    const auto expected=trial && trial->stack[0] ? 1u<<(std::find(trial->stack.begin(),
-        trial->stack.end(),0)-trial->stack.begin()-1) : 0u;
-    const unsigned registers=trial ? integer_group(*trial) : 0u;
-    unsigned owners=12,remaining=48,candidates=256,projection_budget=4096;
-    // Expensive owners do not displace the existing set of small peers.
-    // Each is visited once in this scan. Cache hits cost the same
-    // allowance so that the query order cannot change the evidence.
-    unsigned extended=6,extra_sites=24,extra_bytes=PeerBodies::extended_bytes;
-    unsigned guarded=0,prior=0,repeated=0,prior_stack=0;
-    bool prior_scalar=false,prior_plain=false;
+    // One slot for the first hit in each owner plus one per charged
+    // site bounds the arrays even when many byte matches are spurious.
+    auto sample=std::make_shared_for_overwrite<PeerSites>();
+    unsigned owners=PeerSites::small,remaining=PeerSites::common,candidates=256,used=0;
+    unsigned extended=PeerSites::large,extra_sites=PeerSites::extra,extra_bytes=PeerBodies::extended_bytes;
     U32 last=UINT32_MAX;
-    PeerBodies::Body listing;
-    PeerGroup group;
-    ExceptionRootScan exceptions(image);
     while (p<limit && candidates && (remaining || extra_sites || (trial && (owners || extended)))) {
         p=static_cast<const std::uint8_t *>(std::memchr(p,0xe8,limit-p));
         if (!p) break;
         const U32 pc=start+static_cast<U32>(p-bytes.data());
-        std::int32_t disp;
-        std::memcpy(&disp,++p,sizeof(disp));
+        const auto disp=xref::detail::signed32(++p);
         if (std::int64_t(pc)+5+disp!=target || !disp) continue;
         --candidates;
         const auto owner=image.runtime_piece(pc);
@@ -803,76 +801,93 @@ PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCa
             if (!allowance) {sites=0;continue;}
             if (!image.readonly_section(owner->begin,length,true)) continue;
             --allowance;
-            prior|=group.counts;
-            prior_stack|=group.stack_repeated;
-            prior_scalar|=group.scalar_repeated;
-            prior_plain|=group.plain_stack;
-            group={};
             last=owner->begin;
             if (!ordinary) extra_bytes-=length;
-            listing=bodies.get(image,*owner,exceptions);
+            sample->owners[sample->count++]={*owner,used,used,ordinary};
         }
+        sample->sites[used++]=pc;
+        sample->owners[sample->count-1].end=used;
         if (sites) --sites;
         if (trial && !sites) {
             // No further sites in this runtime range can count. Do not
             // let repeated E8 bytes consume the remaining candidate budget.
             p=bytes.data()+std::min<std::size_t>(owner->end-start,bytes.size()-4);
         }
-        if (listing) {
-            if (listing->local_only && (!trial || !trial->projected || !*trial)) continue;
+    }
+    return sample;
+}
+
+PeerEvidence inspect(const Image &image,U32 target,PeerBodies &bodies,const WinCallTrial *trial,
+                     const PeerSites &sites,bool remote) {
+    PeerEvidence result;
+    const auto expected=trial && trial->stack[0] ? 1u<<(std::find(trial->stack.begin(),
+        trial->stack.end(),0)-trial->stack.begin()-1) : 0u;
+    const unsigned registers=trial ? integer_group(*trial) : 0u;
+    unsigned guarded=0,stack=0,projection_budget=4096;
+    bool scalar=false,plain=false;
+    ExceptionRootScan exceptions(image);
+    for (const auto &item:std::span(sites.owners).first(sites.count)) {
+        const auto listing=bodies.get(image,item.piece,exceptions);
+        if (!listing || (listing->local_only && (!trial || !trial->projected || !*trial))) continue;
+        PeerGroup group;
+        for (const auto pc:std::span(sites.sites).subspan(item.begin,item.end-item.begin)) {
+            if (listing->transfer(pc)) continue;
+            const auto at=std::ranges::lower_bound(listing->ops,pc,{},&FlowInstruction::ip);
+            const bool valid=at!=listing->ops.end() && at->ip==pc && at->length==5 &&
+                at->flow==Flow::Call && at->target==target;
             // An additional remote window for an empty declaration
             // uses the complete projection for both matches and vetoes.
             const bool local=trial && !*trial && trial->site_only;
-            if (!local && (!window.size || !trial || *trial))
-                observe(image,*listing,pc,target,group,guarded,ordinary,trial);
+            if (valid && !local && (!remote || !trial || *trial))
+                observe(image,*listing,at,group,guarded,item.ordinary,trial);
             // The short reverse scan can stop at a join or at a
             // distant definition. A complete forward projection of
             // this owner can still establish one independent setup.
             // A projected empty group can also disprove a prior
             // match. Inspect later submissions even after two owners.
             bool verified=false;
-            if (trial && (*trial ? trial->projected : ordinary) && !expected && !listing->dispatch &&
-                !listing->external_cleanups && !listing->transfer(pc) && !group.stack_seen &&
-                (!*trial || (registers ? !((group.counts|repeated)&registers) :
+            if (trial && (*trial ? trial->projected : item.ordinary) && !expected && !listing->dispatch &&
+                !listing->external_cleanups && !group.stack_seen &&
+                (!*trial || (registers ? !((group.counts|result.repeated)&registers) :
                               !group.scalar_repeated && !result.scalar_repeated)) &&
                 (group.projection || listing->ops.size()<=projection_budget)) {
                 if (!group.projection) projection_budget-=static_cast<unsigned>(listing->ops.size());
                 const auto proof=confirm_register_peer(image,group.graph(*listing),pc,*trial,group.projection);
+                if (!valid) continue; // Reserve ordinary projection cost even for a raw byte match.
                 verified=proof!=RegisterPeer::Unknown;
                 if (proof==RegisterPeer::Group) {
                     if (!*trial) group.counts|=1u;
                     else if (registers) group.counts|=registers;
                     else group.scalar_repeated=true;
-                } else if (proof==RegisterPeer::Pointer) result.pointer_owner=last;
+                } else if (proof==RegisterPeer::Pointer) result.pointer_owner=item.piece.entry;
                 else if (proof==RegisterPeer::Competing) group.counts|=2u;
                 else if (proof==RegisterPeer::Split) result.split_empty=true;
             }
-            if (local && !verified) observe(image,*listing,pc,target,group,guarded,ordinary,trial);
-            result.stack_seen|=group.stack_seen;
-            result.unpaired_stack|=group.unpaired_stack;
-            // This is part of the trial key for both windows. Charge
-            // and inspect the excluded owner just like any other body.
-            if (expected && last==trial->excluded_owner) {
-                group.stack_repeated=0;
-                group.plain_stack=false;
-            }
-            result.stack_repeated|=prior_stack&group.stack_repeated;
-            result.plain_stack|=prior_plain && group.plain_stack;
-            if ((group.stack_repeated&expected) || (group.counts&registers) ||
-                (!expected && group.scalar_repeated))
-                result.matching_owner=last;
-            result.scalar_repeated|=prior_scalar && group.scalar_repeated;
-            result.scalar_longer|=group.scalar_longer;
-            repeated|=prior&group.counts;
-            result.counts|=group.counts;
-            result.fresh|=group.fresh;
-            result.wide|=group.wide;
+            if (valid && local && !verified) observe(image,*listing,at,group,guarded,item.ordinary,trial);
         }
+        // Every site can contradict the trial. Positive support from this
+        // runtime entry is counted once and only against another owner.
+        result.stack_seen|=group.stack_seen;
+        result.unpaired_stack|=group.unpaired_stack;
+        if (expected && item.piece.entry==trial->excluded_owner) {
+            group.stack_repeated=0;
+            group.plain_stack=false;
+        }
+        result.stack_repeated|=stack&group.stack_repeated;
+        result.plain_stack|=plain && group.plain_stack;
+        if ((group.stack_repeated&expected) || (group.counts&registers) ||
+            (!expected && group.scalar_repeated)) result.matching_owner=item.piece.entry;
+        result.scalar_repeated|=scalar && group.scalar_repeated;
+        result.scalar_longer|=group.scalar_longer;
+        result.repeated|=result.counts&group.counts;
+        result.counts|=group.counts;
+        result.fresh|=group.fresh;
+        result.wide|=group.wide;
+        stack|=group.stack_repeated;
+        scalar|=group.scalar_repeated;
+        plain|=group.plain_stack;
     }
-    // Repeated guarded sites in one caller can all share a private
-    // calling convention. Require a matching group in another body.
-    result.repeated=repeated;
-    result.fresh|=guarded&repeated;
+    result.fresh|=guarded&result.repeated;
     return result;
 }
 } // namespace
@@ -882,7 +897,13 @@ struct Image::CallPeerCache {
     std::array<std::atomic<std::uint64_t>,1u<<bits> cells{};
     // The unqualified register summary cannot answer a width- and
     // class-specific stack query, even for the same target.
-    struct Detail {U32 target=0; WinCallTrial trial; PeerEvidence result; PeerWindow window;};
+    struct Detail {
+        U32 target=0;
+        WinCallTrial trial;
+        PeerEvidence result;
+        PeerWindow window;
+        std::shared_ptr<const PeerSites> sites;
+    };
     std::array<Detail,512> details{};
     static constexpr unsigned remote_bits=8;
     std::array<Detail,1u<<remote_bits> remote{};
@@ -906,26 +927,31 @@ void remember_peer_overflow(const Image &image,FlowRange range) {
     peer_cache(image).bodies.remember({PeerBodies::range_key(*owner),{}});
 }
 
-static PeerEvidence cached_peers(const Image &image,U32 target,const WinCallTrial *trial) {
+static PeerEvidence cached_peers(const Image &image,U32 target,const WinCallTrial *trial,PeerWindow window={}) {
     if (!target || image.sysv_abi()) return {};
     auto &cache=peer_cache(image);
-    const auto index=((target^(target>>12))*2654435761u)>>(32-Image::CallPeerCache::bits);
+    const auto key=(target^(target>>12)^(window.start/peer_tile))*2654435761u;
+    const auto index=key>>(32-Image::CallPeerCache::bits);
     auto &word=cache.cells[index];
+    auto &slot=window.size ? cache.remote[key>>(32-Image::CallPeerCache::remote_bits)] :
+                            cache.details[index%cache.details.size()];
+    std::shared_ptr<const PeerSites> sites;
     if (trial) {
         std::lock_guard lock(cache.mutex);
-        const auto &saved=cache.details[index%cache.details.size()];
-        if (saved.target==target && saved.trial==*trial) return saved.result;
+        if (slot.window==window && slot.target==target) {
+            if (slot.trial==*trial) return slot.result;
+            sites=slot.sites;
+        }
     } else {
         const auto memo=word.load(std::memory_order_relaxed);
         if ((memo>>32)==target)
             return {{unsigned(memo&31),unsigned((memo>>5)&31),unsigned((memo>>10)&31),unsigned((memo>>15)&31)}};
     }
-    auto result=nearby(image,target,cache.bodies,trial);
+    if (!sites) sites=candidates_for(image,target,window,trial!=nullptr);
+    const auto result=sites ? inspect(image,target,cache.bodies,trial,*sites,window.size!=0) : PeerEvidence{};
     if (trial) {
         std::lock_guard lock(cache.mutex);
-        cache.details[index%cache.details.size()]={target,*trial,result};
-        // The extra owners are specific to this trial. A regular query
-        // must get its own evidence regardless of which query ran first.
+        slot={target,*trial,result,window,std::move(sites)};
         return result;
     }
     word.store((std::uint64_t(target)<<32)|result.counts|(result.fresh<<5)|(result.wide<<10)|
@@ -999,42 +1025,27 @@ CallPeers win64_trial_peers(const Image &image,U32 target,const WinCallTrial &tr
         const auto size=end>start ? std::min(end-start,2*peer_tile) : 0u;
         if (size>window.size && image.contiguous_code(start,size)) window.size=size;
     }
-    auto &cache=*image.call_peers;
-    const auto key=target^(target>>12)^(window.start/peer_tile);
-    const auto index=(key*2654435761u)>>(32-Image::CallPeerCache::remote_bits);
-    auto &slot=cache.remote[index];
-    const auto merge=[&](const CallPeers &next) {
-        const bool distinct=next.matching_owner && result.matching_owner && next.matching_owner!=result.matching_owner;
-        result.stack_seen|=next.stack_seen;
-        result.unpaired_stack|=next.unpaired_stack;
-        result.scalar_longer|=next.scalar_longer;
-        result.split_empty|=next.split_empty;
-        if (count) {
-            result.stack_repeated|=next.stack_repeated;
-            if (distinct) result.stack_repeated|=1u<<(count-1);
-        } else if (registers) {
-            result.counts|=next.counts;
-            result.wide|=next.wide;
-            result.fresh|=next.fresh;
-            result.repeated|=next.repeated;
-            // The same runtime entry may occur in both intervals. Only
-            // the requested count has an owner in each summary.
-            if (distinct) result.repeated|=registers;
-        } else result.scalar_repeated|=next.scalar_repeated || distinct;
-        if (!result.matching_owner) result.matching_owner=next.matching_owner;
-        if (next.pointer_owner && next.pointer_owner!=result.matching_owner)
-            result.pointer_owner=next.pointer_owner;
-        return result;
-    };
-    {
-        std::lock_guard lock(cache.mutex);
-        if (slot.window==window && slot.target==target && slot.trial==trial) return merge(slot.result);
-    }
-    const auto next=nearby(image,target,cache.bodies,&trial,window);
-    {
-        std::lock_guard lock(cache.mutex);
-        slot={target,trial,next,window};
-    }
-    return merge(next);
+    const auto next=cached_peers(image,target,&trial,window);
+    const bool distinct=next.matching_owner && result.matching_owner && next.matching_owner!=result.matching_owner;
+    result.stack_seen|=next.stack_seen;
+    result.unpaired_stack|=next.unpaired_stack;
+    result.scalar_longer|=next.scalar_longer;
+    result.split_empty|=next.split_empty;
+    if (count) {
+        result.stack_repeated|=next.stack_repeated;
+        if (distinct) result.stack_repeated|=1u<<(count-1);
+    } else if (registers) {
+        result.counts|=next.counts;
+        result.wide|=next.wide;
+        result.fresh|=next.fresh;
+        result.repeated|=next.repeated;
+        // The same runtime entry may occur in both intervals. Only
+        // the requested count has an owner in each summary.
+        if (distinct) result.repeated|=registers;
+    } else result.scalar_repeated|=next.scalar_repeated || distinct;
+    if (!result.matching_owner) result.matching_owner=next.matching_owner;
+    if (next.pointer_owner && next.pointer_owner!=result.matching_owner)
+        result.pointer_owner=next.pointer_owner;
+    return result;
 }
 } // namespace dfa::native

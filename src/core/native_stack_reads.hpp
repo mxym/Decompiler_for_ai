@@ -161,9 +161,8 @@ struct WinPathInputs {
 };
 WinEntryReads win64_path_reads(const Image &,std::uint32_t target,unsigned &work,const WinPathInputs &);
 struct FunctionCode;
-struct FunctionOp;
-std::uint8_t win64_residual_inputs(const Image &,std::uint32_t ip,const FunctionOp &,
-                                    std::uint8_t pending);
+std::uint8_t win64_residual_inputs(const Image &,std::uint32_t ip,const ZydisDecodedInstruction &,
+                                   const ZydisDecodedOperand *,std::uint8_t pending);
 WinEntryReads win64_stack_reads(const Image &,std::uint32_t target,unsigned &work,
                                const FunctionCode *owner=nullptr);
 WinEntryReads win64_unframed_return(const Image &,std::uint32_t target,unsigned &work);

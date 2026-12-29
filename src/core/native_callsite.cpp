@@ -2596,7 +2596,7 @@ public:
     // A joined assignment need not have a common value. Require a
     // local definition of the same slot on every predecessor, sharing
     // the original walk budget across paths. Scratch checks stay local.
-    unsigned local_definitions(Iter at,const CallInputs &shape,unsigned need,bool follow=false) {
+    unsigned local_definitions(Iter at,const CallInputs &shape,unsigned need,bool follow=false,unsigned watch=0) {
         const auto regs=slots(image);
         const bool paths=follow && (shape.stack[0] || shape.vectors) && !code.windowed && code.bound &&
             !code.inferred && !code.fragment && !code.overlap && code.partial.empty() && code.jumps.empty() &&
@@ -2606,7 +2606,7 @@ public:
         const auto pos=cfg.index_at(at->first);
         if (pos==FunctionCFG::absent) return 0;
         using Row=LiveInput<unsigned>;
-        Row root(need);
+        Row root(need|watch);
         AbiBudget left{20},work{8*left.remaining};
         const auto step=[&](Row &row,unsigned i) {
             const auto &flow=cfg.instructions[i];
@@ -2640,9 +2640,13 @@ public:
         };
         const auto scan=[&](Row &row,unsigned id,bool first,auto depend) {
             const auto &b=cfg.blocks[id];
-            for (auto i=first ? pos : b.last+1;i>b.first && row.live;)
+            for (auto i=first ? pos : b.last+1;i>b.first && (row.live&need);)
                 if (!left.spend() || !step(row,--i)) row.unknown();
-            if (!row.live) return true;
+            // Secondary observations cannot extend the primary search.
+            if (!(row.live&need)) {
+                row.unknown();
+                return true;
+            }
             const auto ip=cfg.instructions[b.first].ip;
             const auto &start=code.ops.at(ip);
             if (!paths || ip==entry || start.non_branch_entry || start.remote_label || cfg.external(id) ||
@@ -2654,7 +2658,7 @@ public:
             }
             return true;
         };
-        return solve_live_rows(cfg.owner[pos],root,work,scan) ? need&~root.observed : 0;
+        return solve_live_rows(cfg.owner[pos],root,work,scan) ? (need|watch)&~root.observed : 0;
     }
 
     // For a single-site layout require an ordinary Win64 call and space
@@ -2886,7 +2890,8 @@ public:
     };
 
     bool confirm_scalar(Iter call,const WinCallTrial &trial,CallInputs &out,FunctionCode::KnownCall &site,
-                        unsigned &work,unsigned &lookups,std::optional<CallPeers> &peers,bool padded) {
+                        unsigned &work,unsigned &lookups,std::optional<CallPeers> &peers,bool padded,
+                        unsigned *submitted=nullptr) {
         if (!trial || !work || code.inferred || code.fragment || code.overlap || (!code.partial.empty() && !padded) ||
             (code.windowed ? !code.window_incoming : !code.bound)) return false;
         CallInputs candidate;
@@ -2905,7 +2910,11 @@ public:
         const bool integer=!candidate.vectors && !candidate.stack[0];
         const unsigned required=integer ? (1u<<candidate.count)-1 : candidate.required;
         // The local and forwarding checks may prove different positions.
-        const auto local=local_definitions(call,candidate,required|trial.relayed,true);
+        const auto need=required|trial.relayed;
+        const auto watch=submitted && trial.peers && candidate.stack[0] && !candidate.vectors ? 15u : 0u;
+        const auto setters=local_definitions(call,candidate,need,true,watch);
+        if (submitted) *submitted=setters;
+        const auto local=setters&need;
         const bool full=(local&required)==required;
         // A local definition already closes its ordinal. Reserve the
         // shared path budget for the remaining forwarded positions.
@@ -3010,6 +3019,34 @@ public:
         site.stack=candidate.stack;
         out=candidate;
         return true;
+    }
+
+    // A stack read fixes a physical position even when part of the
+    // register bank is absent. Preserve those gaps. This proof can
+    // annotate an incomplete site but never strengthen its trial.
+    void observed_stack(Iter call,const CallInputs &input,FunctionCode::KnownCall &site,unsigned &work) {
+        const auto &trial=input.trial;
+        if (!trial.peers || !trial.stack[0] || !trial.required || trial.required!=(15u^site.inputs) ||
+            trial.site_only || trial.typed_setup || trial.relayed || trial.vectors || trial.recursive ||
+            trial.holes || input.resolved || input.required || input.alternatives || input.encoded ||
+            input.stack[0] || input.stack_floating || input.stack_use || input.vectors || input.bounded_body ||
+            (input.unresolved&~trial.required) || work<=win64_read_limit) return;
+        WinStackUse use;
+        use.stack=trial.stack;
+        use.count=static_cast<std::uint8_t>(std::ranges::find(use.stack,0)-use.stack.begin());
+        if (!outgoing_area(call,use.count)) return;
+        auto shape=input;
+        shape.count=4;
+        shape.stack=use.stack;
+        --work;
+        const auto reads=cached_stack_reads(image,*call->second.direct,work);
+        use.recheck=true;
+        if (!reads.complete || reads.self_call || reads.escaped || reads.returned_storage || reads.untraced ||
+            reads.saved_home || reads.floating || !reads.corroborate(use) || use.vectors ||
+            !std::equal(use.bits.begin(),use.bits.end(),input.bits.begin()) ||
+            !std::equal(use.bits.begin(),use.bits.end(),trial.bits.begin(),[](auto a,auto b){return a<=b;})) return;
+        if (!other_preparation(call,shape,slots(image),work,false,true,&site,&trial))
+            site.stack=use.stack;
     }
 
     // Repeated stores can be register spills in several wrappers with
@@ -3779,14 +3816,13 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             auto &v=facts->values[i];
             const auto pc=facts->stores[i];
             if (facts->store_bits[i] && pc && pc!=UINT32_MAX &&
-                (v.kind==Value::Missing || v.kind==Value::Register)) {
+                (v.kind==Value::Missing || v.kind==Value::Register || (site->incomplete && trial))) {
                 if (v.kind==Value::Missing) v={Value::Store,0,facts->store_bits[i]};
                 v.writer=pc;
             }
             // Never widen a numeric fact. At joins the low bytes may
             // agree while the rest of an otherwise equal-size store differs.
-            if (facts->store_bits[i]>layout.stack[i] &&
-                (v.kind==Value::Missing || v.kind==Value::Register))
+            if (v.kind==Value::Register || (v.kind==Value::Missing && facts->store_bits[i]>layout.stack[i]))
                 v.write_bits=facts->store_bits[i];
         }
         if (std::ranges::any_of(facts->values,[](const auto &v) {return v.kind!=Value::Missing || v.write_bits;}))
@@ -4070,6 +4106,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
     // Keep those charges independent of ordinary sites. Otherwise one
     // newly recovered hot target can suppress hundreds of later calls.
     unsigned trial_work=observed_site_limit*branch_preparation_budget,trial_lookups=24;
+    unsigned partial_work=trial_work;
     unsigned checks=96,literal_checks=96,metadata_checks=4,sites=observed_site_limit;
     // Bound target discovery separately from per-call work. Repeated
     // calls to one helper must not displace later distinct targets.
@@ -4272,9 +4309,10 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             for (unsigned i=0;i<input.count;++i) trial.bits[i]=static_cast<std::uint8_t>(input.bits[i]);
             trial.peers=true;
         }
+        unsigned submitted=0;
         bool confirmed=op.direct && trial && (!recursive || recursive_trial) && !unwind && !dwarf && !pdb &&
             definitions.confirm_scalar(call,trial,input,site,trial_work,trial_lookups,
-                                       saved->second.trial_support,padded_inputs);
+                                       saved->second.trial_support,padded_inputs,&submitted);
         if (recursive && !confirmed && !unwind && !dwarf && !pdb && !op.no_return &&
             !op.incoming && !op.non_branch_entry && !code.overlap && code.partial.empty() &&
             code.jumps.empty() && code.switches.empty() && input.count && input.count<=4 &&
@@ -4465,6 +4503,9 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             confirmed=true;
             widths=input.bits;
         }
+        if (site.incomplete && stack_candidate && extension && !confirmed && !recursive && !open_caller &&
+            !site.stack[0] && site.inputs && submitted==site.inputs && !op.indirect_entry && !code.resume_rva)
+            definitions.observed_stack(call,input,site,partial_work);
         // A shifted declaration can be corroborated for individual
         // registers even when the stack setup remains incomplete.
         if (site.incomplete && input.corroborate && input.stack[0] && !site.stack[0]) {
@@ -6559,7 +6600,10 @@ static std::string stack_argument(const Image &image,const FunctionCode::KnownCa
     if (site.prepared_values) {
         const auto [kind,written,writer,raw]=(*site.prepared_values)[slot];
         if (focus && written) bits=written;
-        if (focus && writer) {
+        const auto assignment=[&](const std::string &value) {
+            return location()+"="+value+(focus && writer ? "@+0x"+hex_rva(writer) : "");
+        };
+        if (focus && writer && kind!=Value::Number && kind!=Value::Address) {
             const auto at=focus->ops.find(writer);
             if (at!=focus->ops.end()) {
                 U32 local=0;
@@ -6573,6 +6617,8 @@ static std::string stack_argument(const Image &image,const FunctionCode::KnownCa
         }
         // A partial list identifies each physical location explicitly.
         // Never replace it with an unlabelled positional expression.
+        if (site.incomplete && kind==Value::Register && site.inputs!=15 && written==bits)
+            return assignment(ZydisRegisterGetString(physical_register(static_cast<Reg>(raw),bits)));
         if (site.incomplete && kind!=Value::Number && kind!=Value::Address) return location();
         switch (kind) {
         case Value::Number: {
@@ -6588,13 +6634,16 @@ static std::string stack_argument(const Image &image,const FunctionCode::KnownCa
             }
             const auto literal=value<1000 ? std::to_string(value) :
                 mask-value<999 ? "-"+std::to_string(mask-value+1) : "0x"+hex_rva(value);
-            if (site.incomplete || (focus && written)) return location()+"="+literal;
+            if (site.incomplete || (focus && written)) return assignment(literal);
             return "u"+std::to_string(bits)+"("+literal+")";
         }
         case Value::Register: return ZydisRegisterGetString(physical_register(static_cast<Reg>(raw),bits));
         case Value::Vector: return xmm_part({static_cast<unsigned>(raw),bits==32 ? 1u : 3u});
         case Value::Scalar: return scalar_argument(raw,bits);
-        case Value::Address: return (site.incomplete ? location()+"=" : "")+"rsp+"+std::to_string(raw);
+        case Value::Address: {
+            auto value="rsp+"+std::to_string(raw);
+            return site.incomplete ? assignment(value) : value;
+        }
         default: break;
         }
     }
@@ -6959,9 +7008,16 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 frame_slot(dst,op.ins.address_width) && dst.mem.base==ZYDIS_REGISTER_RSP &&
                 dst.mem.disp.value>=32 && dst.mem.disp.value%8==0) {
                 const auto slot=(dst.mem.disp.value-32)/8;
-                if (slot<static_cast<int>(observed->stack.size()) && dst.size==observed->stack[slot] &&
-                    input==stack_argument(image,*observed,static_cast<unsigned>(slot)))
-                    shown_stack|=1u<<slot;
+                if (slot<static_cast<int>(observed->stack.size()) && dst.size==observed->stack[slot]) {
+                    const auto *value=observed->prepared_values ? &(*observed->prepared_values)[slot] : nullptr;
+                    if (value && value->writer==at && observed->inputs!=15) {
+                        using Value=FunctionCode::KnownCall::PreparedValue;
+                        if ((value->kind==Value::Address || value->kind==Value::Number) &&
+                            op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
+                            input=stack_argument(image,*observed,unsigned(slot),focus ? &code : nullptr);
+                        shown_stack|=1u<<slot;
+                    } else if (input==stack_argument(image,*observed,unsigned(slot))) shown_stack|=1u<<slot;
+                }
             }
         }
         // Do not split projected results or tip an otherwise unnamed
