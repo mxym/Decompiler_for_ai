@@ -5379,11 +5379,12 @@ def check_stack_load_literals(exe, path):
 
     # The bounded layout walk can find the store before it reaches
     # the defining instruction. Continue only that exact physical value.
-    for code, value in (("b807000000", 7), ("b807000000 83c001", 8)):
+    for code, value in (("b807000000", 7), ("b807000000 83c001", 8),
+                        ("b807000000 " + "90 " * 16, 7)):
         body, row = selected(code, gap=10)
         assert f",u64({value}))" in body and f",mem64[rsp+32]={value})" in row
     for code in ("b807000000 b400", "85db 7405 b807000000", "b807000000 ffd3",
-                 "b807000000 " + "90 " * 16):
+                 "b807000000 " + "90 " * 16 + "4889d8"):
         unknown(code, gap=10)
 
 

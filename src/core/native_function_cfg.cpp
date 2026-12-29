@@ -1,22 +1,25 @@
 #include "native_function_cfg.hpp"
 #include "native_function.hpp"
 #include "native_micro_ir.hpp"
+#include "native_components.hpp"
+#include "native_dominance.hpp"
 #include <type_traits>
 
 namespace dfa::native {
 using U32=std::uint32_t;
 
 FunctionCFG::FunctionCFG(const FlowListing &code,std::shared_ptr<const CFGExceptionEdges> eh,
-                         std::optional<FlowRange> range,std::span<const U32> secondary)
+                         std::optional<FlowRange> range,std::span<const U32> secondary,CFGPartition partition)
     : instructions(code.ops),entries(secondary.begin(),secondary.end()),call_roots(code.call_entries),
       exceptions(std::move(eh)) {
-    build(code,range,{});
+    build(code,range,{},partition);
     outside_call_root=std::ranges::any_of(code.call_entries,[&](auto ip) {
         return (!range || ip!=range->start) && block_at(ip)==absent;
     });
 }
 
-FunctionCFG::FunctionCFG(const FunctionCode &code,std::uint16_t subsystem,std::span<const U32> contracted_falls)
+FunctionCFG::FunctionCFG(const FunctionCode &code,std::uint16_t subsystem,std::span<const U32> contracted_falls,
+                         CFGPartition partition)
     : exceptions(code.cfg_eh) {
     owned.reserve(code.ops.size());
     for (const auto &[ip,op]:code.ops) {
@@ -28,7 +31,7 @@ FunctionCFG::FunctionCFG(const FunctionCode &code,std::uint16_t subsystem,std::s
     if (!owned.empty() && code.bound && !code.inferred && !code.fragment && !code.overlap && !code.windowed &&
         !code.resume_rva && std::uint64_t(owned.back().ip)+owned.back().length<=*code.bound)
         range=FlowRange{owned.front().ip,code.bound};
-    build(code,range,contracted_falls);
+    build(code,range,contracted_falls,partition);
 }
 
 unsigned FunctionCFG::index_at(U32 ip) const {
@@ -60,7 +63,8 @@ bool FunctionCFG::external(unsigned block) const {
 }
 
 template<class Code>
-void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::span<const U32> contracted_falls) {
+void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::span<const U32> contracted_falls,
+                        CFGPartition partition) {
     // Mark actual instruction starts before numbering blocks. Labels
     // can additionally denote a window boundary or an absent cold span.
     owner.resize(instructions.size());
@@ -84,6 +88,10 @@ void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::spa
         std::ranges::sort(ips);
         ips.erase(std::unique(ips.begin(),ips.end()),ips.end());
     };
+    if (partition.entry!=absent) mark(partition.entry);
+    for (auto ip:partition.starts) mark(ip);
+    if (partition.alias_paths)
+        for (const auto &[ip,table]:code.switches) for (auto dest:table.other_local) mark(dest);
     normalize(entries);
     for (auto ip:entries) mark(ip);
     if (exceptions) {
@@ -105,7 +113,8 @@ void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::spa
              (op.flow==Flow::Next && std::binary_search(contracted_falls.begin(),contracted_falls.end(),op.ip)));
     };
     for (unsigned i=0;i<instructions.size();++i) {
-        if (!i || owner[i] || instructions[i-1].flow==Flow::Conditional || !connected(i-1))
+        if (!i || owner[i] || instructions[i-1].flow==Flow::Conditional || !connected(i-1) ||
+            (partition.split_calls && instructions[i-1].flow==Flow::Call))
             blocks.push_back({i,i});
         blocks.back().last=i;
         owner[i]=static_cast<unsigned>(blocks.size()-1);
@@ -150,13 +159,31 @@ void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::spa
             if (dest!=absent) transfers.push_back({source,dest,proven ? count : 0});
             else closed=false;
         });
+        if (partition.alias_paths) for (auto address:table.other_local) {
+            const auto dest=block_at(address);
+            if (dest!=absent) transfers.push_back({source,dest,0});
+        }
         if (closed) blocks[source].exit=Exit::None;
     }
-    std::ranges::sort(transfers,[](auto a,auto b) {
+    // Field projections use the first physical slot as their witness.
+    // Keep the table order even when case bodies were laid out backwards
+    // or several non-adjacent slots share a destination.
+    std::vector<unsigned> prior;
+    if (partition.alias_paths && !transfers.empty()) {
+        std::ranges::stable_sort(transfers,{},&Transfer::source);
+        prior.resize(blocks.size(),absent);
+    } else std::ranges::sort(transfers,[](auto a,auto b) {
         return std::pair{a.source,a.dest}<std::pair{b.source,b.dest};
     });
     for (const auto &[source,dest,count]:transfers) {
-        if (!switch_edges.empty() && switch_edges.back()==std::pair{source,dest}) {
+        if (!prior.empty()) {
+            auto &slot=prior[dest];
+            if (slot!=absent && switch_edges[slot].first==source) {
+                table_counts[slot]+=count;
+                continue;
+            }
+            slot=static_cast<unsigned>(switch_edges.size());
+        } else if (!switch_edges.empty() && switch_edges.back()==std::pair{source,dest}) {
             table_counts.back()+=count;
             continue;
         }
@@ -187,6 +214,77 @@ std::size_t FunctionCFG::storage_bytes() const {
 const MicroIR &FunctionCFG::micro_ir() const {
     if (!micro) micro=std::make_shared<MicroIR>();
     return *micro;
+}
+
+std::vector<unsigned> FunctionCFG::acyclic_order(unsigned root) const {
+    if (root>=blocks.size() || !predecessors(root).empty()) return {};
+    std::vector<unsigned> remaining(blocks.size());
+    for (unsigned i=0;i<blocks.size();++i) remaining[i]=offsets[i+1]-offsets[i];
+    std::vector<unsigned> result,ready{root};
+    result.reserve(blocks.size());
+    while (!ready.empty()) {
+        const auto id=ready.back();
+        ready.pop_back();
+        result.push_back(id);
+        // Visit the direct target before fall-through so an unblocked
+        // continuation remains adjacent to its producer in the listing.
+        successors(id,[&](unsigned dst) { if (!--remaining[dst]) ready.push_back(dst); });
+    }
+    if (result.size()!=blocks.size()) return {};
+    return result;
+}
+
+bool CFGOrder::prepare(const FunctionCFG &cfg,unsigned root) {
+    const auto count=cfg.blocks.size();
+    if (root>=count || !offsets.empty()) return false;
+    offsets.reserve(count+1);
+    edges.reserve(cfg.parents.size());
+    schedule.reserve(count);
+    offsets.push_back(0);
+    for (unsigned i=0;i<count;++i) {
+        cfg.successors(i,[&](unsigned dest) {edges.push_back(dest);});
+        offsets.push_back(static_cast<unsigned>(edges.size()));
+    }
+    in_loop.resize(count);
+    std::vector<ComponentMark> marks(count);
+    const auto next=[&](unsigned id,std::size_t &cursor,unsigned &dest) {
+        const auto out=successors(id);
+        if (cursor==out.size()) return NextEdge::Done;
+        dest=out[cursor++];
+        return NextEdge::Visit;
+    };
+    const auto close=[&](std::span<const unsigned> group,unsigned) {
+        if (group.size()>1 || std::ranges::find(successors(group[0]),group[0])!=successors(group[0]).end()) {
+            for (auto id:group) in_loop[id]=true;
+            cyclic=true;
+        }
+        return true;
+    };
+    visit_components(root,[&](unsigned id)->ComponentMark & {return marks[id];},next,close,&schedule);
+    std::reverse(schedule.begin(),schedule.end());
+    return schedule.size()==count;
+}
+
+bool CFGOrder::first_iteration(const FunctionCFG &cfg,std::vector<std::pair<U32,U32>> *removed) {
+    if (!cyclic || schedule.empty()) return false;
+    const Dominators dom(schedule.front(),offsets,edges,[&](unsigned dst,auto visit) {
+        for (auto id:cfg.predecessors(dst)) visit(id);
+    });
+    unsigned keep=0;
+    for (unsigned id=0;id<cfg.blocks.size();++id) {
+        const auto out=successors(id);
+        offsets[id]=keep;
+        for (auto dst:out) {
+            if (!dom.dominates(dst,id)) edges[keep++]=dst;
+            else if (removed) removed->emplace_back(cfg.instructions[cfg.blocks[id].last].ip,
+                                                    cfg.instructions[cfg.blocks[dst].first].ip);
+        }
+    }
+    offsets.back()=keep;
+    if (keep==edges.size()) return false;
+    edges.resize(keep);
+    if (removed) std::ranges::sort(*removed);
+    return true;
 }
 
 const FunctionCFG &function_cfg(const Image &image,const FunctionCode &code) {

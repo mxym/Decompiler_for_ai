@@ -946,7 +946,7 @@ struct FlowAnalysis {
             cpu_distances(target);
         }
     }
-    void table_choices(unsigned target,GuardResult &result,const ReverseDominators *dom) const {
+    void table_choices(unsigned target,GuardResult &result,const Dominators *dom) const {
         if (code.switches.empty() || code.overlapping) return;
         for (std::size_t first=0,last;first<cfg->switch_edges.size();first=last) {
             const auto source=cfg->switch_edges[first].first;
@@ -995,7 +995,7 @@ struct FlowAnalysis {
             auto it = std::lower_bound(cfg->switch_edges.begin(), cfg->switch_edges.end(), std::pair{id, 0u});
             for (; it != cfg->switch_edges.end() && it->first == id; ++it) visit(it->second);
         };
-        const ReverseDominators dom(target, cfg->offsets, cfg->parents, successors);
+        const Dominators dom(target, cfg->offsets, cfg->parents, successors);
         if (!code.switches.empty()) {
             if (device) host_distances(*device,target,mode);
             device=nullptr;

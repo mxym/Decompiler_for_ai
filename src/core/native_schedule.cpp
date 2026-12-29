@@ -44,7 +44,7 @@ struct Graph {
     std::vector<Step> steps;
     std::vector<Block> blocks;
     std::vector<unsigned> offsets,edges,parents,order;
-    std::optional<ReverseDominators> dom;
+    std::optional<Dominators> dom;
     // Each test has at most one projectable input, the row immediately
     // preceding it. Key by that choice, never by a vector element address.
     struct Expressions {

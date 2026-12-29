@@ -57,7 +57,7 @@ value leaf fixed-read struct FixedStackTrace {
 value leaf scalar-slots struct ScalarSlots {
 value local stack-joins static std::optional<StackOrigin> stack_walk(
 value local stack-path std::optional<StackOrigin> stack_path_origin(
-value local stack-history std::vector<Write> writes;
+value local stack-history std::array<Write,128> writes;
 value local arithmetic-returns std::optional<NativeAnswer> arithmetic_return(
 value local vector-origin class XmmTrace
 value local callee-writes bool LeafWrites::prove(
@@ -121,8 +121,12 @@ FOLDS = {
     "stack-history": ("MemoryTrace", "const auto hit=writes.reaching(pos,{start,bits,epoch});"),
     "stack-joins": ("MemorySSA", "const MemorySSA ssa(projection,remaining,use,"),
     "stack-predecessors": ("MemorySSA", "stack_origin(image,*g.cfg,entry,ip,read,remaining,g.origin)"),
+    "loop-inputs": ("FunctionCFG", "graph.first_iteration(*cfg,slots ? &repeats : nullptr)"),
 }
-MOVED = {}
+MOVED = {
+    # The dense walk used a vector between the fixed array and MemoryTrace.
+    "stack-history": ("local", "std::vector<Write> writes;"),
+}
 
 
 def git(*args):

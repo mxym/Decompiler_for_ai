@@ -32,6 +32,16 @@ struct CFGExceptionEdges {
     std::size_t storage_bytes() const { return sizeof(*this)+edges.capacity()*sizeof(Edge); }
 };
 
+// Refine the same instruction graph for consumers that transfer facts
+// at calls. Extra cuts are ordinary starts, never exceptional inputs.
+// Alias analysis must also account for possible local successors that
+// are not confirmed table slots. These have zero multiplicity.
+struct CFGPartition {
+    std::uint32_t entry=UINT32_MAX;
+    std::span<const std::uint32_t> starts{};
+    bool split_calls=false,alias_paths=false;
+};
+
 // Indices into instructions, including both endpoints. A branch into a
 // physical call target is still a normal edge, but cannot by itself
 // establish the value at that entry. Exceptional and call edges never
@@ -47,18 +57,19 @@ struct FunctionCFG {
     // Listing storage is borrowed. Its instructions must remain frozen
     // throughout use. The FunctionCode adapter owns its compact sequence.
     explicit FunctionCFG(const FlowListing &code,std::shared_ptr<const CFGExceptionEdges> eh={},
-                         std::optional<FlowRange> range={},std::span<const std::uint32_t> secondary={});
+                         std::optional<FlowRange> range={},std::span<const std::uint32_t> secondary={},
+                         CFGPartition partition={});
     // A proven contracted selection can connect adjacent retained
     // instructions separated by the bytes of the folded table.
     FunctionCFG(const FunctionCode &code,std::uint16_t subsystem,
-                std::span<const std::uint32_t> contracted_falls={});
+                std::span<const std::uint32_t> contracted_falls={},CFGPartition partition={});
     FunctionCFG(const FunctionCFG &)=delete;
     FunctionCFG &operator=(const FunctionCFG &)=delete;
     std::span<const FlowInstruction> instructions;
     std::vector<Block> blocks;
     std::vector<unsigned> owner,offsets,parents;
     std::vector<std::array<std::uint32_t,4>> branches;
-    // One sorted pair per distinct local successor. A positive count
+    // One pair per distinct local successor, grouped by source. A positive count
     // denotes proven physical table slots. Zero is a recovered indirect
     // successor with no unconditional table proof.
     std::vector<std::pair<unsigned,unsigned>> switch_edges;
@@ -68,6 +79,7 @@ struct FunctionCFG {
     bool may_repeat=false;
     unsigned index_at(std::uint32_t ip) const;
     unsigned block_at(std::uint32_t ip) const;
+    std::vector<unsigned> acyclic_order(unsigned root) const;
     bool external(unsigned block) const;
     bool call_entry(unsigned block,std::uint32_t entry) const;
     bool has_extra_entry(std::uint32_t entry) const;
@@ -79,7 +91,7 @@ struct FunctionCFG {
         if (b.taken!=absent) visit(b.taken);
         if (b.fall!=absent && b.fall!=b.taken) visit(b.fall);
         if (switch_edges.empty() || instructions[b.last].flow!=Flow::IndirectJump) return;
-        auto it=std::lower_bound(switch_edges.begin(),switch_edges.end(),std::pair{block,0u});
+        auto it=std::ranges::lower_bound(switch_edges,block,{},&std::pair<unsigned,unsigned>::first);
         for (;it!=switch_edges.end() && it->first==block;++it) visit(it->second);
     }
     const MicroIR &micro_ir() const;
@@ -95,7 +107,27 @@ private:
     mutable std::shared_ptr<KnownCache> numeric;
     bool outside_call_root=false;
     template<class Code> void build(const Code &code,std::optional<FlowRange> range,
-                                    std::span<const std::uint32_t> contracted_falls);
+                                    std::span<const std::uint32_t> contracted_falls,CFGPartition partition);
+};
+
+// Forward edge CSR, reverse postorder and cyclic membership of a requested
+// graph. The edges are projections of FunctionCFG, including verified
+// dispatch, and contain no independently discovered control transfers.
+// Unreachable blocks never acquire an entry state.
+struct CFGOrder {
+    std::vector<unsigned> offsets,edges,schedule;
+    std::vector<bool> in_loop;
+    bool cyclic=false;
+
+    bool prepare(const FunctionCFG &cfg,unsigned root);
+    std::span<const unsigned> successors(unsigned id) const {
+        return std::span(edges).subspan(offsets[id],offsets[id+1]-offsets[id]);
+    }
+    // A natural iteration ends on a return to a dominator. Other cycles
+    // (including irreducible ones) retain every competing predecessor.
+    // Only this projection changes. The original graph remains available
+    // for queries that must consider subsequent iterations.
+    bool first_iteration(const FunctionCFG &cfg,std::vector<std::pair<std::uint32_t,std::uint32_t>> *removed);
 };
 
 // Valid until the owning FunctionCode is destroyed or relinked.

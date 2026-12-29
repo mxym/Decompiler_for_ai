@@ -4,10 +4,11 @@
 #include <vector>
 
 namespace dfa::native {
-// Dominators of the graph rooted at a query target, with every edge reversed.
-// A branch dominates a successor here exactly when that successor must revisit
-// the branch before it can reach the target. An unreachable node has rank zero.
-class ReverseDominators {
+// Dominators relative to either a function entry (forward CSR) or a
+// query target (reverse CSR). Reverse dominance means a path from a
+// successor to the target necessarily revisits the dominating branch.
+// Unreachable nodes have rank zero in either orientation.
+class Dominators {
     struct Node {
         unsigned block = 0, parent = 0, semi = 0, label = 0, ancestor = 0, idom = 0;
         unsigned bucket = 0, next = 0;
@@ -16,13 +17,13 @@ class ReverseDominators {
     std::vector<Node> nodes{1};
 
 public:
-    template<class Successors>
-    ReverseDominators(unsigned target, std::span<const unsigned> offsets, std::span<const unsigned> parents,
-                      Successors successors, std::vector<unsigned> *postorder = nullptr) : rank(offsets.size() - 1) {
+    template<class Incoming>
+    Dominators(unsigned root, std::span<const unsigned> offsets, std::span<const unsigned> edges,
+               Incoming incoming, std::vector<unsigned> *postorder = nullptr) : rank(offsets.size() - 1) {
         // A layout over a whole function also needs the finishing order.
         // Produce it during numbering instead of traversing every edge twice.
         if (postorder) nodes.reserve(offsets.size());
-        // Number the reverse DFS without using the host call stack. The edge
+        // Number the DFS without using the host call stack. The edge
         // cursor uses a field that is free until we build semidominator buckets.
         auto enter = [&](unsigned block, unsigned parent) {
             const auto id = static_cast<unsigned>(nodes.size());
@@ -31,15 +32,15 @@ public:
             rank[block] = id;
             return id;
         };
-        for (auto v = enter(target, 0); v;) {
+        for (auto v = enter(root, 0); v;) {
             auto &node = nodes[v];
             if (node.next == offsets[node.block + 1]) {
                 if (postorder) postorder->push_back(node.block);
                 node.next = 0;
                 v = node.parent;
             } else {
-                const auto pred = parents[node.next++];
-                if (!rank[pred]) v = enter(pred, v);
+                const auto dest = edges[node.next++];
+                if (!rank[dest]) v = enter(dest, v);
             }
         }
 
@@ -60,7 +61,7 @@ public:
         };
         for (auto v = static_cast<unsigned>(nodes.size() - 1); v > 1; --v) {
             auto &node = nodes[v];
-            successors(node.block, [&](unsigned block) {
+            incoming(node.block, [&](unsigned block) {
                 if (const auto pred = rank[block])
                     node.semi = std::min(node.semi, nodes[eval(pred)].semi);
             });
