@@ -6,6 +6,8 @@
 #include "native_call_path.hpp"
 #include "native_entry_reads.hpp"
 #include "native_function.hpp"
+#include "native_function_cfg.hpp"
+#include "native_micro_ir.hpp"
 #include "native_local.hpp"
 #include "native_noreturn.hpp"
 #include "native_pe_runtime.hpp"
@@ -95,6 +97,9 @@ struct WinReadLinks {
         std::uint32_t next=0;
         std::uint8_t possible=0;
         std::uint8_t fragmented=0;
+        // Every transfer of XMM0 to this child also submits the
+        // address of a private local at the first integer ordinal.
+        bool private_first=true;
         Integers integer{};
         std::array<std::uint8_t,4> whole{15,15,15,15};
         std::array<std::array<std::uint16_t,4>,4> vector{};
@@ -650,7 +655,7 @@ struct Entry {
     Byte scratch_live=0;
     U32 allocation=0; // valid only for the SUB just after a checked probe
     unsigned scalar=0; // definitely narrow or independent of a result pointer
-    bool accumulator=false;
+    Byte accumulator=0;
     unsigned allocator=0; // exact copies of an allocator return
     WinImportRegisters imports;
     std::array<Byte,16> result_alias{};
@@ -780,7 +785,7 @@ struct Entry {
         extra_xmm={};
         lanes.call(preserved);
         scalar&=~clobber;
-        accumulator=false;
+        accumulator=0;
         allocator=(trusted ? allocator&~clobber : 0u)|unsigned(allocates);
     }
 };
@@ -874,7 +879,7 @@ struct Audit {
     bool late_index=false,padded_import=false,base_status=false;
     std::map<U32,Entry> deferred;
     std::map<U32,int> recursive;
-    bool recursive_conflict=false,other_transfer=false;
+    bool recursive_conflict=false,other_transfer=false,first_address=false;
     Byte untouched=255;
     bool entry_prefix=true;
     U32 return_entry=0;
@@ -1081,8 +1086,11 @@ struct Audit {
             }
         }
         it->possible|=pending;
-        if (VectorOrigins::read(s.lanes.regs[0],15))
+        if (VectorOrigins::read(s.lanes.regs[0],15)) {
             it->next=(!it->next || it->next==next) ? next : UINT32_MAX;
+            const auto first=s.relative[EntryReads::win[0]],sp=s.relative[4];
+            it->private_first&=win64_abi.call_frame(sp) && first<0 && first>=sp+int(win64_abi.shadow);
+        }
         for (unsigned i=0;i<4;++i) {
             if (VectorOrigins::read(s.lanes.regs[i],3) && !s.lanes.scalar_origin(i,64))
                 it->fragmented|=static_cast<Byte>(1u<<i);
@@ -1219,8 +1227,9 @@ struct Audit {
         if (source>=0) s.copies[dest]=moved;
     }
 
-    void returning(Byte outputs,bool allocator,bool integer=false) {
-        reads.integer_exits=(!reads.normal || reads.integer_exits) && integer;
+    void returning(Byte outputs,bool allocator,Byte integer=0) {
+        reads.status_bytes=reads.normal ? reads.status_bytes&integer : integer;
+        reads.integer_exits=reads.status_bytes==15;
         reads.allocator_result=(!reads.normal || reads.allocator_result) && allocator;
         if (!reads.normal) reads.returned_storage=outputs;
         else reads.returned_storage&=outputs;
@@ -1330,6 +1339,10 @@ struct Audit {
         const auto m=ins.mnemonic;
         const bool write=(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)!=0;
         const bool read=(v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && (op || !fixed_memory_assignment(ins,ops));
+        if ((s.intact&2) && m==ZYDIS_MNEMONIC_MOV && ins.address_width==64 &&
+            v.mem.base==ZYDIS_REGISTER_RCX && v.mem.index==ZYDIS_REGISTER_NONE &&
+            !v.mem.disp.value && (read || write) && v.size && v.size<=64 &&
+            !(ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_LOCK))) first_address=true;
         // A callee may receive &slot through a register. A null
         // test, address calculation, or store-through is not a read
         // of the caller's bytes. Require an exact scalar MOV from
@@ -1508,27 +1521,29 @@ struct Audit {
     // Keep this stricter than scalar_result. An implicit or partial
     // write, or one that merely recycles the old RAX, cannot by
     // itself prove an integer result on this predecessor.
-    static bool accumulator_write(bool live,const Ins &ins,const Operand *v,unsigned i) {
+    static Byte accumulator_write(Byte live,const Ins &ins,const Operand *v,unsigned i) {
         const auto &a=v[i];
-        if (a.size<32 || !(a.actions&ZYDIS_OPERAND_ACTION_WRITE)) return false;
+        if (!(a.actions&ZYDIS_OPERAND_ACTION_WRITE)) return 0;
+        if (a.size<32)
+            return !i && a.reg.value==ZYDIS_REGISTER_AL && ins.meta.category==ZYDIS_CATEGORY_SETCC ? 1 : 0;
         if (ins.mnemonic==ZYDIS_MNEMONIC_CDQE) return live;
-        if (i || ins.operand_count_visible<2) return false;
-        if (direct_gpr_literal(ins,v)) return true;
+        if (i || ins.operand_count_visible<2) return 0;
+        if (direct_gpr_literal(ins,v)) return 15;
         switch (ins.mnemonic) {
         case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX:
         case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD:
-            return v[1].type==ZYDIS_OPERAND_TYPE_MEMORY;
+            return v[1].type==ZYDIS_OPERAND_TYPE_MEMORY ? 15 : 0;
         case ZYDIS_MNEMONIC_LEA:
-            return v[1].type==ZYDIS_OPERAND_TYPE_MEMORY && v[1].mem.base==ZYDIS_REGISTER_RIP;
+            return v[1].type==ZYDIS_OPERAND_TYPE_MEMORY && v[1].mem.base==ZYDIS_REGISTER_RIP ? 15 : 0;
         case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR:
         case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB:
-            return live && (a.actions&ZYDIS_OPERAND_ACTION_READ);
+            return (a.actions&ZYDIS_OPERAND_ACTION_READ) ? live : 0;
         case ZYDIS_MNEMONIC_IMUL:
-            return live && ((a.actions&ZYDIS_OPERAND_ACTION_READ) ||
+            return ((a.actions&ZYDIS_OPERAND_ACTION_READ) ||
                 (ins.operand_count_visible==3 && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                  v[1].reg.value==a.reg.value && v[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-                 v[2].imm.value.u));
-        default: return false;
+                 v[2].imm.value.u)) ? live : 0;
+        default: return 0;
         }
     }
 
@@ -1599,7 +1614,7 @@ struct Audit {
                     s.scratch_live=0;
                 }
                 s.scalar&=~(1u<<id);
-                if (!id) s.accumulator=false;
+                if (!id) s.accumulator=0;
                 s.allocator&=~(1u<<id);
                 s.intact&=~(1u<<id);
                 s.relative[id]=none;
@@ -1754,7 +1769,7 @@ struct Audit {
         if (more.complete && more.normal && !more.conflict && !more.escaped &&
             !more.self_call && !child.other_transfer)
             reads.independent_return|=more.independent_return;
-        if (more.normal) returning(more.returned_storage,more.allocator_result,more.integer_exits);
+        if (more.normal) returning(more.returned_storage,more.allocator_result,more.status_bytes);
         reads.touches_xmm0|=more.touches_xmm0;
         reads.buffer_exclusions|=more.buffer_exclusions;
         reads.scalar_result|=more.scalar_result;
@@ -2209,7 +2224,7 @@ struct Audit {
                         if (!added && it->second!=s.relative[4]) recursive_conflict=true;
                     } else other_transfer=true;
                     if (prologue_probe(s,ip,ins)) {
-                        s.accumulator=false;
+                        s.accumulator=0;
                         s.reset_outgoing();
                         s.stack_values={};
                         s.staged_pointer={};
@@ -2459,6 +2474,10 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
     auto &out=audit.reads;
     if (audit.links) out.links=std::move(audit.links);
     consumed_lanes(out);
+    if (audit.first_address && !audit.other_transfer && !out.self_call && !owner && !path)
+        out.pointer_leaf=out.complete && out.independent_return && !out.terminated && !out.conflict &&
+            !out.escaped && !out.indexed && !out.saved_home && !out.through && !out.links &&
+            !out.untraced && !out.returned_storage && out.gpr[0]==255 && out.demanded[0]==255;
     if (!owner && !path && !classify && !copies && audit.untouched && !audit.other_transfer &&
         out.complete && out.normal && !out.terminated && !out.escaped && !out.indexed &&
         !out.conflict && !out.modified && !out.returned_storage && !out.return_lanes &&
@@ -2831,7 +2850,7 @@ void win64_forwarded_reads(const Image &image,WinEntryReads &out,unsigned &work)
     consumed_bytes(image,out,successors,work);
 }
 
-bool win64_integer_use(const Ins &ins,const Operand *v) {
+static bool consumes_accumulator(const Ins &ins,const Operand *v) {
     if (ins.operand_count_visible!=2 || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)))
         return false;
     const auto accumulator=[](const Operand &a) {
@@ -2854,7 +2873,197 @@ bool win64_integer_use(const Ins &ins,const Operand *v) {
         accumulator(v[1]);
 }
 
+// A register exchange transports a value. Its use as an address, or
+// an unconditional store through memory, observes that value. Keep
+// this evidence distinct from an unambiguous integer result channel.
+static bool observes_result(const MicroOp &op,const FunctionOp &row,Flow flow) {
+    const auto &ins=*op.ins;
+    if (!op.gpr(0).read) return false;
+    if (flow!=Flow::Next)
+        return !row.direct && !row.linked() && ins.operand_count_visible==1 &&
+            (ins.mnemonic==ZYDIS_MNEMONIC_CALL || ins.mnemonic==ZYDIS_MNEMONIC_JMP) &&
+            ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR;
+    if (address_hint(ins) || !visible_data(ins)) return false;
+    const auto operands=op.operands.first(ins.operand_count_visible);
+    if (operands.size()==2 && operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        operands[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        operands[0].reg.value==operands[1].reg.value &&
+        (ins.mnemonic==ZYDIS_MNEMONIC_MOV || ins.mnemonic==ZYDIS_MNEMONIC_CMP ||
+         ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB)) return false;
+    for (const auto &v:operands) {
+        if (v.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            (gpr_number(v.mem.base)==0 || gpr_number(v.mem.index)==0)) return true;
+        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(v.reg.value)!=0) continue;
+        if (v.reg.value!=ZYDIS_REGISTER_AH && (v.actions&ZYDIS_OPERAND_ACTION_READ) &&
+            !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return true;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_XCHG && v.size>=32 && op.memory().writes) return true;
+    }
+    return false;
+}
+
+// Follow one unbroken part of the frozen block. Both questions stop
+// on the first clobber, including partial or conditional changes.
+// A scalar identity requires stricter corroboration than a getter.
+WinResultUse win64_result_use(const Image &image,const FunctionCode &code,U32 call,unsigned &work) {
+    const auto &cfg=function_cfg(image,code);
+    const auto at=cfg.index_at(call);
+    if (at==FunctionCFG::absent || cfg.instructions[at].stops()) return {};
+    auto row=code.ops.find(call);
+    if (row==code.ops.end()) return {};
+    const auto &block=cfg.blocks[cfg.owner[at]];
+    bool integer=true;
+    for (unsigned i=at+1;i<=block.last && work && (integer || i-at<=16);++i) {
+        --work;
+        const auto &flow=cfg.instructions[i];
+        if (++row==code.ops.end() || row->first!=flow.ip || row->second.incoming ||
+            row->second.non_branch_entry || row->second.remote_label ||
+            cfg.instructions[i-1].ip+cfg.instructions[i-1].length!=flow.ip) break;
+        const auto op=cfg.micro_ir().read(image,flow.ip,flow.length);
+        if (!op || micro::opaque(*op.ins)) break;
+        const auto &ins=*op.ins;
+        const bool data=flow.flow==Flow::Next;
+        integer&=data && !row->second.indirect_entry;
+        if (integer && consumes_accumulator(ins,op.operands.data()))
+            return {i-at<=16 && observes_result(op,row->second,flow.flow),true};
+        if (i-at<=16 && observes_result(op,row->second,flow.flow)) return {true,false};
+        if (!data || (!address_hint(ins) && !visible_data(ins))) break;
+        const auto rax=op.gpr(0),xmm=op.low_vector(0);
+        if (rax.read || rax.written) break;
+        if (ins.operand_count_visible!=2 || ins.address_width!=64 || xmm.read || xmm.written ||
+            op.gpr(4).written || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) ||
+            (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_LEA)) integer=false;
+        if (integer && op.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            const auto &dst=op.operands[0];
+            if (dst.mem.base!=ZYDIS_REGISTER_RSP || dst.mem.index!=ZYDIS_REGISTER_NONE ||
+                dst.mem.disp.value<0) integer=false;
+        }
+    }
+    return {};
+}
+
 namespace {
+// An incoming XMM0 can be preserved by a branch of an integer
+// function. The consumer must actually see RAX, and no continuation
+// may read that same vector result. A reference before this call is
+// relevant only if a back edge can still reach it with the value live.
+struct ResultLanes : AbiEquation<ResultLanes> {
+    unsigned live=15,observed=0;
+    static bool update(ResultLanes &row) {
+        const auto before=row.observed;
+        for (const auto child:row.dependencies) row.observed|=row.live&child->observed;
+        return before!=row.observed;
+    }
+
+    static bool status_test(const Image &image,const FunctionCFG &cfg,unsigned i,unsigned &work) {
+        if (work<2 || i+2>=cfg.instructions.size()) return false;
+        const auto &call=cfg.instructions[i],&use=cfg.instructions[i+1],&branch=cfg.instructions[i+2];
+        if (use.ip!=call.ip+call.length || use.flow!=Flow::Next || branch.ip!=use.ip+use.length ||
+            branch.flow!=Flow::Conditional || cfg.owner[i]!=cfg.owner[i+1] || cfg.owner[i+2]!=cfg.owner[i+1]) return false;
+        work-=2;
+        const auto test=cfg.micro_ir().read(image,use.ip,use.length);
+        const auto jump=cfg.micro_ir().read(image,branch.ip,branch.length);
+        return test && jump && test.ins->mnemonic==ZYDIS_MNEMONIC_TEST &&
+            (jump.ins->mnemonic==ZYDIS_MNEMONIC_JZ || jump.ins->mnemonic==ZYDIS_MNEMONIC_JNZ) &&
+            test.ins->operand_count_visible==2 && test.operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            test.operands[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            test.operands[0].reg.value==ZYDIS_REGISTER_AL && test.operands[1].reg.value==ZYDIS_REGISTER_AL;
+    }
+
+    // Do not model a call as an unconditional vector overwrite.
+    // Reject unknown continuations and keep following the actual
+    // lanes even across an ordinary direct ABI boundary.
+    void step(const Image &image,const FunctionCFG &cfg,unsigned i,U32 target,unsigned &work) {
+        const auto &flow=cfg.instructions[i];
+        const auto op=cfg.micro_ir().read(image,flow.ip,flow.length);
+        if (!op || flow.interrupt || flow.no_return || micro::opaque(*op.ins) ||
+            restores_vector_state(op.ins->mnemonic) ||
+            (flow.flow==Flow::Stop && op.ins->mnemonic!=ZYDIS_MNEMONIC_RET)) {
+            observed|=live;
+            live=0;
+            return;
+        }
+        const auto v=op.low_vector(0);
+        observed|=live&static_cast<unsigned>(v.read);
+        live&=~static_cast<unsigned>(v.read|v.replaced);
+        // Another call of this very target is checked by the same
+        // bank proof. Its return may still carry the old XMM0.
+        if (!live || flow.flow!=Flow::Call || (target && flow.target==target)) return;
+        if (flow.target && flow.target!=UINT32_MAX && abi_at(image,flow.target).id==AbiId::Win64 &&
+            work>=win64_read_limit) {
+            const auto child=cached_stack_reads(image,flow.target,work);
+            if (child.complete && child.normal && !child.conflict && !child.escaped &&
+                !child.self_call && !child.indexed && !(child.through&16) &&
+                !child.xmm[0] && !child.consumed[0]) {
+                live&=child.return_lanes;
+                // An internal caller with no vector use may test a
+                // narrow integer predicate. The consumed first GPR,
+                // complete status on every exit and immediate branch
+                // rule out a second simultaneous scalar return.
+                if (live && !target && child.status_bytes && child.gpr[0]==255 &&
+                    child.demanded[0]==255 && !child.touches_xmm0 && !child.returned_storage &&
+                    child.return_lanes==15 && status_test(image,cfg,i,work)) live=0;
+                return;
+            }
+        }
+        observed|=live;
+        live=0;
+    }
+};
+
+bool ignores_vector(const Image &image,const FunctionCFG &cfg,U32 next,U32 target,AbiBudget &budget) {
+    auto &work=budget.remaining;
+    const auto at=cfg.index_at(next);
+    if (at==FunctionCFG::absent || cfg.exceptions || cfg.blocks.size()>=work ||
+        cfg.has_extra_entry(cfg.instructions.front().ip)) return false;
+    std::vector<ResultLanes> rows(cfg.blocks.size()+1);
+    // A virtual first block keeps the suffix distinct from a back
+    // edge into the prefix of this same basic block.
+    for (unsigned k=0;k<rows.size();++k) {
+        const bool root=k==cfg.blocks.size();
+        const auto index=root ? cfg.owner[at] : k;
+        const auto &block=cfg.blocks[index];
+        auto &row=rows[k];
+        for (unsigned i=root ? at : block.first;i<=block.last && row.live;++i) {
+            if (!work) return false;
+            --work;
+            row.step(image,cfg,i,target,work);
+        }
+        if (!row.live) continue;
+        if (block.exit!=FunctionCFG::Exit::None && block.exit!=FunctionCFG::Exit::Stop)
+            row.observed|=row.live;
+        cfg.successors(index,[&](unsigned child){row.depends(rows[child]);});
+    }
+    return solve_abi(rows.back(),budget,ResultLanes::update) && !rows.back().observed;
+}
+
+// Local corroboration cannot spend another site's relay allowance.
+// Both cached and cold child inspections debit this same budget.
+bool ignores_vector(const Image &image,const FunctionCode &code,U32 next,U32 target) {
+    if (!next || !code.bound || code.windowed || code.fragment || code.inferred || code.overlap ||
+        code.switch_limited || code.resume_rva || !code.partial.empty() ||
+        code.ops.size()>win64_read_limit) return false;
+    AbiBudget budget{3*win64_read_limit};
+    return ignores_vector(image,function_cfg(image,code),next,target,budget);
+}
+
+bool ignores_vector(const Image &image,U32 entry,U32 next,unsigned &work) {
+    const auto piece=image.runtime_piece(entry);
+    if (!piece || piece->entry!=entry || piece->begin!=entry || piece->end!=piece->entry_end ||
+        piece->handler_flags || !piece->win64_unwind || next>=piece->end ||
+        piece->end-entry>std::min(4096u,work) || !image.loader_unchanged(entry,piece->end-entry) ||
+        !image.contiguous_code(entry,piece->end-entry) || !image.readonly_section(entry,piece->end-entry,true))
+        return false;
+    const FlowRange range{entry,piece->end};
+    const auto listing=peer_listing(image,range,nullptr);
+    AbiBudget budget{work};
+    const auto ok=budget.spend(static_cast<unsigned>(listing.ops.size())) && !listing.ops.empty() &&
+        listing.ops.front().ip==entry && !listing.overlapping && listing.partial.empty() &&
+        listing.switches.empty() && listing.jumps.empty() &&
+        ignores_vector(image,FunctionCFG(listing,{},range),next,0,budget);
+    work=budget.remaining;
+    return ok;
+}
+
 Byte forwarded_bank(const WinReadLinks::Edge &edge,Byte mask) {
     Byte forwarded=0;
     for (unsigned i=0;i<4;++i) for (unsigned j=0;j<4;++j) {
@@ -2882,13 +3091,14 @@ bool returned_vector(const Image &image,const WinEntryReads &r,Byte mask,bool in
     if (!possible) return false;
     if (!integer || !integer_path(r) || r.return_lanes!=15 || !next || next==UINT32_MAX || !work)
         return true;
+    // With no frozen caller only the first in-range instruction can
+    // corroborate the integer channel.
     --work;
-    Ins ins;
-    Operand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     const auto frame=image.runtime_piece(next);
-    return !frame || frame->begin==next || !intel_decoder().read(image.at(next,true),ins,v) ||
-        !ins.length || ins.length>frame->end-next || !image.loader_unchanged(next,ins.length) ||
-        !image.readonly_section(next,ins.length,true) || !win64_integer_use(ins,v);
+    const auto op=MicroIR{}.read(image,next);
+    return !frame || frame->begin==next || !op || !op.ins->length || op.ins->length>frame->end-next ||
+        !image.loader_unchanged(next,op.ins->length) || !image.readonly_section(next,op.ins->length,true) ||
+        !consumes_accumulator(*op.ins,op.operands.data());
 }
 
 // A row proves that a particular bank dies on every direct relay.
@@ -2898,7 +3108,17 @@ bool returned_vector(const Image &image,const WinEntryReads &r,Byte mask,bool in
 struct BankProof : AbiEquation<BankProof> {
     std::shared_ptr<const WinReadLinks> links;
     Byte mask=0;
-    bool integer=false,proven=false;
+    bool integer=false,proven=false,internal=false;
+    // XMM0 can remain physically unchanged through a leaf with an
+    // actual pointer as its first parameter. Require a local address
+    // in RCX on every visit and a complete parent register audit
+    // showing no use or further return of that vector. Never use a
+    // bare RET or an opaque helper to disambiguate a scalar identity.
+    bool local_pointer(const Image &image,const WinReadLinks::Edge &edge,const WinEntryReads &leaf,unsigned &work) const {
+        return internal && edge.private_first && edge.next && edge.next!=UINT32_MAX &&
+            leaf.pointer_leaf && !leaf.touches_xmm0 && leaf.return_lanes==15 && !leaf.typed &&
+            ignores_vector(image,links->owner,edge.next,work);
+    }
     static bool update(BankProof &row) {
         if (row.proven || !std::ranges::all_of(row.dependencies,[](auto n){return n->proven;}))
             return false;
@@ -2923,7 +3143,7 @@ bool unread(const WinEntryReads &r,Byte bank,Scope scope,bool root=false) {
 }
 
 bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank,bool integer,
-                 unsigned &work,Scope scope=Scope::Entry) {
+                 unsigned &work,Scope scope=Scope::Entry,const FunctionCode *code=nullptr,U32 next_ip=0) {
     const auto remaining=static_cast<Byte>(out.through&bank);
     if (!out.complete || out.indexed || !out.links || owner==out.links->owner || !remaining)
         return false;
@@ -2938,7 +3158,8 @@ bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank
     if (integer && !site) {
         const auto caller=cached_stack_reads(image,owner,work);
         integer=caller.complete && caller.normal && !caller.indexed && !caller.conflict &&
-            !caller.touches_xmm0 && !caller.return_lanes && !caller.self_call;
+            !caller.return_lanes && !caller.self_call && (!caller.touches_xmm0 ||
+            (code && ignores_vector(image,*code,next_ip,out.links->owner)));
     }
     if (out.return_lanes && !integer)
         for (unsigned i=0;i<4;++i)
@@ -2966,7 +3187,8 @@ bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank
             // discharge that obligation.
             if ((bank==255 && !site && std::ranges::any_of(child.bytes,[](Byte b){return b!=0;})) ||
                 !unread(child,mask,scope) ||
-                returned_vector(image,child,mask,row.integer,edge.next,work)) return false;
+                (returned_vector(image,child,mask,row.integer,edge.next,work) &&
+                 !row.local_pointer(image,edge,child,work))) return false;
             // A known external boundary in the caller can rule out
             // residuals behind two consumed lower arguments only at
             // this site. Never propagate this as an entry summary.
@@ -2986,6 +3208,8 @@ bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank
                 next.links=child.links;
                 next.mask=more;
                 next.integer=result;
+                next.internal=integer && bank==255 && !site && !child.touches_xmm0 &&
+                    !child.return_lanes && !child.untraced && !child.saved_home;
                 pending.push_back(&next);
             }
             row.depends(next);
@@ -3054,10 +3278,12 @@ void win64_check_suffix(const Image &image,U32 target,CallInputs &in) {
     in.entry_reads=in.unresolved=0;
 }
 
-bool win64_empty_chain(const Image &image,U32 owner,const WinEntryReads &out,bool integer,unsigned &work) {
+bool win64_empty_chain(const Image &image,U32 owner,const WinEntryReads &out,bool integer,unsigned &work,
+                       const FunctionCode *code,U32 next) {
     if ((out.through&3) || !out.independent_return || out.modified || out.escaped ||
         out.prior_contents || std::ranges::any_of(out.bytes,[](Byte b){return b!=0;})) return false;
-    if (out.through || !out.links) return unused_bank(image,owner,out,255,integer,work);
+    if (out.through || !out.links)
+        return unused_bank(image,owner,out,255,integer,work,Scope::Entry,code,next);
     // The short positive-witness pass may have cleared every through
     // bit. Recheck the original routes before claiming absence even
     // when the first child looked dead at its own entry.
@@ -3067,7 +3293,7 @@ bool win64_empty_chain(const Image &image,U32 owner,const WinEntryReads &out,boo
         --work;
         entry.through|=edge.possible;
     }
-    return unused_bank(image,owner,entry,255,integer,work);
+    return unused_bank(image,owner,entry,255,integer,work,Scope::Entry,code,next);
 }
 
 // Site-local only. The caller has supplied no post-call argument

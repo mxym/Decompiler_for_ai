@@ -257,7 +257,63 @@ def padded_self(exe, path):
         assert not inspect(**change), change
 
 
+def frame_return(exe, path):
+    start, end = B("4883ec28"), B("4883c428 c3")
+    info = "01040100 04420000"
+
+    def block(at, prefix, target, suffix):
+        site = at + len(start) + len(prefix)
+        return start + prefix + direct(0xe8, site, target) + suffix + end
+
+    def inspect(*, before=B("0f57c0 ff13"), after=B("4c8b4c2420 488d1424 89c3"),
+                frame=B("488d4c2420"), body=B("c60101 c3"), nested=b"", observer=None,
+                label=b"", predicate=None, test=B("84c0")):
+        base = B("85db 75") + bytes([5 + len(end)]) + B("b801000000") + end
+        root = block(0x1000, base+B("31c9 31d2"), 0x1040, B("b802000000"))
+        if predicate:
+            nested += B("488d4c2420")
+            second = 0x1040+len(start)+len(frame)+5+len(nested)
+            nested += direct(0xe8, second, 0x10c0) + test + B("7502 ff13")
+        child = block(0x1040, frame, 0x1080, nested)
+        pc = 0x1100 + len(start) + len(before)
+        if observer:
+            after += direct(0xe8, pc+5+len(after), 0x10c0)
+        caller = block(0x1100, before, 0x1000, after+label)
+        parts = [p.ljust(64, b"\xcc") for p in (root, child, body, observer or predicate or B("c3"))]
+        data, entries = program(parts + [caller])
+        assert entries == [0x1000, 0x1040, 0x1080, 0x10c0, 0x1100]
+        append_unwind(data, [info, info, "01000000", "01000000", info])
+        struct.pack_into("<I", data, 0x98+16, entries[-1])
+        path.write_bytes(data)
+        exact = f"explain call:rva:{pc:x} 1"
+        whole = "explain entry 64"
+        first, full, again = map(text, run(exe, path, [exact, whole, exact], mode="--session-compact"))
+        assert first == again
+        assert ("sub_1000()" in first) == ("sub_1000()" in full), (first, full)
+        return "sub_1000()" in first
+
+    # The leaf receives &local in RCX. The middle function never
+    # reads XMM0, and the outer caller needs only the integer result.
+    assert inspect()
+    assert inspect(after=B("89c3"))
+    assert inspect(label=B("83eb01 75fb 0f57c0 0f28c8"))
+    assert inspect(observer=B("0f57c0 c3"), label=B("0f28c8"))
+    assert inspect(predicate=B("803900 0f95c0 c3"))
+    for opts in (dict(predicate=B("803900 0f95c0 c3"), test=B("85c0")),
+                 dict(predicate=B("803900 0f95c4 c3")), dict(predicate=B("803900 b001 c3")),
+                 dict(nested=B("ff13")), dict(before=B("ff13 31c9")), dict(frame=B("4889d9")),
+                 dict(frame=B("488d4c2410")), dict(body=B("c3")), dict(body=B("488bc1 c3")),
+                 dict(body=B("4401c0 c60101 c3")), dict(body=B("660f7ec0 c60101 c3")),
+                 dict(nested=B("0f28c8")), dict(label=B("0f28c8")), dict(label=B("7503 0f28c8")),
+                 dict(label=B("f30f10c1 0f28c8")), dict(label=B("ff13")),
+                 dict(after=B("b001 89c3")), dict(after=B("0f57c0 89c3")),
+                 dict(after=B("31c0 89c3")), dict(after=B("0f45c2 89c3")),
+                 dict(observer=B("660f7ec0 c3")), dict(observer=B("c3"), label=B("0f28c8"))):
+        assert not inspect(**opts), opts
+
+
 def win64(exe, path):
+    frame_return(exe, path)
     padded_self(exe, path)
     consumed_cycles(exe, path)
     disputed_lanes(exe, path)

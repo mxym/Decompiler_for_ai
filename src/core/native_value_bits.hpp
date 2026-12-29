@@ -491,26 +491,6 @@ public:
     }
 };
 
-// A leaf expression may bypass a conditional only along a unique
-// contiguous prefix. Never bypass a read or a binding needed by a
-// guarded expression. This pass only observes register operations.
-inline std::optional<bool> constrained_edge(const auto &code,std::uint32_t branch) {
-    if (code.fragment || code.windowed || code.overlap || code.resume_rva || !code.partial.empty() ||
-        code.apx || !code.switches.empty() || !code.jumps.empty() || code.ops.empty()) return {};
-    EdgeConstraints constraints;
-    auto next=std::uint64_t(code.ops.begin()->first);
-    for (const auto &[ip,op]:code.ops) {
-        if (ip!=next || op.incoming || op.non_branch_entry || op.indirect_entry ||
-            op.remote_label || op.no_return || op.names) return {};
-        if (ip==branch) return constraints.forced(op.ins);
-        next+=op.ins.length;
-        if (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
-            (!op.direct || *op.direct==next || !op.destination)) return {};
-        if (!constraints.step(op.ins,op.ops)) return {};
-    }
-    return {};
-}
-
 inline bool literal_barrier(const ZydisDecodedInstruction &ins,unsigned subsystem) {
     return ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || ins.meta.category==ZYDIS_CATEGORY_CALL ||
            ins.meta.category==ZYDIS_CATEGORY_INTERRUPT || ins.meta.category==ZYDIS_CATEGORY_SYSTEM ||

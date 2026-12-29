@@ -3146,55 +3146,6 @@ public:
         return off>=40 || off+dst.size/8<=32 || prologue_save(op);
     }
 
-    // A saved input might still reach an empty destructor. A fresh
-    // return consumed by the caller distinguishes a getter from this
-    // case. Walk the straight continuation only, up to the first use,
-    // clobber or alternate entry. Do not count a self-zeroing idiom.
-    bool consumes_result(Iter at) const {
-        auto it=std::next(at);
-        for (unsigned n=0;n<16 && it!=code.ops.end();++n,++it) {
-            const auto &[pc,op]=*it;
-            if (op.incoming || op.remote_label || op.non_branch_entry || !fallthrough(it)) break;
-            if (op.as_flow(pc,image.pe.subsystem).flow!=Flow::Next) {
-                // Calling through a returned pointer or vtable uses
-                // that result before the call overwrites RAX.
-                if (!op.direct && !op.linked() && op.ins.operand_count_visible==1 &&
-                    (op.ins.mnemonic==ZYDIS_MNEMONIC_CALL || op.ins.mnemonic==ZYDIS_MNEMONIC_JMP) &&
-                    op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && (inputs(op.ops[0])&1)) return true;
-                break;
-            }
-            if (address_hint(op.ins)) continue;
-            if (!visible_data(op.ins)) break;
-            // A memory exchange consumes the old accumulator even
-            // though it also replaces it. Register exchanges alone
-            // are merely transports and carry no such evidence.
-            if (op.ins.mnemonic==ZYDIS_MNEMONIC_XCHG && op.ins.operand_count_visible==2) {
-                for (unsigned i=0;i<2;++i) {
-                    const auto &v=op.ops[i];
-                    if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(v.reg.value)==0 &&
-                        v.size>=32 && op.ops[1-i].type==ZYDIS_OPERAND_TYPE_MEMORY &&
-                        (op.ops[1-i].actions&ZYDIS_OPERAND_ACTION_WRITE)) return true;
-                }
-            }
-            if (op.ins.operand_count_visible==2 &&
-                op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                op.ops[0].reg.value==op.ops[1].reg.value && bit(op.ops[0].reg.value)==1 &&
-                (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV || op.ins.mnemonic==ZYDIS_MNEMONIC_CMP || zero(op)))
-                break;
-            bool killed=false;
-            for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
-                const auto &v=op.ops[i];
-                if (!(inputs(v)&1)) continue;
-                if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) return true;
-                if (v.reg.value!=ZYDIS_REGISTER_AH && (v.actions&ZYDIS_OPERAND_ACTION_READ) &&
-                    !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return true;
-                killed|=(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)!=0;
-            }
-            if (killed) break;
-        }
-        return false;
-    }
-
     // No consumed arguments is weaker than a declared empty list.
     // Trace each predecessor to a previous call or the function entry.
     // Only computations already consumed by the caller before a branch
@@ -3255,7 +3206,10 @@ public:
         const auto from_entry=[&](bool saved) {
             if (layout.empty_peers) return false;
             if (!saved) return true;
-            if (!consumed) consumed=layout.fresh_result && consumes_result(at);
+            if (!consumed) {
+                unsigned result_work=16;
+                consumed=layout.fresh_result && win64_result_use(image,code,at->first,result_work).observed;
+            }
             return *consumed;
         };
         const auto scan=[&](auto &self,Iter pos,unsigned used,bool guarded,bool saved) -> bool {
@@ -4432,9 +4386,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             !image.sysv_abi() && !code.inferred && !recursive && prior==code.known_calls.end() &&
             !input.stack[0] && !input.trial.stack[0] && !input.stack_use.count;
         const auto bind_registers=[&] {
-            const bool result_used=!input.count && input.closed_stack &&
-                !setup && definitions.consumes_result(call);
-            return definitions.stack_calls.bind_registers(image,code,entry,view,call->first,input,site,setup,result_used);
+            return definitions.stack_calls.bind_registers(image,code,entry,view,call->first,input,site,setup);
         };
         if (register_candidate && (!input.resolved || !input.count) && bind_registers()) {
             bound=confirmed=true;

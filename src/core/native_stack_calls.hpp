@@ -82,7 +82,7 @@ public:
 
     bool bind_registers(const Image &,const FunctionCode &,std::uint32_t entry,
                         const CallWindow *,std::uint32_t pc,CallInputs &,
-                        FunctionCode::KnownCall &call,bool setup,bool consumes_result=false);
+                        FunctionCode::KnownCall &call,bool setup);
 
     // A successful check replaces only the layout at this instruction.
     // The target's cached input summary is never strengthened here.

@@ -128,6 +128,7 @@ FOLDS = {
     "prefix-graph": ("FunctionCFG", "BraunSSA::Point::Fallthrough"),
     "iteration-inputs": ("BraunSSA", "BraunSSA ssa(cfg,code.ops.begin()->first,before,work,transfer,"),
     "stack-inputs": ("InputSSA", "identities.read({pos,Bank::Stack,rules[pos].load},*this,remaining)"),
+    "guard-history": ("KnownFacts", "describe_decision(decision,known_path(image,g.code,cfg,entry,use,left))"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

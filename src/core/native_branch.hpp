@@ -5,6 +5,7 @@
 #include "native_function.hpp"
 #include "native_local.hpp"
 #include "native_known_write.hpp"
+#include "native_known_query.hpp"
 #include "native_function_cfg.hpp"
 #include "native_xref_decode.hpp"
 
@@ -107,6 +108,74 @@ inline U32 produced(ZydisMnemonic m,unsigned width,Facts a,Facts b,bool same) {
     }
 }
 
+// Both local literals and edge-refined SSA facts use the same flag
+// equation. Unreachable arms never force an outcome on their own.
+inline std::optional<bool> integer_outcome(ZydisMnemonic m,unsigned width,U32 predicate,
+                                           ZyanU32 supplied,bool same,const fixed_width::KnownFacts &a,
+                                           const fixed_width::KnownFacts &b) {
+    if (a.is_bottom() || b.is_bottom()) return {};
+    const auto decide=[&](U32 states) -> std::optional<bool> {
+        states=xref::conditions::forget(states,~supplied);
+        if (!states || ((states&predicate) && (states&~predicate))) return {};
+        return (states&predicate)!=0;
+    };
+    if (a.alternatives.count || b.alternatives.count) {
+        const auto xs=a.domain(),ys=b.domain();
+        if (xs.count && ys.count && xs.size()*ys.size()<=16) {
+            U32 states=0;
+            for (unsigned i=0;i<xs.size();++i) for (unsigned j=0;j<ys.size();++j) {
+                if (same && i!=j) continue;
+                states|=produced(m,width,Facts::exact(xs.items[i]),Facts::exact(ys.items[j]),same);
+            }
+            return decide(states);
+        }
+    }
+    return decide(produced(m,width,a,b,same));
+}
+
+inline std::optional<bool> from_registers(const Image &image,const FlowListing &listing,
+                                          const FunctionCFG &cfg,U32 entry,U32 at,U32 predicate,
+                                          ZyanU32 supplied,unsigned hinted,std::string &evidence) {
+    const auto pos=cfg.index_at(at);
+    if (pos==FunctionCFG::absent) return {};
+    const auto op=cfg.micro_ir().read(image,at,cfg.instructions[pos].length);
+    if (!op || op.ins->operand_count_visible<1 || op.ins->operand_count_visible>2 ||
+        !integer_writer(op.ins->mnemonic)) return {};
+    const auto &a=op.operands[0];
+    const auto b=op.ins->operand_count_visible==2 ? op.operands[1] : ZydisDecodedOperand{};
+    const unsigned width=a.size;
+    if (width!=8 && width!=16 && width!=32 && width!=64) return {};
+    const bool same=a.type==ZYDIS_OPERAND_TYPE_REGISTER && b.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    a.reg.value==b.reg.value;
+    ProofRange sources;
+    const auto operand=[&](const auto &arg) -> fixed_width::KnownFacts {
+        if (arg.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) return Facts::exact(arg.imm.value.u&fixed_width::low(width));
+        if (arg.type==ZYDIS_OPERAND_TYPE_REGISTER && arg.size==width) {
+            auto fuel=integer_work(cfg,IntegerScope::Index);
+            const auto fact=known_register(image,listing,cfg,entry,at,arg.reg.value,fuel);
+            if (!fact.bounded && !fact.value.empty()) {
+                sources.include(fact.witnesses);
+                return fact.value.slice(width,fixed_width::byte_shift(arg.reg.value));
+            }
+        }
+        return Facts{}.slice(width);
+    };
+    const auto x=operand(a),y=same ? x : operand(b);
+    if (sources.first==UINT32_MAX) return {};
+    const auto result=integer_outcome(op.ins->mnemonic,width,predicate,supplied,same,x,y);
+    if (!result) return {};
+    evidence=" from +0x"+hex_rva(sources.first);
+    if (sources.last!=sources.first) evidence+="...+0x"+hex_rva(sources.last);
+    const auto literal=[&](const auto &arg,const auto &v) {
+        if (arg.type==ZYDIS_OPERAND_TYPE_REGISTER && v.full())
+            evidence+=" "+std::string(ZydisRegisterGetString(arg.reg.value))+"="+
+                      (v.value<=255 ? std::to_string(v.value) : "0x"+hex_rva(v.value));
+    };
+    if (!(hinted&1)) literal(a,x);
+    if (!same && !(hinted&2)) literal(b,y);
+    return result;
+}
+
 // Query only the operands of the last flag writer. The same instruction
 // limit covers both operands, their copies and one verified predecessor.
 struct Values {
@@ -119,7 +188,7 @@ struct Values {
     unsigned via_cc=16;
     bool via_taken=false;
     unsigned remaining=limit,definitions=0,stack_left=2*limit;
-    unsigned earlier=8;
+    unsigned earlier=8,hint=0;
     U32 described=UINT32_MAX;
 
     const MicroIR &program() const { return cfg ? cfg->micro_ir() : cache.micro_ir(); }
@@ -362,18 +431,7 @@ struct Values {
             return (states&predicate)!=0;
         };
         const auto verdict=[&](const Value &a,const Value &b) {
-            if (a.alternatives.count || b.alternatives.count) {
-                const auto xs=a.domain(),ys=b.domain();
-                if (xs.count && ys.count && xs.size()*ys.size()<=16) {
-                    U32 states=0;
-                    for (unsigned i=0;i<xs.size();++i) for (unsigned j=0;j<ys.size();++j) {
-                        if (same && i!=j) continue;
-                        states|=produced(ins.mnemonic,width,Facts::exact(xs.items[i]),Facts::exact(ys.items[j]),same);
-                    }
-                    return decide(states);
-                }
-            }
-            return decide(produced(ins.mnemonic,width,a,b,same));
+            return integer_outcome(ins.mnemonic,width,predicate,supplied,same,a,b);
         };
         const auto evaluate=[&](Value &a,Value &b) -> std::optional<bool> {
             const auto pos=static_cast<unsigned>(code.size());
@@ -428,6 +486,7 @@ struct Values {
                 (ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_TEST)) {
                 literal(0,a);
                 literal(1,b);
+                if (!evidence.empty()) hint=a.full() ? 1 : 2;
             }
             return {};
         }

@@ -63,10 +63,16 @@ struct WinEntryReads {
     // The sole open boundary is an ordinary fixed import followed
     // by alignment. This is never an exit or an absence proof.
     bool padded_import=false;
+    // A closed leaf dereferences the intact first register. Use
+    // only with a matching concrete address in the caller.
+    bool pointer_leaf=false;
     // Every normal exit has its own full accumulator value. Even
     // this does not exclude a pass-through XMM0 without a matching
     // accumulator use at the precise caller, with no vector use.
     bool integer_exits=false,touches_xmm0=false;
+    // A low status byte can corroborate TEST AL only. The remaining
+    // bytes never become evidence for an EAX or RAX consumer.
+    std::uint8_t status_bytes=0;
     // A return instruction immediately after an independent, full
     // return-register definition, with no runtime function record.
     bool unframed_return=false;
@@ -135,9 +141,13 @@ void win64_forwarded_reads(const Image &,WinEntryReads &,unsigned &work);
 void win64_check_suffix(const Image &,std::uint32_t target,CallInputs &);
 void win64_integer_consumers(const Image &,WinEntryReads &,unsigned required,unsigned &work);
 bool win64_addressed_reads(const Image &,WinEntryReads &,const WinStackWidths &,unsigned &work);
-bool win64_integer_use(const ZydisDecodedInstruction &,const ZydisDecodedOperand *);
+struct WinResultUse {
+    bool observed=false,integer=false;
+};
+WinResultUse win64_result_use(const Image &,const FunctionCode &,std::uint32_t call,unsigned &work);
 bool win64_empty_at_owner(const Image &,std::uint32_t owner,const WinEntryReads &,bool integer,unsigned &work);
-bool win64_empty_chain(const Image &,std::uint32_t owner,const WinEntryReads &,bool integer,unsigned &work);
+bool win64_empty_chain(const Image &,std::uint32_t owner,const WinEntryReads &,bool integer,unsigned &work,
+                       const FunctionCode *code=nullptr,std::uint32_t next=0);
 // owner is the outer caller. The low nibble identifies GPRs, the
 // high nibble XMM ordinals in the callee's entry bank. This excludes
 // consumers only, and never proves a caller assignment or a count.

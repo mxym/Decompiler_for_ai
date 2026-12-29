@@ -73,14 +73,111 @@ constexpr unsigned none=FunctionCFG::absent;
 // registers are requested at the actual writer, never at the later use.
 // Operands point into the same graph so a loop-carried definition can
 // depend on itself through a sequence of copies and arithmetic writes.
-struct IntegerQuery {
+// The same facts are requested during rendering and on a frozen
+// listing. Keep the proof boundary in the source view. A synthetic
+// rendering edge must never supply a missing incoming instruction.
+struct Program {
     const Image &image;
-    const FunctionCode &code;
     const FunctionCFG &cfg;
+    U32 entry;
+    const FunctionCode *code=nullptr;
+    const FlowListing *listing=nullptr;
+
+    const FunctionOp &at(unsigned pos) const {
+        return code->ops.find(cfg.instructions[pos].ip)->second;
+    }
+    MicroOp decode(unsigned pos) const {
+        const auto &op=cfg.instructions[pos];
+        if (code) return micro_op(image,*code,op.ip,at(pos));
+        return cfg.micro_ir().read(image,op.ip,op.length);
+    }
+    bool alternate(unsigned pos) const {
+        const auto b=cfg.owner[pos];
+        if (cfg.blocks[b].first==pos && (cfg.external(b) || cfg.call_entry(b,entry))) return true;
+        if (!code) return false;
+        const auto &op=at(pos);
+        return op.non_branch_entry || op.remote_label || op.indirect_entry;
+    }
+    unsigned incoming(unsigned pos) const {
+        if (code) return at(pos).incoming;
+        const auto ip=cfg.instructions[pos].ip;
+        const auto it=std::ranges::lower_bound(listing->labels,ip);
+        if (it==listing->labels.end() || *it!=ip) return 0;
+        const auto ordinal=std::size_t(it-listing->labels.begin());
+        return ordinal<listing->incoming.size() ? listing->incoming[ordinal] : 1u;
+    }
+    bool named(unsigned pos) const { return code && at(pos).names; }
+    bool target(unsigned pos,unsigned block) const {
+        if (code) return at(pos).destination==&at(cfg.blocks[block].first);
+        return cfg.instructions[pos].target==cfg.instructions[cfg.blocks[block].first].ip;
+    }
+
+    // Track a single mandatory guard chain ending at a branch. Only
+    // whole incoming edges from earlier blocks can extend a chain.
+    // Unsupported instructions sever the older facts, leaving the
+    // suffix valid with entirely unconstrained inputs.
+    PathDecision path(unsigned branch,unsigned &work,unsigned &fuel,bool prefix=false) const {
+        if (branch>=cfg.instructions.size() || named(branch) || !fuel || !work) return {};
+        const auto jump=decode(branch);
+        if (!jump) return {};
+        struct Part { unsigned first,end; bool taken; };
+        std::vector<Part> pieces;
+        auto b=cfg.owner[branch];
+        unsigned end=branch;
+        bool taken=false;
+        for (;;) {
+            const auto &block=cfg.blocks[b];
+            const auto length=std::min(end-block.first,fuel);
+            if (length>work) {work=0;return {};}
+            if (length) pieces.push_back({end-length,end,taken});
+            fuel-=length;
+            work-=length;
+            if (!fuel || !work || length!=end-block.first || alternate(block.first) ||
+                cfg.instructions[block.first].ip==entry) break;
+            const auto parents=cfg.predecessors(b);
+            if (parents.size()!=1) break;
+            const auto &prev=cfg.blocks[parents.front()];
+            const auto &tail=cfg.instructions[prev.last];
+            if (prev.last>=block.first || prev.taken==prev.fall ||
+                (prev.taken!=b && prev.fall!=b) || tail.flow!=Flow::Conditional ||
+                tail.target==UINT32_MAX || tail.target==tail.ip+tail.length) break;
+            taken=prev.taken==b;
+            if (prefix && (taken || prev.taken==none || !target(prev.last,prev.taken))) return {};
+            if (taken && !target(prev.last,b)) break;
+            if (!taken && (incoming(block.first) || tail.ip+tail.length!=cfg.instructions[block.first].ip)) break;
+            b=parents.front();
+            end=prev.last+1;
+        }
+        if (prefix && (pieces.empty() || pieces.back().first || incoming(0) || alternate(0) ||
+                       incoming(branch) || alternate(branch))) return {};
+        fixed_width::EdgeConstraints facts;
+        PathDecision out;
+        for (auto it=pieces.rbegin();it!=pieces.rend();++it) {
+            for (auto pos=it->first;pos<it->end;++pos) {
+                const auto op=decode(pos);
+                if (!op || named(pos) || !facts.step(*op.ins,op.operands.data(),it->taken && pos+1==it->end)) {
+                    if (prefix) return {};
+                    facts=fixed_width::EdgeConstraints{};
+                    out={};
+                    continue;
+                }
+                if (cfg.instructions[pos].flow!=Flow::Conditional) continue;
+                out.last=cfg.instructions[pos].ip;
+                out.last_taken=it->taken;
+                if (!out.count++) { out.first=out.last; out.first_taken=it->taken; }
+            }
+        }
+        out.direction=facts.forced(*jump.ins);
+        return out;
+    }
+};
+
+struct IntegerQuery : Program {
     IntegerScope scope;
     unsigned &work;
     unsigned guards=2048;
     bool bounded=false,unchanged_entry=false;
+    ProofRange witnesses;
     struct Node {
         enum Kind { Read,Unknown,Merge,Write,Guard } kind;
         unsigned position,reg;
@@ -136,41 +233,17 @@ struct IntegerQuery {
         if (fresh) it->second=add(Node::Read,pos,reg);
         return it->second;
     }
-    const FunctionOp &at(unsigned pos) const {
-        return code.ops.find(cfg.instructions[pos].ip)->second;
-    }
-    bool alternate(unsigned pos) const {
-        const auto &op=at(pos);
-        return op.non_branch_entry || op.remote_label || op.indirect_entry ||
-            (cfg.blocks[cfg.owner[pos]].first==pos && cfg.external(cfg.owner[pos]));
-    }
-    // Replay a single verified contiguous prefix to exclude an infeasible
-    // arm even when the operand tested there is dead by the time of use.
     std::optional<bool> forced(unsigned branch) {
-        if (scope!=IntegerScope::Index || !guards || at(branch).names) return {};
-        auto first=branch;
-        while (first && !at(first).incoming && !alternate(first)) {
-            if (!probe()) return {};
-            const auto &ins=cfg.instructions[first-1];
-            const auto &op=at(first-1);
-            if (ins.ip+ins.length!=cfg.instructions[first].ip || op.names || op.no_return) break;
-            if (ins.flow==Flow::Conditional) {
-                if (!op.direct || *op.direct==ins.ip+ins.length || !op.destination) break;
-            } else if (fixed_width::literal_barrier(op.ins,image.pe.subsystem)) break;
-            --first;
-        }
-        fixed_width::EdgeConstraints path;
-        for (;first<branch;++first) {
-            if (!probe()) return {};
-            const auto &op=at(first);
-            if (!path.step(op.ins,op.ops)) return {};
-        }
-        return path.forced(at(branch).ins);
+        if (scope!=IntegerScope::Index || !guards) return {};
+        const auto result=path(branch,work,guards);
+        if (!work) bounded=true;
+        if (result.direction) witnesses.include(cfg.instructions[branch].ip);
+        return result.direction;
     }
     bool dead_fall(unsigned parent) {
         if (scope!=IntegerScope::Index || !guards) return false;
         const auto &block=cfg.blocks[parent];
-        if (at(block.first).incoming || alternate(block.first)) return false;
+        if (incoming(block.first) || alternate(block.first)) return false;
         const auto preds=cfg.predecessors(parent);
         if (preds.size()!=1) return false;
         const auto &from=cfg.blocks[preds.front()];
@@ -178,20 +251,20 @@ struct IntegerQuery {
                forced(from.last)==true;
     }
     unsigned comparison(unsigned branch,unsigned reg) {
-        const auto &jump=at(branch).ins;
-        if (!jump.cpu_flags || !jump.cpu_flags->tested) return none;
+        const auto jump=decode(branch);
+        if (!jump || !jump.ins->cpu_flags || !jump.ins->cpu_flags->tested) return none;
         const auto first=cfg.blocks[cfg.owner[branch]].first;
         for (auto pos=branch;pos>first;) {
             if (!probe()) return none;
             --pos;
-            const auto &op=at(pos);
-            const auto &ins=op.ins;
+            const auto item=decode(pos);
+            if (!item) return none;
+            const auto &ins=*item.ins;
             if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) ||
                 fixed_width::literal_barrier(ins,image.pe.subsystem)) return none;
             if (ins.operand_count_visible==2 &&
                 (ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_TEST)) return pos;
-            const auto item=micro_op(image,code,cfg.instructions[pos].ip,op);
-            if (!item || (item.flags().written&jump.cpu_flags->tested) || item.gpr(reg).written) return none;
+            if ((item.flags().written&jump.ins->cpu_flags->tested) || item.gpr(reg).written) return none;
         }
         return none;
     }
@@ -204,9 +277,10 @@ struct IntegerQuery {
         if (edge.taken==edge.fall) return input;
         if (cfg.instructions[pos].flow!=Flow::Conditional)
             return edge.fall==dest && dead_fall(parent) ? none : input;
-        const auto &op=at(pos);
-        const auto &ins=op.ins;
-        if (!op.direct || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        const auto op=decode(pos);
+        if (!op) return 0;
+        const auto &ins=*op.ins;
+        if (cfg.instructions[pos].target==UINT32_MAX || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
             !((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
               (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80))) return 0;
         const bool taken=edge.taken==dest;
@@ -215,8 +289,9 @@ struct IntegerQuery {
         if (cc<2 || cc==10 || cc==11) return input;
         const auto at_cmp=comparison(pos,reg);
         if (at_cmp==none) return input;
-        const auto &cmp=at(at_cmp);
-        const bool test=cmp.ins.mnemonic==ZYDIS_MNEMONIC_TEST;
+        const auto cmp=decode(at_cmp);
+        if (!cmp || cmp.operands.size()<2) return input;
+        const bool test=cmp.ins->mnemonic==ZYDIS_MNEMONIC_TEST;
         if (test) {
             if (cc==2) return none;
             if (cc==3) return input;
@@ -226,13 +301,13 @@ struct IntegerQuery {
         const auto matches=[&](const auto &arg) {
             return arg.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(arg.reg.value)==int(reg);
         };
-        const bool reversed=!matches(cmp.ops[0]);
-        if (reversed && !matches(cmp.ops[1])) return input;
+        const bool reversed=!matches(cmp.operands[0]);
+        if (reversed && !matches(cmp.operands[1])) return input;
         if (reversed && !test) {
             if (cc>=12) cc^=3;
             else if (cc!=4 && cc!=5) cc^=5;
         }
-        const auto &arg=cmp.ops[reversed],&other=cmp.ops[!reversed];
+        const auto &arg=cmp.operands[reversed],&other=cmp.operands[!reversed];
         const unsigned width=arg.size;
         if (width!=8 && width!=16 && width!=32 && width!=64) return input;
         const auto mask=fixed_width::low(width);
@@ -250,6 +325,8 @@ struct IntegerQuery {
             }
         } else return input;
         const auto id=add(Node::Guard,static_cast<unsigned>(bounds.size()));
+        witnesses.include(cfg.instructions[at_cmp].ip);
+        witnesses.include(cfg.instructions[pos].ip);
         bounds.push_back(guard);
         link(id,input);
         if (right!=none) link(id,right,1);
@@ -273,16 +350,19 @@ struct IntegerQuery {
     bool complete(unsigned block) const {
         const auto first=cfg.blocks[block].first;
         if (scope==IntegerScope::Local || alternate(first)) return false;
-        const auto &start=at(first);
-        auto incoming=start.incoming;
+        const bool counted=code || !listing->incoming.empty();
+        auto expected=counted ? incoming(first) : 0u;
         for (const auto pred:cfg.predecessors(block)) {
             const auto &b=cfg.blocks[pred];
             if (b.taken==block) {
-                if (!incoming || at(b.last).destination!=&start) return false;
-                --incoming;
+                if (!target(b.last,block)) return false;
+                if (counted) {
+                    if (!expected) return false;
+                    --expected;
+                }
             } else if (b.fall!=block) return false;
         }
-        return !incoming;
+        return !expected;
     }
 
     V transfer(const Write &def,const auto &source,unsigned &slot) const {
@@ -301,29 +381,30 @@ struct IntegerQuery {
                 if (scope==IntegerScope::Local) return Step::Barrier;
                 address=false;
             }
-            const auto &op=at(pos);
+            auto instruction=decode(pos);
+            if (!instruction) return Step::Barrier;
+            const auto &ins=*instruction.ins;
             if (item.flow==Flow::Jump || item.flow==Flow::Conditional) {
-                if (!op.direct || op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) return Step::Barrier;
+                if (item.target==UINT32_MAX || ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) return Step::Barrier;
                 if (item.flow==Flow::Conditional &&
-                    !((op.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (op.ins.opcode&0xf0)==0x70) ||
-                      (op.ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (op.ins.opcode&0xf0)==0x80))) return Step::Barrier;
+                    !((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
+                      (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80))) return Step::Barrier;
                 return Step::Pass;
             }
-            if (fixed_width::literal_barrier(op.ins,image.pe.subsystem)) return Step::Barrier;
-            auto instruction=micro_op(image,code,item.ip,op);
-            if (!instruction) return Step::Barrier;
+            if (fixed_width::literal_barrier(ins,image.pe.subsystem)) return Step::Barrier;
             const auto access=instruction.gpr(reg);
-            if (address && (op.names || !visible_data(op.ins) || (instruction.gprs().written&(1u<<4))))
+            if (address && (named(pos) || !visible_data(ins) || (instruction.gprs().written&(1u<<4))))
                 address=false;
             if (!access.written) return Step::Pass;
+            witnesses.include(item.ip);
             writes.push_back({std::move(instruction),access,pos,address});
             return Step::Write;
         };
-        const BraunSSA ssa(cfg,cfg.instructions.front().ip,use,work,inspect);
+        const BraunSSA ssa(cfg,entry,use,work,inspect);
         if (ssa.bounded()) { bounded=true; return; }
         const auto first=ssa.requested();
         if (id==1 && ssa.root()==BraunSSA::entry && cfg.blocks[block].first==0 &&
-            !at(0).incoming && !alternate(0)) unchanged_entry=true;
+            !incoming(0) && !alternate(0)) unchanged_entry=true;
         // Keep the raw operands of each phi. Even if all refer to the
         // same register definition their individual bounds can differ.
         const auto base=static_cast<unsigned>(nodes.size());
@@ -431,25 +512,56 @@ struct IntegerQuery {
                 queue.push_back(target);
             }
         }
-        return {values[root],nodes[root].slot,unchanged_entry};
+        return {values[root],nodes[root].slot,unchanged_entry,false,witnesses};
     }
 };
 } // namespace
 
-IntegerProof known_register(const Image &image,const FunctionCode &code,U32 ip,
-                            Reg reg,IntegerScope scope,unsigned &remaining) {
+static IntegerProof evaluate_register(Program program,U32 ip,Reg reg,IntegerScope scope,unsigned &remaining) {
     const auto id=gpr_number(reg);
     if (id<0 || id==4) return {};
-    const auto &cfg=function_cfg(image,code);
+    const auto &cfg=program.cfg;
     const auto pos=cfg.index_at(ip);
     if (pos==none) return {};
-    const auto key=(U64(pos)<<8)|(unsigned(scope)<<4)|id;
+    auto run=[&]() {
+        IntegerQuery query{program,scope,remaining};
+        return query.solve(pos,id);
+    };
+    if (pos>=1u<<24) return run();
+    const auto key=(U64(program.entry)<<32)|(U64(pos)<<8)|(program.listing ? 128u : 0u)|(unsigned(scope)<<4)|id;
     auto &cache=cfg.known_cache();
     if (const auto old=cache.lookup(key,remaining)) return *old;
     const auto before=remaining;
-    IntegerQuery query{image,code,cfg,scope,remaining};
-    const auto result=query.solve(pos,id);
+    const auto result=run();
     cache.remember(key,before-remaining,result);
     return result;
+}
+
+IntegerProof known_register(const Image &image,const FunctionCode &code,U32 ip,
+                            Reg reg,IntegerScope scope,unsigned &remaining) {
+    if (code.ops.empty()) return {};
+    return evaluate_register({image,function_cfg(image,code),code.ops.begin()->first,&code},
+                             ip,reg,scope,remaining);
+}
+
+IntegerProof known_register(const Image &image,const FlowListing &code,const FunctionCFG &cfg,
+                            U32 entry,U32 ip,Reg reg,unsigned &remaining) {
+    return evaluate_register({image,cfg,entry,nullptr,&code},ip,reg,IntegerScope::Index,remaining);
+}
+
+std::optional<bool> known_prefix(const Image &image,const FunctionCode &code,U32 ip) {
+    if (code.fragment || code.windowed || code.overlap || code.resume_rva || !code.partial.empty() ||
+        code.apx || !code.switches.empty() || !code.jumps.empty() || code.ops.empty()) return {};
+    const auto &cfg=function_cfg(image,code);
+    const auto branch=cfg.index_at(ip);
+    if (branch==none) return {};
+    unsigned work=branch,guards=branch;
+    return Program{image,cfg,code.ops.begin()->first,&code}.path(branch,work,guards,true).direction;
+}
+
+PathDecision known_path(const Image &image,const FlowListing &code,const FunctionCFG &cfg,
+                        U32 entry,unsigned branch,unsigned &remaining) {
+    unsigned guards=2048;
+    return Program{image,cfg,entry,nullptr,&code}.path(branch,remaining,guards);
 }
 } // namespace dfa::native

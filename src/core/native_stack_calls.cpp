@@ -2990,7 +2990,8 @@ struct WinStackCalls::Index {
     }
 
     std::optional<WinRegisterUse> select(const Image &image,U32 target,U32 entry,
-                                         const CallInputs &layout,const WinRegisterSetup &s,Save save,bool integer_use) {
+                                         const CallInputs &layout,const WinRegisterSetup &s,Save save,
+                                         bool integer_use,const FunctionCode &code,U32 next) {
         // A register-only audit must never displace a later stack
         // proof. Only raw, caller-independent bytes enter the cache.
         if (register_work<=win64_read_limit) return {};
@@ -3037,7 +3038,7 @@ struct WinStackCalls::Index {
         if ((deferred || peer_trial) && !layout.count && !layout.encoded && !layout.ambiguous_empty &&
             !layout.unsupported_vectors && !save.guarded && !save.restored && !s.unknown &&
             !s.frame_unknown && s.reset && !s.stack && !s.gpr && !s.xmm && !s.duplicates &&
-            win64_empty_chain(image,entry,reads,integer_use,forward_work)) {
+            win64_empty_chain(image,entry,reads,integer_use,forward_work,&code,next)) {
             if (deferred) {
                 reads.through=0;
                 use=win64_register_use(image,target,layout,reads);
@@ -3142,7 +3143,7 @@ struct WinStackCalls::Index {
         trial.projected=use.count || (layout.empty_peers && !layout.encoded &&
             use.declared && use.corroborated && use.closed && !use.terminal &&
             s.empty_group() && !save.restored && !save.guarded &&
-            win64_empty_chain(image,entry,reads,integer_use,forward_work));
+            win64_empty_chain(image,entry,reads,integer_use,forward_work,&code,next));
         const auto p=win64_trial_peers(image,target,trial,entry);
         if (p.stack_seen) return {};
         if (use.vectors) {
@@ -3438,7 +3439,7 @@ bool WinStackCalls::imported(const Image &image,const FunctionCode &code,U32 ent
 
 bool WinStackCalls::bind_registers(const Image &image,const FunctionCode &code,U32 entry,
                                    const CallWindow *window,U32 pc,CallInputs &layout,
-                                   Known &call,bool setup,bool consumes_result) {
+                                   Known &call,bool setup) {
     if (layout.stack[0] || layout.trial.stack[0] || layout.stack_use.count || layout.alternatives ||
         layout.stack_use.physical || layout.trial.recursive || layout.bounded_body ||
         (code.windowed && !window)) return false;
@@ -3450,32 +3451,13 @@ bool WinStackCalls::bind_registers(const Image &image,const FunctionCode &code,U
     const auto it=index->sites->find(pc);
     if (it==index->sites->end()) return false;
     auto s=it->second;
-    s.consumes_result=consumes_result;
-    bool integer_use=false;
+    const auto result_use=!layout.count && !setup ?
+        win64_result_use(image,code,pc,index->forward_work) : WinResultUse{};
+    s.consumes_result=layout.closed_stack && result_use.observed;
     if (const auto next=std::next(op);next!=code.ops.end() && !op->second.no_return &&
         !next->second.non_branch_entry && !next->second.remote_label && !next->second.incoming &&
         next->first==pc+op->second.ins.length) {
         const auto &consume=next->second;
-        if (!layout.count && !setup) {
-            auto at=next;
-            while (at!=code.ops.end() && index->forward_work) {
-                --index->forward_work;
-                const auto &[where,row]=*at;
-                if (row.incoming || row.remote_label || row.non_branch_entry || row.indirect_entry) break;
-                integer_use=win64_integer_use(row.ins,row.ops);
-                if (integer_use) break;
-                // Earlier outgoing stores may precede the store of
-                // EAX itself. They cannot supply a definition, change
-                // RSP, consume XMM0 or carry an edge to this use.
-                const auto &a=row.ops[0],&b=row.ops[1];
-                if (row.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || row.ins.operand_count_visible!=2 ||
-                    !frame_slot(a,row.ins.address_width) || a.mem.base!=ZYDIS_REGISTER_RSP ||
-                    a.mem.disp.value<0 || (row.ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) ||
-                    (b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-                     (b.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(b.reg.value)<=0))) break;
-                if (++at==code.ops.end() || where+row.ins.length!=at->first) break;
-            }
-        }
         const auto numeric=[&](const FunctionOp &row,int copied=0) {
             const auto width=xmm_numeric_source_bits(row.ins);
             const auto lanes=width==32 ? 1u : 3u;
@@ -3525,7 +3507,7 @@ bool WinStackCalls::bind_registers(const Image &image,const FunctionCode &code,U
         }
         s.stack=false;
     }
-    const auto use=index->select(image,target,entry,layout,s,proof,integer_use);
+    const auto use=index->select(image,target,entry,layout,s,proof,result_use.integer,code,pc+op->second.ins.length);
     if (!use || (use->terminal && !op->second.no_return) ||
         (!use->count && (setup || op->second.no_return))) return false;
     const auto mask=(1u<<use->count)-1;

@@ -1258,80 +1258,25 @@ static void extend_branch_inputs(const FlowAnalysis &g,unsigned block,std::uint3
     inputs.edge=&joined[length-1];
 }
 
-// A prior guard can describe a copied and masked operand, even when a
-// fresh TEST has replaced every flag. Use the same verified parent as
-// the ordinary branch proof and charge every replayed instruction.
-static std::optional<bool> constrained_branch(const branch::Values &values,std::span<const Op> prefix,
-                                              const ZydisDecodedInstruction &branch,unsigned &left) {
-    if (!values.edge || values.via_cc>=16 || prefix.size()>left) return {};
-    fixed_width::EdgeConstraints path;
-    for (const auto &op:prefix) {
-        --left;
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(values.image.at(op.ip,true),ins,v) || ins.length!=op.length ||
-            !path.step(ins,v,&op==values.edge && values.via_taken)) return {};
+// Render a path only when its guard directions participated in the
+// proof. A single fixed edge keeps the ordinary guard coordinates.
+static void describe_decision(BranchDecision &out,const PathDecision &path) {
+    if (!path.direction || !path.count) return;
+    out.taken=path.direction;
+    if (path.count==1) {
+        out.via=path.first;
+        out.via_taken=path.first_taken;
+        return;
     }
-    return path.forced(branch);
+    out.via=missing;
+    const auto edge=[](std::uint32_t ip,bool taken) {
+        return "+0x"+hex_rva(ip)+(taken ? " taken" : " fall-through");
+    };
+    out.evidence=" via "+edge(path.first,path.first_taken);
+    if (path.count>2) out.evidence+=" and "+std::to_string(path.count-2)+" intervening guards";
+    out.evidence+=", "+edge(path.last,path.last_taken);
 }
 
-// A sequence of guards can squeeze out a value even when either
-// neighboring pair is satisfiable. Replay only straight predecessors
-// required on every route here. Each intervening assignment, memory
-// operand and change of register identity is checked by the same
-// transfer as the short proof. No loop entry can join this path.
-static std::optional<bool> constrained_history(const FlowAnalysis &g,const Image &image,unsigned block,
-                                              unsigned use,std::uint32_t entry,
-                                              const ZydisDecodedInstruction &branch,
-                                              unsigned &left,std::string &evidence) {
-    const auto first=g.cfg->blocks[block].first;
-    if (use<first || use-first>=left) return {};
-    struct Parent { unsigned block; bool taken; };
-    std::vector<Parent> parents;
-    auto count=use-first;
-    for (auto at=block;count<left;) {
-        const auto begin=g.cfg->blocks[at].first;
-        if (g.code.ops[begin].ip==entry || g.cfg->external(at) || g.cfg->call_entry(at,entry)) break;
-        const auto pred=g.cfg->predecessors(at);
-        if (pred.size()!=1) break;
-        const auto &b=g.cfg->blocks[pred[0]];
-        if (b.last>=begin || b.taken==b.fall || (b.taken!=at && b.fall!=at) ||
-            b.last-b.first+1>left-count || g.code.ops[b.last].flow!=Flow::Conditional) break;
-        parents.push_back({pred[0],b.taken==at});
-        count+=b.last-b.first+1;
-        at=pred[0];
-    }
-    if (parents.size()<2) return {};
-    fixed_width::EdgeConstraints path;
-    const auto apply=[&](unsigned from,unsigned end,bool taken) {
-        for (auto i=from;i<end;++i) {
-            --left;
-            const auto &op=g.code.ops[i];
-            ZydisDecodedInstruction ins;
-            ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-            if (!intel_decoder().read(image.at(op.ip,true),ins,v) || ins.length!=op.length ||
-                !path.step(ins,v,taken && i+1==end)) return false;
-        }
-        return true;
-    };
-    for (auto it=parents.rbegin();it!=parents.rend();++it) {
-        const auto &b=g.cfg->blocks[it->block];
-        if (!apply(b.first,b.last+1,it->taken)) return {};
-    }
-    if (!apply(first,use,false)) return {};
-    const auto result=path.forced(branch);
-    if (!result) return {};
-    const auto edge=[&](const Parent &p) {
-        return "+0x"+hex_rva(g.code.ops[g.cfg->blocks[p.block].last].ip)+(p.taken ? " taken" : " fall-through");
-    };
-    evidence=" via "+edge(parents.back());
-    if (parents.size()>2) evidence+=" and "+std::to_string(parents.size()-2)+" intervening guards";
-    evidence+=", "+edge(parents.front());
-    return result;
-}
-
-// Follow only flags still needed at the branch. At a join the same block
-// can be reached with different live flags, or through a loop on a later lap.
 NativeAnswer branch_writers(const FlowAnalysis &g,const Image &image,unsigned block,unsigned use,
                             std::uint32_t entry,unsigned limit,BranchDecision *choice=nullptr,const Choice *compact=nullptr,
                             bool terse=false) {
@@ -1353,6 +1298,8 @@ NativeAnswer branch_writers(const FlowAnalysis &g,const Image &image,unsigned bl
     const bool prove=flag_branch(ins) && g.code.partial.empty() && !g.code.overlapping &&
         !g.code.resume && !g.code.switch_limited;
     BranchDecision decision;
+    std::string literal_hint;
+    unsigned hinted=0;
     FloatOperands scalars{};
     std::uint32_t described=missing,possible=0;
     const auto &cfg=*g.cfg;
@@ -1417,20 +1364,12 @@ NativeAnswer branch_writers(const FlowAnalysis &g,const Image &image,unsigned bl
             std::array<Op,branch::Values::limit+1> joined;
             branch::Values values{image,code,g.origin,g.cfg.get()};
             extend_branch_inputs(g,block,entry,writer.line.rva,values,joined);
-            const auto prefix=values.code; // Values::fixed narrows its own search span.
             if (branch::integer_writer(writer.mnemonic))
                 decision.taken=values.fixed(writer.line.rva,predicate,writer.mask&~flags.unresolved,decision.evidence);
             else if (scalar_compare_width(writer.mnemonic) && !flags.unresolved && writer.mask==flags.required)
                 decision.taken=values.floating(writer.line.rva,predicate,scalars,decision.evidence);
-            if (!decision.taken && !flags.unresolved && writer.mask==flags.required &&
-                branch::integer_writer(writer.mnemonic)) {
-                if (auto direction=constrained_branch(values,prefix,ins,left)) {
-                    decision.taken=direction;
-                    decision.via=values.edge->ip;
-                    decision.via_taken=values.via_taken;
-                }
-            }
             described=values.described;
+            hinted=values.hint;
         }
         // Carrying the same flags across two Jcc instructions can
         // require both edges. A single-edge description would omit
@@ -1438,8 +1377,16 @@ NativeAnswer branch_writers(const FlowAnalysis &g,const Image &image,unsigned bl
         if (!decision.taken && flags.writers.size()==1 && !flags.unresolved &&
             flags.writers.front().mask==flags.required &&
             branch::integer_writer(flags.writers.front().mnemonic)) {
-            decision.taken=constrained_history(g,image,block,use,entry,ins,left,decision.evidence);
-            if (decision.taken) decision.via=missing;
+            // An operand literal belongs to its physical comparison.
+            // A new path proof must not move it away from that row.
+            literal_hint=std::move(decision.evidence);
+            decision.evidence.clear();
+            describe_decision(decision,known_path(image,g.code,cfg,entry,use,left));
+            if (!decision.taken) {
+                decision.taken=branch::from_registers(image,g.code,cfg,entry,flags.writers.front().line.rva,
+                                                      predicate,flags.required,hinted,decision.evidence);
+                if (decision.taken) decision.via=missing;
+            }
         }
         if (decision.taken) {
             if (choice) *choice=decision;
@@ -1472,7 +1419,8 @@ NativeAnswer branch_writers(const FlowAnalysis &g,const Image &image,unsigned bl
                                g.code.ops[use],ins.mnemonic,simplify ? compact : nullptr,
                                (choice ? *choice : decision).predicate,described);
         }
-        if (!decision.taken && !decision.evidence.empty()) out.lines.back().text+=" ;"+decision.evidence;
+        if (!literal_hint.empty()) out.lines.back().text+=" ;"+literal_hint;
+        else if (!decision.taken && !decision.evidence.empty()) out.lines.back().text+=" ;"+decision.evidence;
     }
     if (choice) choice->complete_flags=!flags.unresolved && !bounded && !out.limited && !flags.writers.empty();
     if (terse) out.scope=flags.writers.size()==1 ? "flags" : "flags on known paths";

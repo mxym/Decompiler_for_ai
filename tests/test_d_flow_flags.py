@@ -40,6 +40,29 @@ def check(exe, path):
         assert ("always taken" in actual) == (expected is True), reply
         assert ("never taken" in actual) == (expected is False), reply
         assert [x["rva"] - 0x1000 for x in reply["lines"][1:]] == writers, reply
+    # Same flag equation when operand definitions sit outside a short
+    # prefix. Opposite answers and one clobber must stay undecided.
+    distant = "90 " * 140
+    for source, compare, cc, expected in (
+        ("b80b000000 ", "83f80b ", "74", True),
+        ("b80b000000 ", "83f80b ", "75", False),
+        ("85d2 7407 b80b000000 eb05 b80d000000 ", "83f80a ", "77", True),
+        ("85d2 7407 b809000000 eb05 b80d000000 ", "83f80a ", "77", None),
+        ("85d2 7407 b80b000000 eb02 ffd1 ", "83f80b ", "74", None),
+        ("b834120000 88d0 ", "80fc12 ", "74", True),
+        ("b834120000 88d4 ", "80fc12 ", "74", None),
+        ("b834120000 6689d0 ", "80fc12 ", "74", None),
+    ):
+        site = fixture(path, source+distant+compare+cc+"01 c3")-3
+        cmd = f"branch 0x{site:x}"
+        for compact in (False, True):
+            cold, _, _, hot = session(exe, path, cmd, f"origin {site:x},eax",
+                                      "explain 1000", cmd, compact=compact)
+            assert cold["lines"] == hot["lines"], (cold, hot)
+            actual = text(cold)[0]
+            assert ("always taken" in actual) == (expected is True), (source, compare, cold)
+            assert ("never taken" in actual) == (expected is False), (source, compare, cold)
+
     # One operand of a compare needs an earlier unknown value and two
     # CMOV alternatives. The independent constant remains visible on
     # either side, with or without a cached instruction history.

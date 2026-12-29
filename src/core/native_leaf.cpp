@@ -5,6 +5,7 @@
 #include "native_decode.hpp"
 #include "native_guard_range.hpp"
 #include "native_integer.hpp"
+#include "native_known_query.hpp"
 #include "native_project.hpp"
 #include "native_quotient.hpp"
 #include "native_value_bits.hpp"
@@ -2965,10 +2966,10 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 continue;
             }
             if (!s.cmp) return {};
-            if (!s.call && s.reads.empty() && s.address_facts==&code) {
+            if (!s.call && s.reads.empty() && s.image && s.address_facts==&code) {
                 // This proof requires a single register-only fallthrough
                 // prefix. It cannot discard a load or an incoming edge.
-                if (const auto taken=fixed_width::constrained_edge(code,ip)) {
+                if (const auto taken=known_prefix(*s.image,code,ip)) {
                     ip=*taken ? *op.direct : next;
                     continue;
                 }
