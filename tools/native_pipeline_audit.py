@@ -319,6 +319,19 @@ def joint_consumers(data):
             and "out.case_order=view==SwitchView::Cases" in data.get(filename("switch"), "")
             and "cfg.table_slots(code,pred,id)" in calls):
         shared["state-dispatch"] = "FunctionCFG"
+    # A register-adjusted receiver and a member reached through
+    # a saved object must share predecessor traversal and stack kills.
+    origins = data.get(filename("receiver_path"), "")
+    targets = data.get(filename("dispatch_targets"), "")
+    taps = ("Value through(Point point,", "Value before(Point point,", "through(point,depth+1)",
+            "paths.predecessors(ip,visit)", "paths.incoming(image,ip,taken,test,args,path)",
+            "Origins trace{image,paths,fn.first,fn.second}", "Origins trace{image,paths,entry}",
+            "trace.memory({site,0},src,0)", "trace.operand({site,0},src,0)", "return FieldSource{")
+    if ("struct Receiver {" not in origins and "std::optional<FieldSource> field_source(" not in targets
+            and "field_source(image,fn,site,paths,abi)" in targets
+            and "field_source(image,fn,info.site,paths,abi)" in targets
+            and "paths.incoming(image,pc,taken,ins,v,history)" in targets and all(w in origins for w in taps)):
+        shared["receiver"] = "Origins"
     return shared
 
 

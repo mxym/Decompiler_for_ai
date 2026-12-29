@@ -1071,110 +1071,6 @@ std::string returned_receiver(const Image &image,FilePointers &slots,const Dispa
     return result;
 }
 
-// Recover [[ [argument + member] ] + slot]. The argument and both
-// offsets must agree at every predecessor, including direct branches.
-// A stack spill transports a value and never adds a level of indirection.
-struct FieldSource {
-    std::uint32_t argument,member,slot;
-    bool operator==(const FieldSource &) const = default;
-};
-std::optional<FieldSource> field_source(const Image &image,FunctionRegions::Span fn,
-        std::uint32_t site,const TransferPaths &paths,bool &abi) {
-    struct State {
-        std::uint32_t ip,member=0,slot=0,spill=UINT32_MAX;
-        unsigned loads=0;
-        ZydisRegister reg=ZYDIS_REGISTER_NONE;
-        bool operator==(const State &) const = default;
-    };
-    auto read=[](State &s,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand &op) {
-        if (op.type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(op.reg.value)==ZYDIS_REGCLASS_GPR64) {
-            s.reg=op.reg.value;
-            return s.reg!=ZYDIS_REGISTER_RSP;
-        }
-        if (!indexed_pointer(ins,op) || op.mem.index!=ZYDIS_REGISTER_NONE) return false;
-        const auto off=op.mem.disp.value;
-        if (off<0 || off>(1<<20) || (off&7)) return false;
-        s.reg=op.mem.base;
-        if (s.reg==ZYDIS_REGISTER_RSP) {
-            s.spill=static_cast<std::uint32_t>(off);
-            return true;
-        }
-        switch (s.loads++) {
-        case 0: s.slot=static_cast<std::uint32_t>(off); return off<32768;
-        case 1: return off==0;
-        case 2: s.member=static_cast<std::uint32_t>(off); return true;
-        default: return false;
-        }
-    };
-    State start{site};
-    ZydisDecodedInstruction ins;
-    ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-    if (!intel_decoder().read_data(image.at(site,true),ins,args) || ins.operand_count_visible!=1 ||
-        (ins.mnemonic!=ZYDIS_MNEMONIC_JMP && ins.mnemonic!=ZYDIS_MNEMONIC_CALL) ||
-        !read(start,ins,args[0])) return {};
-    std::optional<FieldSource> result;
-    std::vector<State> work{start};
-    unsigned fuel=384;
-    for (std::size_t i=0;i<work.size();++i) {
-        const auto state=work[i];
-        if (paths.root(state.ip)) {
-            if (state.ip!=fn.first || state.loads!=3 || state.spill!=UINT32_MAX) return {};
-            constexpr ZydisRegister parameters[]{ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
-            unsigned index=0;
-            while (index<4 && parameters[index]!=state.reg) ++index;
-            const FieldSource source{index,state.member,state.slot};
-            if (index==4 || (result && *result!=source)) return {};
-            result=source;
-            continue;
-        }
-        auto step=[&](std::uint32_t pc) {
-            if (!fuel || pc<fn.first || pc>=fn.second) return false;
-            --fuel;
-            auto s=state;
-            s.ip=pc;
-            if (!intel_decoder().read_data(image.at(pc,true),ins,args) || ins.length>fn.second-pc) return false;
-            const auto kind=ins.meta.category;
-            if (kind==ZYDIS_CATEGORY_INTERRUPT || kind==ZYDIS_CATEGORY_SYSCALL || kind==ZYDIS_CATEGORY_SYSTEM ||
-                kind==ZYDIS_CATEGORY_SYSRET || terminal_instruction(ins,image.pe.subsystem)) return false;
-            if (kind==ZYDIS_CATEGORY_CALL) {
-                // Shadow space is reserved for the called function.
-                if (s.spill!=UINT32_MAX ? s.spill<32 : !win64_nonvolatile_gpr(s.reg)) return false;
-                abi=true;
-            } else {
-                for (unsigned j=0;j<ins.operand_count;++j) {
-                    const auto &op=args[j];
-                    if (!(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                    if (op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                        if (ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,op.reg.value)!=state.reg)
-                            continue;
-                        if (state.spill!=UINT32_MAX || j || ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
-                            ins.operand_count_visible!=2 || op.size!=64 || !read(s,ins,args[1])) return false;
-                    } else if (state.spill!=UINT32_MAX && op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                        if (op.mem.base!=ZYDIS_REGISTER_RSP || op.mem.index!=ZYDIS_REGISTER_NONE ||
-                            ins.address_width!=64 || !op.size) return false;
-                        const auto off=op.mem.disp.value;
-                        if (off>=state.spill+8 || off+op.size/8<=state.spill) continue;
-                        if (j || ins.mnemonic!=ZYDIS_MNEMONIC_MOV || off!=state.spill || op.size!=64 ||
-                            op.mem.segment!=ZYDIS_REGISTER_SS || args[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                            !read(s,ins,args[1])) return false;
-                        s.spill=UINT32_MAX;
-                    }
-                }
-            }
-            if (std::find(work.begin(),work.end(),s)==work.end()) work.push_back(s);
-            return true;
-        };
-        const auto len=paths.previous(state.ip);
-        if (len && !step(state.ip-len)) return {};
-        bool incoming=false,valid=true;
-        if (!paths.predecessors(state.ip,[&](auto pc) {
-            incoming=true;
-            if (valid) valid=step(pc);
-        }) || !valid || (!len && !incoming)) return {};
-    }
-    return result;
-}
-
 // libstdc++ can compare the strong and weak counts as one word. On the
 // equal arm it zeroes both, calls _M_dispose, then reloads the vptr for
 // _M_destroy. Recognize the whole protocol on a single receiver. Offsets
@@ -1189,18 +1085,15 @@ bool last_owner(const Image &image,FunctionRegions::Span fn,std::uint32_t site,c
     };
     if (!read() || ins.mnemonic!=ZYDIS_MNEMONIC_JMP || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
         ins.operand_count_visible!=1) return false;
+    TransferTargets history;
+    bool taken=false;
     auto back=[&](bool edge=false) {
-        const auto len=paths.previous(pc);
-        unsigned count=bool(len);
-        auto prior=pc-len;
-        if (paths.root(pc) || !paths.predecessors(pc,[&](auto p){prior=p;++count;}) ||
-            count!=1 || (!len && !edge)) return false;
         const auto next=pc;
-        pc=prior;
-        if (!read()) return false;
-        if (len) return len==ins.length;
-        return ins.mnemonic==ZYDIS_MNEMONIC_JZ && ins.raw.imm[0].is_relative &&
-               std::int64_t(pc)+ins.length+ins.raw.imm[0].value.s==next;
+        const auto len=paths.previous(pc);
+        if ((!len && !edge) || !paths.incoming(image,pc,taken,ins,v,history) || taken==bool(len) ||
+            pc<fn.first || pc>=fn.second || ins.length>fn.second-pc) return false;
+        return !taken || (ins.mnemonic==ZYDIS_MNEMONIC_JZ && ins.raw.imm[0].is_relative &&
+               std::int64_t(pc)+ins.length+ins.raw.imm[0].value.s==next);
     };
     const auto reg=[](const ZydisDecodedOperand &op) {
         return op.type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(op.reg.value)==ZYDIS_REGCLASS_GPR64 ?
@@ -1215,10 +1108,9 @@ bool last_owner(const Image &image,FunctionRegions::Span fn,std::uint32_t site,c
     std::uint32_t begin;
     do {
         begin=pc;
-        const bool fallthrough=paths.previous(pc)!=0;
         if (++steps>18 || !back(true)) return false;
         if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
-            if (ins.mnemonic!=(fallthrough ? ZYDIS_MNEMONIC_JNZ : ZYDIS_MNEMONIC_JZ)) return false;
+            if (ins.mnemonic!=(taken ? ZYDIS_MNEMONIC_JZ : ZYDIS_MNEMONIC_JNZ)) return false;
             break;
         }
     } while (true);
@@ -2172,23 +2064,20 @@ bool wrapper_assignment(ZydisMnemonic m) {
 std::optional<std::uint32_t> callback_object(const Image &image,const TransferPaths &paths,
         std::uint32_t site,std::span<const std::uint32_t> prefix,ZydisRegister reg) {
     if (reg==ZYDIS_REGISTER_RSP || ZydisRegisterGetClass(reg)!=ZYDIS_REGCLASS_GPR64) return {};
+    TransferTargets history;
     for (unsigned steps=0;steps<24;++steps) {
-        std::uint32_t pc;
-        unsigned len=0;
+        auto pc=site;
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         if (!prefix.empty()) {
             pc=prefix.back();
             prefix=prefix.first(prefix.size()-1);
+            if (!intel_decoder().read(image.at(pc,true),ins,v)) return {};
         } else {
-            bool edge=false;
-            len=paths.previous(site);
-            if (!len || len>site || paths.root(site) ||
-                !paths.predecessors(site,[&](auto){edge=true;}) || edge) return {};
-            site-=len;
-            pc=site;
+            bool taken=false;
+            if (!paths.incoming(image,pc,taken,ins,v,history) || taken || pc>=site) return {};
+            site=pc;
         }
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
-        if (!intel_decoder().read_data(image.at(pc,true),ins,v) || (len && ins.length!=len)) return {};
         const auto m=ins.mnemonic;
         if (wrapper_prologue(m)) continue;
         if (!wrapper_assignment(m) || ins.operand_count_visible!=2 ||

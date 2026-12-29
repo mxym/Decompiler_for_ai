@@ -1685,7 +1685,72 @@ def recursive_reset(exe, path):
     assert check(189) == check(185, B("740b")) == [False]*3
 
 
+def receiver_origins(exe, path):
+    from test_native_dispatch_targets import forwarded_image
+    from test_sys_class_views import virtual_elf, virtual_pe
+
+    def check(data, expected, label, project="", entry=0x1000):
+        path.write_bytes(data)
+        query = f"explain {entry:x} 96"
+        first, refs, last = run(exe, path, [query, "xref 1080", query], project)
+        assert first == last and not text(refs), (label, first, refs, last)
+        assert ("=> +0x1080" in text(first)) == expected, (label, first)
+
+    field = B("488b4918 488b01 ff6008")
+    for image, tail in ((forwarded_image, field), (virtual_pe, B("488b01 48634004 4801c1 488b01 ff6008")),
+                        (virtual_elf, B("488b07 488b40e8 4801c7 488b07 ff6008"))):
+        elf = image is virtual_elf
+        lo = 0x1000 if elf else 0x200
+        project = "" if image is forwarded_image else "1000 i32 draw(Shape* x)\n"
+
+        def probe(code, expected):
+            data = image()
+            data[lo:lo+len(code)] = code
+            data[lo+0x70] = 0xc3
+            if image is forwarded_image:
+                struct.pack_into("<I", data, 0x854, 0x1000 + len(code))
+            check(data, expected, (image.__name__, code.hex()), project)
+
+        # A direct call preserves RBX on both ABIs. RSI survives on
+        # Win64 only. Incoming RDX cannot transport a receiver across it.
+        for save_reg, move, reload, expected in ((3, "fb" if elf else "cb", "df" if elf else "d9", True),
+                                      (6, "fe" if elf else "ce", "f7" if elf else "f1", not elf),
+                                      (2, "fa" if elf else "ca", "d7" if elf else "d1", False)):
+            setup = bytes([0x50+save_reg])+B("4883ec20 4889"+move)
+            restored = B("4889"+reload+" 4883c420")+bytes([0x58+save_reg])
+            probe(setup+direct(0xe8, 0x1000+len(setup), 0x1070)+restored+tail, expected)
+        save = B("48897c2420" if elf else "48894c2420")
+        load = B("488b7c2420" if elf else "488b4c2420")
+        for mid in (b"", B("88542422"), B("885300"), B("4883ec08")):
+            probe(save+mid+load+tail, not mid)
+        if image is forwarded_image:
+            for other in (field[:4], B("488b4910")):
+                probe(fork(field[:4], other)+field[4:], other == field[:4])
+            probe(B("4889cb 85f6 75fc 4889d9")+tail, True)
+            probe(B("4889cb 85f6 7405 4889d3 ebf7 4889d9")+tail, False)
+        else:
+            for count in (59, 60):
+                probe(b"\x90"*count+tail, count == 59)
+
+    # Move the helper after the two callers and enlarge .text. The
+    # final jump owns its operand, leaving exactly 384 incoming edges.
+    for count in (382, 383):
+        body = b"\x90"*count+field
+        data = forwarded_image()
+        data[0x400:0x400] = bytes(0x200)
+        header = 0x98+240
+        struct.pack_into("<I", data, header+8, 0x400)
+        struct.pack_into("<I", data, header+16, 0x400)
+        struct.pack_into("<I", data, header+40+20, 0x600)
+        data[0x400:0x400+len(body)] = body
+        data[0x30e:0x313] = direct(0xe8, 0x110e, 0x1200)
+        data[0xa50:0xa68] = data[0xa5c:0xa74]
+        struct.pack_into("<3I", data, 0xa68, 0x1200, 0x1200+len(body), 0)
+        check(data, count == 382, count, entry=0x1200)
+
+
 def win64(exe, path):
+    receiver_origins(exe, path)
     recursive_reset(exe, path)
     recursive_entry(exe, path)
     peer_windows(exe, path)

@@ -126,6 +126,11 @@ struct TransferPaths {
     // The global walk can also see incoming edges from other
     // functions. A local graph already carries its independent roots.
     std::function<bool(std::uint32_t,std::uint32_t,std::uint32_t)> enters;
+    // Require a unique decoded predecessor. A root or incomplete
+    // predecessor list fails unless one_path explicitly permits a
+    // partial answer. Use taken to distinguish an edge from previous().
+    bool incoming(const Image &image,std::uint32_t &ip,bool &taken,ZydisDecodedInstruction &ins,
+                  ZydisDecodedOperand *ops,TransferTargets &out,bool one_path=false) const;
     bool threaded_table(const Image &,FilePointers &,std::uint32_t site,
                         const ZydisDecodedOperand &,TransferTargets &,DispatchInput *) const;
     // A literal on even one incoming path is reason to defer to the
@@ -152,8 +157,6 @@ private:
     bool stores(const Image &image,FilePointers &slots,std::uint32_t slot,std::uint32_t ip,std::uint32_t flags,
                 TransferTargets &out,std::vector<StoreDefinition> &definitions) const;
     void compared_target(const Image &image,std::uint32_t site,int reg,TransferTargets &out,DispatchInput *info) const;
-    bool incoming(const Image &image,std::uint32_t &ip,bool &taken,ZydisDecodedInstruction &ins,
-                  ZydisDecodedOperand *ops,TransferTargets &out,bool one_path=false) const;
     struct TableInputs {
         std::vector<std::pair<std::uint64_t,std::uint64_t>> pairs;
         // Per-base bit sets for guarded paths, separate from exact

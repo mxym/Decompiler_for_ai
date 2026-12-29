@@ -4,6 +4,12 @@
 
 namespace dfa::native::xref {
 inline constexpr std::uint32_t relative_preview=256;
+// Recover [[[argument + member]] + slot] on every incoming path.
+struct FieldSource {
+    std::uint32_t argument,member,slot;
+};
+std::optional<FieldSource> field_source(const Image &,FunctionRegions::Span,std::uint32_t site,
+                                        const TransferPaths &,bool &abi);
 bool adjusted_receiver(const Image &,const TransferPaths &,std::uint32_t entry,std::uint32_t site,
                        const ZydisDecodedOperand &,DispatchInput &,bool &abi);
 std::string vptr_name(const Image &image,std::uint32_t address);
