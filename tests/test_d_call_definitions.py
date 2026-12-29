@@ -296,6 +296,31 @@ def submissions(exe, path, target, *setups):
     return text(cold), text(full)
 
 
+def field_assignments(exe, path):
+    from test_native_object_transfers import Orders
+    from test_sys_core_dataflow import session, text
+
+    pe = Orders()
+    expected = {}
+    # A negative ADD and a positive SUB reserve the same physical
+    # frame. Query only bytes [0x80,0x84) in the fifth incoming slot.
+    for alloc in ("4883c4a8", "4883ec58"):
+        for middle, valid in (("", True), ("c644247f00", True), ("668944247f", False),
+                              ("c684248300000000", False), ("c684248400000000", True),
+                              ("4989442420", False), ("750190", False),
+                              ("90 "*22, True), ("90 "*23, False)):
+            prefix = alloc + middle
+            ip = pe.add(prefix + " 8b842480000000 894104 4883c458 c3", 20)
+            source = f"; store *[entry_rsp+0x28] load@+{ip+len(B(prefix)):x}" if valid else ""
+            expected[ip] = ["arg1+0x4 write32" + source]
+    pe.write(path)
+    commands = [f"fields {ip:x}" for ip in expected]
+    for compact in (False, True):
+        rows = session(exe, path, *commands, *reversed(commands), compact=compact)
+        for (ip, want), row, warm in zip(expected.items(), rows, reversed(rows)):
+            assert text(row) == want == text(warm), (hex(ip), row)
+
+
 def field_transfers(exe, path):
     from test_native_object_transfers import Orders
     from test_sys_core_dataflow import session, text
@@ -430,6 +455,7 @@ if __name__ == "__main__":
         home_and_vector_saves(sys.argv[1], Path(tmp) / "homes.dll")
         recursive_frames(sys.argv[1], Path(tmp) / "recursive.dll")
         shared_preparation(sys.argv[1], Path(tmp) / "setup.dll")
+        field_assignments(sys.argv[1], Path(tmp) / "field-assignments.dll")
         field_transfers(sys.argv[1], Path(tmp) / "field-transfers.dll")
         stack_suffix(sys.argv[1], Path(tmp) / "suffix.dll")
         sparse_stack(sys.argv[1], Path(tmp) / "sparse.dll")

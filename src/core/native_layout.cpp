@@ -2235,16 +2235,49 @@ bool loaded_object(unsigned path,std::size_t roots,std::span<const Path> paths,s
     }
     return true;
 }
-bool win_transfer_caller(const Image &image,U32 entry,const FunctionCode &code) {
-    if (!code.bound || (image.has_entry() && entry==image.pe.entry_rva) ||
-        !windows_user_subsystem(image.pe.subsystem)) return false;
-    const auto owner=image.runtime_piece(entry);
-    return owner && owner->win64_unwind && owner->entry==entry && owner->begin==entry &&
-           owner->entry_end==*code.bound;
-}
+// The ordinary field and handoff queries share one caller proof. A
+// complete, inferred export may still qualify for field stores alone.
+struct FieldCaller {
+    const Image &image;
+    U32 entry;
+    FunctionCode &code;
+    std::optional<bool> caller;
 
+    bool verified() const {
+        if (!windows_user_subsystem(image.pe.subsystem) || (image.has_entry() && entry==image.pe.entry_rva))
+            return false;
+        if (!code.bound)
+            return code.inferred && code.ops.size()<=64 &&
+                   std::ranges::binary_search(image.executable_exports(),entry) && closed_leaf(image,code);
+        const auto owner=image.runtime_piece(entry);
+        return owner && owner->win64_unwind && owner->entry==entry && owner->begin==entry &&
+               owner->entry_end==*code.bound;
+    }
+    bool eligible(bool assignment=false) {
+        if (!caller) caller=verified();
+        return *caller && (assignment || code.bound);
+    }
+    // A source can become a physical input only after inspecting the
+    // entire prefix up to the real entry. A stopped visitor or a cut
+    // window cannot provide that evidence, even at the last operation.
+    bool setup(U32 ip,unsigned limit,unsigned &work,auto visit) const {
+        const auto &cfg=function_cfg(image,code);
+        auto before=cfg.index_at(ip);
+        if (before==Missing) return false;
+        Win64Setup::before(image,cfg,before,std::min(limit,before),work,[&](const Win64Setup &step) {
+            const auto id=cfg.owner[before];
+            if (cfg.blocks[id].first==before && (cfg.external(id) || cfg.call_entry(id,entry))) return false;
+            const auto &op=*step.row;
+            if (op.non_branch_entry || op.remote_label || unknown_effect(op.ins) || !falls(image,op)) return false;
+            const auto micro=micro_op(image,code,step.flow.ip,op);
+            if (!micro || !visit(step.flow.ip,op,micro.operands)) return false;
+            before=step.index;
+            return true;
+        },&code);
+        return !before && !code.ops.begin()->second.incoming;
+    }
+};
 class FieldAssignments {
-    std::optional<bool> eligible;
     std::map<U32,const Field *> reads;
     bool indexed=false;
     unsigned budget=4096,data_budget=32;
@@ -2269,25 +2302,17 @@ class FieldAssignments {
         }
     }
 public:
-    void append(const Image &image,U32 entry,const FunctionCode &code,const Field &field,
-                std::string &text,std::span<const Path> paths,std::span<const Field> fields,bool via) {
+    void append(FieldCaller &caller,const Field &field,std::string &text,
+                std::span<const Path> paths,std::span<const Field> fields,bool via) {
         if (field.write!=1 || field.pointer || field.overlap || field.storage || !field.label.empty() ||
             (field.bits!=8 && field.bits!=16 && field.bits!=32 && field.bits!=64)) return;
-        const auto &op=code.ops.at(field.first_write);
+        const auto &op=caller.code.ops.at(field.first_write);
         const auto immediate=immediate_store(op);
-        if (!immediate && !WinFieldWrite::supported(op)) return;
-        if (!eligible) {
-            eligible=win_transfer_caller(image,entry,code) ||
-                (code.inferred && !code.bound && code.ops.size()<=64 && windows_user_subsystem(image.pe.subsystem) &&
-                 (!image.has_entry() || entry!=image.pe.entry_rva) &&
-                 std::ranges::binary_search(image.executable_exports(),entry) && closed_leaf(image,code));
-        }
-        if (!*eligible) return;
+        if ((!immediate && !WinFieldWrite::supported(op)) || !caller.eligible(true)) return;
         if (immediate) text+="; store 0x"+hex_rva(*immediate);
         else if (field.stored_input) text+="; store "+paths[field.stored_input].address();
         else {
-            const auto source=WinFieldWrite::source(image,code,field.first_write,field.bits,budget,
-                [&](const FunctionOp &op){return falls(image,op) && !unknown_effect(op.ins);});
+            const auto source=WinFieldWrite::source(caller,field.first_write,op,field.bits,budget);
             // Entry registers here belong to the helper. Only the main
             // walk can supply an already translated caller input.
             if (via && source.kind!=WinFieldWrite::Literal && source.kind!=WinFieldWrite::Memory) return;
@@ -2301,10 +2326,10 @@ public:
                 text+="; store 0x"+hex_rva(source.value)+" value@+"+hex_rva(source.site);
                 break;
             case WinFieldWrite::Memory: {
-                const auto &load=code.ops.at(source.site);
+                const auto &load=caller.code.ops.at(source.site);
                 if (load.ins.operand_count_visible==2 && load.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
                     load.ops[1].mem.base==ZYDIS_REGISTER_RIP) {
-                    fixed_value(image,source.site,load,field.bits,text);
+                    fixed_value(caller.image,source.site,load,field.bits,text);
                     break;
                 }
                 if (!indexed) {
@@ -2512,10 +2537,7 @@ struct InputSpills {
 
 // The register and stack projections see the same pre-call pointers.
 // Sample each site once, but keep the two evidence limits independent.
-struct FieldTransfers {
-    const Image &image;
-    U32 entry;
-    FunctionCode &code;
+struct FieldTransfers : FieldCaller {
     std::vector<Path> &paths;
     const std::vector<Field> &fields;
     const std::map<unsigned,unsigned> &children;
@@ -2540,13 +2562,8 @@ struct FieldTransfers {
         }
     } registers,stack;
     std::vector<Site> sites;
-    std::optional<bool> caller;
     unsigned budget=16,work=8192;
 
-    bool eligible() {
-        if (!caller) caller=win_transfer_caller(image,entry,code);
-        return *caller;
-    }
     bool external(U32 target) const {
         return (target<entry || target>=*code.bound) && (!image.has_entry() || target!=image.pe.entry_rva);
     }
@@ -2580,18 +2597,12 @@ struct FieldTransfers {
     }
 
     bool bind_registers(const Site &site,FieldCall &call) const {
-        const auto &cfg=function_cfg(image,code);
         unsigned assigned=0,written=0,steps=6;
         bool clean=true;
         U32 first=Missing;
-        Win64Setup::before(image,cfg,cfg.index_at(call.ip),steps,steps,[&](const Win64Setup &row) {
-            const auto &op=*row.row;
-            const auto &ins=row.ins;
-            if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || op.non_branch_entry || op.remote_label ||
-                unknown_effect(ins) || !falls(image,op)) return false;
-            const auto micro=micro_op(image,code,row.flow.ip,op);
-            if (!micro) return false;
-            const auto all=micro.operands;
+        setup(call.ip,steps,steps,[&](U32 ip,const FunctionOp &op,auto all) {
+            const auto &ins=op.ins;
+            if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE) return false;
             for (unsigned i=0;i<all.size();++i) {
                 const auto &v=all[i];
                 if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
@@ -2610,9 +2621,9 @@ struct FieldTransfers {
                      src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && src.imm.value.u))
                     assigned|=bit;
             }
-            if (clean) first=row.flow.ip;
+            if (clean) first=ip;
             return true;
-        },&code);
+        });
         if (!assigned) return false;
         unsigned child=0;
         bool any=false;
@@ -3440,7 +3451,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     // Save register provenance only. Discovery runs for fields queries.
     struct Handoff { U32 ip,target; unsigned input,prior_fields; Pointer value; };
     Handoff child_call{};
-    FieldTransfers transfers{image,entry,code,paths,fields,children,spills,!code.back_edge || !order.empty()};
+    FieldTransfers transfers{{image,entry,code},paths,fields,children,spills,!code.back_edge || !order.empty()};
     unsigned getter_calls=16;
     bool wrapper=!go && !via && !code.inferred && code.ops.size()<=48 && !code.back_edge &&
                  code.partial.empty() && code.jumps.empty() && code.switches.empty();
@@ -4310,7 +4321,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (retry_site) text+=" (lock cmpxchg: stores source if equal, old otherwise)";
         if (field.bits>=128) masked.append(text,id,field);
         if (show_stores) stores.append(text,id,field);
-        if (show_values) assignments.append(image,entry,code,field,text,paths,fields,via!=nullptr);
+        if (show_values) assignments.append(transfers,field,text,paths,fields,via!=nullptr);
         if (show_checks) integer_uses.append(text,id,field);
         output.push_back({field.ip,std::move(text)});
     }

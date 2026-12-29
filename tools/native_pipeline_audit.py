@@ -260,17 +260,32 @@ def joint_consumers(data):
             all(w in prefix for w in prefix_uses) and "struct Win64Prologue {" in data.get(filename("frame.hpp"), "") and
             "return win64_prepared_saves(image,code,entry,ip+op.ins.length);" in calls):
         shared["frame-access"] = "AbiArrivals"
-    # Check both projections of the same physical site. Neither should
-    # keep a private setup window or a linear predecessor approximation.
+    # The result formatter survives. Source discovery must reach the
+    # same CFG-backed setup walk as the register handoffs.
     layout = data.get(filename("layout"), "")
     separate = ("WinObjectTransfers", "WinStackTransfers", "static U32 clean_since(")
-    census = ("struct FieldTransfers {", "FieldTransfers transfers{image,entry,code,",
-              "transfers.observe(current,state,saved,", "transfers.append(false);", "transfers.append(true);",
+    census = ("FieldTransfers transfers{", "transfers.observe(current,state,saved,",
+              "transfers.append(false);", "transfers.append(true);",
               "if (site.registers || !site.stack.empty()) sites.push_back(std::move(site));")
-    handoff = layout.partition("struct FieldTransfers {")[2].partition("\n};")[0]
+    handoff = layout.partition("struct FieldTransfers")[2].partition("\n};")[0]
     if handoff and not any(w in layout for w in separate) and all(w in layout for w in census):
-        if all(w in handoff for w in ("Win64Setup::before(image,cfg,cfg.index_at(call.ip),",
-                                      "micro_op(image,code,row.flow.ip,op)", "!bind_registers(site,call)")):
+        caller = layout.partition("struct FieldCaller {")[2].partition("\n};")[0]
+        if caller:
+            field = data.get(filename("field_writes.hpp"), "")
+            owners = ("Win64Setup::before(image,cfg,before,", "micro_op(image,code,step.flow.ip,op)",
+                      "visit(step.flow.ip,op,micro.operands)")
+            use = ("WinFieldWrite::source(caller,field.first_write,", "assignments.append(transfers,field,")
+            stores = ("caller.setup(ip,24,budget,", "write.alias(use)", "win64_abi.ordinal(")
+            registered = ("setup(call.ip,steps,steps,", "!bind_registers(site,call)")
+            active = all(w in caller for w in owners) and handoff.startswith(" : FieldCaller {")
+            if (active and all(w in layout for w in use) and all(w in field for w in stores) and
+                    "n<24 && budget" not in field and "data_operands(image,pc,op,tmp)" not in field):
+                shared["fields"] = "Win64Setup"
+        else:
+            active = True
+            registered = ("Win64Setup::before(image,cfg,cfg.index_at(call.ip),",
+                          "micro_op(image,code,row.flow.ip,op)", "!bind_registers(site,call)")
+        if active and all(w in handoff for w in registered):
             shared["object-transfers"] = "Win64Setup"
         if all(w in handoff for w in ("const BraunSSA source(cfg,entry,to,steps,",
                                       "source[source.root()].kind==BraunSSA::Kind::Write",
