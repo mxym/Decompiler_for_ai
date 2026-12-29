@@ -18,7 +18,8 @@ struct SysVImport {
 // declaration. Match the exact imported symbol at an actual RIP-relative
 // call or at the terminal jump of an independently identified thunk.
 inline std::optional<SysVImport> sysv_runtime_import(const Image &image,std::uint32_t ip,bool thunk,
-                                                      const MicroIR *program=nullptr) {
+                                                      const MicroIR *program=nullptr,
+                                                      const MicroInstruction *call=nullptr) {
     if (!image.is_elf()) return {};
     const auto start=ip;
     auto bytes=image.at(ip,true);
@@ -43,6 +44,7 @@ inline std::optional<SysVImport> sysv_runtime_import(const Image &image,std::uin
         if (!label.starts_with("got:") || std::string_view(label).substr(4)!=it->name) return {};
         return SysVImport{it->slot,it->name,it->inputs,std::move(label),ip-start+ins.length};
     };
+    if (!thunk && call) return verify(call->ins,call->op);
     if (program) {
         const auto op=program->read(image,ip);
         if (!op || op.operands.empty()) return {};
@@ -52,5 +54,31 @@ inline std::optional<SysVImport> sysv_runtime_import(const Image &image,std::uin
     ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     if (!intel_decoder().read(bytes,ins,v)) return {};
     return verify(ins,v);
+}
+
+enum class RuntimeWrite : std::uint8_t { Unknown, Read, Copy, Wide, Fill, WideFill, CheckedCopy, CheckedFill };
+enum class RuntimeProvider : std::uint8_t { WinCRT, VCRuntime, SysVLibc };
+
+// These effects are on the caller's stack, conditional on normal return.
+// Check the module and import binding before consulting the declaration.
+inline RuntimeWrite runtime_footprint(RuntimeProvider provider,std::string_view symbol) {
+    if (symbol=="memset") return RuntimeWrite::Fill;
+    if (symbol=="memcpy" || symbol=="memmove") return RuntimeWrite::Copy;
+    if (symbol=="memcmp" || symbol=="memchr") return RuntimeWrite::Read;
+    if (provider==RuntimeProvider::VCRuntime) return RuntimeWrite::Unknown;
+    if (symbol=="strncpy") return RuntimeWrite::Copy;
+    if (symbol=="wmemset") return RuntimeWrite::WideFill;
+    if (symbol=="wmemcpy" || symbol=="wmemmove" || symbol=="wcsncpy") return RuntimeWrite::Wide;
+    for (const auto label:{"strlen","strnlen","strcmp","strncmp","strchr","strrchr","strstr",
+                           "wcslen","wcsnlen","wcscmp","wcsncmp","wcschr","wcsrchr","wcsstr","wmemcmp","wmemchr"})
+        if (symbol==label) return RuntimeWrite::Read;
+    if (provider==RuntimeProvider::SysVLibc) {
+        if (symbol=="__memcpy_chk" || symbol=="__memmove_chk" || symbol=="__strncpy_chk")
+            return RuntimeWrite::CheckedCopy;
+        if (symbol=="__memset_chk") return RuntimeWrite::CheckedFill;
+        if (symbol=="__memcmpeq" || symbol=="memrchr" || symbol=="memmem" || symbol=="strchrnul")
+            return RuntimeWrite::Read;
+    }
+    return RuntimeWrite::Unknown;
 }
 } // namespace dfa::native

@@ -1,7 +1,9 @@
 #include "native_local.hpp"
 #include "native_micro_ir.hpp"
 #include "native_register_ssa.hpp"
+#include "native_runtime_contract.hpp"
 #include "native_memory_ssa.hpp"
+#include "native_abi.hpp"
 #include "native_apx.hpp"
 #include "native_branch.hpp"
 #include "native_call_inputs.hpp"
@@ -52,7 +54,6 @@ struct OriginCache::Data {
     using Instruction=MicroInstruction;
     struct FrameEffect {
         enum Kind { Reset, Convention, Private, DropBase } kind=Reset;
-        enum class RuntimeWrite : std::uint8_t { Unknown, Read, Copy, Wide, Fill };
         std::int64_t start=0,bytes=-1;
         RuntimeWrite runtime=RuntimeWrite::Unknown;
         bool all_below=false;
@@ -466,10 +467,6 @@ int stack_vector_source(const Instruction &op) {
         op.op[2].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(op.op[2].reg.value)>=0) return 2;
     return -1;
 }
-// CRT contracts apply only to immutable, non-delay Win64 import
-// transfers. A local name, a symbol in another DLL or an indirect
-// register call carries no such guarantee.
-using RuntimeWrite=OriginCache::Data::FrameEffect::RuntimeWrite;
 static bool second_return(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins) {
     if (ins.mnemonic!=ZYDIS_MNEMONIC_CALL || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
         image.nonreturning_imports().setjmps.empty()) return false;
@@ -481,21 +478,34 @@ static bool second_return(const Image &image,std::uint32_t ip,const ZydisDecoded
     }
     return NoReturnCalls(image).returns_twice(ip,direct);
 }
+// Imported runtime declarations require a checked instruction and
+// binding. Local symbols and calls through general registers carry no
+// footprint, even if a display label matches a library routine.
 static RuntimeWrite runtime_write(const Decoder &decoder,const Image &image,
-        std::uint32_t ip,const ZydisDecodedInstruction &ins,bool private_frame=false) {
-    if (!image.import_directory.present || image.sysv_abi() || ins.operand_width!=64 ||
-        (ins.mnemonic!=ZYDIS_MNEMONIC_CALL && ins.mnemonic!=ZYDIS_MNEMONIC_JMP) ||
+        std::uint32_t ip,const Instruction &op,bool private_frame=false) {
+    const auto &ins=op.ins;
+    if (ins.operand_width!=64 || (ins.mnemonic!=ZYDIS_MNEMONIC_CALL && ins.mnemonic!=ZYDIS_MNEMONIC_JMP) ||
         ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible!=1 ||
         !image.readonly_section(ip,ins.length,true)) return RuntimeWrite::Unknown;
-    std::string name;
-    if (ins.raw.imm[0].is_relative) {
+    const bool direct=ins.raw.imm[0].is_relative;
+    auto target=ip;
+    if (direct) {
         const auto at=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
         if (at<0 || at>=image.pe.image_size) return RuntimeWrite::Unknown;
-        name=ordinary_import_thunk_name(image,static_cast<std::uint32_t>(at));
-    } else {
-        Instruction op;
-        if (decoder.read(image,ip,op)) name=ordinary_import_target_name(image,ip,ins,op.op[0]);
+        target=static_cast<std::uint32_t>(at);
     }
+    if (image.is_elf()) {
+        if (private_frame || ins.mnemonic!=ZYDIS_MNEMONIC_CALL || image.go_code(ip) ||
+            image.nonreturning_imports().libc.empty()) return RuntimeWrite::Unknown;
+        const auto imported=sysv_runtime_import(image,target,direct,decoder.program,&op);
+        if (!imported || !image.loader_unchanged(ip,ins.length) ||
+            (direct && (!image.readonly_section(target,imported->length,true) ||
+                        !image.loader_unchanged(target,imported->length)))) return RuntimeWrite::Unknown;
+        return runtime_footprint(RuntimeProvider::SysVLibc,imported->name);
+    }
+    if (!image.import_directory.present || image.sysv_abi()) return RuntimeWrite::Unknown;
+    const auto name=direct ? ordinary_import_thunk_name(image,target) :
+                             ordinary_import_target_name(image,ip,ins,op.op[0]);
     const auto split=name.find('!');
     if (split==name.npos || image.go_code(ip)) return RuntimeWrite::Unknown;
     const auto dll=std::string_view(name).substr(0,split),symbol=std::string_view(name).substr(split+1);
@@ -514,18 +524,9 @@ static RuntimeWrite runtime_write(const Decoder &decoder,const Image &image,
     const auto module=[&](std::string_view expected){return pe_module_is(dll,expected);};
     const bool crt=module("msvcrt.dll") || module("ucrtbase.dll") || module("ucrtbased.dll") ||
         module("api-ms-win-crt-string-l1-1-0.dll") || module("api-ms-win-crt-private-l1-1-0.dll");
-    if (crt || module("vcruntime140.dll") || module("vcruntime140d.dll")) {
-        if (symbol=="memset") return RuntimeWrite::Fill;
-        if (symbol=="memcpy" || symbol=="memmove") return RuntimeWrite::Copy;
-        if (symbol=="memcmp" || symbol=="memchr") return RuntimeWrite::Read;
-    }
-    if (!crt) return RuntimeWrite::Unknown;
-    if (symbol=="strncpy") return RuntimeWrite::Copy;
-    if (symbol=="wmemcpy" || symbol=="wmemmove" || symbol=="wcsncpy" || symbol=="wmemset")
-        return RuntimeWrite::Wide;
-    for (const auto label:{"strlen","strnlen","strcmp","strncmp","strchr","strrchr","strstr",
-                           "wcslen","wcsnlen","wcscmp","wcsncmp","wcschr","wcsrchr","wcsstr","wmemcmp","wmemchr"})
-        if (symbol==label) return RuntimeWrite::Read;
+    if (crt) return runtime_footprint(RuntimeProvider::WinCRT,symbol);
+    if (module("vcruntime140.dll") || module("vcruntime140d.dll"))
+        return runtime_footprint(RuntimeProvider::VCRuntime,symbol);
     return RuntimeWrite::Unknown;
 }
 
@@ -574,7 +575,8 @@ struct StackTransfer {
     // Supply no caller history. The footprint includes nested return
     // addresses and is relative to RSP immediately before CALL.
     static FrameEffect inspect_call(const Decoder &decoder,const Image &image,std::uint32_t ip,
-                                    const ZydisDecodedInstruction &ins,bool has_sp,bool has_bp) {
+                                    const Instruction &op,bool has_sp,bool has_bp) {
+        const auto &ins=op.ins;
         CallWalk walk;
         CallSite site({},ip,false);
         if (call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_NONE,0,&site,&walk)==CallEffect::Preserved) {
@@ -588,7 +590,7 @@ struct StackTransfer {
             if (const auto effect=bounded_stack_effect(decoder,image,ip,ins,has_bp)) return *effect;
         }
         if (has_sp) {
-            const auto effect=runtime_write(decoder,image,ip,ins);
+            const auto effect=runtime_write(decoder,image,ip,op);
             if (effect!=RuntimeWrite::Unknown) return {FrameEffect::Convention,0,-1,effect};
         }
         if (ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
@@ -596,41 +598,56 @@ struct StackTransfer {
         return {};
     }
     static FrameEffect frame_effect(const Decoder &decoder,const Image &image,std::uint32_t ip,
-                                    const ZydisDecodedInstruction &ins,const Frame &frame) {
+                                    const Instruction &op,const Frame &frame) {
         const bool has_sp=frame.sp!=Frame::unknown,has_bp=frame.bp!=Frame::unknown;
         if (!has_sp || !decoder.cache || ip==UINT32_MAX)
-            return inspect_call(decoder,image,ip,ins,has_sp,has_bp);
+            return inspect_call(decoder,image,ip,op,has_sp,has_bp);
         auto &slot=decoder.cache->calls[OriginCache::Data::index(ip,OriginCache::Data::call_bits)];
         if (slot.ip!=ip || slot.has_bp!=has_bp)
-            slot={ip,has_bp,inspect_call(decoder,image,ip,ins,true,has_bp)};
+            slot={ip,has_bp,inspect_call(decoder,image,ip,op,true,has_bp)};
         return slot.effect;
     }
-    // At CALL the entire home area and memory below RSP are available
-    // to the runtime. Only a known destination range can affect the
-    // remaining caller bytes. Evaluate it afresh for every path.
-    static Write runtime_effect(State &state,RuntimeWrite kind) {
+    // A call may use the return slot, everything below the caller RSP
+    // (including the SysV red zone) and any home area. Model the gap
+    // before a distinct verified output buffer in the caller's frame.
+    static Write runtime_effect(State &state,RuntimeWrite kind,const AbiDescriptor &abi) {
         auto &[frame,regs]=state;
-        const auto dest=regs.values[1],value=regs.values[2],count=regs.values[8];
         frame.assumes_call_frame=true;
-        for (unsigned i:{0u,1u,2u,8u,9u,10u,11u}) regs.values[i]={};
+        if (abi.gprs.size()<3 || frame.sp==Frame::unknown) {
+            regs={};
+            frame.bp=Frame::unknown;
+            return Write::barrier();
+        }
+        const auto dest=regs.values[abi.gprs[0]],value=regs.values[abi.gprs[1]],count=regs.values[abi.gprs[2]];
+        const bool checked=kind==RuntimeWrite::CheckedCopy || kind==RuntimeWrite::CheckedFill;
+        const auto capacity=checked && abi.gprs.size()>3 ? regs.values[abi.gprs[3]] : StackValue{};
+        for (auto mask=abi.volatile_gpr;mask;mask&=mask-1) regs.values[std::countr_zero(mask)]={};
         regs.extended.clear();
-        Write w{frame.sp,32,-1};
+        const auto reserved=abi.entry_stack();
+        Write w{frame.sp-abi.word,reserved,-1};
         w.all_below=true;
         if (kind==RuntimeWrite::Read) return w;
+        if (checked && (count.kind!=StackValue::Number || capacity.kind!=StackValue::Number ||
+                        count.high>capacity.low)) return Write::barrier();
         regs.values[0]=dest;
-        if (count.kind!=StackValue::Number) return {0,-1};
+        if (count.kind!=StackValue::Number) return Write::barrier();
         if (!count.high) return w;
-        if (dest.kind!=StackValue::Offset) return {0,-1};
-        const auto first=dest.low-frame.sp;
-        const auto last=dest.high-frame.sp+count.high*(kind==RuntimeWrite::Wide ? 2 : 1);
-        if (last<=32) return w;
+        if (dest.kind!=StackValue::Offset) return Write::barrier();
+        const bool wide=kind==RuntimeWrite::Wide || kind==RuntimeWrite::WideFill;
+        const auto element=!wide ? 1 : abi.id==AbiId::SysV64 ? 4 : 2;
+        const auto first=dest.low-w.address;
+        const auto last=dest.high-w.address+count.high*element;
+        if (last<=reserved) return w;
         w.bytes=last;
-        if (first>=32 && first<=UINT32_MAX) {
-            w.gap_start=32;
+        if (first>=reserved && first<=UINT32_MAX) {
+            w.gap_start=reserved;
             w.gap_end=static_cast<std::uint32_t>(first);
-            if (kind==RuntimeWrite::Fill && dest.low==dest.high && count.low==count.high &&
-                value.kind==StackValue::Number && value.low==value.high)
-                w.fill=static_cast<std::uint8_t>(value.low);
+            if ((kind==RuntimeWrite::Fill || kind==RuntimeWrite::WideFill || kind==RuntimeWrite::CheckedFill) &&
+                dest.low==dest.high && count.low==count.high && value.kind==StackValue::Number && value.low==value.high) {
+                w.fill_width=static_cast<std::uint8_t>(element);
+                w.checked_fill=checked;
+                w.pattern=static_cast<std::uint32_t>(value.low);
+            }
         }
         return w;
     }
@@ -731,15 +748,14 @@ struct StackTransfer {
                 }
             }
             if (verified_calls) {regs={}; frame.bp=Frame::unknown; return w;}
-            const auto effect=allow_abi ? frame_effect(decoder,image,ip,op.ins,frame) : FrameEffect{};
-            if (effect.runtime!=RuntimeWrite::Unknown) return runtime_effect(state,effect.runtime);
+            const auto effect=allow_abi ? frame_effect(decoder,image,ip,op,frame) : FrameEffect{};
+            if (effect.runtime!=RuntimeWrite::Unknown) return runtime_effect(state,effect.runtime,abi_at(image,ip));
             // The cached summary cannot depend on incoming aliases. Retry
             // an opaque footprint with this path's actual frame pointers.
             // A different predecessor must start with its own values.
             if (allow_abi && effect.bytes<0 && !image.sysv_abi() && frame.sp!=Frame::unknown &&
                 op.ins.raw.imm[0].is_relative &&
-                (regs.values[1].kind==StackValue::Offset || regs.values[2].kind==StackValue::Offset ||
-                 regs.values[8].kind==StackValue::Offset || regs.values[9].kind==StackValue::Offset)) {
+                std::ranges::any_of(win64_abi.gprs,[&](auto id){ return regs.values[id].kind==StackValue::Offset; })) {
                 LeafWrites leaf;
                 if (leaf.prove(decoder,image,ip,op.ins,&regs,frame.sp)) {
                     regs={};
@@ -937,13 +953,16 @@ struct StackPath : StackPrefix {
         std::int64_t argument=0;
         bool reached_start=false;
         int blocking=-1;
+        // A full frame proof may know the destination or count at
+        // a call whose register setup lies beyond this local prefix.
+        bool through_alias=false;
     };
     std::optional<NativeLine> fill_line(std::span<const std::uint32_t> path,const Definition &def,
                                          std::int64_t start,unsigned bits) const {
         if (def.blocking<0) return {};
         const auto value=writes[def.blocking].filled(start,bits);
         if (!value) return {};
-        return NativeLine{path[def.blocking],"stack store: "+stack_bits(*value,bits)+" ; memset"};
+        return NativeLine{path[def.blocking],"stack store: "+stack_bits(*value,bits)+" ; "+writes[def.blocking].fill_name()};
     }
     // Win64 home space has an address but no implicit argument value. A
     // callee can pass the coordinate outwards to look for an actual store.
@@ -951,7 +970,8 @@ struct StackPath : StackPrefix {
         return start>=8 && bits && bits<=64 && !(bits%8) && (start%8)*8+bits<=64;
     }
     static std::int64_t argument_slot(std::int64_t start,unsigned bits,bool sysv) {
-        return (sysv || start>=40) && incoming_slot(start,bits) ? start/8 : 0;
+        const auto &abi=sysv ? sysv64_abi : win64_abi;
+        return start>=abi.entry_stack() && incoming_slot(start,bits) ? start/abi.word : 0;
     }
     std::int64_t argument_slot(std::int64_t start,unsigned bits) const {return argument_slot(start,bits,sysv);}
     static std::string argument_text(const Image &image,std::uint32_t entry,std::int64_t arg,std::int64_t address,bool value_known) {
@@ -966,14 +986,14 @@ struct StackPath : StackPrefix {
     Definition find(unsigned pos,std::int64_t start,unsigned bits,bool reaches_entry,bool vector_slice=false) const {
         const auto epoch=at(pos).epoch;
         const auto hit=writes.reaching(pos,{start,bits,epoch});
-        if (hit.overlap==AliasClass::MayAlias) return {};
+        if (hit.overlap==AliasClass::MayAlias) return {.through_alias=true};
         if (hit.position>=0) {
             const auto &w=writes[hit.position];
             if (hit.overlap==AliasClass::MustAlias &&
                 (w.source>=0 || (vector_slice && bits==64 && w.vector_slice &&
                                   (start==w.address || start==w.address+8))))
                 return {hit.position,0};
-            return {.blocking=hit.position};
+            return {.blocking=hit.position,.through_alias=w.all_below};
         }
         if (reaches_entry) return {-1,argument_slot(start,bits),true};
         return {-1,0,true};
@@ -3080,7 +3100,7 @@ std::optional<StackOrigin::Store> describe_store(const Decoder &decoder,const Im
     const MemoryDef &w,std::int64_t start,const OriginScan::StackRead &read) {
     if (const auto filled=w.filled(start,read.bits)) {
         const auto value=*filled;
-        auto text=stack_bits(value,read.bits)+" ; memset";
+        auto text=stack_bits(value,read.bits)+" ; "+w.fill_name();
         if (!read.offset) text.insert(0,"stack store: ");
         return StackOrigin::Store{{ip,std::move(text)},ZYDIS_REGISTER_NONE,StackOrigin::Store::Literal{ip,value}};
     }
@@ -3178,7 +3198,7 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
         }
         if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
             if (call_to_next(ins)) return Step::Unknown;
-            const auto effect=StackTransfer::frame_effect(decoder,image,it->ip,ins,Frame{0,0});
+            const auto effect=StackTransfer::frame_effect(decoder,image,it->ip,op,Frame{0,0});
             if (effect.kind==StackTransfer::FrameEffect::Private) continue;
             if (effect.kind!=StackTransfer::FrameEffect::Convention) return Step::Unknown;
             assumes_call_frame=true;
@@ -3522,7 +3542,7 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
 static bool record_store(const Decoder &decoder,const Image &image,std::span<const FlowInstruction> code,
                          unsigned pos,const MemoryDef &write,std::int64_t start,
                          const OriginScan::StackRead &read,StackOrigin &result) {
-    if (write.source<0 && write.fill<0) return false;
+    if (write.source<0 && !write.fill_width) return false;
     std::optional<StackOrigin::Store> store;
     if (read.offset && pos && write.source>=0) {
         std::vector<std::uint32_t> local;
@@ -3603,7 +3623,8 @@ static bool earlier_barrier(const Decoder &decoder,const Image &image,const Flow
         const MemoryDef &write,bool unwinds,std::int64_t start,EarlierStackWrites &earlier,bool &crossed) {
     if (op.flow==Flow::Call) {
         if (unwinds) {
-            if (start<write.address+(image.sysv_abi() ? 0 : 32)) return false;
+            const auto &abi=image.sysv_abi() ? sysv64_abi : win64_abi;
+            if (start<write.address+abi.shadow) return false;
             crossed=true;
         }
         earlier.calls.push_back(op.ip);
@@ -4063,10 +4084,10 @@ static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &i
             auto child=*bounds;
             child.depth=0;
             child.top=8;
-            if (runtime_write(decoder,image,ip,op.ins,bounds->require_readonly)==RuntimeWrite::Read) {
-                child.top=40;
+            if (runtime_write(decoder,image,ip,op,bounds->require_readonly)==RuntimeWrite::Read) {
+                child.top=win64_abi.entry_stack();
                 child.all_below=true;
-                changed|=0x003f0f07u; // Win64 volatile GPRs and XMM0..5.
+                changed|=win64_abi.volatile_gpr|(win64_abi.volatile_xmm<<16);
             } else {
                 const auto callee=direct_body(image,ip,op.ins,leaf_byte_limit);
                 if (!callee || image.go_code(callee->start) ||
@@ -4270,7 +4291,8 @@ unsigned win64_private_call_mask(const Image &image,std::uint32_t ip,unsigned &w
         op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || op.ins.operand_width!=64 ||
         !image.readonly_section(ip,op.ins.length,true) || !image.loader_unchanged(ip,op.ins.length))
         return 0;
-    if (runtime_write(decoder,image,ip,op.ins,true)==RuntimeWrite::Read) return ~0x003f0f07u;
+    if (runtime_write(decoder,image,ip,op,true)==RuntimeWrite::Read)
+        return ~(win64_abi.volatile_gpr|(win64_abi.volatile_xmm<<16));
     if (!work || !op.ins.raw.imm[0].is_relative || !op.ins.raw.imm[0].value.s) return 0;
     const auto body=direct_body(image,ip,op.ins,leaf_byte_limit);
     if (!body || image.go_code(body->start)) return 0;
@@ -4279,7 +4301,7 @@ unsigned win64_private_call_mask(const Image &image,std::uint32_t ip,unsigned &w
     bounds.budget=std::min(bounds.budget,work);
     work-=bounds.budget;
     const auto leaf=leaf_writes(decoder,image,*body,nullptr,nullptr,false,&bounds);
-    if (!leaf.untouched || leaf.stores || bounds.top>40) return 0;
+    if (!leaf.untouched || leaf.stores || bounds.top>win64_abi.entry_stack()) return 0;
     work+=bounds.budget;
     return leaf.untouched;
 }
@@ -4721,8 +4743,9 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
                         else {
                             if (origin) {
                                 origin->uncertain=true;
-                                if (!pop && def.reached_start && !reaches_entry) {
-                                    origin->needs_stack_path=true;
+                                if (!pop && !reaches_entry && (def.reached_start ||
+                                    (origin->stack_fields && def.through_alias))) {
+                                    origin->needs_stack_path|=def.reached_start;
                                     origin->stack_read=OriginScan::StackRead{
                                         static_cast<unsigned>(out.lines.size()-1),copy,unsigned(high)};
                                 }
@@ -5323,7 +5346,7 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
                         }
                         origin->uncertain=true;
                         origin->needs_stack_path|=def.reached_start && !reaches_entry;
-                        if (def.reached_start) defer_load();
+                        if (def.reached_start || (origin->stack_fields && def.through_alias)) defer_load();
                     }
                     out.scope+="; stack value unresolved";
                     return out;

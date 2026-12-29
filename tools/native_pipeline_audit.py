@@ -100,7 +100,7 @@ abi layout stack-transfers class WinStackTransfers {
 abi layout object-transfers class WinObjectTransfers {
 abi layout returned-objects class WinReturnedObjects {
 abi layout loop-inputs class LoopInputs {
-abi layout stack-inputs class WinInputSlots {
+abi layout stack-inputs bool meet(const Values &other) {
 """
 
 # The original consumer must use the shared implementation and lose
@@ -127,6 +127,7 @@ FOLDS = {
     "dispatch-predecessors": ("FunctionCFG", "CFGCursor cursor(index,ops);"),
     "prefix-graph": ("FunctionCFG", "BraunSSA::Point::Fallthrough"),
     "iteration-inputs": ("BraunSSA", "BraunSSA ssa(cfg,code.ops.begin()->first,before,work,transfer,"),
+    "stack-inputs": ("InputSSA", "identities.read({pos,Bank::Stack,rules[pos].load},*this,remaining)"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

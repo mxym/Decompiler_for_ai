@@ -1,5 +1,4 @@
 #pragma once
-#include "native_integer.hpp"
 #include "native_register_ssa.hpp"
 #include <algorithm>
 #include <bit>
@@ -29,14 +28,25 @@ struct MemoryDef {
     // Even when a GPR walk cannot directly follow an XMM source,
     // a proven copy may supply literal bytes of a split reload.
     std::uint8_t vector_source=0;
-    std::int16_t fill=-1;
+    std::uint8_t fill_width=0;
+    bool checked_fill=false;
+    std::uint32_t pattern=0;
     // A call may write its own frame and a separate caller object.
     // Save the untouched gap as offsets within this clobber.
     std::uint32_t gap_start=0,gap_end=0;
+    const char *fill_name() const {
+        return checked_fill ? "__memset_chk" : fill_width==1 ? "memset" : "wmemset";
+    }
     std::optional<std::uint64_t> filled(std::int64_t start,unsigned bits) const {
-        if (fill<0 || !bits || bits>64 || (bits&7) ||
+        if (!fill_width || !bits || bits>64 || (bits&7) ||
             start<address+gap_end || start+bits/8>address+bytes) return {};
-        return (UINT64_C(0x0101010101010101)*fill)&fixed_width::low(bits);
+        const auto first=static_cast<unsigned>((start-address-gap_end)%fill_width);
+        std::uint64_t value=0;
+        for (unsigned i=0;i<bits/8;++i) {
+            const auto shift=8*((first+i)%fill_width);
+            value|=std::uint64_t((pattern>>shift)&255)<<(8*i);
+        }
+        return value;
     }
     bool overlaps(std::int64_t start,std::int64_t end) const {
         if (!bytes || (!all_below && end<=address) || start>=address+bytes) return false;
