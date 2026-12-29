@@ -9,7 +9,7 @@ from test_native_callsite import run, text
 from test_native_query import program
 from test_native_stack_calls import B, FIFTH, FRAME, LEAF, REGS, fork, view
 from test_sys_core_abi import chain_view
-from test_sys_sysv_paths import probe
+from test_sys_sysv_paths import ARG7, STACK, probe
 
 
 def shared_calls(exe, path, depth, last, *, back_edge=False):
@@ -410,7 +410,23 @@ def win64(exe, path):
         shared_calls(exe, path, depth, "", back_edge=True)
 
 
+def sysv_cycles(exe, path):
+    # RSP and the supplied width must agree on every trip. The exact
+    # value can differ. A partial write or a moving frame breaks it.
+    for body, complete in (("48893424", True), ("89342490", False), ("4883ec08", False)):
+        setup = "4883ec08 48893c24 85ff 7406 " + body + " ebf6"
+        row = probe(exe, path, setup, ARG7)
+        assert (STACK in row) == complete, row
+    # ESI was prepared for later. A trip that need not consume it
+    # blocks the proof even if the only returning path reads RSI.
+    for cycle, complete in (("4801f0", True), ("31f6 90", False), ("90 90 90", False)):
+        end = "85db 7405 " + cycle + " ebf7 4801f0 4883c408 c3"
+        row = probe(exe, path, "4883ec08 be34120000", "4889f8 c3", end=end)
+        assert ("sub_1080(rdi)" in row) == complete, row
+
+
 def sysv(exe, path):
+    sysv_cycles(exe, path)
     # A tail cycle inside an ordinary call. Only one member has a
     # returning arm and only that arm reads the last register.
     for order in ((0x10c0, 0x1100, 0x1140), (0x1140, 0x10c0, 0x1100)):

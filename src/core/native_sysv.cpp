@@ -1,5 +1,6 @@
 #include "native_sysv.hpp"
-#include "native_abi_summary.hpp"
+#include "native_abi_inputs.hpp"
+#include "native_micro_ir.hpp"
 #include "native_abi_frame.hpp"
 #include "native_entry_reads.hpp"
 #include "native_function.hpp"
@@ -444,7 +445,6 @@ public:
 struct Step {
     U32 ip;
     const FunctionOp &op;
-    FlowInstruction insn;
     Effects access;
     std::shared_ptr<const Proof> target;
     U32 after=0,upper_after=0;
@@ -570,42 +570,29 @@ struct Constants {
     }
 };
 
-// A preparation belongs to this CALL only when it supplies bytes that
-// the callee actually reads. Optimizers may pre-load values for later
-// calls. Each extra assignment needs a later use and a no-write proof.
-struct Prepared {
+struct SubmittedFrame {
     Frame frame;
-    Mask available=all;
-    Constants constants;
-    U32 pending=0,zeroed=0;
     bool prologue=true;
     std::map<int,U8> stores;
-    Prepared() {available[0]=available[10]=available[11]=0;}
-
-    unsigned weight() const {return unsigned(stores.size());}
     void forget() {frame.sp=Frame::none;stores.clear();}
 
     // A stack slot has to be available at the same physical address on
     // *every* edge. The arguments themselves need not have equal values.
     // A competing setter on just one edge is enough to block closure.
-    bool merge(const Prepared &other) {
+    bool merge(const SubmittedFrame &other) {
         if (frame.sp==Frame::none) return false;
         if (frame.sp!=other.frame.sp) {
             frame.sp=Frame::none;
             stores.clear();
             return true;
         }
-        bool changed=constants.merge(other.constants);
+        bool changed=false;
         const auto update=[&](auto &dst,auto value) {
             if (dst==value) return;
             dst=value;
             changed=true;
         };
         if (frame.bp!=other.frame.bp) update(frame.bp,Frame::none);
-        for (unsigned i=0;i<all.bits.size();++i)
-            update(available[i],U8(available[i]&other.available[i]));
-        update(pending,pending|other.pending);
-        update(zeroed,zeroed&other.zeroed);
         update(prologue,prologue||other.prologue);
         auto p=other.stores.begin();
         for (auto it=stores.begin();it!=stores.end();) {
@@ -633,12 +620,80 @@ struct Prepared {
         if (exact && (scalar(bits) || bits==128) && !(address%8) && end<=0 && address>=frame.sp)
             stores.emplace(address,U8(bits));
     }
-    bool advance(const Image &image,const Step &step) {
-        if (frame.sp==Frame::none) return false;
+    bool advance(const Instruction &ins,std::span<const Operand> v,const Effects &access,const Mask &available) {
+        const auto m=ins.mnemonic;
+        const auto sp=frame.sp;
+        const auto before=frame;
+        if (!frame.step(ins,v.data(),true)) return false;
+        if (frame.sp>sp) stores.erase(stores.begin(),stores.lower_bound(frame.sp));
+        if (m==ZYDIS_MNEMONIC_PUSH) {
+            const bool value=v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                (!prologue && available.covers(access.uses));
+            store(frame.sp,64,value);
+        } else if (m!=ZYDIS_MNEMONIC_POP && m!=ZYDIS_MNEMONIC_LEAVE) {
+            for (unsigned i=0;i<v.size();++i) if (v[i].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                (v[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+                const auto &a=v[i];
+                if (frame_slot(a,ins.address_width) && !bit_string_index(ins,v.data())) {
+                    store(before.address(a),a.size,!i && a.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                        (m==ZYDIS_MNEMONIC_MOV || xmm_store_copy(ins,v.data())) && available.covers(access.uses));
+                } else if (a.mem.base!=ZYDIS_REGISTER_RIP) stores.clear();
+            }
+        }
+        if (m!=ZYDIS_MNEMONIC_PUSH && m!=ZYDIS_MNEMONIC_ENDBR64 &&
+            !address_hint(ins) && !(m==ZYDIS_MNEMONIC_MOV && v.size()>=2 &&
+            v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && v[0].reg.value==ZYDIS_REGISTER_RBP))
+            prologue=false;
+        return true;
+    }
+    bool submitted(const Proof &p,SysVCall &physical) const {
+        for (const auto &[offset,bits]:p.stack) {
+            if (offset!=physical.stack.size()*8 || offset>unsigned(-std::int64_t(frame.sp))) return false;
+            const auto address=frame.sp+int(offset);
+            auto store=stores.upper_bound(address);
+            if (store==stores.begin()) return false;
+            --store;
+            if (store->first+int(store->second/8)<address+int(bits/8)) return false;
+            physical.stack.push_back({offset,bits,store->second});
+        }
+        return true;
+    }
+};
+
+// A preparation belongs to this CALL only when it supplies bytes that
+// the callee actually reads. Optimizers may pre-load values for later
+// calls. Each extra assignment needs a later use and a no-write proof.
+struct SysVInputs {
+    SubmittedFrame stack;
+    Mask available=all;
+    Constants constants;
+    U32 pending=0,zeroed=0;
+    SysVInputs() {available[0]=available[10]=available[11]=0;}
+
+    unsigned weight() const {return unsigned(stack.stores.size());}
+    void forget() {stack.forget();}
+
+    bool merge(const SysVInputs &other) {
+        bool changed=stack.merge(other.stack);
+        if (stack.frame.sp==Frame::none) return changed;
+        changed|=constants.merge(other.constants);
+        const auto update=[&](auto &dst,auto value) {
+            if (dst==value) return;
+            dst=value;
+            changed=true;
+        };
+        for (unsigned i=0;i<all.bits.size();++i)
+            update(available[i],U8(available[i]&other.available[i]));
+        update(pending,pending|other.pending);
+        update(zeroed,zeroed&other.zeroed);
+        return changed;
+    }
+    bool advance(const Image &image,const FunctionCode &code,const Step &step) {
+        if (stack.frame.sp==Frame::none) return false;
         if (step.transfer) {
             constants.known=0;
-            stores.clear();
-            prologue=false;
+            stack.stores.clear();
+            stack.prologue=false;
             if (!step.target) {pending=zeroed=0;available={};return true;}
             pending&=~(step.access.uses.positions()|step.access.changes.positions());
             zeroed&=pending;
@@ -647,35 +702,14 @@ struct Prepared {
         }
         if (!step.valid) return false;
         const auto &op=step.op;
-        Operand decoded[ZYDIS_MAX_OPERAND_COUNT];
-        const auto v=data_operands(image,step.ip,op,decoded);
-        if (!v.data()) return false;
+        const auto physical=micro_op(image,code,step.ip,op);
+        if (!physical) return false;
+        const auto v=physical.operands;
         auto ins=op.ins;
         ins.operand_count=U8(v.size());
         const auto m=ins.mnemonic;
-        const auto sp=frame.sp;
-        const auto before=frame;
-        if (!frame.step(ins,v.data(),true)) return false;
+        if (!stack.advance(ins,v,step.access,available)) return false;
         constants.advance(image,step,ins,v);
-        if (frame.sp>sp) stores.erase(stores.begin(),stores.lower_bound(frame.sp));
-        if (m==ZYDIS_MNEMONIC_PUSH) {
-            const bool value=v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                (!prologue && available.covers(step.access.uses));
-            store(frame.sp,64,value);
-        } else if (m!=ZYDIS_MNEMONIC_POP && m!=ZYDIS_MNEMONIC_LEAVE) {
-            for (unsigned i=0;i<v.size();++i) if (v[i].type==ZYDIS_OPERAND_TYPE_MEMORY &&
-                (v[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
-                const auto &a=v[i];
-                if (frame_slot(a,ins.address_width) && !bit_string_index(ins,v.data())) {
-                    store(before.address(a),a.size,!i && a.actions==ZYDIS_OPERAND_ACTION_WRITE &&
-                        (m==ZYDIS_MNEMONIC_MOV || xmm_store_copy(ins,v.data())) && available.covers(step.access.uses));
-                } else if (a.mem.base!=ZYDIS_REGISTER_RIP) stores.clear();
-            }
-        }
-        if (m!=ZYDIS_MNEMONIC_PUSH && m!=ZYDIS_MNEMONIC_ENDBR64 &&
-            !address_hint(ins) && !(m==ZYDIS_MNEMONIC_MOV && v.size()>=2 &&
-            v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && v[0].reg.value==ZYDIS_REGISTER_RBP))
-            prologue=false;
         pending&=~(step.access.uses.positions()|step.access.changes.positions());
         zeroed&=pending;
         // Implicit cursor updates (for example REP MOVSB) are not
@@ -695,7 +729,8 @@ struct Prepared {
         return true;
     }
     bool bind(const Step &step,FunctionCode::KnownCall &site,U32 row) const {
-        if (!step.target || (step.tail ? frame.sp!=0 : (frame.sp+8)%16)) return false;
+        const auto &frame=stack.frame;
+        if (!step.target || frame.sp==Frame::none || (step.tail ? frame.sp!=0 : (frame.sp+8)%16)) return false;
         const auto &p=*step.target;
         const auto &e=p.effects;
         const auto extra=pending&~e.uses.positions();
@@ -715,15 +750,7 @@ struct Prepared {
             // arrive on the stack with unused positions in either bank.
             if (step.tail || (site.count<gprs.size() && vectors<physical->vectors.size() && p.stack.size()<3))
                 return false;
-            for (const auto &[offset,bits]:p.stack) {
-                if (offset!=physical->stack.size()*8 || offset>unsigned(-std::int64_t(frame.sp))) return false;
-                const auto address=frame.sp+int(offset);
-                auto store=stores.upper_bound(address);
-                if (store==stores.begin()) return false;
-                --store;
-                if (store->first+int(store->second/8)<address+int(bits/8)) return false;
-                physical->stack.push_back({offset,bits,store->second});
-            }
+            if (!stack.submitted(p,*physical)) return false;
         } else if (!vectors && p.import.empty() && !p.variadic_al) {
             // Existing declaration and partial-width checks own the
             // scalar dword case. A bare RET proves no argument count.
@@ -738,77 +765,55 @@ struct Prepared {
     }
 };
 
-// Keep one incoming state per basic block. In particular a call after a
-// join is published once, after the back edges have also been visited.
-// An open predecessor propagates a barrier, never an unseen predecessor.
-struct Block {
-    unsigned first,last=0;
-    std::vector<unsigned> next,prev;
-    U32 live=0,upper=0;
-    bool exits=false,queued=false;
-};
-
-bool connect(const FunctionCode &code,std::span<const Step> steps,std::vector<Block> &blocks,Budget &budget) {
-    for (unsigned index=0;index<blocks.size();++index) {
-        auto &b=blocks[index];
-        const auto &s=steps[b.last-1];
-        const auto &op=s.op;
-        bool valid=true;
-        auto edge=[&](U32 target) {
-            if (!valid || !budget.spend()) {valid=false;return;}
-            const auto it=std::ranges::lower_bound(blocks,target,{},[&](const Block &v){return steps[v.first].ip;});
-            if (it==blocks.end() || steps[it->first].ip!=target) {
-                // A conditional tail may exit the function. It cannot
-                // justify sharing a later use on the fall-through.
-                if (!code.ops.contains(target) && !op.linked() && op.direct==target) b.exits=true;
-                else valid=false;
-                return;
-            }
-            b.next.push_back(unsigned(it-blocks.begin()));
-            it->prev.push_back(index);
-        };
-        if (!s.insn.stops()) edge(s.ip+op.ins.length);
-        if (s.insn.flow==Flow::Jump || s.insn.flow==Flow::Conditional) {
-            if (!op.direct || !op.ins.raw.imm[0].is_relative || op.remote_label) return false;
-            if (!s.tail) edge(*op.direct);
-        }
-        if (s.insn.flow==Flow::IndirectJump && !s.tail) {
-            if (auto t=code.switches.find(s.ip);t!=code.switches.end()) {
-                if (t->second.possible() || t->second.roots_only) return false;
-                t->second.each_transfer([&](auto target,unsigned){edge(target);});
-            } else if (auto j=code.jumps.find(s.ip);j!=code.jumps.end()) {
-                for (auto target:j->second) edge(target);
-            } else return false;
-            if (b.next.empty()) return false;
-        }
-        if (!valid) return false;
+// A conditional tail has another way out. It cannot justify sharing
+// a later use on the fall-through. Unresolved indirect dispatch must
+// never turn a visible subset of successors into a closed proof.
+bool sysv_closed(const FunctionCFG &cfg,const FunctionCode &code,std::span<const Step> steps,
+                 unsigned id,Budget &budget) {
+    const auto &block=cfg.blocks[id];
+    const auto &flow=cfg.instructions[block.last];
+    const auto &s=steps[block.last];
+    const auto &op=s.op;
+    if (!flow.stops() && block.fall==FunctionCFG::absent) return false;
+    if (flow.flow==Flow::Jump || flow.flow==Flow::Conditional) {
+        if (!op.direct || !op.ins.raw.imm[0].is_relative || op.remote_label) return false;
+        if (block.taken==FunctionCFG::absent) return !op.linked() && !code.ops.contains(*op.direct);
+        return !s.tail;
     }
-    return true;
+    if (flow.flow!=Flow::IndirectJump || s.tail) return true;
+    const auto local=[&](U32 ip) {
+        if (!budget.spend()) return false;
+        const auto dst=cfg.block_at(ip);
+        return dst!=FunctionCFG::absent && steps[cfg.blocks[dst].first].ip==ip;
+    };
+    if (const auto t=code.switches.find(s.ip);t!=code.switches.end()) {
+        if (block.exit!=FunctionCFG::Exit::None) return false;
+        bool valid=true;
+        t->second.each_transfer([&](U32 ip,unsigned) {valid=valid && local(ip);});
+        return valid;
+    }
+    const auto j=code.jumps.find(s.ip);
+    return j!=code.jumps.end() && !j->second.empty() && std::ranges::all_of(j->second,local);
 }
 
 // A value assigned before an unrelated call can be left for a later
 // one only if every continuation consumes it before replacement. The
 // least fixed point leaves cycles without such a use empty.
-bool later_uses(std::span<Step> steps,std::vector<Block> &blocks,Budget &budget) {
-    std::deque<unsigned> pending;
-    for (unsigned i=unsigned(blocks.size());i;) {
-        pending.push_back(--i);
-        blocks[i].queued=true;
-    }
-    while (!pending.empty()) {
-        auto &b=blocks[pending.front()];
-        pending.pop_front();
-        b.queued=false;
-        if (!budget.spend(b.last-b.first+unsigned(b.next.size()+b.prev.size()))) return false;
+bool later_uses(const FunctionCFG &cfg,std::span<Step> steps,Budget &budget) {
+    struct Demand {U32 live=0,upper=0;};
+    const auto update=[&](unsigned id,Demand &in,const auto &next,Budget &)->std::optional<bool> {
+        const auto &b=cfg.blocks[id];
+        if (!budget.spend(b.last-b.first+1)) return {};
         U32 later=0,upper=0;
-        if (!b.exits && !b.next.empty()) {
+        const bool exits=cfg.instructions[b.last].flow==Flow::Conditional && b.taken==FunctionCFG::absent;
+        if (!exits && !next.empty()) {
             later=upper=UINT32_MAX;
-            for (auto i:b.next) {
-                later&=blocks[i].live;
-                upper&=blocks[i].upper;
+            for (const auto *succ:next) {
+                later&=succ->value.live;
+                upper&=succ->value.upper;
             }
         }
-        for (unsigned i=b.last;i>b.first;) {
+        for (unsigned i=b.last+1;i>b.first;) {
             auto &s=steps[--i];
             if (!s.valid) later=upper=0;
             s.after=later;
@@ -823,15 +828,11 @@ bool later_uses(std::span<Step> steps,std::vector<Block> &blocks,Budget &budget)
             }
             later=s.op.ins.mnemonic==ZYDIS_MNEMONIC_RET ? 1 : (later&~changed)|s.access.uses.positions();
         }
-        if (b.live==later && b.upper==upper) continue;
-        b.live=later;
-        b.upper=upper;
-        for (auto id:b.prev) if (!blocks[id].queued) {
-            blocks[id].queued=true;
-            pending.push_back(id);
-        }
-    }
-    return true;
+        if (in.live==later && in.upper==upper) return false;
+        in={later,upper};
+        return true;
+    };
+    return abi_blocks<AbiDirection::Backward,Demand>(cfg,unsigned(cfg.blocks.size()),budget.remaining,update);
 }
 
 // SysV AL describes the conditional save area. A literal may have
@@ -851,7 +852,7 @@ struct Literals {
     }
     unsigned weight() const {return 0;}
     void forget() {*this={};}
-    bool advance(const Image &image,const Step &s) {
+    bool advance(const Image &image,const FunctionCode &,const Step &s) {
         if (!s.valid || s.external()) {forget();return true;}
         for (unsigned i=0;i<regs.size();++i) if (s.access.changes[i]) regs[i].reset();
         if (s.access.changes[0]&1) al.reset();
@@ -872,40 +873,24 @@ struct Literals {
 };
 
 template<class State>
-bool propagate(const Image &image,std::span<const Step> steps,std::vector<Block> &blocks,
-               unsigned start,Budget &budget,std::vector<std::optional<State>> &before) {
-    before.resize(blocks.size());
-    before[start].emplace();
-    blocks[start].queued=true;
-    std::deque<unsigned> pending{start};
-    while (!pending.empty()) {
-        const auto index=pending.front();
-        pending.pop_front();
-        auto &b=blocks[index];
-        b.queued=false;
-        if (b.next.empty()) continue;
-        if (!budget.spend(b.last-b.first+before[index]->weight())) return false;
-        State out=*before[index];
-        for (const auto &s:steps.subspan(b.first,b.last-b.first)) {
-            if (!out.advance(image,s)) {out.forget();break;}
-        }
-        for (auto id:b.next) {
-            auto &dest=before[id];
-            if (!budget.spend(1+out.weight()+(dest ? dest->weight() : 0))) return false;
-            if (!dest) {
-                if (id!=start && steps[blocks[id].first].op.non_branch_entry) dest.emplace().forget();
-                else dest=out;
-            } else if (!dest->merge(out)) continue;
-            if (!blocks[id].queued) {
-                blocks[id].queued=true;
-                pending.push_back(id);
-            }
-        }
-    }
-    return true;
+bool sysv_inputs(const Image &image,const FunctionCode &code,const FunctionCFG &cfg,
+                 std::span<const Step> steps,unsigned start,Budget &budget,
+                 std::vector<std::optional<State>> &before) {
+    const auto enter=[&](unsigned id,State &state) {
+        if (id!=start && (steps[cfg.blocks[id].first].op.non_branch_entry ||
+            cfg.external(id) || cfg.call_entry(id,steps[cfg.blocks[start].first].ip))) state.forget();
+    };
+    const auto advance=[&](unsigned id,State &state) {
+        const auto &b=cfg.blocks[id];
+        if (!budget.spend(b.last-b.first+1+state.weight())) return false;
+        for (const auto &s:steps.subspan(b.first,b.last-b.first+1))
+            if (!state.advance(image,code,s)) {state.forget();break;}
+        return true;
+    };
+    return abi_inputs(cfg,start,unsigned(cfg.blocks.size()),State{},budget.remaining,advance,&before,enter);
 }
 
-void publish(FunctionCode &code,BodyRow &row,const Step &step,const Prepared &state) {
+void publish(FunctionCode &code,BodyRow &row,const Step &step,const SysVInputs &state) {
     if (!step.target || row.region!=RegionForm::None || row.compact_exit()) return;
     const bool setup=row.kind==BodyRowKind::CallSetup;
     if (!setup && ((row.kind!=BodyRowKind::Statement && row.kind!=BodyRowKind::ShortAssembly &&
@@ -931,19 +916,19 @@ void bind_body_calls(const Image &image,FunctionCode &code,FunctionBody &body,U3
     Targets targets(image,code.ops.size());
     std::vector<Step> steps;
     steps.reserve(code.ops.size());
-    std::vector<Block> blocks;
-    unsigned start=0;
+    const auto &base=function_cfg(image,code);
+    const auto initial=base.block_at(entry);
+    if (initial==FunctionCFG::absent) return;
+    std::unique_ptr<FunctionCFG> split;
+    if (base.instructions[base.blocks[initial].first].ip!=entry)
+        split=std::make_unique<FunctionCFG>(code,image.pe.subsystem,std::span<const U32>{},CFGPartition{entry});
+    const auto &cfg=split ? *split : base;
+    const auto &blocks=cfg.blocks;
+    const auto start=cfg.block_at(entry);
     bool prefixes=false;
     for (const auto &[ip,op]:code.ops) {
-        const auto flow=op.as_flow(ip,image.pe.subsystem);
-        if (ip==entry || steps.empty() || op.incoming || op.non_branch_entry ||
-            steps.back().ip+steps.back().op.ins.length!=ip || steps.back().insn.stops() ||
-            steps.back().insn.flow==Flow::Conditional) {
-            if (ip==entry) start=unsigned(blocks.size());
-            blocks.push_back({unsigned(steps.size())});
-        }
-        auto &s=steps.emplace_back(Step{ip,op,flow,{},{}});
-        blocks.back().last=unsigned(steps.size());
+        const auto &flow=cfg.instructions[steps.size()];
+        auto &s=steps.emplace_back(Step{ip,op,{},{}});
         s.transfer=flow.flow==Flow::Call;
         s.tail=op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && !op.linked() &&
             (op.direct ? *op.direct<entry || *op.direct>=*code.bound :
@@ -961,22 +946,22 @@ void bind_body_calls(const Image &image,FunctionCode &code,FunctionBody &body,U3
                 else if (s.tail && !op.direct) return;
             }
         } else {
-            Operand operands[ZYDIS_MAX_OPERAND_COUNT];
-            const auto v=data_operands(image,ip,op,operands);
-            if (!v.data()) return;
+            const auto physical=micro_op(image,code,ip,op);
+            if (!physical) return;
+            const auto v=physical.operands;
             auto ins=op.ins;
             ins.operand_count=U8(v.size());
             s.valid=effects(image,flow,ins,v.data(),s.access);
         }
     }
     Budget work{4096+unsigned(steps.size())*64};
-    if (!connect(code,steps,blocks,work)) return;
+    for (unsigned i=0;i<blocks.size();++i) if (!sysv_closed(cfg,code,steps,i,work)) return;
     if (prefixes) {
         std::vector<std::optional<Literals>> literals;
-        if (!propagate(image,steps,blocks,start,work,literals)) return;
+        if (!sysv_inputs(image,code,cfg,steps,start,work,literals)) return;
         for (unsigned i=0;i<blocks.size();++i) if (literals[i]) {
             auto &state=*literals[i];
-            for (unsigned j=blocks[i].first;j<blocks[i].last;++j) {
+            for (unsigned j=blocks[i].first;j<=blocks[i].last;++j) {
                 auto &s=steps[j];
                 if (s.prefix) {
                     bool test_al=false;
@@ -984,18 +969,18 @@ void bind_body_calls(const Image &image,FunctionCode &code,FunctionBody &body,U3
                     if (test_al && state.al) s.target=targets.variadic(*s.op.direct,*state.al,state.regs);
                     if (s.target) {s.valid=true;s.access=s.target->effects;}
                 }
-                state.advance(image,s);
+                state.advance(image,code,s);
             }
         }
     }
-    std::vector<std::optional<Prepared>> inputs;
-    if (!later_uses(steps,blocks,work) || !propagate(image,steps,blocks,start,work,inputs)) return;
-    for (unsigned i=0;i<blocks.size();++i) if (inputs[i] && inputs[i]->frame.sp!=Frame::none) {
+    std::vector<std::optional<SysVInputs>> inputs;
+    if (!later_uses(cfg,steps,work) || !sysv_inputs(image,code,cfg,steps,start,work,inputs)) return;
+    for (unsigned i=0;i<blocks.size();++i) if (inputs[i] && inputs[i]->stack.frame.sp!=Frame::none) {
         auto &state=*inputs[i];
-        for (unsigned j=blocks[i].first;j<blocks[i].last;++j) {
+        for (unsigned j=blocks[i].first;j<=blocks[i].last;++j) {
             const auto &s=steps[j];
             if (s.target) if (auto row=rows.find(&s.op);row!=rows.end()) publish(code,*row->second,s,state);
-            if (s.tail || !state.advance(image,s)) break;
+            if (s.tail || !state.advance(image,code,s)) break;
         }
     }
 }

@@ -132,6 +132,7 @@ FOLDS = {
     "register-loops": ("BraunSSA", "induction_effect(image,*g.cfg,entry,header,reg,budget)"),
     "object-arguments": ("AbiEquation", "return abi_inputs(cfg,0,count,start,budget,transfer);"),
     "scalar-slots": ("MemorySSA", "if (!program.lower(image,code,frame)) return {};"),
+    "sysv-preparation": ("AbiEquation", "return abi_blocks<AbiDirection::Backward,Demand>(cfg,unsigned(cfg.blocks.size()),budget.remaining,update);"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.
