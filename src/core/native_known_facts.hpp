@@ -17,6 +17,28 @@ struct SmallConstSet {
         if (!count) return true;
         return std::binary_search(items.begin(),items.begin()+size(),x)==(count>0);
     }
+    // Intersect a hull with the retained alternatives without walking
+    // the entire interval. A negative set lists only excluded endpoints.
+    bool trim(T &first,T &last) const {
+        if (first>last) return false;
+        if (count>0) {
+            const auto begin=std::lower_bound(items.begin(),items.begin()+size(),first);
+            const auto stop=std::upper_bound(begin,items.begin()+size(),last);
+            if (begin==stop) return false;
+            first=*begin;
+            last=stop[-1];
+        } else if (count<0) {
+            while (!allows(first)) {
+                if (first==last) return false;
+                ++first;
+            }
+            while (!allows(last)) {
+                if (first==last) return false;
+                --last;
+            }
+        }
+        return true;
+    }
     bool insert(T x,bool exclude=false) {
         if (count && (count<0)!=exclude) return false;
         const auto end=items.begin()+size();

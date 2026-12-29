@@ -2,6 +2,7 @@
 #include "native_function.hpp"
 #include "native_exception.hpp"
 #include "native_liveness.hpp"
+#include "native_known_facts.hpp"
 #include "native_use.hpp"
 #include "native_function_cfg.hpp"
 #include "native_call_predecessors.hpp"
@@ -16,6 +17,48 @@ using Graph=std::array<unsigned,count>;
 
 void require(bool value,const char *what) {
     if (!value) throw std::runtime_error(what);
+}
+
+// Production paths consume the same transfer through different
+// projections. Check it against the concrete machine result, including
+// wrapped endpoints and replacement of a byte in the middle of a word.
+void value_domains() {
+    using fixed_width::Facts;
+    const auto has=[](const Facts &x,std::uint64_t n) {
+        return !x.is_bottom() && n>=x.lo && n<=x.hi && (n&x.known)==x.value;
+    };
+    for (unsigned x=0;x<256;++x) for (unsigned y=0;y<256;++y) {
+        const auto lower=x-x%7;
+        const auto a=Facts::top().range(lower,std::min(255u,x+9));
+        const auto b=Facts::top().range(y&~3u,std::min(255u,y+2));
+        require(has(Facts::arithmetic(ZYDIS_MNEMONIC_ADD,8,a,b),(x+y)&255),"wrapped add");
+        require(has(Facts::arithmetic(ZYDIS_MNEMONIC_SUB,8,a,b),(x-y)&255),"wrapped sub");
+        require(has(Facts::arithmetic(ZYDIS_MNEMONIC_AND,8,a,b),x&y),"logical and");
+        require(has(Facts::arithmetic(ZYDIS_MNEMONIC_OR,8,a,b),x|y),"logical or");
+        const auto n=(x<<12)|(y<<4)|3;
+        auto prior=Facts::top().range(n-3,n+65);
+        require(has(prior.insert(8,8,b),(n&~0xff00u)|(y<<8)),"AH keeps both neighbours");
+        require(has(prior.insert(8,0,b),(n&~255u)|y),"AL retains upper bytes");
+        require(has(prior.insert(16,0,b),(n&~65535u)|y),"AX retains upper bytes");
+    }
+    for (const unsigned width:{8u,16u,32u,64u}) {
+        const auto top=fixed_width::low(width);
+        const auto tail=Facts::top().range(top-4,top-1);
+        const auto five=Facts::exact(5);
+        const auto plus=Facts::arithmetic(ZYDIS_MNEMONIC_ADD,width,tail,five);
+        require(plus.lo==0 && plus.hi==3,"uniform overflow remains contiguous");
+        const auto sub=Facts::arithmetic(ZYDIS_MNEMONIC_SUB,width,plus,five);
+        require(sub.lo==top-4 && sub.hi==top-1,"uniform borrow remains contiguous");
+        const auto crossing=Facts::arithmetic(ZYDIS_MNEMONIC_ADD,width,tail,Facts::exact(3));
+        require(has(crossing,top) && has(crossing,0),"mixed overflow retains both halves");
+    }
+    fixed_width::SmallConstSet<unsigned,4> blocked;
+    for (unsigned k:{0u,1u,3u,4u}) require(blocked.insert(k,true),"excluded value");
+    unsigned first=0,last=4;
+    require(blocked.trim(first,last) && first==2 && last==2,"only one survivor");
+    first=3;
+    last=4;
+    require(!blocked.trim(first,last),"excluded range is bottom");
 }
 
 // Compute reachability by saturation, without SCCs or dominators.
@@ -283,6 +326,7 @@ void partition() {
 
 int main() {
     try {
+        value_domains();
         projections();
         partition();
         exceptions();

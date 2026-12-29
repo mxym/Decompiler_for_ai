@@ -253,8 +253,15 @@ NativeAnswer Catalog::sites(FlowSession &flow,const NativeRequest &request) {
     auto text=request.location=="*" ? std::string_view{} : request.location;
     const bool scan=text.empty() || text.starts_with("scan:");
     U32 first=0,from=0;
+    bool incomplete=false;
     if (scan && !text.empty()) {
         text.remove_prefix(5);
+        // Resume in a fresh session too. A complete suffix cannot close
+        // an unresolved dispatch or damaged entry in an earlier page.
+        if (text.ends_with(":p")) {
+            incomplete=true;
+            text.remove_suffix(2);
+        }
         const auto split=text.find(':');
         const auto start=Image::number(text.substr(0,split));
         const auto next=split==text.npos ? std::optional<std::uint64_t>{0} : Image::number(text.substr(split+1));
@@ -267,12 +274,12 @@ NativeAnswer Catalog::sites(FlowSession &flow,const NativeRequest &request) {
     }
     auto skip=request.skip;
     std::size_t examined=0,steps=0,functions=0;
-    bool incomplete=false;
     result.scope=scan ? "switches in known functions" : "switches";
     const auto pause=[&](U32 entry,U32 site=0) {
         result.limited=true;
         result.next_address="scan:0x"+hex_rva(entry);
         if (site) result.next_address+=":0x"+hex_rva(site);
+        if (incomplete) result.next_address+=":p";
         return false;
     };
     const auto function=[&](U32 at) {
@@ -312,7 +319,7 @@ NativeAnswer Catalog::sites(FlowSession &flow,const NativeRequest &request) {
     };
     if (scan) {
         read_names();
-        incomplete=partial;
+        incomplete|=partial;
         entries(first,incomplete,function);
     } else if (const auto at=image.resolve(text);at && !image.at(*at,true).empty()) {
         function(*at);

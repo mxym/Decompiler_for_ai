@@ -81,8 +81,14 @@ struct Facts {
     constexpr Facts insert(unsigned width,unsigned shift,Facts part) const {
         if (is_bottom() || part.is_bottom()) return bottom();
         const auto mask=low(width)<<shift;
-        return bits((known&~mask)|((part.known<<shift)&mask),
-                    (value&~mask)|((part.value<<shift)&mask));
+        const auto out=bits((known&~mask)|((part.known<<shift)&mask),
+                            (value&~mask)|((part.value<<shift)&mask));
+        // Above the selected lane the enclosing range still applies.
+        // Lower untouched bits may range freely within each prefix.
+        const auto piece=part.slice(width);
+        const auto high=~low(width+shift);
+        return out.range((lo&high)|(piece.lo<<shift),
+                         (hi&high)|(piece.hi<<shift)|(shift ? low(shift) : 0));
     }
 
     // Adding a bound to a subregister never implies an upper-half write.
@@ -119,9 +125,9 @@ struct Facts {
         const auto a=x.value,b=y.value;
         switch (op) {
         case ZYDIS_MNEMONIC_AND:
-            return bits(common|(x.known&~a)|(y.known&~b),a&b);
+            return bits(common|(x.known&~a)|(y.known&~b),a&b).range(0,std::min(x.hi,y.hi));
         case ZYDIS_MNEMONIC_OR:
-            return bits(common|a|b,a|b);
+            return bits(common|a|b,a|b).range(std::max(x.lo,y.lo),mask);
         case ZYDIS_MNEMONIC_XOR:
             return bits(common,a^b);
         case ZYDIS_MNEMONIC_ADD:
@@ -138,10 +144,16 @@ struct Facts {
             }
             if (op==ZYDIS_MNEMONIC_ADD) {
                 const auto result=bits(k,(a+b)&mask);
-                return x.hi<=mask-y.hi ? result.range(x.lo+y.lo,x.hi+y.hi) : result;
+                // A wholly wrapped interval is still contiguous. Only
+                // a sum straddling the modulus loses the interval.
+                if (x.hi<=mask-y.hi || x.lo>mask-y.lo)
+                    return result.range((x.lo+y.lo)&mask,(x.hi+y.hi)&mask);
+                return result;
             }
             const auto result=bits(k,(a-b)&mask);
-            return x.lo>=y.hi ? result.range(x.lo-y.hi,x.hi-y.lo) : result;
+            if (x.lo>=y.hi || x.hi<y.lo)
+                return result.range((x.lo-y.hi)&mask,(x.hi-y.lo)&mask);
+            return result;
         }
         case ZYDIS_MNEMONIC_SHL:
         case ZYDIS_MNEMONIC_SHR:
@@ -549,6 +561,18 @@ inline Result gpr_definition(const ZydisDecodedInstruction &ins,const ZydisDecod
         if (m==ZYDIS_MNEMONIC_DEC) return Result::arithmetic(ZYDIS_MNEMONIC_SUB,width,a,Result::exact(1));
         if (m==ZYDIS_MNEMONIC_NEG) return Result::arithmetic(ZYDIS_MNEMONIC_SUB,width,Result::exact(0),a);
         return Result::arithmetic(ZYDIS_MNEMONIC_XOR,width,a,Result::exact(mask));
+    }
+    if (count==2 && (m==ZYDIS_MNEMONIC_ADC || m==ZYDIS_MNEMONIC_SBB)) {
+        // CF is unconstrained at this entry point. Both results have
+        // to be covered, even where only one wraps through the modulus.
+        if (v[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE && v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER)
+            return {};
+        const auto op=m==ZYDIS_MNEMONIC_ADC ? ZYDIS_MNEMONIC_ADD : ZYDIS_MNEMONIC_SUB;
+        const auto x=read(v[0].reg.value);
+        const auto y=v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ? Result::exact(v[1].imm.value.u) :
+                     v[1].reg.value==v[0].reg.value ? x : read(v[1].reg.value);
+        const auto plain=Result::arithmetic(op,width,x,y);
+        return plain.join(Result::arithmetic(op,width,plain,Result::exact(1)));
     }
     if (count!=2 && !(count==3 && m==ZYDIS_MNEMONIC_IMUL)) return {};
     switch (m) {

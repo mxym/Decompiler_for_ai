@@ -142,6 +142,7 @@ FOLDS = {
     "sysv-variadic": ("FunctionCFG", "if (!cfg.project(entry,remaining,[&](const auto &op) {"),
     "floating-leaf": ("FloatingProjection", "const auto *plan=floating_projection(image,code,entry,result,work);"),
     "ordered-scalars": ("FloatingProjection", "const auto *plan=floating_projection(image,code,start,result,work);"),
+    "index-bounds": ("KnownFacts", "auto fact=fixed_width::written_gpr(op,access,read,load,true,true);"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

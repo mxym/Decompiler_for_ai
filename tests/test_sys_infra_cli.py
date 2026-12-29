@@ -129,6 +129,22 @@ def check(exe, root):
     assert second["first_handle"] == "@sym:2" and second["lines"][0]["at"] == "0x1010"
     assert original["lines"][0]["at"] == "0x1000"
     assert all("lines" in x for x in (jumps, symbols, exports))
+    # Three identical two-way tables, optionally preceded by an open
+    # indirect jump in another routine. Coverage must survive both kinds
+    # of continuation, without leaking into a fresh scan.
+    table = bytes.fromhex("89 c9 83 f9 01 77 10 4c 8d 05 12 00 00 00 49 63 04 88 "
+                          "4c 01 c0 ff e0 c3 31 c0 c3 b0 01 c3 cc cc f8 ff ff ff fb ff ff ff")
+    for prefix, expected in ((b"\xff\xe0", "partial"), (b"\xc3", "view")):
+        catalog.write_bytes(program([prefix, table, table, table])[0])
+        head, middle, last, whole, suffix = stream(
+            "switches * 1", "next", "next", "switches * 5", "switches 0x1040", path=catalog)
+        assert [row["at"] for row in whole["lines"]] == ["0x1025", "0x1055", "0x1085"]
+        assert whole["lines"] == head["lines"] + middle["lines"] + last["lines"]
+        assert suffix["coverage"]["status"] == "view"
+        resumed = json.loads(run(catalog, "--switches=" + head["next"]["at"], "--json-v2").stdout)
+        assert resumed["lines"] == whole["lines"][1:]
+        for page in (head, middle, last, whole, resumed):
+            assert page["coverage"]["status"] == expected, page
     catalog.write_bytes(exported(leaf()))
     for verb in ("functions", "symbols", "exports"):
         by_name = json.loads(run(catalog, f"--{verb}=WaL", "--json-v2").stdout)

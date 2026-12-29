@@ -555,9 +555,11 @@ def run(exe, root):
     # table pattern. On the unsigned in-range edge the checked low dword
     # determines the entire index, if every predecessor extended it.
     for producer in ("48 63 ca", "48 63 0a", "48 0f be 0a", "48 0f bf 0a",
-                     "48 63 02 48 89 c1", "48 98 48 89 c1", "48 63 c9 0f 94 c1"):
+                     "48 63 02 48 89 c1", "48 98 48 89 c1", "48 63 c9 0f 94 c1",
+                     "48 63 c9 80 e1 07", "48 63 c9 88 d5", "48 63 ca 66 8b 0a"):
         check(*relative(prefix=producer+" eb 02 cc cc", after=""), cases=targets[:2])
     for producer in ("48 89 d1", "48 63 ca 48 89 d1", "48 63 ca 48 c1 e1 20",
+                     "48 89 d1 80 e1 07", "48 89 d1 88 d5", "48 8b 0a 66 8b 0a",
                      "48 63 ca 48 b9 01 00 00 00 01 00 00 00", "48 63 ca e8 64 00 00 00"):
         check(*relative(prefix=producer+" eb 02 cc cc", after=""), valid=False)
     for other, valid in (("48 63 ca", True), ("89 d1 90", True), ("48 89 d1", False)):
@@ -1542,15 +1544,22 @@ def run(exe, root):
         if sib == "8a":
             assert "mem32[rdx+rcx*4+8]" in view, view
 
-    # PugiXML-style packed selectors. Neither a hole in the mask nor
-    # partially cleared high bits can prove the full set of eight slots.
+    # Independent packed selectors may overlap. Compute every reachable
+    # slot from the two input masks, including holes and unchanged high bits.
     packed = (0x1048, 0x1050, 0x1048, 0x1060) * 2
-    for high in ("83 e1 04", "83 e1 08", "83 e1 05", "80 e1 04"):
+    for high in ("83 e1 04", "83 e1 08", "83 e1 05", "80 e1 04", "83 e1 06",
+                 "83 e1 07", "83 e1 0c", "80 e1 05"):
         code = bytes.fromhex("83 e2 03 " + high + " 09 d1 4c 8d 05 f1 0f 00 00 49 63 04 88 4c 01 c0 ff e0")
         data = fixture(code)
         struct.pack_into("<8i", data, 0x400, *(ip - 0x2000 for ip in packed))
-        valid = high == "83 e1 04"
+        op, _, mask = bytes.fromhex(high)
+        mask |= 0xffffff00 if op == 0x80 else 0
+        slots = {(x & mask) | (y & 3) for x in (*range(16), 256) for y in range(4)}
+        valid = slots == set(range(len(packed)))
         check(data, 0x1016, valid=valid, cases=packed if valid else ())
+        if valid:
+            struct.pack_into("<i", data, 0x400 + (len(packed)-1)*4, 0x70000000)
+            check(data, 0x1016, valid=False)
 
     # The ABI preserves RSI. For RAX a bare RET is a direct proof, but
     # any path writing the register must invalidate the incoming value.
