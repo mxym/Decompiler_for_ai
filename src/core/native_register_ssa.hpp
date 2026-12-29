@@ -1,0 +1,63 @@
+#pragma once
+#include "native_function_cfg.hpp"
+#include "native_micro_ir.hpp"
+#include <functional>
+
+namespace dfa::native {
+
+// One live variable at one use. Definitions of unrelated locations and
+// unused phis are never created. A partial write defines an insert whose
+// retained input can be requested at that instruction, not at the use.
+struct SSARegister {
+    enum class Bank : std::uint8_t { Gpr, LowVector, Flag };
+    Bank bank;
+    unsigned id;
+    std::uint64_t bits;
+    MicroAccess access(const MicroOp &op) const;
+};
+
+// A query owns the value and operand arrays, not the CFG. Instruction
+// and edge IDs refer to that frozen graph. A new query gets a fresh
+// work budget even when every operand decode is already cached.
+class BraunSSA {
+public:
+    using Id=unsigned;
+    static constexpr Id unknown=0,entry=1;
+    enum class Step { Pass, Write, Barrier };
+    enum class Kind { Unknown, Entry, Write, Phi };
+    struct Value {
+        Kind kind=Kind::Unknown;
+        unsigned block=FunctionCFG::absent;
+        unsigned position=FunctionCFG::absent; // writer index for Write
+        unsigned first=0,count=0;
+        Id representative=unknown;
+    };
+    struct Input {
+        unsigned predecessor;
+        Id value;
+    };
+    struct Sources {
+        std::vector<unsigned> writers;
+        bool from_entry=false,unresolved=false;
+    };
+    using Transfer=std::function<Step(unsigned)>;
+    using Special=std::function<Step(unsigned,const MicroOp &)>;
+    BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,const Transfer &transfer);
+    BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,
+             const Image &image,SSARegister reg,const Special &special={},const FunctionCode *code=nullptr);
+    Id root() const { return values.size()>2 ? canonical(2) : unknown; }
+    Id canonical(Id id) const { return values[id].representative; }
+    const Value &operator[](Id id) const { return values[id]; }
+    std::span<const Input> inputs(Id id) const {
+        const auto &node=values[id];
+        return std::span(args).subspan(node.first,node.count);
+    }
+    Sources sources() const;
+    bool bounded() const { return exhausted; }
+private:
+    bool exhausted=false;
+    std::vector<Value> values;
+    std::vector<Input> args;
+    void seal();
+};
+} // namespace dfa::native

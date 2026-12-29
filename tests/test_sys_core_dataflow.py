@@ -27,15 +27,15 @@ def origins(exe,path):
     pe=path.suffix==".dll"
     src="rcx" if pe else "rdi"
     move="4889c8" if pe else "4889f8"
-    for count in (127,128,129):
+    for count in (127,128,129,256,513):
         code=bytes.fromhex(move)+b"".join(bytes((0x48,0x83,0xc0,i%13+1)) for i in range(count-1))+b"\xc3"
         write_fixture(path,code)
         ip=0x1000+len(code)-1
         for compact in (True,False):
-            complete,=session(exe,path,f"origin {ip:x},rax 256",compact=compact)
-            assert len(text(complete))==min(128,count),complete
-            assert ("entry "+src in str(complete))==(count<=128),complete
-            assert ("unresolved" in complete["scope"])==(count>128),complete
+            complete,=session(exe,path,f"origin {ip:x},rax {max(256,count)}",compact=compact)
+            assert len(text(complete))==count and not complete["limited"],complete
+            assert "entry "+src in text(complete)[-1] and "unresolved" not in complete["scope"],complete
+            assert [line["rva"] for line in complete["lines"]]==list(range(ip-4,0x1000,-4))+[0x1000]
     for writes,low,high,source,arg in (
         ("88d0","0..7","8..63","dl",2 if pe else 3),
         ("88d4","8..15","0..7,16..63","dl",2 if pe else 3),
@@ -238,7 +238,10 @@ def stack(exe,path):
                     assert not text(slot) and "unresolved" in slot["scope"],slot
                     assert "stack store:" not in str(value),value
                     continue
-                assert [line["rva"] for line in value["lines"]]==[ip]+sites,value
+                prefix=[ip,0x1001] if frame else [ip]
+                assert [line["rva"] for line in value["lines"]]==prefix+sites,value
+                if frame:
+                    assert text(value)[1]=="base: mov rbp, rsp",value
                 assert [line["rva"] for line in slot["lines"]]==sites,slot
                 assert text(slot)==[f"u64(0x{i+0x1000:x})" for i in range(100)]+["u64(0xbeef)"],slot
                 assert "101 possible stores" in text(value)[0] and "partial" not in value["scope"],value

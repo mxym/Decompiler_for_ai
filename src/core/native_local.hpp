@@ -71,11 +71,22 @@ struct OriginCache {
     OriginCache();
     ~OriginCache();
 };
+struct FunctionCFG;
+struct MicroIR;
+struct OriginDefinitions {
+    std::vector<NativeLine> lines;
+    OriginAssumptions assumptions;
+    bool unknown=false,bounded=false,incoming=false;
+};
+unsigned origin_join_work(const FunctionCFG &cfg);
+OriginDefinitions origin_definitions(const FunctionCFG &cfg,OriginCache &cache,const Image &image,
+        unsigned before,std::uint32_t entry,std::string_view reg,bool known_entry,unsigned &remaining);
 struct StackOrigin;
 struct OriginScan {
     struct Context {
         OriginCache *cache=nullptr;
         bool separate_inputs=false;
+        const MicroIR *program=nullptr;
     } context;
     OriginScan()=default;
     explicit OriginScan(OriginCache &owner) : context{&owner} {}
@@ -145,6 +156,9 @@ struct OriginScan {
     // input, memory value or the other operand cannot be established.
     unsigned defined_prefix = 0;
     bool first_write_only = false;
+    // A call-site proof can inspect the preceding frame, but this step
+    // must leave earlier register definitions to the SSA query.
+    bool only_call = false;
     bool possible_return = false;
     bool expand_select = true;
     bool expand_operands = true;

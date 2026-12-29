@@ -1,5 +1,6 @@
 #include "native_local.hpp"
 #include "native_micro_ir.hpp"
+#include "native_register_ssa.hpp"
 #include "native_apx.hpp"
 #include "native_branch.hpp"
 #include "native_call_inputs.hpp"
@@ -76,18 +77,20 @@ namespace {
 using Instruction=OriginCache::Data::Instruction;
 struct Decoder {
     OriginCache::Data *cache=nullptr;
+    const MicroIR *program=nullptr;
     Decoder()=default;
-    explicit Decoder(OriginCache *owner) {
+    explicit Decoder(OriginCache *owner,const MicroIR *ir=nullptr):program(ir) {
         if (!owner) return;
         if (!owner->data) owner->data=std::make_unique_for_overwrite<OriginCache::Data>();
         cache=owner->data.get();
+        if (!program) program=&cache->instructions;
     }
     bool read(const Image &image, std::uint32_t ip, Instruction &out) const {
-        if (!cache) {
+        if (!program) {
             const auto bytes=image.at(ip,true);
             return !bytes.empty() && intel_decoder().read_data_selected(bytes,out.ins,out.op);
         }
-        const auto selected=cache->instructions.read(image,ip);
+        const auto selected=program->read(image,ip);
         if (!selected) return false;
         out.assign(*selected.decoded);
         return true;
@@ -552,9 +555,11 @@ struct StackHistory {
             return phase<element_bytes || end-start>stride-phase;
         }
     };
-    std::array<Frame,128> before;
+    // Materialize frame coordinates only when the caller actually asks
+    // for a stack read, over its already charged predecessor sequence.
+    std::vector<Frame> before;
     bool sysv;
-    std::array<Write,128> writes;
+    std::vector<Write> writes;
     struct State {
         Frame frame;
         StackRegisters regs;
@@ -832,14 +837,16 @@ struct StackHistory {
                  bool vector_stores=false,Frame *finish=nullptr,std::int64_t initial_bp=Frame::unknown) : sysv(image.sysv_abi()) {
         State state;
         state.frame.bp=initial_bp;
-        for (std::size_t i=0;i<path.size();++i) {
-            before[i]=state.frame;
-            writes[i]=advance(decoder,image,path[i],state,allow_abi,vector_stores,&before[i].memory);
+        before.reserve(path.size());
+        writes.reserve(path.size());
+        for (auto ip:path) {
+            before.push_back(state.frame);
+            writes.push_back(advance(decoder,image,ip,state,allow_abi,vector_stores,&before.back().memory));
             if (state.frame.sp==Frame::unknown && (finish || (allow_abi && state.frame.bp==Frame::unknown))) {
                 // A dynamic allocation blocks older aliases but leaves
                 // subsequent spills in a common coordinate system. Keep
                 // an intact frame pointer when a query can still use it.
-                writes[i].bytes=-1;
+                writes.back().bytes=-1;
                 state={};
                 state.frame.entry_coordinates=false;
             }
@@ -1620,9 +1627,8 @@ void stack_operand_input(NativeAnswer &out,const Decoder &decoder,const Image &i
 // pair several callee inputs with their actual caller definitions.
 std::optional<NativeAnswer> register_call_inputs(const Decoder &decoder,const Image &image,const CallSite &site,
                                                 std::uint32_t entry,ZydisRegister wanted,unsigned limit,OriginScan &scan) {
-    std::array<std::uint32_t,128> history;
-    if (site.caller.size()+site.ret>history.size()) return {};
-    for (auto ip:std::span(site.path).first(site.ret)) {
+    const auto callee=std::span(site.path).first(site.ret);
+    for (auto ip:callee) {
         Instruction ins;
         if (!decoder.read(image,ip,ins)) return {};
         for (unsigned i=0;i<ins.ins.operand_count;++i) {
@@ -1631,8 +1637,10 @@ std::optional<NativeAnswer> register_call_inputs(const Decoder &decoder,const Im
                 (op.type==ZYDIS_OPERAND_TYPE_REGISTER && parent(op.reg.value)==ZYDIS_REGISTER_RSP)) return {};
         }
     }
-    auto split=std::copy(site.caller.begin(),site.caller.end(),history.begin());
-    auto end=std::copy_n(site.path.begin(),site.ret,split);
+    std::vector<std::uint32_t> history;
+    history.reserve(site.caller.size()+callee.size());
+    history.insert(history.end(),site.caller.begin(),site.caller.end());
+    history.insert(history.end(),callee.begin(),callee.end());
     OriginScan joined(&scan);
     joined.join_call_inputs=false;
     joined.expand_comparison=scan.expand_comparison;
@@ -1640,7 +1648,7 @@ std::optional<NativeAnswer> register_call_inputs(const Decoder &decoder,const Im
     std::vector<OriginScan::OperandInput> inputs;
     if (scan.operand_inputs) joined.operand_inputs=&inputs;
     auto result=origin_query(image,entry,site.path[site.ret],ZydisRegisterGetString(wanted),
-                            limit,std::span(history.begin(),end),site.reaches_entry,&joined);
+                            limit,std::span(history),site.reaches_entry,&joined);
     if (result.lines.empty() || !result.error.empty() || result.limited || !joined.pending.empty() ||
         ((joined.uncertain || joined.needs_operand_paths || joined.needs_stack_path) && !joined.partial_comparison)) return {};
     scan.assumptions.merge(joined.assumptions);
@@ -2892,7 +2900,6 @@ std::optional<StackOrigin::Store::Literal> stored_literal(
         const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,
         ZydisRegister reg,unsigned bits,unsigned byte=0,unsigned lanes=0,unsigned extended=32,
         bool field=false) {
-    // The caller already bounded the known predecessor history to 128.
     StoredLiteral source{reg,bits};
     const auto requested_lanes=lanes;
     std::optional<std::uint32_t> upper_zero;
@@ -3176,7 +3183,7 @@ BaseRelation::Step BaseRelation::scan(const Image &image,std::span<const FlowIns
 std::optional<FrameStore> frame_store(const Image &image,std::span<const std::uint32_t> path,
         const OriginScan::StackRead &read,OriginCache &cache) {
     if (read.base!=ZYDIS_REGISTER_RSP || !read.offset || !read.bits || read.bits>64 ||
-        read.bits%8 || path.empty() || path.size()>128) return {};
+        read.bits%8 || path.empty()) return {};
     const Decoder decoder(&cache);
     const auto start=std::int64_t(*read.offset),end=start+read.bits/8;
     auto minimum=INT64_MIN;
@@ -3411,7 +3418,7 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
         const OriginScan::StackRead &request,OriginCache &cache,std::int64_t initial_bp,
         StackPortion *portion) {
     auto read=request;
-    if (!read.offset || !read.bits || read.bits>64 || path.empty() || path.size()>128) return {};
+    if (!read.offset || !read.bits || read.bits>64 || path.empty()) return {};
     const Decoder decoder(&cache);
     Frame finish;
     const StackHistory history(decoder,image,path,false,true,&finish,initial_bp);
@@ -3477,11 +3484,10 @@ static StackOrigin::Step reaching_store(const Decoder &decoder,const Image &imag
         // definitions from alternative predecessors into a constant.
         std::optional<StackOrigin::Store> store;
         if (read.offset && n && w.source>=0) {
-            std::array<std::uint32_t,128> local;
-            const auto count=std::min(n+1,local.size());
-            for (std::size_t i=0;i<count;++i) local[i]=code[n+1-count+i].ip;
-            store=path_store(decoder,image,std::span(local).first(count),w,
-                static_cast<int>(count-1),start,read);
+            std::vector<std::uint32_t> local;
+            local.reserve(n+1);
+            for (const auto &item:code.first(n+1)) local.push_back(item.ip);
+            store=path_store(decoder,image,local,w,static_cast<int>(n),start,read);
         } else store=describe_store(decoder,image,code[n].ip,w,start,read);
         if (!store) return Step::Unknown;
         result.stores.push_back(std::move(*store));
@@ -4228,6 +4234,92 @@ static std::optional<NativeAnswer> conditional_returns(const Image &image,std::u
     return result;
 }
 
+unsigned origin_join_work(const FunctionCFG &cfg) {
+    const auto cost=cfg.instructions.size()*2+cfg.blocks.size()*2+cfg.parents.size();
+    return static_cast<unsigned>(std::clamp<std::size_t>(cost,512,65536));
+}
+
+OriginDefinitions origin_definitions(const FunctionCFG &cfg,OriginCache &cache,const Image &image,
+        unsigned before,std::uint32_t entry,std::string_view reg,bool known_entry,unsigned &remaining) {
+    OriginDefinitions result;
+    const auto wanted=gpr(reg);
+    const auto ext=wanted==ZYDIS_REGISTER_NONE ? extended_part(reg) : ExtendedPart{};
+    const unsigned id=ext ? ext.id : gpr_number(wanted);
+    if (before>=cfg.instructions.size() || id>=32) { result.unknown=true; return result; }
+    const auto width=ext ? ext.bits : ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,wanted);
+    const auto bits=fixed_width::low(width)<<fixed_width::byte_shift(wanted);
+    const SSARegister key{SSARegister::Bank::Gpr,id,bits};
+    const auto use=cfg.instructions[before].ip;
+    const auto &program=cfg.micro_ir();
+    // Keep the actual CALL-site prefix for proofs about caller locals.
+    // Earlier register definitions are read by the SSA builder only.
+    std::vector<std::uint32_t> prefix;
+    unsigned saved=FunctionCFG::absent;
+    const auto observe=[&](unsigned pos,bool call) {
+        const auto &op=cfg.instructions[pos];
+        std::span<const std::uint32_t> path(&op.ip,1);
+        if (call) {
+            const auto block=cfg.owner[pos],first=cfg.blocks[block].first;
+            if (saved!=block || prefix.size()<pos-first+1) {
+                if (pos-first>remaining) {
+                    remaining=0;
+                    result.bounded=true;
+                    return BraunSSA::Step::Barrier;
+                }
+                remaining-=pos-first;
+                saved=block;
+                prefix.clear();
+                for (auto i=first;i<=pos;++i) prefix.push_back(cfg.instructions[i].ip);
+            }
+            path=std::span(prefix).first(pos-first+1);
+        }
+        OriginScan scan(cache);
+        scan.context.program=&program;
+        scan.only_call=call;
+        scan.first_write_only=true;
+        auto answer=origin_query(image,entry,use,reg,1,path,false,&scan);
+        result.assumptions.merge(scan.assumptions);
+        result.unknown|=scan.uncertain || !answer.error.empty();
+        if (!answer.lines.empty()) {
+            result.lines.push_back(std::move(answer.lines.front()));
+            if (!scan.pending.empty()) result.unknown=true;
+            return BraunSSA::Step::Write;
+        }
+        return !scan.uncertain && scan.pending==reg ? BraunSSA::Step::Pass : BraunSSA::Step::Barrier;
+    };
+    std::vector<unsigned> special;
+    const BraunSSA ssa(cfg,entry,before,remaining,image,key,[&](unsigned pos,const MicroOp &op) {
+        if (op && ext) return preserves_extended(*op.ins) ? BraunSSA::Step::Pass : BraunSSA::Step::Barrier;
+        const auto step=observe(pos,cfg.instructions[pos].flow==Flow::Call);
+        if (step==BraunSSA::Step::Write) special.push_back(pos);
+        return step;
+    });
+    auto sources=ssa.sources();
+    result.bounded|=ssa.bounded();
+    result.unknown|=sources.unresolved;
+    if (sources.from_entry) {
+        if (known_entry && !ext) {
+            if (auto text=entry_register(image,entry,wanted);!text.empty()) {
+                result.lines.push_back({entry,std::move(text)});
+                result.incoming=true;
+            } else result.unknown=true;
+        } else result.unknown=true;
+    }
+    std::ranges::sort(special);
+    for (auto pos:sources.writers) {
+        if (std::binary_search(special.begin(),special.end(),pos)) continue;
+        if (observe(pos,false)!=BraunSSA::Step::Write) result.unknown=true;
+    }
+    auto &lines=result.lines;
+    std::sort(lines.begin(),lines.end(),[](const auto &a,const auto &b) {
+        return a.rva!=b.rva ? a.rva<b.rva : a.text<b.text;
+    });
+    lines.erase(std::unique(lines.begin(),lines.end(),[](const auto &a,const auto &b) {
+        return a.rva==b.rva && a.text==b.text;
+    }),lines.end());
+    return result;
+}
+
 bool valid_origin_operand(std::string_view name) {
     if (name.starts_with("mem")) return stack_operand(name).has_value();
     if (name.starts_with("xmm")) return xmm_query(name).has_value();
@@ -4269,7 +4361,7 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
                          std::string_view reg, std::uint32_t limit,
                          std::optional<std::span<const std::uint32_t>> path, bool reaches_entry,OriginScan *origin) {
     NativeAnswer out;
-    const Decoder decoder(origin ? origin->context.cache : nullptr);
+    const Decoder decoder(origin ? origin->context.cache : nullptr,origin ? origin->context.program : nullptr);
     Instruction current;
     const bool legacy=decoder.read(image,use,current);
     if (!legacy && !decode_apx(image.at(use,true)).length) {
@@ -4286,8 +4378,7 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
     }
     // The flow graph supplies the predecessor path. Nested operand queries
     // can use the same instruction addresses without copying or re-decoding it.
-    auto history=path.value_or(std::span<const std::uint32_t>{});
-    if (history.size()>128) {history=history.last(128); reaches_entry=false;}
+    const auto history=path.value_or(std::span<const std::uint32_t>{});
     const auto seen=static_cast<unsigned>(history.size());
     out.scope = path ? "known predecessor path" : "local fall-through definitions only";
     if (origin && origin->complete_return && reaches_entry && legacy)
@@ -4378,6 +4469,7 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
         if (out.scope.find("caller stack value unresolved")==out.scope.npos) out.scope+="; caller stack value unresolved";
     };
     for (unsigned nback = 0; nback < seen; ++nback) {
+        if (nback && origin && origin->only_call) break;
         const auto pos=seen-1-nback;
         const auto previous = history[pos];
         Instruction item;

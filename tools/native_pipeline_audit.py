@@ -112,6 +112,7 @@ FOLDS = {
     "sysv-contracts": ("AbiEquation", "solve_abi(*root,work,update)"),
     "input-bank": ("AbiEquation", "solve_abi(root,budget,BankProof::update)"),
     "owner-bank": ("AbiEquation", "unused_bank(image,owner,out,out.through,integer,work,Scope::Site)"),
+    "register-joins": ("BraunSSA", "origin_definitions(*g.cfg,g.origin,image,"),
 }
 MOVED = {}
 

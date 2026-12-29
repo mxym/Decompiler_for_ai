@@ -29,10 +29,10 @@ def check_frame_suffix(exe, path):
         ("4889e5 53 4829c4 " + diamonds + slot, []),
         (left + base + diamonds + slot, ["u32(7)"]),
         (left + "488d6c2420 " + diamonds + put + "894d00", []),
-        (base + diamonds + put + "884dfb", ["low24: u24(0x345678)", "high8: mov [rbp-0x05], cl"]),
+        (base + diamonds + put + "884dfb", ["low24: u24(0x345678)", "high8: mov [rbp-0x05], cl ; entry cl (Win64 arg1)"]),
         # Save RSP in RAX before PUSH, use it to establish RBP. A
         # replacement of that alias makes the relation unprovable.
-        ("4889e0 53 488d6820 " + diamonds + put + "884dfb", ["low24: u24(0x345678)", "high8: mov [rbp-0x05], cl"]),
+        ("4889e0 53 488d6820 " + diamonds + put + "884dfb", ["low24: u24(0x345678)", "high8: mov [rbp-0x05], cl ; entry cl (Win64 arg1)"]),
         ("4889e0 53 4889c8 488d6820 " + diamonds + put + "884dfb", []),
         (base + diamonds + put + "8902", []),
         (base + diamonds + "4889cd " + diamonds + slot, []),

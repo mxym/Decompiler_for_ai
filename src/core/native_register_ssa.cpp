@@ -1,0 +1,148 @@
+#include "native_register_ssa.hpp"
+#include "native_components.hpp"
+#include "native_function.hpp"
+#include <unordered_map>
+
+namespace dfa::native {
+
+MicroAccess SSARegister::access(const MicroOp &op) const {
+    MicroAccess a;
+    switch (bank) {
+    case Bank::Gpr: a=op.gpr(id); break;
+    case Bank::LowVector: a=op.low_vector(id); break;
+    case Bank::Flag: {
+        const auto f=op.flags();
+        a={f.read,f.written,f.replaced,f.zero,UINT32_MAX,true};
+        break;
+    }
+    }
+    a.read&=bits;
+    a.written&=bits;
+    a.replaced&=bits;
+    a.zero&=bits;
+    return a;
+}
+
+BraunSSA::BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,
+                   const Image &image,SSARegister reg,const Special &special,const FunctionCode *code)
+    : BraunSSA(cfg,start,before,work,[&](unsigned i) {
+        const auto &item=cfg.instructions[i];
+        MicroOp op;
+        if (code) {
+            const auto it=code->ops.find(item.ip);
+            if (it==code->ops.end()) return Step::Barrier;
+            op=micro_op(image,*code,item.ip,it->second);
+        } else op=cfg.micro_ir().read(image,item.ip,item.length);
+        if (!op || item.flow==Flow::Call || (reg.bank==SSARegister::Bank::Gpr && reg.id>=16))
+            return special ? special(i,op) : Step::Barrier;
+        if (micro::opaque(*op.ins)) return Step::Barrier;
+        return reg.access(op).written ? Step::Write : Step::Pass;
+    }) {}
+
+BraunSSA::BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,const Transfer &transfer) {
+    if (before>=cfg.instructions.size()) return;
+    const auto initial=cfg.block_at(start);
+    values.push_back({});
+    values.push_back({Kind::Entry,initial,FunctionCFG::absent,0,0,entry});
+    // The use sees only its own prefix. A back edge may separately
+    // request the full exit of the same block, including later writes.
+    values.push_back({Kind::Phi,cfg.owner[before],before});
+    std::unordered_map<unsigned,Id> exits;
+    auto read_exit=[&](unsigned block) {
+        const auto [it,fresh]=exits.try_emplace(block,static_cast<Id>(values.size()));
+        if (fresh) values.push_back({Kind::Phi,block,cfg.blocks[block].last+1});
+        return it->second;
+    };
+    // Register the incomplete phi before reading any operand. The
+    // vector is also the work queue, so recursion depth is independent
+    // of the number of blocks and the number of back edges.
+    for (Id id=2;id<values.size();++id) {
+        const auto block=values[id].block;
+        const auto first=cfg.blocks[block].first;
+        auto pos=values[id].position;
+        Step step=Step::Pass;
+        while (pos>first) {
+            if (!work) { exhausted=true; step=Step::Barrier; break; }
+            --work;
+            step=transfer(--pos);
+            if (step!=Step::Pass) break;
+        }
+        if (step==Step::Write) {
+            values[id]={Kind::Write,block,pos,0,0,id};
+            continue;
+        }
+        if (step==Step::Barrier) {
+            values[id].kind=Kind::Unknown;
+            continue;
+        }
+        const auto preds=cfg.predecessors(block);
+        const auto begin=static_cast<unsigned>(args.size());
+        if (block==initial) args.push_back({FunctionCFG::absent,entry});
+        if ((preds.empty() && block!=initial) || cfg.external(block) || cfg.call_entry(block,start))
+            args.push_back({FunctionCFG::absent,unknown});
+        for (auto pred:preds) {
+            if (!work) {
+                exhausted=true;
+                args.push_back({pred,unknown});
+                break;
+            }
+            --work;
+            args.push_back({pred,read_exit(pred)});
+        }
+        values[id]={Kind::Phi,block,first,begin,static_cast<unsigned>(args.size())-begin,id};
+    }
+    seal();
+}
+
+void BraunSSA::seal() {
+    // A component with one external value is a trivial phi, even on
+    // irreducible back edges. A pure cycle has no independent source.
+    if (values[2].kind!=Kind::Phi) return;
+    std::vector<ComponentMark> marks(values.size());
+    const auto edge=[&](Id id,std::size_t &i,Id &child) {
+        const auto in=inputs(id);
+        while (i<in.size()) {
+            child=in[i++].value;
+            if (values[child].kind==Kind::Phi) return NextEdge::Visit;
+        }
+        return NextEdge::Done;
+    };
+    const auto fold=[&](std::span<const Id> members,unsigned component) {
+        auto same=FunctionCFG::absent;
+        for (auto phi:members) for (auto arg:inputs(phi)) {
+            if (marks[arg.value].low==component) continue;
+            const auto value=canonical(arg.value);
+            if (same==FunctionCFG::absent) same=value;
+            else if (same!=value) return true;
+        }
+        if (same==FunctionCFG::absent) same=unknown;
+        for (auto id:members) values[id].representative=same;
+        return true;
+    };
+    visit_components(Id{2},[&](Id id)->ComponentMark & {return marks[id];},edge,fold);
+}
+
+BraunSSA::Sources BraunSSA::sources() const {
+    Sources result;
+    if (values.empty()) { result.unresolved=true; return result; }
+    std::vector<bool> seen(values.size());
+    std::vector<Id> pending{root()};
+    while (!pending.empty()) {
+        const auto id=pending.back();
+        pending.pop_back();
+        if (seen[id]) continue;
+        seen[id]=true;
+        const auto &v=values[id];
+        switch (v.kind) {
+        case Kind::Unknown: result.unresolved=true; break;
+        case Kind::Entry: result.from_entry=true; break;
+        case Kind::Write: result.writers.push_back(v.position); break;
+        case Kind::Phi:
+            for (auto [block,value]:inputs(id)) pending.push_back(canonical(value));
+            break;
+        }
+    }
+    std::ranges::sort(result.writers);
+    return result;
+}
+} // namespace dfa::native

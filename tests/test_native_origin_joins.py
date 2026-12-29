@@ -85,7 +85,12 @@ def check_inputs(exe, path):
     for name in ("late", "pointer", "call"):
         assert "entry rcx (Win64 arg1)" in str(answers[name]), answers[name]
     assert "assumes Win64 callee-save" in answers["call"]["scope"]
-    for name in ("early", "volatile", "implicit", "select", "indexed", "frame", "budget"):
+    assert text(answers["budget"]) == [
+        f"mov rax, [rbx+0x08] ; base from +0x{start['budget']+1:x}",
+        "input: mov rbx, rcx ; entry rcx (Win64 arg1)"]
+    assert [line["rva"] for line in answers["budget"]["lines"]] == [
+        start["budget"]+4+134, start["budget"]+1]
+    for name in ("early", "volatile", "implicit", "select", "indexed", "frame"):
         rows = text(answers[name])
         assert len(rows) == 1 and "entry " not in rows[0] and " from " not in rows[0], answers[name]
     # Only the first iteration takes RAX from RCX. A load on another
