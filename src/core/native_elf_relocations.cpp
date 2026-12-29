@@ -7,7 +7,8 @@ struct ElfRelocations {
     std::vector<std::uint32_t> roots;
     // A symbol in a relocation describes the requested name, not the
     // final definition selected by the loader.
-    std::vector<std::pair<std::uint32_t,std::string_view>> bindings;
+    struct Binding { std::uint32_t slot; bool imported_function; std::string_view name; };
+    std::vector<Binding> bindings;
     // Merged half-open intervals, including non-pointer writes.
     std::vector<std::pair<std::uint32_t,std::uint32_t>> writes;
     std::uint64_t relro=0,relro_end=0;
@@ -47,9 +48,9 @@ struct Loader {
     U64 seen=0;
     Bytes symbols,strings;
     static constexpr unsigned max_records=1u<<21;
-    // A 32-bit image has fewer than 2^28 dynamic symbols. Pack three
-    // relocation tags so adding RTTI does not enlarge every loader write.
-    static constexpr U32 absolute=1u<<31,plus16=1u<<30,global=1u<<29;
+    // Fewer than 2^28 dynamic symbols fit in the RVA space. Keep
+    // relocation evidence in the symbol word during the one loader pass.
+    static constexpr U32 absolute=1u<<31,plus16=1u<<30,global=1u<<29,procedure=1u<<28;
     struct Write { U32 begin,end,pointee,symbol; };
     std::vector<Write> writes;
 
@@ -129,10 +130,11 @@ struct Loader {
                 // Include all narrow writes conservatively. TLSDESC is
                 // the only ordinary AMD64 relocation wider than a word.
                 U32 ref=0;
-                if (symbol && symbol<symbols.size()/24 && symbol<global) {
+                if (symbol && symbol<symbols.size()/24 && symbol<procedure) {
                     if (type==1 && at==Rela && (addend==0 || addend==16))
                         ref=symbol|absolute|(addend ? plus16 : 0);
                     else if (!addend && type==6 && at==Rela) ref=symbol|global;
+                    else if (!addend && type==7 && at==JumpRel) ref=symbol|procedure;
                     else if (!addend && (type==1 || type==6 || type==7)) ref=symbol;
                 }
                 if (!add(va,type==36 ? 16 : 8,UINT32_MAX,ref)) return false;
@@ -196,12 +198,19 @@ struct Loader {
                 const bool sealed=(va>=out.relro && va+8<=out.relro_end) || image.readonly_section(w.begin,8);
                 out.pointers.push_back({w.begin,w.pointee,sealed});
             } else if (w.symbol) {
-                const auto index=w.symbol&~(absolute|plus16|global);
+                const auto index=w.symbol&~(absolute|plus16|global|procedure);
                 if (!index || index>=symbols.size()/24) continue;
                 const auto symbol=symbols.subspan(std::size_t(index)*24,24);
                 const auto name=string_at(strings,field<U32>(symbol,0));
                 if (name.empty()) continue;
-                if (!(w.symbol&plus16)) out.bindings.emplace_back(w.begin,name);
+                if (!(w.symbol&plus16)) {
+                    // A single, aligned GLOB_DAT or JUMP_SLOT for a strong
+                    // undefined STT_FUNC can attest an external transfer.
+                    // Never use this to infer its target, ABI or return type.
+                    const bool external=(w.symbol&(procedure|global)) && symbol[4]==0x12 && !symbol[5] &&
+                        !field<U16>(symbol,6) && !field<U64>(symbol,8) && !field<U64>(symbol,16);
+                    out.bindings.push_back({w.begin,external,name});
+                }
                 if ((w.symbol&(absolute|global)) && name.starts_with("_Z")) class_binding(w,symbol,name);
             }
         }
@@ -298,10 +307,10 @@ bool elf_unrelocated(const Image &image,std::uint32_t slot,std::uint32_t bytes) 
     return data.valid && slot<image.pe.image_size && bytes<=image.pe.image_size-slot &&
            untouched(data,slot,bytes);
 }
-std::string_view elf_relocation_name(const Image &image,std::uint32_t slot) {
+std::string_view elf_relocation_name(const Image &image,std::uint32_t slot,ElfBinding use) {
     const auto &names=loaded(image).bindings;
-    const auto it=std::lower_bound(names.begin(),names.end(),slot,
-        [](const auto &r,std::uint32_t key){return r.first<key;});
-    return it!=names.end() && it->first==slot ? it->second : std::string_view{};
+    const auto it=std::ranges::lower_bound(names,slot,{},&ElfRelocations::Binding::slot);
+    if (it==names.end() || it->slot!=slot || (use==ElfBinding::FunctionImport && !it->imported_function)) return {};
+    return it->name;
 }
 } // namespace dfa::native

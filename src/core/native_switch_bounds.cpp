@@ -4,6 +4,7 @@
 #include "native_function.hpp"
 #include "native_known_write.hpp"
 #include "native_noreturn.hpp"
+#include "native_runtime_contract.hpp"
 #include "native_unwind.hpp"
 #include "native_xmm.hpp"
 #include <algorithm>
@@ -1657,6 +1658,7 @@ bool cold_path(const Image &image,NoReturnCalls &exits,std::int64_t target,bool 
     const auto owner=image.runtime_piece(first);
     if (image.at(first,true).empty()) return false;
     if (restored && owner && first==owner->entry && first==owner->begin) return true;
+    if (restored && image.is_elf() && sysv_import_thunk(image,first)) return true;
     if (restored && !owner && !image.sysv_abi() &&
         (!ordinary_import_thunk_name(image,first).empty() ||
          tail_adapter(image,first,caller) || win64_leaf_exit(image,first))) return true;

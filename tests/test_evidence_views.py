@@ -48,6 +48,24 @@ def check_call_sources(path, query, session):
         assert ("entry r8 (Win64 arg3)" in str(answer))==known,answer
         assert ("unresolved" not in answer["scope"])==known,answer
 
+    # Callee has an empty R8/XMM1 write set. Its memory write is only
+    # frame-safe for one of the callers, even when the other is cached.
+    callers = [frame+bytes.fromhex(f"41 b8 23 00 00 00 0f 57 c9 48 8d 4c 24 {d} e8 00000000 48 83 c4 38 c3")
+               for d in ("30", "34", "38", "f8")]
+    data, starts = program(callers + [bytes.fromhex("48 89 11 c3")])
+    commands = []
+    for entry, caller in zip(starts, callers):
+        after = entry + len(caller) - 5
+        struct.pack_into("<i", data, 0x200 + after - 0x1000 - 4, starts[-1] - after)
+        commands.extend(f"origin {after:x},{reg}\n" for reg in ("r8", "xmm1.f32"))
+    path.write_bytes(data)
+    replies = session("".join(commands + commands[::-1]))
+    assert replies[:len(commands)] == replies[:len(commands)-1:-1], replies
+    for i, answer in enumerate(replies[:len(commands)]):
+        assert ("unresolved" not in answer["scope"]) == (i<2), (commands[i], answer)
+        if i<2:
+            assert answer["lines"][0]["rva"] == starts[0] + (10 if i else 4), answer
+
     for helper,part in (("48 8b 44 24 28 c3","rdx"),("0f b6 44 24 29 c3","dh")):
         call,leaf=install(frame+bytes.fromhex("48 89 54 24 20"),helper)
         answer=query(f"--origin={call+5:x},rax")

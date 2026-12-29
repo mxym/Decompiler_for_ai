@@ -309,7 +309,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
               std::size_t budget, bool contiguous, bool recover_switches = true, bool listing_only = false,
               TransferView view=TransferView::Full,const ExceptionPaths *cleanups=nullptr,
               std::span<const std::uint32_t> entries={},SplitLandingPads *split=nullptr,
-              std::optional<unsigned> input_tables={}) {
+              std::optional<unsigned> input_tables={},LocalBody input_kind=LocalBody::Direct) {
     Code code;
     if (bytes.empty())
         return code;
@@ -445,6 +445,12 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             if (!code.ops.empty() && code.ops.back().ip > op.ip)
                 ordered = false;
             code.ops.push_back(op);
+            if (op.flow==Flow::Call && input_kind==LocalBody::Leaf) {
+                issue("nested call in local leaf");
+                order();
+                std::ranges::sort(code.labels);
+                return code;
+            }
             if (op.flow==Flow::IndirectJump || (op.flow==Flow::Call && op.target==missing)) indirect=true;
             if (op.target != missing && ((op.target >= span.first && op.target < span.second) ||
                 (op.flow != Flow::Call && !input_tables && regions.locate(op.target,true).second))) {
@@ -4991,11 +4997,12 @@ void collect_split_landing_pads(const Image &image,FlowRange range,ExceptionPath
     split.append(paths);
 }
 
-FlowListing discover_local_body(const Image &image,FlowRange range,unsigned budget,unsigned input_tables) {
+FlowListing discover_local_body(const Image &image,FlowRange range,unsigned budget,unsigned input_tables,
+                                LocalBody kind) {
     if (!range.end || *range.end<=range.start || !budget) return {};
     const auto bytes=extent(image,range,0);
     return discover(image,range,bytes,{},budget,image.contiguous_code(range.start,bytes.size()),
-                    input_tables!=0,false,TransferView::Edges,nullptr,{},nullptr,input_tables);
+                    input_tables!=0,false,TransferView::Edges,nullptr,{},nullptr,input_tables,kind);
 }
 
 FlowListing peer_listing(const Image &image,FlowRange range,const ExceptionPaths *cleanups) {

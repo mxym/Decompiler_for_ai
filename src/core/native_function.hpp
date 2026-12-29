@@ -455,11 +455,13 @@ std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMn
 enum class LocalBody { Leaf, Direct };
 bool discover_local_body(const Image &image,std::uint32_t start,std::uint32_t end,FunctionCode &out,
                          unsigned budget,LocalBody kind);
-// A compact projection for input analysis. Preserve the ordinary
-// return edge at every call until the consumer proves its stack state.
+// The direct input projection preserves the ordinary edge at every
+// CALL until the consumer proves its stack state. A leaf stops on the
+// first CALL and counts that instruction in its incomplete prefix.
 // Nonlocal transfers stay at the boundary. Table candidates require a
 // separate check of selector coverage before their facts can be used.
-FlowListing discover_local_body(const Image &image,FlowRange range,unsigned budget,unsigned input_tables);
+FlowListing discover_local_body(const Image &image,FlowRange range,unsigned budget,unsigned input_tables,
+                                LocalBody kind=LocalBody::Direct);
 bool independent_result(const FunctionCode &code,bool include_jumps=false,bool include_conditions=false);
 std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry, bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image=nullptr,

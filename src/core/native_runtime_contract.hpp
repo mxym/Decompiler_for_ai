@@ -1,5 +1,6 @@
 #pragma once
 #include "native_image.hpp"
+#include "native_elf.hpp"
 #include "native_micro_ir.hpp"
 #include <utility>
 
@@ -17,9 +18,10 @@ struct SysVImport {
 // A local name or an arbitrary jump through a GOT-sized cell is not a
 // declaration. Match the exact imported symbol at an actual RIP-relative
 // call or at the terminal jump of an independently identified thunk.
-inline std::optional<SysVImport> sysv_runtime_import(const Image &image,std::uint32_t ip,bool thunk,
-                                                      const MicroIR *program=nullptr,
-                                                      const MicroInstruction *call=nullptr) {
+struct SysVTransfer { std::uint32_t slot; unsigned length; };
+inline std::optional<SysVTransfer> sysv_transfer(const Image &image,std::uint32_t ip,bool thunk,
+                                                 const MicroIR *program=nullptr,
+                                                 const MicroInstruction *call=nullptr) {
     if (!image.is_elf()) return {};
     const auto start=ip;
     auto bytes=image.at(ip,true);
@@ -29,7 +31,7 @@ inline std::optional<SysVImport> sysv_runtime_import(const Image &image,std::uin
         bytes=bytes.subspan(4);
     }
     if (bytes.empty() || (bytes[0]!=0xff && bytes[0]!=0xf2)) return {};
-    const auto verify=[&](const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) -> std::optional<SysVImport> {
+    const auto verify=[&](const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) -> std::optional<SysVTransfer> {
         if (ins.operand_count_visible!=1 || ins.mnemonic!=(thunk ? ZYDIS_MNEMONIC_JMP : ZYDIS_MNEMONIC_CALL) ||
             ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.address_width!=64 ||
             (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_LOCK)) ||
@@ -37,12 +39,7 @@ inline std::optional<SysVImport> sysv_runtime_import(const Image &image,std::uin
             v[0].size!=64 || v[0].mem.base!=ZYDIS_REGISTER_RIP || v[0].mem.index!=ZYDIS_REGISTER_NONE) return {};
         const auto slot=std::int64_t(ip)+ins.length+v[0].mem.disp.value;
         if (slot<0 || slot>UINT32_MAX) return {};
-        const auto &libc=image.nonreturning_imports().libc;
-        const auto it=std::ranges::lower_bound(libc,std::uint32_t(slot),{},&NoReturnImports::LibcSlot::slot);
-        if (it==libc.end() || it->slot!=slot) return {};
-        auto label=image.import_slot_name(it->slot);
-        if (!label.starts_with("got:") || std::string_view(label).substr(4)!=it->name) return {};
-        return SysVImport{it->slot,it->name,it->inputs,std::move(label),ip-start+ins.length};
+        return SysVTransfer{static_cast<std::uint32_t>(slot),ip-start+ins.length};
     };
     if (!thunk && call) return verify(call->ins,call->op);
     if (program) {
@@ -54,6 +51,32 @@ inline std::optional<SysVImport> sysv_runtime_import(const Image &image,std::uin
     ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     if (!intel_decoder().read(bytes,ins,v)) return {};
     return verify(ins,v);
+}
+
+// An already restored frame can end with a tail jump through a loader
+// thunk. The PLT need not have a separate FDE. The relocation proves
+// the external declaration, never the final value in a writable GOT.
+inline bool sysv_import_thunk(const Image &image,std::uint32_t pc) {
+    const auto link=sysv_transfer(image,pc,true);
+    if (!link || !image.readonly_section(pc,link->length,true) ||
+        !image.loader_unchanged(pc,link->length)) return false;
+    const auto name=elf_relocation_name(image,link->slot,ElfBinding::FunctionImport);
+    if (name.empty()) return false;
+    const auto label=image.import_slot_name(link->slot);
+    return label.starts_with("got:") && std::string_view(label).substr(4)==name;
+}
+
+inline std::optional<SysVImport> sysv_runtime_import(const Image &image,std::uint32_t ip,bool thunk,
+                                                      const MicroIR *program=nullptr,
+                                                      const MicroInstruction *call=nullptr) {
+    const auto link=sysv_transfer(image,ip,thunk,program,call);
+    if (!link) return {};
+    const auto &libc=image.nonreturning_imports().libc;
+    const auto it=std::ranges::lower_bound(libc,link->slot,{},&NoReturnImports::LibcSlot::slot);
+    if (it==libc.end() || it->slot!=link->slot) return {};
+    auto label=image.import_slot_name(it->slot);
+    if (!label.starts_with("got:") || std::string_view(label).substr(4)!=it->name) return {};
+    return SysVImport{it->slot,it->name,it->inputs,std::move(label),link->length};
 }
 
 enum class RuntimeWrite : std::uint8_t { Unknown, Read, Copy, Wide, Fill, WideFill, CheckedCopy, CheckedFill };

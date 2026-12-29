@@ -95,6 +95,47 @@ def marked_plt(*, marker=0x1050, plate=(0x1040, 0x20, 16), now=True,
     return data
 
 
+def imported_tail(*, restore=True, **options):
+    # A block split separates the word load from the upper guard.
+    # One arm restores the frame and tail-jumps outside every local FDE.
+    data = invoice(name="publish", **options)
+    code = bytearray.fromhex("53 0f b7 4f 10 45 85 c0 75 00 eb 01 cc 66 83 f9 02 77 00 48 8d 15")
+    code += struct.pack("<i", 0x2000 - 0x1000 - len(code) - 4)
+    code += bytes.fromhex("48 63 04 8a 48 01 d0 ff e0")
+    first = len(code)
+    code += bytes.fromhex("31 c0 5b c3 90 b0 02 5b c3")
+    tail = len(code)
+    code[9] = tail - 10
+    code[18] = tail - 19
+    code += bytes.fromhex("5b e9" if restore else "90 e9")
+    code += struct.pack("<i", 0x1050 - 0x1000 - len(code) - 4)
+    data[0x200:0x200+len(code)] = code
+    struct.pack_into("<Q", data, 0x528, len(code))
+    struct.pack_into("<3i", data, 0x300, *(slot - 0x1000 for slot in (first, tail, first+5)))
+    return data
+
+
+def check_imported_tails(query):
+    def check(data, closed):
+        listing, catalog = query(data, b"function-asm 1000 64\nswitches 1000 8\n")
+        assert ("partial" in listing["scope"]) != closed, listing
+        assert len(catalog["lines"]) == 1, catalog
+        text = catalog["lines"][0]["text"]
+        assert text.startswith(("switch " if closed else "possible ") + "cx[0..2]"), catalog
+        assert not any("noreturn" in line["text"] for line in listing["lines"]), listing
+
+    for options in ({}, dict(plain=True), dict(indirect=True)):
+        check(imported_tail(**options), True)
+    for options in (dict(restore=False), dict(defined=True), dict(info=0x22), dict(info=0x11),
+                    dict(visibility=1), dict(duplicate=True), dict(kind=1), dict(kind=6),
+                    dict(binding=0x1050), dict(indirect=True, kind=7)):
+        check(imported_tail(**options), False)
+    for offset, value in ((0x6c8, 1), (0x6d0, 0x32e7), (0x6d0, 0x32da), (0x6d0, 0x1051)):
+        data = imported_tail(duplicate=offset == 0x6d0)
+        struct.pack_into("<Q", data, offset, value)
+        check(data, False)
+
+
 def check_marked_plt(query):
     name = dict(name="__stack_chk_fail", version="GLIBC_2.4")
     call, body, raw = query(marked_plt(**name), b"calls 1000\nexplain 1000 80\nasm 1011\n")
@@ -561,6 +602,7 @@ def check(exe, root):
     check_same_frame_import_joins(query)
     check_detached_joins(query)
     check_version_lists(query)
+    check_imported_tails(query)
     check_marked_plt(query)
     check_packed_relocations(query)
     check_large_relocations(query)

@@ -22,7 +22,8 @@ std::span<const std::uint32_t> elf_landing_roots(const Image &);
 bool elf_loader_complete(const Image &);
 bool elf_landings_complete(const Image &);
 bool elf_unrelocated(const Image &,std::uint32_t slot,std::uint32_t bytes);
-std::string_view elf_relocation_name(const Image &,std::uint32_t slot);
+enum class ElfBinding { Any, FunctionImport };
+std::string_view elf_relocation_name(const Image &,std::uint32_t slot,ElfBinding=ElfBinding::Any);
 // Optional RTTI views. An interposable ELF symbol has no fixed destination.
 // Keep definition-relative hypotheses out of elf_loaded_pointer and xrefs.
 struct ElfClassBinding {

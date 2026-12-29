@@ -219,7 +219,6 @@ def check_float_returns(path,query,session):
         "f2 0f 10 01 f2 0f 58 c0",  # Same loaded value used twice
         "f2 0f 10 01 f2 0f 10 02",  # First read would disappear
         "f3 0f 10 01 f2 0f 58 02",  # Incompatible lane widths
-        "f2 0f 10 01 f2 0f 58 02 f2 0f 5c c0",  # Would duplicate a calculation
         "f2 0f 11 09 f2 0f 58 c1",  # Observable store
         "f2 0f 58 c1 b8 01 00 00 00",  # Independent RAX result
         "62 f1 f7 09 58 c2",  # Merge-masked operation
@@ -237,20 +236,35 @@ def check_float_returns(path,query,session):
 
     # Multiple reads retain instruction order, including repeated reads
     # of the same address. A later arithmetic step keeps its own precision.
+    # Reusing a computed operand must not duplicate either load, repeat
+    # the add, or simplify x-x (infinity and NaNs) to a constant.
     bodies = ["f2 0f 10 01 f2 0f 58 02", "f2 0f 10 01 f2 0f 5c 01",
-              "f3 0f 10 41 04 f3 0f 59 01 f3 0f 58 02", "48 8b 01 f2 0f 10 40 08"]
+              "f3 0f 10 41 04 f3 0f 59 01 f3 0f 58 02", "48 8b 01 f2 0f 10 40 08",
+              "f2 0f 10 01 f2 0f 58 02 f2 0f 5c c0"]
     data, entries = program([bytes.fromhex(code)+b"\xc3" for code in bodies])
     path.write_bytes(data)
     results = session("".join(f"decompile {e:x}\n" for e in entries))
     expected = ["v1 = f64[arg1];\nreturn v1 + f64[arg2];",
                 "v1 = f64[arg1];\nreturn v1 - f64[arg1];",
-                "v1 = f32[arg1 + 4];\nv2 = v1 * f32[arg1];\nreturn v2 + f32[arg2];",
-                "v1 = mem64[arg1];\nreturn f64[v1 + 8];"]
+                "a=f32[arg1 + 4];\na*=f32[arg1];\nreturn a + f32[arg2];",
+                "v1 = mem64[arg1];\nreturn f64[v1 + 8];",
+                "v1 = f64[arg1];\nv2 = v1 + f64[arg2];\nreturn v2 - v2;"]
     for answer, want in zip(results, expected):
         assert "XMM0.f" in answer["scope"] and answer["lines"][0]["text"] == want,answer
     first, second, whole = session("explain 1000 1\nnext\nexplain 1000\n")
     assert first["lines"][0]["rva"] == 0x1000 and second["lines"][0]["rva"] == 0x1004
     assert first["lines"][0]["text"]+"\n"+second["lines"][0]["text"] == whole["lines"][0]["text"]
+
+    entry = entries[2]
+    view = query(f"--decompile={entry:x}", "--source-map")
+    assert view["lines"] == [{"rva": entry, "text": expected[2],
+                              "src": [[entry], [entry + 5], [entry + 9, entry + 13]]}], view
+    entry = entries[-1]
+    for command in ("explain", "decompile"):
+        view = query(f"--{command}={entry:x}", "--source-map")
+        text = expected[-1].replace(";", "") if command == "explain" else expected[-1]
+        assert view["lines"] == [{"rva": entry, "text": text,
+                                  "src": [[entry], [entry + 4], [entry + 8, entry + 12]]}], view
 
     # A finite constant may still be a loader-written slot. An origin query
     # can inspect its file bytes, but the return expression must preserve the load.

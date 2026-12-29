@@ -159,6 +159,61 @@ def check(exe, path):
                 assert text(value)[-1] == "each iteration: r9 += 1", value
 
 
+def kept_registers(exe, path):
+    from test_sys_core_abi import framed_elf
+    from test_sys_core_dataflow import program
+
+    # Query the same unchanged register at the call and as an operand
+    # of a later copy. Both views require all normal returns to agree.
+    win = path.suffix == ".dll"
+    for vector in (False, True):
+        move = bytes.fromhex("0f57c9" if vector else "4989ca" if win else "4989fa")
+        copy = bytes.fromhex("0f28c1 c3" if vector else "4c89d0 c3")
+        caller = move + bytes.fromhex("e8 38000000") + copy
+        reg, result = ("xmm1.f32", "xmm0.f32") if vector else ("r10", "rax")
+
+        def verify(body, keep, assume=False, handler=False):
+            if win:
+                data, starts = program([caller.ljust(64, b"\xcc"), body])
+                assert starts == [0x1000, 0x1040]
+                if handler:
+                    # EHANDLER names an independent entry. A local graph
+                    # without the exception edges cannot prove this helper.
+                    struct.pack_into("<I", data, len(data)-4, 0x1020)
+                    struct.pack_into("<III", data, 0x220, 9, 0x1030, 0)
+                    data[0x230] = 0xc3
+            else:
+                data = framed_elf({0x1000: caller, 0x1040: body})
+            path.write_bytes(data)
+            query = f"origin 1008,{reg}"
+            direct, via, _, again = session(exe, path, query, f"origin 100b,{result}",
+                                             "function-asm 1040 16", query, compact=vector)
+            assert direct == again, (direct, again)
+            expected = [0x1000] if keep else [0x1003] if vector else []
+            assert [row["rva"] for row in direct["lines"]] == expected, direct
+            assert [row["rva"] for row in via["lines"]] == [0x1008] + expected, via
+            assert ("unresolved" in direct["scope"]) != keep, direct
+            assert ("assuming normal return" in direct["scope"]) == assume, direct
+
+        # The slow arm extends beyond the old 192-op helper walk.
+        split = bytes.fromhex("85d2 7401 c3")
+        head = split + b"\x90"*208
+        verify(head + bytes.fromhex("31c0 c3"), True)
+        verify(head + bytes.fromhex("ebfe"), True)  # No return on the other arm.
+        verify(head + bytes.fromhex("8901 c3"), True, assume=True)
+        verify(head + bytes.fromhex("0f57c9 c3" if vector else "41b201 c3"), False)
+        verify(head + b"\xe8" + struct.pack("<i", -len(head)-5) + b"\xc3", False)
+        for tail in ("488d542408 48010a c3",  # Exposed stack and unknown store.
+                     "85c9 7401 50 c3",        # Incompatible stack depths at RET.
+                     "85c9 7401 b831c0c300 c3",  # Edge inside an immediate.
+                     "e800000000 c3", "ffe0"):
+            verify(head + bytes.fromhex(tail), False)
+        if win:
+            verify(split + bytes.fromhex("31c0 c3"), False, handler=True)
+            for count in (4091, 4092):
+                verify(split + b"\x90"*count + bytes.fromhex("31c0 c3"), count == 4091)
+
+
 def returned_values(exe, path):
     from test_sys_core_abi import framed_elf
     from test_sys_core_dataflow import program
@@ -236,4 +291,5 @@ if __name__ == "__main__":
         for ext in (".dll", ".so"):
             check(Path(sys.argv[1]).resolve(), Path(temp) / ("demand" + ext))
             returned_values(Path(sys.argv[1]).resolve(), Path(temp) / ("returns" + ext))
+            kept_registers(Path(sys.argv[1]).resolve(), Path(temp) / ("kept" + ext))
     print("[PASS] pruned register SSA, cyclic joins, alternative entries and query budgets")

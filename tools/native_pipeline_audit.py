@@ -146,6 +146,7 @@ FOLDS = {
     "read-paths": ("AbiEquation", "abi_inputs<Entry>(cfg,cfg.block_at(first),unsigned(cfg.blocks.size()),start,credit,"),
     "returns": ("ScalarCoverage", "ReturnProjection returns(function_cfg(image,code),work);"),
     "callee-writes": ("AbiEquation", "if (!abi_inputs(cfg,0,count,initial,work.remaining,run)) {"),
+    "returned-effects": ("AbiEquation", "} else if (!abi_inputs(cfg,0,count,Depth{},credit,run)) return {};"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

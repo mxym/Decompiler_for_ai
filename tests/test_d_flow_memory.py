@@ -774,6 +774,38 @@ def independent_inputs(exe, path):
     assert set(ip-3 for ip in sites) <= {x["rva"] for x in cold["lines"][count:]}, cold
 
 
+def guarded_footprints(exe, path):
+    from test_native_switch_closure import fixture as switch_image, emit
+
+    # Both the early JBE and the back edge test the full index used by
+    # the same table load. Every case must preserve the caller's slot.
+    data = switch_image()
+    emit(data, 0, "4883f902 760a 4883e903 4883f902 77f6 488d15 e90f0000 4863048a 4801d0 ffe0")
+    emit(data, 0x40, "31c0 c3")
+    emit(data, 0x48, "b801000000 c3")
+    emit(data, 0x50, "b802000000 c3")
+    emit(data, 0x80, "4883ec38 c7442420 78563412 e86fffffff 8b542420 4883c438 c3")
+    struct.pack_into("<iii", data, 0x400, *(dest-0x2000 for dest in (0x1040, 0x1048, 0x1050)))
+    struct.pack_into("<I", data, 0x98+140, 24)
+    struct.pack_into("<III", data, 0x4ec, 0x1080, 0x109a, 0)
+    for at, patch, keep in (
+            (0, "", True), (0, "4883f903", False), (0, "4983f902", False),
+            (4, "760b", False),  # Branch inside LEA.
+            (0x48, "48ffc1 ebc3", True),  # Case 1 becomes case 2.
+            (0x48, "4883c102 ebc2", False),  # Case 1 leaves the proven range.
+            (0x48, "89ca ebcb", False),  # Clobber the base and jump to the load.
+            (0x48, "e8b3ffffff c3", False),  # Enter the helper recursively.
+            (0x50, "89442424 c3", True), (0x50, "89442428 c3", False)):
+        case = data.copy()
+        emit(case, at, patch)
+        path.write_bytes(case)
+        query = "origin 1091,mem32[rsp+32]"
+        direct, via, _, warm = session(exe, path, query, "origin 1095,edx",
+                                        "function-asm 1000 32", query)
+        assert direct == warm and text(direct) == (["u32(0x12345678)"] if keep else []), (patch, direct)
+        assert [r["rva"] for r in via["lines"]] == ([0x1091, 0x1084] if keep else [0x1091]), via
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         for ext in (".dll", ".so"):
@@ -782,6 +814,7 @@ if __name__ == "__main__":
             spills(exe, path)
             if ext == ".dll":
                 call_spills(exe, path)
+                guarded_footprints(exe, path)
                 mixed_exits(exe, path)
                 incoming_reads(exe, path)
             scheduled_values(exe, path)
