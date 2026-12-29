@@ -133,6 +133,7 @@ FOLDS = {
     "object-arguments": ("AbiEquation", "return abi_inputs(cfg,0,count,start,budget,transfer);"),
     "scalar-slots": ("MemorySSA", "if (!program.lower(image,code,frame)) return {};"),
     "sysv-preparation": ("AbiEquation", "return abi_blocks<AbiDirection::Backward,Demand>(cfg,unsigned(cfg.blocks.size()),budget.remaining,update);"),
+    "register-liveness": ("LiveInput", "return unused_bits(cfg,cfg.index_at(first),UINT64_MAX,steps,graph,transfer);"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

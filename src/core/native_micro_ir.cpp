@@ -142,7 +142,10 @@ MicroAccess MicroOp::gpr(unsigned id) const {
         if (out.operand==UINT32_MAX) out.operand=i;
         out.implicit|=v.visibility!=ZYDIS_OPERAND_VISIBILITY_EXPLICIT;
         const auto shift=i ? micro::ShiftWrite::Written : micro::shift_write(*ins,operands.data());
-        const bool conditional=v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE;
+        // With a zero source BSF/BSR leave the destination undefined.
+        // A possible write is insufficient to discard the previous value.
+        const bool conditional=(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
+            ins->mnemonic==ZYDIS_MNEMONIC_BSF || ins->mnemonic==ZYDIS_MNEMONIC_BSR;
         if (shift!=micro::ShiftWrite::Unchanged) {
             out.written|=mask;
             if (shift==micro::ShiftWrite::Written && !conditional) {

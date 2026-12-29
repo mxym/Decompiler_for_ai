@@ -1,8 +1,11 @@
 // Independent reachability oracle for the two CFG projections.
 #include "native_function.hpp"
+#include "native_liveness.hpp"
+#include "native_use.hpp"
 #include "native_function_cfg.hpp"
 #include "native_call_predecessors.hpp"
 #include <array>
+#include <cstdio>
 #include <stdexcept>
 
 namespace {
@@ -25,12 +28,104 @@ unsigned reachable(const Graph &graph,unsigned root,unsigned omit=count) {
     return seen;
 }
 
+// Compute a separate forward fixed point for each bit. An empty
+// successor set represents an open indirect exit in this fixture.
+void liveness(const FunctionCFG &cfg,const Graph &graph,unsigned root,unsigned bits) {
+    Graph reads{},writes{};
+    for (unsigned i=0;i<count;++i) {
+        reads[i]=((bits>>(3*i))^(i+root))&3;
+        writes[i]=((bits>>(2*i+1))^(root+(3*i)))&15;
+    }
+    const unsigned mask=1u<<((bits+root)&3);
+    unsigned seen=1u<<root;
+    bool used=false;
+    for (unsigned pass=0;pass<count;++pass) {
+        for (unsigned i=0;i<count;++i) {
+            if (!(seen&(1u<<i))) continue;
+            if (mask&reads[i]) used=true;
+            if (mask&writes[i]) continue;
+            if (!graph[i]) used=true;
+            seen|=graph[i];
+        }
+    }
+    AbiBudget budget{1024};
+    const auto apply=[&](LiveInput<unsigned> &row,unsigned index,unsigned &) {
+        row.apply(reads[index],writes[index]);
+    };
+    require(unused_bits(cfg,root,mask,budget,budget,apply)==!used,"cyclic liveness");
+}
+
+bool unused(std::initializer_list<std::uint8_t> data,ZydisRegister reg=ZYDIS_REGISTER_RAX) {
+    auto remaining=std::span<const std::uint8_t>(data.begin(),data.size());
+    Image image(remaining);
+    image.pe.image_size=0x2000;
+    const auto length=static_cast<std::uint32_t>(data.size());
+    image.pe.sections.push_back({".text",0x1000,length,0,length,0x60000020});
+    FunctionCode code{std::pmr::get_default_resource()};
+    std::uint32_t ip=0x1000;
+    while (!remaining.empty()) {
+        auto &op=code.ops.try_emplace(ip).first->second;
+        require(intel_decoder().read(remaining,op.ins,op.ops),"decode");
+        ip+=op.ins.length;
+        const auto cat=op.ins.meta.category;
+        if ((cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) && op.ins.raw.imm[0].is_relative)
+            op.direct=static_cast<std::uint32_t>(ip+op.ins.raw.imm[0].value.s);
+        remaining=remaining.subspan(op.ins.length);
+    }
+    code.bound=ip;
+    for (auto &[pc,op]:code.ops) if (op.direct) {
+        auto it=code.ops.find(*op.direct);
+        if (it==code.ops.end()) continue;
+        op.destination=&it->second;
+        ++op.destination->incoming;
+    }
+    return dead_from(image,code,0x1000,reg);
+}
+
+void consumers() {
+    require(unused({0xb0,1,0x0f,0xb6,0xc0,0xc3}),"AL overwritten before zero-extension");
+    require(!unused({0xb0,1,0x0f,0xb6,0xc4,0xc3}),"AH remains after AL");
+    require(unused({0xb4,1,0x0f,0xb6,0xc4,0xc3}),"AH overwritten before zero-extension");
+    require(!unused({0xb4,1,0x0f,0xb7,0xc0,0xc3}),"AX also reads AL");
+    require(!unused({0x8b,0x00,0xc3}),"memory base read before overwrite");
+    require(!unused({0x0f,0x45,0xc1,0xc3}),"conditional overwrite");
+    require(!unused({0x9e,0x31,0xc0,0xc3}),"implicit AH");
+    require(!unused({0x0f,0xbc,0xc1,0xc3}),"BSF possibly zero input");
+    require(!unused({0x48,0x0f,0xbd,0xc1,0xc3}),"BSR possibly zero input");
+    require(!unused({0x11,0xc0,0xc3}),"ADC needs old bits");
+    require(!unused({0xd3,0xe0,0xc3}),"variable shift");
+    require(!unused({0xf7,0xe3,0xc3}),"implicit accumulator read");
+    require(unused({0x99,0xc3},ZYDIS_REGISTER_RDX),"sign extension defines high output");
+    require(!unused({0xd3,0xe0,0x31,0xc9,0xc3},ZYDIS_REGISTER_RCX),"implicit CL");
+    require(!unused({0x74,2,0xb0,1,0x0f,0xb6,0xc0,0xc3}),"diamond bypass");
+    require(unused({0x74,4,0xb0,1,0xeb,2,0xb0,2,0x0f,0xb6,0xc0,0xc3}),"both arms kill AL");
+    require(!unused({0x74,4,0xb0,1,0xeb,2,0xb4,2,0x0f,0xb6,0xc0,0xc3}),"different byte per arm");
+    require(!unused({0x74,0x24,0x31,0xc0,0xc3}),"unknown exit");
+    require(unused({0x19,0xc0,0xc3}),"same operand carry");
+    require(!unused({0x19,0xc8,0xc3}),"distinct operands");
+
+    FlowListing listing;
+    listing.ops={{0,UINT32_MAX,1,Flow::Next},{1,0,1,Flow::Conditional},{2,UINT32_MAX,1,Flow::Stop}};
+    FunctionCFG cfg(listing);
+    const auto use=[](LiveInput<unsigned> &v,unsigned i,unsigned &) {
+        if (i==0) v.apply(1,0);
+    };
+    AbiBudget ample{100},empty{0};
+    require(!unused_bits(cfg,1,1u,ample,ample,use),"block prefix after a backedge");
+    require(unused_bits(cfg,1,2u,ample,ample,use),"dead high lane");
+    require(!unused_bits(cfg,1,2u,ample,empty,use),"unfunded graph");
+    require(!unused_bits(cfg,1,2u,empty,ample,use),"unfunded decode");
+}
+
 void graphs() {
     FlowListing listing;
     for (unsigned i=0;i<count;++i) {
         listing.ops.push_back({i,UINT32_MAX,1,Flow::IndirectJump});
         listing.labels.push_back(i);
     }
+    FlowListing verified;
+    verified.ops=listing.ops;
+    verified.labels=listing.labels;
     Graph adjacency{};
     for (unsigned bits=0;bits<(1u<<(count*count));++bits) {
         for (unsigned i=0;i<count;++i) {
@@ -38,9 +133,16 @@ void graphs() {
             auto &targets=listing.jumps[i];
             targets.clear();
             for (unsigned j=0;j<count;++j) if (adjacency[i]&(1u<<j)) targets.push_back(j);
+            verified.switches[i].targets=targets;
         }
-        FunctionCFG cfg(listing);
+        // Keep the original unconfirmed jump graph for order checks.
+        // Only a verified table can close all live exits.
+        FunctionCFG cfg(listing),closed(verified);
         for (unsigned root=0;root<count;++root) {
+            liveness(closed,adjacency,root,bits);
+            AbiBudget unknown{1024};
+            require(!unused_bits(cfg,root,1u,unknown,unknown,[](auto &,unsigned,unsigned &) {}),
+                    "unverified jump cannot kill a value");
             CFGOrder traversal;
             const bool complete=reachable(adjacency,root)==15;
             require(traversal.prepare(cfg,root)==complete,"connectivity");
@@ -150,7 +252,13 @@ void partition() {
 }
 
 int main() {
-    projections();
-    partition();
-    graphs();
+    try {
+        projections();
+        partition();
+        consumers();
+        graphs();
+    } catch (const std::exception &e) {
+        std::fprintf(stderr,"%s\n",e.what());
+        return 1;
+    }
 }

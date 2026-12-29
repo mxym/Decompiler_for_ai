@@ -1,5 +1,7 @@
 #include "native_use.hpp"
 #include "native_function.hpp"
+#include "native_liveness.hpp"
+#include "native_micro_ir.hpp"
 #include <algorithm>
 #include <array>
 
@@ -23,81 +25,59 @@ bool ordinary(const ZydisDecodedInstruction &ins) {
     }
 }
 
-// Conditional writes and instructions with undefined results cannot prove
-// that every bit of the enclosing register has been replaced.
-bool replaces(ZydisMnemonic m) {
-    switch (m) {
-    case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD:
-    case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVBE: case ZYDIS_MNEMONIC_MOVD:
-    case ZYDIS_MNEMONIC_MOVQ: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_POP:
-    case ZYDIS_MNEMONIC_CDQ: case ZYDIS_MNEMONIC_CQO: case ZYDIS_MNEMONIC_IMUL:
-        return true;
-    default: return false;
-    }
+using GprLive=LiveInput<std::uint64_t>;
+
+void apply_access(GprLive &value,const MicroOp &op,unsigned id) {
+    if (!op || micro::opaque(*op.ins)) return value.unknown();
+    auto bits=op.gpr(id);
+    // SBB r,r depends on carry alone. The two input operands cancel.
+    if (op.ins->mnemonic==ZYDIS_MNEMONIC_SBB && op.ins->operand_count_visible==2 &&
+        op.operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        op.operands[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        op.operands[0].reg.value==op.operands[1].reg.value) bits.read=0;
+    value.apply(bits.read,bits.replaced);
 }
 
-enum class Effect { Continue, Dead, Unproved };
-Effect operands(const ZydisDecodedInstruction &ins,std::span<const ZydisDecodedOperand> args,Reg target) {
-    const auto m=ins.mnemonic;
-    if ((m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) && ins.operand_count_visible==2 &&
-        args[0].type==ZYDIS_OPERAND_TYPE_REGISTER && args[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-        args[0].reg.value==args[1].reg.value && args[0].size>=32 && full(args[0].reg.value)==target)
-        return Effect::Dead;
-    // Check every read before accepting a write, including the address
-    // input of a load that writes its own base register.
-    bool killed=false;
-    for (const auto &v:args) {
-        if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (full(v.mem.base)==target || full(v.mem.index)==target))
-            return Effect::Unproved;
-        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || full(v.reg.value)!=target) continue;
-        if (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) return Effect::Unproved;
-        if (v.actions==ZYDIS_OPERAND_ACTION_WRITE && v.size>=32 && replaces(m)) killed=true;
-    }
-    return killed ? Effect::Dead : Effect::Continue;
-}
-
-// A direct call can consume private arguments. Allow an old register to die
-// only at an unconditional overwrite in the actual straight-line prefix.
-// A verified straight-line, memory-free return passes unread bits back
-// to the caller. It is not an overwrite. Continue the caller's search
-// for a use or an actual replacement in that case.
-Effect callee(const Image &image,const FunctionOp &op,Reg target,unsigned &left) {
+// A direct call can consume private arguments. Commit only the effects
+// of a verified prefix. A memory-free, straight-line return can pass
+// unread bits back to the caller without replacing them.
+bool callee(const Image &image,const MicroIR &ir,const FunctionOp &op,unsigned id,
+            unsigned &left,GprLive &caller) {
     const auto &call=op.ins;
     if (!op.direct || !call.raw.imm[0].is_relative || call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-        call.opcode!=0xe8 || call.length!=5 || image.go_code(*op.direct)) return Effect::Unproved;
-    auto bytes=image.at(*op.direct,true);
+        call.opcode!=0xe8 || call.length!=5 || image.go_code(*op.direct)) return false;
+    const auto start=*op.direct;
+    auto size=image.at(start,true).size();
     bool transparent=!op.linked();
-    if (auto body=image.runtime_piece(*op.direct)) {
-        // An interior call can target a shared return in this very
-        // frame. Do not classify that suffix as an independent helper.
-        transparent&=body->entry==*op.direct && body->begin==*op.direct && !body->handler;
-        if (body->end<=*op.direct) return Effect::Unproved;
-        bytes=bytes.first(std::min<std::size_t>(bytes.size(),body->end-*op.direct));
+    if (auto body=image.runtime_piece(start)) {
+        transparent&=body->entry==start && body->begin==start && !body->handler;
+        if (body->end<=start) return false;
+        size=std::min<std::size_t>(size,body->end-start);
     }
-    const auto available=bytes.size();
-    const auto stable_prefix=[&]() {
-        const auto n=static_cast<unsigned>(available-bytes.size());
-        return image.contiguous_code(*op.direct,n) && image.readonly_section(*op.direct,n,true) &&
-               image.loader_unchanged(*op.direct,n);
+    GprLive value(caller.live);
+    unsigned n=0;
+    const auto finish=[&] {
+        if (!image.contiguous_code(start,n) || !image.readonly_section(start,n,true) ||
+            !image.loader_unchanged(start,n)) return false;
+        caller.live=value.live;
+        caller.observed|=value.observed;
+        return true;
     };
-    for (unsigned n=0;n<16 && left && !bytes.empty();++n) {
+    while (left && n<size && n<=UINT32_MAX-start) {
         --left;
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-        if (!intel_decoder().read_data(bytes,ins,args)) break;
-        bytes=bytes.subspan(ins.length);
+        const auto op=ir.read(image,start+n);
+        if (!op || !op.ins->length || op.ins->length>size-n) return false;
+        n+=op.ins->length;
+        const auto &ins=*op.ins;
         if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
         if (transparent && ins.mnemonic==ZYDIS_MNEMONIC_RET && ins.length==1 &&
-            ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && !ins.operand_count_visible &&
-            stable_prefix()) return Effect::Continue;
+            ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && !ins.operand_count_visible) return finish();
         if (!ordinary(ins) || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
-            ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) break;
-        const auto effect=operands(ins,{args,ins.operand_count},target);
-        if (effect==Effect::Unproved) break;
-        if (effect==Effect::Dead) return stable_prefix() ? Effect::Dead : Effect::Unproved;
+            ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) return false;
+        apply_access(value,op,id);
+        if (!value.live) return finish();
         if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) transparent=false;
-        for (unsigned i=0;i<ins.operand_count && transparent;++i) {
-            const auto &arg=args[i];
+        for (const auto &arg:op.operands) {
             if (arg.type==ZYDIS_OPERAND_TYPE_MEMORY &&
                 (ins.mnemonic!=ZYDIS_MNEMONIC_LEA || full(arg.mem.base)==ZYDIS_REGISTER_RSP ||
                  full(arg.mem.index)==ZYDIS_REGISTER_RSP)) transparent=false;
@@ -105,51 +85,47 @@ Effect callee(const Image &image,const FunctionOp &op,Reg target,unsigned &left)
                 transparent=false;
         }
     }
-    return Effect::Unproved;
+    return false;
 }
 
-Effect access(const Image &image,std::uint32_t ip,const FunctionOp &op,Reg target,bool scalar_result,unsigned &left) {
-    const auto &ins=op.ins;
-    const auto m=ins.mnemonic;
-    if (op.no_return) return Effect::Unproved;
-    if (m==ZYDIS_MNEMONIC_NOP) return Effect::Continue;
-    if (m==ZYDIS_MNEMONIC_RET && !ins.operand_count_visible && ins.operand_width==64 &&
-        ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR) {
-        // Preserve both potential result registers unless reliable debug
-        // information identifies an ordinary single-register result.
-        return image.go_code(ip) || target==ZYDIS_REGISTER_RAX || (!scalar_result && target==ZYDIS_REGISTER_RDX) ||
-               nonvolatile_gpr(target,image.sysv_abi())
-            ? Effect::Unproved : Effect::Dead;
-    }
-    if (ins.meta.category==ZYDIS_CATEGORY_CALL) return callee(image,op,target,left);
-    if (!ordinary(ins)) return Effect::Unproved;
-    ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
-    // The function cache has only visible operands. Recover implicit
-    // dependencies such as CL in a variable shift or AH in SAHF.
-    const auto args=data_operands(image,ip,op,all);
-    if (!args.data()) return Effect::Unproved;
-    return operands(ins,args,target);
-}
-
-bool dispatch_definition(const FunctionCode &code,decltype(FunctionCode::ops)::const_iterator it,Reg target) {
-    const auto &[ip,op]=*it;
-    const auto &ins=op.ins;
-    if (op.no_return || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || !ins.operand_count_visible ||
-        op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || full(op.ops[0].reg.value)!=target) return false;
-    const auto dst=op.ops[0].reg.value;
-    // SBB r,r depends on CF alone. The prior contents cancel.
-    if (ins.mnemonic==ZYDIS_MNEMONIC_SBB && ins.operand_count_visible==2 && op.ops[0].size>=32 &&
-        op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==dst) return true;
-    // SETcc only defines one byte. A contiguous MOVZX back to the
-    // same enclosing register observes that new byte alone.
-    if (ins.meta.category!=ZYDIS_CATEGORY_SETCC || ins.operand_count_visible!=1) return false;
-    ++it;
-    if (it==code.ops.end() || std::uint64_t(ip)+ins.length!=it->first) return false;
-    const auto &ext=it->second;
-    const auto &a=ext.ops[0],&b=ext.ops[1];
-    return ext.ins.mnemonic==ZYDIS_MNEMONIC_MOVZX && ext.ins.operand_count_visible==2 &&
-           a.type==ZYDIS_OPERAND_TYPE_REGISTER && a.size>=32 && full(a.reg.value)==target &&
-           b.type==ZYDIS_OPERAND_TYPE_REGISTER && b.reg.value==dst;
+bool unused_register(const Image &image,const FunctionCode &code,std::uint32_t first,Reg reg,
+                     bool scalar_result,unsigned allowance) {
+    const auto target=full(reg);
+    if (target<ZYDIS_REGISTER_RAX || target>ZYDIS_REGISTER_R15 || target==ZYDIS_REGISTER_RSP ||
+        code.fragment || code.overlap) return false;
+    const auto &cfg=function_cfg(image,code);
+    const unsigned id=gpr_number(target);
+    AbiBudget steps{allowance},graph{8*allowance};
+    const auto transfer=[&](GprLive &value,unsigned pos,unsigned &left) {
+        const auto &flow=cfg.instructions[pos];
+        const auto it=code.ops.find(flow.ip);
+        if (it==code.ops.end() || it->second.no_return) return value.unknown();
+        const auto &op=it->second;
+        const auto &ins=op.ins;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) return;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_RET && !ins.operand_count_visible && ins.operand_width==64 &&
+            ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR) {
+            if (image.go_code(flow.ip) || target==ZYDIS_REGISTER_RAX ||
+                (!scalar_result && target==ZYDIS_REGISTER_RDX) || nonvolatile_gpr(target,image.sysv_abi()))
+                value.unknown();
+            else value.live=0;
+            return;
+        }
+        if (flow.flow==Flow::Call) {
+            if (!callee(image,cfg.micro_ir(),op,id,left,value)) value.unknown();
+            return;
+        }
+        if (!ordinary(ins)) return value.unknown();
+        if (flow.flow==Flow::IndirectJump) {
+            const auto sw=code.switches.find(flow.ip);
+            if (sw==code.switches.end()) return value.unknown();
+            const auto &t=sw->second;
+            if (t.possible() || t.prefix || t.roots_only || !t.other_local.empty() ||
+                t.targets.empty()) return value.unknown();
+        }
+        apply_access(value,micro_op(image,code,flow.ip,op),id);
+    };
+    return unused_bits(cfg,cfg.index_at(first),UINT64_MAX,steps,graph,transfer);
 }
 } // namespace
 
@@ -159,63 +135,8 @@ bool dead_after_branch(const Image &image,const FunctionCode &code,std::uint32_t
            dead_from(image,code,branch_rva,reg);
 }
 
-template<unsigned MaxPaths=16,bool dispatch=false>
-static bool dead_in_graph(const Image &image,const FunctionCode &code,std::uint32_t first,Reg reg,bool scalar_result) {
-    const auto target=full(reg);
-    if (target<ZYDIS_REGISTER_RAX || target>ZYDIS_REGISTER_R15 || target==ZYDIS_REGISTER_RSP ||
-        code.fragment || code.overlap) return false;
-    // A path stops at its first proven overwrite. Every queued address
-    // thus has the same live input and needs to be followed only once.
-    std::array<std::uint32_t,MaxPaths> work;
-    work[0]=first;
-    unsigned size=1,left=4*MaxPaths;
-    auto enqueue=[&](std::uint32_t ip) {
-        const auto end=work.begin()+size;
-        if (std::find(work.begin(),end,ip)!=end) return true;
-        if (size==work.size()) return false;
-        work[size++]=ip;
-        return true;
-    };
-    for (unsigned n=0;n<size;++n) {
-        auto i=code.ops.find(work[n]);
-        if (i==code.ops.end()) return false;
-        for (;;) {
-            if (!left) return false;
-            --left;
-            const auto &[ip,op]=*i;
-            if constexpr (dispatch) {
-                if (dispatch_definition(code,i,target)) break;
-            }
-            const auto effect=access(image,ip,op,target,scalar_result,left);
-            if (effect==Effect::Unproved) return false;
-            if (effect==Effect::Dead) break;
-            const auto kind=op.ins.meta.category;
-            if (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) {
-                if constexpr (dispatch) {
-                    if (kind==ZYDIS_CATEGORY_UNCOND_BR && !op.direct) {
-                        const auto table=code.switches.find(ip);
-                        if (table==code.switches.end()) return false;
-                        const auto &t=table->second;
-                        if (t.possible() || t.prefix || t.roots_only || !t.other_local.empty() ||
-                            t.targets.empty() || t.distinct_targets>MaxPaths) return false;
-                        bool complete=true;
-                        t.each_transfer([&](auto dest,unsigned){complete&=enqueue(dest);});
-                        if (!complete) return false;
-                        break;
-                    }
-                }
-                if (!op.direct || !op.destination || !enqueue(*op.direct)) return false;
-                if (kind==ZYDIS_CATEGORY_UNCOND_BR) break;
-            }
-            ++i;
-            if (i==code.ops.end() || std::uint64_t(ip)+op.ins.length!=i->first) return false;
-        }
-    }
-    return true;
-}
-
 bool dead_from(const Image &image,const FunctionCode &code,std::uint32_t first,Reg reg,bool scalar_result) {
-    return code.partial.empty() && dead_in_graph(image,code,first,reg,scalar_result);
+    return code.partial.empty() && unused_register(image,code,first,reg,scalar_result,256);
 }
 
 bool eax_nonzero_reaches_copy_or_return(const Image &image,const FunctionCode &code,std::uint32_t branch) {
@@ -295,15 +216,15 @@ bool eax_nonzero_reaches_copy_or_return(const Image &image,const FunctionCode &c
 bool dead_after_arm(const Image &image,const FunctionCode &code,std::uint32_t ip,Reg reg) {
     // A loop may revisit the entire dispatch before the next write.
     // Reserve this wider proof for compacting the selected layout.
-    return code.partial.empty() && dead_in_graph<64>(image,code,ip,reg,false);
+    return code.partial.empty() && unused_register(image,code,ip,reg,false,1024);
 }
 
 bool dead_after_dispatch(const Image &image,const FunctionCode &code,std::uint32_t ip,Reg reg) {
-    return code.partial.empty() && dead_in_graph<64,true>(image,code,ip,reg,false);
+    return code.partial.empty() && unused_register(image,code,ip,reg,false,1024);
 }
 
 bool unused_in_case(const Image &image,const FunctionCode &code,std::uint32_t ip,Reg reg) {
     return (code.partial.empty() || (code.partial=="interrupt transfer" &&
-            code.breakpoints!=FunctionCode::Breakpoints::Unknown)) && dead_in_graph(image,code,ip,reg,false);
+            code.breakpoints!=FunctionCode::Breakpoints::Unknown)) && unused_register(image,code,ip,reg,false,256);
 }
 } // namespace dfa::native

@@ -14,7 +14,7 @@ bool dead_after_branch(const Image &image,const FunctionCode &code,
 bool dead_from(const Image &image,const FunctionCode &code,std::uint32_t ip,ZydisRegister reg,
                bool scalar_result=false);
 bool eax_nonzero_reaches_copy_or_return(const Image &image,const FunctionCode &code,std::uint32_t branch);
-// Extra worklist capacity when a temporary crosses a multi-way loop.
+// Extra instruction allowance when a temporary crosses a multi-way loop.
 bool dead_after_arm(const Image &image,const FunctionCode &code,std::uint32_t ip,ZydisRegister reg);
 // A discarded state temporary may survive to the next local dispatch.
 // Check all of its proven case edges, never an inferred subset of them.

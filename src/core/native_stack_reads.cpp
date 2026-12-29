@@ -1,4 +1,5 @@
 #include "native_abi_summary.hpp"
+#include "native_liveness.hpp"
 #include "native_stack_reads.hpp"
 #include "native_stack_mask.hpp"
 #include "native_stack_scalars.hpp"
@@ -2945,45 +2946,39 @@ namespace {
 // function. The consumer must actually see RAX, and no continuation
 // may read that same vector result. A reference before this call is
 // relevant only if a back edge can still reach it with the value live.
-struct ResultLanes : AbiEquation<ResultLanes> {
-    unsigned live=15,observed=0;
-    static bool update(ResultLanes &row) {
-        const auto before=row.observed;
-        for (const auto child:row.dependencies) row.observed|=row.live&child->observed;
-        return before!=row.observed;
-    }
+bool status_test(const Image &image,const FunctionCFG &cfg,unsigned i,unsigned &work) {
+    if (work<2 || i+2>=cfg.instructions.size()) return false;
+    const auto &call=cfg.instructions[i],&use=cfg.instructions[i+1],&branch=cfg.instructions[i+2];
+    if (use.ip!=call.ip+call.length || use.flow!=Flow::Next || branch.ip!=use.ip+use.length ||
+        branch.flow!=Flow::Conditional || cfg.owner[i]!=cfg.owner[i+1] || cfg.owner[i+2]!=cfg.owner[i+1]) return false;
+    work-=2;
+    const auto test=cfg.micro_ir().read(image,use.ip,use.length);
+    const auto jump=cfg.micro_ir().read(image,branch.ip,branch.length);
+    return test && jump && test.ins->mnemonic==ZYDIS_MNEMONIC_TEST &&
+        (jump.ins->mnemonic==ZYDIS_MNEMONIC_JZ || jump.ins->mnemonic==ZYDIS_MNEMONIC_JNZ) &&
+        test.ins->operand_count_visible==2 && test.operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        test.operands[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        test.operands[0].reg.value==ZYDIS_REGISTER_AL && test.operands[1].reg.value==ZYDIS_REGISTER_AL;
+}
 
-    static bool status_test(const Image &image,const FunctionCFG &cfg,unsigned i,unsigned &work) {
-        if (work<2 || i+2>=cfg.instructions.size()) return false;
-        const auto &call=cfg.instructions[i],&use=cfg.instructions[i+1],&branch=cfg.instructions[i+2];
-        if (use.ip!=call.ip+call.length || use.flow!=Flow::Next || branch.ip!=use.ip+use.length ||
-            branch.flow!=Flow::Conditional || cfg.owner[i]!=cfg.owner[i+1] || cfg.owner[i+2]!=cfg.owner[i+1]) return false;
-        work-=2;
-        const auto test=cfg.micro_ir().read(image,use.ip,use.length);
-        const auto jump=cfg.micro_ir().read(image,branch.ip,branch.length);
-        return test && jump && test.ins->mnemonic==ZYDIS_MNEMONIC_TEST &&
-            (jump.ins->mnemonic==ZYDIS_MNEMONIC_JZ || jump.ins->mnemonic==ZYDIS_MNEMONIC_JNZ) &&
-            test.ins->operand_count_visible==2 && test.operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-            test.operands[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-            test.operands[0].reg.value==ZYDIS_REGISTER_AL && test.operands[1].reg.value==ZYDIS_REGISTER_AL;
-    }
-
+bool ignores_vector(const Image &image,const FunctionCFG &cfg,U32 next,U32 target,AbiBudget &budget) {
+    const auto at=cfg.index_at(next);
+    if (at==FunctionCFG::absent || cfg.exceptions || cfg.has_extra_entry(cfg.instructions.front().ip))
+        return false;
     // Do not model a call as an unconditional vector overwrite.
     // Reject unknown continuations and keep following the actual
     // lanes even across an ordinary direct ABI boundary.
-    void step(const Image &image,const FunctionCFG &cfg,unsigned i,U32 target,unsigned &work) {
+    const auto step=[&](LiveInput<unsigned> &lanes,unsigned i,unsigned &work) {
         const auto &flow=cfg.instructions[i];
         const auto op=cfg.micro_ir().read(image,flow.ip,flow.length);
         if (!op || flow.interrupt || flow.no_return || micro::opaque(*op.ins) ||
             restores_vector_state(op.ins->mnemonic) ||
             (flow.flow==Flow::Stop && op.ins->mnemonic!=ZYDIS_MNEMONIC_RET)) {
-            observed|=live;
-            live=0;
-            return;
+            return lanes.unknown();
         }
         const auto v=op.low_vector(0);
-        observed|=live&static_cast<unsigned>(v.read);
-        live&=~static_cast<unsigned>(v.read|v.replaced);
+        lanes.apply(static_cast<unsigned>(v.read),static_cast<unsigned>(v.replaced));
+        auto &live=lanes.live;
         // Another call of this very target is checked by the same
         // bank proof. Its return may still carry the old XMM0.
         if (!live || flow.flow!=Flow::Call || (target && flow.target==target)) return;
@@ -3004,35 +2999,9 @@ struct ResultLanes : AbiEquation<ResultLanes> {
                 return;
             }
         }
-        observed|=live;
-        live=0;
-    }
-};
-
-bool ignores_vector(const Image &image,const FunctionCFG &cfg,U32 next,U32 target,AbiBudget &budget) {
-    auto &work=budget.remaining;
-    const auto at=cfg.index_at(next);
-    if (at==FunctionCFG::absent || cfg.exceptions || cfg.blocks.size()>=work ||
-        cfg.has_extra_entry(cfg.instructions.front().ip)) return false;
-    std::vector<ResultLanes> rows(cfg.blocks.size()+1);
-    // A virtual first block keeps the suffix distinct from a back
-    // edge into the prefix of this same basic block.
-    for (unsigned k=0;k<rows.size();++k) {
-        const bool root=k==cfg.blocks.size();
-        const auto index=root ? cfg.owner[at] : k;
-        const auto &block=cfg.blocks[index];
-        auto &row=rows[k];
-        for (unsigned i=root ? at : block.first;i<=block.last && row.live;++i) {
-            if (!work) return false;
-            --work;
-            row.step(image,cfg,i,target,work);
-        }
-        if (!row.live) continue;
-        if (block.exit!=FunctionCFG::Exit::None && block.exit!=FunctionCFG::Exit::Stop)
-            row.observed|=row.live;
-        cfg.successors(index,[&](unsigned child){row.depends(rows[child]);});
-    }
-    return solve_abi(rows.back(),budget,ResultLanes::update) && !rows.back().observed;
+        lanes.unknown();
+    };
+    return unused_bits(cfg,at,15u,budget,budget,step);
 }
 
 // Local corroboration cannot spend another site's relay allowance.
