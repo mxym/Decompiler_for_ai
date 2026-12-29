@@ -8,6 +8,8 @@
 #include "native_xref_decode.hpp"
 #include "native_xref_index.hpp"
 #include "native_value_bits.hpp"
+#include "native_memory_ssa.hpp"
+#include "native_micro_ir.hpp"
 #include <bit>
 #include <type_traits>
 
@@ -1675,21 +1677,50 @@ bool TransferPaths::stores(const Image &image,FilePointers &slots,std::uint32_t 
 // Follow only full pointer copies and constant offsets. An unrecognized
 // instruction ends the prefix, leaving any unproven registers unknown.
 std::array<std::int64_t,16> TransferPaths::stack_inputs(const Image &image,std::uint32_t ip,
-                                                       TransferTargets &out) const {
-    struct Copy { int dst,src; std::int64_t offset; };
+                                                       TransferTargets &out,unsigned *work,bool *escaped) const {
+    constexpr int memory=16;
+    struct Copy { int dst,src; std::int64_t offset; unsigned bytes=0; };
     std::array<Copy,16> copies;
     unsigned size=0;
     for (unsigned n=0;n<copies.size();++n) {
+        if (work) {
+            if (!*work) break;
+            --*work;
+        }
         bool taken;
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         if (!incoming(image,ip,taken,ins,v,out)) break;
+        if (work && (!image.readonly_section(ip,ins.length,true) || !image.loader_unchanged(ip,ins.length))) break;
         const auto m=ins.mnemonic;
         if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST ||
             flag_branch(ins) || (m==ZYDIS_MNEMONIC_JMP && ins.raw.imm[0].is_relative)) continue;
         if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA && m!=ZYDIS_MNEMONIC_MOVZX &&
             m!=ZYDIS_MNEMONIC_XOR && m!=ZYDIS_MNEMONIC_ADD && m!=ZYDIS_MNEMONIC_SUB &&
-            m!=ZYDIS_MNEMONIC_AND && m!=ZYDIS_MNEMONIC_OR) break;
+            m!=ZYDIS_MNEMONIC_AND && m!=ZYDIS_MNEMONIC_OR) {
+            // A barrier to a value proof need not hide an earlier
+            // address in an untouched register. Include implicit kills.
+            if (!work || instruction_flow(ins,image.pe.subsystem)!=Flow::Next ||
+                ins.meta.category==ZYDIS_CATEGORY_SYSTEM || ins.meta.category==ZYDIS_CATEGORY_SYSCALL ||
+                ins.meta.category==ZYDIS_CATEGORY_INTERRUPT) break;
+            MicroInstruction full;
+            if (!intel_decoder().read_data(image.at(ip,true),full.ins,full.op) || full.ins.length!=ins.length) break;
+            const MicroOp op{&full.ins,{full.op,full.ins.operand_count}};
+            const auto regs=op.gprs();
+            if (regs.written&(1u<<4)) break;
+            copies[size++]={-1,int(regs.read),regs.written,unsigned(op.memory().writes)};
+            continue;
+        }
+        const auto slot=[&](const auto &op) {
+            return frame_slot(op,ins.address_width) && op.mem.base==ZYDIS_REGISTER_RSP;
+        };
+        if (v[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            const auto width=slot(v[0]) && !(v[0].size%8) ? v[0].size/8u : 0u;
+            const int src=v[0].size==64 && m==ZYDIS_MNEMONIC_MOV && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER ?
+                gpr(v[1].reg.value) : -1;
+            copies[size++]={memory,src,v[0].mem.disp.value,width};
+            continue;
+        }
         if (v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
         const auto dst=gpr(v[0].reg.value);
         if (dst==4) break;
@@ -1698,6 +1729,8 @@ std::array<std::int64_t,16> TransferPaths::stack_inputs(const Image &image,std::
         if (v[0].size==64) {
             if (m==ZYDIS_MNEMONIC_MOV && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
                 op.src=gpr(v[1].reg.value);
+            else if (m==ZYDIS_MNEMONIC_MOV && slot(v[1]))
+                op={dst,memory,v[1].mem.disp.value};
             else if (m==ZYDIS_MNEMONIC_LEA && ins.address_width==64 && v[1].mem.index==ZYDIS_REGISTER_NONE)
                 op={dst,gpr(v[1].mem.base),v[1].mem.disp.value};
             else if ((m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
@@ -1708,9 +1741,25 @@ std::array<std::int64_t,16> TransferPaths::stack_inputs(const Image &image,std::
     std::array<std::int64_t,16> offsets;
     offsets.fill(INT64_MIN);
     offsets[4]=0;
+    std::optional<PointerSpills<std::optional<std::int64_t>>> spills;
     while (size) {
-        const auto [dst,src,delta]=copies[--size];
-        offsets[dst]=src>=0 && offsets[src]!=INT64_MIN ? offsets[src]+delta : INT64_MIN;
+        const auto [dst,src,delta,width]=copies[--size];
+        if (dst<0) {
+            for (unsigned id=0;id<offsets.size();++id) {
+                if ((src&(1u<<id)) && offsets[id]!=INT64_MIN && escaped) *escaped=true;
+                if (delta&(1u<<id)) offsets[id]=INT64_MIN;
+            }
+            if (width) spills.reset();
+        } else if (dst==memory) {
+            const bool local=src>=0 && offsets[src]!=INT64_MIN;
+            if (local && escaped) *escaped=true;
+            if (!width) spills.reset();
+            else if (local) {
+                if (!spills) spills.emplace();
+                spills->store({delta,width},true,offsets[src]);
+            } else if (spills) spills->store({delta,width},false);
+        } else if (src==memory) offsets[dst]=spills ? spills->load(delta).value_or(INT64_MIN) : INT64_MIN;
+        else offsets[dst]=src>=0 && offsets[src]!=INT64_MIN ? offsets[src]+delta : INT64_MIN;
     }
     return offsets;
 }

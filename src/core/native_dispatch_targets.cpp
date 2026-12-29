@@ -1303,6 +1303,7 @@ std::string release_constructor(const Image &image,FunctionRegions::Span fn,std:
         if (!result.empty()) return {}; // Multiple constructor witnesses.
         result=" ; if ctor +0x"+hex_rva(entry)+" field +0x"+hex_rva(field->member)+
                " retains vptr=+0x"+hex_rva(table)+" => +0x"+hex_rva(it->second);
+        if (field->spill) result+=" if saved stack slot unchanged";
     }
     return result;
 }
@@ -1943,7 +1944,7 @@ std::string installed_field(const Image &image,FilePointers &slots,FunctionRegio
 
 std::string field_targets(const Image &image,FilePointers &slots,FunctionRegions::Span fn,
                           const DispatchInput &info,std::span<const FlowInstruction> ops,const TransferPaths &paths,
-                          DispatchPreview *preview) {
+                          DispatchPreview *preview,bool &spill) {
     // Only PE DWARF images have the requisite long COFF section names.
     // Do not initialize debug metadata for ordinary register dispatches.
     if (!info.site || image.symbols || !image.xref_dirs.relocations.present || ops.size()>512) return {};
@@ -1970,6 +1971,7 @@ std::string field_targets(const Image &image,FilePointers &slots,FunctionRegions
     bool abi=false;
     const auto source=field_source(image,fn,info.site,paths,abi);
     if (!source) return {};
+    spill=source->spill;
     std::call_once(image.dispatch_once,[&]{ collect(image,slots); });
     if (!image.dispatch_catalog || image.dispatch_catalog->names.empty()) return {};
     const auto &catalog=*image.dispatch_catalog;
@@ -2561,7 +2563,21 @@ std::string dispatch_evidence(const Image &image,FilePointers &slots,FunctionReg
             auto targets=descriptor_targets(image,slots,info,*conditional);
             if (!targets.empty()) return note+targets;
         }
-        if (info.receiver<0) note+=field_targets(image,slots,function,info,ops,paths,conditional);
+        if (info.receiver<0) {
+            bool spill=false;
+            auto fields=field_targets(image,slots,function,info,ops,paths,conditional,spill);
+            if (spill && !fields.empty()) {
+                // The catalog caches rows across sites. Only this use of
+                // those rows requires the saved receiver to survive.
+                if (conditional) conditional->mappings.spill=true;
+                if (!info.spill) {
+                    constexpr std::string_view tag=" (Win64 ABI)";
+                    fields.insert(fields.size()-(fields.ends_with(tag) ? tag.size() : 0),
+                                  " if saved stack slot unchanged");
+                }
+            }
+            note+=fields;
+        }
     }
     return note;
 }

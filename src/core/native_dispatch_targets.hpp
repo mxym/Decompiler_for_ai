@@ -7,6 +7,7 @@ inline constexpr std::uint32_t relative_preview=256;
 // Recover [[[argument + member]] + slot] on every incoming path.
 struct FieldSource {
     std::uint32_t argument,member,slot;
+    bool spill=false;
 };
 std::optional<FieldSource> field_source(const Image &,FunctionRegions::Span,std::uint32_t site,
                                         const TransferPaths &,bool &abi);

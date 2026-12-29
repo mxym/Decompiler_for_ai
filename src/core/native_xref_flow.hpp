@@ -136,6 +136,9 @@ struct TransferPaths {
     // A literal on even one incoming path is reason to defer to the
     // ordinary transfer resolver, before inferring a table from storage.
     static bool literal_index(const Image &image,std::span<const std::uint32_t> sequence,ZydisRegister index);
+    // A spill can remain as a conditional observation, never an edge.
+    bool follow_saved_slot(const Image &,std::uint32_t ip,const ZydisDecodedInstruction &call,
+                           unsigned offset,unsigned &work,bool &conditional) const;
     TransferTargets resolve(const Image &image,FilePointers &slots,std::uint32_t site,PointerSource input,
                             std::string *origin=nullptr,std::uint32_t entry=UINT32_MAX,DispatchInput *dispatch=nullptr,
                             const ReturnedPointer *expression=nullptr,bool group_offsets=true) const;
@@ -152,7 +155,8 @@ private:
                                           TransferTargets &out) const;
     template<class Edge>
     bool paths_to(const Image &image,std::uint32_t ip,TransferTargets &out,unsigned &fuel,Edge &&visit) const;
-    std::array<std::int64_t,16> stack_inputs(const Image &image,std::uint32_t ip,TransferTargets &out) const;
+    std::array<std::int64_t,16> stack_inputs(const Image &image,std::uint32_t ip,TransferTargets &out,
+                                             unsigned *work=nullptr,bool *escaped=nullptr) const;
     bool same_receiver(const Image &image,std::uint32_t ip,ZydisRegister saved,TransferTargets &out) const;
     bool stores(const Image &image,FilePointers &slots,std::uint32_t slot,std::uint32_t ip,std::uint32_t flags,
                 TransferTargets &out,std::vector<StoreDefinition> &definitions) const;

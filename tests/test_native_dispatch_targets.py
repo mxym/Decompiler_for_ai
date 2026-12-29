@@ -962,6 +962,63 @@ def run(exe, root):
             "explain 1007[*]", "explain 1007[0x2070]")
         assert len(mapping["lines"]) == 1 and mapping["lines"][0]["rva"] == 0x1080, mapping
         assert "if vptr=+0x2070" in selected.get("scope", ""), selected
+    # Reload a saved receiver after a direct call. Its stack position is
+    # outside the home area, but a callee can still write through an alias.
+    # Check both sides of the interval and the conditional mapping as well.
+    for label, setup, helper, live in (
+        ("read", "488d4c2420", "488b01", True),
+        ("next", "488d4c2428", "488911", True),
+        ("before", "488d4c2420", "488951f8", True),
+        ("homes", "", "4889542420", True),
+        ("reload", "488d442428 4889442430 488b4c2430", "488911", True),
+        ("reload-hit", "488d442420 4889442430 488b4c2430", "488911", False),
+        ("torn", "488d442428 4889442430 c644243107 488b4c2430", "488911", False),
+        ("nested-home", "", "4889542420", True),
+        ("nested-local", "", "4889542428", True),
+        ("nested-return", "", "4889542430", False),
+        ("nested-both", "488d4c2420", "4889542420 48895108", True),
+        ("nested-outer", "", "4889542458", False),
+        ("nested-last", "", "668954245f", False),
+        ("nested-next", "", "4889542460", True),
+        ("opaque", "", "ffe0", True),
+        ("escaped", "488d4c2420", "ffe0", False),
+        ("escape-kill", "488d4c2420 0fc8", "488911", False),
+        ("escape-barrier", "488d4c2420 0faee8", "488911", False),
+        ("prior-kill", "", "0fc8 4889542428", False),
+        ("prior-call", "", "4883ec28 ffd0 48895c2450 4883c428", False),
+        ("unknown-first", "", "85c0 7403 41ffe1 4889542428", False),
+        ("unknown-second", "", "85c0 7406 4889542428 c3 41ffe1", False),
+        ("partial-rmw", "", "6687542427", False),
+        ("disjoint", "488d4c2420", "85d2 7405 48895108 c3 48895110", True),
+        ("replace", "488d4c2420", "488911", False),
+        ("last", "4c8d442420", "6641895007", False),
+        ("first", "488d4c2428", "668951f7", False),
+        ("join", "488d4c2420", "85d2 7403 488911", False),
+        ("direct", "", "4889542428", False),
+        ("unknown", "488d4c2420", "498911", False),
+        ("copied", "488d442428 4889c1", "488951f8", False),
+    ):
+        data = forwarded_image()
+        body = raw("4883ec38 48894c2420 " + setup)
+        body += b"\xe8" + struct.pack("<i", 0x1070 - (0x1000 + len(body) + 5))
+        body += raw("488b4c2420 4883c438 488b4918 488b01 ff6008")
+        data[0x200:0x200+len(body)] = body
+        struct.pack_into("<I", data, 0x854, 0x1000+len(body))
+        child = raw(helper+" c3")
+        if label.startswith("nested-"):
+            data[0x260:0x260+len(child)] = child
+            child = raw("4883ec28 e8") + struct.pack("<i", 0x1060-0x1079) + raw("4883c428 c3")
+        data[0x270:0x270+len(child)] = child
+        site = 0x1000+len(body)-3
+        marker = "if saved stack slot unchanged"
+        want = marker if label == "opaque" else "retains Widget => +0x1080"
+        (mapping,) = check("forward-spill-"+label, data,
+                           want if live else None,
+                           " -> +0x1080" if live else "=> +0x1080", f"explain {site:x}[*]")
+        assert any(r["rva"] == 0x1080 for r in mapping.get("lines", [])) == live, (label, mapping)
+        if live:
+            assert (marker in mapping.get("scope", "")) == (label == "opaque"), (label, mapping)
+
     check("forward-secondary", forwarded_image(base=b"7Control", table=0x22d0), "Widget@+0x8 => +0x10a0")
     check("forward-mismatched-base", forwarded_image(base=b"7Control"), None, "Widget")
     check("forward-other-field", forwarded_image(member=0x40), None, "Widget")

@@ -1,8 +1,13 @@
 #include "native_pointer_returns.hpp"
+#include "native_function.hpp"
+#include "native_micro_ir.hpp"
 #include "native_callback_lanes.hpp"
 #include "native_conditions.hpp"
+#include "native_abi.hpp"
+#include "native_pe_runtime.hpp"
 #include "native_xref_decode.hpp"
 #include <algorithm>
+#include <bit>
 
 namespace dfa::native::xref {
 namespace {
@@ -37,6 +42,7 @@ using conditions::known_flags;
 // Each inlined call owns its stack interval. Local push/spill data can
 // flow back through a return. No read may reinterpret a return address.
 struct Frame { U32 begin,end,resume; I64 top; };
+struct SlotWatch { unsigned &work; I64 at; bool hit=false; };
 struct Path {
     U32 pc=0;
     unsigned level=0;
@@ -61,6 +67,7 @@ struct Path {
     struct Range { I64 at,end; };
     std::vector<Range> modified;
     bool caller_frame=false;
+    SlotWatch *watch=nullptr;
     bool changed(I64 at,unsigned width) const {
         for (const auto &span:modified) if (span.at<at+width && at<span.end) return true;
         return false;
@@ -94,15 +101,61 @@ struct Path {
     }
     bool write(I64 at,unsigned width,Value v) {
         if (at<regs[4].offset[0] || !width) return false;
+        if (watch && at<watch->at+8 && watch->at<at+width) {
+            watch->hit=true;
+            return false;
+        }
         if (at+width>frames[level-1].top) {
-            if (!caller_frame || at<8 || at+width>INT32_MAX || modified.size()>=24) return false;
-            modified.push_back({at,at+width});
+            if (!caller_frame || at+width>INT32_MAX) return false;
+            // Nested calls can address homes or locals in an enclosing
+            // frame. No write may straddle any saved return address.
+            for (unsigned i=0;i<level;++i)
+                if (at<frames[i].top+8 && frames[i].top<at+width) {
+                    if (watch) watch->hit=true;
+                    return false;
+                }
+            if (at>=8) {
+                if (modified.size()>=24) return false;
+                modified.push_back({at,at+width});
+            }
         }
         std::erase_if(locals,[&](const auto &slot){return slot.offset<at+width && slot.offset+slot.size>at;});
         if (width<=8 && v.base!=Base::Unknown) {
             if (locals.size()>=24) return false;
             locals.push_back({at,width,v});
         }
+        return true;
+    }
+    // Consume only physical effects. The positive proof has already
+    // failed. An opaque near call may return, a tail jump may not.
+    bool skip_unknown(const Image &image,MicroOp op,I64 sp) {
+        const auto &ins=*op.ins;
+        const auto cat=ins.meta.category;
+        auto killed=op.gprs().written;
+        if (cat==ZYDIS_CATEGORY_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_width==64) {
+            if (!set_sp(sp)) return false;
+            killed=win64_abi.volatile_gpr;
+            locals.clear();
+        } else {
+            if (instruction_flow(ins,image.pe.subsystem)!=Flow::Next || (killed&(1u<<4)) ||
+                cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSTEM || cat==ZYDIS_CATEGORY_SYSCALL)
+                return false;
+            if (op.memory().writes) {
+                for (const auto &v:op.operands) {
+                    if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
+                        v.mem.type==ZYDIS_MEMOP_TYPE_AGEN || v.mem.index!=ZYDIS_REGISTER_NONE ||
+                        ins.address_width!=64 || v.mem.segment==ZYDIS_REGISTER_FS || v.mem.segment==ZYDIS_REGISTER_GS)
+                        continue;
+                    const auto id=index(v.mem.base);
+                    if (id<16 && regs[id].base==Base::Stack &&
+                        !write(regs[id].offset[0]+v.mem.disp.value,(v.size+7)/8,{})) return false;
+                }
+                locals.clear();
+            }
+        }
+        for (;killed;killed&=killed-1) regs[std::countr_zero(killed)]={};
+        packed.clear();
+        flags=comparison=UINT32_MAX;
         return true;
     }
     Value read(I64 at,unsigned width=8) const {
@@ -153,8 +206,10 @@ bool near_target(const Image &image,U32 next,const Instruction &ins,U32 &target)
 // instruction. Keep all arms until return. An unknown arm, unbalanced frame,
 // indirect tail or exhausted budget invalidates the entire summary.
 static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,TransferTargets &out,
-                          PointerReturns &result,const ScalarInput &input,bool callback,const StoreQuery *store) {
+                          PointerReturns &result,const ScalarInput &input,bool callback,const StoreQuery *store,
+                          SlotWatch *watch=nullptr) {
     Path p;
+    p.watch=watch;
     if (!p.enter(image,start,0,0)) return false;
     for (unsigned i=0;i<16;++i) p.regs[i]={i==4 ? Base::Stack : Base::Input,i};
     if (store && store->stack) {
@@ -333,20 +388,14 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
         p=std::move(pending.back());
         pending.pop_back();
     };
-    for (;;) {
-        const auto frame=p.frames[p.level-1];
-        if (!budget-- || p.pc<frame.begin || p.pc>=frame.end) return false;
-        const auto at=p.pc;
-        out.depends_on(at);
-        Instruction ins;
-        Operand ops[ZYDIS_MAX_OPERAND_COUNT];
-        if (!intel_decoder().read_data(image.at(at,true),ins,ops) || ins.length>frame.end-at) return false;
+    // No result means this path can consume another instruction.
+    auto step=[&](U32 at,const Frame &frame,const Instruction &ins,const Operand *ops)->std::optional<bool> {
         p.pc+=ins.length;
         const auto m=ins.mnemonic;
         const auto cat=ins.meta.category;
         if (ins.cpu_flags && (ins.cpu_flags->modified|ins.cpu_flags->set_0|ins.cpu_flags->set_1|ins.cpu_flags->undefined))
             p.comparison=UINT32_MAX;
-        if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) continue;
+        if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) return std::nullopt;
         auto &sp=p.regs[4].offset[0];
         if (m==ZYDIS_MNEMONIC_RET) {
             if (ins.operand_width!=64 || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
@@ -354,7 +403,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
             if (--p.level) {
                 if (!p.set_sp(sp+8)) return false;
                 p.pc=frame.resume;
-                continue;
+                return std::nullopt;
             }
             if (store) {
                 if (!stored_value()) return false;
@@ -362,7 +411,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
             else if (!save(p.regs[0])) return false;
             if (pending.empty()) return store || result.count!=0;
             resume();
-            continue;
+            return std::nullopt;
         }
         if (cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
             U32 dest;
@@ -388,26 +437,26 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                 result.site=at;
                 if (pending.empty()) return true;
                 resume();
-                continue;
+                return std::nullopt;
             }
             if (cat==ZYDIS_CATEGORY_CALL) {
                 if (ins.operand_width!=64 || !p.set_sp(sp-8) || !p.enter(image,dest,p.pc,sp)) return false;
-                continue;
+                return std::nullopt;
             }
             if (cat==ZYDIS_CATEGORY_COND_BR) {
                 if (!((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
                       (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80))) return false;
-                if (!split(ins.opcode)) continue;
+                if (!split(ins.opcode)) return std::nullopt;
                 if (forks>12) return false;
                 if (dest<frame.begin || dest>=frame.end) return false;
             } else if (dest<frame.begin || dest>=frame.end) {
                 if (sp!=frame.top) return false;
                 --p.level;
                 if (!p.enter(image,dest,frame.resume,frame.top)) return false;
-                continue;
+                return std::nullopt;
             }
             p.pc=dest;
-            continue;
+            return std::nullopt;
         }
         if (!ins.operand_count_visible) return false;
         const auto &a=ops[0];
@@ -422,7 +471,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                 p.regs[dst]=p.read(sp);
                 if (!p.set_sp(sp+8)) return false;
             }
-            continue;
+            return std::nullopt;
         }
         if ((a.size==64 || a.size==128) && callback_lane(ins,0)) {
             // Preserve identity only for full qword copies. Evaluate both
@@ -463,7 +512,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                 p.assign(a.reg.value,pair);
             else if (dst<16 && dst!=4 && a.size==64) p.regs[dst]=pair[0];
             else return false;
-            continue;
+            return std::nullopt;
         }
         if (ins.operand_count_visible!=2 || !a.size) return false;
         const auto &b=ops[1];
@@ -488,7 +537,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                 if (address.base==Base::Unknown || address.depth) return false;
                 p.writes.push_back({address,value,unsigned(a.size/8)});
             }
-            continue;
+            return std::nullopt;
         }
         if (a.size>64) return false;
         if (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) {
@@ -501,7 +550,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                 p.flags=known_flags(a.size,0,0,false);
             else if (m==ZYDIS_MNEMONIC_TEST)
                 p.flags=~(conditions::cf|conditions::of|(conditions::zf&(conditions::sf|~conditions::pf)));
-            continue;
+            return std::nullopt;
         }
         if (dst>=16 || a.size<32) return false;
         Value v;
@@ -510,7 +559,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
             if (cat==ZYDIS_CATEGORY_CMOV) {
                 if (ins.opcode_map!=ZYDIS_OPCODE_MAP_0F || dst==4) return false;
                 const auto old=narrow(p.regs[dst],a.size);
-                if (v==old) {p.regs[dst]=v;continue;}
+                if (v==old) {p.regs[dst]=v;return std::nullopt;}
                 const auto before=forks;
                 if (!split(ins.opcode)) v=old;
                 if (forks>12) return false;
@@ -576,7 +625,37 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
         if (dst==4) {
             if (v.base!=Base::Stack || !p.set_sp(v.offset[0])) return false;
         } else p.regs[dst]=v;
+        return std::nullopt;
+    };
+    // For a saved slot we can keep looking for contradictions after
+    // losing a proof. No such path may establish a value or an edge.
+    while (budget--) {
+        if (watch) {
+            if (!watch->work) return false;
+            --watch->work;
+        }
+        const auto level=p.level;
+        const auto frame=p.frames[level-1];
+        const auto at=p.pc;
+        out.depends_on(at);
+        Instruction ins;
+        Operand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (at>=frame.begin && at<frame.end && intel_decoder().read_data(image.at(at,true),ins,ops) &&
+            ins.length<=frame.end-at && (!watch || (image.readonly_section(at,ins.length,true) &&
+                                                    image.loader_unchanged(at,ins.length)))) {
+            const auto sp=p.regs[4].offset[0];
+            const auto outcome=step(at,frame,ins,ops);
+            if (!outcome) continue;
+            if (*outcome || !watch || watch->hit) return *outcome;
+            out.complete=false;
+            if (p.level==level && p.pc==at+ins.length &&
+                p.skip_unknown(image,{&ins,{ops,ins.operand_count}},sp)) continue;
+        }
+        if (!watch || watch->hit || pending.empty()) return false;
+        out.complete=false;
+        resume();
     }
+    return false;
 }
 
 bool pointer_returns(const Image &image,FilePointers &slots,U32 ip,const Instruction &call,TransferTargets &out,
@@ -586,10 +665,41 @@ bool pointer_returns(const Image &image,FilePointers &slots,U32 ip,const Instruc
            pointer_paths(image,slots,start,out,result,input,callback,store);
 }
 
+static std::optional<U64> unknown_input(const Value &,unsigned) {return {};}
+
+bool TransferPaths::follow_saved_slot(const Image &image,U32 ip,const Instruction &call,
+                                      unsigned offset,unsigned &work,bool &conditional) const {
+    if (!work || image.sysv_abi() || offset<win64_abi.shadow || image.go_code(ip) ||
+        call.mnemonic!=ZYDIS_MNEMONIC_CALL || call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        call.operand_width!=64 || !image.readonly_section(ip,call.length,true) ||
+        !image.loader_unchanged(ip,call.length)) return false;
+    if (!call.raw.imm[0].is_relative && win64_private_call_mask(image,ip,work)) return true;
+    TransferTargets trace;
+    bool escaped=false;
+    const auto offsets=stack_inputs(image,ip,trace,&work,&escaped);
+    if (call.raw.imm[0].is_relative) {
+        U32 start;
+        if (!near_target(image,ip+call.length,call,start) || image.go_code(start)) return false;
+        const StoreQuery slot{0,4,offset,-1,&offsets};
+        PointerReturns writes;
+        FilePointers slots(image);
+        SlotWatch watch{work,I64(offset)+8};
+        if (pointer_paths(image,slots,start,trace,writes,unknown_input,false,&slot,&watch) &&
+            trace.complete && writes.optional && !writes.count) return true;
+        if (watch.hit || writes.count) return false;
+    }
+    // Opaque helpers can still have aliases. Keep only a labelled
+    // alternative, and abandon even that if a frame address was passed.
+    if (!work || escaped) return false;
+    for (unsigned r=0;r<offsets.size();++r)
+        if (r!=4 && offsets[r]!=INT64_MIN) return false;
+    conditional=true;
+    return true;
+}
+
 bool callback_inputs(const Image &image,FilePointers &slots,U32 entry,U32 site,PointerReturns &result) {
     TransferTargets trace;
-    const auto unknown=[](const Value &,unsigned)->std::optional<U64> {return {};};
-    if (!pointer_paths(image,slots,entry,trace,result,unknown,true,nullptr) || !trace.complete ||
+    if (!pointer_paths(image,slots,entry,trace,result,unknown_input,true,nullptr) || !trace.complete ||
         result.site!=site || !result.count || result.relative) return false;
     return std::all_of(result.values.begin(),result.values.begin()+result.count,[](const Value &v){
         return !v.selected && (v.base==Base::Input || v.base==Base::Argument);

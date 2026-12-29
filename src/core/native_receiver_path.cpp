@@ -136,7 +136,8 @@ struct Origins {
             const auto &convention=image.sysv_abi() ? sysv64_abi : win64_abi;
             if (reg>=16) {
                 if (unsigned(reg-16)<convention.shadow) return {};
-                spill=true;
+                if (image.sysv_abi()) spill=true;
+                else if (!paths.follow_saved_slot(image,ip,ins,unsigned(reg-16),fuel,spill)) return {};
             } else if (!(convention.preserved_gpr()&(1u<<reg))) return {};
             abi=true;
             return before(point,depth);
@@ -240,7 +241,7 @@ std::optional<FieldSource> field_source(const Image &image,FunctionRegions::Span
     const auto x=indexed_pointer(row->ins,src) ? trace.memory({site,0},src,0) : trace.operand({site,0},src,0);
     if (x.kind!=Method) return {};
     abi|=trace.abi;
-    return FieldSource{U32(x.reg),U32(x.base),U32(x.method)};
+    return FieldSource{U32(x.reg),U32(x.base),U32(x.method),trace.spill};
 }
 
 bool adjusted_receiver(const Image &image,const TransferPaths &paths,U32 entry,U32 site,
