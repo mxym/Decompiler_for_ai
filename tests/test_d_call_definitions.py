@@ -1,0 +1,257 @@
+"""Caller definitions and witnessed reads on Win64 continuation edges."""
+import struct
+import sys
+import tempfile
+from pathlib import Path
+
+from test_native_call_inputs import append_unwind, direct, pe_call, program, run, text
+from test_native_stack_calls import B, fork, view
+
+
+def carried_uses(exe, path):
+    def observed(after, extra=""):
+        view = pe_call(exe, path, [bytes.fromhex("89c8 c3")],
+                       "4189c1 " + extra + " b907000000", slots=(0x1000, 0x1010), after=after)
+        return "sub_1000(7)" in view
+
+    # The cold arm is physically before the test. Only the taken
+    # edge consumes R9D. A definition before that edge kills the use.
+    assert observed("eb05 4429c8 eb04 85ff 75f7")
+    assert not observed("eb05 4429c8 eb07 4531c9 85ff 75f4")
+    assert observed("eb05 4429c8 eb06 85ff 75f7 ebfa")
+
+    # Propagate consumption, never mere reachability, through a join.
+    assert observed("85c0 7403 4531c9 4429c8")
+    assert not observed("85c0 7405 4531c9 eb03 4531c9 4429c8")
+    assert observed("85c0 7402 ffd3 4429c8")
+    assert not observed("85c0 7402 ffd3 90")
+
+    # A witness in the first block must not terminate collection for
+    # later GPR or low vector lanes. An opaque call proves no use.
+    suffix = "4429c8 85c0 7401 90 "
+    for extra, use in (("4989d0", "4c2903"), ("660fefd2", "0f1113")):
+        assert observed(suffix + use, extra)
+        assert not observed(suffix + "ffd3", extra)
+
+
+def repeated_scalars(exe, path):
+    # Direct reads after this call and a cold continuation before it
+    # are independent witnesses, even when there is a backward jump.
+    def spare(prefix, after):
+        return "sub_1000(7)" in pe_call(exe, path, [B("89c8 c3")], prefix + " f30f101f b907000000",
+                                        slots=(0x1000, 0x1010), after=after)
+
+    assert spare("", "0f2ec3 75f1")
+    assert spare("eb05 0f2ec3 eb12", "85c0 75e9")
+    assert not spare("eb05 0f2ec3 eb12", "85c0 7500")
+
+    # The helper returns a single. Only matching scalar loads on
+    # *both* paths justify the continuation across another invocation,
+    # irrespective of where the compiler placed the update block.
+    target = B("4401c2 8b01 01d0 0f57c0 f30f2ac0 c3")
+    single, double = B("f30f101f"), B("f20f101f")
+    setters, compare = B("4589c8 89da 4889f1"), B("0f2ec3")
+    for left in (single, double):
+        for right in (single, double):
+            init = B("f30f105704") + fork(left, right) + B("4531c9")
+            for early in (False, True):
+                # The two exit tests skip the rest of this iteration.
+                skip = len(setters) + 5 + len(compare) + 2 if early else 2
+                count = B("4183c101 4539d1 74") + bytes([skip])
+                update = B("f30f58d0 0f2fd6 77") + bytes([len(count) + skip]) + count
+                if early:
+                    setup = init + bytes([0xeb, len(update)]) + update + setters
+                    after = compare + bytes([0x75, 256 - len(update) - skip])
+                else:
+                    setup = init + setters
+                    after = compare + bytes([0x74, len(update) + 2]) + update
+                    after += bytes([0xeb, 256 - len(after) - 7 - len(setters)])
+                row, = view(exe, path, target, [setup], after=after)
+                assert ("sub_1000(" in row) == (left == right == single), (early, left, right, row)
+
+    # The live-through path stores XMM0. The other path reloads it
+    # from the return value. A store witnesses only the common width.
+    def spill(left, right, width, clobber=""):
+        helper = B(clobber + " 488b01 4801d0 4c01c0 c3")
+        setup = fork(B(left), B(right)) + B("41b80b000000 ba05000000 4889d9")
+        post = B(f"4885c0 7404 {width}0f1000 {width}0f114308 85f6 75")
+        post += bytes([256 - len(setup) - 5 - len(post) - 1])
+        pe_call(exe, path, [helper], setup.hex(), slots=(0x1000, 0x1010), after=post.hex())
+        focus = f"explain call:rva:{0x1014+len(setup):x} 1"
+        states = ["sub_1000(" in text(row) for row in run(exe, path, [focus, "explain entry 128"])]
+        assert states[0] == states[1]
+        return states[0]
+
+    for width, other in (("f2", "f3"), ("f3", "f2")):
+        left, right = width + "0f1003", width + "0f1007"
+        assert spill(left, right, width)
+        assert not spill(left, right, other)
+        assert not spill(left, right, width, "0f57c0")
+        assert not spill(other + "0f1003", right, width)
+        assert not spill(left, other + "0f1007", width)
+        assert not spill(left, "0f28c1", width)
+        assert not spill(left, "90", width)
+
+
+def copied_bytes(exe, path):
+    # The declaration consumes all bytes of ECX. The first visible read
+    # uses CH, so neither a bare use nor one prepared byte is enough.
+    def supplied(setup):
+        view = pe_call(exe, path, [bytes.fromhex("0fb6c5 c3")], setup,
+                       ("?subtotal@@YAII@Z",), (0x1080, 0x1000))
+        return "subtotal(" in view
+
+    assert supplied("89d0 88c4 89c1")
+    assert not supplied("66b80100 88c4 89c1")
+    assert supplied("0fb6cd")
+    assert not supplied("0fbec9")
+    assert not supplied("c1e120")  # SHL by a masked zero count
+    assert not supplied("89d1 0fbccf")  # BSF has no defined result on zero
+    assert supplied("89d0 85ff 7402 89c8 89c1")
+    assert not supplied("89d0 85ff 7402 89f0 89c1")
+    assert not supplied("89d0 85ff 7403 0f45c6 89c1")
+
+    # A loop-carried copy has a reaching value on the first iteration.
+    # A pure cycle, an unrelated source, or a hidden update of RCX fails.
+    assert supplied("89d0 89c1 89c8 ffcf 75f8")
+    assert supplied("89d0 89c1 6689c8 ffcf 75f7")
+    assert not supplied("89c1 89c8 ffcf 75f8")
+    assert not supplied("89d0 89c1 89f0 ffcf 75f8")
+    assert not supplied("89d0 89c1 e2fc")
+
+
+def competing_writes(exe, path):
+    # A member's optional receiver can shift the first input. Place its
+    # competing setter behind a branch in either rendering window.
+    def accepted(extra, pad, stack=False):
+        name = b"_ZN5Meter4readEiiii" if stack else b"_ZN5Meter4readEPi"
+        callee = bytes.fromhex("8d0411 4401c0 4401c8 c3" if stack else "31d2 8b01 c3")
+        caller = bytearray.fromhex("4883ec38 " + "90 " * 13 + extra + " 85db")
+        caller += b"\x0f\x85" + struct.pack("<i", pad) + b"\x90" * pad
+        caller += bytes.fromhex("488b4b08 89430c")
+        pc = 0x1020 + len(caller)
+        caller += direct(0xe8, pc, 0x1010) + bytes.fromhex("4883c438 c3")
+        data, starts = program([b"\xc3", callee, caller, b"\xc3"])
+        assert starts[:3] == [0x1000, 0x1010, 0x1020]
+        struct.pack_into("<I", data, 0x98 + 16, starts[2])
+        struct.pack_into("<II", data, 0x8c, len(data), 1)
+        data += struct.pack("<IIIhHBBI", 0, 4, 0x10, 1, 0x20, 2, 0, 5 + len(name)) + name + b"\0"
+        path.write_bytes(data)
+        focus = f"explain call:rva:{pc:x} 1"
+        first, _, repeat = run(exe, path, [focus, "explain entry 8", focus], mode="--session-compact")
+        assert text(first) == text(repeat)
+        return "Meter::read(" in text(first)
+
+    for pad in (8, 4300):
+        assert accepted("85ff7403 4989f8", pad)
+        assert accepted("ba37000000 ffd3", pad)
+        for extra in ("85ff7402 b237", "85ff7401 99", "85ff7403 0f44d7", "c7f800000000"):
+            assert not accepted(extra, pad), (pad, extra)
+        assert accepted("85ff7401 90", pad, True)
+        assert not accepted("85ff7404 89442420", pad, True)
+
+
+def joined_windows(exe, path):
+    # Every comparison can branch straight to the same setter. The
+    # shorter checks of a shared suffix must not consume the budget
+    # again. A competing write on any one path still vetoes the call.
+    def accepted(arm=0, extra=""):
+        setup = b""
+        for i in range(1, 13):
+            setup = bytes((0x83, 0xff, i, 0x74, len(setup))) + setup
+            if i == arm:
+                setup = bytes.fromhex(extra) + setup
+        view = pe_call(exe, path, [bytes.fromhex("8b01 c3")], setup.hex() + " 4889d9",
+                       slots=(0x1000, 0x1010))
+        return "sub_1000(rbx)" in view
+
+    assert accepted()
+    for arm in (1, 6, 12):
+        assert not accepted(arm, "b237")
+        assert not accepted(arm, "89442420")
+
+
+def cold_assignments(exe, path):
+    # Each deferred assignment jumps to the common, lower-address
+    # call. None can return to a guard. An extra R8D assignment on
+    # just one of those arms is a genuinely competing preparation.
+    def assign(n):
+        value = struct.pack("<I", n)
+        return b"\xba" + value + b"\xbf" + value
+
+    arms, common = 8, B("4889d9")
+    for extra in (-1, 0, 4, 7):
+        setup = cold = b""
+        join = 5 * arms + len(assign(arms))
+        start = join + len(common) + 5 + 2
+        for i in range(arms):
+            setup += bytes([0x83, 0xff, i, 0x74, start + len(cold) - len(setup) - 5])
+            if i == extra:
+                cold += B("4531c0")
+            cold += assign(i)
+            cold += bytes([0xeb, 256 + join - start - len(cold) - 2])
+        setup += assign(arms) + common
+        tail = bytes([0xeb, len(cold)]) + cold
+        pe_call(exe, path, [B("8b01 03c2 c3")], setup.hex(), slots=(0x1000, 0x1010), after=tail.hex())
+        focus = f"explain call:rva:{0x1014+len(setup):x} 1"
+        for answer in run(exe, path, ["explain entry 128", focus]):
+            assert ("sub_1000(rbx,edx)" in text(answer)) == (extra < 0), (extra, answer)
+
+
+def shared_preparation(exe, path):
+    # Four independent guards reconverge before the only argument.
+    # Every path must reach the reset with no competing setter.
+    leaf = bytes.fromhex("4883ec28 85c9 7406 ff15 20000000 4883c428 c3")
+    reset = "ff1510000000 "
+    guards = ("85ff 7402 89f0 ", "85db 7402 89d8 ", "85f6 7402 89e8 ", "85ed 7402 89f8 ")
+    supplied = "b907000000"
+
+    def accepted(setup):
+        return "sub_1000(7)" in pe_call(exe, path, [leaf], setup, frame=0x38)
+
+    complete = reset + "".join(guards) + supplied
+    assert accepted(complete)
+    assert not accepted("".join(guards) + supplied)
+    assert not accepted(complete.replace("7402", "e202", 1))
+    for branch in guards:
+        assert not accepted(complete.replace(branch, branch[:-5] + "b237 "))
+
+    # Genuine coalescing is safe only if *all* outstanding inputs,
+    # including stack producer widths and copies, agree on that arm.
+    a, b = "ba04000000 ", "41b803000000 "
+    prefix, fifth = "4889d9 41b902000000 ", "c7442420 07000000 "
+    first = bytes.fromhex(prefix + a + b + fifth)
+    target = bytes.fromhex("8b442428 0301 4401c8 c3")
+    for left, right, valid in ((a+b, a+b, True), (a+b, a, False), (a+b, b, False),
+                               (a, b, False), (b, a, False), (a+b, a+"6641b80300 ", False)):
+        x, y = bytes.fromhex(left), bytes.fromhex(right)
+        branch = bytes((0x85, 0xff, 0x74, len(x)+2)) + x + bytes((0xeb, len(y))) + y
+        other = bytes.fromhex(prefix) + branch + bytes.fromhex("85ff 7401 90 " * 2 + fifth)
+        arms = [bytes.fromhex("4883ec48") + setup for setup in (first, other)]
+        data, (callee, src, dst) = program([target] + [arm + bytes.fromhex("0000000000 4883c448 c3")
+                                                       for arm in arms])
+        struct.pack_into("<I", data, 0x98 + 16, src)
+        for start, arm in zip((src, dst), arms):
+            pc = start + len(arm)
+            off = 0x200 + pc - 0x1000
+            data[off:off+5] = direct(0xe8, pc, callee)
+        append_unwind(data, ["01000000"] + ["01040100 04820000"] * 2)
+        path.write_bytes(data)
+        focus = f"explain call:rva:{pc:x} 1"
+        hot, full, repeat = run(exe, path, [focus, f"explain {dst:x} 128", focus], mode="--session-compact")
+        assert text(hot) == text(repeat)
+        for view in (hot, full):
+            assert ("sub_1000(" in text(view)) == valid, (left, right, view)
+            if valid:
+                assert "mem32[rsp+32]=7" in text(view), view
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        carried_uses(sys.argv[1], Path(tmp) / "uses.dll")
+        repeated_scalars(sys.argv[1], Path(tmp) / "repeated.dll")
+        copied_bytes(sys.argv[1], Path(tmp) / "copies.dll")
+        competing_writes(sys.argv[1], Path(tmp) / "windows.dll")
+        joined_windows(sys.argv[1], Path(tmp) / "joined.dll")
+        cold_assignments(sys.argv[1], Path(tmp) / "cold.dll")
+        shared_preparation(sys.argv[1], Path(tmp) / "setup.dll")

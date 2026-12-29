@@ -182,8 +182,29 @@ def sources(revision):
                 if f.isfile() and f.name.endswith((".cpp", ".hpp"))}
 
 
+def joint_consumers(data):
+    """Verify migrations where one marker alone cannot identify the owner."""
+    shared = {}
+    # CallDefinitions retains the call-site API. Keep counting it until
+    # both the independent sources and all recursive setup walks are gone.
+    calls = data.get(filename("callsite"), "")
+    old = ("bool before(Iter ", "bool path(Iter ", "int through(Iter ", "clear_predecessors(",
+           "sources_before(", "self(self,", "auto &self,Iter", "struct Check { Visit visit;")
+    consumers = ("class CallDefinitions {", "return BraunSSA(view,work,", "InputSSA{}.read(start,query,work)",
+                 "defined(call,{0,Bank::Register,root,", "defined(store,{0,Bank::Register,",
+                 "defined(call,{0,Bank::Register,ZYDIS_REGISTER_XMM0+slot,",
+                 "solve_live_rows(key(target,left),", "solve_live_rows(cfg.owner[pos],",
+                 "solve_liveness(cfg,cfg.index_at(next->first),", "solve_live_rows(Point{call,left,initial},",
+                 "all_inputs(call,Setup{},", "all_inputs(at,Empty{},", "all_inputs(at,initial,")
+    if (not any(w in calls for w in old) and all(w in calls for w in consumers) and
+            "return solve_abi(root,graph,Row::update);" in data.get(filename("liveness.hpp"), "")):
+        shared["definitions"] = "InputSSA"
+    return shared
+
+
 def inventory(revision):
     data = sources(revision)
+    shared = joint_consumers(data)
     groups = collections.defaultdict(list)
     retired, missing = {}, []
     known = set()
@@ -195,7 +216,9 @@ def inventory(revision):
             raise ValueError("duplicate audit unit " + name)
         known.add(name)
         current = data.get(filename(unit), "")
-        if marker in current:
+        if name in shared:
+            retired[name] = shared[name]
+        elif marker in current:
             groups[group].append(name)
         elif name in MOVED and MOVED[name][1] in data.get(filename(MOVED[name][0]), ""):
             groups[group].append(name)
@@ -205,7 +228,7 @@ def inventory(revision):
             # Unreviewed changes neither decrease the count nor pass CI.
             groups[group].append(name)
             missing.append(name)
-    if unknown := (set(FOLDS) | set(MOVED)) - known:
+    if unknown := (set(FOLDS) | set(MOVED) | set(shared)) - known:
         raise ValueError(f"unrecognised audit units {unknown}")
     return dict(total=len(known), private=len(known)-len(retired), remaining=dict(groups),
                 folded=retired, shared=sorted(set(retired.values())), unreviewed=missing)

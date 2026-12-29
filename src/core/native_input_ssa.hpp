@@ -7,26 +7,29 @@
 
 namespace dfa::native {
 
-// A copy can change the physical bank without changing which incoming
-// pointer it represents. Register and stack phis both contribute operands
-// to one on-demand system. Mixed inputs prove only that a value is an
-// incoming object, never the identity of a particular argument.
+// Register and stack phis can both contribute to an incoming value.
+// Mixed inputs prove membership only, never a particular identity.
 class InputSSA {
 public:
     using Label=unsigned;
     static constexpr Label unknown=0,mixed=UINT32_MAX-1;
-    enum class Bank { Register, Stack, SavedHome, Validity };
+    enum class Bank : std::uint8_t { Register, Stack, SavedHome, Validity };
     struct Use {
         unsigned before=FunctionCFG::absent;
         Bank bank=Bank::Register;
+        std::uint8_t bytes=0;
+        bool moved=false;
         std::int64_t location=0;
+        constexpr Use()=default;
+        constexpr Use(unsigned at,Bank bank,std::int64_t location=0,unsigned bytes=0,bool moved=false)
+            : before(at),bank(bank),bytes(static_cast<std::uint8_t>(bytes)),moved(moved),location(location) {}
         auto operator<=>(const Use &) const=default;
     };
+    static_assert(sizeof(Use)==16);
     using Copy=std::array<Use,2>;
 
-    // Shared only within one field binding over a frozen instruction
-    // projection. Each equation and each demanded edge spends that
-    // binding's single allowance, including uses introduced by a phi.
+    // One frozen projection per binding. Each equation and each
+    // demanded edge spends the binding's allowance.
     Label read(Use root,auto &program,unsigned &remaining) {
         if (!remaining) return unknown;
         --remaining;
@@ -42,20 +45,31 @@ public:
             return &e;
         };
         auto *result=demand(root);
-        if (queue.empty()) return result->label;
+        if (queue.empty()) return result->closed ? result->label : unknown;
+        // Interrupted requests own only fresh equations. Never expose
+        // half-built phis to a subsequent demand in this binding.
+        const auto finish=[&] {
+            const auto label=result->closed ? result->label : unknown;
+            for (auto *e:queue) if (!e->closed) values.erase(Use(e->use));
+            return label;
+        };
         for (std::size_t cursor=0;cursor<queue.size();++cursor) {
-            if (!remaining) return unknown;
+            if (!remaining) return finish();
             --remaining;
             auto &e=*queue[cursor];
             const auto defs=program.sources(e.use,remaining);
-            if (defs.unresolved) { e.label=unknown; continue; }
+            if (defs.unresolved) {
+                if (!remaining) return finish();
+                e.label=unknown;
+                continue;
+            }
             if (defs.from_entry) e.label=program.origin(e.use);
             for (auto pos:defs.writers) {
                 const auto copy=program.operands(e.use,pos);
                 if (copy.front().before==FunctionCFG::absent) { e.label=unknown; break; }
                 for (const auto &arg:copy) {
                     if (arg.before==FunctionCFG::absent) break;
-                    if (!remaining) return unknown;
+                    if (!remaining) return finish();
                     --remaining;
                     auto *next=demand(arg);
                     if (next->closed) merge(e.label,next->label);
@@ -86,7 +100,7 @@ public:
             return true;
         };
         visit_components(result,[](Equation *e)->ComponentMark & {return e->mark;},next,close);
-        return result->label;
+        return finish();
     }
 private:
     static constexpr Label unseen=UINT32_MAX;

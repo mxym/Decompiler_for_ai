@@ -2,6 +2,7 @@
 #include "native_function.hpp"
 #include "native_exception.hpp"
 #include "native_liveness.hpp"
+#include "native_input_ssa.hpp"
 #include "native_known_facts.hpp"
 #include "native_use.hpp"
 #include "native_function_cfg.hpp"
@@ -304,6 +305,39 @@ void exceptions() {
     require(CFGProtectedCalls(paths,normal,true,edges).invalid,"stale exception graph");
 }
 
+void input_equations() {
+    using Use=InputSSA::Use;
+    using Bank=InputSSA::Bank;
+    struct Copies {
+        Use canonical(Use use) const {return use;}
+        unsigned origin(Use use) const {return 1u+use.bytes+256u*use.moved;}
+        BraunSSA::Sources sources(Use use,unsigned &) const {
+            if (use.before==2) return {{1,0}};
+            if (use.before==1) return {{0}};
+            return {{},true};
+        }
+        InputSSA::Copy operands(Use use,unsigned pos) const {
+            if (use.before==2 && !pos) return {}; // conflicting write
+            use.before=pos;
+            return {use};
+        }
+    } copies;
+    for (unsigned limit=1;limit<=3;++limit) {
+        InputSSA ssa;
+        const auto read=[&](Use use,unsigned work){return ssa.read(use,copies,work);};
+        const Use closed{0,Bank::Register,4};
+        require(read(closed,2)==1,"settled input");
+        const Use copied{1,Bank::Register,4,15,true};
+        require(read(copied,limit)==InputSSA::unknown,"incomplete copy");
+        require(read(closed,1)==1,"old equation survived cancellation");
+        require(read(copied,4)==272,"retry after interrupted copy");
+        require(read({1,Bank::Register,4,255,true},4)==512,"independent byte masks");
+        require(read({1,Bank::Register,4,15},4)==16,"moved evidence is part of the key");
+        require(read({2,Bank::Register,4,3},16)==InputSSA::unknown,"unknown arm");
+        require(read({1,Bank::Register,4,3},4)==4,"independent copy after unknown arm");
+    }
+}
+
 void partition() {
     FlowListing listing;
     listing.ops={{3,200,1,Flow::Call},{4,UINT32_MAX,1,Flow::Next},{5,UINT32_MAX,1,Flow::IndirectJump},
@@ -327,6 +361,7 @@ void partition() {
 int main() {
     try {
         value_domains();
+        input_equations();
         projections();
         partition();
         exceptions();
