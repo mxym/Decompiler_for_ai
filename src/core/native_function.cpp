@@ -83,7 +83,7 @@ enum class WalkEnd { Complete, Stopped, Incomplete, Budget };
 WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end, bool operands,
               FunctionCode &code, bool recover_switches = true, unsigned budget=4096,unsigned split_budget=0,
               TransferView view=TransferView::Full,CleanupWalk *pads=nullptr,
-                 std::vector<std::uint32_t> *overlaps=nullptr,const FlowListing *parent=nullptr) {
+                 std::vector<std::uint32_t> *overlaps=nullptr,const FlowListing *parent=nullptr,bool leaf_only=false) {
     code.bound = end;
     code.inferred = !end.has_value();
     const auto region = image.at(start, true);
@@ -190,6 +190,7 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
                 break;
             }
             const auto cat = op.ins.meta.category;
+            if (leaf_only && cat==ZYDIS_CATEGORY_CALL) return WalkEnd::Incomplete;
             if ((cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_UNCOND_BR) && !op.ins.raw.imm[0].is_relative)
                 indirect=true;
             const bool branch = cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR;
@@ -7964,13 +7965,14 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
         if (!leaf && !width && !fp_width)
             fields=field_stores(code,start,image.sysv_abi(),image.project ? nullptr : &compact_fields);
+        ScalarCalls scalar_calls;
         bool projected_call_result=false;
         if (!no_result && !fp_width && !leaf && fields.empty()) {
-            leaf=call_result(image,code,start,fields,width);
+            leaf=call_result(image,code,start,fields,width,scalar_calls);
             projected_call_result=leaf.has_value();
         }
         if (!no_result && !fp_width && !leaf && fields.empty())
-            leaf=scalar_flow(image,code,start,width,fields,compact_fields,format.maps_input() ? &leaf_sources : nullptr);
+            leaf=scalar_flow(image,code,start,width,fields,compact_fields,format.maps_input() ? &leaf_sources : nullptr,scalar_calls);
         if (leaf && width<64) narrow_result=width;
         if (!image.sysv_abi() && (!fields.empty() || (leaf && (float_result.bits || leaf->find("arg")!=leaf->npos))) &&
             image.vectorcall_entry(start)) {
@@ -8333,5 +8335,14 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     }
     answer.resume_rva = code.resume_rva;
     return answer;
+}
+
+bool discover_local_leaf(const Image &image,std::uint32_t start,std::uint32_t end,FunctionCode &out,unsigned budget) {
+    if (start>=end || !budget || !out.ops.empty()) return false;
+    const auto status=discover(image,start,end,true,out,false,budget,0,TransferView::Edges,nullptr,nullptr,nullptr,true);
+    if (status!=WalkEnd::Complete || out.ops.empty() || out.overlap || !out.partial.empty() ||
+        !out.transfers.empty() || !out.switches.empty() || !out.jumps.empty()) return false;
+    link_targets(out);
+    return true;
 }
 } // namespace dfa::native

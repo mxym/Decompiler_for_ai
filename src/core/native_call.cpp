@@ -1,6 +1,9 @@
 #include "native_call.hpp"
 #include "native_callsite.hpp"
 #include "native_decode.hpp"
+#include "native_scalar_coverage.hpp"
+#include "native_value_bits.hpp"
+#include "native_abi.hpp"
 
 namespace dfa::native {
 namespace {
@@ -62,29 +65,27 @@ bool IncomingHomes::contains(const ZydisDecodedOperand &memory) const {
     return off>=8 && off<40 && (off%8)*8+memory.size<=bits[off/8-1];
 }
 
-// Require a complete integer leaf or a helper with private home slots.
-// Record reads before definitions rather than counting caller assignments.
-std::optional<RegisterLeaf> register_leaf(const Image &image,U32 target) {
-    if (image.go_code(target) || (!image.sysv_abi() && image.vectorcall_entry(target))) return {};
-    auto bytes=image.at(target,true);
-    if (bytes.empty()) return {};
-    if (auto bounds=image.function_range(target)) {
-        if (bounds->first!=target || bounds->second<=target || bounds->second-target>bytes.size()) return {};
-        bytes=bytes.first(bounds->second-target);
-    } else bytes=bytes.first(std::min<std::size_t>(bytes.size(),image.inferred_length(target,256)));
+// Validate the complete integer subset on a frozen child. Every data
+// read, including a hidden multiply input, refers to an actual reaching
+// definition or to one contiguous prefix of ABI argument registers.
+std::optional<RegisterLeaf> ScalarCalls::straight(const Image &image,U32 target,FunctionCode &leaf,unsigned &work) {
     RegisterLeaf effects;
-    std::array<std::byte,4096> arena;
-    std::pmr::monotonic_buffer_resource storage(arena.data(),arena.size());
-    FunctionCode leaf(&storage);
-    const auto args=image.sysv_abi() ? std::span<const Reg>(unix_args) : std::span<const Reg>(windows);
+    const auto &cfg=function_cfg(image,leaf);
+    if (cfg.has_extra_entry(target) || leaf.has_targets || leaf.back_edge) return {};
+    ScalarCoverage ready(cfg,work);
+    unsigned pos=0;
+    const auto args=abi_at(image,target).gprs;
     const auto input=[&](Reg r,unsigned width) {
         // AH..BH cannot be recovered from a low-byte argument.
         if (r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH) width=16;
         r=full(r);
         if (r==ZYDIS_REGISTER_NONE) return true;
         if (!gpr(r)) return false;
-        if (effects.written&(1u<<id(r))) return true;
-        const auto it=std::find(args.begin(),args.end(),r);
+        const auto source=ready.reg(pos,id(r),fixed_width::low(width));
+        if (source.unresolved) return false;
+        if (!source.from_entry) return !source.writers.empty();
+        if (!source.writers.empty()) return false;
+        const auto it=std::find(args.begin(),args.end(),id(r));
         if (it==args.end()) return false;
         const auto index=it-args.begin();
         effects.inputs|=1u<<index;
@@ -93,14 +94,8 @@ std::optional<RegisterLeaf> register_leaf(const Image &image,U32 target) {
     };
     IncomingHomes homes;
     bool home_prefix=!image.sysv_abi(),spilled=false;
-    U32 ip=target;
-    while (!bytes.empty() && leaf.ops.size()<32) {
-        auto &op=leaf.ops[ip];
-        ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
-        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,bytes.data(),bytes.size(),&op.ins,operands)))
-            return {};
+    for (const auto &[ip,op]:leaf.ops) {
         const auto &ins=op.ins;
-        std::copy_n(operands,ins.operand_count_visible,op.ops);
         if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
             if (ins.operand_count_visible || !effects.result || ins.operand_width!=64 ||
                 ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || (effects.inputs&(effects.inputs+1))!=0 ||
@@ -112,6 +107,9 @@ std::optional<RegisterLeaf> register_leaf(const Image &image,U32 target) {
         }
         if (ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
             ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) return {};
+        const auto instruction=micro_op(image,leaf,ip,op);
+        if (!instruction || micro::opaque(ins)) return {};
+        const auto operands=instruction.operands;
         const bool save=home_prefix && homes.save(op);
         home_prefix=save;
         spilled|=save;
@@ -128,7 +126,7 @@ std::optional<RegisterLeaf> register_leaf(const Image &image,U32 target) {
             // A hidden read (e.g. the accumulator of a multiply)
             // counts just as much as a printed source. For LEA only
             // the low destination bits participate in the sum.
-            for (unsigned i=0;i<ins.operand_count;++i) {
+            for (unsigned i=0;i<operands.size();++i) {
                 const auto &v=operands[i];
                 if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                     if (spilled && ins.mnemonic!=ZYDIS_MNEMONIC_LEA) {
@@ -145,7 +143,7 @@ std::optional<RegisterLeaf> register_leaf(const Image &image,U32 target) {
                            (i<ins.operand_count_visible || gpr(full(v.reg.value))) &&
                            !input(v.reg.value,v.size)) return {};
             }
-            for (unsigned i=0;i<ins.operand_count;++i) {
+            for (unsigned i=0;i<operands.size();++i) {
                 const auto &v=operands[i];
                 if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
                 const Reg dest=full(v.reg.value);
@@ -157,16 +155,62 @@ std::optional<RegisterLeaf> register_leaf(const Image &image,U32 target) {
                 // A first partial or conditional definition can pass
                 // old bits back to the caller. Do not call them dead.
                 if ((v.size<32 || (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) &&
-                    !(effects.written&(1u<<id(dest)))) return {};
+                    !ready.written(pos,id(dest),UINT64_MAX)) return {};
                 effects.written|=1u<<id(dest);
                 if (dest==ZYDIS_REGISTER_RAX && v.size>=32 &&
                     (v.size==64 || !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE))) effects.result=v.size;
             }
+            ready.define(pos,instruction);
         }
-        ip+=ins.length;
-        bytes=bytes.subspan(ins.length);
+        ++pos;
     }
     return {};
+}
+
+const ScalarCalls::Summary *ScalarCalls::read(const Image &image,U32 target,unsigned &remaining) {
+    if (!remaining || abi_at(image,target).id==AbiId::Unknown) return nullptr;
+    const auto bytes=image.at(target,true);
+    const auto range=image.function_range(target);
+    if (bytes.empty() || (range && (range->first!=target || range->second<=target ||
+        range->second-target>bytes.size()))) return nullptr;
+    const auto length=range ? range->second-target :
+        std::min<std::size_t>(bytes.size(),image.inferred_length(target,256));
+    if (!length || length>UINT32_MAX-target) return nullptr;
+    const auto end=target+static_cast<U32>(length);
+    if (recent && recent->image==&image && recent->start==target && recent->end==end &&
+        recent->bounded==range.has_value()) {
+        if (remaining<=recent->cost) { remaining=0; return nullptr; }
+        remaining-=recent->cost;
+        return &recent->result;
+    }
+
+    std::array<std::byte,4096> arena;
+    std::pmr::monotonic_buffer_resource storage(arena.data(),arena.size());
+    FunctionCode leaf(&storage);
+    const auto initial=remaining;
+    // Pay for discovery and each mode's instruction inspection. SSA
+    // uses and edges additionally spend the same caller allowance.
+    const auto limit=std::min(4096u,remaining/3);
+    const bool complete=limit && discover_local_leaf(image,target,end,leaf,limit);
+    remaining-=std::min(remaining,1+3*static_cast<unsigned>(leaf.ops.size()));
+    if (!complete || !remaining || leaf.back_edge || leaf.ops.begin()->first!=target ||
+        leaf.ops.rbegin()->first>=end || leaf.ops.rbegin()->second.ins.mnemonic!=ZYDIS_MNEMONIC_RET)
+        return nullptr;
+    if (!range) {
+        leaf.bound.reset();
+        leaf.inferred=true;
+    }
+    Summary result;
+    result.direct=straight(image,target,leaf,remaining);
+    // A successful straight-line proof could only have written stack
+    // memory via a leading home spill. Avoid examining a frame otherwise.
+    const auto &first=leaf.ops.begin()->second;
+    if (range && remaining && (!result.direct || (first.ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+        first.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY)))
+        result.framed=frame(image,target,leaf,result.home_only,remaining);
+    if (!remaining) return nullptr; // Never remember an interrupted proof, even as an empty summary.
+    recent.emplace(Saved{&image,target,end,range.has_value(),initial-remaining,std::move(result)});
+    return &recent->result;
 }
 
 namespace {
@@ -184,7 +228,7 @@ bool stack_operand(const FunctionOp &op) {
 // One straight-line caller with a balanced frame. Model the result as a
 // local at the call site, so an expression cannot duplicate or skip a call.
 std::optional<std::string> call_result(const Image &image,const FunctionCode &code,U32 start,
-                                       std::vector<NativeLine> &fields,unsigned caller_bits) {
+                                       std::vector<NativeLine> &fields,unsigned caller_bits,ScalarCalls &calls) {
     if (!code.partial.empty() || code.overlap || code.ops.size()<3 || code.ops.size()>48 ||
         code.ops.rbegin()->second.ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
         code.ops.rbegin()->second.ins.operand_count_visible || !fields.empty()) return {};
@@ -268,7 +312,10 @@ std::optional<std::string> call_result(const Image &image,const FunctionCode &co
         else return {};
     }
     if (!closing || !updates_result || frame.first>=frame.end || !saved.empty() || allocated) return {};
-    const auto effects=register_leaf(image,target);
+    auto remaining=ScalarCalls::allowance;
+    const auto *summary=calls.read(image,target,remaining);
+    if (!summary) return {};
+    const auto &effects=summary->direct;
     if (!effects || !accepts_call_projection(image,code,start,call->first,target,effects->widths)) return {};
     frame.result_bits=effects->result;
     frame.caller_bits=caller_bits;

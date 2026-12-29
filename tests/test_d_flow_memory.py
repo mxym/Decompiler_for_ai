@@ -151,6 +151,224 @@ def mixed_exits(exe, path):
         assert not text(field) and ("partial" in field["scope"]) == (not prefix), field
 
 
+def scalar_calls(exe, path):
+    from test_sys_core_abi import framed_elf
+    from test_sys_core_dataflow import program
+
+    pe = path.suffix == ".dll"
+    convert = "89c1" if pe else "89c7"
+
+    def chain(entry, targets, count):
+        body = bytearray.fromhex("4883ec28" if pe else "4883ec08")
+        for i in range(count):
+            if i:
+                body.extend(bytes.fromhex(convert))
+            body.append(0xe8)
+            body.extend(struct.pack("<i", targets[i % len(targets)] - entry - len(body) - 4))
+        body.extend(bytes.fromhex("83c002 4883c428 c3" if pe else "83c002 4883c408 c3"))
+        return bytes(body)
+
+    # More than eight uses of one decoded helper. Every physical call
+    # remains a separate effect, including the one used by the return.
+    entry, target = (0x1020, 0x1010) if pe else (0x1000, 0x1080)
+    body = chain(entry, [target], 12)
+    child = bytes.fromhex("8d4101 c3" if pe else "8d4701 c3")
+    if pe:
+        data, ips = program([b"\xc3", child, body])
+        assert ips[1:] == [target, entry]
+        path.write_bytes(data)
+    else:
+        path.write_bytes(framed_elf({entry: body, target: child}))
+    for compact in (False, True):
+        query = f"explain {entry:x} 64"
+        cold, full, _, warm = session(exe, path, query, f"decompile {entry:x} 64",
+                                      f"function-asm {target:x} 8", query, compact=compact)
+        assert cold == warm, cold
+        code = "\n".join(text(cold))
+        name = f"sub_{target:x}"
+        assert code.count(name) == 12 and f"return u32({name}(v11) + 2)" in code, cold
+        detail = "\n".join(text(full))
+        assert detail.count(f"call(+0x{target:x},") == 12 and "return u32(v12 + 2);" in detail, full
+    if not pe:
+        return
+
+    from test_native_scalar_ssa import call_body, caller
+    for body, valid in (
+            ("85c9 7404 89c8 eb02 31c0 83c001", True),  # both arms define EAX
+            ("85c9 7402 89c8", False),                 # one path returns old RAX
+            ("7402 89c8 89c8", False),                 # unknown incoming flags
+            ("89c8 0fafc1 7402 89c8", False),          # IMUL leaves ZF undefined
+            ("83c101 4889c8", True),                   # RMW defines ECX and high zero
+            ("80c101 4889c8", False),                  # modifying CL leaves high RCX unknown
+            ("89c8 e800000000", False),                # a nested call is no leaf
+            ("89c8" + "83c001"*200, True)):
+        inner = "55 4889e5 894d10 " + body + " 5dc3"
+        row = call_body(exe, path, caller, inner)
+        assert ("ecx=v2" in row) == valid, (body[:24], row)
+
+    # Normalize both bases and prove each loaded byte on every arm.
+    for body, valid in (("", False), ("894dfc", True), ("66894dfc", False),
+                        ("66894dfc 66894dfe", True), ("894dfc 884dfe", True),
+                        ("85c9 7406 894c240c eb03 894dfc", True), ("85c9 7404 894c240c", False)):
+        inner = "55 4889e5 4883ec10 894d10 " + body + " 8b44240c 4883c410 5dc3"
+        row = call_body(exe, path, caller, inner)
+        assert ("ecx=v2" in row) == valid, (body, row)
+
+    # One-entry LRU hits and deliberate eviction have identical cost.
+    # Insufficient caller work must not poison a later short query.
+    child = bytes.fromhex("894c2408 8b442408" + "83c001"*180 + "c3")
+    _, ips = program([b"\xc3", child, child, b"\xc3"])
+    main, targets = ips[-1], ips[1:3]
+    for used in (targets[:1], targets):
+        for count, valid in ((12, True), (100, False)):
+            prefix = [b"\xc3", child, child, chain(main, used, count)]
+            _, layout = program(prefix + [b"\xc3"])
+            data, entries = program(prefix + [chain(layout[-1], targets[:1], 1)])
+            assert entries[:4] == ips
+            path.write_bytes(data)
+            query = f"explain {main:x} 512"
+            first, after, again = session(exe, path, query, f"explain {entries[-1]:x}", query)
+            assert first == again and ("return " in text(first)[0]) == valid, first
+            assert "return u32(v0 + 2)" in text(after)[0], after
+
+
+def scalar_operands(exe, path):
+    from test_sys_core_dataflow import program
+
+    pe = path.suffix == ".dll"
+    first, other = ("894c2420", "89542420") if pe else ("897c2420", "89742420")
+    test = "4585c0" if pe else "85d2"
+
+    def install(body):
+        code = bytes.fromhex("4883ec28" + body + "4883c428")
+        if pe:
+            data, ips = program([b"\xc3", code+b"\xc3"])
+            path.write_bytes(data)
+            entry = ips[-1]
+        else:
+            fixture(path, code.hex())
+            entry = 0x1000
+        return entry, entry+len(code)-8
+
+    # One use, two memory operands. The skipped full overwrite needs
+    # the earlier store even if no instruction read it before the Jcc.
+    local = "local1 = u32(arg3) != 0 ? u32(arg2) : u32(arg1)"
+    for before, tail, result in (("", "8b442420", "local1"),
+                                 ("8b442420", "03442420", "u32(arg1 + local1)")):
+        entry, load = install(first + before + test + "7404" + other + tail)
+        for compact in (False, True):
+            query = f"explain {entry:x} 64"
+            cold, slot, reg, page, raw, warm = session(
+                exe, path, query, f"origin {load:x},mem32[rsp+32]", f"origin {load+4:x},eax",
+                f"explain {entry:x} 1", "asm @1 1", query, compact=compact)
+            assert text(cold) == [local + f"\nreturn u64({result})"] and cold == warm, cold
+            assert text(page) == [local] and text(raw)[0].startswith("jz "), (page, raw)
+            assert page["lines"][0]["rva"] == raw["lines"][0]["rva"] == load-6
+            assert [row["rva"] for row in slot["lines"]] == [entry+4, load-4], slot
+            # The saved EAX still sees the exact first version.
+            sources = [entry+8, entry+4] if before else [entry+4, load-4]
+            assert [row["rva"] for row in reg["lines"]] == [load] + sources, reg
+
+    entry, _ = install(first + "8344242001"*20 + "8b442420")
+    rows, = session(exe, path, f"explain {entry:x} 64")
+    inputs = ["arg1"] + [f"local{i}" for i in range(1, 20)]
+    expected = [f"local{i} = u32({arg} + 1)" for i, arg in enumerate(inputs, 1)]
+    assert text(rows)[0].splitlines() == expected + ["return u64(local20)"], rows
+
+    for prefix in (test + "7404" + first, first + test + "7404 88542421"):
+        entry, load = install(prefix + "8b442420")
+        rows, slot = session(exe, path, f"explain {entry:x} 64", f"origin {load:x},mem32[rsp+32]")
+        assert "local1" not in text(rows)[0] and "rsp" in text(rows)[0] and not slot["lines"], (rows, slot)
+
+
+def scalar_reads(exe, path):
+    from test_sys_core_dataflow import program
+
+    pe = path.suffix == ".dll"
+
+    def install(body):
+        if not pe:
+            fixture(path, body.hex())
+            return 0x1000
+        data, entries = program([b"\xc3", bytes.fromhex("89c8c3"), body+b"\xc3"])
+        path.write_bytes(data)
+        return entries[-1]
+
+    # All 500 variables are simultaneously live. Check the displayed
+    # arithmetic against the physical first and last stack definitions.
+    store = bytes.fromhex("899424" if pe else "89b424")
+    offsets = [struct.pack("<i", 32+8*i) for i in range(500)]
+    saves = bytes.fromhex("4881ec08110000") + b"".join(store+d for d in offsets)
+    uses = b"".join(bytes.fromhex("038424")+d for d in offsets)
+    finish = bytes.fromhex("4881c408110000")
+    select = bytes.fromhex(("89c8 85c9" if pe else "89f8 85ff") + "7405 b82a000000")
+    diamonds = bytes.fromhex("85d2 7401 90") * 1024
+    variants = [select, select + bytes.fromhex("85d2 7405 c644242401"), select + diamonds]
+    if pe:
+        variants.append(b"\xe8"+struct.pack("<i", 0x1010-0x1020-len(saves)-5))
+    for middle in variants:
+        entry = install(saves+middle+uses+finish)
+        first = entry+len(saves)+len(middle)
+        last = first+len(uses)-7
+        for compact in (False, True):
+            brief, a, full, b, warm = session(
+                exe, path, f"explain {entry:x} 512", f"origin {first:x},mem32[rsp+32]",
+                f"decompile {entry:x} 512", f"origin {last:x},mem32[rsp+0xfb8]", f"explain {entry:x} 512",
+                compact=compact)
+            assert brief == warm
+            for row in (brief, full):
+                body = "\n".join(text(row))
+                assert body.count("arg2") == len(offsets) and "return " in body and "rsp" not in body, body[:128]
+                assert not row["limited"]
+            assert [r["lines"][0]["rva"] for r in (a, b)] == [entry+7, entry+len(saves)-7], (a, b)
+            assert all("arg2)" in text(r)[0] for r in (a, b)), (a, b)
+
+    # A single store in one arm is insufficient, even across many
+    # unrelated joins. A real preceding assignment supplies the bypass.
+    test = bytes.fromhex("85c97407" if pe else "85ff7407")
+    old = bytes.fromhex("898c24" if pe else "89bc24") + offsets[0]
+    for prior in (b"", old):
+        body = bytes.fromhex("4883ec48") + prior + test + store + offsets[0] + diamonds[:450]
+        entry = install(body + bytes.fromhex("8b442420 4883c448"))
+        brief, slot = session(exe, path, f"explain {entry:x} 512", f"origin {entry+len(body):x},mem32[rsp+32]")
+        if prior:
+            assert text(brief) == ["return ((u32(arg1) == 0) ? u32(arg1) : u32(arg2))"], brief
+            assert [row["rva"] for row in slot["lines"]] == [entry+4, entry+15], slot
+        else:
+            assert not text(slot) and "rsp" in str(brief), (slot, brief)
+
+    if pe:
+        # Expand a natural loop without changing its live updates.
+        from test_native_scalar_ssa import loop
+        head, tail = bytes.fromhex(loop).split(bytes.fromhex("eb0e"))
+        core, end = tail.split(bytes.fromhex("72ea"))
+        body, check = core[:14]+diamonds[:2500], core[14:]
+        expanded = (head + b"\xe9" + struct.pack("<i", len(body)) + body + check +
+                    b"\x0f\x82" + struct.pack("<i", -6-len(body)-len(check)) + end)
+        data, ips = program([b"\xc3", bytes.fromhex(loop), expanded])
+        path.write_bytes(data)
+        small, large = session(exe, path, *(f"explain {ip:x} 128" for ip in ips[1:]))
+        assert text(small) == text(large) and "(v1, v2)" in str(large) and "rbp" not in str(large), large
+
+    # The same dword through RBP and RSP. An adjacent byte may be
+    # ignored, but a one-byte overlap on any path forbids substitution.
+    start = bytes.fromhex("55 4889e5 4883ec20 " + ("8955f8" if pe else "8975f8")) + select
+    end = bytes.fromhex("03442418 4883c420 5d")
+    for update, exact in (("", True), ("c644241c00", True), ("c644241b00", False),
+                          ("85d2 7405 c644241800", False)):
+        entry = install(start+bytes.fromhex(update)+end)
+        body, = session(exe, path, f"explain {entry:x}")
+        line = "\n".join(text(body))
+        assert ("+ arg2)" in line) == exact and ("rsp" in line) != exact, line
+
+    if pe:
+        # An object write can alias the caller's homes. RDX may point
+        # at the home just written by the first instruction.
+        entry = install(bytes.fromhex("4883ec28 894c2430 8912 8b442430 4883c428"))
+        body, = session(exe, path, f"explain {entry:x}")
+        assert "return u32(arg1)" not in str(body) and "rsp+48" in str(body), body
+
+
 def reuse(exe, path):
     # Alternate two uses in one block, return to earlier positions,
     # then revisit them after more than one cache's worth of blocks.
@@ -339,6 +557,9 @@ if __name__ == "__main__":
             if ext == ".dll":
                 call_spills(exe, path)
                 mixed_exits(exe, path)
+            scalar_calls(exe, path)
+            scalar_operands(exe, path)
+            scalar_reads(exe, path)
             reuse(exe, path)
             updates(exe, path)
             epochs(exe, path)

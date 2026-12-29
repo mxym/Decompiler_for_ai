@@ -449,6 +449,9 @@ std::optional<std::string> register_extremum(ZydisMnemonic branch,unsigned bits,
 std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMnemonic branch, unsigned bits,
                                                 std::string left, std::string right,
                                                 std::optional<std::uint64_t> immediate={},bool inverse=false);
+// Decode an operand-complete local leaf. Reject a CALL before inspecting
+// its target, so nested summary demand cannot recurse into this query.
+bool discover_local_leaf(const Image &image,std::uint32_t start,std::uint32_t end,FunctionCode &out,unsigned budget);
 bool independent_result(const FunctionCode &code,bool include_jumps=false,bool include_conditions=false);
 std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry, bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image=nullptr,

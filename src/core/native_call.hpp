@@ -24,9 +24,33 @@ struct RegisterLeaf {
     std::uint32_t written=0;
     std::array<unsigned,6> widths{};
 };
-std::optional<RegisterLeaf> register_leaf(const Image &image,std::uint32_t target);
+// One query can try the short call-result renderer and then the
+// structured scalar renderer. Retain the last complete proof only, not
+// the child arena. Both modes are represented in the same summary.
+class ScalarCalls {
+public:
+    struct Summary {
+        std::optional<RegisterLeaf> direct,framed;
+        bool home_only=false;
+    };
+    static constexpr unsigned allowance=65536;
+    const Summary *read(const Image &image,std::uint32_t target,unsigned &remaining);
+private:
+    static std::optional<RegisterLeaf> straight(const Image &,std::uint32_t,FunctionCode &,unsigned &work);
+    static std::optional<RegisterLeaf> frame(const Image &,std::uint32_t,const FunctionCode &,
+                                              bool &home_only,unsigned &work);
+    struct Saved {
+        const Image *image;
+        std::uint32_t start,end;
+        bool bounded;
+        unsigned cost;
+        Summary result;
+    };
+    std::optional<Saved> recent;
+};
 std::optional<std::string> evaluate_call_tail(const FunctionCode &code,const CallFrame &frame,
                                               bool sysv,std::vector<NativeLine> &fields);
 std::optional<std::string> call_result(const Image &image,const FunctionCode &code,
-                                       std::uint32_t start,std::vector<NativeLine> &fields,unsigned caller_bits);
+                                       std::uint32_t start,std::vector<NativeLine> &fields,unsigned caller_bits,
+                                       ScalarCalls &calls);
 } // namespace dfa::native

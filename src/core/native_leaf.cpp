@@ -1,6 +1,6 @@
 #include "native_function.hpp"
 #include "native_stored_bytes.hpp"
-#include "native_leaf_slots.hpp"
+#include "native_scalar_operands.hpp"
 #include "native_call.hpp"
 #include "native_decode.hpp"
 #include "native_guard_range.hpp"
@@ -2003,21 +2003,54 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
     return result;
 }
 
-// A separate, all-or-nothing evaluator for a small integer leaf with private
-// scalar stores. Ordinary pointer accesses, escapes, calls and unproved flags
-// stay in the instruction-backed rendering. Each definition keeps its own
-// instruction RVA; no statement is published until the entire leaf succeeds.
-struct ScalarSlots {
-    struct Slot { std::int64_t offset; unsigned bits; ZydisRegister base; Value value; bool read=false; };
+// Render resolved scalar definitions in instruction order. The State
+// passed to the existing arithmetic formatters is scratch for one row:
+// no register or slot is inherited from a previously formatted arm.
+struct ScalarExpressions {
     const ScalarFrame &frame;
     const Project *types;
     std::uint32_t entry;
     State state;
-    std::vector<Slot> slots;
+    ScalarOperands program;
+    unsigned pc=0;
+    static constexpr unsigned memory=16;
+    std::map<std::pair<unsigned,unsigned>,Value> values;
     std::vector<NativeLine> rows;
-    unsigned written=0;
-    bool unnamed_input=false, arithmetic=false;
+    bool unnamed_input=false,arithmetic=false;
     ScalarFrame::Definitions source_names;
+
+    static auto logical(unsigned id) {
+        return slot(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+id));
+    }
+    const Value *value_at(unsigned writer,unsigned id) const {
+        const auto found=values.find({writer,id});
+        return found==values.end() ? nullptr : &found->second;
+    }
+    bool operands(const std::array<Value,10> &inputs,bool sign_extension=false) {
+        const auto &use=program.steps[pc];
+        state.regs={};
+        state.cmp.reset();
+        for (auto mask=use.reads;mask;mask&=mask-1) {
+            const auto id=std::countr_zero(mask);
+            const auto dest=logical(id);
+            if (!dest) return false;
+            const auto source=use.inputs[id];
+            if (source==ScalarOperands::entry) state.regs[*dest]=inputs[*dest];
+            else if (sign_extension && id==2 && source+1==pc) continue;
+            else if (auto v=value_at(source,id)) state.regs[*dest]=*v;
+            else return false;
+        }
+        return true;
+    }
+    bool publish() {
+        for (auto mask=program.steps[pc].writes;mask;mask&=mask-1) {
+            const auto id=std::countr_zero(mask);
+            auto from=logical(id);
+            if (!from || state.regs[*from].text.empty()) return false;
+            values.emplace(std::pair{pc,id},std::move(state.regs[*from]));
+        }
+        return true;
+    }
 
     std::string bind(std::uint32_t ip, std::string value) {
         const auto found=source_names.find(ip);
@@ -2030,20 +2063,16 @@ struct ScalarSlots {
     std::optional<Value> load(const ZydisDecodedOperand &v,std::uint32_t ip) {
         const auto at=frame.offset(v);
         if (!at || v.actions!=ZYDIS_OPERAND_ACTION_READ) return {};
-        // Later definitions shadow earlier ones. A value already in a
-        // register continues to name the particular version it read.
-        for (auto cell=slots.rbegin();cell!=slots.rend();++cell) {
-            if (cell->offset!=*at) continue;
-            if (cell->bits!=v.size || cell->base!=v.mem.base) return {};
-            cell->read=true;
-            return cell->value;
+        const auto source=program.steps[pc].memory;
+        if (source!=ScalarOperands::absent) {
+            if (auto value=value_at(source,memory)) return *value;
+            return {};
         }
         // Preserve each incoming read, even when a compiler fetches the
         // same argument twice. A SysV stack offset does not establish a
         // source ordinal without a complete integer/pointer signature.
-        const auto first=state.sysv ? 8 : 40;
-        if (*at<first || *at-first>=64*8 || *at%8) return {};
-        const unsigned arg=(state.sysv ? 7u : 5u)+static_cast<unsigned>((*at-first)/8);
+        const auto arg=program.steps[pc].argument;
+        if (!arg) return {};
         if (types && types->parameter(entry,arg-1).bits==v.size) {
             auto text=narrow({"arg"+std::to_string(arg),64},v.size).text;
             Value value{bind(ip,std::move(text)),v.size};
@@ -2054,54 +2083,29 @@ struct ScalarSlots {
         return Value{bind(ip,"mem"+std::to_string(v.size)+"[entry_rsp + "+std::to_string(*at)+"]"),v.size};
     }
 
-    bool store(const FunctionOp &op,std::uint32_t ip,bool branch) {
+    bool assignment(const FunctionOp &op,std::uint32_t ip) {
+        const auto &use=program.steps[pc];
         const auto &v=op.ops[0];
-        const auto at=frame.offset(v);
-        if (!at) return false;
-        const bool home=*at>0;
-        if (home) {
-            // Win64's four home slots are not initialized by the ABI.
-            // Admit only an actual spill of the corresponding argument.
-            // No address-taking or call is permitted by this evaluator.
-            if (state.sysv || branch || *at>32 || (*at&7) || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
-                op.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || high_byte(op.ops[1].reg.value) ||
-                slot(op.ops[1].reg.value)!=static_cast<unsigned>(*at/8) || (written&(1u<<(*at/8)))) return false;
-        } else if (*at<frame.bottom || *at+v.size/8>frame.top) return false;
-        // Compare both frame bases in entry-RSP coordinates. Only a
-        // full-width update through the original base can start a new
-        // version. Even a one-byte partial overlap rejects the pass.
-        auto prior=std::find_if(slots.rbegin(),slots.rend(),[&](const Slot &cell) {
-            return *at<cell.offset+cell.bits/8 && *at+v.size/8>cell.offset;
-        });
-        const bool initial=prior==slots.rend();
-        if (home && !initial) return false;
-        if (!initial && (prior->offset!=*at || prior->bits!=v.size || prior->base!=v.mem.base)) return false;
+        if (!use.store) return false;
         bool spill=false;
         std::optional<Value> value;
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV) {
-            if (v.actions!=ZYDIS_OPERAND_ACTION_WRITE || (!initial && !prior->read)) return false;
             const auto &src=op.ops[1];
+            if (v.actions!=ZYDIS_OPERAND_ACTION_WRITE) return false;
             value=operand(state,src,v.size);
-            // Only an initial spill of an intact argument is a copy.
-            const auto from=src.type==ZYDIS_OPERAND_TYPE_REGISTER ? slot(src.reg.value) : std::nullopt;
-            spill=initial && from && !(written & (1u<<*from));
+            spill=use.initial && src.type==ZYDIS_OPERAND_TYPE_REGISTER && use.incoming(src.reg.value);
         } else {
-            // A read/modify/write consumes exactly the previous definition.
-            // This path has the same opcode whitelist as register arithmetic.
-            if (initial || !(v.actions&ZYDIS_OPERAND_ACTION_READ) ||
-                !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return false;
-            value=compute(op,state,ip,&prior->value);
-            prior->read=true;
+            const auto *prior=value_at(use.memory,memory);
+            if (!prior) return false;
+            value=compute(op,state,ip,prior);
         }
         if (!value || value->width!=v.size || value->text.size()>240) return false;
-        // On a diamond the two right-hand sides stay values until we can
-        // bind the *joined* definition, never a definition from one arm.
-        if (!branch && (!spill || source_names.contains(ip))) {
+        if (!program.arm(pc) && (!spill || source_names.contains(ip))) {
             const bool input=value->input_bits==64;
             *value=Value{bind(ip,expression(*value)),v.size};
             if (input) value->input_bits=64;
         }
-        slots.push_back({*at,v.size,v.mem.base,std::move(*value)});
+        values.emplace(std::pair{pc,memory},std::move(*value));
         return true;
     }
 
@@ -2122,14 +2126,10 @@ struct ScalarSlots {
         return address(state,lea);
     }
 
-    bool step(std::uint32_t ip,const FunctionOp &op,bool branch=false) {
+    bool format(std::uint32_t ip,const FunctionOp &op) {
         const auto m=op.ins.mnemonic;
         if (m==ZYDIS_MNEMONIC_NOP) return true;
-        if (m==ZYDIS_MNEMONIC_CDQ) {
-            if (!division_cdq(state)) return false;
-            written|=1u<<2;
-            return true;
-        }
+        if (m==ZYDIS_MNEMONIC_CDQ) return division_cdq(state);
         if (auto ext=accumulator_extension(m); ext.source!=ZYDIS_REGISTER_NONE) {
             if (ext.high || op.ins.operand_count_visible) return false;
             const auto src=read_reg(state,ext.source);
@@ -2140,7 +2140,6 @@ struct ScalarSlots {
             // CDQE extends the sign all the way to RAX.
             state.regs[0]={};
             write_reg(state.regs[0],sign_extend(*src,bits),bits);
-            written|=1u;
             return state.regs[0].text.size()<=240;
         }
         switch (m) {
@@ -2156,7 +2155,7 @@ struct ScalarSlots {
         default: return false;
         }
         const auto &dst=op.ops[0];
-        if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY) return store(op,ip,branch);
+        if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY) return assignment(op,ip);
         if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || high_byte(dst.reg.value)) return false;
         auto id=slot(dst.reg.value);
         if (!id || (!state.writable(*id) &&
@@ -2169,7 +2168,6 @@ struct ScalarSlots {
         }
         if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX &&
             m!=ZYDIS_MNEMONIC_MOVSXD) arithmetic=true;
-        written|=1u<<*id;
         // A wider MOV can transfer a narrow ABI input through a scratch
         // register, but it cannot establish any more source bits.
         if (m==ZYDIS_MNEMONIC_MOV && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
@@ -2259,72 +2257,37 @@ struct ScalarSlots {
         return true;
     }
 
-    // One closed diamond: CMP/TEST, immediate Jcc, and a single join.
-    // Merge a same-width slot (a skipped update keeps its old value)
-    // or two return values immediately before the balanced epilogue.
-    bool diamond(const FunctionCode &code,It &it,ZydisRegister result) {
-        const auto test=std::next(it);
-        if (test==frame.restore || test->second.incoming || !test->second.direct ||
-            test->second.ins.meta.category!=ZYDIS_CATEGORY_COND_BR) return false;
-        const auto taken=code.ops.find(*test->second.direct);
-        if (taken==code.ops.end() || taken->first<=test->first || taken->first>=frame.restore->first ||
-            taken->second.incoming!=1) return false;
-        const auto jump=std::prev(taken);
-        const bool guarded=jump->second.ins.mnemonic!=ZYDIS_MNEMONIC_JMP;
-        if (!guarded && (!jump->second.direct || jump->second.incoming)) return false;
-        const auto join=guarded ? taken : code.ops.find(*jump->second.direct);
-        if (join==code.ops.end() || (!guarded && join->first<=taken->first) || join->first>frame.restore->first ||
-            join->second.incoming!=1) return false;
-        const auto cmp=comparison(it);
-        if (!cmp) return false;
-        auto pred=condition(*cmp,test->second.ins.mnemonic,false,true);
-        if (!pred) return false;
-        const auto count=slots.size(), prior=rows.size();
-        auto other=*this;
-        auto arm=[&](ScalarSlots &part,It first,It end) {
-            part.written=0;
-            for (auto i=first;i!=end;++i) {
-                if ((i!=taken && i->second.incoming) || !part.step(i->first,i->second,true)) return false;
-            }
-            // Conditional external reads cannot become unconditional rows.
-            if (part.rows.size()!=prior) return false;
-            if (join==frame.restore) return part.slots.size()==count && (part.written&1u);
-            return part.slots.size()==count+1 && !part.slots.back().read;
-        };
-        const auto before=written;
-        if (!arm(*this,std::next(test),guarded ? taken : jump)) return false;
-        if (!guarded && !arm(other,taken,join)) return false;
-        for (std::size_t i=0;i<count;++i) slots[i].read|=other.slots[i].read;
-        it=join;
-        if (join==frame.restore) {
-            const auto yes=read_reg(state,result), no=read_reg(other.state,result);
-            if (guarded || !yes || !no) return false;
-            if (yes->literal && no->literal && yes->width==no->width && yes->maximum==no->maximum) {
-                state.regs[0]=*yes;
-                return true;
-            }
-            auto select="("+*pred+" ? "+expression(*yes)+" : "+expression(*no)+")";
+    bool choice(const std::string &predicate,ZydisRegister result,NativeSourceMap *trace) {
+        const auto &phi=*program.choice;
+        const bool terminal=pc==program.result();
+        const auto lane=terminal ? 0u : memory;
+        const auto *a=value_at(phi.yes,lane),*b=value_at(phi.no,lane);
+        if (!a || !b) return false;
+        Value joined;
+        if (terminal) {
+            const auto arm=[&](const Value &value) {
+                state.regs[0]=value;
+                return read_reg(state,result);
+            };
+            const auto yes=arm(*a),no=arm(*b);
+            if (!yes || !no || yes->width!=no->width) return false;
+            if (yes->literal && no->literal && yes->maximum==no->maximum) joined=*yes;
+            else joined={"("+predicate+" ? "+expression(*yes)+" : "+expression(*no)+")",yes->width};
+            if (joined.text.size()>400) return false;
+        } else {
+            auto select=predicate+" ? "+expression(*a)+" : "+expression(*b);
             if (select.size()>400) return false;
-            state.regs[0]={std::move(select),yes->width};
-            return true;
+            joined={bind(program.steps[phi.branch].row->first,std::move(select)),a->width};
+            if (trace) {
+                trace->ends.resize(rows.size()-1,0);
+                for (unsigned i=phi.branch-1;i<pc;++i) {
+                    const auto &[ip,op]=*program.steps[i].row;
+                    if (op.ins.mnemonic!=ZYDIS_MNEMONIC_JMP) trace->rvas.push_back(ip);
+                }
+                trace->ends.push_back(static_cast<std::uint32_t>(trace->rvas.size()));
+            }
         }
-        auto &a=slots.back();
-        auto b=other.slots.rbegin();
-        if (guarded) {
-            // The bypass never defines a missing slot. Look up exactly the
-            // version live at the comparison, not an earlier assignment.
-            while (b!=other.slots.rend() && b->offset!=a.offset) ++b;
-            other.written=0;
-        }
-        if (b==other.slots.rend() || a.offset!=b->offset || a.bits!=b->bits || a.base!=b->base) return false;
-        auto select=*pred+" ? "+expression(a.value)+" : "+expression(b->value);
-        if (select.size()>400) return false;
-        a.value={bind(test->first,std::move(select)),a.bits};
-        written|=other.written;
-        for (unsigned i=0;i<state.regs.size();++i)
-            if (written & (1u<<i)) state.regs[i]={};
-        written|=before;
-        state.cmp.reset();
+        values.emplace(std::pair{phi.branch,lane},std::move(joined));
         return true;
     }
 
@@ -2332,7 +2295,7 @@ struct ScalarSlots {
     // unmodified, full-width input. In particular no frame address can
     // escape, and no store or call can clobber the pointee. An optional
     // null arm never performs the read, even speculatively in the output.
-    std::optional<std::string> spilled_read(const FunctionCode &code,unsigned width,
+    std::optional<std::string> guarded_load(const FunctionCode &code,unsigned width,
                                             std::vector<NativeLine> &fields,NativeSourceMap *trace) const {
         // Only explicit projects expose the complete set of parameter names.
         // The automatic GPR map may omit e.g. a float named local1.
@@ -2352,6 +2315,7 @@ struct ScalarSlots {
             return at;
         };
         auto start=frame.body,end=frame.restore;
+        unsigned reload_pos=1;
         const auto &store=start->second;
         if (!two(store,ZYDIS_MNEMONIC_MOV) || store.ops[0].size!=64 ||
             store.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || store.ops[1].size!=64) return {};
@@ -2363,9 +2327,6 @@ struct ScalarSlots {
             const auto &ins=it->second.ins;
             if (ins.raw.prefix_count!=((ins.attributes&ZYDIS_ATTRIB_HAS_REX) ? 1u : 0u)) return {};
         }
-        const auto copy=[&](const auto &v) {
-            return same_frame_slot(store.ops[0],v,64);
-        };
 
         std::optional<std::uint32_t> guard;
         auto nil_begin=end,nil_end=end;
@@ -2374,23 +2335,18 @@ struct ScalarSlots {
         const auto saved=[&](const auto &v) {
             return result && v.size==bits && frame.offset(v)==result && v.mem.base==store.ops[0].mem.base;
         };
-        if (two(start->second,ZYDIS_MNEMONIC_CMP)) {
-            if (!copy(start->second.ops[0]) || !zero(start->second.ops[1]) || ++start==end) return {};
-            const auto &jump=start->second;
-            const bool on_null=jump.ins.mnemonic==ZYDIS_MNEMONIC_JZ;
-            if ((!on_null && jump.ins.mnemonic!=ZYDIS_MNEMONIC_JNZ) || !jump.direct ||
-                jump.incoming || *jump.direct<=start->first || *jump.direct>=end->first) return {};
-            guard=start->first;
-            auto taken=code.ops.find(*jump.direct);
-            if (taken==code.ops.end() || taken->second.incoming!=1 || ++start==taken) return {};
-            const auto split=std::prev(taken);
-            const auto direct=[](const FunctionOp &op) {
-                return op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.direct && !op.incoming &&
-                       op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR;
-            };
-            if (split==start || !direct(split->second)) return {};
-            const auto join=code.ops.find(*split->second.direct);
-            if (join==code.ops.end() || join->first<=taken->first || join->first>end->first) return {};
+        const auto row=[&](unsigned i){return program.steps[i].row;};
+        if (program.choice) {
+            const auto &phi=*program.choice;
+            if (phi.guarded() || phi.branch!=2 || !two(start->second,ZYDIS_MNEMONIC_CMP) ||
+                program.steps[1].memory!=0 || !zero(start->second.ops[1])) return {};
+            const auto jump=row(phi.branch);
+            const bool on_null=jump->second.ins.mnemonic==ZYDIS_MNEMONIC_JZ;
+            if (!on_null && jump->second.ins.mnemonic!=ZYDIS_MNEMONIC_JNZ) return {};
+            guard=jump->first;
+            const auto taken=row(phi.taken),split=row(phi.fall_end);
+            const auto join=row(phi.join),second_end=row(phi.taken_end);
+            start=std::next(jump);
             // Either both arms supply RAX/EAX directly, or both write one
             // separate, exact-width result slot reloaded at the join.
             if (join!=end) {
@@ -2401,11 +2357,6 @@ struct ScalarSlots {
                 if ((bits!=32 && bits!=64) || !reg(reload.ops[0],bits==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX) ||
                     !saved(reload.ops[1]) || (*result<*input+8 && *input<*result+bits/8)) return {};
             }
-            auto second_end=join;
-            if (direct(std::prev(join)->second)) {
-                --second_end;
-                if (*second_end->second.direct!=join->first || join->second.incoming!=2) return {};
-            } else if (join->second.incoming!=1) return {};
             auto nil=on_null ? taken : start;
             const auto stop=on_null ? second_end : split;
             if (nil==stop) return {};
@@ -2427,12 +2378,13 @@ struct ScalarSlots {
                 }
                 if (nil!=stop) return {};
             }
-            if (!on_null) start=taken;
+            reload_pos=on_null ? phi.branch+1 : phi.taken;
+            start=row(reload_pos);
             end=on_null ? split : second_end;
         }
 
         if (start==end || !two(start->second,ZYDIS_MNEMONIC_MOV) ||
-            !copy(start->second.ops[1]) || !reg(start->second.ops[0],ZYDIS_REGISTER_RAX) ||
+            program.steps[reload_pos].memory!=0 || !reg(start->second.ops[0],ZYDIS_REGISTER_RAX) ||
             ++start==end || start->second.incoming) return {};
         const auto reload=std::prev(start);
         const auto read_ip=start->first;
@@ -2485,7 +2437,7 @@ struct ScalarSlots {
         return answer;
     }
 
-    std::optional<std::string> run(const Image &image,const FunctionCode &code,unsigned width,
+    std::optional<std::string> render(const Image &image,const FunctionCode &code,unsigned width,
                                    std::vector<NativeLine> &fields,NativeSourceMap *trace) {
         if (types) {
             const auto &locals=types->local_variables();
@@ -2495,73 +2447,69 @@ struct ScalarSlots {
             for (unsigned i=0;i<64;++i)
                 if (types->parameter(entry,i).name.starts_with("local")) return {};
             if (types->typed(entry)) {
-                constexpr unsigned sysv_slots[]={7,8,2,1,3,4};
-                for (unsigned i=0;i<(state.sysv ? 6u : 4u);++i) {
-                    auto &input=state.regs[state.sysv ? sysv_slots[i] : i+1];
+                const auto gprs=state.sysv ? sysv64_abi.gprs : win64_abi.gprs;
+                for (unsigned i=0;i<gprs.size();++i) {
+                    auto &input=state.regs[*logical(gprs[i])];
                     input.available=types->parameter(entry,i).bits;
                     if (!input.available) input={};
                 }
             }
         }
-        if (auto answer=spilled_read(code,width,fields,trace)) return answer;
+        if (!program.lower(image,code,frame)) return {};
+        if (program.pointee) return guarded_load(code,width,fields,trace);
         const auto reg=width==8 ? ZYDIS_REGISTER_AL : width==16 ? ZYDIS_REGISTER_AX :
                        width==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX;
-        bool merged=false, joined_exit=false;
+        const auto inputs=state.regs;
         auto result_ip=code.ops.rbegin()->first;
-        for (auto it=frame.body;it!=frame.restore;++it) {
-            if (it->second.incoming) return {};
-            const auto m=it->second.ins.mnemonic;
-            const auto following=std::next(it);
+        std::optional<std::string> predicate;
+        for (;pc<=program.result();++pc) {
+            const auto &phi=program.choice;
+            if (phi && pc==phi->join && (!predicate || !choice(*predicate,reg,trace))) return {};
+            if (pc==program.result()) {
+                if (!operands(inputs)) return {};
+                break;
+            }
+            const auto it=program.steps[pc].row;
+            const auto &[ip,op]=*it;
+            const auto m=op.ins.mnemonic;
+            if (phi && (pc==phi->branch || m==ZYDIS_MNEMONIC_JMP)) continue;
+            const auto next=std::next(it);
             if (m==ZYDIS_MNEMONIC_DIV ||
-                ((m==ZYDIS_MNEMONIC_CDQ || m==ZYDIS_MNEMONIC_CQO) && following!=frame.restore &&
-                 following->second.ins.mnemonic==ZYDIS_MNEMONIC_IDIV && !following->second.incoming)) {
+                ((m==ZYDIS_MNEMONIC_CDQ || m==ZYDIS_MNEMONIC_CQO) && next!=frame.restore &&
+                 next->second.ins.mnemonic==ZYDIS_MNEMONIC_IDIV && !next->second.incoming)) {
                 const auto ext=m==ZYDIS_MNEMONIC_DIV ? 0u : m==ZYDIS_MNEMONIC_CDQ ? 32u : 64u;
-                if (ext) it=following;
-                if (!constant_division(state,it->second,ext)) return {};
-                written|=5u;
+                if (ext) ++pc;
+                if (!operands(inputs,ext!=0) || !constant_division(state,program.steps[pc].row->second,ext) ||
+                    !publish()) return {};
                 arithmetic=true;
                 continue;
             }
+            if (!operands(inputs)) return {};
             if (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) {
-                const auto next=std::next(it);
-                if (!merged && next!=frame.restore && next->second.ins.meta.category==ZYDIS_CATEGORY_SETCC) {
+                if (!phi) {
                     if (!predicate_exit(it)) return {};
                     result_ip=next->first;
                     break;
                 }
-                const auto first=it;
-                if (merged || !diamond(code,it,reg)) return {};
-                if (trace && it!=frame.restore) {
-                    // The join has one local binding for both arms. The
-                    // two possible definitions need not be consecutive.
-                    trace->ends.resize(rows.size()-1,0);
-                    for (auto src=first;src!=it;++src)
-                        if (src->second.ins.mnemonic!=ZYDIS_MNEMONIC_JMP) trace->rvas.push_back(src->first);
-                    trace->ends.push_back(static_cast<std::uint32_t>(trace->rvas.size()));
-                }
-                merged=true;
-                if (it==frame.restore) {
-                    joined_exit=true;
-                    break;
-                }
+                if (pc+1!=phi->branch) return {};
+                const auto cmp=comparison(it);
+                if (!cmp || !(predicate=condition(*cmp,next->second.ins.mnemonic,false,true))) return {};
+                continue;
             }
-            if (!step(it->first,it->second) || rows.size()>16) return {};
+            if (!format(ip,op) || !publish()) return {};
         }
         // Without private stores, leave the existing unframed or untyped
         // input rendering alone. Only recover a framed calculation whose
         // actual stack reads all agree with an integer/pointer signature.
-        if (slots.empty() && (frame.pushed_word || !frame.bp || rows.empty() || unnamed_input || !arithmetic))
+        if (!program.stores && (frame.pushed_word || !frame.bp || rows.empty() || unnamed_input || !arithmetic))
             return {};
         // No extra guessed names beside actual debug locals, and no
         // change to the existing instruction view for a plain copy.
         if (!source_names.empty() && (!arithmetic || rows.size()!=source_names.size())) return {};
-        if (std::any_of(slots.begin(),slots.end(),[](const auto &cell){return !cell.read;}))
-            return {};
-        if (frame.restore->second.incoming && !joined_exit) return {};
         // EAX already zero-extends a dword. Keep the explicit outer
         // conversion for declared 64-bit returns and named local values.
         const bool dword=!width && state.regs[0].width==32 && state.regs[0].text.starts_with("u32(") &&
-            std::any_of(slots.begin(),slots.end(),[](const auto &c){return c.offset>0;});
+            program.homes;
         auto result=read_reg(state,dword ? ZYDIS_REGISTER_EAX : reg);
         if (!result) return {};
         rows.push_back({result_ip,"return "+expression(*result)});
@@ -2577,6 +2525,7 @@ struct ScalarSlots {
         return expression(*result);
     }
 };
+
 
 // The high half of a product is not an ordinary wrapping multiplication.
 // Follow only register arithmetic ending in a near return. Unknown uses of
@@ -3753,9 +3702,9 @@ std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,b
                     op.ops[1].mem.base==ZYDIS_REGISTER_RBP);
         })) {
         if (const auto frame=ScalarFrame::find(code,*image,entry)) {
-            ScalarSlots locals{*frame,types,entry,State(sysv,named,entry)};
+            ScalarExpressions locals{*frame,types,entry,State(sysv,named,entry)};
             NativeSourceMap trace;
-            if (auto result=locals.run(*image,code,declared_width,fields,sources ? &trace : nullptr)) {
+            if (auto result=locals.render(*image,code,declared_width,fields,sources ? &trace : nullptr)) {
                 if (sources) sources->push_back(std::move(trace));
                 return result;
             }
