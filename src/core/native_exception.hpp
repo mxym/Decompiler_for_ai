@@ -2,11 +2,13 @@
 #include "native_image.hpp"
 #include "dfa/native_query.hpp"
 #include <array>
+#include <memory>
 
 namespace dfa::native {
 // Extra work only after a verified jump into an inherited cold frame.
 // The same budget covers all siblings and all nested landing pads.
 inline constexpr unsigned split_landing_budget=16384;
+struct CFGExceptionEdges;
 struct ExceptionPaths {
     struct Path {
         std::uint32_t entry;
@@ -19,6 +21,9 @@ struct ExceptionPaths {
         std::vector<std::uint32_t> continuations;
         std::vector<std::pair<std::uint32_t,std::uint32_t>> ranges;
         bool pc_incomplete=false, exits_incomplete=false;
+        bool mapped() const { return end || !ranges.empty(); }
+        bool protects(std::uint32_t at) const;
+        bool resumes_at(std::uint32_t at) const;
     };
     std::string format;
     std::vector<Path> paths;
@@ -28,6 +33,8 @@ struct ExceptionPaths {
     // Actual handler actions, independent of the amount of text requested.
     bool cleanup_only = false;
     bool split_incomplete = false;
+    bool trusted() const { return gnu_roots || seh_roots || msvc_roots; }
+    std::shared_ptr<const CFGExceptionEdges> graph_edges() const;
     std::string scope() const;
     NativeAnswer page(unsigned limit,unsigned skip) const;
 };

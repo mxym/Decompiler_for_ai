@@ -1,4 +1,5 @@
 #include "native_local.hpp"
+#include "native_micro_ir.hpp"
 #include "native_apx.hpp"
 #include "native_branch.hpp"
 #include "native_call_inputs.hpp"
@@ -44,18 +45,7 @@ struct ReturnPaths {
     }
 };
 struct OriginCache::Data {
-    struct Instruction {
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT];
-        void assign(const Instruction &source) {
-            ins=source.ins;
-            // The selected decoder initializes just the active operands.
-            // Most data-flow instructions have one or two.
-            if (ins.operand_count==2) std::memcpy(op,source.op,2*sizeof(*op));
-            else if (ins.operand_count==1) op[0]=source.op[0];
-            else std::memcpy(op,source.op,ins.operand_count*sizeof(*op));
-        }
-    };
+    using Instruction=MicroInstruction;
     struct FrameEffect {
         enum Kind { Reset, Convention, Private, DropBase } kind=Reset;
         enum class RuntimeWrite : std::uint8_t { Unknown, Read, Copy, Wide, Fill };
@@ -68,7 +58,7 @@ struct OriginCache::Data {
         bool has_bp=false;
         FrameEffect effect;
     };
-    static constexpr unsigned call_bits=6,bits=8;
+    static constexpr unsigned call_bits=6;
     static unsigned index(std::uint32_t ip,unsigned width) {return (ip*2654435769u)>>(32-width);}
     std::array<Call,1u<<call_bits> calls;
     struct Leaf {
@@ -77,10 +67,7 @@ struct OriginCache::Data {
         bool stores=false;
     };
     std::array<Leaf,1u<<call_bits> leaves;
-    // Keep tags together so a first query only touches the instructions
-    // it really decodes. Zero is empty, a valid tag is its RVA plus one.
-    std::array<std::uint32_t,1u<<bits> tags{};
-    std::array<Instruction,1u<<bits> decoded;
+    MicroIR instructions;
 };
 OriginCache::OriginCache()=default;
 OriginCache::~OriginCache()=default;
@@ -96,19 +83,13 @@ struct Decoder {
         cache=owner->data.get();
     }
     bool read(const Image &image, std::uint32_t ip, Instruction &out) const {
-        const auto index=OriginCache::Data::index(ip,OriginCache::Data::bits);
-        if (cache && ip!=UINT32_MAX && cache->tags[index]==ip+1) {
-            out.assign(cache->decoded[index]);
-            return true;
+        if (!cache) {
+            const auto bytes=image.at(ip,true);
+            return !bytes.empty() && intel_decoder().read_data_selected(bytes,out.ins,out.op);
         }
-        // Keep implicit data writes. For instructions whose only hidden
-        // operands are flags or IP, reuse the visible operand cache.
-        const auto bytes=image.at(ip,true);
-        if (bytes.empty() || !intel_decoder().read_data_selected(bytes,out.ins,out.op)) return false;
-        if (cache) {
-            cache->decoded[index].assign(out);
-            cache->tags[index]=ip+1;
-        }
+        const auto selected=cache->instructions.read(image,ip);
+        if (!selected) return false;
+        out.assign(*selected.decoded);
         return true;
     }
     std::string format(const Instruction &i, std::uint64_t va) const {
@@ -234,46 +215,13 @@ bool binary_update(ZydisMnemonic m) {
     default: return false;
     }
 }
-bool shift_or_rotate(ZydisMnemonic m) {
-    return m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR ||
-           m==ZYDIS_MNEMONIC_ROL || m==ZYDIS_MNEMONIC_ROR;
-}
-bool carry_rotate(ZydisMnemonic m) { return m == ZYDIS_MNEMONIC_RCL || m == ZYDIS_MNEMONIC_RCR; }
-bool funnel_shift(ZydisMnemonic m) { return m == ZYDIS_MNEMONIC_SHLD || m == ZYDIS_MNEMONIC_SHRD; }
-struct ShiftCount {
-    unsigned masked = 0, effective = 0;
-    bool immediate = false;
-};
-ShiftCount shift_count(const Instruction &op) {
-    const auto &count = op.op[op.ins.operand_count_visible - 1];
-    if (count.type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
-    const auto width = op.op[0].size;
-    const auto masked = static_cast<unsigned>(count.imm.value.u) & (width == 64 ? 63u : 31u);
-    unsigned effective = masked;
-    if (carry_rotate(op.ins.mnemonic)) effective %= width + 1;
-    else if (op.ins.mnemonic == ZYDIS_MNEMONIC_ROL || op.ins.mnemonic == ZYDIS_MNEMONIC_ROR) effective %= width;
-    return {masked, effective, true};
-}
-enum class ShiftWrite { Written, Possible, Unchanged };
-// The destination bits of the legacy in-place shifts depend on the effective
-// count. A 32-bit destination also zeroes the upper half on a zero count.
-ShiftWrite shift_write(const Instruction &op) {
-    const auto m=op.ins.mnemonic;
-    if (!shift_or_rotate(m) && !carry_rotate(m) && !funnel_shift(m)) return ShiftWrite::Written;
-    const auto count=shift_count(op);
-    if (!count.immediate) return ShiftWrite::Possible;
-    if (!count.effective) return ShiftWrite::Unchanged;
-    return funnel_shift(m) && count.effective>op.op[0].size ? ShiftWrite::Possible : ShiftWrite::Written;
-}
-bool opaque(const ZydisDecodedInstruction &ins) {
-    switch (ins.meta.category) {
-    case ZYDIS_CATEGORY_SYSCALL: case ZYDIS_CATEGORY_SYSRET: case ZYDIS_CATEGORY_INTERRUPT:
-    case ZYDIS_CATEGORY_SYSTEM: case ZYDIS_CATEGORY_UINTR: case ZYDIS_CATEGORY_VTX: case ZYDIS_CATEGORY_SGX:
-        return true;
-    default: return ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR || ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN ||
-                    ins.mnemonic==ZYDIS_MNEMONIC_XABORT;
-    }
-}
+using micro::shift_or_rotate;
+using micro::carry_rotate;
+using micro::funnel_shift;
+using micro::shift_count;
+using micro::ShiftWrite;
+using micro::shift_write;
+using micro::opaque;
 
 // Identify the portion copied by a MOV, including the zero extension of
 // a 32-bit destination. Some high bytes have no standalone x86 register.

@@ -327,6 +327,7 @@ bool replay_listing(const Image &image,std::uint32_t start,std::uint32_t end,
 // Resolve each direct transfer once, including calls into decoded code.
 // The map's node addresses stay stable for the lifetime of the function.
 void link_targets(FunctionCode &code) {
+    code.cfg.reset();
     if (!code.has_targets)
         return;
     for (const auto &item : code.switches) {
@@ -7062,6 +7063,7 @@ bool retain_entry_prefix(std::uint32_t entry,FunctionCode &code) {
         next+=op.ins.length;
     }
     if (stop==code.ops.begin()) return false;
+    code.cfg.reset();
     code.ops.erase(stop,code.ops.end());
     code.switches.clear();
     code.jumps.clear();
@@ -7763,6 +7765,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             discover(image,start,end,recent || mode!=NativeMode::FunctionAssembly,code,false,4096,split_budget);
         }
         finish_transfers(image,start,code,replayed);
+    }
+    if (!code.cfg_eh && exception_paths && !code.fragment && !code.inferred &&
+        !code.windowed && !code.overlap && code.bound==end) {
+        code.cfg_eh=exception_paths->graph_edges();
+        if (code.cfg_eh) code.cfg.reset();
     }
     if (large && (code.apx || code.ops.size()>4096 || (code.resume_rva && code.ops.size()==4096))) {
         *large=true;

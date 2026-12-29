@@ -8,6 +8,7 @@
 #include "native_exception.hpp"
 #include "native_elf.hpp"
 #include "native_function.hpp"
+#include "native_function_cfg.hpp"
 #include "native_flow.hpp"
 #include "search_blocks.hpp"
 #include "search_captured.hpp"
@@ -709,27 +710,21 @@ std::uint32_t exception_key(const native::Image &image,const native::Image::Runt
     return piece.handler && !image.at(piece.handler,true).empty() ? piece.handler : 0;
 }
 using ExceptionPath=native::ExceptionPaths::Path;
-bool trusted_entries(const native::ExceptionPaths &paths) {
-    return paths.gnu_roots || paths.seh_roots || paths.msvc_roots;
+// Only the owner of a complete physical range may contribute exception
+// edges. A fragment selected with --from has a different entry contract.
+const native::ExceptionPaths *graph_paths(const native::Image &image,native::FlowRange range,
+                                          native::ExceptionCache &cache) {
+    if (!range.end) return nullptr;
+    const auto owner=image.runtime_piece(range.start);
+    if (!owner || owner->entry!=range.start || owner->begin!=range.start ||
+        owner->end!=range.end || owner->entry_end!=range.end || !exception_key(image,*owner)) return nullptr;
+    return &cache.get(*owner);
 }
-bool mapped(const ExceptionPath &p) {
-    return p.end || !p.ranges.empty();
-}
-bool protects(const ExceptionPath &p,std::uint32_t at) {
-    if (p.begin<=at && at<p.end) return true;
-    const auto after=std::upper_bound(p.ranges.begin(),p.ranges.end(),at,
-        [](auto ip,const auto &span){return ip<span.first;});
-    return after!=p.ranges.begin() && at<(after-1)->second;
-}
-bool resumes_at(const ExceptionPath &p,std::uint32_t at) {
-    return at && std::find(p.continuations.begin(),p.continuations.end(),at)!=p.continuations.end();
-}
-// Only narrow the list where the metadata actually maps PCs. A cleanup
-// action without its own PC map remains available through the owner.
+
 NativeAnswer handler_page(const native::ExceptionPaths &paths,std::uint32_t at,
                           unsigned limit,unsigned skip,bool exact) {
     NativeAnswer answer;
-    if (std::none_of(paths.paths.begin(),paths.paths.end(),mapped)) {
+    if (std::ranges::none_of(paths.paths,&ExceptionPath::mapped)) {
         if (!exact || paths.paths.empty()) return paths.page(limit,skip);
         answer.scope=paths.scope();
         if (answer.scope.find("protected PCs unknown")==answer.scope.npos) answer.scope+="; protected PCs unknown";
@@ -738,8 +733,8 @@ NativeAnswer handler_page(const native::ExceptionPaths &paths,std::uint32_t at,
     answer.scope=paths.scope()+"; protected ranges at +0x"+native::hex_rva(at);
     bool unmapped=false;
     for (const auto &p:paths.paths) {
-        if (!mapped(p)) unmapped=true;
-        if (!protects(p,at)) continue;
+        if (!p.mapped()) unmapped=true;
+        if (!p.protects(at)) continue;
         if (skip) {--skip;continue;}
         if (answer.lines.size()==limit) {answer.limited=true;break;}
         answer.lines.push_back({p.entry,p.kind+(p.detail.empty() ? "" : " "+p.detail)});
@@ -757,7 +752,7 @@ std::string exception_label(const native::ExceptionPaths &paths,std::uint32_t at
             : "LSDA lists no landing pads (personality unverified)";
     }
     const auto specific=at!=entry && std::any_of(items.begin(),items.end(),[&](const auto &p){
-        return p.entry==at || resumes_at(p,at);
+        return p.entry==at || p.resumes_at(at);
     });
     std::string result=specific ? "exception entry" : "normal flow; EH";
     if (at==entry && paths.gnu_roots && items.size()>1) {
@@ -777,7 +772,7 @@ std::string exception_label(const native::ExceptionPaths &paths,std::uint32_t at
         if (second) result+=", +0x"+native::hex_rva(second);
         if (more) result+=", ...";
     } else {
-        const bool scoped=!specific && at!=entry && std::any_of(items.begin(),items.end(),mapped);
+        const bool scoped=!specific && at!=entry && std::ranges::any_of(items,&ExceptionPath::mapped);
         // A folded row can start at an earlier setup instruction.
         // Keep the interval whenever the row crosses its boundary.
         // Full requests and handlers always keep the protected ranges.
@@ -785,10 +780,10 @@ std::string exception_label(const native::ExceptionPaths &paths,std::uint32_t at
         unsigned matches=0;
         bool unmapped=false;
         for (const auto &p:items) {
-            const bool resume=specific && resumes_at(p,at);
+            const bool resume=specific && p.resumes_at(at);
             if (specific && p.entry!=at && !resume) continue;
-            if (scoped && !protects(p,at)) {
-                unmapped|=!mapped(p);
+            if (scoped && !p.protects(at)) {
+                unmapped|=!p.mapped();
                 continue;
             }
             if (++matches>2) continue;
@@ -796,7 +791,7 @@ std::string exception_label(const native::ExceptionPaths &paths,std::uint32_t at
             if (resume) result+="resume after ";
             result+=p.kind+" +0x"+native::hex_rva(p.entry);
             if (p.filter) result+=" via +0x"+native::hex_rva(p.filter);
-            if (p.end && (!point || !protects(p,*row_pc)))
+            if (p.end && (!point || !p.protects(*row_pc)))
                 result+=" for [+0x"+native::hex_rva(p.begin)+",+0x"+native::hex_rva(p.end)+")";
             else if (!p.ranges.empty()) result+=" ("+std::to_string(p.ranges.size())+" ranges)";
         }
@@ -807,7 +802,7 @@ std::string exception_label(const native::ExceptionPaths &paths,std::uint32_t at
         if (!specific && at!=entry && !scoped) result+="; protected PCs unknown";
     }
     if (paths.split_incomplete) result+="; partial: nested EH";
-    if (!trusted_entries(paths)) result+=" (layout only)";
+    if (!paths.trusted()) result+=" (layout only)";
     else if (paths.format.find("unverified")!=std::string::npos) result+=" (personality unverified)";
     return result;
 }
@@ -874,7 +869,7 @@ struct FunctionLocations {
     static std::vector<std::uint32_t> secondary_entries(const native::Image::RuntimePiece &owner,
             const native::ExceptionPaths *paths,const std::vector<std::uint32_t> &direct) {
         auto roots=direct;
-        if (paths && trusted_entries(*paths)) {
+        if (paths && paths->trusted()) {
             const auto add=[&](auto ip) {
                 if (ip>owner.begin && ip<owner.end && (roots.empty() || roots.back()!=ip)) roots.push_back(ip);
             };
@@ -893,19 +888,19 @@ struct FunctionLocations {
     // fragment, never with one landing pad's values or frame state.
     std::optional<std::uint32_t> exception_page(const native::Image::RuntimePiece &owner,
             const native::ExceptionPaths &paths,std::uint32_t at,HandlerSite &eh) const {
-        if (at==owner.entry || !trusted_entries(paths)) return {};
+        if (at==owner.entry || !paths.trusted()) return {};
         if (owner.begin!=owner.entry || owner.end!=owner.entry_end ||
             at<=owner.begin || at>=owner.end) return exception_root(owner,paths,at);
         eh.checked=true;
         eh.at=at;
-        for (const auto &p:paths.paths) if (p.entry==at || resumes_at(p,at)) return at;
+        for (const auto &p:paths.paths) if (p.entry==at || p.resumes_at(at)) return at;
         const native::FlowRange primary{owner.begin,owner.end};
         if (!session) session.emplace(image,gpu);
         if (!unlisted(session->position(primary,at))) return {};
         const auto direct=incoming_jumps(owner,&paths);
         const auto roots=secondary_entries(owner,&paths,direct);
         if (roots.empty()) return {};
-        if (const auto site=session->secondary_anchor(primary,roots,at,direct)) {
+        if (const auto site=session->secondary_anchor(primary,roots,at,direct,&paths)) {
             eh.local_only=site->local_only;
             eh.shared=!site->sole;
             eh.via_jump=site->via_jump;
@@ -945,8 +940,8 @@ struct FunctionLocations {
             if (page.error.empty()) return page;
         }
         if (!result->scope.empty()) result->scope+="; ";
-        if (sole && paths && trusted_entries(*paths) &&
-            std::ranges::any_of(paths->paths,[&](const auto &p){return p.entry==sole || resumes_at(p,sole);})) {
+        if (sole && paths && paths->trusted() &&
+            std::ranges::any_of(paths->paths,[&](const auto &p){return p.entry==sole || p.resumes_at(sole);})) {
             if (terse && mode==NativeMode::Branch && paths->gnu_roots &&
                 paths->format.find("unverified")==std::string::npos)
                 result->scope+="landing pad +0x"+native::hex_rva(sole);
@@ -963,10 +958,10 @@ struct FunctionLocations {
     // merge its incoming registers or flags into the ordinary function.
     std::optional<std::uint32_t> exception_root(const native::Image::RuntimePiece &owner,
             const native::ExceptionPaths &paths,std::uint32_t at) const {
-        if (at==owner.entry || !trusted_entries(paths)) return {};
+        if (at==owner.entry || !paths.trusted()) return {};
         std::vector<std::uint32_t> roots;
         for (const auto &p:paths.paths) {
-            if (p.entry==at || resumes_at(p,at)) return at;
+            if (p.entry==at || p.resumes_at(at)) return at;
             auto add=[&](auto dest) {
                 if (dest>=owner.begin && dest<at && dest!=owner.entry) roots.push_back(dest);
             };
@@ -1102,7 +1097,9 @@ struct FunctionHistory {
             transfers+=sizeof(native::TransferNotes::value_type)+4*sizeof(void*)+note.storage_bytes();
         const auto bytes=fn.pool.trim_spare_pages()+sizeof(fn)+fn.series.storage_bytes()+transfers+
             (fn.body->rows.capacity()+fn.body->alternatives.capacity())*sizeof(native::BodyRow)+
-            fn.code->ops.size()*160+fn.code->known_calls.size()*512;
+            fn.code->ops.size()*160+fn.code->known_calls.size()*512+
+            (fn.code->cfg ? fn.code->cfg->storage_bytes() : 0)+
+            (fn.code->cfg_eh ? fn.code->cfg_eh->storage_bytes() : 0);
         if (bytes>budget) return;
         by_entry.emplace(fn.entry,Saved{last,bytes});
         cost+=bytes;
@@ -1324,7 +1321,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             // attribute handlers to an unprotected PC when opening its owner.
             const bool owner=!pc_only && (all_handlers || request.handler_owner || *rva==fn->entry ||
                 (paths.gnu_roots && !paths.paths.empty() && std::ranges::none_of(paths.paths,
-                    [&](const auto &row) { return protects(row,*rva); })));
+                    [&](const auto &row) { return row.protects(*rva); })));
             if (!owner) return handler_page(paths,*rva,limit,skip,pc_only);
             auto page=paths.page(limit,skip);
             if (*rva!=fn->entry) page.scope+="; function +0x"+native::hex_rva(fn->entry);
@@ -1352,7 +1349,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 containing=std::pair{*ip,owner.end};
                 eh.at=*ip;
                 abnormal=true;
-            } else if (terse && trusted_entries(paths) && paths.format.find("unverified")==std::string::npos) {
+            } else if (terse && paths.trusted() && paths.format.find("unverified")==std::string::npos) {
                 // This is a query about the branch's own flags. Keep
                 // normal and exceptional predecessors distinct without
                 // repeating unrelated protected PC ranges on every row.
@@ -1386,7 +1383,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (!from.empty() || root) {
             if (!flow) flow.emplace(image,gpu);
             const auto *saved=history && entry && verified ? history->decoded(range) : nullptr;
-            auto result=flow->local(range,*rva,mode,reg,limit,entry,saved,terse);
+            auto result=flow->local(range,*rva,mode,reg,limit,entry,saved,terse,
+                graph_paths(image,range,exceptions));
             if (from.empty() && containing && !handler && result.lines.empty() && result.error.empty()) {
                 if (const auto owner=image.runtime_piece(*rva))
                     if (auto side=locations.secondary_evidence(*owner,nullptr,*rva,mode,reg,limit,0,terse))
@@ -1760,8 +1758,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             }
             if (!verified && piece && handler) {
                 const auto &paths=exceptions.get(*piece);
-                verified=trusted_entries(paths) && std::any_of(paths.paths.begin(),paths.paths.end(),
-                    [&](const auto &p){return p.entry==*at || resumes_at(p,*at);});
+                verified=paths.trusted() && std::any_of(paths.paths.begin(),paths.paths.end(),
+                    [&](const auto &p){return p.entry==*at || p.resumes_at(*at);});
             }
             start = *at;
             if (handler) eh.at=start;
@@ -2213,7 +2211,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                 if (!flow)
                     flow.emplace(image, gpu);
                 const auto *saved=verified ? history.decoded(*range) : nullptr;
-                auto result = flow->guards(*range,*target,request.limit,request.skip,saved,request.terse_blocks);
+                auto result = flow->guards(*range,*target,request.limit,request.skip,saved,request.terse_blocks,
+                    graph_paths(image,*range,exceptions));
                 if (request.from.empty() && !handler && result.lines.empty() && result.error.empty()) {
                     FunctionLocations locations{image,flow,gpu,&recent,&index};
                     if (const auto owner=image.runtime_piece(*target))

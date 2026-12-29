@@ -10,6 +10,7 @@
 #include "native_field_listing.hpp"
 #include "native_dispatch_targets.hpp"
 #include "native_function.hpp"
+#include "native_function_cfg.hpp"
 #include "native_call_predecessors.hpp"
 #include "native_local.hpp"
 #include "native_noreturn.hpp"
@@ -722,9 +723,6 @@ public:
     }
 };
 
-struct Block {
-    unsigned first, last, taken = missing, fall = missing;
-};
 struct Choice {
     unsigned distance, block;
     bool taken, direct_entry, before_retest = false, table_entry = false;
@@ -765,138 +763,39 @@ struct GuardResult {
         }
     }
 };
-struct Graph {
+// Per-view scratch only. The immutable topology can outlive the full body
+// and can be used by the scalar and origin views at the same time.
+struct FlowAnalysis {
     const Code &code;
     OriginCache &origin;
-    // These labels can be reached without taking any ordinary predecessor.
-    // They participate only in the separate graph for secondary entries.
-    std::vector<std::uint32_t> entries;
+    std::shared_ptr<const FunctionCFG> cfg;
     std::optional<bool> padded_exit;
-    // Allocated only on a failed lookup requiring an earlier frame.
-    // Each entry describes one complete block, never a predecessor path.
     mutable std::vector<BaseRelation> frame_relations;
-    // Union recovered indirect roots with reachable direct CALL targets.
-    // A call can enter these blocks without traversing an ordinary
-    // predecessor. It supplies neither predecessor flags nor definitions.
-    std::vector<std::uint32_t> call_roots;
-    bool call_entry(unsigned block,std::uint32_t entry) const {
-        if (call_roots.empty()) return false;
-        const auto ip=code.ops[blocks[block].first].ip;
-        return ip!=entry && std::binary_search(call_roots.begin(),call_roots.end(),ip);
-    }
-    bool has_extra_entry(std::uint32_t entry) const {
-        // Recursion to the ordinary entry cannot bypass the prologue.
-        // An indirect root may still be outside a partial listing.
-        return !entries.empty() || call_roots.size()>1 || (!call_roots.empty() && call_roots.front()!=entry) ||
-            std::ranges::any_of(code.call_entries,[&](auto ip){return ip!=entry;});
-    }
-    bool external(unsigned block) const {
-        return !entries.empty() &&
-            std::binary_search(entries.begin(),entries.end(),code.ops[blocks[block].first].ip);
-    }
-    std::vector<Block> blocks;
-    std::vector<unsigned> owner, offsets, parents, distances;
-    std::vector<std::array<cl_uint, 4>> branches;
-    std::vector<std::pair<unsigned,unsigned>> switch_edges;
+    std::vector<unsigned> distances;
     gpu::Buffer gpu_offsets, gpu_parents, depth, front, next, count, gpu_branches, gpu_choices;
     std::array<GuardResult, 4> recent;
     unsigned next_result = 0;
-    bool uploaded = false, may_repeat = false;
+    bool uploaded = false;
+
+    FlowAnalysis(const Code &c,OriginCache &cache,std::shared_ptr<const FunctionCFG> plan)
+        : code(c),origin(cache),cfg(std::move(plan)) {}
+
     std::size_t storage_bytes() const {
-        auto size=sizeof(Graph)+blocks.capacity()*sizeof(Block)+entries.capacity()*sizeof(entries.front())+
-            frame_relations.capacity()*sizeof(BaseRelation)+call_roots.capacity()*sizeof(std::uint32_t)+
-            (owner.capacity()+offsets.capacity()+parents.capacity()+distances.capacity())*sizeof(unsigned)+
-            branches.capacity()*sizeof(branches.front())+switch_edges.capacity()*sizeof(switch_edges.front());
+        auto size=sizeof(FlowAnalysis)+cfg->storage_bytes()+frame_relations.capacity()*sizeof(BaseRelation)+
+                  distances.capacity()*sizeof(unsigned);
+        if (cfg->exceptions) size+=cfg->exceptions->storage_bytes();
         for (const auto &result:recent)
             size+=result.choices.capacity()*sizeof(Choice)+result.arms.capacity()*sizeof(result.arms.front());
         return size+gpu_offsets.size+gpu_parents.size+depth.size+front.size+next.size+count.size+
                gpu_branches.size+gpu_choices.size;
     }
-    Graph(const Code &c,OriginCache &cache) : code(c), origin(cache), call_roots(c.call_entries), owner(c.ops.size()) {
-        auto label = code.labels.begin();
-        for (unsigned i = 0; i < code.ops.size(); ++i) {
-            const auto &op = code.ops[i];
-            // CALL +0 pushes its return address on this very path.
-            if (op.flow==Flow::Call && op.target!=missing && op.target!=op.ip+op.length &&
-                op.target>=code.ops.front().ip && op.target<=code.ops.back().ip)
-                call_roots.push_back(op.target);
-            while (label != code.labels.end() && *label < op.ip)
-                ++label;
-            if (!i || (label != code.labels.end() && *label == op.ip) || code.ops[i - 1].stops() ||
-                code.ops[i - 1].flow == Flow::Conditional || code.ops[i - 1].ip + code.ops[i - 1].length != op.ip)
-                blocks.push_back({i, i});
-            blocks.back().last = i;
-            owner[i] = static_cast<unsigned>(blocks.size() - 1);
-        }
-        if (!call_roots.empty()) {
-            std::sort(call_roots.begin(),call_roots.end());
-            call_roots.erase(std::unique(call_roots.begin(),call_roots.end()),call_roots.end());
-            std::erase_if(call_roots,[&](auto ip){return block_at(ip)==missing;});
-        }
-        offsets.resize(blocks.size() + 1);
-        for (auto &b : blocks) {
-            const auto &op = code.ops[b.last];
-            if (op.flow == Flow::Jump || op.flow == Flow::Conditional)
-                b.taken = block_at(op.target);
-            if (!op.stops() && b.last + 1 < code.ops.size() && op.ip + op.length == code.ops[b.last + 1].ip)
-                b.fall = owner[b.last + 1];
-            if (b.taken != missing) {
-                ++offsets[b.taken + 1];
-                may_repeat |= b.taken <= owner[b.last];
-            }
-            if (b.fall != missing && b.fall != b.taken)
-                ++offsets[b.fall + 1];
-            if (op.flow == Flow::Conditional)
-                branches.push_back({owner[b.last], b.taken, b.fall, 0});
-        }
-        for (const auto &[ip,targets]:code.jumps) {
-            const auto source=block_at(ip);
-            for (auto address:targets) {
-                const auto target=block_at(address);
-                if (target!=missing) switch_edges.emplace_back(source,target);
-            }
-        }
-        for (const auto &[ip,table] : code.switches) {
-            const auto source=block_at(ip);
-            table.each_transfer([&](auto address,unsigned) {
-                const auto target=block_at(address);
-                if (target!=missing) switch_edges.emplace_back(source,target);
-            });
-        }
-        std::sort(switch_edges.begin(),switch_edges.end());
-        switch_edges.erase(std::unique(switch_edges.begin(),switch_edges.end()),switch_edges.end());
-        for (const auto &[source, target] : switch_edges) {
-            ++offsets[target + 1];
-            may_repeat |= target <= source;
-        }
-        for (std::size_t i = 1; i < offsets.size(); ++i)
-            offsets[i] += offsets[i - 1];
-        parents.resize(offsets.back());
-        auto cursors = offsets;
-        for (const auto &[source,target] : switch_edges) parents[cursors[target]++]=source;
-        for (unsigned i = 0; i < blocks.size(); ++i) {
-            const auto &b = blocks[i];
-            if (b.taken != missing)
-                parents[cursors[b.taken]++] = i;
-            if (b.fall != missing && b.taken != b.fall)
-                parents[cursors[b.fall]++] = i;
-        }
-    }
-    unsigned block_at(std::uint32_t ip) const {
-        auto it = std::lower_bound(code.ops.begin(), code.ops.end(), ip,
-                                   [](const Op &op, unsigned at) { return op.ip < at; });
-        return it == code.ops.end() || it->ip != ip ? missing : owner[it - code.ops.begin()];
-    }
-    std::span<const unsigned> predecessors(unsigned block) const {
-        return std::span(parents).subspan(offsets[block],offsets[block+1]-offsets[block]);
-    }
     bool device_result(gpu::Device &d, unsigned target, GuardResult &result) {
         // Each conditional edge can produce at most one row.
-        const auto capacity = static_cast<cl_uint>(branches.size());
+        const auto capacity = static_cast<cl_uint>(cfg->branches.size());
         if (!capacity) return true;
         if (!gpu_branches.value) {
-            const auto n = branches.size() * sizeof(branches.front());
-            if (!d.reserve(gpu_branches, n, CL_MEM_READ_ONLY) || !d.write(gpu_branches, branches.data(), n)) {
+            const auto n = cfg->branches.size() * sizeof(cfg->branches.front());
+            if (!d.reserve(gpu_branches, n, CL_MEM_READ_ONLY) || !d.write(gpu_branches, cfg->branches.data(), n)) {
                 gpu_branches.reset();
                 return false;
             }
@@ -916,12 +815,12 @@ struct Graph {
     static constexpr unsigned frontier_width = 128;
     bool gpu_bfs(gpu::Device &d, unsigned target, GuardResult &result, std::span<const unsigned> seeds = {},
                  cl_uint level = 0) {
-        const auto bytes = blocks.size() * sizeof(cl_uint);
+        const auto bytes = cfg->blocks.size() * sizeof(cl_uint);
         if (!uploaded) {
-            if (!d.reserve(gpu_offsets, offsets.size() * 4, CL_MEM_READ_ONLY) ||
-                !d.write(gpu_offsets, offsets.data(), offsets.size() * 4) ||
-                !d.reserve(gpu_parents, parents.size() * 4, CL_MEM_READ_ONLY) ||
-                !d.write(gpu_parents, parents.data(), parents.size() * 4) ||
+            if (!d.reserve(gpu_offsets, cfg->offsets.size() * 4, CL_MEM_READ_ONLY) ||
+                !d.write(gpu_offsets, cfg->offsets.data(), cfg->offsets.size() * 4) ||
+                !d.reserve(gpu_parents, cfg->parents.size() * 4, CL_MEM_READ_ONLY) ||
+                !d.write(gpu_parents, cfg->parents.data(), cfg->parents.size() * 4) ||
                 !d.reserve(depth, bytes, CL_MEM_READ_WRITE) || !d.reserve(front, bytes, CL_MEM_READ_WRITE) ||
                 !d.reserve(next, bytes, CL_MEM_READ_WRITE) || !d.reserve(count, 8, CL_MEM_READ_WRITE))
                 return false;
@@ -946,7 +845,7 @@ struct Graph {
                 // independent work. Resume at the exact frontier on the host.
                 if (size && size < frontier_width && state[1] - level == 64) {
                     std::vector<unsigned> tail(size);
-                    distances.resize(blocks.size());
+                    distances.resize(cfg->blocks.size());
                     if (!d.read(depth, distances.data(), bytes) || !d.read(next, tail.data(), size * sizeof(unsigned)))
                         return false;
                     cpu_bfs(tail);
@@ -961,15 +860,15 @@ struct Graph {
                     !d.read(count, &size, 4))
                     return false;
             }
-            if (size > blocks.size())
+            if (size > cfg->blocks.size())
                 return false;
             std::swap(front, next);
         }
         return device_result(d, target, result);
     }
     void expand(unsigned v, std::vector<unsigned> &queue) {
-        for (auto i = offsets[v]; i < offsets[v + 1]; ++i) {
-            const auto p = parents[i];
+        for (auto i = cfg->offsets[v]; i < cfg->offsets[v + 1]; ++i) {
+            const auto p = cfg->parents[i];
             if (distances[p] != missing)
                 continue;
             distances[p] = distances[v] + 1;
@@ -981,7 +880,7 @@ struct Graph {
             expand(queue[i], queue);
     }
     void cpu_distances(unsigned target) {
-        distances.assign(blocks.size(), missing);
+        distances.assign(cfg->blocks.size(), missing);
         distances[target] = 0;
         std::vector<unsigned> queue{target};
         cpu_bfs(queue);
@@ -991,12 +890,12 @@ struct Graph {
     // Forced mode also runs the branch selection on a wholly serial graph.
     gpu::Device *find_choices(unsigned target, GpuMode mode, GuardResult &result) {
         auto *device = gpu::Device::get(mode, false);
-        if (mode == GpuMode::On && blocks.size() <= frontier_width) {
+        if (mode == GpuMode::On && cfg->blocks.size() <= frontier_width) {
             if (!gpu_bfs(*device, target, result))
                 throw std::runtime_error("GPU control-flow traversal failed");
             return device;
         }
-        distances.assign(blocks.size(), missing);
+        distances.assign(cfg->blocks.size(), missing);
         distances[target] = 0;
         std::vector<unsigned> queue{target};
         for (std::size_t first = 0; first < queue.size();) {
@@ -1015,14 +914,14 @@ struct Graph {
             }
             while (first < end) expand(queue[first++], queue);
         }
-        if (mode == GpuMode::On || (mode == GpuMode::Auto && branches.size() >= frontier_width)) {
+        if (mode == GpuMode::On || (mode == GpuMode::Auto && cfg->branches.size() >= frontier_width)) {
             if (!device) device = gpu::Device::get(mode, false);
             const auto bytes = distances.size() * sizeof(unsigned);
             if (device && device->reserve(depth, bytes, CL_MEM_READ_WRITE) &&
                 device->write(depth, distances.data(), bytes) && device_result(*device, target, result)) return nullptr;
             if (mode == GpuMode::On) throw std::runtime_error("GPU control-flow selection failed");
         }
-        for (const auto &b : branches) {
+        for (const auto &b : cfg->branches) {
             if (b[0] == target) continue;
             const auto td = b[1] == missing ? missing : distances[b[1]];
             const auto fd = b[2] == missing ? missing : distances[b[2]];
@@ -1034,7 +933,7 @@ struct Graph {
         return nullptr;
     }
     void host_distances(gpu::Device &device,unsigned target,GpuMode mode) {
-        distances.resize(blocks.size());
+        distances.resize(cfg->blocks.size());
         if (!device.read(depth,distances.data(),distances.size()*sizeof(cl_uint))) {
             if (mode==GpuMode::On) throw std::runtime_error("GPU control-flow distances unavailable");
             cpu_distances(target);
@@ -1042,12 +941,12 @@ struct Graph {
     }
     void table_choices(unsigned target,GuardResult &result,const ReverseDominators *dom) const {
         if (code.switches.empty() || code.overlapping) return;
-        for (std::size_t first=0,last;first<switch_edges.size();first=last) {
-            const auto source=switch_edges[first].first;
+        for (std::size_t first=0,last;first<cfg->switch_edges.size();first=last) {
+            const auto source=cfg->switch_edges[first].first;
             last=first+1;
-            while (last<switch_edges.size() && switch_edges[last].first==source) ++last;
+            while (last<cfg->switch_edges.size() && cfg->switch_edges[last].first==source) ++last;
             if (source==missing || source==target || last-first<2 || distances[source]==missing) continue;
-            const auto &op=code.ops[blocks[source].last];
+            const auto &op=code.ops[cfg->blocks[source].last];
             if (op.flow!=Flow::IndirectJump) continue;
             const auto ip=op.ip;
             const auto found=code.switches.find(ip);
@@ -1059,13 +958,13 @@ struct Graph {
             unsigned distance=missing;
             bool repeat=false;
             for (auto i=first;i<last;++i) {
-                const auto arm=switch_edges[i].second;
+                const auto arm=cfg->switch_edges[i].second;
                 if (distances[arm]==missing) continue;
                 // An arm which must return to this same dispatch before
                 // reaching the target belongs to an earlier iteration.
                 if (dom && dom->dominates(source,arm)) {repeat=true; continue;}
                 distance=std::min(distance,distances[arm]);
-                result.arms.emplace_back(source,code.ops[blocks[arm].first].ip);
+                result.arms.emplace_back(source,code.ops[cfg->blocks[arm].first].ip);
             }
             const auto count=result.arms.size()-begin;
             if (!count) continue;
@@ -1075,28 +974,28 @@ struct Graph {
             if (direct) {
                 result.arms.resize(begin);
                 if (distance) continue;
-                result.arms.emplace_back(source,code.ops[blocks[target].first].ip);
+                result.arms.emplace_back(source,code.ops[cfg->blocks[target].first].ip);
             }
             result.choices.push_back({distance,source,false,direct,!direct && repeat,distance==0});
         }
     }
     void repeat_choices(unsigned target, GuardResult &result, gpu::Device *device, GpuMode mode) {
         auto successors = [&](unsigned id, const auto &visit) {
-            const auto &block = blocks[id];
+            const auto &block = cfg->blocks[id];
             if (block.taken != missing) visit(block.taken);
             if (block.fall != missing && block.fall != block.taken) visit(block.fall);
-            if (code.ops[block.last].flow != Flow::IndirectJump || switch_edges.empty()) return;
-            auto it = std::lower_bound(switch_edges.begin(), switch_edges.end(), std::pair{id, 0u});
-            for (; it != switch_edges.end() && it->first == id; ++it) visit(it->second);
+            if (code.ops[block.last].flow != Flow::IndirectJump || cfg->switch_edges.empty()) return;
+            auto it = std::lower_bound(cfg->switch_edges.begin(), cfg->switch_edges.end(), std::pair{id, 0u});
+            for (; it != cfg->switch_edges.end() && it->first == id; ++it) visit(it->second);
         };
-        const ReverseDominators dom(target, offsets, parents, successors);
+        const ReverseDominators dom(target, cfg->offsets, cfg->parents, successors);
         if (!code.switches.empty()) {
             if (device) host_distances(*device,target,mode);
             device=nullptr;
             table_choices(target,result,&dom);
         }
         const auto first = result.choices.size();
-        for (const auto &b : branches) {
+        for (const auto &b : cfg->branches) {
             const auto branch = b[0], taken = b[1], fall = b[2];
             if (branch == target || taken == missing || fall == missing || taken == fall ||
                 taken == target || fall == target || !dom.reachable(taken) || !dom.reachable(fall)) continue;
@@ -1109,7 +1008,7 @@ struct Graph {
         if (device) host_distances(*device,target,mode);
         for (auto i = first; i < result.choices.size(); ++i) {
             auto &choice = result.choices[i];
-            const auto &b = blocks[choice.block];
+            const auto &b = cfg->blocks[choice.block];
             choice.distance = distances[choice.taken ? b.taken : b.fall];
         }
     }
@@ -1122,9 +1021,9 @@ struct Graph {
         result.sorted = 0;
         result.choices.clear();
         result.arms.clear();
-        if ((!branches.empty() || !code.switches.empty()) && offsets[target] != offsets[target + 1]) {
+        if ((!cfg->branches.empty() || !code.switches.empty()) && cfg->offsets[target] != cfg->offsets[target + 1]) {
             auto *device = find_choices(target, mode, result);
-            if (may_repeat) repeat_choices(target, result, device, mode);
+            if (cfg->may_repeat) repeat_choices(target, result, device, mode);
             else if (!code.switches.empty()) {
                 if (device) host_distances(*device,target,mode);
                 table_choices(target,result,nullptr);
@@ -1141,7 +1040,10 @@ struct FunctionView {
     std::size_t bytes;
     bool revisited;
     LargeBodyPages::Offsets offsets;
-    std::unique_ptr<Graph> graph;
+    std::unique_ptr<FlowAnalysis> graph;
+    // A complete projection has the same indices as the graph it came
+    // from. Do not pin the source or use another query's recent function.
+    std::weak_ptr<const FunctionCFG> basis;
     struct CallGroup {
         std::uint32_t index,sites;
         std::array<std::uint32_t,2> other_sites{};
@@ -1323,15 +1225,15 @@ struct BranchDecision {
 // A direct Jcc or JMP preserves both the GPRs and vector lanes. Only
 // bridge an edge when every path to this block has to pass through it.
 // Keep the edge in the bounded prefix as a barrier for stack history.
-static void extend_branch_inputs(const Graph &g,unsigned block,std::uint32_t entry,
+static void extend_branch_inputs(const FlowAnalysis &g,unsigned block,std::uint32_t entry,
                                  std::uint32_t writer,branch::Values &inputs,
                                  std::array<Op,branch::Values::limit+1> &joined) {
     auto &code=inputs.code;
-    if (code.empty() || code.size()+2>joined.size() || code.front().ip==entry || g.external(block) ||
-        g.call_entry(block,entry) || writer<code.front().ip || writer>code.back().ip) return;
-    const auto pred=g.predecessors(block);
+    if (code.empty() || code.size()+2>joined.size() || code.front().ip==entry || g.cfg->external(block) ||
+        g.cfg->call_entry(block,entry) || writer<code.front().ip || writer>code.back().ip) return;
+    const auto pred=g.cfg->predecessors(block);
     if (pred.size()!=1 || pred[0]==block) return;
-    const auto &parent=g.blocks[pred[0]];
+    const auto &parent=g.cfg->blocks[pred[0]];
     const auto &tail=g.code.ops[parent.last];
     if (parent.first==parent.last || (tail.flow!=Flow::Jump && tail.flow!=Flow::Conditional)) return;
     ZydisDecodedInstruction ins;
@@ -1371,21 +1273,21 @@ static std::optional<bool> constrained_branch(const branch::Values &values,std::
 // required on every route here. Each intervening assignment, memory
 // operand and change of register identity is checked by the same
 // transfer as the short proof. No loop entry can join this path.
-static std::optional<bool> constrained_history(const Graph &g,const Image &image,unsigned block,
+static std::optional<bool> constrained_history(const FlowAnalysis &g,const Image &image,unsigned block,
                                               unsigned use,std::uint32_t entry,
                                               const ZydisDecodedInstruction &branch,
                                               unsigned &left,std::string &evidence) {
-    const auto first=g.blocks[block].first;
+    const auto first=g.cfg->blocks[block].first;
     if (use<first || use-first>=left) return {};
     struct Parent { unsigned block; bool taken; };
     std::vector<Parent> parents;
     auto count=use-first;
     for (auto at=block;count<left;) {
-        const auto begin=g.blocks[at].first;
-        if (g.code.ops[begin].ip==entry || g.external(at) || g.call_entry(at,entry)) break;
-        const auto pred=g.predecessors(at);
+        const auto begin=g.cfg->blocks[at].first;
+        if (g.code.ops[begin].ip==entry || g.cfg->external(at) || g.cfg->call_entry(at,entry)) break;
+        const auto pred=g.cfg->predecessors(at);
         if (pred.size()!=1) break;
-        const auto &b=g.blocks[pred[0]];
+        const auto &b=g.cfg->blocks[pred[0]];
         if (b.last>=begin || b.taken==b.fall || (b.taken!=at && b.fall!=at) ||
             b.last-b.first+1>left-count || g.code.ops[b.last].flow!=Flow::Conditional) break;
         parents.push_back({pred[0],b.taken==at});
@@ -1406,14 +1308,14 @@ static std::optional<bool> constrained_history(const Graph &g,const Image &image
         return true;
     };
     for (auto it=parents.rbegin();it!=parents.rend();++it) {
-        const auto &b=g.blocks[it->block];
+        const auto &b=g.cfg->blocks[it->block];
         if (!apply(b.first,b.last+1,it->taken)) return {};
     }
     if (!apply(first,use,false)) return {};
     const auto result=path.forced(branch);
     if (!result) return {};
     const auto edge=[&](const Parent &p) {
-        return "+0x"+hex_rva(g.code.ops[g.blocks[p.block].last].ip)+(p.taken ? " taken" : " fall-through");
+        return "+0x"+hex_rva(g.code.ops[g.cfg->blocks[p.block].last].ip)+(p.taken ? " taken" : " fall-through");
     };
     evidence=" via "+edge(parents.back());
     if (parents.size()>2) evidence+=" and "+std::to_string(parents.size()-2)+" intervening guards";
@@ -1423,7 +1325,7 @@ static std::optional<bool> constrained_history(const Graph &g,const Image &image
 
 // Follow only flags still needed at the branch. At a join the same block
 // can be reached with different live flags, or through a loop on a later lap.
-NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,unsigned use,
+NativeAnswer branch_writers(const FlowAnalysis &g,const Image &image,unsigned block,unsigned use,
                             std::uint32_t entry,unsigned limit,BranchDecision *choice=nullptr,const Choice *compact=nullptr,
                             bool terse=false) {
     using namespace xref::conditions;
@@ -1451,15 +1353,15 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
     unsigned left=512;
     bool bounded=false;
     auto walk=[&](unsigned id,unsigned end,ZyanU32 pending,std::uint32_t states) {
-        const auto first=g.blocks[id].first;
+        const auto first=g.cfg->blocks[id].first;
         while (pending && end>first && left) {
             --left;
             pending=flags.scan(image,g.code.ops[--end].ip,pending,prove ? &states : nullptr);
         }
         if (!pending) {possible|=states; return;}
         if (end>first) { bounded=true; return; }
-        const auto incoming=g.predecessors(id);
-        if (incoming.empty() || g.code.ops[first].ip==entry || g.external(id) || g.call_entry(id,entry)) {
+        const auto incoming=g.cfg->predecessors(id);
+        if (incoming.empty() || g.code.ops[first].ip==entry || g.cfg->external(id) || g.cfg->call_entry(id,entry)) {
             flags.unresolved=true;
             // The incoming flags can have any value. A later flag alone
             // may still settle a compound condition, e.g. STC before JBE.
@@ -1476,7 +1378,7 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
             } else {
                 if (seen.size()==64) { bounded=true; continue; }
                 auto next=states;
-                const auto &b=g.blocks[pred];
+                const auto &b=g.cfg->blocks[pred];
                 const auto &tail=g.code.ops[b.last];
                 // A prior Jcc constrains only flags still live here. Include
                 // at most one such edge, so the answer can cite it exactly.
@@ -1498,13 +1400,13 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
     };
     walk(block,use,flags.required,UINT32_MAX);
     for (std::size_t i=0;i<work.size();++i)
-        walk(work[i].block,g.blocks[work[i].block].last+1,work[i].flags,work[i].states);
+        walk(work[i].block,g.cfg->blocks[work[i].block].last+1,work[i].flags,work[i].states);
     if (prove && possible && !bounded) {
         const auto predicate=condition_set(ins.opcode),taken=possible&predicate;
         if (!taken || taken==possible) decision.taken=taken!=0;
         else if (flags.writers.size()==1 && decision.via==missing) {
             const auto &writer=flags.writers.front();
-            const auto first=g.blocks[block].first;
+            const auto first=g.cfg->blocks[block].first;
             std::span<const Op> code=std::span(g.code.ops).subspan(first,use-first);
             std::array<Op,branch::Values::limit+1> joined;
             branch::Values values{image,code,g.origin};
@@ -1545,7 +1447,7 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
         const bool single=flags.writers.size()==1 && !flags.unresolved && !bounded;
         const bool simplify=single && compact && choice && !choice->taken.has_value() &&
             writer.mask==flags.required && flag_branch(ins) && !g.code.overlapping && !image.project;
-        const auto first=g.blocks[block].first;
+        const auto first=g.cfg->blocks[block].first;
         if (simplify && scalar_compare_width(writer.mnemonic) && use>first) {
             const auto &prev=g.code.ops[use-1], &jump=g.code.ops[use];
             if (writer.line.rva==prev.ip && prev.ip+prev.length==jump.ip && jump.target!=missing) {
@@ -1576,32 +1478,32 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
 // A simple induction proof needs a single entry path and a single complete
 // path back to the header. A side entrance, nested loop or exhausted budget
 // falls through to ordinary reaching definitions.
-bool single_path(const Graph &g,unsigned from,unsigned to,std::uint32_t entry,bool function_entry,
+bool single_path(const FlowAnalysis &g,unsigned from,unsigned to,std::uint32_t entry,bool function_entry,
                  std::vector<std::uint32_t> &ips) {
     ips.clear();
     for (;;) {
-        const auto &b=g.blocks[from];
-        if (g.call_entry(from,entry) || b.last-b.first+1>128-ips.size()) return false;
+        const auto &b=g.cfg->blocks[from];
+        if (g.cfg->call_entry(from,entry) || b.last-b.first+1>128-ips.size()) return false;
         for (auto i=b.last+1;i>b.first;--i) ips.push_back(g.code.ops[i-1].ip);
-        const auto pred=g.predecessors(from);
-        if (from==to || (function_entry && g.external(from))) {
+        const auto pred=g.cfg->predecessors(from);
+        if (from==to || (function_entry && g.cfg->external(from))) {
             if (function_entry && !pred.empty()) return false;
             std::reverse(ips.begin(),ips.end());
             return true;
         }
-        if (pred.size()!=1 || g.external(from)) return false;
+        if (pred.size()!=1 || g.cfg->external(from)) return false;
         from=pred.front();
     }
 }
 
-std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
+std::optional<NativeAnswer> loop_origin(const FlowAnalysis &g,const Image &image,unsigned header,std::uint32_t entry,
                                        std::string_view reg,bool known_entry) {
-    const auto pred=g.predecessors(header);
-    const auto entry_block=g.block_at(entry);
-    if (entry_block==missing || g.external(header) || g.call_entry(header,entry) ||
+    const auto pred=g.cfg->predecessors(header);
+    const auto entry_block=g.cfg->block_at(entry);
+    if (entry_block==missing || g.cfg->external(header) || g.cfg->call_entry(header,entry) ||
         pred.size()+(header==entry_block)!=2) return {};
     std::vector<std::uint32_t> cycle,initial;
-    const auto use=g.code.ops[g.blocks[header].first].ip;
+    const auto use=g.code.ops[g.cfg->blocks[header].first].ip;
     for (auto latch : pred) {
         if (!single_path(g,latch,header,entry,false,cycle)) continue;
         if (header!=entry_block) {
@@ -1631,13 +1533,13 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
 // on its own incoming edge. For an incomplete graph, use only direct
 // predecessors, without assuming their entry state or crossing a jump table.
 enum class JoinKind { Operands, Stack, Direct };
-std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsigned join,std::uint32_t entry,
+std::optional<NativeAnswer> joined_paths(const FlowAnalysis &g,const Image &image,unsigned join,std::uint32_t entry,
                                         std::uint32_t use,std::string_view reg,std::span<const std::uint32_t> tail,
                                         bool known_entry,unsigned limit,JoinKind kind,bool follow_xmm=false) {
     const bool direct=kind==JoinKind::Direct;
-    const auto pred=g.predecessors(join);
-    const auto entry_block=g.block_at(entry);
-    if (entry_block==missing || join==entry_block || g.external(join) || g.call_entry(join,entry) ||
+    const auto pred=g.cfg->predecessors(join);
+    const auto entry_block=g.cfg->block_at(entry);
+    if (entry_block==missing || join==entry_block || g.cfg->external(join) || g.cfg->call_entry(join,entry) ||
         pred.size()<2 || pred.size()>4) return {};
     std::vector<std::vector<NativeLine>> paths;
     bool unresolved=false;
@@ -1646,7 +1548,7 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
     std::vector<std::uint32_t> code;
     for (auto id : pred) {
         if (direct) {
-            const auto &edge=g.blocks[id];
+            const auto &edge=g.cfg->blocks[id];
             if ((edge.taken!=join && edge.fall!=join) || edge.last-edge.first+1+tail.size()>128) return {};
             code.clear();
             for (auto i=edge.first;i<=edge.last;++i) code.push_back(g.code.ops[i].ip);
@@ -1691,7 +1593,7 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
     };
     for (std::size_t n=0;n<prefix;++n) append(first[n]);
     for (std::size_t i=0;i<paths.size();++i) {
-        const auto via="via +0x"+hex_rva(g.code.ops[g.blocks[pred[i]].first].ip)+": ";
+        const auto via="via +0x"+hex_rva(g.code.ops[g.cfg->blocks[pred[i]].first].ip)+": ";
         for (auto n=prefix;n<paths[i].size()-suffix;++n) {
             paths[i][n].text.insert(0,via);
             append(std::move(paths[i][n]));
@@ -1703,13 +1605,13 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
 
 // Trace each still-live vector lane over its incoming edges. Revisiting the
 // same block and lanes adds no evidence, including around loop back edges.
-void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
+void xmm_predecessors(const FlowAnalysis &g,const Image &image,unsigned header,std::uint32_t entry,
                       std::span<const XmmPart> live,bool known_entry,NativeAnswer &out,const OriginScan &query) {
     struct Work { unsigned block; XmmPart part; };
     std::vector<Work> todo;
     std::unordered_map<unsigned,unsigned> visited;
-    const auto entry_block=g.block_at(entry);
-    const auto use=g.code.ops[g.blocks[header].first].ip;
+    const auto entry_block=g.cfg->block_at(entry);
+    const auto use=g.code.ops[g.cfg->blocks[header].first].ip;
     constexpr unsigned max_states=128,max_ops=1024;
     unsigned remaining=max_ops;
     bool bounded=false,unresolved=false;
@@ -1748,8 +1650,8 @@ void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uin
             if (known_entry) scan(part,{},true);
             else unresolved=true;
         }
-        const auto pred=g.predecessors(block);
-        if ((pred.empty() && block!=entry_block) || g.external(block) || g.call_entry(block,entry)) unresolved=true;
+        const auto pred=g.cfg->predecessors(block);
+        if ((pred.empty() && block!=entry_block) || g.cfg->external(block) || g.cfg->call_entry(block,entry)) unresolved=true;
         for (auto id:pred) {
             const auto key=id*32+part.id;
             const auto it=visited.find(key);
@@ -1763,7 +1665,7 @@ void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uin
     for (const auto part:live) enqueue(header,part);
     for (std::size_t i=0;i<todo.size();++i) {
         const auto [block,part]=todo[i];
-        const auto &b=g.blocks[block];
+        const auto &b=g.cfg->blocks[block];
         std::array<std::uint32_t,128> path;
         const auto length=b.last-b.first+1;
         const auto size=std::min<unsigned>({length,remaining,static_cast<unsigned>(path.size())});
@@ -1815,7 +1717,7 @@ struct Definitions {
 
 // Collect the last writes reaching the instruction at 'before'. On a
 // back edge the entire starting block can precede its own prefix.
-Definitions reaching_definitions(const Graph &g,const Image &image,unsigned header,unsigned before,
+Definitions reaching_definitions(const FlowAnalysis &g,const Image &image,unsigned header,unsigned before,
                                  std::uint32_t entry,std::string_view reg,bool known_entry,unsigned &remaining) {
     Definitions out;
     const auto use=g.code.ops[before].ip;
@@ -1829,13 +1731,13 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
             out.lines.push_back(std::move(root.lines.front()));
         }
     };
-    const auto entry_block=g.block_at(entry);
+    const auto entry_block=g.cfg->block_at(entry);
     // Work only on predecessors relevant to this register. Shared ancestors
     // and paths around a back edge are visited once, regardless of graph size.
     constexpr unsigned max_blocks=64;
     std::vector<unsigned> todo;
     auto visit=[&](unsigned id,unsigned end) {
-        const auto length=end-g.blocks[id].first;
+        const auto length=end-g.cfg->blocks[id].first;
         if (length) {
             std::array<std::uint32_t,128> path;
             const auto size=std::min<unsigned>({length,remaining,static_cast<unsigned>(path.size())});
@@ -1852,8 +1754,8 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
             if (size<length) { out.bounded=true; return; }
         }
         if (id==entry_block) add_entry();
-        else if (g.predecessors(id).empty() || g.external(id) || g.call_entry(id,entry)) out.unknown=true;
-        for (auto parent : g.predecessors(id)) {
+        else if (g.cfg->predecessors(id).empty() || g.cfg->external(id) || g.cfg->call_entry(id,entry)) out.unknown=true;
+        for (auto parent : g.cfg->predecessors(id)) {
             if (std::find(todo.begin(),todo.end(),parent)!=todo.end()) continue;
             if (todo.size()==max_blocks) { out.bounded=true; break; }
             todo.push_back(parent);
@@ -1863,7 +1765,7 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
     for (std::size_t i=0;i<todo.size();++i) {
         if (!remaining) { out.bounded=true; break; }
         const auto id=todo[i];
-        visit(id,g.blocks[id].last+1);
+        visit(id,g.cfg->blocks[id].last+1);
     }
     std::sort(out.lines.begin(),out.lines.end(),[](const auto &a,const auto &b){
         return a.rva!=b.rva ? a.rva<b.rva : a.text<b.text;
@@ -1884,7 +1786,7 @@ struct DeferredLoad {
 // A saved argument can dominate many branches. Follow each candidate at
 // its own read, never at the later join. Show a chain only when each link
 // has a unique reaching definition all the way to a known function input.
-std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uint32_t entry,std::string_view reg,
+std::vector<NativeLine> joined_inputs(const FlowAnalysis &g,const Image &image,std::uint32_t entry,std::string_view reg,
                                      Definitions &defs,unsigned &remaining,std::vector<DeferredLoad> &loads,unsigned offset) {
     struct Link {
         NativeLine row;
@@ -1948,7 +1850,7 @@ std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uin
                 [](const Op &op,std::uint32_t at) {return op.ip<at;});
             if (pos==ops.end() || pos->ip!=row.rva) break;
             const auto index=static_cast<unsigned>(pos-ops.begin());
-            auto prior=reaching_definitions(g,image,g.owner[index],index,entry,wanted,true,remaining);
+            auto prior=reaching_definitions(g,image,g.cfg->owner[index],index,entry,wanted,true,remaining);
             if (prior.unknown || prior.bounded || prior.lines.size()!=1) break;
             assumptions.merge(prior.assumptions);
             auto &source=prior.lines.front();
@@ -1966,14 +1868,14 @@ std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uin
     return extra;
 }
 
-NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
+NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned header,std::uint32_t entry,
                          std::string_view reg,bool known_entry,bool base,std::vector<DeferredLoad> &loads,unsigned offset) {
     NativeAnswer out;
     std::vector<NativeLine> inputs;
     if (auto loop=loop_origin(g,image,header,entry,reg,known_entry)) out=std::move(*loop);
     else {
         unsigned remaining=512;
-        auto defs=reaching_definitions(g,image,header,g.blocks[header].first,entry,reg,known_entry,remaining);
+        auto defs=reaching_definitions(g,image,header,g.cfg->blocks[header].first,entry,reg,known_entry,remaining);
         if (known_entry && !defs.bounded && remaining) inputs=joined_inputs(g,image,entry,reg,defs,remaining,loads,offset);
         out.lines=std::move(defs.lines);
         out.scope="reaching definitions at control-flow join";
@@ -1993,12 +1895,12 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
 // through the rest of the function. Walk only as far as the first full
 // definition on each arm. The prefix at the load and the whole block on
 // a back edge are distinct visits, just as in the entry-based analysis.
-static std::optional<StackOrigin> nearby_stack_stores(const Graph &g,const Image &image,
+static std::optional<StackOrigin> nearby_stack_stores(const FlowAnalysis &g,const Image &image,
         std::uint32_t entry,unsigned block,std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining) {
-    if (g.has_extra_entry(entry) || !g.code.partial.empty() ||
+    if (g.cfg->has_extra_entry(entry) || !g.code.partial.empty() ||
         g.code.switch_limited || g.code.overlapping || g.code.resume || !remaining) return {};
     const auto ops=std::span(g.code.ops);
-    const auto &first=g.blocks[block];
+    const auto &first=g.cfg->blocks[block];
     const auto prefix=ops.subspan(first.first,first.last+1-first.first);
     const auto at=std::ranges::lower_bound(prefix,ip,{},&Op::ip);
     if (at==prefix.end() || at->ip!=ip) return {};
@@ -2011,11 +1913,11 @@ static std::optional<StackOrigin> nearby_stack_stores(const Graph &g,const Image
         remaining-=static_cast<unsigned>(code.size())+1;
         const auto step=result.preceding(image,code,load,read,g.origin,slot);
         if (step==StackOrigin::Step::Stored) return true;
-        if (step==StackOrigin::Step::Unknown || g.predecessors(id).empty()) return false;
+        if (step==StackOrigin::Step::Unknown || g.cfg->predecessors(id).empty()) return false;
         // Reaching the function entry is not a proof of a store, even
         // when a loop jumps back to it after an assignment.
-        if (ops[g.blocks[id].first].ip==entry) return false;
-        for (auto pred:g.predecessors(id)) {
+        if (ops[g.cfg->blocks[id].first].ip==entry) return false;
+        for (auto pred:g.cfg->predecessors(id)) {
             if (!remaining) return false;
             --remaining;
             const auto [it,fresh]=seen.try_emplace(pred,slot);
@@ -2027,7 +1929,7 @@ static std::optional<StackOrigin> nearby_stack_stores(const Graph &g,const Image
     if (!visit(block,prefix.first(at-prefix.begin()),&*at,0)) return {};
     for (std::size_t i=0;i<todo.size();++i) {
         const auto id=todo[i];
-        const auto &b=g.blocks[id];
+        const auto &b=g.cfg->blocks[id];
         if (!visit(id,ops.subspan(b.first,b.last+1-b.first),nullptr,seen.at(id))) return {};
     }
     if (result.stores.empty() || !result.normalize_stores()) return {};
@@ -2039,7 +1941,7 @@ static std::optional<StackOrigin> nearby_stack_stores(const Graph &g,const Image
 struct StackWork {
     unsigned primary=768,nearby=768;
     bool truncated=false;
-    static StackWork for_origin(const Graph &g) {
+    static StackWork for_origin(const FlowAnalysis &g) {
         // Account for predecessor indexing, normalization, reverse walks
         // and a second visit after alias information is lost at a join.
         const auto units=static_cast<unsigned>(std::clamp<std::size_t>(12*g.code.ops.size(),768,65536));
@@ -2049,9 +1951,9 @@ struct StackWork {
 
 // Number just the predecessors of the load. Keep the whole first block
 // only if a previous iteration can contribute writes from after the load.
-std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,std::uint32_t entry,
+std::optional<StackOrigin> stack_predecessors(const FlowAnalysis &g,const Image &image,std::uint32_t entry,
                                              std::uint32_t ip,const OriginScan::StackRead &read,StackWork &work) {
-    const auto first=g.block_at(ip);
+    const auto first=g.cfg->block_at(ip);
     if (first==missing) return {};
     auto &remaining=work.primary;
     auto nearby=[&] {
@@ -2065,9 +1967,9 @@ std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,
     bool cycle=false;
     std::size_t prior=0;
     for (unsigned i=0;i<ids.size();++i) {
-        if (g.external(ids[i]) || g.call_entry(ids[i],entry)) return {};
-        const auto &b=g.blocks[ids[i]];
-        const auto parents=g.predecessors(ids[i]);
+        if (g.cfg->external(ids[i]) || g.cfg->call_entry(ids[i],entry)) return {};
+        const auto &b=g.cfg->blocks[ids[i]];
+        const auto parents=g.cfg->predecessors(ids[i]);
         if (parents.size()>=remaining) return nearby();
         remaining-=static_cast<unsigned>(parents.size())+1;
         auto &block=blocks.emplace_back();
@@ -2095,11 +1997,11 @@ std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,
 
 // A query at the entry itself normally has no guarding edges. Give that
 // query a bounded register-read summary only when all paths close locally.
-static std::string closed_entry_reads(const Graph &g,const Image &image,FlowRange range) {
+static std::string closed_entry_reads(const FlowAnalysis &g,const Image &image,FlowRange range) {
     const auto &code=g.code;
-    if (code.ops.empty() || code.ops.size()>256 || g.blocks.size()>64 || !g.entries.empty() ||
+    if (code.ops.empty() || code.ops.size()>256 || g.cfg->blocks.size()>64 || !g.cfg->entries.empty() ||
         !code.partial.empty() || code.overlapping || code.resume || code.switch_limited ||
-        g.has_extra_entry(range.start) || code.ops.front().ip!=range.start) return {};
+        g.cfg->has_extra_entry(range.start) || code.ops.front().ip!=range.start) return {};
     if (range.end) {
         const auto piece=image.runtime_piece(range.start);
         if (!piece || piece->entry!=range.start || piece->begin!=range.start ||
@@ -2117,7 +2019,7 @@ static std::string closed_entry_reads(const Graph &g,const Image &image,FlowRang
     while (pending) {
         const auto id=std::countr_zero(pending);
         pending&=pending-1;
-        const auto &block=g.blocks[id];
+        const auto &block=g.cfg->blocks[id];
         auto live=inputs[id];
         for (unsigned i=block.first;i<=block.last;++i)
             if (!left-- || !reads.inspect(image,code.ops[i],live)) return {};
@@ -2245,14 +2147,14 @@ struct CopyUses {
 // in the same block. At a direct transfer either the destination or
 // the unchanged original can supply a read in the target.
 // Never interpret the destination register as a new incoming input.
-static void append_copy_use(std::string &out,const Graph &g,const Image &image,std::uint32_t ip,
+static void append_copy_use(std::string &out,const FlowAnalysis &g,const Image &image,std::uint32_t ip,
                             FlowRange range,CopyUses &work,const PrefixRead *source=nullptr) {
     auto &remaining=work.local;
     if (!remaining) return;
     const auto &ops=g.code.ops;
     auto at=std::ranges::lower_bound(ops,ip,{},&Op::ip);
     if (at==ops.end() || at->ip!=ip || at->flow!=Flow::Next) return;
-    const auto last=ops.begin()+g.blocks[g.owner[at-ops.begin()]].last;
+    const auto last=ops.begin()+g.cfg->blocks[g.cfg->owner[at-ops.begin()]].last;
     if (at==last) return;
     ZydisDecodedInstruction ins;
     ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
@@ -2377,11 +2279,11 @@ static void forwarded_reads(const Image &image,const Op &transfer,EntryReads::Li
     }
 }
 
-static std::string entry_read_note(const Graph &g,const Image &image,FlowRange range) {
+static std::string entry_read_note(const FlowAnalysis &g,const Image &image,FlowRange range) {
     auto result=closed_entry_reads(g,image,range);
     const auto &code=g.code;
     if (!result.empty() || !range.end || image.sysv_abi() || !windows_user_subsystem(image.pe.subsystem) ||
-        code.ops.empty() || code.overlapping || !g.entries.empty() || code.ops.front().ip!=range.start ||
+        code.ops.empty() || code.overlapping || !g.cfg->entries.empty() || code.ops.front().ip!=range.start ||
         image.go_code(range.start) || image.vectorcall_entry(range.start)) return result;
     const auto piece=image.runtime_piece(range.start);
     if (!piece || piece->entry!=range.start || piece->begin!=range.start || piece->entry_end!=*range.end) return {};
@@ -2396,7 +2298,7 @@ static std::string entry_read_note(const Graph &g,const Image &image,FlowRange r
     unsigned count=1,left=128,helper=32;
     for (unsigned p=0;p<count && left;++p) {
         auto [id,live,frames]=paths[p];
-        const auto &block=g.blocks[id];
+        const auto &block=g.cfg->blocks[id];
         unsigned i=block.first;
         for (;i<=block.last && left;++i) {
             --left;
@@ -2480,7 +2382,7 @@ enum class StoreUse { Linked, Nested, Requested, BlockOnly };
 
 // Resolve the register at the store. The prefix may itself end in a
 // stack load, e.g. a copy from an argument home into a local variable.
-bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrigin::Store &store,
+bool store_input(const FlowAnalysis &g,const Image &image,std::uint32_t entry,StackOrigin::Store &store,
                  StackWork &work,OriginAssumptions &assumptions,std::vector<NativeLine> &inputs,
                  StoreUse use=StoreUse::Linked) {
     auto &remaining=work.primary;
@@ -2497,22 +2399,22 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
     };
     auto pos=position(ip);
     if (pos>=ops.size() || ops[pos].ip!=ip) return false;
-    auto id=g.owner[pos];
+    auto id=g.cfg->owner[pos];
     std::array<std::uint32_t,128> history;
     auto begin=history.size();
     bool reached=false;
     while (begin && remaining) {
-        const auto first=g.blocks[id].first;
+        const auto first=g.cfg->blocks[id].first;
         while (pos>first && begin && remaining) {
             history[--begin]=ops[--pos].ip;
             --remaining;
         }
-        if (pos!=first || block_only || g.call_entry(id,entry)) break;
-        const auto pred=g.predecessors(id);
+        if (pos!=first || block_only || g.cfg->call_entry(id,entry)) break;
+        const auto pred=g.cfg->predecessors(id);
         if (ops[first].ip==entry) {reached=pred.empty(); break;}
         if (pred.size()!=1) break;
         id=pred.front();
-        pos=g.blocks[id].last+1;
+        pos=g.cfg->blocks[id].last+1;
     }
     OriginScan scan(g.origin);
     scan.xmm_lanes=store.vector_lanes;
@@ -2578,7 +2480,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
         if (writer==ip || std::ranges::any_of(rows,[&](const NativeLine &line){return line.rva==writer;})) break;
         pos=position(writer);
         if (pos>=ops.size() || ops[pos].ip!=writer) break;
-        id=g.owner[pos];
+        id=g.cfg->owner[pos];
         // Recheck width, implicit writes and the source operand using
         // the same interpretation as for a write in the current block.
         --remaining;
@@ -2632,13 +2534,13 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
 // while walking live lanes in other blocks. Reaching writes are evidence
 // at the read. Different operands need not come from the same incoming edge.
 class VectorInputs final : public OriginScan::JoinedInputs {
-    const Graph &g;
+    const FlowAnalysis &g;
     const Image &image;
     std::uint32_t entry;
     unsigned work=1024,display=16;
     StackWork stack_work;
 public:
-    VectorInputs(const Graph &g,const Image &image,std::uint32_t entry):
+    VectorInputs(const FlowAnalysis &g,const Image &image,std::uint32_t entry):
         g(g),image(image),entry(entry),stack_work(StackWork::for_origin(g)) {}
     unsigned definitions(std::uint32_t use,std::string_view reg,unsigned room,
                          std::vector<NativeLine> &rows,OriginAssumptions &assumptions) override {
@@ -2650,7 +2552,7 @@ public:
         const auto pos=static_cast<unsigned>(it-ops.begin());
         unsigned available=std::min(work,512u);
         work-=available;
-        auto defs=reaching_definitions(g,image,g.owner[pos],pos,entry,reg,true,available);
+        auto defs=reaching_definitions(g,image,g.cfg->owner[pos],pos,entry,reg,true,available);
         work+=available;
         if (defs.unknown || defs.bounded || defs.lines.empty() ||
             defs.lines.size()>std::min({room,display,4u})) return 0;
@@ -2710,22 +2612,22 @@ public:
 // Establish RBP relative to RSP before the instruction at index first.
 // Back edges must also agree with this relation. No slot contents are
 // propagated by this walk.
-static std::optional<BaseRelation> frame_relation_before(const Graph &g,const Image &image,
+static std::optional<BaseRelation> frame_relation_before(const FlowAnalysis &g,const Image &image,
         std::uint32_t entry,unsigned first,unsigned &remaining) {
     const auto ops=std::span(g.code.ops);
     // Bound work by the relevant predecessors. A large, unrelated
     // successor region should neither block this query nor grow its cache.
-    if (g.frame_relations.empty() && g.blocks.size()<=4096) g.frame_relations.resize(g.blocks.size());
+    if (g.frame_relations.empty() && g.cfg->blocks.size()<=4096) g.frame_relations.resize(g.cfg->blocks.size());
     BaseRelation base;
     std::unordered_map<unsigned,std::int64_t> seen;
     std::vector<unsigned> todo;
     unsigned edges=1024;
     auto check=[&](unsigned id,unsigned end,std::int64_t adjustment) {
-        const auto begin=g.blocks[id].first;
+        const auto begin=g.cfg->blocks[id].first;
         if (end-begin>remaining) return false;
         remaining-=end-begin;
         BaseRelation prefix;
-        auto &part=!g.frame_relations.empty() && end==g.blocks[id].last+1 ? g.frame_relations[id] : prefix;
+        auto &part=!g.frame_relations.empty() && end==g.cfg->blocks[id].last+1 ? g.frame_relations[id] : prefix;
         if (part.step==BaseRelation::Step::Unseen)
             part.step=part.scan(image,ops.subspan(begin,end-begin),g.origin);
         if (part.step==BaseRelation::Step::Unknown) return false;
@@ -2737,8 +2639,8 @@ static std::optional<BaseRelation> frame_relation_before(const Graph &g,const Im
             base.offset=base.offset==INT64_MIN ? delta : std::min(base.offset,delta);
             return true;
         }
-        if (ops[begin].ip==entry || g.predecessors(id).empty()) return false;
-        for (auto pred:g.predecessors(id)) {
+        if (ops[begin].ip==entry || g.cfg->predecessors(id).empty()) return false;
+        for (auto pred:g.cfg->predecessors(id)) {
             if (!edges) return false;
             --edges;
             const auto [it,fresh]=seen.try_emplace(pred,delta);
@@ -2753,10 +2655,10 @@ static std::optional<BaseRelation> frame_relation_before(const Graph &g,const Im
         }
         return true;
     };
-    if (!check(g.owner[first],first,0)) return {};
+    if (!check(g.cfg->owner[first],first,0)) return {};
     for (std::size_t n=0;n<todo.size();++n) {
         const auto id=todo[n];
-        if (!check(id,g.blocks[id].last+1,seen.at(id))) return {};
+        if (!check(id,g.cfg->blocks[id].last+1,seen.at(id))) return {};
     }
     if (base.offset==INT64_MIN) return {};
     return base;
@@ -2765,7 +2667,7 @@ static std::optional<BaseRelation> frame_relation_before(const Graph &g,const Im
 // For a local spill in a long APX function the frame setup can be far
 // outside the value history. Prove just its base relation on all paths
 // reaching this suffix. A back edge includes the entire starting block.
-static std::optional<StackOrigin> frame_suffix(const Graph &g,const Image &image,std::uint32_t entry,
+static std::optional<StackOrigin> frame_suffix(const FlowAnalysis &g,const Image &image,std::uint32_t entry,
         std::span<const std::uint32_t> path,const OriginScan::StackRead &read,unsigned &remaining,
         StackPortion *portion=nullptr) {
     const auto ops=std::span(g.code.ops);
@@ -2803,9 +2705,9 @@ static std::optional<StackOrigin> frame_suffix(const Graph &g,const Image &image
     return origin;
 }
 
-static std::optional<StackOrigin> frame_spill(const Graph &g,const Image &image,std::uint32_t entry,
+static std::optional<StackOrigin> frame_spill(const FlowAnalysis &g,const Image &image,std::uint32_t entry,
         std::uint32_t ip,std::span<const std::uint32_t> path,const OriginScan::StackRead &read,StackPortion &portion) {
-    if (g.has_extra_entry(entry) || !g.code.partial.empty() ||
+    if (g.cfg->has_extra_entry(entry) || !g.code.partial.empty() ||
         g.code.switch_limited || image.go_code(entry)) return {};
     unsigned remaining=4096;
     // A proven frame may predate the last call. Only use its coordinates
@@ -2818,16 +2720,16 @@ static std::optional<StackOrigin> frame_spill(const Graph &g,const Image &image,
     // At a join, every incoming arm must supply the whole requested
     // range. Do not report a single arm when its sibling is unknown.
     const auto first=path.empty() ? ip : path.front();
-    const auto id=g.block_at(first);
-    if (first==entry || id==missing || g.code.ops[g.blocks[id].first].ip!=first) return {};
-    const auto parents=g.predecessors(id);
+    const auto id=g.cfg->block_at(first);
+    if (first==entry || id==missing || g.code.ops[g.cfg->blocks[id].first].ip!=first) return {};
+    const auto parents=g.cfg->predecessors(id);
     std::array<std::uint32_t,128> prior;
     if (path.size()>=prior.size() || parents.size()<2 || parents.size()>4) return {};
     const auto offset=prior.size()-path.size();
     std::copy(path.begin(),path.end(),prior.begin()+offset);
     StackOrigin result;
     for (auto parent:parents) {
-        const auto &b=g.blocks[parent];
+        const auto &b=g.cfg->blocks[parent];
         const auto count=std::min<std::size_t>(offset,b.last-b.first+1);
         for (unsigned n=0;n<count;++n) prior[offset-n-1]=g.code.ops[b.last-n].ip;
         auto source=frame_suffix(g,image,entry,std::span(prior).subspan(offset-count),read,remaining);
@@ -2884,9 +2786,9 @@ static void share_field_inputs(std::vector<NativeLine> &lines,std::span<const Fi
 // Each disjoint field can have several possible register inputs of its
 // own. Keep them beside the corresponding write, sharing the same work
 // budget for the whole word. Apply pagination after building the proof.
-static void append_stack_fields(const Graph &g,const Image &image,std::uint32_t entry,StackOrigin &fields,
+static void append_stack_fields(const FlowAnalysis &g,const Image &image,std::uint32_t entry,StackOrigin &fields,
                                 NativeAnswer &out,unsigned limit,bool entry_known,bool walk) {
-    const auto use=!walk || !entry_known || !g.entries.empty() ? StoreUse::BlockOnly : StoreUse::Requested;
+    const auto use=!walk || !entry_known || !g.cfg->entries.empty() ? StoreUse::BlockOnly : StoreUse::Requested;
     OriginAssumptions assumptions{.call_frame=fields.assumes_call_frame};
     StackWork work;
     std::vector<NativeLine> inputs;
@@ -2913,7 +2815,7 @@ static void append_stack_fields(const Graph &g,const Image &image,std::uint32_t 
 
 // An explicit frame operand is read before the selected instruction.
 // Never treat the current CALL, PUSH or store as a reaching definition.
-NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entry,std::uint32_t ip,
+NativeAnswer stack_evidence(const FlowAnalysis &g,const Image &image,std::uint32_t entry,std::uint32_t ip,
                             std::span<const std::uint32_t> path,std::string_view name,
                             unsigned limit,bool entry_known,bool walk) {
     NativeAnswer result;
@@ -2931,7 +2833,7 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
         // coordinate first so a constant, partial store or SETcc has
         // the same evidence through either register.
         bool assumed=false;
-        if (read->base==ZYDIS_REGISTER_RBP && !g.has_extra_entry(entry) &&
+        if (read->base==ZYDIS_REGISTER_RBP && !g.cfg->has_extra_entry(entry) &&
             !g.code.switch_limited && g.code.partial.empty() && !image.go_code(entry)) {
             const auto &ops=g.code.ops;
             const auto pos=std::lower_bound(ops.begin(),ops.end(),ip,
@@ -2972,7 +2874,7 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
     if (!source->incoming.empty()) result.lines.push_back({entry,"entry"+source->incoming});
     std::vector<NativeLine> inputs;
     bool unresolved=false;
-    const auto use=!walk || !entry_known || !g.entries.empty() ? StoreUse::BlockOnly :
+    const auto use=!walk || !entry_known || !g.cfg->entries.empty() ? StoreUse::BlockOnly :
                    source->stores.size()==1 ? StoreUse::Requested : StoreUse::Linked;
     for (auto &store:source->stores) {
         if (portion.predicate) {
@@ -2986,7 +2888,7 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
                 if (at!=g.code.ops.end() && at->ip==store.line.rva) {
                     const unsigned pos=static_cast<unsigned>(at-g.code.ops.begin());
                     BranchDecision proof;
-                    auto flags=branch_writers(g,image,g.owner[pos],pos,entry,4,&proof);
+                    auto flags=branch_writers(g,image,g.cfg->owner[pos],pos,entry,4,&proof);
                     unresolved=!proof.complete_flags;
                     for (auto &line:flags.lines) {
                         line.text.insert(0,"flags: ");
@@ -3020,7 +2922,7 @@ NativeAnswer stack_evidence(const Graph &g,const Image &image,std::uint32_t entr
     return result;
 }
 
-void joined_stack(const Graph &g,const Image &image,std::uint32_t entry,std::span<DeferredLoad> loads,
+void joined_stack(const FlowAnalysis &g,const Image &image,std::uint32_t entry,std::span<DeferredLoad> loads,
                   NativeAnswer &out,unsigned limit,bool missing_base) {
     auto work=StackWork::for_origin(g);
     unsigned room=8;
@@ -3121,7 +3023,8 @@ struct FlowSession::State {
     // A handler graph never replaces or certifies the normal listing.
     std::unique_ptr<FunctionView> handlers;
     bool table_view=false;
-    Graph *secondary_graph(FlowRange,std::span<const std::uint32_t> entries,bool slots);
+    FlowAnalysis *secondary_graph(FlowRange,std::span<const std::uint32_t> entries,bool slots,
+                                  const ExceptionPaths *paths);
     // Bound a session's state cache to one summary. No flow views or
     // instruction contexts are retained when the request changes.
     std::optional<FlowRange> state_range;
@@ -3139,10 +3042,13 @@ struct FlowSession::State {
     FunctionView *find_function(FlowRange selected);
     FunctionView &function_for(FlowRange selected);
     FunctionView &view_for(FlowRange range,const FunctionCode *recent,Projection view=Projection::Display);
-    Graph &control_flow(FlowRange range,const FunctionCode *recent) {
+    FlowAnalysis &control_flow(FlowRange range,const FunctionCode *recent,const ExceptionPaths *paths) {
         auto &fn=view_for(range,recent,Projection::Predecessors);
         if (!fn.graph) {
-            fn.graph=std::make_unique<Graph>(fn.code,origin);
+            auto plan=fn.basis.lock();
+            if (!plan || (paths && paths->trusted() && !paths->paths.empty() && !plan->exceptions))
+                plan=std::make_shared<FunctionCFG>(fn.code,paths ? paths->graph_edges() : nullptr,range);
+            fn.graph=std::make_unique<FlowAnalysis>(fn.code,origin,std::move(plan));
             trim();
         }
         return *fn.graph;
@@ -3431,7 +3337,7 @@ FunctionView &FlowSession::State::view_for(FlowRange range,const FunctionCode *r
         code.ops.push_back(op.as_flow(ip,image.pe.subsystem));
         // Incoming counts include calls into reachable code, even
         // indirect ones. Split the block without adding a caller edge.
-        if (complete && (ip==range.start || op.incoming)) code.labels.push_back(ip);
+        if (complete && (ip==range.start || op.incoming || op.non_branch_entry)) code.labels.push_back(ip);
         // Direct CALL operands are already present in the listing.
         // Preserve a coincident indirect root, but never turn CALL +0
         // into a second function entry because a body was queried first.
@@ -3448,6 +3354,10 @@ FunctionView &FlowSession::State::view_for(FlowRange range,const FunctionCode *r
     code.switches=src.switches;
     const auto bytes=listing_bytes(code);
     auto &fn=projected.emplace_front(range,std::move(code),bytes,false);
+    if (complete) {
+        if (graph) function_cfg(image,src);
+        fn.basis=src.cfg;
+    }
     if (!graph) trim(); // control_flow charges the graph after construction.
     return fn;
 }
@@ -4089,7 +3999,7 @@ FlowListing &FlowSession::case_listing(FlowRange range,std::uint32_t at,std::str
     if (site==ops.end() || site->ip!=at || site->flow!=Flow::IndirectJump) return primary;
     if (!listing.conditional_tables.contains(at)) {
         const FunctionRegions::Span span{range.start,*range.end};
-        auto tables=relative_arm_tables(state->image,span,ops,state->handlers->graph->entries,std::span(&at,1));
+        auto tables=relative_arm_tables(state->image,span,ops,state->handlers->graph->cfg->entries,std::span(&at,1));
         if (tables.empty()) return primary;
         auto &table=tables.front();
         listing.conditional_tables.emplace(at,ConditionalTable{table.base,std::move(table.preview),span,false,{}});
@@ -4353,7 +4263,7 @@ unsigned first_xmm_repeat(const Image &image,std::span<const Op> ops,unsigned fi
 // make a global reaching definition unsound. Follow only direct edges
 // into the use. A stopped arm supplies no predecessor, even when the
 // instruction immediately after the trap is in another decoded block.
-static std::optional<NativeAnswer> incoming_path(const Image &image,const Graph &g,FlowRange range,
+static std::optional<NativeAnswer> incoming_path(const Image &image,const FlowAnalysis &g,FlowRange range,
         unsigned block,std::uint32_t target,std::string_view reg,unsigned limit,
         std::span<std::uint32_t> history,std::size_t begin) {
     if (!range.end || g.code.resume || g.code.overlapping || !g.code.call_entries.empty() ||
@@ -4365,16 +4275,16 @@ static std::optional<NativeAnswer> incoming_path(const Image &image,const Graph 
     bool entry=false;
     std::array<unsigned,32> seen{};
     for (unsigned steps=0;steps<seen.size() && begin;++steps) {
-        if (g.call_entry(block,range.start)) return {};
-        const auto incoming=g.predecessors(block);
-        if (ops[g.blocks[block].first].ip==range.start) {
+        if (g.cfg->call_entry(block,range.start)) return {};
+        const auto incoming=g.cfg->predecessors(block);
+        if (ops[g.cfg->blocks[block].first].ip==range.start) {
             entry=incoming.empty();
             break;
         }
         if (incoming.size()!=1) break;
         seen[steps]=block;
         const auto pred=incoming.front();
-        const auto &p=g.blocks[pred];
+        const auto &p=g.cfg->blocks[pred];
         if (p.taken!=block && p.fall!=block) break;
         if (std::find(seen.begin(),seen.begin()+steps+1,pred)!=seen.begin()+steps+1) return {};
         if (edge==missing) edge=ops[p.last].ip;
@@ -4410,14 +4320,13 @@ static bool padded_flow_exit(const Image &image,FlowRange range,const FlowListin
 // stack history can cross this boundary. Use a prefix ending at each
 // protected CALL; its normal successor may contain unrelated writes.
 // Do not add any edges to the shared control-flow or register graphs.
-static void prior_pad_writes(const Graph &g,const Image &image,std::uint32_t entry,std::uint32_t ip,
-        const OriginScan::StackRead &read,const ExceptionPaths &paths,NativeAnswer &result,unsigned limit) {
+static void prior_pad_writes(const FlowAnalysis &g,const Image &image,std::uint32_t entry,std::uint32_t ip,
+        const OriginScan::StackRead &read,NativeAnswer &result,unsigned limit) {
     if (!result.error.empty() || result.limited || result.lines.size()>=limit ||
         result.scope.find("stack value unresolved")==result.scope.npos ||
         !g.code.partial.empty() || g.code.overlapping || g.code.resume || g.code.switch_limited ||
-        !paths.gnu_roots || paths.format.find("unverified")!=std::string::npos ||
-        image.go_code(entry)) return;
-    const auto first=g.block_at(ip);
+        !g.cfg->exceptions || !g.cfg->exceptions->precise_calls || image.go_code(entry)) return;
+    const auto first=g.cfg->block_at(ip);
     if (first==missing) return;
     const auto &ops=g.code.ops;
     auto work=StackWork::for_origin(g);
@@ -4437,15 +4346,15 @@ static void prior_pad_writes(const Graph &g,const Image &image,std::uint32_t ent
         if (fresh) queue.push_back({last,unwinds});
         return it->second;
     };
-    index(g.blocks[first].last,false);
+    index(g.cfg->blocks[first].last,false);
     bool cycle=false;
     std::size_t cost=0;
     for (unsigned i=0;i<queue.size();++i) {
         const auto [last,unwinds]=queue[i];
-        const auto block=g.owner[last];
-        if (g.call_entry(block,entry)) return;
-        const auto begin=g.blocks[block].first;
-        const auto parents=g.predecessors(block);
+        const auto block=g.cfg->owner[last];
+        if (g.cfg->call_entry(block,entry)) return;
+        const auto begin=g.cfg->blocks[block].first;
+        const auto parents=g.cfg->predecessors(block);
         if (!charge(parents.size()+1)) return;
         auto &b=blocks.emplace_back();
         b.code=std::span(ops).subspan(begin,last-begin+1);
@@ -4453,12 +4362,13 @@ static void prior_pad_writes(const Graph &g,const Image &image,std::uint32_t ent
         if (i) cost+=b.code.size();
         if (cost>work.primary) return;
         for (auto p:parents) {
-            const auto parent=index(g.blocks[p].last,false);
+            const auto parent=index(g.cfg->blocks[p].last,false);
             cycle|=!parent;
             b.parents.push_back(parent);
         }
-        if (!g.external(block)) continue;
-        if (!charge(paths.paths.size())) return;
+        if (!g.cfg->external(block)) continue;
+        const auto actions=g.cfg->exceptions->to(b.code.front().ip);
+        if (!charge(actions.size()+1)) return;
         auto protected_calls=[&](std::uint32_t lo,std::uint32_t hi) {
             if (lo>=hi || !charge(1)) return false;
             auto op=std::lower_bound(ops.begin(),ops.end(),lo,[](const auto &x,auto at){return x.ip<at;});
@@ -4474,15 +4384,11 @@ static void prior_pad_writes(const Graph &g,const Image &image,std::uint32_t ent
             }
             return found;
         };
-        const auto pad=b.code.front().ip;
         const auto normal=b.parents.size();
-        for (const auto &p:paths.paths) {
-            if (p.entry!=pad) continue;
-            if (p.begin<p.end) {
-                if (!protected_calls(p.begin,p.end)) return;
-            } else if (p.ranges.empty()) return;
-            for (const auto &[lo,hi]:p.ranges)
-                if (!protected_calls(lo,hi)) return;
+        for (const auto &edge:actions) {
+            // A continuation or an undeclared protected interval is
+            // another possible input with no proven call-site origin.
+            if (edge.begin>=edge.end || !protected_calls(edge.begin,edge.end)) return;
         }
         if (normal==b.parents.size()) return;
         std::ranges::sort(b.parents);
@@ -4519,10 +4425,10 @@ static void prior_pad_writes(const Graph &g,const Image &image,std::uint32_t ent
     assumptions.note(result,image);
 }
 
-static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,std::uint32_t target,
+static NativeAnswer local_evidence(const Image &image,FlowAnalysis &g,FlowRange range,std::uint32_t target,
                                    NativeMode mode,std::string_view reg,unsigned limit,bool function_entry,bool terse,
-                                   const ExceptionPaths *unwind=nullptr) {
-    auto block=g.block_at(target);
+                                   bool unwind=true) {
+    auto block=g.cfg->block_at(target);
     if (block==missing) {
         NativeAnswer out;
         InstructionNeighbors nearby;
@@ -4535,7 +4441,7 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
         return out;
     }
     const auto &ops=g.code.ops;
-    const auto &b=g.blocks[block];
+    const auto &b=g.cfg->blocks[block];
     auto pos=static_cast<unsigned>(std::lower_bound(ops.begin()+b.first,ops.begin()+b.last+1,target,
         [](const Op &op,std::uint32_t ip){return op.ip<ip;})-ops.begin());
     // A branch, switch/transfer target or discovered internal call entry
@@ -4569,13 +4475,13 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
     // The handler graph admits a remaining indirect exit only when
     // every known entry and edge was visited. Keep the direct evidence
     // under the explicit partial scope rather than picking a single pad.
-    const bool walk=g.code.partial.empty() || !g.entries.empty() || known_gap();
+    const bool walk=g.code.partial.empty() || !g.cfg->entries.empty() || known_gap();
     auto begin=history.size();
     bool reached=false, join=false;
     // Try the local definition first. Only a register still live at a join
     // needs predecessor analysis. Exclude the use itself.
     while (true) {
-        const auto first=g.blocks[block].first;
+        const auto first=g.cfg->blocks[block].first;
         while (pos>first && begin) {
             history[--begin]=ops[--pos].ip;
             if (vector) {
@@ -4587,24 +4493,24 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
             }
         }
         if (pos!=first) break;
-        const auto pred=g.predecessors(block);
+        const auto pred=g.cfg->predecessors(block);
         if (ops[first].ip==range.start) { reached=pred.empty(); join=!reached; break; }
         if (!begin) break;
-        if (g.external(block) || g.call_entry(block,range.start)) {
+        if (g.cfg->external(block) || g.cfg->call_entry(block,range.start)) {
             join=!pred.empty();
             break;
         }
         join=pred.size()>1;
         if (!walk || pred.size()!=1) break;
         block=pred.front();
-        pos=g.blocks[block].last+1;
+        pos=g.cfg->blocks[block].last+1;
     }
     if (mode==NativeMode::Origin && reg.starts_with("mem")) {
         auto result=stack_evidence(g,image,range.start,target,std::span(history).subspan(begin),
                                    reg,limit,function_entry,walk);
         if (unwind && result.lines.empty())
             if (const auto read=stack_operand(reg))
-                prior_pad_writes(g,image,range.start,target,*read,*unwind,result,limit);
+                prior_pad_writes(g,image,range.start,target,*read,result,limit);
         annotate(result);
         return result;
     }
@@ -4613,7 +4519,7 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
     if (mode==NativeMode::Origin && !vector && !g.code.overlapping && !g.code.resume) {
         source.stack_fields=&fields;
         source.complete_return=function_entry && reached && !join && repeats.empty() &&
-            g.code.partial.empty() && !g.has_extra_entry(range.start) && g.blocks.size()==1 &&
+            g.code.partial.empty() && !g.cfg->has_extra_entry(range.start) && g.cfg->blocks.size()==1 &&
             !g.code.switch_limited && target==ops.back().ip && ops.front().ip==range.start;
         // A vector predecessor belongs to the transfer point, never
         // to a later integer use. Require a complete local prefix for
@@ -4622,7 +4528,7 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
             !image.go_code(range.start);
     }
     VectorInputs inputs(g,image,range.start);
-    if (mode==NativeMode::Origin && function_entry && join && walk && g.entries.empty() &&
+    if (mode==NativeMode::Origin && function_entry && join && walk && g.cfg->entries.empty() &&
         !g.code.overlapping && !g.code.resume && !image.go_code(range.start)) {
         if (vector) source.joined=&inputs;
         else if (source.follow_xmm) source.xmm_joined=&inputs;
@@ -4687,7 +4593,7 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
     if (!loads.empty() && function_entry && g.code.partial.empty() && !g.code.overlapping && !image.go_code(range.start))
         joined_stack(g,image,range.start,loads,result,limit,missing_base);
     if (unwind && mode==NativeMode::Origin && source.stack_read && source.stack_read->row<result.lines.size())
-        prior_pad_writes(g,image,range.start,result.lines[source.stack_read->row].rva,*source.stack_read,*unwind,result,limit);
+        prior_pad_writes(g,image,range.start,result.lines[source.stack_read->row].rva,*source.stack_read,result,limit);
     for (const auto &run:repeats) {
         for (auto &row:result.lines) if (row.rva==run.last)
             row.text+=" ("+std::to_string(run.count)+" consecutive, first +0x"+hex_rva(run.first)+")";
@@ -4697,11 +4603,12 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
 }
 
 NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMode mode,
-                                std::string_view reg, unsigned limit, bool function_entry,const FunctionCode *recent,bool terse) {
-    return local_evidence(state->image,state->control_flow(range,recent),range,target,mode,reg,limit,function_entry,terse);
+                                std::string_view reg, unsigned limit, bool function_entry,const FunctionCode *recent,bool terse,
+                                const ExceptionPaths *paths) {
+    return local_evidence(state->image,state->control_flow(range,recent,paths),range,target,mode,reg,limit,function_entry,terse);
 }
 
-static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowRange range,
+static NativeAnswer guard_evidence(const Image &image,FlowAnalysis &g,GpuMode gpu,FlowRange range,
                                    std::uint32_t target,unsigned limit,unsigned skip,bool compact);
 
 struct ExternalRoots {
@@ -4709,14 +4616,14 @@ struct ExternalRoots {
     bool from_jump;
 };
 
-static std::optional<ExternalRoots> external_roots(const Graph &graph,FlowRange range,std::uint32_t target,
+static std::optional<ExternalRoots> external_roots(const FlowAnalysis &graph,FlowRange range,std::uint32_t target,
         std::span<const std::uint32_t> direct_entries,std::vector<std::uint32_t> *slot_roots) {
-    const auto dest=graph.block_at(target);
+    const auto dest=graph.cfg->block_at(target);
     if (dest==missing) return {};
     // Preserve the protected range/filter for a unique root. The first
     // encountered pad may itself have another incoming handler path.
     std::vector<unsigned> pending{dest};
-    std::vector<bool> seen(graph.blocks.size());
+    std::vector<bool> seen(graph.cfg->blocks.size());
     seen[dest]=true;
     unsigned count=0;
     std::uint32_t sole_entry=0,first=target;
@@ -4724,25 +4631,25 @@ static std::optional<ExternalRoots> external_roots(const Graph &graph,FlowRange 
     const bool stop_at_trap=slot_roots || graph.code.partial.find("interrupt transfer")!=std::string::npos;
     for (std::size_t i=0;i<pending.size();++i) {
         const auto block=pending[i];
-        const auto ip=graph.code.ops[graph.blocks[block].first].ip;
+        const auto ip=graph.code.ops[graph.cfg->blocks[block].first].ip;
         if (ip==range.start) return {};
         first=std::min(first,ip);
         if (stop_at_trap) {
             // An unrelated slot can terminate at a trap. No selected
             // path may depend on resuming execution past an interrupt.
-            for (auto n=graph.blocks[block].first;n<=graph.blocks[block].last;++n) {
+            for (auto n=graph.cfg->blocks[block].first;n<=graph.cfg->blocks[block].last;++n) {
                 const auto &op=graph.code.ops[n];
                 if (block==dest && op.ip==target) break;
                 if (op.interrupt) return {};
             }
         }
-        if (graph.external(block)) {
+        if (graph.cfg->external(block)) {
             ++count;
             sole_entry=ip;
             if (slot_roots) slot_roots->push_back(ip);
             if (std::ranges::binary_search(direct_entries,ip)) from_jump=true;
         }
-        for (auto pred:graph.predecessors(block)) {
+        for (auto pred:graph.cfg->predecessors(block)) {
             if (seen[pred]) continue;
             seen[pred]=true;
             pending.push_back(pred);
@@ -4752,12 +4659,14 @@ static std::optional<ExternalRoots> external_roots(const Graph &graph,FlowRange 
     return ExternalRoots{count==1 ? sole_entry : 0,first,from_jump};
 }
 
-Graph *FlowSession::State::secondary_graph(FlowRange range,std::span<const std::uint32_t> entries,bool slots) {
+FlowAnalysis *FlowSession::State::secondary_graph(FlowRange range,std::span<const std::uint32_t> entries,bool slots,
+                                                 const ExceptionPaths *paths) {
     if (!range.end || entries.empty() || entries.size()>4096 || !std::is_sorted(entries.begin(),entries.end()) ||
         entries.front()<=range.start || entries.back()>=*range.end) return {};
     auto &saved=handlers;
-    if (!saved || saved->range!=range || table_view!=slots ||
-        !std::ranges::equal(saved->graph->entries,entries)) {
+    const bool overlay=!slots && paths && paths->trusted() && !paths->paths.empty();
+    if (!saved || saved->range!=range || table_view!=slots || bool(saved->graph->cfg->exceptions)!=overlay ||
+        !std::ranges::equal(saved->graph->cfg->entries,entries)) {
         // Decode all roots in a common address space to catch overlapping
         // instructions, including edges from a higher-address handler.
         const auto bytes=extent(image,range,0);
@@ -4797,9 +4706,9 @@ Graph *FlowSession::State::secondary_graph(FlowRange range,std::span<const std::
         auto view=std::make_unique<FunctionView>();
         view->range=range;
         view->code=std::move(listing);
-        view->graph=std::make_unique<Graph>(view->code,origin);
-        for (auto ip:entries) if (view->graph->block_at(ip)==missing) return {};
-        view->graph->entries.assign(entries.begin(),entries.end());
+        view->graph=std::make_unique<FlowAnalysis>(view->code,origin,
+            std::make_shared<FunctionCFG>(view->code,overlay ? paths->graph_edges() : nullptr,range,entries));
+        for (auto ip:entries) if (view->graph->cfg->block_at(ip)==missing) return {};
         saved=std::move(view);
         table_view=slots;
     }
@@ -4807,29 +4716,30 @@ Graph *FlowSession::State::secondary_graph(FlowRange range,std::span<const std::
 }
 
 std::optional<FlowSession::SecondaryAnchor> FlowSession::secondary_anchor(FlowRange range,
-        std::span<const std::uint32_t> entries,std::uint32_t target,std::span<const std::uint32_t> jumps) {
-    const auto *g=state->secondary_graph(range,entries,false);
+        std::span<const std::uint32_t> entries,std::uint32_t target,std::span<const std::uint32_t> jumps,
+        const ExceptionPaths *paths) {
+    const auto *g=state->secondary_graph(range,entries,false,paths);
     if (!g) return {};
     const auto roots=external_roots(*g,range,target,jumps,nullptr);
     if (!roots) return {};
     // A page beginning at a higher address cannot follow jumps
     // below its start. Keep the entry attribution, but decode the
     // common part without importing any one predecessor's state.
-    auto block=g->block_at(target);
+    auto block=g->cfg->block_at(target);
     // A known path still certifies the instructions within this
     // block. Other, open paths preclude a unique entry attribution.
     if (!g->code.partial.empty())
-        return SecondaryAnchor{g->code.ops[g->blocks[block].first].ip,0,roots->from_jump,true};
+        return SecondaryAnchor{g->code.ops[g->cfg->blocks[block].first].ip,0,roots->from_jump,true};
     if (roots->sole && roots->first==roots->sole)
         return SecondaryAnchor{roots->sole,roots->sole,roots->from_jump};
-    while (!g->external(block) && !g->call_entry(block,range.start)) {
-        const auto parents=g->predecessors(block);
+    while (!g->cfg->external(block) && !g->cfg->call_entry(block,range.start)) {
+        const auto parents=g->cfg->predecessors(block);
         if (parents.size()!=1 || parents.front()>=block) break;
-        const auto &prior=g->code.ops[g->blocks[parents.front()].last];
+        const auto &prior=g->code.ops[g->cfg->blocks[parents.front()].last];
         if (prior.interrupt || prior.flow==Flow::Conditional) break;
         block=parents.front();
     }
-    return SecondaryAnchor{g->code.ops[g->blocks[block].first].ip,roots->sole,roots->from_jump};
+    return SecondaryAnchor{g->code.ops[g->cfg->blocks[block].first].ip,roots->sole,roots->from_jump};
 }
 
 std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::span<const std::uint32_t> entries,
@@ -4837,7 +4747,7 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
                       std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries,bool compact,
                       std::vector<std::uint32_t> *slot_roots,const ExceptionPaths *paths) {
     const auto &image=state->image;
-    auto *joint=state->secondary_graph(range,entries,slot_roots!=nullptr);
+    auto *joint=state->secondary_graph(range,entries,slot_roots!=nullptr,paths);
     if (!joint) return {};
     auto &graph=*joint;
     const bool conditional=graph.code.partial=="table bounds proven on known paths only";
@@ -4864,7 +4774,7 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
         return out;
     }
     if (mode==NativeMode::Guards) return guard_evidence(image,graph,state->mode,range,target,limit,skip,compact);
-    const auto *unwind=slot_roots || !direct_entries.empty() ? nullptr : paths;
+    const bool unwind=!slot_roots && direct_entries.empty();
     return local_evidence(image,graph,range,target,*mode,reg,limit,false,compact,unwind);
 }
 
@@ -4953,10 +4863,10 @@ std::optional<NativeAnswer> FlowSession::conditional_local(FlowRange range,std::
     // these conditional edges to the primary graph or xref index.
     unsigned first=0,work=32768,probes=32,levels=0;
     while (!out && left && probes && levels++<4 && state->table_view && state->handlers &&
-           state->handlers->range==range && state->handlers->graph->entries==entries) {
+           state->handlers->range==range && state->handlers->graph->cfg->entries==entries) {
         const auto &graph=*state->handlers->graph;
         const auto &ops=graph.code.ops;
-        if (ops.size()>work || graph.block_at(target)!=missing) return {};
+        if (ops.size()>work || graph.cfg->block_at(target)!=missing) return {};
         work-=static_cast<unsigned>(ops.size());
         std::vector<std::uint32_t> sites;
         std::vector<std::vector<unsigned>> sources;
@@ -5113,10 +5023,10 @@ static std::string case_guard(const GuardResult &result,const Choice &choice,con
     return text;
 }
 
-static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowRange range,
+static NativeAnswer guard_evidence(const Image &image,FlowAnalysis &g,GpuMode gpu,FlowRange range,
                                    std::uint32_t target,unsigned limit,unsigned skip,bool compact) {
     NativeAnswer out;
-    const auto dest = g.block_at(target);
+    const auto dest = g.cfg->block_at(target);
     out.scope = "known intrafunction paths to +0x" + hex_rva(target);
     if (!g.code.partial.empty())
         out.scope += "; partial: " + g.code.partial;
@@ -5136,10 +5046,10 @@ static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowR
     const auto context=!range.end && !g.code.overlapping ? range.start : UINT32_MAX;
     for (auto i = first; i < last; ++i) {
         const auto &c = choices[i];
-        const auto &b = g.blocks[c.block];
+        const auto &b = g.cfg->blocks[c.block];
         const auto &op = g.code.ops[b.last];
         if (op.flow==Flow::IndirectJump) {
-            const auto entry=g.code.ops[g.blocks[dest].first].ip;
+            const auto entry=g.code.ops[g.cfg->blocks[dest].first].ip;
             out.lines.push_back({op.ip,case_guard(result,c,g.code.switches.at(op.ip),entry),context});
             continue;
         }
@@ -5166,8 +5076,8 @@ static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowR
 }
 
 NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip,
-                                 const FunctionCode *recent,bool compact) {
-    auto answer=guard_evidence(state->image,state->control_flow(range,recent),state->mode,range,target,limit,skip,compact);
+                                 const FunctionCode *recent,bool compact,const ExceptionPaths *paths) {
+    auto answer=guard_evidence(state->image,state->control_flow(range,recent,paths),state->mode,range,target,limit,skip,compact);
     state->trim();
     return answer;
 }

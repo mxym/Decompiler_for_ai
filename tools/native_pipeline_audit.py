@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Audit a frozen inventory of independent traversals in the native core.
+
+A unit is a private graph construction, transfer or proof walk with its own
+state, predecessors or work list. A query, cache, output adapter, renderer
+or data record alone is not a unit. This refines the earlier 52+ estimate.
+The inventory is deliberately explicit. It is neither an AST classifier
+nor a claim that the entire repository has no other traversals.
+
+For every migration review both sides of the diff, record removal of the
+old traversal and the new consumer. A mere rename is a moved anchor, never
+a retirement. Count shared machinery separately. Run after staging new
+files so git's line counts include them.
+"""
+
+import argparse
+import collections
+import io
+import json
+from pathlib import Path
+import subprocess
+import tarfile
+
+ROOT = Path(__file__).resolve().parents[1]
+REFERENCE = "8b815252a205b2695cff25fe862ea917fd468f5a"
+INVENTORY = """
+# Graph construction and dispatch recovery.
+graph flow listing-graph Graph(const Code &c,OriginCache &cache)
+graph function_transfers dispatch-predecessors struct LocalPredecessors : CallPredecessors {
+graph scalar_ssa scalar-graph struct Graph {
+graph schedule region-schedule struct Graph {
+graph rejoin join-regions class Joins {
+graph switch table-selector std::optional<SwitchTable> resolve(
+graph switch relative-roots relative_roots(
+graph switch adjacent-table adjacent_table(
+graph switch_bounds index-bounds struct ExtendedState
+graph byte_dispatch byte-dispatch threaded_table(
+graph state_dispatch state-dispatch struct Recovery {
+graph resume resume-state class ResumeWalk {
+graph dispatch_targets indirect-arguments struct FactoryTrace {
+graph flow guard-history constrained_history(
+graph flow branch-writers branch_writers(
+graph function cleanup-control struct CleanupWalk {
+graph exception action-state struct StateMap {
+graph noreturn termination class ClosedJoins {
+graph xref_flow address-proofs struct AddressPath {
+# Register and value flow. Distinct traversals can live in the same file.
+value scalar_ssa register-ssa struct Builder {
+value local returns std::optional<NativeAnswer> conditional_returns(
+value local call-history CallEffect call_effect(
+value constant backwards-constants struct Constants {
+value constant predecessor-constants for (auto p=it;need && p!=begin && probes && remaining;)
+value leaf scalar-leaf struct State {
+value leaf floating-leaf struct FloatState {
+value leaf ordered-scalars struct OrderedScalars {
+value leaf fixed-read struct FixedStackTrace {
+value leaf scalar-slots struct ScalarSlots {
+value local stack-joins std::optional<StackOrigin> stack_origin(
+value local stack-path std::optional<StackOrigin> stack_path_origin(
+value local stack-history struct StackHistory {
+value local arithmetic-returns std::optional<NativeAnswer> arithmetic_return(
+value local vector-origin class XmmTrace
+value local callee-writes bool LeafWrites::prove(
+value local returned-effects bool preserved_on_returns(
+value flow register-joins Definitions reaching_definitions(
+value flow register-loops loop_origin(
+value flow stack-predecessors void joined_stack(
+value flow vector-joins class VectorInputs
+value use register-liveness dead_in_graph(
+value integer_select integer-select void compact_integer_selects(
+value stride prefix-graph struct PrefixGraph {
+value stride iteration-inputs struct Inputs {
+value frame frame-access std::optional<FixedFrame> checked_frame(
+value stack_amount.hpp probed-allocation class ProbedAllocation {
+value slot_writes.hpp stored-width struct WinSlotWrites {
+value choices.hpp integer-choices struct IntegerChoices {
+value return exit-values struct ExitValues {
+value pointer_returns returned-base struct Path {
+# ABI, call and object propagation.
+abi sysv sysv-contracts bool solve()
+abi sysv sysv-preparation struct Prepared {
+abi sysv_variadic.hpp sysv-variadic class VariadicPath {
+abi stack_reads input-bank std::vector<BankStep> queue{{out.links,remaining,0,integer}};
+abi stack_reads owner-bank std::vector<BankStep> queue{{out.links,out.through,0,integer}};
+abi stack_reads forwarded-reads void relay_reads(
+abi stack_reads read-paths struct Audit {
+abi stack_calls outgoing-stack struct Caller {
+abi stack_calls saved-frame-result bool saved_output_only(
+abi register_calls register-arguments WinRegisterUse win64_register_use(
+abi call_inputs nested-inputs struct Probe {
+abi call_inputs constant-paths CallInputs check_constant_paths(
+abi callsite definitions class CallDefinitions {
+abi callsite object-arguments struct ObjectInputs {
+abi call_peers sibling-calls PeerEvidence nearby(
+abi callback_writes callback-outputs void walk(const Image &image,FilePointers &slots,
+abi receiver_path receiver struct Receiver {
+abi layout pointer-joins struct JoinedBases {
+abi layout fields class FieldAssignments {
+abi layout stack-transfers class WinStackTransfers {
+abi layout object-transfers class WinObjectTransfers {
+abi layout returned-objects class WinReturnedObjects {
+abi layout loop-inputs class LoopInputs {
+abi layout stack-inputs class WinInputSlots {
+"""
+
+# The original consumer must use the shared implementation and lose
+# its private traversal. These are review witnesses, not string scores.
+FOLDS = {
+    "listing-graph": ("FunctionCFG", "std::make_shared<FunctionCFG>(fn.code,"),
+    "scalar-graph": ("FunctionCFG", "const auto &cfg=function_cfg(image,code);"),
+    "predecessor-constants": ("FunctionCFG", "const auto parents=cfg.predecessors(block);"),
+}
+MOVED = {}
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT)
+
+
+def filename(unit):
+    return "src/core/native_" + unit + ("" if "." in unit else ".cpp")
+
+
+def sources(revision):
+    if not revision:
+        return {path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf8")
+                for path in (ROOT / "src/core").glob("native_*")
+                if path.suffix in {".cpp", ".hpp"}}
+    with tarfile.open(fileobj=io.BytesIO(git("archive", revision, "src/core"))) as archive:
+        return {f.name: archive.extractfile(f).read().decode("utf8") for f in archive
+                if f.isfile() and f.name.endswith((".cpp", ".hpp"))}
+
+
+def inventory(revision):
+    data = sources(revision)
+    groups = collections.defaultdict(list)
+    retired, missing = {}, []
+    known = set()
+    for row in INVENTORY.splitlines():
+        if not row or row[0] == "#":
+            continue
+        group, unit, name, marker = row.split(" ", 3)
+        if name in known:
+            raise ValueError("duplicate audit unit " + name)
+        known.add(name)
+        current = data.get(filename(unit), "")
+        if marker in current:
+            groups[group].append(name)
+        elif name in MOVED and MOVED[name][1] in data.get(filename(MOVED[name][0]), ""):
+            groups[group].append(name)
+        elif name in FOLDS and FOLDS[name][1] in current:
+            retired[name] = FOLDS[name][0]
+        else:
+            # Unreviewed changes neither decrease the count nor pass CI.
+            groups[group].append(name)
+            missing.append(name)
+    if unknown := (set(FOLDS) | set(MOVED)) - known:
+        raise ValueError(f"unrecognised audit units {unknown}")
+    return dict(total=len(known), private=len(known)-len(retired), remaining=dict(groups),
+                folded=retired, shared=sorted(set(retired.values())), unreviewed=missing)
+
+
+def diffstat(start, end):
+    totals = collections.defaultdict(lambda: [0, 0])
+    args = ["diff", "--numstat", "--no-renames", start]
+    for row in git(*args, *([end] if end else []), "--").decode("utf8").splitlines():
+        a, d, path = row.split("\t", 2)
+        if a == "-":
+            continue
+        category = path.partition("/")[0]
+        totals[category][0] += int(a)
+        totals[category][1] += int(d)
+    return {k: dict(added=a, removed=d, net=a-d) for k,(a,d) in totals.items()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--revision", help="target git revision, default working copy")
+    parser.add_argument("--since", default=REFERENCE)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--list", action="store_true", help="list surviving private walks")
+    parser.add_argument("--require-drop", action="store_true")
+    args = parser.parse_args()
+    first, last = inventory(args.since), inventory(args.revision)
+    dropped = sorted(last["folded"].keys() - first["folded"].keys())
+    revived = sorted(first["folded"].keys() - last["folded"].keys())
+    changes = diffstat(args.since, args.revision)
+    errors = sorted(set(first["unreviewed"] + last["unreviewed"]))
+    if args.json:
+        print(json.dumps(dict(before=first, after=last, dropped=dropped, revived=revived,
+                              lines=changes), indent=2))
+    else:
+        print("Private traversals", first["private"], "->", last["private"])
+        for k in dropped:
+            print(" ", k, "->", last["folded"][k])
+        for k, v in changes.items():
+            print(k, "+{added}/-{removed} ({net:+})".format(**v))
+        if args.list:
+            for k, names in last["remaining"].items():
+                print(k, len(names), ", ".join(names))
+        if errors or revived:
+            print("Unreviewed", errors, "reintroduced", revived)
+    return int(bool(errors or revived or (args.require_drop and not dropped)))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -120,7 +120,45 @@ def check_history(exe, root):
             assert all(page["limited"] for page in pages[:-1]) and not pages[-1]["limited"], pages
 
 
+def shared_landing(landing=True):
+    # The instruction after a normal return establishes an argument.
+    # A throw into the same label skips that definition.
+    data = gnu_invoice()
+    code = bytearray.fromhex("53 4883ec30")
+    code += branch(0xe8, 0x1005, 0x10a0)
+    code += bytes.fromhex("ba05000000 eb00 488b449108")
+    code += branch(0xe8, 0x1016, 0x10b0)
+    code += bytes.fromhex("4883c430 5b c3")
+    rows = bytes((5, 5, 17 if landing else 0, 0))
+    record = bytes.fromhex("19 05 02 00 05 52 01 30 d0 10 00 00 ff ff 01 04") + rows
+    data[0x200:0x200+len(code)] = code
+    data[0x440:0x440+len(record)] = record
+    struct.pack_into("<II", data, 0x98+136, 0x2000, 12)
+    struct.pack_into("<III", data, 0x400, 0x1000, 0x1000+len(code), 0x2040)
+    return data
+
+
+def check_shared_landing(exe, root):
+    path = root / "shared-landing.dll"
+    queries = ["explain 1000", "decompile 1000", "fields 1000", "origin 1016,rdx",
+               "guards 1016", "function-asm 1000", "handlers 1000"]
+    for landing in (True, False):
+        path.write_bytes(shared_landing(landing))
+        answers = run(exe, path, queries)
+        assert answers == run(exe, path, queries[::-1])[::-1]
+        brief, full, fields, origin, _, raw, handlers = answers
+        assert bool(handlers["lines"]) == landing and "rdx*4" in text(raw)
+        for answer in (brief, full, fields):
+            assert ("rdx*4" in text(answer)) == landing, answer
+        if not landing:
+            assert "[rcx+28]" in text(brief) and "[rcx+28]" in text(full)
+            assert "+0x1c" in text(fields)
+        assert "mov edx, 0x05" in text(origin), origin
+        assert ("additional sources unresolved" in origin["scope"]) == landing, origin
+
+
 def check(exe, root):
+    check_shared_landing(exe, root)
     check_history(exe, root)
     for kind in ("straight", "shared", "branch", "returning", "alternate", "catch", "overlap",
                  "unknown", "bad_prologue", "indirect"):

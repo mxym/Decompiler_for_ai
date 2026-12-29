@@ -1,4 +1,6 @@
 #include "native_conditions.hpp"
+#include "native_function_cfg.hpp"
+#include "native_micro_ir.hpp"
 #include "native_field_index.hpp"
 #include "native_local.hpp"
 #include "native_value_bits.hpp"
@@ -20,17 +22,29 @@ using fixed_width::byte_shift;
 
 using fixed_width::Bound;
 
+bool exceptional_entry(const Image &image,const FunctionCode &code,std::uint32_t ip) {
+    if (!code.cfg_eh) return false;
+    const auto &cfg=function_cfg(image,code);
+    const auto block=cfg.block_at(ip);
+    return block==FunctionCFG::absent || (cfg.external(block) && cfg.instructions[cfg.blocks[block].first].ip==ip);
+}
+
 // Demand-driven variant of the width-limited integer folding used by
 // Ghidra's OpBehavior. Work back from an actual address, within one
 // bounded slice. Every operand and branch shares the same work budget.
 // No expression tree, memory reads, provisional loop values or new pass.
 struct Constants {
     const Image &image;
+    const FunctionCode &code;
     Iter begin;
     bool straight_line,index=false;
     unsigned remaining=16,probes=32,guard_work=64;
-    Constants(const Image &img,Iter start,bool local=false) : image(img),begin(start),straight_line(local) {}
-    ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
+    Constants(const Image &img,const FunctionCode &function,bool local=false)
+        : image(img),code(function),begin(function.ops.begin()),straight_line(local) {}
+    bool separate_entry(Iter it) const {
+        if (it->second.non_branch_entry || it->second.indirect_entry || it->second.remote_label) return true;
+        return exceptional_entry(image,code,it->first);
+    }
 
     // The tested value can cease to be live before a field access.
     // Exclude an impossible predecessor before looking up a definition
@@ -40,7 +54,7 @@ struct Constants {
         auto first=at;
         while (first!=begin) {
             const auto &current=first->second;
-            if (current.incoming || current.remote_label || current.non_branch_entry || current.indirect_entry) break;
+            if (current.incoming || separate_entry(first)) break;
             if (!guard_work) return {};
             --guard_work;
             const auto p=std::prev(first);
@@ -68,7 +82,7 @@ struct Constants {
             if (it->first+op.ins.length!=next || op.no_return) break;
             if (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR)
                 return op.direct && *op.direct!=next && op.destination && known_guard(it)==true;
-            if (op.incoming || op.non_branch_entry || op.indirect_entry || op.remote_label ||
+            if (op.incoming || separate_entry(it) ||
                 literal_barrier(op.ins,image.pe.subsystem)) break;
         }
         return false;
@@ -80,7 +94,7 @@ struct Constants {
         auto it=stop;
         for (unsigned n=0;n<5 && it!=begin && probes;++n) {
             const auto &[next,use]=*it;
-            if (use.incoming || use.non_branch_entry || use.remote_label) break;
+            if (use.incoming || separate_entry(it)) break;
             --probes;
             const auto &[pc,op]=*--it;
             const auto &ins=op.ins;
@@ -172,25 +186,35 @@ struct Constants {
         return bound.apply(v);
     }
 
-    // Match *all* explicit predecessors against the linker's edge count.
-    // Missing, backward and table edges cannot be silently left out. No
-    // predecessor vector or walk of the whole function just to prove a use.
+    // Follow the CFG edges in descending source order. Physical branch
+    // and fallthrough edges to the same address have distinct guards,
+    // even though there is just one parent in the CSR. Calls, recovered
+    // indirect edges and back edges cannot prove a local literal here.
     Value join(Iter it,Reg r,const Bound *pending) {
-        const auto &use=it->second;
-        auto need=use.incoming;
+        auto need=it->second.incoming;
         if (need>remaining || !probes) return {};
-        auto prev=std::prev(it);
-        if (prev->first+prev->second.ins.length!=it->first) return {};
+        const auto &cfg=function_cfg(image,code);
+        const auto index=cfg.index_at(it->first);
+        if (!index || index==FunctionCFG::absent) return {};
+        const auto block=cfg.owner[index];
+        if (cfg.blocks[block].first!=index || cfg.external(block)) return {};
         std::optional<Value> common;
-        const auto &last=prev->second.ins;
-        if (last.meta.category!=ZYDIS_CATEGORY_UNCOND_BR && last.mnemonic!=ZYDIS_MNEMONIC_RET) {
+        if (cfg.blocks[cfg.owner[index-1]].fall==block) {
             common=dead_fallthrough(it) ? Value::bottom() : before(it,r,pending,true);
             if (common->is_top()) return {};
         }
-        for (auto p=it;need && p!=begin && probes && remaining;) {
+        const auto parents=cfg.predecessors(block);
+        for (auto p=parents.rbegin();p!=parents.rend();++p) {
+            const auto &b=cfg.blocks[*p];
+            if (b.taken!=block) {
+                if (b.fall==block) continue;
+                return {};
+            }
+            if (!need || !probes || !remaining || b.last>=index) return {};
             --probes;
-            if ((--p)->second.destination!=&use) continue;
-            const auto v=edge(p,r,true,pending);
+            const auto at=code.ops.find(cfg.instructions[b.last].ip);
+            if (at==code.ops.end() || at->second.destination!=&it->second) return {};
+            const auto v=edge(at,r,true,pending);
             common=common ? common->join(v) : v;
             if (common->is_top()) return {};
             --need;
@@ -204,7 +228,7 @@ struct Constants {
         if (id<0 || id==gpr_number(ZYDIS_REGISTER_RSP)) return {};
         while (remaining && it!=begin) {
             const auto &use=it->second;
-            if (use.non_branch_entry || use.remote_label) return {};
+            if (separate_entry(it)) return {};
             if (use.incoming && !fallthrough) return straight_line ? Value{} : join(it,r,pending);
             fallthrough=false;
             const auto next=it->first;
@@ -214,17 +238,16 @@ struct Constants {
             if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) return straight_line ? Value{} : edge(it,r,false,pending);
             --remaining;
             if (literal_barrier(ins,image.pe.subsystem)) return {};
-            const auto args=data_operands(image,ip,op,scratch);
-            if (!args.data()) return {};
-            // Only a single straight-line chain of full copies can
-            // transport a frame address. A changed RSP invalidates the
-            // coordinate, even if the address register survives.
-            if (stack_offset && (op.names || !visible_data(ins))) stack_offset=nullptr;
-            for (const auto &v:args) {
-                if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                const auto dest=gpr_number(v.reg.value);
-                if (dest==4) stack_offset=nullptr;
-                if (dest!=id) continue;
+            const auto instruction=micro_op(image,code,ip,op);
+            if (!instruction) return {};
+            const auto args=instruction.operands;
+            // A changed RSP invalidates the coordinate even when the
+            // address register itself survives the operation.
+            if (stack_offset && (op.names || !visible_data(ins) || (instruction.gprs().written&(1u<<4))))
+                stack_offset=nullptr;
+            const auto write=instruction.gpr(id);
+            if (write.operand!=UINT32_MAX) {
+                const auto &v=args[write.operand];
                 if (exhausted_counter(ins,v.reg.value)) return Value::exact(0);
                 // SETcc writes either 0 or 1 to just one byte. Only the
                 // reaching definition can establish the remaining bits.
@@ -267,7 +290,7 @@ struct Constants {
                 return definition(it,stack_offset);
             }
         }
-        if (unchanged_entry && remaining && it==begin && !it->second.incoming)
+        if (unchanged_entry && remaining && it==begin && !it->second.incoming && !separate_entry(it))
             *unchanged_entry=true;
         return {};
     }
@@ -290,7 +313,7 @@ std::optional<std::uint64_t> register_literal(const Image &image,const FunctionC
         src.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(src.reg.value)<0) return {};
     const auto it=code.ops.find(ip);
     if (it==code.ops.end()) return {};
-    Constants constants{image,code.ops.begin(),straight_line};
+    Constants constants{image,code,straight_line};
     const auto value=constants.before(it,src.reg.value,nullptr,false,unchanged_entry,
                                       src.size==64 ? stack_offset : nullptr)
         .slice(src.size,byte_shift(src.reg.value));
@@ -376,15 +399,14 @@ bool StoredLiteral::trace(const Image &image,std::uint32_t ip,const Ins &ins,
 }
 
 static StoredLiteral nearby_source(const Image &image,const FunctionCode &code,Iter at,StoredLiteral source) {
-    ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
     for (unsigned n=0;n<16 && at!=code.ops.begin();++n) {
         const auto &[next,use]=*at;
-        if (use.incoming || use.non_branch_entry || use.remote_label) break;
+        if (use.incoming || use.non_branch_entry || use.remote_label || exceptional_entry(image,code,next)) break;
         const auto &[ip,op]=*--at;
         if (std::uint64_t(ip)+op.ins.length!=next || op.names || literal_barrier(op.ins,image.pe.subsystem) ||
             op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(op.ins.mnemonic)) break;
-        const auto operands=data_operands(image,ip,op,scratch);
-        if (!operands.data() || !source.trace(image,ip,op.ins,operands)) break;
+        const auto operation=micro_op(image,code,ip,op);
+        if (!operation || !source.trace(image,ip,op.ins,operation.operands)) break;
     }
     return source;
 }
@@ -413,7 +435,7 @@ std::optional<U64> stored_register(const Image &image,const FunctionCode &code,I
     if (value || gpr_number(reg)<0 || !code.operand_names.empty()) return value;
     // Arithmetic between the original literal and this save may change
     // the low bits. Evaluate the source at the store, before any reuse.
-    Constants arithmetic{image,code.ops.begin(),true};
+    Constants arithmetic{image,code,true};
     const auto bits=arithmetic.before(store,reg).slice(v[0].size,byte_shift(reg));
     return bits.full() ? std::optional{bits.value} : std::nullopt;
 }
@@ -521,7 +543,7 @@ struct FrameSources {
 
     void step(CallWrites &out,const FunctionOp &op,std::uint32_t pc,std::span<const ZydisDecodedOperand> operands) {
         const auto &ins=op.ins;
-        // data_operands provides all implicit writes whenever the
+        // The micro instruction exposes hidden writes whenever the
         // visible list is insufficient (e.g. DIV, PUSH, REP STOS).
         for (const auto &v:operands) {
             if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
@@ -707,7 +729,6 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
         frame.pending=(writes->addresses|writes->requested_copies)&15u;
         std::ranges::copy(slots,frame.source.begin());
     }
-    ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
     // The preceding call is a barrier. A literals-only walk of a
     // complete block can inspect every intervening instruction once
     // across the entire caller. Keep speculative setup and focused
@@ -744,7 +765,8 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
         if (!whole_block && n>=12 && (n>=24 || code.windowed || !setup.active)) requested=0;
         if (!requested && !setup.active && !frame.pending && (!writes || !writes->vectors)) break;
         const auto &[next,use]=*at;
-        if (next<=landing || use.incoming || use.non_branch_entry || use.remote_label) break;
+        if (next<=landing || use.incoming || use.non_branch_entry || use.remote_label ||
+            exceptional_entry(image,code,next)) break;
         const auto &[pc,op]=*--at;
         if (std::uint64_t(pc)+op.ins.length!=next) break;
         if (literal_barrier(op.ins,image.pe.subsystem)) {
@@ -764,8 +786,9 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
         // local objects used by either arm of the condition.
         if (const auto *f=op.ins.cpu_flags; guard_flags && f &&
             (guard_flags&(f->modified|f->set_0|f->set_1|f->undefined))) break;
-        const auto operands=data_operands(image,pc,op,scratch);
-        if (!operands.data()) break;
+        const auto operation=micro_op(image,code,pc,op);
+        if (!operation) break;
+        const auto operands=operation.operands;
         if (frame.pending) frame.step(*writes,op,pc,operands);
         if (writes && (writes->vectors || setup.active)) prior_writes(*writes,setup,op,pc,operands);
         if (!requested) continue;
@@ -844,7 +867,7 @@ void index_fact(const Image &image,FunctionCode &code,decltype(FunctionCode::ops
         v.mem.type!=ZYDIS_MEMOP_TYPE_AGEN) || v.mem.index==ZYDIS_REGISTER_NONE ||
         v.mem.base==v.mem.index || gpr_number(v.mem.base)<0 || gpr_number(v.mem.index)<0 ||
         (v.mem.segment!=ZYDIS_REGISTER_DS && v.mem.segment!=ZYDIS_REGISTER_SS)) return;
-    Constants constants{image,code.ops.begin()};
+    Constants constants{image,code};
     constants.index=true;
     const auto value=constants.before(it,v.mem.index);
     if (!v.mem.scale || !std::has_single_bit(v.mem.scale)) return;
@@ -881,10 +904,10 @@ std::optional<FieldOffsets> scalar_base_offsets(const Image &image,const Functio
         it->second.fixed_index) return {};
     // A zero-extended dword alone is weak evidence. Require an independent
     // pointer use of the other addend unless the scalar fits in 16 bits.
-    const auto scalar=Constants{image,code.ops.begin()}.before(it,mem.base);
+    const auto scalar=Constants{image,code}.before(it,mem.base);
     if (scalar.full() || scalar.hi>(known_pointer ? UINT32_MAX : UINT16_MAX)) return {};
     // Two constrained scalars cannot establish an object by position.
-    if (!Constants{image,code.ops.begin()}.before(it,mem.index).empty()) return {};
+    if (!Constants{image,code}.before(it,mem.index).empty()) return {};
     return offsets(scalar,1,U64(displacement));
 }
 

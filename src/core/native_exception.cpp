@@ -1,4 +1,5 @@
 #include "native_exception.hpp"
+#include "native_function_cfg.hpp"
 #include "native_decode.hpp"
 #include "native_function.hpp"
 #include "native_pe_runtime.hpp"
@@ -2478,6 +2479,49 @@ std::vector<std::uint32_t> ExceptionRootScan::split_entries(const Image::Runtime
     entries.erase(std::unique(entries.begin(),entries.end()),entries.end());
     return entries;
 }
+bool ExceptionPaths::Path::protects(std::uint32_t at) const {
+    if (begin<=at && at<end) return true;
+    const auto after=std::upper_bound(ranges.begin(),ranges.end(),at,
+        [](auto ip,const auto &span){return ip<span.first;});
+    return after!=ranges.begin() && at<(after-1)->second;
+}
+
+bool ExceptionPaths::Path::resumes_at(std::uint32_t at) const {
+    return at && std::find(continuations.begin(),continuations.end(),at)!=continuations.end();
+}
+
+std::shared_ptr<const CFGExceptionEdges> ExceptionPaths::graph_edges() const {
+    if (paths.empty() || !trusted()) return {};
+    // Keep ranges instead of an instruction x action matrix. A funclet
+    // without a known protected PC is still an independent entry. Treat
+    // the zero-length marker as a root only, never as a throw site.
+    using Kind=CFGExceptionEdges::Kind;
+    auto result=std::make_shared<CFGExceptionEdges>();
+    result->precise_calls=gnu_roots && format.find("unverified")==std::string::npos;
+    result->edges.reserve(paths.size());
+    for (const auto &p:paths) {
+        if (!p.entry) continue;
+        const auto type=p.kind=="catch" || p.kind=="except" ? Kind::Catch :
+            p.kind=="filter" ? Kind::Filter :
+            p.kind=="finally" || p.kind=="cleanup" ? Kind::Cleanup : Kind::Landing;
+        if (p.begin<p.end) result->edges.push_back({p.begin,p.end,p.entry,type});
+        for (const auto &[lo,hi]:p.ranges)
+            if (lo<hi) result->edges.push_back({lo,hi,p.entry,type});
+        if (!p.mapped()) result->edges.push_back({0,0,p.entry,type});
+        for (auto resume:p.continuations) if (resume)
+            result->edges.push_back({p.entry,p.entry,resume,Kind::Continuation});
+    }
+    auto &edges=result->edges;
+    std::sort(edges.begin(),edges.end(),[](const auto &a,const auto &b) {
+        if (a.target!=b.target) return a.target<b.target;
+        if (a.begin!=b.begin) return a.begin<b.begin;
+        if (a.end!=b.end) return a.end<b.end;
+        return a.kind<b.kind;
+    });
+    edges.erase(std::unique(edges.begin(),edges.end()),edges.end());
+    return result;
+}
+
 std::string ExceptionPaths::scope() const {
     auto result=format;
     if (split_incomplete) result+="; partial: nested EH";

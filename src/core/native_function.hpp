@@ -18,6 +18,8 @@ extern "C" {
 
 namespace dfa::native {
 struct SysVCall;
+struct FunctionCFG;
+struct CFGExceptionEdges;
 // The first exceptional exit must not hide an independent missing edge
 // discovered later. A reason is emitted at most once per function.
 inline void note_incomplete(std::string &partial,std::string_view reason) {
@@ -271,6 +273,8 @@ NativeAnswer library_outline(const Image &image,const FunctionCode &code,Functio
 struct FunctionCode {
     explicit FunctionCode(std::pmr::memory_resource *storage) : ops(storage) {}
     std::pmr::map<std::uint32_t, FunctionOp> ops;
+    mutable std::shared_ptr<const FunctionCFG> cfg;
+    std::shared_ptr<const CFGExceptionEdges> cfg_eh;
     // A naked --from at the same byte does not have the table entry proof.
     std::uint32_t switch_parent=UINT32_MAX;
     std::map<std::uint32_t,OperandNames> operand_names;

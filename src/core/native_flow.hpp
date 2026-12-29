@@ -149,15 +149,16 @@ public:
     bool switch_default(FlowRange range,std::uint32_t target);
     NativeAnswer assembly_batch(const std::vector<BatchFunction> &functions, unsigned limit, unsigned skip);
     NativeAnswer guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip,
-                        const FunctionCode *recent=nullptr,bool compact=false);
+                        const FunctionCode *recent=nullptr,bool compact=false,const ExceptionPaths *paths=nullptr);
     NativeAnswer local(FlowRange range, std::uint32_t target, NativeMode mode, std::string_view reg, unsigned limit,
-                       bool function_entry,const FunctionCode *recent=nullptr,bool terse=false);
+                       bool function_entry,const FunctionCode *recent=nullptr,bool terse=false,
+                       const ExceptionPaths *paths=nullptr);
     struct SecondaryAnchor {
         std::uint32_t start,sole;
         bool via_jump,local_only=false;
     };
     std::optional<SecondaryAnchor> secondary_anchor(FlowRange range,std::span<const std::uint32_t> entries,
-        std::uint32_t target,std::span<const std::uint32_t> direct_entries);
+        std::uint32_t target,std::span<const std::uint32_t> direct_entries,const ExceptionPaths *paths);
     // The supplied handlers or external branch targets are independent
     // entries in one runtime range. They inherit no normal-entry state.
     std::optional<NativeAnswer> secondary_local(FlowRange range,std::span<const std::uint32_t> entries,

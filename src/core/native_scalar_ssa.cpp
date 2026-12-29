@@ -1,4 +1,6 @@
 #include "native_leaf_slots.hpp"
+#include "native_function_cfg.hpp"
+#include "native_micro_ir.hpp"
 #include "native_call.hpp"
 #include "native_callsite.hpp"
 #include "native_project.hpp"
@@ -39,7 +41,7 @@ constexpr std::string_view sysv_entry[]={
     "entry.rdi","entry.rsi","entry.rdx","entry.rcx","entry.r8","entry.r9"};
 static_assert(std::size(sysv_entry)==std::size(sysv_args));
 
-struct Block {
+struct ScalarRegion {
     It first,last;
     unsigned next=none,taken=none;
     Mask incoming=0,dominators=0,post=0,writes=0,wide=0;
@@ -54,8 +56,8 @@ struct Block {
 
 // All exits must restore the same frame. Compare entire instructions,
 // rejecting incoming edges in the middle of any epilogue copy.
-struct Graph {
-    std::vector<Block> blocks;
+struct ScalarPlan {
+    std::vector<ScalarRegion> blocks;
     unsigned exit=0;
     Mask all=0;
 
@@ -74,7 +76,7 @@ struct Graph {
         default:return false;
         }
     }
-    static std::optional<It> tail_test(const Block &b) {
+    static std::optional<It> tail_test(const ScalarRegion &b) {
         if (!b.split() || b.first==b.last || b.first==std::prev(b.last)) return {};
         const auto it=std::prev(b.last,2);
         const auto &op=it->second;
@@ -136,52 +138,53 @@ struct Graph {
         }
     }
 
-    bool build(const Image &image,const ScalarFrame &frame,It tail) {
-        std::map<U32,std::optional<It>> starts{{frame.body->first,frame.body},{frame.restore->first,frame.restore}};
-        std::vector<U32> returns;
-        for (auto it=frame.body;it!=frame.restore;++it) {
-            const auto &op=it->second;
-            const auto kind=op.ins.meta.category;
-            if (op.remote_label) return false;
-            if (kind==ZYDIS_CATEGORY_RET) {
-                const auto first=epilogue(image,frame,tail,it);
-                if (!first) return false;
-                returns.push_back((*first)->first);
-                starts.emplace((*first)->first,*first);
-                starts.emplace(std::next(it)->first,std::next(it));
+    // This projection is private to structured rendering. Numbered
+    // blocks and all actual control transfers come from the frozen CFG.
+    // Trim the common frame and give each duplicate epilogue an empty
+    // region leading to the same synthetic exit.
+    bool project(const Image &image,const FunctionCode &code,const ScalarFrame &frame) {
+        const auto &cfg=function_cfg(image,code);
+        const auto begin=cfg.index_at(frame.body->first),end=cfg.index_at(frame.restore->first);
+        if (begin>=end || end==none || cfg.has_extra_entry(code.ops.begin()->first)) return false;
+        const auto tail=std::prev(code.ops.end());
+        std::vector<unsigned> region(cfg.blocks.size(),none);
+        auto it=frame.body;
+        for (unsigned id=cfg.owner[begin];id<=cfg.owner[end] && it!=frame.restore;++id) {
+            const auto &b=cfg.blocks[id];
+            const auto first=it;
+            const auto last=std::min(b.last+1,end);
+            for (auto n=std::max(b.first,begin);n<last;++n,++it)
+                if (it->second.remote_label) return false;
+            region[id]=static_cast<unsigned>(blocks.size());
+            const auto &op=std::prev(it)->second;
+            if (op.ins.meta.category==ZYDIS_CATEGORY_RET) {
+                const auto ep=epilogue(image,frame,tail,std::prev(it));
+                if (!ep || (*ep)->first<first->first) return false;
+                multi_exit=true;
+                if (*ep!=first) blocks.push_back({first,*ep,region[id]+1});
+                blocks.push_back({*ep,*ep});
                 continue;
             }
-            if (kind!=ZYDIS_CATEGORY_COND_BR && kind!=ZYDIS_CATEGORY_UNCOND_BR) continue;
-            if (!op.direct || !op.destination || !op.ins.raw.imm[0].is_relative ||
-                *op.direct<frame.body->first || *op.direct>frame.restore->first ||
-                (kind==ZYDIS_CATEGORY_UNCOND_BR && op.ins.mnemonic!=ZYDIS_MNEMONIC_JMP)) return false;
-            starts.emplace(*op.direct,std::nullopt);
-            starts.emplace(std::next(it)->first,std::next(it));
-        }
-        if (starts.size()>max_blocks) return false;
-        multi_exit=!returns.empty();
-        for (auto it=frame.body;it!=frame.restore;++it)
-            if (auto found=starts.find(it->first);found!=starts.end()) found->second=it;
-        blocks.reserve(starts.size());
-        for (auto &[ip,it]:starts) {
-            if (!it) return false;
-            if (!blocks.empty()) blocks.back().last=*it;
-            blocks.push_back({*it,frame.restore});
-        }
-        exit=static_cast<unsigned>(blocks.size()-1);
-        for (unsigned i=0;i<exit;++i) {
-            auto &b=blocks[i];
-            if (std::binary_search(returns.begin(),returns.end(),b.first->first)) {
-                b.last=b.first;
-                b.next=exit;
-                continue;
+            if (b.last<end && b.exit!=FunctionCFG::Exit::None) return false;
+            if (b.taken!=none && b.last<end) {
+                const auto kind=op.ins.meta.category;
+                if (!op.direct || !op.destination || !op.ins.raw.imm[0].is_relative ||
+                    *op.direct<frame.body->first || *op.direct>frame.restore->first ||
+                    (kind==ZYDIS_CATEGORY_UNCOND_BR && op.ins.mnemonic!=ZYDIS_MNEMONIC_JMP)) return false;
             }
-            const auto &op=std::prev(b.last)->second;
-            const auto cat=op.ins.meta.category;
-            if (cat!=ZYDIS_CATEGORY_UNCOND_BR) b.next=i+1;
-            if (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR)
-                b.taken=static_cast<unsigned>(std::distance(starts.begin(),starts.find(*op.direct)));
+            const auto next=b.last>=end || b.fall!=none ? region[id]+1 : none;
+            const auto taken=b.last>=end ? none : b.taken;
+            if (next==none && taken==none) return false;
+            blocks.push_back({first,it,next,taken});
         }
+        if (blocks.size()>=max_blocks || it!=frame.restore) return false;
+        exit=static_cast<unsigned>(blocks.size());
+        if (cfg.blocks[cfg.owner[end]].first==end) region[cfg.owner[end]]=exit;
+        for (auto &b:blocks) {
+            if (b.first==b.last) b.next=exit;
+            if (b.taken!=none && (b.taken=region[b.taken])==none) return false;
+        }
+        blocks.push_back({frame.restore,frame.restore});
         std::array<Mask,max_blocks> latches{};
         if (!dominators(latches)) return false;
         bool factored=false;
@@ -357,7 +360,7 @@ struct CallSaves {
     bool restores_slot(const FunctionOp &op) const {
         return restores.front() && std::find(restores.begin(),restores.end(),&op)!=restores.end();
     }
-    bool match(ScalarFrame &f,const Image &image) {
+    bool match(ScalarFrame &f,const Image &image,const FunctionCode &code) {
         const bool sysv=image.sysv_abi();
         auto first=f.body,last=f.restore;
         const auto available=[&](Reg r) {
@@ -435,10 +438,9 @@ struct CallSaves {
             if (op.ins.meta.category==ZYDIS_CATEGORY_CALL || op.ins.meta.category==ZYDIS_CATEGORY_RET ||
                 op.ins.meta.category==ZYDIS_CATEGORY_COND_BR || op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR)
                 return false;
-            Operand all[ZYDIS_MAX_OPERAND_COUNT];
-            const auto data=data_operands(image,pc,op,all);
-            if (!data.data()) return false;
-            for (const auto &v:data) {
+            const auto instruction=micro_op(image,code,pc,op);
+            if (!instruction) return false;
+            for (const auto &v:instruction.operands) {
                 if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) return false;
                 if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
                     const auto id=reg_id(v.reg.value);
@@ -719,10 +721,9 @@ struct ScalarSwitch {
                 saved|=bit(r);
                 saves.emplace(ip,r);
             } else {
-                Operand all[ZYDIS_MAX_OPERAND_COUNT];
-                const auto args=data_operands(image,ip,op,all);
-                if (!args.data()) return false;
-                for (const auto &v:args) {
+                const auto instruction=micro_op(image,flow,ip,op);
+                if (!instruction) return false;
+                for (const auto &v:instruction.operands) {
                     if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && ins.mnemonic!=ZYDIS_MNEMONIC_NOP &&
                         (gpr_number(v.mem.base)==4 || gpr_number(v.mem.index)==4 ||
                          (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))) return false;
@@ -748,6 +749,7 @@ struct ScalarSwitch {
         if (code.switches.empty() || !code.local_dispatch_closed() ||
             code.ops.begin()->first!=entry || code.separate_cleanup || image.go_code(entry) ||
             (image.has_entry() && image.pe.entry_rva==entry)) return false;
+        if (code.cfg_eh && function_cfg(image,code).has_extra_entry(entry)) return false;
         const auto sysv=image.sysv_abi();
         if (sysv ? (!image.is_elf() || (image.bytes[7]!=0 && image.bytes[7]!=3)) :
             (!windows_user_subsystem(image.pe.subsystem) || image.vectorcall_entry(entry))) return false;
@@ -833,6 +835,9 @@ struct ScalarSwitch {
             }
         }
         flow.bound=code.bound;
+        std::vector<U32> contracted;
+        for (const auto &[pc,selection]:selections) contracted.push_back(pc);
+        flow.cfg=std::make_shared<const FunctionCFG>(flow,image.pe.subsystem,contracted);
         return fixed_frame(image,entry,has_stack);
     }
 };
@@ -845,7 +850,7 @@ struct Builder {
     const U32 entry;
     const bool sysv;
     const ScalarSwitch *dispatch=nullptr;
-    Graph graph;
+    ScalarPlan graph;
     std::vector<Cell> cells;
     std::vector<Node> nodes{{Kind::Input,0,0}};
     std::vector<LoopValues> loops;
@@ -992,10 +997,9 @@ struct Builder {
             default:return false;
             }
             if (ins.mnemonic==ZYDIS_MNEMONIC_DIV || ins.mnemonic==ZYDIS_MNEMONIC_IDIV) return false;
-            ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
-            const auto ops=data_operands(image,ip,op,scratch);
-            if (!ops.data() || !ins.operand_count_visible) return false;
-            for (const auto &v:ops) {
+            const auto instruction=micro_op(image,code,ip,op);
+            if (!instruction || !ins.operand_count_visible) return false;
+            for (const auto &v:instruction.operands) {
                 if (v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !v.imm.is_relative) continue;
                 if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
                 if (v.reg.value==ZYDIS_REGISTER_RFLAGS || v.reg.value==ZYDIS_REGISTER_EFLAGS) {
@@ -1019,9 +1023,9 @@ struct Builder {
              frame.body->second.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
              frame.body->second.ops[0].mem.base==ZYDIS_REGISTER_RSP)) &&
             std::any_of(frame.body,frame.restore,[](const auto &p){return p.second.ins.mnemonic==ZYDIS_MNEMONIC_CALL;})) {
-            if (!saves.match(frame,image)) return false;
+            if (!saves.match(frame,image,code)) return false;
         }
-        if (!graph.build(image,frame,std::prev(code.ops.end())) ||
+        if (!graph.project(image,code,frame) ||
             (saves.restores.front() && graph.multi_exit)) return false;
         bool guarded_call=false;
         for (auto &block:graph.blocks) {
@@ -1047,17 +1051,14 @@ struct Builder {
                     guarded_call|=!(graph.blocks[graph.exit].dominators&bit(index));
                     block.observes=true;
                     block.writes|=volatile_regs();
-                }
-                if (op.ins.mnemonic==ZYDIS_MNEMONIC_DIV || op.ins.mnemonic==ZYDIS_MNEMONIC_IDIV) {
-                    block.writes|=bit(0)|bit(2);
-                    if (op.ins.operand_width==64) block.wide|=bit(0)|bit(2);
-                }
-                if (auto ext=accumulator_extension(op.ins.mnemonic);ext.source!=ZYDIS_REGISTER_NONE) {
-                    const auto dest=reg_id(ext.destination);
-                    if (dest==none || (ext.high && (std::next(it)==block.last ||
-                        std::next(it)->second.ins.mnemonic!=ZYDIS_MNEMONIC_IDIV))) return false;
-                    block.writes|=bit(dest);
-                    if (ext.destination==ZYDIS_REGISTER_RAX) block.wide|=bit(dest);
+                } else {
+                    const auto instruction=micro_op(image,code,it->first,op);
+                    if (!instruction) return false;
+                    const auto regs=instruction.gprs();
+                    block.writes|=regs.written;
+                    block.wide|=regs.wide;
+                    if (accumulator_extension(op.ins.mnemonic).high && (std::next(it)==block.last ||
+                        std::next(it)->second.ins.mnemonic!=ZYDIS_MNEMONIC_IDIV)) return false;
                 }
                 for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
                     const auto &v=op.ops[i];
@@ -1077,8 +1078,7 @@ struct Builder {
                     const auto available=volatile_regs()|saves.saved|(dispatch ? dispatch->saved : 0);
                     if (id==none || (id<reg_count && !(available&bit(id)) &&
                         id!=reg_id(frame.scratch))) return false;
-                    block.writes|=bit(id);
-                    if (id<reg_count && v.size==64) block.wide|=bit(id);
+                    if (id>=reg_count) block.writes|=bit(id);
                 }
             }
         }
@@ -1129,7 +1129,7 @@ struct Builder {
             // A guarded memory loop can share the final RET with its
             // bypass. Keep the usual register view unless we can prove
             // an exact trip count and preserve every observation.
-            counted_only=std::any_of(graph.blocks.begin(),graph.blocks.end(),[](const Block &b){return b.observes;});
+            counted_only=std::any_of(graph.blocks.begin(),graph.blocks.end(),[](const ScalarRegion &b){return b.observes;});
             return !counted_only || (!has_call && !types);
         }
         return homes || code.back_edge || splits>=2 || cmovs>=2 ||
@@ -1938,7 +1938,7 @@ struct Builder {
         body.left=body.right=0;
         Id cond=0;
         const auto latch=header.latch;
-        auto guard=[&](const Block &b) {
+        auto guard=[&](const ScalarRegion &b) {
             if (!cond || (b.taken!=header.exit && b.next!=header.exit)) return false;
             if (!bottom) add({Kind::Guard,0,pc,cond,0,0,ZYDIS_MNEMONIC_INVALID,b.taken==header.exit});
             s=body;
