@@ -1614,7 +1614,6 @@ class WinInputSlots {
     std::array<Pointer,4> inputs{};
     std::vector<Pointer> origins;
     std::map<U32,Leaf> leaves;
-    std::map<U32,WinSlotWrites> writers;
     std::map<unsigned,Call> calls;
     std::map<unsigned,std::vector<unsigned>> retained;
     std::vector<Rule> rules;
@@ -1751,9 +1750,7 @@ class WinInputSlots {
         rule.written=0xffff;
         if (frame.phase==Frame::Preparing) {
             if (!op.direct || !ins.raw.imm[0].is_relative) return false;
-            auto [it,fresh]=writers.try_emplace(*op.direct);
-            if (fresh) it->second=WinSlotWrites::inspect(image,*op.direct);
-            const auto &summary=it->second;
+            const auto summary=pointers.project(image,*op.direct,remaining);
             if (!summary.count) return false;
             for (unsigned i=0;i<summary.count;++i) {
                 const auto &output=summary.stores[i];
@@ -2128,7 +2125,13 @@ class WinInputSlots {
         return pos;
     }
 public:
-    static constexpr auto &arguments=WinSlotWrites::arguments;
+    PointerEffects pointers;
+    static constexpr auto arguments=[] {
+        std::array<Reg,win64_abi.gprs.size()> regs{};
+        for (unsigned i=0;i<regs.size();++i)
+            regs[i]=static_cast<Reg>(ZYDIS_REGISTER_RAX+win64_abi.gprs[i]);
+        return regs;
+    }();
     static bool leaf_candidate(const Image &image,U32 entry,const FunctionCode &code) {
         return code.inferred && !code.bound && code.ops.size()<=64 &&
                code.jumps.empty() && code.local_dispatch_closed() &&
@@ -2652,20 +2655,17 @@ public:
         }
         if (overflow && !code.field_calls.empty()) code.field_limit=true;
     }
-};
 
-// An untyped leaf may return its argument, an interior address, or
-// the pointer sampled from one field. A helper summary carries no
-// caller state. Instantiate it with the exact pre-CALL values here.
-class WinReturnedObjects {
-    std::map<U32,WinSlotWrites::Address> helpers;
+private:
     std::optional<bool> caller;
-    std::optional<LocalArea> locals;
-    unsigned budget=16;
+    std::optional<LocalArea> return_locals;
+    unsigned budget=16,work=8192;
 public:
+    // Instantiate the callee's formal return with exact pre-CALL values.
     Pointer resolve(const Image &image,U32 entry,FunctionCode &code,Iter it,const State &state,
                     const SavedPointers &saved,std::vector<Path> &paths,
-                    std::span<const Field> fields,const std::map<unsigned,unsigned> &children) {
+                    std::span<const Field> fields,const std::map<unsigned,unsigned> &children,
+                    PointerEffects &pointers) {
         const auto &[ip,op]=*it;
         if (!budget || !op.direct || op.destination || op.no_return || op.ins.operand_width!=64 ||
             op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || !op.ins.raw.imm[0].is_relative ||
@@ -2675,9 +2675,7 @@ public:
         const auto target=*op.direct;
         if (!*caller || (target>=entry && target<*code.bound) ||
             (image.has_entry() && target==image.pe.entry_rva)) return {};
-        auto [summary,fresh]=helpers.try_emplace(target);
-        if (fresh) summary->second=WinSlotWrites::returned(image,target);
-        const auto &result=summary->second;
+        const auto result=pointers.project(image,target,work).returned;
         if (!result) return {};
         Pointer source;
         if (result.input<=4) source=state[slot(WinInputSlots::arguments[result.input-1])];
@@ -2690,7 +2688,7 @@ public:
         if (!source.path || root.result || !root.addressable() || (root.depth>=4 && result.load)) return {};
         if (!root.root) {
             if (!source.load || root.parent==Missing || fields[root.parent].first_read!=source.load) return {};
-            const auto first=WinStackTransfers::clean_since(image,code,ip,locals);
+            const auto first=clean_since(image,code,ip,return_locals);
             if (!loaded_object(source.path,4,paths,fields,children,first,ip)) return {};
         }
         const auto at=source.offset+(result.load ? result.member : result.offset);
@@ -3459,7 +3457,6 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     Handoff child_call{};
     WinObjectTransfers objects;
     WinStackTransfers stack_transfers;
-    WinReturnedObjects getters;
     unsigned getter_calls=16;
     bool wrapper=!go && !via && !code.inferred && code.ops.size()<=48 && !code.back_edge &&
                  code.partial.empty() && code.jumps.empty() && code.switches.empty();
@@ -4041,7 +4038,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 }
             }
             const auto result=untyped_body && !code.automatic_types && !sysv && !listing && !replay ?
-                getters.resolve(image,entry,code,current,state,saved,paths,fields,children) : Pointer{};
+                stack_transfers.resolve(image,entry,code,current,state,saved,paths,fields,children,input_slots.pointers) : Pointer{};
             saved.clear();
             for (unsigned i=0;i<state.size();++i) {
                 if (state[i].joined) state[i]={};

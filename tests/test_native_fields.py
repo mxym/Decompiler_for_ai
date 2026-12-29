@@ -426,6 +426,15 @@ def check_slot_writes(exe, root):
     spills = "48 89 4c 24 08 48 89 54 24 10 "
     finish = "48 8b 44 24 08 48 8b 4c 24 10 48 89 08 c3"
     case(spills+finish)
+    # The same ordered output must be present on every returning path.
+    case("85 c0 74 04 "+put+"c3 "+put+"c3")
+    case("85 c0 74 05 48 89 d0 eb 03 48 8d 02 48 89 01 c3")
+    case("48 92 48 89 01 c3")
+    case("85 c0 74 04 "+put+"c3 4c 89 01 c3", expected=None)
+    case("85 c0 74 05 48 89 d0 eb 03 4c 89 c0 48 89 01 c3", expected=None)
+    case("85 c0 74 07 "+put+"4c 89 01 c3 4c 89 01 "+put+"c3", expected=None)
+    case("85 c0 74 02 b6 00 "+put+"c3", expected=None)
+    case("85 c0 74 05 48 89 d0 eb 03 89 d0 90 48 89 01 c3", expected=None)
     case(spills+"c6 44 24 17 00 "+finish, expected=None)  # last byte of source
     case(spills+"c6 44 24 0f 00 "+finish, expected=None)  # last byte of address
 

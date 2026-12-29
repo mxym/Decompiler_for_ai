@@ -220,6 +220,19 @@ def check_returned_objects(exe, root):
 
     case(identity, actual)
     case(saved, actual)
+    # Different paths, the same input, via a join and distinct exits.
+    case(pe.add("85 c9 74 05 48 89 d0 eb 03 48 8d 02 c3"), actual)
+    case(pe.add("85 c9 74 04 48 89 d0 c3 48 8d 02 c3"), actual)
+    case(pe.add("85 c9 74 07 "+home+"eb 05 "+home+reload), actual)
+    case(pe.add("48 92 c3"), actual)
+    case(pe.add("48 89 d0 48 0f 45 c2 c3"), actual)
+    for body in ("85 c9 74 05 48 89 d0 eb 03 48 89 c8 c3",
+                 "48 89 d0 85 c9 74 02 b4 00 c3",
+                 "48 89 d0 85 c9 74 02 48 91 c3", "48 89 d0 86 c4 c3",
+                 home+"85 c9 74 05 c6 44 24 17 00 "+reload,
+                 "85 c9 74 05 48 8b 42 18 c3 48 8b 42 18 c3",
+                 "48 89 d0 85 c9 74 02 ff e2 c3"):
+        case(pe.add(body))
     case(member, "arg2+0xc read32")
     case(member, "arg1+0x14 read32", before="48 8d 51 08")
     case(child, loaded+"+0x4 read32", ptr=child)
