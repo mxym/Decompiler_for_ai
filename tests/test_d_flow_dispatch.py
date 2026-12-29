@@ -85,7 +85,9 @@ def selector_windows(exe, path):
     for op, same in (("6698", True), ("98", True), ("4898", True), ("b401", True),
                      ("6699", False), ("99", False), ("4899", False), ("b601", False),
                      ("b201", False), ("6689c2", False), ("0f44d3", False),
-                     ("87c2", False), ("f7eb", False)):
+                     ("87c2", False), ("f7eb", False), ("f6e3", True), ("f6ea", True),
+                     ("66f7eb", False), ("f7e1", False), ("48f7ea", False),
+                     ("c4e2fbf6d1", False), ("c4e2ebf6c1", False), ("c4e2fbf6ca", True)):
         # Seven fixed instructions. Put the write at either end of the
         # remaining 25 positions, then move the guard just out of range.
         write = bytes.fromhex(op)
@@ -98,6 +100,18 @@ def selector_windows(exe, path):
             closed = same and pad == 24
             assert ("switch (" in listing(cold)) == closed, (op, cold)
             assert ("unresolved indirect jump" in cold["scope"]) != closed, (op, cold)
+
+    # A hidden result through RAX or RDX must invalidate that address.
+    # A read of the same register without a write is harmless.
+    for base in (0, 2, 3, 6):
+        for op, killed in (("f6eb", {0}), ("48f7e1", {0, 2}), ("f7e9", {0, 2}),
+                           ("c4e273f6c3", {0, 1})):
+            prefix = bytes((0x83, 0x78+base, 0x40, 2, 0x77, 0x3a))
+            reload = bytes((0x8b, 0x48+base, 0x40))
+            table(prefix + bytes.fromhex(op) + reload, True)
+            page, = query(exe, path, ["explain entry 128"])
+            assert ("switch (" in listing(page)) == (base not in killed), (op, base, page)
+            assert ("unresolved indirect jump" in page["scope"]) == (base in killed), (op, base, page)
 
     # The short proof stops at the string or exchange operation. Only
     # a preserved DEC of an unknown input may seed extra decoding roots.

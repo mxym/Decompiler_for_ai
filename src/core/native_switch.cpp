@@ -45,9 +45,9 @@ bool before_guard(ZydisMnemonic m,const ZydisDecodedOperand *ops) {
     }
 }
 // These instructions may be scheduled between the range branch and the
-// indirect jump. Only the explicit first operand can write a GPR. Match
-// SIMD operations by their explicit destination. Never infer independence
-// from a mnemonic shared with a string operation or from implicit writes.
+// indirect jump. Definitions records every written GPR before reducing
+// the visible operands. Admitting an instruction here does not prove any
+// value it produces, or that the selector survived it.
 bool scheduled_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
     switch (ins.mnemonic) {
     case ZYDIS_MNEMONIC_BT:
@@ -61,9 +61,10 @@ bool scheduled_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperan
     case ZYDIS_MNEMONIC_SAR: case ZYDIS_MNEMONIC_SHL:
         return ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
             (reg(ops[0],64) || (reg(ops[0],32) && (ops[1].imm.value.u&31)));
-    case ZYDIS_MNEMONIC_IMUL:
-        // The one-operand form has hidden RDX:RAX destinations.
-        return ins.operand_count_visible>=2 && (reg(ops[0],32) || reg(ops[0],64));
+    case ZYDIS_MNEMONIC_MUL: case ZYDIS_MNEMONIC_IMUL: case ZYDIS_MNEMONIC_MULX:
+        // Byte products write AX, wider implicit forms also write the
+        // data register. MULX kills both of its explicit destinations.
+        return true;
     case ZYDIS_MNEMONIC_MOVSS: case ZYDIS_MNEMONIC_MOVSD:
         return reg(ops[0]) && ZydisRegisterGetClass(ops[0].reg.value)==ZYDIS_REGCLASS_XMM;
     case ZYDIS_MNEMONIC_CVTTSD2SI: case ZYDIS_MNEMONIC_CVTTSS2SI:
