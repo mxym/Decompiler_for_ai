@@ -7,11 +7,13 @@ import json
 import check_orders_all as s
 
 
-def sites(args, name):
+def sites(args, name, collector=None):
     dst = args.manifest / (name + '.json')
     source = s.sha((args.source / (name + '.dll')).read_bytes())
     entry_sha = s.sha((args.entries / 'cap/dfa' / name / (name + '.entries')).read_bytes())
     key = (args.sha, source, entry_sha)
+    if collector:
+        key += (collector.key,)
     if dst.is_file():
         record = s.load(dst)
         if tuple(record.get("key", ())) != key:
@@ -35,6 +37,9 @@ def sites(args, name):
                 failed.append((entry, skip, row["error"]))
                 stats["entry_errors"] += 1
             for line in row.get("lines", []):
+                if collector:
+                    collector.visit(entry, line)
+                    continue
                 op = line["text"].split(" ", 1)[0]
                 if op.startswith("j") and op not in ("jmp", "jrcxz", "jecxz", "jcxz"):
                     addresses.add((entry, line["rva"]))
@@ -44,6 +49,8 @@ def sites(args, name):
                     raise ValueError((name, "no forward progress", entry, skip))
                 extra.append((entry, nxt))
         pages = extra
+    if collector:
+        addresses.update(collector.candidates())
     record = dict(key=key, stats=stats, failed=failed, sites=sorted(addresses))
     dst.write_bytes(s.dump(record))
     return record

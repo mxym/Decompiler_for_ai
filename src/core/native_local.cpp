@@ -3954,43 +3954,54 @@ bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecode
     return effect==CallEffect::Preserved || (allow_abi && effect==CallEffect::Convention);
 }
 
-LoopEffect loop_register_effect(const Image &image,std::span<const std::uint32_t> path,std::string_view reg) {
+std::optional<LoopEffect> induction_effect(const Image &image,const FunctionCFG &cfg,
+        std::uint32_t entry,unsigned header,std::string_view reg,unsigned &remaining) {
     static const Decoder decoder;
-    const auto wanted=gpr(reg), root=parent(wanted);
+    const auto wanted=gpr(reg),root=parent(wanted);
     const auto width=ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,wanted);
-    if (root==ZYDIS_REGISTER_RSP || (width!=32 && width!=64)) return {};
-    LoopEffect effect{true,{}};
-    for (auto ip : path) {
-        Instruction op;
-        if (!decoder.read(image,ip,op) || opaque(op.ins)) return {};
-        if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) {
-            if (!call_to_next(op.ins) && call_effect(decoder,image,ip,op.ins,root)!=CallEffect::Preserved) return {};
-            continue;
-        }
-        for (unsigned i=0;i<op.ins.operand_count;++i) {
-            if (!writes(op.op[i],root)) continue;
-            if (i || effect.update || op.op[0].reg.value!=wanted ||
-                op.op[0].actions & ZYDIS_OPERAND_ACTION_CONDWRITE) return {};
-            const auto m=op.ins.mnemonic;
-            std::int64_t stride;
-            std::string expr(reg);
-            if ((m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SHL) && op.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-                const auto count=op.op[1].imm.value.u & (width==64 ? 63 : 31);
-                expr+=(m==ZYDIS_MNEMONIC_SHR ? " >>= " : " <<= ")+std::to_string(count);
-            } else {
-                if (m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC) stride=m==ZYDIS_MNEMONIC_INC ? 1 : -1;
-                else if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) && op.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-                    stride=static_cast<std::int32_t>(op.op[1].imm.value.u);
-                    if (m==ZYDIS_MNEMONIC_SUB) stride=-stride;
-                } else if (m==ZYDIS_MNEMONIC_LEA && op.ins.address_width>=width &&
-                           op.op[1].type==ZYDIS_OPERAND_TYPE_MEMORY && parent(op.op[1].mem.base)==root &&
-                           op.op[1].mem.index==ZYDIS_REGISTER_NONE) stride=op.op[1].mem.disp.value;
-                else return {};
-                expr+=(stride<0 ? " -= " : " += ")+std::to_string(stride<0 ? -stride : stride);
-            }
-            effect.update=NativeLine{ip,std::move(expr)};
-        }
+    const unsigned id=gpr_number(root);
+    if (root==ZYDIS_REGISTER_RSP || id>=16 || (width!=32 && width!=64)) return {};
+    const SSARegister key{SSARegister::Bank::Gpr,id,fixed_width::low(width)};
+    const auto &ir=cfg.micro_ir();
+    const auto proof=BraunSSA::recurrence(cfg,entry,header,remaining,[&](unsigned pos){
+        const auto &item=cfg.instructions[pos];
+        const auto op=ir.read(image,item.ip,item.length);
+        using Step=BraunSSA::Step;
+        if (!op || micro::opaque(*op.ins)) return Step::Barrier;
+        if (item.flow==Flow::Call)
+            return call_to_next(*op.ins) || call_effect(decoder,image,item.ip,*op.ins,root)==CallEffect::Preserved
+                ? Step::Pass : Step::Barrier;
+        return key.access(op).written ? Step::Write : Step::Pass;
+    });
+    if (!proof) return {};
+    LoopEffect effect{proof->header,proof->initial,{}};
+    if (proof->position==FunctionCFG::absent) return effect;
+    const auto &item=cfg.instructions[proof->position];
+    const auto op=ir.read(image,item.ip,item.length);
+    if (!op || op.operands.empty()) return {};
+    const auto operands=op.operands;
+    if (!writes(operands[0],root) || operands[0].reg.value!=wanted ||
+        (operands[0].actions & ZYDIS_OPERAND_ACTION_CONDWRITE)) return {};
+    for (const auto &extra:operands.subspan(1)) if (writes(extra,root)) return {};
+    const auto m=op.ins->mnemonic;
+    if (m!=ZYDIS_MNEMONIC_INC && m!=ZYDIS_MNEMONIC_DEC && operands.size()<2) return {};
+    std::int64_t stride;
+    std::string expr(reg);
+    if ((m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SHL) && operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        const auto count=operands[1].imm.value.u & (width==64 ? 63 : 31);
+        expr+=(m==ZYDIS_MNEMONIC_SHR ? " >>= " : " <<= ")+std::to_string(count);
+    } else {
+        if (m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC) stride=m==ZYDIS_MNEMONIC_INC ? 1 : -1;
+        else if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) && operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            stride=static_cast<std::int32_t>(operands[1].imm.value.u);
+            if (m==ZYDIS_MNEMONIC_SUB) stride=-stride;
+        } else if (m==ZYDIS_MNEMONIC_LEA && op.ins->address_width>=width &&
+                   operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY && parent(operands[1].mem.base)==root &&
+                   operands[1].mem.index==ZYDIS_REGISTER_NONE) stride=operands[1].mem.disp.value;
+        else return {};
+        expr+=(stride<0 ? " -= " : " += ")+std::to_string(stride<0 ? -stride : stride);
     }
+    effect.update=NativeLine{item.ip,std::move(expr)};
     return effect;
 }
 

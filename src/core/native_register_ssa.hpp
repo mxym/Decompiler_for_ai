@@ -2,6 +2,7 @@
 #include "native_function_cfg.hpp"
 #include "native_micro_ir.hpp"
 #include <functional>
+#include <optional>
 
 namespace dfa::native {
 
@@ -70,6 +71,13 @@ public:
         const auto &node=values[id];
         return std::span(args).subspan(node.first,node.count);
     }
+    struct Recurrence {
+        unsigned header=FunctionCFG::absent;
+        unsigned initial=FunctionCFG::absent;  // invocation or sole preheader
+        unsigned position=FunctionCFG::absent; // invariant or single update
+    };
+    static std::optional<Recurrence> recurrence(const FunctionCFG &cfg,std::uint32_t start,
+        unsigned header,unsigned &work,const Transfer &transfer);
     Sources sources() const;
     using Filter=std::function<std::uint32_t(unsigned,unsigned,std::uint32_t)>;
     using Reach=std::function<void(const Value &,std::uint32_t)>;

@@ -261,11 +261,12 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
                                         unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache);
 
 struct LoopEffect {
-    bool proved = false;
+    unsigned header,initial;
     std::optional<NativeLine> update;
 };
 
-LoopEffect loop_register_effect(const Image &image, std::span<const std::uint32_t> path, std::string_view reg);
+std::optional<LoopEffect> induction_effect(const Image &image,const FunctionCFG &cfg,
+    std::uint32_t entry,unsigned header,std::string_view reg,unsigned &remaining);
 NativeAnswer branch_instruction(const Image &image,std::uint32_t ip,bool compact,ZydisDecodedInstruction *decoded=nullptr);
 NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t use,
                          std::string_view reg, std::uint32_t limit,

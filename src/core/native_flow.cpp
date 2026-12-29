@@ -1429,58 +1429,105 @@ NativeAnswer branch_writers(const FlowAnalysis &g,const Image &image,unsigned bl
     return out;
 }
 
-// A simple induction proof needs a single entry path and a single complete
-// path back to the header. A side entrance, nested loop or exhausted budget
-// falls through to ordinary reaching definitions.
-bool single_path(const FlowAnalysis &g,unsigned from,unsigned to,std::uint32_t entry,bool function_entry,
-                 std::vector<std::uint32_t> &ips) {
-    ips.clear();
-    for (;;) {
-        const auto &b=g.cfg->blocks[from];
-        if (g.cfg->call_entry(from,entry) || b.last-b.first+1>128-ips.size()) return false;
-        for (auto i=b.last+1;i>b.first;--i) ips.push_back(g.code.ops[i-1].ip);
-        const auto pred=g.cfg->predecessors(from);
-        if (from==to || (function_entry && g.cfg->external(from))) {
-            if (function_entry && !pred.empty()) return false;
-            std::reverse(ips.begin(),ips.end());
-            return true;
-        }
-        if (pred.size()!=1 || g.cfg->external(from)) return false;
-        from=pred.front();
-    }
-}
+// Use the same prefix for an explicit register and for the value stored
+// into a stack slot. Independent entries stop both walks. Allocate at
+// most once, and only for a long path.
+unsigned first_xmm_repeat(const Image &,std::span<const Op>,unsigned first,unsigned last);
+struct OriginHistory {
+    struct Repeat { std::uint32_t last,first; unsigned count; };
+    std::array<std::uint32_t,128> local;
+    std::unique_ptr<std::uint32_t[]> extended;
+    std::span<std::uint32_t> history;
+    std::vector<Repeat> repeats;
+    std::size_t begin;
+    unsigned block,pos;
+    bool reached=false,join=false,exhausted=false,external_root=false;
 
-std::optional<NativeAnswer> loop_origin(const FlowAnalysis &g,const Image &image,unsigned header,std::uint32_t entry,
-                                       std::string_view reg,bool known_entry) {
-    const auto pred=g.cfg->predecessors(header);
-    const auto entry_block=g.cfg->block_at(entry);
-    if (entry_block==missing || g.cfg->external(header) || g.cfg->call_entry(header,entry) ||
-        pred.size()+(header==entry_block)!=2) return {};
-    std::vector<std::uint32_t> cycle,initial;
-    const auto use=g.code.ops[g.cfg->blocks[header].first].ip;
-    for (auto latch : pred) {
-        if (!single_path(g,latch,header,entry,false,cycle)) continue;
-        if (header!=entry_block) {
-            const auto pre=pred[latch==pred.front() ? 1 : 0];
-            if (!single_path(g,pre,entry_block,entry,true,initial)) continue;
+    struct Exit { unsigned block; };
+    OriginHistory(const FlowAnalysis &g,const Image &image,std::uint32_t entry,Exit exit,unsigned budget)
+        : OriginHistory(g,image,entry,g.cfg->blocks[exit.block].last,budget,true,false,false,true) {}
+
+    OriginHistory(const FlowAnalysis &g,const Image &image,std::uint32_t entry,unsigned before,
+                  unsigned budget,bool walk,bool vector=false,bool block_only=false,bool inclusive=false)
+        : history(std::span(local).first(std::min<std::size_t>(local.size(),budget))),
+          begin(history.size()),block(g.cfg->owner[before]),pos(before+unsigned(inclusive)) {
+        const auto &ops=g.code.ops;
+        const auto &cfg=*g.cfg;
+        const auto grow=[&] {
+            if (begin) return true;
+            if (history.size()>=budget) return false;
+            extended=std::make_unique_for_overwrite<std::uint32_t[]>(budget);
+            begin=budget-history.size();
+            std::copy(history.begin(),history.end(),extended.get()+begin);
+            history={extended.get(),budget};
+            return true;
+        };
+        // A sole-predecessor cycle with no entry cannot supply another
+        // distinct definition once every block has been inspected.
+        for (std::size_t steps=0;steps<cfg.blocks.size();++steps) {
+            const auto first=cfg.blocks[block].first;
+            while (pos>first) {
+                if (!grow()) {exhausted=true;return;}
+                history[--begin]=ops[--pos].ip;
+                if (vector) {
+                    const auto start=first_xmm_repeat(image,ops,first,pos);
+                    if (start!=pos) {
+                        repeats.push_back({ops[pos].ip,ops[start].ip,pos-start+1});
+                        pos=start;
+                    }
+                }
+            }
+            if (block_only) return;
+            const auto pred=cfg.predecessors(block);
+            if (cfg.external(block) || cfg.call_entry(block,entry)) {
+                join=!pred.empty();
+                external_root=pred.empty() && !cfg.call_entry(block,entry);
+                return;
+            }
+            if (ops[first].ip==entry) {
+                reached=pred.empty();
+                join=!reached;
+                return;
+            }
+            join=pred.size()>1;
+            if (!walk || pred.size()!=1) return;
+            block=pred.front();
+            pos=cfg.blocks[block].last+1;
         }
-        auto effect=loop_register_effect(image,cycle,reg);
-        if (!effect.proved) return {};
-        auto source=g.scan();
-        auto out=origin_query(image,entry,use,reg,UINT32_MAX,initial,known_entry,&source);
-        const bool initial_unknown=source.uncertain || !source.pending.empty();
-        if (!effect.update && out.lines.empty()) return {};
-        out.scope=std::string(effect.update ? "loop-carried " : "loop invariant ")+std::string(reg)+" at +0x"+hex_rva(use);
-        if (initial_unknown) out.scope+="; initial source unresolved";
-        source.assumptions.note(out,image);
-        if (effect.update) {
-            if (!out.lines.empty()) out.lines.front().text.insert(0,"initial: ");
-            effect.update->text.insert(0,"each iteration: ");
-            out.lines.push_back(std::move(*effect.update));
-        }
-        return out;
+        exhausted=true;
     }
-    return {};
+    std::span<const std::uint32_t> path() const {return history.subspan(begin);}
+};
+
+// The shared SSA cut rejects a lap with a bypass, extra entry or
+// second update. Only replay the incoming expression for presentation.
+std::optional<NativeAnswer> induction_source(const FlowAnalysis &g,const Image &image,unsigned header,
+        std::uint32_t entry,std::string_view reg,bool known_entry) {
+    auto budget=origin_join_work(*g.cfg);
+    auto effect=induction_effect(image,*g.cfg,entry,header,reg,budget);
+    if (!effect) return {};
+    const auto use=g.code.ops[g.cfg->blocks[effect->header].first].ip;
+    std::optional<OriginHistory> initial;
+    std::span<const std::uint32_t> path;
+    if (effect->initial!=missing) {
+        initial.emplace(g,image,entry,OriginHistory::Exit{effect->initial},budget);
+        if (!initial->reached) return {};
+        path=initial->path();
+    }
+    auto source=g.scan();
+    source.expand_returns=true;
+    auto out=origin_query(image,entry,use,reg,UINT32_MAX,path,known_entry,&source);
+    const bool initial_unknown=source.uncertain || !source.pending.empty();
+    if (!effect->update && out.lines.empty()) return {};
+    out.scope=std::string(effect->update ? "loop-carried " : "loop invariant ")+std::string(reg)+" at +0x"+hex_rva(use);
+    if (initial_unknown) out.scope+="; initial source unresolved";
+    source.assumptions.note(out,image);
+    if (effect->update) {
+        if (!out.lines.empty()) out.lines.front().text.insert(0,"initial: ");
+        effect->update->text.insert(0,"each iteration: ");
+        out.lines.push_back(std::move(*effect->update));
+    }
+    return out;
 }
 
 // Replay short predecessor paths. Keep each operand paired with the writes
@@ -1501,19 +1548,28 @@ std::optional<NativeAnswer> joined_paths(const FlowAnalysis &g,const Image &imag
     std::string vector_part;
     std::vector<std::uint32_t> code;
     for (auto id : pred) {
+        bool invocation=known_entry && !direct;
         if (direct) {
             const auto &edge=g.cfg->blocks[id];
             if ((edge.taken!=join && edge.fall!=join) || edge.last-edge.first+1+tail.size()>128) return {};
             code.clear();
             for (auto i=edge.first;i<=edge.last;++i) code.push_back(g.code.ops[i].ip);
-        } else if (!single_path(g,id,entry_block,entry,true,code) || code.size()+tail.size()>128) return {};
+        } else {
+            if (tail.size()>=128) return {};
+            OriginHistory path(g,image,entry,OriginHistory::Exit{id},128-static_cast<unsigned>(tail.size()));
+            // Separate cleanup entries can supply local stores, but
+            // never the argument registers of the original invocation.
+            if (!path.reached && !path.external_root) return {};
+            invocation&=path.reached;
+            code.assign(path.path().begin(),path.path().end());
+        }
         code.insert(code.end(),tail.begin(),tail.end());
         auto scan=g.scan();
         // Compare the original roles on every path. Combining two operands
         // beforehand can hide the only row identifying a predecessor.
         scan.context.separate_inputs=true;
         scan.follow_xmm=follow_xmm;
-        auto source=origin_query(image,entry,use,reg,UINT32_MAX,code,known_entry && !direct,&scan);
+        auto source=origin_query(image,entry,use,reg,UINT32_MAX,code,invocation,&scan);
         if (!source.error.empty() || (direct && source.lines.empty())) return {};
         unresolved|=scan.uncertain || !scan.pending.empty() || !scan.xmm_pending.empty();
         if (direct) unresolved|=scan.stack_read.has_value() || scan.needs_stack_path || scan.needs_operand_paths;
@@ -1769,7 +1825,7 @@ NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned heade
                          std::string_view reg,bool known_entry,bool base,std::vector<DeferredLoad> &loads,unsigned offset) {
     NativeAnswer out;
     std::vector<NativeLine> inputs;
-    if (auto loop=loop_origin(g,image,header,entry,reg,known_entry)) out=std::move(*loop);
+    if (auto loop=induction_source(g,image,header,entry,reg,known_entry)) out=std::move(*loop);
     else {
         unsigned remaining=origin_join_work(*g.cfg);
         auto defs=origin_definitions(*g.cfg,g.origin,image,g.cfg->blocks[header].first,entry,reg,known_entry,remaining);
@@ -2249,71 +2305,6 @@ static std::string entry_read_note(const FlowAnalysis &g,const Image &image,Flow
     }
     return result;
 }
-
-// Use the same prefix for an explicit register and for the value stored
-// into a stack slot. Independent entries stop both walks. Allocate at
-// most once, and only for a long path.
-unsigned first_xmm_repeat(const Image &,std::span<const Op>,unsigned first,unsigned last);
-struct OriginHistory {
-    struct Repeat { std::uint32_t last,first; unsigned count; };
-    std::array<std::uint32_t,128> local;
-    std::unique_ptr<std::uint32_t[]> extended;
-    std::span<std::uint32_t> history;
-    std::vector<Repeat> repeats;
-    std::size_t begin;
-    unsigned block,pos;
-    bool reached=false,join=false,exhausted=false;
-
-    OriginHistory(const FlowAnalysis &g,const Image &image,std::uint32_t entry,unsigned before,
-                  unsigned budget,bool walk,bool vector=false,bool block_only=false)
-        : history(std::span(local).first(std::min<std::size_t>(local.size(),budget))),
-          begin(history.size()),block(g.cfg->owner[before]),pos(before) {
-        const auto &ops=g.code.ops;
-        const auto &cfg=*g.cfg;
-        const auto grow=[&] {
-            if (begin) return true;
-            if (history.size()>=budget) return false;
-            extended=std::make_unique_for_overwrite<std::uint32_t[]>(budget);
-            begin=budget-history.size();
-            std::copy(history.begin(),history.end(),extended.get()+begin);
-            history={extended.get(),budget};
-            return true;
-        };
-        // A sole-predecessor cycle with no entry cannot supply another
-        // distinct definition once every block has been inspected.
-        for (std::size_t steps=0;steps<cfg.blocks.size();++steps) {
-            const auto first=cfg.blocks[block].first;
-            while (pos>first) {
-                if (!grow()) {exhausted=true;return;}
-                history[--begin]=ops[--pos].ip;
-                if (vector) {
-                    const auto start=first_xmm_repeat(image,ops,first,pos);
-                    if (start!=pos) {
-                        repeats.push_back({ops[pos].ip,ops[start].ip,pos-start+1});
-                        pos=start;
-                    }
-                }
-            }
-            if (block_only) return;
-            const auto pred=cfg.predecessors(block);
-            if (cfg.external(block) || cfg.call_entry(block,entry)) {
-                join=!pred.empty();
-                return;
-            }
-            if (ops[first].ip==entry) {
-                reached=pred.empty();
-                join=!reached;
-                return;
-            }
-            join=pred.size()>1;
-            if (!walk || pred.size()!=1) return;
-            block=pred.front();
-            pos=cfg.blocks[block].last+1;
-        }
-        exhausted=true;
-    }
-    std::span<const std::uint32_t> path() const {return history.subspan(begin);}
-};
 
 enum class StoreUse { Linked, Nested, Requested, BlockOnly };
 

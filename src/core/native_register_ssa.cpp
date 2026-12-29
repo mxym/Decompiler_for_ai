@@ -113,6 +113,77 @@ BraunSSA::BraunSSA(const View &view,unsigned &work,const Transfer &transfer) {
     seal();
 }
 
+// Mark the loop header as a definition in a zero-width projection.
+// Each incoming edge must trace either to the invocation or only to
+// this header. An irreducible component or another entry is ambiguous.
+std::optional<BraunSSA::Recurrence> BraunSSA::recurrence(const FunctionCFG &cfg,std::uint32_t start,
+        unsigned header,unsigned &work,const Transfer &transfer) {
+    const auto initial=cfg.block_at(start);
+    if (!cfg.may_repeat || initial==FunctionCFG::absent || header>=cfg.blocks.size()) return {};
+    const auto external=[&](unsigned id){ return cfg.external(id) || cfg.call_entry(id,start); };
+    if (external(header) || cfg.predecessors(header).size()+(header==initial)<2) return {};
+    std::vector<unsigned> back;
+    Recurrence proof;
+    const auto classify=[&]() {
+        const View cut{header,0,initial,
+            [&](unsigned id){ return std::pair{0u,unsigned(id==header)}; },
+            [&](unsigned id){ return cfg.predecessors(id); },external};
+        const BraunSSA marker(cut,work,[](unsigned){ return Step::Write; });
+        if (marker.bounded()) return false;
+        bool found=false;
+        back.clear();
+        for (auto [pred,id]:marker.inputs(marker.requested())) {
+            const auto src=marker.canonical(id);
+            if (src==entry) {
+                if (found) return false;
+                found=true;
+                proof.initial=pred;
+            } else if (marker[src].kind==Kind::Write) back.push_back(pred);
+            else return false;
+        }
+        return found && !back.empty();
+    };
+    if (!classify()) {
+        // A transparent diamond inside a loop is also a query join.
+        // Use its canonical phi only when all incoming values agree.
+        if (!work) return {};
+        const BraunSSA shared(cfg,start,cfg.blocks[header].first,work,transfer);
+        if (shared.bounded() || shared[shared.root()].kind!=Kind::Phi) return {};
+        const auto candidate=shared[shared.root()].block;
+        if (candidate==header || external(candidate)) return {};
+        header=candidate;
+        if (!classify()) return {};
+    }
+    proof.header=header;
+
+    // Merge latch exits at a virtual read. Every path must reach the
+    // identical physical write (or none). At the write, a second demand
+    // must read the header itself, excluding skipped or repeated updates.
+    const auto sink=static_cast<unsigned>(cfg.blocks.size());
+    View lap{sink,0,header,
+        [&](unsigned id){
+            if (id==sink) return std::pair{0u,0u};
+            const auto &b=cfg.blocks[id];
+            return std::pair{b.first,b.last+1};
+        },
+        [&](unsigned id)->std::span<const unsigned>{
+            if (id==sink) return back;
+            if (id==header) return {};
+            return cfg.predecessors(id);
+        },[&](unsigned id){return id!=sink && external(id);}};
+    const BraunSSA update(lap,work,transfer);
+    if (update.bounded()) return {};
+    if (update.root()==entry) return proof;
+    const auto &writer=update[update.root()];
+    if (writer.kind!=Kind::Write) return {};
+    lap.block=writer.block;
+    lap.before=writer.position;
+    const BraunSSA old(lap,work,transfer);
+    if (old.bounded() || old.root()!=entry) return {};
+    proof.position=writer.position;
+    return proof;
+}
+
 void BraunSSA::seal() {
     // A component with one external value is a trivial phi, even on
     // irreducible back edges. A pure cycle has no independent source.

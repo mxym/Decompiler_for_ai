@@ -103,6 +103,61 @@ def check(exe, path):
     a, _, b = session(exe, path, query, f"origin {end:x},al", query)
     assert a == b and not a["lines"] and "partial: predecessor search budget" in a["scope"], (a, b)
 
+    # A loop update must be unique on every completed lap. Long preheaders,
+    # diamonds and multiple latches do not prevent an induction proof.
+    def lap(prefix, body, *, step=True, extra_latch=False):
+        pre = bytes.fromhex(prefix)
+        m = bytearray.fromhex(body)
+        jump = lambda n: b"\x0f\x85" + struct.pack("<i", -n-6)
+        if extra_latch:
+            m += jump(len(m))
+        m += bytes.fromhex("ff cb")
+        m += jump(len(m))
+        fixture(path, (pre + m).hex())
+        at = 0x1000 + len(pre)
+        cmd = f"origin {at:x},rcx"
+        full, _, hot = session(exe, path, cmd, f"origin {at:x},ch", cmd)
+        assert full == hot, (full, hot)
+        assert ("each iteration:" in str(full)) == step, full
+        if step:
+            assert text(full)[-1] == "each iteration: rcx += 16", full
+            if pre:
+                assert text(full)[0].startswith("initial: mov rcx, rdx"), full
+            page, end = session(exe, path, cmd + " 1", "next")
+            assert page["lines"] + end["lines"] == full["lines"], full
+
+    stride = "48 83 c1 10 "
+    lap("4889d1 " + "90 "*330, diamond*90 + stride + diamond*90)
+    lap("4889d1", diamond + stride + "85 c0 ", extra_latch=True)
+    lap("", diamond + stride)
+    for ins, delta in (("48ffc1", "+= 1"), ("48ffc9", "-= 1")):
+        fixture(path, "4889d1 " + ins + " 75fb")
+        update, = session(exe, path, "origin 1003,rcx")
+        assert text(update)[-1] == "each iteration: rcx " + delta, update
+        assert "entry rdx" in text(update)[0], update
+    lap("", "85 c0 74 04 " + stride, step=False)
+    lap("", "85 c0 74 02 b5 7f " + stride, step=False)
+    lap("", "90 " + stride + "85 c0 75 f8 ", step=False)
+    lap("", stride + "0f 45 ca ", step=False)
+    lap("", stride + "48 83 e9 08 ", step=False)
+
+    if pe:
+        # A conditional helper may preserve the initial induction input on
+        # both return paths. Mutating either the whole or low byte cancels it.
+        from test_native_query import program
+        head = bytes.fromhex("4883ec28 4989c9 e800000000 85d2 7401 90 4983c101 85c9 75f3 4883c428 c3")
+        for effect, preserved in (("31d2", True), ("4531c9", False), ("41b100", False)):
+            helper = bytes.fromhex("85c9 7402 31c0 " + effect + " c3")
+            data, starts = program([head, helper])
+            struct.pack_into("<i", data, 512 + 8, starts[1] - 0x100c)
+            path.write_bytes(data)
+            loop, other, repeated = session(exe, path, "origin 100c,r9", "origin 1011,r9", "origin 100c,r9")
+            assert loop == repeated, loop
+            for value in (loop, other):
+                assert ("entry rcx" in str(value)) == preserved, value
+                assert ("initial source unresolved" in value["scope"]) != preserved, value
+                assert text(value)[-1] == "each iteration: r9 += 1", value
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:

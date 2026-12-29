@@ -122,8 +122,10 @@ def check_call_sources(path, query, session):
         value=query(f"--origin={call+5:x},eax")
         assert "callee result unresolved" in value["scope"] and len(value["lines"])==1,value
 
-    # The entry is beyond the instruction history. Only a matching fixed
-    # unwind allocation and an intact RSP can establish the caller's frame.
+    # Full history now spans all 156 NOPs. Also force a genuine merge so
+    # the original unwind-only proof (including its negatives) stays covered.
+    padding=b"\x90"*156
+    merge=bytes.fromhex("85 c0 74 01 90")
     allocation=bytes.fromhex("01 04 01 00 04 62 00 00")
     for record,body,displacement,known in (
         (allocation,b"",0x20,True),(allocation,b"",0x34,False),
@@ -131,14 +133,27 @@ def check_call_sources(path, query, session):
         (bytes.fromhex("01 04 01 00 04 72 00 00"),b"",0x20,False),
         (bytes.fromhex("01 04 01 05 04 62 00 00"),b"",0x20,False),
         (bytes.fromhex("01 04 05 00 04 62"),b"",0x20,False)):
-        call,_=install(frame+b"\x90"*156+body+bytes.fromhex(f"48 8d 4c 24 {displacement:02x}"),
+        suffix=padding+body+bytes.fromhex(f"48 8d 4c 24 {displacement:02x}")
+        call,_=install(frame+suffix,"48 89 11 48 89 c8 c3",unwind=record)
+        direct=query(f"--origin={call+5:x},rax")
+        safe=not body and displacement+8<=0x38
+        assert ("callee: mov rax, rcx" in str(direct))==safe,direct
+        assert "assumes PE unwind frame" not in direct["scope"],direct
+        if safe:
+            assert "entry rsp-24" in str(direct),direct
+        call,_=install(frame+merge+suffix,
                        "48 89 11 48 89 c8 c3",unwind=record)
         answer=query(f"--origin={call+5:x},rax")
         assert ("callee: mov rax, rcx" in str(answer))==known,answer
         assert ("assumes PE unwind frame" in answer["scope"])==known,answer
     prologue=frame+bytes.fromhex("66 0f 7f 74 24 20")
-    call,_=install(prologue+b"\x90"*156+bytes.fromhex("48 8d 4c 24 10"),"48 89 11 48 89 c8 c3",
-                   unwind=bytes.fromhex("01 0a 03 00 0a 68 02 00 04 62 00 00"))
+    saved=bytes.fromhex("01 0a 03 00 0a 68 02 00 04 62 00 00")
+    tail=padding+bytes.fromhex("48 8d 4c 24 10")
+    call,_=install(prologue+tail,"48 89 11 48 89 c8 c3",unwind=saved)
+    direct=query(f"--origin={call+5:x},rax")
+    assert "callee: mov rax, rcx" in str(direct) and "entry rsp-40" in str(direct),direct
+    assert "assumes PE unwind frame" not in direct["scope"],direct
+    call,_=install(prologue+merge+tail,"48 89 11 48 89 c8 c3",unwind=saved)
     answer=query(f"--origin={call+5:x},rax")
     assert "callee: mov rax, rcx" in str(answer) and "assumes PE unwind frame" in answer["scope"],answer
 
