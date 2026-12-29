@@ -260,6 +260,22 @@ def joint_consumers(data):
             all(w in prefix for w in prefix_uses) and "struct Win64Prologue {" in data.get(filename("frame.hpp"), "") and
             "return win64_prepared_saves(image,code,entry,ip+op.ins.length);" in calls):
         shared["frame-access"] = "AbiArrivals"
+    # Check both projections of the same physical site. Neither should
+    # keep a private setup window or a linear predecessor approximation.
+    layout = data.get(filename("layout"), "")
+    separate = ("WinObjectTransfers", "WinStackTransfers", "static U32 clean_since(")
+    census = ("struct FieldTransfers {", "FieldTransfers transfers{image,entry,code,",
+              "transfers.observe(current,state,saved,", "transfers.append(false);", "transfers.append(true);",
+              "if (site.registers || !site.stack.empty()) sites.push_back(std::move(site));")
+    handoff = layout.partition("struct FieldTransfers {")[2].partition("\n};")[0]
+    if handoff and not any(w in layout for w in separate) and all(w in layout for w in census):
+        if all(w in handoff for w in ("Win64Setup::before(image,cfg,cfg.index_at(call.ip),",
+                                      "micro_op(image,code,row.flow.ip,op)", "!bind_registers(site,call)")):
+            shared["object-transfers"] = "Win64Setup"
+        if all(w in handoff for w in ("const BraunSSA source(cfg,entry,to,steps,",
+                                      "source[source.root()].kind==BraunSSA::Kind::Write",
+                                      "carried(value,call.ip)", "!bind_stack(site,call)")):
+            shared["stack-transfers"] = "BraunSSA"
     return shared
 
 

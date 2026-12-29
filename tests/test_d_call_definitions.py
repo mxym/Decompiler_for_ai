@@ -296,6 +296,69 @@ def submissions(exe, path, target, *setups):
     return text(cold), text(full)
 
 
+def field_transfers(exe, path):
+    from test_native_object_transfers import Orders
+    from test_sys_core_dataflow import session, text
+
+    pe = Orders()
+    fifth = pe.add("488b442428 8b4004 c3")
+    register = pe.add("8b410c c3")
+    load, store = "488b4210 ", "4889442420"
+    cases = {}
+
+    def transfer(prefix, ok, after=""):
+        start, (site,) = pe.caller(prefix + store, fifth, after, wide=True)
+        cases[start] = [f"*(arg2+0x10)+0x4 read32 via +0x{site:x}"] if ok else []
+
+    # Only the non-null arm passes the loaded child. Stores and calls
+    # on the exit arm cannot kill it. Rejoining the arm changes this.
+    for op in ("418912", "f3a4", "ffd3"):
+        size = len(B(op))
+        transfer(load + f"4885c0 75{size+2:02x} {op} eb0a ", True)
+        transfer(load + f"4885c0 75{size:02x} {op} ", False)
+    # The store or CALL is also a local call target. A genuine loop,
+    # unlike a backwards jump from a cold arm, cannot close this proof.
+    for disp in (2, 7):
+        transfer(load + f"4885c0 7507 e8{disp:02x}000000 eb0a ", False)
+    transfer(load + "4885c0 7502 ebf9 ", False)
+    transfer("eb0c ", True, "eb06 488b4210 ebee")
+    transfer("85c9 750c ", False, "eb06 488b4210 ebee")
+    transfer("eb0c ", False, "eb09 488b4210 418912 ebeb")
+    transfer(load + "4885c0 750c ", True, "eb05 4889d2 ebef")
+    transfer(load + "4885c0 750c ", False, "eb05 418912 ebef")
+    # The wide caller reserves 0x58 bytes. MOVUPS and a single-byte
+    # store can end on the boundary, never cross it or touch a home.
+    for write, ok in (("0f11442448", True), ("0f11442449", False), ("c644245700", True),
+                      ("c644245800", False), ("c644246000", False), ("c64424ff00", False)):
+        transfer(load + "4885c0 740f " + write, ok)
+    for size in (46, 47):
+        transfer(load + "90 "*size, size == 46)
+
+    # Two independent sample quotas. The caller saves its source in
+    # RBX, restored after both groups, and uses unrelated helpers.
+    for regs, slots in ((33, 1), (1, 33)):
+        body = bytearray.fromhex("4989e3 53 4883ec50 4889cb 8b4104")
+        sites = []
+        for setup, target, n in (("4889d9", register, regs), ("31c9 48895c2420", fifth, slots)):
+            sites.append(pe.next + len(body) + len(B(setup)))
+            for _ in range(n):
+                body += B(setup)
+                body += direct(0xe8, pe.next + len(body), target)
+        start = pe.add(body + B("4883c450 5b c3"), 36)
+        cases[start] = [f"arg1+0x{off:x} read32 via +0x{site:x}" + (" x32" if n > 32 else "")
+                        for site, off, n in zip(sites, (12, 4), (regs, slots))]
+
+    pe.write(path)
+    queries = [f"fields {ip:x}" for ip in cases]
+    for compact in (False, True):
+        rows = session(exe, path, *queries, *reversed(queries), compact=compact)
+        for (ip, expected), row, warm in zip(cases.items(), rows, reversed(rows)):
+            assert text(row) == text(warm), row
+            assert [line for line in text(row) if " via " in line] == expected, (hex(ip), row)
+            if not compact:
+                assert ("callee budget" in row["scope"]) == (len(expected) == 2), row
+
+
 def stack_suffix(exe, path):
     from test_native_stack_calls import LEAF, FIFTH, SIXTH, REGS
 
@@ -367,5 +430,6 @@ if __name__ == "__main__":
         home_and_vector_saves(sys.argv[1], Path(tmp) / "homes.dll")
         recursive_frames(sys.argv[1], Path(tmp) / "recursive.dll")
         shared_preparation(sys.argv[1], Path(tmp) / "setup.dll")
+        field_transfers(sys.argv[1], Path(tmp) / "field-transfers.dll")
         stack_suffix(sys.argv[1], Path(tmp) / "suffix.dll")
         sparse_stack(sys.argv[1], Path(tmp) / "sparse.dll")
