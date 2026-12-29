@@ -2497,103 +2497,135 @@ namespace {
 // open exit can witness a consumption, never absence. A cycle without
 // a concrete consumer contributes nothing, even after a permutation.
 using Origins=WinReadLinks::Integers;
-struct Relay {
+
+// Each column is a byte mask in one original GPR. The row tells
+// which physical input sees those bytes at a call. No width, ordinal
+// or type can be inferred merely from moving them.
+struct Demand : AbiEquation<Demand> {
+    struct Route {
+        Origins bytes{};
+        bool checked=false;
+    };
+    struct Facts {
+        std::array<Byte,4> read{},checked{};
+        Origins restored{};
+        bool operator==(const Facts &) const=default;
+    } facts;
+    std::vector<Route> routes;
+    void connect(Demand &child,Route route) {
+        depends(child);
+        routes.push_back(route);
+    }
+    static bool update(Demand &row) {
+        const auto before=row.facts;
+        for (std::size_t k=0;k<row.routes.size();++k) {
+            const auto &route=row.routes[k];
+            const auto &next=row.dependencies[k]->facts;
+            for (unsigned i=0;i<4;++i) for (unsigned j=0;j<4;++j) {
+                const auto bytes=route.bytes[i][j];
+                if (!bytes) continue;
+                row.facts.read[j]|=bytes&next.read[i];
+                if (route.checked) row.facts.checked[j]|=bytes&next.checked[i];
+                for (unsigned p=0;p<4;++p)
+                    row.facts.restored[p][j]|=bytes&next.restored[p][i];
+            }
+        }
+        return row.facts!=before;
+    }
+};
+
+// A register audit may begin below an already inspected direct call.
+// The adjacent transfer can be open, in which case only a positive
+// read can cross it. A checked request may cross closed transfers only.
+struct DemandStart {
     std::shared_ptr<const WinReadLinks> links;
     Origins bytes;
     bool closed=false;
 };
 
-void relay_reads(const Image &image,WinEntryReads &out,std::vector<Relay> &pending,unsigned &work,
-                 Byte verified_positions=0) {
-    if (pending.empty() || !out.links || work<win64_relay_limit) return;
-    unsigned slots=0;
-    for (unsigned i=0;i<4;++i)
-        if (out.gpr[i] || out.demanded[i] || out.xmm[i]) slots=i+1;
-    Byte need=0;
-    for (unsigned i=0;i<slots;++i)
-        if ((out.through&(1u<<i)) && !out.demanded[i] && !out.xmm[i]) need|=static_cast<Byte>(1u<<i);
-    // Stack slots can fix the earlier ordinals. A register-only
-    // caller trial can also have an unresolved suffix. In either
-    // case consider only actual consumption through checked links,
-    // never a transport or a partial prefix alone.
-    if (verified_positions) {
-        slots=4;
-        need=verified_positions;
+void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const DemandStart> starts,
+                    unsigned &work,Byte checked=0) {
+    if (starts.empty() || !out.links || work<win64_relay_limit) return;
+    unsigned slots=4;
+    Byte need=checked;
+    if (!checked) {
+        while (slots && !out.gpr[slots-1] && !out.demanded[slots-1] && !out.xmm[slots-1]) --slots;
+        for (unsigned i=0;i<slots;++i)
+            if ((out.through&(1u<<i)) && !out.demanded[i] && !out.xmm[i]) need|=static_cast<Byte>(1u<<i);
     }
     if (!need) return;
+
+    Demand root;
+    struct Body : Demand {
+        std::shared_ptr<const WinReadLinks> links;
+        bool closed=false,valid=false;
+    };
+    std::map<AbiTarget,Body> bodies;
+    std::vector<Body *> expand;
     const auto allowance=std::min(work,win64_read_limit+win64_relay_limit);
-    unsigned left=allowance;
-    // A complete arm may independently prove a width that a longer
-    // error path cannot. Give such arms priority and keep their
-    // visits separate from the weaker prefix witnesses.
-    std::stable_partition(pending.begin(),pending.end(),[](const Relay &r){return r.closed;});
-    // Union the byte maps of a shared successor *before* inspecting
-    // it. Two arms may pass the same origin in different registers.
-    // Decoding the child once per arm could exhaust the budget before
-    // the second mapping reached the very same instruction.
-    struct Visit { Origins seen{};std::size_t queued=0; };
-    struct Task { U32 target;bool closed;Origins bytes{}; };
-    std::map<std::pair<U32,bool>,Visit> visited;
-    std::vector<Task> tasks;
-    for (std::size_t k=0;k<pending.size() && need && left>win64_relay_limit;) {
-        const auto start=tasks.size();
-        const auto last=pending.size();
-        for (;k<last && left>win64_relay_limit;++k) {
-            const auto &parent=pending[k];
-            for (const auto &edge:parent.links->edges) {
-                if (left<=win64_relay_limit) break;
-                --left;
-                if (edge.target==out.links->owner || !(edge.possible&15)) continue;
-                Origins next{};
-                Byte active=0;
-                for (unsigned j=0;j<slots;++j) {
-                    if (!(need&(1u<<j))) continue;
-                    for (unsigned i=0;i<4;++i) {
-                        for (unsigned p=0;p<4;++p)
-                            next[i][j]|=static_cast<Byte>(edge.integer[i][p]&parent.bytes[p][j]);
-                        active|=next[i][j];
-                    }
-                }
-                if (!active) continue;
-                auto &visit=visited[{edge.target,parent.closed}];
-                for (unsigned i=0;i<4;++i) for (unsigned j=0;j<slots;++j) {
-                    const auto bytes=static_cast<Byte>(next[i][j]&~visit.seen[i][j]);
-                    if (!bytes) continue;
-                    visit.seen[i][j]|=bytes;
-                    if (visit.queued<=start) {
-                        tasks.push_back({edge.target,parent.closed});
-                        visit.queued=tasks.size();
-                    }
-                    tasks[visit.queued-1].bytes[i][j]|=bytes;
+    AbiBudget budget{allowance};
+    unsigned reserve=1; // One evaluation per row and one visit per edge.
+    const auto follow=[&](Demand &row,const WinReadLinks &links,const DemandStart *start) {
+        for (const auto &edge:links.edges) {
+            if (budget.remaining<=win64_relay_limit+reserve) return;
+            budget.spend();
+            if (!(edge.possible&15)) continue;
+            Demand::Route route{edge.integer,true};
+            if (start) {
+                route={{},start->closed};
+                for (unsigned j=0;j<slots;++j) if (need&(1u<<j))
+                    for (unsigned i=0;i<4;++i) for (unsigned p=0;p<4;++p)
+                        route.bytes[i][j]|=edge.integer[i][p]&start->bytes[p][j];
+            } else {
+                // A checked full-width consumer has satisfied this
+                // input. Its outgoing copies need no further evidence.
+                for (unsigned j=0;j<4;++j) if (row.facts.checked[j]==255)
+                    for (auto &input:route.bytes) input[j]=0;
+            }
+            if (route.bytes==Origins{} || abi_at(image,edge.target).id!=AbiId::Win64) continue;
+            const auto [it,first]=bodies.try_emplace(AbiTarget{edge.target,AbiId::Win64});
+            auto &node=it->second;
+            if (first) {
+                const auto limit=checked && budget.remaining>win64_read_limit+reserve ?
+                    win64_read_limit : win64_relay_limit;
+                auto left=limit;
+                const auto child=cached_stack_reads(image,edge.target,left);
+                budget.spend(limit-left);
+                if (child.conflict || child.self_call || child.returned_storage) continue;
+                node.closed=child.normal && !child.escaped &&
+                    ((child.complete && !child.indexed) || (checked && child.registers_only));
+                if (checked && !node.closed) continue;
+                ++reserve;
+                node.valid=true;
+                node.facts.read=child.demanded;
+                if (node.closed) node.facts.checked=child.demanded;
+                for (unsigned i=0;i<4;++i) node.facts.restored[i][i]=child.restored[i];
+                if (child.links && (child.through&15)) {
+                    node.links=child.links;
+                    expand.push_back(&node);
                 }
             }
+            if (!node.valid) continue;
+            ++reserve;
+            route.checked&=node.closed;
+            row.connect(node,route);
         }
-        for (auto p=start;p<tasks.size() && left>=win64_relay_limit;++p) {
-            const auto &[target,parent_closed,next]=tasks[p];
-            if (image.vectorcall_entry(target)) continue;
-            const auto limit=verified_positions && left>=win64_read_limit ? win64_read_limit : win64_relay_limit;
-            unsigned budget=limit;
-            const auto child=cached_stack_reads(image,target,budget);
-            left-=limit-budget;
-            if (child.conflict || child.self_call || child.returned_storage) continue;
-            const bool closed=parent_closed && child.normal && !child.escaped &&
-                                ((child.complete && !child.indexed) || (verified_positions && child.registers_only));
-            if (verified_positions && !closed) continue;
-            for (unsigned i=0;i<4;++i) for (unsigned j=0;j<slots;++j) {
-                if (!verified_positions && i!=j && j+1<slots)
-                    out.routed[j]|=static_cast<Byte>(next[i][j]&child.restored[i]);
-                const auto used=static_cast<Byte>(next[i][j]&child.demanded[i]);
-                if (!used) continue;
-                out.demanded[j]|=used;
-                if (closed) out.downstream|=static_cast<Byte>(1u<<j);
-                if (out.demanded[j]==255 && (out.downstream&(1u<<j)))
-                    need&=static_cast<Byte>(~(1u<<j));
-            }
-            if (!need) break;
-            if (child.links) pending.push_back({child.links,next,closed});
-        }
+    };
+    // Prioritize closed arms. Each distinct body is decoded once.
+    // A bounded, unexpanded edge contributes no positive witness.
+    for (bool closed:{true,false}) for (const auto &start:starts)
+        if (start.closed==closed) follow(root,*start.links,&start);
+    for (std::size_t i=0;i<expand.size();++i) follow(*expand[i],*expand[i]->links,nullptr);
+    const bool solved=solve_abi(root,budget,Demand::update);
+    work-=allowance-budget.remaining;
+    if (!solved) return;
+    for (unsigned j=0;j<slots;++j) {
+        if (!(need&(1u<<j))) continue;
+        out.demanded[j]|=root.facts.read[j];
+        if (root.facts.checked[j]) out.downstream|=static_cast<Byte>(1u<<j);
+        if (!checked && j+1<slots)
+            for (unsigned i=0;i<4;++i) if (i!=j) out.routed[j]|=root.facts.restored[i][j];
     }
-    work-=allowance-left;
 }
 } // namespace
 
@@ -2644,15 +2676,15 @@ void win64_integer_consumers(const Image &image,WinEntryReads &out,unsigned requ
         original[i][i]=255;
     }
     if (!pending) return;
-    std::vector<Relay> queue{{out.links,original,true}};
-    relay_reads(image,out,queue,work,pending);
+    const DemandStart start{out.links,original,true};
+    consumed_bytes(image,out,{&start,1},work,pending);
 }
 
 void win64_forwarded_reads(const Image &image,WinEntryReads &out,unsigned &work) {
     if (!out.links || !out.through || out.self_call || out.escaped || out.conflict ||
         out.returned_storage || std::ranges::any_of(out.bytes,[](Byte v){return v!=0;})) return;
     Byte pending=out.untraced;
-    std::vector<Relay> successors;
+    std::vector<DemandStart> successors;
     for (const auto &edge:out.links->edges) {
         // A short prefix can prove consumption. Only a complete,
         // ordinary return can rule out forwarding. This read never
@@ -2770,7 +2802,7 @@ void win64_forwarded_reads(const Image &image,WinEntryReads &out,unsigned &work)
     }
     out.through=pending;
     consumed_lanes(out);
-    relay_reads(image,out,successors,work);
+    consumed_bytes(image,out,successors,work);
 }
 
 bool win64_integer_use(const Ins &ins,const Operand *v) {

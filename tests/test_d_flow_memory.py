@@ -53,6 +53,55 @@ def spills(exe, path):
         assert all(row["rva"] != save for row in reg["lines"]), (body, reg)
 
 
+def reuse(exe, path):
+    # Alternate two uses in one block, return to earlier positions,
+    # then revisit them after more than one cache's worth of blocks.
+    pre = "4883ec48 48894c2420 4889542428 "
+    body = "85c0 7401 90 488b442420 4c8b442428 "
+    fixture(path, pre + body*80)
+    base = 0x1000 + len(bytes.fromhex(pre)) + 5
+    queries = []
+    for n in range(80):
+        ip = base + n*len(bytes.fromhex(body))
+        queries += [f"origin {ip:x},mem64[rsp+32]", f"origin {ip+5:x},mem64[rsp+40]",
+                    f"origin {ip+5:x},rax"]
+    queries += queries[:3]
+    forward = session(exe, path, *queries)
+    reverse = session(exe, path, *reversed(queries))[::-1]
+    assert forward == reverse and forward[:3] == forward[-3:]
+    for a, b, c in zip(forward[::3], forward[1::3], forward[2::3], strict=True):
+        assert [row["rva"] for row in a["lines"]] == [0x1004], a
+        assert [row["rva"] for row in b["lines"]] == [0x1009], b
+        assert [row["rva"] for row in c["lines"][1:]] == [0x1004], c
+
+    # A later operation may change both the stack depth and a slot's
+    # contents. Neither change is visible to an earlier cached use.
+    suffix = "85c0 7401 90 488b442420 4883ec08 488b442428 88442428 488b442428"
+    end = fixture(path, pre + suffix)
+    queries = [f"origin {end-23:x},mem64[rsp+32]", f"origin {end-14:x},mem64[rsp+40]",
+               f"origin {end-5:x},mem64[rsp+40]"]
+    a, b, c = session(exe, path, *queries)
+    assert [a, b, c] == session(exe, path, *reversed(queries))[::-1]
+    assert all([row["rva"] for row in value["lines"]] == [0x1004] for value in (a, b)), (a, b)
+    assert c["lines"][0]["rva"] == end-9 and "mov [rsp+0x28], al" in text(c)[0], c
+    assert any(row["rva"] == 0x1004 for row in c["lines"][1:]), c
+
+
+def updates(exe, path):
+    # Repeated byte updates can need more writes than there are bytes.
+    # Keep a may-alias barrier as a negative case.
+    clear = "4883ec38 48c7442420 00000000 "
+    for change, value in (("804c2420 7f "*65, 127), ("80742420 3c "*64, 0),
+                          ("8902 " + "804c2420 7f "*9, None)):
+        end = fixture(path, clear + change + "488b442420")
+        slot, reg = session(exe, path, f"origin {end-5:x},mem64[rsp+32]", f"origin {end:x},rax")
+        if value is None:
+            assert not slot["lines"] and len(reg["lines"]) == 1, (slot, reg)
+        else:
+            assert text(slot)[0].startswith(f"u64({value}) ; stores "), slot
+            assert text(reg)[1:] == ["stack value: " + text(slot)[0]], reg
+
+
 def epochs(exe, path):
     initial = "4883ec48 48894c2420 4829c4 "
     for fresh, fields in (("", []), ("4889542420", [0x100c]),
@@ -127,6 +176,8 @@ if __name__ == "__main__":
             path = Path(temp) / ("memory" + ext)
             exe = Path(sys.argv[1]).resolve()
             spills(exe, path)
+            reuse(exe, path)
+            updates(exe, path)
             epochs(exe, path)
             joins(exe, path)
             independent_inputs(exe, path)

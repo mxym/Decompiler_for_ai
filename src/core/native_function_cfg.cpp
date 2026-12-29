@@ -204,7 +204,7 @@ void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::spa
 }
 
 std::size_t FunctionCFG::storage_bytes() const {
-    return sizeof(*this)+known_bytes()+owned.capacity()*sizeof(FlowInstruction)+blocks.capacity()*sizeof(Block)+
+    return sizeof(*this)+known_bytes()+stack_bytes()+owned.capacity()*sizeof(FlowInstruction)+blocks.capacity()*sizeof(Block)+
         (entries.capacity()+exception_roots.capacity()+call_roots.capacity())*sizeof(U32)+
         (owner.capacity()+offsets.capacity()+parents.capacity()+table_counts.capacity())*sizeof(unsigned)+
         branches.capacity()*sizeof(branches.front())+switch_edges.capacity()*sizeof(switch_edges.front())+

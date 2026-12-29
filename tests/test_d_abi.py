@@ -7,7 +7,7 @@ import tempfile
 from test_native_call_inputs import append_unwind, direct
 from test_native_callsite import run, text
 from test_native_query import program
-from test_native_stack_calls import B, FRAME, REGS, fork, view
+from test_native_stack_calls import B, FIFTH, FRAME, LEAF, REGS, fork, view
 from test_sys_core_abi import chain_view
 from test_sys_sysv_paths import probe
 
@@ -144,7 +144,62 @@ def result_aliases(exe, path):
         assert check((first, leaf), (second, leaf)) == safe, result
 
 
+def consumed_cycles(exe, path):
+    info = "01040100 04420000"
+    head, tail = B("4883ec28"), B("4883c428 c3")
+    # At this use RDX is read only on the second visit to the
+    # first helper, after the other member relocated it to R8.
+    setup = B("4889d9 4889fa 4989e8 4d89e1")+FIFTH
+    root = head+B("488b01 490300")+b"\x90"*804+B("490301 03442450 89442420")
+    after = B("03442420")+tail
+    a = (0x1000+len(root)+5+len(after)+15)&~15
+    root += direct(0xe8, 0x1000+len(root), a)+after
+    b = a+32
+    for read in ["498b00", "418b00", "31c0", "4c89c0 31c0"]:
+        first = head+B("4585c9 7407")
+        first += direct(0xe8, a+len(first), b)+B("eb")+bytes([len(B(read))])+B(read)+tail
+        for move in ["4989d0", "4989d0 4531c0", "4989d1", "4189d0"]:
+            second = head+B(move+" 31d2 4531c9")
+            second += direct(0xe8, b+len(second), a)+tail
+            parts = [(root, info), (first, info), (second, info)]
+            row, = chain_view(exe, path, parts, [setup])
+            expected = read in ("498b00", "418b00") and move == "4989d0"
+            assert ("sub_1000(" in row) == expected, (read, move, row)
+            if expected:
+                assert "rdx=rdi" in row and "mem32[rsp+32]=7" in row, row
+
+
+def disputed_lanes(exe, path):
+    # An integer mask in XMM2 survives a branch in the caller. It is
+    # not a scalar argument when all integer positions are consumed
+    # and both direct and forwarded XMM2 reads have been excluded.
+    raw = B("660f6ed0")
+    active = FIFTH+REGS
+    scalar = B("f30f1017")
+    mirror = B("66410f6ed0")
+    store = B("660f7e442420")
+    cases = [active+raw, active+fork(raw), active+scalar, active+fork(raw, scalar),
+             active+fork(scalar, raw), active+mirror, active+B("660f6ec0"),
+             REGS+store+raw, REGS+fork(FIFTH)+raw]
+    rows = view(exe, path, LEAF, cases)
+    expected = [True, True, False, False, False, False, False, True, False]
+    assert [("sub_1000(" in row) for row in rows] == expected, rows
+    assert "xmm0.lo32" in rows[7] and ".f32" not in rows[7], rows[7]
+    for prefix in ("660f7ed3", "f30f2cda", "0f28da", "ff13"):
+        row, = view(exe, path, B(prefix)+LEAF, [active+raw])
+        assert "sub_1000(" not in row, (prefix, row)
+
+    body = B("4883ec28 8b442450 0301 03c2 4401c0 4401c8")
+    body += direct(0xe8, 0x1000+len(body), 0x1020)+B("4883c428 c3")
+    for child in ("31c0 c3", "f30f2cc2 c3", "ff13 c3"):
+        row, = view(exe, path, body, [active+raw], children=(B(child),),
+                    target_unwind="01040100 04420000")
+        assert ("sub_1000(" in row) == (child == "31c0 c3"), (child, row)
+
+
 def win64(exe, path):
+    consumed_cycles(exe, path)
+    disputed_lanes(exe, path)
     result_aliases(exe, path)
     distant_owners(exe, path)
     for depth in (3, 11):

@@ -3,6 +3,7 @@
 #include "native_abi_frame.hpp"
 #include "native_entry_reads.hpp"
 #include "native_function.hpp"
+#include "native_runtime_contract.hpp"
 #include "native_sysv_variadic.hpp"
 #include "native_xmm.hpp"
 #include <bit>
@@ -138,30 +139,10 @@ struct Proof {
 // A name or a jump through memory alone is insufficient. The ELF
 // loader must have verified provider, symbol version and relocation.
 std::optional<Proof> import_proof(const Image &image,U32 ip,bool thunk) {
-    auto bytes=image.at(ip,true);
-    if (thunk && bytes.size()>=4 && bytes[0]==0xf3 && bytes[1]==0x0f && bytes[2]==0x1e && bytes[3]==0xfa) {
-        if (ip>UINT32_MAX-4) return {};
-        ip+=4;
-        bytes=bytes.subspan(4);
-    }
-    if (bytes.empty() || (bytes[0]!=0xff && bytes[0]!=0xf2)) return {};
-    Instruction ins;
-    Operand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-    if (!intel_decoder().read(bytes,ins,v) || ins.operand_count_visible!=1 ||
-        ins.mnemonic!=(thunk ? ZYDIS_MNEMONIC_JMP : ZYDIS_MNEMONIC_CALL) ||
-        ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.address_width!=64 ||
-        (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_LOCK)) ||
-        v[0].type!=ZYDIS_OPERAND_TYPE_MEMORY || v[0].mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
-        v[0].size!=64 || v[0].mem.base!=ZYDIS_REGISTER_RIP || v[0].mem.index!=ZYDIS_REGISTER_NONE) return {};
-    const auto slot=std::int64_t(ip)+ins.length+v[0].mem.disp.value;
-    if (slot<0 || slot>UINT32_MAX) return {};
-    const auto &libc=image.nonreturning_imports().libc;
-    const auto it=std::ranges::lower_bound(libc,U32(slot),{},&NoReturnImports::LibcSlot::slot);
-    if (it==libc.end() || it->slot!=slot) return {};
+    auto verified=sysv_runtime_import(image,ip,thunk);
+    if (!verified) return {};
     Proof p;
-    p.import=image.import_slot_name(U32(slot));
-    const std::string_view label=p.import;
-    if (!label.starts_with("got:") || label.substr(4)!=it->name) return {};
+    p.import=std::move(verified->label);
     auto &e=p.effects;
     e.returns=true;
     e.changes=all;
@@ -169,7 +150,7 @@ std::optional<Proof> import_proof(const Image &image,U32 ip,bool thunk) {
     // order only for an actual verified declaration. An inferred call
     // continues to expose the two physical banks separately.
     unsigned integer=0,vector=0;
-    for (const char arg:it->inputs) {
+    for (const char arg:verified->inputs) {
         if (arg=='s' || arg=='d') {
             if (vector==8) return {};
             p.before[vector]=U8(integer+1);

@@ -616,7 +616,7 @@ def check_stack_updates(exe, path):
         (clear+"4883442420 03", None),
         (clear+"8902 48834c2420 40", None),
         (clear+"ffd0 48834c2420 40", None),
-        (clear+"804c2420 7f "*8, None),
+        (clear+"804c2420 7f "*8, 127),
     ]
     heads=[bytes.fromhex("4883ec38 "+code) for code,_ in cases]
     data,starts=program([head+bytes.fromhex("488b442420 4883c438 c3") for head in heads])

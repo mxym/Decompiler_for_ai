@@ -104,7 +104,9 @@ struct Register : Integer {
     // Each path either kept this incoming scalar or supplied a new
     // definition covering its low lanes. This does not prove freshness.
     Byte xmm_cover=0;
-    bool vector_live=false,inherited=false;
+    // A possible scalar definition on just one arm still opposes an
+    // integer proof. Unlike typed it is a union over pending writes.
+    bool vector_live=false,inherited=false,possible_scalar=false;
     bool operator==(const Register &) const = default;
     void merge(const Register &other) {
         Integer::merge(other);
@@ -113,6 +115,7 @@ struct Register : Integer {
         xmm_cover&=other.xmm_cover;
         if (other.vector_live)
             pending_lanes=vector_live ? pending_lanes&other.pending_lanes : other.pending_lanes;
+        possible_scalar=(vector_live && possible_scalar) || (other.vector_live && other.possible_scalar);
         vector_live|=other.vector_live;
         inherited&=other.inherited;
     }
@@ -146,7 +149,7 @@ struct Slot {
     int pointer=unknown;
     Byte bits=0,source=0,literal=0; // literal is the common low width
     Byte entry=0; // original Win64 ordinal saved without conversion
-    bool possible:1=false,used:1=false,mixed:1=false,aliased:1=false,forwarded:1=false;
+    bool possible:1=false,used:1=false,mixed:1=false,aliased:1=false,forwarded:1=false,scalar:1=false;
     bool operator==(const Slot &) const = default;
 
     void clobber(bool low=false) {
@@ -159,6 +162,7 @@ struct Slot {
         possible|=other.possible;
         aliased|=other.aliased;
         forwarded&=other.forwarded;
+        scalar&=other.scalar;
         used|=other.used;
         mixed|=other.mixed || bits!=other.bits;
         bits=std::min(bits,other.bits);
@@ -812,6 +816,9 @@ void State::stack_access(U32 ip,const FunctionOp &op,unsigned operand,const Oper
                         }
                         s.forwarded=((v.size==64 ? incoming64 : incoming)&(1u<<(16+x)))!=0;
                         s.source=static_cast<Byte>(17+x);
+                        const auto m=ins.mnemonic;
+                        s.scalar=m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_VMOVSS ||
+                            m==ZYDIS_MNEMONIC_MOVSD || m==ZYDIS_MNEMONIC_VMOVSD;
                         sources|=1u<<(16+x);
                     }
                     continue;
@@ -1057,6 +1064,7 @@ void State::define_xmm(const Image &image,U32 ip,const FunctionOp &op,int id,boo
         r.inherited=false;
         r.xmm=r.xmm_cover=available;
         r.typed=typed;
+        r.possible_scalar=!direct || typed;
         r.pending_lanes=typed ? typed : available;
     }
 }
@@ -1253,7 +1261,7 @@ void State::step(const Image &image,U32 ip,const FunctionOp &op,Pushed &top,Loca
         for (auto &r:regs) {
             r.xmm=r.typed=r.xmm_cover=r.pending_lanes=0;
             r.inherited=false;
-            r.vector_live=m!=ZYDIS_MNEMONIC_VZEROALL;
+            r.vector_live=r.possible_scalar=m!=ZYDIS_MNEMONIC_VZEROALL;
         }
     }
     Operand scratch[ZYDIS_MAX_OPERAND_COUNT];
@@ -2226,6 +2234,7 @@ bool observed_bank(const WinStackUse &use,const WinEntryReads &audit,unsigned mu
 struct Binding {
     WinStackUse use;
     unsigned missing=0,holes=0,fresh=0;
+    Byte competing=0;
     bool peer=false,restores_next=false,open_tail=false,stale_bank=false;
     bool checked_reload=false,open_reload=false,addressed=false,shifted=false;
 
@@ -2296,7 +2305,7 @@ struct Binding {
         }
     }
 
-    bool match(const State &s,const CallInputs &in,unsigned carried=0) {
+    bool match(const State &s,const CallInputs &in,unsigned carried=0,bool at_site=false) {
         const auto &trial=in.trial;
         const auto group=(15u&~use.vectors)|(unsigned(use.vectors)<<4);
         const bool complete_group=s.common==group && s.recent==group && !s.duplicates &&
@@ -2370,7 +2379,16 @@ struct Binding {
             } else {
                 if (r.bits<use.bits[i]) return false;
                 if (r.vector_live) {
-                    if (!complete_group) return false;
+                    if (!complete_group) {
+                        // A fresh integer and a residual vector at one
+                        // ordinal are a conflict. Only this call may
+                        // discharge it by proving all integer consumers
+                        // and the absence of the competing vector.
+                        if (!at_site || r.possible_scalar || s.duplicates || use.open || use.physical ||
+                            use.vectors || use.floating || use.untyped || use.setters ||
+                            use.gaps || use.relayed) return false;
+                        competing|=static_cast<Byte>(16u<<i);
+                    }
                     stale_bank=true;
                 }
                 if (r.fresh>=use.bits[i]) fresh|=bit;
@@ -2540,7 +2558,10 @@ struct Binding {
             } else if (!slot.mixed && use.stack[i]==64 && slot.pointer>=0) {
                 v={Value::Address,static_cast<U64>(slot.pointer)};
                 any=true;
-            } else if (slot.source && !slot.mixed && (slot.source<=16 || use.stack[i]>=32)) {
+            } else if (slot.source && !slot.mixed && (slot.source<=16 ||
+                       (use.stack[i]>=32 && (slot.scalar || (use.floating&(1u<<i)))))) {
+                // Low bits copied with MOVD/Q do not acquire a scalar
+                // type unless the callee has a numeric consumer.
                 if (slot.source<=16) {
                     v={Value::Register,static_cast<U64>(ZYDIS_REGISTER_RAX+slot.source-1),slot.bits};
                     v.writer=slot.writer;
@@ -3324,6 +3345,25 @@ struct WinStackCalls::Index {
         return accept(support);
     }
 
+    bool consumers(const Image &image,U32 entry,U32 target,const Binding &proof,unsigned required) {
+        auto extra=inputs(image,target,true);
+        if (!extra) return false;
+        const auto &use=proof.use;
+        if (!observed_bank(use,*extra,required)) {
+            win64_integer_consumers(image,*extra,required&~use.vectors,forward_work);
+            if (!observed_bank(use,*extra,required)) return false;
+        }
+        const auto disputed=proof.competing;
+        if (!disputed) return true;
+        if (!extra->independent_return || extra->self_call || extra->escaped || extra->indexed ||
+            (extra->untraced&disputed) || extra->bytes!=extra->needed) return false;
+        for (unsigned i=0;i<4;++i)
+            if ((disputed&(16u<<i)) && (extra->consumed[i] ||
+                (extra->return_lanes&(15u<<(4*i))))) return false;
+        return !(extra->through&disputed) ||
+            win64_unused_bank(image,entry,*extra,disputed,forward_work);
+    }
+
     // A stopped entry walk cannot close a prototype. It can still
     // supply positive consumers for a *particular* integer call.
     // Require exact consumers of every GPR and every stack byte, a
@@ -3566,7 +3606,7 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
                         carried|=1u<<i;
         }
     }
-    if (!binding.match(s,layout,carried)) {
+    if (!binding.match(s,layout,carried,!self)) {
         if (self || window || code.windowed || code.overlap || code.fragment || code.inferred ||
             !code.bound || !code.partial.empty() || code.resume_rva || it->second.no_return ||
             it->second.incoming) return false;
@@ -3576,8 +3616,8 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
         return true;
     }
     if (binding.stale_bank || binding.checked_reload || binding.shifted) {
-        const auto extra=index->inputs(image,target,true);
-        if (!extra || !observed_bank(use,*extra,15)) return false;
+        if (binding.competing && !binding.prepared(s)) return false;
+        if (!index->consumers(image,entry,target,binding,15)) return false;
     }
     if (!self && binding.peer) {
         auto proof=binding.evidence(layout,s);
@@ -3597,13 +3637,8 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
             // A complete independent entry walk may account for an
             // operand a shorter trial could not follow. Never ignore
             // a longer preparation observed at another call.
-            auto extra=index->inputs(image,target,true);
             const auto required=proof.required|binding.missing|use.relayed;
-            if (!extra) return false;
-            if (!observed_bank(use,*extra,required)) {
-                win64_integer_consumers(image,*extra,required&~use.vectors,index->forward_work);
-                if (!observed_bank(use,*extra,required)) return false;
-            }
+            if (!index->consumers(image,entry,target,binding,required)) return false;
         }
     }
     binding.apply(s,layout,call);

@@ -56,7 +56,7 @@ value leaf ordered-scalars struct OrderedScalars {
 value leaf fixed-read struct FixedStackTrace {
 value leaf scalar-slots struct ScalarSlots {
 value local stack-joins static std::optional<StackOrigin> stack_walk(
-value local stack-path std::optional<StackOrigin> stack_path_origin(
+value local stack-path for (const auto pc:path.subspan(parts[count-1].pos+1))
 value local stack-history std::array<Write,128> writes;
 value local arithmetic-returns std::optional<NativeAnswer> arithmetic_return(
 value local vector-origin class XmmTrace
@@ -122,6 +122,8 @@ FOLDS = {
     "stack-joins": ("MemorySSA", "const MemorySSA ssa(projection,remaining,use,"),
     "stack-predecessors": ("MemorySSA", "stack_origin(image,*g.cfg,entry,ip,read,remaining,g.origin)"),
     "loop-inputs": ("FunctionCFG", "graph.first_iteration(*cfg,slots ? &repeats : nullptr)"),
+    "stack-path": ("MemoryTrace", "history.writes.cover(last+1,use,consume)"),
+    "forwarded-reads": ("AbiEquation", "solve_abi(root,budget,Demand::update)"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

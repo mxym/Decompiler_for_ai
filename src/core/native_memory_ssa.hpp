@@ -2,6 +2,7 @@
 #include "native_integer.hpp"
 #include "native_register_ssa.hpp"
 #include <algorithm>
+#include <bit>
 
 namespace dfa::native {
 
@@ -74,6 +75,7 @@ public:
         if (def.bytes) definitions.push_back({pos,def});
     }
     void clear() { definitions.clear(); }
+    std::size_t heap_bytes() const { return definitions.capacity()*sizeof(Entry); }
     std::span<const Entry> entries() const { return definitions; }
     std::span<const Entry> before(unsigned pos) const {
         const auto stop=std::ranges::lower_bound(definitions,pos,{},&Entry::position);
@@ -92,6 +94,32 @@ public:
             if (overlap!=AliasClass::NoAlias) return {static_cast<int>(it->position),overlap};
         }
         return {};
+    }
+    // Split only a single execution path. The consumer reports exactly
+    // which bytes ceased to depend on an earlier value. A read-modify-
+    // write may keep some or all of those inputs live.
+    bool cover(unsigned pos,const MemoryUse &use,const auto &consume) const {
+        if (!use.bits || use.bits>64 || use.bits%8) return false;
+        unsigned needed=(1u<<(use.bits/8))-1;
+        const auto defs=before(pos);
+        for (auto it=defs.rbegin();it!=defs.rend();++it) {
+            const auto &write=it->write;
+            if (write.alias(use)==AliasClass::NoAlias) continue;
+            unsigned touched=0;
+            for (auto left=needed;left;left&=left-1) {
+                const auto byte=std::countr_zero(left);
+                const auto alias=write.alias({use.address+byte,8,use.epoch});
+                if (alias==AliasClass::NoAlias) continue;
+                if (alias!=AliasClass::MustAlias) return false;
+                touched|=1u<<byte;
+            }
+            if (!touched) continue;
+            const auto covered=consume(*it,touched);
+            if (!covered) return false;
+            needed&=~(*covered&touched);
+            if (!needed) return true;
+        }
+        return false;
     }
 private:
     std::vector<Entry> definitions;
