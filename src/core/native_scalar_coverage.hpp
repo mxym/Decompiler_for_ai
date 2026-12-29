@@ -32,7 +32,7 @@ class ScalarCoverage {
             if (e.invalid&required) return BraunSSA::Step::Barrier;
             return (e.defined&required)==required ? BraunSSA::Step::Write : BraunSSA::Step::Pass;
         });
-        return ssa.sources();
+        return defs.sources(ssa);
     }
 public:
     ScalarCoverage(const FunctionCFG &graph,unsigned &remaining):cfg(graph),work(remaining) {}
@@ -65,6 +65,18 @@ public:
             if (args.unresolved || args.from_entry || args.writers.empty()) return false;
         }
         return true;
+    }
+    // A branch annotation names one physical producer. Split or
+    // path-dependent flags cannot supply this particular form.
+    std::optional<unsigned> flag_writer(unsigned pos,std::uint32_t required) const {
+        std::optional<unsigned> writer;
+        for (;required;required&=required-1) {
+            const auto value=before(pos,flags,required&(~required+1u));
+            if (value.unresolved || value.from_entry || value.writers.size()!=1 ||
+                (writer && *writer!=value.writers.front())) return {};
+            writer=value.writers.front();
+        }
+        return writer;
     }
     void define(unsigned pos,const MicroOp &op) {
         for (auto mask=op.gprs().written;mask;mask&=mask-1) {

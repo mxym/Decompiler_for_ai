@@ -38,6 +38,7 @@ inline bool exhausted_counter(const ZydisDecodedInstruction &ins,ZydisRegister r
 // Each writer records only the flags it established for the queried branch.
 // Distinct incoming paths can supply different writers for the same flag.
 struct MicroIR;
+struct FunctionCode;
 struct BranchFlags {
     struct Writer { NativeLine line; ZyanU32 mask; ZydisMnemonic mnemonic; bool enhanced_compare=false; };
     ZydisMnemonic consumer;
@@ -49,7 +50,7 @@ struct BranchFlags {
     explicit BranchFlags(const ZydisDecodedInstruction &ins)
         : consumer(ins.mnemonic),required(ins.cpu_flags ? ins.cpu_flags->tested : 0) {}
     ZyanU32 scan(const Image &image,std::uint32_t ip,ZyanU32 pending,std::uint32_t *states=nullptr,
-                 const MicroIR *program=nullptr);
+                 const MicroIR *program=nullptr,const FunctionCode *leaf=nullptr);
     NativeLine describe(const Image &image,const Writer &writer,const FloatOperands &values={}) const;
 };
 struct OriginAssumptions {
@@ -66,7 +67,7 @@ struct OriginAssumptions {
         if (normal_return) append("; assuming normal return");
     }
 };
-struct ReturnPaths;
+struct BoundReturn;
 // One bounded cache per flow session. Its entries describe instructions
 // and direct call effects, never the values flowing through a caller.
 struct OriginCache {
@@ -91,6 +92,8 @@ struct OriginScan {
         OriginCache *cache=nullptr;
         bool separate_inputs=false;
         const MicroIR *program=nullptr;
+        // Borrowed only by an immediate callee evidence query.
+        const FunctionCode *leaf=nullptr;
     } context;
     OriginScan()=default;
     explicit OriginScan(OriginCache &owner) : context{&owner} {}
@@ -170,7 +173,7 @@ struct OriginScan {
     bool expand_returns = false;
     // Opt-in on the top-level explicit Origin request only; not inherited.
     bool report_partial_returns = false;
-    ReturnPaths *return_path = nullptr;
+    const BoundReturn *returned = nullptr;
     bool callee_entry=false, expand_comparison=true, partial_comparison=false;
     bool needs_stack_path = false;
     bool needs_operand_paths = false;

@@ -1,6 +1,8 @@
 #include "native_local.hpp"
 #include "native_micro_ir.hpp"
 #include "native_register_ssa.hpp"
+#include "native_scalar_coverage.hpp"
+#include "native_abi_summary.hpp"
 #include "native_runtime_contract.hpp"
 #include "native_memory_ssa.hpp"
 #include "native_abi.hpp"
@@ -31,24 +33,12 @@ extern "C" {
 
 
 namespace dfa::native {
-// Enumerate the leaves of a short, forward-only decision tree. Shared
-// instruction bytes must decode at the same boundaries on every path.
-struct ReturnPaths {
-    static constexpr unsigned depth=3;
-    std::array<std::uint16_t,256> owner{};
-    std::array<NativeLine,depth> branches;
-    unsigned mask=0,count=0;
-    bool defined=false,zero_extend_al=false;
-    enum class Stop { Other, OpaqueSibling };
-    Stop stop=Stop::Other;
-    bool taken(unsigned step) const { return mask & (1u<<(depth-1-step)); }
-    bool next() {
-        mask+=1u<<(depth-count);
-        count=0;
-        defined=zero_extend_al=false;
-        stop=Stop::Other;
-        return mask<(1u<<depth);
-    }
+// One externally proved exit. The view and its frozen function are
+// borrowed only by the synchronous operand formatter for this CALL.
+struct BoundReturn {
+    const FunctionCode &code;
+    std::span<const std::uint32_t> path;
+    bool zero_extend_al=false;
 };
 struct OriginCache::Data {
     using Instruction=MicroInstruction;
@@ -86,14 +76,27 @@ using Instruction=OriginCache::Data::Instruction;
 struct Decoder {
     OriginCache::Data *cache=nullptr;
     const MicroIR *program=nullptr;
+    const FunctionCode *leaf=nullptr;
     Decoder()=default;
-    explicit Decoder(OriginCache *owner,const MicroIR *ir=nullptr):program(ir) {
+    explicit Decoder(OriginCache *owner,const MicroIR *ir=nullptr,const FunctionCode *frozen=nullptr)
+        : program(ir),leaf(frozen) {
         if (!owner) return;
         const auto &local=owner->micro_ir();
         cache=owner->data.get();
         if (!program) program=&local;
     }
     bool read(const Image &image, std::uint32_t ip, Instruction &out) const {
+        if (leaf) {
+            const auto p=leaf->ops.find(ip);
+            if (p!=leaf->ops.end()) {
+                const auto view=micro_op(image,*leaf,ip,p->second);
+                if (!view) return false;
+                out.ins=*view.ins;
+                out.ins.operand_count=static_cast<ZyanU8>(view.operands.size());
+                std::copy(view.operands.begin(),view.operands.end(),out.op);
+                return true;
+            }
+        }
         if (!program) {
             const auto bytes=image.at(ip,true);
             return !bytes.empty() && intel_decoder().read_data_selected(bytes,out.ins,out.op);
@@ -398,6 +401,11 @@ struct CallWalk {
     std::array<std::uint32_t,4> entries;
     unsigned remaining=128;
 };
+struct CalleeProjection {
+    std::pmr::monotonic_buffer_resource storage;
+    FunctionCode code{&storage};
+    bool complete=false;
+};
 struct CallSite {
     std::span<const std::uint32_t> caller;
     std::uint32_t ip;
@@ -408,7 +416,15 @@ struct CallSite {
     unsigned ret=0,tail_count=0,changed=0,defined=0;
     std::int64_t low_sp=0;
     bool returned=false,conditional=false,framed_leaf=false;
-    ReturnPaths *route=nullptr;
+    const BoundReturn *selected=nullptr;
+    std::unique_ptr<CalleeProjection> projection;
+    bool project=false;
+    const FunctionCode *leaf() const {
+        return selected ? &selected->code : projection ? &projection->code : nullptr;
+    }
+    std::span<const std::uint32_t> steps() const {
+        return selected ? selected->path : std::span<const std::uint32_t>(path).first(ret+1);
+    }
     CallSite(std::span<const std::uint32_t> prefix,std::uint32_t call,bool from_entry,bool known_frame=false)
         : caller(prefix),ip(call),reaches_entry(from_entry),frame_entry(from_entry || known_frame) {}
 };
@@ -1001,12 +1017,12 @@ struct StackPath : StackPrefix {
 };
 // Only the flags read by this consumer have to survive. Keep the original
 // producer address when an intervening MOV has since changed its operands.
-std::optional<NativeLine> flag_producer(const Image &image,const ZydisDecodedInstruction &consumer,
-                                        std::span<const std::uint32_t> history) {
+std::optional<NativeLine> flag_producer(const Decoder &decoder,const Image &image,
+                                        const ZydisDecodedInstruction &consumer,std::span<const std::uint32_t> history) {
     BranchFlags flags(consumer);
     auto pending=flags.required;
     for (auto it=history.rbegin();pending && it!=history.rend();++it)
-        pending=flags.scan(image,*it,pending);
+        pending=flags.scan(image,*it,pending,nullptr,decoder.program,decoder.leaf);
     if (!pending && !flags.unresolved && flags.writers.size()==1)
         return flags.describe(image,flags.writers.front());
     return {};
@@ -1277,7 +1293,7 @@ static CallEffect branch_preservation(const Decoder &decoder,const Image &image,
     return CallEffect::Preserved;
 }
 
-CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,
+CallEffect call_effect(const Decoder &outer,const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,
                        ZydisRegister root,unsigned result_bytes,CallSite *site,CallWalk *walk,unsigned depth,
                        bool check_save) {
     if (site) {
@@ -1303,6 +1319,32 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         if (next.size()>=3 && next[0]==0x48 && (next[1]==0x29 || next[1]==0x2b) &&
             preserved_probe_call(image,ip,body->start,static_cast<unsigned>(body->size))) return CallEffect::Preserved;
     }
+    Decoder decoder=outer;
+    if (site && site->project && !depth && root==ZYDIS_REGISTER_RAX && result_bytes) {
+        // Use discovery once for the conditional proof and all subsequent
+        // operand reads. Preserve the old straight-call checks when a
+        // callee has an unsupported transfer or a nested call.
+        auto body_view=std::make_unique<CalleeProjection>();
+        auto &part=*body_view;
+        const auto longer=direct_body(image,ip,call,16384);
+        const auto size=static_cast<unsigned>(longer ? longer->size : body->size);
+        const auto end=body->start+size;
+        part.complete=discover_local_body(image,body->start,end,part.code,4096,LocalBody::Leaf);
+        // Discovery can follow a separately owned cold region. A local
+        // read may borrow only instruction boundaries in the exact
+        // loader-checked span. A stopped prefix is never a return proof.
+        if (!part.code.ops.empty() && part.code.ops.begin()->first==body->start && part.code.bound==end &&
+            !part.code.overlap && std::uint64_t(part.code.ops.rbegin()->first)+part.code.ops.rbegin()->second.ins.length<=end) {
+            site->projection=std::move(body_view);
+            decoder.leaf=&part.code;
+            if (part.complete && part.code.has_targets && std::ranges::any_of(part.code.ops,[](const auto &row) {
+                    return row.second.ins.meta.category==ZYDIS_CATEGORY_COND_BR;
+                })) {
+                site->conditional=true;
+                return fallback;
+            }
+        }
+    }
     CallWalk first;
     if (!walk && site && result_bytes && (root==ZYDIS_REGISTER_RAX || root==ZYDIS_REGISTER_XMM0)) walk=&first;
     auto enter=[&](std::uint32_t start,unsigned level) {
@@ -1318,11 +1360,6 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
     auto &path=site ? site->path : local_path;
     unsigned first_write=48,last_write=0;
     unsigned defined_bytes=0,changed_bytes=0;
-    // Route-local EAX proof, separate from ordinary call effects.
-    enum class ZeroTail { Unknown, ZeroEax, SetAl };
-    auto zero_tail=ZeroTail::Unknown;
-    const bool trace_eax=site && site->route && root==ZYDIS_REGISTER_RAX && result_bytes==15;
-    if (trace_eax) site->route->zero_extend_al=false;
     std::int64_t sp=0;
     bool check_frame=false,needs_save=check_save;
     for (unsigned off=0, n=0;off<body->size && n<path.size();++n) {
@@ -1348,51 +1385,7 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         if (!site && !walk && saved && vector<0 &&
             (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR || op.ins.mnemonic==ZYDIS_MNEMONIC_JMP))
             return branch_preservation(decoder,image,*body,root,fallback);
-        if (site && site->route) {
-            auto &route=*site->route;
-            if (off+op.ins.length>route.owner.size()) return fallback;
-            for (unsigned i=off;i<off+op.ins.length;++i) {
-                if (route.owner[i] && route.owner[i]!=off+1) return fallback;
-                route.owner[i]=static_cast<std::uint16_t>(off+1);
-            }
-            const bool conditional=op.ins.meta.category==ZYDIS_CATEGORY_COND_BR;
-            if (conditional || op.ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
-                const auto &rel=op.ins.raw.imm[0];
-                if (!rel.is_relative || rel.value.s<=0 || off+op.ins.length+rel.value.s>=std::int64_t(body->size)) {
-                    const auto dest=rel.is_relative ? std::int64_t(path[n])+op.ins.length+rel.value.s : -1;
-                    if (!conditional && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-                        rel.is_relative && dest>=0 && dest<image.pe.image_size &&
-                        (dest<body->start || dest>=std::int64_t(body->start)+body->size))
-                        route.stop=ReturnPaths::Stop::OpaqueSibling;
-                    return fallback;
-                }
-                off+=op.ins.length;
-                const auto dest=off+static_cast<unsigned>(rel.value.s);
-                if (conditional) {
-                    if (route.count==route.depth || predicate(op.ins.mnemonic).empty()) return fallback;
-                    auto flags=flag_producer(image,op.ins,std::span(path).first(n));
-                    if (!flags) return fallback;
-                    auto text=std::string(ZydisMnemonicGetString(op.ins.mnemonic))+" +0x"+hex_rva(body->start+dest)
-                        +" ; +0x"+hex_rva(flags->rva)+" "+flags->text;
-                    route.branches[route.count]={path[n],std::move(text),body->start};
-                    if (!route.taken(route.count++)) continue;
-                }
-                off=dest;
-                continue;
-            }
-            // A conditional helper must have no calls or stores. The
-            // ordinary single-path tracer handles larger stack frames.
-            if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) return fallback;
-            if (op.ins.mnemonic!=ZYDIS_MNEMONIC_RET) for (unsigned i=0;i<op.ins.operand_count;++i) {
-                const auto &v=op.op[i];
-                if (writes(v,ZYDIS_REGISTER_RSP) ||
-                    (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))) {
-                    if (!opaque(op.ins) && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NONE)
-                        route.stop=ReturnPaths::Stop::OpaqueSibling;
-                    return fallback;
-                }
-            }
-        } else if (site && !depth && !saved && vector<0 && root!=ZYDIS_REGISTER_NONE &&
+        if (site && !depth && !saved && vector<0 && root!=ZYDIS_REGISTER_NONE &&
                    (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
                     (root!=ZYDIS_REGISTER_RAX && op.ins.mnemonic==ZYDIS_MNEMONIC_JMP))) {
             site->conditional=true;
@@ -1444,10 +1437,6 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
             if (site) {
                 site->returned=true; site->ret=n;
                 site->changed=changed_bytes&result_bytes; site->defined=defined_bytes&result_bytes;
-                if (site->route) {
-                    site->route->defined=site->defined==result_bytes;
-                    site->route->zero_extend_al=trace_eax && site->route->defined && zero_tail==ZeroTail::SetAl;
-                }
             }
             if (first_write==48 || (saved && restores_input(decoder,image,leaf,first_write,last_write,root)))
                 return CallEffect::Preserved;
@@ -1474,19 +1463,6 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
                     defined_bytes|=write.affected;
                 }
             } else if (vector<0 && root!=ZYDIS_REGISTER_NONE && writes(v,root)) {
-                if (trace_eax) {
-                    const bool plain=i==0 && (v.actions&ZYDIS_OPERAND_ACTION_WRITE) &&
-                                     !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE);
-                    if (plain && v.reg.value==ZYDIS_REGISTER_EAX &&
-                        op.ins.mnemonic==ZYDIS_MNEMONIC_XOR && op.ins.operand_count_visible==2 &&
-                        op.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.op[1].reg.value==v.reg.value)
-                        zero_tail=ZeroTail::ZeroEax;
-                    else if (plain && v.reg.value==ZYDIS_REGISTER_AL &&
-                             op.ins.meta.category==ZYDIS_CATEGORY_SETCC && zero_tail!=ZeroTail::Unknown)
-                        zero_tail=ZeroTail::SetAl;
-                    else
-                        zero_tail=ZeroTail::Unknown;
-                }
                 if (!saved && !result_bytes) return CallEffect::Unproved;
                 if (result_bytes) {
                     const unsigned zeroed=v.reg.value==ZYDIS_REGISTER_EAX ? 0xf0 : 0;
@@ -1726,10 +1702,12 @@ void stack_operand_input(NativeAnswer &out,const Decoder &decoder,const Image &i
 // pair several callee inputs with their actual caller definitions.
 std::optional<NativeAnswer> register_call_inputs(const Decoder &decoder,const Image &image,const CallSite &site,
                                                 std::uint32_t entry,ZydisRegister wanted,unsigned limit,OriginScan &scan) {
-    const auto callee=std::span(site.path).first(site.ret);
+    const auto callee=site.steps().first(site.ret);
+    auto reader=decoder;
+    if (const auto *leaf=site.leaf()) reader.leaf=leaf;
     for (auto ip:callee) {
         Instruction ins;
-        if (!decoder.read(image,ip,ins)) return {};
+        if (!reader.read(image,ip,ins)) return {};
         for (unsigned i=0;i<ins.ins.operand_count;++i) {
             const auto &op=ins.op[i];
             if (op.type==ZYDIS_OPERAND_TYPE_MEMORY ||
@@ -1746,7 +1724,8 @@ std::optional<NativeAnswer> register_call_inputs(const Decoder &decoder,const Im
     joined.callee_entry=scan.callee_entry;
     std::vector<OriginScan::OperandInput> inputs;
     if (scan.operand_inputs) joined.operand_inputs=&inputs;
-    auto result=origin_query(image,entry,site.path[site.ret],ZydisRegisterGetString(wanted),
+    joined.context.leaf=reader.leaf;
+    auto result=origin_query(image,entry,site.steps()[site.ret],ZydisRegisterGetString(wanted),
                             limit,std::span(history),site.reaches_entry,&joined);
     if (result.lines.empty() || !result.error.empty() || result.limited || !joined.pending.empty() ||
         ((joined.uncertain || joined.needs_operand_paths || joined.needs_stack_path) && !joined.partial_comparison)) return {};
@@ -1900,7 +1879,8 @@ void implicit_math_sources(NativeAnswer &out, const Decoder &decoder, const Imag
     }
 }
 
-void shifted_inputs(NativeAnswer &out, const Image &image, const Instruction &op, std::uint32_t entry,
+void shifted_inputs(NativeAnswer &out, const Decoder &decoder, const Image &image, const Instruction &op,
+                    std::uint32_t entry,
                     std::uint32_t use, std::span<const std::uint32_t> prior, bool reaches_entry,
                     unsigned limit, OriginScan *origin) {
     const auto count = shift_count(op);
@@ -1918,7 +1898,7 @@ void shifted_inputs(NativeAnswer &out, const Image &image, const Instruction &op
     if (!count.immediate) inputs.add(op.op[op.ins.operand_count_visible - 1].reg.value, "count");
     bool unresolved = false;
     if (carry_rotate(op.ins.mnemonic)) {
-        if (auto flags = flag_producer(image, op.ins, prior)) {
+        if (auto flags = flag_producer(decoder, image, op.ins, prior)) {
             flags->text.insert(0, "carry: ");
             append_input(out, std::move(*flags), limit);
         } else {
@@ -1991,7 +1971,7 @@ void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,
     if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==dst.reg.value) {
         input("both: ",old);
     } else {
-        if (auto flags=flag_producer(image,item.ins,prior)) {
+        if (auto flags=flag_producer(decoder,image,item.ins,prior)) {
             comparison_inputs(decoder,image,entry,prior,reaches_entry,*flags);
             flags->text.insert(0,"flags: ");
             append_input(out,std::move(*flags),limit);
@@ -2763,8 +2743,8 @@ static std::uint32_t producer_states(const Instruction &op) {
 }
 
 ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,std::uint32_t *states,
-                          const MicroIR *program) {
-    const Decoder decoder(nullptr,program);
+                          const MicroIR *program,const FunctionCode *leaf) {
+    const Decoder decoder(nullptr,program,leaf);
     Instruction op;
     if (!decoder.read(image,ip,op)) {
         std::string text;
@@ -3522,7 +3502,7 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
                 op.op[0].actions!=ZYDIS_OPERAND_ACTION_WRITE) return {};
             portion->bits=8;
             portion->predicate=true;
-            portion->flags=flag_producer(image,op.ins,path.first(index));
+            portion->flags=flag_producer(decoder,image,op.ins,path.first(index));
             result.stores.push_back({{ip,decoder.format(op,image.pe.image_base+ip)},ZYDIS_REGISTER_NONE,{}});
             return result;
         }
@@ -4372,73 +4352,226 @@ unsigned direct_selector_untouched(const Image &image,std::uint32_t ip,const Zyd
     return leaf_writes(decoder,image,*body,&flow).untouched;
 }
 
-// Replay the existing register and stack tracer with a different choice at
-// each conditional branch. Never turn one known arm into a definite result
-// when another path cannot be followed.
-static std::optional<NativeAnswer> conditional_returns(const Image &image,std::uint32_t begin,std::uint32_t use,
+namespace {
+// A complete forward leaf supplies one physical producer for each guard
+// and a definition for every requested result byte at every RET. The
+// remaining paths are a display projection only. A failed sibling never
+// upgrades another return to a definite call result.
+struct ReturnProjection {
+    static constexpr auto absent=FunctionCFG::absent;
+    enum class Stop : std::uint8_t { Next, Returned, Opaque };
+    enum class Tail : std::uint8_t { Pass, Reset, Clear, SetAl };
+    struct Block {
+        NativeLine guard;
+        Stop stop=Stop::Next;
+        unsigned paths=0;
+        bool emitted=false;
+    };
+    const FunctionCFG &cfg;
+    AbiBudget &work;
+    std::vector<Block> blocks;
+    std::vector<Tail> tails;
+    bool partial=false;
+    ReturnProjection(const FunctionCFG &cfg,AbiBudget &work)
+        :cfg(cfg),work(work),blocks(cfg.blocks.size()),tails(cfg.instructions.size()) {}
+
+    static Tail update(const MicroOp &op) {
+        const auto dest=op.gpr(0);
+        if (!dest.written) return Tail::Pass;
+        if (dest.operand!=0 || dest.implicit || dest.replaced!=dest.written) return Tail::Reset;
+        const auto dst=op.operands.front().reg.value;
+        if (dst==ZYDIS_REGISTER_EAX && op.ins->mnemonic==ZYDIS_MNEMONIC_XOR &&
+            op.ins->operand_count_visible==2 && op.operands[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            op.operands[1].reg.value==dst) return Tail::Clear;
+        if (dst==ZYDIS_REGISTER_AL && op.ins->meta.category==ZYDIS_CATEGORY_SETCC) return Tail::SetAl;
+        return Tail::Reset;
+    }
+    bool prove(const Image &image,const FunctionCode &code,ZydisRegister reg,bool allow_partial) {
+        const auto entry=code.ops.begin()->first;
+        const auto bytes=accumulator_bytes(reg);
+        if (!bytes || !code.bound || blocks.empty() || cfg.has_extra_entry(entry) || cfg.may_repeat ||
+            cfg.instructions.size()!=code.ops.size() || cfg.instructions.front().ip!=entry ||
+            !work.spend(static_cast<unsigned>(2*code.ops.size()+blocks.size()+cfg.parents.size()))) return false;
+        ScalarCoverage coverage(cfg,work.remaining);
+        // Populate sparse definition indices in *physical* order, even
+        // when the topological schedule visits a cold arm first.
+        unsigned pos=0;
+        for (const auto &[ip,item]:code.ops) {
+            const auto &ins=item.ins;
+            if (cfg.instructions[pos].ip!=ip || std::uint64_t(ip)+ins.length>*code.bound ||
+                opaque(ins) || ins.meta.category==ZYDIS_CATEGORY_CALL) return false;
+            const auto id=cfg.owner[pos];
+            auto &block=blocks[id];
+            const auto &b=cfg.blocks[id];
+            if (block.stop==Stop::Opaque) { ++pos;continue; }
+            const auto flow=cfg.instructions[pos].flow;
+            if (flow==Flow::Stop) {
+                if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                    ins.operand_count_visible || ins.operand_width!=64 || b.exit!=FunctionCFG::Exit::Stop) return false;
+                block.stop=Stop::Returned;
+            } else if (flow==Flow::Conditional || flow==Flow::Jump) {
+                if (!item.direct || !ins.raw.imm[0].is_relative) return false;
+                if (flow==Flow::Jump && b.taken==absent) {
+                    const auto range=image.function_range(entry);
+                    if (!allow_partial || !range || range->second!=*code.bound ||
+                        b.exit!=FunctionCFG::Exit::Tail || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR)
+                        return false;
+                    block.stop=Stop::Opaque;
+                } else if (ins.raw.imm[0].value.s<=0 || b.taken==absent ||
+                           (flow==Flow::Conditional && (!b.split() || predicate(ins.mnemonic).empty()))) return false;
+            } else {
+                if (flow!=Flow::Next) return false;
+                const auto op=micro_op(image,code,ip,item);
+                if (!op) return false;
+                if (op.gpr(4).written || op.memory().writes) {
+                    if (!allow_partial || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE) return false;
+                    block.stop=Stop::Opaque;
+                } else {
+                    if (!tracked_leaf_op(ins,false)) return false;
+                    if (reg==ZYDIS_REGISTER_EAX) tails[pos]=update(op);
+                    coverage.define(pos,op);
+                }
+            }
+            ++pos;
+        }
+        const auto order=cfg.acyclic_order(0);
+        if (order.empty()) return false;
+        unsigned returned=0,opaque_exits=0;
+        blocks.front().paths=1;
+        for (auto id:order) {
+            auto &block=blocks[id];
+            const auto &b=cfg.blocks[id];
+            if (!block.paths) continue;
+            if (block.stop==Stop::Opaque) {opaque_exits+=block.paths;continue;}
+            if (block.stop==Stop::Returned) {
+                for (unsigned bits=bytes;bits;bits&=bits-1)
+                    if (!coverage.written(b.last,0,UINT64_C(255)<<(8*std::countr_zero(bits)))) return false;
+                returned+=block.paths;
+                continue;
+            }
+            if (b.exit!=FunctionCFG::Exit::None) return false;
+            if (b.split()) {
+                const auto ip=cfg.instructions[b.last].ip;
+                const auto &op=code.ops.at(ip);
+                BranchFlags flags(op.ins);
+                const auto writer=coverage.flag_writer(b.last,flags.required);
+                if (!writer || !work.spend() ||
+                    flags.scan(image,cfg.instructions[*writer].ip,flags.required,nullptr,&cfg.micro_ir(),&code) ||
+                    flags.unresolved || flags.writers.size()!=1) return false;
+                const auto source=flags.describe(image,flags.writers.front());
+                auto text=std::string(ZydisMnemonicGetString(op.ins.mnemonic))+" +0x"+hex_rva(*op.direct)
+                    +" ; +0x"+hex_rva(source.rva)+" "+source.text;
+                block.guard={ip,std::move(text),entry};
+            }
+            // A physical join can have at most four different histories.
+            // Separate exits consume evidence work but never multiply
+            // each other. Reject excess histories before constructing any.
+            for (auto dst:{b.fall,b.taken})
+                if (dst!=absent && (blocks[dst].paths+=block.paths)>4) return false;
+        }
+        partial=opaque_exits!=0;
+        if (partial) return opaque_exits==1 && returned==1 && cfg.branches.size()==1;
+        return returned>=2;
+    }
+    struct Choice { unsigned id;bool taken; };
+    // The two stacks hold one shared prefix. Only an unvisited sibling
+    // needs a cursor, with fall-through evidence always emitted first.
+    bool emit(unsigned caller_cost,const auto &accept) {
+        struct Cursor {
+            unsigned id,length=0,depth=0,guard=absent;
+            bool taken=false;
+            Tail state=Tail::Reset;
+        };
+        std::vector<Cursor> pending{{0}};
+        std::vector<std::uint32_t> path;
+        std::vector<Choice> choices;
+        while (!pending.empty()) {
+            auto cursor=pending.back();
+            pending.pop_back();
+            path.resize(cursor.length);
+            choices.resize(cursor.depth);
+            if (cursor.guard!=absent) choices.push_back({cursor.guard,cursor.taken});
+            const auto &b=cfg.blocks[cursor.id];
+            const auto &block=blocks[cursor.id];
+            if (!work.spend(b.last-b.first+1)) return false;
+            for (unsigned i=b.first;i<=b.last;++i) {
+                path.push_back(cfg.instructions[i].ip);
+                if (tails[i]==Tail::SetAl && cursor.state==Tail::Reset) continue;
+                if (tails[i]!=Tail::Pass) cursor.state=tails[i];
+            }
+            if (block.stop!=Stop::Next) {
+                if (choices.empty() || (partial && path.size()>48)) return false;
+                if (block.stop==Stop::Opaque) continue;
+                if (!work.spend(caller_cost) || !work.spend(static_cast<unsigned>(path.size()+choices.size())) ||
+                    !accept(path,choices,cursor.state==Tail::SetAl)) return false;
+                continue;
+            }
+            const auto guard=b.split() ? cursor.id : absent;
+            auto follow=[&](unsigned next,bool taken) {
+                if (next!=absent) pending.push_back({next,static_cast<unsigned>(path.size()),
+                    static_cast<unsigned>(choices.size()),guard,taken,cursor.state});
+            };
+            follow(b.taken,true);
+            follow(b.fall,false);
+        }
+        return true;
+    }
+};
+} // namespace
+
+static std::optional<NativeAnswer> returned_candidates(const Image &image,std::uint32_t begin,std::uint32_t use,
         std::span<const std::uint32_t> through_call,bool reaches_entry,ZydisRegister reg,OriginScan &parent_scan,
-        bool allow_partial,bool &partial) {
-    ReturnPaths route;
+        const CallSite &site,bool allow_partial,bool &partial) {
+    if (!site.projection || !site.projection->complete) return {};
+    const auto &code=site.projection->code;
+    const auto caller=static_cast<unsigned>(through_call.size());
+    AbiBudget work{65536u+4*std::min(caller,65536u)};
+    ReturnProjection returns(function_cfg(image,code),work);
+    if (!returns.prove(image,code,reg,allow_partial)) return {};
     NativeAnswer result;
     OriginAssumptions assumptions;
     std::vector<NativeLine> values;
     struct BaseChain {std::size_t start,size;};
     std::vector<BaseChain> bases;
-    std::optional<NativeLine> first_opaque;
-    const auto same_guard=[](const NativeLine &a,const NativeLine &b) {
-        return a.rva==b.rva && a.reader_entry==b.reader_entry && a.text==b.text;
-    };
-    unsigned paths=0;
-    do {
-        if (++paths>4) return {};
+    std::vector<std::uint32_t> caller_ips;
+    auto accept=[&](std::span<const std::uint32_t> path,std::span<const ReturnProjection::Choice> choices,
+                    bool zero_extend_al) {
+        const BoundReturn selected{code,path,zero_extend_al};
         OriginScan arm(&parent_scan);
-        arm.return_path=&route;
+        arm.returned=&selected;
         auto value=origin_query(image,begin,use,ZydisRegisterGetString(reg),
                                64,through_call,reaches_entry,&arm);
-        if (!route.defined || !route.count || value.lines.size()<2 || value.limited || !value.error.empty() ||
-            arm.uncertain || arm.partial_comparison || !arm.pending.empty() || arm.needs_operand_paths || arm.needs_stack_path) {
-            // Retain an opaque first sibling only for an opposite,
-            // completely proved replay of this exact single guard.
-            if (!allow_partial || route.count!=1 || route.defined ||
-                route.stop!=ReturnPaths::Stop::OpaqueSibling || !value.error.empty()) return {};
-            if (paths==1 && !route.taken(0)) {
-                first_opaque=route.branches[0];
-                continue;
-            }
-            if (paths!=2 || !route.taken(0) || first_opaque ||
-                result.lines.size()!=2 || values.empty() ||
-                !same_guard(result.lines[1],route.branches[0])) return {};
-            partial=true;
-            break;
-        }
-        if (first_opaque) {
-            if (paths!=2 || route.count!=1 || !route.taken(0) ||
-                !same_guard(*first_opaque,route.branches[0])) return {};
-            partial=true;
-        }
+        if (value.lines.size()<2 || value.limited || !value.error.empty() || arm.uncertain ||
+            arm.partial_comparison || !arm.pending.empty() || arm.needs_operand_paths || arm.needs_stack_path ||
+            !work.spend(static_cast<unsigned>(value.lines.size()))) return false;
         assumptions.merge(arm.assumptions);
         if (result.lines.empty()) result.lines.push_back(std::move(value.lines.front()));
         std::string prefix="return if ";
-        for (unsigned i=0;i<route.count;++i) {
-            auto &branch=route.branches[i];
-            if (i) prefix+=", ";
-            prefix+="+0x"+hex_rva(branch.rva)+(route.taken(i) ? " taken" : " fall-through");
-            const auto prior=std::find_if(result.lines.begin()+1,result.lines.end(),
-                [&](const NativeLine &row){return row.rva==branch.rva;});
-            if (prior==result.lines.end()) result.lines.push_back(std::move(branch));
-            else if (prior->text!=branch.text) return {};
+        for (const auto &choice:choices) {
+            auto &block=returns.blocks[choice.id];
+            if (&choice!=choices.data()) prefix+=", ";
+            prefix+="+0x"+hex_rva(block.guard.rva)+(choice.taken ? " taken" : " fall-through");
+            if (!block.emitted) {
+                result.lines.push_back(block.guard);
+                block.emitted=true;
+            }
         }
         auto &first=value.lines[1].text;
-        if (route.zero_extend_al) prefix+=" (EAX = zero_extend(AL))";
+        if (zero_extend_al) prefix+=" (EAX = zero_extend(AL))";
         first.replace(0,first.starts_with("callee: ") ? 8 : 0,prefix+": ");
         // Several fields can share the same caller-side pointer chain.
         // Keep every distinct instruction address and link each use to the
         // first load, even when the definition falls on another page.
         const auto chain=std::span(value.lines).subspan(2);
         if (!chain.empty() && std::all_of(chain.begin(),chain.end(),[&](const NativeLine &row) {
-            return row.text.starts_with("base: ") &&
-                   std::find(through_call.begin(),through_call.end(),row.rva)!=through_call.end();
+            if (!row.text.starts_with("base: ")) return false;
+            if (caller_ips.empty()) {
+                caller_ips.assign(through_call.begin(),through_call.end());
+                std::sort(caller_ips.begin(),caller_ips.end());
+            }
+            return std::binary_search(caller_ips.begin(),caller_ips.end(),row.rva);
         })) {
+            if (!work.spend(static_cast<unsigned>(bases.size()*chain.size()))) return false;
             const auto same=std::find_if(bases.begin(),bases.end(),[&](const BaseChain &saved) {
                 return saved.size==chain.size() && std::equal(chain.begin(),chain.end(),values.begin()+saved.start,
                     [](const auto &a,const auto &b){return a.rva==b.rva && a.reader_entry==b.reader_entry && a.text==b.text;});
@@ -4453,9 +4586,12 @@ static std::optional<NativeAnswer> conditional_returns(const Image &image,std::u
             }
         }
         for (auto it=value.lines.begin()+1;it!=value.lines.end();++it) values.push_back(std::move(*it));
-    } while (route.next());
+        return true;
+    };
+    if (!returns.emit(caller,accept)) return {};
     for (auto &row:values) result.lines.push_back(std::move(row));
     parent_scan.assumptions.merge(assumptions);
+    partial=returns.partial;
     return result;
 }
 
@@ -4586,7 +4722,8 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
                          std::string_view reg, std::uint32_t limit,
                          std::optional<std::span<const std::uint32_t>> path, bool reaches_entry,OriginScan *origin) {
     NativeAnswer out;
-    const Decoder decoder(origin ? origin->context.cache : nullptr,origin ? origin->context.program : nullptr);
+    const Decoder decoder(origin ? origin->context.cache : nullptr,origin ? origin->context.program : nullptr,
+                          origin ? origin->context.leaf : nullptr);
     Instruction current;
     const bool legacy=decoder.read(image,use,current);
     if (!legacy && !decode_apx(image.at(use,true)).length) {
@@ -4808,8 +4945,16 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
                 return out;
             }
             CallSite site(history.first(pos),previous,reaches_entry,origin && origin->callee_entry);
-            if (origin && !nback) site.route=origin->return_path;
-            const auto effect=call_effect(decoder,image,previous,item.ins,root,accumulator_bytes(wanted),&site);
+            if (origin && !nback) site.selected=origin->returned;
+            site.project=origin && origin->expand_returns && !origin->returned && root==ZYDIS_REGISTER_RAX;
+            CallEffect effect;
+            if (site.selected) {
+                // The bound exit was proved against this exact CALL and
+                // register before requesting its operand evidence.
+                site.ret=static_cast<unsigned>(site.selected->path.size()-1);
+                site.returned=true;
+                effect=CallEffect::DefinedReturn;
+            } else effect=call_effect(decoder,image,previous,item.ins,root,accumulator_bytes(wanted),&site);
             if ((site.conditional || site.framed_leaf) && origin && (origin->expand_returns || origin->first_write_only) &&
                 root!=ZYDIS_REGISTER_RAX &&
                 preserved_on_returns(decoder,image,item.ins,root,site,*origin,out)) continue;
@@ -4817,9 +4962,9 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
             if (site.conditional && origin && origin->expand_returns && root==ZYDIS_REGISTER_RAX) {
                 bool partial=false;
                 const bool allow_partial=origin->report_partial_returns && wanted==ZYDIS_REGISTER_EAX && !nback &&
-                    !origin->callee_entry && !origin->first_write_only && !origin->return_path;
-                auto candidates=conditional_returns(image,begin,use,history.first(pos+1),reaches_entry,wanted,*origin,
-                                                    allow_partial,partial);
+                    !origin->callee_entry && !origin->first_write_only && !origin->returned;
+                auto candidates=returned_candidates(image,begin,use,history.first(pos+1),reaches_entry,wanted,*origin,
+                                                    site,allow_partial,partial);
                 if (partial) partial_returns=std::move(candidates);
                 else if (candidates) {
                     if (next_is_base) candidates->lines.front().text.insert(0,"base: ");
@@ -4876,10 +5021,12 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
                     }
                     // Each callee keeps its own frame until an input is
                     // translated back to its physical location at CALL.
-                    const auto callee_reg=wanted==ZYDIS_REGISTER_EAX && site.route && site.route->zero_extend_al
+                    const auto callee_reg=wanted==ZYDIS_REGISTER_EAX && site.selected && site.selected->zero_extend_al
                         ? ZYDIS_REGISTER_AL : wanted;
-                    auto value=origin_query(image,site.path.front(),site.path[site.ret],ZydisRegisterGetString(callee_reg),
-                                           limit,std::span(site.path).first(site.ret),false,&source);
+                    const auto steps=site.steps();
+                    source.context.leaf=site.leaf();
+                    auto value=origin_query(image,steps.front(),steps[site.ret],ZydisRegisterGetString(callee_reg),
+                                           limit,steps.first(site.ret),false,&source);
                     const auto input=source.pending.empty() ? ZYDIS_REGISTER_NONE : gpr(source.pending);
                     if (value.lines.empty() || !value.error.empty()) return out;
                     const bool incomplete=source.needs_operand_paths || source.uncertain || source.needs_stack_path ||
@@ -4897,7 +5044,7 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
                         partial_input(out,origin,false);
                     }
                     value.lines.front().text.insert(0,"callee: ");
-                    if (site.route) for (auto &row:value.lines) row.reader_entry=site.path.front();
+                    if (site.selected) for (auto &row:value.lines) row.reader_entry=steps.front();
                     for (auto &row:value.lines) append_input(out,std::move(row),limit);
                     if (out.limited) return out;
                     record_assumptions(image,out,origin,source.assumptions);
@@ -5060,7 +5207,7 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
                                                           " (zero count preserves value)";
                 evidence(previous, std::move(text));
                 if (!origin || !origin->first_write_only)
-                    shifted_inputs(out, image, item, begin, previous, history.first(pos),
+                    shifted_inputs(out, decoder, image, item, begin, previous, history.first(pos),
                                    reaches_entry, limit, origin);
                 return out;
             }
@@ -5134,7 +5281,7 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
                 item.ins.operand_count_visible && !origin->expand_operands)
                 origin->defined_prefix=static_cast<unsigned>(out.lines.size());
             if (item.ins.meta.category==ZYDIS_CATEGORY_SETCC) {
-                if (auto flags=flag_producer(image,item.ins,history.first(pos))) {
+                if (auto flags=flag_producer(decoder,image,item.ins,history.first(pos))) {
                     const auto compare=flags->rva;
                     flags->text.insert(0,"flags: ");
                     append_input(out,std::move(*flags),limit);
@@ -5191,7 +5338,7 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
             const bool full_result=!n && (wanted==op.reg.value || (width==64 && op.size==32));
             const bool carry=full_result && (m==ZYDIS_MNEMONIC_ADC || m==ZYDIS_MNEMONIC_SBB);
             if (carry) {
-                if (auto writer=flag_producer(image,item.ins,history.first(pos))) {
+                if (auto writer=flag_producer(decoder,image,item.ins,history.first(pos))) {
                     out.lines.back().text+=" ; carry from +0x"+hex_rva(writer->rva)+" "+writer->text;
                 } else {
                     if (origin) origin->uncertain=true;

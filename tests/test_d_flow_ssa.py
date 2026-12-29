@@ -159,8 +159,81 @@ def check(exe, path):
                 assert text(value)[-1] == "each iteration: r9 += 1", value
 
 
+def returned_values(exe, path):
+    from test_sys_core_abi import framed_elf
+    from test_sys_core_dataflow import program
+
+    def install(helper):
+        caller = bytes.fromhex("e8 00000000 85c0 c3")
+        if path.suffix == ".dll":
+            data, (base, entry) = program([caller, helper])
+            struct.pack_into("<i", data, 0x201, entry - base - 5)
+        else:
+            base, entry = 0x1000, 0x1040
+            data = framed_elf({base: b"\xe8" + struct.pack("<i", entry - base - 5) + caller[5:],
+                               entry: helper})
+        path.write_bytes(data)
+        return entry
+
+    # Independent exits, each reached through a unique guard prefix.
+    # The last owns all taken decisions. This is not a chain of diamonds.
+    cases = 32
+    helper = b"\x90"*65 + b"".join(bytes((0x83, 0xf9, i, 0x75, 6, 0xb8)) +
+                                   struct.pack("<I", i+2) + b"\xc3" for i in range(cases))
+    entry = install(helper + bytes.fromhex("31c0 c3"))
+    cmps = [entry+65+11*i for i in range(cases)]
+    guards = [ip+3 for ip in cmps]
+    writers = [ip+5 for ip in cmps] + [entry+len(helper)]
+    query = "origin 1005,eax 512"
+    for compact in (False, True):
+        full, branch, first, second, last, _, warm = session(
+            exe, path, query, "branch @2", "origin 1005,eax 24", "next", "next",
+            f"function-asm {entry:x} 4", query, compact=compact)
+        assert full == warm and "conditional return candidates" in full["scope"], full
+        assert not full["limited"] and not last["limited"]
+        assert full["lines"] == first["lines"] + second["lines"] + last["lines"]
+        assert [row["rva"] for row in full["lines"]] == [0x1000] + guards + writers
+        assert [row["rva"] for row in branch["lines"]] == [guards[0], cmps[0]]
+        for i, line in enumerate(text(full)[1+cases:]):
+            assert line.count(" taken") == i and line.count(" fall-through") == (i < cases), line
+        assert text(full)[-1].endswith("taken: xor eax, eax")
+
+    # The same guard writer can reach a join through both arms. A
+    # second physical flag writer or an uninitialized result byte
+    # invalidates the proof. Extra joins cannot generate unlimited paths.
+    for body, count in (("31c0 85c9 7402 89d0 7402 89c8 c3", 4),
+                        ("31c0 85c9 7402 85d2 7402 89c8 c3", 0),
+                        ("31c0 85c9 7402 89d0 7402 89c8 7402 89d0 c3", 0),
+                        ("85c9 7403 88d0 c3 89c8 c3", 0),
+                        ("31c0 85c9 74fc c3", 0)):
+        entry = install(bytes.fromhex(body))
+        a, _, b = session(exe, path, query, "origin 1005,al", query)
+        assert a == b and not a["limited"], a
+        assert sum(line.startswith("return if ") for line in text(a)) == count, a
+        if count:
+            assert all(f"; +0x{entry+2:x} test ecx, ecx" in line for line in text(a)[1:3]), a
+        else:
+            assert "callee result unresolved" in a["scope"] and len(a["lines"]) == 1, a
+
+    if path.suffix == ".dll":
+        # Discovery can freeze exactly 4096 instructions. A partially
+        # decoded cold exit, a jump into another operand, or a clipped
+        # owner never supplies a result, even after warming both views.
+        pair = bytes.fromhex("85c9 7406 b801000000 c3 31c0 c3")
+        for helper, valid in ((b"\x90"*4090 + pair, True), (b"\x90"*4091 + pair, False),
+                              (bytes.fromhex("0f1f8000000000")*2350 + pair, False),
+                              (bytes.fromhex("31c0 85c9 7401 b831c0c300 c3"), False)):
+            entry = install(helper)
+            cold, _, _, warm = session(exe, path, query, f"function-asm {entry:x} 16",
+                                       f"origin {entry+len(helper)-1:x},eax", query)
+            assert cold == warm and ("conditional return candidates" in cold["scope"]) == valid, cold
+            if not valid:
+                assert "callee result unresolved" in cold["scope"] and len(cold["lines"]) == 1, cold
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         for ext in (".dll", ".so"):
             check(Path(sys.argv[1]).resolve(), Path(temp) / ("demand" + ext))
+            returned_values(Path(sys.argv[1]).resolve(), Path(temp) / ("returns" + ext))
     print("[PASS] pruned register SSA, cyclic joins, alternative entries and query budgets")
