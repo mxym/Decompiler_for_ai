@@ -332,6 +332,21 @@ def joint_consumers(data):
             and "field_source(image,fn,info.site,paths,abi)" in targets
             and "paths.incoming(image,pc,taken,ins,v,history)" in targets and all(w in origins for w in taps)):
         shared["receiver"] = "Origins"
+    # Physical table recovery and conditional projections both need the
+    # last definition in exactly their suffix. Check the shared input
+    # history and the users of real register, store and branch effects.
+    selector = data.get(filename("switch"), "")
+    old = ("int writer(Window ", "variable_selector(", "earlier_index(", "entry_base(")
+    users = ("SelectorInputs source{image,ips,start}", "resolve(source,window,end,view,known,",
+             "fallback{image,local,ips,{start,end},view,known,source}", "fallback.relative()", "fallback.pointers()",
+             "source.boundary=source.read(ip,row)", "defs.observe(i,source.boundary)", "op.gprs().written",
+             "op.memory().writes", "w.last(compare,w.defs.stores)", "w.last(load,w.defs.ranges)",
+             "last(before,defs.gprs[id])", "w.writer(before-w.offset,input)", "inputs.read(ip,row)",
+             "source.base(w[p.before].ip,p.reg)", "source.base(selector_begin,base,0,&entries)",
+             "q.read==lookup", "lookup.recheck(", "physical.recheck(", "relative_suffix({{sequence.data(),n+1u}",
+             "relative_suffix({{sequence.data(),i+1}")
+    if not any(w in selector for w in old) and all(w in selector for w in users):
+        shared["table-selector"] = "SelectorInputs"
     return shared
 
 

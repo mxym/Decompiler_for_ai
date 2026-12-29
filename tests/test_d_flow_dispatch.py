@@ -8,6 +8,7 @@ from test_native_origin_joins import session
 from test_native_paths import expected, reconstruct
 from test_native_query import program
 from test_native_state_dispatch import listing, machine, query
+from test_native_switch_forms import fixture
 
 
 def threaded(count, arm, counter):
@@ -65,6 +66,78 @@ def byte_dispatch(exe, path):
             assert edges == (sites if valid else sites[:1]), (arm, refs)
             if valid:
                 assert selected["lines"][0]["rva"] == targets[255 % count], selected
+
+
+def selector_windows(exe, path):
+    # The guard and reload refer to the same [RDX+64] unless a scheduled
+    # write changes its base. The table deliberately aliases slots 0 and 2.
+    def table(prefix, guarded):
+        code = bytearray(prefix) + bytes.fromhex("4c8d05")
+        code += struct.pack("<i", 0x1000 - len(code) - 4)
+        code += bytes.fromhex("49630488 4c01c0 ffe0")
+        after = 0x1000 + len(code)
+        slots = (0x1048 if guarded else after, 0x1050, 0x1048)
+        data = fixture(code + b"\xc3")
+        struct.pack_into("<iii", data, 0x400, *(ip - 0x2000 for ip in slots))
+        path.write_bytes(data)
+        return f"explain {after-2:x}[*] 128", slots
+
+    for op, same in (("6698", True), ("98", True), ("4898", True), ("b401", True),
+                     ("6699", False), ("99", False), ("4899", False), ("b601", False),
+                     ("b201", False), ("6689c2", False), ("0f44d3", False),
+                     ("87c2", False), ("f7eb", False)):
+        # Seven fixed instructions. Put the write at either end of the
+        # remaining 25 positions, then move the guard just out of range.
+        write = bytes.fromhex(op)
+        for pad, front in ((24, False), (24, True), (25, False)):
+            gap = b"\x90" * pad
+            prefix = bytes.fromhex("837a4002 773a") + (write+gap if front else gap+write)
+            cases, expected_slots = table(prefix + bytes.fromhex("8b4a40"), True)
+            cold, slots, warm = query(exe, path, ["explain entry 128", cases, "explain entry 128"])
+            assert cold == warm and [v["rva"] for v in slots["lines"]] == list(expected_slots), (op, slots)
+            closed = same and pad == 24
+            assert ("switch (" in listing(cold)) == closed, (op, cold)
+            assert ("unresolved indirect jump" in cold["scope"]) != closed, (op, cold)
+
+    # The short proof stops at the string or exchange operation. Only
+    # a preserved DEC of an unknown input may seed extra decoding roots.
+    for before, after, valid in (("", "4893", True), ("0fb70a", "a5", True),
+                                 ("", "4891", False), ("", "f3a5", False),
+                                 ("", "0fa2", False), ("31c9", "4893", False)):
+        table(bytes.fromhex(before + " ffc9 " + after), False)
+        page, asm = query(exe, path, ["explain entry 128", "function-asm entry 128"])
+        assert "unresolved indirect jump" in page["scope"] and "switch (" not in listing(page), page
+        assert (0x1050 in {v["rva"] for v in asm["lines"]}) == valid, (before, after, asm)
+
+
+def selector_bases(exe, path):
+    # Move the same clobber across the boundary of the 32-operation
+    # suffix. The table address must survive at the load and the ADD.
+    for lea, load, add, clobbers in (
+            ("488d1d", "4863048b", "4801d8", {"b701", "4887d3", "0fa2"}),
+            ("488d15", "4863048a", "4801d0", {"99", "4887d3", "0fa2", "ffd6"})):
+        for change in ("90", "b701", "4887d3", "0fa2", "99", "ffd6", "7507"):
+            bypass = change == "7507"
+            for early in (True, False) if not bypass else (True,):
+                code = bytearray.fromhex("7507" if bypass else "")
+                code += bytes.fromhex(lea)
+                code += struct.pack("<i", 0x1000 - len(code) - 4)
+                write = b"" if bypass else bytes.fromhex(change)
+                gap = b"\x90" * 28
+                code += write+gap if early else gap+write
+                code += bytes.fromhex("83f902")
+                code += bytes([0x77, 0x40 - len(code) - 2])
+                code += bytes.fromhex("89c9 " + load + " " + add + " ffe0")
+                data = fixture(code)
+                struct.pack_into("<iii", data, 0x400, -0xfb8, -0xfb0, -0xfb8)
+                path.write_bytes(data)
+                commands = ["explain entry 128", "function-asm entry 128"]
+                first, other = query(exe, path, commands)
+                assert [other, first] == query(exe, path, commands[::-1])
+                closed = not bypass and change not in clobbers
+                assert ("switch (" in listing(first)) == closed, (lea, change, early, first)
+                assert ("unresolved indirect jump" in first["scope"]) != closed, first
+                assert ("alternate entry" in first["scope"]) == bypass, first
 
 
 def flags_machine(seed, variant):
@@ -213,6 +286,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         exe = Path(sys.argv[1]).resolve()
         byte_dispatch(exe, Path(temp) / "threaded.dll")
+        selector_windows(exe, Path(temp) / "selector.dll")
+        selector_bases(exe, Path(temp) / "bases.dll")
         state_dispatch(exe, Path(temp) / "states.dll")
         state_limits(exe, Path(temp) / "limits.dll")
         state_calls(exe, Path(temp) / "calls.dll")
