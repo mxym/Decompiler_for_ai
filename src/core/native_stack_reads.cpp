@@ -1,5 +1,6 @@
 #include "native_abi_frame.hpp"
 #include "native_abi_inputs.hpp"
+#include "native_abi_body.hpp"
 #include "native_abi_scalar.hpp"
 #include "native_liveness.hpp"
 #include "native_stack_reads.hpp"
@@ -857,8 +858,7 @@ struct EntryFlow {
     const FunctionCode *owner=nullptr;
     WinEntryReads reads{};
     EntryReads registers{false};
-    FlowListing local;
-    std::optional<FunctionCFG> projection;
+    AbiBody::Ptr local;
     std::vector<bool> seen;
     std::vector<Byte> aliases;
     unsigned unseen=0,level=0,visits=0;
@@ -1123,7 +1123,7 @@ struct EntryFlow {
     }
 
     const FunctionCFG &graph() const {
-        return owner ? function_cfg(image,*owner) : *projection;
+        return owner ? function_cfg(image,*owner) : *local->graph;
     }
 
     bool merge(Entry &dest,const Entry &source) {
@@ -1917,7 +1917,7 @@ struct EntryFlow {
     // destinations, but never take its current call annotation as
     // evidence of an input. A conditional table is not a closed set.
     bool dispatch(unsigned id,U32 ip,const Entry &s) {
-        const auto &tables=owner ? owner->switches : local.switches;
+        const auto &tables=owner ? owner->switches : local->switches;
         const auto it=tables.find(ip);
         if (it!=tables.end()) {
             const auto &table=it->second;
@@ -1961,7 +1961,7 @@ struct EntryFlow {
         const auto &cfg=graph();
         for (const auto &[id,state]:deferred) {
             const auto ip=cfg.instructions[cfg.blocks[id].last].ip;
-            if (!complete_table(id,local.switches.at(ip))) {
+            if (!complete_table(id,local->switches.at(ip))) {
                 reads.complete=false;
                 return nullptr;
             }
@@ -1973,8 +1973,8 @@ struct EntryFlow {
     // table-dependent observations, including their forwarding links.
     void check_tables() {
         if (!prefix) return;
-        for (const auto pc:local.labels) note_switch_entry(local.switches,pc);
-        if (reads.complete && close_input_switches(image,local.switches,first,false)) return;
+        for (const auto pc:local->labels) note_switch_entry(local->switches,pc);
+        if (reads.complete && close_input_switches(image,local->switches,first,false)) return;
         const auto conflict=reads.conflict;
         reads=*prefix;
         reads.complete=false;
@@ -1983,7 +1983,7 @@ struct EntryFlow {
     }
 
     bool joins(U32 pc) const {
-        return std::ranges::binary_search(local.labels,pc);
+        return local && std::ranges::binary_search(local->labels,pc);
     }
 
     MicroOp previous(U32 &pc) const {
@@ -2215,7 +2215,7 @@ struct EntryFlow {
 
     bool missing(U32 ip) {
         reads.complete=false;
-        if (ip<end && !owner && !local.resume) {
+        if (ip<end && !owner && !local->resume) {
             // A truncated work window is incomplete. An instruction
             // missing inside the real extent is a decode conflict.
             const auto piece=image.runtime_piece(first);
@@ -2522,17 +2522,16 @@ struct EntryFlow {
         const auto credit=work;
         if (!owner) {
             const FlowRange range{first,end};
-            local=unframed ? discover_local_body(image,range,credit,0,LocalBody::Leaf) :
-                             discover_local_body(image,range,credit,depth || path ? 0u : 4u);
-            unseen=unsigned(local.ops.size());
-            if (!unseen || local.overlapping || (unframed && (local.resume || local.malformed ||
-                local.truncated || !local.partial.empty() || local.apx || !local.call_entries.empty()))) {
+            local=AbiBody::read(image,range,credit,unframed ? LocalBody::Leaf : LocalBody::Direct,
+                                unframed || depth || path ? 0u : 4u);
+            unseen=unsigned(local->ops.size());
+            if (!local->graph || (unframed && (local->resume || local->malformed ||
+                local->truncated || !local->partial.empty() || local->apx || !local->call_entries.empty()))) {
                 work-=std::min(work,std::max(1u,unseen));
                 reads.conflict=true;
                 return;
             }
             seen.resize(unseen);
-            projection.emplace(local,nullptr,range);
         }
         const auto &cfg=graph();
         if (!owner && !path && !depth) aliases.resize(cfg.blocks.size());
@@ -2548,7 +2547,7 @@ struct EntryFlow {
             // A CRT assertion can return. Do not close the graph at
             // that call, even if all other paths returned normally.
             if (reads.complete && !reads.conflict && reads.self_call && base_status && !late_index &&
-                !prefix && deferred.empty() && local.switches.empty() && work>=64) {
+                !prefix && deferred.empty() && (!local || local->switches.empty()) && work>=64) {
                 work-=64;
                 const auto piece=image.runtime_piece(first);
                 reads.padded_import=piece && piece->win64_unwind && !piece->handler_flags &&
@@ -2567,7 +2566,7 @@ struct EntryFlow {
         }
         if (late_index) {
             reads.registers_only=reads.complete && !depth && !owner && !path && !reads.saved_home &&
-                !prefix && !reads.conflict && deferred.empty() && local.switches.empty();
+                !prefix && !reads.conflict && deferred.empty() && local->switches.empty();
             reads.complete=false;
         }
         check_tables();
@@ -2696,13 +2695,14 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
     }
     work-=allowance-steps;
     if (leaf_end) {
-        if (!audit.projection || audit.unseen || audit.graph().may_repeat ||
+        if (!audit.local || !audit.local->graph || audit.unseen || audit.graph().may_repeat ||
             !out.normal || !out.complete || !out.independent_return || out.conflict ||
             out.escaped || out.self_call || out.indexed || out.through || out.untraced || out.modified ||
             out.returned_storage || out.saved_home || out.links || audit.other_transfer ||
             std::ranges::any_of(out.bytes,[](Byte mask){return mask!=0;})) return {};
         return out;
     }
+    audit.local.reset();
     if (!bounded_indices && !classify && !owner && !path && !copies && out.indexed && !out.complete &&
         !out.conflict && steps && steps>=allowance-steps) {
         // Reuse only the remaining allowance. A cache hit pays for
@@ -2894,7 +2894,7 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
     // A bounded, unexpanded edge contributes no positive witness.
     for (bool closed:{true,false}) for (const auto &start:starts)
         if (start.closed==closed) follow(root,*start.links,&start);
-    for (std::size_t i=0;i<expand.size();++i) follow(*expand[i],*expand[i]->links,nullptr);
+    abi_work(expand,[&](Body *node){follow(*node,*node->links,nullptr);return true;});
     const bool solved=solve_abi(root,budget,Demand::update);
     work-=allowance-budget.remaining;
     if (!solved) return;
@@ -3590,14 +3590,15 @@ bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank
     std::vector<BankProof *> pending{&root};
     std::map<std::tuple<AbiTarget,Byte,bool,Byte>,BankProof> graph;
     const unsigned limit=site ? win64_relay_limit : win64_read_limit;
-    for (std::size_t k=0;k<pending.size();++k) {
-        auto &row=*pending[k];
+    const auto expand=[&](BankProof *node) {
+        auto &row=*node;
+        const bool first=node==&root;
         Byte covered=0;
         for (const auto &edge:row.links->edges) {
             if (!work) return false;
             --work;
-            if (!k && copy && (edge.possible&16)) return false;
-            const bool direct=receiver && !k;
+            if (first && copy && (edge.possible&16)) return false;
+            const bool direct=receiver && first;
             if (!(edge.possible&(row.mask|row.veto))) continue;
             const auto mask=forwarded_bank(edge,row.mask);
             const Byte extra=row.veto ? forwarded_bank(edge,row.veto) : 0;
@@ -3636,14 +3637,14 @@ bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank
             if (!unread(child,mask,scope) ||
                 (returned_vector(image,child,mask,row.integer,edge.next,work) &&
                  !row.local_pointer(image,edge,child,work) &&
-                 !(continuation && !k && !out.return_lanes && mask==16 && child.complete &&
+                 !(continuation && first && !out.return_lanes && mask==16 && child.complete &&
                    !child.terminated && !child.indexed && !child.through && !child.links &&
                    child.return_lanes==15 && integer_path(child) &&
                    status_test(image,row.links->owner,edge.next,work)))) return false;
             // A known external boundary in the caller can rule out
             // residuals behind two consumed lower arguments only at
             // this site. Never propagate this as an entry summary.
-            if ((child.untraced&mask) && (!site || !k || (mask&3) ||
+            if ((child.untraced&mask) && (!site || first || (mask&3) ||
                 !child.demanded[0] || !child.demanded[1])) return false;
             covered|=edge.possible;
             const auto more=static_cast<Byte>(mask&child.through);
@@ -3667,8 +3668,9 @@ bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank
             }
             row.depends(next);
         }
-        if (!site && (row.mask&~covered)) return false;
-    }
+        return site || !(row.mask&~covered);
+    };
+    if (!abi_work(pending,expand)) return false;
     AbiBudget budget{work};
     const auto complete=solve_abi(root,budget,BankProof::update);
     work=budget.remaining;

@@ -1,5 +1,6 @@
 #include "native_call_inputs.hpp"
 #include "native_abi_inputs.hpp"
+#include "native_abi_body.hpp"
 #include "native_exception.hpp"
 #include "native_function.hpp"
 #include "native_image.hpp"
@@ -1033,214 +1034,128 @@ static_assert([] {
 InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,bool *skipped=nullptr,
                    U32 *forward=nullptr);
 
-// Recognize stack helpers by their register effects, independently of
-// symbol names. Both scratch registers are saved, all branches stay
-// inside the page walk, and only a read or an identity OR touches memory.
-// A second Win64 probe family leaves RAX and the argument bank
-// untouched. It saves two temporaries, compares the requested end to
-// the current thread's stack limit, and steps down one page at a time.
-// Verify the complete loop and both exits, including the exact saves,
-// rather than treating a segment load or a short byte prefix as a probe.
-bool limit_stack_helper(std::span<const std::uint8_t> code,unsigned &length) {
-    constexpr auto rsp=ZYDIS_REGISTER_RSP,rax=ZYDIS_REGISTER_RAX;
-    constexpr auto end=ZYDIS_REGISTER_R10,page=ZYDIS_REGISTER_R11;
-    Ins ins;
-    Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-    unsigned pos=0;
-    const auto next=[&](ZydisMnemonic expected,bool segment=false) {
-        while (pos<code.size()) {
-            if (!intel_decoder().read(code.subspan(pos),ins,ops) || ins.address_width!=64 ||
-                (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) ||
-                (!segment && (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
-            pos+=ins.length;
-            if (ins.mnemonic==ZYDIS_MNEMONIC_NOP || ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64) continue;
-            return ins.mnemonic==expected;
+// A saved-register contract and a strictly descending page walk share
+// a single frozen instruction sequence. Only the latter may justify a
+// non-wrapping allocation. Neither branch targets nor instruction ends
+// are reconstructed from a private decoder here.
+enum class ProbeNeed { Preserved, Descent };
+bool stack_helper(const Image &image,U32 target,ProbeNeed need=ProbeNeed::Preserved,
+                  unsigned bound=96,bool *saves_only=nullptr) {
+    const bool descend=need==ProbeNeed::Descent;
+    if (descend && !windows_user_subsystem(image.pe.subsystem)) return false;
+    const auto n=unsigned(std::min<std::size_t>({image.at(target,true).size(),bound,96}));
+    if (!n || target>UINT32_MAX-n) return false;
+    const auto body=AbiBody::read(image,{target,target+n},n,LocalBody::Leaf,0);
+    if (!body->graph || body->resume || !body->partial.empty()) return false;
+    const auto &cfg=*body->graph;
+    constexpr auto rsp=ZYDIS_REGISTER_RSP,rax=ZYDIS_REGISTER_RAX,rcx=ZYDIS_REGISTER_RCX;
+    unsigned index=0;
+    U32 pos=target;
+    MicroOp op;
+    const auto next=[&](ZydisMnemonic expected=ZYDIS_MNEMONIC_INVALID,bool segment=false) {
+        while (index<cfg.instructions.size()) {
+            const auto &flow=cfg.instructions[index++];
+            if (flow.ip!=pos) return false;
+            op=cfg.micro_ir().read(image,pos,flow.length);
+            if (!op || op.ins->address_width!=64 || (op.ins->attributes&ZYDIS_ATTRIB_HAS_LOCK) ||
+                (!segment && (op.ins->attributes&ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+            pos+=flow.length;
+            const auto m=op.ins->mnemonic;
+            if (m!=ZYDIS_MNEMONIC_NOP && m!=ZYDIS_MNEMONIC_ENDBR64)
+                return expected==ZYDIS_MNEMONIC_INVALID || m==expected;
         }
         return false;
     };
     const auto reg=[&](unsigned i,Reg r) {
-        return i<ins.operand_count_visible && ops[i].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[i].reg.value==r;
+        return i<op.ins->operand_count_visible && op.operands[i].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            op.operands[i].reg.value==r;
     };
     const auto mem=[&](unsigned i,Reg base,std::int64_t disp,unsigned bits=64) {
-        return i<ins.operand_count_visible && ops[i].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[i].size==bits &&
-            ops[i].mem.base==base && ops[i].mem.index==ZYDIS_REGISTER_NONE && ops[i].mem.disp.value==disp;
+        if (i>=op.ins->operand_count_visible) return false;
+        const auto &v=op.operands[i];
+        return v.type==ZYDIS_OPERAND_TYPE_MEMORY && (!bits || v.size==bits) &&
+            v.mem.base==base && v.mem.index==ZYDIS_REGISTER_NONE && v.mem.disp.value==disp;
     };
-    const auto imm=[&](unsigned v) {
-        return ins.operand_count_visible==2 && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.u==v;
+    const auto imm=[&](std::optional<std::int64_t> value={}) {
+        return op.ins->operand_count_visible==2 && op.operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+            (!value || op.operands[1].imm.value.s==*value);
     };
-    const auto pair=[&](ZydisMnemonic m,Reg dst,Reg src) {
-        return next(m) && reg(0,dst) && reg(1,src);
-    };
-    if (!next(ZYDIS_MNEMONIC_SUB) || !reg(0,rsp) || !imm(16) ||
-        !next(ZYDIS_MNEMONIC_MOV) || !mem(0,rsp,0) || !reg(1,end) ||
-        !next(ZYDIS_MNEMONIC_MOV) || !mem(0,rsp,8) || !reg(1,page) ||
-        !next(ZYDIS_MNEMONIC_XOR) || !((reg(0,page) && reg(1,page)) ||
-            (reg(0,ZYDIS_REGISTER_R11D) && reg(1,ZYDIS_REGISTER_R11D))) ||
-        !next(ZYDIS_MNEMONIC_LEA) || !reg(0,end) || !mem(1,rsp,24) ||
-        !pair(ZYDIS_MNEMONIC_SUB,end,rax) || !pair(ZYDIS_MNEMONIC_CMOVB,end,page) ||
-        !next(ZYDIS_MNEMONIC_MOV,true) || !reg(0,page) || !mem(1,ZYDIS_REGISTER_NONE,16) ||
-        ops[1].mem.segment!=ZYDIS_REGISTER_GS || !pair(ZYDIS_MNEMONIC_CMP,end,page) ||
-        !next(ZYDIS_MNEMONIC_JNB) || !ins.raw.imm[0].is_relative) return false;
-    const auto restore=std::int64_t(pos)+ins.raw.imm[0].value.s;
-    if (!next(ZYDIS_MNEMONIC_AND) || !((reg(0,ZYDIS_REGISTER_R10W) && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-        (ops[1].imm.value.u&0xffff)==0xf000) ||
-        (reg(0,end) && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.s==-4096))) return false;
-    const auto loop=pos;
-    if (!next(ZYDIS_MNEMONIC_LEA) || !reg(0,page) || !mem(1,page,-4096) ||
-        !next(ZYDIS_MNEMONIC_MOV) || !mem(0,page,0,8) || !imm(0) ||
-        !pair(ZYDIS_MNEMONIC_CMP,end,page) || !next(ZYDIS_MNEMONIC_JNZ) ||
-        !ins.raw.imm[0].is_relative || std::int64_t(pos)+ins.raw.imm[0].value.s!=loop || pos!=restore ||
-        !next(ZYDIS_MNEMONIC_MOV) || !reg(0,end) || !mem(1,rsp,0) ||
-        !next(ZYDIS_MNEMONIC_MOV) || !reg(0,page) || !mem(1,rsp,8) ||
-        !next(ZYDIS_MNEMONIC_ADD) || !reg(0,rsp) || !imm(16) ||
-        !next(ZYDIS_MNEMONIC_RET) || ins.operand_count_visible ||
-        ins.operand_width!=64 || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
-    length=pos;
-    return true;
-}
-
-bool preserving_stack_helper(const Image &image,U32 target,std::size_t bound=96,bool *saves_only=nullptr) {
-    auto code=image.at(target,true);
-    code=code.first(std::min({code.size(),bound,std::size_t(96)}));
-    std::array<bool,96> starts{},destinations{};
-    constexpr Reg saves[]={ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RAX};
-    unsigned off=0,saved=0,begin=0;
-    bool touch=false,restoring=false,back_edge=false;
-    while (off<code.size()) {
-        Ins ins;
-        Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(code.subspan(off),ins,ops) || ins.address_width!=64 ||
-            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
-        const auto m=ins.mnemonic;
-        const auto at=off;
-        off+=ins.length;
-        const auto reg=[&](unsigned i,Reg expected) {
-            return i<ins.operand_count_visible && ops[i].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                ops[i].reg.value==expected;
-        };
-        if (m==ZYDIS_MNEMONIC_RET) {
-            return restoring && !saved && !ins.operand_count_visible && ins.operand_width==64 &&
-                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && image.contiguous_code(target,off) &&
-                image.readonly_section(target,off,true);
-        }
-        if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) continue;
-        if (restoring) {
-            if (!saved || m!=ZYDIS_MNEMONIC_POP || !reg(0,saves[saved-1])) return false;
-            --saved;
-            continue;
-        }
-        if (!saved && m==ZYDIS_MNEMONIC_SUB) {
-            if (saves_only) *saves_only=false;
-            unsigned length=0;
-            return limit_stack_helper(code,length) && image.contiguous_code(target,length) &&
-                image.readonly_section(target,length,true);
-        }
-        if (saved<std::size(saves)) {
-            if (m!=ZYDIS_MNEMONIC_PUSH || !reg(0,saves[saved])) return false;
-            ++saved;
-            continue;
-        }
-        if (m==ZYDIS_MNEMONIC_CMP && reg(0,ZYDIS_REGISTER_RAX) &&
-            ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-            starts[at]=true;
-            continue;
-        }
-        if (!begin) {
-            if (m!=ZYDIS_MNEMONIC_LEA || !reg(0,ZYDIS_REGISTER_RCX) ||
-                ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || ops[1].mem.base!=ZYDIS_REGISTER_RSP ||
-                ops[1].mem.index!=ZYDIS_REGISTER_NONE || ops[1].mem.disp.value!=24) return false;
-            begin=off;
-            continue;
-        }
-        starts[at]=true;
-        if (m==ZYDIS_MNEMONIC_POP && reg(0,saves[saved-1])) {
-            if (!touch || !back_edge) return false;
-            for (unsigned i=begin;i<destinations.size();++i)
-                if (destinations[i] && !starts[i]) return false;
-            restoring=true;
-            --saved;
-        } else if (ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.raw.imm[0].is_relative &&
-                   ins.cpu_flags && ins.cpu_flags->tested) {
-            const auto to=std::int64_t(off)+ins.raw.imm[0].value.s;
-            if (to<begin || to>=std::int64_t(code.size())) return false;
-            destinations[to]=true;
-            back_edge|=to<at;
-        } else if (m==ZYDIS_MNEMONIC_SUB && (reg(0,ZYDIS_REGISTER_RAX) || reg(0,ZYDIS_REGISTER_RCX)) &&
-                   (ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE || reg(1,ZYDIS_REGISTER_RAX))) {
-            continue;
-        } else if ((m==ZYDIS_MNEMONIC_TEST || (m==ZYDIS_MNEMONIC_OR &&
-                    ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !ops[1].imm.value.u)) &&
-                   ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[0].mem.base==ZYDIS_REGISTER_RCX &&
-                   ops[0].mem.index==ZYDIS_REGISTER_NONE && !ops[0].mem.disp.value &&
-                   (ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE || reg(1,ZYDIS_REGISTER_RAX) ||
-                    reg(1,ZYDIS_REGISTER_RCX))) touch=true;
-        else return false;
-    }
-    return false;
-}
-
-// Preserving registers alone does not prove a non-wrapping allocation.
-// Require the length to decrease by the same amount as the checked
-// address on every unsigned loop iteration. A returning user-mode walk
-// cannot have crossed the bottom of the address space.
-bool descending_probe(const Image &image,U32 target) {
-    if (!windows_user_subsystem(image.pe.subsystem)) return false;
-    auto code=image.at(target,true);
-    code=code.first(std::min<std::size_t>(code.size(),96));
-    if (code.empty()) return false;
-    unsigned pos=0;
-    const auto valid=[&] {
-        return image.contiguous_code(target,pos) && image.readonly_section(target,pos,true) &&
-               image.loader_unchanged(target,pos);
-    };
-    Ins ins;
-    Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-    const auto next=[&] {
-        while (pos<code.size()) {
-            if (!intel_decoder().read(code.subspan(pos),ins,ops) || ins.address_width!=64 ||
-                (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
-            pos+=ins.length;
-            if (ins.mnemonic!=ZYDIS_MNEMONIC_NOP && ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64) return true;
-        }
-        return false;
-    };
+    const auto pair=[&](ZydisMnemonic m,Reg dst,Reg src) {return next(m) && reg(0,dst) && reg(1,src);};
+    const auto edge=[&]{return cfg.instructions[index-1].target;};
     if (!next()) return false;
-    if (ins.mnemonic==ZYDIS_MNEMONIC_SUB) return limit_stack_helper(code,pos) && valid();
-    constexpr auto size=ZYDIS_REGISTER_RAX,address=ZYDIS_REGISTER_RCX;
-    const auto reg=[&](unsigned n,Reg r) {
-        return n<ins.operand_count_visible && ops[n].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[n].reg.value==r;
-    };
-    const auto page=[&](ZydisMnemonic m,Reg r) {
-        return ins.mnemonic==m && reg(0,r) && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-               ops[1].imm.value.s==4096;
-    };
-    const auto touch=[&] {
-        return next() && ((ins.mnemonic==ZYDIS_MNEMONIC_TEST && (reg(1,address) || reg(1,size))) ||
-               (ins.mnemonic==ZYDIS_MNEMONIC_OR && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !ops[1].imm.value.u)) &&
-               ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[0].mem.base==address &&
-               ops[0].mem.index==ZYDIS_REGISTER_NONE && !ops[0].mem.disp.value;
-    };
-    if (ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || !reg(0,address) ||
-        !next() || ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || !reg(0,size) ||
-        !next() || !page(ZYDIS_MNEMONIC_CMP,size) ||
-        !next() || ins.mnemonic!=ZYDIS_MNEMONIC_LEA || !reg(0,address) ||
-        ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || ops[1].mem.base!=ZYDIS_REGISTER_RSP ||
-        ops[1].mem.index!=ZYDIS_REGISTER_NONE || ops[1].mem.disp.value!=24 ||
-        !next() || (ins.mnemonic!=ZYDIS_MNEMONIC_JB && ins.mnemonic!=ZYDIS_MNEMONIC_JBE) ||
-        !ins.raw.imm[0].is_relative) return false;
-    const auto tail=std::int64_t(pos)+ins.raw.imm[0].value.s;
-    const auto loop=pos;
-    if (!next() || !page(ZYDIS_MNEMONIC_SUB,address) || !touch() ||
-        !next() || !page(ZYDIS_MNEMONIC_SUB,size) ||
-        !next() || !page(ZYDIS_MNEMONIC_CMP,size) ||
-        !next() || (ins.mnemonic!=ZYDIS_MNEMONIC_JNBE && ins.mnemonic!=ZYDIS_MNEMONIC_JNB) ||
-        !ins.raw.imm[0].is_relative || std::int64_t(pos)+ins.raw.imm[0].value.s!=loop || pos!=tail ||
-        !next() || ins.mnemonic!=ZYDIS_MNEMONIC_SUB || !reg(0,address) || !reg(1,size) || !touch() ||
-        !next() || ins.mnemonic!=ZYDIS_MNEMONIC_POP || !reg(0,size) ||
-        !next() || ins.mnemonic!=ZYDIS_MNEMONIC_POP || !reg(0,address) ||
-        !next() || ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_count_visible ||
-        ins.operand_width!=64 || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
-    return valid();
+    if (op.ins->mnemonic==ZYDIS_MNEMONIC_SUB) {
+        if (saves_only) *saves_only=false;
+        constexpr auto end=ZYDIS_REGISTER_R10,page=ZYDIS_REGISTER_R11;
+        if (!reg(0,rsp) || !imm(16) ||
+            !next(ZYDIS_MNEMONIC_MOV) || !mem(0,rsp,0) || !reg(1,end) ||
+            !next(ZYDIS_MNEMONIC_MOV) || !mem(0,rsp,8) || !reg(1,page) ||
+            !next(ZYDIS_MNEMONIC_XOR) || !((reg(0,page) && reg(1,page)) ||
+                (reg(0,ZYDIS_REGISTER_R11D) && reg(1,ZYDIS_REGISTER_R11D))) ||
+            !next(ZYDIS_MNEMONIC_LEA) || !reg(0,end) || !mem(1,rsp,24) ||
+            !pair(ZYDIS_MNEMONIC_SUB,end,rax) || !pair(ZYDIS_MNEMONIC_CMOVB,end,page) ||
+            !next(ZYDIS_MNEMONIC_MOV,true) || !reg(0,page) || !mem(1,ZYDIS_REGISTER_NONE,16) ||
+            op.operands[1].mem.segment!=ZYDIS_REGISTER_GS || !pair(ZYDIS_MNEMONIC_CMP,end,page) ||
+            !next(ZYDIS_MNEMONIC_JNB)) return false;
+        const auto restore=edge();
+        if (!next(ZYDIS_MNEMONIC_AND) || !((reg(0,ZYDIS_REGISTER_R10W) && imm() &&
+            (op.operands[1].imm.value.u&0xffff)==0xf000) || (reg(0,end) && imm(-4096)))) return false;
+        const auto loop=pos;
+        if (!next(ZYDIS_MNEMONIC_LEA) || !reg(0,page) || !mem(1,page,-4096) ||
+            !next(ZYDIS_MNEMONIC_MOV) || !mem(0,page,0,8) || !imm(0) ||
+            !pair(ZYDIS_MNEMONIC_CMP,end,page) || !next(ZYDIS_MNEMONIC_JNZ) ||
+            edge()!=loop || pos!=restore ||
+            !next(ZYDIS_MNEMONIC_MOV) || !reg(0,end) || !mem(1,rsp,0) ||
+            !next(ZYDIS_MNEMONIC_MOV) || !reg(0,page) || !mem(1,rsp,8) ||
+            !next(ZYDIS_MNEMONIC_ADD) || !reg(0,rsp) || !imm(16)) return false;
+    } else {
+        if (op.ins->mnemonic!=ZYDIS_MNEMONIC_PUSH || !reg(0,rcx) ||
+            !next(ZYDIS_MNEMONIC_PUSH) || !reg(0,rax) || !next()) return false;
+        const auto compare=[&]{return op.ins->mnemonic==ZYDIS_MNEMONIC_CMP && reg(0,rax) && imm();};
+        const auto touch=[&] {
+            return ((op.ins->mnemonic==ZYDIS_MNEMONIC_TEST && (reg(1,rcx) || reg(1,rax) || (!descend && imm()))) ||
+                    (op.ins->mnemonic==ZYDIS_MNEMONIC_OR && imm(0))) && mem(0,rcx,0,0);
+        };
+        if (descend) {
+            if (!compare() || !imm(4096) || !next()) return false;
+        } else while (compare()) if (!next()) return false;
+        if (op.ins->mnemonic!=ZYDIS_MNEMONIC_LEA || !reg(0,rcx) || !mem(1,rsp,24,0)) return false;
+        if (descend) {
+            if (!next() || (op.ins->mnemonic!=ZYDIS_MNEMONIC_JB && op.ins->mnemonic!=ZYDIS_MNEMONIC_JBE)) return false;
+            const auto tail=edge(),loop=pos;
+            if (!next(ZYDIS_MNEMONIC_SUB) || !reg(0,rcx) || !imm(4096) || !next() || !touch() ||
+                !next(ZYDIS_MNEMONIC_SUB) || !reg(0,rax) || !imm(4096) ||
+                !next(ZYDIS_MNEMONIC_CMP) || !reg(0,rax) || !imm(4096) ||
+                !next() || (op.ins->mnemonic!=ZYDIS_MNEMONIC_JNBE && op.ins->mnemonic!=ZYDIS_MNEMONIC_JNB) ||
+                edge()!=loop || pos!=tail || !pair(ZYDIS_MNEMONIC_SUB,rcx,rax) || !next() || !touch() ||
+                !next(ZYDIS_MNEMONIC_POP)) return false;
+        } else {
+            const auto begin=pos;
+            U32 last=0;
+            bool back=false,touched=false;
+            for (;;) {
+                if (!next()) return false;
+                const auto m=op.ins->mnemonic;
+                if (m==ZYDIS_MNEMONIC_POP) break;
+                if (compare() || (m==ZYDIS_MNEMONIC_SUB && (reg(0,rcx) || reg(0,rax)) &&
+                                  (imm() || reg(1,rax)))) continue;
+                if (touch()) {touched=true;continue;}
+                const auto &flow=cfg.instructions[index-1];
+                if (flow.flow!=Flow::Conditional || !op.flags().read || flow.target<begin) return false;
+                const auto to=cfg.index_at(flow.target);
+                if (to==FunctionCFG::absent) return false;
+                const auto dest=cfg.micro_ir().read(image,flow.target,cfg.instructions[to].length);
+                if (!dest || dest.ins->mnemonic==ZYDIS_MNEMONIC_NOP || dest.ins->mnemonic==ZYDIS_MNEMONIC_ENDBR64)
+                    return false;
+                last=std::max(last,flow.target);
+                back|=flow.target<flow.ip;
+            }
+            if (!touched || !back || last>cfg.instructions[index-1].ip) return false;
+        }
+        if (!reg(0,rax) || !next(ZYDIS_MNEMONIC_POP) || !reg(0,rcx)) return false;
+    }
+    return next(ZYDIS_MNEMONIC_RET) && !op.ins->operand_count_visible && op.ins->operand_width==64 &&
+        op.ins->meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && image.contiguous_code(target,pos-target) &&
+        image.readonly_section(target,pos-target,true) && (!descend || image.loader_unchanged(target,pos-target));
 }
 
 // Closing a projection can invalidate physical observations, expose
@@ -1515,10 +1430,11 @@ struct InputTransfer : InputConclusion {
     static constexpr unsigned max_paths=512;
     unsigned path_limit=refined_paths;
     State initial{};
-    FlowListing body;
-    std::optional<FunctionCFG> graph;
-    AbiAlternatives<State> variants;
-    struct Point {
+    AbiBody::Ptr body;
+    const FunctionCFG *graph=nullptr;
+    AbiArrivals<State,true> arrivals;
+    std::vector<std::pair<unsigned,State>> delayed;
+    struct Point : AbiArrivals<State,true>::Slot {
         std::optional<int> height;
         std::optional<std::uint16_t> killed;
     };
@@ -1636,13 +1552,13 @@ struct InputTransfer : InputConclusion {
         if (image.at(target,true).size()<n || !image.readonly_section(target,n,true) ||
             !image.contiguous_code(target,n)) return 0;
         const FlowRange range{target,target+n};
-        const auto listing=discover_local_body(image,range,left,0,LocalBody::Branches);
-        const auto decoded=unsigned(listing.ops.size());
-        if (!decoded || listing.overlapping || decoded>left) {
+        const auto listing=AbiBody::read(image,range,left,LocalBody::Branches,0);
+        const auto decoded=unsigned(listing->ops.size());
+        if (!listing->graph || decoded>left) {
             left-=std::min(left,std::max(1u,decoded));
             return 0;
         }
-        return killed(FunctionCFG(listing,{},range),range,left,wanted,12,0,levels);
+        return killed(*listing->graph,range,left,wanted,12,0,levels);
     }
 
     unsigned killed(const FunctionCFG &cfg,FlowRange range,unsigned &left,unsigned mask,unsigned forks,
@@ -1833,7 +1749,9 @@ struct InputTransfer : InputConclusion {
     static bool compatible(const State &a,const State &b) {
         return a.stack[4]==b.stack[4] || a.bounded(4) || b.bounded(4);
     }
-    unsigned capacity() const {return refine ? path_limit : initial_paths;}
+    unsigned capacity() const {
+        return (refine ? path_limit : initial_paths)-(guarding ? unsigned(delayed.size()) : 0u);
+    }
     bool cutoff(const State &s) {
         exhausted=true;
         undecoded(s,true);
@@ -1843,12 +1761,12 @@ struct InputTransfer : InputConclusion {
         // A budget frontier cannot explain an earlier decode failure.
         // Truncation at a probe window, unlike a verified body end,
         // may still be resolved by a larger bounded replay.
-        if (body.malformed || (body.truncated && bytes.size()==extent &&
+        if (body->malformed || (body->truncated && bytes.size()==extent &&
                                !leaf_only && image.runtime_piece(base))) {
             inconsistent_decode=true;
             return false;
         }
-        if (body.resume) {
+        if (body->resume) {
             local_cutoff|=!remaining && (budget.instructions || pending_rows);
             return cutoff(s);
         }
@@ -1857,7 +1775,8 @@ struct InputTransfer : InputConclusion {
     bool arrive(unsigned at,const State &s) {
         if (s.off>=bytes.size()) return false;
         if (at==FunctionCFG::absent) return missing(s);
-        return graph->instructions[at].ip==base+s.off && variants.arrive(at,s,*this);
+        return graph->instructions[at].ip==base+s.off &&
+               arrivals.offer(points[at],at,s,*this,capacity()).has_value();
     }
     bool alternative(const State &s) {
         return arrive(graph->index_at(base+s.off),s);
@@ -1871,8 +1790,8 @@ struct InputTransfer : InputConclusion {
             if (!refine && !local_tables) return false;
         }
         const auto ip=graph->instructions[at].ip;
-        const auto table=body.switches.find(ip);
-        if (table==body.switches.end()) return false;
+        const auto table=body->switches.find(ip);
+        if (table==body->switches.end()) return false;
         const auto id=graph->owner[at];
         unsigned count=0;
         graph->successors(id,[&](unsigned){++count;});
@@ -1909,6 +1828,16 @@ struct InputTransfer : InputConclusion {
     }
     MicroOp at_offset(unsigned off) const {
         return off<bytes.size() ? instruction(graph->index_at(base+off)) : MicroOp{};
+    }
+
+    // Lookahead starts at a frozen instruction, including an interior
+    // continuation. Unlisted bytes and absent successors stay unknown.
+    template<class Visit> bool suffix(unsigned off,unsigned &steps,Visit visit) const {
+        if (!graph || off>=bytes.size()) return false;
+        return graph->project_from(graph->index_at(base+off),steps,[&](unsigned i,const auto &flow) {
+            const auto op=instruction(i);
+            return op ? visit(op,flow) : Route::Reject;
+        })==Route::Done;
     }
 
     static unsigned register_bytes(Reg reg,unsigned width) {
@@ -2244,37 +2173,28 @@ struct InputTransfer : InputConclusion {
     // XMM6..XMM15 survive in the Win64 ABI.
     bool forwards_slots(const State &s,Reg source,unsigned width) const {
         const int reg=xmm_id(source);
-        unsigned at=s.off;
-        for (unsigned steps=0;steps<24 && at<bytes.size();++steps) {
-            Ins ins;
-            Operand ops[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data_selected(bytes.subspan(at),ins,ops)) return false;
-            at+=ins.length;
-            if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
-                if (width!=128 || reg<6 || reg>15) return false;
-                continue;
-            }
-            if (ins.meta.category==ZYDIS_CATEGORY_RET || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
-                ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL ||
-                (width>128 && ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER) ||
-                restores_vector_state(ins.mnemonic)) return false;
-            if (ins.operand_count_visible==2 && ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
-                ops[0].size==width && ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE &&
-                ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value==source &&
-                xmm_full_copy(ins) && xmm_store_copy(ins,ops)) {
-                const auto &slot=ops[0];
-                const auto offset=slot.mem.disp.value;
-                if (frame_slot(slot,ins.address_width) && slot.mem.base==ZYDIS_REGISTER_RSP &&
+        if (reg<0) return false;
+        unsigned steps=24;
+        return suffix(s.off,steps,[&](const MicroOp &op,const auto &flow) {
+            if (flow.flow==Flow::Call)
+                return width==128 && reg>=6 && reg<=15 ? Route::Fall : Route::Reject;
+            const auto &ins=*op.ins;
+            if (flow.flow!=Flow::Next || (width>128 && ins.mnemonic==ZYDIS_MNEMONIC_VZEROUPPER))
+                return Route::Reject;
+            const auto *v=op.operands.data();
+            if (ins.operand_count_visible==2 && v[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                v[0].size==width && v[0].actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && v[1].reg.value==source &&
+                xmm_full_copy(ins) && xmm_store_copy(ins,v)) {
+                const auto offset=v[0].mem.disp.value;
+                if (frame_slot(v[0],ins.address_width) && v[0].mem.base==ZYDIS_REGISTER_RSP &&
                     offset>=32 && !(offset%8) && offset+width/8<=32+stack_span &&
-                    s.stack[4]+offset+width/8<=0) return true;
+                    s.stack[4]+offset+width/8<=0) return Route::Done;
             }
-            for (unsigned i=0;i<ins.operand_count;++i) {
-                const auto &v=ops[i];
-                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
-                    (gpr_number(v.reg.value)==4 || xmm_id(v.reg.value)==reg)) return false;
-            }
-        }
-        return false;
+            const auto change=op.low_vector(reg);
+            return op.gpr(4).operand!=UINT32_MAX || change.operand!=UINT32_MAX || change.written ?
+                Route::Reject : Route::Fall;
+        });
     }
 
     FrameIndices frame_indices;
@@ -2297,7 +2217,7 @@ struct InputTransfer : InputConclusion {
                 const auto via=pointer_origins(s,reg)|pointer_origins(s,gpr_number(op.mem.index));
                 prior_contents|=via&~(s.stored|s.forwarded_stores);
             }
-            if (depth==1 && !address && width==64 && reg>=0 && variants.size()==1 &&
+            if (depth==1 && !address && width==64 && reg>=0 && arrivals.rows.size()==1 &&
                 (op.actions&ZYDIS_OPERAND_ACTION_READ) && op.mem.segment!=ZYDIS_REGISTER_FS &&
                 op.mem.segment!=ZYDIS_REGISTER_GS && s.values[reg].origin==reg+1 &&
                 s.values[reg].bytes==255) entry_deref|=1u<<reg;
@@ -2450,7 +2370,7 @@ struct InputTransfer : InputConclusion {
             // A local cursor with an unknown limit may have stopped
             // before this iteration. Do not turn its extrapolated write
             // into a definite return-address overwrite. Stop the path.
-            if (at<0 && end>0 && ip && variants.source().repeated_store==ip)
+            if (at<0 && end>0 && ip && arrivals.active->value.repeated_store==ip)
                 return false;
             input_conflict=true;
             return false;
@@ -2721,42 +2641,28 @@ struct InputTransfer : InputConclusion {
     // ADD and SUB can also expose them through overflow and carry. Only
     // definite flag writes count: INC preserves CF, a shift can be zero.
     bool replaces_result_flags(unsigned off,bool arithmetic=false) const {
-        unsigned affected=ZYDIS_CPUFLAG_ZF|ZYDIS_CPUFLAG_SF;
+        unsigned affected=ZYDIS_CPUFLAG_ZF|ZYDIS_CPUFLAG_SF,steps=6;
         if (arithmetic) affected|=ZYDIS_CPUFLAG_OF|ZYDIS_CPUFLAG_CF;
-        for (unsigned n=0;n<6 && off<bytes.size();++n) {
-            Ins ins;
-            Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-            if (!intel_decoder().read(bytes.subspan(off),ins,ops) ||
-                ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) break;
-            const auto *f=ins.cpu_flags;
-            if (f && (f->tested&affected)) return false;
+        return suffix(off,steps,[&](const MicroOp &op,const auto &flow) {
+            const auto &ins=*op.ins;
+            if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return Route::Reject;
             switch (ins.mnemonic) {
+            case ZYDIS_MNEMONIC_JMP:
+                return !leaf_only && flow.flow==Flow::Jump ? Route::Taken : Route::Reject;
+            case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_NOP:
+            case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD:
+                return Route::Fall;
             case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_NEG:
             case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_CMP:
             case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_XOR:
-            case ZYDIS_MNEMONIC_TEST:
-                if (!f) return false;
-                affected&=~(f->modified|f->set_0|f->set_1);
-                if (!affected) return true;
-                break;
-            case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_NOP:
-            case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD:
-                break;
-            case ZYDIS_MNEMONIC_JMP: {
-                // A low-byte result can jump to a shared test. Stay
-                // inside this body and charge the hop to the same limit.
-                if (leaf_only || ins.operand_count_visible!=1 ||
-                    ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[0].imm.is_relative) return false;
-                const auto dest=std::int64_t(off)+ins.length+ops[0].imm.value.s;
-                if (dest<0 || std::uint64_t(dest)>=bytes.size()) return false;
-                off=static_cast<unsigned>(dest);
-                continue;
+            case ZYDIS_MNEMONIC_TEST: break;
+            default: return Route::Reject;
             }
-            default:return false;
-            }
-            off+=ins.length;
-        }
-        return false;
+            const auto f=op.flags();
+            if (f.read&affected) return Route::Reject;
+            affected&=~(f.replaced&~f.undefined);
+            return affected ? Route::Fall : Route::Done;
+        });
     }
 
     // MOVD/MOVQ zero the rest of the XMM destination. Track just the
@@ -2765,14 +2671,14 @@ struct InputTransfer : InputConclusion {
     unsigned shuffled_width(unsigned off,Reg dst,unsigned width) const {
         std::array<unsigned char,16> lanes{};
         for (unsigned i=0;i<width/8;++i) lanes[i]=static_cast<unsigned char>(8*(i+1));
-        unsigned used=width;
-        for (unsigned left=4;left && off<bytes.size();--left) {
-            Ins ins;
-            Operand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-            if (!intel_decoder().read(bytes.subspan(off),ins,v) || ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX ||
+        unsigned used=width,steps=4;
+        suffix(off,steps,[&](const MicroOp &op,const auto &) {
+            const auto &ins=*op.ins;
+            const auto *v=op.operands.data();
+            if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX ||
                 ins.operand_count_visible<2 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
                 v[0].reg.value!=dst || v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[1].reg.value!=dst ||
-                !(v[0].actions&ZYDIS_OPERAND_ACTION_WRITE)) break;
+                !(v[0].actions&ZYDIS_OPERAND_ACTION_WRITE)) return Route::Reject;
             const auto old=lanes;
             unsigned unit=0;
             switch (ins.mnemonic) {
@@ -2780,23 +2686,22 @@ struct InputTransfer : InputConclusion {
             case ZYDIS_MNEMONIC_PUNPCKLWD: case ZYDIS_MNEMONIC_VPUNPCKLWD: unit=2; break;
             case ZYDIS_MNEMONIC_PUNPCKLDQ: case ZYDIS_MNEMONIC_VPUNPCKLDQ: unit=4; break;
             case ZYDIS_MNEMONIC_PSHUFD: case ZYDIS_MNEMONIC_VPSHUFD:
-                if (ins.operand_count_visible!=3 || v[2].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return used;
+                if (ins.operand_count_visible!=3 || v[2].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return Route::Reject;
                 for (unsigned i=0;i<16;++i)
                     lanes[i]=old[4*((v[2].imm.value.u>>(2*(i/4)))&3u)+i%4];
                 break;
-            case ZYDIS_MNEMONIC_VPBROADCASTB: return old[0];
-            case ZYDIS_MNEMONIC_VPBROADCASTW: return std::max(old[0],old[1]);
-            default: return used;
+            case ZYDIS_MNEMONIC_VPBROADCASTB: used=old[0]; return Route::Done;
+            case ZYDIS_MNEMONIC_VPBROADCASTW: used=std::max(old[0],old[1]); return Route::Done;
+            default: return Route::Reject;
             }
             if (unit) {
                 if (ins.operand_count_visible==3 &&
-                    (v[2].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[2].reg.value!=dst)) break;
+                    (v[2].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[2].reg.value!=dst)) return Route::Reject;
                 for (unsigned i=0;i<16;++i) lanes[i]=old[(i/(2*unit))*unit+i%unit];
             }
             used=*std::max_element(lanes.begin(),lanes.end());
-            if (!used) break;
-            off+=ins.length;
-        }
+            return used ? Route::Fall : Route::Done;
+        });
         return used;
     }
 
@@ -2810,22 +2715,24 @@ struct InputTransfer : InputConclusion {
             const auto id=gpr_number(reg);
             return id<0 ? 0u : 1u<<id;
         };
-        for (unsigned n=0;n<10 && off<bytes.size();++n) {
-            Ins ins;
-            Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-            if (!intel_decoder().read(bytes.subspan(off),ins,ops) ||
-                ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
-                (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
+        unsigned steps=10;
+        UpperUse result=UpperUse::Unknown;
+        const auto done=[&](UpperUse use){result=use;return Route::Done;};
+        std::uint64_t lanes=0;
+        for (auto b=live;b;b&=b-1) lanes|=UINT64_C(255)<<(8*std::countr_zero(b));
+        suffix(off,steps,[&](const MicroOp &op,const auto &) {
+            const auto &ins=*op.ins;
+            if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+                (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return Route::Reject;
             if (ins.mnemonic==ZYDIS_MNEMONIC_RET && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-                !flags && (regs&1u) && !(regs&(nonvolatile|(1u<<4)))) return UpperUse::ReturnOnly;
-            if (ins.operand_count_visible!=2 || !visible_data(ins)) break;
-            off+=ins.length;
-            if (const auto *f=ins.cpu_flags) {
-                if (flags&f->tested) break;
-                flags&=~(f->modified|f->set_0|f->set_1);
-            }
-            if (!regs && !flags) return UpperUse::Dead;
-            const auto &to=ops[0],&from=ops[1];
+                !flags && (regs&1u) && !(regs&(nonvolatile|(1u<<4)))) return done(UpperUse::ReturnOnly);
+            const auto f=op.flags();
+            if (ins.operand_count_visible!=2 || !visible_data(ins) || (flags&f.read)) return Route::Reject;
+            flags&=~(f.replaced&~f.undefined);
+            // A narrow copy may already have dropped the last residual
+            // byte. Once its flags die, this operation needs no data rule.
+            if (!regs && !flags) return done(UpperUse::Dead);
+            const auto &to=op.operands[0],&from=op.operands[1];
             const auto m=ins.mnemonic;
             const auto dest=to.type==ZYDIS_OPERAND_TYPE_REGISTER ? bit(to.reg.value) : 0u;
             if (ins.meta.category==ZYDIS_CATEGORY_CMOV && dest && from.type==ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -2843,26 +2750,19 @@ struct InputTransfer : InputConclusion {
                 if ((regs&dest) && (live&register_bytes(to.reg.value,to.size))) flags|=affected;
             } else if (m==ZYDIS_MNEMONIC_ADD && dest && to.reg.value==ZYDIS_REGISTER_RSP &&
                        from.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-                if (regs&dest) break;
+                if (regs&dest) return Route::Reject;
             } else {
                 if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX &&
-                    m!=ZYDIS_MNEMONIC_MOVSXD && m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) break;
-                for (unsigned i=0;i<2;++i) {
-                    const auto &op=ops[i];
-                    if (op.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) continue;
-                    if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                        if (regs&(bit(op.mem.base)|bit(op.mem.index))) return UpperUse::Live;
-                        continue;
-                    }
-                    if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER || !bit(op.reg.value)) return UpperUse::Live;
-                    if ((op.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && (regs&bit(op.reg.value)) &&
-                        (live&register_bytes(op.reg.value,op.size))) return UpperUse::Live;
-                }
+                    m!=ZYDIS_MNEMONIC_MOVSXD && m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) return Route::Reject;
+                for (const auto &v:op.operands.first(2))
+                    if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && !bit(v.reg.value)) return done(UpperUse::Live);
+                for (auto r=regs;r;r&=r-1)
+                    if (op.gpr(std::countr_zero(r)).read&lanes) return done(UpperUse::Live);
                 if ((to.actions&ZYDIS_OPERAND_ACTION_WRITE) && to.size>=32) regs&=~dest;
             }
-            if (!regs && !flags) return UpperUse::Dead;
-        }
-        return UpperUse::Unknown;
+            return !regs && !flags ? done(UpperUse::Dead) : Route::Fall;
+        });
+        return result;
     }
 
     // Some Win64 prologues reserve eight bytes by pushing an arbitrary
@@ -3098,48 +2998,45 @@ struct InputTransfer : InputConclusion {
             result.required || stack_argument_address || incomplete || uncertain_flow || !normal_exit ||
             input_conflict || inconsistent_decode || exhausted || bytes.size()!=extent) return false;
         unsigned consumed=0,stores=0;
-        for (auto code=bytes;!code.empty();) {
-            if (!budget.instructions) return false;
-            --budget.instructions;
-            Ins ins;
-            Operand v[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data_selected(code,ins,v)) return false;
-            code=code.subspan(ins.length);
+        return suffix(0,budget.instructions,[&](const MicroOp &operation,const auto &flow) {
+            const auto &ins=*operation.ins;
+            const auto *v=operation.operands.data();
             if (ins.mnemonic==ZYDIS_MNEMONIC_RET)
-                return code.empty() && ins.length==1 && stores==reused_slot_vectors;
+                return flow.ip+flow.length==base+extent && ins.length==1 && stores==reused_slot_vectors ?
+                    Route::Done : Route::Reject;
             if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || ins.address_width!=64 ||
-                (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT | ZYDIS_ATTRIB_HAS_LOCK))) return false;
+                (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT | ZYDIS_ATTRIB_HAS_LOCK))) return Route::Reject;
             const auto spill=extra_spill(ins,v);
             for (unsigned i=0;i<ins.operand_count;++i) {
                 const auto &op=v[i];
                 if (op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                    if (gpr_number(op.reg.value)==4 || (xmm_id(op.reg.value)>=0 && !spill)) return false;
+                    if (gpr_number(op.reg.value)==4 || (xmm_id(op.reg.value)>=0 && !spill)) return Route::Reject;
                 } else if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                     const auto &mem=op.mem;
-                    if (mem.index==ZYDIS_REGISTER_RSP || mem.type!=ZYDIS_MEMOP_TYPE_MEM) return false;
+                    if (mem.index==ZYDIS_REGISTER_RSP || mem.type!=ZYDIS_MEMOP_TYPE_MEM) return Route::Reject;
                     if (mem.base!=ZYDIS_REGISTER_RSP) {
-                        if (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return false;
+                        if (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return Route::Reject;
                         continue;
                     }
                     if (mem.index!=ZYDIS_REGISTER_NONE || mem.disp.value<40 || mem.disp.value%8 ||
-                        mem.disp.value>=40+stack_span) return false;
+                        mem.disp.value>=40+stack_span) return Route::Reject;
                     const auto slot=static_cast<unsigned>((mem.disp.value-40)/8);
-                    if (result.stack[slot]!=op.size) return false;
+                    if (result.stack[slot]!=op.size) return Route::Reject;
                     const auto bit=1u<<slot;
-                    if (stores&bit) return false;
+                    if (stores&bit) return Route::Reject;
                     if (spill) {
-                        if (spill!=bit || !(consumed&bit)) return false;
+                        if (spill!=bit || !(consumed&bit)) return Route::Reject;
                         stores|=bit;
                     } else {
                         if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.actions!=ZYDIS_OPERAND_ACTION_READ ||
                             i!=1 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(v[0].reg.value)<0)
-                            return false;
+                            return Route::Reject;
                         consumed|=bit;
                     }
                 }
             }
-        }
-        return false;
+            return Route::Fall;
+        });
     }
     bool update(State &s,const Ins &ins,const Operand *ops,InputValues &numbers) {
         const auto m=ins.mnemonic;
@@ -3806,7 +3703,7 @@ struct InputTransfer : InputConclusion {
                 (v.bytes!=255 && v.bytes!=15)) continue;
             // At the ordinary depth boundary, follow only a displaced
             // entry register passed straight to the next helper.
-            if (depth && (v.origin==reg+1 || variants.size()!=1 || s.off>48)) continue;
+            if (depth && (v.origin==reg+1 || arrivals.rows.size()!=1 || s.off>48)) continue;
             --late_targets;
             // At depth two the extra walk checks the active caller chain.
             // Restrict reuse to the same parent, including on a root retry.
@@ -3899,7 +3796,7 @@ struct InputTransfer : InputConclusion {
                 // Permit a longer chain of short, straight tail forwarders.
                 // Ordinary calls still share the fixed shallow depth budget.
                 if (!child.inputs.resolved && child.end==CallEnd::Returns &&
-                    (depth<2 || (tail && variants.size()==1 && s.off<=32))) {
+                    (depth<2 || (tail && arrivals.rows.size()==1 && s.off<=32))) {
                     ++budget.dependencies;
                     const auto end=budget.active.begin()+depth+1;
                     const auto previous_cycles=budget.cycles;
@@ -4390,7 +4287,7 @@ struct InputTransfer : InputConclusion {
         if (!frame || frame->begin!=base || frame->end>base+extent ||
             base+s.off+sub.length>frame->body ||
             frame->bytes>stack_limit || s.stack[4]<static_cast<int>(frame->bytes)-int(stack_limit) ||
-            !preserving_stack_helper(image,static_cast<U32>(dest))) return false;
+            !stack_helper(image,static_cast<U32>(dest))) return false;
         if (!stack_height(index,s)) {
             inconsistent_decode=true;
             return false;
@@ -4437,7 +4334,7 @@ struct InputTransfer : InputConclusion {
         unsigned call_end=0,prefix_steps=0,origin=0,consumed=FunctionCFG::absent;
         U32 loop_store=0;
     };
-    Trace begin(const State &s) {
+    Trace begin(const State &s,unsigned &) {
         Trace trace{s};
         trace.origin=s.off;
         trace.cutoff_prefix=!s.off && !depth && unix_abi && !layout;
@@ -4464,9 +4361,9 @@ struct InputTransfer : InputConclusion {
         // An already scheduled state at the join starts without local
         // bit facts. It can subsume the fall-through only after the same
         // origin, frame, store and flag checks as an explicit branch.
-        if (!unix_abi && s.off!=origin && variants.reached(index)) {
+        if (!unix_abi && s.off!=origin && points[index].first!=FunctionCFG::absent) {
             next.kept=0;
-            if (variants.covered(index,s,*this)) return Route::Done;
+            if (arrivals.offer(points[index],index,s,*this,capacity(),nullptr,true)==false) return Route::Done;
         }
         if (!remaining || (!pending_rows && !budget.instructions && !refine)) {
             local_cutoff|=!remaining && (budget.instructions || pending_rows);
@@ -4524,7 +4421,7 @@ struct InputTransfer : InputConclusion {
             else if (cursor.ip && !depth && !layout && !extended && stack_bytes && cursor.id>=0 &&
                 ((a==no_stack && cursor.id==gpr_number(ops[1].reg.value)) ||
                  (b==no_stack && cursor.id==gpr_number(ops[0].reg.value)))) {
-                const auto &entry=variants.source();
+                const auto &entry=arrivals.active->value;
                 const auto id=cursor.id;
                 if (!entry.bounded(id) && !s.bounded(id) && entry.stack[4]==s.stack[4] &&
                     entry.stack[id]!=no_stack && entry.stack[id]<cursor.offset &&
@@ -4688,7 +4585,8 @@ struct InputTransfer : InputConclusion {
                         const bool selects=*prior_scalar==(ins.mnemonic==ZYDIS_MNEMONIC_JZ);
                         const auto other=selects ? graph->blocks[block.fall].first : target;
                         const auto &held=selects ? s : branch;
-                        if (graph->instructions[other].ip==base+held.off && variants.delay(other,held,capacity())) {
+                        if (graph->instructions[other].ip==base+held.off && arrivals.rows.size()<capacity()) {
+                            delayed.emplace_back(other,held);
                             if (!selects) return Route::Fall;
                             taken=true;
                         }
@@ -4732,7 +4630,7 @@ struct InputTransfer : InputConclusion {
                 ins.operand_width==64 && s.stack[0]==no_stack && (s.stack[4]+8)%16==0) {
                 const auto target=std::int64_t(base)+s.off+ins.raw.imm[0].value.s;
                 if (target>0 && target<=UINT32_MAX && (target<base || target>=std::int64_t(base)+extent) &&
-                    descending_probe(image,static_cast<U32>(target))) {
+                    verified_stack_descent(image,static_cast<U32>(target))) {
                     if (!read(s,ZYDIS_REGISTER_RAX,64)) return Route::Reject;
                     numbers.check(s.off-ins.length);
                     s.imports.call(false);
@@ -4884,9 +4782,9 @@ struct InputTransfer : InputConclusion {
         const auto credit=refine ? remaining : std::min(remaining,budget.instructions);
         const auto kind=!tables && !cleanups ? LocalBody::Branches :
             depth ? LocalBody::Nested : LocalBody::Direct;
-        body=discover_local_body(image,range,credit,tables,kind,cleanups);
-        pending_rows=unsigned(body.ops.size());
-        if (body.overlapping || !pending_rows) {
+        body=AbiBody::read(image,range,credit,kind,tables,cleanups);
+        pending_rows=unsigned(body->ops.size());
+        if (!body->graph) {
             budget.instructions-=std::min(budget.instructions,std::max(1u,pending_rows));
             return false;
         }
@@ -4894,9 +4792,10 @@ struct InputTransfer : InputConclusion {
         // Pay for discovery before exploring any helper. Every visit
         // consumes one prepared unit, including cache hits and loops.
         budget.instructions-=std::min(budget.instructions,pending_rows);
-        graph.emplace(body,cleanups ? cleanups->graph_edges() : nullptr,range);
+        graph=&*body->graph;
         points.resize(pending_rows);
-        const auto ok=variants.project(*graph,graph->index_at(base),initial,*this);
+        const auto start=graph->index_at(base);
+        const auto ok=start!=FunctionCFG::absent && arrive(start,initial) && arrivals.project(*graph,*this);
         remaining-=std::min(remaining,pending_rows);
         return ok && !inconsistent_decode;
     }
@@ -5225,8 +5124,8 @@ struct InputTransfer : InputConclusion {
     }
 
     bool closed_dispatches() {
-        for (auto pc:body.labels) note_switch_entry(dispatches,pc);
-        variants.entries([&](unsigned i){note_switch_entry(dispatches,graph->instructions[i].ip);});
+        for (auto pc:body->labels) note_switch_entry(dispatches,pc);
+        for (const auto &row:arrivals.rows) note_switch_entry(dispatches,base+row.value.off);
         return close_input_switches(image,dispatches,base,depth!=0);
     }
 
@@ -5357,8 +5256,8 @@ struct InputTransfer : InputConclusion {
             output_destination() ||
             (high_reads&~low_reads) || stack_argument_address || reused_homes || scratch_homes ||
             (pending_vectors&~scalar_vectors) || (scalar_vectors&~typed_vectors) ||
-            (interrupted && (refine || !budget.dependencies || !rejected_flow || body.malformed ||
-                (body.truncated && bytes.size()==extent) || unknown_jump || self_call || scalar_vectors ||
+            (interrupted && (refine || !budget.dependencies || !rejected_flow || !body || body->malformed ||
+                (body->truncated && bytes.size()==extent) || unknown_jump || self_call || scalar_vectors ||
                 stack_bytes || require_home || return_storage || indirect_return_storage)) ||
             addressed_slots || padded_fallthrough || stack_overwrite ||
             (written_slots && std::bit_width(written_slots)>stack_bytes.slots())) return {};
@@ -5566,13 +5465,16 @@ struct InputTransfer : InputConclusion {
         inconsistent_decode=true;
         return {};
     }
-    void feasible() {
+    auto resume() -> decltype(&delayed) {
+        if (delayed.empty()) return nullptr;
         guarding=false;
-        if (budget.cycles || exhausted || inconsistent_decode || input_conflict || uncertain_flow) return;
-        auto &current=static_cast<InputConclusion &>(*this);
-        auto saved=current;
-        *budget.guarded=conclude();
-        current=std::move(saved);
+        if (!budget.cycles && !exhausted && !inconsistent_decode && !input_conflict && !uncertain_flow) {
+            auto &current=static_cast<InputConclusion &>(*this);
+            auto saved=current;
+            *budget.guarded=conclude();
+            current=std::move(saved);
+        }
+        return &delayed;
     }
     InputProbe conclude() {
         const auto summary=[&](CallInputs inputs={}) {
@@ -6175,7 +6077,10 @@ U32 forwarding_entry(U32 target,std::span<const std::uint8_t> code,bool bounded)
 // non-returning helper. Check the helper with only those incoming
 // values removed. Never carry an open signature or a no-return fact
 // into ordinary interprocedural analysis.
-bool empty_terminal_wrapper(const Image &image,U32 target,std::span<const std::uint8_t> code) {
+bool empty_terminal_wrapper(const InputTransfer &probe) {
+    const auto &image=probe.image;
+    const auto target=probe.base;
+    const auto code=probe.bytes;
     if (code.size()<10 || code.size()>64 || code.back()!=0xcc) return false;
     const auto end=target+static_cast<U32>(code.size());
     unsigned supplied=0,off=0;
@@ -6186,41 +6091,42 @@ bool empty_terminal_wrapper(const Image &image,U32 target,std::span<const std::u
         if (frame->bytes<32 || frame->probe_call) return false;
         off=frame->body-target;
     } else return false;
-    while (off<code.size()) {
-        Ins ins;
-        Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(code.subspan(off),ins,ops)) return false;
-        off+=ins.length;
+    unsigned steps=unsigned(code.size());
+    using Route=FunctionCFG::Route;
+    return probe.suffix(off,steps,[&](const MicroOp &op,const auto &flow) {
+        const auto &ins=*op.ins;
+        const auto *ops=op.operands.data();
+        off=flow.ip+flow.length-target;
         if (ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
-            if (ins.length!=5 || !ins.raw.imm[0].is_relative || !supplied || off==code.size() ||
-                !std::ranges::all_of(code.subspan(off),[](auto b){return b==0xcc || b==0x90;})) return false;
-            const auto ip=std::int64_t(target)+off+ins.raw.imm[0].value.s;
-            if (ip<=0 || ip>=image.pe.image_size) return false;
-            const auto dest=static_cast<U32>(ip);
+            const auto dest=flow.target;
+            if (ins.length!=5 || !ins.raw.imm[0].is_relative || !supplied || !dest ||
+                dest>=image.pe.image_size || off==code.size() ||
+                !std::ranges::all_of(code.subspan(off),[](auto b){return b==0xcc || b==0x90;}))
+                return Route::Reject;
             const auto piece=image.runtime_piece(dest);
             if (!piece || !piece->win64_unwind || piece->entry!=dest || piece->begin!=dest ||
                 piece->end!=piece->entry_end || piece->end<=dest || piece->end-dest>256 ||
                 (piece->end>target && dest<target+code.size()) ||
                 (image.has_entry() && dest==image.pe.entry_rva) || image.go_code(dest) ||
-                image.vectorcall_entry(dest)) return false;
+                image.vectorcall_entry(dest)) return Route::Reject;
             const auto bytes=image.at(dest,true);
             const auto n=piece->end-dest;
             if (bytes.size()<n || !image.readonly_section(dest,n,true) ||
-                !image.loader_unchanged(dest,n) || !image.contiguous_code(dest,n)) return false;
+                !image.loader_unchanged(dest,n) || !image.contiguous_code(dest,n)) return Route::Reject;
             const auto name=linkage_name(image,dest);
-            if (!name || !name->alternate.empty()) return false;
+            if (!name || !name->alternate.empty()) return Route::Reject;
             if (!name->primary.empty()) {
                 const auto encoded=input_encoding(image,dest,name->primary);
-                if (encoded.incompatible || !encoded.layout || encoded.layout->extended_win64()) return false;
+                if (encoded.incompatible || !encoded.layout || encoded.layout->extended_win64()) return Route::Reject;
                 for (unsigned i=0;i<encoded.layout->count;++i)
-                    if (!(supplied&(1u<<InputTransfer::win[i]))) return false;
+                    if (!(supplied&(1u<<InputTransfer::win[i]))) return Route::Reject;
             }
             ExceptionPaths paths;
             const bool handler=piece->handler_flags || piece->handler || piece->handler_data;
             if (handler) {
                 paths=ExceptionRootScan(image).get(*piece,false);
                 if (!paths.gnu_roots || !paths.cleanup_only || paths.paths.empty() || paths.paths.size()>8)
-                    return false;
+                    return Route::Reject;
             }
             Budget work{nullptr};
             work.targets=0;
@@ -6231,20 +6137,20 @@ bool empty_terminal_wrapper(const Image &image,U32 target,std::span<const std::u
             if (handler) check->cleanups=&paths;
             for (auto reg:InputTransfer::win) if (supplied&(1u<<reg)) check->initial.values[reg]={};
             check->run();
-            return !work.cycles && check->empty_terminal();
+            return !work.cycles && check->empty_terminal() ? Route::Done : Route::Reject;
         }
         if (!visible_data(ins) || ins.operand_count_visible!=2 || ins.address_width!=64 ||
             (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-            ops[0].size<32) return false;
+            ops[0].size<32) return Route::Reject;
         const auto reg=gpr_number(ops[0].reg.value);
-        if (reg<0 || std::ranges::find(InputTransfer::win,reg)==std::end(InputTransfer::win)) return false;
+        if (reg<0 || std::ranges::find(InputTransfer::win,reg)==std::end(InputTransfer::win)) return Route::Reject;
         const bool address=ins.mnemonic==ZYDIS_MNEMONIC_LEA && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
             ops[1].mem.base==ZYDIS_REGISTER_RIP && ops[1].mem.index==ZYDIS_REGISTER_NONE;
         if (!address && (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE))
-            return false;
+            return Route::Reject;
         supplied|=1u<<reg;
-    }
-    return false;
+        return Route::Fall;
+    });
 }
 
 InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,bool *skipped,U32 *forward) {
@@ -6366,7 +6272,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         !probe.inconsistent_decode && !probe.exhausted && !budget.cycles && n==extent &&
         image.readonly_section(target,n,true) && image.loader_unchanged(target,n)) {
         if (!possible_handler && !probe.normal_exit && n<=256 && (probe.empty_terminal() ||
-            ((probe.rejected_flow || probe.exit_seen) && empty_terminal_wrapper(image,target,bytes.first(n)))))
+            ((probe.rejected_flow || probe.exit_seen) && empty_terminal_wrapper(probe))))
             result.inputs.empty_trial=true;
         // A nested C++ name can describe either a free function or a
         // method. No consumed entry position supports an empty list
@@ -6424,6 +6330,8 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         probe.normal_exit && (inferred_leaf || !possible_handler) &&
         image.readonly_section(target,n,true))
         result.entry_deref=probe.entry_deref&probe.initial_args;
+    probe.graph=nullptr;
+    probe.body.reset();
     if (depth==1 && probe.deferred_scalar && !layout && !shared && !probe.inconsistent_decode &&
         !result.inputs.resolved && (!probe.stack_bytes || !possible_handler)) {
         // Keep late checks of an XMM helper out of the caller's shared
@@ -6581,7 +6489,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     const bool typed=probe.scalar_vectors && !pending;
     // Keep path exhaustion separate. Let the existing retry for
     // repeated helpers finish first when it has a register prefix.
-    const bool interrupted=helper_cutoff && probe.variants.size()<InputTransfer::initial_paths &&
+    const bool interrupted=helper_cutoff && probe.arrivals.rows.size()<InputTransfer::initial_paths &&
         !result.inputs.trial && !result.inputs.caller_trial && (!budget.repeated || !result.inputs.count) &&
         (pending || result.inputs.count>=2);
     const bool scalar_replay=replayable && !layout && !probe.stack_bytes && !missed && !finish_prefix &&
@@ -6917,12 +6825,12 @@ bool verified_push_allocation(const Image &image,U32 base,U32 end,U32 next,int s
 }
 
 bool verified_stack_descent(const Image &image,std::uint32_t target) {
-    return !image.sysv_abi() && descending_probe(image,target);
+    return !image.sysv_abi() && stack_helper(image,target,ProbeNeed::Descent);
 }
 
 bool verified_probe_body(const Image &image,std::uint32_t target,bool *saves_only) {
     if (saves_only) *saves_only=true;
-    return preserving_stack_helper(image,target,96,saves_only);
+    return stack_helper(image,target,ProbeNeed::Preserved,96,saves_only);
 }
 
 bool preserved_probe_call(const Image &image,U32 ip,U32 target,unsigned length) {
@@ -6931,7 +6839,7 @@ bool preserved_probe_call(const Image &image,U32 ip,U32 target,unsigned length) 
     if (!own || own->begin!=own->entry || ip-own->begin>=255 ||
         (target>=own->begin && target<own->end)) return false;
     const auto frame=image.fixed_stack_allocation(ip,true);
-    return frame && frame->begin==own->begin && preserving_stack_helper(image,target,length);
+    return frame && frame->begin==own->begin && stack_helper(image,target,ProbeNeed::Preserved,length);
 }
 
 InputEncoding win64_site_encoding(const Image &image,U32 target) {
@@ -7022,6 +6930,7 @@ struct Image::InputSummaries {
     // This projection depends on the entry bytes alone. It must never
     // contain a caller's submission or a speculative parameter count.
     ImageSummary<WinEntryReads,9> reads;
+    std::array<std::unique_ptr<AbiBody>,8> bodies;
     std::mutex mutex;
 
     // Adjacent cells absorb collisions without growing the primary
@@ -7049,10 +6958,62 @@ struct Image::InputSummaries {
     }
 };
 
+
+static auto &input_cache(const Image &image) {
+    std::call_once(image.inputs_once,[&]{image.input_summaries=std::make_shared<Image::InputSummaries>();});
+    return *image.input_summaries;
+}
+
+AbiBody::AbiBody(FlowListing listing,FlowRange span,const ExceptionPaths *cleanups)
+    : FlowListing(std::move(listing)),range(span) {
+    if (!ops.empty() && !overlapping)
+        graph.emplace(*this,cleanups ? cleanups->graph_edges() : nullptr,range);
+}
+
+void AbiBody::Return::operator()(AbiBody *p) const noexcept {
+    std::unique_ptr<AbiBody> evicted(p);
+    if (!cache) return;
+    std::lock_guard lock(cache->mutex);
+    auto &slots=cache->bodies;
+    for (const auto &slot:slots) if (slot && slot->range==p->range) return;
+    std::rotate(slots.begin(),slots.end()-1,slots.end());
+    slots.front().swap(evicted);
+}
+
+AbiBody::Ptr AbiBody::read(const Image &image,FlowRange range,unsigned credit,LocalBody kind,
+                           unsigned tables,const ExceptionPaths *cleanups) {
+    // Direct, nested and interleaved discovery differ only at a
+    // cutoff or an indirect exit. A leaf stops at the first call.
+    const bool plain=!cleanups && kind!=LocalBody::Leaf;
+    if (plain) {
+        auto &cache=input_cache(image);
+        std::lock_guard lock(cache.mutex);
+        auto &slots=cache.bodies;
+        for (auto it=slots.begin();it!=slots.end();++it) {
+            if (!*it || (*it)->range!=range || (*it)->ops.size()>credit) continue;
+            auto *body=it->release();
+            std::rotate(it,it+1,slots.end());
+            return {body,Return{image.input_summaries}};
+        }
+    }
+    Ptr p(new AbiBody(discover_local_body(image,range,credit,tables,kind,cleanups),range,cleanups));
+    if (plain && p->graph && p->ops.size()<=win64_relay_limit && !p->resume && !p->malformed &&
+        !p->truncated && !p->apx && p->partial.empty() && p->call_entries.empty() &&
+        p->switches.empty() && p->jumps.empty() && !p->switch_limited &&
+        std::ranges::none_of(p->ops,[](const auto &op){return op.flow==Flow::IndirectJump;}) &&
+        std::ranges::none_of(p->graph->blocks,[](const auto &b){return b.exit==FunctionCFG::Exit::Unresolved;})) {
+        const auto piece=image.runtime_piece(range.start);
+        if (piece && piece->entry==range.start && piece->begin==range.start &&
+            piece->end==range.end && piece->entry_end==piece->end &&
+            !piece->handler_flags && !piece->handler && !piece->handler_data)
+            p.get_deleter().cache=image.input_summaries;
+    }
+    return p;
+}
+
 WinEntryReads cached_stack_reads(const Image &image,U32 target,unsigned &work) {
     if (!target || !work) return {};
-    std::call_once(image.inputs_once,[&]{image.input_summaries=std::make_shared<Image::InputSummaries>();});
-    auto &cache=*image.input_summaries;
+    auto &cache=input_cache(image);
     // A helper prefix and a complete entry inspection have different
     // work limits, including for delayed switch arms. Neither result
     // may depend on which query populated the cache first.
@@ -7093,9 +7054,8 @@ bool fixed_win64_rax_result(std::string_view linkage) {
 
 CallInputs call_inputs(const Image &image,U32 target) {
     if (!target) return {};
-    std::call_once(image.inputs_once,[&]{image.input_summaries=std::make_shared<Image::InputSummaries>();});
+    auto &cache=input_cache(image);
     const unsigned index=((target^(target>>12))*2654435761u)>>(32-Image::InputSummaries::bits);
-    auto &cache=*image.input_summaries;
     std::uint64_t memo;
     auto &word=cache.lookup(index,target,memo);
     // An observed argument leaves at least one bit clear in the unresolved mask.
@@ -7180,7 +7140,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
         }
         return result;
     }
-    Budget budget{image.sysv_abi() ? nullptr : &image.input_summaries->nested};
+    Budget budget{image.sysv_abi() ? nullptr : &cache.nested};
     std::optional<InputProbe> feasible;
     budget.guarded=&feasible;
     U32 forward=0;

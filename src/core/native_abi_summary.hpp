@@ -74,6 +74,24 @@ struct AbiEquation {
     }
 };
 
+// Append-only FIFO discovery also drives the ordinary cycle solver.
+// Domains with a stable ordering on a fixed component can use a heap.
+template<class Rows,class Visit,class Later=std::nullptr_t>
+bool abi_work(Rows &rows,Visit visit,Later later=nullptr,std::size_t first=0) {
+    if constexpr (std::is_same_v<Later,std::nullptr_t>) {
+        for (auto i=first;i<rows.size();++i) if (!visit(rows[i])) return false;
+    } else {
+        std::make_heap(rows.begin(),rows.end(),later);
+        while (!rows.empty()) {
+            std::pop_heap(rows.begin(),rows.end(),later);
+            auto node=rows.back();
+            rows.pop_back();
+            if (!visit(node)) return false;
+        }
+    }
+    return true;
+}
+
 // A caller outside the component has not started solving. Requeue
 // only consumers in the same cycle. Charge every edge, evaluation
 // and reverse notification, even if the proof ultimately fails.
@@ -100,19 +118,11 @@ bool solve_abi(Node &root,AbiBudget &work,Update update,Later later=nullptr) {
         }
         pending.assign(members.rbegin(),members.rend());
         for (auto *node:pending) node->queued=true;
-        if constexpr (ordered) std::make_heap(pending.begin(),pending.end(),later);
-        std::size_t cursor=0;
-        while (cursor<pending.size()) {
+        const auto evaluate=[&](Node *next) {
             if (!work.spend()) return false;
-            Node *next;
-            if constexpr (ordered) {
-                std::pop_heap(pending.begin(),pending.end(),later);
-                next=pending.back();
-                pending.pop_back();
-            } else next=pending[cursor++];
             auto &row=*next;
             row.queued=false;
-            if (!update(row)) continue;
+            if (!update(row)) return true;
             if (!work.spend(unsigned(row.users.size()))) return false;
             for (auto *user:row.users) {
                 if (user->scc.active || user->scc.low!=component || user->queued) continue;
@@ -120,8 +130,9 @@ bool solve_abi(Node &root,AbiBudget &work,Update update,Later later=nullptr) {
                 pending.push_back(user);
                 if constexpr (ordered) std::push_heap(pending.begin(),pending.end(),later);
             }
-        }
-        return true;
+            return true;
+        };
+        return abi_work(pending,evaluate,later);
     };
     const auto mark=[](Node *n)->ComponentMark & {return n->scc;};
     return visit_components(&root,mark,edge,solve);

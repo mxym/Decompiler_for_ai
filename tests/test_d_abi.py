@@ -739,7 +739,7 @@ def checked_amount(exe, path):
     helper = B("5150 483d00100000 488d4c2418 7219 4881e900100000 "
                "48830900 482d00100000 483d00100000 77e7 4829c1 48830900 5859c3")
 
-    def case(gap, *, pad=0, displacement="48"):
+    def case(gap, *, pad=0, displacement="48", probe=helper):
         body = B("55 4883ec40 488d6c2440 4189ca 4183e27f 428d049513000000 83e0f0") + B("90")*pad
         body += direct(0xe8, 0x1040+len(body), 0x1000)
         body += B(gap+" 4c29dc 4989e3 43895493"+displacement)
@@ -747,7 +747,7 @@ def checked_amount(exe, path):
         owner = 0x1040+(len(body)+15)//16*16
         head = B("4883ec38 c744242009000000 4889d9 ba04000000 41b803000000 41b902000000")
         pc = owner+len(head)
-        data, offsets = program([helper, body, head+direct(0xe8, pc, 0x1040)+B("4883c438 c3")])
+        data, offsets = program([probe, body, head+direct(0xe8, pc, 0x1040)+B("4883c438 c3")])
         assert offsets == [0x1000, 0x1040, owner]
         append_unwind(data, ["01000000", "010a0345 0a03 0572 0150 0000", "01040100 04620000"])
         struct.pack_into("<I", data, 0x98+16, owner)
@@ -767,6 +767,15 @@ def checked_amount(exe, path):
     # Fifteen bytes from the first mask through the rounding operation.
     assert case("4989c3", pad=145)
     assert not case("4989c3", pad=146)
+
+    # A helper can preserve the bank without checking every page. Both
+    # compares and both decrements must agree on the page size. Branches
+    # must land exactly on the loop and tail, and restores match saves.
+    assert case("4989c3", probe=B("f30f1efa 90")+helper)
+    for pos, byte in ((5, 8), (19, 8), (29, 8), (35, 8), (14, 24), (14, 26),
+                      (39, 0xe6), (39, 0xe8), (47, 0x59)):
+        changed = helper[:pos]+bytes([byte])+helper[pos+1:]
+        assert not case("4989c3", probe=changed), (pos, byte)
 
 
 def balanced_kills(exe, path):
@@ -1368,7 +1377,117 @@ def image_receivers(exe, path):
             declared(False, late, 2048)
 
 
+def body_cache_orders(exe, path):
+    # The same helper is reached as a nested transfer and as a direct
+    # entry. A shorter credit still owes the entire prefix. Displace
+    # every resident graph before using the first helper a second time.
+    frame, unwind, suffix = FRAME
+    chunks, jobs, headers = [], [], []
+    next_ip = 0x1000
+
+    def add(body, header):
+        nonlocal next_ip
+        entry = next_ip
+        chunks.append(body)
+        headers.append(header)
+        next_ip += (len(body)+15) & ~15
+        return entry
+
+    def caller(helper, prepare):
+        head = frame + prepare
+        pc = next_ip + len(head)
+        entry = add(head + direct(0xe8, pc, helper) + suffix, unwind)
+        jobs.append(f"explain call:rva:{pc:x} 1")
+        return entry
+
+    expected = {}
+    sizes = (190, 191, 192, 193, 254, 255, 256, 479, 480, 481, 511, 512, 513)
+    for i, size in enumerate(sizes+sizes):
+        extra = i >= len(sizes)
+        code = B("89c8") + B("90")*(size-3) + B("4401c0 c3") if extra else B("90")*(size-2) + B("89c8 c3")
+        callee = add(code, "01000000")
+        proxy = caller(callee, b"")
+        caller(proxy, B("b907000000"))
+        caller(callee, B("b909000000"))
+        expected[jobs[-1]] = None if extra else f"sub_{callee:x}(9)"
+        if extra or size <= 480:
+            expected[jobs[-2]] = None if extra else f"sub_{proxy:x}(7)"
+    data, entries = program(chunks)
+    struct.pack_into("<I", data, 0x98+16, entries[2])
+    append_unwind(data, headers)
+    path.write_bytes(data)
+    baseline = None
+    for order in (jobs, jobs[::-1], jobs[1::3]+jobs[2::3]+jobs[::3]):
+        rows = run(exe, path, order+order[:1], mode="--session-compact")
+        assert text(rows[0]) == text(rows[-1])
+        by_site = dict(zip(order, map(text, rows[:-1])))
+        if baseline is None:
+            baseline = by_site
+        assert by_site == baseline
+        for job, wanted in expected.items():
+            row = by_site[job]
+            assert (row.startswith("call +") if wanted is None else row == wanted), (job, row)
+
+
+def residual_flags(exe, path):
+    # OR combines two byte predicates through EAX and R9D. MOVZX drops
+    # the stale data but leaves ZF and SF for a later memory operation.
+    head = B("85c9 410f95c1 85d2 0f94c0 4409c8")
+    setup = B("89d9 ba04000000 4989f0")
+    for gap, closed in (("0fb6c0", True), ("0fb6c0"+" 89c0"*8, True),
+                        ("0fb6c0"+" 89c0"*9, False),   # beyond the ten-step suffix
+                        ("0fb6c0 0f95c1 41884804", False),  # flags still read
+                        ("", False), ("89c1 0fb6c0 418908", False)):  # data escapes
+        row, extra = view(exe, path, head+B(gap+" 410900 c3"), [setup, setup+B("41b901000000")])
+        assert ("sub_1000(ebx,edx=4,rsi)" in row) == closed, (gap, row)
+        assert "sub_1000(" not in extra, (gap, extra)
+
+
+def sibling_limits(exe, path):
+    frame, leave = B("4883ec28"), B("4883c428 c3")
+    stop = frame+B("ff15")+struct.pack("<i", 0x2160-0x1000-10)+B("cc")
+
+    def ask(side):
+        caller = frame+B("b911000000 85ff 75")+bytes([len(side)])+side
+        pc = 0x1010 + len(caller)
+        caller += direct(0xe8, pc, 0x1000)+leave
+        data, offsets = program([stop, caller])
+        assert offsets == [0x1000, 0x1010]
+        struct.pack_into("<I", data, 0x98+16, 0x1010)
+        add_crt_import(data, "ucrtbase.dll", "abort")
+        data[0x480:0x488] = B("01040100 04420000")
+        for i in (0, 1):
+            struct.pack_into("<I", data, 0x408 + 12*i, 0x2080)
+        path.write_bytes(data)
+        point = f"explain call:rva:{pc:x} 1"
+        one, full, again = map(text, run(exe, path, [point, "explain 1010 128", point],
+                                         mode="--session-compact"))
+        assert one == again and ("sub_1000()" in one) == ("sub_1000()" in full), (one, full, again)
+        return "sub_1000()" in one
+
+    def forks(n, repeats=0):
+        tests = bytearray()
+        for i in range(n+repeats):
+            to = 5*(n+repeats)+2+2*max(i-repeats, 0)
+            tests += B("83f8")+bytes((i, 0x74, to-len(tests)-5))
+        return bytes(tests)+B("ebfe")*n+leave
+
+    # The first arm uses 40 steps. A self-loop can spend the rest of this
+    # allowance without starving one saved successor's 20-step walk.
+    for pad in (0, 38, 39):
+        assert ask(B("90")*pad+leave) == (pad <= 38), pad
+    for pad in (0, 18, 19):
+        assert ask(B("85d2 7502 ebfe")+B("90")*pad+leave) == (pad <= 18), pad
+    # The primary start counts once, as does each distinct successor.
+    # Repeated destinations cannot push an affordable witness off the list.
+    for n, repeats in ((11, 0), (12, 0), (11, 3), (12, 2)):
+        assert ask(forks(n, repeats)) == (n <= 11), (n, repeats)
+
+
 def win64(exe, path):
+    sibling_limits(exe, path)
+    residual_flags(exe, path)
+    body_cache_orders(exe, path)
     image_receivers(exe, path)
     receiver_relays(exe, path)
     helper_frontier(exe, path)

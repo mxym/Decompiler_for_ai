@@ -199,6 +199,25 @@ def joint_consumers(data):
     if (not any(w in calls for w in old) and all(w in calls for w in consumers) and
             "return solve_abi(root,graph,Row::update);" in data.get(filename("liveness.hpp"), "")):
         shared["definitions"] = "InputSSA"
+    # A conditional input proof must replay both arms. A single user
+    # of the split scheduler still counts as an independent traversal.
+    inputs = data.get(filename("call_inputs"), "")
+    engine = data.get(filename("abi_inputs.hpp"), "")
+    arm = data.get(filename("abi_arm.hpp"), "")
+    arrivals = ("AbiArrivals<State,true> arrivals;", "arrivals.offer(points[at],",
+                "arrivals.project(*graph,*this)", "delayed.emplace_back(other,held)",
+                "*budget.guarded=conclude();")
+    transfer = ("return publish(domain,", "return offer(domain.points[at]", "abi_work(rows,visit,",
+                "cfg.project_from(at,work,", "abi_phases(", "arrivals.publish(transfer,",
+                "arrivals.offer(user->value,", "arrivals.apply(arrivals.rows[")
+    if ("CallInputs check_constant_paths(" not in inputs and "class AbiAlternatives" not in engine and
+            all(w in inputs for w in arrivals) and all(w in engine for w in transfer)):
+        shared["constant-paths"] = "AbiArrivals"
+        if ("struct Probe {" not in inputs and "AbiAlternatives<State>" not in inputs and
+                "AbiArrivals<State,true,12> paths;" in arm and "paths.add(cfg.blocks[" in arm and
+                "search.paths.project(cfg,search);" in arm and "std::array<Path,12>" not in arm and
+                "return abi_sibling(" in calls and "return abi_sibling(" in data.get(filename("stack_calls"), "")):
+            shared["nested-inputs"] = "AbiArrivals"
     return shared
 
 
@@ -221,6 +240,8 @@ def inventory(revision):
         elif marker in current:
             groups[group].append(name)
         elif name in MOVED and MOVED[name][1] in data.get(filename(MOVED[name][0]), ""):
+            groups[group].append(name)
+        elif name == "nested-inputs" and "AbiArrivals<State,true> arrivals;" in current:
             groups[group].append(name)
         elif name in FOLDS and any(w in current for w in FOLDS[name][1:]):
             retired[name] = FOLDS[name][0]
