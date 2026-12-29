@@ -117,6 +117,7 @@ FOLDS = {
     "vector-joins": ("BraunSSA", "BraunSSA ssa(cfg,entry,before,remaining,image,reg,"),
     "branch-writers": ("BraunSSA", "values.project(states,left,constrain,collect)"),
     "backwards-constants": ("BraunSSA", "return known_register(image,code,ip,reg,scope,remaining);"),
+    "saved-frame-result": ("AbiEquation", "proof.returns.result(image,ip,ins,frame_sources,proof.return_work,"),
 }
 MOVED = {}
 

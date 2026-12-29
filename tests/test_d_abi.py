@@ -7,7 +7,8 @@ import tempfile
 from test_native_call_inputs import append_unwind, direct
 from test_native_callsite import run, text
 from test_native_query import program
-from test_native_stack_calls import B
+from test_native_stack_calls import B, FRAME, REGS, fork, view
+from test_sys_core_abi import chain_view
 from test_sys_sysv_paths import probe
 
 
@@ -55,7 +56,97 @@ def shared_calls(exe, path, depth, last, *, back_edge=False):
                 assert "sub_1000(" not in row, row
 
 
+def distant_owners(exe, path):
+    # A zero-position C++ declaration can still have a receiver. The
+    # target initializes XMM0, calls a consuming leaf, then branches and
+    # prepares its own RCX before a tail transfer with the frame restored.
+    # Only the distant callers have independent predecessor evidence.
+    prefix = B("4883ec28 0f57c0")
+    root = prefix + direct(0xe8, 0x1000+len(prefix), 0x1030)
+    root += B("85c0 7402 31c0 488b0df9ffffff 4883c428")
+    root += direct(0xe9, 0x1000+len(root), 0x1040)
+    pad = B("c3") + b"\xcc"*0x60000
+    reset, other = B("ff13"), B("ff5308")
+
+    def check(setups, *, helper="f30f2cc0 c3", tail="8b01 c3"):
+        rows = view(exe, path, root, setups, children=(B(helper), B(tail), pad),
+                    target_unwind="01040100 04420000", linkage="_ZN4Pill6insertEv")
+        return ["insert()" in row for row in rows]
+
+    assert check([reset, other]) == [True, True]
+    assert check([reset, fork(reset, other)]) == [True, True]
+    assert not any(check([reset]))
+    assert not any(check([reset, fork(other)]))
+    for extra in ("4889d9", "b101", "0f57c0", "f20f100b", "c744242007000000"):
+        assert not any(check([reset, other, reset+B(extra)])), extra
+    for child in ("4489c0 c3", "660f7ed8 c3", "488b442428 c3", "ff13 c3"):
+        assert not any(check([reset, other], helper=child)), child
+    for tail in ("8b01 ff13 c3", "8b442428 c3", "8b01 ffe0"):
+        assert not any(check([reset, other], tail=tail)), tail
+
+
+def result_aliases(exe, path):
+    # A submission after an indirect store needs two other owners
+    # and proof the store address is independent of the outgoing area.
+    # The terminal bank consumes R8/R9 in its first child.
+    info = "01040100 04420000"
+    target = B("53 4883ec30 4889cb 015104 c70101000000 48c744242000000000")
+    target += direct(0xe8, 0x1000+len(target), 0x1030) + B("4531c9 4531c0 4889d9")
+    target += direct(0xe8, 0x1000+len(target), 0x1050) + B("90")
+    take = B("56 57 4883ec28 4c89ce 4c89c7 ff13 4801f7 4883c428 5f 5e c3")
+    stop = B("4883ec28 ff15") + struct.pack("<i", 0x2160-0x105a) + B("90")
+    parts = [(target, "01050200 0552 0130"), (take, "01060300 0642 0270 0160 0000"), (stop, info)]
+    leaf = "01000000"
+
+    def check(*bodies):
+        before, _, end = FRAME
+        # Two independent callers precede the caller under test.
+        offset = 0x1060 + sum((len(code)+15)//16*16 for code, _ in bodies)
+        length = len(before) + len(REGS) + 5 + len(end)
+        site = offset + 2*((length+15)//16*16) + len(before)
+        setup = B("488d4c2438 ff13 488d4c2420 488d5310 488d442420")
+        setup += direct(0xe8, site+len(setup), 0x1060) + B("830001")
+        rows = chain_view(exe, path, parts+list(bodies), [REGS, REGS, setup+REGS], provider="msvcrt.dll")
+        assert "noreturn" in rows[-1], rows
+        return "sub_1000(" in rows[-1]
+
+    for body, safe in (("85d2 7404 4889d0c3 31c0c3", True),
+                       ("85d2 7404 4889d0c3 4889c8c3", False),
+                       ("4889d0 4885c9 480f45c1 c3", False),
+                       ("4889d0 4891 c3", False),
+                       ("48894c2408 488b442408 c3", False),
+                       ("48894c2408 85d2 7403 31c0c3 b807000000c3", True),
+                       ("66480f6ec1 66480f7ec0 c3", False),
+                       ("b001 c3", False), ("ffe0", False)):
+        assert check((B(body), leaf)) == safe, body
+
+    # Save one incoming register across a direct call. The fast
+    # branch returns the saved value, the other restores the frame
+    # and delegates to a direct tail. Neither path may alias RCX.
+    for save, nested, result, safe in (("4889d3", "31c0", "31c0", True),
+                                       ("4889cb", "31c0", "31c0", False),
+                                       ("4889d3", "4889cb", "31c0", False),
+                                       ("4889d3", "31c0", "4889c8", False)):
+        body = B("53 4883ec20 "+save)
+        body += direct(0xe8, 0x1060+len(body), 0x1090)
+        body += B("85c0 7409 4889d8 4883c420 5b c3 4883c420 5b")
+        body += direct(0xe9, 0x1060+len(body), 0x10a0)
+        assert 32 < len(body) <= 48
+        got = check((body, "01050200 0532 0130"), (B(nested+" c3"), leaf), (B(result+" c3"), leaf))
+        assert got == safe, (save, nested, result)
+
+    # A tail cycle may have an independent exit in a different
+    # member. A cycle alone never proves a returning value.
+    first = direct(0xe9, 0x1060, 0x1070)
+    for result, safe in (("4889d0 c3", True), ("4889c8 c3", False), ("", False)):
+        branch = B("85d2 7405") if result else b""
+        second = branch + direct(0xe9, 0x1070+len(branch), 0x1060) + B(result)
+        assert check((first, leaf), (second, leaf)) == safe, result
+
+
 def win64(exe, path):
+    result_aliases(exe, path)
+    distant_owners(exe, path)
     for depth in (3, 11):
         shared_calls(exe, path, depth, "0f57c0 31c0 c3")
         for body in ("31c0 c3",                 # XMM0 pass-through

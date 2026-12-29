@@ -724,11 +724,12 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
         (!trial || (!trial->stack[0] && !(trial->vectors && trial->bits[3])))) return;
     if (trial) {
         if (trial->projected && trial->saved_site==pc) return;
-        // An empty trial requires an actual returning call on every
-        // incoming path. The caller's own entry can forward arguments.
+        // A short competing assignment in the original target
+        // interval always vetoes an empty trial. Only the caller CFG
+        // can supply positive evidence, including a genuine reset.
         if (!*trial) {
             bool setup=false;
-            if (prior_reset(image,code,it,pc,&setup) && ordinary) out.counts|=1u;
+            prior_reset(image,code,it,pc,&setup);
             if (setup) out.counts|=2u;
             return;
         }
@@ -839,7 +840,7 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
 constexpr U32 peer_radius=256*1024,peer_tile=64*1024;
 // One bit per length, in the same numbering as CallPeers::counts.
 unsigned integer_group(const WinCallTrial &trial) {
-    if (trial.stack[0] || trial.vectors || !trial.bits[0]) return 0;
+    if (trial.stack[0] || trial.vectors || (!trial && !trial.projected)) return 0;
     return 1u<<(std::find(trial.bits.begin(),trial.bits.end(),0)-trial.bits.begin());
 }
 
@@ -933,21 +934,28 @@ PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCa
         }
         if (listing) {
             if (listing->local_only && (!trial || !trial->projected || !*trial)) continue;
-            observe(image,*listing,pc,target,group,guarded,ordinary,trial);
+            // An additional remote window for an empty declaration
+            // uses the complete projection for both matches and vetoes.
+            if (!window.size || !trial || *trial)
+                observe(image,*listing,pc,target,group,guarded,ordinary,trial);
             // The short reverse scan can stop at a join or at a
             // distant definition. A complete forward projection of
             // this owner can still establish one independent setup.
-            if (trial && trial->projected && *trial && !expected && !listing->dispatch &&
+            // A projected empty group can also disprove a prior
+            // match. Inspect later submissions even after two owners.
+            if (trial && (*trial ? trial->projected : ordinary) && !expected && !listing->dispatch &&
                 !listing->external_cleanups && !listing->transfer(pc) && !group.stack_seen &&
-                (registers ? !((group.counts|repeated)&registers) :
-                              !group.scalar_repeated && !result.scalar_repeated) &&
+                (!*trial || (registers ? !((group.counts|repeated)&registers) :
+                              !group.scalar_repeated && !result.scalar_repeated)) &&
                 (group.projection || listing->ops.size()<=projection_budget)) {
                 if (!group.projection) projection_budget-=static_cast<unsigned>(listing->ops.size());
-                bool passed_pointer=false;
-                if (confirm_register_peer(image,listing->ops,pc,*trial,group.projection,passed_pointer)) {
-                    if (registers) group.counts|=registers;
+                const auto proof=confirm_register_peer(image,listing->ops,pc,*trial,group.projection);
+                if (proof==RegisterPeer::Group) {
+                    if (!*trial) group.counts|=1u;
+                    else if (registers) group.counts|=registers;
                     else group.scalar_repeated=true;
-                } else if (passed_pointer) result.pointer_owner=last;
+                } else if (proof==RegisterPeer::Pointer) result.pointer_owner=last;
+                else if (proof==RegisterPeer::Competing) group.counts|=2u;
             }
             result.stack_seen|=group.stack_seen;
             result.unpaired_stack|=group.unpaired_stack;

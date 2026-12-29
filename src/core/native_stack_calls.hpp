@@ -56,9 +56,9 @@ bool guarded_stack_reload(const Image &,const FunctionCode &,std::uint32_t pc,
                           std::uint32_t writer,unsigned offset,unsigned bits,int frame_base);
 
 struct StackCallCache;
-bool confirm_register_peer(const Image &,std::span<const FlowInstruction>,std::uint32_t pc,
-                           const WinCallTrial &,std::shared_ptr<const StackCallCache> &cache,
-                           bool &passed_pointer);
+enum class RegisterPeer { Unknown, Group, Pointer, Competing };
+RegisterPeer confirm_register_peer(const Image &,std::span<const FlowInstruction>,std::uint32_t pc,
+                                   const WinCallTrial &,std::shared_ptr<const StackCallCache> &cache);
 bool confirm_stack_peer(const Image &,std::span<const FlowInstruction>,std::uint32_t pc,
                         const WinCallTrial &,unsigned &seen,std::shared_ptr<const StackCallCache> &cache);
 

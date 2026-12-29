@@ -1,4 +1,5 @@
 #include "native_abi.hpp"
+#include "native_abi_returns.hpp"
 #include "native_stack_calls.hpp"
 #include "native_call_predecessors.hpp"
 #include "native_local.hpp"
@@ -174,195 +175,14 @@ struct Slot {
     }
 };
 
-// A local output pointer may have been moved out of the Win64
-// argument bank. Check all paths while its saved copy is live.
-// Any value read, spill, implicit argument or unknown edge vetoes
-// this proof. A store through the pointer does not return it.
 constexpr U64 frame_arguments=win64_abi.arguments();
-bool saved_output_only(std::span<const Byte> code,unsigned start,U64 live,unsigned &work) {
-    constexpr U64 saved=(1u<<3)|(7u<<5)|(15u<<12);
-    if (live&~(saved|frame_arguments)) return false;
-    std::map<unsigned,U64> seen;
-    std::vector<std::pair<unsigned,U64>> todo{{start,live}};
-    while (!todo.empty()) {
-        auto [pc,regs]=todo.back();
-        todo.pop_back();
-        while (regs) {
-            if (!work || pc>=code.size()) return false;
-            --work;
-            auto &known=seen[pc];
-            if (!(regs&~known)) break;
-            known|=regs;
-            Ins ins;
-            Operand v[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data(code.subspan(pc),ins,v) || !ins.length ||
-                ins.length>code.size()-pc) return false;
-            pc+=ins.length;
-            if (ins.mnemonic==ZYDIS_MNEMONIC_RET && ins.length==1) break;
-            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
-                if (!ins.raw.imm[0].is_relative) return false;
-                const auto dst=std::int64_t(pc)+ins.raw.imm[0].value.s;
-                if (dst<0 || std::uint64_t(dst)>=code.size()) return false;
-                todo.emplace_back(static_cast<unsigned>(dst),regs);
-                if (ins.mnemonic==ZYDIS_MNEMONIC_JMP) break;
-            } else if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE &&
-                       (ins.mnemonic!=ZYDIS_MNEMONIC_CALL || !ins.raw.imm[0].is_relative ||
-                        (regs&~saved))) return false;
-            U64 overwritten=0;
-            for (unsigned i=0;i<ins.operand_count;++i) {
-                const auto &arg=v[i];
-                if (arg.type==ZYDIS_OPERAND_TYPE_MEMORY &&
-                    (regs&(frame_operand(arg.mem.base)|frame_operand(arg.mem.index))) &&
-                    arg.actions!=ZYDIS_OPERAND_ACTION_WRITE) return false;
-                if (arg.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
-                const auto bit=frame_operand(arg.reg.value);
-                if (!(regs&bit)) continue;
-                if (arg.actions!=ZYDIS_OPERAND_ACTION_WRITE || arg.size<((bit&65535) ? 32 : 128)) return false;
-                overwritten|=bit;
-            }
-            regs&=~overwritten;
-        }
-    }
-    return true;
-}
-
-// An earlier direct frame address can otherwise survive indefinitely
-// around a loop in RAX. Exclude that derivation only after a definite
-// full write before the first read, possibly in a direct helper.
-// An opaque result can still alias every exposed byte of this frame.
-// An explicit copy of another incoming frame address remains a veto.
-std::optional<bool> initial_frame_result(const Image &image,U32 pc,const Ins &ins,
-                                         U64 sources,unsigned &work,U64 &killed) {
-    if (!work || !ins.raw.imm[0].value.s || !image.loader_unchanged(pc,ins.length)) return {};
-    auto dest=std::int64_t(pc)+ins.length+ins.raw.imm[0].value.s;
-    const auto first_target=dest;
-    unsigned depth=0;
-    const U64 passed=sources&frame_arguments;
-    U64 live=passed;
-    while (work && dest>0 && dest<image.pe.image_size) {
-        --work;
-        const auto target=static_cast<U32>(dest);
-        const auto piece=image.runtime_piece(target);
-        if (!piece || !piece->win64_unwind || piece->begin!=target || piece->entry!=target ||
-            piece->end!=piece->entry_end || piece->end<=target || piece->handler_flags ||
-            piece->handler || piece->handler_data || image.go_code(target)) return {};
-        auto code=image.at(target,true);
-        if (code.size()<piece->end-target) return {};
-        code=code.first(piece->end-target);
-        unsigned used=0;
-        const auto base_depth=depth;
-        const auto valid=[&](unsigned size) {
-            return image.readonly_section(target,size,true) && image.contiguous_code(target,size) &&
-                image.loader_unchanged(target,size);
-        };
-        bool defined=false;
-        const auto finish=[&](unsigned start,bool returning=false) -> std::optional<bool> {
-            if (!defined || !valid(used)) return {};
-            if (live && !returning && (!valid(piece->end-target) ||
-                !saved_output_only(code,start,live,work))) return {};
-            killed=passed&~sources;
-            return (sources&1)!=0;
-        };
-        for (;;) {
-            if (!work || used==code.size()) return {};
-            --work;
-            Ins step;
-            Operand v[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data(code.subspan(used),step,v) || !step.length ||
-                step.length>code.size()-used) return {};
-            const auto start=used;
-            used+=step.length;
-            if (address_hint(step)) continue;
-            if (!defined && (step.mnemonic==ZYDIS_MNEMONIC_CALL || step.mnemonic==ZYDIS_MNEMONIC_JMP) &&
-                step.length==5 && step.raw.imm[0].is_relative && step.raw.imm[0].value.s && valid(used)) {
-                if (step.mnemonic==ZYDIS_MNEMONIC_CALL) {
-                    const auto allocation=depth-base_depth;
-                    if (work<2 || depth>ceiling-8 || allocation<first || allocation%16!=8) return {};
-                    work-=2;
-                    Ins leave;
-                    Operand tail[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-                    if (!intel_decoder().read(code.subspan(used),leave,tail) ||
-                        leave.mnemonic!=ZYDIS_MNEMONIC_ADD || tail[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                        tail[0].reg.value!=ZYDIS_REGISTER_RSP || tail[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
-                        tail[1].imm.value.u!=allocation || used+leave.length>=code.size() ||
-                        code[used+leave.length]!=0xc3 || !valid(used+leave.length+1)) return {};
-                    depth+=8;
-                }
-                dest=std::int64_t(target)+used+step.raw.imm[0].value.s;
-                if (dest==first_target || dest==target) return {};
-                break;
-            }
-            if (step.mnemonic==ZYDIS_MNEMONIC_RET && step.length==1 && depth==base_depth)
-                return finish(start,true);
-            if (step.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
-                (step.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return finish(start);
-            switch (step.mnemonic) {
-            case ZYDIS_MNEMONIC_PUSH: case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX:
-            case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_LEA:
-            case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_AND:
-            case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_CMP:
-                break;
-            default: return finish(start);
-            }
-            U64 written=0;
-            bool relative=false,carry=false,store=false;
-            for (unsigned j=0;j<step.operand_count;++j) {
-                const auto &arg=v[j];
-                if (arg.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                    const auto mask=frame_operand(arg.mem.base)|frame_operand(arg.mem.index);
-                    if (!defined && (mask&1)) return {};
-                    store|=(arg.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)!=0;
-                    if (step.mnemonic==ZYDIS_MNEMONIC_LEA || (arg.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
-                        carry|=(mask&live)!=0;
-                        const bool own=arg.mem.base==ZYDIS_REGISTER_RSP &&
-                            arg.mem.index==ZYDIS_REGISTER_NONE && arg.mem.disp.value>=0 &&
-                            std::uint64_t(arg.mem.disp.value)<depth;
-                        relative|=(mask&sources) && !own;
-                    }
-                }
-                if (arg.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
-                const auto bit=frame_operand(arg.reg.value);
-                if (arg.actions&ZYDIS_OPERAND_ACTION_MASK_READ) {
-                    if (!defined && bit==1) return {};
-                    relative|=(sources&bit)!=0;
-                    carry|=(live&bit)!=0;
-                }
-                if (arg.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
-                    if (arg.size<32 || (arg.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) {
-                        if (bit==1) return {};
-                        if (!(sources&bit)) written|=bit;
-                    } else written|=bit;
-                }
-            }
-            if (written&(1u<<4)) {
-                if (step.mnemonic==ZYDIS_MNEMONIC_PUSH && step.operand_width==64 && depth<=ceiling-8)
-                    depth+=8;
-                else if (step.mnemonic==ZYDIS_MNEMONIC_SUB && v[0].reg.value==ZYDIS_REGISTER_RSP &&
-                         v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[1].imm.value.u<=ceiling-depth)
-                    depth+=static_cast<unsigned>(v[1].imm.value.u);
-                else if (step.mnemonic==ZYDIS_MNEMONIC_ADD && v[0].reg.value==ZYDIS_REGISTER_RSP &&
-                         v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[1].imm.value.u==depth-base_depth)
-                    depth=base_depth;
-                else return finish(start);
-            }
-            if (step.mnemonic==ZYDIS_MNEMONIC_XOR && v[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && v[0].reg.value==v[1].reg.value && v[0].size>=32)
-                relative=carry=false;
-            if (carry && store) return {};
-            if (carry) live|=written;
-            else live&=~written;
-            if (relative) sources|=written;
-            else sources&=~written;
-            defined|=(written&1)!=0;
-        }
-    }
-    return {};
-}
-
 struct CallProof {
     DirectLeafCache leaves;
-    unsigned leaf_work,frame_work,prefix_work;
-    explicit CallProof(unsigned ops):leaf_work(ops*16+256),frame_work(ops*32+256),prefix_work(ops*8+256) {}
+    AbiFrameReturns returns;
+    unsigned leaf_work,frame_work,return_work;
+    // Return origins charge both decoding and component visits,
+    // including the original work on repeated requests.
+    explicit CallProof(unsigned ops):leaf_work(ops*16+256),frame_work(ops*32+256),return_work(ops*32+2048) {}
 };
 
 // In this local analysis addresses are relative to the *current* SP.
@@ -704,7 +524,7 @@ struct State {
         constexpr unsigned volatile_regs=win64_abi.volatile_gpr;
         if (direct && (frame_sources&(volatile_regs|frame_arguments))) {
             U64 killed=0;
-            const auto initial=initial_frame_result(image,ip,ins,frame_sources,proof.prefix_work,killed);
+            const auto initial=proof.returns.result(image,ip,ins,frame_sources,proof.return_work,killed,proof.leaves);
             frame_sources&=~killed;
             if (initial.value_or((frame_sources&(frame_arguments|1u))!=0)) frame_sources|=1;
             else frame_sources&=~U64{1};
@@ -1908,14 +1728,7 @@ struct Caller {
             owner->end!=owner->entry_end || (!window && peer.empty() && owner->end!=*code.bound) ||
             (!peer.empty() && owner->handler_flags) ||
             owner->end<=entry || !image.contiguous_code(entry,owner->end-entry)) return false;
-        if (auto f=image.fixed_stack_allocation(owner->end-1)) frame=*f;
-        // Use the same intact prefix with or without a rendering
-        // window. graph() separately rejects prologue re-entry,
-        // interior calls and edges bypassing the allocation.
-        else if (auto fp=checked_pointer_frame(image,entry,owner->end)) {
-            frame={entry,fp->body,owner->end,fp->bytes,fp->probe_call,fp->first_save};
-            bias=static_cast<int>(fp->bias);
-        } else frame=outgoing_prefix(image,entry,owner->end);
+        frame=win64_frame_prefix(image,entry,owner->end,&bias);
         if (frame.begin!=entry || frame.end!=owner->end || frame.body<=entry ||
             frame.body>=frame.end || (!frame.bytes && frame.first_save) ||
             frame.bytes>ceiling || !local_coverage()) return false;
@@ -2906,33 +2719,40 @@ static bool pointer_peer(const WinRegisterSetup &s,const WinCallTrial &trial) {
     return true;
 }
 
-bool confirm_register_peer(const Image &image,std::span<const FlowInstruction> ops,U32 pc,
-                           const WinCallTrial &trial,std::shared_ptr<const StackCallCache> &cache,
-                           bool &passed_pointer) {
-    if (!trial || !trial.projected || trial.stack[0]) return false;
+RegisterPeer confirm_register_peer(const Image &image,std::span<const FlowInstruction> ops,U32 pc,
+                                   const WinCallTrial &trial,std::shared_ptr<const StackCallCache> &cache) {
+    if ((trial && !trial.projected) || trial.stack[0]) return RegisterPeer::Unknown;
     project_peer(image,ops,true,cache);
     const auto &sites=cache->sites;
     const auto it=sites.find(pc);
-    if (it==sites.end()) return false;
+    if (it==sites.end()) return RegisterPeer::Unknown;
     const auto &s=it->second;
-    passed_pointer=pointer_peer(s,trial);
+    if (!trial) {
+        // A remote search is restricted to closed declarations.
+        // RCX may still be a receiver. A spent high ordinal is
+        // neither a matching owner nor a live competing group.
+        if (trial.projected && (s.stack || s.gpr || s.xmm || s.duplicates || (s.assigned&1)))
+            return RegisterPeer::Competing;
+        return s.empty_group() ? RegisterPeer::Group : RegisterPeer::Unknown;
+    }
+    if (pointer_peer(s,trial)) return RegisterPeer::Pointer;
     // Ordinary evidence always requires the entire group. Keep
     // forwarded pointers out of both the count and the fresh mask.
-    if (s.stack || s.unknown || s.duplicates) return false;
+    if (s.stack || s.unknown || s.duplicates) return RegisterPeer::Unknown;
     unsigned group=0;
     for (unsigned i=0;i<4;++i) {
         const auto bits=trial.bits[i];
         if (!bits) break;
         const auto bit=1u<<i;
         if (trial.vectors&bit) {
-            if ((bits!=32 && bits!=64) || !(s.typed[i]&(bits/32))) return false;
+            if ((bits!=32 && bits!=64) || !(s.typed[i]&(bits/32))) return RegisterPeer::Unknown;
             group|=bit<<4;
         } else {
-            if (s.fresh[i]<bits) return false;
+            if (s.fresh[i]<bits) return RegisterPeer::Unknown;
             group|=bit;
         }
     }
-    return s.whole_group(group);
+    return s.whole_group(group) ? RegisterPeer::Group : RegisterPeer::Unknown;
 }
 
 bool confirm_stack_peer(const Image &image,std::span<const FlowInstruction> ops,U32 pc,
@@ -3295,7 +3115,13 @@ struct WinStackCalls::Index {
         trial.vectors=use.vectors;
         trial.required=use.required;
         trial.peers=true;
-        trial.projected=true;
+        // A qualified void list can still describe an instance
+        // method. Require a closed audit through each direct helper
+        // and a separate projection in distinct caller bodies.
+        trial.projected=use.count || (layout.empty_peers && !layout.encoded &&
+            use.declared && use.corroborated && use.closed && !use.terminal &&
+            s.empty_group() && !save.restored && !save.guarded &&
+            win64_empty_chain(image,entry,reads,integer_use,forward_work));
         const auto p=win64_trial_peers(image,target,trial,entry);
         if (p.stack_seen) return {};
         if (use.vectors) {

@@ -4351,7 +4351,14 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                     --empty_lookups;
                     support=win64_call_peers(image,*op.direct,&input.trial);
                 }
-                if (support->counts!=1 || support->stack_seen) continue;
+                if ((support->counts&~1u) || support->stack_seen) continue;
+                if (!support->counts) {
+                    // The target window may not reach the caller.
+                    // Only an empty declaration can request a full
+                    // remote projection after the register audit.
+                    const auto symbol=win64_site_encoding(image,*op.direct);
+                    if (symbol.incompatible || !symbol.layout || symbol.layout->count) continue;
+                }
                 accepted=(support->repeated&1)!=0;
             }
             if (accepted) {

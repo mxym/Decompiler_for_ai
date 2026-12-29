@@ -52,6 +52,12 @@ struct WinRegisterSetup {
         return (common==group && recent==group) ||
                (assigned==group && continuous==group);
     }
+    // A corroborating empty submission has to start after a returning
+    // call on every arm. Even a preserved preparation can compete.
+    bool empty_group() const {
+        return reset && !assigned && !gpr && !xmm && !duplicates && !stack &&
+            !unknown && !frame_unknown && !prior.gpr && !prior.f32 && !prior.f64;
+    }
     WinPreservedInputs prior;
     bool unknown=false,frame_unknown=false,reset=false,saved_input=false,saved_memory=false,stack=false;
     bool non_home_save=false,consumes_result=false,home_only=false;

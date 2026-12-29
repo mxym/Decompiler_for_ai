@@ -1748,6 +1748,12 @@ struct Audit {
         reads.complete&=more.complete;
         reads.conflict|=more.conflict;
         reads.terminated|=more.terminated;
+        // A restored tail has the same return address. A checked leaf
+        // ending in RET witnesses a real exit, never a recursive call
+        // back into this body or a continuation beyond an open edge.
+        if (more.complete && more.normal && !more.conflict && !more.escaped &&
+            !more.self_call && !child.other_transfer)
+            reads.independent_return|=more.independent_return;
         if (more.normal) returning(more.returned_storage,more.allocator_result,more.integer_exits);
         reads.touches_xmm0|=more.touches_xmm0;
         reads.buffer_exclusions|=more.buffer_exclusions;
@@ -2897,7 +2903,11 @@ bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank
             unsigned allowance=limit;
             const auto child=cached_stack_reads(image,edge.target,allowance);
             work-=limit-allowance;
-            if (!unread(child,mask,scope) ||
+            // For an empty bank a child reading the stack could
+            // reach into its parent. A register relay alone cannot
+            // discharge that obligation.
+            if ((bank==255 && !site && std::ranges::any_of(child.bytes,[](Byte b){return b!=0;})) ||
+                !unread(child,mask,scope) ||
                 returned_vector(image,child,mask,row.integer,edge.next,work)) return false;
             // A known external boundary in the caller can rule out
             // residuals behind two consumed lower arguments only at
@@ -2989,7 +2999,17 @@ void win64_check_suffix(const Image &image,U32 target,CallInputs &in) {
 bool win64_empty_chain(const Image &image,U32 owner,const WinEntryReads &out,bool integer,unsigned &work) {
     if ((out.through&3) || !out.independent_return || out.modified || out.escaped ||
         out.prior_contents || std::ranges::any_of(out.bytes,[](Byte b){return b!=0;})) return false;
-    return unused_bank(image,owner,out,255,integer,work);
+    if (out.through || !out.links) return unused_bank(image,owner,out,255,integer,work);
+    // The short positive-witness pass may have cleared every through
+    // bit. Recheck the original routes before claiming absence even
+    // when the first child looked dead at its own entry.
+    auto entry=out;
+    for (const auto &edge:out.links->edges) {
+        if (!work) return false;
+        --work;
+        entry.through|=edge.possible;
+    }
+    return unused_bank(image,owner,entry,255,integer,work);
 }
 
 // Site-local only. The caller has supplied no post-call argument
