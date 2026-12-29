@@ -1218,9 +1218,9 @@ struct ExitSite {
 };
 
 template<class Code>
-void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool complete) {
-    if (!image.is_elf() || code.ops.size()<2 || code.ops.size()>12288 ||
-        (!code.partial.empty() && !code.switch_limited)) return;
+void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool bounded) {
+    if (!image.is_elf() || code.ops.size()<2 || code.ops.size()>12288) return;
+    const bool complete=bounded && code.partial.empty();
     constexpr auto listing=std::is_same_v<Code,FlowListing>;
     const auto item=[&](const auto &it) {
         if constexpr (listing) return *it;
@@ -1240,9 +1240,12 @@ void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool co
     };
     // A possible table with an open local domain supplies no proof of
     // reachability. Do not count a guessed continuation as a live arm.
-    for (const auto &[ip,table]:code.switches)
-        if (table.possible() && !table.checked_local_domain()) return;
-    std::array<std::vector<ExitSite>,4> levels;
+    const auto open=std::ranges::any_of(code.switches,[](const auto &item) {
+        return item.second.possible() && !item.second.checked_local_domain();
+    });
+    const bool local=!open && (code.partial.empty() || code.switch_limited);
+    std::array<std::vector<ExitSite>,5> levels;
+    enum : unsigned { Local, Repeated, Imported, Padded, Direct };
     const auto tail=item(code.ops.rbegin());
     const bool same_tail=complete && code.switches.empty() && code.jumps.empty() &&
                           tail.no_return && tail.flow==Flow::Call && tail.length==5;
@@ -1275,7 +1278,7 @@ void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool co
         auto address=std::uint64_t(call.ip)+call.length;
         unsigned join=index+1;
         while (dest!=code.ops.end() && item(dest).ip==address && !incoming(dest) &&
-               complete && item(dest).flow==Flow::Next && nop(dest)) {
+               bounded && item(dest).flow==Flow::Next && nop(dest)) {
             address+=item(dest).length;
             ++dest;
             ++join;
@@ -1283,19 +1286,20 @@ void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool co
         if (dest==code.ops.end() || address==entry || item(dest).ip!=address || !incoming(dest)) continue;
         const bool direct=call.target!=UINT32_MAX;
         const bool gap=join!=index+1;
-        if (!gap && direct && call.length==5 && local_budget) {
+        if (local && !gap && direct && call.length==5 && local_budget) {
             --local_budget;
             if (calls.ends_cold_arm(call.ip,call.target)) {
-                levels[0].push_back({index,join});
+                levels[Local].push_back({index,join});
                 continue;
             }
         }
-        if (!complete || call.ip<entry || !calls.elf_exit_site(call.ip,
+        if (!bounded || call.ip<entry || !calls.elf_exit_site(call.ip,
                 direct ? std::optional{call.target} : std::nullopt,call.length) || address>=frame_end()) continue;
         if (gap && !image.loader_unchanged(call.ip,static_cast<unsigned>(address-call.ip))) continue;
         const bool corroborated=same_tail && direct && call.target==tail.target && tail.ip>call.ip &&
                                 *exact_end-tail.ip==tail.length;
-        levels[gap ? 3 : corroborated ? 1 : 2].push_back({index,join});
+        const auto proof=(!complete || open) ? Direct : gap ? Padded : corroborated ? Repeated : Imported;
+        levels[proof].push_back({index,join});
     }
     if (std::ranges::all_of(levels,[](const auto &v){return v.empty();})) return;
 
@@ -1311,13 +1315,14 @@ void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool co
         const auto root=cfg.block_at(entry);
         if (root==FunctionCFG::absent) return;
         std::vector<std::uint8_t> cuts(cfg.blocks.size());
-        for (const auto &group:levels) {
+        for (unsigned level=Local;level<Direct;++level) {
+            const auto &group=levels[level];
             if (group.empty()) continue;
             // Local and same-target proofs survive a failed later group.
             for (auto site:group) cuts[cfg.owner[site.index]]=1;
             CFGOrder normal;
             bool covers=normal.prepare(cfg,root,cuts);
-            if (!covers && &group==&levels.back()) {
+            if (!covers && level==Padded) {
                 // A cut can detach a run of alignment NOPs. These are
                 // retained in raw assembly, but cannot witness a join.
                 std::vector<bool> covered(cfg.blocks.size());
@@ -1332,6 +1337,25 @@ void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool co
             for (auto site:group) {
                 if (covers) accepted.push_back(site.index);
                 else cuts[cfg.owner[site.index]]=0;
+            }
+        }
+        // On an unfinished graph we only certify a local pair of
+        // witnesses. Prove both the transfer and its continuation from
+        // entry without any indirect jump or candidate fall-through.
+        // Further unknown edges can add paths, not invalidate these.
+        // The listing's partial reason is deliberately left intact.
+        if (!levels[Direct].empty()) {
+            for (unsigned id=0;id<cfg.blocks.size();++id)
+                if (cfg.instructions[cfg.blocks[id].last].flow==Flow::IndirectJump) cuts[id]=1;
+            for (auto site:levels[Direct]) cuts[cfg.owner[site.index]]=1;
+            CFGOrder direct;
+            direct.prepare(cfg,root,cuts);
+            std::vector<bool> live(cfg.blocks.size());
+            for (auto id:direct.schedule) live[id]=true;
+            for (auto site:levels[Direct]) {
+                const auto call=cfg.owner[site.index],join=cfg.owner[site.join];
+                if (live[call] && live[join] && cfg.blocks[join].first==site.join)
+                    accepted.push_back(site.index);
             }
         }
     }
@@ -1352,11 +1376,11 @@ void refine_exit_joins(const Image &image,std::uint32_t entry,Code &code,bool co
 
 void mark_closed_joins(const Image &image,std::uint32_t entry,FlowListing &code) {
     if (code.labels.size()<2 || code.overlapping || code.resume) return;
-    refine_exit_joins(image,entry,code,code.partial.empty());
+    refine_exit_joins(image,entry,code,true);
 }
 
 void mark_closed_joins(const Image &image,std::uint32_t entry,FunctionCode &code) {
     if (!code.has_targets || code.overlap || code.resume_rva || code.fragment) return;
-    refine_exit_joins(image,entry,code,!code.inferred && !code.windowed && code.partial.empty());
+    refine_exit_joins(image,entry,code,!code.inferred && !code.windowed);
 }
 } // namespace dfa::native

@@ -677,7 +677,9 @@ def check(exe, root):
     nested[0x455]=4  # Ends before the protected CALL completes.
     path.write_bytes(nested)
     assert "error" in call_pages(exe,path,root,"--session","explain call:1030")[0]
-    assert targets(query(nested,"calls direct:entry")[0])==[0x100c,0x1020]
+    before,group,again=query(nested,"calls direct:entry","calls entry","calls direct:entry")
+    assert targets(before)==[0x100c,0x1020] and before==again,(before,again)
+    assert "partial: EH walk" in before["scope"] and "partial: EH walk" in group["scope"],(before,group)
     # A verified jump into another part of the same cold extent must
     # not make the unprotected nested pad a valid CALL path.
     nested[0x240]=0xc3

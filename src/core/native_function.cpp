@@ -3,6 +3,7 @@
 #include "native_apx.hpp"
 #include "native_field_listing.hpp"
 #include "native_exception.hpp"
+#include "native_function_cfg.hpp"
 #include "native_entry_reads.hpp"
 #include "native_stored_bytes.hpp"
 #include "native_choices.hpp"
@@ -55,34 +56,12 @@ void local_call_entries(FunctionCode &code,std::span<const std::uint32_t> entrie
     }
 }
 
-// GNU call-site records are sorted and non-overlapping. A protected
-// call can itself live in a landing pad. Enqueue the nested pad only
-// when that physical call is reached, without adding a normal CFG edge.
-struct CleanupWalk {
-    std::span<const FlowInstruction> normal;
-    bool complete;
-    const std::vector<ExceptionPaths::Path> &paths;
-    std::vector<std::uint32_t> roots;
-    void protect(std::uint32_t pc,std::uint32_t after,std::vector<std::uint32_t> &pending) {
-        const auto it=std::lower_bound(paths.begin(),paths.end(),pc,
-            [](const auto &p,auto ip){return p.end<=ip;});
-        if (it==paths.end() || pc<it->begin || after>it->end) return;
-        const auto pos=std::lower_bound(roots.begin(),roots.end(),it->entry);
-        if (pos!=roots.end() && *pos==it->entry) return;
-        roots.insert(pos,it->entry);
-        pending.push_back(it->entry);
-    }
-    bool rejoined(std::uint32_t pc) const {
-        return complete && std::ranges::binary_search(normal,pc,{},&FlowInstruction::ip);
-    }
-};
-
 // A boundary or interrupt ends a path. An unknown jump can also
 // introduce local predecessors. A budget stop can be retried.
 enum class WalkEnd { Complete, Stopped, Incomplete, Budget };
 WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end, bool operands,
               FunctionCode &code, bool recover_switches = true, unsigned budget=4096,unsigned split_budget=0,
-              TransferView view=TransferView::Full,CleanupWalk *pads=nullptr,
+              TransferView view=TransferView::Full,CFGProtectedCalls *pads=nullptr,
                  std::vector<std::uint32_t> *overlaps=nullptr,const FlowListing *parent=nullptr,bool leaf_only=false) {
     code.bound = end;
     code.inferred = !end.has_value();
@@ -221,7 +200,10 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
             }
             if (cat==ZYDIS_CATEGORY_CALL) {
                 op.no_return=exit_calls.stops(ip,op.direct);
-                if (pads) pads->protect(ip,static_cast<std::uint32_t>(after),pending);
+                if (pads) {
+                    if (auto pad=pads->activate(ip,after)) pending.push_back(pad);
+                    if (pads->invalid) issue("partial protected call");
+                }
             }
             if (terminal(op))
                 break;
@@ -7332,7 +7314,7 @@ static bool separate_cleanup(const FunctionCode &code,const ExceptionPaths &path
 // Report physical call sites only. The listing does not assert an execution
 // order or that all of the calls run when any one operation throws.
 template<class Visit>
-static bool walk_unwind_calls(const Image &image,std::uint32_t begin,std::uint32_t end,CleanupWalk &pads,
+static bool walk_unwind_calls(const Image &image,std::uint32_t begin,std::uint32_t end,CFGProtectedCalls &pads,
                               FunctionCode &cleanup,bool operands,unsigned budget,Visit visit) {
     const auto normal=pads.normal;
     if (normal.empty() || !std::ranges::binary_search(normal,begin,{},&FlowInstruction::ip)) return false;
@@ -7341,23 +7323,12 @@ static bool walk_unwind_calls(const Image &image,std::uint32_t begin,std::uint32
         const auto span=frames.locate(i.ip,true);
         if (!span.second || i.length>span.second-i.ip) return false;
     }
-    auto &roots=pads.roots;
-    std::uint32_t prior_end=0;
-    for (const auto &path:pads.paths) {
-        const auto span=frames.locate(path.begin,true);
-        if (!span.second || path.entry<span.first || path.entry>=span.second || path.begin<prior_end ||
-            path.begin>=path.end || path.end>span.second) return false;
-        prior_end=path.end;
-        auto it=std::ranges::lower_bound(normal,path.begin,{},&FlowInstruction::ip);
-        for (;it!=normal.end() && it->ip<path.end;++it)
-            if (it->flow==Flow::Call && it->length<=path.end-it->ip) {
-                roots.push_back(path.entry);
-                break;
-            }
-    }
+    if (!pads.seed([&](const CFGExceptionEdges::Edge &edge) {
+        const auto span=frames.locate(edge.begin,true);
+        return span.second && edge.target>=span.first && edge.target<span.second && edge.end<=span.second;
+    })) return false;
+    const auto &roots=pads.roots;
     if (roots.empty()) return true;
-    std::sort(roots.begin(),roots.end());
-    roots.erase(std::unique(roots.begin(),roots.end()),roots.end());
     cleanup.fragment=true;
     // The parser already bounds the number of LSDA records. A hundred
     // records can share just one pad. Charge unique decoded instructions,
@@ -7388,15 +7359,16 @@ static bool walk_unwind_calls(const Image &image,std::uint32_t begin,std::uint32
 // argument setup. Never append these independent entries to the normal
 // graph used by guards, callbacks, assembly or a replayed function body.
 std::optional<std::vector<FlowInstruction>> unwind_call_sites(const Image &image,const FlowListing &code,
-                                                              FlowRange range,const ExceptionPaths &paths) {
+                                                              FlowRange range,const ExceptionPaths &paths,bool &partial) {
     if (!range.end || code.ops.empty() || code.overlapping || code.resume || !paths.gnu_roots) return std::nullopt;
     std::pmr::monotonic_buffer_resource storage;
     FunctionCode cleanup(&storage);
-    CleanupWalk pads{code.ops,code.partial.empty(),paths.paths,{}};
+    CFGProtectedCalls pads(paths,code.ops,code.partial.empty());
     std::vector<FlowInstruction> sites;
     if (!walk_unwind_calls(image,range.start,*range.end,pads,cleanup,false,4096,[&](auto ip,const FunctionOp &op) {
         sites.push_back(op.as_flow(ip,image.pe.subsystem));
     })) return std::nullopt;
+    partial|=pads.partial;
     return sites;
 }
 
@@ -7561,7 +7533,7 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
     if (image.project || !paths.gnu_roots || paths.paths.empty()) return;
     std::pmr::monotonic_buffer_resource storage;
     FunctionCode cleanup(&storage);
-    CleanupWalk pads{normal,complete,paths.paths,{}};
+    CFGProtectedCalls pads(paths,normal,complete,caller ? caller->cfg_eh : nullptr);
     FunctionBody calls;
     const bool valid=walk_unwind_calls(image,begin,end,pads,cleanup,true,terse ? 512 : 4096,
                                       [&](auto ip,const FunctionOp &insn) {

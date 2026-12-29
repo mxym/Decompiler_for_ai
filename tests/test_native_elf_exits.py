@@ -332,6 +332,19 @@ def check_detached_joins(query):
         assert {0x1005, 0x100a, 0x1005+d} <= positions, (gap, raw)
         for view in (raw, calls, body):
             assert ("noreturn" in str(view)) == closed, (gap, view)
+    # An unresolved sibling may keep the function partial, but neither
+    # that sibling nor a speculative jump can witness a local join.
+    for caller, imports, closed in (
+            ("50 85 f6 74 0e 85 ff 75 05 e8 42000000 8b 47 14 59 c3 ff e0", {}, True),
+            ("50 85 f6 74 10 85 ff 75 07 e8 42000000 66 90 8b 47 14 59 c3 ff e0", {}, True),
+            ("50 85 f6 74 0e 85 ff 75 05 e8 42000000 8b 47 14 59 c3 ff e0", dict(name="ordinary"), False),
+            ("50 85 f6 74 0f 85 ff eb 00 e8 42000000 85 c0 75 fc 59 c3 ff e0", {}, False)):
+        data = closed_frames(caller=caller, imports=imports)
+        raw, calls = query(data, b"function-asm 1000\ncalls 1000\n")
+        for view in (raw, calls):
+            assert "partial:" in view["scope"], view
+            assert ("noreturn" in str(view)) == closed, (caller, view)
+        assert any(row["rva"] == 0x100e for row in raw["lines"]), raw
     # Padding plus a self-loop is not an independent predecessor.
     data = closed_frames(caller="50 e8 4a000000 66 90 85 c0 75 fc 59 c3", imports={})
     assert "noreturn" not in str(query(data, b"function-asm 1000\ncalls 1000\n"))

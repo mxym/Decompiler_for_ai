@@ -269,7 +269,7 @@ std::span<const std::uint8_t> extent(const Image &image, FlowRange r, unsigned i
 struct SplitLandingPads {
     struct Row {
         ExceptionPaths sites;
-        std::vector<unsigned char> active;
+        CFGProtectedCalls calls;
     };
     std::unordered_map<std::uint32_t,Row> rows;
     std::size_t left=split_landing_budget;
@@ -288,14 +288,15 @@ struct SplitLandingPads {
         if (n>=left) { left=0; incomplete=true; return row; }
         left-=n+1;
         row.sites=std::move(sites);
-        row.active.resize(n);
+        row.calls=CFGProtectedCalls(row.sites);
+        incomplete|=row.calls.invalid;
         return row;
     }
     void append(ExceptionPaths &out) {
         out.split_incomplete=incomplete;
         const auto prior=out.paths.size();
         for (auto &[pc,row]:rows) {
-            for (std::size_t i=0;i<row.active.size();++i) if (row.active[i]) {
+            for (std::size_t i=0;i<row.calls.active.size();++i) if (row.calls.active[i]) {
                 out.paths.push_back(std::move(row.sites.paths[i]));
                 out.cleanup_only&=row.sites.cleanup_only;
             }
@@ -317,6 +318,8 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     const auto initial_budget=budget;
     FunctionRegions regions{image,{r.start,r.start+static_cast<std::uint32_t>(bytes.size())},r.end.has_value()};
     NoReturnCalls exit_calls(image);
+    CFGProtectedCalls primary;
+    if (cleanups) primary=CFGProtectedCalls(*cleanups);
     std::vector<std::uint32_t> todo(entries.begin(),entries.end());
     // The transfer resolver uses call_entries as barriers to register
     // propagation. Every landing pad is an independent entry there too.
@@ -419,18 +422,14 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 op.no_return=exit_calls.stops(op.ip,op.target==missing ? std::nullopt : std::optional{op.target});
                 if (cleanups) {
                     auto *row=split && !local ? &split->row(image,span) : nullptr;
-                    const auto &paths=row ? row->sites.paths : cleanups->paths;
-                    const auto it=std::upper_bound(paths.begin(),paths.end(),ip,
-                        [](auto ip,const auto &p){return ip<p.end;});
-                    if (it!=paths.end() && ip+op.length>it->begin) {
-                        if (ip<it->begin || ip+op.length>it->end) {
-                            issue("partial protected call");
-                            if (split) split->incomplete=true;
-                        } else {
-                            if (row) row->active[it-paths.begin()]=1;
-                            code.labels.push_back(it->entry);
-                            todo.push_back(it->entry);
-                        }
+                    auto &calls=row ? row->calls : primary;
+                    if (auto target=calls.activate(ip,std::uint64_t(ip)+op.length)) {
+                        code.labels.push_back(target);
+                        todo.push_back(target);
+                    }
+                    if (calls.invalid || calls.partial) {
+                        issue("partial protected call");
+                        if (split) split->incomplete=true;
                     }
                 }
             }
@@ -3384,7 +3383,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         (fn.code.partial.empty() || !state->image.symbols))
         out.direct_call_owner=(std::uint64_t(range.start)<<32)|*range.end;
     if (paths && !fn.unwind_sites && !fn.unwind_partial) {
-        fn.unwind_sites=unwind_call_sites(state->image,fn.code,range,*paths);
+        fn.unwind_sites=unwind_call_sites(state->image,fn.code,range,*paths,fn.unwind_partial);
         if (!fn.unwind_sites) fn.unwind_partial=true;
         else {
             fn.bytes+=fn.unwind_sites->capacity()*sizeof(Op);

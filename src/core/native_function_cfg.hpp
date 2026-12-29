@@ -90,6 +90,43 @@ struct CFGExceptionEdges {
     std::size_t storage_bytes() const { return sizeof(*this)+edges.capacity()*sizeof(Edge); }
 };
 
+// Sparse activation of exception edges for an instruction stream. The
+// immutable graph is sorted by destination. A private index in protected
+// PC order references those same edges. It is present only for verified
+// non-overlapping call-site records, never for a C++ action stack.
+struct ExceptionPaths;
+struct CFGProtectedCalls {
+    std::span<const FlowInstruction> normal;
+    std::vector<std::uint32_t> roots;
+    std::vector<bool> active;
+    bool complete=false,invalid=false,partial=false;
+    CFGProtectedCalls()=default;
+    CFGProtectedCalls(const ExceptionPaths &paths,std::span<const FlowInstruction> normal={},
+                      bool complete=false,std::shared_ptr<const CFGExceptionEdges> existing={});
+    // Returns a target only on first activation. Distinct intervals
+    // targeting the same code still retain independent row evidence.
+    std::uint32_t activate(std::uint32_t pc,std::uint64_t after);
+    bool rejoined(std::uint32_t ip) const {
+        return complete && std::ranges::binary_search(normal,ip,{},&FlowInstruction::ip);
+    }
+    template<class Check>
+    bool seed(Check valid) {
+        if (invalid) return false;
+        for (const auto row:sites) if (!valid(graph->edges[row.edge])) return false;
+        for (const auto &op:normal) if (op.flow==Flow::Call) {
+            activate(op.ip,std::uint64_t(op.ip)+op.length);
+            if (invalid) return false;
+        }
+        std::ranges::sort(roots);
+        return true;
+    }
+private:
+    struct Source { unsigned edge,first; };
+    std::shared_ptr<const CFGExceptionEdges> graph;
+    std::vector<Source> sites;
+    std::vector<bool> queued;
+};
+
 // Refine the same instruction graph for consumers that transfer facts
 // at calls. Extra cuts are ordinary starts, never exceptional inputs.
 // Alias analysis must also account for possible local successors that

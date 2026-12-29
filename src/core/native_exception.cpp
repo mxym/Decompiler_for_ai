@@ -2522,6 +2522,54 @@ std::shared_ptr<const CFGExceptionEdges> ExceptionPaths::graph_edges() const {
     return result;
 }
 
+CFGProtectedCalls::CFGProtectedCalls(const ExceptionPaths &paths,std::span<const FlowInstruction> ops,
+                                    bool closed,std::shared_ptr<const CFGExceptionEdges> existing)
+    : normal(ops),complete(closed),graph(existing ? std::move(existing) : paths.graph_edges()) {
+    if (paths.paths.empty()) return;
+    if (!graph || !paths.gnu_roots) { invalid=true; return; }
+    const auto &edges=graph->edges;
+    const auto offset=[&](const auto *p) { return static_cast<unsigned>(p-edges.data()); };
+    sites.reserve(paths.paths.size());
+    std::uint32_t prior=0;
+    for (const auto &p:paths.paths) {
+        if (!p.entry || p.begin<prior || p.begin>=p.end || !p.ranges.empty() || p.pc_incomplete) {
+            invalid=true;
+            return;
+        }
+        const auto landing=graph->to(p.entry);
+        const auto at=std::ranges::lower_bound(landing,std::pair{p.begin,p.end},{},
+            [](const auto &edge) {return std::pair{edge.begin,edge.end};});
+        if (at==landing.end() || at->begin!=p.begin || at->end!=p.end) {
+            invalid=true;
+            return;
+        }
+        sites.push_back({offset(&*at),offset(landing.data())});
+        prior=p.end;
+    }
+    queued.resize(edges.size());
+    active.resize(sites.size());
+}
+
+std::uint32_t CFGProtectedCalls::activate(std::uint32_t pc,std::uint64_t after) {
+    if (invalid || sites.empty()) return 0;
+    const auto it=std::upper_bound(sites.begin(),sites.end(),pc,
+        [&](auto key,Source row){return key<graph->edges[row.edge].end;});
+    if (it==sites.end()) return 0;
+    const auto &edge=graph->edges[it->edge];
+    if (after<=edge.begin) return 0;
+    if (pc<edge.begin || after>edge.end || after<=pc) {
+        // Bad coverage of one call cannot hide a complete record
+        // elsewhere, even in a different pad of the same function.
+        partial=true;
+        return 0;
+    }
+    active[it-sites.begin()]=true;
+    if (queued[it->first]) return 0;
+    queued[it->first]=true;
+    if (!normal.empty()) roots.push_back(edge.target);
+    return edge.target;
+}
+
 std::string ExceptionPaths::scope() const {
     auto result=format;
     if (split_incomplete) result+="; partial: nested EH";

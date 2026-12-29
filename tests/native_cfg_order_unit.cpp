@@ -1,5 +1,6 @@
 // Independent reachability oracle for the two CFG projections.
 #include "native_function.hpp"
+#include "native_exception.hpp"
 #include "native_liveness.hpp"
 #include "native_use.hpp"
 #include "native_function_cfg.hpp"
@@ -231,6 +232,35 @@ void projections() {
     require(exact.prepare_window(10,dense) && exact.prepare_window(10,dense),"inclusive window bound");
 }
 
+void exceptions() {
+    // Source order differs from landing order. The first two protected
+    // calls share a pad and a third call is discovered in that pad.
+    ExceptionPaths paths;
+    paths.gnu_roots=true;
+    paths.paths={{100,"landing pad","",10,15},{100,"landing pad","",20,30},
+                 {50,"landing pad","",100,105},{40,"landing pad","",110,115}};
+    const std::array<FlowInstruction,4> normal{{
+        {10,500,5,Flow::Call},{15,101,5,Flow::Call},{21,600,6,Flow::Call},{32,0,1,Flow::Stop}}};
+    const auto edges=paths.graph_edges();
+    CFGProtectedCalls pads(paths,normal,true,edges);
+    require(pads.seed([](const auto &){return true;}),"valid unwind sites");
+    require(pads.roots==std::vector<std::uint32_t>{100},"single landing entry");
+    require(pads.active==std::vector<bool>{true,true,false,false},"independent PC intervals");
+    require(pads.activate(100,105)==50 && !pads.activate(100,105),"nested landing");
+    require(pads.roots==std::vector<std::uint32_t>{100,50},"retain nested landing for boundary validation");
+    require(pads.rejoined(32) && !pads.rejoined(31),"normal continuation");
+    require(!pads.activate(109,114) && pads.partial && !pads.invalid && !pads.active[3],"straddling call");
+    CFGProtectedCalls other(paths,normal,false,edges);
+    require(!other.rejoined(10) && other.activate(21,23)==100,"independent projection");
+    require(!other.activate(28,31) && other.partial && !other.invalid,"end of interval");
+    require(other.activate(110,115)==40,"disjoint landing after a bad interval");
+    paths.paths[1].begin=14;
+    require(CFGProtectedCalls(paths).invalid,"overlapping protected PC intervals");
+    paths.paths[1].begin=20;
+    paths.paths[0].entry=20;
+    require(CFGProtectedCalls(paths,normal,true,edges).invalid,"stale exception graph");
+}
+
 void partition() {
     FlowListing listing;
     listing.ops={{3,200,1,Flow::Call},{4,UINT32_MAX,1,Flow::Next},{5,UINT32_MAX,1,Flow::IndirectJump},
@@ -255,6 +285,7 @@ int main() {
     try {
         projections();
         partition();
+        exceptions();
         consumers();
         graphs();
     } catch (const std::exception &e) {
