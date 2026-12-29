@@ -683,6 +683,25 @@ def joins(exe, path):
     assert [row["rva"] for row in reg["lines"]] == [end-5], reg
     assert all("partial: stack predecessor budget" in row["scope"] for row in (cold, reg))
 
+    # Exhaust the entry proof, then require a distinct full-block visit
+    # on a back edge. A changed stack depth must not merge two offsets
+    # at the same physical block. A torn overwrite is not a source.
+    pre = "4883ec48 " + diamond*11200 + "48894c2420 85c0 7405 4889542420 "
+    ip = 0x1000 + len(bytes.fromhex(pre))
+    incoming = [ip-14, ip-5]
+    for update, expected in (("4883ec08 4883c408", incoming),
+                             ("4c89442420", incoming + [ip+5]),
+                             ("88442423", []), ("4883ec08", [])):
+        loop = bytes.fromhex("488b442420 " + update + " 85ff75")
+        fixture(path, pre + loop.hex() + f"{255-len(loop):02x}")
+        direct, via = f"origin {ip:x},mem64[rsp+32]", f"origin {ip+5:x},rax"
+        a, b, warm = session(exe, path, direct, via, direct)
+        assert a == warm and [a, b] == session(exe, path, via, direct)[::-1]
+        assert [row["rva"] for row in a["lines"]] == expected, (update, a)
+        assert [row["rva"] for row in b["lines"]] == [ip] + expected, (update, b)
+        assert all(("partial: stack predecessor budget" in row["scope"]) == (not expected)
+                   for row in (a, b)), (a, b)
+
 
 def elf_contracts(exe, path):
     from test_sys_sysv_paths import imported

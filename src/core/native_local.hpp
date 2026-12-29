@@ -227,12 +227,6 @@ struct StackOrigin {
         unsigned vector_lanes=0; // 32-bit lanes of the register at the store.
         std::string_view extended{};
     };
-    // A large graph can still have a short proof. Starting with the
-    // queried byte range at block exit, translate it to block entry or
-    // record the complete reaching write and stop on that path.
-    enum class Step { Earlier, Stored, Unknown };
-    Step preceding(const Image &image,std::span<const FlowInstruction> code,const FlowInstruction *load,
-                   const OriginScan::StackRead &read,OriginCache &cache,std::int64_t &slot);
     bool normalize_stores();
     std::vector<Store> stores;
     std::string incoming;
@@ -284,7 +278,8 @@ std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const 
 // The ordinary graph is borrowed for the duration of one lookup.
 // Exhaustion always clears remaining, including during predecessor indexing.
 std::optional<StackOrigin> stack_origin(const Image &image,const FunctionCFG &cfg,std::uint32_t entry,
-    std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache);
+    std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache,
+    unsigned *nearby=nullptr);
 // Block 0 contains the read. The other blocks form its predecessor closure.
 std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,std::span<const StackBlock> blocks,
                                         unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache);

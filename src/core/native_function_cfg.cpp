@@ -386,14 +386,8 @@ const MicroIR &FunctionCFG::micro_ir() const {
 std::vector<bool> FunctionCFG::reaching(unsigned sink) const {
     if (sink>=blocks.size()) return {};
     std::vector<bool> seen(blocks.size());
-    std::vector<unsigned> pending{sink};
-    seen[sink]=true;
-    for (std::size_t i=0;i<pending.size();++i) {
-        for (auto id:predecessors(pending[i])) if (!seen[id]) {
-            seen[id]=true;
-            pending.push_back(id);
-        }
-    }
+    std::vector<unsigned> pending;
+    reaching(sink,pending,seen,[&](unsigned id,unsigned){return std::optional{predecessors(id)};});
     return seen;
 }
 

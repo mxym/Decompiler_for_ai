@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <map>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -188,6 +189,33 @@ struct FunctionCFG {
     // All blocks from which this sink can be reached on ordinary
     // edges. An interior source is valid up to the end of its block.
     std::vector<bool> reaching(unsigned sink) const;
+    // A sparse demand also needs the consumer lists in discovery order.
+    // Record one-based ranks only in that mode. An empty parent range
+    // denotes a root, a missing range rejects the entire projection.
+    template<class Row,class Marks,class Parents,class Edge=std::nullptr_t>
+    static bool reaching(unsigned sink,std::vector<Row> &rows,Marks &seen,Parents parents,Edge edge=nullptr) {
+        constexpr bool ranked=!std::is_same_v<Edge,std::nullptr_t>;
+        const auto add=[&](unsigned id) {
+            auto &&at=seen[id];
+            if (!at) {
+                rows.push_back({id});
+                if constexpr (ranked) at=unsigned(rows.size());
+                else at=true;
+            }
+            if constexpr (ranked) return unsigned(at)-1;
+        };
+        add(sink);
+        for (unsigned i=0;i<rows.size();++i) {
+            const auto sources=parents(rows[i],i);
+            if (!sources) return false;
+            for (auto id:*sources) {
+                if constexpr (ranked) {
+                    if (!edge(add(id),i)) return false;
+                } else add(id);
+            }
+        }
+        return true;
+    }
     std::vector<unsigned> acyclic_order(unsigned root) const;
     bool external(unsigned block) const;
     // The selector must be proved at the first indexed read in a Cases

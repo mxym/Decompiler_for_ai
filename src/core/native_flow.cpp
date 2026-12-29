@@ -1898,51 +1898,6 @@ NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned heade
     return out;
 }
 
-// A nearby store can dominate the read without dominating every path
-// through the rest of the function. Walk only as far as the first full
-// definition on each arm. The prefix at the load and the whole block on
-// a back edge are distinct visits, just as in the entry-based analysis.
-static std::optional<StackOrigin> nearby_stack_stores(const FlowAnalysis &g,const Image &image,
-        std::uint32_t entry,unsigned block,std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining) {
-    if (g.cfg->has_extra_entry(entry) || !g.code.partial.empty() ||
-        g.code.switch_limited || g.code.overlapping || g.code.resume || !remaining) return {};
-    const auto ops=std::span(g.code.ops);
-    const auto &first=g.cfg->blocks[block];
-    const auto prefix=ops.subspan(first.first,first.last+1-first.first);
-    const auto at=std::ranges::lower_bound(prefix,ip,{},&Op::ip);
-    if (at==prefix.end() || at->ip!=ip) return {};
-
-    StackOrigin result;
-    std::unordered_map<unsigned,std::int64_t> seen;
-    std::vector<unsigned> todo;
-    auto visit=[&](unsigned id,std::span<const Op> code,const Op *load,std::int64_t slot) {
-        if (code.size()>=remaining) {remaining=0; return false;}
-        remaining-=static_cast<unsigned>(code.size())+1;
-        const auto step=result.preceding(image,code,load,read,g.origin,slot);
-        if (step==StackOrigin::Step::Stored) return true;
-        if (step==StackOrigin::Step::Unknown || g.cfg->predecessors(id).empty()) return false;
-        // Reaching the function entry is not a proof of a store, even
-        // when a loop jumps back to it after an assignment.
-        if (ops[g.cfg->blocks[id].first].ip==entry) return false;
-        for (auto pred:g.cfg->predecessors(id)) {
-            if (!remaining) return false;
-            --remaining;
-            const auto [it,fresh]=seen.try_emplace(pred,slot);
-            if (fresh) todo.push_back(pred);
-            else if (it->second!=slot) return false;
-        }
-        return true;
-    };
-    if (!visit(block,prefix.first(at-prefix.begin()),&*at,0)) return {};
-    for (std::size_t i=0;i<todo.size();++i) {
-        const auto id=todo[i];
-        const auto &b=g.cfg->blocks[id];
-        if (!visit(id,ops.subspan(b.first,b.last+1-b.first),nullptr,seen.at(id))) return {};
-    }
-    if (result.stores.empty() || !result.normalize_stores()) return {};
-    return result;
-}
-
 // A failed optional slice must not spend the budget reserved for
 // another operand's input chain or the next ordinary frame proof.
 struct StackWork {
@@ -1964,16 +1919,10 @@ struct StackWork {
 // store. Never use it to bypass an ambiguous write or an extra entry.
 std::optional<StackOrigin> stack_predecessors(const FlowAnalysis &g,const Image &image,std::uint32_t entry,
                                              std::uint32_t ip,const OriginScan::StackRead &read,StackWork &work) {
-    const auto first=g.cfg->block_at(ip);
-    if (first==missing) return {};
-    auto &remaining=work.primary;
-    auto nearby=[&] {
-        auto source=nearby_stack_stores(g,image,entry,first,ip,read,work.nearby);
-        work.truncated|=!source;
-        return source;
-    };
-    auto source=stack_origin(image,*g.cfg,entry,ip,read,remaining,g.origin);
-    if (!source && !remaining) return nearby();
+    if (g.cfg->block_at(ip)==missing) return {};
+    const bool closed=g.code.partial.empty() && !g.code.switch_limited && !g.code.overlapping && !g.code.resume;
+    auto source=stack_origin(image,*g.cfg,entry,ip,read,work.primary,g.origin,closed ? &work.nearby : nullptr);
+    work.truncated|=!source && !work.primary;
     return source;
 }
 

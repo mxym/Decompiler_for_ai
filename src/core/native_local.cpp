@@ -31,7 +31,6 @@ extern "C" {
 #include <charconv>
 #include <cstring>
 #include <list>
-#include <queue>
 #include <set>
 #include <unordered_map>
 
@@ -287,6 +286,10 @@ struct Frame {
     StackEpoch epoch=0;
     std::int64_t value(ZydisRegister r) const {
         return r==ZYDIS_REGISTER_RSP ? sp : r==ZYDIS_REGISTER_RBP ? bp : unknown;
+    }
+    std::int64_t address(const OriginScan::StackRead &read) const {
+        const auto base=read.offset ? value(read.base) : memory;
+        return base==unknown ? unknown : base+read.offset.value_or(0)+read.byte;
     }
 };
 bool stack_address_operand(const Instruction &op,const ZydisDecodedOperand &v) {
@@ -616,10 +619,10 @@ struct StackTransfer {
             frame.entry_coordinates=false;
             frame.epoch=epoch;
         }
-        enum class Merge { Same, Changed, Incompatible };
-        Merge merge(const State &other,bool pairs=false) {
+        // Empty means the two arrivals have incompatible stack coordinates.
+        std::optional<bool> merge(const State &other,bool pairs=false) {
             if (frame.sp!=other.frame.sp || frame.epoch!=other.frame.epoch ||
-                frame.entry_coordinates!=other.frame.entry_coordinates) return Merge::Incompatible;
+                frame.entry_coordinates!=other.frame.entry_coordinates) return {};
             bool changed=false;
             if (frame.bp!=Frame::unknown && frame.bp!=other.frame.bp) {
                 frame.bp=Frame::unknown;
@@ -660,7 +663,7 @@ struct StackTransfer {
             };
             weaken(regs.values,other.regs.values);
             weaken(regs.extended,other.regs.extended);
-            return changed ? Merge::Changed : Merge::Same;
+            return changed;
         }
     };
     using FrameEffect=OriginCache::Data::FrameEffect;
@@ -985,49 +988,62 @@ struct StackPrefix {
     unsigned through=0;
     bool valid=true;
 
-    static bool transfer(const Decoder &decoder,const Image &image,std::uint32_t ip,
-                         unsigned n,State &state,MemoryTrace &out,Options options,
-                         std::int64_t *slot=nullptr,bool *cut=nullptr) {
-        const auto epoch=state.frame.epoch;
-        auto write=StackTransfer::advance(decoder,image,ip,state,options.abi,options.vectors,slot,false,cut);
-        if (options.mode==Mode::Graph || options.mode==Mode::Unwind) {
-            if (!state.frame.entry_coordinates && !state.frame.epoch) return false;
-            if (state.frame.sp==Frame::unknown) {
-                // Fresh writes after the same adjustment can reach a join.
-                // The epoch cannot supply an entry or unwind coordinate.
-                if (options.mode==Mode::Unwind || ip==UINT32_MAX) return false;
-                state.restart(ip+1);
-                write=MemoryDef::barrier();
-            }
-        } else if (state.frame.sp==Frame::unknown &&
-                   (options.mode==Mode::Local || (options.abi && state.frame.bp==Frame::unknown))) {
-            // A register path may still use an intact frame pointer.
-            // An explicit local lookup instead starts a fresh allocation.
-            state.restart(epoch+1);
-            write=MemoryDef::barrier();
-        } else state.frame.epoch=epoch;
-        write.epoch=epoch;
-        out.append(n,write);
-        return true;
-    }
     static std::uint32_t address(std::uint32_t ip) { return ip; }
     static std::uint32_t address(const FlowInstruction &op) { return op.ip; }
-    void extend(const Decoder &decoder,const Image &image,const auto &code,State &tail,Options options) {
-        while (valid && through<code.size()) {
-            const auto n=through++;
-            auto before=tail.frame;
-            bool cut=false;
-            valid=transfer(decoder,image,address(code[n]),n,tail,writes,options,&before.memory,
-                           options.mode==Mode::Path || options.mode==Mode::Local ? &cut : nullptr);
-            if (cut) cuts.push_back(n);
-            if (!coordinates.empty() && before.memory==Frame::unknown) {
-                const auto &last=coordinates.back().frame;
-                if (before.sp==last.sp && before.bp==last.bp && before.epoch==last.epoch &&
-                    before.entry_coordinates==last.entry_coordinates &&
-                    before.assumes_call_frame==last.assumes_call_frame) continue;
-            }
-            coordinates.push_back({n,before});
+    void note(Frame before,bool cut) {
+        const auto n=through++;
+        if (cut) cuts.push_back(n);
+        if (!coordinates.empty() && before.memory==Frame::unknown) {
+            const auto &last=coordinates.back().frame;
+            if (before.sp==last.sp && before.bp==last.bp && before.epoch==last.epoch &&
+                before.entry_coordinates==last.entry_coordinates &&
+                before.assumes_call_frame==last.assumes_call_frame) return;
         }
+        coordinates.push_back({n,before});
+    }
+    // A predecessor needs just its sparse writes and output state. Only
+    // a block containing a demand retains per-position frame coordinates.
+    static bool transfer(const Decoder &decoder,const Image &image,const auto &code,State &state,
+                         MemoryTrace &out,Options options,bool unwinds=false,StackPrefix *history=nullptr) {
+        const bool graph=options.mode==Mode::Graph || options.mode==Mode::Unwind;
+        const auto end=unsigned(code.size())-unwinds;
+        for (unsigned n=history ? history->through : 0;n<end;++n) {
+            const auto ip=address(code[n]);
+            auto before=state.frame;
+            bool cut=false;
+            auto write=StackTransfer::advance(decoder,image,ip,state,options.abi,options.vectors,
+                                              history ? &before.memory : nullptr,false,history && !graph ? &cut : nullptr);
+            if (history) history->note(before,cut);
+            if (graph) {
+                if (!state.frame.entry_coordinates && !state.frame.epoch) return false;
+                if (state.frame.sp==Frame::unknown) {
+                    // Fresh writes after the same adjustment can reach a join.
+                    // The epoch cannot supply an entry or unwind coordinate.
+                    if (options.mode==Mode::Unwind || ip==UINT32_MAX) return false;
+                    state.restart(ip+1);
+                    write=MemoryDef::barrier();
+                }
+            } else if (state.frame.sp==Frame::unknown &&
+                       (options.mode==Mode::Local || (options.abi && state.frame.bp==Frame::unknown))) {
+                // A register path may still use an intact frame pointer.
+                // An explicit local lookup instead starts a fresh allocation.
+                state.restart(before.epoch+1);
+                write=MemoryDef::barrier();
+            } else state.frame.epoch=before.epoch;
+            write.epoch=before.epoch;
+            out.append(n,write);
+        }
+        if (unwinds) {
+            // No normal-return summary or register alias survives unwind.
+            state.regs={};
+            state.frame.bp=Frame::unknown;
+            state.frame.assumes_call_frame=true;
+            out.append(end,{state.frame.sp,-1});
+        }
+        return true;
+    }
+    void extend(const Decoder &decoder,const Image &image,const auto &code,State &tail,Options options) {
+        if (valid) valid=transfer(decoder,image,code,tail,writes,options,false,this);
         after=tail.frame;
     }
     Frame at(unsigned n) const {
@@ -1191,14 +1207,14 @@ struct CallerWrites {
         bool merge(const Input &rhs) {
             if (!valid) return false;
             const auto change=state.merge(rhs.state,true);
-            valid=rhs.valid && change!=StackTransfer::State::Merge::Incompatible;
+            valid=rhs.valid && change.has_value();
             const bool extra=(rhs.aliases&~aliases) || (rhs.escaped && !escaped) ||
                              (supplied&~rhs.supplied) || (reloaded&~rhs.reloaded);
             supplied&=rhs.supplied;
             reloaded&=rhs.reloaded;
             aliases|=rhs.aliases;
             escaped|=rhs.escaped;
-            return spills.merge(rhs.spills) || extra || !valid || change!=StackTransfer::State::Merge::Same;
+            return spills.merge(rhs.spills) || extra || !valid || *change;
         }
         void note_stack() {
             if (state.frame.bp!=Frame::unknown) aliases|=1u<<5;
@@ -4183,8 +4199,8 @@ struct FrameInput {
     bool merge(const FrameInput &rhs) {
         if (!valid) return false;
         const auto change=state.merge(rhs.state);
-        valid=rhs.valid && save==rhs.save && change!=StackTransfer::State::Merge::Incompatible;
-        return !valid || change!=StackTransfer::State::Merge::Same;
+        valid=rhs.valid && save==rhs.save && change.has_value();
+        return !valid || *change;
     }
 };
 
@@ -4924,35 +4940,6 @@ bool StackOrigin::normalize_stores() {
     return true;
 }
 
-StackOrigin::Step StackOrigin::preceding(const Image &image,std::span<const FlowInstruction> code,
-        const FlowInstruction *load,const OriginScan::StackRead &read,OriginCache &cache,std::int64_t &slot) {
-    // RSP is zero at *this* block's entry. No register alias, frame
-    // pointer or assumption about a function argument is inherited.
-    const Decoder decoder(&cache);
-    StackPrefix prefix;
-    StackTransfer::State state;
-    prefix.extend(decoder,image,code,state,{true,read.offset || read.vector_load,StackPrefix::Mode::Path});
-    const auto &frame=prefix.after;
-    assumes_call_frame|=frame.assumes_call_frame;
-    if (load && !read.offset) {
-        slot=Frame::unknown;
-        StackTransfer::advance(decoder,image,load->ip,state,true,read.vector_load,&slot);
-        if (slot==Frame::unknown) return Step::Unknown;
-        slot+=read.byte;
-    } else {
-        const auto base=frame.value(load ? read.base : ZYDIS_REGISTER_RSP);
-        if (base==Frame::unknown) return Step::Unknown;
-        slot=base+(load ? *read.offset+std::int64_t(read.byte) : slot);
-    }
-    const auto &writes=prefix.writes;
-    const auto match=writes.reaching(static_cast<unsigned>(code.size()),{slot,read.bits,frame.epoch});
-    if (match.overlap==AliasClass::NoAlias)
-        return frame.entry_coordinates ? Step::Earlier : Step::Unknown;
-    if (match.overlap!=AliasClass::MustAlias) return Step::Unknown;
-    return record_store(decoder,image,code,match.position,writes[match.position],slot,read,*this)
-        ? Step::Stored : Step::Unknown;
-}
-
 // A normal lookup borrows the graph, including its predecessor lists and
 // instruction IDs. Single paths and exceptional prefixes supply explicit
 // block slices. An unwind prefix never appears in a normal lookup.
@@ -5025,44 +5012,80 @@ struct StackPlan : StackPrefix {
         return true;
     }
 
+    // A prefix at the load and a whole block on a back edge are
+    // different demands. Translate RSP from exit to entry, stopping
+    // each path at its first complete definition. No GPR crosses an
+    // edge here and this proof cannot compete with the ordinary one.
+    static std::optional<StackOrigin> nearby(const Image &image,const Decoder &decoder,std::uint32_t entry,
+            const StackRegion &region,const OriginScan::StackRead &read,unsigned &remaining) {
+        struct Need { unsigned id; std::int64_t slot=Frame::unknown; };
+        std::vector<Need> rows;
+        std::unordered_map<unsigned,unsigned> seen;
+        StackOrigin result;
+        std::int64_t at=Frame::unknown;
+        const auto parents=[&](const Need &row,unsigned index) -> std::optional<std::span<const unsigned>> {
+            const auto id=index ? row.id : region.use;
+            const auto block=region.code(id);
+            const auto code=index ? block : block.first(region.load);
+            if (!charge(remaining,code.size()+1)) return {};
+            State state;
+            MemoryTrace writes;
+            transfer(decoder,image,code,state,writes,{true,read.offset || read.vector_load,Mode::Path});
+            auto frame=state.frame;
+            result.assumes_call_frame|=frame.assumes_call_frame;
+            if (!index && !read.offset)
+                StackTransfer::advance(decoder,image,block[region.load].ip,state,true,read.vector_load,&frame.memory);
+            if (index && frame.sp==Frame::unknown) return {};
+            at=index ? frame.sp+row.slot : frame.address(read);
+            if (at==Frame::unknown) return {};
+            const auto hit=writes.reaching(unsigned(code.size()),{at,read.bits,frame.epoch});
+            if (hit.overlap==AliasClass::MustAlias &&
+                record_store(decoder,image,code,hit.position,writes[hit.position],at,read,result))
+                return std::span<const unsigned>{};
+            if (hit.overlap!=AliasClass::NoAlias || !frame.entry_coordinates || block.front().ip==entry ||
+                region.parents(id).empty()) return {};
+            return region.parents(id);
+        };
+        const auto edge=[&](unsigned from,unsigned) {
+            if (!charge(remaining,1)) return false;
+            auto &slot=rows[from].slot;
+            if (slot==Frame::unknown) slot=at;
+            return slot==at;
+        };
+        if (!FunctionCFG::reaching(FunctionCFG::absent,rows,seen,parents,edge) ||
+            result.stores.empty() || !result.normalize_stores()) return {};
+        return result;
+    }
+
     bool prepare(const Decoder &decoder,const Image &image,std::uint32_t entry,const StackRegion &region,
                  bool vectors,bool earlier,unsigned &remaining) {
         const auto budget=remaining;
+        AbiArrivals<State> inputs;
         struct Node {
             unsigned id;
             std::span<const FlowInstruction> code;
             std::vector<unsigned> children;
             MemoryTrace writes;
-            bool seen=false,queued=false;
+            AbiArrivals<State>::Slot input;
         };
-        // Select the predecessor closure without copying predecessor lists.
         std::vector<Node> nodes;
-        std::unordered_map<unsigned,unsigned> indices;
-        const auto select=[&](unsigned id) {
-            const auto [it,fresh]=indices.try_emplace(id,static_cast<unsigned>(nodes.size()));
-            if (fresh) nodes.push_back({id,region.code(id)});
-            return it->second;
-        };
-        select(region.use);
+        std::unordered_map<unsigned,unsigned> seen;
         std::size_t prior=0;
-        for (unsigned i=0;i<nodes.size();++i) {
-            const auto id=nodes[i].id;
-            const auto code=nodes[i].code;
-            if (code.empty() || (region.unwinds(id) && (!earlier || !i || code.back().flow!=Flow::Call))) return false;
+        const auto parents=[&](Node &node,unsigned i) -> std::optional<std::span<const unsigned>> {
+            const auto id=node.id;
+            if (!region.cfg && id>=region.prefixes.size()) return {};
+            const auto code=node.code=region.code(id);
+            if (code.empty() || (region.unwinds(id) && (!earlier || !i || code.back().flow!=Flow::Call))) return {};
             if (code.front().ip==entry) initial=id;
-            const auto parents=region.parents(id);
-            if (region.cfg) {
-                if (region.cfg->external(id) || region.cfg->call_entry(id,entry)) return false;
-                if (!charge(remaining,parents.size()+1)) return false;
-            }
+            const auto sources=region.parents(id);
+            if (region.cfg && (region.cfg->external(id) || region.cfg->call_entry(id,entry) ||
+                               !charge(remaining,sources.size()+1))) return {};
             if (i) prior+=code.size();
-            if (prior>remaining) { remaining=0; return false; }
-            for (auto p:parents) {
-                if (!region.cfg && p>=region.prefixes.size()) return false;
-                const auto source=select(p);
-                nodes[source].children.push_back(i);
-            }
-        }
+            if (prior>remaining) { remaining=0; return {}; }
+            return sources;
+        };
+        if (!FunctionCFG::reaching(region.use,nodes,seen,parents,
+                [&](unsigned from,unsigned to){nodes[from].children.push_back(to); return true;})) return false;
         cycle=!nodes.front().children.empty();
         if (prior+(cycle ? nodes.front().code.size() : region.load+1)>remaining) {
             remaining=0;
@@ -5070,26 +5093,27 @@ struct StackPlan : StackPrefix {
         }
         if (initial==FunctionCFG::absent) return false;
 
-        // Joins can only lose a frame pointer or register alias. Replays
-        // replace the sparse definitions and pay the full instruction cost.
-        std::priority_queue<unsigned> pending;
-        const auto enqueue=[&](unsigned i) {
-            if (!nodes[i].queued && (i || cycle)) {
-                nodes[i].queued=true;
-                pending.push(i);
+        // Keep the reverse discovery order and the original replay costs.
+        // An acyclic use needs its input but no full-block exit.
+        std::vector<unsigned> pending;
+        const auto offer=[&](unsigned i,const State &state) {
+            auto &slot=nodes[i].input;
+            const bool queued=slot.first!=inputs.none && inputs.rows[slot.first].pending;
+            const auto effect=inputs.offer(slot,i,state,*this,unsigned(nodes.size()));
+            if (effect && *effect && !queued && (i || cycle)) {
+                pending.push_back(i);
+                std::push_heap(pending.begin(),pending.end());
             }
-            nodes[i].seen=true;
+            return effect.has_value();
         };
         for (unsigned i=0;i<nodes.size();++i)
-            if (nodes[i].code.front().ip==entry) enqueue(i);
-        std::vector<State> inputs(nodes.size());
-        while (!pending.empty()) {
-            const auto i=pending.top();
-            pending.pop();
+            if (nodes[i].code.front().ip==entry && !offer(i,{})) return false;
+        const auto visit=[&](unsigned i) {
             auto &node=nodes[i];
-            node.queued=false;
+            auto &arrival=inputs.rows[node.input.first];
+            arrival.pending=false;
             node.writes.clear();
-            auto state=inputs[i];
+            auto state=arrival.value;
             if (!charge(remaining,node.code.size()+node.children.size())) return false;
             if (!i) {
                 tail=state;
@@ -5099,33 +5123,15 @@ struct StackPlan : StackPrefix {
                 extend(decoder,image,node.code,tail,{true,vectors,earlier ? Mode::Unwind : Mode::Graph});
                 if (!valid) return false;
                 state=tail;
-            } else for (unsigned n=0;n<node.code.size();++n) {
-                if (region.unwinds(node.id) && n+1==node.code.size()) {
-                    // Keep only the hypothetical caller RSP. Normal-return
-                    // summaries and register aliases do not survive unwind.
-                    state.regs={};
-                    state.frame.bp=Frame::unknown;
-                    state.frame.assumes_call_frame=true;
-                    node.writes.append(n,{state.frame.sp,-1});
-                } else if (!transfer(decoder,image,node.code[n].ip,n,state,node.writes,
-                                     {true,vectors,earlier ? Mode::Unwind : Mode::Graph})) return false;
-            }
-            for (auto child:node.children) {
-                if (!nodes[child].seen) {
-                    inputs[child]=state;
-                    enqueue(child);
-                    continue;
-                }
-                const auto change=inputs[child].merge(state);
-                if (change==State::Merge::Incompatible) return false;
-                if (change==State::Merge::Changed) enqueue(child);
-            }
-        }
-        if (!nodes.front().seen) return false;
-        if (!cycle) tail=std::move(inputs.front());
+            } else if (!transfer(decoder,image,node.code,state,node.writes,
+                                 {true,vectors,earlier ? Mode::Unwind : Mode::Graph},region.unwinds(node.id))) return false;
+            for (auto child:node.children) if (!offer(child,state)) return false;
+            return true;
+        };
+        if (!abi_work(pending,visit,std::less<unsigned>{}) || inputs.rows.size()!=nodes.size()) return false;
+        if (!cycle) tail=std::move(inputs.rows[nodes.front().input.first].value);
         for (unsigned i=1;i<nodes.size();++i) {
             const auto &node=nodes[i];
-            if (!node.seen) return false;
             const auto first=static_cast<unsigned>(definitions.size());
             for (const auto &item:node.writes.entries()) definitions.push_back({node.id,item});
             ranges.push_back({node.id,first,static_cast<unsigned>(definitions.size())});
@@ -5146,9 +5152,8 @@ struct StackPlan : StackPrefix {
             if (!valid && region.load>=through) return {};
         }
         const auto frame=at(region.load);
-        const auto base=read.offset ? frame.value(read.base) : frame.memory;
-        if (base==Frame::unknown) return {};
-        const MemoryUse use{base+read.offset.value_or(0)+read.byte,read.bits,frame.epoch};
+        const MemoryUse use{frame.address(read),read.bits,frame.epoch};
+        if (use.address==Frame::unknown) return {};
         if (earlier && (use.end()>0 || read.bits>64)) return {};
 
         // A use sees only writes in its prefix. A back edge sees the
@@ -5274,11 +5279,16 @@ static std::optional<StackOrigin> stack_definitions(const Image &image,std::uint
 }
 
 std::optional<StackOrigin> stack_origin(const Image &image,const FunctionCFG &cfg,std::uint32_t entry,
-        std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache) {
+        std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache,
+        unsigned *nearby) {
     const auto pos=cfg.index_at(ip);
     if (pos==FunctionCFG::absent) return {};
     const auto block=cfg.owner[pos];
-    return stack_definitions(image,entry,{&cfg,{},block,pos-cfg.blocks[block].first},read,remaining,cache);
+    const StackRegion region{&cfg,{},block,pos-cfg.blocks[block].first};
+    auto source=stack_definitions(image,entry,region,read,remaining,cache);
+    if (!source && !remaining && nearby && *nearby && !cfg.has_extra_entry(entry))
+        return StackPlan::nearby(image,Decoder(&cache,&cfg.micro_ir()),entry,region,read,*nearby);
+    return source;
 }
 
 std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,std::span<const StackBlock> blocks,

@@ -366,6 +366,22 @@ def joint_consumers(data):
             and not any(w in byte for w in ("struct Point {", "while (!work.empty())", "bool push(U32 ip,const State &s"))
             and not any(w in stores for w in ("void walk(const Image", "node.queued", "pending.push_back", "node.in=regs"))):
         shared["byte-dispatch"] = shared["callback-outputs"] = "transfer_walk"
+    # The full and near-use stack proofs now project through the same
+    # predecessor closure. The legacy dense consumer remains mandatory.
+    local = data.get(filename("local"), "")
+    flow = data.get(filename("flow"), "")
+    graph = data.get(filename("function_cfg"), "")
+    edges = data.get(filename("function_cfg.hpp"), "")
+    stack_use = ("FunctionCFG::reaching(FunctionCFG::absent,rows,seen,parents,edge)",
+                 "FunctionCFG::reaching(region.use,nodes,seen,parents,", "if (!abi_work(pending,visit,",
+                 "inputs.offer(slot,i,state,*this,unsigned(nodes.size()))", "StackPlan::nearby(image,Decoder(",
+                 "writes.reaching(unsigned(code.size()),{at,read.bits,frame.epoch})",
+                 "StackPlan::charge(remaining,active.front().plan.cost)", "!cfg.has_extra_entry(entry)")
+    if ("nearby_stack_stores(" not in flow and "StackOrigin::preceding(" not in local
+            and "stack_origin(image,*g.cfg,entry,ip,read,work.primary,g.origin,closed ? &work.nearby : nullptr)" in flow
+            and "reaching(sink,pending,seen," in graph and "if (!edge(add(id),i))" in edges
+            and all(w in local for w in stack_use)):
+        shared["stack-predecessors"] = "MemorySSA"
     return shared
 
 
