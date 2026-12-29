@@ -48,7 +48,6 @@ class ScalarMemory {
     std::map<U32,Access> accesses;
     std::vector<U32> aliases;
     std::vector<MemoryUse> lanes;
-    std::vector<std::vector<unsigned>> updates;
     bool consumed=true;
 public:
     bool empty() const { return accesses.empty(); }
@@ -62,8 +61,19 @@ public:
     unsigned lane(U32 ip) const { return accesses.at(ip).lane; }
     const MemoryUse &at(U32 ip) const { return accesses.at(ip).use; }
     bool needed(U32 ip) const { return accesses.at(ip).demanded; }
-    void changes(unsigned region,std::vector<bool> &written) const {
-        if (!updates.empty()) for (auto i:updates[region]) written[i]=true;
+    // Project only the first external operand and the final definition
+    // of each live lane in a region. The event evaluator handles all
+    // intermediate versions in their physical instruction order.
+    void operands(const auto &read,const auto &write) const {
+        std::vector<unsigned> seen(size(),absent),defined(size(),absent);
+        for (const auto &[ip,op]:accesses) {
+            if (op.lane==absent) continue;
+            if (op.read && seen[op.lane]!=op.region) read(op.region,op.lane);
+            seen[op.lane]=op.region;
+            if (!op.demanded || defined[op.lane]==op.region) continue;
+            defined[op.lane]=op.region;
+            write(op.region,op.lane);
+        }
     }
     bool add(U32 ip,const MemoryUse &use,unsigned actions,unsigned region) {
         if (!use.bits || use.bits>64 || use.bits%8) return false;
@@ -80,7 +90,7 @@ public:
     // A renderer that emits explicit versions also needs the operand
     // of a full redefinition, to distinguish it from an initial spill.
     using Links=std::map<U32,BraunSSA::Sources>;
-    bool link(const FunctionCFG &cfg,unsigned regions,const Dominators &dom,bool saved_homes,Links *links=nullptr) {
+    bool link(const FunctionCFG &cfg,const Dominators &dom,bool saved_homes,Links *links=nullptr) {
         if (empty()) return true;
         const auto count=cfg.instructions.size();
         std::vector<Access *> operations(count);
@@ -137,7 +147,6 @@ public:
                 writer->demanded=true;
             }
         }
-        updates.resize(regions);
         std::map<std::pair<I64,unsigned>,unsigned> assigned;
         for (auto &[ip,op]:accesses) {
             if (op.write && !op.demanded) consumed=false;
@@ -145,7 +154,6 @@ public:
             const auto [it,fresh]=assigned.try_emplace(std::pair{op.use.address,op.use.bits},size());
             if (fresh) lanes.push_back(op.use);
             op.lane=it->second;
-            if (op.demanded) updates[op.region].push_back(op.lane);
         }
         return true;
     }

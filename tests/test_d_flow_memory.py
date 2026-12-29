@@ -151,6 +151,129 @@ def mixed_exits(exe, path):
         assert not text(field) and ("partial" in field["scope"]) == (not prefix), field
 
 
+def scheduled_values(exe, path):
+    from test_sys_core_dataflow import program
+
+    pe = path.suffix == ".dll"
+    save, cond = ("894c2420", "4585c0") if pe else ("897c2420", "85d2")
+
+    def run(body):
+        code = bytes.fromhex("4883ec28" + save) + body + bytes.fromhex("4883c428")
+        if pe:
+            data, entries = program([b"\xc3", code+b"\xc3"])
+            path.write_bytes(data)
+            ip = entries[-1]
+        else:
+            fixture(path, code.hex())
+            ip = 0x1000
+        query = f"explain {ip:x} 512"
+        cold, full, warm = session(exe, path, query, f"decompile {ip:x} 512", query)
+        assert cold == warm and not full["limited"] and not cold["limited"], (cold, full)
+        return "\n".join(text(cold))
+
+    def nested(depth, inner="90", tail=""):
+        code = bytes.fromhex(inner)
+        test = bytes.fromhex(cond + "0f84")
+        for _ in range(depth):
+            code = test + struct.pack("<i", len(code)) + code
+        return bytes.fromhex("8b02" if pe else "8b06") + code + bytes.fromhex(tail+"03442420")
+
+    # 1,024 nested choices all read one immutable value. No copies
+    # belong to the unused arms. A later real choice must still bind.
+    simple = "v1 = mem32[arg2]\nreturn u32(v1 + arg1)"
+    assert run(nested(2)) == run(nested(1024)) == simple
+    assert run(nested(32, tail=cond+"740383c001")) == (
+        "v1 = mem32[arg2]\nreturn u32(((u32(arg3) == 0) ? v1 : u32(v1 + 1)) + arg1)")
+    # A possible partial alias prevents reusing the pre-branch spill.
+    assert "rsp+32" in run(nested(32, inner="c644242101"))
+    # Do not inherit the flags of the last arm visited at a join.
+    assert "rsp+32" in run(nested(32, inner="31c0", tail="0f44c1" if pe else "0f44c7"))
+
+    # Pruning an unused register choice must preserve the later full
+    # definition, without skipping validation of either arm.
+    def overwritten(arm):
+        action = bytes.fromhex(arm)
+        copy = bytes.fromhex("89c8" if pe else "89f8")
+        return copy + bytes.fromhex(cond+"74") + bytes([len(action)]) + action + copy + bytes.fromhex("03442420")
+
+    assert run(overwritten("01d0" if pe else "01f0")) == "return u32(arg1 * 2)"
+    assert "rsp+32" in run(overwritten("4401d0"))  # read of undefined R10D
+
+    def loop_body(update="03442420", snapshot="4189c2", seed="31c0"):
+        start = bytes.fromhex(seed + ("4589c1" if pe else "4189d1"))
+        action = bytes.fromhex(update)
+        body = bytes.fromhex(snapshot+"4585c9 74") + bytes([len(action)]) + action
+        body += bytes.fromhex("41ffc1" + ("4139d1" if pe else "4139f1"))
+        return start + body + b"\x72" + struct.pack("b", -len(body)-2) + bytes.fromhex("4401d0")
+
+    # A conditional update in the loop needs both a select and a
+    # back-edge phi. The post-test sees new values, R10D the old one.
+    assert run(loop_body()) == (
+        "v1 = 0\nv2 = u32(arg3)\ndo {\n v3 = v1\n"
+        " (v1, v2) = (((v2 == 0) ? v1 : u32(v1 + arg1)), u32(v2 + 1))\n"
+        "} while (u32(v2) < u32(arg2))\nreturn u32(v1 + v3)")
+    assert "rsp+32" in run(loop_body("4189c2 03442420", ""))  # missing R10D on one path
+    assert "rsp+32" in run(loop_body(seed=""))                # missing EAX on entry
+
+
+def packed_reads(exe, path):
+    from test_sys_core_dataflow import program
+    pe = path.suffix == ".dll"
+    dst, src, sink = ("41", "d0", "51") if pe else ("47", "f0", "57")
+
+    def run(count, op="01", gap="", second=1, signed=False, extra=""):
+        # Read consecutive bytes in order, interleaving shift/merge.
+        rex, high = ("48", "4c") if count > 4 else ("", "44")
+        code = "c7" + dst + "10 01000000 4889" + src + rex + ("0fbe" if signed else "0fb6") + "10 " + gap
+        for index in range(1, count):
+            code += high + "0fb640" + f"{second+index-1:02x}" + rex + "c1e208" + high + op + "c2 "
+        code += extra + rex + "89" + sink + "18 31c0"
+        if pe:
+            data, entries = program([b"\xc3", bytes.fromhex(code + " c3")])
+            path.write_bytes(data)
+            entry = entries[-1]
+        else:
+            fixture(path, code)
+            entry = 0x1000
+        cold, full, warm = session(exe, path, f"explain {entry:x}", f"decompile {entry:x}", f"explain {entry:x}")
+        assert cold == warm and not cold["limited"] and not full["limited"], (cold, full)
+        return text(cold)[0], text(full)[0]
+
+    # A byte shifted by 24 bits or more needs widening before the
+    # shift. Keep each byte load, its address and its evaluation order.
+    for count, op, expected in (
+            (2, "01", "u32(v1<<8|mem8[arg2+1])"),
+            (3, "09", "u32(v1<<16|v2<<8|mem8[arg2+2])"),
+            (4, "31", "u32(u32(v1)<<24|v2<<16|v3<<8|mem8[arg2+3])"),
+            (8, "01", "u64(u64(v1)<<56|u64(v2)<<48|u64(v3)<<40|u64(v4)<<32|u64(v5)<<24|"
+                       "v6<<16|v7<<8|mem8[arg2+7])")):
+        brief, full = run(count, op)
+        assert expected in brief, brief
+        for body in (brief, full):
+            offsets = ["mem8[arg2]"] + [f"mem8[arg2+{i}]" for i in range(1, count)]
+            positions = [body.index(value) for value in offsets]
+            assert sorted(positions) == positions and body.count("mem8[") == count, body
+            assert "u32(u32(u32(" not in body and "u64(u64(u64(" not in body, body
+
+    # An intervening store may alias the second read. Also reject
+    # crossing another observation, a gap, a repeated byte, sign-fill
+    # or another consumer. Partial chains must keep their arithmetic.
+    store = "c7" + dst + "14 01000000 "
+    for options in (dict(gap=store), dict(gap="448b4801 "), dict(second=2), dict(second=0),
+                    dict(signed=True), dict(extra="4401c2 ")):
+        brief, full = run(2, **options)
+        assert "|" not in brief + full, (options, brief, full)
+        if options.get("gap") == store:
+            assert brief.index("mem8[arg2]") < brief.index("mem32[arg1+20]") < brief.index("mem8[arg2+1]"), brief
+        if options.get("signed"):
+            assert "i8(" in brief, brief
+
+    for shift, expected in (("ea", "u32(u32(u32(u32(mem8[arg2] + 1) << 4) + 2) >> 8)"),
+                            ("fa", "u32(i32(u32(u32(u32(mem8[arg2] + 1) << 4) + 2)) >> 8)")):
+        brief, _ = run(1, extra=f"83c201 c1e204 83c202 c1{shift}08 ")
+        assert expected in brief, brief
+
+
 def scalar_calls(exe, path):
     from test_sys_core_abi import framed_elf
     from test_sys_core_dataflow import program
@@ -557,6 +680,8 @@ if __name__ == "__main__":
             if ext == ".dll":
                 call_spills(exe, path)
                 mixed_exits(exe, path)
+            scheduled_values(exe, path)
+            packed_reads(exe, path)
             scalar_calls(exe, path)
             scalar_operands(exe, path)
             scalar_reads(exe, path)

@@ -136,6 +136,7 @@ FOLDS = {
     "register-liveness": ("LiveInput", "return unused_bits(cfg,cfg.index_at(first),UINT64_MAX,steps,graph,transfer);"),
     "termination": ("CFGOrder", "bool covers=normal.prepare(cfg,root,cuts);"),
     "outgoing-stack": ("AbiEquation", "return abi_inputs<State>(cfg,0,unsigned(cfg.blocks.size()),State{},ordinary.remaining,advance,"),
+    "register-ssa": ("BraunSSA", "if (!g.graph.schedule(program,g.code.back_edge,!g.types && !g.has_call)) return false;"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

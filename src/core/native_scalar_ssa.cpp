@@ -1,4 +1,5 @@
 #include "native_scalar_operands.hpp"
+#include "native_scalar_schedule.hpp"
 #include "native_function_cfg.hpp"
 #include "native_dominance.hpp"
 #include "native_scalar_coverage.hpp"
@@ -16,6 +17,7 @@
 #include <bit>
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <limits>
 #include <set>
 #include <utility>
@@ -47,7 +49,8 @@ static_assert(std::size(sysv_entry)==sysv64_abi.gprs.size());
 struct ScalarRegion {
     It first,last;
     unsigned next=none,taken=none;
-    Mask writes=0,wide=0;
+    Mask reads=0,writes=0,wide=0;
+    std::vector<unsigned> slot_reads,slot_writes;
     unsigned latch=none,exit=none,escape=none,join=none,only_pred=none;
     std::vector<unsigned> loop;
     bool observes=false,required=false;
@@ -315,6 +318,162 @@ struct ScalarPlan {
         }
         return true;
     }
+
+    // Schedule the regions once, before assigning values. A block can
+    // occur twice in mutually exclusive arms. Intervals hidden from the
+    // current arm replace copying a visited set at each nesting level.
+    // The agenda and all borrowed region IDs live for this lowering only.
+    bool schedule(ScalarSchedule &program,bool back_edge,bool combine,
+                  const std::function<std::pair<unsigned,unsigned>(unsigned)> &range={}) const {
+        using Op=ScalarSchedule::Op;
+        auto &events=program.events;
+        events.reserve(2*exit+2);
+        unsigned tail=0,remaining=std::max(128u,8*exit),covered=0;
+        struct Interval {unsigned first,last;};
+        std::vector<Interval> hidden;
+        std::vector<unsigned> active(exit+1);
+        std::vector<bool> visited(exit);
+        const auto seen=[&](unsigned block) {
+            const auto at=active[block];
+            if (!at) return false;
+            auto it=std::ranges::upper_bound(hidden,at,{},&Interval::first);
+            return it==hidden.begin() || std::prev(it)->last<=at;
+        };
+        const auto body=[&](unsigned block,bool temporary=false) {
+            if (block>=exit || !remaining || seen(block)) return false;
+            --remaining;
+            if (!visited[block]) {
+                ++covered;
+                visited[block]=true;
+            }
+            if (!temporary) active[block]=static_cast<unsigned>(events.size());
+            const auto [first,end]=range ? range(block) : std::pair{block,block+1};
+            for (auto i=first;i<end;++i) tail=program.append(Op::Body,i,tail);
+            return first<end;
+        };
+        struct Scope {
+            unsigned owner,stop,opened,other=none,then=none,guard=none;
+        };
+        std::vector<Scope> agenda;
+        unsigned at=0,stop=exit,opened=none,conditional=0;
+        for (;;) {
+            if (at==stop) {
+                if (agenda.empty()) break;
+                auto &scope=agenda.back();
+                const auto owner=scope.owner;
+                if (events[owner].op==Op::Branch) {
+                    if (scope.then==none) {
+                        const auto marker=program.append(Op::Else,owner);
+                        hidden.push_back({owner,marker});
+                        scope.then=tail;
+                        tail=events[owner].parents[0];
+                        at=scope.other;
+                        continue;
+                    }
+                    hidden.pop_back();
+                    --conditional;
+                    tail=program.append(Op::Join,owner,scope.then,tail);
+                } else {
+                    const auto &head=blocks[events[owner].part];
+                    if (events[owner].post_test) {
+                        const auto &latch=blocks[head.latch];
+                        if (!body(head.latch) || !latch.split() || !latch.reaches(head.exit)) return false;
+                        program.append(Op::Guard,owner,tail,none,latch.taken==head.exit);
+                        scope.guard=tail;
+                    }
+                    if (!std::ranges::all_of(head.loop,seen)) return false;
+                    events[owner].parents[1]=tail;
+                    tail=program.append(Op::End,owner,scope.guard);
+                    events[owner].partner=tail;
+                    at=head.exit;
+                }
+                stop=scope.stop;
+                opened=scope.opened;
+                agenda.pop_back();
+                continue;
+            }
+            if (at>=exit || seen(at)) return false;
+            const auto &b=blocks[at];
+            if (!b.loop.empty() && at!=opened) {
+                const bool bottom=b.latch==at || !b.reaches(b.exit);
+                tail=program.append(Op::Loop,at,tail);
+                events[tail].post_test=bottom;
+                auto &scope=agenda.emplace_back(Scope{tail,stop,opened});
+                if (bottom) {
+                    opened=at;
+                    stop=b.latch;
+                } else {
+                    if (!body(at) || !b.split()) return false;
+                    program.append(Op::Guard,scope.owner,tail,none,b.taken==b.exit);
+                    scope.guard=tail;
+                    opened=none;
+                    stop=at;
+                    at=b.taken==b.exit ? b.next : b.taken;
+                }
+                continue;
+            }
+            if (!body(at)) return false;
+            if (!b.split()) {
+                at=b.next!=none ? b.next : b.taken;
+                continue;
+            }
+            auto join=b.join,yes=b.taken,no=b.next;
+            if (join==none) return false;
+            // Combine two tests only if the second test has no effects
+            // and has just this predecessor. Neither path can reuse its
+            // flags after a short-circuit comparison.
+            if (combine && multi_exit && !cyclic) for (const bool taken:{true,false}) {
+                const auto common=taken ? yes : no,other=taken ? no : yes;
+                const auto &test=blocks[other];
+                if (common==join || !test.split() || test.taken==test.next || test.only_pred!=at ||
+                    test.observes || test.writes || !test.reaches(common) || pure_tail(common)) continue;
+                events[tail].reverse=!taken;
+                if (!body(other)) return false;
+                events[tail].op=Op::Either;
+                events[tail].reverse=test.next==common;
+                yes=common;
+                no=test.next==common ? test.taken : test.next;
+                break;
+            }
+            auto escape=b.escape;
+            const bool top=!conditional && stop==exit;
+            const bool peeling=conditional && !blocks[stop].loop.empty() && !seen(stop);
+            if (escape==none && (top || peeling) && (multi_exit || back_edge) &&
+                (join==exit || (back_edge && pure_tail(join)))) {
+                const bool a=pure_tail(yes),d=pure_tail(no);
+                if (a!=d) escape=a ? yes : no;
+                else if (top && !a) {
+                    if (!blocks[yes].loop.empty() && leads_to_loop(no,yes)) join=yes;
+                    else if (!blocks[no].loop.empty() && leads_to_loop(yes,no)) join=no;
+                }
+            }
+            if (escape!=none) {
+                if ((conditional && !peeling) || !pure_tail(escape)) return false;
+                const auto owner=program.append(Op::Early,at,tail,none,no==escape);
+                // The straight tail can also follow the loop. Its
+                // definitions are visible only to this early result.
+                for (auto q=escape;q!=exit;) {
+                    if (!body(q,true)) return false;
+                    const auto &next=blocks[q];
+                    q=next.next!=none ? next.next : next.taken;
+                }
+                program.append(Op::Leave,owner,tail);
+                tail=events[owner].parents[0];
+                at=no==escape ? yes : no;
+                continue;
+            }
+            const bool reverse=multi_exit && blocks[yes].split() && !blocks[no].split();
+            if (reverse) std::swap(yes,no);
+            const auto owner=program.append(Op::Branch,at,tail,none,reverse);
+            agenda.push_back({owner,stop,opened,no});
+            ++conditional;
+            at=yes;
+            stop=join;
+            opened=none;
+        }
+        program.append(Op::Result,exit,tail);
+        return covered==exit;
+    }
 };
 
 // Registers and proven stack slots share a namespace. Zero means "no
@@ -333,15 +492,18 @@ struct Node {
     bool conditional=false;
     bool inverted=false;
 };
-struct State {
-    struct Values {
-        std::array<Id,reg_count> regs{};
-        std::vector<Id> slots;
-        Id &operator[](unsigned i) {return i<reg_count ? regs[i] : slots[i-reg_count];}
-        Id operator[](unsigned i) const {return i<reg_count ? regs[i] : slots[i-reg_count];}
-    } id;
+struct ScalarFlags {
     Id left=0,right=0;
     Mn condition=ZYDIS_MNEMONIC_INVALID;
+};
+
+// Scratch within one physical region. All external operands are
+// immutable bindings from ScalarSchedule, including on an empty arm.
+struct ScalarScratch : ScalarFlags {
+    std::vector<Id> id;
+    explicit ScalarScratch(unsigned count):id(count) {}
+    ScalarScratch(const ScalarScratch &)=delete;
+    ScalarScratch &operator=(const ScalarScratch &)=delete;
 };
 struct LoopValues {
     std::vector<Id> phis;
@@ -851,7 +1013,7 @@ struct ScalarSwitch {
     }
 };
 
-struct Builder {
+struct ScalarNodes {
     const Image &image;
     const FunctionCode &code;
     ScalarFrame frame;
@@ -867,45 +1029,6 @@ struct Builder {
     std::vector<LoopValues> loops;
     std::vector<BranchValues> branches;
     std::vector<Arguments> calls;
-    // Keep one reversible visit log for mutually exclusive arms. A
-    // shared return may be traversed under both states. Rolling back
-    // an arm removes its active visits but retains function coverage.
-    struct Coverage {
-        std::vector<unsigned char> flags;
-        std::vector<unsigned> order;
-        unsigned covered=0,remaining=0;
-        void start(unsigned exit) {
-            flags.resize(exit+1);
-            order.reserve(exit);
-            remaining=std::max(128u,8*exit);
-        }
-        bool seen(unsigned id) const {return (flags[id]&1)!=0;}
-        void append(unsigned id) {
-            if (!flags[id]) ++covered;
-            flags[id]=3;
-            order.push_back(id);
-        }
-        bool enter(unsigned id) {
-            if (!remaining || seen(id)) return false;
-            --remaining;
-            append(id);
-            return true;
-        }
-        void rewind(std::size_t mark) {
-            while (order.size()>mark) {
-                flags[order.back()]=2;
-                order.pop_back();
-            }
-        }
-        std::vector<unsigned> take(std::size_t mark) {
-            std::vector<unsigned> tail(order.begin()+mark,order.end());
-            rewind(mark);
-            return tail;
-        }
-        void merge(std::span<const unsigned> other) {
-            for (auto id:other) if (!seen(id)) append(id);
-        }
-    } visited;
     std::size_t node_budget() const {
         return std::clamp<std::size_t>(code.ops.size()*8,2048,65536);
     }
@@ -1065,6 +1188,8 @@ struct Builder {
                 const auto &op=it->second;
                 if (dispatch) {
                     if (const auto *choice=dispatch->find(it->first)) {
+                        const auto old=choice->carried || choice->passthrough ? bit(choice->output) : 0;
+                        block.reads|=(bit(choice->selector)|old)&~block.writes;
                         block.writes|=choice->killed;
                         if (choice->width==64) block.wide|=bit(choice->output);
                         continue;
@@ -1080,11 +1205,19 @@ struct Builder {
                     has_call=true;
                     guarded_call|=!block.required;
                     block.observes=true;
+                    // The proved call summary can preserve an otherwise
+                    // volatile location. Its incoming value must survive.
+                    block.reads|=volatile_regs()&~block.writes;
                     block.writes|=volatile_regs();
                 } else {
                     const auto instruction=micro_op(image,code,it->first,op);
                     if (!instruction) return false;
                     const auto regs=instruction.gprs();
+                    block.reads|=regs.read&~block.writes;
+                    for (auto set=regs.written&~block.writes;set;set&=set-1) {
+                        const auto id=std::countr_zero(set);
+                        if (instruction.gpr(id).replaced!=UINT64_MAX) block.reads|=bit(id);
+                    }
                     block.writes|=regs.written;
                     block.wide|=regs.wide;
                     if (accumulator_extension(op.ins.mnemonic).high && (std::next(it)==block.last ||
@@ -1115,8 +1248,10 @@ struct Builder {
                 }
             }
         }
-        if (!storage.link(function_cfg(image,code),static_cast<unsigned>(graph.blocks.size()),
-                          *graph.dominance,saves.spilled)) return false;
+        if (!storage.link(function_cfg(image,code),*graph.dominance,saves.spilled)) return false;
+        storage.operands(
+            [&](unsigned id,unsigned lane){graph.blocks[id].slot_reads.push_back(reg_count+lane);},
+            [&](unsigned id,unsigned lane){graph.blocks[id].slot_writes.push_back(reg_count+lane);});
         graph.dominance.reset();
         if (dispatch) return !has_call;
         if (has_call) {
@@ -1448,7 +1583,7 @@ struct Builder {
         return add({Kind::Binary,width,pc,a,b,0,op});
     }
 
-    Id address(const State &s,const Operand &v,unsigned width) {
+    Id address(const ScalarScratch &s,const Operand &v,unsigned width) {
         const auto &m=v.mem;
         auto reg=[&](Reg r) {
             const auto i=reg_id(r);
@@ -1472,7 +1607,7 @@ struct Builder {
         return binary(d<0 ? ZYDIS_MNEMONIC_SUB : ZYDIS_MNEMONIC_ADD,width,base,
                       literal(width,d<0 ? 0-static_cast<Mask>(d) : static_cast<Mask>(d)));
     }
-    Id operand(const State &s,const Operand &v,unsigned width) {
+    Id operand(const ScalarScratch &s,const Operand &v,unsigned width) {
         if (v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) return literal(width,v.imm.value.u);
         if (v.size!=8 && v.size!=16 && v.size!=32 && v.size!=64) return 0;
         const auto i=location(v);
@@ -1491,7 +1626,7 @@ struct Builder {
         return at ? add({Kind::Load,v.size,pc,at}) : 0;
     }
 
-    Id predicate(const State &s,Mn cc) {
+    Id predicate(const ScalarScratch &s,Mn cc) {
         // A register BT defines only CF. A branch on that flag is a
         // test of the corresponding single-bit mask, not a signed test.
         if (s.condition==ZYDIS_MNEMONIC_BT) {
@@ -1564,7 +1699,7 @@ struct Builder {
         return add({Kind::Select,nodes[yes].width,pc,cond,yes,no});
     }
 
-    bool call(State &s,const FunctionOp &op) {
+    bool call(ScalarScratch &s,const FunctionOp &op) {
         if ((conditional && !direct_calls && !guarded_loop) || !op.direct || op.linked() ||
             op.no_return || op.ins.length!=5 || code.ops.contains(*op.direct) ||
             op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || !op.ins.raw.imm[0].is_relative ||
@@ -1590,7 +1725,7 @@ struct Builder {
         return true;
     }
 
-    bool step(State &s,const FunctionOp &op) {
+    bool step(ScalarScratch &s,const FunctionOp &op) {
         if (dispatch) {
             if (const auto save=dispatch->saves.find(pc);save!=dispatch->saves.end()) {
                 s.id[save->second]=0;
@@ -1775,7 +1910,7 @@ struct Builder {
         return result!=0;
     }
 
-    bool divide(State &s,const FunctionOp &op,unsigned extension) {
+    bool divide(ScalarScratch &s,const FunctionOp &op,unsigned extension) {
         const auto &ins=op.ins;
         const unsigned bits=ins.operand_width;
         const bool sign=ins.mnemonic==ZYDIS_MNEMONIC_IDIV;
@@ -1794,8 +1929,8 @@ struct Builder {
         return true;
     }
 
-    bool enter(State &s,unsigned index,Id &cond) {
-        if (index>=graph.exit || nodes.size()>node_budget() || !visited.enter(index)) return false;
+    bool emit(ScalarScratch &s,unsigned index,Id &cond) {
+        if (nodes.size()>node_budget()) return false;
         const auto &b=graph.blocks[index];
         for (auto it=b.first;it!=b.last;++it) {
             pc=it->first;
@@ -1829,110 +1964,7 @@ struct Builder {
         return true;
     }
 
-    // Seed potentially loop-carried locations before visiting the body.
-    // Only live phis require a valid definition on the back edge. A call
-    // may clobber a scratch that is redefined before the next iteration.
-    bool cycle(State &s,unsigned head,unsigned depth) {
-        const auto &header=graph.blocks[head];
-        if (depth>=16) return false;
-        if (conditional) {
-            // A bypass of a single loop must remain a branch, even when
-            // its body has no live loads. Its updates and termination
-            // test belong to just one arm, with real copies at the join.
-            if (!dispatch || conditional!=1 || !loops.empty() || graph.multi_exit ||
-                has_call || has_store) return false;
-            ++effects;
-        }
-        const unsigned index=static_cast<unsigned>(loops.size());
-        loops.emplace_back();
-        const auto first=nodes.size();
-        Mask writes=0,wide=0;
-        std::vector<bool> modified(storage.size());
-        for (auto id:header.loop) {
-            const auto &block=graph.blocks[id];
-            writes|=block.writes;
-            wide|=block.wide;
-            storage.changes(id,modified);
-        }
-        std::vector<std::pair<unsigned,Id>> input;
-        for (unsigned i=0;i<end();++i) {
-            if (!s.id[i] || !(i<reg_count ? (writes&bit(i))!=0 : modified[i-reg_count])) continue;
-            // A 32-bit definition zeros the high half on entry. A 64-bit
-            // induction step need not keep it zero on later iterations.
-            const bool extend=i<reg_count && (wide&bit(i)) && nodes[s.id[i]].width==32;
-            const auto old=extend ? convert(s.id[i],64) : s.id[i];
-            if (nodes[old].kind==Kind::Input && types && types->typed(entry) &&
-                types->parameter(entry,static_cast<unsigned>(nodes[old].value)-1).bits<64) return false;
-            s.id[i]=add({Kind::LoopPhi,nodes[old].width,nodes[old].ip,old});
-            input.emplace_back(i,s.id[i]);
-            loops[index].phis.push_back(s.id[i]);
-        }
-        const bool bottom=header.latch==head || (header.next!=header.exit && header.taken!=header.exit);
-        add({Kind::Begin,0,header.first->first,0,0,0,ZYDIS_MNEMONIC_INVALID,bottom});
-        State body=s;
-        body.left=body.right=0;
-        Id cond=0;
-        const auto latch=header.latch;
-        auto guard=[&](const ScalarRegion &b) {
-            if (!cond || (b.taken!=header.exit && b.next!=header.exit)) return false;
-            if (!bottom) add({Kind::Guard,0,pc,cond,0,0,ZYDIS_MNEMONIC_INVALID,b.taken==header.exit});
-            s=body;
-            return true;
-        };
-        if (!bottom) {
-            if (!enter(body,head,cond) || !guard(header)) return false;
-            const auto start=header.taken==header.exit ? header.next : header.taken;
-            if (!walk(body,start,head,depth+1)) return false;
-        } else {
-            if (!walk(body,head,latch,depth+1,head) || !enter(body,latch,cond) ||
-                !guard(graph.blocks[latch])) return false;
-        }
-        pc=std::prev(graph.blocks[latch].last)->first;
-        for (auto [i,id]:input) {
-            const auto back=body.id[i];
-            const auto bits=nodes[id].width;
-            if (back && (nodes[back].width==bits || (bits==64 && nodes[back].width==32))) {
-                const auto value=convert(back,bits);
-                nodes[id].b=value;
-            }
-        }
-        Id test=0;
-        if (bottom) {
-            // The latch tests the values *after* this iteration. Reuse
-            // those same phi names for the test and all normal exits. A
-            // separate copy of the old value must survive the assignment.
-            std::vector<std::pair<Id,Id>> copies;
-            const auto after=[&](Id old) {
-                if (old<first || nodes[old].kind==Kind::Constant || nodes[old].kind==Kind::Address) return old;
-                for (auto p:loops[index].phis) if (nodes[p].b==old) return p;
-                // The latch often compares the low dword of an updated
-                // 64-bit subscript or a zero-extended invariant limit.
-                // Keep the conversion on the correct side of the update.
-                if (nodes[old].kind==Kind::Truncate || nodes[old].kind==Kind::Extend) {
-                    const auto source=nodes[old].a;
-                    if (source<first) return old;
-                    for (auto p:loops[index].phis) if (nodes[p].b==source)
-                        return convert(p,nodes[old].width);
-                }
-                if (nodes[old].kind==Kind::Load || nodes[old].kind==Kind::Call) return old;
-                for (auto [id,copy]:copies) if (id==old) return copy;
-                const auto copy=add({Kind::Snapshot,nodes[old].width,nodes[old].ip,old});
-                copies.emplace_back(old,copy);
-                return copy;
-            };
-            auto pred=nodes[cond];
-            pred.a=after(pred.a);
-            pred.b=after(pred.b);
-            pred.inverted=graph.blocks[latch].taken==header.exit;
-            for (unsigned i=0;i<end();++i) s.id[i]=after(s.id[i]);
-            test=add(pred);
-        }
-        add({Kind::End,0,pc,test,0,0,ZYDIS_MNEMONIC_INVALID,index});
-        s.left=s.right=0;
-        return std::ranges::all_of(header.loop,[&](unsigned id){return visited.seen(id);});
-    }
-
-    Id returned(const State &s) {
+    Id returned(const ScalarScratch &s) {
         if (byte_predicate) return read(s.id[0],8);
         if (prior_accumulator) return nodes[s.id[0]].kind==Kind::Accumulator ? s.id[0] : 0;
         if (!return_width && nodes[s.id[0]].kind==Kind::Insert) return 0;
@@ -1971,132 +2003,6 @@ struct Builder {
             }
         }
         return add({Kind::Either,1,pc,first,second});
-    }
-
-    // Two comparisons can guard the same effectful arm. Visit that arm
-    // once, preserving short-circuit order. The second test must have a
-    // single predecessor and leave every location untouched. The flags
-    // on the two incoming edges need not agree.
-    bool shared_arm(State &s,unsigned p,unsigned join,Id &cond,unsigned &yes,unsigned &no) {
-        if (!graph.multi_exit || graph.cyclic || types || has_call) return true;
-        for (const bool taken:{true,false}) {
-            const auto common=taken ? yes : no,other=taken ? no : yes;
-            const auto &test=graph.blocks[other];
-            if (common==join || !test.split() || test.taken==test.next || test.only_pred!=p ||
-                test.observes || test.writes || !test.reaches(common) || graph.pure_tail(common)) continue;
-            const auto branch=pc;
-            Id second=0;
-            if (!enter(s,other,second) || !second) return false;
-            nodes[cond].inverted=!taken;
-            nodes[second].inverted=test.next==common;
-            pc=branch;
-            cond=either(cond,second);
-            s.left=s.right=0;
-            yes=common;
-            no=test.next==common ? test.taken : test.next;
-            break;
-        }
-        return true;
-    }
-
-    bool walk(State &s,unsigned p,unsigned stop,unsigned depth=0,unsigned opened=none) {
-        if (depth>16) return false;
-        while (p!=stop) {
-            if (p>=graph.exit || visited.seen(p)) return false;
-            const auto &b=graph.blocks[p];
-            if (!b.loop.empty() && p!=opened) {
-                if (!cycle(s,p,depth)) return false;
-                p=b.exit;
-                continue;
-            }
-            Id cond=0;
-            if (!enter(s,p,cond)) return false;
-            if (!b.split()) {
-                p=b.next!=none ? b.next : b.taken;
-                continue;
-            }
-            auto join=b.join;
-            if (!cond || join==none) return false;
-            unsigned yes=b.taken,no=b.next;
-            if (!shared_arm(s,p,join,cond,yes,no)) return false;
-            auto escape=b.escape;
-            const bool top=!conditional && stop==graph.exit;
-            const bool peeling=conditional && !graph.blocks[stop].loop.empty() && !visited.seen(stop);
-            if (escape==none && (top || peeling) && (graph.multi_exit || code.back_edge) &&
-                (join==graph.exit || (code.back_edge && graph.pure_tail(join)))) {
-                const bool a=graph.pure_tail(yes),d=graph.pure_tail(no);
-                if (a!=d) escape=a ? yes : no;
-                else if (top && !a) {
-                    // The common postdominator is a return, but both
-                    // non-returning paths join at the loop entry first.
-                    if (!graph.blocks[yes].loop.empty() && graph.leads_to_loop(no,yes)) join=yes;
-                    else if (!graph.blocks[no].loop.empty() && graph.leads_to_loop(yes,no)) join=no;
-                }
-            }
-            if (escape!=none) {
-                if ((conditional && !peeling) || !graph.pure_tail(escape)) return false;
-                State early=s;
-                const auto prefix=visited.order.size();
-                const auto branch=pc;
-                ++conditional;
-                if (!walk(early,escape,graph.exit,depth+1)) return false;
-                const auto result=returned(early);
-                if (!result) return false;
-                --conditional;
-                // The tail may also be entered after the loop. Never let
-                // an early copy contribute reaching definitions. A return
-                // inside a peeled arm keeps its enclosing branch visible.
-                visited.rewind(prefix);
-                loop_return|=b.escape!=none;
-                effects+=conditional!=0;
-                nodes[cond].inverted=no==escape;
-                add({Kind::Early,0,branch,cond,guarded_result(cond,result)});
-                p=no==escape ? yes : no;
-                continue;
-            }
-            if (graph.multi_exit && graph.blocks[yes].split() && !graph.blocks[no].split()) {
-                std::swap(yes,no);
-                nodes[cond].inverted=true;
-            }
-            // Value-only arms can become ternaries. Reads and writes
-            // remain guarded in their original arms, even if their results
-            // die. Shared short-circuit tails may be visited on both
-            // exclusive paths, within the global block and node budgets.
-            State taken=s;
-            const auto branch=pc;
-            const auto index=branches.size();
-            branches.emplace_back();
-            const auto effect_count=effects;
-            const auto prefix=visited.order.size();
-            branches[index].begin=add({Kind::Branch,0,pc,cond,0,0,ZYDIS_MNEMONIC_INVALID,index});
-            ++conditional;
-            if (!walk(taken,yes,join,depth+1)) return false;
-            const auto mid=effects;
-            add({Kind::Else,0,branch,0,0,0,ZYDIS_MNEMONIC_INVALID,index});
-            const auto taken_blocks=visited.take(prefix);
-            if (!walk(s,no,join,depth+1)) return false;
-            visited.merge(taken_blocks);
-            --conditional;
-            pc=branch;
-            auto &region=branches[index];
-            region.effects=effects!=effect_count;
-            region.then_effects=mid!=effect_count;
-            region.else_effects=mid!=effects;
-            add({Kind::Join,0,pc,0,0,0,ZYDIS_MNEMONIC_INVALID,index});
-            for (unsigned i=0;i<end();++i) {
-                if (s.id[i]==taken.id[i]) continue;
-                const auto previous=nodes.size();
-                s.id[i]=select(cond,taken.id[i],s.id[i]);
-                if (s.id[i]) {
-                    reduced_join|=s.id[i]<previous && nodes[s.id[i]].kind!=Kind::Constant;
-                    ++merges;
-                    if (s.id[i]>=previous && nodes[s.id[i]].kind==Kind::Select) region.phis.push_back(s.id[i]);
-                }
-            }
-            s.left=s.right=0;
-            p=join;
-        }
-        return true;
     }
 
     // Drop extensions of a returned truth value. If both inputs were
@@ -2146,46 +2052,6 @@ struct Builder {
         return paired;
     }
 
-    bool build(unsigned width) {
-        return_width=width;
-        State s;
-        s.id.slots.resize(storage.size());
-        for (unsigned i=0;i<arg_count();++i) {
-            const auto bits=types && types->typed(entry) ? types->parameter(entry,i).bits : 64u;
-            if (!bits) continue;
-            s.id[arg_regs()[i]]=add({Kind::Input,64,entry,0,0,0,ZYDIS_MNEMONIC_INVALID,i+1});
-        }
-        if (saves.spilled) {
-            pc=entry;
-            for (unsigned i=0;i<storage.size();++i) {
-                const auto &cell=storage[i];
-                if (cell.address<8) continue;
-                const auto arg=static_cast<unsigned>(cell.address/8)-1;
-                s.id[reg_count+i]=read(s.id[win_args[arg]],cell.bits);
-                if (!s.id[reg_count+i]) return false;
-            }
-        }
-        visited.start(graph.exit);
-        if (!walk(s,0,graph.exit) || visited.covered!=graph.exit ||
-            (!dispatch && !register_only && !homes && loops.empty() && !merges && cmovs<2 && !effects)) return false;
-        pc=code.ops.rbegin()->first;
-        const auto result=returned(s);
-        if (!result || (single_store_join && !reduced_join)) return false;
-        auto out=ordered_result(result);
-        if (report_pair) {
-            // Both physical results remain observable. Only a single
-            // common RET can use this form, after all paths have joined.
-            if (graph.multi_exit || std::any_of(nodes.begin(),nodes.end(),
-                [](const auto &n){return n.kind==Kind::Early;})) return false;
-            const auto hi=read(s.id[2],64);
-            if (!hi || nodes[out].width<32) return false;
-            add({Kind::Accumulator,64,nodes[s.id[2]].ip,hi,0,0,ZYDIS_MNEMONIC_INVALID,2});
-            out=add({Kind::Accumulator,nodes[out].width,nodes[out].ip,out});
-        }
-        add({Kind::Return,0,pc,out});
-        return nodes.size()<=node_budget();
-    }
-
     // Work backwards from observable results, control and memory effects.
     // Count uses once per live definition, including loop-carried uses.
     void live_values() {
@@ -2233,6 +2099,291 @@ struct Builder {
     }
 };
 
+// Emit values and effects in the already scheduled execution order.
+// The operand bindings do not depend on which arm was printed first.
+// A physical block gets one scratch buffer. Entry values, phis and
+// block outputs are immutable, indexed by their definition IDs.
+struct ScalarEmitter {
+    using Op=ScalarSchedule::Op;
+    using Event=ScalarSchedule::Event;
+    struct Point {
+        ScalarFlags flags;
+        U32 ip=0;
+        Id test=0;
+        unsigned index=0,first=0,mid=0;
+        bool reverse=false;
+    };
+    ScalarNodes &g;
+    const ScalarSchedule &program;
+    ScalarScratch scratch;
+    std::vector<Id> ids;
+    std::vector<Point> points;
+    bool pruned_arm=false;
+
+    ScalarEmitter(ScalarNodes &nodes,const ScalarSchedule &plan)
+        : g(nodes),program(plan),scratch(g.end()),ids(plan.values.size()),points(plan.events.size()) {}
+
+    bool inputs() {
+        for (unsigned i=0;i<g.arg_count();++i) {
+            const auto bits=g.types && g.types->typed(g.entry) ? g.types->parameter(g.entry,i).bits : 64u;
+            if (bits) ids[ScalarSchedule::initial(g.arg_regs()[i])]=g.add(
+                {Kind::Input,64,g.entry,0,0,0,ZYDIS_MNEMONIC_INVALID,i+1});
+        }
+        if (g.saves.spilled) {
+            g.pc=g.entry;
+            for (unsigned i=0;i<g.storage.size();++i) {
+                const auto &cell=g.storage[i];
+                if (cell.address<8) continue;
+                const auto arg=static_cast<unsigned>(cell.address/8)-1;
+                const auto value=g.read(ids[ScalarSchedule::initial(win_args[arg])],cell.bits);
+                if (!value) return false;
+                ids[ScalarSchedule::initial(reg_count+i)]=value;
+            }
+        }
+        return true;
+    }
+
+    void operands(const Event &e) {
+        static_cast<ScalarFlags &>(scratch)=points[e.parents[0]].flags;
+        std::fill_n(scratch.id.begin(),reg_count,0u);
+        for (auto value:e.inputs) scratch.id[program.values[value].lane]=ids[value];
+    }
+    bool body(const Event &e,Point &out) {
+        operands(e);
+        if (!g.emit(scratch,e.part,out.test)) return false;
+        out.ip=g.pc;
+        if (e.reverse) {
+            if (!out.test) return false;
+            g.nodes[out.test].inverted=true;
+        }
+        if (e.op==Op::Either) {
+            const auto &first=points[e.parents[0]];
+            if (!first.test || !out.test) return false;
+            g.pc=out.ip=first.ip;
+            out.test=g.either(first.test,out.test);
+        } else out.flags=scratch;
+        for (auto id:e.outputs) ids[id]=scratch.id[program.values[id].lane];
+        const auto &block=g.graph.blocks[e.part];
+        // A checked but dead assignment used to produce a spare phi.
+        // Keep the proof of a pure branch when every assigned value
+        // dies before another block can consume it.
+        if (g.conditional && block.writes && e.outputs.empty()) pruned_arm=true;
+        for (auto lane:block.slot_reads) scratch.id[lane]=0;
+        for (auto lane:block.slot_writes) scratch.id[lane]=0;
+        return true;
+    }
+
+    void join(const Event &e,const Point &branch) {
+        --g.conditional;
+        g.pc=branch.ip;
+        auto &region=g.branches[branch.index];
+        region.effects=g.effects!=branch.first;
+        region.then_effects=branch.mid!=branch.first;
+        region.else_effects=branch.mid!=g.effects;
+        g.add({Kind::Join,0,g.pc,0,0,0,ZYDIS_MNEMONIC_INVALID,branch.index});
+        for (auto id:e.outputs) {
+            const auto &merge=program.values[id];
+            const auto a=ids[merge.first],b=ids[merge.second];
+            if (a==b) {
+                ids[id]=a;
+                continue;
+            }
+            const auto previous=g.nodes.size();
+            const auto value=g.select(branch.test,a,b);
+            ids[id]=value;
+            if (!value) continue;
+            g.reduced_join|=value<previous && g.nodes[value].kind!=Kind::Constant;
+            ++g.merges;
+            if (value>=previous && g.nodes[value].kind==Kind::Select) region.phis.push_back(value);
+        }
+    }
+
+    bool loop(const Event &e,Point &out) {
+        if (g.conditional) {
+            // A bypass of a single loop must remain a real branch.
+            if (!g.dispatch || g.conditional!=1 || !g.loops.empty() || g.graph.multi_exit ||
+                g.has_call || g.has_store) return false;
+            ++g.effects;
+        }
+        const auto &head=g.graph.blocks[e.part];
+        out.index=static_cast<unsigned>(g.loops.size());
+        out.first=static_cast<unsigned>(g.nodes.size());
+        auto &phis=g.loops.emplace_back().phis;
+        Mask wide=0;
+        for (auto region:head.loop) wide|=g.graph.blocks[region].wide;
+        for (auto id:e.outputs) {
+            const auto &merge=program.values[id];
+            auto seed=ids[merge.first];
+            if (!seed) continue;
+            // A later wide induction step need not preserve the upper
+            // zeros of a dword definition on the first iteration.
+            if (merge.lane<reg_count && (wide&bit(merge.lane)) && g.nodes[seed].width==32)
+                seed=g.convert(seed,64);
+            const auto &old=g.nodes[seed];
+            if (old.kind==Kind::Input && g.types && g.types->typed(g.entry) &&
+                g.types->parameter(g.entry,static_cast<unsigned>(old.value)-1).bits<64) return false;
+            ids[id]=g.add({Kind::LoopPhi,old.width,old.ip,seed});
+            phis.push_back(ids[id]);
+        }
+        g.add({Kind::Begin,0,head.first->first,0,0,0,ZYDIS_MNEMONIC_INVALID,e.post_test});
+        return true;
+    }
+
+    void end(const Event &e) {
+        const auto &start=program.events[e.part];
+        const auto &loop=points[e.part];
+        const auto latch=g.graph.blocks[start.part].latch;
+        g.pc=std::prev(g.graph.blocks[latch].last)->first;
+        for (auto id:start.outputs) {
+            const auto phi=ids[id];
+            if (!phi) continue;
+            const auto back=ids[program.values[id].second];
+            const auto bits=g.nodes[phi].width;
+            if (back && (g.nodes[back].width==bits || (bits==64 && g.nodes[back].width==32))) {
+                const auto value=g.convert(back,bits);
+                g.nodes[phi].b=value;
+            }
+        }
+        Id test=0;
+        if (start.post_test) {
+            // The post-test and later uses see the simultaneous update.
+            // Capture an old value only if it actually crosses this end.
+            std::map<Id,Id> updates,copies;
+            for (auto p:g.loops[loop.index].phis) if (g.nodes[p].b) updates.try_emplace(g.nodes[p].b,p);
+            const auto after=[&](Id old) {
+                const auto &v=g.nodes[old];
+                if (old<loop.first || v.kind==Kind::Constant || v.kind==Kind::Address) return old;
+                if (const auto it=updates.find(old);it!=updates.end()) return it->second;
+                if (v.kind==Kind::Truncate || v.kind==Kind::Extend) {
+                    if (v.a<loop.first) return old;
+                    if (const auto it=updates.find(v.a);it!=updates.end()) return g.convert(it->second,v.width);
+                }
+                if (v.kind==Kind::Load || v.kind==Kind::Call) return old;
+                auto &copy=copies[old];
+                if (!copy) copy=g.add({Kind::Snapshot,v.width,v.ip,old});
+                return copy;
+            };
+            auto pred=g.nodes[loop.test];
+            pred.a=after(pred.a);
+            pred.b=after(pred.b);
+            pred.inverted=loop.reverse;
+            std::vector<Id> live;
+            for (auto i=e.part;i<start.partner;++i) for (auto id:program.events[i].outputs)
+                if (program.values[id].last>start.partner) live.push_back(id);
+            std::ranges::sort(live,{},[&](Id v){return program.values[v].lane;});
+            for (auto id:live) ids[id]=after(ids[id]);
+            test=g.add(pred);
+        }
+        g.add({Kind::End,0,g.pc,test,0,0,ZYDIS_MNEMONIC_INVALID,loop.index});
+    }
+
+    bool finish(const Event &e) {
+        if (!g.dispatch && !g.register_only && !g.homes && g.loops.empty() && !g.merges &&
+            g.cmovs<2 && !g.effects && (!pruned_arm || g.branches.empty() || g.storage.empty())) return false;
+        operands(e);
+        g.pc=g.code.ops.rbegin()->first;
+        const auto result=g.returned(scratch);
+        if (!result || (g.single_store_join && !g.reduced_join)) return false;
+        auto out=g.ordered_result(result);
+        if (g.report_pair) {
+            if (g.graph.multi_exit || std::any_of(g.nodes.begin(),g.nodes.end(),
+                [](const auto &n){return n.kind==Kind::Early;})) return false;
+            const auto hi=g.read(scratch.id[2],64);
+            if (!hi || g.nodes[out].width<32) return false;
+            g.add({Kind::Accumulator,64,g.nodes[scratch.id[2]].ip,hi,0,0,ZYDIS_MNEMONIC_INVALID,2});
+            out=g.add({Kind::Accumulator,g.nodes[out].width,g.nodes[out].ip,out});
+        }
+        g.add({Kind::Return,0,g.pc,out});
+        return g.nodes.size()<=g.node_budget();
+    }
+    bool emit() {
+        if (!inputs()) return false;
+        for (unsigned i=1;i<program.events.size();++i) {
+            const auto &e=program.events[i];
+            auto &point=points[i];
+            switch (e.op) {
+            case Op::Body: case Op::Either:
+                if (!body(e,point)) return false;
+                break;
+            case Op::Branch: case Op::Early: {
+                const auto &origin=points[e.parents[0]];
+                if (!origin.test) return false;
+                point.ip=origin.ip;
+                point.test=origin.test;
+                g.nodes[point.test].inverted=e.reverse;
+                if (e.op==Op::Branch) {
+                    point.first=g.effects;
+                    point.index=static_cast<unsigned>(g.branches.size());
+                    auto &branch=g.branches.emplace_back();
+                    branch.begin=g.add({Kind::Branch,0,point.ip,point.test,0,0,ZYDIS_MNEMONIC_INVALID,point.index});
+                }
+                ++g.conditional;
+                break;
+            }
+            case Op::Else: {
+                auto &branch=points[e.part];
+                branch.mid=g.effects;
+                g.add({Kind::Else,0,branch.ip,0,0,0,ZYDIS_MNEMONIC_INVALID,branch.index});
+                break;
+            }
+            case Op::Join:
+                join(e,points[e.part]);
+                break;
+            case Op::Leave: {
+                const auto &branch=points[e.part];
+                operands(e);
+                const auto result=g.returned(scratch);
+                if (!result) return false;
+                --g.conditional;
+                g.loop_return|=g.graph.blocks[program.events[e.part].part].escape!=none;
+                g.effects+=g.conditional!=0;
+                g.add({Kind::Early,0,branch.ip,branch.test,g.guarded_result(branch.test,result)});
+                break;
+            }
+            case Op::Loop:
+                if (!loop(e,point)) return false;
+                break;
+            case Op::Guard: {
+                auto &head=points[e.part];
+                const auto &origin=points[e.parents[0]];
+                if (!origin.test) return false;
+                head.test=origin.test;
+                head.reverse=e.reverse;
+                if (!program.events[e.part].post_test)
+                    g.add({Kind::Guard,0,origin.ip,head.test,0,0,ZYDIS_MNEMONIC_INVALID,e.reverse});
+                break;
+            }
+            case Op::End:end(e);break;
+            case Op::Result:return !g.conditional && finish(e);
+            default:return false;
+            }
+        }
+        return false;
+    }
+};
+
+bool scalar_bindings(ScalarNodes &g,unsigned width) {
+    using Op=ScalarSchedule::Op;
+    ScalarSchedule program;
+    if (!g.graph.schedule(program,g.code.back_edge,!g.types && !g.has_call)) return false;
+    const auto access=[&](const ScalarSchedule::Event &e,const auto &read,const auto &write) {
+        if (e.op==Op::Result || e.op==Op::Leave) {
+            read(0);
+            if (e.op==Op::Result && g.report_pair) read(2);
+            return;
+        }
+        if (e.op!=Op::Body && e.op!=Op::Either) return;
+        const auto &block=g.graph.blocks[e.part];
+        for (auto set=block.reads;set;set&=set-1) read(std::countr_zero(set));
+        for (auto set=block.writes&mask(reg_count);set;set&=set-1) write(std::countr_zero(set));
+        for (auto lane:block.slot_reads) read(lane);
+        for (auto lane:block.slot_writes) write(lane);
+    };
+    if (!program.bind(g.end(),static_cast<unsigned>(g.code.ops.size()),access)) return false;
+    g.return_width=width;
+    return ScalarEmitter(g,program).emit();
+}
+
 // The scalar plan can inline both sides of a selection, or keep one
 // value as a named assignment. Follow the value IDs that survived the
 // chosen rendering. A named value owns its own reads; don't repeat its
@@ -2240,7 +2391,7 @@ struct Builder {
 struct ScalarRows {
     using Row=std::vector<U32>;
     using View=std::vector<Row>;
-    const Builder &g;
+    const ScalarNodes &g;
     View full,compact;
     Row preceding;
     std::vector<bool> bound;
@@ -2248,7 +2399,7 @@ struct ScalarRows {
     std::vector<Id> pending;
     unsigned stamp=0;
 
-    explicit ScalarRows(const Builder &builder) : g(builder),bound(g.nodes.size()),seen(g.nodes.size()) {}
+    explicit ScalarRows(const ScalarNodes &builder) : g(builder),bound(g.nodes.size()),seen(g.nodes.size()) {}
     void take(Row &into,Id root) {
         if (!root) return;
         ++stamp;
@@ -2298,10 +2449,11 @@ struct ScalarRows {
 // Rendering is separate from value construction. Each materialized value
 // retains an instruction address for paging and the assembly view.
 struct Renderer {
-    Builder &g;
+    ScalarNodes &g;
     std::vector<NativeLine> rows;
     std::unique_ptr<ScalarRows> sources;
     std::vector<std::string> text;
+    std::vector<unsigned char> unsigned_width;
     unsigned next=0,indent=0;
     std::string result;
     std::vector<Id> increments;
@@ -2840,6 +2992,7 @@ struct Renderer {
     static std::string constant_text(Mask k) {return k<1000 ? std::to_string(k) : "0x"+hex_rva(k);}
     void bind(Id id,std::string value) {
         const auto &n=g.nodes[id];
+        unsigned_width[id]=0;
         text[id]="v"+std::to_string(++next);
         line(n.ip,text[id]+(tight() ? "=" : " = ")+value,id,id);
     }
@@ -2877,6 +3030,88 @@ struct Renderer {
              g.nodes[v.a].kind==Kind::Compare)))) return text[v.a];
         return text[i];
     }
+    // This is a property of the printed operand, not only of the
+    // machine register. A binding or an assigned phi loses the explicit
+    // cast. In particular, an input shortened before a right shift must
+    // still be converted to unsigned at that width.
+    std::string as_unsigned(Id i,unsigned bits) const {
+        return unsigned_width[i]==bits ? text[i] : wrap(bits,low(i,bits));
+    }
+
+    // A chain of << 8 and disjoint additions is a bitwise concatenation.
+    // Keep the physical byte reads, their order, and their individual
+    // RVAs. Never replace them with a wider load or cross an observation.
+    std::string packed_bytes(Id root) const {
+        const auto &v=g.nodes;
+        const auto bits=v[root].width;
+        if (g.types || g.image.project || (bits!=32 && bits!=64) || v[root].uses!=1 ||
+            v[root].conditional) return {};
+        std::array<Id,8> lanes{};
+        const auto byte=[&](Id i) -> Id {
+            const auto &x=v[i],&load=v[x.a];
+            if (x.kind!=Kind::Extend || x.uses!=1 || unsigned_width[i]!=bits ||
+                load.kind!=Kind::Load || load.width!=8 || load.uses!=2 || load.conditional) return 0;
+            return x.a;
+        };
+        Id value=root;
+        unsigned count=0;
+        while (count<bits/8) {
+            if (const auto high=byte(value)) {
+                lanes[count++]=high;
+                break;
+            }
+            const auto &sum=v[value];
+            if (sum.kind!=Kind::Binary || sum.width!=bits || sum.uses!=1 ||
+                (value!=root && unsigned_width[value]!=bits) ||
+                (sum.op!=ZYDIS_MNEMONIC_ADD && sum.op!=ZYDIS_MNEMONIC_OR && sum.op!=ZYDIS_MNEMONIC_XOR))
+                return {};
+            auto shift=sum.a,low=sum.b;
+            if (!byte(low)) std::swap(shift,low);
+            const auto &part=v[shift];
+            if (!(lanes[count]=byte(low)) || part.kind!=Kind::Binary || part.op!=ZYDIS_MNEMONIC_SHL ||
+                part.uses!=1 || unsigned_width[shift]!=bits || !g.constant(part.b,8)) return {};
+            ++count;
+            value=part.a;
+        }
+        if (count<2 || byte(value)!=lanes[count-1]) return {};
+        const auto source=[&](Id load) {
+            auto base=v[load].a;
+            const auto &a=v[base];
+            Mask offset=0;
+            if (a.kind==Kind::Binary && v[a.b].kind==Kind::Constant &&
+                (a.op==ZYDIS_MNEMONIC_ADD || a.op==ZYDIS_MNEMONIC_SUB)) {
+                base=a.a;
+                offset=a.op==ZYDIS_MNEMONIC_ADD ? v[a.b].value : 0-v[a.b].value;
+            }
+            return std::pair{base,offset};
+        };
+        const auto first=lanes[count-1];
+        const auto [base,offset]=source(first);
+        unsigned seen=0;
+        for (auto i=first;i<root;++i) {
+            switch (v[i].kind) {
+            case Kind::Load:
+                if (seen==count || lanes[count-1-seen]!=i || source(i)!=std::pair{base,offset+seen})
+                    return {};
+                ++seen;
+                break;
+            case Kind::Binary: case Kind::Constant: case Kind::Truncate: case Kind::Extend: case Kind::Sign:
+                break;
+            default:return {};
+            }
+        }
+        if (seen!=count) return {};
+        std::string result;
+        for (unsigned i=count;i--;) {
+            if (!result.empty()) result+=tight() ? "|" : " | ";
+            // A byte shifted by at most 16 fits in the signed type of
+            // integer promotion. Widen *before* every larger shift.
+            result+=i>=3 ? wrap(bits,text[lanes[i]]) : text[lanes[i]];
+            if (i) result+=(tight() ? "<<" : " << ")+std::to_string(i*8);
+        }
+        return wrap(bits,result);
+    }
+
     // An array byte offset derived from a zero-extended dword fits in
     // 64 bits. Keep the widening before multiplication, even when the
     // subscript itself is folded into the address.
@@ -2892,7 +3127,7 @@ struct Renderer {
     }
     std::string summand(Id i,unsigned bits) const {
         const auto &v=g.nodes[i];
-        if (v.kind==Kind::Binary && v.width==bits && v.uses==1 && text[i].starts_with('u')) {
+        if (v.kind==Kind::Binary && v.width==bits && v.uses==1 && unsigned_width[i]==bits) {
             if (bits==64) if (auto index=scaled_index(i);!index.empty()) return index;
             // Addition/subtraction at the same width consumes only the
             // low product. Multiplication already binds more tightly.
@@ -2903,7 +3138,7 @@ struct Renderer {
     }
     std::string address(Id i) const {
         const auto &v=g.nodes[i];
-        if (v.kind==Kind::Binary && v.width==64 && text[i].starts_with("u64(")) {
+        if (v.kind==Kind::Binary && unsigned_width[i]==64) {
             if (tight() && g.nodes[v.b].kind==Kind::Constant &&
                 (v.op==ZYDIS_MNEMONIC_ADD || v.op==ZYDIS_MNEMONIC_SUB))
                 return text[v.a]+(v.op==ZYDIS_MNEMONIC_ADD ? "+" : "-")+text[v.b];
@@ -2917,7 +3152,7 @@ struct Renderer {
     std::string masked_store(Id i,unsigned bits,unsigned depth=0) const {
         const auto &v=g.nodes[i];
         if (v.width==bits) return text[i];
-        if (depth>=4 || v.width<bits || v.uses!=1 || !text[i].starts_with('u')) return {};
+        if (depth>=4 || v.width<bits || v.uses!=1 || !unsigned_width[i]) return {};
         if (v.kind==Kind::Extend || v.kind==Kind::Sign) return masked_store(v.a,bits,depth+1);
         if (v.kind!=Kind::Binary || g.nodes[v.b].kind!=Kind::Constant ||
             (v.op!=ZYDIS_MNEMONIC_AND && v.op!=ZYDIS_MNEMONIC_OR && v.op!=ZYDIS_MNEMONIC_XOR)) return {};
@@ -2952,7 +3187,7 @@ struct Renderer {
         const auto term=[&](Id i) -> const std::string & {
             const auto &v=g.nodes[i];
             // Signed comparisons already apply iN to both operands.
-            if (sign && v.kind==Kind::Truncate && !g.types && text[i].starts_with('u')) return text[v.a];
+            if (sign && v.kind==Kind::Truncate && !g.types && unsigned_width[i]) return text[v.a];
             return text[i];
         };
         auto pred=comparison_condition(static_cast<Mn>(n.value),n.op,g.nodes[n.a].width,term(n.a),term(n.b),
@@ -3323,6 +3558,7 @@ struct Renderer {
 
     bool render(const std::vector<Id> &placement={}) {
         text.resize(g.nodes.size());
+        unsigned_width.resize(g.nodes.size());
         layout.resize(g.branches.size());
         plan_copies();
         if (!g.loops.empty()) {
@@ -3404,7 +3640,10 @@ struct Renderer {
                 if (n.uses>1) bind(i,t);
                 else if (!t.starts_with('&')) t="("+t+")";
                 continue;
-            case Kind::Truncate:t=wrap(n.width,x);break;
+            case Kind::Truncate:
+                t=wrap(n.width,x);
+                unsigned_width[i]=static_cast<unsigned char>(n.width);
+                break;
             case Kind::Extend: case Kind::Sign: {
                 if (g.byte_predicate && i==ret && n.width==8 && g.nodes[n.a].kind==Kind::Compare) {
                     t=x;
@@ -3415,7 +3654,7 @@ struct Renderer {
                 // a zero extension, every truncation and any binding.
                 auto src=n.a;
                 bool sign=n.kind==Kind::Sign;
-                if (!placement.empty()) while (g.nodes[src].uses==1 && text[src].starts_with('u')) {
+                if (!placement.empty()) while (g.nodes[src].uses==1 && unsigned_width[src]) {
                     const auto &inner=g.nodes[src];
                     if (inner.kind==Kind::Extend) sign=false;
                     else if (!sign || inner.kind!=Kind::Sign) break;
@@ -3425,10 +3664,16 @@ struct Renderer {
                 if (!sign && g.types && g.nodes[src].kind==Kind::Load)
                     t=wrap(n.width,wrap(bits,text[src]));
                 else t=sign ? wrap(n.width,wrap(bits,low(src,bits),true)) : wrap(n.width,text[src]);
+                unsigned_width[i]=static_cast<unsigned char>(n.width);
                 break;
             }
             case Kind::Binary: {
                 if (!increments.empty() && increments[n.a] && g.nodes[n.a].b==i) continue;
+                unsigned_width[i]=static_cast<unsigned char>(n.width);
+                if (n.op==ZYDIS_MNEMONIC_ADD || n.op==ZYDIS_MNEMONIC_OR || n.op==ZYDIS_MNEMONIC_XOR) {
+                    t=packed_bytes(i);
+                    if (!t.empty()) break;
+                }
                 if (n.op==ZYDIS_MNEMONIC_ADD || n.op==ZYDIS_MNEMONIC_SUB) {
                     t=wrap(n.width,summand(n.a,n.width)+symbol(n.op)+summand(n.b,n.width));
                     break;
@@ -3437,15 +3682,14 @@ struct Renderer {
                 if (n.op==ZYDIS_MNEMONIC_SAR) left=wrap(n.width,left,true);
                 if (n.op==ZYDIS_MNEMONIC_SHR || n.op==ZYDIS_MNEMONIC_SHL) {
                     if (n.width<32) left=wrap(32,x);
-                    else if (g.nodes[n.a].kind==Kind::Extend || g.nodes[n.a].kind==Kind::Sign) left=x;
-                    else left=wrap(n.width,left);
+                    else left=as_unsigned(n.a,n.width);
                 }
                 t=wrap(n.width,left+symbol(n.op)+low(n.b,n.width));
                 break;
             }
             case Kind::Divide: case Kind::Remainder:
                 if (n.op==ZYDIS_MNEMONIC_DIV) {
-                    t="("+wrap(n.width,low(n.a,n.width))+(n.kind==Kind::Remainder ? " % " : " / ")+
+                    t="("+as_unsigned(n.a,n.width)+(n.kind==Kind::Remainder ? " % " : " / ")+
                         std::to_string(n.value)+")";
                     break;
                 }
@@ -3502,7 +3746,7 @@ struct Renderer {
                 const auto &src=g.nodes[n.b];
                 auto rhs=src.kind==Kind::Address && y.starts_with('(') ? y.substr(1,y.size()-2) : y;
                 if (g.accessor && n.width<=16 && src.kind==Kind::Truncate && src.uses==1 &&
-                    y.starts_with('u') && g.nodes[src.a].kind==Kind::Binary) {
+                    unsigned_width[n.b] && g.nodes[src.a].kind==Kind::Binary) {
                     auto low=masked_store(src.a,n.width);
                     if (!low.empty()) rhs=std::move(low);
                 }
@@ -3665,6 +3909,7 @@ struct Renderer {
                 if (!forwarded[i]) bind(i,t);
                 else {
                     auto value=std::exchange(t,text[forwarded[i]]);
+                    unsigned_width[i]=0;
                     assign(i,n.ip,value);
                 }
             } else if (!n.conditional && n.kind!=Kind::Input && n.kind!=Kind::Constant &&
@@ -3811,7 +4056,6 @@ bool ScalarOperands::lower(const Image &image,const FunctionCode &code,const Sca
     } else if (plan.exit!=1) return false;
 
     ScalarMemory memory;
-    std::array<std::vector<unsigned>,16> writes;
     steps.reserve(end+1);
     for (unsigned r=0;r<plan.exit;++r) {
         const auto &block=plan.blocks[r];
@@ -3832,7 +4076,6 @@ bool ScalarOperands::lower(const Image &image,const FunctionCode &code,const Sca
             if (m==ZYDIS_MNEMONIC_CDQ && std::next(it)->second.ins.mnemonic!=ZYDIS_MNEMONIC_IDIV)
                 step.reads|=abi.volatile_gpr;
             step.reads&=~((1u<<4)|(1u<<5)); // neither frame base is a scalar input
-            for (auto mask=step.writes;mask;mask&=mask-1) writes[std::countr_zero(mask)].push_back(first+i);
             if (m==ZYDIS_MNEMONIC_LEA) continue;
             for (unsigned j=0;j<op.ins.operand_count_visible;++j) {
                 const auto &v=op.ops[j];
@@ -3863,24 +4106,40 @@ bool ScalarOperands::lower(const Image &image,const FunctionCode &code,const Sca
     if (steps.size()!=end) return false;
     steps.emplace_back(frame.restore).reads=1; // RAX at the balanced exit
     ScalarMemory::Links links;
-    if (!memory.link(cfg,plan.exit+1,*plan.dominance,false,&links) || !memory.all_consumed()) return false;
-    unsigned work=static_cast<unsigned>(std::clamp<std::size_t>(256*steps.size(),8192,1048576));
+    if (!memory.link(cfg,*plan.dominance,false,&links) || !memory.all_consumed()) return false;
+    // The expression printer needs an occurrence for each assignment.
+    // Reuse the same schedule and live bindings as the statement view,
+    // with instruction positions in place of coarse region IDs.
+    ScalarSchedule program;
+    const auto range=[&](unsigned id) {
+        const auto &b=plan.blocks[id];
+        return std::pair{pos(b.first),pos(b.last)};
+    };
+    using Op=ScalarSchedule::Op;
+    if (!plan.schedule(program,false,false,range)) return false;
+    const auto index=[&](const ScalarSchedule::Event &e) {return e.op==Op::Result ? end : e.part;};
+    if (!program.bind(reg_count,end,[&](const ScalarSchedule::Event &e,const auto &read,const auto &write) {
+            if (e.op!=Op::Body && e.op!=Op::Result) return;
+            const auto &step=steps[index(e)];
+            for (auto set=step.reads;set;set&=set-1) read(std::countr_zero(set));
+            for (auto set=step.writes;set;set&=set-1) write(std::countr_zero(set));
+        })) return false;
+    for (const auto &e:program.events) for (auto id:e.inputs) {
+        const auto &value=program.values[id];
+        const auto &writer=program.events[value.owner];
+        auto &input=steps[index(e)].inputs[value.lane];
+        if (writer.op==Op::Entry) input=entry;
+        else if (writer.op==Op::Body) input=writer.part;
+        else {
+            if (writer.op!=Op::Join || e.op!=Op::Result || !choice || choice->join!=end) return false;
+            const auto &a=program.events[program.values[value.first].owner];
+            const auto &b=program.events[program.values[value.second].owner];
+            if (a.op!=Op::Body || b.op!=Op::Body || !choice->bind(a.part,b.part)) return false;
+            input=choice->branch;
+        }
+    }
     for (unsigned i=0;i<=end;++i) {
         auto &step=steps[i];
-        for (auto mask=step.reads;mask;mask&=mask-1) {
-            const auto id=std::countr_zero(mask);
-            const ScalarDefinitions definitions{cfg,writes[id]};
-            const BraunSSA ssa(definitions.view(first+i),work,[](unsigned){return BraunSSA::Step::Write;});
-            if (ssa.bounded()) return false;
-            const auto args=definitions.sources(ssa);
-            if (args.unresolved) return false;
-            if (args.from_entry && args.writers.empty()) step.inputs[id]=entry;
-            else if (args.from_entry) return false;
-            else if (args.writers.size()==1) step.inputs[id]=args.writers.front()-first;
-            else if (i==end && choice && choice->join==end && args.writers.size()==2 &&
-                     choice->bind(args.writers[0]-first,args.writers[1]-first)) step.inputs[id]=choice->branch;
-            else return false;
-        }
         const auto &[ip,op]=*step.row;
         const auto link=links.find(ip);
         if (link==links.end()) continue;
@@ -3940,11 +4199,11 @@ std::optional<std::string> scalar_flow(const Image &image,const FunctionCode &or
     if (!frame) return {};
     const bool pair=independent_result(code);
     if (pair && !dispatch) return {};
-    Builder s{image,code,*frame,types,entry,image.sysv_abi(),dispatch.get(),callees};
+    ScalarNodes s{image,code,*frame,types,entry,image.sysv_abi(),dispatch.get(),callees};
     s.report_pair=pair;
     FoldSources folds;
     if (sources) s.folds=&folds;
-    if (!s.prepare(result_width) || !s.build(result_width)) return {};
+    if (!s.prepare(result_width) || !scalar_bindings(s,result_width)) return {};
     s.live_values();
     if (dispatch) {
         std::set<U32> live;
