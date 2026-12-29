@@ -1,6 +1,7 @@
 #include "native_callback_lanes.hpp"
 #include "native_dispatch_targets.hpp"
 #include "native_xref_decode.hpp"
+#include "native_transfer_walk.hpp"
 #include <map>
 
 namespace dfa::native {
@@ -80,10 +81,10 @@ struct Write {
     Pair lanes{};
 };
 struct Node {
-    Registers in{};
+    unsigned index=UINT32_MAX;
     Write write;
-    std::uint32_t next=0,end=0;
-    bool queued=false,returns=false;
+    std::uint32_t next=0,end=0,equal=0;
+    bool inverted=false,returns=false;
     Image::CallbackWrites::Selector selector;
 };
 
@@ -170,112 +171,103 @@ void transfer(const Image &image,FilePointers &slots,std::uint32_t ip,const Zydi
     }
 }
 
-// A public setter may select a destination by an integer argument before
-// copying an array of callbacks. Only accept an equality arm reached from
-// an unmodified argument, followed by straight-line code ending in a RET.
-void selector_arms(const Image &image,std::uint32_t entry,std::map<std::uint32_t,Node> &nodes) {
-    ZydisRegister reg=ZYDIS_REGISTER_NONE;
-    std::array<std::uint32_t,16> seen{};
-    auto ip=entry;
-    for (unsigned i=0;i<seen.size();++i) {
-        ZydisDecodedInstruction cmp,branch;
-        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
-        const auto c=nodes.find(ip);
-        if (c==nodes.end() || !c->second.next || !intel_decoder().read_data(image.at(ip,true),cmp,v) ||
-            cmp.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[0].size!=32) break;
-        if (!i) reg=v[0].reg.value;
-        const auto id=callback_register(reg);
-        if (v[0].reg.value!=reg || id>=16 || c->second.in[id].kind!=Value::Input || c->second.in[id].rva!=id) break;
-        std::uint32_t key=0;
-        if (cmp.mnemonic==ZYDIS_MNEMONIC_CMP && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
-            key=static_cast<std::uint32_t>(v[1].imm.value.u);
-        else if (cmp.mnemonic!=ZYDIS_MNEMONIC_TEST || v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[1].reg.value!=reg) break;
-        if (std::find(seen.begin(),seen.begin()+i,key)!=seen.begin()+i) break;
-        seen[i]=key;
-        const auto j=nodes.find(c->second.next);
-        if (j==nodes.end() || !intel_decoder().read(image.at(j->first,true),branch,nullptr) ||
-            !branch.raw.imm[0].is_relative ||
-            (branch.mnemonic!=ZYDIS_MNEMONIC_JZ && branch.mnemonic!=ZYDIS_MNEMONIC_JNZ)) break;
-        ip=j->second.end;
-        const auto arm=std::int64_t(ip)+(branch.mnemonic==ZYDIS_MNEMONIC_JZ ? branch.raw.imm[0].value.s : 0);
-        if (arm<ip || arm>UINT32_MAX) break;
-        const auto first=nodes.find(static_cast<std::uint32_t>(arm));
-        auto last=first;
-        while (last!=nodes.end() && last->second.next) last=nodes.find(last->second.next);
-        if (last!=nodes.end() && last->second.returns) {
-            for (auto it=first;it!=last;++it)
-                if (it->second.write.variable) it->second.selector={reg,key};
-        }
-        if (branch.mnemonic==ZYDIS_MNEMONIC_JNZ) break;
-    }
-}
-
-// Never infer that the object still exists or that a later invocation
-// must use its initial callback.
-void walk(const Image &image,FilePointers &slots,std::uint32_t entry,std::uint32_t end,
-          unsigned &budget,Image::CallbackWrites &out,bool inferred) {
-    std::map<std::uint32_t,Node> nodes;
-    std::vector<std::uint32_t> pending;
-    auto push=[&](std::uint32_t ip,const Registers &regs) {
-        auto [it,fresh]=nodes.try_emplace(ip);
-        auto &node=it->second;
-        if (fresh) node.in=regs;
-        else if (!intersect(node.in,regs) || node.queued) return;
-        node.queued=true;
-        pending.push_back(ip);
-    };
-    Registers inputs{};
-    for (unsigned i:{1u,2u,8u,9u}) inputs[i]={i,Value::Input};
-    push(entry,inputs);
+struct CallbackFlow {
+    const Image &image;
+    FilePointers &slots;
+    std::uint32_t entry,end;
+    unsigned &budget;
+    bool inferred,linear=true,returned=false;
     unsigned visits=0;
-    bool linear=true,returned=false;
-    while (!pending.empty()) {
-        if (!budget || ++visits>4096) return;
+    std::map<std::uint32_t,Node> nodes;
+
+    unsigned *slot(std::uint32_t ip,bool) {return &nodes[ip].index;}
+    bool merge(Registers &dst,const Registers &src) {return intersect(dst,src);}
+    bool visit(std::uint32_t) {
+        if (!budget || ++visits>4096) return false;
         --budget;
-        const auto ip=pending.back();
-        pending.pop_back();
+        return true;
+    }
+    bool step(std::uint32_t ip,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,Registers &regs) {
         auto &n=nodes.at(ip);
-        n.queued=false;
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
-        if (!intel_decoder().read_data(image.at(ip,true),ins,v) || ins.length>end-ip) return;
-        const auto next=ip+ins.length;
-        n.end=next;
-        auto regs=n.in;
+        n.end=ip+ins.length;
+        // Recompute the candidate on every changed arrival. An earlier
+        // comparison may have observed a register a later join killed.
+        n.selector={};
+        const auto m=ins.mnemonic;
+        if (ins.operand_count_visible==2 && v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && v[0].size==32) {
+            const auto reg=v[0].reg.value;
+            const auto id=callback_register(reg);
+            if (id<16 && regs[id].kind==Value::Input && regs[id].rva==id) {
+                if (m==ZYDIS_MNEMONIC_CMP && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                    n.selector={reg,static_cast<std::uint32_t>(v[1].imm.value.u)};
+                if (m==ZYDIS_MNEMONIC_TEST && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && v[1].reg.value==reg)
+                    n.selector={reg,0};
+            }
+        }
         transfer(image,slots,ip,ins,v,regs,n.write);
         if (terminal_instruction(ins,image.pe.subsystem)) {
-            n.returns=returned=ins.mnemonic==ZYDIS_MNEMONIC_RET && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR;
-            continue;
+            n.returns=returned=m==ZYDIS_MNEMONIC_RET && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR;
+            return true;
         }
         const auto cat=ins.meta.category;
         if (cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSTEM || cat==ZYDIS_CATEGORY_SYSCALL ||
-            cat==ZYDIS_CATEGORY_SYSRET) return;
-        const bool branch=cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR;
-        if (branch || cat==ZYDIS_CATEGORY_CALL) {
-            if (inferred) return;
+            cat==ZYDIS_CATEGORY_SYSRET) return false;
+        if (cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR) {
+            if (inferred) return false;
             linear=false;
-        }
-        if (branch || (cat==ZYDIS_CATEGORY_CALL && ins.raw.imm[0].is_relative)) {
-            if (!ins.raw.imm[0].is_relative) return;
-            const auto dest=std::int64_t(next)+ins.raw.imm[0].value.s;
-            if (dest>=entry && dest<end) {
-                if (!branch) return;
-                push(static_cast<std::uint32_t>(dest),regs);
+            if (ins.raw.imm[0].is_relative) {
+                const auto to=std::int64_t(n.end)+ins.raw.imm[0].value.s;
+                if (cat==ZYDIS_CATEGORY_CALL && to>=entry && to<end) return false;
+                if (m==ZYDIS_MNEMONIC_JZ && to>=n.end && to<=UINT32_MAX) n.equal=static_cast<std::uint32_t>(to);
+                if (m==ZYDIS_MNEMONIC_JNZ) {n.equal=n.end;n.inverted=true;}
             }
-            if (cat==ZYDIS_CATEGORY_UNCOND_BR) continue;
-        }
-        if (next>=end) return;
-        if (!branch && cat!=ZYDIS_CATEGORY_CALL) n.next=next;
-        push(next,regs);
+        } else n.next=n.end;
+        return true;
     }
-    if (inferred && !returned) return;
+
+    // An equality arm must follow a comparison on an unchanged
+    // input and reach a near return without another transfer.
+    void selector_arms() {
+        ZydisRegister reg=ZYDIS_REGISTER_NONE;
+        std::array<std::uint32_t,16> seen{};
+        auto ip=entry;
+        for (unsigned i=0;i<seen.size();++i) {
+            const auto c=nodes.find(ip);
+            if (c==nodes.end() || !c->second.next) break;
+            const auto [input,key]=c->second.selector;
+            if (!i) reg=input;
+            if (reg==ZYDIS_REGISTER_NONE || reg!=input || std::find(seen.begin(),seen.begin()+i,key)!=seen.begin()+i) break;
+            seen[i]=key;
+            const auto &branch=nodes.at(c->second.next);
+            if (!branch.equal) break;
+            ip=branch.end;
+            const auto first=nodes.find(branch.equal);
+            auto last=first;
+            while (last!=nodes.end() && last->second.next) last=nodes.find(last->second.next);
+            if (last!=nodes.end() && last->second.returns)
+                for (auto it=first;it!=last;++it)
+                    if (it->second.write.variable) it->second.selector={reg,key};
+            if (branch.inverted) break;
+        }
+    }
+};
+
+// Never infer that the object still exists or that a later invocation
+// must use its initial callback.
+void collect_writes(const Image &image,FilePointers &slots,std::uint32_t entry,std::uint32_t end,
+                    unsigned &budget,Image::CallbackWrites &out,bool inferred) {
+    CallbackFlow flow{image,slots,entry,end,budget,inferred};
+    Registers inputs{};
+    for (unsigned i:{1u,2u,8u,9u}) inputs[i]={i,Value::Input};
+    if (!transfer_walk(image,entry,end,inputs,flow) || (inferred && !flow.returned)) return;
+    auto &nodes=flow.nodes;
     // Reject overlapping decodes and writes immediately superseded in
     // the same block. An overwritten qword must not erase its sibling.
     for (auto it=nodes.begin();it!=nodes.end();++it) {
         const auto &[ip,n]=*it;
         if (std::next(it)!=nodes.end() && std::next(it)->first<n.end) return;
     }
-    if (!linear) selector_arms(image,entry,nodes);
+    if (!flow.linear) flow.selector_arms();
     for (const auto &[ip,n]:nodes) {
         const auto &w=n.write;
         if (!w.variable) continue;
@@ -284,7 +276,7 @@ void walk(const Image &image,FilePointers &slots,std::uint32_t entry,std::uint32
             // A literal is a conditional target. A caller-supplied value
             // explains why this list is open, but is never itself an edge.
             // Do not advertise an unguarded setter if an input was checked.
-            const bool path=(linear && returned) || (n.selector.reg!=ZYDIS_REGISTER_NONE &&
+            const bool path=(flow.linear && flow.returned) || (n.selector.reg!=ZYDIS_REGISTER_NONE &&
                             value.rva!=callback_register(n.selector.reg));
             const bool setter=(value.kind==Value::Input || value.kind==Value::Member) && path;
             if (!setter && value.kind!=Value::Code) continue;
@@ -336,7 +328,7 @@ void collect(const Image &image,FilePointers &slots) {
         const auto probe=candidate(image,slots,entry,end);
         if (probe==Probe::Skip) continue;
         auto &left=range && probe==Probe::Public ? budget : private_budget;
-        if (left) walk(image,slots,entry,end,left,*result,!range);
+        if (left) collect_writes(image,slots,entry,end,left,*result,!range);
     }
     for (auto &[key,group]:result->fields) {
         auto &rows=group.rows;

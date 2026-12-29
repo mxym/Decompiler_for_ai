@@ -36,7 +36,7 @@ struct Origins {
     const TransferDecode::Data *read(U32 ip) {
         const auto bytes=image.at(ip,true);
         if (paths.decoded) return paths.decoded->read(ip,bytes,scratch);
-        return intel_decoder().read_data(bytes,scratch.ins,scratch.ops) ? &scratch : nullptr;
+        return TransferDecode::once(bytes,scratch);
     }
 
     static Value add(Value a,Value b) {

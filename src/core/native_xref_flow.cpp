@@ -2479,7 +2479,7 @@ const TransferDecode::Data *TransferDecode::read(std::uint32_t ip,std::span<cons
             if (hit.ip==ip) return &hit;
         }
     }
-    return intel_decoder().read_data(bytes,scratch.ins,scratch.ops) ? &scratch : nullptr;
+    return once(bytes,scratch);
 }
 
 TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,std::uint32_t site,PointerSource input,

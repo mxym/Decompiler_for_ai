@@ -1749,7 +1749,61 @@ def receiver_origins(exe, path):
         check(data, count == 382, count, entry=0x1200)
 
 
+def callback_flow(exe, path):
+    # A writable callback and one exported setter. The x64 runtime
+    # table fixes the setter extent unless it is explicitly omitted.
+    def evidence(prefix, *, lane="488915", tail="c3", inferred=False):
+        code = B(prefix+lane)
+        image, entries = program([B("ff25 00000000"), code+bytes(4)+B(tail), B("31c0 c3")])
+        section = 0x98+240+40
+        rva, _, raw = struct.unpack_from("<III", image, section+12)
+        image.extend(bytes(raw+512-len(image)))
+        struct.pack_into("<III", image, section+8, 512, rva, 512)
+        struct.pack_into("<I", image, section+36, 0xc0000040)
+        struct.pack_into("<II", image, 0x98+112, rva+0x140, 0x90)
+        struct.pack_into("<5I", image, raw+0x154, 2, 2, rva+0x170, rva+0x180, rva+0x190)
+        struct.pack_into("<2I", image, raw+0x170, rva+0x100, entries[1])
+        struct.pack_into("<2I", image, raw+0x180, rva+0x1a0, rva+0x1b0)
+        struct.pack_into("<2H", image, raw+0x190, 0, 1)
+        struct.pack_into("16s16s", image, raw+0x1a0, b"Current", b"Install")
+        struct.pack_into("<i", image, 0x202, rva+0x100-entries[0]-6)
+        struct.pack_into("<i", image, 0x210+len(code), rva+0x100-entries[1]-len(code)-4)
+        if inferred:
+            struct.pack_into("<I", image, 0x98+140, 12)
+        path.write_bytes(image)
+        commands = ["function-asm entry", "explain entry", "xref 1000"]
+        rows = list(map(text, run(exe, path, commands+commands[::-1], mode="--session-compact")))
+        assert rows == rows[::-1], rows
+        return rows[0]
+
+    setter = "setter +0x1010(rdx)"
+    assert evidence("").endswith(setter)
+    for prefix in ("83f907 7507", "83f907 7401 c3"):
+        assert evidence(prefix).endswith(setter+" if ecx=0x7")
+        assert "setter" not in evidence(prefix, inferred=True)
+    for prefix in ("85d2 7507", "83f907 7509 b201", "85c9 7504 31d2 eb00"):
+        assert "setter" not in evidence(prefix)
+
+    # The late arm reaches an already visited store. An incompatible
+    # value removes the target, including when only AL changed.
+    initial = "488d05 e9ffffff"
+    def retains(change="", tail="c3", inferred=False):
+        row = evidence(initial+change, lane="488905", tail=tail, inferred=inferred)
+        return "retained => +0x1000" in row
+
+    assert retains("85d2 7408", "c3 9090 ebf4")
+    for alter in ("31c0", "b000"):
+        assert not retains("85d2 7408", "c3 "+alter+" ebf4")
+    assert not retains("85c9 7401 6690")  # competing instruction boundaries
+    assert not retains(tail="e800000000 c3")
+    assert not retains(tail="ffe0")
+    assert retains(tail="e9 ddffffff")
+    assert retains(tail="90"*4093+"c3")
+    assert not retains(tail="90"*4094+"c3")
+
+
 def win64(exe, path):
+    callback_flow(exe, path)
     receiver_origins(exe, path)
     recursive_reset(exe, path)
     recursive_entry(exe, path)

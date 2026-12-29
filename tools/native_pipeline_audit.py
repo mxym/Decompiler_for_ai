@@ -347,6 +347,25 @@ def joint_consumers(data):
              "relative_suffix({{sequence.data(),i+1}")
     if not any(w in selector for w in old) and all(w in selector for w in users):
         shared["table-selector"] = "SelectorInputs"
+    # Neither domain can spend the same migration twice. Both have to
+    # hand over their worklist, actual joins, visits and successor edges.
+    walk = data.get(filename("transfer_walk.hpp"), "")
+    byte = data.get(filename("byte_dispatch"), "")
+    stores = data.get(filename("callback_writes"), "")
+    frontier = ("AbiArrivals<State>", "arrivals.offer(slot,ip,s,domain,capacity)",
+                "arrivals.apply(arrivals.rows[id],project)", "decoded->read(ip,image.at(ip,true),scratch)",
+                "domain.step(ip,ins,at->ops,state)", "offer(U32(to),state,true)", "offer(next,state)",
+                "trace(ip,state,offer)", "domain.visit(ip)", "transfer_dispatch(domain,ip,*at,state,offer)",
+                "return domain.dispatch(ip,at.ins,at.ops,state,offer)")
+    byte_use = ("graph.run(cache->sites,decode)", "transfer_walk(image,start,end,State{},*this,65536,&decode)",
+                "op.gprs().written", "unsigned *slot(U32 ip,bool branch)", "if (!group.visited) return false;")
+    store_use = ("collect_writes(image,slots,entry,end,left,*result,!range)", "transfer_walk(image,entry,end,inputs,flow)",
+                 "return &nodes[ip].index;", "return intersect(dst,src);", "++visits>4096", "flow.selector_arms()",
+                 "std::next(it)->first<n.end", "n.selector={};", "transfer(image,slots,ip,ins,v,regs,n.write)")
+    if (all(w in walk for w in frontier) and all(w in byte for w in byte_use) and all(w in stores for w in store_use)
+            and not any(w in byte for w in ("struct Point {", "while (!work.empty())", "bool push(U32 ip,const State &s"))
+            and not any(w in stores for w in ("void walk(const Image", "node.queued", "pending.push_back", "node.in=regs"))):
+        shared["byte-dispatch"] = shared["callback-outputs"] = "transfer_walk"
     return shared
 
 
