@@ -587,8 +587,7 @@ const SwitchTable *closed_dispatch(const auto &tables,U32 ip) {
     const auto it=tables.find(ip);
     if (it==tables.end()) return {};
     const auto &arms=it->second;
-    return !arms.possible() && !arms.prefix && !arms.roots_only && arms.other_local.empty() &&
-           !arms.targets.empty() ? &arms : nullptr;
+    return arms.closed_cases() ? &arms : nullptr;
 }
 
 // Snapshot, frame and writer projections all consume the same frozen
@@ -1721,10 +1720,7 @@ class CallDefinitions {
             if (b.taken!=id) {
                 if (!code.switch_edges_closed && outside && window) continue;
                 if (!code.switch_edges_closed || !closed_dispatch(code.switches,pc)) return false;
-                const auto edge=std::pair{pred,id};
-                const auto it=std::ranges::lower_bound(cfg.switch_edges,edge);
-                if (it==cfg.switch_edges.end() || *it!=edge) return false;
-                count=cfg.table_counts[it-cfg.switch_edges.begin()];
+                count=cfg.table_slots(code,pred,id);
             }
             const auto from=code.ops.find(pc);
             if (!count || count>missing || micro::opaque(from->second.ins) || !visit(from)) return false;

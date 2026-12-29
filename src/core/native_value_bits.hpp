@@ -514,6 +514,19 @@ inline bool literal_barrier(const ZydisDecodedInstruction &ins,unsigned subsyste
            ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN || terminal_instruction(ins,subsystem);
 }
 
+// Unknown one-operand forms do not request a value (or consume a
+// predecessor budget). INC/DEC/NOT and NEG all wrap at operand width.
+template<class Result>
+inline Result unary(ZydisMnemonic m,unsigned width,const auto &read) {
+    switch (m) {
+    case ZYDIS_MNEMONIC_INC: return Result::arithmetic(ZYDIS_MNEMONIC_ADD,width,read(),Result::exact(1));
+    case ZYDIS_MNEMONIC_DEC: return Result::arithmetic(ZYDIS_MNEMONIC_SUB,width,read(),Result::exact(1));
+    case ZYDIS_MNEMONIC_NEG: return Result::arithmetic(ZYDIS_MNEMONIC_SUB,width,Result::exact(0),read());
+    case ZYDIS_MNEMONIC_NOT: return Result::arithmetic(ZYDIS_MNEMONIC_XOR,width,read(),Result::exact(low(width)));
+    default: return {};
+    }
+}
+
 // A full 32- or 64-bit register definition. Each caller supplies its own
 // predecessor walk and budget. Only a full-width copy can pass a request
 // for a stack address through to the defining instruction.
@@ -527,7 +540,6 @@ inline Result gpr_definition(const ZydisDecodedInstruction &ins,const ZydisDecod
         ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK))
         return {};
     const unsigned width=v[0].size;
-    const auto mask=fixed_width::low(width);
     if (const auto n=direct_gpr_literal(ins,v)) return Result::exact(*n);
     if (count==2 && m==ZYDIS_MNEMONIC_LEA && v[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
         ins.address_width==64) {
@@ -563,14 +575,7 @@ inline Result gpr_definition(const ZydisDecodedInstruction &ins,const ZydisDecod
         const bool sign=m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD;
         return src.extend(arg.size,sign,reg ? byte_shift(arg.reg.value) : 0).slice(width);
     }
-    if (count==1 && (m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC ||
-                     m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_NOT)) {
-        auto a=read(v[0].reg.value);
-        if (m==ZYDIS_MNEMONIC_INC) return Result::arithmetic(ZYDIS_MNEMONIC_ADD,width,a,Result::exact(1));
-        if (m==ZYDIS_MNEMONIC_DEC) return Result::arithmetic(ZYDIS_MNEMONIC_SUB,width,a,Result::exact(1));
-        if (m==ZYDIS_MNEMONIC_NEG) return Result::arithmetic(ZYDIS_MNEMONIC_SUB,width,Result::exact(0),a);
-        return Result::arithmetic(ZYDIS_MNEMONIC_XOR,width,a,Result::exact(mask));
-    }
+    if (count==1) return unary<Result>(m,width,[&] { return read(v[0].reg.value); });
     if (count==2 && (m==ZYDIS_MNEMONIC_ADC || m==ZYDIS_MNEMONIC_SBB)) {
         // CF is unconstrained at this entry point. Both results have
         // to be covered, even where only one wraps through the modulus.

@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_function_cfg.hpp"
 #include "native_callsite.hpp"
 #include "native_decode.hpp"
 #include "native_xmm.hpp"
@@ -987,21 +988,17 @@ bool closed_tables(const Image &image,const FunctionCode &code) {
     if (code.switches.empty()) return true;
     if (image.project || !code.bound || code.windowed || code.inferred || code.fragment || code.overlap ||
         !code.partial.empty()) return false;
-    std::size_t budget=code.ops.size()*8+256;
-    for (const auto &[ip,table]:code.switches) {
+    // Charge the original table visits, even when several slots
+    // collapse to a single edge in the canonical graph.
+    auto work=code.ops.size()*8+256;
+    for (const auto &[ip,t]:code.switches) {
         const auto jump=code.ops.find(ip);
+        const auto n=t.aliases.empty() ? t.targets.size() : t.aliases.size();
         if (jump==code.ops.end() || jump->second.direct || jump->second.ins.mnemonic!=ZYDIS_MNEMONIC_JMP ||
-            table.possible() || table.targets.empty()) return false;
-        bool complete=true;
-        table.each_transfer([&](U32 target,unsigned count) {
-            if (!complete || !budget) { complete=false; return; }
-            --budget;
-            const auto entry=code.ops.find(target);
-            if (entry==code.ops.end() || entry->second.incoming<count) complete=false;
-        });
-        if (!complete) return false;
+            n>work) return false;
+        work-=n;
     }
-    return true;
+    return function_cfg(image,code).linked_tables(code);
 }
 } // namespace
 

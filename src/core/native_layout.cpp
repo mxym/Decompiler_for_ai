@@ -2526,16 +2526,11 @@ struct InputSpills {
         if (!inserted && it->second!=value) it->second={};
     }
     bool complete(const FunctionCode &code,const FunctionCFG &cfg,U32 entry) const {
-        if (cfg.has_extra_entry(entry) || !code.partial.empty() || !code.jumps.empty() ||
-            !code.local_dispatch_closed() || code.ops.begin()->first!=entry) return false;
+        if (cfg.has_extra_entry(entry) || !code.partial.empty() || !code.local_dispatch_closed() ||
+            code.ops.begin()->first!=entry || !cfg.linked_tables(code)) return false;
         // A provisional table slot cannot certify an input identity.
         for (const auto &b:cfg.blocks) if (cfg.instructions[b.last].flow==Flow::IndirectJump &&
             b.exit!=FunctionCFG::Exit::None) return false;
-        for (unsigned i=0;i<cfg.switch_edges.size();++i) {
-            const auto dest=cfg.switch_edges[i].second;
-            const auto &op=code.ops.at(cfg.instructions[cfg.blocks[dest].first].ip);
-            if (!cfg.table_counts[i] || op.incoming<cfg.table_counts[i]) return false;
-        }
         for (const auto &[ip,op]:code.ops) {
             const auto kind=op.ins.meta.category;
             if (unknown_effect(op.ins) || (kind==ZYDIS_CATEGORY_CALL && op.destination) ||

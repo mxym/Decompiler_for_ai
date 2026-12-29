@@ -2786,6 +2786,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (out.roots_only && (starts.empty() || starts.front()<start || starts.back()>=end)) return {};
     if (view!=SwitchView::Cases) out.targets=std::move(starts);
     else if (!inputs || out.distinct_targets<=256) group_aliases(out,starts,inputs);
+    out.case_order=view==SwitchView::Cases && !inputs && !closing;
     return out;
 }
 } // namespace

@@ -108,17 +108,18 @@ inline U32 produced(ZydisMnemonic m,unsigned width,Facts a,Facts b,bool same) {
     }
 }
 
+inline std::optional<bool> decide(U32 states,U32 predicate,ZyanU32 supplied=UINT32_MAX) {
+    states=xref::conditions::forget(states,~supplied);
+    if (!states || ((states&predicate) && (states&~predicate))) return {};
+    return (states&predicate)!=0;
+}
+
 // Both local literals and edge-refined SSA facts use the same flag
 // equation. Unreachable arms never force an outcome on their own.
 inline std::optional<bool> integer_outcome(ZydisMnemonic m,unsigned width,U32 predicate,
                                            ZyanU32 supplied,bool same,const fixed_width::KnownFacts &a,
                                            const fixed_width::KnownFacts &b) {
     if (a.is_bottom() || b.is_bottom()) return {};
-    const auto decide=[&](U32 states) -> std::optional<bool> {
-        states=xref::conditions::forget(states,~supplied);
-        if (!states || ((states&predicate) && (states&~predicate))) return {};
-        return (states&predicate)!=0;
-    };
     if (a.alternatives.count || b.alternatives.count) {
         const auto xs=a.domain(),ys=b.domain();
         if (xs.count && ys.count && xs.size()*ys.size()<=16) {
@@ -127,10 +128,10 @@ inline std::optional<bool> integer_outcome(ZydisMnemonic m,unsigned width,U32 pr
                 if (same && i!=j) continue;
                 states|=produced(m,width,Facts::exact(xs.items[i]),Facts::exact(ys.items[j]),same);
             }
-            return decide(states);
+            return decide(states,predicate,supplied);
         }
     }
-    return decide(produced(m,width,a,b,same));
+    return decide(produced(m,width,a,b,same),predicate,supplied);
 }
 
 inline std::optional<bool> from_registers(const Image &image,const FlowListing &listing,
@@ -353,7 +354,7 @@ struct Values {
     // Reuse the bound from constant propagation only for an unchanged
     // register lane. Two reads from the same address need not be equal.
     std::optional<bool> retest(ZydisMnemonic m,const ZydisDecodedOperand *v,
-                               const auto &decide,std::string &evidence) const {
+                               U32 predicate,ZyanU32 supplied,std::string &evidence) const {
         if (via_cc>=16 || !edge || edge==code.data() ||
             (m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) ||
             v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
@@ -404,7 +405,7 @@ struct Values {
                 states&=~xref::conditions::zf;
             states&=produced(m,width,a,same ? a : Facts::exact(arg),same);
         }
-        const auto outcome=decide(states);
+        const auto outcome=decide(states,predicate,supplied);
         if (outcome) evidence=" via +0x"+hex_rva(edge->ip)+(via_taken ? " taken" : " fall-through")+
                               " after +0x"+hex_rva(prev.ip);
         return outcome;
@@ -425,11 +426,6 @@ struct Values {
             args[0].reg.value==args[1].reg.value;
         code=code.first(code.size()-1);
         if (code.size()>limit) code=code.last(limit);
-        const auto decide=[&](U32 states) -> std::optional<bool> {
-            states=xref::conditions::forget(states,~supplied);
-            if (!states || ((states&predicate) && (states&~predicate))) return {};
-            return (states&predicate)!=0;
-        };
         const auto verdict=[&](const Value &a,const Value &b) {
             return integer_outcome(ins.mnemonic,width,predicate,supplied,same,a,b);
         };
@@ -476,10 +472,10 @@ struct Values {
         if (!result) {
             if (!same && (ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_SUB ||
                 ins.mnemonic==ZYDIS_MNEMONIC_XOR)) {
-                const auto equal=decide(xref::conditions::known_flags(width,0,0,false));
+                const auto equal=decide(xref::conditions::known_flags(width,0,0,false),predicate,supplied);
                 if (equal && copied(args,evidence)) return equal;
             }
-            if (auto outcome=retest(ins.mnemonic,args,decide,evidence)) return outcome;
+            if (auto outcome=retest(ins.mnemonic,args,predicate,supplied,evidence)) return outcome;
             // A known threshold or mask still explains the comparison
             // when the other operand is variable. An immediate is visible.
             if (a.full()!=b.full() && args[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE &&

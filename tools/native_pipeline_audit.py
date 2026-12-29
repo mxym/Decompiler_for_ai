@@ -303,6 +303,22 @@ def joint_consumers(data):
              "abi_blocks<AbiDirection::Forward,unsigned>(*cfg,count,fuel.remaining,advance)")
     if not any(w in layout for w in old_edges) and all(w in layout for w in joins):
         shared["pointer-joins"] = "FunctionCFG"
+    # Recovery still groups visible rows. Physical successor selection,
+    # including the conditional pair, must go through the charged CFG.
+    state = data.get(filename("state_dispatch"), "")
+    old = ("struct Anchor {", "code.ops.find(", "lower_bound(anchors,", "intel_decoder().read_data(")
+    paths = ("cfg=&function_cfg(image,code)", "cfg.project_from(first,budget,",
+             "cfg->project_from(head+1,budget,", "cfg->project_from(first,budget,",
+             "cfg->project_from(pos,hops,visit)", "branch.read(*cfg,sites,pos,budget)",
+             "if (!preserve_select(n,values,", "const auto target=table(n,values,route.removed)",
+             "cfg->closed_target(code,ip,values.registers[t.subscript])", "ir.read(image,ip)",
+             "!cfg->external(cfg->owner[pos])")
+    cfg_source = data.get(filename("function_cfg"), "")
+    if (not any(w in state for w in old) and all(w in state for w in paths)
+            and "table_slots(code,from,to)" in cfg_source and "t.indexed_cases()" in cfg_source
+            and "out.case_order=view==SwitchView::Cases" in data.get(filename("switch"), "")
+            and "cfg.table_slots(code,pred,id)" in calls):
+        shared["state-dispatch"] = "FunctionCFG"
     return shared
 
 

@@ -405,8 +405,8 @@ class ResumeWalk {
         std::vector<Word> targets;
         if (const auto it=code.switches.find(ip);it!=code.switches.end()) {
             const auto &table=it->second;
-            if (table.possible() || table.roots_only || table.prefix || table.targets.size()>256 ||
-                table.targets.empty() || !std::ranges::all_of(table.targets,known)) return nullptr;
+            if (!table.full_table() || table.targets.size()>256 ||
+                !std::ranges::all_of(table.targets,known)) return nullptr;
             targets=table.targets;
         } else {
             if (!base) return nullptr;

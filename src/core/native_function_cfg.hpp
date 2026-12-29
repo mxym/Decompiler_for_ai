@@ -190,6 +190,12 @@ struct FunctionCFG {
     std::vector<bool> reaching(unsigned sink) const;
     std::vector<unsigned> acyclic_order(unsigned root) const;
     bool external(unsigned block) const;
+    // The selector must be proved at the first indexed read in a Cases
+    // table. A known physical slot alone cannot establish a selector.
+    unsigned table_slots(const FunctionCode &code,unsigned from,unsigned to) const;
+    bool linked_tables(const FunctionCode &code) const;
+    std::optional<std::uint32_t> closed_target(const FunctionCode &code,std::uint32_t jump_ip,
+                                               std::uint64_t selector) const;
     bool call_entry(unsigned block,std::uint32_t entry) const;
     bool has_extra_entry(std::uint32_t entry) const;
     std::span<const unsigned> predecessors(unsigned block) const {

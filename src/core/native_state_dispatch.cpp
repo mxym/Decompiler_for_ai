@@ -1,6 +1,9 @@
 #include "native_state_dispatch.hpp"
+#include "native_branch.hpp"
+#include "native_function_cfg.hpp"
 #include "native_integer_select.hpp"
 #include "native_leaf_slots.hpp"
+#include "native_micro_ir.hpp"
 #include "native_use.hpp"
 #include <algorithm>
 #include <array>
@@ -31,7 +34,7 @@ bool immediate(const Operand &arg) { return arg.type==ZYDIS_OPERAND_TYPE_IMMEDIA
 int number(const Operand &arg) {
     return arg.type==ZYDIS_OPERAND_TYPE_REGISTER ? gpr_number(arg.reg.value) : -1;
 }
-U mask(unsigned bits) { return ~U{}>>(64-bits); }
+using fixed_width::low;
 
 struct Slot {
     ZydisRegister base;
@@ -59,23 +62,25 @@ bool disjoint_leaf(const Image &image,const FunctionCode &code,const FunctionOp 
     const auto target=*call.direct;
     const auto extent=image.function_range(target);
     if ((extent && extent->first!=target) || code.ops.contains(target)) return false;
-    auto bytes=image.at(target,true);
-    if (extent) bytes=bytes.first(std::min<std::size_t>(bytes.size(),extent->second-target));
+    const auto &ir=function_cfg(image,code).micro_ir();
+    auto left=image.at(target,true).size();
+    if (extent) left=std::min<std::size_t>(left,extent->second-target);
     std::pmr::monotonic_buffer_resource storage;
     FunctionCode child(&storage);
+    std::pmr::vector<MicroOp> decoded(&storage);
     auto ip=target;
-    while (!bytes.empty() && budget && child.ops.size()<96) {
+    while (left && budget && child.ops.size()<96) {
         --budget;
-        auto &op=child.ops[ip];
-        Operand args[ZYDIS_MAX_OPERAND_COUNT];
-        if (!intel_decoder().read_data(bytes,op.ins,args) || op.ins.length>bytes.size() ||
-            ip>UINT32_MAX-op.ins.length || code.ops.contains(ip)) return false;
-        const auto &ins=op.ins;
+        const auto &data=decoded.emplace_back(ir.read(image,ip));
+        if (!data || data.ins->length>left || ip>UINT32_MAX-data.ins->length || code.ops.contains(ip)) return false;
+        const auto &ins=*data.ins;
         if (ins.address_width!=64 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
             ((ins.attributes&prefixes) && ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64)) return false;
-        std::copy_n(args,ins.operand_count_visible,op.ops);
+        auto &op=child.ops[ip];
+        op.ins=ins;
+        std::copy_n(data.operands.begin(),ins.operand_count_visible,op.ops);
         ip+=ins.length;
-        bytes=bytes.subspan(ins.length);
+        left-=ins.length;
         if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
             if (ins.length!=1 || ins.operand_count_visible || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR)
                 return false;
@@ -90,9 +95,9 @@ bool disjoint_leaf(const Image &image,const FunctionCode &code,const FunctionOp 
     // epilogue cannot be validated, account for every instruction directly.
     const auto frame=ScalarFrame::find(child,image,target).value_or(
         ScalarFrame{child.ops.begin(),std::prev(child.ops.end())});
-    for (auto it=frame.body;it!=frame.restore;++it) {
-        const auto &[pc,op]=*it;
-        const auto &ins=op.ins;
+    auto data=decoded.begin()+std::distance(child.ops.cbegin(),frame.body);
+    for (auto it=frame.body;it!=frame.restore;++it,++data) {
+        const auto &ins=*data->ins;
         if (require_unused_flags && ins.cpu_flags && ins.cpu_flags->tested) return false;
         switch (ins.mnemonic) {
         case ZYDIS_MNEMONIC_NOP: case ZYDIS_MNEMONIC_ENDBR64: continue;
@@ -107,10 +112,7 @@ bool disjoint_leaf(const Image &image,const FunctionCode &code,const FunctionOp 
         auto stack=[](ZydisRegister reg) {
             return gpr_number(reg)==4 || gpr_number(reg)==5;
         };
-        Operand all[ZYDIS_MAX_OPERAND_COUNT];
-        const auto args=data_operands(image,pc,op,all);
-        if (!args.data()) return false;
-        for (const auto &arg:args) {
+        for (const auto &arg:data->operands) {
             if (arg.type==ZYDIS_OPERAND_TYPE_REGISTER && stack(arg.reg.value)) return false;
             if (arg.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
             if (ins.mnemonic==ZYDIS_MNEMONIC_LEA) {
@@ -192,10 +194,9 @@ bool private_slots(const Image &image,const FunctionCode &code,std::span<const S
         }
         if (m==ZYDIS_MNEMONIC_RET || (part==Prefix && (op.incoming ||
             ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR))) return false;
-        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
-        const auto args=data_operands(image,ip,op,all);
-        if (!args.data()) return false;
-        for (const auto &arg:args) {
+        const auto data=micro_op(image,code,ip,op);
+        if (!data) return false;
+        for (const auto &arg:data.operands) {
             auto stack=[&](ZydisRegister reg) {
                 const auto full=enclosing64(reg);
                 return full==ZYDIS_REGISTER_RSP || (full==ZYDIS_REGISTER_RBP && frame);
@@ -208,8 +209,7 @@ bool private_slots(const Image &image,const FunctionCode &code,std::span<const S
             // neighbouring slot). BT with a register bit index can access
             // words outside the operand's nominal width in either direction.
             if (!frame_slot(arg,ins.address_width) || !arg.size || arg.size%8) return false;
-            if ((m==ZYDIS_MNEMONIC_BT || m==ZYDIS_MNEMONIC_BTS || m==ZYDIS_MNEMONIC_BTR ||
-                 m==ZYDIS_MNEMONIC_BTC) && number(b)>=0) return false;
+            if (bit_string_index(ins,op.ops)) return false;
             if (part==Prefix) {
                 if (arg.mem.disp.value<0 || std::binary_search(removed.begin(),removed.end(),ip)) return false;
                 continue;
@@ -236,7 +236,7 @@ struct Values {
 
     bool put(const Operand &arg,unsigned address_width,U value) {
         if (!wide(arg)) return false;
-        value&=mask(arg.size);
+        value&=low(arg.size);
         if (const auto reg=number(arg);reg>=0) {
             if (enclosing64(arg.reg.value)==ZYDIS_REGISTER_RSP) return false;
             valid|=1u<<reg;
@@ -258,41 +258,19 @@ struct Values {
 
     std::optional<U> get(const Operand &arg,unsigned address_width) const {
         if (!wide(arg)) return {};
-        if (const auto reg=number(arg);reg>=0 && (valid&(1u<<reg))) return registers[reg]&mask(arg.size);
+        if (const auto reg=number(arg);reg>=0 && (valid&(1u<<reg))) return registers[reg]&low(arg.size);
         if (frame_slot(arg,address_width))
             for (unsigned i=0;i<count;++i) if (slot(arg)==cells[i]) return contents[i];
         return {};
     }
 };
 
-struct Flags {
-    U left=0,right=0,result=0,sign=0;
-    bool ordered=false;
-    std::optional<bool> test(ZydisMnemonic m) const {
-        if (!sign) return {};
-        switch (m) {
-        case ZYDIS_MNEMONIC_JZ: return !result;
-        case ZYDIS_MNEMONIC_JNZ: return result!=0;
-        case ZYDIS_MNEMONIC_JS: return bool(result&sign);
-        case ZYDIS_MNEMONIC_JNS: return !(result&sign);
-        default: break;
-        }
-        if (!ordered) return {};
-        switch (m) {
-        case ZYDIS_MNEMONIC_JB: return left<right;
-        case ZYDIS_MNEMONIC_JNB: return left>=right;
-        case ZYDIS_MNEMONIC_JBE: return left<=right;
-        case ZYDIS_MNEMONIC_JNBE: return left>right;
-        case ZYDIS_MNEMONIC_JL: return (left^sign)<(right^sign);
-        case ZYDIS_MNEMONIC_JNL: return (left^sign)>=(right^sign);
-        case ZYDIS_MNEMONIC_JLE: return (left^sign)<=(right^sign);
-        case ZYDIS_MNEMONIC_JNLE: return (left^sign)>(right^sign);
-        default: return {};
-        }
-    }
-};
+std::optional<bool> outcome(const ZydisDecodedInstruction &ins,std::uint32_t states) {
+    if (ins.meta.category!=ZYDIS_CATEGORY_SETCC && !xref::conditions::flag_branch(ins)) return {};
+    return branch::decide(states,xref::conditions::condition_set(ins.opcode));
+}
 
-bool evaluate(const FunctionOp &op,Values &values,Flags &flags) {
+bool evaluate(const FunctionOp &op,Values &values,std::uint32_t &flags) {
     const auto &ins=op.ins;
     const auto n=ins.operand_count_visible;
     if (n!=1 && n!=2) return false;
@@ -303,10 +281,10 @@ bool evaluate(const FunctionOp &op,Values &values,Flags &flags) {
     // enclosing definition, even if a following TEST is byte-wide.
     const auto dst=number(a);
     if (dst>=0 && a.size==8 && (values.valid&(1u<<dst))) {
-        const auto shift=(a.reg.value>=ZYDIS_REGISTER_AH && a.reg.value<=ZYDIS_REGISTER_BH) ? 8u : 0u;
+        const auto shift=fixed_width::byte_shift(a.reg.value);
         auto &reg=values.registers[dst];
         if (ins.meta.category==ZYDIS_CATEGORY_SETCC && n==1) {
-            const auto result=flags.test(branch_for_select(m));
+            const auto result=outcome(ins,flags);
             if (!result) return false;
             reg=(reg&~(U{255}<<shift))|(U(*result)<<shift);
             values.written|=1u<<dst;
@@ -314,7 +292,7 @@ bool evaluate(const FunctionOp &op,Values &values,Flags &flags) {
         }
         if (m==ZYDIS_MNEMONIC_TEST && n==2 && number(b)==dst && a.reg.value==b.reg.value) {
             const auto byte=(reg>>shift)&255;
-            flags={byte,0,byte,128,true};
+            flags=xref::conditions::known_flags(8,byte,byte,true);
             return true;
         }
     }
@@ -322,41 +300,56 @@ bool evaluate(const FunctionOp &op,Values &values,Flags &flags) {
         const auto value=values.get(b,ins.address_width);
         return value && values.put(a,ins.address_width,*value);
     }
-    if (m==ZYDIS_MNEMONIC_MOVZX && n==2 && number(a)>=0 && number(b)>=0 &&
-        b.size==8 && (b.reg.value<ZYDIS_REGISTER_AH || b.reg.value>ZYDIS_REGISTER_BH) &&
-        (values.valid&(1u<<number(b))))
-        return values.put(a,ins.address_width,values.registers[number(b)]&255);
+    if (m==ZYDIS_MNEMONIC_MOVZX && n==2 && dst>=0 && number(b)>=0 && b.size==8 &&
+        (values.valid&(1u<<number(b)))) {
+        const auto byte=values.registers[number(b)]>>fixed_width::byte_shift(b.reg.value);
+        return values.put(a,ins.address_width,byte&255);
+    }
     const auto x=values.get(a,ins.address_width);
     if (!x) return false;
-    const auto bits=mask(a.size);
+    const auto bits=low(a.size);
     U y=0;
     if (n==2) {
         if (immediate(b)) y=b.imm.value.u&bits;
         else if (auto other=values.get(b,ins.address_width)) y=*other;
         else return false;
     }
-    U result;
-    bool ordered=false;
-    if (n==2 && (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_AND ||
-                 m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR)) {
-        result=m==ZYDIS_MNEMONIC_OR ? (*x|y) : m==ZYDIS_MNEMONIC_XOR ? (*x^y) : (*x&y);
-        flags={result,0,result,U{1}<<(a.size-1),true};
-        return m==ZYDIS_MNEMONIC_TEST || values.put(a,ins.address_width,result);
-    } else if (n==2 && (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_SUB)) {
-        result=(*x-y)&bits;
-        ordered=true;
-    } else if (n==2 && m==ZYDIS_MNEMONIC_ADD) result=(*x+y)&bits;
-    else if (n==1 && m==ZYDIS_MNEMONIC_NOT) return values.put(a,ins.address_width,~*x);
-    else if (n==1 && m==ZYDIS_MNEMONIC_NEG) {
-        result=(0-*x)&bits;
-        flags={0,*x,result,U{1}<<(a.size-1),true};
-        return values.put(a,ins.address_width,result);
+    using fixed_width::Facts;
+    const auto left=Facts::exact(*x),right=Facts::exact(y);
+    if (n==1) {
+        const auto result=fixed_width::unary<Facts>(m,a.size,[&] { return left; });
+        if (!result.full()) return false;
+        if (m!=ZYDIS_MNEMONIC_NOT) {
+            auto states=branch::produced(m,a.size,left,right,false);
+            if (m!=ZYDIS_MNEMONIC_NEG) states&=xref::conditions::forget(flags,~ZYDIS_CPUFLAG_CF);
+            flags=states;
+        }
+        return values.put(a,ins.address_width,result.value);
     }
-    else if (n==1 && m==ZYDIS_MNEMONIC_INC) result=(*x+1)&bits;
-    else if (n==1 && m==ZYDIS_MNEMONIC_DEC) result=(*x-1)&bits;
-    else return false;
-    flags={*x,y,result,U{1}<<(a.size-1),ordered};
-    return m==ZYDIS_MNEMONIC_CMP || values.put(a,ins.address_width,result);
+    if (m!=ZYDIS_MNEMONIC_TEST && m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_ADD &&
+        m!=ZYDIS_MNEMONIC_SUB && m!=ZYDIS_MNEMONIC_AND && m!=ZYDIS_MNEMONIC_OR &&
+        m!=ZYDIS_MNEMONIC_XOR) return false;
+    flags=branch::produced(m,a.size,left,right,false);
+    if (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) return true;
+    const auto result=fixed_width::fold(m,a.size,*x,y);
+    return result && values.put(a,ins.address_width,*result);
+}
+
+using Edge=FunctionCFG::Route;
+
+// A compact step need not start at every physical instruction. Bind
+// both views once, borrowing the decoded ops for this recovery only.
+struct Site {
+    const FunctionOp *op;
+    unsigned step=none;
+    bool removable=false;
+};
+
+const FunctionOp *paired(const FunctionCFG &cfg,std::span<const Site> sites,unsigned i,bool unique=true) {
+    const auto &here=cfg.instructions[i];
+    if (i+1>=sites.size() || cfg.instructions[i+1].ip!=here.ip+here.length) return nullptr;
+    const auto &next=sites[i+1];
+    return next.removable && (!unique || !next.op->incoming) ? next.op : nullptr;
 }
 
 // A two-way register assignment can select the next state without a Jcc.
@@ -392,22 +385,26 @@ struct Decision {
         }
         return true;
     }
-    bool read(const FunctionCode &code,IP start,unsigned &budget) {
+    bool read(const FunctionCFG &cfg,std::span<const Site> sites,unsigned first,unsigned &budget) {
+        const auto start=cfg.instructions[first].ip;
         const FunctionOp *cmp=nullptr;
         const Operand *copied=nullptr,*input=nullptr;
+        const auto finish=[](bool ok) {return ok ? Edge::Done : Edge::Reject;};
         after=start;
-        for (auto it=code.ops.find(start);it!=code.ops.end() && path.size()<7 && budget;++it) {
-            --budget;
-            const auto &[ip,op]=*it;
-            if (ip!=after || !ordinary(op) || op.object_inputs[0] || op.object_inputs[1] || code.transfers.contains(ip) ||
-                (ip!=start && (op.incoming || op.loop_head))) return false;
+        return cfg.project_from(first,budget,[&](unsigned pos,const FlowInstruction &site) {
+            if (!sites[pos].removable || site.ip!=after) return Edge::Reject;
+            const auto &op=*sites[pos].op;
+            const auto ip=site.ip;
+            if (op.object_inputs[0] || op.object_inputs[1] ||
+                (ip!=start && (op.incoming || op.loop_head))) return Edge::Reject;
+            const auto more=path.size()+1<7 ? Edge::Fall : Edge::Reject;
             path.push_back(ip);
             after+=op.ins.length;
             const auto &ins=op.ins;
             const auto m=ins.mnemonic;
             const auto n=ins.operand_count_visible;
             const auto &a=op.ops[0],&b=op.ops[1];
-            if (!n || number(a)<0 || enclosing64(a.reg.value)==ZYDIS_REGISTER_RSP) return false;
+            if (!n || number(a)<0 || enclosing64(a.reg.value)==ZYDIS_REGISTER_RSP) return Edge::Reject;
 
             // A private register copy can supply the input to NEG or a
             // low-bit test. Evaluate the predicate on the original source.
@@ -415,78 +412,77 @@ struct Decision {
                 available(b) && a.size==b.size) {
                 copied=&a;
                 input=&b;
-                continue;
+                return more;
             }
             if (copied && (a.reg.value!=copied->reg.value ||
-                (m!=ZYDIS_MNEMONIC_NEG && m!=ZYDIS_MNEMONIC_AND))) return false;
+                (m!=ZYDIS_MNEMONIC_NEG && m!=ZYDIS_MNEMONIC_AND))) return Edge::Reject;
             if (!cmp && m==ZYDIS_MNEMONIC_AND && n==2 && wide(a) && available(a) && immediate(b)) {
-                const auto bit=b.imm.value.u&mask(a.size);
-                if (!std::has_single_bit(bit)) return false;
+                const auto bit=b.imm.value.u&low(a.size);
+                if (!std::has_single_bit(bit)) return Edge::Reject;
                 const auto expr=reg(input ? *input : a)+" & "+(bit<=255 ? std::to_string(bit) : "0x"+hex_rva(bit));
                 tests={"!("+expr+")",expr};
-                return assign(a,0,bit);
+                return finish(assign(a,0,bit));
             }
             if (!cmp && m==ZYDIS_MNEMONIC_NEG && n==1 && wide(a) && available(a)) {
-                const auto next=std::next(it);
-                if (next==code.ops.end() || next->first!=after || code.transfers.contains(after)) return false;
-                const auto &s=next->second;
-                if (!ordinary(s) || s.incoming || s.loop_head || s.ins.mnemonic!=ZYDIS_MNEMONIC_SBB ||
+                const auto *next=paired(cfg,sites,pos);
+                if (!next || next->loop_head) return Edge::Reject;
+                const auto &s=*next;
+                if (s.ins.mnemonic!=ZYDIS_MNEMONIC_SBB ||
                     s.ins.operand_count_visible!=2 || !wide(s.ops[0]) || number(s.ops[0])<0 ||
-                    number(s.ops[1])<0 || s.ops[0].reg.value!=s.ops[1].reg.value) return false;
+                    number(s.ops[1])<0 || s.ops[0].reg.value!=s.ops[1].reg.value) return Edge::Reject;
                 path.push_back(after);
                 after+=s.ins.length;
                 const auto src=reg(input ? *input : a);
                 tests={"!"+src,src+" != 0"};
                 for (auto &v:state) v.written|=1u<<number(a);
-                return assign(s.ops[0],0,mask(s.ops[0].size));
+                return finish(assign(s.ops[0],0,low(s.ops[0].size)));
             }
             if (!cmp && (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_CMP) && n==2 &&
                 available(a) && (immediate(b) || available(b))) {
                 cmp=&op;
-                continue;
+                return more;
             }
             if (ip==start && m==ZYDIS_MNEMONIC_CMP && n==2 && available(a) && wide(a) &&
                 frame_slot(b,ins.address_width) && a.size==b.size) {
                 cmp=&op;
                 observed=slot(b);
-                continue;
+                return more;
             }
             if (wide(a) && (!cmp || m==ZYDIS_MNEMONIC_MOV)) {
                 if (auto value=direct_gpr_literal(ins,op.ops)) {
-                    if (!assign(a,*value,*value)) return false;
-                    continue;
+                    if (!assign(a,*value,*value)) return Edge::Reject;
+                    return more;
                 }
             }
-            if (!cmp) return false;
+            if (!cmp) return Edge::Reject;
             if (ins.meta.category==ZYDIS_CATEGORY_CMOV && n==2 && wide(a) && number(b)>=0) {
                 const auto x=state[0].get(a,64),y=state[0].get(b,64);
-                return x && y && *x!=*y && compare(*cmp,branch_for_select(m)) && assign(a,*x,*y);
+                return finish(x && y && *x!=*y && compare(*cmp,branch_for_select(m)) && assign(a,*x,*y));
             }
             if (m==ZYDIS_MNEMONIC_SBB && n==2 && wide(a) && number(b)>=0 && a.reg.value==b.reg.value)
-                return cmp->ins.mnemonic==ZYDIS_MNEMONIC_CMP && compare(*cmp,ZYDIS_MNEMONIC_JB) &&
-                       assign(a,0,mask(a.size));
+                return finish(cmp->ins.mnemonic==ZYDIS_MNEMONIC_CMP && compare(*cmp,ZYDIS_MNEMONIC_JB) &&
+                       assign(a,0,low(a.size)));
             if (ins.meta.category!=ZYDIS_CATEGORY_SETCC || n!=1 ||
                 (a.reg.value>=ZYDIS_REGISTER_AH && a.reg.value<=ZYDIS_REGISTER_BH) ||
-                !compare(*cmp,branch_for_select(m))) return false;
+                !compare(*cmp,branch_for_select(m))) return Edge::Reject;
             const auto index=number(a);
             if (state[0].valid&(1u<<index)) {
                 for (unsigned k=0;k<2;++k) state[k].registers[index]=(state[k].registers[index]&~U{255})|k;
-                return true;
+                return Edge::Done;
             }
             // SETcc alone leaves the rest of the register unchanged.
             // A MOVZX of that exact byte supplies a full-width state.
-            const auto next=std::next(it);
-            if (next==code.ops.end() || next->first!=after || code.transfers.contains(after)) return false;
-            const auto &ext=next->second;
-            if (!ordinary(ext) || ext.incoming || ext.loop_head || ext.ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX ||
+            const auto *next=paired(cfg,sites,pos);
+            if (!next || next->loop_head) return Edge::Reject;
+            const auto &ext=*next;
+            if (ext.ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX ||
                 ext.ins.operand_count_visible!=2 || number(ext.ops[1])<0 ||
-                ext.ops[1].reg.value!=a.reg.value) return false;
+                ext.ops[1].reg.value!=a.reg.value) return Edge::Reject;
             path.push_back(after);
             after+=ext.ins.length;
             for (auto &v:state) v.written|=1u<<index;
-            return assign(ext.ops[0],0,1);
-        }
-        return false;
+            return finish(assign(ext.ops[0],0,1));
+        })==Edge::Done;
     }
 };
 
@@ -510,32 +506,40 @@ struct Recovery {
     std::span<const std::size_t> ids;
     std::span<const Step> steps;
     unsigned root;
-    struct Anchor { IP ip; unsigned step; };
-    std::vector<Anchor> anchors;
+    const FunctionCFG *cfg=nullptr;
+    std::vector<Site> sites;
+    static constexpr unsigned max_hops=96;
     unsigned budget=8192;
 
     const BodyRow &row(unsigned i) const { return body.compact_at(ids.empty() ? i : ids[i]); }
-    unsigned at(IP ip) const {
-        const auto it=std::ranges::lower_bound(anchors,ip,{},&Anchor::ip);
-        return it!=anchors.end() && it->ip==ip ? it->step : none;
+    Site at(IP ip) const {
+        const auto pos=cfg->index_at(ip);
+        return pos==none ? Site{} : sites[pos];
+    }
+
+    // A hidden fall-through must bridge exactly ADD RSP,n; RET. A
+    // default jump may also target a shared bare return.
+    unsigned epilogue(unsigned pos,bool hidden) const {
+        if (pos==none || !sites[pos].removable) return none;
+        const auto &op=*sites[pos].op;
+        if (bool(op.incoming)==hidden) return none;
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_ADD && op.ins.operand_count_visible==2 &&
+            number(op.ops[0])==4 && op.ops[0].size==64 && immediate(op.ops[1]) &&
+            op.ops[1].imm.value.s>0) {
+            if (!paired(*cfg,sites,pos,hidden)) return none;
+            ++pos;
+        } else if (hidden) return none;
+        const auto &ins=sites[pos].op->ins;
+        return ins.mnemonic==ZYDIS_MNEMONIC_RET && ins.length==1 ? pos : none;
     }
     unsigned arm_start(IP ip) const {
-        const auto direct=at(ip);
-        if (direct!=none || body.compact_rows.empty()) return direct;
-        // A fall-through default may enter the epilogue at an adjustment
-        // already removed by compact_frame. Only bridge the exact hidden
-        // ADD RSP,n; RET pair, never a missing business instruction.
-        const auto it=code.ops.find(ip);
-        if (it==code.ops.end() || code.transfers.contains(ip)) return none;
-        const auto &op=it->second;
-        if (!ordinary(op) || op.incoming || op.ins.mnemonic!=ZYDIS_MNEMONIC_ADD ||
-            op.ins.operand_count_visible!=2 || number(op.ops[0])!=4 || op.ops[0].size!=64 ||
-            !immediate(op.ops[1]) || op.ops[1].imm.value.s<=0) return none;
-        const auto next=std::next(it);
-        if (next==code.ops.end() || next->first!=ip+op.ins.length || next->second.incoming ||
-            next->second.ins.mnemonic!=ZYDIS_MNEMONIC_RET || next->second.ins.length!=1) return none;
-        const auto end=at(next->first);
-        return end!=none && row(end).op==&next->second && steps[end].kind==StepKind::Stop ? end : none;
+        const auto pos=cfg->index_at(ip);
+        if (pos==none) return none;
+        if (sites[pos].step!=none || body.compact_rows.empty()) return sites[pos].step;
+        const auto end=epilogue(pos,true);
+        if (end==none) return none;
+        const auto step=sites[end].step;
+        return step!=none && row(step).op==sites[end].op && steps[step].kind==StepKind::Stop ? step : none;
     }
     bool seed(unsigned i) const {
         const auto &r=row(i);
@@ -607,19 +611,18 @@ struct Recovery {
     // A compact frame copy still owns two real accesses. Keep the row
     // only when both addresses are disjoint from the active cell. The
     // complete set of cells is checked again by private_slots.
-    bool preserve_copy(unsigned i,IP &pc,const Values &values) {
+    bool preserve_copy(unsigned i,unsigned pos,const Values &values,IP &resume) {
         if (!budget || values.written || i==none || steps[i].incoming!=1 ||
             steps[i].kind!=StepKind::Action || row(i).kind!=Kind::Copy || row(i).saved_input ||
             row(i).count!=1 || row(i).compact_count!=1 || row(i).compact_exit()) return false;
-        auto it=code.ops.find(pc);
-        if (it==code.ops.end()) return false;
-        const auto &load=it->second;
+        const auto &load=*sites[pos].op;
         if (load.incoming || load.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || load.ins.operand_count_visible!=2 ||
-            number(load.ops[0])<0 || !wide(load.ops[0]) || ++it==code.ops.end()) return false;
+            number(load.ops[0])<0 || !wide(load.ops[0]) || pos+1>=sites.size()) return false;
         --budget;
-        const auto &[store_ip,store]=*it;
-        if (store_ip!=pc+load.ins.length || store.incoming || !ordinary(store) || code.transfers.contains(store_ip) ||
-            store.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || store.ins.operand_count_visible!=2 ||
+        const auto *next=paired(*cfg,sites,pos);
+        if (!next) return false;
+        const auto &store=*next;
+        if (store.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || store.ins.operand_count_visible!=2 ||
             row(i).op!=&store || number(store.ops[1])<0 || store.ops[1].reg.value!=load.ops[0].reg.value ||
             !frame_slot(load.ops[1],load.ins.address_width) ||
             !frame_slot(store.ops[0],store.ins.address_width)) return false;
@@ -627,49 +630,47 @@ struct Recovery {
             const auto &cell=values.cells[n];
             if (cell.overlaps(slot(load.ops[1])) || cell.overlaps(slot(store.ops[0]))) return false;
         }
-        pc=store_ip+store.ins.length;
+        resume=cfg->instructions[pos+1].ip+store.ins.length;
         return true;
     }
 
     // A compact conditional move may be anchored after one or more
     // flag-neutral copies. Keep the entire folded comparison and the
     // exact consumer together. No known state temporary participates.
-    bool preserve_select(IP &pc,const Values &values,std::vector<unsigned> &kept) {
-        auto it=code.ops.find(pc);
-        if (it==code.ops.end() || values.written) return false;
-        const auto &cmp=it->second;
+    bool preserve_select(unsigned head,const Values &values,std::vector<unsigned> &kept,IP &resume) {
+        if (values.written) return false;
+        const auto &cmp=*sites[head].op;
         const auto m=cmp.ins.mnemonic;
         if ((m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) || !cmp.folded || cmp.incoming ||
             cmp.ins.operand_count_visible!=2 || number(cmp.ops[0])<0 ||
             (!immediate(cmp.ops[1]) && number(cmp.ops[1])<0)) return false;
-        auto next=pc+cmp.ins.length;
-        for (unsigned distance=1;++it!=code.ops.end() && budget;++distance) {
-            --budget;
-            const auto &[ip,op]=*it;
-            if (ip!=next || !ordinary(op) || op.incoming || code.transfers.contains(ip)) return false;
-            const auto pos=at(ip);
-            next+=op.ins.length;
+        auto next=cfg->instructions[head].ip+cmp.ins.length;
+        return cfg->project_from(head+1,budget,[&](unsigned n,const FlowInstruction &item) {
+            if (item.ip!=next || !sites[n].removable || sites[n].op->incoming) return Edge::Reject;
+            const auto &op=*sites[n].op;
+            const auto pos=sites[n].step;
+            next+=item.length;
             if (op.ins.meta.category==ZYDIS_CATEGORY_CMOV) {
-                if (pos==none || op.compare_back!=distance || steps[pos].incoming!=1 ||
+                if (pos==none || op.compare_back!=n-head || steps[pos].incoming!=1 ||
                     steps[pos].kind!=StepKind::Action || op.ins.operand_count_visible!=2 ||
-                    number(op.ops[0])<0 || number(op.ops[1])<0) return false;
+                    number(op.ops[0])<0 || number(op.ops[1])<0) return Edge::Reject;
                 const auto &r=row(pos);
                 if (r.op!=&op || r.saved_input || r.kind!=Kind::Select || r.compact_count!=1 ||
-                    r.count!=1 || r.compact_exit() || r.projected_calls) return false;
+                    r.count!=1 || r.compact_exit() || r.projected_calls) return Edge::Reject;
                 kept.push_back(pos);
-                pc=next;
-                return true;
+                resume=next;
+                return Edge::Done;
             }
             if (!independent(pos,op,values,true) || number(op.ops[0])<0 ||
-                number(op.ops[0])==number(cmp.ops[0]) || number(op.ops[0])==number(cmp.ops[1])) return false;
+                number(op.ops[0])==number(cmp.ops[0]) || number(op.ops[0])==number(cmp.ops[1])) return Edge::Reject;
             switch (op.ins.mnemonic) {
             case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX:
             case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_LEA: break;
-            default: return false;
+            default: return Edge::Reject;
             }
             kept.push_back(pos);
-        }
-        return false;
+            return Edge::Fall;
+        })==Edge::Done;
     }
 
     bool table_address(IP pc,const FunctionOp &op) const {
@@ -678,53 +679,52 @@ struct Recovery {
             op.ops[0].reg.value==ZYDIS_REGISTER_RSP || op.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
             op.ops[1].mem.base!=ZYDIS_REGISTER_RIP) return false;
         const auto &t=code.switches.begin()->second;
-        const auto load=code.ops.find(t.table_load);
-        return pc<t.table_load && load!=code.ops.end() && load->second.ins.operand_count_visible==2 &&
-               load->second.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
-               load->second.ops[1].mem.base==op.ops[0].reg.value;
+        const auto *load=at(t.table_load).op;
+        return pc<t.table_load && load && load->ins.operand_count_visible==2 &&
+               load->ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && load->ops[1].mem.base==op.ops[0].reg.value;
     }
 
     // The existing table proof supplies the immutable reads and physical
     // slot order. Only the exact load(s) and register arithmetic can vanish.
-    std::optional<IP> table(IP start,Values &values,std::vector<IP> &path) {
-        if (code.switches.empty()) return {};
+    std::optional<IP> table(unsigned first,Values &values,std::vector<IP> &path) {
+        if (code.switches.empty() || path.size()>=max_hops) return {};
+        const auto start=cfg->instructions[first].ip;
         const auto &[ip,t]=*code.switches.begin();
         if (start!=(t.remap_load ? t.remap_load : t.table_load) || t.subscript>=16 ||
-            !(values.valid&(1u<<t.subscript)) || t.possible() || t.prefix || t.roots_only) return {};
-        const auto idx=values.registers[t.subscript];
-        if (idx>=t.targets.size()) return {};
-        auto next=start;
+            !(values.valid&(1u<<t.subscript))) return {};
+        const auto target=cfg->closed_target(code,ip,values.registers[t.subscript]);
+        if (!target) return {};
         bool loaded=false;
-        for (auto it=code.ops.find(start);it!=code.ops.end() && path.size()<96 && budget;++it) {
-            --budget;
-            const auto &[pc,op]=*it;
-            if (pc!=next || !ordinary(op) || code.transfers.contains(pc)) return {};
+        const auto edge=cfg->project_from(first,budget,[&](unsigned n,const FlowInstruction &item) {
+            if (!sites[n].removable) return Edge::Reject;
+            const auto &op=*sites[n].op;
+            const auto pc=item.ip;
             path.push_back(pc);
             const auto &ins=op.ins;
             if (pc==ip) {
                 if (!loaded || ins.mnemonic!=ZYDIS_MNEMONIC_JMP || ins.operand_count_visible!=1 ||
-                    number(op.ops[0])<0) return {};
-                return t.targets[static_cast<std::size_t>(idx)];
+                    number(op.ops[0])<0) return Edge::Reject;
+                return Edge::Done;
             }
             const auto &a=op.ops[0],&b=op.ops[1];
             if (ins.operand_count_visible!=2 || number(a)<0 || !wide(a) ||
-                enclosing64(a.reg.value)==ZYDIS_REGISTER_RSP) return {};
+                enclosing64(a.reg.value)==ZYDIS_REGISTER_RSP) return Edge::Reject;
             if (pc==t.table_load || pc==t.remap_load) {
                 if ((ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX &&
-                     ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD) || b.type!=ZYDIS_OPERAND_TYPE_MEMORY) return {};
+                     ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD) || b.type!=ZYDIS_OPERAND_TYPE_MEMORY) return Edge::Reject;
                 loaded|=pc==t.table_load;
-            } else if (ins.mnemonic!=ZYDIS_MNEMONIC_ADD || number(b)<0) return {};
+            } else if (ins.mnemonic!=ZYDIS_MNEMONIC_ADD || number(b)<0) return Edge::Reject;
             values.written|=1u<<number(a);
-            next+=ins.length;
-        }
-        return {};
+            return path.size()<max_hops ? Edge::Fall : Edge::Reject;
+        });
+        return edge==Edge::Done ? target : std::nullopt;
     }
 
     std::optional<Route> follow(unsigned i) {
         const auto &r=row(i);
-        auto it=code.ops.find(r.rva);
-        if (it==code.ops.end() || &it->second!=r.op || code.transfers.contains(r.rva)) return {};
-        const auto &op=it->second;
+        const auto anchor=at(r.rva);
+        if (!anchor.removable || anchor.op!=r.op) return {};
+        const auto &op=*r.op;
         auto literal=direct_gpr_literal(op.ins,op.ops);
         Values values;
         if (!values.put(op.ops[0],op.ins.address_width,literal ? *literal : op.ops[1].imm.value.u)) return {};
@@ -735,16 +735,15 @@ struct Recovery {
         // only replace its edge carrying A. The other edge must overwrite
         // the exact same cell before any observation.
         if (values.count!=1 || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV) return {};
-        const auto guard=at(after);
-        if (guard==none || steps[i].yes!=guard || steps[guard].kind!=StepKind::Test ||
+        const auto [gate,guard,visible]=at(after);
+        if (!visible || guard==none || steps[i].yes!=guard || steps[guard].kind!=StepKind::Test ||
             steps[guard].incoming!=1 || steps[guard].compound!=none) return {};
         const auto &test=row(guard);
-        const auto gate=code.ops.find(after);
-        if (gate==code.ops.end() || test.op!=&gate->second || !test.conditional() ||
+        if (test.op!=gate || !test.conditional() ||
             test.has_action() || test.saved_input || test.projected_calls ||
-            test.compact_count!=1 || test.count!=1 || code.transfers.contains(after)) return {};
-        const auto &jump=gate->second;
-        if (!ordinary(jump) || jump.incoming || !jump.direct || !jump.destination ||
+            test.compact_count!=1 || test.count!=1) return {};
+        const auto &jump=*gate;
+        if (jump.incoming || !jump.direct || !jump.destination ||
             jump.ins.meta.category!=ZYDIS_CATEGORY_COND_BR) return {};
         return guarded(i,values,guard,after+jump.ins.length,*jump.direct);
     }
@@ -753,11 +752,10 @@ struct Recovery {
         if (dest==fall) return {};
         for (const bool taken:{false,true}) {
             const auto overwrite=taken ? fall : dest;
-            const auto other=at(overwrite);
-            const auto it=code.ops.find(overwrite);
-            if (it==code.ops.end() || other==none || !seed(other) || row(other).op!=&it->second ||
+            const auto [site,other,visible]=at(overwrite);
+            if (!visible || other==none || !seed(other) || row(other).op!=site ||
                 other!=(taken ? steps[guard].no : steps[guard].yes)) continue;
-            const auto &slot_op=it->second;
+            const auto &slot_op=*site;
             if (!frame_slot(slot_op.ops[0],slot_op.ins.address_width) ||
                 slot(slot_op.ops[0])!=values.cells[0]) continue;
             auto route=trace(i,values,taken ? dest : fall,{row(i).rva},true);
@@ -776,15 +774,16 @@ struct Recovery {
         // CMP; MOV; MOV; CMOV can have a folded comparison whose row is
         // anchored on the CMOV. Start at the comparison only when the
         // first visible initializer immediately follows it.
-        auto start=r.rva;
-        const auto op=code.ops.find(start);
-        if (op!=code.ops.end() && op!=code.ops.begin() && op->second.ins.mnemonic==ZYDIS_MNEMONIC_MOV) {
-            const auto &[pc,prev]=*std::prev(op);
-            if (prev.folded && (prev.ins.mnemonic==ZYDIS_MNEMONIC_CMP || prev.ins.mnemonic==ZYDIS_MNEMONIC_TEST) &&
-                pc+prev.ins.length==start && at(pc)==none) start=pc;
+        auto pos=cfg->index_at(r.rva);
+        if (pos==none) return {};
+        if (pos && sites[pos].op->ins.mnemonic==ZYDIS_MNEMONIC_MOV && sites[pos-1].step==none) {
+            const auto *prev=sites[pos-1].op;
+            if (prev->folded && (prev->ins.mnemonic==ZYDIS_MNEMONIC_CMP ||
+                prev->ins.mnemonic==ZYDIS_MNEMONIC_TEST) && cfg->instructions[pos-1].ip+prev->ins.length==r.rva)
+                --pos;
         }
         Decision branch;
-        if (!branch.read(code,start,budget)) return {};
+        if (!branch.read(*cfg,sites,pos,budget)) return {};
         auto yes=trace(i,branch.state[1],branch.after,branch.path,false);
         if (!yes) return {};
         const auto no=trace(i,branch.state[0],branch.after,std::move(branch.path),false);
@@ -799,68 +798,79 @@ struct Recovery {
         return yes;
     }
 
-    std::optional<Route> trace(unsigned i,Values values,IP pc,std::vector<IP> path,bool prefix) {
+    std::optional<Route> trace(unsigned i,Values values,IP resume,std::vector<IP> path,bool prefix) {
         Route route{i};
         route.removed=std::move(path);
         const bool choice=!prefix;
         const bool stack=prefix && values.count;
-        Flags flags;
+        std::uint32_t flags=UINT32_MAX;
         unsigned length=0,written=0;
         std::size_t kept=0;
         bool backward=false;
-        for (unsigned hops=0;hops<96 && budget;++hops) {
+        unsigned hops=max_hops;
+        // A preserved compact row can span several physical instructions.
+        // Group its copies under one hop, still charging each probe. All
+        // other transfers, including revisits, stay on the function CFG.
+        const auto visit=[&](unsigned n,const FlowInstruction &item) {
+            if (!budget) return Edge::Reject;
             --budget;
-            const auto it=code.ops.find(pc);
-            if (it==code.ops.end() || !ordinary(it->second) || code.transfers.contains(pc)) break;
-            const auto &x=it->second;
+            if (!sites[n].removable) return Edge::Reject;
+            const auto &x=*sites[n].op;
+            const auto pc=item.ip;
             const auto &ins=x.ins;
             const auto m=ins.mnemonic;
-            auto next=pc+ins.length;
-            if (prefix && (stack || hops<4)) {
-                const auto pos=at(pc);
-                if (stack && preserve_copy(pos,pc,values)) {
+            auto next=pc+item.length;
+            if (prefix && (stack || hops>=max_hops-4)) {
+                const auto pos=sites[n].step;
+                if (stack && preserve_copy(pos,n,values,resume)) {
                     route.preserved.push_back(pos);
-                    continue;
+                    return Edge::Done;
                 }
                 if (stack && !values.written && x.folded && !x.incoming && pos==none &&
                     (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST)) {
-                    if (!preserve_select(pc,values,route.preserved)) break;
-                    flags={};
-                    continue;
+                    if (!preserve_select(n,values,route.preserved,resume)) return Edge::Reject;
+                    flags=UINT32_MAX;
+                    return Edge::Done;
                 }
                 const auto prev=route.preserved.empty() ? i : route.preserved.back();
                 if ((stack || steps[prev].yes==pos) && independent(pos,x,values,stack)) {
                     route.preserved.push_back(pos);
-                    if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA) flags={};
-                    pc=next;
-                    continue;
+                    if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA) flags=UINT32_MAX;
+                    return Edge::Fall;
                 }
             }
             prefix=prefix && stack && !x.incoming && m!=ZYDIS_MNEMONIC_JMP;
+            auto edge=Edge::Fall;
             bool decision=false;
-            if (m==ZYDIS_MNEMONIC_JMP && !x.direct) break;
+            if (m==ZYDIS_MNEMONIC_JMP && !x.direct) return Edge::Reject;
             if (!code.switches.empty() && (pc==code.switches.begin()->second.table_load ||
                                            pc==code.switches.begin()->second.remap_load)) {
-                const auto target=table(pc,values,route.removed);
-                if (!target) break;
+                const auto target=table(n,values,route.removed);
+                if (!target) return Edge::Reject;
                 decision=true;
                 next=*target;
             } else {
                 route.removed.push_back(pc);
-                if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
-                    const auto taken=flags.test(m);
-                    if (!taken || !x.direct || !x.destination) break;
-                    if (*taken) next=*x.direct;
+                if (item.flow==Flow::Conditional) {
+                    const auto taken=outcome(ins,flags);
+                    if (!taken || !x.direct || !x.destination || item.target!=*x.direct) return Edge::Reject;
+                    if (*taken) {
+                        edge=Edge::Taken;
+                        next=item.target;
+                    }
                     decision=true;
-                } else if (m==ZYDIS_MNEMONIC_JMP && x.direct && x.destination) next=*x.direct;
-                else if (table_address(pc,x)) {
+                } else if (item.flow==Flow::Jump) {
+                    if (!x.direct || !x.destination || item.target!=*x.direct) return Edge::Reject;
+                    edge=Edge::Taken;
+                    next=item.target;
+                } else if (table_address(pc,x)) {
                     const auto bit=1u<<number(x.ops[0]);
                     values.written|=bit;
                     values.valid&=~bit;
                 } else if (choice && !route.header && m==ZYDIS_MNEMONIC_MOV &&
                            ins.operand_count_visible==2 && immediate(x.ops[1]) && number(x.ops[0])>=0) {
-                    if (!values.put(x.ops[0],ins.address_width,x.ops[1].imm.value.u)) break;
-                } else if (m!=ZYDIS_MNEMONIC_NOP && !evaluate(x,values,flags)) break;
+                    if (!values.put(x.ops[0],ins.address_width,x.ops[1].imm.value.u)) return Edge::Reject;
+                } else if (m!=ZYDIS_MNEMONIC_NOP && !evaluate(x,values,flags)) return Edge::Reject;
             }
             backward|=next<pc;
             if (decision) {
@@ -871,22 +881,30 @@ struct Recovery {
                 kept=route.preserved.size();
                 written=values.written;
                 route.cells.assign(values.cells.begin(),values.cells.begin()+values.count);
-                if (next==pc || !x.direct) break;
+                if (next==pc || !x.direct) return Edge::Reject;
             }
-            pc=next;
+            return edge;
+        };
+        while (budget && hops) {
+            const auto pos=cfg->index_at(resume);
+            if (pos==none) {--budget; break;}
+            const auto result=cfg->project_from(pos,hops,visit);
+            if (result==Edge::Done) continue;  // consumed a grouped row
+            if (result==Edge::Fall && budget && hops) --budget;  // missing successor
+            break;
         }
         if (route.target==none || route.target==i || !length) return {};
         route.removed.resize(length);
         route.preserved.resize(kept);
         const auto target=row(route.target).rva;
-        const auto arm=code.ops.find(target);
-        if (arm==code.ops.end()) return {};
-        if (flags_live_before(arm->second)) {
+        const auto *arm=at(target).op;
+        if (!arm) return {};
+        if (flags_live_before(*arm)) {
             // The generic liveness query conservatively treats every
             // CALL as an observer. A closed straight-line helper can
             // discharge that observation if no flags survive its return.
-            if (arm->second.ins.mnemonic!=ZYDIS_MNEMONIC_CALL || arm->second.live_flags_after ||
-                !disjoint_leaf(image,code,arm->second,{},0,budget,true)) return {};
+            if (arm->ins.mnemonic!=ZYDIS_MNEMONIC_CALL || arm->live_flags_after ||
+                !disjoint_leaf(image,code,*arm,{},0,budget,true)) return {};
         }
         while (written) {
             const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+std::countr_zero(written));
@@ -899,28 +917,16 @@ struct Recovery {
     // Some defaults return the accumulator through the same epilogue
     // as a real case. Only a single register copy and a direct jump
     // are admissible on this otherwise unreachable path.
-    bool default_copy(IP pc) const {
-        if (code.switches.empty() || code.switches.begin()->second.otherwise!=pc) return false;
-        auto it=code.ops.find(pc);
-        if (it==code.ops.end() || code.transfers.contains(pc)) return false;
-        const auto &move=it->second;
-        if (!ordinary(move) || move.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
-            move.ins.operand_count_visible!=2 || number(move.ops[0])!=0 || !wide(move.ops[0]) ||
-            number(move.ops[1])<0 || number(move.ops[1])==4 || ++it==code.ops.end() ||
-            it->first!=pc+move.ins.length || code.transfers.contains(it->first)) return false;
-        const auto &jmp=it->second;
-        if (!ordinary(jmp) || jmp.ins.mnemonic!=ZYDIS_MNEMONIC_JMP || jmp.incoming ||
-            !jmp.direct || !jmp.destination || !jmp.ins.raw.imm[0].is_relative) return false;
-        it=code.ops.find(*jmp.direct);
-        if (it==code.ops.end() || !ordinary(it->second) || it->second.incoming<1) return false;
-        const auto &exit=it->second;
-        if (exit.ins.mnemonic==ZYDIS_MNEMONIC_ADD && exit.ins.operand_count_visible==2 &&
-            number(exit.ops[0])==4 && exit.ops[0].size==64 && immediate(exit.ops[1]) &&
-            exit.ops[1].imm.value.s>0) {
-            if (++it==code.ops.end() || it->first!=*jmp.direct+exit.ins.length) return false;
-        }
-        return ordinary(it->second) && it->second.ins.mnemonic==ZYDIS_MNEMONIC_RET &&
-               it->second.ins.length==1;
+    bool default_copy(unsigned pos) const {
+        if (code.switches.empty() || code.switches.begin()->second.otherwise!=cfg->instructions[pos].ip ||
+            !sites[pos].removable) return false;
+        const auto &move=*sites[pos].op;
+        if (move.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || move.ins.operand_count_visible!=2 ||
+            number(move.ops[0])!=0 || !wide(move.ops[0]) ||
+            number(move.ops[1])<0 || number(move.ops[1])==4) return false;
+        const auto *jump=paired(*cfg,sites,pos);
+        return jump && jump->ins.mnemonic==ZYDIS_MNEMONIC_JMP && jump->direct && jump->destination &&
+            jump->ins.raw.imm[0].is_relative && epilogue(cfg->index_at(*jump->direct),false)!=none;
     }
 
     // Calls, other predicates, stores and annotated transfers cannot
@@ -928,15 +934,13 @@ struct Recovery {
     bool default_exit(unsigned i) const {
         const auto &r=row(i);
         if ((r.kind!=Kind::Statement && r.kind!=Kind::ReturnValue) ||
-            !r.op || r.saved_input || r.compact_count!=1 || r.count!=1 || !ordinary(*r.op) ||
-            code.transfers.contains(r.rva)) return false;
-        const auto it=code.ops.find(r.rva);
-        if (it==code.ops.end() || &it->second!=r.op) return false;
+            !r.op || r.saved_input || r.compact_count!=1 || r.count!=1) return false;
+        const auto pos=cfg->index_at(r.rva);
+        if (pos==none || !sites[pos].removable || sites[pos].op!=r.op) return false;
         const auto &op=*r.op;
         if (steps[i].kind==StepKind::Jump) return true;
-        if (default_copy(r.rva)) return true;
-        if (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && r.compact_exit() && it!=code.ops.begin() &&
-            default_copy(std::prev(it)->first)) return true;
+        if (default_copy(pos)) return true;
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && r.compact_exit() && pos && default_copy(pos-1)) return true;
         if (r.compact_exit() && op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.destination &&
             op.destination->ins.mnemonic==ZYDIS_MNEMONIC_RET && !op.destination->ins.operand_count_visible)
             return true;
@@ -944,7 +948,7 @@ struct Recovery {
         if (op.ins.operand_count_visible!=2 || number(op.ops[0])!=0 || !wide(op.ops[0])) return false;
         return direct_gpr_literal(op.ins,op.ops).has_value() ||
                (op.ins.mnemonic==ZYDIS_MNEMONIC_OR && immediate(op.ops[1]) &&
-                (op.ops[1].imm.value.u&mask(op.ops[0].size))==mask(op.ops[0].size));
+                (op.ops[1].imm.value.u&low(op.ops[0].size))==low(op.ops[0].size));
     }
 
     StateGraph connect(std::span<const Route> routes) {
@@ -1061,7 +1065,7 @@ struct Recovery {
             if (out[where].kind==StepKind::Jump && out[where].redirected) where=out[where].yes;
             if (where==none || !seen[where] || out[where].kind==StepKind::Jump) continue;
             for (const auto ip:r.removed) {
-                const auto source=at(ip);
+                const auto source=at(ip).step;
                 if (source!=none) result.sources.emplace_back(where,source);
             }
             if (row(where).projected_calls) result.sources.emplace_back(where,where);
@@ -1084,11 +1088,22 @@ struct Recovery {
         unsigned seeds=0;
         for (unsigned i=root;i<steps.size();++i) seeds+=seed(i);
         if (!seeds || seeds>256) return {};
-        anchors.reserve(steps.size());
+        cfg=&function_cfg(image,code);
+        if (cfg->instructions.size()!=code.ops.size()) return {};
+        sites.reserve(code.ops.size());
+        for (const auto &[ip,op]:code.ops) {
+            const auto pos=sites.size();
+            if (cfg->instructions[pos].ip!=ip) return {};
+            const bool allow=ordinary(op) && !code.transfers.contains(ip) && !cfg->external(cfg->owner[pos]);
+            sites.push_back({&op,none,allow});
+        }
+        IP previous=0;
         for (unsigned i=root;i<steps.size();++i) {
             if (steps[i].kind==StepKind::Skip) continue;
-            if (!anchors.empty() && anchors.back().ip>row(i).rva) return {};
-            anchors.push_back({row(i).rva,i});
+            if (row(i).rva<previous) return {};
+            previous=row(i).rva;
+            const auto pos=cfg->index_at(previous);
+            if (pos!=none && sites[pos].step==none) sites[pos].step=i;
         }
         std::map<IP,std::vector<Route>> groups;
         // A compiler may peel the first guard out of the loop. Its

@@ -338,6 +338,59 @@ void input_equations() {
     }
 }
 
+void case_slots() {
+    std::pmr::monotonic_buffer_resource memory;
+    FunctionCode code(&memory);
+    auto &jump=code.ops[10].ins;
+    jump={};
+    jump.length=2;
+    jump.mnemonic=ZYDIS_MNEMONIC_JMP;
+    jump.meta.category=ZYDIS_CATEGORY_UNCOND_BR;
+    auto &table=code.switches[10];
+    table.targets={30,20,30};
+    for (const auto ip:table.targets) {
+        auto &row=code.ops[ip];
+        ++row.incoming;
+        row.ins={};
+        row.ins.length=1;
+        row.ins.mnemonic=ZYDIS_MNEMONIC_RET;
+        row.ins.meta.category=ZYDIS_CATEGORY_RET;
+    }
+    const auto build=[&] {
+        return code.cfg=std::make_shared<const FunctionCFG>(code,0);
+    };
+    require(build()->linked_tables(code) && !code.cfg->closed_target(code,10,1),
+            "a destination list does not identify the physical selector");
+    table.case_order=true;
+    --code.ops[30].incoming;
+    require(!build()->linked_tables(code) && !code.cfg->closed_target(code,10,2),"unlinked duplicate slot");
+    ++code.ops[30].incoming;
+    const auto cfg=build();
+    require(cfg->linked_tables(code) && cfg->closed_target(code,10,0)==30 && cfg->closed_target(code,10,1)==20 &&
+            cfg->closed_target(code,10,2)==30,"preserve physical selector order");
+    require(cfg->table_slots(code,cfg->block_at(10),cfg->block_at(30))==2,"alias slot count");
+    require(!cfg->closed_target(code,10,3) && !cfg->closed_target(code,10,1ull<<32) &&
+            !cfg->closed_target(code,20,0),"caller must identify a real table slot");
+    table.aliases={{20,1,1},{30,2,2}};
+    require(build()->closed_target(code,10,2)==30 && !cfg->closed_target(code,10,2),
+            "replaced graph cannot project cases");
+    for (auto flag:{&SwitchTable::partial_paths,&SwitchTable::prefix,&SwitchTable::roots_only}) {
+        table.*flag=true;
+        require(!build()->closed_target(code,10,1),"incomplete table");
+        table.*flag=false;
+    }
+    table.other_local={20};
+    require(table.full_table() && !table.closed_cases() && !build()->closed_target(code,10,0),
+            "local alternative prevents dispatch proof");
+    table.other_local.clear();
+    table.aliases.pop_back();
+    require(!build()->closed_target(code,10,2) && !code.cfg->closed_target(code,10,1) &&
+            !code.cfg->linked_tables(code),"a missing alias opens the table for every selector");
+    table.aliases.clear();
+    table.targets.push_back(40);
+    require(!build()->closed_target(code,10,0),"one unavailable target opens the domain");
+}
+
 void partition() {
     FlowListing listing;
     listing.ops={{3,200,1,Flow::Call},{4,UINT32_MAX,1,Flow::Next},{5,UINT32_MAX,1,Flow::IndirectJump},
@@ -363,6 +416,7 @@ int main() {
         value_domains();
         input_equations();
         projections();
+        case_slots();
         partition();
         exceptions();
         consumers();

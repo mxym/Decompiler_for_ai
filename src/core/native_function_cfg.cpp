@@ -23,12 +23,14 @@ void cfg_dispatches(const CFGIncoming::Tables &tables,const CFGIncoming::Targets
         const auto from=source(ip);
         if (!from) continue;
         const auto proven=!table.possible() && !table.roots_only;
-        bool complete=proven && !table.targets.empty() && table.other_local.empty() && !table.prefix;
+        bool complete=table.closed_cases();
+        std::size_t slots=0;
         table.each_transfer([&](auto dest,unsigned count) {
-            if (!transfer(*from,dest,count,proven)) complete=false;
+            if (!transfer(*from,dest,count,proven) || !count) complete=false;
+            slots+=count;
         });
         if (aliases) for (auto dest:table.other_local) transfer(*from,dest,0u,false);
-        if (complete) close(*from);
+        if (complete && (!table.case_order || slots==table.targets.size())) close(*from);
     }
 }
 
@@ -144,6 +146,50 @@ unsigned FunctionCFG::index_at(U32 ip) const {
 unsigned FunctionCFG::block_at(U32 ip) const {
     const auto i=index_at(ip);
     return i==absent ? absent : owner[i];
+}
+
+unsigned FunctionCFG::table_slots(const FunctionCode &code,unsigned from,unsigned to) const {
+    // Only the owner's canonical graph has sorted (source, target) pairs.
+    // Alias projections preserve discovery order and may add speculative edges.
+    if (code.cfg.get()!=this) return 0;
+    const auto edge=std::pair{from,to};
+    const auto at=std::ranges::lower_bound(switch_edges,edge);
+    return at==switch_edges.end() || *at!=edge ? 0 : table_counts[at-switch_edges.begin()];
+}
+
+// Check the canonical graph once per distinct edge, including all
+// physical aliases. A possible indirect target cannot witness a slot.
+bool FunctionCFG::linked_tables(const FunctionCode &code) const {
+    if (code.cfg.get()!=this || !code.jumps.empty()) return false;
+    unsigned prior=absent;
+    std::size_t sources=0;
+    for (unsigned i=0;i<switch_edges.size();++i) {
+        const auto [from,to]=switch_edges[i];
+        if (prior!=from) {
+            if (blocks[from].exit!=Exit::None || instructions[blocks[from].last].flow!=Flow::IndirectJump) return false;
+            prior=from;
+            ++sources;
+        }
+        const auto at=code.ops.find(instructions[blocks[to].first].ip);
+        if (!table_counts[i] || at==code.ops.end() || at->second.incoming<table_counts[i]) return false;
+    }
+    return sources==code.switches.size();
+}
+
+std::optional<U32> FunctionCFG::closed_target(const FunctionCode &code,U32 ip,std::uint64_t selector) const {
+    const auto table=code.switches.find(ip);
+    if (table==code.switches.end()) return {};
+    const auto &t=table->second;
+    if (!t.indexed_cases() || selector>=t.targets.size()) return {};
+    const auto target=t.targets[static_cast<std::size_t>(selector)];
+    const auto from=block_at(ip),to=block_at(target);
+    if (from==absent || to==absent || blocks[from].exit!=Exit::None ||
+        instructions[blocks[from].last].ip!=ip || instructions[blocks[from].last].flow!=Flow::IndirectJump ||
+        instructions[blocks[to].first].ip!=target) return {};
+    const auto count=table_slots(code,from,to);
+    const auto dest=code.ops.find(target);
+    if (!count || dest==code.ops.end() || dest->second.incoming<count) return {};
+    return target;
 }
 
 bool FunctionCFG::call_entry(unsigned block,U32 entry) const {

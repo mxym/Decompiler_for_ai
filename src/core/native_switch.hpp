@@ -26,6 +26,7 @@ struct SwitchTable {
     // this jump has an unconditional edge to it in the reverse index.
     bool roots_only = false;
     bool local_complete = false; // Checked every local successor.
+    bool case_order = false; // The vector is indexed by the physical selector.
     // Immutable pointer words checked through the full selector mask.
     // The non-pointer suffix supplies no additional local destination.
     unsigned masked_extent = 0;
@@ -64,6 +65,11 @@ struct SwitchTable {
         }
     }
     bool possible() const { return alternate_entry || partial_paths; }
+    // A complete physical table can still have local alternatives not
+    // represented by a slot. Only a closed domain proves all successors.
+    bool full_table() const { return !possible() && !prefix && !roots_only && !targets.empty(); }
+    bool closed_cases() const { return full_table() && other_local.empty(); }
+    bool indexed_cases() const { return case_order && closed_cases(); }
     bool checked_local_domain() const { return prefix && local_complete && !alternate_entry; }
     void append_pointer_targets(std::string &out) const;
     // Exact instructions whose memory operands were proven to read

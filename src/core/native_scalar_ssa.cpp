@@ -748,8 +748,7 @@ struct ScalarSelection {
     }
 
     bool table(const FunctionCode &code,U32 jump,const SwitchTable &t) {
-        if (!t.otherwise || t.possible() || t.prefix || t.roots_only || !t.other_local.empty() ||
-            t.targets.empty() || !t.table_load || t.remap_load || t.subscript>=reg_count ||
+        if (!t.otherwise || !t.indexed_cases() || !t.table_load || t.remap_load || t.subscript>=reg_count ||
             t.targets.size()>320/4) return false; // even "0:0," needs 4 bytes per arm
         compare=t.compare;
         auto it=code.ops.find(compare);

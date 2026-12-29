@@ -248,14 +248,7 @@ bool frame_paths(const Image &image,const FunctionCode &code,unsigned pointer,Vi
     const auto &cfg=function_cfg(image,code);
     const auto entry=code.ops.begin()->first;
     if (cfg.has_extra_entry(entry) || cfg.instructions.size()!=code.ops.size() ||
-        cfg.switch_edges.size()>code.ops.size()*8+256) return false;
-    for (unsigned i=0;i<cfg.switch_edges.size();++i) {
-        const auto [from,to]=cfg.switch_edges[i];
-        const auto ip=cfg.instructions[cfg.blocks[to].first].ip;
-        const auto dest=code.ops.find(ip);
-        if (cfg.blocks[from].exit!=FunctionCFG::Exit::None || !cfg.table_counts[i] ||
-            dest==code.ops.end() || dest->second.incoming<cfg.table_counts[i]) return false;
-    }
+        cfg.switch_edges.size()>code.ops.size()*8+256 || !cfg.linked_tables(code)) return false;
     unsigned visited=0;
     const auto transfer=[&](unsigned id,FrameInput &state,bool replay) {
         if (!replay) ++visited;

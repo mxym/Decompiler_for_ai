@@ -120,8 +120,7 @@ bool unused_register(const Image &image,const FunctionCode &code,std::uint32_t f
             const auto sw=code.switches.find(flow.ip);
             if (sw==code.switches.end()) return value.unknown();
             const auto &t=sw->second;
-            if (t.possible() || t.prefix || t.roots_only || !t.other_local.empty() ||
-                t.targets.empty()) return value.unknown();
+            if (!t.closed_cases()) return value.unknown();
         }
         apply_access(value,micro_op(image,code,flow.ip,op),id);
     };

@@ -571,7 +571,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                 const auto hit=parent->switches.find(op.ip);
                 if (hit!=parent->switches.end()) {
                     const auto &t=hit->second;
-                    if (!t.possible() && !t.prefix && !t.roots_only && !t.targets.empty()) {
+                    if (t.full_table()) {
                         notes[op.ip].text=" ; dispatch +0x"+hex_rva(op.ip)+"[*] ("+
                             std::to_string(t.targets.size())+" slots)";
                         continue;
