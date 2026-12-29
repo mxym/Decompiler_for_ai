@@ -191,7 +191,7 @@ const ScalarCalls::Summary *ScalarCalls::read(const Image &image,U32 target,unsi
     // Pay for discovery and each mode's instruction inspection. SSA
     // uses and edges additionally spend the same caller allowance.
     const auto limit=std::min(4096u,remaining/3);
-    const bool complete=limit && discover_local_leaf(image,target,end,leaf,limit);
+    const bool complete=limit && discover_local_body(image,target,end,leaf,limit,LocalBody::Leaf);
     remaining-=std::min(remaining,1+3*static_cast<unsigned>(leaf.ops.size()));
     if (!complete || !remaining || leaf.back_edge || leaf.ops.begin()->first!=target ||
         leaf.ops.rbegin()->first>=end || leaf.ops.rbegin()->second.ins.mnemonic!=ZYDIS_MNEMONIC_RET)

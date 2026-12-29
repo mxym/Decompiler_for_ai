@@ -139,6 +139,7 @@ FOLDS = {
     "register-ssa": ("BraunSSA", "if (!g.graph.schedule(program,g.code.back_edge,!g.types && !g.has_call)) return false;"),
     "cleanup-control": ("CFGProtectedCalls", "if (!pads.seed([&](const CFGExceptionEdges::Edge &edge) {"),
     "fixed-read": ("LiveInput", "const auto pair=incoming_observations("),
+    "sysv-variadic": ("FunctionCFG", "if (!cfg.project(entry,remaining,[&](const auto &op) {"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

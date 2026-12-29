@@ -97,9 +97,13 @@ public:
         return it!=definitions.end() && it->position==pos ? it->write : empty;
     }
     struct Match { int position=-1; AliasClass overlap=AliasClass::NoAlias; };
-    Match reaching(unsigned pos,const MemoryUse &use) const {
+    Match reaching(unsigned pos,const MemoryUse &use,unsigned *work=nullptr) const {
         auto defs=before(pos);
         for (auto it=defs.rbegin();it!=defs.rend();++it) {
+            if (work) {
+                if (!*work) return {-1,AliasClass::MayAlias};
+                --*work;
+            }
             const auto overlap=it->write.alias(use);
             if (overlap!=AliasClass::NoAlias) return {static_cast<int>(it->position),overlap};
         }

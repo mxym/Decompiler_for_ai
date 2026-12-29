@@ -1097,7 +1097,7 @@ struct FunctionHistory {
             transfers+=sizeof(native::TransferNotes::value_type)+4*sizeof(void*)+note.storage_bytes();
         const auto bytes=fn.pool.trim_spare_pages()+sizeof(fn)+fn.series.storage_bytes()+transfers+
             (fn.body->rows.capacity()+fn.body->alternatives.capacity())*sizeof(native::BodyRow)+
-            fn.code->ops.size()*160+fn.code->known_calls.size()*512+
+            fn.code->ops.size()*160+fn.code->known_calls.size()*512+fn.code->sysv_bytes+
             (fn.code->cfg ? fn.code->cfg->storage_bytes() : 0)+
             (fn.code->cfg_eh ? fn.code->cfg_eh->storage_bytes() : 0);
         if (bytes>budget) return;

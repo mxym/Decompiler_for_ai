@@ -1,5 +1,6 @@
 #include "native_sources.hpp"
 #include "native_callsite.hpp"
+#include "native_sysv.hpp"
 #include <algorithm>
 
 namespace dfa::native {
@@ -237,6 +238,21 @@ void map_body_row(NativeAnswer &answer,const FunctionCode &code,FunctionBody &bo
     else if (predicate!=UINT32_MAX) out.project(body,row,predicate);
     else out.composed(body,row,answer.src_truncated);
     if (compact && body.sources_incomplete) answer.src_truncated=true;
+    // A projected call may display an integer written on another
+    // row. Attribute it to the actual producer, including both arms
+    // of an agreeing join. Do not transfer these witnesses into the
+    // physical row index used for address-based navigation.
+    if (compact && !focus && code.sysv_bytes) {
+        const auto first=out.group.ends.empty() ? 0u : out.group.ends.back();
+        const auto stop=out.group.rvas.size();
+        for (auto j=first;j<stop;++j) {
+            const auto it=code.known_calls.find(out.group.rvas[j]);
+            if (it==code.known_calls.end() || !it->second.sysv) continue;
+            const auto &site=*it->second.sysv;
+            for (const auto &v:site.constants) if (site.integer_slots&(1u<<v.slot))
+                for (unsigned k=0;k<v.size;++k) out.append(v.sources[k]);
+        }
+    }
     if (focus) {
         if (focus->argument_source) out.physical(*focus->argument_source,true);
         for (auto pc:focus->assigned) if (pc) out.append(pc);

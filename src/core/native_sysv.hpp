@@ -28,12 +28,19 @@ struct SysVCall {
     // inputs after the integer bank or when the ordering is unknown.
     std::array<std::uint8_t,8> before{};
     bool declaration_only=false;
+    // Set only by a verified fixed signature. A pointer has the same
+    // physical width as size_t but is not an integer literal position.
+    std::uint8_t integer_slots=0;
     struct Constant {
         std::uint64_t value;
         std::array<std::uint32_t,4> sources;
         std::uint8_t slot,size;
     };
     std::vector<Constant> constants;
+    std::size_t storage_bytes() const {
+        return sizeof(*this)+stack.capacity()*sizeof(StackRead)+constants.capacity()*sizeof(Constant)+
+            import.capacity()+1;
+    }
     void append_inputs(std::string &text,unsigned position=0) const;
 };
 

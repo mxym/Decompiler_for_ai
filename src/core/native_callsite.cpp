@@ -6640,9 +6640,9 @@ static std::string stack_argument(const Image &image,const FunctionCode::KnownCa
 // Keep that ordering without repeating every independent assignment
 // before the call. A nonzero entry is the one-based argument position.
 using SetupPositions=std::array<std::uint8_t,7>;
-static SetupPositions setup_positions(const FunctionCode::KnownCall &site,
+static SetupPositions setup_positions(const Image &image,const FunctionCode::KnownCall &site,
                                       decltype(FunctionCode::ops)::const_iterator call,unsigned count,
-                                      std::span<const std::string> projected,unsigned resolved,bool focus) {
+                                      std::span<const std::string> projected,unsigned resolved,bool focus,bool literals_only) {
     SetupPositions result{};
     if (count>result.size()) return result;
     const auto args=site.sysv ? std::span<const Reg>(sysv) : std::span<const Reg>(win);
@@ -6665,7 +6665,16 @@ static SetupPositions setup_positions(const FunctionCode::KnownCall &site,
         if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY) {
             // SysV's first two stack words are not Win64 argument
             // five and six. Keep all writes in physical order.
-            if (site.sysv) return {};
+            if (site.sysv) {
+                // A spill between argument setup and the call orders
+                // all earlier memory accesses. Only an independent
+                // immediate can cross it. The store may use the very
+                // register being assigned as either its base or data.
+                reads|=source|inputs(dst);
+                literals_only=true;
+                first_memory=0;
+                continue;
+            }
             unsigned pos=0;
             if (m==ZYDIS_MNEMONIC_MOV && frame_slot(dst,ins.address_width) &&
                 dst.mem.base==ZYDIS_REGISTER_RSP && dst.mem.disp.value>=32 && dst.mem.disp.value<=48 &&
@@ -6690,10 +6699,16 @@ static SetupPositions setup_positions(const FunctionCode::KnownCall &site,
         const bool load=src.type==ZYDIS_OPERAND_TYPE_MEMORY && m!=ZYDIS_MNEMONIC_LEA;
         // Keep pre-resolved frame expressions and literals at the use.
         // An observable assignment to the register must remain separate.
-        const bool place=slot<args.size() && slot<site.count &&
+        // Only a full scalar value can move out of a physical
+        // snapshot. In particular EDI=imm is a zero-extended integer,
+        // not a replacement for a pointer or a partial-register write.
+        const bool number=site.sysv && slot<args.size() && (site.sysv->integer_slots&(1u<<slot)) &&
+            direct_gpr_literal(ins,op.ops) && image.loader_unchanged(call->first,ins.length);
+        const bool place=(!literals_only || number) && slot<args.size() && slot<site.count &&
             !(resolved&(1u<<slot)) &&
             (site.inputs&~site.vectors&(1u<<slot)) && dst.size>=32 &&
-            dst.size==physical_width(site,slot) && (!clear || !op.live_flags_after) &&
+            (dst.size==physical_width(site,slot) || (number && dst.size==32 && physical_width(site,slot)==64)) &&
+            (!clear || !op.live_flags_after) &&
             !(dest&(reads|writes)) && !(source&writes) && (!load || slot<first_memory) &&
             (slot>=projected.size() || projected[slot].empty());
         if (place) result[count]=static_cast<std::uint8_t>(slot+1);
@@ -6774,11 +6789,13 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     // list: their contents can themselves include arbitrary punctuation.
     const bool sysv_import=observed && observed->sysv && !observed->sysv->import.empty() &&
                            !observed->sysv->declaration_only && !row.preview_input && !row.late_preview;
-    const auto positions=physical && !observed->incomplete && (!image.sysv_abi() || sysv_import) &&
+    const bool numeric_setup=observed && observed->sysv && observed->sysv->integer_slots &&
+        row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL;
+    const auto positions=physical && !observed->incomplete && (!image.sysv_abi() || sysv_import || numeric_setup) &&
         !chain && !leading && setup_count ?
-        setup_positions(*observed,call,setup_count,inputs,
+        setup_positions(image,*observed,call,setup_count,inputs,
                         frame|constants|(observed->literals ? observed->literals->mask : 0u),
-                        focus!=nullptr) : SetupPositions{};
+                        focus!=nullptr,image.sysv_abi() && !sysv_import) : SetupPositions{};
     std::array<std::string,7> values;
     std::string joined,sequence;
     unsigned sequenced=0;
@@ -6873,8 +6890,21 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         const unsigned position=i<positions.size() ? positions[i] : 0;
         // For a fixed SysV import the argument position and width are
         // already known. Only a dead, independent final write may lose
-        // its destination. A declaration without caller evidence stays
-        // a physical snapshot, as does a later use on even one path.
+        // its destination. A declaration alone cannot supply evidence,
+        // and a later use on even one path keeps the full assignment.
+        // Use the physical zero-extended bits, not a signed rendering
+        // of the encoded immediate. A live destination is still emitted
+        // as an assignment. Its value must not disappear from the row.
+        if (numeric_setup && compact && position && !stack &&
+            (observed->sysv->integer_slots&(1u<<(position-1))) &&
+            row.preview_input!=i+1 && row.late_preview!=i+1) {
+            if (const auto literal=direct_gpr_literal(op.ins,op.ops);
+                literal && image.loader_unchanged(at,op.ins.length) &&
+                dead_from(image,code,ip+row.op->ins.length,dst.reg.value)) {
+                values[position-1]=call_number(*literal&fixed_width::low(physical_width(*observed,position-1)));
+                continue;
+            }
+        }
         const bool position_only=sysv_import && compact && position && !stack &&
             row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
             (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV ||
@@ -7114,15 +7144,19 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         if (known!=code.known_calls.end() && values[i].empty()) {
             const auto &site=known->second;
             const auto bits=physical_width(site,i);
-            if (selected && site.sysv && !site.sysv->constants.empty() && !(sequenced&(1u<<i))) {
+            const bool scalar=site.sysv && (site.sysv->integer_slots&(1u<<i));
+            if (site.sysv && (selected || scalar) && !site.sysv->constants.empty() && !(sequenced&(1u<<i))) {
                 const auto &facts=site.sysv->constants;
                 const auto at=std::ranges::find(facts,i,&SysVCall::Constant::slot);
                 if (at!=facts.end()) {
                     const auto mask=bits==64 ? UINT64_MAX : (std::uint64_t(1)<<bits)-1;
-                    joined+=ZydisRegisterGetString(physical_register(slots(image)[i],bits));
-                    joined+="="+call_number(at->value&mask);
-                    focus->constant_sources.insert(focus->constant_sources.end(),at->sources.begin(),
-                                                   at->sources.begin()+at->size);
+                    if (selected) {
+                        joined+=ZydisRegisterGetString(physical_register(slots(image)[i],bits));
+                        joined+="=";
+                        focus->constant_sources.insert(focus->constant_sources.end(),at->sources.begin(),
+                                                       at->sources.begin()+at->size);
+                    }
+                    joined+=call_number(at->value&mask);
                     continue;
                 }
             }

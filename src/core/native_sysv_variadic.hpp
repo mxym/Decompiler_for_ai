@@ -1,5 +1,8 @@
 #pragma once
 #include "native_entry_reads.hpp"
+#include "native_function.hpp"
+#include "native_memory_ssa.hpp"
+#include "native_micro_ir.hpp"
 #include <map>
 
 namespace dfa::native::sysv_detail {
@@ -8,7 +11,7 @@ namespace dfa::native::sysv_detail {
 // independently located load. AL is a bound, never an argument count.
 // Every taken edge below depends solely on complete constants at this
 // call site. A branch depending on an actual argument remains open.
-class VariadicPath {
+class VariadicFrame {
     using U8=std::uint8_t;
     using U32=std::uint32_t;
     using U64=std::uint64_t;
@@ -42,7 +45,6 @@ private:
         }
     };
     struct Cell {
-        unsigned serial;
         int start;
         Value value;
     };
@@ -53,9 +55,8 @@ private:
     const Image &image;
     const Slots &constants;
     unsigned &remaining;
-    unsigned generation=0;
-    std::map<int,Cell> frame;
-    std::map<U32,U8> seen;
+    MemoryTrace frame;
+    std::vector<Cell> cells;
     std::array<Value,16> reg{};
     EntryReads reader{true};
     EntryReads::Live live;
@@ -121,13 +122,9 @@ private:
             return true;
         }
         if (*at+bytes>0 || *at<*reg[4].offset()-128) return false;
-        const auto first=frame.find(*at);
-        if (first==frame.end()) return false;
-        const auto &slot=first->second;
-        for (int i=1;i<bytes;++i) {
-            const auto it=frame.find(*at+i);
-            if (it==frame.end() || it->second.serial!=slot.serial) return false;
-        }
+        const auto hit=frame.reaching(static_cast<unsigned>(cells.size()),{*at,a.size},&remaining);
+        if (hit.overlap!=AliasClass::MustAlias) return false;
+        const auto &slot=cells[hit.position];
         const auto value=slot.value;
         if (value.kind!=Value::Saved) {
             if (*at!=slot.start && value.kind!=Value::Number) return false;
@@ -182,8 +179,8 @@ private:
             if (a.size<64) x=x.slice(a.size);
         }
         if (spill>=0) x={Value::Saved,U64(spill)};
-        const Cell cell{++generation,*at,x};
-        for (int i=0;i<bytes;++i) frame.insert_or_assign(*at+i,cell);
+        frame.append(static_cast<unsigned>(cells.size()),{*at,bytes});
+        cells.push_back({*at,x});
         return true;
     }
 
@@ -270,90 +267,85 @@ private:
         const auto sp=reg[4].offset();
         return sp && *sp<=(pushed ? -8 : 0) && !(*sp%8);
     }
-    bool branch(U32 &ip,const Ins &ins,const Op *v) {
-        if (gate || ins.operand_count_visible!=1 || v[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
-            !v[0].imm.is_relative || !ins.raw.imm[0].is_relative) return false;
-        const auto destination=std::int64_t(ip)+v[0].imm.value.s;
-        if (destination<0 || destination>UINT32_MAX) return false;
+    using Route=FunctionCFG::Route;
+    Route branch(const FlowInstruction &op,const Ins &ins) {
+        if (gate || op.target==UINT32_MAX || !ins.raw.imm[0].is_relative) return Route::Reject;
         if (checking) {
-            if (ins.mnemonic!=ZYDIS_MNEMONIC_JZ || destination<=ip) return false;
-            gate=U32(destination);
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_JZ || op.target<=op.ip+op.length) return Route::Reject;
+            gate=op.target;
             checking=false;
             guarded=true;
-            return true;
+            return Route::Fall;
         }
-        if (ins.mnemonic==ZYDIS_MNEMONIC_JMP) {ip=U32(destination);return true;}
+        if (op.flow==Flow::Jump) return Route::Taken;
         if (!predicate || !((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
-            (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80))) return false;
+                            (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80))) return Route::Reject;
         const auto cc=unsigned(ins.opcode&15);
-        if (!(cc>=2 && cc<=7) && cc<12) return false;
+        if (!(cc>=2 && cc<=7) && cc<12) return Route::Reject;
         const auto [width,a,b]=*predicate;
-        if (!fixed_width::Bound(cc,width,0,b,nullptr).apply(fixed_width::Facts::exact(a)).is_bottom())
-            ip=U32(destination);
         predicate.reset();
-        return true;
+        const auto taken=fixed_width::Bound(cc,width,0,b,nullptr).apply(fixed_width::Facts::exact(a));
+        return taken.is_bottom() ? Route::Fall : Route::Taken;
+    }
+    Route transfer(const FlowInstruction &op,const MicroOp &instr) {
+        if (!instr || instr.ins->address_width!=64 || instr.ins->meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
+            (instr.ins->attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK)) ||
+            !image.loader_unchanged(op.ip,op.length)) return Route::Reject;
+        if (gate && op.ip==gate) gate=0;
+        if (op.flow==Flow::Jump || op.flow==Flow::Conditional) return branch(op,*instr.ins);
+        if (instr.ins->mnemonic==ZYDIS_MNEMONIC_RET) {
+            if (checking || gate || !guarded || !saves || !consumed || pushed || reg[4].offset()!=0 ||
+                instr.ins->operand_count_visible || instr.ins->meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR)
+                return Route::Reject;
+            return Route::Done;
+        }
+        if (op.flow!=Flow::Next || checking || (gate && op.ip>gate)) return Route::Reject;
+        auto ins=*instr.ins;
+        const auto *v=instr.operands.data();
+        ins.operand_count=U8(instr.operands.size());
+        if (ins.operand_count_visible>ins.operand_count) return Route::Reject;
+        Op normalized[ZYDIS_MAX_OPERAND_COUNT];
+        if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.mnemonic!=ZYDIS_MNEMONIC_VZEROUPPER) {
+            if ((ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_VEX && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX) ||
+                ins.operand_count_visible<2 || v[0].size>128 || ins.avx.vector_length!=128 ||
+                (v[0].type!=ZYDIS_OPERAND_TYPE_MEMORY && (v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                    xmm_id(v[0].reg.value)<0))) return Route::Reject;
+            if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) {
+                // Remove only a disabled EVEX mask, never a real predicate.
+                if (ins.avx.mask.reg!=ZYDIS_REGISTER_K0 || ins.operand_count_visible<3 ||
+                    v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[1].reg.value!=ZYDIS_REGISTER_K0) return Route::Reject;
+                normalized[0]=v[0];
+                std::copy(v+2,v+ins.operand_count,normalized+1);
+                v=normalized;
+                --ins.operand_count;
+                --ins.operand_count_visible;
+            }
+        }
+        return ordinary(op.ip,ins,v) ? Route::Fall : Route::Reject;
     }
 public:
-    VariadicPath(const Image &image,const Slots &constants,unsigned &remaining,U8 al)
+    VariadicFrame(const Image &image,const Slots &constants,unsigned &remaining,U8 al)
         :image(image),constants(constants),remaining(remaining),live(reader.initial()),al(al) {
         for (auto id:EntryReads::unix_regs)
             if (constants[id]) reg[id]=Value::number(*constants[id]);
         live[0]=live[10]=live[11]=255;
         reg[4]={Value::Stack,0};
     }
+
     std::optional<Result> inspect(U32 entry) {
-        if (al>8 || !spend(4) || image.go_code(entry) ||
+        if (al>8 || !spend(4) || abi_at(image,entry).id!=AbiId::SysV64 ||
             (image.has_entry() && entry==image.pe.entry_rva)) return {};
         const auto range=image.function_range(entry);
-        if (!range || range->first!=entry) return {};
-        U32 ip=entry;
-        while (ip>=entry && ip<range->second && spend()) {
-            Ins ins;
-            Op v[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data(image.at(ip,true),ins,v) || ins.length>range->second-ip ||
-                ins.address_width!=64 ||
-                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
-                (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK))) return {};
-            if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
-                ins.mnemonic!=ZYDIS_MNEMONIC_VZEROUPPER) {
-                if ((ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_VEX && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX) ||
-                    ins.operand_count_visible<2 || v[0].size>128 || ins.avx.vector_length!=128 ||
-                    (v[0].type!=ZYDIS_OPERAND_TYPE_MEMORY && (v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                        xmm_id(v[0].reg.value)<0))) return {};
-                if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) {
-                    // Zydis exposes the disabled EVEX mask as K0.
-                    // A real mask can change the saved bytes or lanes.
-                    if (ins.avx.mask.reg!=ZYDIS_REGISTER_K0 || ins.operand_count_visible<3 ||
-                        v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[1].reg.value!=ZYDIS_REGISTER_K0) return {};
-                    for (unsigned i=2;i<ins.operand_count;++i) v[i-1]=v[i];
-                    --ins.operand_count;
-                    --ins.operand_count_visible;
-                }
-            }
-            const auto [it,added]=seen.try_emplace(ip,ins.length);
-            if (added) {
-                if (!image.loader_unchanged(ip,ins.length)) return {};
-                const auto next=std::next(it);
-                if (next!=seen.end() && ip+ins.length>next->first) return {};
-                if (it!=seen.begin()) {
-                    const auto prev=std::prev(it);
-                    if (prev->first+prev->second>ip) return {};
-                }
-            }
-            if (gate && ip==gate) gate=0;
-            const auto m=ins.mnemonic;
-            if (m==ZYDIS_MNEMONIC_RET) {
-                if (checking || gate || !guarded || !saves || !consumed || pushed || reg[4].offset()!=0 ||
-                    ins.operand_count_visible || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return {};
-                return std::move(result);
-            }
-            const auto pc=ip;
-            ip+=ins.length;
-            if (m==ZYDIS_MNEMONIC_JMP || ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
-                if (!branch(ip,ins,v)) return {};
-            } else if (checking || (gate && ip>gate) || !ordinary(pc,ins,v)) return {};
-        }
-        return {};
+        if (!range || range->first!=entry || remaining<3) return {};
+        std::pmr::monotonic_buffer_resource storage;
+        FunctionCode code(&storage);
+        const bool ready=discover_local_body(image,entry,range->second,code,(remaining-1)/2,LocalBody::Direct);
+        if (!spend(1+2*unsigned(code.ops.size())) || !ready) return {};
+        const auto &cfg=function_cfg(image,code);
+        if (!cfg.project(entry,remaining,[&](const auto &op) {
+            return transfer(op,micro_op(image,code,op.ip,code.ops.at(op.ip)));
+        })) return {};
+        return std::move(result);
     }
 };
 } // namespace dfa::native::sysv_detail

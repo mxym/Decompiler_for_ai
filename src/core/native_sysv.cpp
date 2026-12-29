@@ -1,4 +1,6 @@
 #include "native_sysv.hpp"
+#include "native_known_query.hpp"
+#include "native_memory_ssa.hpp"
 #include "native_abi_inputs.hpp"
 #include "native_micro_ir.hpp"
 #include "native_abi_frame.hpp"
@@ -133,6 +135,7 @@ struct Proof {
     Effects effects;
     std::map<U32,U8> stack;
     std::string import;
+    U8 integer_slots=0;
     std::array<U8,8> before{};
     std::optional<U8> variadic_al;
 };
@@ -158,8 +161,10 @@ std::optional<Proof> import_proof(const Image &image,U32 ip,bool thunk) {
             e.uses[16+vector++]=arg=='s' ? 1 : 3;
         } else {
             if (integer==gprs.size()) return {};
-            const auto mask=arg=='b' ? 1 : arg=='w' ? 3 : arg=='i' ? 15 : arg=='q' ? 255 : 0;
+            const auto mask=arg=='b' ? 1 : arg=='w' ? 3 : arg=='i' ? 15 :
+                              (arg=='q' || arg=='p') ? 255 : 0;
             if (!mask) return {};
+            if (arg!='p') p.integer_slots|=U8(1u<<integer);
             e.uses[gprs[integer++]]=U8(mask);
         }
     }
@@ -372,7 +377,7 @@ public:
         if (al>8 || !budget.remaining) return {};
         const auto allowance=std::min(budget.remaining,4096u);
         auto work=allowance;
-        auto result=sysv_detail::VariadicPath(image,constants,work,al).inspect(entry);
+        auto result=sysv_detail::VariadicFrame(image,constants,work,al).inspect(entry);
         budget.spend(allowance-work);
         if (!result) return {};
         auto proof=std::make_shared<Proof>();
@@ -454,6 +459,7 @@ struct Step {
 
 bool registers(const Proof &p,SysVCall &physical,FunctionCode::KnownCall &site,U32 &holes,unsigned &vectors) {
     physical.import=p.import;
+    physical.integer_slots=p.integer_slots;
     physical.before=p.before;
     physical.variadic_al=p.variadic_al;
     const auto &reads=p.effects.uses;
@@ -482,7 +488,7 @@ bool registers(const Proof &p,SysVCall &physical,FunctionCode::KnownCall &site,U
     return true;
 }
 
-// Constant facts for a one-row query. A value is useful only together
+// Constant facts for fixed and variadic calls. A value is useful only together
 // with all the instructions that established it. Lose the fact on a
 // conditional/partial overwrite, a non-unanimous join, or a long proof.
 // This is a lattice bound, independent of any query or cache history.
@@ -498,10 +504,33 @@ struct Constants {
         return true;
     }
 
+    // Prebinding a variadic callee and publishing a value at its call
+    // must observe the same writes and joins. AL survives an AH write
+    // even if that write kills a known RAX.
+    std::optional<U8> al;
+    void forget() {known=0; al.reset();}
+    unsigned weight() const {return 0;}
+    std::array<std::optional<std::uint64_t>,16> snapshot() const {
+        std::array<std::optional<std::uint64_t>,16> out{};
+        for (auto mask=known;mask;mask&=mask-1) {
+            const auto i=std::countr_zero(mask);
+            out[i]=values[i].value;
+        }
+        return out;
+    }
+    bool advance(const Image &image,const FunctionCode &code,const Step &s) {
+        if (!s.valid || s.external()) {forget();return true;}
+        const auto physical=micro_op(image,code,s.ip,s.op);
+        if (!physical) {forget();return true;}
+        advance(image,s,s.op.ins,physical.operands);
+        return true;
+    }
+
     bool merge(const Constants &other) {
         const auto old=known;
         known&=other.known;
         bool changed=old!=known;
+        if (al && al!=other.al) {al.reset();changed=true;}
         for (auto mask=known;mask;mask&=mask-1) {
             const auto i=std::countr_zero(mask);
             auto &to=values[i];
@@ -550,10 +579,14 @@ struct Constants {
             const auto n=gpr_number(a.reg.value);
             if (n>=0) known&=~(1u<<n);
         }
+        if (s.access.changes[0]&1) al.reset();
         if (next.size) {
             known|=1u<<dst;
             values[dst]=next;
-        }
+            if (!dst) al=U8(next.value);
+        } else if (!dst && ins.operand_count_visible==2 && v[0].reg.value==ZYDIS_REGISTER_AL &&
+                   ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                   !s.op.names && image.loader_unchanged(s.ip,ins.length)) al=U8(v[1].imm.value.u);
     }
 
     void save(SysVCall &call,U32 row,U32 pc,U32 inputs) const {
@@ -691,7 +724,7 @@ struct SysVInputs {
     bool advance(const Image &image,const FunctionCode &code,const Step &step) {
         if (stack.frame.sp==Frame::none) return false;
         if (step.transfer) {
-            constants.known=0;
+            constants.forget();
             stack.stores.clear();
             stack.prologue=false;
             if (!step.target) {pending=zeroed=0;available={};return true;}
@@ -835,43 +868,6 @@ bool later_uses(const FunctionCFG &cfg,std::span<Step> steps,Budget &budget) {
     return abi_blocks<AbiDirection::Backward,Demand>(cfg,unsigned(cfg.blocks.size()),budget.remaining,update);
 }
 
-// SysV AL describes the conditional save area. A literal may have
-// been hoisted above a branch, but a single conflicting edge removes
-// it. Unknown calls invalidate every literal, including the AL bound.
-struct Literals {
-    std::array<std::optional<std::uint64_t>,16> regs{};
-    std::optional<U8> al;
-    bool merge(const Literals &other) {
-        bool changed=false;
-        auto meet=[&](auto &a,const auto &b) {
-            if (a && a!=b) {a.reset();changed=true;}
-        };
-        meet(al,other.al);
-        for (unsigned i=0;i<regs.size();++i) meet(regs[i],other.regs[i]);
-        return changed;
-    }
-    unsigned weight() const {return 0;}
-    void forget() {*this={};}
-    bool advance(const Image &image,const FunctionCode &,const Step &s) {
-        if (!s.valid || s.external()) {forget();return true;}
-        for (unsigned i=0;i<regs.size();++i) if (s.access.changes[i]) regs[i].reset();
-        if (s.access.changes[0]&1) al.reset();
-        const auto &ins=s.op.ins;
-        const auto *v=s.op.ops;
-        if (ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return true;
-        const auto id=gpr_number(v[0].reg.value);
-        if (id<0 || !s.access.changes[id]) return true;
-        const auto number=direct_gpr_literal(ins,v);
-        const bool low=id==0 && v[0].reg.value==ZYDIS_REGISTER_AL &&
-            ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
-        if ((number || low) && image.loader_unchanged(s.ip,ins.length)) {
-            regs[id]=number;
-            if (!id) al=U8(low ? v[1].imm.value.u : *number);
-        }
-        return true;
-    }
-};
-
 template<class State>
 bool sysv_inputs(const Image &image,const FunctionCode &code,const FunctionCFG &cfg,
                  std::span<const Step> steps,unsigned start,Budget &budget,
@@ -890,6 +886,13 @@ bool sysv_inputs(const Image &image,const FunctionCode &code,const FunctionCFG &
     return abi_inputs(cfg,start,unsigned(cfg.blocks.size()),State{},budget.remaining,advance,&before,enter);
 }
 
+void publish_call(FunctionCode &code,U32 ip,FunctionCode::KnownCall site) {
+    auto &where=code.known_calls[ip];
+    if (where.sysv) code.sysv_bytes-=where.sysv->storage_bytes();
+    code.sysv_bytes+=site.sysv->storage_bytes();
+    where=std::move(site);
+}
+
 void publish(FunctionCode &code,BodyRow &row,const Step &step,const SysVInputs &state) {
     if (!step.target || row.region!=RegionForm::None || row.compact_exit()) return;
     const bool setup=row.kind==BodyRowKind::CallSetup;
@@ -900,7 +903,7 @@ void publish(FunctionCode &code,BodyRow &row,const Step &step,const SysVInputs &
     FunctionCode::KnownCall site;
     if (!state.bind(step,site,row.rva)) return;
     site.sequence_setup=setup;
-    code.known_calls.insert_or_assign(step.ip,std::move(site));
+    publish_call(code,step.ip,std::move(site));
     if (!setup) row.kind=BodyRowKind::ForwardCall;
 }
 
@@ -957,7 +960,7 @@ void bind_body_calls(const Image &image,FunctionCode &code,FunctionBody &body,U3
     Budget work{4096+unsigned(steps.size())*64};
     for (unsigned i=0;i<blocks.size();++i) if (!sysv_closed(cfg,code,steps,i,work)) return;
     if (prefixes) {
-        std::vector<std::optional<Literals>> literals;
+        std::vector<std::optional<Constants>> literals;
         if (!sysv_inputs(image,code,cfg,steps,start,work,literals)) return;
         for (unsigned i=0;i<blocks.size();++i) if (literals[i]) {
             auto &state=*literals[i];
@@ -966,7 +969,7 @@ void bind_body_calls(const Image &image,FunctionCode &code,FunctionBody &body,U3
                 if (s.prefix) {
                     bool test_al=false;
                     s.access.uses=targets.prefix(*s.op.direct,state.al,test_al);
-                    if (test_al && state.al) s.target=targets.variadic(*s.op.direct,*state.al,state.regs);
+                    if (test_al && state.al) s.target=targets.variadic(*s.op.direct,*state.al,state.snapshot());
                     if (s.target) {s.valid=true;s.access=s.target->effects;}
                 }
                 state.advance(image,code,s);
@@ -990,6 +993,33 @@ bool sysv_import_call(const Image &image,U32 ip) {
     return image.is_elf() && import_proof(image,ip,false).has_value();
 }
 
+// A fixed declaration gives locations, never values. A separate local
+// SSA proof can establish an immediate before an otherwise open call.
+// Preserve its physical writer even if it is outside the displayed row.
+static void import_constants(const Image &image,const FunctionCode &code,U32 ip,U32 row,
+                             SysVCall &call,unsigned &remaining) {
+    if (!call.integer_slots || !remaining || !code.bound || code.inferred || code.fragment ||
+        code.windowed || code.resume_rva || code.overlap || !code.partial.empty()) return;
+    const auto &cfg=function_cfg(image,code);
+    const auto block=cfg.block_at(ip);
+    if (block==FunctionCFG::absent || cfg.instructions[cfg.blocks[block].first].ip>=row) return;
+    for (unsigned mask=call.integer_slots;mask;mask&=mask-1) {
+        auto limit=std::min(remaining,integer_work(cfg,IntegerScope::Local));
+        if (!limit) return;
+        const auto allowance=limit;
+        const auto slot=std::countr_zero(mask);
+        const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+gprs[slot]);
+        const auto proof=known_register(image,code,ip,reg,IntegerScope::Local,limit);
+        remaining-=allowance-limit;
+        const auto pc=proof.witnesses.first;
+        if (proof.bounded || !proof.value.full() || pc>=row || pc!=proof.witnesses.last) continue;
+        const auto &writer=code.ops.at(pc);
+        if (writer.names || !visible_data(writer.ins) || !image.loader_unchanged(pc,writer.ins.length) ||
+            direct_gpr_literal(writer.ins,writer.ops)!=proof.value.value) continue;
+        call.constants.push_back({proof.value.value,{pc},U8(slot),1});
+    }
+}
+
 // The loader contract still identifies input locations if a preceding
 // path was truncated or clobbered all our value evidence. This is
 // separate from caller-side recovery. Preserve every setup in order,
@@ -997,6 +1027,7 @@ bool sysv_import_call(const Image &image,U32 ip) {
 void bind_sysv_imports(const Image &image,FunctionCode &code,FunctionBody &body) {
     if (!image.is_elf() || image.project || code.automatic_types || code.overlap ||
         image.nonreturning_imports().libc.empty()) return;
+    unsigned remaining=4096u+unsigned(std::min<std::size_t>(code.ops.size(),65536))*64u;
     for (auto &row:body.rows) {
         if (!row.op || row.region!=RegionForm::None || row.compact_exit()) continue;
         const auto &op=*row.op;
@@ -1023,11 +1054,12 @@ void bind_sysv_imports(const Image &image,FunctionCode &code,FunctionBody &body)
         unsigned vectors=0;
         if (!registers(*p,*physical,site,holes,vectors) || holes) continue;
         physical->declaration_only=true;
+        import_constants(image,code,ip,row.rva,*physical,remaining);
         site.sysv=std::move(physical);
         site.name=p->import;
         site.observed=true;
         site.sequence_setup=setup;
-        code.known_calls.insert_or_assign(ip,std::move(site));
+        publish_call(code,ip,std::move(site));
         if (!setup) row.kind=BodyRowKind::ForwardCall;
     }
 }

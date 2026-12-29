@@ -200,6 +200,33 @@ struct FunctionCFG {
         auto it=std::ranges::lower_bound(switch_edges,block,{},&std::pair<unsigned,unsigned>::first);
         for (;it!=switch_edges.end() && it->first==block;++it) visit(it->second);
     }
+    // Follow one abstract execution. The consumer chooses a direction
+    // at each branch. The graph supplies boundaries, edges and fuel,
+    // including repeated visits on loops with concrete bounds.
+    enum class Route { Reject, Fall, Taken, Done };
+    template<class Transfer>
+    bool project(std::uint32_t entry,unsigned &work,Transfer transfer) const {
+        auto block=block_at(entry);
+        if (block==absent || instructions[blocks[block].first].ip!=entry) return false;
+        while (block!=absent) {
+            const auto &b=blocks[block];
+            auto next=b.fall;
+            for (auto i=b.first;i<=b.last;++i) {
+                if (!work) return false;
+                --work;
+                const auto &op=instructions[i];
+                const auto route=transfer(op);
+                if (route==Route::Done) return true;
+                if (route==Route::Reject) return false;
+                if (route==Route::Taken) {
+                    if (i!=b.last || b.taken==absent) return false;
+                    next=b.taken;
+                } else if (op.stops()) return false;
+            }
+            block=next;
+        }
+        return false;
+    }
     const MicroIR &micro_ir() const;
     KnownCache &known_cache() const;
     std::size_t known_bytes() const;

@@ -8309,9 +8309,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     return answer;
 }
 
-bool discover_local_leaf(const Image &image,std::uint32_t start,std::uint32_t end,FunctionCode &out,unsigned budget) {
+bool discover_local_body(const Image &image,std::uint32_t start,std::uint32_t end,FunctionCode &out,
+                         unsigned budget,LocalBody kind) {
     if (start>=end || !budget || !out.ops.empty()) return false;
-    const auto status=discover(image,start,end,true,out,false,budget,0,TransferView::Edges,nullptr,nullptr,nullptr,true);
+    const auto status=discover(image,start,end,true,out,false,budget,0,TransferView::Edges,
+                               nullptr,nullptr,nullptr,kind==LocalBody::Leaf);
     if (status!=WalkEnd::Complete || out.ops.empty() || out.overlap || !out.partial.empty() ||
         !out.transfers.empty() || !out.switches.empty() || !out.jumps.empty()) return false;
     link_targets(out);

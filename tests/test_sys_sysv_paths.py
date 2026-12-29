@@ -181,7 +181,66 @@ def positions(exe, file):
             assert target+"(" not in text(raw), raw
 
 
+def scalar_arguments(exe, file):
+    # EDI is a full zero-extended size, but the same write in front
+    # of a pointer contract must be left as an address computation.
+    for indirect in (False, True):
+        for name, setup, args, writers in (
+                ("malloc", "bf2d000000", "45", [0x1001]),
+                ("malloc", "bfffffffff", "0xffffffff", [0x1001]),
+                ("calloc", "be18000000 bf01000000", "1,24", [0x1001, 0x1006]),
+                ("calloc", "bf09000000 be02000000", "9,2", [0x1001, 0x1006]),
+                ("malloc", "ffd3 bf06000000", "6", [0x1003]),
+                ("malloc", "bf30000000 48890c24", "48", [0x1001, 0x1006]),
+                ("calloc", "bf04000000 48890c24 be13000000", "4,19", [0x1001, 0x1006, 0x100a])):
+            pc = imported(file, name, prefix=setup, indirect=indirect)
+            target = "got:"+name if indirect else "sub_1050"
+            commands = [f"explain call:{pc:x} 1", "explain 1000 32", "function-asm 1000 32"]
+            result = subprocess.check_output([exe, file, "--session-compact", "--source-map", "--gpu=off"],
+                                             input=("\n".join(commands+commands[::-1])+"\n").encode(), timeout=30)
+            answers = list(map(json.loads, result.splitlines()))
+            assert [a["lines"] for a in answers[:3]] == [a["lines"] for a in answers[:2:-1]]
+            assert target+"(" not in text(answers[2])
+            store = "48890c24" in setup
+            for focused, page in zip((True, False), answers[:2]):
+                call = next(x for x in page["lines"] if target+"(" in x["text"])
+                # An indirect call has a separate store row. A focused
+                # result references its setter and does not pull in a
+                # non-argument spill. A grouped store stays in order.
+                split = store and indirect
+                expected = "rdi="+args if split and focused else args
+                assert target+"("+expected+")" in call["text"], (setup, call)
+                required = set(writers+[pc])
+                if split and focused:
+                    required.remove(0x1006)
+                assert required <= {v for g in call["src"] for v in g}, (setup, call)
+                if store and not (split and focused):
+                    assert text(page).index("[rsp]=rcx") < text(page).index(target+"(")
+        for setup, after in (
+                ("bf2d000000", "4889f8"), ("bf2d000000", "85c0 7403 4889f8"),
+                ("bf2d000000 40b709", ""), ("bf2d000000 ffd3", ""),
+                (diamond("bf2d000000","bf2e000000"), "")):
+            pc = imported(file, "malloc", indirect=indirect, prefix=setup, after=after)
+            one, body = run(exe, file, [f"explain call:{pc:x} 1", "explain 1000 32"], mode="--session-compact")
+            target = "got:malloc" if indirect else "sub_1050"
+            for page in (one, body):
+                assert target+"(45)" not in text(page), (setup, after, page)
+                if after:
+                    assert "edi=45" in text(page), page
+
+        # A spill that uses the setter blocks its deletion. The value
+        # at a later call is still known. Keep the write in the body
+        # and the physical register in the one-row result.
+        for store, expr in (("48893c24", "[rsp]=rdi"), ("48890c3c", "[rsp+45]=rcx")):
+            pc = imported(file, "malloc", indirect=indirect, prefix="bf2d000000 "+store)
+            one, body = run(exe, file, [f"explain call:{pc:x} 1", "explain 1000 32"], mode="--session-compact")
+            assert target+"(rdi=45)" in text(one), one
+            listing = text(body)
+            assert listing.index("edi=45") < listing.index(expr) < listing.index(target+"(45)"), listing
+
+
 def check(exe, file):
+    scalar_arguments(exe, file)
     positions(exe, file)
     focus_constants(exe, file)
     check_imports(exe, file)
