@@ -3,6 +3,7 @@
 #include "native_components.hpp"
 #include <algorithm>
 #include <compare>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -76,8 +77,12 @@ struct AbiEquation {
 // A caller outside the component has not started solving. Requeue
 // only consumers in the same cycle. Charge every edge, evaluation
 // and reverse notification, even if the proof ultimately fails.
-template<class Node,class Update>
-bool solve_abi(Node &root,AbiBudget &work,Update update) {
+// The default cyclic schedule is FIFO. A domain with large joins may
+// provide a deterministic order on rows of this same component. It must
+// not consult provisional summaries or change the component boundary.
+template<class Node,class Update,class Later=std::nullptr_t>
+bool solve_abi(Node &root,AbiBudget &work,Update update,Later later=nullptr) {
+    constexpr bool ordered=!std::is_same_v<Later,std::nullptr_t>;
     std::vector<Node *> pending;
     const auto edge=[&](Node *n,std::size_t &i,Node *&child) {
         if (i==n->dependencies.size()) return NextEdge::Done;
@@ -95,9 +100,17 @@ bool solve_abi(Node &root,AbiBudget &work,Update update) {
         }
         pending.assign(members.rbegin(),members.rend());
         for (auto *node:pending) node->queued=true;
-        for (std::size_t i=0;i<pending.size();++i) {
+        if constexpr (ordered) std::make_heap(pending.begin(),pending.end(),later);
+        std::size_t cursor=0;
+        while (cursor<pending.size()) {
             if (!work.spend()) return false;
-            auto &row=*pending[i];
+            Node *next;
+            if constexpr (ordered) {
+                std::pop_heap(pending.begin(),pending.end(),later);
+                next=pending.back();
+                pending.pop_back();
+            } else next=pending[cursor++];
+            auto &row=*next;
             row.queued=false;
             if (!update(row)) continue;
             if (!work.spend(unsigned(row.users.size()))) return false;
@@ -105,6 +118,7 @@ bool solve_abi(Node &root,AbiBudget &work,Update update) {
                 if (user->scc.active || user->scc.low!=component || user->queued) continue;
                 user->queued=true;
                 pending.push_back(user);
+                if constexpr (ordered) std::push_heap(pending.begin(),pending.end(),later);
             }
         }
         return true;

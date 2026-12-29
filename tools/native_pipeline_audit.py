@@ -135,6 +135,7 @@ FOLDS = {
     "sysv-preparation": ("AbiEquation", "return abi_blocks<AbiDirection::Backward,Demand>(cfg,unsigned(cfg.blocks.size()),budget.remaining,update);"),
     "register-liveness": ("LiveInput", "return unused_bits(cfg,cfg.index_at(first),UINT64_MAX,steps,graph,transfer);"),
     "termination": ("CFGOrder", "bool covers=normal.prepare(cfg,root,cuts);"),
+    "outgoing-stack": ("AbiEquation", "return abi_inputs<State>(cfg,0,unsigned(cfg.blocks.size()),State{},ordinary.remaining,advance,"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

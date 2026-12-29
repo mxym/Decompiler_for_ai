@@ -98,6 +98,14 @@ struct CFGPartition {
     std::uint32_t entry=UINT32_MAX;
     std::span<const std::uint32_t> starts{};
     bool split_calls=false,alias_paths=false;
+    // Only for a private projection. The caller checked the INT3 byte
+    // and all padding up to the next instruction. The source IPs are
+    // sorted. A resumed frame does not preserve any argument value.
+    std::span<const std::uint32_t> resumes{};
+    // Additional uses of an independently verified dispatch domain.
+    // These aliases can invalidate facts but have zero proven slots.
+    using Aliases=std::map<std::uint32_t,const std::vector<std::uint32_t> *>;
+    const Aliases *aliases=nullptr;
 };
 
 // Indices into instructions, including both endpoints. A branch into a
@@ -135,6 +143,9 @@ struct FunctionCFG {
     std::vector<std::uint32_t> entries,call_roots;
     std::shared_ptr<const CFGExceptionEdges> exceptions;
     bool may_repeat=false;
+    // A missing source, destination or forbidden resumption invalidates
+    // the entire auxiliary projection. The frozen input is unchanged.
+    bool partition_valid=true;
     unsigned index_at(std::uint32_t ip) const;
     unsigned block_at(std::uint32_t ip) const;
     std::vector<unsigned> acyclic_order(unsigned root) const;

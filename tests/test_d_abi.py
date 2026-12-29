@@ -390,7 +390,77 @@ def joined_origins(exe, path):
         assert all(("entry.rdx" in text(row)) == valid for row in parts), (edit, parts)
 
 
+def outgoing_cycles(exe, path):
+    # A back edge can replace a submitted dword with another complete
+    # dword. It cannot preserve the old literal or repair a partial write.
+    body = [FIFTH+B("85ff 7406 "+store+" ebf6")+REGS for store in
+            ("89542420", "88542420", "89542424")]
+    # Rejoining after a breakpoint loses old facts. A new submission
+    # after verified NOP padding is independent of those facts.
+    resume = B("85ff 7402 cc 90")
+    body += [FIFTH+resume+REGS, resume+FIFTH+REGS, B("85ff 7402 cc 50")+FIFTH+REGS]
+    rows = view(exe, path, LEAF, body)
+    assert ["sub_1000(" in row for row in rows] == [True, False, True, False, True, False], rows
+    assert "mem32[rsp+32]" in rows[0] and "rsp+32]=" not in rows[0], rows
+    assert all("mem32[rsp+32]=7" in rows[i] for i in (2, 4)), rows
+
+
+def dispatch_order(exe, path):
+    # A join between LEA and MOVZX retains the resolved targets but loses
+    # the byte-table marker. Its block can precede the first marked one.
+    # The recursive arm needs a nonvolatile base from that same table.
+    for joined in (0, 1):
+        entry = 0x1010
+        code = bytearray(B("53 4883ec40"))
+        loads, destinations = [], []
+        for i in range(8):
+            if i:
+                destinations.append(entry+len(code))
+            if i == 7:
+                code += direct(0xe8, entry+len(code), entry)
+            else:
+                code += B("488d1d")+bytes(4)
+                loads.append(len(code)-4)
+            if i == joined:
+                code += B("85c9 7401 90")
+            code += B("0fb606 ff24c3")
+        destinations.append(entry+len(code))
+        code += FIFTH+REGS
+        pc = entry+len(code)
+        code += direct(0xe8, pc, 0x1000)+B("4883c440 5b c3")
+        for change in ("", "missing", "reordered"):
+            data, starts = program([LEAF, code])
+            assert starts[1] == entry
+            append_unwind(data, ["01000000", "01050200 0572 0130"])
+            section = 0x98+240+40
+            base, size, raw = struct.unpack_from("<III", data, section+12)
+            va, = struct.unpack_from("<Q", data, 0x98+24)
+            data += bytes(-size % 8)
+            table = base+len(data)-raw
+            for i, offset in enumerate(loads):
+                selected = table+2048 if change and i == joined else table
+                struct.pack_into("<i", data, 0x200+entry-0x1000+offset, selected-entry-offset-4)
+            arms = [va+dest for dest in destinations]
+            data += struct.pack("<8Q", *arms)*32
+            if change:
+                if change == "missing":
+                    arms[3] = arms[2]
+                else:
+                    arms[3], arms[2] = arms[2], arms[3]
+                data += struct.pack("<8Q", *arms)*32
+            size = len(data)-raw
+            struct.pack_into("<III", data, section+8, size, base, size)
+            struct.pack_into("<I", data, 0x98+16, entry)
+            struct.pack_into("<I", data, 0x98+56, (base+size+4095) & ~4095)
+            path.write_bytes(data)
+            query = f"explain call:rva:{pc:x} 1"
+            a, b = run(exe, path, [query, query], mode="--session-compact")
+            assert text(a) == text(b) and ("sub_1000(" in text(a)) == (not change), (joined, change, a)
+
+
 def win64(exe, path):
+    dispatch_order(exe, path)
+    outgoing_cycles(exe, path)
     joined_origins(exe, path)
     carried_index(exe, path)
     index_predicate(exe, path)

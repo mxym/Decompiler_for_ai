@@ -206,9 +206,38 @@ void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::spa
             op.target!=op.ip+op.length) call_roots.push_back(op.target);
     },[&](const auto &op){mark(op.target);});
     normalize(call_roots);
+    if (!partition.resumes.empty()) {
+        partition_valid=std::ranges::is_sorted(partition.resumes);
+        for (auto ip:partition.resumes) {
+            const auto i=index_at(ip);
+            if (i==absent || i+1>=instructions.size()) {partition_valid=false;break;}
+            const auto &op=instructions[i];
+            const auto dest=instructions[i+1].ip;
+            const auto separates=[&](const auto &roots) {
+                const auto next=std::upper_bound(roots.begin(),roots.end(),ip);
+                return next!=roots.end() && *next<=dest;
+            };
+            if (op.no_return || op.flow!=Flow::Stop || op.length!=1 || dest<=ip || dest-ip>16 ||
+                separates(entries) || separates(call_roots) || separates(exception_roots) ||
+                (partition.entry>ip && partition.entry<=dest)) {partition_valid=false;break;}
+            if constexpr (std::is_same_v<Code,FlowListing>) {
+                if (!op.interrupt) {partition_valid=false;break;}
+            } else if (code.ops.at(ip).ins.mnemonic!=ZYDIS_MNEMONIC_INT3 ||
+                       code.ops.at(dest).non_branch_entry) {partition_valid=false;break;}
+            owner[i+1]=1;
+        }
+    }
+    if (partition.aliases) for (const auto &[ip,dests]:*partition.aliases) {
+        const auto i=index_at(ip);
+        if (i==absent || instructions[i].flow!=Flow::IndirectJump || !dests || dests->empty() ||
+            code.jumps.contains(ip) || code.switches.contains(ip) ||
+            !std::ranges::all_of(*dests,mark)) {partition_valid=false;break;}
+    }
     std::erase_if(call_roots,[&](auto ip){return !mark(ip);});
     const auto connected=[&](unsigned i) {
         const auto &op=instructions[i];
+        if (partition_valid && !partition.resumes.empty() &&
+            std::binary_search(partition.resumes.begin(),partition.resumes.end(),op.ip)) return true;
         return i+1<instructions.size() && !op.stops() &&
             (std::uint64_t(op.ip)+op.length==instructions[i+1].ip ||
              (op.flow==Flow::Next && std::binary_search(contracted_falls.begin(),contracted_falls.end(),op.ip)));
@@ -233,7 +262,7 @@ void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::spa
         if (b.fall!=absent && b.fall!=b.taken) ++offsets[b.fall+1];
         if (op.flow==Flow::Conditional) branches.push_back({i,b.taken,b.fall,0});
         if (op.no_return) b.exit=Exit::NoReturn;
-        else if (op.flow==Flow::Stop) b.exit=Exit::Stop;
+        else if (op.flow==Flow::Stop && b.fall==absent) b.exit=Exit::Stop;
         else if (op.flow==Flow::Jump && b.taken==absent && op.target!=absent && code.partial.empty() &&
                  range && range->end && (op.target<range->start || op.target>=*range->end)) b.exit=Exit::Tail;
         else if (op.flow==Flow::IndirectJump || (!op.stops() && b.fall==absent) ||
@@ -252,6 +281,11 @@ void FunctionCFG::build(const Code &code,std::optional<FlowRange> range,std::spa
             transfers.push_back({source,dest,proven ? count : 0});
             return true;
         },[&](unsigned source){blocks[source].exit=Exit::None;});
+
+    if (partition_valid && partition.aliases) for (const auto &[ip,dests]:*partition.aliases) {
+        const auto source=block_at(ip);
+        for (auto dest:*dests) transfers.push_back({source,block_at(dest),0});
+    }
 
     // Alias-sensitive propagation preserves table order. Other
     // consumers use canonical block order.
