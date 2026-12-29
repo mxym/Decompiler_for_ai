@@ -39,18 +39,26 @@ BraunSSA::BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,un
         return reg.access(op).written ? Step::Write : Step::Pass;
     }) {}
 
-BraunSSA::BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,const Transfer &transfer) {
-    if (before>=cfg.instructions.size()) return;
-    const auto initial=cfg.block_at(start);
+BraunSSA::BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,const Transfer &transfer)
+    : BraunSSA(View{
+        before<cfg.owner.size() ? cfg.owner[before] : FunctionCFG::absent,before,cfg.block_at(start),
+        [&](unsigned block){ const auto &b=cfg.blocks[block]; return std::pair{b.first,b.last+1}; },
+        [&](unsigned block){ return cfg.predecessors(block); },
+        [&](unsigned block){ return cfg.external(block) || cfg.call_entry(block,start); }
+    },work,transfer) {}
+
+BraunSSA::BraunSSA(const View &view,unsigned &work,const Transfer &transfer) {
+    if (view.block==FunctionCFG::absent) return;
+    const auto initial=view.initial;
     values.push_back({});
     values.push_back({Kind::Entry,initial,FunctionCFG::absent,0,0,entry});
     // The use sees only its own prefix. A back edge may separately
     // request the full exit of the same block, including later writes.
-    values.push_back({Kind::Phi,cfg.owner[before],before});
+    values.push_back({Kind::Phi,view.block,view.before});
     std::unordered_map<unsigned,Id> exits;
     auto read_exit=[&](unsigned block) {
         const auto [it,fresh]=exits.try_emplace(block,static_cast<Id>(values.size()));
-        if (fresh) values.push_back({Kind::Phi,block,cfg.blocks[block].last+1});
+        if (fresh) values.push_back({Kind::Phi,block,view.bounds(block).second});
         return it->second;
     };
     // Register the incomplete phi before reading any operand. The
@@ -58,7 +66,7 @@ BraunSSA::BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,un
     // of the number of blocks and the number of back edges.
     for (Id id=2;id<values.size();++id) {
         const auto block=values[id].block;
-        const auto first=cfg.blocks[block].first;
+        const auto first=view.bounds(block).first;
         auto pos=values[id].position;
         Step step=Step::Pass;
         while (pos>first) {
@@ -75,10 +83,10 @@ BraunSSA::BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,un
             values[id].kind=Kind::Unknown;
             continue;
         }
-        const auto preds=cfg.predecessors(block);
+        const auto preds=view.predecessors(block);
         const auto begin=static_cast<unsigned>(args.size());
         if (block==initial) args.push_back({FunctionCFG::absent,entry});
-        if ((preds.empty() && block!=initial) || cfg.external(block) || cfg.call_entry(block,start))
+        if ((preds.empty() && block!=initial) || (view.external && view.external(block)))
             args.push_back({FunctionCFG::absent,unknown});
         for (auto pred:preds) {
             if (!work) {

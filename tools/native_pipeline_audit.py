@@ -55,16 +55,16 @@ value leaf floating-leaf struct FloatState {
 value leaf ordered-scalars struct OrderedScalars {
 value leaf fixed-read struct FixedStackTrace {
 value leaf scalar-slots struct ScalarSlots {
-value local stack-joins std::optional<StackOrigin> stack_origin(
+value local stack-joins static std::optional<StackOrigin> stack_walk(
 value local stack-path std::optional<StackOrigin> stack_path_origin(
-value local stack-history struct StackHistory {
+value local stack-history std::vector<Write> writes;
 value local arithmetic-returns std::optional<NativeAnswer> arithmetic_return(
 value local vector-origin class XmmTrace
 value local callee-writes bool LeafWrites::prove(
 value local returned-effects bool preserved_on_returns(
 value flow register-joins Definitions reaching_definitions(
 value flow register-loops loop_origin(
-value flow stack-predecessors void joined_stack(
+value flow stack-predecessors std::unordered_map<unsigned,unsigned> compact{{first,0}};
 value flow vector-joins struct Work { unsigned block; XmmPart part; };
 value use register-liveness dead_in_graph(
 value integer_select integer-select void compact_integer_selects(
@@ -118,6 +118,9 @@ FOLDS = {
     "branch-writers": ("BraunSSA", "values.project(states,left,constrain,collect)"),
     "backwards-constants": ("BraunSSA", "return known_register(image,code,ip,reg,scope,remaining);"),
     "saved-frame-result": ("AbiEquation", "proof.returns.result(image,ip,ins,frame_sources,proof.return_work,"),
+    "stack-history": ("MemoryTrace", "const auto hit=writes.reaching(pos,{start,bits,epoch});"),
+    "stack-joins": ("MemorySSA", "const MemorySSA ssa(projection,remaining,use,"),
+    "stack-predecessors": ("MemorySSA", "stack_origin(image,*g.cfg,entry,ip,read,remaining,g.origin)"),
 }
 MOVED = {}
 

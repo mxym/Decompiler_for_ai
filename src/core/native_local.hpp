@@ -252,6 +252,10 @@ struct StackPortion {
 std::optional<StackOrigin> stack_path_origin(const Image &image,std::span<const std::uint32_t> path,
     const OriginScan::StackRead &read,OriginCache &cache,
     std::int64_t initial_bp=INT64_MIN,StackPortion *portion=nullptr);
+// The ordinary graph is borrowed for the duration of one lookup.
+// Exhaustion always clears remaining, including during predecessor indexing.
+std::optional<StackOrigin> stack_origin(const Image &image,const FunctionCFG &cfg,std::uint32_t entry,
+    std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache);
 // Block 0 contains the read. The other blocks form its predecessor closure.
 std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,std::span<const StackBlock> blocks,
                                         unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache);

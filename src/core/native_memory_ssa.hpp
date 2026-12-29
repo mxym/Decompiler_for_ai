@@ -1,0 +1,122 @@
+#pragma once
+#include "native_integer.hpp"
+#include "native_register_ssa.hpp"
+#include <algorithm>
+
+namespace dfa::native {
+
+// Stack coordinates can be compared only inside the same known epoch.
+// An untracked adjustment starts a new frame for subsequent local spills.
+// Its offsets have no relation to parameters or the preceding allocation.
+using StackEpoch=std::uint32_t;
+struct MemoryUse {
+    std::int64_t address;
+    unsigned bits;
+    StackEpoch epoch=0;
+    std::int64_t end() const { return address+bits/8; }
+};
+
+enum class AliasClass { NoAlias, MayAlias, PartialAlias, MustAlias };
+struct MemoryDef {
+    // A negative length is an unknown write, zero is no write.
+    std::int64_t address=0, bytes=0;
+    int source=-1;
+    std::uint16_t element_bytes=0;
+    std::uint8_t stride_shift=0;
+    bool vector_slice=false;
+    bool all_below=false;
+    // Even when a GPR walk cannot directly follow an XMM source,
+    // a proven copy may supply literal bytes of a split reload.
+    std::uint8_t vector_source=0;
+    std::int16_t fill=-1;
+    // A call may write its own frame and a separate caller object.
+    // Save the untouched gap as offsets within this clobber.
+    std::uint32_t gap_start=0,gap_end=0;
+    std::optional<std::uint64_t> filled(std::int64_t start,unsigned bits) const {
+        if (fill<0 || !bits || bits>64 || (bits&7) ||
+            start<address+gap_end || start+bits/8>address+bytes) return {};
+        return (UINT64_C(0x0101010101010101)*fill)&fixed_width::low(bits);
+    }
+    bool overlaps(std::int64_t start,std::int64_t end) const {
+        if (!bytes || (!all_below && end<=address) || start>=address+bytes) return false;
+        if (gap_end && start>=address+gap_start && end<=address+gap_end) return false;
+        if (!stride_shift || start<=address) return true;
+        // The possible writes start at address + k * stride. A query
+        // in a gap only overlaps if it reaches into the next element.
+        const auto stride=INT64_C(1)<<stride_shift;
+        const auto phase=(start-address)&(stride-1);
+        return phase<element_bytes || end-start>stride-phase;
+    }
+    StackEpoch epoch=0;
+    static MemoryDef barrier() { return {0,-1}; }
+
+    // MustAlias means a definite write covering every requested byte.
+    // A gap, a strided family or an untracked epoch cannot supply bytes
+    // from a previous assignment through a potential intervening store.
+    AliasClass alias(const MemoryUse &use) const {
+        if (!bytes) return AliasClass::NoAlias;
+        if (bytes<0 || epoch!=use.epoch || !use.bits || (use.bits&7)) return AliasClass::MayAlias;
+        if (!overlaps(use.address,use.end())) return AliasClass::NoAlias;
+        if (stride_shift) return AliasClass::MayAlias;
+        if (use.address<address || use.end()>address+bytes ||
+            (gap_end && use.address<address+gap_end && use.end()>address+gap_start))
+            return AliasClass::PartialAlias;
+        return AliasClass::MustAlias;
+    }
+};
+
+// The def chain for a single path stores only writes. The instruction
+// number is still the original position in the caller's exact sequence.
+class MemoryTrace {
+public:
+    struct Entry { unsigned position; MemoryDef write; };
+    void append(unsigned pos,MemoryDef def) {
+        if (def.bytes) definitions.push_back({pos,def});
+    }
+    void clear() { definitions.clear(); }
+    std::span<const Entry> entries() const { return definitions; }
+    std::span<const Entry> before(unsigned pos) const {
+        const auto stop=std::ranges::lower_bound(definitions,pos,{},&Entry::position);
+        return std::span(definitions.begin(),stop);
+    }
+    const MemoryDef &operator[](unsigned pos) const {
+        const auto it=std::ranges::lower_bound(definitions,pos,{},&Entry::position);
+        static const MemoryDef empty;
+        return it!=definitions.end() && it->position==pos ? it->write : empty;
+    }
+    struct Match { int position=-1; AliasClass overlap=AliasClass::NoAlias; };
+    Match reaching(unsigned pos,const MemoryUse &use) const {
+        auto defs=before(pos);
+        for (auto it=defs.rbegin();it!=defs.rend();++it) {
+            const auto overlap=it->write.alias(use);
+            if (overlap!=AliasClass::NoAlias) return {static_cast<int>(it->position),overlap};
+        }
+        return {};
+    }
+private:
+    std::vector<Entry> definitions;
+};
+
+// Use the same pruned phi construction for stack bytes as for register
+// slices. An unknown or partial overlap kills the proof on that edge.
+// Only a caller displaying individual byte fields may split the use.
+class MemorySSA {
+public:
+    static BraunSSA::Step effect(const MemoryDef &write,const MemoryUse &use) {
+        switch (write.alias(use)) {
+        case AliasClass::NoAlias:return BraunSSA::Step::Pass;
+        case AliasClass::MustAlias:return BraunSSA::Step::Write;
+        default:return BraunSSA::Step::Barrier;
+        }
+    }
+    MemorySSA(const FunctionCFG &cfg,std::uint32_t entry,unsigned before,unsigned &work,
+              const MemoryUse &use,const auto &definition)
+        : values(cfg,entry,before,work,[&](unsigned pos){ return effect(definition(pos),use); }) {}
+    MemorySSA(const BraunSSA::View &view,unsigned &work,const MemoryUse &use,const auto &definition)
+        : values(view,work,[&](unsigned pos){ return effect(definition(pos),use); }) {}
+    BraunSSA::Sources sources() const { return values.sources(); }
+    bool bounded() const { return values.bounded(); }
+private:
+    BraunSSA values;
+};
+} // namespace dfa::native

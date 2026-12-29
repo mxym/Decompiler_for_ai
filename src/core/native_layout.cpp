@@ -2,6 +2,7 @@
 #include "native_callsite.hpp"
 #include "native_function.hpp"
 #include "native_noreturn.hpp"
+#include "native_memory_ssa.hpp"
 #include "native_decode.hpp"
 #include "native_bit_writes.hpp"
 #include "native_field_index.hpp"
@@ -15,6 +16,8 @@
 #include "native_xref_decode.hpp"
 #include <algorithm>
 #include <array>
+#include <map>
+#include <set>
 #include <tuple>
 
 namespace dfa::native {
@@ -2811,115 +2814,83 @@ public:
 // edges until each path reaches an exact spill of the same entry input.
 // Never learn a spill from the reload that is being justified.
 struct InputSpills {
-    struct Store { U32 ip; Reg base; std::int64_t offset; Pointer value; };
-    struct Branch { U32 target; Iter from; unsigned visited=0; };
-    std::vector<Store> stores;
-    std::vector<Branch> incoming;
-    std::vector<Iter> pending;
-    // One shared limit for all searches, including loop revisits.
-    unsigned budget=8192;
-    bool ready=false;
+    using Location=std::pair<Reg,std::int64_t>;
+    std::map<Location,std::map<U32,Pointer>> stores;
+    std::set<U32> input_writes;
     std::optional<LocalArea> area;
-    std::vector<U32> input_writes;
+    unsigned budget=0;
+    bool checked=false;
 
+    void remember(U32 ip,Reg base,std::int64_t offset,Pointer value) {
+        auto [it,inserted]=stores[{base,offset}].try_emplace(ip,value);
+        if (!inserted && it->second!=value) it->second={};
+    }
+    bool complete(const FunctionCode &code,const FunctionCFG &cfg,U32 entry) const {
+        if (cfg.has_extra_entry(entry) || !code.partial.empty() || !code.jumps.empty() ||
+            !code.local_dispatch_closed() || code.ops.begin()->first!=entry) return false;
+        // A provisional table slot cannot certify an input identity.
+        for (const auto &b:cfg.blocks) if (cfg.instructions[b.last].flow==Flow::IndirectJump &&
+            b.exit!=FunctionCFG::Exit::None) return false;
+        for (unsigned i=0;i<cfg.switch_edges.size();++i) {
+            const auto dest=cfg.switch_edges[i].second;
+            const auto &op=code.ops.at(cfg.instructions[cfg.blocks[dest].first].ip);
+            if (!cfg.table_counts[i] || op.incoming<cfg.table_counts[i]) return false;
+        }
+        for (const auto &[ip,op]:code.ops) {
+            const auto kind=op.ins.meta.category;
+            if (unknown_effect(op.ins) || (kind==ZYDIS_CATEGORY_CALL && op.destination) ||
+                ((kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) &&
+                 op.direct && !op.destination && code.ops.contains(*op.direct))) return false;
+        }
+        return true;
+    }
     Pointer reload(const Image &image,FunctionCode &code,U32 entry,U32 ip,Reg base,std::int64_t offset) {
-        if (!budget || stores.empty() || code.ops.size()>8192 || code.ops.begin()->first!=entry ||
-            !code.partial.empty() || !code.jumps.empty() || !code.local_dispatch_closed()) return {};
-        if (std::none_of(stores.begin(),stores.end(),[&](const Store &s) {
-            return s.base==base && s.offset==offset;
-        })) return {};
-        if (!ready) {
-            for (auto it=code.ops.begin();it!=code.ops.end();++it) {
-                const auto &op=it->second;
-                const auto kind=op.ins.meta.category;
-                const bool branch=kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR;
-                if (branch && !op.direct && !code.switches.empty()) {
-                    // Revisit the spill on every distinct table predecessor.
-                    // A provisional slot cannot supply a stored identity.
-                    const auto table=code.switches.find(it->first);
-                    if (op.ins.mnemonic!=ZYDIS_MNEMONIC_JMP || table==code.switches.end() ||
-                        table->second.possible() || table->second.targets.empty() ||
-                        !table->second.other_local.empty()) { budget=0; return {}; }
-                    table->second.each_transfer([&](U32 target,unsigned count) {
-                        if (!budget) return;
-                        --budget;
-                        const auto dest=code.ops.find(target);
-                        if (dest==code.ops.end() || dest->second.incoming<count) budget=0;
-                        else incoming.push_back({target,it});
-                    });
-                    if (!budget) return {};
-                    continue;
-                }
-                if (unknown_effect(op.ins) || (kind==ZYDIS_CATEGORY_CALL && op.destination) ||
-                    (branch && (!op.direct || (!op.destination && code.ops.contains(*op.direct))))) {
-                    budget=0;
-                    return {};
-                }
-                if (op.destination && op.direct) incoming.push_back({*op.direct,it});
-            }
-            std::ranges::sort(incoming,{},&Branch::target);
-            ready=true;
+        const auto found=stores.find({base,offset});
+        if (found==stores.end()) return {};
+        const auto &cfg=function_cfg(image,code);
+        if (!checked) {
+            checked=true;
+            if (!complete(code,cfg,entry)) return {};
+            budget=static_cast<unsigned>(std::clamp<std::size_t>(12*cfg.instructions.size(),8192,65536));
         }
+        if (!budget) return {};
         bool touched_input=false;
-        Pointer match{};
-        pending.clear();
-        pending.push_back(code.ops.find(ip));
-        const auto stamp=budget--;
-        auto visit=[&](Iter it) {
-            if (!budget) return false;
-            --budget;
-            const auto &[pos,op]=*it;
-            const auto &ins=op.ins;
-            if (ins.meta.category==ZYDIS_CATEGORY_CALL) return false;
-            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-            const auto operands=data_operands(image,pos,op,args);
-            if (!operands.data()) return false;
-            for (unsigned n=0;n<operands.size();++n) {
-                const auto &v=operands[n];
-                if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                    const auto r=slot(v.reg.value);
-                    if (r==slot(ZYDIS_REGISTER_RSP) || r==slot(base)) return false;
-                } else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                    if (!n && std::find(input_writes.begin(),input_writes.end(),pos)!=input_writes.end()) {
-                        if (!area) area=LocalArea::find(image,code,entry);
-                        if (area->contains(base,offset)) { touched_input=true; continue; }
-                    }
-                    if (!frame_slot(v,ins.address_width) || v.mem.base!=base || !v.size || v.size>512 ||
-                        v.size%8 || bit_string_index(ins,operands.data())) return false;
-                    const auto at=v.mem.disp.value;
-                    if (at>=offset+8 || at+v.size/8<=offset) continue;
-                    const auto saved=std::ranges::find(stores,pos,&Store::ip);
-                    if (at!=offset || v.size!=64 || saved==stores.end() ||
-                        (match.path && match!=saved->value)) return false;
-                    match=saved->value;
-                    return true;
+        const MemoryUse use{offset,64};
+        const auto definition=[&](unsigned pos) -> MemoryDef {
+            const auto &item=cfg.instructions[pos];
+            if (item.flow==Flow::Call) return MemoryDef::barrier();
+            const auto op=micro_op(image,code,item.ip,code.ops.at(item.ip));
+            if (!op || micro::opaque(*op.ins) || op.gpr(4).written || op.gpr(slot(base)).written)
+                return MemoryDef::barrier();
+            MemoryDef write;
+            for (const auto &v:op.operands) {
+                if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if (&v==op.operands.data() && input_writes.contains(item.ip)) {
+                    if (!area) area=LocalArea::find(image,code,entry);
+                    if (area->contains(base,offset)) { touched_input=true; continue; }
                 }
+                if (!frame_slot(v,op.ins->address_width) || v.mem.base!=base || !v.size || v.size>512 ||
+                    v.size%8 || bit_string_index(*op.ins,op.operands.data())) return MemoryDef::barrier();
+                const MemoryDef store{v.mem.disp.value,v.size/8};
+                if (store.alias(use)==AliasClass::NoAlias) continue;
+                if (write.bytes || store.address!=offset || v.size!=64 ||
+                    !(v.actions&ZYDIS_OPERAND_ACTION_WRITE)) return MemoryDef::barrier();
+                write=store;
             }
-            pending.push_back(it);
-            return true;
+            return write;
         };
-        while (!pending.empty()) {
-            const auto it=pending.back();
-            pending.pop_back();
-            const auto here=it->first;
-            if (here==entry) return {};
-            const auto prev=std::prev(it);
-            const bool adjacent=std::uint64_t(prev->first)+prev->second.ins.length==here && falls(image,prev->second);
-            auto edge=std::ranges::lower_bound(incoming,here,{},&Branch::target);
-            if (edge!=incoming.end() && edge->target==here) {
-                // Every cycle has a jump target. Marking only those targets
-                // also bounds walks through straight-line code without a set.
-                if (edge->visited==stamp) continue;
-                edge->visited=stamp;
-                do {
-                    if (!visit(edge->from)) return {};
-                } while (++edge!=incoming.end() && edge->target==here);
-            } else if (!adjacent) return {};
-            if (adjacent && !visit(prev)) return {};
+        const MemorySSA ssa(cfg,entry,cfg.index_at(ip),budget,use,definition);
+        if (ssa.bounded()) return {};
+        const auto sources=ssa.sources();
+        if (sources.unresolved || sources.from_entry) return {};
+        Pointer match{};
+        for (auto pos:sources.writers) {
+            const auto it=found->second.find(cfg.instructions[pos].ip);
+            if (it==found->second.end() || !it->second.path || (match.path && match!=it->second)) return {};
+            match=it->second;
         }
-        // An intervening input write can change the parent of a nested
-        // pointer, even if it cannot alias the private spill itself.
+        // Even a write disjoint from the private spill can change the
+        // parent object of a nested pointer.
         return touched_input && match.load ? Pointer{} : match;
     }
 };
@@ -3896,8 +3867,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             if (!reads && !writes) continue;
             if (!i && writes && paths[ptr.path].root && !ptr.load && !ptr.offset && offset>=0 &&
                 v.mem.base!=ZYDIS_REGISTER_RBP && v.mem.base!=ZYDIS_REGISTER_RSP &&
-                v.mem.index==ZYDIS_REGISTER_NONE && !spills.stores.empty() && spills.input_writes.size()<256)
-                spills.input_writes.push_back(ip);
+                v.mem.index==ZYDIS_REGISTER_NONE && !spills.stores.empty())
+                spills.input_writes.insert(ip);
             unsigned within=0;
             const auto *table=paths[ptr.path].layout ? paths[ptr.path].layout : this;
             const auto *named=offset>=0 ? table->member(paths[ptr.path].record,static_cast<U32>(offset),v.size,within) : nullptr;
@@ -4302,7 +4273,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                     const auto first=saved.lower_bound({base,offset-7});
                     saved.erase(first,saved.lower_bound({base,offset+v.size/8}));
                     if (!i && m==ZYDIS_MNEMONIC_MOV && v.size==64 && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                        slot(op.ops[1].reg.value)<16 && saved.size()<64 &&
+                        slot(op.ops[1].reg.value)<16 &&
                         (v.mem.base!=ZYDIS_REGISTER_RBP || !spills.area || spills.area->anchor==Missing ||
                          spills.area->contains(v.mem.base,offset))) {
                         const auto ptr=state[slot(op.ops[1].reg.value)];
@@ -4310,8 +4281,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                         const auto &path=paths[ptr.path];
                         const bool eligible=(path.root && (!ptr.load || path.result)) ||
                             (ptr.load && path.parent!=Missing && paths[fields[path.parent].path].root);
-                        if (!adjusted && ptr.path && eligible && path.addressable() && spills.stores.size()<64)
-                            spills.stores.push_back({ip,v.mem.base,offset,ptr});
+                        if (!adjusted && ptr.path && eligible && path.addressable())
+                            spills.remember(ip,v.mem.base,offset,ptr);
                     }
                 }
             }

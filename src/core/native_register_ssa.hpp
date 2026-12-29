@@ -42,6 +42,16 @@ public:
     };
     using Transfer=std::function<Step(unsigned)>;
     using Special=std::function<Step(unsigned,const MicroOp &)>;
+    // A transient projection may index only memory definitions. Blocks
+    // keep the original graph IDs, with a half-open range in that space.
+    // No callback or reference is retained after the constructor returns.
+    struct View {
+        unsigned block,before,initial;
+        std::function<std::pair<unsigned,unsigned>(unsigned)> bounds;
+        std::function<std::span<const unsigned>(unsigned)> predecessors;
+        std::function<bool(unsigned)> external{};
+    };
+    BraunSSA(const View &view,unsigned &work,const Transfer &transfer);
     BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,const Transfer &transfer);
     BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,
              const Image &image,SSARegister reg,const Special &special={},const FunctionCode *code=nullptr);

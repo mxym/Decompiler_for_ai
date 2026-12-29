@@ -1890,6 +1890,10 @@ static std::optional<StackOrigin> nearby_stack_stores(const FlowAnalysis &g,cons
 struct StackWork {
     unsigned primary=768,nearby=768;
     bool truncated=false;
+    // Reserve a separate, shared allowance for direct register inputs.
+    // Resolving aliases of one nested load must not starve the following
+    // stores of their own immediate evidence. Never renew per store.
+    unsigned inputs=primary;
     static StackWork for_origin(const FlowAnalysis &g) {
         // Account for predecessor indexing, normalization, reverse walks
         // and a second visit after alias information is lost at a join.
@@ -1898,8 +1902,8 @@ struct StackWork {
     }
 };
 
-// Number just the predecessors of the load. Keep the whole first block
-// only if a previous iteration can contribute writes from after the load.
+// A bounded proof may still be answered by an independent nearby
+// store. Never use it to bypass an ambiguous write or an extra entry.
 std::optional<StackOrigin> stack_predecessors(const FlowAnalysis &g,const Image &image,std::uint32_t entry,
                                              std::uint32_t ip,const OriginScan::StackRead &read,StackWork &work) {
     const auto first=g.cfg->block_at(ip);
@@ -1910,36 +1914,7 @@ std::optional<StackOrigin> stack_predecessors(const FlowAnalysis &g,const Image 
         work.truncated|=!source;
         return source;
     };
-    std::unordered_map<unsigned,unsigned> compact{{first,0}};
-    std::vector<unsigned> ids{first};
-    std::vector<StackBlock> blocks;
-    bool cycle=false;
-    std::size_t prior=0;
-    for (unsigned i=0;i<ids.size();++i) {
-        if (g.cfg->external(ids[i]) || g.cfg->call_entry(ids[i],entry)) return {};
-        const auto &b=g.cfg->blocks[ids[i]];
-        const auto parents=g.cfg->predecessors(ids[i]);
-        if (parents.size()>=remaining) return nearby();
-        remaining-=static_cast<unsigned>(parents.size())+1;
-        auto &block=blocks.emplace_back();
-        block.code=std::span(g.code.ops).subspan(b.first,b.last-b.first+1);
-        if (i) prior+=blocks[i].code.size();
-        if (prior>remaining) return nearby();
-        block.parents.reserve(parents.size());
-        for (const auto pred:parents) {
-            const auto [it,fresh]=compact.try_emplace(pred,static_cast<unsigned>(ids.size()));
-            if (fresh) ids.push_back(pred);
-            cycle|=!it->second;
-            block.parents.push_back(it->second);
-        }
-    }
-    auto &code=blocks[0].code;
-    const auto load=static_cast<unsigned>(std::lower_bound(code.begin(),code.end(),ip,
-        [](const Op &op,std::uint32_t at) {return op.ip<at;})-code.begin());
-    if (load>=code.size() || code[load].ip!=ip) return {};
-    if (!cycle) code=code.first(load+1);
-    if (prior+code.size()>remaining) return nearby();
-    auto source=stack_origin(image,entry,blocks,load,read,remaining,g.origin);
+    auto source=stack_origin(image,*g.cfg,entry,ip,read,remaining,g.origin);
     if (!source && !remaining) return nearby();
     return source;
 }
@@ -2399,7 +2374,7 @@ enum class StoreUse { Linked, Nested, Requested, BlockOnly };
 bool store_input(const FlowAnalysis &g,const Image &image,std::uint32_t entry,StackOrigin::Store &store,
                  StackWork &work,OriginAssumptions &assumptions,std::vector<NativeLine> &inputs,
                  StoreUse use=StoreUse::Linked) {
-    auto &remaining=work.primary;
+    auto &remaining=use==StoreUse::Nested ? work.primary : work.inputs;
     if (store.literal) return true;
     const bool block_only=use==StoreUse::BlockOnly;
     const bool show_prefix=block_only || use==StoreUse::Requested;
@@ -2500,7 +2475,7 @@ bool store_input(const FlowAnalysis &g,const Image &image,std::uint32_t entry,St
     }
     bool complete=!scan.uncertain && scan.pending.empty() && scan.xmm_pending.empty() && !scan.needs_stack_path;
     std::vector<NativeLine> earlier;
-    if (!block_only && use!=StoreUse::Nested && scan.stack_read && scan.stack_read->row+1==rows.size() && remaining) {
+    if (!block_only && use!=StoreUse::Nested && scan.stack_read && scan.stack_read->row+1==rows.size() && work.primary) {
         auto prior=stack_predecessors(g,image,entry,rows.back().rva,*scan.stack_read,work);
         if (prior && !prior->incoming.empty()) {
             rows.back().text+=prior->incoming;
@@ -2587,7 +2562,7 @@ public:
                 auto copy=store;
                 std::vector<NativeLine> prior;
                 const auto use_kind=source->stores.size()==1 ? StoreUse::Requested : StoreUse::Linked;
-                if (!stack_work.primary || !store_input(g,image,entry,copy,stack_work,assumptions,prior,use_kind))
+                if (!stack_work.inputs || !store_input(g,image,entry,copy,stack_work,assumptions,prior,use_kind))
                     unknown=true;
                 if (prior.size()<=left) {
                     store=std::move(copy);
