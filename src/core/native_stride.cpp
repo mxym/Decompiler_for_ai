@@ -1,5 +1,7 @@
 #include "native_stride.hpp"
 #include "native_function.hpp"
+#include "native_register_ssa.hpp"
+#include "native_abi.hpp"
 #include <array>
 
 namespace dfa::native {
@@ -131,138 +133,116 @@ Input sum(Input a,Input b) {
     return b;
 }
 
-struct Inputs {
-    std::array<Input,16> values{};
-    unsigned sources=0;
-    Input get(Reg r) const { return gpr(root(r)) ? values[root(r)-ZYDIS_REGISTER_RAX] : Input{}; }
-    explicit Inputs(bool sysv) {
-        constexpr Reg win[]={ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
-        constexpr Reg unix_regs[]={ZYDIS_REGISTER_RDI,ZYDIS_REGISTER_RSI,ZYDIS_REGISTER_RDX,
-                                   ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
-        for (Reg r:sysv ? std::span<const Reg>(unix_regs) : std::span<const Reg>(win)) {
-            ++sources;
-            values[r-ZYDIS_REGISTER_RAX]={sources,0,1,true,sources};
-        }
+// Resolve only the induction variables and the actual memory bases.
+// Inputs share load identities only at the same physical definition.
+// A disagreement between two arms discards that value alone.
+struct LoopOperands {
+    const Image &image;
+    const FunctionCode &code;
+    const FunctionCFG &cfg;
+    const AbiDescriptor &abi;
+    const unsigned gate,first,last;
+
+    Input argument(Reg r) const {
+        const auto id=unsigned(r-ZYDIS_REGISTER_RAX);
+        const auto pos=std::ranges::find(abi.gprs,id);
+        if (pos==abi.gprs.end()) return {};
+        const auto n=static_cast<unsigned>(pos-abi.gprs.begin())+1;
+        return {n,0,1,true,n};
     }
-    bool advance(const FunctionOp &op) {
+
+    Input writer(unsigned pos,Reg r,unsigned &work,unsigned depth) const {
+        const auto &op=code.ops.find(cfg.instructions[pos].ip)->second;
+        if (op.ins.operand_count_visible<2 || !writes(op.ops[0]) ||
+            root(reg(op.ops[0]))!=r || op.ops[0].size<32) return {};
+        const auto input=[&](Reg x){return value(root(x),pos,work,depth+1);};
+        const auto &src=op.ops[1];
         const auto m=op.ins.mnemonic;
-        if (m==ZYDIS_MNEMONIC_PUSH) return true;
-        if (!ordinary(op.ins)) return false;
-        if (!op.ins.operand_count_visible || !writes(op.ops[0])) return true;
-        const auto dst=root(reg(op.ops[0]));
-        if (!gpr(dst)) return true;
-        auto &result=values[dst-ZYDIS_REGISTER_RAX];
-        Input next;
-        if (op.ins.operand_count_visible>=2 && op.ops[0].size>=32) {
-            const auto &src=op.ops[1];
-            const bool copy=m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVSXD ||
-                            m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVZX;
-            if (((m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) && reg(src)==reg(op.ops[0])) ||
-                (m==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !src.imm.value.u)) {
-                next.zero=true;
-            } else if (copy && reg(src)!=none) {
-                next=get(reg(src));
-                if (src.size!=64) {
-                    if (next.base || next.scale!=1) next={};
-                    next.pointer=false;
-                    next.argument=0;
-                }
-            } else if (copy && src.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                next={++sources,0,1,src.size==64};
-                const auto parent=get(src.mem.base);
-                if (parent.pointer && op.ins.address_width==64 && src.mem.index==none &&
-                    (src.mem.segment==ZYDIS_REGISTER_DS || src.mem.segment==ZYDIS_REGISTER_SS) &&
-                    src.mem.disp.value>=0 && src.mem.disp.value<=INT32_MAX) {
+        if (((m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) && reg(src)==reg(op.ops[0])) ||
+            (m==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !src.imm.value.u)) {
+            Input next;
+            next.zero=true;
+            return next;
+        }
+        const bool copy=m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVSXD ||
+                        m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVZX;
+        if (copy && reg(src)!=none) {
+            auto next=input(reg(src));
+            if (src.size!=64) {
+                if (next.base || next.scale!=1) return {};
+                next.pointer=false;
+                next.argument=0;
+            }
+            return next;
+        }
+        if (copy && src.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            Input next{pos+1+static_cast<unsigned>(abi.gprs.size()),0,1,src.size==64};
+            if (op.ins.address_width==64 && src.mem.index==none &&
+                (src.mem.segment==ZYDIS_REGISTER_DS || src.mem.segment==ZYDIS_REGISTER_SS) &&
+                src.mem.disp.value>=0 && src.mem.disp.value<=INT32_MAX) {
+                const auto parent=input(src.mem.base);
+                if (parent.pointer) {
                     next.owner=parent.source;
                     next.first=static_cast<unsigned>(src.mem.disp.value);
                     next.end=next.first+src.size/8;
                 }
-            } else if (op.ops[0].size==64) {
-                if (m==ZYDIS_MNEMONIC_SHL && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && src.imm.value.u<32)
-                    next=result.times(1u<<src.imm.value.u);
-                if (m==ZYDIS_MNEMONIC_IMUL && op.ins.operand_count_visible==3 &&
-                    op.ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
-                    next=get(reg(src)).times(op.ops[2].imm.value.u);
-                if (m==ZYDIS_MNEMONIC_ADD) next=sum(result,get(reg(src)));
-                if (m==ZYDIS_MNEMONIC_LEA && op.ins.address_width==64 &&
-                    src.type==ZYDIS_OPERAND_TYPE_MEMORY && !src.mem.disp.value) {
-                    const auto base=get(src.mem.base),index=get(src.mem.index).times(src.mem.scale);
-                    next=src.mem.index==none ? base : src.mem.base==none ? index : sum(base,index);
-                    next.argument=0;
-                }
             }
+            return next;
         }
-        result=next;
-        return true;
-    }
-};
-
-// A cold table may straddle a loop in address order. Follow only actual
-// predecessors of the preheader, joining registers individually. Incoming
-// counts include every table slot, but a repeated source instruction has a
-// single value. Distinct loads receive different identities across arms.
-struct PrefixGraph {
-    struct Source { It from; unsigned count; };
-    std::map<std::uint32_t,std::vector<Source>> edges;
-
-    void link(const FunctionCode &code) {
-        for (auto it=code.ops.begin();it!=code.ops.end();++it) {
-            const auto &op=it->second;
-            const auto category=op.ins.meta.category;
-            if (category!=ZYDIS_CATEGORY_COND_BR && category!=ZYDIS_CATEGORY_UNCOND_BR) continue;
-            if (op.direct && op.destination) edges[*op.direct].push_back({it,1});
-            else if (const auto table=code.switches.find(it->first);table!=code.switches.end())
-                table->second.each_transfer([&](auto ip,unsigned count) { edges[ip].push_back({it,count}); });
+        if (op.ops[0].size!=64) return {};
+        if (m==ZYDIS_MNEMONIC_SHL && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && src.imm.value.u<32)
+            return input(r).times(1u<<src.imm.value.u);
+        if (m==ZYDIS_MNEMONIC_IMUL && op.ins.operand_count_visible==3 &&
+            op.ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+            return input(reg(src)).times(op.ops[2].imm.value.u);
+        if (m==ZYDIS_MNEMONIC_ADD) {
+            const auto left=input(r);
+            return sum(left,input(reg(src)));
         }
+        if (m==ZYDIS_MNEMONIC_LEA && op.ins.address_width==64 &&
+            src.type==ZYDIS_OPERAND_TYPE_MEMORY && !src.mem.disp.value) {
+            const auto base=input(src.mem.base),index=input(src.mem.index).times(src.mem.scale);
+            auto next=src.mem.index==none ? base : src.mem.base==none ? index : sum(base,index);
+            next.argument=0;
+            return next;
+        }
+        return {};
     }
 
-    bool before(const Image &image,const FunctionCode &code,It first,It last,It gate,Inputs &inputs) const {
-        if (gate==code.ops.begin()) return true;
-        unsigned next=inputs.sources,work=96;
-        std::map<std::uint32_t,std::optional<Inputs>> after;
-        const auto falls=[&](It a,It b) {
-            return adjacent(a,b) && !a->second.as_flow(a->first,image.pe.subsystem).stops();
+    Input value(Reg r,unsigned before,unsigned &work,unsigned depth) const {
+        if (!gpr(r) || !work || depth>96) return {};
+        --work;
+        if (!before && !depth) return argument(r);
+        using Step=BraunSSA::Step;
+        const auto slot=static_cast<unsigned>(r-ZYDIS_REGISTER_RAX);
+        const auto transfer=[&](unsigned pos) {
+            const auto &item=cfg.instructions[pos];
+            if ((pos>=first && pos<=last) || item.no_return || item.flow==Flow::Call) return Step::Barrier;
+            const auto &op=code.ops.find(item.ip)->second;
+            if (op.remote_label || op.non_branch_entry || !plain_branch(op.ins.mnemonic)) return Step::Barrier;
+            const auto u=micro_op(image,code,item.ip,op);
+            if (!u || micro::opaque(*u.ins)) return Step::Barrier;
+            const auto a=u.gpr(slot);
+            if (!a.written) return Step::Pass;
+            return a.replaced==UINT64_MAX ? Step::Write : Step::Barrier;
         };
-        const auto visit=[&](const auto &self,It it) -> const Inputs * {
-            const auto &[ip,op]=*it;
-            if (!work || op.no_return || op.non_branch_entry || op.remote_label ||
-                (ip>=first->first && ip<=last->first)) return nullptr;
-            --work;
-            const auto [saved,fresh]=after.try_emplace(ip);
-            if (!fresh) return saved->second ? &*saved->second : nullptr; // reject cycles
-            Inputs state=inputs;
-            bool joined=false;
-            const auto merge=[&](It parent) {
-                const auto *incoming=self(self,parent);
-                if (!incoming) return false;
-                if (!joined) state=*incoming;
-                else for (unsigned i=0;i<state.values.size();++i)
-                    if (state.values[i]!=incoming->values[i]) state.values[i]={};
-                joined=true;
-                return true;
-            };
-            if (it!=code.ops.begin() && falls(std::prev(it),it) && !merge(std::prev(it))) return nullptr;
-            unsigned seen=0;
-            if (const auto at=edges.find(ip);at!=edges.end()) for (const auto &edge:at->second) {
-                if (!merge(edge.from)) return nullptr;
-                seen+=edge.count;
-            }
-            if (seen!=op.incoming || joined!=(it!=code.ops.begin())) return nullptr;
-            state.sources=next;
-            const auto cat=op.ins.meta.category;
-            if (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR) {
-                if (!plain_branch(op.ins.mnemonic) || (!op.direct && !code.switches.contains(ip))) return nullptr;
-            } else if (!state.advance(op)) return nullptr;
-            next=state.sources;
-            saved->second=state;
-            return &*saved->second;
-        };
-        const auto prev=std::prev(gate);
-        if (!falls(prev,gate)) return false;
-        const auto *state=visit(visit,prev);
-        if (!state) return false;
-        inputs=*state;
-        return true;
+        BraunSSA ssa(cfg,code.ops.begin()->first,before,work,transfer,
+                     depth ? BraunSSA::Point::Before : BraunSSA::Point::Fallthrough);
+        if (ssa.bounded()) return {};
+        const auto defs=ssa.sources();
+        if (defs.unresolved) return {};
+        auto result=defs.from_entry ? std::optional{argument(r)} : std::nullopt;
+        for (auto pos:defs.writers) {
+            const auto current=writer(pos,r,work,depth);
+            if (!work || (result && *result!=current)) return {};
+            result=current;
+        }
+        return result.value_or(Input{});
+    }
+
+    Input get(Reg r) const {
+        unsigned work=2048;
+        return value(root(r),gate,work,0);
     }
 };
 
@@ -279,7 +259,7 @@ std::int64_t increment(const FunctionOp &op) {
     return 0;
 }
 
-std::optional<ArrayWalk> inspect(const Image &image,const FunctionCode &code,It latch,const PrefixGraph &graph) {
+std::optional<ArrayWalk> inspect(const Image &image,const FunctionCode &code,It latch) {
     const auto test=std::prev(latch);
     auto step=std::prev(test);
     const auto &branch=latch->second;
@@ -344,37 +324,22 @@ std::optional<ArrayWalk> inspect(const Image &image,const FunctionCode &code,It 
         if (finish==step) return {};
     } else if (head->first>=step->first) return {};
 
-    Inputs inputs(image.sysv_abi());
-    const auto argument_count=inputs.sources;
     const auto first=rotated ? step : head;
     const auto last=rotated ? std::prev(finish) : latch;
     const auto gate=rotated ? std::prev(first) : first;
     if (code.intersects_dispatch(gate->first,std::uint64_t(last->first)+last->second.ins.length)) return {};
-    unsigned prefix=96;
-    if (!code.switches.empty()) {
-        if (rotated) {
-            const auto &op=gate->second;
-            if (op.incoming || op.non_branch_entry || op.ins.mnemonic!=ZYDIS_MNEMONIC_JMP || !op.direct ||
-                (op.direct!=head->first && (*op.direct<=last->first || gate==code.ops.begin() ||
-                 std::prev(gate)->second.direct!=head->first))) return {};
-        }
-        if (!graph.before(image,code,first,last,gate,inputs)) return {};
-    } else for (auto i=code.ops.begin();i!=first;++i) {
-        const auto &op=i->second;
-        if (!prefix-- || op.incoming || op.no_return) return {};
-        if (i==gate) {
-            // Either JMP head, or Jcc head immediately followed by JMP exit.
-            if (op.ins.mnemonic!=ZYDIS_MNEMONIC_JMP || !op.direct) return {};
-            if (op.direct!=head->first && (*op.direct<=last->first || i==code.ops.begin() ||
-                std::prev(i)->second.direct!=head->first)) return {};
-        } else {
-            if (!adjacent(i,std::next(i))) return {};
-            if (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
-                const bool enters=rotated && std::next(i)==gate && op.direct==head->first;
-                if (!plain_branch(op.ins.mnemonic) || !op.direct || (!enters && *op.direct<=last->first)) return {};
-            } else if (!inputs.advance(op)) return {};
-        }
+    if (gate->second.remote_label || gate->second.non_branch_entry) return {};
+    if (rotated) {
+        const auto &op=gate->second;
+        if (op.incoming || op.ins.mnemonic!=ZYDIS_MNEMONIC_JMP || !op.direct ||
+            (op.direct!=head->first && (*op.direct<=last->first || gate==code.ops.begin() ||
+             std::prev(gate)->second.direct!=head->first))) return {};
     }
+    const auto &cfg=function_cfg(image,code);
+    const auto &abi=abi_at(image,code.ops.begin()->first);
+    const auto argument_count=abi.gprs.size();
+    const LoopOperands inputs{image,code,cfg,abi,cfg.index_at(gate->first),cfg.index_at(first->first),
+                              cfg.index_at(last->first)};
     const auto from=inputs.get(cursor),limit=inputs.get(bound);
     if (!limit.source || from.source==limit.source) return {};
     if (from.zero) {
@@ -538,11 +503,9 @@ std::vector<ArrayWalk> array_walks(const Image &image,const FunctionCode &code) 
     std::vector<ArrayWalk> result;
     if (!code.back_edge || code.overlap || code.fragment || !code.partial.empty() || code.ops.size()<4 ||
         !code.local_dispatch_closed() || !code.jumps.empty()) return result;
-    PrefixGraph graph;
-    if (!code.switches.empty()) graph.link(code);
     for (auto i=std::next(code.ops.begin(),2);i!=code.ops.end();++i) {
         if (i->second.ins.meta.category!=ZYDIS_CATEGORY_COND_BR) continue;
-        if (auto walk=inspect(image,code,i,graph)) result.push_back(std::move(*walk));
+        if (auto walk=inspect(image,code,i)) result.push_back(std::move(*walk));
     }
     return result;
 }

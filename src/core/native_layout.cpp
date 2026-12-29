@@ -3400,6 +3400,21 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         }
     }
 
+    const auto bind_arrays=[&](U32 ip,const State &initial) {
+        const auto [first,last]=heads.equal_range(ip);
+        for (auto it=first;it!=last;++it) {
+            auto &array=arrays[it->second];
+            const auto pointer=initial[slot(array.base)];
+            if (!pointer.path || pointer.offset || !paths[pointer.path].addressable()) continue;
+            const auto &path=paths[pointer.path];
+            if (returned(path)) continue;
+            array.path=static_cast<unsigned>(paths.size());
+            paths.push_back({path.address()+"[i*"+std::to_string(array.stride)+"]",
+                             element_record(path,array.index,array.stride),path.parent,path.depth,
+                             false,false,0,path.layout,path.entry_slot,path.result});
+        }
+    };
+
     std::optional<U32> next=entry;
     // Keep straight-line copies cheap. After a join, use a separate
     // bounded proof for exact input spills rather than trusting one arm.
@@ -3459,6 +3474,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (loops.active()) {
             const bool start=n==loops.next_block();
             const bool target=loops.enter(n,state,bases);
+            if (initial && !heads.empty()) bind_arrays(ip,state);
             if (next!=ip || target) {
                 saved.clear();
                 frame=false;
@@ -3491,18 +3507,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             if (edge.expected==1 && (edge.arrivals || next==ip)) {
                 // For a rotated loop the fall-through path is the back edge.
                 const auto &initial=edge.arrivals ? edge.state : state;
-                const auto [first,last]=heads.equal_range(ip);
-                for (auto it=first;it!=last;++it) {
-                    auto &array=arrays[it->second];
-                    const auto pointer=initial[slot(array.base)];
-                    if (!pointer.path || pointer.offset || !paths[pointer.path].addressable()) continue;
-                    const auto &path=paths[pointer.path];
-                    if (returned(path)) continue;
-                    array.path=static_cast<unsigned>(paths.size());
-                    paths.push_back({path.address()+"[i*"+std::to_string(array.stride)+"]",
-                                     element_record(path,array.index,array.stride),path.parent,path.depth,
-                                     false,false,0,path.layout,path.entry_slot,path.result});
-                }
+                bind_arrays(ip,initial);
             }
             saved.clear();
             frame=false;
@@ -3629,17 +3634,21 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 }
             }
             if (ptr.path && !paths[ptr.path].addressable()) ptr={};
-            // Only revisit functions with an unbound memory base.
-            // A proven array already accounts for every iteration.
+            // The stride is only half the proof. Until the current view
+            // has also established a base, retain the ordinary field and
+            // allow the first iteration to recover the missing input.
+            auto a=elements.find(ip);
+            if (a!=elements.end() && a->second!=Missing && !arrays[a->second].path)
+                a=elements.end();
             if (loop && !initial && !ptr.path && !ptr.joined && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
-                !elements.contains(ip) && v.size && v.size<=512 && v.size%8==0)
+                a==elements.end() && v.size && v.size<=512 && v.size%8==0)
                 loop->unresolved=true;
             auto origin=ptr.path;
             auto displacement_bytes=v.mem.disp.value;
             if (ptr.joined && (v.mem.base==ZYDIS_REGISTER_RSP ||
                 (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX && ins.avx.mask.reg>=ZYDIS_REGISTER_K1 &&
                  ins.avx.mask.reg<=ZYDIS_REGISTER_K7))) continue;
-            if (auto a=elements.find(ip);a!=elements.end() && a->second!=Missing) {
+            if (a!=elements.end() && a->second!=Missing) {
                 origin=0;
                 const auto &array=arrays[a->second];
                 if (array.base!=v.mem.base || array.index!=v.mem.index) continue;

@@ -39,9 +39,20 @@ BraunSSA::BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,un
         return reg.access(op).written ? Step::Write : Step::Pass;
     }) {}
 
-BraunSSA::BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,const Transfer &transfer)
+static unsigned input_block(const FunctionCFG &cfg,unsigned before,BraunSSA::Point point) {
+    if (before>=cfg.owner.size()) return FunctionCFG::absent;
+    if (point==BraunSSA::Point::Before) return cfg.owner[before];
+    if (!before) return FunctionCFG::absent;
+    const auto &prev=cfg.instructions[before-1];
+    if (prev.stops() || std::uint64_t(prev.ip)+prev.length!=cfg.instructions[before].ip)
+        return FunctionCFG::absent;
+    return cfg.owner[before-1];
+}
+
+BraunSSA::BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,
+                   const Transfer &transfer,Point point)
     : BraunSSA(View{
-        before<cfg.owner.size() ? cfg.owner[before] : FunctionCFG::absent,before,cfg.block_at(start),
+        input_block(cfg,before,point),before,cfg.block_at(start),
         [&](unsigned block){ const auto &b=cfg.blocks[block]; return std::pair{b.first,b.last+1}; },
         [&](unsigned block){ return cfg.predecessors(block); },
         [&](unsigned block){ return cfg.external(block) || cfg.call_entry(block,start); }

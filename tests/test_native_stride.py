@@ -250,6 +250,56 @@ def check(exe, root):
     assert fields == [(0x1000, "bill[i*16]+0x8 read32")], fields
     assert not any("->quantity" in text for _, text in body), body
 
+    # The preheader is reached through a diamond. Its loop predecessor
+    # supplies the next element, never the initial array. The cursor and
+    # limit must agree even if unrelated registers differ between arms.
+    for sysv, move, other, body, step, test in (
+            (False, "4c89c1", "4c89c9", "8b4118", "4883c120", "ffca"),
+            (True, "4889d7", "4889cf", "8b4718", "4883c720", "ffce")):
+        for alt, same in ((move, True), (other, False),
+                          ("6689d7" if sysv else "6689d1", False),
+                          ("31f690" if sysv else "31d290", False)):
+            blob = loop("45 85 c0 74 05 " + move + " eb 03 " + alt + " 90", body, step, test)
+            if sysv:
+                data = elf(0)
+                struct.pack_into("<Q", data, 24, 0)
+                for symbol in (0x400, 0x500):
+                    struct.pack_into("<Q", data, symbol + 40, len(blob))
+                data[0x200:0x200+len(blob)] = blob
+            else:
+                data = program([blob])[0]
+            path.write_bytes(data)
+            reads, interleaved, again = session(["fields 1000", "explain 1000", "fields 1000"])
+            assert reads == again, (sysv, alt, reads, again)
+            elements = [row for row in reads if "[i*" in row[1]]
+            assert elements == ([(0x100e, "arg3[i*32]+0x18 read32")] if same else []), (
+                sysv, alt, reads, interleaved)
+
+    # An outer list / record walk changes the object holding both the
+    # data pointer and its length. Only the first outer iteration has
+    # a known root. Deriving an inner stride cannot hide this evidence.
+    for sysv, loads, advance in ((False, "488b5108 8b4110", "488b4900"),
+                                 (True, "488b5708 8b4710", "4883c728")):
+        for amount in (16, 8):
+            rows = loop(loads+" 4989c2 49c1e204 4531c9", "428b440a04",
+                        f"4983c1{amount:02x}", "4d39d1", advance+" 41ffc8")
+            blob = b"\x90"+rows+b"\x75"+struct.pack("b", -len(rows)-2)+b"\xc3"
+            if sysv:
+                data = elf(0)
+                struct.pack_into("<Q", data, 24, 0)
+                for symbol in (0x400, 0x500):
+                    struct.pack_into("<Q", data, symbol+40, len(blob))
+                    data[symbol+48:symbol+72] = bytes(24)  # one containing function
+                data[0x200:0x200+len(blob)] = blob
+            else:
+                data = program([blob])[0]
+            path.write_bytes(data)
+            accesses, = session(["fields 1000"])
+            index = "i*16" if amount == 16 else "r9"
+            assert (0x1001, "arg1+0x8 read64 ptr (first pass)") in accesses, accesses
+            assert [text for ip, text in accesses if ip == 0x1012] == [
+                f"*(arg1+0x8)[{index}]+0x4 read32 (first pass)"], accesses
+
     # The initial jump skips the increment. The test falls through to a
     # higher-address loop head. SysV passes the pointer in RDI.
     rotated = bytes.fromhex("31 c0 eb 08 48 83 c7 20 ff ce 74 05 8b 47 18 eb f3 c3")

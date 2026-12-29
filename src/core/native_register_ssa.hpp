@@ -52,7 +52,11 @@ public:
         std::function<bool(unsigned)> external{};
     };
     BraunSSA(const View &view,unsigned &work,const Transfer &transfer);
-    BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,const Transfer &transfer);
+    // A first loop iteration may enter only by fallthrough. Bind the
+    // request to that physical exit, without the latch's back edge.
+    enum class Point { Before, Fallthrough };
+    BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,const Transfer &transfer,
+             Point point=Point::Before);
     BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,
              const Image &image,SSARegister reg,const Special &special={},const FunctionCode *code=nullptr);
     // Edge predicates live on raw phi operands. A value-only consumer
