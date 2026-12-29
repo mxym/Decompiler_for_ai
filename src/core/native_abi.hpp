@@ -23,6 +23,10 @@ struct AbiDescriptor {
     constexpr unsigned preserved_gpr() const {return 0xffffu&~(volatile_gpr|(1u<<4));}
     constexpr unsigned preserved_xmm() const {return 0xffffu&~volatile_xmm;}
     constexpr bool shared_ordinals() const {return id==AbiId::Win64;}
+    constexpr int ordinal(unsigned id) const {
+        for (unsigned i=0;i<gprs.size();++i) if (gprs[i]==id) return static_cast<int>(i);
+        return -1;
+    }
     constexpr unsigned arguments() const {
         unsigned mask=((1u<<vectors)-1u)<<16;
         for (auto reg:gprs) mask|=1u<<reg;

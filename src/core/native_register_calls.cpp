@@ -346,7 +346,7 @@ bool WinRegisterUse::scalar_continuation(const WinRegisterSetup &s,const WinEntr
     return true;
 }
 
-bool WinRegisterUse::match(const WinRegisterSetup &s,bool &check_peers) const {
+bool WinRegisterUse::match(const WinRegisterSetup &s,bool &check_peers,unsigned redirected) const {
     if (!valid) return false;
     if (!count) {
         if (s.stack || s.xmm || s.duplicates) return false;
@@ -361,7 +361,7 @@ bool WinRegisterUse::match(const WinRegisterSetup &s,bool &check_peers) const {
             // With a verified free-function void parameter list and
             // no stack space beyond home, a stale live register on
             // one predecessor need not be an implicit receiver.
-            const auto stale=s.gpr&~s.tested;
+            const auto stale=s.gpr&~(s.tested|redirected);
             if (stale) {
                 if (!empty_function || !s.home_only || s.unknown ||
                     ((s.common|s.recent|s.continuous)&stale)) return false;

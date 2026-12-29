@@ -929,9 +929,8 @@ struct Audit {
         }
         const auto mention=[&](ZydisRegister reg) {
             if (reg==ZYDIS_REGISTER_NONE) return;
-            const auto id=gpr_number(reg);
-            if (id==1 || id==2 || id==8 || id==9)
-                untouched&=static_cast<Byte>(~(1u<<(id<3 ? id-1 : id-6)));
+            if (const auto i=win64_abi.ordinal(gpr_number(reg));i>=0)
+                untouched&=static_cast<Byte>(~(1u<<i));
             const auto vector=xmm_id(reg);
             if (vector>=0 && vector<4) untouched&=static_cast<Byte>(~(16u<<vector));
         };

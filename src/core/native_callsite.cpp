@@ -1,4 +1,7 @@
 #include "native_callsite.hpp"
+#include "native_abi_arm.hpp"
+#include "native_abi_inputs.hpp"
+#include "native_micro_ir.hpp"
 #include "native_call_inputs.hpp"
 #include "native_winapi.hpp"
 #include "native_call_predecessors.hpp"
@@ -47,15 +50,6 @@ bool low_register(const ZydisDecodedOperand &v) {
            !(v.reg.value>=ZYDIS_REGISTER_AH && v.reg.value<=ZYDIS_REGISTER_BH);
 }
 
-// Only relative jumps on flags. LOOP, XBEGIN and indirect transfers
-// need more state than the two bounded walks below keep.
-bool flag_branch(const ZydisDecodedInstruction &ins) {
-    return ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
-           ins.raw.imm[0].is_relative &&
-           !(ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) &&
-           ((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
-            (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80));
-}
 
 bool relative_jump(const ZydisDecodedInstruction &ins) {
     return ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.raw.imm[0].is_relative &&
@@ -345,9 +339,18 @@ template<class Value,U32 saved_bit> struct RegisterSources {
     std::array<Value,16> regs{};
     unsigned candidates(bool sysv) const {
         unsigned mask=0;
-        for (unsigned i=0;i<regs.size();++i)
-            if (regs[i] && nonvolatile_gpr(static_cast<Reg>(ZYDIS_REGISTER_RAX+i),sysv)) mask|=1u<<i;
+        for (auto bits=(sysv ? sysv64_abi : win64_abi).preserved_gpr();bits;bits&=bits-1)
+            if (regs[std::countr_zero(bits)]) mask|=bits&(0u-bits);
         return mask;
+    }
+    // A partial, conditional or implicit write invalidates an exact
+    // copy. RSP also invalidates every frame-relative address.
+    void invalidate(const Image &image,const FunctionCode &code,U32 ip,const FunctionOp &op,bool frame) {
+        const auto physical=micro_op(image,code,ip,op);
+        if (!physical) {regs={};return;}
+        const auto writes=physical.gprs().written;
+        if (frame && (writes&(1u<<4))) {regs={};return;}
+        for (auto bits=writes;bits;bits&=bits-1) regs[std::countr_zero(bits)]=0;
     }
     void cross_call(unsigned preserved) {
         for (unsigned i=0;i<regs.size();++i)
@@ -367,7 +370,7 @@ struct Copies : RegisterSources<std::uint8_t,16> {
         }
         return changed;
     }
-    void step(const Image &image,U32 ip,const FunctionOp &op) {
+    void step(const Image &image,const FunctionCode &code,U32 ip,const FunctionOp &op) {
         const auto &ins=op.ins;
         if (register_copy(op)) {
             auto source=regs[full(op.ops[1].reg.value)-ZYDIS_REGISTER_RAX];
@@ -380,23 +383,7 @@ struct Copies : RegisterSources<std::uint8_t,16> {
             regs={};
             return;
         }
-        // The function cache omits hidden operands. Account for MUL, CDQ,
-        // string instructions, and conditional or partial register writes.
-        // RSP is never an entry copy. Only POP's visible destination
-        // can overwrite a tracked register.
-        if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) return;
-        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
-        const auto args=ins.mnemonic==ZYDIS_MNEMONIC_POP ?
-            std::span<const ZydisDecodedOperand>(op.ops,ins.operand_count_visible) : data_operands(image,ip,op,all);
-        if (!args.data()) {
-            regs={};
-            return;
-        }
-        for (const auto &v:args) {
-            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-            const auto r=full(v.reg.value);
-            if (r>=ZYDIS_REGISTER_RAX && r<=ZYDIS_REGISTER_R15) regs[r-ZYDIS_REGISTER_RAX]=0;
-        }
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_PUSH) invalidate(image,code,ip,op,false);
     }
 };
 
@@ -420,45 +407,6 @@ Reg indirect_source(const FunctionOp &op) {
 // untyped body does not require field inventories, spill histories,
 // nested paths or any scans of callees beyond the ordinary ABI check.
 constexpr std::size_t snapshot_limit=384;
-struct ObjectInputs {
-    std::array<unsigned,16> copies{};
-    unsigned bases=0,targets=0;
-    bool calls=false;
-    void observe(const FunctionOp &op) {
-        const auto &ins=op.ins;
-        if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
-            calls=true;
-            targets|=bit(indirect_source(op));
-            return;
-        }
-        if (!ins.operand_count_visible || ins.operand_count_visible>2 || ins.address_width!=64) return;
-        if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[0].size==64 && register_copy(op)) {
-            const auto dst=op.ops[0].reg.value,src=op.ops[1].reg.value;
-            if (dst!=src) copies[src-ZYDIS_REGISTER_RAX]|=1u<<(dst-ZYDIS_REGISTER_RAX);
-            return;
-        }
-        for (unsigned i=0;i<ins.operand_count_visible;++i) {
-            const auto &v=op.ops[i];
-            if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
-                v.mem.index==ZYDIS_REGISTER_NONE && v.mem.base!=ZYDIS_REGISTER_RSP &&
-                v.mem.base>=ZYDIS_REGISTER_RAX && v.mem.base<=ZYDIS_REGISTER_R15)
-                bases|=1u<<(v.mem.base-ZYDIS_REGISTER_RAX);
-        }
-    }
-    bool candidate(const Image &image,const FunctionCode &code,U32 entry) const {
-        for (const auto reg:slots(image)) {
-            const auto n=reg-ZYDIS_REGISTER_RAX;
-            if (!((bases|targets)&copies[n])) continue;
-            if (!(bases&(1u<<n)) && (!calls || code.ops.size()>snapshot_limit)) continue;
-            if (image.sysv_abi() ? (image.has_entry() && entry==image.pe.entry_rva) :
-                image.vectorcall_entry(entry)) return false;
-            const auto extent=image.function_range(entry);
-            return extent && extent->first==entry && extent->second==code.bound;
-        }
-        return false;
-    }
-};
-
 // Provisional facts are overwritten when a loop or another predecessor
 // changes the input. Publish only after the work list reaches a fixed point.
 void track_object(FunctionOp &op,const Copies &state) {
@@ -541,7 +489,7 @@ struct ArgumentWriters {
         return changed;
     }
 
-    void step(const Image &image,U32 ip,const FunctionOp &op) {
+    void step(const Image &image,const FunctionCode &code,U32 ip,const FunctionOp &op) {
         const auto &ins=op.ins;
         const auto kind=ins.meta.category;
         if (ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN ||
@@ -550,23 +498,11 @@ struct ArgumentWriters {
             pcs={};
             return;
         }
-        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
-        const auto args=data_operands(image,ip,op,all);
-        if (!args.data()) {
-            pcs={};
-            return;
-        }
-        for (const auto &v:args) {
-            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-            const auto id=gpr_number(v.reg.value);
-            if (id==4) {
-                pcs={};
-                return;
-            }
-            for (unsigned i=0;i<std::size(win);++i) if (id==gpr_number(win[i])) {
-                pcs[i]=&v==args.data() && physical_input_expression(op) ? ip : 0;
-                break;
-            }
+        const auto physical=micro_op(image,code,ip,op);
+        if (!physical || (physical.gprs().written&(1u<<4))) {pcs={};return;}
+        for (unsigned i=0;i<pcs.size();++i) {
+            const auto access=physical.gpr(win64_abi.gprs[i]);
+            if (access.written) pcs[i]=!access.operand && physical_input_expression(op) ? ip : 0;
         }
     }
 };
@@ -589,7 +525,7 @@ struct FrameCopies : RegisterSources<U32,1u<<31> {
         }
         return changed;
     }
-    void step(const Image &image,U32 ip,const FunctionOp &op) {
+    void step(const Image &image,const FunctionCode &code,U32 ip,const FunctionOp &op) {
         const auto &ins=op.ins;
         if (register_copy(op)) {
             const auto &dst=op.ops[0],&src=op.ops[1];
@@ -631,107 +567,84 @@ struct FrameCopies : RegisterSources<U32,1u<<31> {
             regs={};
             return;
         }
-        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
-        const auto operands=data_operands(image,ip,op,all);
-        if (!operands.data()) {
-            regs={};
-            return;
-        }
-        for (const auto &v:operands) {
-            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-            const auto r=gpr_number(v.reg.value);
-            if (r==4) {
-                regs={};
-                return;
-            }
-            if (r>=0) regs[r]=0;
-        }
+        invalidate(image,code,ip,op,true);
     }
 };
 
 template<class State> struct TransferPoint {
     State before;
-    unsigned preserved=0;
+    unsigned preserved=0,checks=0;
     U32 call=UINT32_MAX;
     bool reached=false;
 };
 
 using CopyPoint=TransferPoint<Copies>;
 
-// Snapshot rendering and individual call queries use the same join,
-// implicit writes and callee-preservation rules. Results are usable
-// only once the worklist, including back edges, has converged.
+// Snapshot, frame and writer projections all consume the same frozen
+// graph. A transfer can update local scratch on each iteration. None
+// of it is published before every reachable component has settled.
 template<class State=Copies,class Code,class Locate,class Observe,class Preserve>
-bool propagate_copies(const Image &image,Code &code,U32 last,unsigned budget,
-                      Locate locate,Observe observe,Preserve preserve,State start={}) {
+bool project_calls(const Image &image,Code &code,U32 last,unsigned budget,
+                   Locate locate,Observe observe,Preserve preserve,State start={}) {
+    const auto &abi=image.sysv_abi() ? sysv64_abi : win64_abi;
     if constexpr (std::is_same_v<State,Copies>) {
-        const auto args=slots(image);
-        for (unsigned i=0;i<args.size();++i) start.regs[args[i]-ZYDIS_REGISTER_RAX]=i+1;
+        for (unsigned i=0;i<abi.gprs.size();++i) start.regs[abi.gprs[i]]=i+1;
     }
-    using Iter=decltype(code.ops.begin());
-    std::vector<std::pair<Iter,State>> work{{code.ops.begin(),start}};
-    while (!work.empty()) {
-        auto [it,state]=work.back();
-        work.pop_back();
-        for (;;) {
-            if (!budget) return false;
+    const auto &cfg=function_cfg(image,code);
+    const bool cyclic=code.back_edge || cfg.may_repeat;
+    const auto end=cyclic ? FunctionCFG::absent : cfg.block_at(last);
+    const unsigned count=end==FunctionCFG::absent ? static_cast<unsigned>(cfg.blocks.size()) : end+1;
+    // Reserve at most one check per nonvolatile candidate per call
+    // visit. Charging the first live mask again on a loop avoids both
+    // cache-dependent cost and starving an unrelated predecessor.
+    AbiBudget proofs{budget*static_cast<unsigned>(std::popcount(abi.preserved_gpr()))};
+    const auto transfer=[&](unsigned id,State &state) {
+        const auto &block=cfg.blocks[id];
+        auto row=code.ops.find(cfg.instructions[block.first].ip);
+        for (auto i=block.first;i<=block.last;++i,++row) {
+            const auto &flow=cfg.instructions[i];
+            if (row==code.ops.end() || row->first!=flow.ip || !budget) return false;
             --budget;
-            auto &[ip,op]=*it;
-            const auto &ins=op.ins;
-            if (!code.back_edge && ip>last) break;
-            const auto kind=ins.meta.category;
-            bool first=false;
-            TransferPoint<State> *merged=nullptr;
-            if (op.incoming || kind==ZYDIS_CATEGORY_CALL) {
+            auto &[ip,op]=*row;
+            if (!cyclic && ip>last) break;
+            if (flow.flow==Flow::Call) {
                 auto &point=locate(ip,op);
-                merged=&point;
-                if (kind==ZYDIS_CATEGORY_CALL) point.call=ip;
-                first=!point.reached;
-                if (first) {
-                    point.reached=true;
-                    point.before=state;
-                } else {
-                    if (!point.before.merge(state)) break;
-                    state=point.before;
-                }
-            }
-            if (kind==ZYDIS_CATEGORY_CALL) {
-                if (op.no_return || (!code.back_edge && ip>=last)) break;
-                auto &call=*merged;
+                const bool first=!point.reached;
+                point.reached=true;
+                point.call=ip;
+                point.before=state;
+                if (flow.no_return || (!cyclic && ip>=last)) break;
                 if (first) {
                     const auto live=state.candidates(image.sysv_abi());
-                    call.preserved=preserve(ip,op,live);
+                    point.checks=std::popcount(live);
+                    point.preserved=preserve(ip,op,live,point.checks);
                 }
-                state.cross_call(call.preserved);
-            } else {
-                if (op.no_return || terminal_instruction(ins,image.pe.subsystem)) break;
-                observe(ip,op,state);
-                state.step(image,ip,op);
-                if (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) {
-                    if (!op.direct) {
-                        const auto table=code.switches.find(ip);
-                        if (kind!=ZYDIS_CATEGORY_UNCOND_BR || table==code.switches.end()) return false;
-                        const auto &arms=table->second;
-                        if (arms.possible() || arms.prefix || arms.roots_only || !arms.other_local.empty() ||
-                            arms.targets.empty() || arms.distinct_targets+work.size()>budget) return false;
-                        bool joined=true;
-                        arms.each_transfer([&](auto target,unsigned) {
-                            const auto edge=code.ops.find(target);
-                            if (edge==code.ops.end() || !edge->second.incoming || work.size()>=budget) joined=false;
-                            else work.emplace_back(edge,state);
-                        });
-                        if (!joined) return false;
-                    } else if (op.destination) {
-                        if (!op.destination->incoming) return false;
-                        work.emplace_back(code.ops.find(*op.direct),state);
-                    }
-                    if (kind==ZYDIS_CATEGORY_UNCOND_BR) break;
-                }
+                if (!proofs.spend(point.checks)) return false;
+                state.cross_call(point.preserved);
+                continue;
             }
-            if (++it==code.ops.end() || std::uint64_t(ip)+ins.length!=it->first) break;
+            if (flow.no_return || flow.flow==Flow::Stop) break;
+            observe(ip,op,state);
+            state.step(image,code,ip,op);
+            if (flow.flow==Flow::Jump || flow.flow==Flow::Conditional) {
+                if (!op.direct || (op.destination && !op.destination->incoming)) return false;
+            } else if (flow.flow==Flow::IndirectJump) {
+                const auto table=code.switches.find(ip);
+                if (table==code.switches.end()) return false;
+                const auto &arms=table->second;
+                if (arms.possible() || arms.prefix || arms.roots_only || !arms.other_local.empty() ||
+                    arms.targets.empty() || arms.distinct_targets>budget) return false;
+                unsigned live=0;
+                cfg.successors(id,[&](unsigned to) {
+                    const auto dest=code.ops.find(cfg.instructions[cfg.blocks[to].first].ip);
+                    if (dest!=code.ops.end() && dest->second.incoming) ++live;
+                });
+                if (live!=arms.distinct_targets) return false;
+            }
         }
-    }
-    return true;
+        return true;
+    };
+    return abi_inputs(cfg,0,count,start,budget,transfer);
 }
 
 void remember_origins(const Image &image,FunctionBody &body,std::span<const CopyPoint> points,U32 last) {
@@ -763,7 +676,10 @@ void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 e
     // when it follows the last snapshot and there is no backward jump.
     std::uint16_t count=0;
     objects=objects && code.ops.size()>=4 && !code.ops.begin()->second.incoming;
-    ObjectInputs access;
+    // Only a cost filter. A used physical destination can justify
+    // inspecting the body, never which value reaches an operand.
+    std::array<unsigned,16> sources{};
+    unsigned bases=0,targets=0;
     bool reusable=true;
     for (auto &[ip,op]:code.ops) {
         const auto kind=op.ins.meta.category;
@@ -775,25 +691,44 @@ void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 e
                 kind==ZYDIS_CATEGORY_SYSTEM || kind==ZYDIS_CATEGORY_SGX || kind==ZYDIS_CATEGORY_UINTR ||
                 kind==ZYDIS_CATEGORY_VTX || ((kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) &&
                 (!op.direct || *op.direct==entry))) objects=false;
-            else access.observe(op);
+            else if (call) targets|=bit(indirect_source(op));
+            else if (op.ins.operand_count_visible<=2 && op.ins.address_width==64) {
+                if (register_copy(op) && op.ops[0].size==64 && op.ops[0].reg.value!=op.ops[1].reg.value)
+                    sources[gpr_number(op.ops[0].reg.value)]|=bit(op.ops[1].reg.value);
+                for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
+                    const auto &v=op.ops[i];
+                    if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                        v.mem.index==ZYDIS_REGISTER_NONE && v.mem.base!=ZYDIS_REGISTER_RSP)
+                        bases|=bit(v.mem.base);
+                }
+            }
         }
-        if (call || op.incoming) op.flow_index=count++;
+        if (call) op.flow_index=count++;
     }
-    objects=objects && access.candidate(image,code,entry);
+    if (objects) {
+        unsigned possible=0;
+        for (auto bits=bases|targets;bits;bits&=bits-1) possible|=sources[std::countr_zero(bits)];
+        if (!count || code.ops.size()>snapshot_limit) possible&=bases;
+        objects=(possible&(image.sysv_abi() ? sysv64_abi : win64_abi).arguments())!=0;
+    }
+    if (objects) {
+        const auto extent=image.function_range(entry);
+        objects=extent && extent->first==entry && extent->second==code.bound &&
+            !(image.sysv_abi() ? image.has_entry() && entry==image.pe.entry_rva : image.vectorcall_entry(entry));
+    }
     if (!objects && (!last || code.ops.size()>snapshot_limit)) return;
     if (objects) last=code.ops.rbegin()->first;
     const auto args=slots(image);
     std::vector<CopyPoint> points(count);
     const auto budget=768u+(objects ? 2*static_cast<unsigned>(code.ops.size()) : 0u);
-    unsigned probes=16;
-    const auto keep=[&](U32 ip,const FunctionOp &op,unsigned live) {
+    const auto keep=[&](U32 ip,const FunctionOp &op,unsigned live,unsigned probes) {
         const auto preserved=preserved_call_registers(image,ip,op,live,probes);
         // A focused query can check ordinary import slots too. Do
         // not widen the register proofs used to fold the whole body.
         if (preserved!=live) reusable=false;
         return preserved;
     };
-    if (!propagate_copies(image,code,last,budget,
+    if (!project_calls(image,code,last,budget,
             [&](U32,const FunctionOp &op) -> CopyPoint & { return points[op.flow_index]; },
             [&](U32,FunctionOp &op,const Copies &state) { if (objects) track_object(op,state); },keep)) {
         if (objects) finalize_objects(code,false);
@@ -804,7 +739,7 @@ void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 e
     // Read the target before applying the call's effects. A register
     // callback identifies only its exact entry value. An indirect memory
     // operand still performs its own read, at the original call site.
-    if (objects && access.targets) for (auto &[ip,op]:code.ops) {
+    if (objects && targets) for (auto &[ip,op]:code.ops) {
         const auto source=indirect_source(op);
         if (source==ZYDIS_REGISTER_NONE) continue;
         const auto &call=points[op.flow_index];
@@ -1861,7 +1796,7 @@ class CallDefinitions {
                 if (live) live&=leaf_mask(current,work);
                 continue;
             }
-            if (op.destination && op.direct && (flag_branch(ins) || relative_jump(ins))) {
+            if (op.destination && op.direct && (abi_flag_branch(ins) || relative_jump(ins))) {
                 if (*op.direct>ip) enqueue(*op.direct);
                 else if (relative_jump(ins) && *op.direct<ip) {
                     // A compiler may place the continuation earlier
@@ -2621,7 +2556,7 @@ public:
                         if (from==code.ops.end() || edge.from>=ip) return found;
                         const auto &branch=from->second;
                         if (branch.destination!=&here || !branch.direct || *branch.direct!=ip ||
-                            !visible_data(branch.ins) || (!flag_branch(branch.ins) && !relative_jump(branch.ins)))
+                            !visible_data(branch.ins) || (!abi_flag_branch(branch.ins) && !relative_jump(branch.ins)))
                             return found;
                         pending&=self(self,from,pending);
                         if (!pending) return found;
@@ -2633,7 +2568,7 @@ public:
                 const auto &[pc,op]=*--pos;
                 if (!visible_data(op.ins) || (op.ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)))
                     return found;
-                if (paths && op.direct && op.destination && flag_branch(op.ins)) continue;
+                if (paths && op.direct && op.destination && abi_flag_branch(op.ins)) continue;
                 if (op.as_flow(pc,image.pe.subsystem).flow!=Flow::Next) return found;
                 for (unsigned j=0;j<op.ins.operand_count_visible;++j) {
                     const auto &v=op.ops[j];
@@ -2700,7 +2635,7 @@ public:
             }
             return false;
         }
-        void step(const Image &image,U32 ip,const FunctionOp &op) {
+        void step(const Image &image,const FunctionCode &,U32 ip,const FunctionOp &op) {
             if (ip<body || bytes<0) return;
             if (!stack_write(op)) {
                 if (probe) {
@@ -2808,11 +2743,11 @@ public:
         if (!code.jumps.empty() || code.ops.size()>8192 || frame.outgoing()>INT32_MAX) return false;
         auto &points=areas.emplace();
         const auto locate=[&](U32 ip,const FunctionOp &) -> AreaPoint & {return points[ip];};
-        const auto probe=[&](U32 ip,const FunctionOp &op,unsigned) {
+        const auto probe=[&](U32 ip,const FunctionOp &op,unsigned,unsigned) {
             if (ip<body || !op.direct || op.linked()) return 0u;
             return *op.direct;
         };
-        return propagate_copies<CallArea>(image,code,*code.bound,static_cast<unsigned>(code.ops.size())*4+128,
+        return project_calls<CallArea>(image,code,*code.bound,static_cast<unsigned>(code.ops.size())*4+128,
             locate,[](U32,const FunctionOp &,const CallArea &){},probe,{body,static_cast<int>(frame.outgoing())});
     }
     bool space_at(Iter call,const Image::StackAllocation &frame,unsigned words,const AreaMap *partial=nullptr) const {
@@ -3162,45 +3097,14 @@ public:
         // On a dedicated edge into a verified terminal routine, a setup
         // for the continuing arm is not part of the terminal block.
         const auto separate=[&](Iter test,U32 path) {
-            if ((!terminal && !declared) || !test->second.direct || !flag_branch(test->second.ins))
-                return false;
-            const auto fall=test->first+test->second.ins.length;
-            if (path!=fall && path!=*test->second.direct) return false;
-            const auto other=path==fall ? *test->second.direct : fall;
-            // Follow either successor to an independent continuation.
-            // A diamond that merely rejoins before the same call proves
-            // nothing. The backward walk checks its incoming arms too.
-            std::array<U32,12> work{other};
-            unsigned size=1;
-            for (unsigned j=0;j<size;++j) {
-                // First follow the linear continuation through direct
-                // jumps. Alternate paths have a separate allowance.
-                auto &allowance=j ? alternatives : budget;
-                unsigned steps=j ? 20 : 40;
-                auto it=code.ops.find(work[j]);
-                while (it!=code.ops.end() && steps && allowance) {
-                    if (it==test || it==at || it->first==path) break;
-                    --allowance;
-                    --steps;
-                    const auto &[pc,op]=*it;
-                    const auto flow=op.as_flow(pc,image.pe.subsystem).flow;
-                    if (flow==Flow::Call) {
-                        if (!op.linked() && (!op.direct || *op.direct!=pc+op.ins.length)) return true;
-                        break;
-                    }
-                    if (op.ins.mnemonic==ZYDIS_MNEMONIC_RET) return true;
-                    if (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.direct) {
-                        it=code.ops.find(*op.direct);
-                        continue;
-                    }
-                    if (flow==Flow::Conditional && op.direct && flag_branch(op.ins) && size<work.size() &&
-                        std::find(work.begin(),work.begin()+size,*op.direct)==work.begin()+size)
-                        work[size++]=*op.direct;
-                    if (flow!=Flow::Conditional && flow!=Flow::Next) break;
-                    if (++it==code.ops.end() || it->first!=pc+op.ins.length) break;
-                }
-            }
-            return false;
+            if (!terminal && !declared) return false;
+            return abi_sibling(code,function_cfg(image,code),test->first,path,at->first,budget,alternatives,false,
+                [](bool,const FlowInstruction &flow,const FunctionOp &op) {
+                    if (flow.flow==Flow::Call)
+                        return !op.linked() && (!op.direct || *op.direct!=flow.ip+flow.length) ?
+                            ArmStep::Found : ArmStep::Stop;
+                    return op.ins.mnemonic==ZYDIS_MNEMONIC_RET ? ArmStep::Found : ArmStep::Continue;
+                });
         };
         std::optional<bool> consumed;
         const auto from_entry=[&](bool saved) {
@@ -4885,7 +4789,7 @@ struct Previews {
                 ins.meta.category==ZYDIS_CATEGORY_SYSRET || ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN) break;
             // Copies tracks conditional, partial and implicit writes too.
             // A 32-bit copy carries its narrow flag and cannot prove a pointer.
-            live.step(image,ip,op);
+            live.step(image,code,ip,op);
             if (std::find(live.regs.begin(),live.regs.end(),1)==live.regs.end()) break;
         }
         return false;
@@ -5173,11 +5077,11 @@ static unsigned focused_preserved(const Image &image,U32 ip,const FunctionOp &op
 template<class State>
 static std::vector<TransferPoint<State>> focused_points(const Image &image,const FunctionCode &code,
         std::vector<FunctionBody::StoreOrigin> *stores=nullptr) {
-    std::vector<U32> joins;
+    std::vector<U32> calls;
     bool possible=!std::is_same_v<State,FrameCopies>;
     for (const auto &[ip,op]:code.ops) {
         if (op.non_branch_entry || op.remote_label) return {};
-        if (op.incoming || op.ins.meta.category==ZYDIS_CATEGORY_CALL) joins.push_back(ip);
+        if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) calls.push_back(ip);
         if constexpr (std::is_same_v<State,Copies>) {
             if (stores && op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ins.operand_count_visible==2 &&
                 op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[0].mem.base==ZYDIS_REGISTER_RSP &&
@@ -5196,12 +5100,11 @@ static std::vector<TransferPoint<State>> focused_points(const Image &image,const
     }
     if (!possible) return {};
     using Point=TransferPoint<State>;
-    std::vector<Point> points(joins.size());
+    std::vector<Point> points(calls.size());
     const auto at=[&](U32 ip,const FunctionOp &) -> Point & {
-        return points[std::lower_bound(joins.begin(),joins.end(),ip)-joins.begin()];
+        return points[std::lower_bound(calls.begin(),calls.end(),ip)-calls.begin()];
     };
-    unsigned probes=96;
-    const auto keep=[&](U32 ip,const FunctionOp &op,unsigned live) {
+    const auto keep=[&](U32 ip,const FunctionOp &op,unsigned live,unsigned probes) {
         return focused_preserved(image,ip,op,live,probes);
     };
     const auto observe=[&](U32 ip,const FunctionOp &op,const State &state) {
@@ -5215,7 +5118,7 @@ static std::vector<TransferPoint<State>> focused_points(const Image &image,const
                 pos->copy=state.regs[gpr_number(op.ops[1].reg.value)];
         }
     };
-    if (!propagate_copies<State>(image,code,code.ops.rbegin()->first,
+    if (!project_calls<State>(image,code,code.ops.rbegin()->first,
             768+2*static_cast<unsigned>(code.ops.size()),at,observe,keep)) return {};
     return points;
 }
@@ -5341,7 +5244,7 @@ bool CallDefinitions::sources_before(Iter start,Reg initial,Step step,Incoming i
                     // LOOP can write RCX on the taken edge.
                     if constexpr (!Vector) {
                         const auto &jump=from->second.ins;
-                        if (jump.mnemonic!=ZYDIS_MNEMONIC_JMP && !flag_branch(jump)) return false;
+                        if (jump.mnemonic!=ZYDIS_MNEMONIC_JMP && !abi_flag_branch(jump)) return false;
                     }
                     pending.emplace_back(from,reg);
                     count+=edge.count;
@@ -5742,7 +5645,7 @@ static StackReads read_stack_prefix(const Image &image,U32 target) {
             // A compiler's first arm may end in JMP over the second
             // arm. Require the second arm to decode up to that join.
             const bool skip=p.off==split && relative_jump(ins);
-            if (skip || (!split && flag_branch(ins))) {
+            if (skip || (!split && abi_flag_branch(ins))) {
                 const auto to=std::int64_t(p.off)+ins.raw.imm[0].value.s;
                 if (to<=p.off || to>=std::int64_t(size)) break;
                 op.target=target+static_cast<U32>(to);
@@ -5843,7 +5746,7 @@ static std::string stored_operand(const Image &image,const FunctionCode &code,
         if (use.non_branch_entry || use.remote_label) break;
         const auto &[ip,op]=*--at;
         const auto &ins=op.ins;
-        if (use.incoming || flag_branch(ins)) {
+        if (use.incoming || abi_flag_branch(ins)) {
             // Only the bounded constant solver can combine predecessors.
             if (!live && vector<0 && !code.windowed && !code.separate_cleanup && code.partial.empty() &&
                 code.switches.empty() && code.jumps.empty() && code.operand_names.empty()) {
@@ -5928,7 +5831,7 @@ static std::string stored_entry_source(const Image &image,const FunctionCode &co
     const auto entry=code.ops.begin()->first;
     if (store->first-entry>192 || fixed_width::byte_shift(reg) || !stored_entry_known(image,code,entry)) return {};
     Copies state;
-    for (unsigned i=0;i<std::size(win);++i) state.regs[win[i]-ZYDIS_REGISTER_RAX]=i+1;
+    for (unsigned i=0;i<win64_abi.gprs.size();++i) state.regs[win64_abi.gprs[i]]=i+1;
     unsigned left=24;
     auto next=entry;
     for (auto it=code.ops.begin();;++it) {
@@ -5938,7 +5841,7 @@ static std::string stored_entry_source(const Image &image,const FunctionCode &co
         const bool skips=op.ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
             op.ins.mnemonic!=ZYDIS_MNEMONIC_XBEGIN && op.direct && *op.direct>store->first;
         if (!left-- || (!skips && fixed_width::literal_barrier(op.ins,image.pe.subsystem))) return {};
-        state.step(image,ip,op);
+        state.step(image,code,ip,op);
         next=ip+op.ins.length;
     }
     const auto copy=state.regs[gpr_number(reg)];

@@ -37,6 +37,7 @@ struct WinRegisterSetup {
     std::array<std::uint64_t,4> integer{},floating{};
     Byte gpr=0,xmm=0,original=0,adjusted=0,inherited=0,duplicates=0,accessed=0;
     Byte literals=0,assigned=0,residual=255,tested=0;
+    std::uint32_t load=0;    // Unique possible live GPR load, including after joins.
     // Candidate preparations since the last conditional split. A
     // setup in only one arm is a possible extra, never a must-write.
     Byte recent=0,common=0;
@@ -81,7 +82,7 @@ struct WinRegisterUse {
     Byte optional_last=0,explicit_setters=0,records=0,scalar_copies=0,classified=0;
     Byte return_copy=0,self_scalar=0;
 
-    bool match(const WinRegisterSetup &,bool &check_peers) const;
+    bool match(const WinRegisterSetup &,bool &check_peers,unsigned redirected=0) const;
     bool scalar_continuation(const WinRegisterSetup &,const WinEntryReads &) const;
 };
 

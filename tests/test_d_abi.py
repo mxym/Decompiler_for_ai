@@ -312,7 +312,88 @@ def frame_return(exe, path):
         assert not inspect(**opts), opts
 
 
+def index_predicate(exe, path):
+    # The index has an independent address use before the conditional
+    # parity test. Keep ordinary setters, mixed joins and masked data
+    # whose flags were lost or overwritten as competing inputs.
+    getter = B("b807000000 c3")
+    seed = B("488b13 488d0413")
+    masked = seed+B("83e208 740190")
+    bad = [seed+B(x) for x in (
+        "83e208", "83e208 720190", "83e208 85db 740190",
+        "83e208 740190 b201", "83e200 740190", "83e2ff 740190", "6683e208 740190",
+    )]
+    cases = [masked, fork(masked), fork(masked, B("ba02000000")), fork(masked)+FIFTH,
+             B("488b13 83e208 740190"), masked+B("0f57c0"), *bad]
+    setups = [case + B("90")*29 for case in cases]
+    rows = view(exe, path, getter, setups, after=B("4889c3"))
+    assert [i for i, r in enumerate(rows) if "sub_1000()" in r] == [0, 1], rows
+    for body, after in ((getter, B("31c0")), (B("8b02 c3"), B("4889c3"))):
+        rows = view(exe, path, body, setups[:2], after=after)
+        assert all("sub_1000()" not in r for r in rows), rows
+
+
+def carried_index(exe, path):
+    # A loop can prefetch a pointer before deciding to skip work.
+    # One arm tests or redirects it to a distinct, proven consumer.
+    # The load on the skip arm is still live at the getter after exit.
+    def check(use="4885c9 74", child="488b01 c3", load="488b0b", late="",
+              after="4889c3", getter="b807000000 c3", back=True):
+        head = bytearray(B("85ff 7400 "+load+" 85f6 7500"))
+        head[-1] = 256-len(head)
+        head += B(use)
+        if use.endswith("74"):
+            head.append(255-len(head))
+        pc = 0x1020+len(FRAME[0])+len(head)
+        head += direct(0xe8, pc, 0x1010)
+        head += bytes([0xeb, 254-len(head)])
+        head[3] = len(head)-4
+        if not back:
+            head[len(B(load))+7] = len(head)-len(B(load))-8
+        row, = view(exe, path, B(getter), [bytes(head)+B(late)],
+                    children=[B(child)], after=B(after))
+        return "sub_1000()" in row
+
+    copy = "4889ca 4889d9"
+    sink = "488b02 c3"
+    assert check()
+    assert check(copy, sink)
+    for opts in (dict(use=""), dict(use="4885c9"), dict(use="4885c9 85db 74"),
+                 dict(child="31c0 c3"), dict(child=sink), dict(after="31c0"),
+                 dict(use="4889ca", child=sink), dict(use=copy), dict(back=False),
+                 dict(use=copy+" b201", child=sink), dict(use=copy, child="89d0 c3"),
+                 dict(load="89d9"), dict(load="b909000000"), dict(late="4889f1"),
+                 dict(late="b101"), dict(late="0f57c0"), dict(late=FIFTH.hex()),
+                 dict(getter="488b01 c3")):
+        assert not check(**opts), opts
+
+
+def joined_origins(exe, path):
+    # Four unrelated disagreements precede one long shared suffix.
+    # A conflicting arm at the receiver still vetoes the saved origin,
+    # including when that arm is a back edge into the same test.
+    arms = B("4989ca 85c07403 4d89c2 4989cb 85c07403 4d89c3 "
+             "4889ce 85c07403 4c89c6 4889cf 85c07403 4c89c7")
+    for edit, valid in (("", True), ("85c0 7403 4889d3", True), ("85c0 7405 4889d3 ebf7", True),
+                        ("85c0 7403 4c89c3", False), ("85c0 7405 4c89c3 ebf7", False),
+                        ("b301", False), ("4887fb", False)):
+        prefix = B("534883ec20 4889d3")+arms+B(edit)+B("90")*220+B("4889d9")
+        pc = 0x1020+len(prefix)
+        body = prefix+direct(0xe8, pc, 0x1000)+B("4883c420 5bc3")
+        data, entries = program([B("8b01c3"), B("31c0c3"), body])
+        assert entries[-1] == 0x1020
+        path.write_bytes(data)
+        exact = f"explain call:rva:{pc:x} 1"
+        parts = run(exe, path, [exact, "explain 1020 256", "decompile 1020 256", exact],
+                    mode="--session-compact")
+        assert parts[0] == parts[-1]
+        assert all(("entry.rdx" in text(row)) == valid for row in parts), (edit, parts)
+
+
 def win64(exe, path):
+    joined_origins(exe, path)
+    carried_index(exe, path)
+    index_predicate(exe, path)
     frame_return(exe, path)
     padded_self(exe, path)
     consumed_cycles(exe, path)

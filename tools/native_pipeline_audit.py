@@ -130,6 +130,7 @@ FOLDS = {
     "stack-inputs": ("InputSSA", "identities.read({pos,Bank::Stack,rules[pos].load},*this,remaining)"),
     "guard-history": ("KnownFacts", "describe_decision(decision,known_path(image,g.code,cfg,entry,use,left))"),
     "register-loops": ("BraunSSA", "induction_effect(image,*g.cfg,entry,header,reg,budget)"),
+    "object-arguments": ("AbiEquation", "return abi_inputs(cfg,0,count,start,budget,transfer);"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

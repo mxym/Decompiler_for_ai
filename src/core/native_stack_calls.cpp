@@ -1,8 +1,10 @@
 #include "native_abi.hpp"
+#include "native_abi_arm.hpp"
 #include "native_abi_returns.hpp"
 #include "native_stack_calls.hpp"
 #include "native_call_predecessors.hpp"
 #include "native_local.hpp"
+#include "native_micro_ir.hpp"
 #include "native_pe_runtime.hpp"
 #include "native_xmm.hpp"
 #include "native_value_bits.hpp"
@@ -32,14 +34,10 @@ using Value=Known::PreparedValue;
 
 constexpr auto &bank=AbiDescriptor::win;
 constexpr unsigned slots=WinStackWidths{}.size();
-constexpr unsigned first=32;
+constexpr unsigned first=win64_abi.caller_stack();
 constexpr unsigned limit=first+8*(slots+1); // Keep a possible extra argument as well.
 constexpr int outside=INT_MIN,unknown=INT_MIN+1;
 constexpr int ceiling=INT_MAX/4;
-
-int position(int id) {
-    return id==1 || id==2 ? id-1 : id==8 || id==9 ? id-6 : -1;
-}
 
 U64 frame_operand(Reg reg) {
     if (const auto id=gpr_number(reg);id>=0) return 1u<<id;
@@ -97,6 +95,7 @@ struct Integer {
 };
 
 struct Register : Integer {
+    U32 load=0;
     Byte xmm=0,typed=0;          // 1: float, 2: double
     // Widths compatible with every *pending* vector definition.
     // Unlike xmm, this never proves a setup on every path.
@@ -109,6 +108,8 @@ struct Register : Integer {
     bool vector_live=false,inherited=false,possible_scalar=false;
     bool operator==(const Register &) const = default;
     void merge(const Register &other) {
+        if (!integer_live) load=other.integer_live ? other.load : 0;
+        else if (other.integer_live && other.load!=load) load=0;
         Integer::merge(other);
         xmm&=other.xmm;
         typed&=other.typed;
@@ -210,7 +211,7 @@ struct State {
     // The integer and XMM banks have independent destinations.
     std::array<Integer,16> temporaries{};
     Integer &integer(unsigned id) {
-        const auto i=position(id);
+        const auto i=win64_abi.ordinal(id);
         return i<0 ? temporaries[id] : static_cast<Integer &>(regs[i]);
     }
     Byte original() const {
@@ -254,6 +255,7 @@ struct State {
     Byte tested=0,predicates=0;
     WinPreservedInputs prior;
     void prepare(Byte bit,bool definite=true) {
+        if (bit&15) regs[std::countr_zero(bit)].load=0;
         assigned|=bit;
         residual|=bit;
         tested&=static_cast<Byte>(~bit);
@@ -357,73 +359,27 @@ struct State {
         for (auto &cell:stack) if (cell.source==id+1) cell.source=0;
         sources&=~(1u<<id);
     }
-    // Some guarded paths copy a value into a volatile register before
-    // testing the original. Others branch on arithmetic flags while
-    // leaving a result in that bank (e.g. MUL and its high half).
-    // Keep these definitions available to positive consumers. Only a
-    // separate, closed getter proof may treat them as temporaries.
-    void test_result(const Ins &ins,const Operand *v) {
+    // Comparisons leave their inputs intact. A branch spends those
+    // inputs only while both the flags and operands remain available.
+    // An arithmetic predicate or CMOV is weaker evidence, restricted
+    // to a separate closed getter proof. Keep its actual value live.
+    bool observe_flags(const Ins &ins,const Operand *v) {
         const auto before=condition;
         condition={};
-        const auto flags=ins.cpu_flags;
-        // The comparison can drive a data selection instead of a
-        // branch. Keep this weaker observation out of positive argument
-        // inference. A write below still removes it, even a partial one.
-        if (guard && flags && flags->tested &&
-            (ins.meta.category==ZYDIS_CATEGORY_CMOV || ins.meta.category==ZYDIS_CATEGORY_SETCC))
-            tested|=static_cast<Byte>(guard&15);
-        if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
-            if (flags && flags->tested && !(flags->tested&~before.flags)) tested|=before.slot;
-            return;
-        }
         const auto n=ins.operand_count_visible;
-        if (!n) return;
         const auto m=ins.mnemonic;
-        if (v[0].size<32) {
-            // SETcc can start a byte-sized condition, but a late
-            // partial overwrite of a real setter cannot erase it.
-            if (flags && v[0].size==8 && n==2 && v[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && !high_byte(v[0].reg.value) &&
-                (m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_AND)) {
-                const auto arg=position(gpr_number(v[0].reg.value));
-                if (arg>=0 && (predicates&(1u<<arg)))
-                    condition={flags->modified,ZYDIS_REGISTER_NONE,static_cast<Byte>(1u<<arg)};
-            }
-            return;
-        }
-        if (n==1 && (m==ZYDIS_MNEMONIC_MUL || m==ZYDIS_MNEMONIC_IMUL)) {
-            condition={ZYDIS_CPUFLAG_OF|ZYDIS_CPUFLAG_CF,ZYDIS_REGISTER_NONE,2};
-            return;
-        }
-        if (n!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return;
-        if (before.copy!=ZYDIS_REGISTER_NONE && flags && v[0].reg.value==before.copy &&
-            ((m==ZYDIS_MNEMONIC_TEST && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-              v[1].reg.value==before.copy) ||
-             (m==ZYDIS_MNEMONIC_CMP && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE))) {
-            condition={flags->modified,ZYDIS_REGISTER_NONE,before.slot};
-            return;
-        }
-        const auto arg=position(gpr_number(v[0].reg.value));
-        if (arg<0 || v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return;
-        const auto slot=static_cast<Byte>(1u<<arg);
-        if (m==ZYDIS_MNEMONIC_MOV && gpr_number(v[1].reg.value)==0)
-            condition={0,v[1].reg.value,slot};
-        else if (flags && v[0].reg.value!=v[1].reg.value &&
-                 (m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_ADD ||
-                  m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_XOR))
-            condition={flags->modified,ZYDIS_REGISTER_NONE,slot};
-    }
-    // The guard consumes the comparison, not every previous
-    // assignment. Preserve competition on a plain CMP without a
-    // branch, a redefinition before the branch, and a direct copy
-    // between the two banks (as in a variadic call).
-    void compare(const Ins &ins,const Operand *v) {
-        const auto flags=ins.cpu_flags;
-        if (!flags) return;
-        if (guard && ins.meta.category==ZYDIS_CATEGORY_COND_BR && flags->tested) {
+        const MicroOp op{&ins,{v,n},{}};
+        const auto flags=op.flags();
+        const auto produced=flags.replaced&~(flags.zero|flags.one|flags.undefined);
+        if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
+            if (!flags.read) return false;
+            if (!(flags.read&~before.flags)) tested|=before.slot;
             for (unsigned i=0;i<4;++i) {
                 if (duplicates&(1u<<i)) continue;
-                if (guard&(1u<<i)) regs[i].integer_live=false;
+                if (guard&(1u<<i)) {
+                    regs[i].integer_live=false;
+                    regs[i].load=0;
+                }
                 if (guard&(16u<<i)) {
                     regs[i].vector_live=false;
                     regs[i].pending_lanes=0;
@@ -431,24 +387,66 @@ struct State {
             }
             continuous&=static_cast<Byte>(~guard);
             guard=0;
+            return false;
         }
-        if (!(flags->modified|flags->set_0|flags->set_1|flags->undefined)) return;
-        guard=0;
-        switch (ins.mnemonic) {
+        if (flags.read && (ins.meta.category==ZYDIS_CATEGORY_CMOV ||
+                           ins.meta.category==ZYDIS_CATEGORY_SETCC))
+            tested|=static_cast<Byte>(guard&15);
+        if (flags.written) guard=0;
+        if (!n) return false;
+        switch (m) {
         case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST:
         case ZYDIS_MNEMONIC_COMISS: case ZYDIS_MNEMONIC_COMISD:
         case ZYDIS_MNEMONIC_UCOMISS: case ZYDIS_MNEMONIC_UCOMISD:
         case ZYDIS_MNEMONIC_VCOMISS: case ZYDIS_MNEMONIC_VCOMISD:
         case ZYDIS_MNEMONIC_VUCOMISS: case ZYDIS_MNEMONIC_VUCOMISD:
-            break;
-        default: return;
+            for (unsigned j=0;j<n;++j) {
+                if (v[j].type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
+                const auto g=win64_abi.ordinal(gpr_number(v[j].reg.value)),x=xmm_id(v[j].reg.value);
+                if (g>=0) guard|=static_cast<Byte>(1u<<g);
+                if (x>=0 && x<4) guard|=static_cast<Byte>(16u<<x);
+            }
+            // Some guarded paths copy a result before testing the original.
+            if (before.copy!=ZYDIS_REGISTER_NONE && n==2 && v[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                v[0].reg.value==before.copy &&
+                ((m==ZYDIS_MNEMONIC_TEST && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                  v[1].reg.value==before.copy) ||
+                 (m==ZYDIS_MNEMONIC_CMP && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)))
+                condition={produced,ZYDIS_REGISTER_NONE,before.slot};
+            return true;
+        default: break;
         }
-        for (unsigned j=0;j<ins.operand_count_visible;++j) {
-            if (v[j].type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
-            auto g=position(gpr_number(v[j].reg.value)),x=xmm_id(v[j].reg.value);
-            if (g>=0) guard|=static_cast<Byte>(1u<<g);
-            if (x>=0 && x<4) guard|=static_cast<Byte>(16u<<x);
+        if (n==1 && v[0].size>=32 && (m==ZYDIS_MNEMONIC_MUL || m==ZYDIS_MNEMONIC_IMUL))
+            condition={ZYDIS_CPUFLAG_OF|ZYDIS_CPUFLAG_CF,ZYDIS_REGISTER_NONE,2};
+        if (n!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+        const auto arg=win64_abi.ordinal(gpr_number(v[0].reg.value));
+        if (arg<0) return false;
+        const auto slot=static_cast<Byte>(1u<<arg);
+        if (v[0].size<32) {
+            // SETcc can start a byte-sized condition, but a late
+            // partial overwrite of a real setter cannot erase it.
+            if (v[0].size==8 && (predicates&slot) && !high_byte(v[0].reg.value) &&
+                v[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                (m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_AND))
+                condition={produced,ZYDIS_REGISTER_NONE,slot};
+        } else if (v[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            if (m==ZYDIS_MNEMONIC_MOV && gpr_number(v[1].reg.value)==0)
+                condition={0,v[1].reg.value,slot};
+            else if (v[0].reg.value!=v[1].reg.value &&
+                     (m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_ADD ||
+                      m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_XOR))
+                condition={produced,ZYDIS_REGISTER_NONE,slot};
+        } else if (m==ZYDIS_MNEMONIC_AND && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                   std::has_single_bit(truncate(v[1].imm.value.u,v[0].size)) &&
+                   !regs[arg].integer_live && regs[arg].fresh==64 && !(constants&(1u<<bank[arg]))) {
+            // An already consumed index can double as the loop parity
+            // predicate. Require a full definition and an immediate ZF
+            // branch. Other flags may just be constants set by AND.
+            const auto access=op.gpr(bank[arg]);
+            if (access.read && access.replaced==~U64{})
+                condition={produced&ZYDIS_CPUFLAG_ZF,ZYDIS_REGISTER_NONE,slot};
         }
+        return false;
     }
     void forget_stack(int lower=unknown,bool unbased=false,bool indirect=false) {
         // A possible clobber is not evidence of an additional
@@ -469,6 +467,7 @@ struct State {
         // They must never denote a known byte in a new submission.
         stack={};
         room=0;
+        for (auto &r:regs) r.load=0;
         condition={};
         guard=recent=common=continuous=tested=predicates=0;
         above=true;
@@ -695,7 +694,7 @@ void State::stack_access(U32 ip,const FunctionOp &op,unsigned operand,const Oper
          ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_TEST) &&
         ins.address_width==64 && v.mem.index==ZYDIS_REGISTER_NONE &&
         !op.names && !(ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) {
-        const auto arg=position(gpr_number(v.mem.base));
+        const auto arg=win64_abi.ordinal(gpr_number(v.mem.base));
         if (arg>=0 && regs[arg].entry==arg+1 && !(assigned&(1u<<arg)))
             accessed|=static_cast<Byte>(1u<<arg);
     }
@@ -825,7 +824,7 @@ void State::stack_access(U32 ip,const FunctionOp &op,unsigned operand,const Oper
                 }
                 if (base!=4 && !high_byte(src.reg.value) && src.size==v.size) {
                     if (v.size==64 && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
-                        position(base)>=0 && integer(base).entry==position(base)+1)
+                        win64_abi.ordinal(base)>=0 && integer(base).entry==win64_abi.ordinal(base)+1)
                         s.entry=integer(base).entry;
                     if (v.size>=32) s.forwarded=((v.size==64 ? incoming64 : incoming)&(1u<<base))!=0;
                     s.source=static_cast<Byte>(base+1);
@@ -906,7 +905,7 @@ void State::define_gpr(const FunctionOp &op,Byte width,bool conditional,int id,b
     if (conditional && address[id]!=pointer) pointer=unknown;
 
     address[id]=pointer;
-    const auto arg=position(id);
+    const auto arg=win64_abi.ordinal(id);
     if (arg>=0) {
         const bool predicate=direct && width==8 && !conditional && !(assigned&(1u<<arg)) &&
             op.ins.meta.category==ZYDIS_CATEGORY_SETCC && !high_byte(op.ops[0].reg.value);
@@ -918,7 +917,7 @@ void State::define_gpr(const FunctionOp &op,Byte width,bool conditional,int id,b
     auto &r=integer(id);
     // A positional copy can explain a shifted wrapper input, but
     // does not claim that the destination kept its own entry value.
-    const auto source=position(from);
+    const auto source=win64_abi.ordinal(from);
     r.copied=source>=0 && !conditional && !reset && !(assigned&(1u<<source)) &&
              regs[source].entry==source+1 ? regs[source].entry : Byte{};
     r.adjusted=bias ? r.entry : 0;
@@ -993,7 +992,7 @@ void State::exchange(int a,int b,unsigned width) {
             if (!src.bounded) value.entry=0;
         }
         integer(id)=value;
-        const auto i=position(id);
+        const auto i=win64_abi.ordinal(id);
         if (i<0) return;
         guard&=static_cast<Byte>(~(1u<<i));
         if (a!=b) prepare(static_cast<Byte>(1u<<i),value.fresh==64 && value.written>=32);
@@ -1131,8 +1130,7 @@ void State::step(const Image &image,U32 ip,const FunctionOp &op,Pushed &top,Loca
                  CallProof &proof) {
     const auto &ins=op.ins;
     const auto m=ins.mnemonic;
-    test_result(ins,op.ops);
-    compare(ins,op.ops);
+    const bool comparison=observe_flags(ins,op.ops);
     if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) recent=common=0;
     // The window and the independent peer walk see the original bytes,
     // not the transient push/pop rewrites of a small function. Keep
@@ -1273,20 +1271,15 @@ void State::step(const Image &image,U32 ip,const FunctionOp &op,Pushed &top,Loca
     // both operands of this instruction before adding new pairs.
     if (duplicates && n && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
         dst.actions==ZYDIS_OPERAND_ACTION_WRITE && dst.size>=32) {
-        const auto id=position(gpr_number(dst.reg.value));
+        const auto id=win64_abi.ordinal(gpr_number(dst.reg.value));
         const auto i=id>=0 ? id : xmm_id(dst.reg.value);
         if (i>=0 && i<4) duplicates&=static_cast<Byte>(~(1u<<i));
     }
     const auto consume=[&](Reg reg) {
-        // A comparison leaves both candidate registers in place.
-        // In particular it cannot exclude an integer/FP duplicate.
-        if (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST ||
-            m==ZYDIS_MNEMONIC_UCOMISS || m==ZYDIS_MNEMONIC_UCOMISD ||
-            m==ZYDIS_MNEMONIC_COMISS || m==ZYDIS_MNEMONIC_COMISD ||
-            m==ZYDIS_MNEMONIC_VCOMISS || m==ZYDIS_MNEMONIC_VCOMISD ||
-            m==ZYDIS_MNEMONIC_VUCOMISS || m==ZYDIS_MNEMONIC_VUCOMISD) return;
-        if (const auto i=position(gpr_number(reg));i>=0) {
+        if (comparison) return;
+        if (const auto i=win64_abi.ordinal(gpr_number(reg));i>=0) {
             regs[i].integer_live=false;
+            regs[i].load=0;
             continuous&=static_cast<Byte>(~(1u<<i));
         }
         const auto lane=xmm_id(reg);
@@ -1311,10 +1304,10 @@ void State::step(const Image &image,U32 ip,const FunctionOp &op,Pushed &top,Loca
             // A bit copy into the other bank of the same ordinal
             // can be a duplicated variadic argument. Do not discharge
             // a competing setup solely because of the copy itself.
-            const auto source=position(gpr_number(v.reg.value));
+            const auto source=win64_abi.ordinal(gpr_number(v.reg.value));
             const bool pair=j && n && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                 ((source>=0 && source==xmm_id(dst.reg.value)) ||
-                 (xmm_id(v.reg.value)>=0 && xmm_id(v.reg.value)==position(gpr_number(dst.reg.value)))) &&
+                 (xmm_id(v.reg.value)>=0 && xmm_id(v.reg.value)==win64_abi.ordinal(gpr_number(dst.reg.value)))) &&
                 !(j+1==n && (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && xmm_integer_conversion(ins));
             if (pair) duplicates|=static_cast<Byte>(1u<<(source>=0 ? source : xmm_id(v.reg.value)));
             if (!pair && !exchange_pair && (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) consume(v.reg.value);
@@ -1509,12 +1502,108 @@ void State::step(const Image &image,U32 ip,const FunctionOp &op,Pushed &top,Loca
             define_gpr(op,static_cast<Byte>(width),conditional,id,direct || product,
                        direct ? pointer : (narrow_self || extend || (product && width==32)) ? outside : unknown,
                        direct ? literal : std::nullopt,product);
+            if (direct && !conditional && width==64 && m==ZYDIS_MNEMONIC_MOV && n==2 &&
+                op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[1].mem.base!=ZYDIS_REGISTER_RSP &&
+                op.ops[1].mem.base!=ZYDIS_REGISTER_RBP && ins.address_width==64 && !op.folded &&
+                !(ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)))
+                if (const auto pos=win64_abi.ordinal(id);pos>=0) regs[pos].load=ip;
         } else if (const auto x=xmm_id(v.reg.value);x>=0) {
             define_xmm(image,ip,op,x,!j && n && !conditional && !op.names);
         }
     }
     incoming|=via;
     incoming64|=wide;
+}
+
+// An optimizer can hoist a load above a loop's skip edge. Demand
+// one unique pending load on every arm that still carries a setter.
+// The sibling must consume it in another call, either after a null
+// guard or via a full-width move to a different ordinal. A common or
+// fresh definition at the queried site remains a competing setup.
+bool loop_consumer(const Image &image,const FunctionCode &code,U32 pc,U32 target,
+                   const WinRegisterSetup &s) {
+    if (!s.load || !std::has_single_bit(s.gpr) || s.unknown || s.frame_unknown ||
+        s.stack || s.duplicates || s.xmm || s.non_home_save || !s.consumes_result ||
+        ((s.common|s.recent|s.continuous|s.tested)&s.gpr)) return false;
+    const unsigned arg=std::countr_zero(s.gpr);
+    if (s.fresh[arg] || code.windowed || code.overlap || !code.partial.empty()) return false;
+    const auto &cfg=function_cfg(image,code);
+    const auto at=cfg.index_at(s.load);
+    if (at==FunctionCFG::absent) return false;
+    const auto &block=cfg.blocks[cfg.owner[at]];
+    if (!block.split() || block.last-at>12 || block.taken>cfg.owner[at]) return false;
+    const auto first=cfg.blocks[block.taken].first;
+    const auto skip=cfg.instructions[first].ip;
+    const auto branch=cfg.instructions[block.last].ip;
+    if (branch>=pc || first>=at || at-first>32) return false;
+    // Require a real cycle and an exit to the block containing the
+    // getter. A one-sided setter in an ordinary diamond cannot qualify.
+    const auto exit=cfg.block_at(pc);
+    if (exit==FunctionCFG::absent) return false;
+    bool leaves=false;
+    for (auto i=first;i<at;++i) {
+        const auto &flow=cfg.instructions[i];
+        if ((flow.flow!=Flow::Next && flow.flow!=Flow::Conditional) ||
+            flow.no_return || flow.ip+flow.length!=cfg.instructions[i+1].ip) return false;
+        if (flow.flow==Flow::Conditional && cfg.blocks[cfg.owner[i]].taken==exit) leaves=true;
+    }
+    if (!leaves) return false;
+    for (auto i=at;i<block.last;++i) {
+        const auto &flow=cfg.instructions[i];
+        const auto op=cfg.micro_ir().read(image,flow.ip,flow.length);
+        if (flow.flow!=Flow::Next || !op || micro::opaque(*op.ins)) return false;
+        const auto reg=op.gpr(bank[arg]);
+        if (reg.read || (i==at ? reg.replaced!=UINT64_MAX : reg.written!=0)) return false;
+    }
+    struct Path {
+        unsigned arg;
+        bool test=false,checked=false,overwritten=false;
+    };
+    unsigned work=24,alternatives=0;
+    return abi_sibling(code,cfg,branch,skip,pc,work,alternatives,Path{arg},
+        [&](Path &p,const FlowInstruction &flow,const FunctionOp &row) {
+            if (row.remote_label || row.non_branch_entry || row.indirect_entry ||
+                row.no_return || row.names || (row.folded && row.ins.mnemonic!=ZYDIS_MNEMONIC_TEST))
+                return ArmStep::Stop;
+            if (flow.flow==Flow::Call) {
+                if (p.test || (!p.checked && !p.overwritten) || !row.direct || row.linked() ||
+                    flow.length!=5 || *row.direct==target || *row.direct==flow.ip+flow.length)
+                    return ArmStep::Stop;
+                unsigned inspect=win64_read_limit+1;
+                const auto use=cached_stack_reads(image,*row.direct,inspect);
+                return use.complete && use.normal && !use.conflict && use.demanded[p.arg]==255 &&
+                    !use.xmm[p.arg] ? ArmStep::Found : ArmStep::Stop;
+            }
+            const auto op=cfg.micro_ir().read(image,flow.ip,flow.length);
+            if (!op || micro::opaque(*op.ins)) return ArmStep::Stop;
+            const auto m=op.ins->mnemonic;
+            if (p.test) {
+                if (m!=ZYDIS_MNEMONIC_JZ || !row.direct || *row.direct!=skip ||
+                    !abi_flag_branch(*op.ins)) return ArmStep::Stop;
+                p.test=false;
+                p.checked=true;
+                return ArmStep::Continue;
+            }
+            if (flow.flow!=Flow::Next && flow.flow!=Flow::Jump) return ArmStep::Stop;
+            if (p.arg!=arg) {
+                const auto old=op.gpr(bank[arg]);
+                if (old.read || (old.written && old.replaced!=UINT64_MAX)) return ArmStep::Stop;
+                p.overwritten|=old.replaced==UINT64_MAX;
+            }
+            const auto used=op.gpr(bank[p.arg]);
+            if (used.written) return ArmStep::Stop;
+            if (!used.read) return ArmStep::Continue;
+            const auto v=op.operands;
+            if (p.checked || p.arg!=arg || used.read!=UINT64_MAX || op.ins->operand_count_visible!=2 ||
+                v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER)
+                return ArmStep::Stop;
+            const auto to=win64_abi.ordinal(gpr_number(v[0].reg.value));
+            if (m==ZYDIS_MNEMONIC_TEST && v[0].reg.value==v[1].reg.value) p.test=true;
+            else if (m==ZYDIS_MNEMONIC_MOV && to>=0 && op.gpr(bank[to]).replaced==UINT64_MAX)
+                p.arg=to;
+            else return ArmStep::Stop;
+            return ArmStep::Continue;
+        });
 }
 
 // Only basic-block entries carry a full state. Keep the worklist and
@@ -1607,7 +1696,10 @@ WinRegisterSetup register_setup(const State &s) {
         result.lanes[i]=r.xmm;
         result.pending_lanes[i]=r.pending_lanes;
         result.typed[i]=r.typed;
-        if (r.integer_live) result.gpr|=bit;
+        if (r.integer_live) {
+            result.gpr|=bit;
+            result.load=r.load;
+        }
         if (r.vector_live) result.xmm|=bit;
         if (r.inherited) result.inherited|=bit;
         if (s.constants&(1u<<bank[i])) {
@@ -2991,7 +3083,7 @@ struct WinStackCalls::Index {
 
     std::optional<WinRegisterUse> select(const Image &image,U32 target,U32 entry,
                                          const CallInputs &layout,const WinRegisterSetup &s,Save save,
-                                         bool integer_use,const FunctionCode &code,U32 next) {
+                                         bool integer_use,const FunctionCode &code,U32 pc,U32 next) {
         // A register-only audit must never displace a later stack
         // proof. Only raw, caller-independent bytes enter the cache.
         if (register_work<=win64_read_limit) return {};
@@ -3096,6 +3188,11 @@ struct WinStackCalls::Index {
         bool peers=false;
         bool retained_bank=false;
         if (!use.match(s,peers)) {
+            if (!use.count && !use.declared && !use.peers && use.corroborated &&
+                use.independent_value && use.produced && use.closed && use.precise &&
+                reads.complete && reads.normal && !reads.through && !reads.escaped &&
+                !reads.conflict && loop_consumer(image,code,pc,target,s) &&
+                use.match(s,peers,s.gpr)) return use;
             if (!save.restored && !save.guarded && use.scalar_continuation(s,reads)) return use;
             // A direct tail can expose its own register homes and a
             // recursive callee can establish its entire input bank
@@ -3507,7 +3604,7 @@ bool WinStackCalls::bind_registers(const Image &image,const FunctionCode &code,U
         }
         s.stack=false;
     }
-    const auto use=index->select(image,target,entry,layout,s,proof,result_use.integer,code,pc+op->second.ins.length);
+    const auto use=index->select(image,target,entry,layout,s,proof,result_use.integer,code,pc,pc+op->second.ins.length);
     if (!use || (use->terminal && !op->second.no_return) ||
         (!use->count && (setup || op->second.no_return))) return false;
     const auto mask=(1u<<use->count)-1;
