@@ -1,5 +1,8 @@
 #pragma once
 #include "native_known_facts.hpp"
+#include <array>
+#include <span>
+#include <vector>
 
 namespace dfa::native {
 struct FunctionCode;
@@ -30,6 +33,51 @@ struct IntegerProof {
     bool unchanged_entry=false,bounded=false;
     ProofRange witnesses;
 };
+
+// Values for a single actual call, before the first callee instruction.
+// Only exact, zero-extended GPR values are accepted. Contextual results
+// never enter the per-function memo for unconstrained queries.
+struct IntegerInputs {
+    std::array<std::uint32_t,16> values{};
+    unsigned known=0;
+    // A caller may supply either a literal or an unsigned interval.
+    // The latter requires a checked load and a proof of every write
+    // to the same bytes on all reachable paths.
+    struct Load {unsigned position;std::uint32_t value,last=value;};
+    std::vector<Load> loads;
+};
+struct IntegerDemand {
+    unsigned position,reg;
+    fixed_width::KnownFacts value{};
+};
+// Demands from the same caller share equations and a single allowance.
+// No result is published if any part of the solve is incomplete.
+bool entered_registers(const Image &image,const FunctionCFG &cfg,std::span<IntegerDemand> demands,
+                       const IntegerInputs &actual,unsigned &remaining);
+IntegerProof entered_register(const Image &image,const FunctionCFG &cfg,unsigned position,
+                              unsigned reg,const IntegerInputs &actual,unsigned &remaining);
+
+// An indexed LEA can precede its guarding branch. The returned base
+// still denotes the same physical value at the memory use. Offsets
+// include the LEA displacement, with inclusive byte-address bounds.
+struct GuardedAddress {
+    unsigned base;
+    std::int64_t low,high;
+    unsigned stride_shift;
+};
+// Signed constant change of one 32- or 64-bit GPR. The instruction
+// width still determines whether a cursor may wrap or lose high bits.
+std::optional<std::int64_t> integer_stride(const ZydisDecodedInstruction &,const ZydisDecodedOperand *);
+
+// A zero-based subscript or pointer cursor advancing to a checked
+// end. The returned offsets are inclusive. A pointer requires an
+// unchanged base supplied by the caller throughout the walk.
+struct WalkExtent {unsigned last,update;};
+std::optional<WalkExtent> entered_walk(const Image &image,const FunctionCFG &cfg,
+    unsigned position,unsigned reg,unsigned base,const IntegerInputs &actual,unsigned &remaining);
+
+std::optional<GuardedAddress> entered_address(const Image &image,const FunctionCFG &cfg,
+    unsigned position,unsigned reg,const IntegerInputs &actual,unsigned &remaining);
 
 // A physical GPR at an instruction, before that instruction executes.
 // Local queries may not cross a basic block edge. Index queries also

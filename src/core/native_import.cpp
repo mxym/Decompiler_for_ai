@@ -11,6 +11,7 @@
 #include <bit>
 #include <cstring>
 #include <set>
+#include <vector>
 
 namespace dfa::native {
 namespace {
@@ -188,6 +189,8 @@ unsigned immediate_frame_bytes(const ZydisDecodedInstruction &ins,const ZydisDec
 struct PushOffsets {
     std::array<std::uint8_t,16> end{};
     unsigned remaining=0;
+    struct Save {unsigned offset,bytes;};
+    std::vector<Save> saves;
 };
 
 std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,std::span<const Image::FrameOp> proof,
@@ -276,6 +279,7 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
             const auto slot=save_position(entry,op,i,info[2]);
             if (!slot) return {};
             first_save=std::min(first_save,*slot);
+            if (pushes) pushes->saves.push_back({*slot,op>=8 ? 16u : 8u});
             if (!outgoing && !match(op>=8 ? Op::SaveXmm : Op::Save,end,arg,*slot)) return {};
             continue;
         }
@@ -781,6 +785,17 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
     if (raw.size()<prologue || !contiguous_code(row.begin,prologue)) return {};
     const auto code=raw.first(prologue);
     bool matched=false,loaded_size=false,probed=false,saved_rbp=false;
+    unsigned written=0,pushed=0;
+    const auto saved_bytes=8*pushes.remaining;
+    StackAllocation frame{row.begin,row.begin+prologue,row.end,bytes,0,first_save,0,saved_bytes};
+    const auto protect=[&](std::int64_t at,unsigned size) {
+        frame.saved_home|=StackAllocation::home_bytes(at,at+size);
+        if (at<0 && at+size>frame.stack_pointer()) {
+            const auto slot=std::max<std::int64_t>(0,at-frame.stack_pointer());
+            frame.first_save=std::min(frame.first_save,static_cast<unsigned>(slot));
+        }
+    };
+    for (const auto &save:pushes.saves) protect(frame.stack_pointer()+save.offset,save.bytes);
     std::uint32_t probe_call=0;
     for (unsigned off=0;off<code.size();) {
         ZydisDecodedInstruction ins;
@@ -796,13 +811,26 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
                   ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value==ZYDIS_REGISTER_RAX)) return {};
             matched=true;
         } else if (ins.mnemonic==ZYDIS_MNEMONIC_MOV) {
-            if (ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,ops[0].reg.value)==ZYDIS_REGISTER_RSP) return {};
+            if (ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                const auto id=gpr_number(ops[0].reg.value);
+                if (id==4) return {};
+                // Include partial aliases such as BH. Other admitted GPR
+                // writes are to RAX or follow an already matched PUSH RBP.
+                if (id>=0) written|=1u<<id;
+            } else if (ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[0].size==64 &&
+                       frame_slot(ops[0],ins.address_width) && ops[0].mem.base==ZYDIS_REGISTER_RSP &&
+                       ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && win64_nonvolatile_gpr(ops[1].reg.value)) {
+                // A visible spill is a restriction even if a damaged
+                // record omits it or describes a different byte range.
+                const auto sp=matched ? frame.stack_pointer() : 8*std::int64_t(pushes.remaining)-saved_bytes;
+                protect(sp+ops[0].mem.disp.value,8);
+            }
         } else if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
             if (ins.operand_width!=64 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || !win64_nonvolatile_gpr(ops[0].reg.value)) return {};
             const auto id=gpr_number(ops[0].reg.value);
             if (matched || id>=pushes.end.size() || pushes.end[id]!=off) return {};
             --pushes.remaining;
+            if (!(written&(1u<<id))) pushed|=1u<<id;
             saved_rbp|=ops[0].reg.value==ZYDIS_REGISTER_RBP;
         } else if (ins.mnemonic==ZYDIS_MNEMONIC_LEA) {
             // The compiler can establish a biased base before the
@@ -821,6 +849,7 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
             if (!matched || dst.size!=128 || !frame_slot(dst,ins.address_width) || dst.mem.base!=ZYDIS_REGISTER_RSP ||
                 ops[1].reg.value<ZYDIS_REGISTER_XMM6 || ops[1].reg.value>ZYDIS_REGISTER_XMM15 ||
                 dst.mem.disp.value<0 || std::uint64_t(dst.mem.disp.value)+16>bytes) return {};
+            protect(frame.stack_pointer()+dst.mem.disp.value,16);
         } else if (!probe && ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64 && ins.mnemonic!=ZYDIS_MNEMONIC_NOP) return {};
         // GCC can interleave the size load with saves of nonvolatile
         // registers. The PUSH form validated above leaves RAX untouched.
@@ -833,7 +862,9 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
         probed=probe;
     }
     if (!matched || pushes.remaining || probed || (at_probe && (!probe_call || probe_call!=call))) return {};
-    return StackAllocation{row.begin,row.begin+prologue,row.end,bytes,probe_call,first_save};
+    frame.probe_call=probe_call;
+    frame.pushed=pushed;
+    return frame;
 }
 
 RuntimeTable::Metadata RuntimeTable::metadata(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const {

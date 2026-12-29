@@ -2,6 +2,7 @@
 #include "native_register_ssa.hpp"
 #include <algorithm>
 #include <bit>
+#include <map>
 
 namespace dfa::native {
 
@@ -73,6 +74,71 @@ struct MemoryDef {
             (gap_end && use.address<address+gap_end && use.end()>address+gap_start))
             return AliasClass::PartialAlias;
         return AliasClass::MustAlias;
+    }
+};
+
+// Sparse 64-bit pointer spills, in one frame coordinate system. A missing
+// key carries no stack dependency. A present key with an empty Value can
+// still contain pointer bytes, but is never sufficient to restore a value.
+// Unknown stores invalidate proofs without making old aliases disappear.
+template<class Value>
+class PointerSpills {
+    using I64=std::int64_t;
+    struct Cell {unsigned bytes; Value value;};
+    std::map<I64,Cell> cells;
+    static I64 first(I64 at) {return at<INT64_MIN+7 ? INT64_MIN : at-7;}
+public:
+    unsigned size() const {return unsigned(cells.size());}
+    bool empty() const {return cells.empty();}
+    Value load(I64 at) const {
+        const auto it=cells.find(at);
+        return it!=cells.end() && it->second.bytes==8 ? it->second.value : Value{};
+    }
+    bool reaches(const MemoryUse &read) const {
+        for (auto it=cells.lower_bound(first(read.address));it!=cells.end() && it->first<read.end();++it)
+            if (MemoryDef{it->first,it->second.bytes}.alias(read)!=AliasClass::NoAlias) return true;
+        return false;
+    }
+    void forget_values(std::int64_t keep_first=0,std::int64_t keep_end=0) {
+        for (auto &[at,cell]:cells)
+            if (at<keep_first || at>keep_end-8 || cell.bytes!=8) cell.value={};
+    }
+    // Only definite overwrites remove possible dependencies. A partial
+    // overwrite can destroy a proof while leaving pointer bytes behind.
+    void store(const MemoryDef &write,bool pointer,Value value={},bool replaces=true) {
+        const auto last=write.address+write.bytes;
+        for (auto it=cells.lower_bound(first(write.address));it!=cells.end() && it->first<last;) {
+            const auto overlap=write.alias({it->first,8*it->second.bytes});
+            if (overlap==AliasClass::MustAlias && replaces) it=cells.erase(it);
+            else {
+                if (overlap!=AliasClass::NoAlias) it->second.value={};
+                ++it;
+            }
+        }
+        if (!pointer) return;
+        for (auto at=write.address;at<last;at+=8) {
+            const auto bytes=unsigned(std::min<I64>(8,last-at));
+            const auto [it,fresh]=cells.try_emplace(at,bytes,replaces && write.bytes==8 ? value : Value{});
+            if (!fresh) it->second.bytes=std::max(it->second.bytes,bytes);
+        }
+    }
+    bool merge(const PointerSpills &other) {
+        bool changed=false;
+        for (auto &[at,cell]:cells) {
+            if (cell.value==Value{}) continue;
+            auto it=other.cells.find(at);
+            if (it==other.cells.end() || cell.value!=it->second.value) {
+                cell.value={};
+                changed=true;
+            }
+        }
+        for (const auto &[at,cell]:other.cells) {
+            const auto [it,fresh]=cells.try_emplace(at,cell.bytes,Value{});
+            if (!fresh && it->second.bytes>=cell.bytes) continue;
+            it->second.bytes=cell.bytes;
+            changed=true;
+        }
+        return changed;
     }
 };
 

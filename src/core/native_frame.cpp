@@ -1142,12 +1142,12 @@ void bind_fixed_locals(const Image &image,const Locals &locals,FunctionCode &cod
 } // namespace
 
 std::optional<Win64PointerFrame> checked_pointer_frame(const Image &image,U32 begin,U32 end,
-                                                       const FunctionCode *code) {
+                                                       const FunctionCode *code,FrameAnchor anchor) {
     if (image.sysv_abi() || begin>=end) return {};
     Win64PointerFrame frame;
     using Op=Image::FrameOp;
     std::array<Op,20> proof;
-    unsigned count=0,offset=0,bytes=0,saved=0,base=0;
+    unsigned count=0,offset=0,bytes=0,saved=0,base=0,anchored=0;
     unsigned requested=0;
     bool established=false,probed=false;
     // A call query already has the operations and their entry marks.
@@ -1187,6 +1187,12 @@ std::optional<Win64PointerFrame> checked_pointer_frame(const Image &image,U32 be
             frame.saved[frame.count++]=dst.reg.value;
             saved|=1u<<reg;
             proof[count++]={Op::Push,offset,reg,0};
+        } else if (anchor==FrameAnchor::AnyVerified && !bytes && !anchored && !probed &&
+                   (saved&(1u<<5)) && op.ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                   dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RBP &&
+                   src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_RSP) {
+            anchored=frame.count;
+            proof[count++]={Op::SetFrame,offset,5,0};
         } else if (!bytes && !requested && op.ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
                    dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                    (dst.reg.value==ZYDIS_REGISTER_EAX || dst.reg.value==ZYDIS_REGISTER_RAX) &&
@@ -1216,6 +1222,12 @@ std::optional<Win64PointerFrame> checked_pointer_frame(const Image &image,U32 be
                 bytes=static_cast<unsigned>(amount);
             } else return {};
             proof[count++]={Op::Allocate,offset,0,bytes};
+            if (anchored) {
+                // SET_FPREG was at displacement zero, before the rest
+                // of the pushes and the allocation lowered RSP.
+                base=bytes+8*(frame.count-anchored);
+                established=true;
+            }
         } else if (bytes && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA &&
                    dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_RBP &&
                    src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.mem.base==ZYDIS_REGISTER_RSP &&
@@ -1223,12 +1235,11 @@ std::optional<Win64PointerFrame> checked_pointer_frame(const Image &image,U32 be
                    src.mem.disp.value>0 && src.mem.disp.value<=240 && !(src.mem.disp.value&15) &&
                    src.mem.disp.value<=bytes) {
             base=static_cast<unsigned>(src.mem.disp.value);
-            if ((bytes+8*frame.count)%16!=8) return {};
             proof[count++]={Op::SetFrame,offset,5,base};
             established=true;
         } else return {};
     }
-    if (!established) return {};
+    if (!established || (bytes+8*frame.count)%16!=8) return {};
     const auto ops=std::span(proof).first(count);
     if (!image.matches_frame(begin,end,ops) && !image.matches_cleanup_frame(begin,end,ops)) return {};
     frame.body=begin+offset;

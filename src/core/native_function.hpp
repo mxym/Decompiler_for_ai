@@ -726,8 +726,9 @@ void compact_key_chains(const Image &image,const FunctionCode &code,FunctionBody
 void order_case_updates(const Image &image,const FunctionCode &code,FunctionBody &body);
 std::string full_case_operation(const Image &,const FunctionCode &,FunctionBody &,BodyRow);
 void structure_cycles(const Image &image,const FunctionCode &code,FunctionBody &body,bool compact);
-// A Win64 frame pointer established after the complete fixed allocation.
-// The saves and bias must also agree with the function's unwind codes.
+// Bias is always relative to the final fixed RSP. Most consumers
+// require a frame pointer established after that allocation.
+enum class FrameAnchor { AfterAllocation, AnyVerified };
 struct Win64PointerFrame {
     std::array<ZydisRegister,8> saved{};
     std::uint32_t body=0,probe_call=0;
@@ -740,7 +741,8 @@ Image::StackAllocation verified_outgoing_space(const Image &,const FunctionCode 
 // every edge into the prologue. Biased frames need a separate proof.
 Image::StackAllocation outgoing_prefix(const Image &,std::uint32_t start,std::uint32_t end);
 std::optional<Win64PointerFrame> checked_pointer_frame(const Image &,std::uint32_t start,
-                                                       std::uint32_t end,const FunctionCode *code=nullptr);
+                                                       std::uint32_t end,const FunctionCode *code=nullptr,
+                                                       FrameAnchor anchor=FrameAnchor::AfterAllocation);
 // Every unresolved register exit restores a verified Win64 frame.
 bool restored_register_exits(const Image &image,const FunctionCode &code);
 // A verified teardown also allows nearby physical writes in a point query.

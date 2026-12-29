@@ -795,7 +795,8 @@ struct FlowAnalysis {
     std::shared_ptr<const FunctionCFG> cfg;
     OriginScan scan() const {
         OriginScan query(origin);
-        query.context.program=&cfg->micro_ir();
+        query.context.graph=cfg.get();
+        query.caller_cfg=cfg.get();
         return query;
     }
     std::optional<bool> padded_exit;
@@ -1524,7 +1525,7 @@ struct OriginHistory {
 // The shared SSA cut rejects a lap with a bypass, extra entry or
 // second update. Only replay the incoming expression for presentation.
 std::optional<NativeAnswer> induction_source(const FlowAnalysis &g,const Image &image,unsigned header,
-        std::uint32_t entry,std::string_view reg,bool known_entry) {
+        std::uint32_t entry,std::string_view reg,bool known_entry,bool show_candidates) {
     auto budget=origin_join_work(*g.cfg);
     auto effect=induction_effect(image,*g.cfg,entry,header,reg,budget);
     if (!effect) return {};
@@ -1538,14 +1539,17 @@ std::optional<NativeAnswer> induction_source(const FlowAnalysis &g,const Image &
     }
     auto source=g.scan();
     source.expand_returns=true;
+    source.show_candidates=show_candidates;
     auto out=origin_query(image,entry,use,reg,UINT32_MAX,path,known_entry,&source);
+    source.qualify(out);
     const bool initial_unknown=source.uncertain || !source.pending.empty();
     if (!effect->update && out.lines.empty()) return {};
     out.scope=std::string(effect->update ? "loop-carried " : "loop invariant ")+std::string(reg)+" at +0x"+hex_rva(use);
     if (initial_unknown) out.scope+="; initial source unresolved";
     source.assumptions.note(out,image);
     if (effect->update) {
-        if (!out.lines.empty()) out.lines.front().text.insert(0,"initial: ");
+        if (source.candidate_from<out.lines.size()) out.lines[source.candidate_from].text.insert(0,"initial: ");
+        else if (source.candidate_from==UINT32_MAX && !out.lines.empty()) out.lines.front().text.insert(0,"initial: ");
         effect->update->text.insert(0,"each iteration: ");
         out.lines.push_back(std::move(*effect->update));
     }
@@ -1844,18 +1848,40 @@ std::vector<NativeLine> joined_inputs(const FlowAnalysis &g,const Image &image,s
 }
 
 NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned header,std::uint32_t entry,
-                         std::string_view reg,bool known_entry,bool base,std::vector<DeferredLoad> &loads,unsigned offset) {
+                         std::string_view reg,bool known_entry,bool base,std::vector<DeferredLoad> &loads,unsigned offset,
+                         bool show_candidates) {
     NativeAnswer out;
     std::vector<NativeLine> inputs;
-    if (auto loop=induction_source(g,image,header,entry,reg,known_entry)) out=std::move(*loop);
+    if (auto loop=induction_source(g,image,header,entry,reg,known_entry,show_candidates)) out=std::move(*loop);
     else {
         unsigned remaining=origin_join_work(*g.cfg);
-        auto defs=origin_definitions(*g.cfg,g.origin,image,g.cfg->blocks[header].first,entry,reg,known_entry,remaining);
+        auto defs=origin_definitions(*g.cfg,g.origin,image,g.cfg->blocks[header].first,entry,reg,known_entry,remaining,show_candidates);
+        // Save writer identity before adding operand text. A function
+        // input and a writer can share the first instruction's address.
+        std::set<std::pair<std::uint32_t,std::string>> seen;
+        if (!defs.barriers.empty())
+            for (const auto &row:defs.lines) seen.emplace(row.rva,row.text);
         if (known_entry && !defs.bounded && remaining) inputs=joined_inputs(g,image,entry,reg,defs,remaining,loads,offset);
+        // Leave all ordinary writers and barriers in place. Spend only
+        // the unused budget on one-level SSA requests before the calls.
+        // The same writer can also reach this use without an assumption.
+        if (!defs.bounded && !defs.barriers.empty()) {
+            for (auto pos:defs.barriers) {
+                auto prior=origin_definitions(*g.cfg,g.origin,image,pos,entry,reg,known_entry,remaining);
+                if (prior.bounded || !remaining) {defs.bounded=true;break;}
+                for (auto &line:prior.lines) {
+                    if (!seen.emplace(line.rva,line.text).second) continue;
+                    line.text+=OriginScan::condition;
+                    defs.lines.push_back(std::move(line));
+                    defs.assumptions.merge(prior.assumptions);
+                }
+            }
+        }
         out.lines=std::move(defs.lines);
         out.scope="reaching definitions at control-flow join";
         if (defs.bounded) out.scope+="; partial: predecessor search budget";
-        else if (defs.unknown || out.lines.empty()) out.scope+="; additional sources unresolved";
+        if (!defs.barriers.empty() || (!defs.bounded && (defs.unknown || out.lines.empty())))
+            out.scope+="; additional sources unresolved";
         defs.assumptions.note(out,image);
     }
     if (base) for (auto &row:out.lines) row.text.insert(0,"base: ");
@@ -4419,6 +4445,8 @@ static NativeAnswer local_evidence(const Image &image,FlowAnalysis &g,FlowRange 
     auto source=g.scan();
     StackOrigin fields;
     if (mode==NativeMode::Origin && !vector && !g.code.overlapping && !g.code.resume) {
+        source.show_candidates=function_entry && g.code.partial.empty() && !g.code.switch_limited && !image.sysv_abi() &&
+            !g.cfg->has_extra_entry(range.start) && !image.go_code(range.start);
         source.stack_fields=&fields;
         source.complete_return=function_entry && reached && !join && repeats.empty() &&
             g.code.partial.empty() && !g.cfg->has_extra_entry(range.start) && g.cfg->blocks.size()==1 &&
@@ -4446,6 +4474,7 @@ static NativeAnswer local_evidence(const Image &image,FlowAnalysis &g,FlowRange 
     if (!fields.stores.empty()) {
         result.scope+="; stack read parts";
         append_stack_fields(g,image,range.start,fields,result,limit,function_entry,walk);
+        source.qualify(result);
         annotate(result);
         return result;
     }
@@ -4455,7 +4484,8 @@ static NativeAnswer local_evidence(const Image &image,FlowAnalysis &g,FlowRange 
             return std::move(*path);
         }
     }
-    if (join && walk && (source.needs_stack_path || source.needs_operand_paths || !source.xmm_pending.empty())) {
+    if (join && walk && source.candidate_from==UINT32_MAX &&
+        (source.needs_stack_path || source.needs_operand_paths || !source.xmm_pending.empty())) {
         if (auto paths=joined_paths(g,image,block,range.start,target,reg,prefix.path(),
                                     function_entry,limit,source.needs_stack_path ? JoinKind::Stack : JoinKind::Operands,
                                     source.follow_xmm)) {
@@ -4482,7 +4512,7 @@ static NativeAnswer local_evidence(const Image &image,FlowAnalysis &g,FlowRange 
     bool missing_base=false;
     if (join && walk && !source.pending.empty()) {
         auto extra=join_origin(g,image,block,range.start,source.pending,function_entry,source.pending_base,
-                               loads,static_cast<unsigned>(result.lines.size()));
+                               loads,static_cast<unsigned>(result.lines.size()),source.show_candidates);
         // A complete frame proof supplies the base even if a separate
         // register search did not reach the prologue.
         missing_base=source.pending_base && source.stack_read && extra.lines.empty() && loads.size()==1;
@@ -4502,6 +4532,7 @@ static NativeAnswer local_evidence(const Image &image,FlowAnalysis &g,FlowRange 
         for (auto &row:result.lines) if (row.rva==run.last)
             row.text+=" ("+std::to_string(run.count)+" consecutive, first +0x"+hex_rva(run.first)+")";
     }
+    source.qualify(result);
     annotate(result);
     return result;
 }

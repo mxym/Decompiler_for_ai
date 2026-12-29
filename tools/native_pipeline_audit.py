@@ -146,12 +146,14 @@ FOLDS = {
     "read-paths": ("AbiEquation", "abi_inputs<Entry>(cfg,cfg.block_at(first),unsigned(cfg.blocks.size()),start,credit,"),
     "returns": ("ScalarCoverage", "ReturnProjection returns(function_cfg(image,code),work);"),
     "callee-writes": ("AbiEquation", "if (!abi_inputs(cfg,0,count,initial,work.remaining,run)) {"),
-    "returned-effects": ("AbiEquation", "} else if (!abi_inputs(cfg,0,count,Depth{},credit,run)) return {};"),
+    "returned-effects": ("AbiEquation", "} else if (!abi_inputs(cfg,0,count,Depth{},credit,run)) return {};",
+                         "return abi_inputs(cfg,0,count,initial,credit,run) && visited==count;"),
     "adjacent-table": ("FunctionCFG", "const auto live=cfg.reaching(cfg.block_at(uses));"),
     "relative-roots": ("CFGIncoming", "incoming.build(after,stream.code.ops,{},{});"),
     "probed-allocation": ("InputValues", "r={.zero=r.zero,.checked=exact};"),
     "stored-width": ("AbiInputs", "abi_inputs(cfg,0,unsigned(cfg.blocks.size())"),
     "returned-objects": ("PointerEffects", "pointers.project(image,target,work).returned"),
+    "call-history": ("CallFootprint", "if (!joined(cfg,credit,SavedInput::Addresses{})) saved->prefix(decoder,cfg.instructions);"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

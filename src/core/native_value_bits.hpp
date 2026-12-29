@@ -409,6 +409,9 @@ public:
     EdgeConstraints() {
         for (auto &r:regs) r={next++,UINT64_MAX};
     }
+    void literal(unsigned reg,U64 value) {
+        if (reg<regs.size()) regs[reg]={next++,UINT64_MAX,value};
+    }
     bool step(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,bool taken=false) {
         if (!ordinary(ins)) return false;
         const auto m=ins.mnemonic;
@@ -538,8 +541,14 @@ inline Result gpr_definition(const ZydisDecodedInstruction &ins,const ZydisDecod
         const auto base=mem.base==ZYDIS_REGISTER_NONE ? Result::exact(0) : read(mem.base);
         auto add=Result::exact(U64(mem.disp.value));
         if (mem.index!=ZYDIS_REGISTER_NONE) {
-            const auto index=mem.index==mem.base ? base : read(mem.index);
-            const auto scaled=Result::arithmetic(ZYDIS_MNEMONIC_IMUL,width,index,Result::exact(mem.scale));
+            // Two uses of one physical input are correlated. Evaluating
+            // separate addends loses parity and invents cross-products
+            // of sparse alternatives. Reduce modulo the destination width.
+            if (mem.index==mem.base) {
+                const auto product=Result::arithmetic(ZYDIS_MNEMONIC_IMUL,width,base,Result::exact(1+mem.scale));
+                return Result::arithmetic(ZYDIS_MNEMONIC_ADD,width,product,add);
+            }
+            const auto scaled=Result::arithmetic(ZYDIS_MNEMONIC_IMUL,width,read(mem.index),Result::exact(mem.scale));
             add=Result::arithmetic(ZYDIS_MNEMONIC_ADD,width,scaled,add);
         }
         return Result::arithmetic(ZYDIS_MNEMONIC_ADD,width,base,add);

@@ -128,7 +128,18 @@ struct Image {
     bool runtime_start(std::uint32_t rva,std::pair<std::uint32_t,std::uint32_t> &interior) const;
     struct StackAllocation {
         std::uint32_t begin, body, end, bytes, probe_call=0, first_save=UINT32_MAX;
+        // Original register values pushed at the offsets certified by unwind
+        // data. This does not by itself prove restoration on any exit.
+        unsigned pushed=0,saved_bytes=0;
+        // Byte mask for saves in the caller's incoming Win64 home space.
+        std::uint32_t saved_home=0;
+        std::int64_t stack_pointer() const {return -std::int64_t(bytes)-saved_bytes;}
         unsigned outgoing() const { return std::min(bytes,first_save); }
+        static std::uint32_t home_bytes(std::int64_t start,std::int64_t end) {
+            const auto lo=std::clamp<std::int64_t>(start,8,40)-8;
+            const auto hi=std::clamp<std::int64_t>(end,8,40)-8;
+            return lo>=hi ? 0 : std::uint32_t((UINT64_C(1)<<hi)-(UINT64_C(1)<<lo));
+        }
     };
     // An in-prologue request must identify the verified probe call itself.
     std::optional<StackAllocation> fixed_stack_allocation(std::uint32_t call,bool at_probe=false) const;

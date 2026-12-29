@@ -54,10 +54,11 @@ struct BranchFlags {
     NativeLine describe(const Image &image,const Writer &writer,const FloatOperands &values={}) const;
 };
 struct OriginAssumptions {
-    bool callee_save=false, call_frame=false, unwind_frame=false, normal_return=false;
+    bool callee_save=false, call_frame=false, unwind_frame=false, normal_return=false, array_bounds=false;
     void merge(const OriginAssumptions &other) {
         callee_save|=other.callee_save; call_frame|=other.call_frame; unwind_frame|=other.unwind_frame;
         normal_return|=other.normal_return;
+        array_bounds|=other.array_bounds;
     }
     void note(NativeAnswer &out,const Image &image) const {
         auto append=[&](std::string_view tag) {if (out.scope.find(tag)==out.scope.npos) out.scope+=tag;};
@@ -65,6 +66,7 @@ struct OriginAssumptions {
         if (call_frame) append(image.sysv_abi() ? "; assumes SysV call frame" : "; assumes Win64 call frame");
         if (unwind_frame) append("; assumes PE unwind frame");
         if (normal_return) append("; assuming normal return");
+        if (array_bounds) append("; assumes local array bounds");
     }
 };
 struct BoundReturn;
@@ -82,16 +84,20 @@ struct OriginDefinitions {
     std::vector<NativeLine> lines;
     OriginAssumptions assumptions;
     bool unknown=false,bounded=false,incoming=false;
+    std::vector<unsigned> barriers;
 };
 unsigned origin_join_work(const FunctionCFG &cfg);
 OriginDefinitions origin_definitions(const FunctionCFG &cfg,OriginCache &cache,const Image &image,
-        unsigned before,std::uint32_t entry,std::string_view reg,bool known_entry,unsigned &remaining);
+        unsigned before,std::uint32_t entry,std::string_view reg,bool known_entry,unsigned &remaining,
+        bool show_candidates=false);
 struct StackOrigin;
 struct OriginScan {
     struct Context {
         OriginCache *cache=nullptr;
         bool separate_inputs=false;
-        const MicroIR *program=nullptr;
+        // Same-function scalar facts and decodes only. An operand
+        // cannot acquire the explicit caller's alias assumptions.
+        const FunctionCFG *graph=nullptr;
         // Borrowed only by an immediate callee evidence query.
         const FunctionCode *leaf=nullptr;
     } context;
@@ -166,6 +172,26 @@ struct OriginScan {
     // A call-site proof can inspect the preceding frame, but this step
     // must leave earlier register definitions to the SSA query.
     bool only_call = false;
+    // Only the explicit query owns this caller graph. Do not propagate
+    // it through nested callee views or speculative operand scans.
+    const FunctionCFG *caller_cfg=nullptr;
+    // Presentation-only continuation behind an explicit, unresolved
+    // save. Never inherited by operand, vector or nested call queries.
+    bool show_candidates=false,several_calls=false;
+    unsigned candidate_from=UINT32_MAX;
+    static constexpr std::string_view condition=" [if reached and preserved]";
+    void qualify(NativeAnswer &out) const {
+        constexpr std::string_view all=" [if reached and preserved by all calls]";
+        for (auto i=candidate_from;i<out.lines.size();++i) {
+            auto &text=out.lines[i].text;
+            if (text.ends_with(all)) continue;
+            const bool nested=text.ends_with(condition);
+            if (nested) text.resize(text.size()-condition.size());
+            text+=nested || several_calls ? all : condition;
+        }
+        if (candidate_from!=UINT32_MAX && out.scope.find("unresolved")==out.scope.npos)
+            out.scope+="; callee preservation unproved, earlier source unresolved";
+    }
     bool possible_return = false;
     bool expand_select = true;
     bool expand_operands = true;

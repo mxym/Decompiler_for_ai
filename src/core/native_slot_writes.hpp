@@ -3,7 +3,6 @@
 #include "native_abi_inputs.hpp"
 #include "native_memory_ssa.hpp"
 #include "native_micro_ir.hpp"
-#include <map>
 
 namespace dfa::native {
 
@@ -50,7 +49,7 @@ private:
         AbiFrame frame;
         bool saved=false,closing=false,loaded=false;
         std::array<Address,16> regs{};
-        std::map<int,Address> copies;
+        PointerSpills<Address> copies;
         Outputs outputs;
 
         unsigned weight() const {return unsigned(copies.size())+outputs.count;}
@@ -63,10 +62,7 @@ private:
                 regs[i]={};
                 changed=true;
             }
-            changed|=std::erase_if(copies,[&](const auto &item) {
-                const auto found=other.copies.find(item.first);
-                return found==other.copies.end() || found->second!=item.second;
-            })!=0;
+            changed|=copies.merge(other.copies);
             return AbiChange{changed};
         }
 
@@ -85,7 +81,7 @@ private:
             if (frame_slot(src,64)) {
                 const auto at=frame.address(src);
                 if (local(at,bytes,abi)) {
-                    if (auto it=copies.find(at);bytes==8 && it!=copies.end()) value=it->second;
+                    if (bytes==8) value=copies.load(at);
                     return true;
                 }
                 if (bytes!=8 || at<int(abi.entry_stack()) || at>512 || at%8) return false;
@@ -108,11 +104,7 @@ private:
             if (frame_slot(dst,64)) {
                 const auto at=frame.address(dst);
                 if (!local(at,bytes,abi)) return false;
-                const MemoryDef write{at,bytes};
-                std::erase_if(copies,[&](const auto &cell) {
-                    return write.alias({cell.first,64})!=AliasClass::NoAlias;
-                });
-                if (value) copies.emplace(at,value);
+                copies.store({at,bytes},bool(value),value);
                 return true;
             }
             if (loaded || value.offset || value.load || value.input>abi.gprs.size() ||

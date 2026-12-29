@@ -14,6 +14,15 @@ def check(exe, path):
         (choose, (0, 5)),
         (choose + "6bc005", (0, 25)),
         (choose + "6bc005 83e01f", (0, 25)),
+        (choose + "8d440001", (1, 11)),         # LEA EAX,[RAX+RAX+1]
+        (choose + "488d440001", (1, 11)),
+        ("8d440901 83e001", (1,)),              # correlated RCX terms
+        ("488d440901 83e001", (1,)),
+        ("8d440a01 83e001", (0, 1)),           # independent RCX and RDX
+        ("67488d440901 83e001", (0, 1)),       # no 64-bit address proof
+        ("b800000080 8d440001 48c1e820", (0,)),
+        ("b800000080 488d440001 48c1e820", (1,)),
+        ("48b8ffffffffffffffff 488d440003", (1,)),  # full-width wrap
         ("31c0 b0ff 0401", (0,)),               # AL wraps independently
         ("b801120000 86e0", (0x112,)),         # AL and AH exchange
         ("b8ff000000 6698", (65535,)),         # CBW
@@ -56,6 +65,37 @@ def dataflow(exe, path):
     load = "8b449108" if path.suffix == ".dll" else "8b449708"
     initial = "ba03000000 "
     dynamic = "arg1[rdx*4]+0x8 read32"
+    # For OR==0 both captured conditions are false. For AND!=0 both
+    # are true. Exercise either branch orientation, AH/AL separation,
+    # a changed flag before SETcc and a clobber after the byte capture.
+    compare = "89d2 83fa03 "
+    for prefix, offset in (
+        (compare + "0f95c0 08d8 7504", 20),
+        (compare + "0f95c0 08d8 7401 c3", 20),
+        (compare + "0f94c0 20d8 7404", 20),
+        (compare + "0f94c0 20d8 7501 c3", 20),
+        (compare + "0f95c4 08e3 7504", 20),       # SETNE AH, OR BL, AH
+        (compare + "0f95c0 b400 08d8 7504", 20),
+        (compare + "0f95c0 31db 08d8 7504", 20),
+        (compare + "ffc3 0f92c0 83fa04 0f93c3 08d8 7504", 20),  # INC preserves CF
+        (compare + "0f93c0 83fa04 0f92c3 20d8 7404", 20),
+        (compare + "0f95c0 b000 08d8 7504", None),
+        (compare + "31db 0f95c0 08d8 7504", None),
+        (compare + "0f95c0 b209 08d8 7504", None),
+        (compare + "0f95c2 08da 7504", None),
+        (compare + "0f95c0 08d8 85db 7504", None),
+        (compare + "0f95c0 08d8 7404", None),
+        (compare + "0f94c0 20d8 7504", None),
+        ("83fa03 0f95c0 08d8 7504", None),  # RDX high half unknown
+        ("83fa20 7c0f 83fa3f 7f0a 81e2e0ffff7f", 136),  # [32,63] rounded down by 32
+        ("83fa20 7c0f 83fa3f 7f0a 81e2dfffff7f", None),  # non-monotone mask
+    ):
+        fixture(path, prefix + " " + load + " c3")
+        first, _, again = session(exe, path, "fields 1000", "explain 1000", "fields 1000")
+        assert first == again
+        expected = dynamic if offset is None else f"arg1+0x{offset:x} read32"
+        assert text(first) == [expected], (prefix, first)
+
     for prefix, suffix, offset in (
         (initial + "90 " * 2048, "", 20),
         (initial + "ffc2 " * 500, "", 2020),

@@ -82,6 +82,7 @@ struct Program {
     U32 entry;
     const FunctionCode *code=nullptr;
     const FlowListing *listing=nullptr;
+    const IntegerInputs *actual=nullptr;
 
     const FunctionOp &at(unsigned pos) const {
         return code->ops.find(cfg.instructions[pos].ip)->second;
@@ -100,6 +101,7 @@ struct Program {
     }
     unsigned incoming(unsigned pos) const {
         if (code) return at(pos).incoming;
+        if (!listing) return unsigned(!cfg.predecessors(cfg.owner[pos]).empty());
         const auto ip=cfg.instructions[pos].ip;
         const auto it=std::ranges::lower_bound(listing->labels,ip);
         if (it==listing->labels.end() || *it!=ip) return 0;
@@ -177,9 +179,10 @@ struct IntegerQuery : Program {
     unsigned &work;
     unsigned guards=2048;
     bool bounded=false,unchanged_entry=false;
+    bool intervals=actual && std::ranges::any_of(actual->loads,[](const auto &n){return n.value!=n.last;});
     ProofRange witnesses;
     struct Node {
-        enum Kind { Read,Unknown,Merge,Write,Guard } kind;
+        enum Kind { Read,Unknown,Merge,Write,Guard,Actual } kind;
         unsigned position,reg;
         unsigned input=none,user=none;
         unsigned slot=0;
@@ -205,6 +208,9 @@ struct IntegerQuery : Program {
     std::vector<Write> writes;
     std::vector<Guard> bounds;
     std::unordered_map<U64,unsigned> reads;
+    // A grouped caller projection shares the physical definition and
+    // the guarded incoming edges, even when the uses have different IPs.
+    std::optional<std::unordered_map<U64,unsigned>> equations;
 
     bool spend() {
         if (!work) { bounded=true; return false; }
@@ -250,25 +256,132 @@ struct IntegerQuery : Program {
         return from.fall==parent && from.taken!=parent && cfg.instructions[from.last].flow==Flow::Conditional &&
                forced(from.last)==true;
     }
-    unsigned comparison(unsigned branch,unsigned reg) {
-        const auto jump=decode(branch);
-        if (!jump || !jump.ins->cpu_flags || !jump.ins->cpu_flags->tested) return none;
-        const auto first=cfg.blocks[cfg.owner[branch]].first;
-        for (auto pos=branch;pos>first;) {
-            if (!probe()) return none;
-            --pos;
-            const auto item=decode(pos);
-            if (!item) return none;
+    struct Writer {
+        unsigned position=none;
+        MicroOp op;
+    };
+    // Search only the straight-line prefix. An intervening write to the
+    // value being constrained invalidates the captured comparison, even
+    // if it leaves the predicate byte and the flags untouched.
+    Writer local_writer(unsigned before,unsigned reg,SSARegister wanted) {
+        const auto first=cfg.blocks[cfg.owner[before]].first;
+        for (auto pos=before;pos>first;) {
+            if (!probe()) return {};
+            auto item=decode(--pos);
+            if (!item) return {};
             const auto &ins=*item.ins;
             if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) ||
-                fixed_width::literal_barrier(ins,image.pe.subsystem)) return none;
-            if (ins.operand_count_visible==2 &&
-                (ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_TEST)) return pos;
-            if ((item.flags().written&jump.ins->cpu_flags->tested) || item.gpr(reg).written) return none;
+                fixed_width::literal_barrier(ins,image.pe.subsystem) || item.gpr(reg).written) return {};
+            if (wanted.access(item).written) return {pos,std::move(item)};
         }
-        return none;
+        return {};
     }
-
+    Writer condition(unsigned pos,unsigned reg,const MicroOp &op) {
+        const auto flags=op.flags().read;
+        return flags ? local_writer(pos,reg,{SSARegister::Bank::Flag,0,flags}) : Writer{};
+    }
+    static Step transfer_edge(const auto &item,const ZydisDecodedInstruction &ins) {
+        if (item.target==UINT32_MAX || ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) return Step::Barrier;
+        if (item.flow==Flow::Conditional &&
+            !((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
+              (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80))) return Step::Barrier;
+        return Step::Pass;
+    }
+    // A comparison on a source lane also constrains its surviving
+    // copy. Both must have stayed unchanged back to one physical MOV.
+    // In particular, a byte guard cannot validate the upper word.
+    bool compared_copy(unsigned at,unsigned reg,const ZydisDecodedOperand &arg) {
+        if (!intervals || arg.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            !arg.size || fixed_width::byte_shift(arg.reg.value)) return false;
+        const auto original=gpr_number(arg.reg.value);
+        if (original<0 || original==4) return false;
+        const auto offered=std::min(work/8,guards);
+        if (!offered) return false;
+        unsigned left=offered;
+        const BraunSSA ssa(cfg,entry,at,left,[&](unsigned i) {
+            const auto op=decode(i);
+            if (!op) return Step::Barrier;
+            const auto &item=cfg.instructions[i];
+            if (item.flow==Flow::Jump || item.flow==Flow::Conditional) return transfer_edge(item,*op.ins);
+            if (fixed_width::literal_barrier(*op.ins,image.pe.subsystem) ||
+                op.gpr(original).written) return Step::Barrier;
+            return op.gpr(reg).written ? Step::Write : Step::Pass;
+        });
+        work-=offered-left;
+        if (ssa.bounded() || !ssa.size() || ssa[ssa.root()].kind!=BraunSSA::Kind::Write || !probe()) return false;
+        const auto writer=ssa[ssa.root()].position;
+        const auto op=decode(writer);
+        if (!op || op.ins->operand_count_visible!=2 ||
+            (op.ins->mnemonic!=ZYDIS_MNEMONIC_MOV && op.ins->mnemonic!=ZYDIS_MNEMONIC_MOVZX) ||
+            op.gpr(reg).replaced!=UINT64_MAX || op.operands[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            gpr_number(op.operands[0].reg.value)!=int(reg)) return false;
+        const auto &src=op.operands[1];
+        if (src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.size<arg.size ||
+            gpr_number(src.reg.value)!=original || fixed_width::byte_shift(src.reg.value)) return false;
+        witnesses.include(cfg.instructions[writer].ip);
+        return true;
+    }
+    const IntegerInputs::Load *load(unsigned pos) const {
+        if (!actual || actual->loads.empty()) return nullptr;
+        const auto it=std::ranges::lower_bound(actual->loads,pos,{},&IntegerInputs::Load::position);
+        return it!=actual->loads.end() && it->position==pos ? &*it : nullptr;
+    }
+    unsigned compare(const Writer &source,unsigned pos,unsigned reg,unsigned input,unsigned cc) {
+        const auto &[at_cmp,cmp]=source;
+        if (!cmp || cmp.ins->operand_count_visible!=2 || cc<2 || cc==10 || cc==11 ||
+            (cmp.ins->mnemonic!=ZYDIS_MNEMONIC_CMP && cmp.ins->mnemonic!=ZYDIS_MNEMONIC_TEST)) return input;
+        const bool test=cmp.ins->mnemonic==ZYDIS_MNEMONIC_TEST;
+        if (test) {
+            if (cc==2) return none;
+            if (cc==3) return input;
+            if (cc==6 || cc==7) cc-=2;
+            if (cc==12 || cc==13) cc-=4;
+        } else if (cc==8 || cc==9) return input;
+        const auto matches=[&](const auto &arg) {
+            return arg.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(arg.reg.value)==int(reg);
+        };
+        bool reversed=!matches(cmp.operands[0]);
+        if (reversed && !matches(cmp.operands[1])) {
+            if (!(cmp.operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+                  (test && cmp.operands[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                   cmp.operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                   cmp.operands[0].reg.value==cmp.operands[1].reg.value)) ||
+                !compared_copy(at_cmp,reg,cmp.operands[0])) return input;
+            reversed=false;
+        }
+        if (reversed && !test) {
+            if (cc>=12) cc^=3;
+            else if (cc!=4 && cc!=5) cc^=5;
+        }
+        const auto &arg=cmp.operands[reversed],&other=cmp.operands[!reversed];
+        const unsigned width=arg.size;
+        if (width!=8 && width!=16 && width!=32 && width!=64) return input;
+        const auto mask=fixed_width::low(width);
+        Guard guard{cc,width,byte_shift(arg.reg.value)};
+        guard.test=test;
+        auto right=none;
+        if (other.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) guard.rhs=other.imm.value.u&mask;
+        else if (other.type==ZYDIS_OPERAND_TYPE_MEMORY && other.size==32 && width==32) {
+            const auto *value=load(at_cmp);
+            if (!value || value->last!=value->value) return input;
+            guard.rhs=value->value;
+        } else if (other.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            if (other.reg.value==arg.reg.value) {
+                if (!test) return Bound(cc,width,0,0,nullptr).apply(V::exact(0)).is_bottom() ? none : input;
+                guard.rhs=mask;
+            } else {
+                guard.other_shift=byte_shift(other.reg.value);
+                right=read(at_cmp,gpr_number(other.reg.value));
+            }
+        } else return input;
+        const auto id=add(Node::Guard,static_cast<unsigned>(bounds.size()));
+        witnesses.include(cfg.instructions[at_cmp].ip);
+        witnesses.include(cfg.instructions[pos].ip);
+        bounds.push_back(guard);
+        link(id,input);
+        if (right!=none) link(id,right,1);
+        return id;
+    }
     // The control-flow CSR deduplicates parallel endpoints. If a Jcc has
     // the same destination on both arms, neither guard holds there.
     unsigned guarded(unsigned parent,unsigned dest,unsigned reg,unsigned input) {
@@ -287,50 +400,34 @@ struct IntegerQuery : Program {
         if (const auto fixed=forced(pos);fixed && *fixed!=taken) return none;
         unsigned cc=(ins.opcode&15)^!taken;
         if (cc<2 || cc==10 || cc==11) return input;
-        const auto at_cmp=comparison(pos,reg);
-        if (at_cmp==none) return input;
-        const auto cmp=decode(at_cmp);
-        if (!cmp || cmp.operands.size()<2) return input;
-        const bool test=cmp.ins->mnemonic==ZYDIS_MNEMONIC_TEST;
-        if (test) {
-            if (cc==2) return none;
-            if (cc==3) return input;
-            if (cc==6 || cc==7) cc-=2;
-            if (cc==12 || cc==13) cc-=4;
-        } else if (cc==8 || cc==9) return input;
-        const auto matches=[&](const auto &arg) {
-            return arg.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(arg.reg.value)==int(reg);
-        };
-        const bool reversed=!matches(cmp.operands[0]);
-        if (reversed && !matches(cmp.operands[1])) return input;
-        if (reversed && !test) {
-            if (cc>=12) cc^=3;
-            else if (cc!=4 && cc!=5) cc^=5;
+        const auto source=condition(pos,reg,op);
+        if (!source.op) return input;
+        const auto &writer=*source.op.ins;
+        // OR==0 proves both input bytes zero. AND!=0 proves both
+        // nonzero. Only the last exact SETcc for that byte can supply
+        // the corresponding condition. A later flag writer before the
+        // logic operation is harmless once SETcc has captured its bit.
+        const bool clear=writer.mnemonic==ZYDIS_MNEMONIC_OR && cc==4;
+        const bool set=writer.mnemonic==ZYDIS_MNEMONIC_AND && cc==5;
+        if (!(clear || set)) return compare(source,pos,reg,input,cc);
+        if (writer.operand_count_visible!=2) return input;
+        Reg prior=ZYDIS_REGISTER_NONE;
+        for (const auto &arg:source.op.operands.first(2)) {
+            if (arg.type!=ZYDIS_OPERAND_TYPE_REGISTER || arg.size!=8 || arg.reg.value==prior) continue;
+            const auto index=gpr_number(arg.reg.value);
+            if (index<0) continue;
+            prior=arg.reg.value;
+            const auto byte=local_writer(source.position,reg,{SSARegister::Bank::Gpr,unsigned(index),
+                                                             UINT64_C(255)<<byte_shift(prior)});
+            if (!byte.op || byte.op.ins->meta.category!=ZYDIS_CATEGORY_SETCC ||
+                byte.op.ins->opcode_map!=ZYDIS_OPCODE_MAP_0F || byte.op.ins->operand_count_visible!=1 ||
+                byte.op.operands[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                byte.op.operands[0].reg.value!=prior) continue;
+            const auto captured=condition(byte.position,reg,byte.op);
+            input=compare(captured,pos,reg,input,unsigned(byte.op.ins->opcode&15)^unsigned(clear));
+            if (input==none) break;
         }
-        const auto &arg=cmp.operands[reversed],&other=cmp.operands[!reversed];
-        const unsigned width=arg.size;
-        if (width!=8 && width!=16 && width!=32 && width!=64) return input;
-        const auto mask=fixed_width::low(width);
-        Guard guard{cc,width,byte_shift(arg.reg.value)};
-        guard.test=test;
-        auto right=none;
-        if (other.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) guard.rhs=other.imm.value.u&mask;
-        else if (other.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-            if (other.reg.value==arg.reg.value) {
-                if (!test) return Bound(cc,width,0,0,nullptr).apply(V::exact(0)).is_bottom() ? none : input;
-                guard.rhs=mask;
-            } else {
-                guard.other_shift=byte_shift(other.reg.value);
-                right=read(at_cmp,gpr_number(other.reg.value));
-            }
-        } else return input;
-        const auto id=add(Node::Guard,static_cast<unsigned>(bounds.size()));
-        witnesses.include(cfg.instructions[at_cmp].ip);
-        witnesses.include(cfg.instructions[pos].ip);
-        bounds.push_back(guard);
-        link(id,input);
-        if (right!=none) link(id,right,1);
-        return id;
+        return input;
     }
     static V constrain(Guard g,const V &v) {
         if (g.test && (g.cc==8 || g.cc==9)) {
@@ -350,7 +447,7 @@ struct IntegerQuery : Program {
     bool complete(unsigned block) const {
         const auto first=cfg.blocks[block].first;
         if (scope==IntegerScope::Local || alternate(first)) return false;
-        const bool counted=code || !listing->incoming.empty();
+        const bool counted=code || (listing && !listing->incoming.empty());
         auto expected=counted ? incoming(first) : 0u;
         for (const auto pred:cfg.predecessors(block)) {
             const auto &b=cfg.blocks[pred];
@@ -366,7 +463,17 @@ struct IntegerQuery : Program {
     }
 
     V transfer(const Write &def,const auto &source,unsigned &slot) const {
-        const auto memory=[](const auto &,unsigned) -> std::optional<U64> { return {}; };
+        std::optional<U64> number;
+        if (const auto *it=load(def.position)) {
+            if (it->value==it->last) number=it->value;
+            else if (!def.access.operand && def.op.ins->mnemonic==ZYDIS_MNEMONIC_MOVZX &&
+                     def.op.ins->operand_count_visible==2 && def.op.operands[0].size>=32 &&
+                     def.op.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                     def.op.operands[1].size && def.op.operands[1].size<32 &&
+                     it->last<=fixed_width::low(def.op.operands[1].size))
+                return fixed_width::Facts{}.range(it->value,it->last);
+        }
+        const auto memory=[&](const auto &,unsigned){return number;};
         return fixed_width::written_gpr(def.op,def.access,source,memory,scope==IntegerScope::Index,
                                         scope!=IntegerScope::Local,def.address ? &slot : nullptr);
     }
@@ -384,13 +491,7 @@ struct IntegerQuery : Program {
             auto instruction=decode(pos);
             if (!instruction) return Step::Barrier;
             const auto &ins=*instruction.ins;
-            if (item.flow==Flow::Jump || item.flow==Flow::Conditional) {
-                if (item.target==UINT32_MAX || ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) return Step::Barrier;
-                if (item.flow==Flow::Conditional &&
-                    !((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
-                      (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80))) return Step::Barrier;
-                return Step::Pass;
-            }
+            if (item.flow==Flow::Jump || item.flow==Flow::Conditional) return transfer_edge(item,ins);
             if (fixed_width::literal_barrier(ins,image.pe.subsystem)) return Step::Barrier;
             const auto access=instruction.gpr(reg);
             if (address && (named(pos) || !visible_data(ins) || (instruction.gprs().written&(1u<<4))))
@@ -407,14 +508,28 @@ struct IntegerQuery : Program {
             !incoming(0) && !alternate(0)) unchanged_entry=true;
         // Keep the raw operands of each phi. Even if all refer to the
         // same register definition their individual bounds can differ.
+        const auto seed=actual && (actual->known&(1u<<reg)) ?
+            add(Node::Actual,0,reg) : 0u;
         const auto base=static_cast<unsigned>(nodes.size());
         const auto mapped=[&](unsigned arg) {
+            if (arg==BraunSSA::entry) return seed;
             return arg<first ? 0u : arg==first ? id : base+(arg-first-1);
         };
         for (auto i=first+1;i<ssa.size();++i) add(Node::Unknown);
         for (auto i=first;i<ssa.size();++i) {
             const auto n=mapped(i);
             const auto &node=ssa[i];
+            if (equations && (node.kind==BraunSSA::Kind::Write || node.kind==BraunSSA::Kind::Phi)) {
+                const bool write=node.kind==BraunSSA::Kind::Write;
+                const auto key=(U64(write ? node.position : node.block)*16+reg)*2+write;
+                const auto [it,fresh]=equations->try_emplace(key,n);
+                if (!fresh) {
+                    if (write) ++writer;
+                    nodes[n].kind=Node::Merge;
+                    link(n,it->second);
+                    continue;
+                }
+            }
             if (node.kind==BraunSSA::Kind::Write) {
                 const auto &def=writes[writer];
                 nodes[n].kind=Node::Write;
@@ -441,6 +556,7 @@ struct IntegerQuery : Program {
 
     V evaluate(const Node &node,const std::vector<V> &values,unsigned &slot) {
         if (node.kind==Node::Unknown) return V::top();
+        if (node.kind==Node::Actual) return V::exact(actual->values[node.reg]);
         if (node.kind==Node::Merge) {
             V result=V::bottom();
             for (auto i=node.input;i!=none;i=links[i].next_input) {
@@ -474,16 +590,39 @@ struct IntegerQuery : Program {
         },slot);
     }
 
-    IntegerProof solve(unsigned pos,unsigned reg) {
+    IntegerProof solve(unsigned pos,unsigned reg,std::span<IntegerDemand> demands={}) {
+        if (actual && demands.size()>1) equations.emplace();
         add(Node::Unknown);
         const auto root=read(pos,reg);
+        for (const auto &d:demands) read(d.position,d.reg);
         for (unsigned i=1;i<nodes.size() && !bounded;++i)
             if (nodes[i].kind==Node::Read) expand(i);
         if (bounded) return {.bounded=true};
 
+        // Widen inductive joins to a supplied count or its last valid
+        // index before falling back to Top. These are over-approximations,
+        // never imposed limits: a later iteration may cross either one.
+        std::vector<U64> thresholds;
+        if (actual && cfg.may_repeat) {
+            const auto threshold=[&](U64 value) {
+                if (value) thresholds.push_back(value-1);
+                thresholds.push_back(value);
+            };
+            for (auto known=actual->known;known;known&=known-1)
+                threshold(actual->values[std::countr_zero(known)]);
+            for (const auto &load:actual->loads) {
+                threshold(load.value);
+                if (load.value!=load.last) threshold(load.last);
+            }
+            // An immediate latch is another widening point. It does
+            // not clamp the next update if the stride skips the bound.
+            for (const auto &g:bounds) if (!g.test && !g.shift && g.width>=32 && g.rhs &&
+                                          (g.cc==4 || g.cc==5)) threshold(g.rhs);
+            std::ranges::sort(thresholds);
+        }
         // Sparse propagation. A read is revisited only when one of its
-        // inputs changes. A growing loop widens to Top. An unfinished
-        // worklist never returns a provisional constant.
+        // inputs changes. An unfinished worklist never returns a
+        // provisional constant.
         std::vector<V> values(nodes.size(),V::bottom());
         values[0]=V::top();
         std::vector<unsigned> queue;
@@ -502,7 +641,23 @@ struct IntegerQuery : Program {
             if (next==prior && node.slot==slot) continue;
             next=prior.join(next);
             if (next==prior && node.slot==slot) continue;
-            if (++node.changes>16) { next=V::top(); slot=0; }
+            if (++node.changes>16) {
+                slot=0;
+                // Widening an actual-call counter may forget its
+                // magnitude, but the low bits shared by all inputs
+                // still constrain the next iteration. They can only
+                // disappear as more paths join.
+                const auto widen=[&](U64 last=UINT64_MAX) {
+                    const auto shift=actual ? next.stride_shift() : 0u;
+                    const auto mask=shift ? fixed_width::low(shift) : U64{0};
+                    return V(fixed_width::Facts::bits(mask,next.value).range(0,last));
+                };
+                if (thresholds.empty()) next=widen();
+                else if (node.kind==Node::Merge && next.hi>prior.hi) {
+                    const auto limit=std::ranges::lower_bound(thresholds,next.hi);
+                    next=widen(limit==thresholds.end() ? UINT64_MAX : *limit);
+                }
+            }
             prior=std::move(next);
             node.slot=slot;
             for (auto i=node.user;i!=none;i=links[i].next_user) {
@@ -512,10 +667,222 @@ struct IntegerQuery : Program {
                 queue.push_back(target);
             }
         }
+        for (auto &d:demands) d.value=values[reads.at(U64(d.position)*16+d.reg)];
         return {values[root],nodes[root].slot,unchanged_entry,false,witnesses};
     }
 };
 } // namespace
+
+bool entered_registers(const Image &image,const FunctionCFG &cfg,std::span<IntegerDemand> demands,
+                       const IntegerInputs &actual,unsigned &remaining) {
+    if (demands.empty() || !remaining) return false;
+    for (const auto &d:demands)
+        if (d.position>=cfg.instructions.size() || d.reg>=16 || d.reg==4) return false;
+    const Program program{image,cfg,cfg.instructions.front().ip,nullptr,nullptr,&actual};
+    IntegerQuery query{program,IntegerScope::Index,remaining};
+    return !query.solve(demands.front().position,demands.front().reg,demands).bounded;
+}
+
+IntegerProof entered_register(const Image &image,const FunctionCFG &cfg,unsigned position,
+                              unsigned reg,const IntegerInputs &actual,unsigned &remaining) {
+    if (position>=cfg.instructions.size() || reg>=16 || reg==4 || !remaining) return {.bounded=true};
+    const Program program{image,cfg,cfg.instructions.front().ip,nullptr,nullptr,&actual};
+    IntegerQuery query{program,IntegerScope::Index,remaining};
+    return query.solve(position,reg);
+}
+
+std::optional<std::int64_t> integer_stride(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+    if (!ins.operand_count_visible) return {};
+    const auto &dst=ops[0];
+    if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(dst.reg.value)<0 ||
+        (dst.size!=32 && dst.size!=64) || !(dst.actions&ZYDIS_OPERAND_ACTION_WRITE) ||
+        (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return {};
+    const auto m=ins.mnemonic;
+    if (m==ZYDIS_MNEMONIC_INC) return 1;
+    if (m==ZYDIS_MNEMONIC_DEC) return -1;
+    if (ins.operand_count_visible!=2) return {};
+    const auto &src=ops[1];
+    if (m==ZYDIS_MNEMONIC_LEA && ins.address_width>=dst.size && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+        enclosing64(src.mem.base)==enclosing64(dst.reg.value) &&
+        src.mem.index==ZYDIS_REGISTER_NONE) return src.mem.disp.value;
+    if (src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+    const auto delta=std::int64_t(std::int32_t(src.imm.value.u));
+    if (m==ZYDIS_MNEMONIC_ADD) return delta;
+    if (m==ZYDIS_MNEMONIC_SUB) return -delta;
+    return {};
+}
+
+std::optional<WalkExtent> entered_walk(const Image &image,const FunctionCFG &cfg,
+    unsigned position,unsigned reg,unsigned base,const IntegerInputs &actual,unsigned &remaining) {
+    if (!remaining || !cfg.may_repeat || position>=cfg.instructions.size() || reg>=16 ||
+        reg==4 || reg==base || (base!=none && base>=16)) return {};
+    const Program program{image,cfg,cfg.instructions.front().ip,nullptr,nullptr,&actual};
+    const auto read=[&](unsigned i) {
+        if (!remaining) return MicroOp{};
+        --remaining;
+        return program.decode(i);
+    };
+    const auto body=cfg.owner[position];
+    const auto &b=cfg.blocks[body];
+    const BraunSSA sources(cfg,program.entry,position,remaining,[&](unsigned i) {
+        const auto op=program.decode(i);
+        if (!op || cfg.instructions[i].flow==Flow::Call || micro::opaque(*op.ins)) return Step::Barrier;
+        return op.gpr(reg).written ? Step::Write : Step::Pass;
+    });
+    const auto defs=sources.sources();
+    if (defs.unresolved || defs.from_entry || defs.writers.size()!=2) return {};
+    auto init=defs.writers[0],step=defs.writers[1];
+    if (cfg.owner[init]==body) std::swap(init,step);
+    if (cfg.owner[init]==body || cfg.owner[step]!=body || step<=position) return {};
+    const auto seed=read(init),advance=read(step);
+    if (!seed || !advance || seed.gpr(reg).replaced!=UINT64_MAX ||
+        advance.gpr(reg).replaced!=UINT64_MAX || !advance.ins->operand_count_visible ||
+        advance.operands[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        gpr_number(advance.operands[0].reg.value)!=int(reg)) return {};
+    const auto width=advance.operands[0].size;
+    if (base==none) {
+        if (direct_gpr_literal(*seed.ins,seed.operands.data())!=0) return {};
+    } else if (width!=64 || seed.ins->mnemonic!=ZYDIS_MNEMONIC_MOV ||
+               seed.ins->operand_count_visible!=2 || seed.operands[0].size!=64 ||
+               seed.operands[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+               gpr_number(seed.operands[1].reg.value)!=int(base)) return {};
+    const auto stride=U64(integer_stride(*advance.ins,advance.operands.data()).value_or(0));
+    if (!std::has_single_bit(stride) || stride>INT32_MAX) return {};
+
+    // Every re-entry after the update must take the continuing arm.
+    // For a pre-test this also holds for the first access. For a
+    // post-test the first access is checked separately below.
+    auto guard=body;
+    auto test=b.last>b.first ? read(b.last-1) : MicroOp{};
+    if (!b.split() || !test || test.ins->mnemonic!=ZYDIS_MNEMONIC_CMP) {
+        const auto preds=cfg.predecessors(body);
+        if (preds.size()!=1 || preds[0]==body) return {};
+        guard=preds.front();
+        const auto &g=cfg.blocks[guard];
+        if (!g.split() || g.last==g.first) return {};
+        test=read(g.last-1);
+    }
+    const auto &g=cfg.blocks[guard];
+    const auto jump=read(g.last);
+    if (!jump || !test || !g.split() || g.taken==g.fall ||
+        test.ins->mnemonic!=ZYDIS_MNEMONIC_CMP || test.ins->operand_count_visible!=2 ||
+        (guard==body && step>=g.last-1)) return {};
+    const auto &first=test.operands[0],&second=test.operands[1];
+    const bool swapped=first.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(first.reg.value)!=int(reg);
+    const auto &arg=swapped ? second : first,&limit=swapped ? first : second;
+    if (arg.type!=ZYDIS_OPERAND_TYPE_REGISTER || arg.size!=width ||
+        gpr_number(arg.reg.value)!=int(reg)) return {};
+    const auto m=jump.ins->mnemonic;
+    const bool neq=m==ZYDIS_MNEMONIC_JZ || m==ZYDIS_MNEMONIC_JNZ;
+    if (!neq && (swapped ? m!=ZYDIS_MNEMONIC_JNBE : m!=ZYDIS_MNEMONIC_JB)) return {};
+    const auto next=m==ZYDIS_MNEMONIC_JZ ? g.fall : g.taken;
+    const bool varying=limit.type==ZYDIS_OPERAND_TYPE_REGISTER;
+    if ((varying || guard!=body) && next!=body) return {};
+    bool valid=true;
+    if (!sources.project(1,remaining,[&](unsigned pred,unsigned to,unsigned states) {
+            if (pred==guard) return (states&4u) | (to==next ? 2u : 4u);
+            if (varying && !(pred==body && to==guard)) return states|4u;
+            return states;
+        },[&](const auto &writer,unsigned states) {
+            if (writer.position==step && states!=2) valid=false;
+        }) || !valid) return {};
+    const auto right=varying ? unsigned(gpr_number(limit.reg.value)) : none;
+    if (varying && (right>=16 || right==4 || right==reg || right==base)) return {};
+    const auto stable=[&](const auto &block) {
+        for (auto i=block.first;i<block.last;++i) if (i!=step) {
+            const auto op=read(i);
+            if (!op || micro::opaque(*op.ins) || cfg.instructions[i].flow==Flow::Call ||
+                op.gpr(reg).written || (varying && op.gpr(right).written)) return false;
+        }
+        return true;
+    };
+    if (!stable(b) || (guard!=body && !stable(g))) return {};
+
+    V bound;
+    if (!varying) {
+        if (base!=none || limit.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+        bound=V::exact(limit.imm.value.u&fixed_width::low(width));
+    } else if (base==none) {
+        const auto v=entered_register(image,cfg,g.last-1,right,actual,remaining);
+        if (v.bounded) return {};
+        bound=v.value.slice(width);
+    } else {
+        const BraunSSA end(cfg,program.entry,g.last-1,remaining,image,
+                           {SSARegister::Bank::Gpr,right,UINT64_MAX});
+        if (end.bounded() || !end.size() || end[end.root()].kind!=BraunSSA::Kind::Write) return {};
+        const auto pos=end[end.root()].position;
+        const auto address=read(pos);
+        if (!address || address.ins->mnemonic!=ZYDIS_MNEMONIC_LEA || address.ins->address_width!=64 ||
+            address.ins->operand_count_visible!=2 || address.operands[0].size!=64 ||
+            address.operands[1].type!=ZYDIS_OPERAND_TYPE_MEMORY) return {};
+        const auto &mem=address.operands[1].mem;
+        if (gpr_number(mem.base)!=int(base) || !mem.scale || mem.disp.value) return {};
+        const auto idx=entered_register(image,cfg,pos,gpr_number(mem.index),actual,remaining);
+        if (idx.bounded || idx.value.is_bottom() || idx.value.hi>UINT32_MAX) return {};
+        bound=V::arithmetic(ZYDIS_MNEMONIC_IMUL,64,idx.value,V::exact(mem.scale));
+    }
+    if (bound.is_bottom() || !bound.hi || bound.hi>UINT32_MAX-stride) return {};
+    if (neq && ((guard==body && !bound.lo) || ((~bound.known|bound.value)&(stride-1)))) return {};
+    return WalkExtent{unsigned((bound.hi-1)&~(stride-1)),step};
+}
+
+std::optional<GuardedAddress> entered_address(const Image &image,const FunctionCFG &cfg,
+    unsigned position,unsigned reg,const IntegerInputs &actual,unsigned &remaining) {
+    if (!remaining || position>=cfg.instructions.size() || reg>=16 || reg==4) return {};
+    const Program program{image,cfg,cfg.instructions.front().ip,nullptr,nullptr,&actual};
+    const auto definition=[&](unsigned before,unsigned id,unsigned stop=none) {
+        const BraunSSA ssa(cfg,program.entry,before,remaining,[&](unsigned i) {
+            if (i==stop) return Step::Write;
+            const auto op=program.decode(i);
+            if (!op || cfg.instructions[i].flow==Flow::Call || micro::opaque(*op.ins)) return Step::Barrier;
+            return op.gpr(id).written ? Step::Write : Step::Pass;
+        });
+        if (ssa.bounded() || !ssa.size()) return none;
+        const auto &root=ssa[ssa.root()];
+        return root.kind==BraunSSA::Kind::Write ? root.position : none;
+    };
+    const auto at=definition(position,reg);
+    if (at==none || cfg.owner[at]==cfg.owner[position] || !remaining) return {};
+    --remaining;
+    const auto lea=program.decode(at);
+    if (!lea || lea.ins->mnemonic!=ZYDIS_MNEMONIC_LEA || lea.ins->address_width!=64 ||
+        lea.ins->operand_count_visible!=2 || lea.operands[0].size!=64 ||
+        lea.operands[1].type!=ZYDIS_OPERAND_TYPE_MEMORY) return {};
+    const auto &mem=lea.operands[1].mem;
+    const auto base=unsigned(gpr_number(mem.base)),index=unsigned(gpr_number(mem.index));
+    if (base>=16 || base==reg || index>=16 || index==4 || !mem.scale ||
+        definition(position,base,at)!=at) return {};
+
+    // The block entry observes the guard before updates to the loop
+    // counter in the block itself. Follow a materialized sign/zero
+    // extension only if its source survives from the copy to that edge.
+    const auto edge=cfg.blocks[cfg.owner[position]].first;
+    auto source=index;
+    unsigned width=64;
+    bool sign=false;
+    if (reg==index || definition(edge,index,at)!=at) {
+        const auto from=definition(at,index);
+        if (from==none || !remaining) return {};
+        --remaining;
+        const auto copy=program.decode(from);
+        if (!copy || copy.ins->operand_count_visible!=2 || copy.operands[0].size<32 ||
+            copy.operands[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
+        const auto m=copy.ins->mnemonic;
+        sign=m==ZYDIS_MNEMONIC_MOVSXD;
+        if (!sign && m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX) return {};
+        const auto &src=copy.operands[1];
+        width=src.size;
+        source=unsigned(gpr_number(src.reg.value));
+        if (source>=16 || source==4 || source==index || source==reg || byte_shift(src.reg.value) ||
+            (sign && (width!=32 || copy.operands[0].size!=64)) ||
+            definition(at,source,from)!=from || definition(edge,source,at)!=at) return {};
+    }
+    const auto proof=entered_register(image,cfg,edge,source,actual,remaining);
+    const auto v=proof.value.extend(width,sign);
+    if (proof.bounded || v.empty() || v.hi>UINT32_MAX) return {};
+    return GuardedAddress{base,mem.disp.value+std::int64_t(v.lo)*mem.scale,
+        mem.disp.value+std::int64_t(v.hi)*mem.scale,v.stride_shift()+std::countr_zero(unsigned(mem.scale))};
+}
 
 static IntegerProof evaluate_register(Program program,U32 ip,Reg reg,IntegerScope scope,unsigned &remaining) {
     const auto id=gpr_number(reg);

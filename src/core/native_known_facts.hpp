@@ -204,6 +204,21 @@ struct KnownFacts : Facts {
                 return finite(out);
             }
         }
+        // Rounding a guarded nonnegative count down to a multiple of
+        // a power of two is monotone. Preserve both its signed lane and
+        // the rounded lower bound. Clearing an unknown sign bit does not
+        // establish that the input was a positive count.
+        if (op==ZYDIS_MNEMONIC_AND && y.full() && width>=8 && x.lane.width==width &&
+            !x.lane.shift && x.lane.negative.is_bottom() && !x.lane.positive.is_bottom()) {
+            const auto positive=low(width-1),mask=y.value&positive;
+            if (mask && (mask|(mask-1))==positive) {
+                const auto &part=x.lane.positive;
+                const auto aligned=Facts::arithmetic(op,width,part,y).range(part.lo&mask,part.hi&mask);
+                KnownFacts out(aligned);
+                if (!out.full() && !out.is_bottom()) out.lane={width,0,aligned,Facts::bottom()};
+                return out;
+            }
+        }
         return Facts::arithmetic(op,width,x,y);
     }
 };

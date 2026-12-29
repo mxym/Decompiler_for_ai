@@ -1,6 +1,7 @@
 #include "native_stride.hpp"
 #include "native_function.hpp"
 #include "native_register_ssa.hpp"
+#include "native_known_query.hpp"
 #include "native_abi.hpp"
 #include <array>
 
@@ -246,19 +247,6 @@ struct LoopOperands {
     }
 };
 
-std::int64_t increment(const FunctionOp &op) {
-    if (op.ins.mnemonic==ZYDIS_MNEMONIC_INC) return 1;
-    if (op.ins.operand_count_visible!=2) return 0;
-    const auto &src=op.ops[1];
-    const auto m=op.ins.mnemonic;
-    if (m==ZYDIS_MNEMONIC_LEA && op.ins.address_width==64 && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
-        src.mem.base==reg(op.ops[0]) && src.mem.index==none) return src.mem.disp.value;
-    if (src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return 0;
-    if (m==ZYDIS_MNEMONIC_ADD) return src.imm.value.s;
-    if (m==ZYDIS_MNEMONIC_SUB) return -src.imm.value.s;
-    return 0;
-}
-
 std::optional<ArrayWalk> inspect(const Image &image,const FunctionCode &code,It latch) {
     const auto test=std::prev(latch);
     auto step=std::prev(test);
@@ -267,7 +255,9 @@ std::optional<ArrayWalk> inspect(const Image &image,const FunctionCode &code,It 
     // Scheduling can put one independent accumulation between the pointer
     // step and its end check. A branch target here could bypass the step.
     std::array<bool,16> changed{};
-    if (test->second.ins.mnemonic==ZYDIS_MNEMONIC_CMP && !increment(step->second)) {
+    auto stride=integer_stride(step->second.ins,step->second.ops).value_or(0);
+    if (test->second.ins.mnemonic==ZYDIS_MNEMONIC_CMP &&
+        (!stride || step->second.ins.mnemonic==ZYDIS_MNEMONIC_DEC)) {
         const auto &op=step->second;
         if (step==code.ops.begin() || op.incoming || op.no_return || !ordinary(op.ins) ||
             !adjacent(std::prev(step),step)) return {};
@@ -279,8 +269,8 @@ std::optional<ArrayWalk> inspect(const Image &image,const FunctionCode &code,It 
             if (writes(v)) changed[r-ZYDIS_REGISTER_RAX]=true;
         }
         --step;
+        stride=integer_stride(step->second.ins,step->second.ops).value_or(0);
     }
-    const auto stride=increment(step->second);
     if (stride<=0 || stride>UINT32_MAX) return {};
     const auto cursor=reg(step->second.ops[0]);
     if (!gpr(cursor)) return {};
@@ -294,7 +284,8 @@ std::optional<ArrayWalk> inspect(const Image &image,const FunctionCode &code,It 
     Reg bound;
     if (count) {
         if (jump!=ordinary_jump || (m!=ZYDIS_MNEMONIC_DEC &&
-            ((m!=ZYDIS_MNEMONIC_ADD && m!=ZYDIS_MNEMONIC_SUB) || increment(condition)!=-1)) ||
+            ((m!=ZYDIS_MNEMONIC_ADD && m!=ZYDIS_MNEMONIC_SUB) ||
+             integer_stride(condition.ins,condition.ops)!=-1)) ||
             condition.ops[0].size<32) return {};
         bound=root(reg(condition.ops[0]));
     } else {
