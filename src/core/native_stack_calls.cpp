@@ -1,3 +1,4 @@
+#include "native_abi.hpp"
 #include "native_stack_calls.hpp"
 #include "native_call_predecessors.hpp"
 #include "native_local.hpp"
@@ -28,7 +29,7 @@ using Ins=ZydisDecodedInstruction;
 using Known=FunctionCode::KnownCall;
 using Value=Known::PreparedValue;
 
-constexpr unsigned bank[]={1,2,8,9};
+constexpr auto &bank=AbiDescriptor::win;
 constexpr unsigned slots=WinStackWidths{}.size();
 constexpr unsigned first=32;
 constexpr unsigned limit=first+8*(slots+1); // Keep a possible extra argument as well.
@@ -177,7 +178,7 @@ struct Slot {
 // argument bank. Check all paths while its saved copy is live.
 // Any value read, spill, implicit argument or unknown edge vetoes
 // this proof. A store through the pointer does not return it.
-constexpr U64 frame_arguments=6u|(3u<<8)|(15u<<16);
+constexpr U64 frame_arguments=win64_abi.arguments();
 bool saved_output_only(std::span<const Byte> code,unsigned start,U64 live,unsigned &work) {
     constexpr U64 saved=(1u<<3)|(7u<<5)|(15u<<12);
     if (live&~(saved|frame_arguments)) return false;
@@ -700,7 +701,7 @@ struct State {
             prior.f64=static_cast<Byte>(candidates.f64&(kept>>16));
             prior.competing=static_cast<Byte>(candidates.competing&(prior.f32|prior.f64));
         }
-        constexpr unsigned volatile_regs=1u|6u|(15u<<8);
+        constexpr unsigned volatile_regs=win64_abi.volatile_gpr;
         if (direct && (frame_sources&(volatile_regs|frame_arguments))) {
             U64 killed=0;
             const auto initial=initial_frame_result(image,ip,ins,frame_sources,proof.prefix_work,killed);
@@ -3184,11 +3185,23 @@ struct WinStackCalls::Index {
                 use=win64_register_use(image,target,layout,reads);
             }
         }
-        if (use.valid && !use.count && use.peers && use.corroborated && !use.declared &&
-            !layout.count && !layout.encoded && !layout.ambiguous_empty && !layout.unsupported_vectors &&
-            !save.guarded && !save.restored && !s.unknown && !s.frame_unknown && s.reset &&
-            !s.stack && !s.gpr && !s.xmm && !s.duplicates && (!s.assigned || use.independent_value) &&
+        // A deferred vector audit and an unresolved integer relay
+        // need the same proof: no input is consumed along any direct
+        // edge, and this caller prepared no other position. Scope it
+        // to this submission, never to the cached entry projection.
+        const bool deferred=!use.valid && layout.audit_empty_vectors && layout.empty_trial &&
+            layout.closed_stack && layout.fresh_result && !s.assigned;
+        const bool peer_trial=use.valid && !use.count && use.peers && use.corroborated &&
+            !use.declared && (!s.assigned || use.independent_value);
+        if ((deferred || peer_trial) && !layout.count && !layout.encoded && !layout.ambiguous_empty &&
+            !layout.unsupported_vectors && !save.guarded && !save.restored && !s.unknown &&
+            !s.frame_unknown && s.reset && !s.stack && !s.gpr && !s.xmm && !s.duplicates &&
             win64_empty_chain(image,entry,reads,integer_use,forward_work)) {
+            if (deferred) {
+                reads.through=0;
+                use=win64_register_use(image,target,layout,reads);
+                if (!use.valid || use.count || use.declared || !use.corroborated) return {};
+            }
             use.closed=true;
             use.peers=false;
         }

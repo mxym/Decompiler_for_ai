@@ -1,4 +1,5 @@
 #include "native_sysv.hpp"
+#include "native_abi_summary.hpp"
 #include "native_entry_reads.hpp"
 #include "native_function.hpp"
 #include "native_sysv_variadic.hpp"
@@ -29,7 +30,7 @@ using U32=std::uint32_t;
 using U8=std::uint8_t;
 using Operand=ZydisDecodedOperand;
 using Instruction=ZydisDecodedInstruction;
-constexpr auto gprs=EntryReads::unix_regs;
+constexpr auto gprs=sysv64_abi.gprs;
 constexpr bool scalar(unsigned bits) {return bits==8 || bits==16 || bits==32 || bits==64;}
 
 // The masks are byte-granular for GPRs and dword-granular for SIMD.
@@ -40,9 +41,8 @@ struct Mask {
     U8 operator[](unsigned i) const {return bits[i];}
     static Mask full() {
         Mask m;
-        for (unsigned i:gprs) m[i]=255;
-        m[0]=m[10]=m[11]=255;
-        std::fill_n(m.bits.begin()+16,8,U8(15));
+        for (auto v=sysv64_abi.volatile_gpr;v;v&=v-1) m[std::countr_zero(v)]=255;
+        std::fill_n(m.bits.begin()+16,sysv64_abi.vectors,U8(15));
         return m;
     }
     U32 positions() const {
@@ -57,7 +57,7 @@ struct Mask {
     bool operator==(const Mask &) const=default;
 };
 const Mask all=Mask::full();
-const U32 arguments=all.positions()&~(1u|(1u<<10)|(1u<<11));
+constexpr U32 arguments=sysv64_abi.arguments();
 
 // Only union at a join. In particular, a recursive edge never certifies
 // its own return. Pass bits need a path to an actual RET. This computes
@@ -99,7 +99,7 @@ struct Effects {
 };
 
 bool effects(const Image &image,const FlowInstruction &op,const Instruction &ins,const Operand *v,Effects &out) {
-    EntryReads reads(true);
+    EntryReads reads(sysv64_abi);
     EntryReads::Live live;
     std::copy(all.bits.begin(),all.bits.end(),live.lanes.begin());
     EntryReads::Registers regs;
@@ -241,28 +241,19 @@ std::optional<Proof> import_proof(const Image &image,U32 ip,bool thunk) {
     return p;
 }
 
-struct Budget {
-    unsigned remaining;
-    bool spend(unsigned cost=1) {
-        if (cost>remaining) {remaining=0;return false;}
-        remaining-=cost;
-        return true;
-    }
-};
+using Budget=AbiBudget;
 
 // Follow only independently bounded, non-overlapping functions. The
 // graph is private to one target proof, including every SCC member.
-class Contracts {
-    struct Node {
+class SysVBody {
+    struct Node : AbiEquation<Node> {
         U32 ip=0,owner=0,end=0;
         Frame frame;
         Effects local,summary;
         Node *next=nullptr,*branch=nullptr,*callee=nullptr;
-        std::vector<Node *> users;
         int copy_from=-1,vector_dst=-1;
         bool scalar_result=false;
         unsigned length=0;
-        bool queued=false;
     };
     const Image &image;
     Budget &work;
@@ -285,11 +276,11 @@ class Contracts {
             n.ip=ip;n.owner=owner;n.end=end;n.frame=frame;
             pending.push_back(&n);
         }
-        if (user) n.users.push_back(user);
+        if (user) user->depends(n);
         return &n;
     }
     Node *function(U32 entry,Node *user) {
-        if (!work.spend(4) || image.go_code(entry) || (image.has_entry() && entry==image.pe.entry_rva)) return nullptr;
+        if (!work.spend(4) || abi_at(image,entry).id!=AbiId::SysV64 || (image.has_entry() && entry==image.pe.entry_rva)) return nullptr;
         const auto range=image.function_range(entry);
         if (!range || range->first!=entry) return nullptr;
         return add(entry,entry,range->second,{},user);
@@ -318,9 +309,9 @@ class Contracts {
                 const auto addr=frame.address(a);
                 if (addr==Frame::none || !a.size || a.size%8) return false;
                 if (addr+int(a.size/8)<=0) continue;
-                if (addr<8 || addr%8 || a.actions!=ZYDIS_OPERAND_ACTION_READ || !scalar(a.size)) return false;
+                if (addr<int(sysv64_abi.entry_stack()) || addr%8 || a.actions!=ZYDIS_OPERAND_ACTION_READ || !scalar(a.size)) return false;
                 access.stack=true;
-                auto &bits=result.stack[U32(addr-8)];
+                auto &bits=result.stack[U32(addr)-AbiDescriptor::word];
                 bits=std::max(bits,U8(a.size));
             }
         }
@@ -347,7 +338,7 @@ class Contracts {
         if (call || jump || conditional) {
             if (ins.operand_count_visible!=1) return false;
             if (v[0].type==ZYDIS_OPERAND_TYPE_MEMORY && !conditional) {
-                if (call ? (frame.sp+8)%16 : frame.sp) return false;
+                if (call ? !sysv64_abi.call_frame(frame.sp) : frame.sp!=0) return false;
                 auto imported=import_proof(image,n.ip,jump);
                 if (!imported) return false;
                 n.local=imported->effects;
@@ -363,7 +354,7 @@ class Contracts {
                     n.branch=add(target,n.owner,n.end,frame,&n);
                     if (!n.branch) return false;
                 } else {
-                    if (conditional || (call ? ((frame.sp+8)%16)!=0 : frame.sp!=0)) return false;
+                    if (conditional || (call ? !sysv64_abi.call_frame(frame.sp) : frame.sp!=0)) return false;
                     if (auto imported=import_proof(image,target,true)) n.local=imported->effects;
                     else {
                         nested_call|=call;
@@ -397,42 +388,27 @@ class Contracts {
         n.next=add(after,n.owner,n.end,frame,&n);
         return n.next!=nullptr;
     }
-    bool solve() {
-        for (auto it=nodes.rbegin();it!=nodes.rend();++it) {
-            it->second.queued=true;
-            pending.push_back(&it->second);
+    static bool update(Node &n) {
+        auto next=n.next ? n.next->summary : Effects::identity();
+        if (n.branch) {
+            if (n.next) next.merge(n.branch->summary);
+            else next=n.branch->summary;
         }
-        while (!pending.empty()) {
-            if (!work.spend()) return false;
-            auto &n=*pending.front();
-            pending.pop_front();
-            n.queued=false;
-            auto next=n.next ? n.next->summary : Effects::identity();
-            if (n.branch) {
-                if (n.next) next.merge(n.branch->summary);
-                else next=n.branch->summary;
-            }
-            if (n.callee) next=n.callee->summary.then(next);
-            auto updated=n.local.then(next);
-            if (n.scalar_result) updated.returned[n.vector_dst]=0;
-            if (n.copy_from>=0) {
-                const auto dst=n.vector_dst,src=n.copy_from;
-                updated.uses[16+src]|=next.uses[16+dst];
-                updated.returned[src]|=next.returned[dst];
-                if (dst<=1 && (next.passes[16+dst]&1)) updated.returned[src]|=next.passes[16+dst];
-            }
-            if (updated==n.summary) continue;
-            n.summary=updated;
-            if (!work.spend(unsigned(n.users.size()))) return false;
-            for (auto user:n.users) if (!user->queued) {
-                user->queued=true;
-                pending.push_back(user);
-            }
+        if (n.callee) next=n.callee->summary.then(next);
+        auto updated=n.local.then(next);
+        if (n.scalar_result) updated.returned[n.vector_dst]=0;
+        if (n.copy_from>=0) {
+            const auto dst=n.vector_dst,src=n.copy_from;
+            updated.uses[16+src]|=next.uses[16+dst];
+            updated.returned[src]|=next.returned[dst];
+            if ((sysv64_abi.result_xmm&(1u<<dst)) && (next.passes[16+dst]&1)) updated.returned[src]|=next.passes[16+dst];
         }
+        if (updated==n.summary) return false;
+        n.summary=updated;
         return true;
     }
 public:
-    Contracts(const Image &image,Budget &work):image(image),work(work) {}
+    SysVBody(const Image &image,Budget &work):image(image),work(work) {}
     std::optional<Proof> inspect(U32 entry) {
         const auto root=function(entry,nullptr);
         if (!root) return {};
@@ -441,7 +417,7 @@ public:
             pending.pop_front();
             if (!decode(n)) return {};
         }
-        if (!solve() || !root->summary.returns) return {};
+        if (!solve_abi(*root,work,update) || !root->summary.returns) return {};
         // A restored tail uses the same argument area. A nested CALL
         // uses its own. Do not project any reads from the latter into
         // the outer frame, even through a cycle or sibling tail.
@@ -459,14 +435,9 @@ public:
 };
 
 class Targets {
-    struct Slot {
-        U32 key;
-        unsigned cost=0;
-        std::shared_ptr<const Proof> proof;
-    };
     const Image &image;
     Budget budget;
-    std::array<Slot,64> slots{};
+    AbiSummaryCache<std::shared_ptr<const Proof>,5> cache;
 public:
     Targets(const Image &image,std::size_t count)
         :image(image),budget{4096u+unsigned(std::min<std::size_t>(count,8192))*48u} {}
@@ -494,7 +465,7 @@ public:
         if (!budget.spend(4) || image.go_code(entry)) return seen;
         const auto range=image.function_range(entry);
         if (!range || range->first!=entry) return seen;
-        EntryReads reads(true);
+        EntryReads reads(sysv64_abi);
         auto live=reads.initial();
         bool tested=false;
         auto work=std::min<unsigned>(budget.remaining,64);
@@ -530,19 +501,18 @@ public:
             return proof ? std::make_shared<Proof>(std::move(*proof)) : nullptr;
         }
         const auto entry=*op.direct;
-        auto &slot=slots[(entry*2654435761u)>>26];
-        if (slot.cost && slot.key==entry)
-            return budget.spend(slot.cost) ? slot.proof : nullptr;
+        const AbiTarget key{entry,AbiId::SysV64};
         const auto allowance=std::min(budget.remaining,4096u);
+        if (const auto hit=cache.find(key,allowance,budget.remaining)) return *hit;
         Budget work{allowance};
         if (!work.spend()) return {};
         auto proof=import_proof(image,entry,true);
-        if (!proof) proof=Contracts(image,work).inspect(entry);
-        // Replacement changes only speed. A hit always pays for the
-        // traversed graph, including unsuccessful decoding and joins.
-        slot={entry,allowance-work.remaining,proof ? std::make_shared<Proof>(std::move(*proof)) : nullptr};
-        budget.spend(slot.cost);
-        return slot.proof;
+        if (!proof) proof=SysVBody(image,work).inspect(entry);
+        auto result=proof ? std::make_shared<Proof>(std::move(*proof)) : nullptr;
+        const auto cost=allowance-work.remaining;
+        cache.store(key,allowance,cost,result);
+        budget.spend(cost);
+        return result;
     }
 };
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "native_abi.hpp"
 #include "native_flow.hpp"
 #include "native_value_bits.hpp"
 #include "native_xmm.hpp"
@@ -9,8 +10,9 @@ namespace dfa::native {
 // declared count. A copy or a spill is itself a read. A later overwrite
 // can end the original value in some bytes while others remain readable.
 struct EntryReads {
-    static constexpr std::array<unsigned,4> win{1,2,8,9};
-    static constexpr std::array<unsigned,6> unix_regs{7,6,2,1,8,9};
+    static constexpr auto &win=AbiDescriptor::win;
+    static constexpr auto &unix_regs=AbiDescriptor::sysv;
+    AbiDescriptor abi;
     std::span<const unsigned> gprs;
     unsigned vectors;
     std::array<std::uint32_t,32> observed;
@@ -93,9 +95,9 @@ struct EntryReads {
             basic_leaf&=other.basic_leaf;
         }
     };
-    explicit EntryReads(bool sysv)
-        : gprs(sysv ? std::span<const unsigned>(unix_regs) : std::span<const unsigned>(win)),
-          vectors(sysv ? 8 : 4) { observed.fill(UINT32_MAX); }
+    explicit EntryReads(const AbiDescriptor &desc)
+        : abi(desc),gprs(desc.gprs),vectors(desc.vectors) { observed.fill(UINT32_MAX); }
+    explicit EntryReads(bool sysv):EntryReads(sysv ? sysv64_abi : win64_abi) {}
     Live initial() const {
         Live live{};
         for (auto id:gprs) live[id]=255;
@@ -163,7 +165,7 @@ struct EntryReads {
                     !(a.actions&ZYDIS_OPERAND_ACTION_READ) ||
                     !a.size || a.size>64 || a.size%8) continue;
                 const bool frame=frame_slot(a,ins.address_width) &&
-                    (a.mem.base==ZYDIS_REGISTER_RBP || a.mem.disp.value>=(vectors==4 ? 40 : 8));
+                    (a.mem.base==ZYDIS_REGISTER_RBP || a.mem.disp.value>=abi.entry_stack());
                 const auto base=gpr_number(a.mem.base);
                 const bool copy=regs && base>=0 && (regs->frame_copies&(1u<<base)) &&
                     ins.address_width==64 && a.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
@@ -174,7 +176,7 @@ struct EntryReads {
                     m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_IMUL ||
                     xmm_load_copy(ins,v);
                 if (frame && plain) direct.add({op.ip,a.size,m});
-                else if (vectors==4 && (plain || arithmetic_load(ins,v,i)))
+                else if (abi.shared_ordinals() && (plain || arithmetic_load(ins,v,i)))
                     extra.add({op.ip,a.size,m,xmm_numeric_source_bits(ins)==a.size});
                 continue;
             }
@@ -213,7 +215,7 @@ struct EntryReads {
         };
         for (auto id:gprs) add(id,static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+id));
         for (unsigned i=0;i<vectors;++i) add(16+i,static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+i));
-        return std::string(vectors==4 ? "; Win64" : "; SysV")+" entry arg regs read: "+(result.empty() ? "none" : result);
+        return std::string(abi.shared_ordinals() ? "; Win64" : "; SysV")+" entry arg regs read: "+(result.empty() ? "none" : result);
     }
 };
 } // namespace dfa::native

@@ -1,3 +1,4 @@
+#include "native_abi.hpp"
 #include "native_register_calls.hpp"
 #include "native_decode.hpp"
 #include "native_exception.hpp"
@@ -60,8 +61,7 @@ WinRegisterUse win64_register_use(const Image &image,std::uint32_t target,const 
         !in.encoded && !in.entry_reads && !in.stack_use.check_return;
     if ((!leaf && (!owner || !owner->win64_unwind || owner->entry!=target || owner->begin!=target ||
         owner->end!=owner->entry_end)) || (image.has_entry() && image.pe.entry_rva==target) ||
-        image.go_code(target) || !image.pe.pe64 || image.pe.machine!=0x8664 ||
-        !windows_user_subsystem(image.pe.subsystem)) return {};
+        abi_at(image,target).id!=AbiId::Win64) return {};
     const auto symbol=win64_site_encoding(image,target);
     if (symbol.incompatible || (symbol.layout && symbol.layout->count>4)) return {};
     const bool known=in.resolved && !in.unresolved;

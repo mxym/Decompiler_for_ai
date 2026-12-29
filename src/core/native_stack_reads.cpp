@@ -1,3 +1,4 @@
+#include "native_abi_summary.hpp"
 #include "native_stack_reads.hpp"
 #include "native_stack_mask.hpp"
 #include "native_stack_scalars.hpp"
@@ -29,7 +30,7 @@ void WinImportRegisters::call(bool fixed) {
     if (!live) return;
     // Only an established ordinary call can preserve a nonvolatile
     // register here. No import survives an unknown provider or ABI.
-    const auto clear=fixed ? live&(7u|(15u<<8)) : live;
+    const auto clear=fixed ? live&win64_abi.volatile_gpr : live;
     for (auto bits=clear;bits;bits&=bits-1) slots[std::countr_zero(bits)]=0;
     live&=~clear;
 }
@@ -112,7 +113,7 @@ using Ins=ZydisDecodedInstruction;
 
 constexpr int none=INT_MIN,unknown=INT_MIN+1;
 constexpr int span=1<<25;
-constexpr int base_slot=40;
+constexpr int base_slot=win64_abi.entry_stack();
 constexpr int end_slot=base_slot+8*static_cast<int>(WinStackWidths{}.size());
 
 int plus(int value,std::int64_t displacement) {
@@ -771,7 +772,7 @@ struct Entry {
             result_alias[i]=0;
             copies[i]={};
         }
-        if (escaped || relative[4]>-40 || relative[4]==unknown) {
+        if (escaped || relative[4]>-base_slot || relative[4]==unknown) {
             bytes={};
             invalidate_saves();
         }
@@ -949,7 +950,7 @@ struct Audit {
         const auto vectors=ordinary ? s.lanes.pending_saves() : 0u;
         unsigned kept=0;
         if (((active&15u) || vectors) && ordinary && work>=DirectLeafCache::max_work && !s.escaped &&
-            sp!=unknown && sp!=none && sp<=-40 && !((sp+8)%16) && ins.length==5 &&
+            sp!=unknown && sp!=none && win64_abi.call_frame(sp) && ins.length==5 &&
             ins.raw.imm[0].is_relative) {
             const auto dest=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
             if (dest>0 && dest<image.pe.image_size && (dest<first || dest>=end)) {
@@ -977,13 +978,13 @@ struct Audit {
         if (ins.operand_count_visible!=1) return false;
         const bool tail=ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR;
         const auto sp=s.relative[4];
-        if (s.escaped || sp==unknown || sp==none || (tail ? sp!=0 : sp>-40 || (sp+8)%16))
+        if (s.escaped || sp==unknown || sp==none || (tail ? sp!=0 : !win64_abi.call_frame(sp)))
             return false;
         const auto name=v[0].type==ZYDIS_OPERAND_TYPE_REGISTER ?
             s.imports.name(image,next-ins.length,ins,v[0]) : ordinary_call(image,next-ins.length,ins,v,first,end);
         // A tail shares this function's incoming area. Ordinary calls
         // can use only slots wholly below its saved return address.
-        const auto capacity=tail ? 0u : static_cast<unsigned>(-sp-32)/8;
+        const auto capacity=tail ? 0u : (static_cast<unsigned>(-sp)-win64_abi.shadow)/AbiDescriptor::word;
         const auto in=[&]() -> CallInputs {
             if (!name.empty()) {
                 auto in=fixed_win64_import_inputs(name,&result,capacity);
@@ -1043,7 +1044,7 @@ struct Audit {
         }
         if (!pending && addressed==decltype(addressed){}) return;
         reads.through|=pending;
-        if (!s.escaped && s.relative[4]<=-40 && s.relative[4]!=unknown && s.relative[4]!=none &&
+        if (!s.escaped && s.relative[4]<=-base_slot && s.relative[4]!=unknown && s.relative[4]!=none &&
             !((s.relative[4]+8)%16) && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
             std::ranges::all_of(EntryReads::win,[&](unsigned id){return !s.live[id];})) {
             for (unsigned i=0;i<4;++i) reads.restored[i]|=s.restored[i];
@@ -1051,7 +1052,7 @@ struct Audit {
         const auto address=std::int64_t(next)+ins.raw.imm[0].value.s;
         if (owner || !ins.raw.imm[0].is_relative || address<=0 || address>UINT32_MAX ||
             (address>=first && address<end) || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-            s.relative[4]>-40 || s.relative[4]==unknown || s.escaped) {
+            s.relative[4]>-base_slot || s.relative[4]==unknown || s.escaped) {
             reads.untraced|=pending;
             return;
         }
@@ -1885,7 +1886,7 @@ struct Audit {
     // setter per position, no vector alternative, no possible fifth
     // position. The ordinary read proof must still match every byte.
     std::array<Byte,4> recursive_bank(U32 pc,int sp) {
-        if (sp==unknown || sp==none || sp>-40 || (sp+8)%16) return {};
+        if (sp==unknown || sp==none || !win64_abi.call_frame(sp)) return {};
         std::array<Byte,4> bank{};
         const auto stop=work-std::min(work,win64_helper_limit);
         while (pc>first && work>stop && !entries.contains(pc)) {
@@ -1939,7 +1940,7 @@ struct Audit {
     // an independent normal return. A saved input can substitute
     // only for its own ordinal, with the same exact reload.
     unsigned recursive_scalar(U32 pc,int sp,const std::array<Byte,4> &bank) {
-        if (sp==unknown || sp==none || sp>-40 || (sp+8)%16 || entries.contains(pc) ||
+        if (sp==unknown || sp==none || !win64_abi.call_frame(sp) || entries.contains(pc) ||
             boundaries[pc-first]!=5 || !work) return 0;
         --work;
         const auto frame=image.fixed_stack_allocation(pc);
@@ -2080,7 +2081,7 @@ struct Audit {
     // discard a handler, a short work window or an in-frame return.
     bool stops(const Entry &s,U32 ip,const Ins &ins,U32 next) {
         constexpr unsigned cost=16;
-        if (path || owner || work<cost || end-next>1 || s.relative[4]>-40 ||
+        if (path || owner || work<cost || end-next>1 || s.relative[4]>-base_slot ||
             s.relative[4]==unknown || s.relative[4]==none || (s.relative[4]+8)%16 ||
             ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64) return false;
         if (next<end) {
@@ -2232,7 +2233,7 @@ struct Audit {
                     if (return_entry && depth && !terminal && !trusted && ins.length==5 &&
                         ins.raw.imm[0].is_relative &&
                         std::int64_t(next)+ins.raw.imm[0].value.s==return_entry &&
-                        s.relative[4]!=unknown && s.relative[4]!=none && s.relative[4]<=-40 &&
+                        s.relative[4]!=unknown && s.relative[4]!=none && s.relative[4]<=-base_slot &&
                         (s.relative[4]&15)==8)
                         recurrence=s.lanes.kinds[echo_position]&~VectorOrigins::Arithmetic;
                     s.call(trusted,trusted && result==WinImportResult::Allocation,saved);
@@ -2800,13 +2801,6 @@ Byte forwarded_bank(const WinReadLinks::Edge &edge,Byte mask) {
     return forwarded;
 }
 
-struct BankStep {
-    std::shared_ptr<const WinReadLinks> links;
-    Byte mask;
-    std::size_t parent;
-    bool integer=false;
-};
-
 bool integer_path(const WinEntryReads &r) {
     return r.integer_exits && !r.touches_xmm0 && !r.returned_storage &&
         (!r.return_lanes || r.return_lanes==15);
@@ -2833,43 +2827,51 @@ bool returned_vector(const Image &image,const WinEntryReads &r,Byte mask,bool in
         !image.readonly_section(next,ins.length,true) || !win64_integer_use(ins,v);
 }
 
-// A shared successor may be reached with a different permutation on
-// each arm. Visit it and charge the full proof for each path. Reject
-// only an actual ancestor, including the caller outside this walk.
-bool fresh_edge(const std::vector<BankStep> &path,std::size_t n,U32 owner,U32 target,unsigned &work) {
-    if (target==owner) return false;
-    for (;;) {
-        if (!work || path[n].links->owner==target) return false;
-        --work;
-        if (!n) return true;
-        n=path[n].parent;
+// A row proves that a particular bank dies on every direct relay.
+// The graph shares joins even across callers with different predecessor
+// counts. A cycle with no killing edge stays at bottom. No such result
+// can escape the current site or supply an argument count on its own.
+struct BankProof : AbiEquation<BankProof> {
+    std::shared_ptr<const WinReadLinks> links;
+    Byte mask=0;
+    bool integer=false,proven=false;
+    static bool update(BankProof &row) {
+        if (row.proven || !std::ranges::all_of(row.dependencies,[](auto n){return n->proven;}))
+            return false;
+        row.proven=true;
+        return true;
     }
+};
+
+enum class Scope { Entry, Site };
+bool unread(const WinEntryReads &r,Byte bank,Scope scope,bool root=false) {
+    const bool site=scope==Scope::Site;
+    if ((!r.complete || r.indexed) && (site || !r.registers_only)) return false;
+    if (!r.normal || r.conflict || r.self_call || r.returned_storage ||
+        (r.escaped && (!root || site || r.local_escape || r.nonhome_escape))) return false;
+    if (!site && ((r.untraced|r.saved_home)&bank)) return false;
+    for (unsigned i=0;i<4;++i) {
+        if ((bank&(1u<<i)) && (r.gpr[i] || r.demanded[i] || r.restored[i] || (!site && r.routed[i])))
+            return false;
+        if ((bank&(16u<<i)) && (r.xmm[i] || r.consumed[i])) return false;
+    }
+    return true;
 }
-// Verify that residual entries at every later direct edge really
-// die without a consumer. Require a closed register inspection of
-// each helper. Never close a cycle or an opaque transfer.
-// RET can pass through an unmodified XMM0, as in a scalar identity
-// function. Such lanes remain possible inputs without an explicit use.
-bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank,bool integer,unsigned &work) {
+
+bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank,bool integer,
+                 unsigned &work,Scope scope=Scope::Entry) {
     const auto remaining=static_cast<Byte>(out.through&bank);
     if (!out.complete || out.indexed || !out.links || owner==out.links->owner || !remaining)
         return false;
-    const auto closed=[&](const WinEntryReads &r,U32 target,Byte mask) {
-        const bool root_home=&r==&out && !r.local_escape && !r.nonhome_escape;
-        if (((!r.complete || r.indexed) && !r.registers_only) || !r.normal || (r.escaped && !root_home) ||
-            r.conflict || r.self_call || r.returned_storage || ((r.untraced|r.saved_home)&mask)) return false;
-        for (unsigned i=0;i<4;++i) {
-            if ((mask&(1u<<i)) && (r.gpr[i] || r.demanded[i] || r.restored[i] || r.routed[i]))
-                return false;
-            if ((mask&(16u<<i)) && (r.xmm[i] || r.consumed[i])) return false;
-        }
+    const auto eligible=[&](U32 target) {
         const auto piece=image.runtime_piece(target);
-        return piece && !piece->handler_flags && !image.vectorcall_entry(target) &&
-            !(image.has_entry() && target==image.pe.entry_rva) && !image.go_code(target);
+        return piece && !piece->handler_flags && abi_at(image,target).id==AbiId::Win64 &&
+            (scope==Scope::Site || !image.has_entry() || target!=image.pe.entry_rva);
     };
-    if (!closed(out,out.links->owner,bank)) return false;
-    integer=integer && integer_path(out) && work>=win64_read_limit;
-    if (integer) {
+    const bool site=scope==Scope::Site;
+    if (!site && (!unread(out,bank,scope,true) || !eligible(out.links->owner))) return false;
+    integer=integer && integer_path(out) && (site || work>=win64_read_limit);
+    if (integer && !site) {
         const auto caller=cached_stack_reads(image,owner,work);
         integer=caller.complete && caller.normal && !caller.indexed && !caller.conflict &&
             !caller.touches_xmm0 && !caller.return_lanes && !caller.self_call;
@@ -2877,30 +2879,55 @@ bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank
     if (out.return_lanes && !integer)
         for (unsigned i=0;i<4;++i)
             if ((bank&(16u<<i)) && (out.return_lanes&(15u<<(4*i)))) return false;
-    std::vector<BankStep> queue{{out.links,remaining,0,integer}};
-    for (std::size_t n=0;n<queue.size();++n) {
-        const auto links=queue[n].links;
-        const auto mask=queue[n].mask;
-        unsigned covered=0;
-        for (const auto &edge:links->edges) {
+
+    BankProof root{{},out.links,remaining,integer};
+    std::vector<BankProof *> pending{&root};
+    std::map<std::tuple<AbiTarget,Byte,bool>,BankProof> graph;
+    const unsigned limit=site ? win64_relay_limit : win64_read_limit;
+    for (std::size_t k=0;k<pending.size();++k) {
+        auto &row=*pending[k];
+        Byte covered=0;
+        for (const auto &edge:row.links->edges) {
             if (!work) return false;
             --work;
-            if (!(edge.possible&mask)) continue;
-            const auto pending=forwarded_bank(edge,mask);
-            if (!pending || !fresh_edge(queue,n,owner,edge.target,work) || work<win64_read_limit) return false;
-            const auto child=cached_stack_reads(image,edge.target,work);
-            if (!closed(child,edge.target,pending) ||
-                returned_vector(image,child,pending,queue[n].integer,edge.next,work)) return false;
-            const auto more=static_cast<Byte>(pending&child.through);
-            if (more) {
-                if (!child.links) return false;
-                queue.push_back({child.links,more,n,queue[n].integer && integer_path(child)});
-            }
+            if (!(edge.possible&row.mask)) continue;
+            const auto mask=forwarded_bank(edge,row.mask);
+            if (!mask || edge.target==owner || edge.target==out.links->owner ||
+                work<limit || !eligible(edge.target)) return false;
+            unsigned allowance=limit;
+            const auto child=cached_stack_reads(image,edge.target,allowance);
+            work-=limit-allowance;
+            if (!unread(child,mask,scope) ||
+                returned_vector(image,child,mask,row.integer,edge.next,work)) return false;
+            // A known external boundary in the caller can rule out
+            // residuals behind two consumed lower arguments only at
+            // this site. Never propagate this as an entry summary.
+            if ((child.untraced&mask) && (!site || !k || (mask&3) ||
+                !child.demanded[0] || !child.demanded[1])) return false;
             covered|=edge.possible;
+            const auto more=static_cast<Byte>(mask&child.through);
+            if (!more) continue;
+            if (!child.links) {
+                if (site && !(more&~child.untraced)) continue;
+                return false;
+            }
+            const bool result=row.integer && integer_path(child);
+            const auto [it,added]=graph.try_emplace({AbiTarget{edge.target,AbiId::Win64},more,result});
+            auto &next=it->second;
+            if (added) {
+                next.links=child.links;
+                next.mask=more;
+                next.integer=result;
+                pending.push_back(&next);
+            }
+            row.depends(next);
         }
-        if (mask&~covered) return false;
+        if (!site && (row.mask&~covered)) return false;
     }
-    return true;
+    AbiBudget budget{work};
+    const auto complete=solve_abi(root,budget,BankProof::update);
+    work=budget.remaining;
+    return complete && root.proven;
 }
 } // namespace
 
@@ -2974,52 +3001,15 @@ bool win64_empty_at_owner(const Image &image,U32 owner,const WinEntryReads &out,
         !out.complete || !out.normal || out.escaped || out.conflict || out.indexed ||
         out.returned_storage || out.self_call || !out.independent_return ||
         owner==out.links->owner || work<=win64_read_limit) return false;
-    const auto independent=[](const WinEntryReads &r,Byte mask) {
-        if (!r.complete || !r.normal || r.escaped || r.conflict || r.indexed ||
-            r.self_call || r.returned_storage) return false;
-        for (unsigned i=0;i<4;++i) {
-            if ((mask&(1u<<i)) && (r.gpr[i] || r.demanded[i] || r.restored[i])) return false;
-            if ((mask&(16u<<i)) && (r.xmm[i] || r.consumed[i])) return false;
-        }
-        return true;
-    };
     const auto frame=image.runtime_piece(owner);
     if (!frame || frame->handler_flags || image.vectorcall_entry(owner)) return false;
     --work;
     const auto caller=cached_stack_reads(image,owner,work);
-    if (!independent(caller,out.through) || (caller.through&out.through) ||
+    if (!unread(caller,out.through,Scope::Site) || (caller.through&out.through) ||
         returned_vector(image,caller,out.through,false,0,work)) return false;
     integer=integer && integer_path(out) && !caller.touches_xmm0 && !caller.return_lanes;
     if (out.return_lanes && !integer) return false;
-    std::vector<BankStep> queue{{out.links,out.through,0,integer}};
-    for (std::size_t n=0;n<queue.size();++n) {
-        const auto links=queue[n].links;
-        const auto mask=queue[n].mask;
-        for (const auto &edge:links->edges) {
-            if (!work) return false;
-            --work;
-            if (!(edge.possible&mask)) continue;
-            if (!fresh_edge(queue,n,owner,edge.target,work) || work<win64_relay_limit ||
-                image.vectorcall_entry(edge.target)) return false;
-            const auto forwarded=forwarded_bank(edge,mask);
-            const auto piece=image.runtime_piece(edge.target);
-            if (!forwarded || !piece || piece->handler_flags) return false;
-            unsigned allowance=win64_relay_limit;
-            const auto child=cached_stack_reads(image,edge.target,allowance);
-            work-=win64_relay_limit-allowance;
-            if (!independent(child,forwarded) ||
-                returned_vector(image,child,forwarded,queue[n].integer,edge.next,work)) return false;
-            // An opaque first hop cannot corroborate any absence.
-            // Further down an already checked direct chain, untouched
-            // residuals are admissible only behind consumed lower
-            // positions. This establishes no signature for the callee.
-            if ((child.untraced&forwarded) && (!n || (forwarded&3) ||
-                !child.demanded[0] || !child.demanded[1])) return false;
-            if (child.links && (child.through&forwarded))
-                queue.push_back({child.links,forwarded,n,queue[n].integer && integer_path(child)});
-        }
-    }
-    return true;
+    return unused_bank(image,owner,out,out.through,integer,work,Scope::Site);
 }
 
 WinEntryReads win64_path_reads(const Image &image,U32 target,unsigned &work,const WinPathInputs &inputs) {

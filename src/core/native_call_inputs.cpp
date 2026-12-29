@@ -1,4 +1,5 @@
 #include "native_call_inputs.hpp"
+#include "native_abi_summary.hpp"
 #include "native_exception.hpp"
 #include "native_function.hpp"
 #include "native_image.hpp"
@@ -23,6 +24,14 @@
 #include <mutex>
 
 namespace dfa::native {
+const AbiDescriptor &abi_at(const Image &image,std::uint32_t entry) {
+    if (image.go_code(entry)) return unknown_abi;
+    if (image.is_elf() || image.is_macho()) return sysv64_abi;
+    if (!image.pe.pe64 || image.pe.machine!=0x8664 || !windows_user_subsystem(image.pe.subsystem) ||
+        image.vectorcall_entry(entry)) return unknown_abi;
+    return win64_abi;
+}
+
 namespace {
 using U32=std::uint32_t;
 constexpr int stack_span=8*static_cast<int>(WinStackWidths{}.size());
@@ -1242,7 +1251,7 @@ bool descending_probe(const Image &image,U32 target) {
 }
 
 struct Probe {
-    static constexpr unsigned win[]={1,2,8,9},sysv[]={7,6,2,1,8,9};
+    static constexpr auto &win=AbiDescriptor::win;
     static constexpr unsigned limit=2048,retry_limit=2*limit;
     static constexpr int no_stack=INT32_MIN;
     static constexpr unsigned stack_limit=ProbedAllocation::stack_limit;
@@ -1541,7 +1550,7 @@ struct Probe {
 
     Probe(const Image &im,std::span<const std::uint8_t> data,U32 target,unsigned length,Budget &work,
           unsigned level,const EncodedInputs *prototype,bool inferred_leaf,bool lifetime_alias,bool has_handler) :
-        image(im),unix_abi(im.sysv_abi()),slots(unix_abi ? std::span<const unsigned>(sysv) : std::span<const unsigned>(win)),
+        image(im),unix_abi(im.sysv_abi()),slots((unix_abi ? sysv64_abi : win64_abi).gprs),
         bytes(data),base(target),extent(length),budget(work),depth(level),
         extended(!unix_abi && prototype && prototype->extended_win64() ? prototype : nullptr),
         layout(extended ? nullptr : prototype),leaf_only(inferred_leaf),shared_lifetime(lifetime_alias),possible_handler(has_handler) {
@@ -7048,8 +7057,7 @@ struct Image::InputSummaries {
     std::unique_ptr<Trials> trials;
     // This projection depends on the entry bytes alone. It must never
     // contain a caller's submission or a speculative parameter count.
-    struct ReadSlot {U32 key=0; unsigned allowance=0,cost=0; WinEntryReads reads{};};
-    using ReadCache=std::array<ReadSlot,1024>;
+    using ReadCache=AbiSummaryCache<WinEntryReads,9>;
     std::unique_ptr<ReadCache> reads;
     std::mutex mutex;
 
@@ -7086,24 +7094,18 @@ WinEntryReads cached_stack_reads(const Image &image,U32 target,unsigned &work) {
     // work limits, including for delayed switch arms. Neither result
     // may depend on which query populated the cache first.
     const auto allowance=std::min(work,win64_read_limit);
-    const auto index=((target^(target>>12)^allowance)*2654435761u)>>22;
+    const AbiTarget key{target,AbiId::Win64};
     {
         std::lock_guard lock(cache.mutex);
         if (!cache.reads) cache.reads=std::make_unique<Image::InputSummaries::ReadCache>();
-        const auto &slot=(*cache.reads)[index];
-        if (slot.key==target && slot.allowance==allowance) {
-            // Charge the same work even on a hit: query order cannot
-            // change which sites fit in the caller's budget.
-            work-=slot.cost;
-            return slot.reads;
-        }
+        if (const auto hit=cache.reads->find(key,allowance,work)) return *hit;
     }
     const auto before=work;
     const auto reads=win64_stack_reads(image,target,work);
     if (allowance==win64_read_limit || allowance==win64_helper_limit ||
         allowance==win64_relay_limit) {
         std::lock_guard lock(cache.mutex);
-        (*cache.reads)[index]={target,allowance,before-work,reads};
+        cache.reads->store(key,allowance,before-work,reads);
     }
     return reads;
 }

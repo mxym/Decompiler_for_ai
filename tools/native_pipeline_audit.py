@@ -109,6 +109,9 @@ FOLDS = {
     "listing-graph": ("FunctionCFG", "std::make_shared<FunctionCFG>(fn.code,"),
     "scalar-graph": ("FunctionCFG", "const auto &cfg=function_cfg(image,code);"),
     "predecessor-constants": ("FunctionCFG", "const auto parents=cfg.predecessors(block);"),
+    "sysv-contracts": ("AbiEquation", "solve_abi(*root,work,update)"),
+    "input-bank": ("AbiEquation", "solve_abi(root,budget,BankProof::update)"),
+    "owner-bank": ("AbiEquation", "unused_bank(image,owner,out,out.through,integer,work,Scope::Site)"),
 }
 MOVED = {}
 
