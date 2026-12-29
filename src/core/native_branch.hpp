@@ -4,7 +4,8 @@
 #include "native_flow.hpp"
 #include "native_function.hpp"
 #include "native_local.hpp"
-#include "native_value_bits.hpp"
+#include "native_known_write.hpp"
+#include "native_function_cfg.hpp"
 #include "native_xref_decode.hpp"
 
 namespace dfa::native::branch {
@@ -113,12 +114,15 @@ struct Values {
     const Image &image;
     std::span<const FlowInstruction> code;
     OriginCache &cache;
+    const FunctionCFG *cfg=nullptr;
     const FlowInstruction *edge=nullptr;
     unsigned via_cc=16;
     bool via_taken=false;
     unsigned remaining=limit,definitions=0,stack_left=2*limit;
     unsigned earlier=8;
     U32 described=UINT32_MAX;
+
+    const MicroIR &program() const { return cfg ? cfg->micro_ir() : cache.micro_ir(); }
 
     // Share the exact frame-slot and alias proof with origin. The extra
     // budget covers all stack loads reached by this comparison together.
@@ -141,7 +145,8 @@ struct Values {
         return store.literal->value;
     }
 
-    Facts before(unsigned pos,ZydisRegister r) {
+    using Value=fixed_width::KnownFacts;
+    Value before(unsigned pos,ZydisRegister r) {
         const auto wanted=gpr_number(r);
         if (wanted<0 || wanted==4) return {};
         while (pos) {
@@ -152,47 +157,19 @@ struct Values {
             auto &budget=edge && &op<edge ? earlier : remaining;
             if (!budget || op.flow!=Flow::Next) return {};
             --budget;
-            ZydisDecodedInstruction ins;
-            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data(image.at(op.ip,true),ins,args) || ins.length!=op.length ||
-                fixed_width::literal_barrier(ins,image.pe.subsystem)) return {};
-            for (unsigned i=0;i<ins.operand_count;++i) {
-                const auto &dst=args[i];
-                if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(dst.reg.value)!=wanted ||
-                    !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                definitions|=1u<<pos;
-                if (exhausted_counter(ins,dst.reg.value)) return Facts::exact(0);
-                if (i || !ins.operand_count_visible || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return {};
-                const auto read=[&](ZydisRegister source,unsigned * = nullptr) {return before(pos,source);};
-                if (dst.size>=32 && ins.operand_count_visible==2 && args[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
-                    (ins.mnemonic==ZYDIS_MNEMONIC_MOV || ins.mnemonic==ZYDIS_MNEMONIC_MOVZX ||
-                     ins.mnemonic==ZYDIS_MNEMONIC_MOVSX || ins.mnemonic==ZYDIS_MNEMONIC_MOVSXD)) {
-                    if (auto value=stack(pos,args[1],ins.address_width)) {
-                        const bool sign=ins.mnemonic==ZYDIS_MNEMONIC_MOVSX || ins.mnemonic==ZYDIS_MNEMONIC_MOVSXD;
-                        return Facts::exact(*value).extend(args[1].size,sign).slice(dst.size);
-                    }
-                }
-                if (dst.size>=32) return fixed_width::gpr_definition(ins,args,read);
-                if ((dst.size!=8 && dst.size!=16) || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
-                    (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) return {};
-                Facts part;
-                if (ins.meta.category==ZYDIS_CATEGORY_SETCC && dst.size==8) part=Facts::bits(~U64{1},0);
-                else if (ins.operand_count_visible==2 && ins.mnemonic==ZYDIS_MNEMONIC_MOV)
-                    part=operand(pos,args[1],dst.size,ins.address_width);
-                else if (ins.operand_count_visible==2 && args[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                    args[1].reg.value==dst.reg.value &&
-                    (ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB))
-                    part=Facts::exact(0);
-                else return {};
-                const auto old=before(pos,r);
-                const auto shift=fixed_width::byte_shift(dst.reg.value);
-                return old.insert(dst.size,shift,part);
-            }
+            const auto item=program().read(image,op.ip,op.length);
+            if (!item || fixed_width::literal_barrier(*item.ins,image.pe.subsystem)) return {};
+            const auto write=item.gpr(wanted);
+            if (!write.written) continue;
+            definitions|=1u<<pos;
+            const auto read=[&](ZydisRegister source,unsigned * =nullptr) {return before(pos,source);};
+            const auto memory=[&](const auto &arg,unsigned address) {return stack(pos,arg,address);};
+            return fixed_width::written_gpr(item,write,read,memory,true,true);
         }
         return {};
     }
 
-    Facts operand(unsigned pos,const ZydisDecodedOperand &v,unsigned width,unsigned address_width) {
+    Value operand(unsigned pos,const ZydisDecodedOperand &v,unsigned width,unsigned address_width) {
         if (v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) return Facts::exact(v.imm.value.u&fixed_width::low(width));
         if (v.type==ZYDIS_OPERAND_TYPE_REGISTER)
             return before(pos,v.reg.value).slice(width,fixed_width::byte_shift(v.reg.value));
@@ -207,9 +184,10 @@ struct Values {
         using namespace xref::conditions;
         while (!code.empty() && code.back().ip>at) code=code.first(code.size()-1);
         if (code.empty() || code.back().ip!=at) return {};
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-        if (!intel_decoder().read(image.at(at,true),ins,args) || ins.operand_count_visible!=2) return {};
+        const auto compare=program().read(image,at,code.back().length);
+        if (!compare || compare.ins->operand_count_visible!=2) return {};
+        const auto &ins=*compare.ins;
+        const auto *args=compare.operands.data();
         const auto bits=scalar_compare_width(ins.mnemonic);
         if (!bits) return {};
         std::array<StoredLiteral,2> sources{};
@@ -227,12 +205,13 @@ struct Values {
         for (auto pos=code.size()-1;pos && pending && remaining;--remaining) {
             const auto &op=code[--pos];
             if (&op==edge) continue;
-            if (op.flow!=Flow::Next || !intel_decoder().read_data(image.at(op.ip,true),ins,args) ||
-                ins.length!=op.length || fixed_width::literal_barrier(ins,image.pe.subsystem) ||
-                ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(ins.mnemonic)) break;
+            if (op.flow!=Flow::Next) break;
+            const auto item=program().read(image,op.ip,op.length);
+            if (!item || fixed_width::literal_barrier(*item.ins,image.pe.subsystem) ||
+                item.ins->mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(item.ins->mnemonic)) break;
             for (unsigned i=0;i<2;++i) {
                 if (!(pending&(1u<<i)) ||
-                    sources[i].trace(image,op.ip,ins,std::span(args).first(ins.operand_count))) continue;
+                    sources[i].trace(image,op.ip,*item.ins,item.operands)) continue;
                 pending^=1u<<i;
                 values[i]=sources[i].value;
                 found[i]=op.ip;
@@ -265,10 +244,11 @@ struct Values {
         if (!definitions || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
             v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[0].size!=v[1].size) return false;
         const auto &op=code[std::bit_width(definitions)-1];
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand a[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(image.at(op.ip,true),ins,a) ||
-            (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX &&
+        const auto item=program().read(image,op.ip,op.length);
+        if (!item) return false;
+        const auto &ins=*item.ins;
+        const auto *a=item.operands.data();
+        if ((ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX &&
              ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD) ||
             ins.operand_count_visible!=2 || a[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
             a[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
@@ -290,16 +270,11 @@ struct Values {
     bool unchanged(const FlowInstruction *first,int left,int right) const {
         for (auto it=first;it!=code.data()+code.size();++it) {
             if (it==edge) continue;
-            ZydisDecodedInstruction ins;
-            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-            if (it->flow!=Flow::Next || !intel_decoder().read_data(image.at(it->ip,true),ins,args) ||
-                fixed_width::literal_barrier(ins,image.pe.subsystem)) return false;
-            for (unsigned i=0;i<ins.operand_count;++i) {
-                const auto &dst=args[i];
-                if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                const auto id=gpr_number(dst.reg.value);
-                if (id==left || (right>=0 && id==right)) return false;
-            }
+            if (it->flow!=Flow::Next) return false;
+            const auto item=program().read(image,it->ip,it->length);
+            if (!item || fixed_width::literal_barrier(*item.ins,image.pe.subsystem)) return false;
+            const auto touched=item.gprs().written;
+            if ((touched&(1u<<left)) || (right>=0 && (touched&(1u<<right)))) return false;
         }
         return true;
     }
@@ -314,10 +289,12 @@ struct Values {
             (m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) ||
             v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
         const auto &prev=edge[-1];
-        ZydisDecodedInstruction cmp;
-        ZydisDecodedOperand p[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (prev.flow!=Flow::Next || !intel_decoder().read(image.at(prev.ip,true),cmp,p) ||
-            (cmp.mnemonic!=ZYDIS_MNEMONIC_CMP && cmp.mnemonic!=ZYDIS_MNEMONIC_TEST) ||
+        if (prev.flow!=Flow::Next) return {};
+        const auto item=program().read(image,prev.ip,prev.length);
+        if (!item) return {};
+        const auto &cmp=*item.ins;
+        const auto *p=item.operands.data();
+        if ((cmp.mnemonic!=ZYDIS_MNEMONIC_CMP && cmp.mnemonic!=ZYDIS_MNEMONIC_TEST) ||
             cmp.operand_count_visible!=2 || p[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
             p[0].reg.value!=v[0].reg.value) return {};
         const auto left=gpr_number(v[0].reg.value);
@@ -367,11 +344,12 @@ struct Values {
     std::optional<bool> fixed(U32 at,U32 predicate,ZyanU32 supplied,std::string &evidence) {
         while (!code.empty() && code.back().ip>at) code=code.first(code.size()-1);
         if (code.size()<2 || code.back().ip!=at) return {};
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(image.at(at,true),ins,args) || !ins.operand_count_visible ||
-            ins.operand_count_visible>2 || !integer_writer(ins.mnemonic)) return {};
-        if (ins.operand_count_visible==1) args[1]={};
+        const auto item=program().read(image,at,code.back().length);
+        if (!item) return {};
+        const auto &ins=*item.ins;
+        if (!ins.operand_count_visible || ins.operand_count_visible>2 || !integer_writer(ins.mnemonic)) return {};
+        const ZydisDecodedOperand args[]{item.operands[0],
+            ins.operand_count_visible==2 ? item.operands[1] : ZydisDecodedOperand{}};
         const unsigned width=args[0].size;
         if (width!=8 && width!=16 && width!=32 && width!=64) return {};
         const bool same=args[0].type==ZYDIS_OPERAND_TYPE_REGISTER && args[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -383,16 +361,36 @@ struct Values {
             if (!states || ((states&predicate) && (states&~predicate))) return {};
             return (states&predicate)!=0;
         };
-        const auto verdict=[&](Facts a,Facts b) {
+        const auto verdict=[&](const Value &a,const Value &b) {
+            if (a.alternatives.count || b.alternatives.count) {
+                const auto xs=a.domain(),ys=b.domain();
+                if (xs.count && ys.count && xs.size()*ys.size()<=16) {
+                    U32 states=0;
+                    for (unsigned i=0;i<xs.size();++i) for (unsigned j=0;j<ys.size();++j) {
+                        if (same && i!=j) continue;
+                        states|=produced(ins.mnemonic,width,Facts::exact(xs.items[i]),Facts::exact(ys.items[j]),same);
+                    }
+                    return decide(states);
+                }
+            }
             return decide(produced(ins.mnemonic,width,a,b,same));
         };
-        const auto evaluate=[&](Facts &a,Facts &b) -> std::optional<bool> {
+        const auto evaluate=[&](Value &a,Value &b) -> std::optional<bool> {
             const auto pos=static_cast<unsigned>(code.size());
             const auto address=ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_TEST ? ins.address_width : 0;
-            a=operand(pos,args[0],width,address);
+            // Give each root its own finite slice. A fan-in (CMOV, LEA,
+            // partial write) on the left cannot consume the right-hand
+            // operand's evidence, or alter it when operands are swapped.
+            const auto root=[&](unsigned n) {
+                remaining=limit;
+                earlier=8;
+                stack_left=2*limit;
+                return operand(pos,args[n],width,address);
+            };
+            a=root(0);
             const auto left=definitions;
             definitions=0;
-            b=same ? a : operand(pos,args[1],width,address);
+            b=same ? a : root(1);
             const auto right=definitions;
             definitions|=left;
             if (!definitions) return {};
@@ -415,7 +413,7 @@ struct Values {
             else return;
             evidence+="="+(v.value<=255 ? std::to_string(v.value) : "0x"+hex_rva(v.value));
         };
-        Facts a,b;
+        Value a,b;
         const auto result=evaluate(a,b);
         if (!result) {
             if (!same && (ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_SUB ||
@@ -440,8 +438,7 @@ struct Values {
             const auto all=definitions;
             code=code.subspan(std::bit_width(all)-1);
             definitions=0;
-            remaining=limit;
-            Facts x,y;
+            Value x,y;
             if (evaluate(x,y)==result) { a=x; b=y; }
             else { code=prefix; definitions=all; }
         }

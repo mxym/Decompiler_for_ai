@@ -72,6 +72,10 @@ struct OriginCache::Data {
 };
 OriginCache::OriginCache()=default;
 OriginCache::~OriginCache()=default;
+const MicroIR &OriginCache::micro_ir() {
+    if (!data) data=std::make_unique_for_overwrite<Data>();
+    return data->instructions;
+}
 
 namespace {
 using Instruction=OriginCache::Data::Instruction;
@@ -81,9 +85,9 @@ struct Decoder {
     Decoder()=default;
     explicit Decoder(OriginCache *owner,const MicroIR *ir=nullptr):program(ir) {
         if (!owner) return;
-        if (!owner->data) owner->data=std::make_unique_for_overwrite<OriginCache::Data>();
+        const auto &local=owner->micro_ir();
         cache=owner->data.get();
-        if (!program) program=&cache->instructions;
+        if (!program) program=&local;
     }
     bool read(const Image &image, std::uint32_t ip, Instruction &out) const {
         if (!program) {
@@ -2663,16 +2667,17 @@ static std::uint32_t producer_states(const Instruction &op) {
     return binary_states(possible,m,width,b,same);
 }
 
-ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,std::uint32_t *states) {
-    static const Decoder decoder;
+ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,std::uint32_t *states,
+                          const MicroIR *program) {
+    const Decoder decoder(nullptr,program);
     Instruction op;
     if (!decoder.read(image,ip,op)) {
         std::string text;
         const auto apx=decode_apx_data(image.at(ip,true),image.pe.image_base+ip,&text);
-        if (!apx.length) { unresolved=true; return 0; }
+        if (!apx.length) { unresolved|=pending; return 0; }
         const auto changed=pending&apx.flags_written;
         const auto established=changed&apx.flags_defined;
-        if (changed!=established) unresolved=true;
+        unresolved|=changed&~established;
         if (established) {
             // Preserve the machine writer, including a CCMP predicate
             // and its default flags. It cannot certify a legacy comparison.
@@ -2685,13 +2690,13 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,st
     }
     if (opaque(op.ins) || op.ins.meta.category==ZYDIS_CATEGORY_CALL ||
         op.ins.meta.category==ZYDIS_CATEGORY_RET || op.ins.meta.category==ZYDIS_CATEGORY_SYSRET) {
-        unresolved=true;
+        unresolved|=pending;
         return 0;
     }
     const auto &ins=op.ins;
     if (!ins.cpu_flags) return pending;
-    const auto &flags=*ins.cpu_flags;
-    const auto changed=pending & (flags.modified|flags.set_0|flags.set_1|flags.undefined);
+    const auto flags=MicroOp{&ins,std::span(op.op).first(ins.operand_count),{}}.flags();
+    const auto changed=pending&flags.written;
     if (!changed) return pending;
     // Instructions with conditional or undefined flag writes do not establish
     // a producer. Other flags may still be traced through the instruction.
@@ -2706,27 +2711,10 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,st
         defined=true; break;
     default: break;
     }
-    auto established=defined ? changed & ~flags.undefined : 0u;
-    const auto m = ins.mnemonic;
-    if (shift_or_rotate(m) || carry_rotate(m) || funnel_shift(m)) {
-        const auto count = shift_count(op);
-        const auto width = op.op[0].size;
-        established = 0;
-        if (count.immediate) {
-            // A full ROL/ROR on a byte or word leaves the value in place but
-            // still sets CF. A full rotation through carry preserves CF too.
-            if (!count.masked || (carry_rotate(m) && !count.effective)) return pending;
-            const bool rotate = m == ZYDIS_MNEMONIC_ROL || m == ZYDIS_MNEMONIC_ROR || carry_rotate(m);
-            if (!funnel_shift(m) || count.masked <= width) {
-                if (!rotate) established = ZYDIS_CPUFLAG_PF | ZYDIS_CPUFLAG_ZF | ZYDIS_CPUFLAG_SF;
-                if (rotate || funnel_shift(m) || m == ZYDIS_MNEMONIC_SAR || count.masked < width)
-                    established |= ZYDIS_CPUFLAG_CF;
-                if (count.masked == 1) established |= ZYDIS_CPUFLAG_OF;
-                established &= changed;
-            }
-        }
-    }
-    if (established!=changed) unresolved=true;
+    const auto m=ins.mnemonic;
+    defined|=shift_or_rotate(m) || carry_rotate(m) || funnel_shift(m);
+    const auto established=defined ? changed & flags.replaced & ~flags.undefined : 0u;
+    unresolved|=changed&~established;
     if (established) {
         if (states) *states&=xref::conditions::forget(producer_states(op),~established);
         auto it=std::find_if(writers.begin(),writers.end(),[&](const auto &w){return w.line.rva==ip;});

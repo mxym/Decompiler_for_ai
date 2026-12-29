@@ -39,7 +39,7 @@ graph state_dispatch state-dispatch struct Recovery {
 graph resume resume-state class ResumeWalk {
 graph dispatch_targets indirect-arguments struct FactoryTrace {
 graph flow guard-history constrained_history(
-graph flow branch-writers branch_writers(
+graph flow branch-writers struct Visit { unsigned block; ZyanU32 flags; std::uint32_t states; };
 graph function cleanup-control struct CleanupWalk {
 graph exception action-state struct StateMap {
 graph noreturn termination class ClosedJoins {
@@ -108,12 +108,15 @@ abi layout stack-inputs class WinInputSlots {
 FOLDS = {
     "listing-graph": ("FunctionCFG", "std::make_shared<FunctionCFG>(fn.code,"),
     "scalar-graph": ("FunctionCFG", "const auto &cfg=function_cfg(image,code);"),
-    "predecessor-constants": ("FunctionCFG", "const auto parents=cfg.predecessors(block);"),
+    "predecessor-constants": ("FunctionCFG", "const auto parents=cfg.predecessors(block);",
+                              "integer_work(function_cfg(image,code),scope)"),
     "sysv-contracts": ("AbiEquation", "solve_abi(*root,work,update)"),
     "input-bank": ("AbiEquation", "solve_abi(root,budget,BankProof::update)"),
     "owner-bank": ("AbiEquation", "unused_bank(image,owner,out,out.through,integer,work,Scope::Site)"),
     "register-joins": ("BraunSSA", "origin_definitions(*g.cfg,g.origin,image,"),
     "vector-joins": ("BraunSSA", "BraunSSA ssa(cfg,entry,before,remaining,image,reg,"),
+    "branch-writers": ("BraunSSA", "values.project(states,left,constrain,collect)"),
+    "backwards-constants": ("BraunSSA", "return known_register(image,code,ip,reg,scope,remaining);"),
 }
 MOVED = {}
 
@@ -153,7 +156,7 @@ def inventory(revision):
             groups[group].append(name)
         elif name in MOVED and MOVED[name][1] in data.get(filename(MOVED[name][0]), ""):
             groups[group].append(name)
-        elif name in FOLDS and FOLDS[name][1] in current:
+        elif name in FOLDS and any(w in current for w in FOLDS[name][1:]):
             retired[name] = FOLDS[name][0]
         else:
             # Unreviewed changes neither decrease the count nor pass CI.

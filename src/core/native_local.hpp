@@ -37,15 +37,19 @@ inline bool exhausted_counter(const ZydisDecodedInstruction &ins,ZydisRegister r
 
 // Each writer records only the flags it established for the queried branch.
 // Distinct incoming paths can supply different writers for the same flag.
+struct MicroIR;
 struct BranchFlags {
     struct Writer { NativeLine line; ZyanU32 mask; ZydisMnemonic mnemonic; bool enhanced_compare=false; };
     ZydisMnemonic consumer;
     ZyanU32 required;
     std::vector<Writer> writers;
-    bool unresolved=false;
+    // An unknown CF need not prevent proving a compound predicate from
+    // ZF alone. Exclude each flag missing along any incoming path.
+    ZyanU32 unresolved=0;
     explicit BranchFlags(const ZydisDecodedInstruction &ins)
         : consumer(ins.mnemonic),required(ins.cpu_flags ? ins.cpu_flags->tested : 0) {}
-    ZyanU32 scan(const Image &image,std::uint32_t ip,ZyanU32 pending,std::uint32_t *states=nullptr);
+    ZyanU32 scan(const Image &image,std::uint32_t ip,ZyanU32 pending,std::uint32_t *states=nullptr,
+                 const MicroIR *program=nullptr);
     NativeLine describe(const Image &image,const Writer &writer,const FloatOperands &values={}) const;
 };
 struct OriginAssumptions {
@@ -70,9 +74,9 @@ struct OriginCache {
     std::unique_ptr<Data> data;
     OriginCache();
     ~OriginCache();
+    const MicroIR &micro_ir();
 };
 struct FunctionCFG;
-struct MicroIR;
 struct OriginDefinitions {
     std::vector<NativeLine> lines;
     OriginAssumptions assumptions;

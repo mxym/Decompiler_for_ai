@@ -122,6 +122,51 @@ void BraunSSA::seal() {
     visit_components(Id{2},[&](Id id)->ComponentMark & {return marks[id];},edge,fold);
 }
 
+// Project the possible alternatives at the use onto the defining
+// instructions. Keep raw phi arcs here: two inputs with the same value
+// can have different edge predicates. The extra bit represents a visit
+// with no possible assignment, so evidence remains available on a
+// contradicted arm without contributing to the proof.
+bool BraunSSA::project(std::uint32_t states,unsigned &work,const Filter &edge,const Reach &emit) const {
+    if (values.empty()) return false;
+    if (values[requested()].kind!=Kind::Phi) {
+        emit(values[requested()],states);
+        return !bounded();
+    }
+    constexpr auto seen=UINT64_C(1)<<32;
+    std::vector<std::uint64_t> incoming(size());
+    std::vector<Id> queue{requested()};
+    incoming[requested()]=seen|states;
+    bool complete=!bounded();
+    for (std::size_t k=0;k<queue.size();++k) {
+        const auto id=queue[k];
+        const auto &value=values[id];
+        if (value.kind!=Kind::Phi) continue;
+        for (const auto &input:inputs(id)) {
+            if (!work) {complete=false;break;}
+            --work;
+            auto possible=static_cast<std::uint32_t>(incoming[id]);
+            if (input.predecessor!=FunctionCFG::absent)
+                possible=edge(input.predecessor,value.block,possible);
+            auto &current=incoming[input.value];
+            const auto extra=(seen|possible)&~current;
+            if (!extra) continue;
+            current|=extra;
+            if (values[input.value].kind==Kind::Phi) queue.push_back(input.value);
+        }
+        if (!work && !complete) break;
+    }
+    bool source=false;
+    for (Id id=0;id<size();++id) {
+        const auto &node=values[id];
+        if (node.kind==Kind::Phi || (!incoming[id] && (complete || node.kind!=Kind::Write))) continue;
+        emit(node,static_cast<std::uint32_t>(incoming[id]));
+        source=true;
+    }
+    if (!source) emit(values[unknown],states);
+    return complete;
+}
+
 BraunSSA::Sources BraunSSA::sources() const {
     Sources result;
     if (values.empty()) { result.unresolved=true; return result; }

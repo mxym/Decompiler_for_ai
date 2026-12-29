@@ -211,10 +211,19 @@ MicroFlags MicroOp::flags() const {
         const auto count=micro::shift_count(*ins,operands.data());
         if (!count.immediate) return {f.tested,written,0,f.undefined};
         if (!count.masked || (micro::carry_rotate(m) && !count.effective)) return {};
-        if (count.masked!=1) out.undefined|=ZYDIS_CPUFLAG_OF;
-        if ((m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR) && count.masked>=operands[0].size)
-            out.undefined|=ZYDIS_CPUFLAG_CF;
-        if (micro::funnel_shift(m) && count.masked>operands[0].size) out.undefined=written;
+        // Zydis cannot distinguish a dynamic shift count from a known
+        // immediate here. Compute the definitely defined flags once,
+        // including byte rotates through CF and out-of-width SHLD/SHRD.
+        const auto width=operands[0].size;
+        const bool rotate=m==ZYDIS_MNEMONIC_ROL || m==ZYDIS_MNEMONIC_ROR || micro::carry_rotate(m);
+        std::uint32_t established=0;
+        if (!micro::funnel_shift(m) || count.masked<=width) {
+            if (!rotate) established=ZYDIS_CPUFLAG_PF|ZYDIS_CPUFLAG_ZF|ZYDIS_CPUFLAG_SF;
+            if (rotate || micro::funnel_shift(m) || m==ZYDIS_MNEMONIC_SAR || count.masked<width)
+                established|=ZYDIS_CPUFLAG_CF;
+            if (count.masked==1) established|=ZYDIS_CPUFLAG_OF;
+        }
+        out.undefined=written&~established;
     }
     if (ins->meta.category==ZYDIS_CATEGORY_STRINGOP &&
         (ins->attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE)))

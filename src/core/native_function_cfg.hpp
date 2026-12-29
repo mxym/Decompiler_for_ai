@@ -9,6 +9,7 @@
 
 namespace dfa::native {
 struct MicroIR;
+struct KnownCache;
 
 // A protected range can contain many instructions. Keep one record per
 // [begin,end) interval instead of materializing the interval x instruction
@@ -82,6 +83,8 @@ struct FunctionCFG {
         for (;it!=switch_edges.end() && it->first==block;++it) visit(it->second);
     }
     const MicroIR &micro_ir() const;
+    KnownCache &known_cache() const;
+    std::size_t known_bytes() const;
     // Includes sizeof(FunctionCFG), auxiliary tables and any materialized
     // micro instructions. Exception records are charged to their owner.
     std::size_t storage_bytes() const;
@@ -89,6 +92,7 @@ private:
     std::vector<FlowInstruction> owned;
     std::vector<std::uint32_t> exception_roots;
     mutable std::shared_ptr<MicroIR> micro;
+    mutable std::shared_ptr<KnownCache> numeric;
     bool outside_call_root=false;
     template<class Code> void build(const Code &code,std::optional<FlowRange> range,
                                     std::span<const std::uint32_t> contracted_falls);

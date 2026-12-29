@@ -45,7 +45,11 @@ public:
     BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,const Transfer &transfer);
     BraunSSA(const FunctionCFG &cfg,std::uint32_t start,unsigned before,unsigned &work,
              const Image &image,SSARegister reg,const Special &special={},const FunctionCode *code=nullptr);
-    Id root() const { return values.size()>2 ? canonical(2) : unknown; }
+    // Edge predicates live on raw phi operands. A value-only consumer
+    // may use root() to skip an entire trivial component instead.
+    Id requested() const { return values.size()>2 ? 2 : unknown; }
+    unsigned size() const { return static_cast<unsigned>(values.size()); }
+    Id root() const { return values.empty() ? unknown : canonical(requested()); }
     Id canonical(Id id) const { return values[id].representative; }
     const Value &operator[](Id id) const { return values[id]; }
     std::span<const Input> inputs(Id id) const {
@@ -53,6 +57,9 @@ public:
         return std::span(args).subspan(node.first,node.count);
     }
     Sources sources() const;
+    using Filter=std::function<std::uint32_t(unsigned,unsigned,std::uint32_t)>;
+    using Reach=std::function<void(const Value &,std::uint32_t)>;
+    bool project(std::uint32_t states,unsigned &work,const Filter &edge,const Reach &emit) const;
     bool bounded() const { return exhausted; }
 private:
     bool exhausted=false;

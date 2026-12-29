@@ -3,7 +3,7 @@
 #include "native_micro_ir.hpp"
 #include "native_field_index.hpp"
 #include "native_local.hpp"
-#include "native_value_bits.hpp"
+#include "native_known_query.hpp"
 #include "native_xref_decode.hpp"
 #include "native_xmm.hpp"
 #include <algorithm>
@@ -13,14 +13,12 @@ namespace dfa::native {
 namespace {
 using Iter=decltype(FunctionCode::ops)::const_iterator;
 using U64=std::uint64_t;
-using Value=fixed_width::Facts;
+using Value=fixed_width::KnownFacts;
 using Reg=ZydisRegister;
 using Ins=ZydisDecodedInstruction;
 
 using fixed_width::literal_barrier;
 using fixed_width::byte_shift;
-
-using fixed_width::Bound;
 
 bool exceptional_entry(const Image &image,const FunctionCode &code,std::uint32_t ip) {
     if (!code.cfg_eh) return false;
@@ -29,279 +27,10 @@ bool exceptional_entry(const Image &image,const FunctionCode &code,std::uint32_t
     return block==FunctionCFG::absent || (cfg.external(block) && cfg.instructions[cfg.blocks[block].first].ip==ip);
 }
 
-// Demand-driven variant of the width-limited integer folding used by
-// Ghidra's OpBehavior. Work back from an actual address, within one
-// bounded slice. Every operand and branch shares the same work budget.
-// No expression tree, memory reads, provisional loop values or new pass.
-struct Constants {
-    const Image &image;
-    const FunctionCode &code;
-    Iter begin;
-    bool straight_line,index=false;
-    unsigned remaining=16,probes=32,guard_work=64;
-    Constants(const Image &img,const FunctionCode &function,bool local=false)
-        : image(img),code(function),begin(function.ops.begin()),straight_line(local) {}
-    bool separate_entry(Iter it) const {
-        if (it->second.non_branch_entry || it->second.indirect_entry || it->second.remote_label) return true;
-        return exceptional_entry(image,code,it->first);
-    }
-
-    // The tested value can cease to be live before a field access.
-    // Exclude an impossible predecessor before looking up a definition
-    // on that path. A fresh label prevents reasoning past that entry.
-    std::optional<bool> known_guard(Iter at) {
-        if (!index || !guard_work || at->second.names) return {};
-        auto first=at;
-        while (first!=begin) {
-            const auto &current=first->second;
-            if (current.incoming || separate_entry(first)) break;
-            if (!guard_work) return {};
-            --guard_work;
-            const auto p=std::prev(first);
-            const auto &op=p->second;
-            if (p->first+op.ins.length!=first->first || op.names || op.no_return) break;
-            if (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
-                if (!op.direct || *op.direct==first->first || !op.destination) break;
-            } else if (literal_barrier(op.ins,image.pe.subsystem)) break;
-            first=p;
-        }
-        fixed_width::EdgeConstraints proof;
-        for (;first!=at;++first) {
-            if (!guard_work) return {};
-            --guard_work;
-            const auto &op=first->second;
-            if (!proof.step(op.ins,op.ops)) return {};
-        }
-        return proof.forced(at->second.ins);
-    }
-    bool dead_fallthrough(Iter join) {
-        for (auto it=join;it!=begin && guard_work && index;) {
-            --guard_work;
-            const auto next=it->first;
-            const auto &op=(--it)->second;
-            if (it->first+op.ins.length!=next || op.no_return) break;
-            if (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR)
-                return op.direct && *op.direct!=next && op.destination && known_guard(it)==true;
-            if (op.incoming || separate_entry(it) ||
-                literal_barrier(op.ins,image.pe.subsystem)) break;
-        }
-        return false;
-    }
-
-    // Only cross straight-line flag-preserving instructions. A second
-    // entry between CMP and Jcc may bring entirely different flags.
-    Iter comparison(Iter stop,Reg r) {
-        auto it=stop;
-        for (unsigned n=0;n<5 && it!=begin && probes;++n) {
-            const auto &[next,use]=*it;
-            if (use.incoming || separate_entry(it)) break;
-            --probes;
-            const auto &[pc,op]=*--it;
-            const auto &ins=op.ins;
-            if (pc+ins.length!=next || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
-                (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) break;
-            if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
-            if (ins.operand_count_visible!=2) break;
-            if (ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_TEST) return it;
-            if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_LEA &&
-                ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX &&
-                ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD) break;
-            const auto &dst=op.ops[0];
-            if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(dst.reg.value)==gpr_number(r)) break;
-        }
-        return stop;
-    }
-
-    Value edge(Iter it,Reg r,bool taken,const Bound *pending) {
-        const auto &branch=it->second;
-        const auto &ins=branch.ins;
-        if (!remaining || !branch.direct || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return {};
-        --remaining;
-        if (ins.mnemonic==ZYDIS_MNEMONIC_JMP && taken && ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR)
-            return before(it,r,pending);
-        // Only ordinary Jcc. LOOP also modifies the count register.
-        if (ins.meta.category!=ZYDIS_CATEGORY_COND_BR ||
-            !((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
-              (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80))) return {};
-        if (const auto known=known_guard(it);known && *known!=taken) return Value::bottom();
-        unsigned cc=(ins.opcode&15)^!taken;
-        if (cc<2 || cc==10 || cc==11) return before(it,r,pending);
-        const auto at=comparison(it,r);
-        if (at==it) return before(it,r,pending);
-        const auto &cmp=at->second;
-        bool bit_test=cmp.ins.mnemonic==ZYDIS_MNEMONIC_TEST;
-        if (bit_test) {
-            // TEST clears CF and OF. Below is impossible, above-or-
-            // equal is unconstrained. The remaining unsigned orders
-            // reduce to a zero check and JL/JGE to the sign bit.
-            if (cc==2) return Value::bottom();
-            if (cc==3) return before(it,r,pending);
-            if (cc==6 || cc==7) cc-=2;
-            if (cc==12 || cc==13) cc-=4;
-        } else if (cc==8 || cc==9) return before(it,r,pending);
-        const auto matches=[&](const auto &arg) {
-            return arg.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(arg.reg.value)==gpr_number(r);
-        };
-        const bool reversed=!matches(cmp.ops[0]);
-        if (reversed && !matches(cmp.ops[1])) return before(it,r,pending);
-        const auto &arg=cmp.ops[reversed],&other=cmp.ops[!reversed];
-        const unsigned width=arg.size,shift=byte_shift(arg.reg.value);
-        const auto mask=fixed_width::low(width);
-        U64 rhs;
-        std::optional<Value> prior;
-        if (other.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) rhs=other.imm.value.u&mask;
-        else if (other.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-            if (other.reg.value==arg.reg.value) {
-                if (!bit_test) {
-                    if (Bound(cc,width,shift,0,nullptr).apply(Value::exact(0)).is_bottom())
-                        return Value::bottom();
-                    return before(it,r,pending);
-                }
-                rhs=mask;
-            } else {
-                // Find our definition first. Tracing an unrelated register
-                // can exhaust the budget before a nearby literal is seen.
-                prior=before(at,r,pending);
-                if (prior->is_bottom() || !remaining) return *prior;
-                const auto v=before(at,other.reg.value).slice(width,byte_shift(other.reg.value));
-                if (!v.full()) return *prior;
-                rhs=v.value;
-            }
-        } else return before(it,r,pending);
-        if (reversed && !bit_test) {
-            if (cc>=12) cc^=3;
-            else if (cc!=4 && cc!=5) cc^=5;
-        }
-        if (bit_test && (cc==8 || cc==9)) {
-            rhs&=U64{1}<<(width-1);
-            cc=cc==8 ? 5 : 4;
-        }
-        if (bit_test && cc>=14) {
-            if (rhs!=mask) return prior ? *prior : before(it,r,pending);
-            bit_test=false;
-            rhs=0;
-        }
-        const Bound bound(cc,width,shift,rhs,pending,bit_test);
-        const auto v=prior ? *prior : before(at,r,&bound);
-        return bound.apply(v);
-    }
-
-    // Follow the CFG edges in descending source order. Physical branch
-    // and fallthrough edges to the same address have distinct guards,
-    // even though there is just one parent in the CSR. Calls, recovered
-    // indirect edges and back edges cannot prove a local literal here.
-    Value join(Iter it,Reg r,const Bound *pending) {
-        auto need=it->second.incoming;
-        if (need>remaining || !probes) return {};
-        const auto &cfg=function_cfg(image,code);
-        const auto index=cfg.index_at(it->first);
-        if (!index || index==FunctionCFG::absent) return {};
-        const auto block=cfg.owner[index];
-        if (cfg.blocks[block].first!=index || cfg.external(block)) return {};
-        std::optional<Value> common;
-        if (cfg.blocks[cfg.owner[index-1]].fall==block) {
-            common=dead_fallthrough(it) ? Value::bottom() : before(it,r,pending,true);
-            if (common->is_top()) return {};
-        }
-        const auto parents=cfg.predecessors(block);
-        for (auto p=parents.rbegin();p!=parents.rend();++p) {
-            const auto &b=cfg.blocks[*p];
-            if (b.taken!=block) {
-                if (b.fall==block) continue;
-                return {};
-            }
-            if (!need || !probes || !remaining || b.last>=index) return {};
-            --probes;
-            const auto at=code.ops.find(cfg.instructions[b.last].ip);
-            if (at==code.ops.end() || at->second.destination!=&it->second) return {};
-            const auto v=edge(at,r,true,pending);
-            common=common ? common->join(v) : v;
-            if (common->is_top()) return {};
-            --need;
-        }
-        return need || !common ? Value{} : *common;
-    }
-
-    Value before(Iter it,Reg r,const Bound *pending=nullptr,bool fallthrough=false,
-                 bool *unchanged_entry=nullptr,unsigned *stack_offset=nullptr) {
-        const auto id=gpr_number(r);
-        if (id<0 || id==gpr_number(ZYDIS_REGISTER_RSP)) return {};
-        while (remaining && it!=begin) {
-            const auto &use=it->second;
-            if (separate_entry(it)) return {};
-            if (use.incoming && !fallthrough) return straight_line ? Value{} : join(it,r,pending);
-            fallthrough=false;
-            const auto next=it->first;
-            const auto &[ip,op]=*--it;
-            const auto &ins=op.ins;
-            if (ip+ins.length!=next) return {};
-            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) return straight_line ? Value{} : edge(it,r,false,pending);
-            --remaining;
-            if (literal_barrier(ins,image.pe.subsystem)) return {};
-            const auto instruction=micro_op(image,code,ip,op);
-            if (!instruction) return {};
-            const auto args=instruction.operands;
-            // A changed RSP invalidates the coordinate even when the
-            // address register itself survives the operation.
-            if (stack_offset && (op.names || !visible_data(ins) || (instruction.gprs().written&(1u<<4))))
-                stack_offset=nullptr;
-            const auto write=instruction.gpr(id);
-            if (write.operand!=UINT32_MAX) {
-                const auto &v=args[write.operand];
-                if (exhausted_counter(ins,v.reg.value)) return Value::exact(0);
-                // SETcc writes either 0 or 1 to just one byte. Only the
-                // reaching definition can establish the remaining bits.
-                if (&v==args.data() && ins.operand_count_visible==1 && v.size==8 &&
-                    ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.opcode_map==ZYDIS_OPCODE_MAP_0F &&
-                    (ins.opcode&0xf0)==0x90 && ins.meta.category==ZYDIS_CATEGORY_SETCC &&
-                    !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) {
-                    const auto shift=byte_shift(v.reg.value);
-                    return before(it,r).insert(8,shift,Value::bits(~U64{1},0));
-                }
-                // Index calculations can combine partial writes. A call
-                // keeps the physical setters and their explicit extensions.
-                if (index && &v==args.data() && (v.size==8 || v.size==16) && ins.operand_count_visible==2 &&
-                    ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
-                    !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) && !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) {
-                    const auto &src=op.ops[1];
-                    const unsigned bits=v.size,shift=byte_shift(v.reg.value);
-                    Value part;
-                    if (ins.mnemonic==ZYDIS_MNEMONIC_MOV) {
-                        if (src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) part=Value::exact(src.imm.value.u);
-                        else if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(src.reg.value)>=0)
-                            part=before(it,src.reg.value).slice(bits,byte_shift(src.reg.value));
-                        else return {};
-                    } else if ((ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
-                               src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==v.reg.value)
-                        part=Value::exact(0);
-                    else return {};
-                    return before(it,r).insert(bits,shift,part);
-                }
-                if (&v!=args.data() || !ins.operand_count_visible || v.size<32) return {};
-                if (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) {
-                    // A 32-bit CMOV clears the upper half on both paths.
-                    // Project the old value before joining its range.
-                    if (straight_line || ins.meta.category!=ZYDIS_CATEGORY_CMOV || ins.operand_count_visible!=2 ||
-                        op.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
-                    const auto left=before(it,r);
-                    const auto right=before(it,op.ops[1].reg.value);
-                    return left.slice(op.ops[0].size).join(right.slice(op.ops[0].size));
-                }
-                return definition(it,stack_offset);
-            }
-        }
-        if (unchanged_entry && remaining && it==begin && !it->second.incoming && !separate_entry(it))
-            *unchanged_entry=true;
-        return {};
-    }
-
-    Value definition(Iter it,unsigned *stack_offset) {
-        const auto read=[&](Reg r,unsigned *slot=nullptr) {
-            return before(it,r,nullptr,false,nullptr,slot);
-        };
-        return fixed_width::gpr_definition(it->second.ins,it->second.ops,read,stack_offset);
-    }
-};
+IntegerProof integer_at(const Image &image,const FunctionCode &code,std::uint32_t ip,Reg reg,IntegerScope scope) {
+    unsigned remaining=integer_work(function_cfg(image,code),scope);
+    return known_register(image,code,ip,reg,scope,remaining);
+}
 } // namespace
 
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
@@ -311,12 +40,11 @@ std::optional<std::uint64_t> register_literal(const Image &image,const FunctionC
     if (stack_offset) *stack_offset=0;
     if (code.overlap || code.fragment || code.windowed || code.resume_rva || (!straight_line && !code.partial.empty()) ||
         src.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(src.reg.value)<0) return {};
-    const auto it=code.ops.find(ip);
-    if (it==code.ops.end()) return {};
-    Constants constants{image,code,straight_line};
-    const auto value=constants.before(it,src.reg.value,nullptr,false,unchanged_entry,
-                                      src.size==64 ? stack_offset : nullptr)
-        .slice(src.size,byte_shift(src.reg.value));
+    const auto proof=integer_at(image,code,ip,src.reg.value,
+                                straight_line ? IntegerScope::Local : IntegerScope::Literal);
+    if (unchanged_entry) *unchanged_entry=proof.unchanged_entry;
+    if (stack_offset && src.size==64) *stack_offset=proof.stack_offset;
+    const auto value=proof.value.slice(src.size,byte_shift(src.reg.value));
     if (value.full()) return value.value;
     return {};
 }
@@ -435,8 +163,8 @@ std::optional<U64> stored_register(const Image &image,const FunctionCode &code,I
     if (value || gpr_number(reg)<0 || !code.operand_names.empty()) return value;
     // Arithmetic between the original literal and this save may change
     // the low bits. Evaluate the source at the store, before any reuse.
-    Constants arithmetic{image,code,true};
-    const auto bits=arithmetic.before(store,reg).slice(v[0].size,byte_shift(reg));
+    const auto bits=integer_at(image,code,store->first,reg,IntegerScope::Local)
+        .value.slice(v[0].size,byte_shift(reg));
     return bits.full() ? std::optional{bits.value} : std::nullopt;
 }
 
@@ -843,6 +571,7 @@ namespace {
 // known bits must both agree. A fifth value invalidates the entire set.
 FieldOffsets offsets(Value value,unsigned scale,U64 displacement) {
     FieldOffsets result;
+    const auto &set=value.alternatives;
     auto first=value.lo;
     while (true) {
         if (first>value.hi || (first&value.known)!=value.value || result.count==result.offsets.size()) return {};
@@ -850,7 +579,7 @@ FieldOffsets offsets(Value value,unsigned scale,U64 displacement) {
         if (delta<INT32_MIN || delta>INT32_MAX) return {};
         result.offsets[result.count++]=static_cast<std::int32_t>(delta);
         if (first==value.hi) break;
-        first=Value::next(first+1,value.known,value.value);
+        first=set.count ? set.items[result.count] : Value::next(first+1,value.known,value.value);
     }
     return result.count>=2 ? result : FieldOffsets{};
 }
@@ -867,9 +596,7 @@ void index_fact(const Image &image,FunctionCode &code,decltype(FunctionCode::ops
         v.mem.type!=ZYDIS_MEMOP_TYPE_AGEN) || v.mem.index==ZYDIS_REGISTER_NONE ||
         v.mem.base==v.mem.index || gpr_number(v.mem.base)<0 || gpr_number(v.mem.index)<0 ||
         (v.mem.segment!=ZYDIS_REGISTER_DS && v.mem.segment!=ZYDIS_REGISTER_SS)) return;
-    Constants constants{image,code};
-    constants.index=true;
-    const auto value=constants.before(it,v.mem.index);
+    const auto value=integer_at(image,code,it->first,v.mem.index,IntegerScope::Index).value;
     if (!v.mem.scale || !std::has_single_bit(v.mem.scale)) return;
     // High unknown bits can be harmless when the scale shifts them out.
     const auto shift=std::countr_zero(v.mem.scale);
@@ -904,10 +631,10 @@ std::optional<FieldOffsets> scalar_base_offsets(const Image &image,const Functio
         it->second.fixed_index) return {};
     // A zero-extended dword alone is weak evidence. Require an independent
     // pointer use of the other addend unless the scalar fits in 16 bits.
-    const auto scalar=Constants{image,code}.before(it,mem.base);
+    const auto scalar=integer_at(image,code,it->first,mem.base,IntegerScope::Literal).value;
     if (scalar.full() || scalar.hi>(known_pointer ? UINT32_MAX : UINT16_MAX)) return {};
     // Two constrained scalars cannot establish an object by position.
-    if (!Constants{image,code}.before(it,mem.index).empty()) return {};
+    if (!integer_at(image,code,it->first,mem.index,IntegerScope::Literal).value.empty()) return {};
     return offsets(scalar,1,U64(displacement));
 }
 

@@ -1125,7 +1125,7 @@ def local_literals(exe, path):
     target = B("8d0411 c3")
     for mid, expected in (("", "250,4"), ("b934120000", "0x1234,4"),
                           ("b108", "ecx,4"), ("0f44cf", "ecx,4"),
-                          ("85ff 7405 b90a000000", "ecx,edx"), ("ff5308", "ecx,edx")):
+                          ("85ff 7405 b90a000000", "ecx,4"), ("ff5308", "ecx,edx")):
         setup = B("b9fa000000 ba04000000")+B("89770c")*68+B(mid+" 89770c")
         row, = view(exe, path, target, [setup])
         assert f"sub_1000({expected})" in row, (mid, row)

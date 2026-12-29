@@ -1347,67 +1347,66 @@ NativeAnswer branch_writers(const FlowAnalysis &g,const Image &image,unsigned bl
     } else if (!intel_decoder().read(image.at(ip,true),ins,nullptr)) return out;
     BranchFlags flags(ins);
     if (!flags.required) return out;
-    // Keep the original flag-source walk and its work bound. Intersect
-    // possible assignments along one path, union them across predecessors.
-    bool prove=flag_branch(ins) && g.code.partial.empty() && !g.code.overlapping &&
+    // Read only the requested subset of flags. A partial definition
+    // (e.g. INC preserving CF) leaves a new, strictly smaller request
+    // at its producer. Edges apply to the flags still live at that point.
+    const bool prove=flag_branch(ins) && g.code.partial.empty() && !g.code.overlapping &&
         !g.code.resume && !g.code.switch_limited;
     BranchDecision decision;
     FloatOperands scalars{};
-    std::uint32_t described=missing;
-    std::uint32_t possible=0;
-    struct Visit { unsigned block; ZyanU32 flags; std::uint32_t states; };
-    std::vector<Visit> work,seen;
-    unsigned left=512;
+    std::uint32_t described=missing,possible=0;
+    const auto &cfg=*g.cfg;
+    const auto &ir=cfg.micro_ir();
+    auto left=std::min(65536u,origin_join_work(cfg)*2);
     bool bounded=false;
-    auto walk=[&](unsigned id,unsigned end,ZyanU32 pending,std::uint32_t states) {
-        const auto first=g.cfg->blocks[id].first;
-        while (pending && end>first && left) {
-            --left;
-            pending=flags.scan(image,g.code.ops[--end].ip,pending,prove ? &states : nullptr);
-        }
-        if (!pending) {possible|=states; return;}
-        if (end>first) { bounded=true; return; }
-        const auto incoming=g.cfg->predecessors(id);
-        if (incoming.empty() || g.code.ops[first].ip==entry || g.cfg->external(id) || g.cfg->call_entry(id,entry)) {
-            flags.unresolved=true;
-            // The incoming flags can have any value. A later flag alone
-            // may still settle a compound condition, e.g. STC before JBE.
-            possible|=states;
-        }
-        for (const auto pred:incoming) {
-            auto it=std::find_if(seen.begin(),seen.end(),[&](const auto &v){return v.block==pred;});
-            if (it!=seen.end()) {
-                // The evidence walk can share a block; a different constraint
-                // at that block would need an independent proof.
-                prove=false;
-                const auto added=pending & ~it->flags;
-                if (added) { it->flags|=added; work.push_back({pred,added,states}); }
-            } else {
-                if (seen.size()==64) { bounded=true; continue; }
-                auto next=states;
-                const auto &b=g.cfg->blocks[pred];
-                const auto &tail=g.code.ops[b.last];
-                // A prior Jcc constrains only flags still live here. Include
-                // at most one such edge, so the answer can cite it exactly.
-                if (prove && decision.via==missing && tail.flow==Flow::Conditional && b.taken!=b.fall) {
-                    ZydisDecodedInstruction guard;
-                    if (intel_decoder().read(image.at(tail.ip,true),guard,nullptr) && flag_branch(guard)) {
-                        const auto edge=condition_set(guard.opcode^unsigned(id==b.fall));
-                        next&=forget(edge,~pending);
-                        if (next!=states) {
-                            decision.via=tail.ip;
-                            decision.via_taken=id==b.taken;
-                        }
-                    }
-                }
-                seen.push_back({pred,pending,next});
-                work.push_back(seen.back());
+    struct Need {unsigned before; ZyanU32 pending; std::uint32_t states;};
+    std::vector<Need> requests{{use,flags.required,UINT32_MAX}};
+    for (std::size_t n=0;n<requests.size();++n) {
+        if (!left) {bounded=true;break;}
+        const auto [before,pending,states]=requests[n];
+        const SSARegister reg{SSARegister::Bank::Flag,0,pending};
+        const BraunSSA values(cfg,entry,before,left,image,reg,
+                              [&](unsigned pos,const MicroOp &op) {
+            // Calls are barriers. A decoded APX instruction without a
+            // requested flag effect belongs in this same SSA read, even
+            // on a back edge. Never start a second identical request.
+            const auto &item=cfg.instructions[pos];
+            if (op || item.flow==Flow::Call) return BraunSSA::Step::Barrier;
+            const auto summary=decode_apx_data(image.at(item.ip,true),image.pe.image_base+item.ip);
+            if (!summary.length || summary.length!=item.length) return BraunSSA::Step::Barrier;
+            return summary.flags_written&pending ? BraunSSA::Step::Write : BraunSSA::Step::Pass;
+        });
+        auto constrain=[&](unsigned src,unsigned dst,std::uint32_t set) {
+            // Cite at most one edge in this proof. Other edges keep the
+            // superset, so an uncited guard cannot decide the branch.
+            const auto &b=cfg.blocks[src];
+            const auto &tail=cfg.instructions[b.last];
+            if (!prove || tail.flow!=Flow::Conditional || b.taken==b.fall || tail.ip==ip ||
+                (dst!=b.taken && dst!=b.fall) ||
+                (decision.via!=missing && (decision.via!=tail.ip || decision.via_taken!=(dst==b.taken)))) return set;
+            const auto guard=ir.read(image,tail.ip,tail.length);
+            if (!guard || !flag_branch(*guard.ins)) return set;
+            const auto edge=condition_set(guard.ins->opcode^unsigned(dst==b.fall));
+            const auto narrowed=set&forget(edge,~pending);
+            if (narrowed!=set) {
+                decision.via=tail.ip;
+                decision.via_taken=dst==b.taken;
             }
-        }
-    };
-    walk(block,use,flags.required,UINT32_MAX);
-    for (std::size_t i=0;i<work.size();++i)
-        walk(work[i].block,g.cfg->blocks[work[i].block].last+1,work[i].flags,work[i].states);
+            return narrowed;
+        };
+        auto collect=[&](const BraunSSA::Value &v,std::uint32_t set) {
+            if (v.kind!=BraunSSA::Kind::Write) {
+                flags.unresolved|=pending;
+                possible|=set;
+                return;
+            }
+            const auto address=cfg.instructions[v.position].ip;
+            const auto live=flags.scan(image,address,pending,prove ? &set : nullptr,&ir);
+            if (live) requests.push_back({v.position,live,set});
+            else possible|=set;
+        };
+        if (!values.project(states,left,constrain,collect)) bounded=true;
+    }
     if (prove && possible && !bounded) {
         const auto predicate=condition_set(ins.opcode),taken=possible&predicate;
         if (!taken || taken==possible) decision.taken=taken!=0;
@@ -1416,11 +1415,11 @@ NativeAnswer branch_writers(const FlowAnalysis &g,const Image &image,unsigned bl
             const auto first=g.cfg->blocks[block].first;
             std::span<const Op> code=std::span(g.code.ops).subspan(first,use-first);
             std::array<Op,branch::Values::limit+1> joined;
-            branch::Values values{image,code,g.origin};
+            branch::Values values{image,code,g.origin,g.cfg.get()};
             extend_branch_inputs(g,block,entry,writer.line.rva,values,joined);
             const auto prefix=values.code; // Values::fixed narrows its own search span.
             if (branch::integer_writer(writer.mnemonic))
-                decision.taken=values.fixed(writer.line.rva,predicate,writer.mask,decision.evidence);
+                decision.taken=values.fixed(writer.line.rva,predicate,writer.mask&~flags.unresolved,decision.evidence);
             else if (scalar_compare_width(writer.mnemonic) && !flags.unresolved && writer.mask==flags.required)
                 decision.taken=values.floating(writer.line.rva,predicate,scalars,decision.evidence);
             if (!decision.taken && !flags.unresolved && writer.mask==flags.required &&

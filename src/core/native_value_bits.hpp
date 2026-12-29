@@ -14,6 +14,7 @@ namespace dfa::native::fixed_width {
 struct Facts {
     using U64=std::uint64_t;
     U64 known=0,value=0,lo=0,hi=UINT64_MAX;
+    constexpr bool operator==(const Facts &) const = default;
 
     // No values (contradiction) and all values (no evidence) are
     // distinct, including at a join. Keep the old empty() convention
@@ -521,7 +522,8 @@ inline bool literal_barrier(const ZydisDecodedInstruction &ins,unsigned subsyste
 // A full 32- or 64-bit register definition. Each caller supplies its own
 // predecessor walk and budget. Only a full-width copy can pass a request
 // for a stack address through to the defining instruction.
-inline Facts gpr_definition(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,
+template<class Result=Facts>
+inline Result gpr_definition(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,
                             const auto &read,unsigned *stack_offset=nullptr) {
     using U64=std::uint64_t;
     const auto m=ins.mnemonic;
@@ -531,7 +533,7 @@ inline Facts gpr_definition(const ZydisDecodedInstruction &ins,const ZydisDecode
         return {};
     const unsigned width=v[0].size;
     const auto mask=fixed_width::low(width);
-    if (const auto n=direct_gpr_literal(ins,v)) return Facts::exact(*n);
+    if (const auto n=direct_gpr_literal(ins,v)) return Result::exact(*n);
     if (count==2 && m==ZYDIS_MNEMONIC_LEA && v[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
         ins.address_width==64) {
         const auto &mem=v[1].mem;
@@ -541,14 +543,14 @@ inline Facts gpr_definition(const ZydisDecodedInstruction &ins,const ZydisDecode
             *stack_offset=static_cast<unsigned>(mem.disp.value);
             return {};
         }
-        const auto base=mem.base==ZYDIS_REGISTER_NONE ? Facts::exact(0) : read(mem.base);
-        auto add=Facts::exact(U64(mem.disp.value));
+        const auto base=mem.base==ZYDIS_REGISTER_NONE ? Result::exact(0) : read(mem.base);
+        auto add=Result::exact(U64(mem.disp.value));
         if (mem.index!=ZYDIS_REGISTER_NONE) {
             const auto index=mem.index==mem.base ? base : read(mem.index);
-            const auto scaled=Facts::arithmetic(ZYDIS_MNEMONIC_IMUL,width,index,Facts::exact(mem.scale));
-            add=Facts::arithmetic(ZYDIS_MNEMONIC_ADD,width,scaled,add);
+            const auto scaled=Result::arithmetic(ZYDIS_MNEMONIC_IMUL,width,index,Result::exact(mem.scale));
+            add=Result::arithmetic(ZYDIS_MNEMONIC_ADD,width,scaled,add);
         }
-        return Facts::arithmetic(ZYDIS_MNEMONIC_ADD,width,base,add);
+        return Result::arithmetic(ZYDIS_MNEMONIC_ADD,width,base,add);
     }
     if (count==2 && (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX ||
         m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD)) {
@@ -556,17 +558,17 @@ inline Facts gpr_definition(const ZydisDecodedInstruction &ins,const ZydisDecode
         if (!arg.size || arg.size>64) return {};
         const bool reg=arg.type==ZYDIS_OPERAND_TYPE_REGISTER;
         const auto src=reg ? read(arg.reg.value,
-            m==ZYDIS_MNEMONIC_MOV && width==64 && arg.size==64 ? stack_offset : nullptr) : Facts{};
+            m==ZYDIS_MNEMONIC_MOV && width==64 && arg.size==64 ? stack_offset : nullptr) : Result{};
         const bool sign=m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD;
         return src.extend(arg.size,sign,reg ? byte_shift(arg.reg.value) : 0).slice(width);
     }
     if (count==1 && (m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC ||
                      m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_NOT)) {
         auto a=read(v[0].reg.value);
-        if (m==ZYDIS_MNEMONIC_INC) return Facts::arithmetic(ZYDIS_MNEMONIC_ADD,width,a,Facts::exact(1));
-        if (m==ZYDIS_MNEMONIC_DEC) return Facts::arithmetic(ZYDIS_MNEMONIC_SUB,width,a,Facts::exact(1));
-        if (m==ZYDIS_MNEMONIC_NEG) return Facts::arithmetic(ZYDIS_MNEMONIC_SUB,width,Facts::exact(0),a);
-        return Facts::arithmetic(ZYDIS_MNEMONIC_XOR,width,a,Facts::exact(mask));
+        if (m==ZYDIS_MNEMONIC_INC) return Result::arithmetic(ZYDIS_MNEMONIC_ADD,width,a,Result::exact(1));
+        if (m==ZYDIS_MNEMONIC_DEC) return Result::arithmetic(ZYDIS_MNEMONIC_SUB,width,a,Result::exact(1));
+        if (m==ZYDIS_MNEMONIC_NEG) return Result::arithmetic(ZYDIS_MNEMONIC_SUB,width,Result::exact(0),a);
+        return Result::arithmetic(ZYDIS_MNEMONIC_XOR,width,a,Result::exact(mask));
     }
     if (count!=2 && !(count==3 && m==ZYDIS_MNEMONIC_IMUL)) return {};
     switch (m) {
@@ -579,8 +581,8 @@ inline Facts gpr_definition(const ZydisDecodedInstruction &ins,const ZydisDecode
     if (x.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
         (y.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE && y.type!=ZYDIS_OPERAND_TYPE_REGISTER)) return {};
     const auto l=read(x.reg.value);
-    const auto right=y.type==ZYDIS_OPERAND_TYPE_IMMEDIATE ? Facts::exact(y.imm.value.u) :
+    const auto right=y.type==ZYDIS_OPERAND_TYPE_IMMEDIATE ? Result::exact(y.imm.value.u) :
                      y.reg.value==x.reg.value ? l : read(y.reg.value);
-    return Facts::arithmetic(m,width,l,right);
+    return Result::arithmetic(m,width,l,right);
 }
 } // namespace dfa::native::fixed_width

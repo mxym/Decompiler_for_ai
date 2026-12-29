@@ -2,7 +2,7 @@
 #include "native_call_inputs.hpp"
 #include "native_decode.hpp"
 #include "native_function.hpp"
-#include "native_integer.hpp"
+#include "native_known_facts.hpp"
 #include "native_noreturn.hpp"
 #include "native_unwind.hpp"
 #include "native_xmm.hpp"
@@ -145,44 +145,9 @@ struct Spill {
     std::uint32_t minimum=0,maximum=UINT32_MAX,rva=unknown_rva;
 };
 
-// Small disjunctions survive joins without building a path tree. A
-// negative count represents exclusions (e.g. the fallthrough of JE).
-// Dropping the set always leaves the independent interval as a safe hull.
-struct Values {
-    std::array<std::uint32_t,4> items{};
-    int count=0;
-    bool operator==(const Values &) const = default;
-    unsigned size() const { return static_cast<unsigned>(count<0 ? -count : count); }
-    bool allows(std::uint32_t x) const {
-        if (!count) return true;
-        const auto end=items.begin()+size();
-        return (std::find(items.begin(),end,x)!=end)==(count>0);
-    }
-    bool insert(std::uint32_t x,bool exclude=false) {
-        const auto end=items.begin()+size();
-        auto at=std::lower_bound(items.begin(),end,x);
-        if (at!=end && *at==x) return true;
-        if (end==items.end()) return false;
-        std::move_backward(at,end,end+1);
-        *at=x;
-        count+=exclude ? -1 : 1;
-        return true;
-    }
-    Values join(const Values &other) const {
-        if (count>0 && other.count>0) {
-            auto both=*this;
-            for (unsigned i=0;i<other.size();++i) if (!both.insert(other.items[i])) return {};
-            return both;
-        }
-        Values common;
-        const auto &excluded=count<0 ? *this : other;
-        if (excluded.count<0) for (unsigned i=0;i<excluded.size();++i) {
-            const auto x=excluded.items[i];
-            if (!allows(x) && !other.allows(x)) common.insert(x,true);
-        }
-        return common;
-    }
-};
+// This state is stored once per point and register. Retain up to four
+// alternatives here and use the wider set for a single demanded query.
+using Values=fixed_width::SmallConstSet<std::uint32_t,4>;
 
 // A materialized unsigned comparison can survive the flags being
 // overwritten. Track only the low byte produced by SETcc. The flag
@@ -1068,12 +1033,7 @@ Values translated(const ExtendedState &s,const ZydisDecodedInstruction &ins,
         else return {};
     } else return {};
     const auto input=s.domain(src);
-    // A non-injective mask can reintroduce an excluded value.
-    if (!input.count || (input.count<0 && keep!=UINT32_MAX)) return {};
-    Values result;
-    for (unsigned i=0;i<input.size();++i)
-        result.insert((input.items[i]+add)&keep,input.count<0);
-    return result;
+    return input.project([&](std::uint32_t n) { return (n+add)&keep; },keep==UINT32_MAX);
 }
 
 void compare_inputs(ExtendedState &s,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {

@@ -1259,6 +1259,7 @@ def check_literal_indices(exe, root):
     load, scaled = "8b 04 01 c3", "8b 44 81 08 c3"
     fixed = [
         (seed + product + load, 20),
+        (seed + "90 "*16 + load, 4),                # live beyond the former local window
         (seed + "b4 01 " + load, 0x104),           # EAX clears upper bits before AH is replaced
         ("31 c0 " + scaled, 8),
         ("b8 ff ff ff ff 48 63 c0 " + scaled, 4),  # MOVSXD, not a 32-bit move
@@ -1285,7 +1286,6 @@ def check_literal_indices(exe, root):
         ("ba 04 00 00 00 99 8b 04 11 c3", "rdx"),   # implicit CDQ output
         (seed + "0f 45 c2 " + scaled, "rax*4"),      # conditional write
         ("b8 ff ff ff ff " + scaled, "rax*4"),      # unsigned offset too large
-        (seed + "90 "*16 + load, "rax"),             # outside the local budget
         ("83 fa 05 75 05 8b 44 91 08 c3 31 c0 c3", "rdx*4"),    # cmp edx does not write RDX
         ("48 83 fa 05 74 05 8b 44 91 08 c3 31 c0 c3", "rdx*4"), # inequality
         ("45 85 c0 74 04 48 83 fa 05 75 05 8b 44 91 08 c3 31 c0 c3", "rdx*4"), # skipped CMP
