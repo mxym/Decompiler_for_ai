@@ -308,7 +308,8 @@ struct SplitLandingPads {
 Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> bytes, std::span<const std::uint8_t> hints,
               std::size_t budget, bool contiguous, bool recover_switches = true, bool listing_only = false,
               TransferView view=TransferView::Full,const ExceptionPaths *cleanups=nullptr,
-              std::span<const std::uint32_t> entries={},SplitLandingPads *split=nullptr) {
+              std::span<const std::uint32_t> entries={},SplitLandingPads *split=nullptr,
+              std::optional<unsigned> input_tables={}) {
     Code code;
     if (bytes.empty())
         return code;
@@ -362,15 +363,23 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     SwitchFacts facts(SwitchFacts::Scope::Function);
     std::vector<std::uint32_t> deferred;
     auto resolve_switch = [&](std::uint32_t jump) {
+        if (input_tables && code.switches.size()>=*input_tables) return false;
         const auto span=regions.locate(jump);
         const bool local=span==regions.initial;
         auto table=switch_at(image,jump,span.first,span.second,[&](auto ip) {
-            for (unsigned n=1;n<=std::min(ip-span.first,15u);++n)
-                if ((local ? visited.status(ip-r.start-n) : remote.status(ip-n))==1) return n;
+            for (unsigned n=1;n<=std::min(ip-span.first,15u);++n) {
+                const auto status=local ? visited.status(ip-r.start-n) : remote.status(ip-n);
+                if (status==1) return n;
+                if (input_tables && !status) break;
+            }
             return 0u;
-        },SwitchView::Cases,&code.switches,local ? &facts : nullptr);
+        },input_tables ? SwitchView::Inputs : SwitchView::Cases,&code.switches,
+            local && !input_tables ? &facts : nullptr);
         if (!table) return false;
-        if (!table->roots_only) facts.adding(*table);
+        if (input_tables) {
+            if (!input_switch_local(*table,span.first,span.second,false) || table->distinct_targets>budget)
+                return false;
+        } else if (!table->roots_only) facts.adding(*table);
         table->each_transfer([&](auto target,unsigned) {
             code.labels.push_back(target);
             todo.push_back(target);
@@ -418,7 +427,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 conflict(marks,ip,at,op.length);
                 break;
             }
-            if (op.flow==Flow::Call) {
+            if (op.flow==Flow::Call && !input_tables) {
                 op.no_return=exit_calls.stops(op.ip,op.target==missing ? std::nullopt : std::optional{op.target});
                 if (cleanups) {
                     auto *row=split && !local ? &split->row(image,span) : nullptr;
@@ -438,13 +447,15 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             code.ops.push_back(op);
             if (op.flow==Flow::IndirectJump || (op.flow==Flow::Call && op.target==missing)) indirect=true;
             if (op.target != missing && ((op.target >= span.first && op.target < span.second) ||
-                (op.flow != Flow::Call && regions.locate(op.target,true).second))) {
-                code.labels.push_back(op.target);
+                (op.flow != Flow::Call && !input_tables && regions.locate(op.target,true).second))) {
+                if (!input_tables || op.flow!=Flow::Call) code.labels.push_back(op.target);
                 if (op.flow != Flow::Call && (r.end || at || op.flow != Flow::Jump))
                     todo.push_back(op.target);
             } else if (op.flow == Flow::IndirectJump) {
                 if (recover_switches) {
-                    if (!resolve_switch(op.ip)) deferred.push_back(op.ip);
+                    // Input proofs finish all ordinary successors before
+                    // allowing a table to spend the remaining budget.
+                    if (input_tables || !resolve_switch(op.ip)) deferred.push_back(op.ip);
                 } else issue("unresolved indirect jump");
             }
             if (op.interrupt)
@@ -453,7 +464,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 break;
             ip += op.length;
             if (ip == span.second) {
-                if (regions.locate(ip).second) todo.push_back(ip);
+                if (!input_tables && regions.locate(ip).second) todo.push_back(ip);
                 else if (regions.ends_at_entry()) {
                     issue("fall-through reaches another function entry");
                     reached_entry=true;
@@ -465,7 +476,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         // and the edges-only view can supply different transfer facts.
         if (todo.empty() && !first_walk) first_walk=code.ops.size();
         if (todo.empty() && code.ops.size()<budget && !deferred.empty()) std::erase_if(deferred,resolve_switch);
-        if (todo.empty() && indirect && recover_switches && !overlap && !code.resume) {
+        if (todo.empty() && indirect && recover_switches && !input_tables && !overlap && !code.resume) {
             order();
             if (proof_work>=std::max<std::size_t>(32768,2*budget)) {
                 issue("indirect control-flow work limit");
@@ -485,6 +496,10 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         }
     }
     order();
+    if (input_tables) {
+        std::ranges::sort(code.labels);
+        return code;
+    }
     if ((!code.switches.empty() || !code.jumps.empty()) && overlap) {
         std::sort(overlaps.begin(),overlaps.end());
         overlaps.erase(std::unique(overlaps.begin(),overlaps.end()),overlaps.end());
@@ -4974,6 +4989,13 @@ void collect_split_landing_pads(const Image &image,FlowRange range,ExceptionPath
     }
     if (listing.resume) split.incomplete=true;
     split.append(paths);
+}
+
+FlowListing discover_local_body(const Image &image,FlowRange range,unsigned budget,unsigned input_tables) {
+    if (!range.end || *range.end<=range.start || !budget) return {};
+    const auto bytes=extent(image,range,0);
+    return discover(image,range,bytes,{},budget,image.contiguous_code(range.start,bytes.size()),
+                    input_tables!=0,false,TransferView::Edges,nullptr,{},nullptr,input_tables);
 }
 
 FlowListing peer_listing(const Image &image,FlowRange range,const ExceptionPaths *cleanups) {

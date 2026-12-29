@@ -45,6 +45,9 @@ struct WinEntryReads {
     // A full original argument stored through a different argument,
     // directly or after one intact relay into a verified helper.
     std::uint8_t stored_inputs=0;
+    // Includes partial, conditional and implicit writes. A nominal
+    // nonvolatile designation cannot cancel a physical write.
+    std::uint16_t written_gpr=0;
     // A saved home value reloaded into the same position in a
     // freshly populated outgoing bank. Still a transport, not a
     // consumer. Keep it separate from arithmetic / address reads.
@@ -140,7 +143,8 @@ void win64_forwarded_reads(const Image &,WinEntryReads &,unsigned &work);
 // of count or stack width from the register transport itself.
 void win64_check_suffix(const Image &,std::uint32_t target,CallInputs &);
 void win64_integer_consumers(const Image &,WinEntryReads &,unsigned required,unsigned &work);
-bool win64_addressed_reads(const Image &,WinEntryReads &,const WinStackWidths &,unsigned &work);
+bool win64_addressed_reads(const Image &,WinEntryReads &,const WinStackWidths &,unsigned &work,
+                           unsigned relay=0);
 struct WinResultUse {
     bool observed=false,integer=false;
 };

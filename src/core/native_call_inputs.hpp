@@ -52,6 +52,9 @@ struct WinCallTrial {
     // a register save. It cannot witness its own extent, and the same
     // spelling at any other site remains competing evidence.
     std::uint32_t saved_site=0;
+    // For a stack proof needing two other bodies. Inspect all sites
+    // in this owner for contradictory extents, but count none as peers.
+    std::uint32_t excluded_owner=0;
     bool open() const {return peers || site_only;}
     bool operator==(const WinCallTrial &) const = default;
     explicit operator bool() const {return bits[0]!=0;}

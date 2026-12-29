@@ -46,7 +46,7 @@ std::string xmm_part(XmmPart part) {
 }
 namespace {
 enum Form { Unknown, Copy, Low, ScalarMove, Binary, Unary, Fma, CompareMask, Round, Packed, Xor, LowHalf, HighHalf, HighToLow, LowToHigh,
-            ShuffleDword, ShufflePair, UnpackLow, UnpackHigh, WidenFloat, NarrowFloat, IntToFloat };
+            DuplicateDouble, ShuffleDword, ShufflePair, UnpackLow, UnpackHigh, WidenFloat, NarrowFloat, IntToFloat };
 struct Shape { Form form=Unknown; unsigned low=0,source=0; };
 Shape shape(ZydisMnemonic m,ZydisInstructionCategory cat) {
     switch (m) {
@@ -83,6 +83,7 @@ Shape shape(ZydisMnemonic m,ZydisInstructionCategory cat) {
     BOTH(MOVHPS) BOTH(MOVHPD) return {HighHalf,12,3};
     BOTH(MOVHLPS) return {HighToLow,3,12};
     BOTH(MOVLHPS) return {LowToHigh,12,3};
+    BOTH(MOVDDUP) return {DuplicateDouble};
     BOTH(PSHUFD) return {ShuffleDword};
     BOTH(SHUFPS) return {ShufflePair,1};
     BOTH(SHUFPD) return {ShufflePair,3};
@@ -103,6 +104,9 @@ Shape shape(ZydisMnemonic m,ZydisInstructionCategory cat) {
         return {};
     }
 }
+// Each 128-bit group duplicates its own low qword. A high dword
+// in the result still depends on only one dword of that input.
+unsigned duplicate_sources(unsigned lanes) { return (lanes|(lanes>>2))&3u; }
 bool masked(const ZydisDecodedInstruction &ins) {
     return ins.avx.mask.reg>ZYDIS_REGISTER_K0 && ins.avx.mask.reg<=ZYDIS_REGISTER_K7;
 }
@@ -198,6 +202,9 @@ XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
         copy(first,upper,upper);
         copy(last,low,spec.form==HighToLow ? low<<2 : spec.form==HighHalf || spec.form==LowToHigh ? low>>2 : low);
         break;
+    case DuplicateDouble:
+        w.inputs[last]=duplicate_sources(wanted);
+        break;
     case ShuffleDword:
         if (n!=3 || v[last].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) { w.known=false; break; }
         for (unsigned i=0;i<4;++i) if (wanted&(1u<<i))
@@ -243,15 +250,24 @@ XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
     }
     return w;
 }
-// Narrow a masked register copy only when a proved k-register value
+// Narrow a masked copy only when a proved k-register value
 // determines each enabled element. Byte and word copies can combine
 // enabled and disabled elements within one 32-bit provenance lane.
 void xmm_copy_mask(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,
                    std::uint64_t mask,XmmWrite &write) {
-    if (!write.masked || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX ||
-        shape(ins.mnemonic,ins.meta.category).form!=Copy || ins.operand_count_visible!=3 ||
-        v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[1].reg.value!=ins.avx.mask.reg ||
-        v[2].type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(v[2].reg.value)<0) return;
+    if (!write.masked || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX || ins.operand_count_visible!=3 ||
+        v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[1].reg.value!=ins.avx.mask.reg) return;
+    const auto form=shape(ins.mnemonic,ins.meta.category).form;
+    if (form==DuplicateDouble) {
+        // Both result elements can need the same source. Narrow the
+        // destination first, then combine the enabled source lanes.
+        const unsigned enabled=(mask&1 ? 3u : 0u)|(mask&2 ? 12u : 0u);
+        write.inputs[0]&=~enabled;
+        write.inputs[2]&=duplicate_sources(write.affected&enabled);
+        if (ins.avx.mask.mode==ZYDIS_MASK_MODE_ZEROING) write.zero|=write.affected&~enabled;
+        return;
+    }
+    if (form!=Copy || v[2].type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(v[2].reg.value)<0) return;
     const auto bits=v[0].element_size;
     if (bits!=8 && bits!=16 && bits!=32 && bits!=64) return;
     for (unsigned lane=0;lane<4;++lane) {
@@ -280,6 +296,14 @@ unsigned xmm_use_lanes(const ZydisDecodedInstruction &ins,const ZydisDecodedOper
     case ZYDIS_MNEMONIC_CVTSD2SI: case ZYDIS_MNEMONIC_VCVTSD2SI:
     case ZYDIS_MNEMONIC_CVTTSD2SI: case ZYDIS_MNEMONIC_VCVTTSD2SI: bits=64; break;
     default: break;
+    }
+    if (spec.form==DuplicateDouble) {
+        const auto effect=xmm_write(ins,v,15);
+        unsigned lanes=0;
+        for (unsigned i=0;i<ins.operand_count_visible;++i)
+            if (v[i].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(v[i].reg.value)==int(id))
+                lanes|=effect.inputs[i];
+        return effect.known ? lanes : 15;
     }
     if (spec.form==ScalarMove && ins.operand_count_visible>=2) {
         const auto &src=v[ins.operand_count_visible-1];
@@ -526,7 +550,7 @@ std::optional<unsigned> xmm_lane_transfer(const ZydisDecodedInstruction &ins,con
     if (spec.form==Low && spec.low==3 && operand==1 && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
         xmm_id(ops[1].reg.value)>=0) return sources&0xffffu;
     if (spec.form!=UnpackLow && spec.form!=UnpackHigh && spec.form!=ShufflePair &&
-        spec.form!=ShuffleDword) return {};
+        spec.form!=ShuffleDword && spec.form!=DuplicateDouble) return {};
     unsigned result=0;
     for (unsigned dest=0;dest<4;++dest) {
         const auto w=xmm_write(ins,ops,1u<<dest);

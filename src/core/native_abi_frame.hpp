@@ -1,4 +1,5 @@
 #pragma once
+#include "native_abi_summary.hpp"
 #include "native_decode.hpp"
 #include "native_function.hpp"
 #include <climits>
@@ -16,6 +17,14 @@ inline Image::StackAllocation win64_frame_prefix(const Image &image,std::uint32_
         return {entry,fp->body,end,fp->bytes,fp->probe_call,fp->first_save};
     }
     return outgoing_prefix(image,entry,end);
+}
+
+// The conventional nonvolatile bank is usable only behind a real
+// allocation. An unwind extent alone can also describe a broken leaf.
+inline bool win64_allocated_frame(const Image &image,std::uint32_t entry,std::uint32_t end,AbiBudget &work) {
+    const auto frame=win64_frame_prefix(image,entry,end);
+    return frame.begin==entry && frame.end==end && frame.body>entry && frame.body<end &&
+        frame.bytes && !frame.probe_call && work.spend(frame.body-entry);
 }
 
 // Offsets relative to the incoming stack pointer. Reusing RBP as a

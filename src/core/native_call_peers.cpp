@@ -959,6 +959,12 @@ PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCa
             }
             result.stack_seen|=group.stack_seen;
             result.unpaired_stack|=group.unpaired_stack;
+            // This is part of the trial key for both windows. Charge
+            // and inspect the excluded owner just like any other body.
+            if (expected && last==trial->excluded_owner) {
+                group.stack_repeated=0;
+                group.plain_stack=false;
+            }
             result.stack_repeated|=prior_stack&group.stack_repeated;
             result.plain_stack|=prior_plain && group.plain_stack;
             if ((group.stack_repeated&expected) || (group.counts&registers) ||

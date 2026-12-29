@@ -1,5 +1,5 @@
 #pragma once
-#include "native_abi_summary.hpp"
+#include "native_abi_inputs.hpp"
 #include "native_abi_frame.hpp"
 #include "native_function.hpp"
 #include "native_function_cfg.hpp"
@@ -157,10 +157,7 @@ class AbiFrameReturns {
         Mask preserved(U32 site,const MicroOp &op,U32 target,U32 size) {
             if (!work.spend() || size>4096 || !image.readonly_section(target,size,true) ||
                 !image.contiguous_code(target,size) || !image.loader_unchanged(target,size)) return 0;
-            const auto frame=win64_frame_prefix(image,target,target+size);
-            if (frame.begin==target && frame.end==target+size && frame.body>target &&
-                frame.body<frame.end && frame.bytes && !frame.probe_call &&
-                work.spend(frame.body-target)) return saved;
+            if (win64_allocated_frame(image,target,target+size,work)) return saved;
             return saved&leaves.lookup(image,site,*op.ins,work.remaining);
         }
 
@@ -178,42 +175,43 @@ class AbiFrameReturns {
             const FunctionCFG cfg(listing,{},range);
             if (cfg.has_extra_entry(entry)) return nullptr;
             auto &blocks=bodies.try_emplace(entry,cfg.blocks.size()).first->second;
-            std::vector<std::optional<AbiFrame>> starts(blocks.size());
-            std::vector<unsigned> pending{0};
-            starts[0]=AbiFrame{};
-            for (std::size_t k=0;k<pending.size();++k) {
-                const auto n=pending[k];
+            struct Frame : AbiFrame {
+                std::optional<AbiChange> merge(const Frame &other) const {
+                    if (*this!=other) return {};
+                    return false;
+                }
+            };
+            const auto advance=[&](unsigned n,Frame &frame) {
                 const auto &b=cfg.blocks[n];
                 auto &row=blocks[n];
-                auto frame=*starts[n];
                 using Exit=FunctionCFG::Exit;
-                if (b.exit==Exit::Unresolved || b.exit==Exit::NoReturn) return nullptr;
+                if (b.exit==Exit::Unresolved || b.exit==Exit::NoReturn) return false;
                 bool forward=false;
                 for (unsigned i=b.first;i<=b.last;++i) {
                     const auto &ins=cfg.instructions[i];
-                    if (ins.interrupt || ins.no_return || !work.spend()) return nullptr;
+                    if (ins.interrupt || ins.no_return || !work.spend()) return false;
                     const auto op=cfg.micro_ir().read(image,ins.ip,ins.length);
-                    if (!op || micro::opaque(*op.ins)) return nullptr;
+                    if (!op || micro::opaque(*op.ins)) return false;
                     const auto m=op.ins->mnemonic;
                     if (ins.flow==Flow::Stop) {
-                        if (frame.sp || m!=ZYDIS_MNEMONIC_RET || ins.length!=1) return nullptr;
+                        if (frame.sp || m!=ZYDIS_MNEMONIC_RET || ins.length!=1) return false;
                         row.returns=!forward;
                         continue;
                     }
                     if (ins.flow==Flow::Jump || ins.flow==Flow::Conditional) {
-                        if (ins.target==UINT32_MAX) return nullptr;
+                        if (ins.target==UINT32_MAX) return false;
                         if (b.exit==Exit::Tail) {
-                            if (frame.sp) return nullptr;
+                            if (frame.sp) return false;
                             edges.push_back({&row,ins.target});
                         }
                         continue;
                     }
                     if (ins.flow==Flow::Call) {
-                        if (!abi.call_frame(frame.sp) || ins.target==ins.ip+ins.length) return nullptr;
+                        if (!abi.call_frame(frame.sp) || ins.target==ins.ip+ins.length) return false;
                         const auto nested=ins.target!=UINT32_MAX && ins.length==5 &&
                             op.ins->raw.imm[0].is_relative ? extent(image,ins.target) : 0;
                         if (nested && i+2==b.last && b.exit==Exit::Stop) {
-                            if (!work.spend()) return nullptr;
+                            if (!work.spend()) return false;
                             const auto &after=cfg.instructions[i+1];
                             const auto leave=cfg.micro_ir().read(image,after.ip,after.length);
                             forward=leave && leave.ins->mnemonic==ZYDIS_MNEMONIC_ADD &&
@@ -236,17 +234,13 @@ class AbiFrameReturns {
                     }
                     Step effect;
                     if (ins.flow!=Flow::Next || !step(op,frame,effect) ||
-                        !frame.step(*op.ins,op.operands.data(),true)) return nullptr;
+                        !frame.step(*op.ins,op.operands.data(),true)) return false;
                     if (effect.written || effect.stored) row.steps.push_back(effect);
                 }
-                bool compatible=true;
-                cfg.successors(n,[&](unsigned j){
-                    row.depends(blocks[j]);
-                    if (starts[j]) compatible&=*starts[j]==frame;
-                    else {starts[j]=frame;pending.push_back(j);}
-                });
-                if (!compatible) return nullptr;
-            }
+                cfg.successors(n,[&](unsigned j){row.depends(blocks[j]);});
+                return true;
+            };
+            if (!abi_inputs(cfg,0,unsigned(blocks.size()),Frame{},work.remaining,advance)) return nullptr;
             return blocks.data();
         }
 

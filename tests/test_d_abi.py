@@ -120,6 +120,15 @@ def result_aliases(exe, path):
                        ("b001 c3", False), ("ffe0", False)):
         assert check((B(body), leaf)) == safe, body
 
+    # The frame must match at joins, including an arrival from
+    # a loop where the return path may have been visited already.
+    for change, safe in (("90", True), ("53", False), ("4889e5", False)):
+        delta = B(change)
+        branch = B("85d2 74")+bytes([len(delta)])+delta+B("4889d0c3")
+        loop = B("85d2 7401 90") + delta + B("85d2 75") + bytes([252-len(delta)]) + B("4889d0c3")
+        assert check((branch, leaf)) == safe, change
+        assert check((loop, leaf)) == safe, change
+
     # Save one incoming register across a direct call. The fast
     # branch returns the saved value, the other restores the frame
     # and delegates to a direct tail. Neither path may alias RCX.
@@ -296,6 +305,11 @@ def frame_return(exe, path):
     # reads XMM0, and the outer caller needs only the integer result.
     assert inspect()
     assert inspect(after=B("89c3"))
+    # The join has lost the exact RCX value, yet a physical write
+    # through entry RCX is still witnessed by the direct edge.
+    assert inspect(body=B("85db 7403 48ffc1 c60101 c3"))
+    for prior in ("48ffc1", "88d9", "480f45cb", "8913"):
+        assert not inspect(body=B(prior+" 85db 7403 48ffc1 c60101 c3")), prior
     assert inspect(label=B("83eb01 75fb 0f57c0 0f28c8"))
     assert inspect(observer=B("0f57c0 c3"), label=B("0f28c8"))
     assert inspect(predicate=B("803900 0f95c0 c3"))
@@ -458,7 +472,206 @@ def dispatch_order(exe, path):
             assert text(a) == text(b) and ("sub_1000(" in text(a)) == (not change), (joined, change, a)
 
 
+def vector_scratch(exe, path):
+    # The null arm leaves XMM0 untouched. The other arm copies an
+    # entire vector into a local and passes its address to a helper
+    # beyond the short probe. Both the relay and the caller need proof.
+    base, info, end = FRAME
+    leaf = "01000000"
+
+    def align(n):
+        return (n+15) & ~15
+
+    def check(post="660fefc0", *, before="", load="f30f6f01", store="0f29442420",
+              take="8b01 03c2 410300 c3", nested=None, fallback="b801000000 c3", branch=False, after=""):
+        copy = B(load+" "+store+" 4c8d442420 31d2")
+        body = base+B("488b05f0ffffff 31c9 488708 4885c9 74")+bytes([len(copy)+5])+copy
+        helper = 0x1000+align(len(body)+5+len(end))
+        root = body+direct(0xe8, 0x1000+len(body), helper)+end
+        terminal = b"\x90"*1600+B(take)
+        parts = [(root, info), (terminal, leaf)]
+        follow = helper+align(len(terminal))
+        if nested is not None:
+            head = base+B("85c9 7405" if branch else "85c9")
+            tail = B(nested)+end
+            child = follow+align(len(head)+5+len(tail))
+            parts += [(head+direct(0xe8, follow+len(head), child)+tail, info), (B(fallback), leaf)]
+        entry = 0x1000+sum(align(len(p)) for p, _ in parts)
+        body = base+B("ff13 "+before)
+        pc = entry+len(body)
+        body += direct(0xe8, pc, 0x1000)+B(post)
+        if nested is not None:
+            body += direct(0xe8, entry+len(body), follow)+B(after)
+        data, starts = program([p for p, _ in parts]+[body+end])
+        assert starts[1] == helper and starts[-1] == entry
+        struct.pack_into("<I", data, 0x98+16, entry)
+        append_unwind(data, [f for _, f in parts]+[info])
+        path.write_bytes(data)
+        call = f"explain call:rva:{pc:x} 1"
+        a, b, c = map(text, run(exe, path, [call, "explain entry 64", call], mode="--session-compact"))
+        assert a == c and ("sub_1000(" in a) == ("sub_1000(" in b), (a, b, c)
+        return "sub_1000()" in a
+
+    # Memory MOVSS and MOVSD zero the upper lanes. Register copies
+    # preserve them. Partial writes must cover all paths and lanes.
+    for good in ("660fefc0", "f30f1003", "f20f1003", "0f1203 0f1603", "0f1603 f20f10c1",
+                 "62f17c8928c1", "85ff 7404 660fefc0 660fefc0"):
+        assert check(good), good
+    for bad in ("", "f30f10c1", "f20f10c1", "0f1603", "f30f10c1 0f1603", "62f17c0928c1",
+                "0f1603 660f7ec0 0f1203", "f20f10c1 0f1703 0f1603", "85ff 7404 660fefc0",
+                "85ff 7404 660f7ec0 660fefc0", "ff13 660fefc0", "ffe3", "cc"):
+        assert not check(bad), bad
+    for bad in (dict(load="f20f1001"), dict(store="f20f11442420"), dict(store="0f29442408"),
+                dict(take="4401c8 c3"), dict(take="660f7ec8 c3"), dict(before="31c9"), dict(before="0f57c0")):
+        assert not check(**bad), bad
+
+    # The next call takes an independent ECX and tests a leaf's AL,
+    # or returns a status itself. Check both return channels.
+    status = "84c0 7402 31c0"
+    leaf_test = dict(post="b901000000", nested=status)
+    assert check(**leaf_test)
+    for bad in (dict(fallback="c3"), dict(fallback="b001 c3"), dict(fallback="660f7ec0 b801000000 c3"),
+                dict(post="b101"), dict(nested="84c0 31c0"), dict(nested=status+" 660f7ec0"),
+                dict(after="660f7ec0")):
+        assert not check(**(leaf_test | bad)), bad
+    conditional = dict(post="b901000000", branch=True, nested="31c0", fallback="660fefc0 c3")
+    assert check(**conditional, after=status)
+    for bad in ("", "84c0 7400 31c0", "85c0 7402 31c0", status+" 660f7ec0", status+" ffe3"):
+        assert not check(**conditional, after=bad), bad
+
+
+def compared_relay(exe, path):
+    # The key is compared in the caller, used again at a later
+    # transfer in the target and kept in R12D while its old position
+    # carries the address of the first stack input.
+    base, info, end = FRAME
+    group = B("48897c2420 4889d9 4889f2 4d89e1")
+    peer = B("41b803000000")+group
+    reset, clobber = B("ff13"), B("488d4c2438 ff13 830001")
+    key = B("458b4508 453b4304 7501 90")
+
+    def rows(setups, *, helper="498b00", save="4589c4", restore="4589e0",
+             consume="480307 480306 31c0", frame=True, earlier=None):
+        head = B("4154 57 56 53 4883ec28 "+save+" 4889cf 4889d6 4c89cb 4c8d442470")
+        tail = B(restore+" 4889f9 4889f2 4989d9 ff13 488b442470 "+consume+" 4883c428 5b 5e 5f 415c c3")
+        child = (0x1000+len(head)+5+len(tail)+15) & ~15
+        root = head+direct(0xe8, 0x1000+len(head), child)+tail
+        callee = (base+B(helper)+end, info) if frame else (B(helper+" c3"), "01000000")
+        if earlier:
+            entry = child+((len(callee[0])+15) & ~15)
+            setups[0] = earlier+direct(0xe8, entry+len(base)+len(earlier), 0x1000)+setups[0]
+        parts = [(root, "01090500 0942 0530 0460 0370 02c0 0000"), callee]
+        sites = chain_view(exe, path, parts, setups)
+        return ["sub_1000(" in row for row in sites]
+
+    # Only A is itself a usable peer. B had a prior indirect store,
+    # but has a fresh group after it. Excluding the owner of each
+    # trial must still distinguish them in either cache order.
+    a, b = reset+key+group, clobber+key+group
+    assert rows([a, b, peer])[:2] == [False, True]
+    assert rows([b, a, peer])[:2] == [True, False]
+    assert rows([peer, peer, a])[-1]
+    assert rows([a, peer, peer])[0]
+    assert not rows([a, peer], earlier=a)[0]
+    assert not rows([a, peer, peer], earlier=peer+B("48897c2428"))[0]
+
+    for bad in (dict(save="4589d4"), dict(restore="4589e8"), dict(restore="4589e0 41b001"),
+                dict(helper="418b00"), dict(helper="498908 498b00"), dict(helper="498b4008"),
+                dict(helper="498b00 41b403"), dict(helper="498b00 440f45e0"),
+                dict(consume="480307 31c0"), dict(consume="480306 31c0"), dict(frame=False)):
+        assert not rows([a, peer, peer], **bad)[0], bad
+    for guard in ("4585c0 7501 90", "4183f801 7501 90", "453b4304 7500", "453b4304 90 7501 90",
+                  "453b4304 7501 90 41b001", "453b4304 7501 90 660f6ed0"):
+        assert not rows([reset+B("458b4508 "+guard)+group, peer, peer])[0], guard
+
+
+def duplicate_double(exe, path):
+    # The low and high halves of a duplicated qword both depend on
+    # the low input. Query high dwords by leaving a MOVHLPS use.
+    def sources(code):
+        dup = B(code)
+        path.write_bytes(program([dup+B("0f12d0 c3")])[0])
+        end = 0x1000+len(dup)
+        queries = [f"origin {end:x},xmm0.u128", f"origin {end:x},xmm0.lo64",
+                   f"origin {end+3:x},xmm2.lo64", f"origin {end+3:x},xmm2.lo32"]
+        return tuple(map(text, run(exe, path, queries)))
+
+    for code in ("f20f12c3", "c5fb12c3", "c5ff12c3", "62f1ff0812c3", "62f1ff4812c3"):
+        whole, low, high, word = sources(code)
+        for row in (whole, low, high):
+            assert "entry xmm3.f64" in row and "entry xmm0" not in row, row
+        assert "entry xmm3.f32" in word, word
+    for code in ("f20f12c0", "c5fb12c0", "62f1ff0812c0"):
+        whole, _, high, _ = sources(code)
+        assert "entry xmm0.f64" in whole and "entry xmm0.f64" in high, (whole, high)
+
+    # A merging mask can keep either old half. With a known mask
+    # the inactive half cannot suppress the other's source.
+    start = "0f28c1 "
+    for mask in range(4):
+        setup = start+"b8"+struct.pack("<I", mask).hex()+" c5f892c8 "
+        whole, low, high, _ = sources(setup+"62f1ff0912c3")
+        assert ("xmm3.f64" in whole) == bool(mask), whole
+        assert ("xmm1" in whole) == (mask != 3), whole
+        assert ("xmm3.f64" in low) == bool(mask & 1), low
+        assert ("xmm3.f64" in high) == bool(mask & 2), high
+        whole, low, high, _ = sources(setup+"62f1ff8912c0")
+        assert ("entry xmm1.f64" in whole) == bool(mask), whole
+        assert ("entry xmm1.f64" in low) == bool(mask & 1), low
+        assert ("entry xmm1.f64" in high) == bool(mask & 2), high
+    merged, zeroed = [sources(start+"62f1ff"+mode+"12c3")[0] for mode in ("09", "89")]
+    assert "entry xmm1" in merged and "xmm3.f64" in merged, merged
+    assert "xmm1" not in zeroed and "entry xmm3.f64" in zeroed, zeroed
+    assert "entry xmm1 (" in sources(start+"62f1ff0912c0")[0]
+    assert "base: entry rcx" in sources("f20f1201")[2]
+    off = sources("31c0 c5f892c8 62f1ff891201")[0]
+    assert "xmm0 = 0" in off and "base:" not in off, off
+
+
+def deferred_inputs(exe, path):
+    # The ordinary exit and a jump table share a tail. Two
+    # selectors alias one arm. Only the last case reads position five
+    # and carries its value through R10 to that already reached tail.
+    table, caller = 0x2018, 0x1200
+    pre, unwind, post = FRAME
+    setup = pre+REGS+FIFTH
+    site = caller+len(setup)
+    call = setup+direct(0xe8, site, 0x1000)+post
+    query = f"explain call:rva:{site:x} 1"
+
+    def check(last=0x1060, case="4d89ca 4403542430", branch=0x1080):
+        body = bytearray(b"\xcc"*512)
+        head = B("53 8b01 83f803 7738 89c0 4c8d1d")
+        head += struct.pack("<i", table-0x1000-len(head)-4)+B("49630483 4c01d8 ffe0")
+        body[:len(head)] = head
+        for at, code in ((0x40, "4989d2"), (0x50, "4d89c2"), (0x60, case)):
+            move = B(code)
+            move += direct(0xe9, 0x1000+at+len(move), branch if at == 0x60 else 0x1080)
+            body[at:at+len(move)] = move
+        tail = b"\x90"*265+B("4489d0 5bc3")
+        body[0x80:0x80+len(tail)] = tail
+        data, starts = program([body, call])
+        assert starts == [0x1000, caller]
+        struct.pack_into("<I", data, 0x98+16, caller)
+        data += struct.pack("<4i", *(dest-table for dest in (0x1050, 0x1040, 0x1050, last)))
+        struct.pack_into("<III", data, 0x98+240+48, 40, 0x2000, 40)
+        append_unwind(data, ["01010100 01300000", unwind])
+        path.write_bytes(data)
+        first, _, again = map(text, run(exe, path, [query, "explain 1000", query], mode="--session-compact"))
+        assert first == again
+        return first
+
+    assert check() == "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)"
+    for changed in (dict(last=0x1061), dict(last=caller), dict(last=0x5000), dict(branch=0x1008),
+                    dict(case="4d89ca 4403542430 03442438"), dict(case="4d89ca 4403542430 4883ec08")):
+        assert "sub_1000(" not in check(**changed), changed
+
+
 def win64(exe, path):
+    deferred_inputs(exe, path)
+    duplicate_double(exe, path)
+    compared_relay(exe, path)
+    vector_scratch(exe, path)
     dispatch_order(exe, path)
     outgoing_cycles(exe, path)
     joined_origins(exe, path)

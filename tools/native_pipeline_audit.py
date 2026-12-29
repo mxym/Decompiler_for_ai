@@ -143,6 +143,7 @@ FOLDS = {
     "floating-leaf": ("FloatingProjection", "const auto *plan=floating_projection(image,code,entry,result,work);"),
     "ordered-scalars": ("FloatingProjection", "const auto *plan=floating_projection(image,code,start,result,work);"),
     "index-bounds": ("KnownFacts", "auto fact=fixed_width::written_gpr(op,access,read,load,true,true);"),
+    "read-paths": ("AbiEquation", "abi_inputs<Entry>(cfg,cfg.block_at(first),unsigned(cfg.blocks.size()),start,credit,"),
 }
 MOVED = {
     # The dense walk used a vector between the fixed array and MemoryTrace.

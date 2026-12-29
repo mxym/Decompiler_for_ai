@@ -249,16 +249,17 @@ struct State {
     struct Condition {
         ZyanU32 flags=0;
         Reg copy=ZYDIS_REGISTER_NONE;
-        Byte slot=0;
+        Byte slot=0,compared=0;
         bool operator==(const Condition &) const = default;
     } condition;
-    Byte tested=0,predicates=0;
+    Byte tested=0,predicates=0,compared=0;
     WinPreservedInputs prior;
     void prepare(Byte bit,bool definite=true) {
         if (bit&15) regs[std::countr_zero(bit)].load=0;
         assigned|=bit;
         residual|=bit;
         tested&=static_cast<Byte>(~bit);
+        compared&=static_cast<Byte>(~bit);
         predicates&=static_cast<Byte>(~bit);
         recent|=bit;
         common=static_cast<Byte>(definite ? common|bit : common&~bit);
@@ -304,6 +305,7 @@ struct State {
         }
         tested=still_tested;
         predicates&=other.predicates;
+        compared&=other.compared;
         assigned|=other.assigned;
         accessed&=other.accessed;
         residual|=other.residual;
@@ -379,7 +381,11 @@ struct State {
         const auto produced=flags.replaced&~(flags.zero|flags.one|flags.undefined);
         if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
             if (!flags.read) return false;
-            if (!(flags.read&~before.flags)) tested|=before.slot;
+            if (!(flags.read&~before.flags)) {
+                tested|=before.slot;
+                if ((m==ZYDIS_MNEMONIC_JZ || m==ZYDIS_MNEMONIC_JNZ) && ins.raw.imm[0].value.s)
+                    compared|=before.compared;
+            }
             for (unsigned i=0;i<4;++i) {
                 if (duplicates&(1u<<i)) continue;
                 if (guard&(1u<<i)) {
@@ -409,7 +415,13 @@ struct State {
             for (unsigned j=0;j<n;++j) {
                 if (v[j].type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
                 const auto g=win64_abi.ordinal(gpr_number(v[j].reg.value)),x=xmm_id(v[j].reg.value);
-                if (g>=0) guard|=static_cast<Byte>(1u<<g);
+                if (g>=0) {
+                    guard|=static_cast<Byte>(1u<<g);
+                    if (m==ZYDIS_MNEMONIC_CMP && n==2 && v[j].size==32 &&
+                        v[1-j].type==ZYDIS_OPERAND_TYPE_MEMORY && v[1-j].size==32 &&
+                        ins.address_width==64 && !(ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)))
+                        condition={produced,ZYDIS_REGISTER_NONE,0,static_cast<Byte>(1u<<g)};
+                }
                 if (x>=0 && x<4) guard|=static_cast<Byte>(16u<<x);
             }
             // Some guarded paths copy a result before testing the original.
@@ -475,7 +487,7 @@ struct State {
         room=0;
         for (auto &r:regs) r.load=0;
         condition={};
-        guard=recent=common=continuous=tested=predicates=0;
+        guard=recent=common=continuous=tested=predicates=compared=0;
         above=true;
         sources=0;
         clobber_from=outside;
@@ -545,7 +557,7 @@ struct State {
         stack={};
         entry_sp=unknown;
         condition={};
-        guard=duplicates=assigned=recent=common=continuous=tested=predicates=accessed=0;
+        guard=duplicates=assigned=recent=common=continuous=tested=predicates=compared=accessed=0;
         reset=true;
         saved_input=saved_memory=non_home_save=unbounded_store=frame_unknown=unknown_submission=false;
         incoming=incoming64=0;
@@ -583,7 +595,7 @@ struct State {
         address.fill(unknown);
         address[4]=0;
         condition={};
-        guard=duplicates=recent=common=continuous=tested=predicates=0;
+        guard=duplicates=recent=common=continuous=tested=predicates=compared=0;
         assigned=residual=255;
         accessed=0;
         prior={};
@@ -2251,6 +2263,33 @@ struct Binding {
     Byte competing=0;
     bool peer=false,restores_next=false,open_tail=false,stale_bank=false;
     bool checked_reload=false,open_reload=false,addressed=false,shifted=false;
+    bool compared_relay=false;
+
+    // A lookup key can remain unchanged after a comparison. It
+    // must be a fresh dword on every path, with no competing bank
+    // or possible frame setter. The checked transfer in the target
+    // and two complete caller groups must corroborate it separately.
+    bool compared_group(const State &s,const WinEntryReads &audit) const {
+        const auto key=unsigned(use.relayed);
+        if (!std::has_single_bit(key) || !(s.compared&key) || !s.reset || s.assigned!=15 ||
+            s.continuous!=(15u^key) || s.unknown_submission || s.unbounded_store ||
+            use.open || use.check_return || use.setters || !use.count ||
+            !audit.independent_return || !audit.scalar_result || audit.indexed ||
+            !(audit.untraced&key) || !(audit.through&key)) return false;
+        for (unsigned i=0;i<4;++i) {
+            const auto &r=s.regs[i];
+            const bool relay=key==(1u<<i);
+            if (r.integer_live==relay || r.vector_live || r.possible_scalar || r.written!=use.bits[i] ||
+                r.fresh<use.bits[i] || (relay && (use.bits[i]!=32 || audit.gpr[i]!=15 || audit.demanded[i])))
+                return false;
+        }
+        for (unsigned i=0;i<use.count;++i) {
+            const auto &slot=s.argument(i);
+            if (!slot.writer || slot.bits!=use.stack[i] || slot.used || slot.mixed || slot.aliased)
+                return false;
+        }
+        return !s.argument(use.count).possible;
+    }
 
     // A spill followed by a same-register reload is evidence
     // against an extra argument. Conversely, a genuinely unused
@@ -3374,6 +3413,7 @@ struct WinStackCalls::Index {
         const auto accept=[&](const CallPeers &p) {
             const auto expected=1u<<(count-1);
             if (exact && p.stack_seen!=expected) return false;
+            if (trial.excluded_owner) return p.supports_stack(count);
             // The current projection already supplies one owner. A
             // second independent one is enough even if the short
             // scan could not see this caller's earlier setters.
@@ -3600,11 +3640,17 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
         const auto *owner=self && !window && (!code.switches.empty() || !code.jumps.empty()) ? &code : nullptr;
         audit=index->inputs(image,target,false,owner);
         if (audit && !self && use.recheck && !use.declared && !use.physical && !use.untyped &&
-            !use.gaps && !use.floating && !use.vectors && !s.duplicates &&
-            s.continuous==15 && (s.assigned==15 || (s.common==15 && s.recent==15)) &&
-            std::ranges::all_of(s.regs,[](const auto &r){return r.integer_live && !r.vector_live;}) &&
-            win64_addressed_reads(image,*audit,use.stack,index->address_work))
-            binding.addressed=binding.peer=true;
+            !use.gaps && !use.floating && !use.vectors && !s.duplicates) {
+            const bool full=s.continuous==15 && (s.assigned==15 || (s.common==15 && s.recent==15)) &&
+                std::ranges::all_of(s.regs,[](const auto &r){return r.integer_live && !r.vector_live;});
+            const bool compared=!full && binding.compared_group(s,*audit);
+            if ((full || compared) && win64_addressed_reads(image,*audit,use.stack,index->address_work,
+                                                           compared ? use.relayed : 0)) {
+                if (compared && !observed_positions(use,*audit,15u^use.relayed)) return false;
+                binding.compared_relay=compared;
+                binding.addressed=binding.peer=true;
+            }
+        }
         if (!audit || !corroborate(use,*audit)) return false;
         if (self && !index->all_self_calls(image,code,window,entry,layout,use,*audit)) return false;
         binding.restrict_lanes(s,*audit);
@@ -3651,8 +3697,13 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
         // An earlier clobber cannot erase a later complete group, but
         // the owner then contributes no vote for its extent. Require
         // matching preparations in two distinct caller bodies.
-        if (binding.addressed && (!binding.prepared(s) || s.frame_unknown || s.unbounded_store ||
-                                  use.physical || binding.holes)) return false;
+        if (binding.addressed && (!binding.prepared(s) || (s.frame_unknown && !binding.compared_relay) ||
+                                  s.unbounded_store || use.physical || binding.holes)) return false;
+        if (binding.compared_relay) {
+            proof.projected=true;
+            proof.required=15;
+            proof.excluded_owner=entry;
+        }
         const bool exact=binding.holes || binding.open_tail || binding.open_reload || binding.addressed;
         bool longer=false;
         if (!index->accepts(image,target,entry,proof,use.count,exact,longer)) {

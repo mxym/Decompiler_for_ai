@@ -51,9 +51,9 @@ struct AbiDispatches {
 // component, including a closed cycle with no outward path. Return no
 // answer if any transfer fails or exhausts its share of the budget.
 enum class AbiDirection { Forward, Backward };
-template<AbiDirection Direction,class Value,class Update>
+template<AbiDirection Direction,class Value,class Update,class Resume=std::nullptr_t>
 bool abi_blocks(const FunctionCFG &cfg,unsigned count,unsigned budget,Update update,
-                const AbiDispatches *shared=nullptr) {
+                const AbiDispatches *shared=nullptr,Resume resume=nullptr) {
     if (!count || count>cfg.blocks.size() || !budget) return false;
     struct Row : AbiEquation<Row> {Value value{};unsigned order=0;};
     const auto virtuals=shared ? unsigned(shared->first.size()) : 0u;
@@ -96,8 +96,36 @@ bool abi_blocks(const FunctionCFG &cfg,unsigned count,unsigned budget,Update upd
     };
     // A wide set of caller states benefits from finishing the earlier
     // arms of the same component before redoing their common join.
-    if (shared) return solve_abi(all,graph,apply,[](const Row *a,const Row *b){return a->order>b->order;}) && valid;
-    return solve_abi(all,graph,apply) && valid;
+    constexpr bool phased=!std::is_same_v<Resume,std::nullptr_t>;
+    const auto solve=[&]() {
+        if (shared || phased)
+            return solve_abi(all,graph,apply,[](const Row *a,const Row *b){return a->order>b->order;}) && valid;
+        return solve_abi(all,graph,apply) && valid;
+    };
+    if constexpr (phased) {
+        // Positive witnesses on a physical fall-through prefix remain
+        // useful if a later predecessor widens the value or a large loop
+        // exhausts the allowance. Seed the same equations in address
+        // order. The solver replays only inputs changed later.
+        for (auto &row:rows) {
+            if (!graph.spend()) return false;
+            apply(row);
+            if (!valid) return false;
+        }
+    }
+    if (!solve()) return false;
+    if constexpr (phased) {
+        // The same frozen equations can admit postponed transfers once
+        // the ordinary paths have converged. Keep both facts and costs.
+        const std::optional<bool> changed=resume(rows,graph);
+        if (!changed) return false;
+        if (*changed) {
+            all.scc={};
+            for (auto &row:rows) row.scc={};
+            return solve();
+        }
+    }
+    return true;
 }
 
 // A row is reachable only after a real incoming state exists. A reached
@@ -110,9 +138,12 @@ struct AbiChange {
     bool changed,auxiliary;
     AbiChange(bool changed,bool auxiliary=false):changed(changed),auxiliary(auxiliary) {}
 };
+// A transfer may select a distinct state per successor with project()
+// and retain indirect outputs until resume() publishes their block IDs.
+// A held output supplies every original edge, never an extra successor.
 template<class State,class Transfer,class Enter=AbiNormalEntry>
 bool abi_inputs(const FunctionCFG &cfg,unsigned start,unsigned count,State initial,
-                unsigned budget,Transfer transfer,std::vector<std::optional<State>> *inputs=nullptr,
+                unsigned budget,Transfer &&transfer,std::vector<std::optional<State>> *inputs=nullptr,
                 Enter enter={},const AbiDispatches *shared=nullptr,unsigned storage=UINT32_MAX) {
     if (start>=count || count>cfg.blocks.size() || !budget || !storage) return false;
     // Large caller states exist only at reached entries. Push each change
@@ -127,6 +158,35 @@ bool abi_inputs(const FunctionCFG &cfg,unsigned start,unsigned count,State initi
     };
     std::vector<std::optional<State>> before;
     if (inputs) before.resize(count);
+    const auto merge=[&](State &into,const State &from)->std::optional<AbiChange> {
+        if constexpr (requires {transfer.merge(into,from);}) return transfer.merge(into,from);
+        else return into.merge(from);
+    };
+    constexpr bool projected=requires(Transfer &t,State &s) {t.project(0u,0u,s);};
+    const auto send=[&](unsigned id,State &out,const auto &users,AbiBudget &work,bool replay)->std::optional<bool> {
+        bool changed=false;
+        for (auto *user:users) {
+            if constexpr (projected)
+                if (!replay && !transfer.project(id,user->order,out)) continue;
+            auto &dest=user->value;
+            if (!work.spend(weight(out)+(dest.input ? weight(*dest.input) : 0))) return {};
+            if (!dest.input) {
+                if (!storage) return {};
+                --storage;
+                dest.input=std::make_unique<State>(out);
+                dest.auxiliary=false;
+            } else {
+                // A domain requiring exact agreement can reject the
+                // entire solve at a conflicting arrival, even on a back edge.
+                const std::optional<AbiChange> effect=merge(*dest.input,out);
+                if (!effect) return {};
+                if (!effect->changed) continue;
+                dest.auxiliary=effect->auxiliary && (!dest.changed || dest.auxiliary);
+            }
+            dest.changed=changed=true;
+        }
+        return changed;
+    };
     const auto update=[&](unsigned id,Arrival &row,const auto &users,AbiBudget &work)->std::optional<bool> {
         if (id==start && !row.input) {
             if (!storage) return {};
@@ -145,25 +205,25 @@ bool abi_inputs(const FunctionCFG &cfg,unsigned start,unsigned count,State initi
                 if (!transfer(id,out,auxiliary)) return {};
             } else if (!transfer(id,out)) return {};
         }
-        bool changed=false;
-        for (auto *user:users) {
-            auto &dest=user->value;
-            if (!work.spend(weight(out)+(dest.input ? weight(*dest.input) : 0))) return {};
-            if (!dest.input) {
-                if (!storage) return {};
-                --storage;
-                dest.input=std::make_unique<State>(out);
-                dest.auxiliary=false;
-            } else {
-                const AbiChange effect=dest.input->merge(out);
-                if (!effect.changed) continue;
-                dest.auxiliary=effect.auxiliary && (!dest.changed || dest.auxiliary);
-            }
-            dest.changed=changed=true;
-        }
-        return changed;
+        return send(id,out,users,work,false);
     };
-    if (!abi_blocks<AbiDirection::Forward,Arrival>(cfg,count,budget,update,shared)) return false;
+    if constexpr (requires {transfer.resume();}) {
+        const auto resume=[&](auto &rows,AbiBudget &work)->std::optional<bool> {
+            auto *held=transfer.resume();
+            if (!held) return false;
+            bool changed=false;
+            for (auto &[id,out]:*held) {
+                if (id>=count) return {};
+                const auto &users=rows[id].users;
+                if (!work.spend(unsigned(users.size()))) return {};
+                const auto effect=send(id,out,users,work,true);
+                if (!effect) return {};
+                changed|=*effect;
+            }
+            return changed;
+        };
+        if (!abi_blocks<AbiDirection::Forward,Arrival>(cfg,count,budget,update,shared,resume)) return false;
+    } else if (!abi_blocks<AbiDirection::Forward,Arrival>(cfg,count,budget,update,shared)) return false;
     if (inputs) *inputs=std::move(before);
     return true;
 }
