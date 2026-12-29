@@ -1801,6 +1801,14 @@ def callback_flow(exe, path):
     assert retains(tail="90"*4093+"c3")
     assert not retains(tail="90"*4094+"c3")
 
+    # A qword can cross lanes only through a full, unmasked copy.
+    high = "66480f6ec0 660f6cc0 "
+    low = "660f6dc0 66480f7ec0"
+    assert retains(high+low)
+    assert retains(high+"c5f877 "+low)
+    for change in ("660fefc0", "f30f7ec1", "c5fc77", "ffd3"):
+        assert not retains(high+change+low)
+    assert retains("66480f6ef0 ffd3 66480f7ef0")
 
 def win64(exe, path):
     callback_flow(exe, path)

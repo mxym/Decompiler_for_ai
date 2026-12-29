@@ -1,8 +1,8 @@
 #include "native_dispatch_targets.hpp"
-#include "native_callback_lanes.hpp"
+#include "native_dispatch_registers.hpp"
+#include "native_transfer_walk.hpp"
 #include "native_project.hpp"
 #include "native_function.hpp"
-#include "native_xref_decode.hpp"
 #include <bit>
 #include <bitset>
 #include <tuple>
@@ -1702,122 +1702,91 @@ std::string forwarded_field(const Image &image,FilePointers &slots,std::uint32_t
         hex_rva(witness.caller)+" (call +0x"+hex_rva(witness.call)+") retains ")+" (Win64 ABI)";
 }
 
-// Record the fall-through path of a factory. Each load has a fresh identity.
-// Two values at the same displacement in different objects are never equal
-// merely because the displacements match. Only actual copies preserve IDs.
-struct FactoryTrace {
-    struct Value {
-        enum Kind : std::uint8_t { Unknown, Pointer, TableAddress, Code } kind=Unknown;
-        std::uint32_t id=0,off=0;
-    };
+// The shared fallthrough walk retains the prefix up to a call, an
+// unconditional transfer, an invalid instruction or the work limit.
+// Every object load gets its own ID, including at equal displacements.
+struct InstallSources {
+    using Value=DispatchValue;
     struct Store { std::uint32_t ip,base,off; Value value; };
     struct Guard { std::uint32_t base,off,slot,code; };
+    const Image &image;
+    FilePointers &slots;
+    const Image::DispatchCatalog &catalog;
+    std::uint32_t entry,end;
+    unsigned &fuel;
     std::vector<Store> stores;
     std::vector<Guard> guards;
+    std::vector<Value> loads;
 
-    void read(const Image &image,FilePointers &slots,const Image::DispatchCatalog &catalog,
-              std::uint32_t entry,std::uint32_t end,unsigned &fuel) {
-        std::array<Value,48> regs{};
-        for (unsigned i:{1u,2u,8u,9u}) regs[i]={Value::Pointer,i};
-        std::vector<Value> loads(10);
-        auto shifted=[](Value addr,std::int64_t delta) -> Value {
-            if (addr.kind!=Value::Pointer || delta< -std::int64_t(addr.off) || delta>(1<<20)-std::int64_t(addr.off))
+    bool visit(std::uint32_t ip) {
+        if (ip-entry>=1024 || !fuel) return false;
+        --fuel;
+        return true;
+    }
+    Value literal(std::uint32_t rva) const {
+        const auto &tables=catalog.tables;
+        const auto pos=std::lower_bound(tables.begin(),tables.end(),rva,
+            [](const Table &t,auto addr){return t.address<addr;});
+        if (pos!=tables.end() && pos->address==rva && !pos->top)
+            return {static_cast<std::uint32_t>(pos-tables.begin()),Value::TableAddress};
+        return image.readonly_section(rva,1,true) ? Value{rva,Value::Code} : Value{};
+    }
+    bool step(std::uint32_t pc,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,DispatchRegisters &regs) {
+        const auto m=ins.mnemonic;
+        const auto next=pc+ins.length;
+        DispatchStep op{image,pc,ins,v,regs};
+        auto load=[&](const auto &src,auto a) -> DispatchPair {
+            if (ins.address_width!=64) return {};
+            if (a) {
+                if (m==ZYDIS_MNEMONIC_LEA) return {literal(*a)};
+                if (std::binary_search(catalog.relocated.begin(),catalog.relocated.end(),*a))
+                    if (const auto ptr=slots.mapped(*a)) return {literal(*ptr)};
                 return {};
-            addr.off=static_cast<std::uint32_t>(addr.off+delta);
-            return addr;
+            }
+            const auto addr=op.address(src);
+            if (m==ZYDIS_MNEMONIC_LEA || addr.kind!=Value::Pointer) return {addr};
+            loads.push_back(addr);
+            return {Value{static_cast<std::uint32_t>(loads.size()-1),Value::Pointer}};
         };
-        auto address=[&](const ZydisDecodedOperand &v) -> Value {
-            if (v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.segment==ZYDIS_REGISTER_FS ||
-                v.mem.segment==ZYDIS_REGISTER_GS) return {};
-            const auto i=callback_register(v.mem.base);
-            return i<16 ? shifted(regs[i],v.mem.disp.value) : Value{};
-        };
-        auto literal=[&](std::uint32_t rva) -> Value {
-            const auto &tables=catalog.tables;
-            const auto pos=std::lower_bound(tables.begin(),tables.end(),rva,
-                [](const Table &t,auto addr){return t.address<addr;});
-            if (pos!=tables.end() && pos->address==rva && !pos->top)
-                return {Value::TableAddress,static_cast<std::uint32_t>(pos-tables.begin())};
-            if (image.readonly_section(rva,1,true)) return {Value::Code,rva};
-            return {};
-        };
-        for (auto pc=entry;pc<end && pc-entry<1024 && fuel;) {
-            --fuel;
-            ZydisDecodedInstruction ins;
-            ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data(image.at(pc,true),ins,v) || ins.length>end-pc) break;
-            const auto m=ins.mnemonic;
-            const auto cat=ins.meta.category;
-            if (terminal_instruction(ins,image.pe.subsystem) || cat==ZYDIS_CATEGORY_CALL ||
-                cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSCALL ||
-                cat==ZYDIS_CATEGORY_SYSRET || cat==ZYDIS_CATEGORY_SYSTEM) break;
-            const auto next=pc+ins.length;
-            if (resets_callback_lanes(m)) std::fill(regs.begin()+16,regs.end(),Value{});
-            auto source=[&](const ZydisDecodedOperand &op) -> Value {
-                if (op.size!=64 && op.size!=128) return {};
-                if (op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                    const auto i=callback_register(op.reg.value);
-                    return i<regs.size() ? regs[i] : Value{};
-                }
-                if (op.type!=ZYDIS_OPERAND_TYPE_MEMORY || ins.address_width!=64) return {};
-                if (const auto a=static_address(image,pc,ins,op)) {
-                    if (m==ZYDIS_MNEMONIC_LEA) return literal(*a);
-                    if (!std::binary_search(catalog.relocated.begin(),catalog.relocated.end(),*a)) return {};
-                    if (const auto ptr=slots.mapped(*a)) return literal(*ptr);
-                    return {};
-                }
-                const auto addr=address(op);
-                if (m==ZYDIS_MNEMONIC_LEA || addr.kind!=Value::Pointer) return addr;
-                loads.push_back(addr);
-                return {Value::Pointer,static_cast<std::uint32_t>(loads.size()-1)};
-            };
-            Value val{};
-            if (ins.operand_count_visible==2 && (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_LEA))
-                val=source(v[1]);
-            else if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) && ins.operand_count_visible==2 &&
-                     v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && v[0].size==64 &&
-                     v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[1].size<=32)
-                val=shifted(source(v[0]),m==ZYDIS_MNEMONIC_ADD ? v[1].imm.value.s : -v[1].imm.value.s);
-            else if (const auto lane=callback_lane(ins,0);lane && !lane->lane && v[0].size<=128)
-                val=source(v[lane->operand]);
-            else if (m==ZYDIS_MNEMONIC_CMP && ins.operand_count_visible==2 && v[0].size==64 && next<end) {
-                ZydisDecodedInstruction branch;
-                if (intel_decoder().read(image.at(next,true),branch,nullptr) && branch.length<=end-next &&
-                    (branch.mnemonic==ZYDIS_MNEMONIC_JZ || branch.mnemonic==ZYDIS_MNEMONIC_JNZ)) {
-                    auto a=source(v[0]),b=source(v[1]);
-                    if (a.kind==Value::Code) std::swap(a,b);
-                    if (a.kind==Value::Pointer && !a.off && b.kind==Value::Code) {
-                        const auto slot=loads[a.id];
-                        const auto object=loads[slot.id];
-                        if (object.id && !(slot.off&7) && slot.off<32768)
-                            guards.push_back({object.id,object.off,slot.off,b.id});
-                    }
+        Value adjusted;
+        if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) && ins.operand_count_visible==2 &&
+            v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && v[0].size==64 &&
+            v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[1].size<=32)
+            adjusted=op.read(v[0],load)[0].shifted(m==ZYDIS_MNEMONIC_ADD ? v[1].imm.value.s : -v[1].imm.value.s);
+        if (m==ZYDIS_MNEMONIC_CMP && ins.operand_count_visible==2 && v[0].size==64 && next<end) {
+            ZydisDecodedInstruction branch;
+            if (intel_decoder().read(image.at(next,true),branch,nullptr) && branch.length<=end-next &&
+                (branch.mnemonic==ZYDIS_MNEMONIC_JZ || branch.mnemonic==ZYDIS_MNEMONIC_JNZ)) {
+                auto a=op.read(v[0],load)[0],b=op.read(v[1],load)[0];
+                if (a.kind==Value::Code) std::swap(a,b);
+                if (a.kind==Value::Pointer && !a.off && b.kind==Value::Code) {
+                    const auto slot=loads[a.id],object=loads[slot.id];
+                    if (object.id && !(slot.off&7) && slot.off<32768)
+                        guards.push_back({object.id,object.off,slot.off,b.id});
                 }
             }
-            for (unsigned j=0;j<ins.operand_count;++j) {
-                const auto &dst=v[j];
-                if (!(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                    const auto i=callback_register(dst.reg.value);
-                    if (i<regs.size()) regs[i]=!j && dst.size>=64 ? val : Value{};
-                } else if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY && ins.address_width==64) {
-                    const auto a=address(dst);
-                    if (a.kind!=Value::Pointer) {
-                        const auto base=callback_register(dst.mem.base);
-                        if (base<16 && regs[base].kind==Value::Pointer)
-                            std::erase_if(stores,[&](const Store &s){return s.base==regs[base].id;});
-                        continue;
-                    }
-                    std::erase_if(stores,[&](const Store &s) {
-                        return s.base==a.id && a.off<s.off+8 && s.off<a.off+(dst.size+7u)/8;
-                    });
-                    if (!j && dst.size>=64 && !(a.off&7) &&
-                        (val.kind==Value::TableAddress || (val.kind==Value::Pointer && val.off && !(val.off&7))))
-                        stores.push_back({pc,a.id,a.off,val});
-                }
-            }
-            pc=next;
         }
+        op.apply(load,[&](unsigned j,const auto &dst,const DispatchPair &value) {
+            const auto a=op.address(dst);
+            if (a.kind!=Value::Pointer) {
+                const auto base=callback_register(dst.mem.base);
+                if (base<16 && regs[base].kind==Value::Pointer)
+                    std::erase_if(stores,[&](const Store &s){return s.base==regs[base].id;});
+                return;
+            }
+            std::erase_if(stores,[&](const Store &s) {
+                return s.base==a.id && a.off<s.off+8 && s.off<a.off+(dst.size+7u)/8;
+            });
+            const auto val=value[0];
+            if (!j && dst.size>=64 && !(a.off&7) &&
+                (val.kind==Value::TableAddress || (val.kind==Value::Pointer && val.off && !(val.off&7))))
+                stores.push_back({pc,a.id,a.off,val});
+        },adjusted);
+        return true;
+    }
+    void collect() {
+        loads.resize(win64_abi.gprs.back()+1);
+        transfer_walk<TransferView::Fallthrough>(image,entry,end,dispatch_inputs(),*this);
     }
 };
 
@@ -1826,7 +1795,7 @@ struct FactoryTrace {
 // at +N into a field of a newly typed object. An untyped owner also
 // requires a comparison against a method in that exact embedded table.
 void index_installs(const Image &image,FilePointers &slots,const Image::DispatchCatalog &catalog) {
-    using V=FactoryTrace::Value;
+    using V=DispatchValue;
     struct Member { std::uint32_t owner,table; };
     struct Link { std::uint32_t object,field,store,offset,owner,slot,code; };
     std::map<std::uint32_t,std::vector<Member>> members;
@@ -1836,8 +1805,8 @@ void index_installs(const Image &image,FilePointers &slots,const Image::Dispatch
         if (!fuel || ++probes>4096 || links.size()>=1024) break;
         const auto span=image.function_range(entry);
         if (!span || span->first!=entry || image.vectorcall_entry(entry)) continue;
-        FactoryTrace trace;
-        trace.read(image,slots,catalog,entry,span->second,fuel);
+        InstallSources trace{image,slots,catalog,entry,span->second,fuel};
+        trace.collect();
         if (trace.stores.size()<2) continue;
         for (const auto &root:trace.stores) {
             if (root.off || root.value.kind!=V::TableAddress) continue;
@@ -1893,10 +1862,10 @@ std::string installed_field(const Image &image,FilePointers &slots,FunctionRegio
     // explicit argument only if this very routine checks a slot of the
     // claimed object against the matching implementation.
     const bool ambiguous=!source.argument && !method.free && !method.member;
-    FactoryTrace trace;
+    unsigned fuel=64;
+    InstallSources trace{image,slots,catalog,fn.first,fn.second,fuel};
     if (ambiguous) {
-        unsigned fuel=64;
-        trace.read(image,slots,catalog,fn.first,fn.second,fuel);
+        trace.collect();
         if (trace.guards.empty()) return {};
     }
     std::call_once(catalog.installs_once,[&]{index_installs(image,slots,catalog);});

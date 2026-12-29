@@ -359,13 +359,30 @@ def joint_consumers(data):
                 "return domain.dispatch(ip,at.ins,at.ops,state,offer)")
     byte_use = ("graph.run(cache->sites,decode)", "transfer_walk(image,start,end,State{},*this,65536,&decode)",
                 "op.gprs().written", "unsigned *slot(U32 ip,bool branch)", "if (!group.visited) return false;")
-    store_use = ("collect_writes(image,slots,entry,end,left,*result,!range)", "transfer_walk(image,entry,end,inputs,flow)",
-                 "return &nodes[ip].index;", "return intersect(dst,src);", "++visits>4096", "flow.selector_arms()",
-                 "std::next(it)->first<n.end", "n.selector={};", "transfer(image,slots,ip,ins,v,regs,n.write)")
+    store_use = ("collect_writes(image,slots,entry,end,left,*result,!range)", "return &nodes[ip].index;",
+                 "++visits>4096", "flow.selector_arms()", "std::next(it)->first<n.end", "n.selector={};")
+    registers = data.get(filename("dispatch_registers.hpp"), "")
+    if registers:
+        store_use += ("transfer_walk(image,entry,end,dispatch_inputs(),flow)", "bool merge(DispatchRegisters &dst,",
+                      "v.id!=src[i].id", "transfer({image,ip,ins,v,regs},slots,n.write)", "op.apply(load,")
+    else:
+        store_use += ("transfer_walk(image,entry,end,inputs,flow)", "return intersect(dst,src);",
+                      "transfer(image,slots,ip,ins,v,regs,n.write)")
     if (all(w in walk for w in frontier) and all(w in byte for w in byte_use) and all(w in stores for w in store_use)
             and not any(w in byte for w in ("struct Point {", "while (!work.empty())", "bool push(U32 ip,const State &s"))
             and not any(w in stores for w in ("void walk(const Image", "node.queued", "pending.push_back", "node.in=regs"))):
         shared["byte-dispatch"] = shared["callback-outputs"] = "transfer_walk"
+    lane_uses = ("struct DispatchStep {", "callback_lane(ins,i)", "regs[i]=!j && dst.size>=64",
+                 "regs[i+1]=!j && dst.size==128", "read(lane_operand(v,*from),load)", "store(j,dst,value)")
+    factory = ("InstallSources trace{image,slots,catalog,entry,span->second,fuel}",
+               "InstallSources trace{image,slots,catalog,fn.first,fn.second,fuel}",
+               "transfer_walk<TransferView::Fallthrough>(image,entry,end,dispatch_inputs(),*this)",
+               "op.apply(load,", "ip-entry>=1024 || !fuel", "guards.push_back(", "stores.push_back(")
+    if ("callback-outputs" in shared and "struct FactoryTrace {" not in targets
+            and "for (auto pc=entry;pc<end && pc-entry<1024 && fuel;)" not in targets
+            and all(w in targets for w in factory) and targets.count("trace.collect();") >= 2
+            and all(w in registers for w in lane_uses) and "trace(entry,state,nullptr)" in walk):
+        shared["indirect-arguments"] = "DispatchStep"
     # The full and near-use stack proofs now project through the same
     # predecessor closure. The legacy dense consumer remains mandatory.
     local = data.get(filename("local"), "")

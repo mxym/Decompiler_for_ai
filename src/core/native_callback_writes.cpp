@@ -1,6 +1,5 @@
-#include "native_callback_lanes.hpp"
+#include "native_dispatch_registers.hpp"
 #include "native_dispatch_targets.hpp"
-#include "native_xref_decode.hpp"
 #include "native_transfer_walk.hpp"
 #include <map>
 
@@ -57,16 +56,7 @@ Probe candidate(const Image &image,FilePointers &slots,std::uint32_t entry,std::
     return store ? Probe::Store : Probe::Skip;
 }
 
-struct Value {
-    enum Kind : std::uint8_t { Unknown, Object, Code, Input, Member };
-    std::uint32_t rva=0;
-    Kind kind=Unknown;
-    bool abi=false;
-    std::uint16_t offset=0;
-};
-using Pair=std::array<Value,2>;
-// GPRs occupy 0..15. Keep the low and high qwords of each XMM separately.
-using Registers=std::array<Value,48>;
+using Value=DispatchValue;
 Value code(const Image &image,std::uint32_t rva) {
     if (!rva || !image.readonly_section(rva,1,true)) return {};
     const auto piece=image.runtime_piece(rva);
@@ -78,7 +68,7 @@ Value code(const Image &image,std::uint32_t rva) {
 
 struct Write {
     std::uint32_t variable=0,offset=0,bytes=0;
-    Pair lanes{};
+    DispatchPair lanes{};
 };
 struct Node {
     unsigned index=UINT32_MAX;
@@ -88,87 +78,42 @@ struct Node {
     Image::CallbackWrites::Selector selector;
 };
 
-// At a join, a literal must agree across all ordinary incoming paths.
-// A conflicting definition, including a partial register write, kills it.
-bool intersect(Registers &dst,const Registers &src) {
-    bool changed=false;
-    for (unsigned i=0;i<dst.size();++i) {
-        auto &v=dst[i];
-        if (!v.kind) continue;
-        if (v.kind!=src[i].kind || v.rva!=src[i].rva || v.offset!=src[i].offset) {v={};changed=true;}
-        else if (!v.abi && src[i].abi) {v.abi=true;changed=true;}
-    }
-    return changed;
-}
-
-Pair read(const Image &image,FilePointers &slots,std::uint32_t ip,const ZydisDecodedInstruction &ins,
-          const ZydisDecodedOperand &src,const Registers &regs) {
-    Pair result{};
-    if (src.size!=64 && src.size!=128) return result;
-    if (src.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-        const auto id=callback_register(src.reg.value);
-        if (id<48) result[0]=regs[id];
-        if (id>=16 && id<48 && src.size==128) result[1]=regs[id+1];
-    } else if (const auto addr=static_address(image,ip,ins,src)) {
-        if (ins.mnemonic==ZYDIS_MNEMONIC_LEA) result[0]=code(image,*addr);
-        else if (src.size==64 && named_variable(image,slots,*addr)) result[0]={*addr,Value::Object};
-        else if (slots.fixed_word(*addr,src.size/8)) {
-            for (unsigned i=0;i<src.size/64;++i)
-                if (const auto ptr=slots.get(*addr+8*i)) result[i]=code(image,*ptr);
-        }
-    } else if (ins.mnemonic!=ZYDIS_MNEMONIC_LEA && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
-               ins.address_width==64 && src.mem.index==ZYDIS_REGISTER_NONE &&
-               src.mem.segment!=ZYDIS_REGISTER_FS && src.mem.segment!=ZYDIS_REGISTER_GS &&
-               src.mem.disp.value>=0 && src.mem.disp.value<=0xfff0) {
-        const auto id=callback_register(src.mem.base);
-        if (id<16 && regs[id].kind==Value::Input) {
-            for (unsigned i=0;i<src.size/64;++i)
-                result[i]={regs[id].rva,Value::Member,regs[id].abi,static_cast<std::uint16_t>(src.mem.disp.value+8*i)};
-        }
-    }
-    return result;
-}
-
-void transfer(const Image &image,FilePointers &slots,std::uint32_t ip,const ZydisDecodedInstruction &ins,
-              const ZydisDecodedOperand *v,Registers &regs,Write &write) {
+void transfer(DispatchStep op,FilePointers &slots,Write &write) {
     write={};
+    auto &[image,ip,ins,operands,regs]=op;
     if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
         for (unsigned i=0;i<regs.size();++i) if (regs[i].kind) {
-            if (i<16 ? win64_nonvolatile_gpr(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+i)) : i>=28)
-                regs[i].abi=true;
+            const bool kept=i<16 ? (win64_abi.preserved_gpr()>>i)&1 : (win64_abi.preserved_xmm()>>((i-16)/2))&1;
+            if (kept) regs[i].abi=true;
             else regs[i]={};
         }
         return;
     }
-    if (resets_callback_lanes(ins.mnemonic)) std::fill(regs.begin()+16,regs.end(),Value{});
-    Pair value{};
-    if (ins.operand_count_visible==2 && (ins.mnemonic==ZYDIS_MNEMONIC_LEA || ins.mnemonic==ZYDIS_MNEMONIC_MOV)) {
-        value[0]=read(image,slots,ip,ins,v[1],regs)[0];
-    } else if (ins.operand_count_visible && v[0].size<=128) {
-        for (unsigned i=0;i<2;++i) {
-            const auto from=callback_lane(ins,i);
-            if (from) value[i]=read(image,slots,ip,ins,lane_operand(v,*from),regs)[from->lane];
+    auto load=[&](const ZydisDecodedOperand &src,auto addr) {
+        DispatchPair result{};
+        if (addr) {
+            if (ins.mnemonic==ZYDIS_MNEMONIC_LEA) result[0]=code(image,*addr);
+            else if (src.size==64 && named_variable(image,slots,*addr)) result[0]={*addr,Value::Object};
+            else if (slots.fixed_word(*addr,src.size/8))
+                for (unsigned i=0;i<src.size/64;++i)
+                    if (const auto ptr=slots.get(*addr+8*i)) result[i]=code(image,*ptr);
+        } else if (ins.mnemonic!=ZYDIS_MNEMONIC_LEA) {
+            const auto base=op.address(src);
+            if (base.kind==Value::Pointer && base.off<=0xfff0)
+                for (unsigned i=0;i<src.size/64;++i)
+                    result[i]={base.id,Value::Member,base.abi,base.off+8*i};
         }
-    }
-    if (ins.operand_count_visible && v[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
-        (v[0].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) && ins.address_width==64 && v[0].size &&
-        v[0].mem.segment!=ZYDIS_REGISTER_FS && v[0].mem.segment!=ZYDIS_REGISTER_GS &&
-        v[0].mem.index==ZYDIS_REGISTER_NONE) {
-        const auto base=callback_register(v[0].mem.base);
-        const auto off=v[0].mem.disp.value;
-        if (base<16 && regs[base].kind==Value::Object && off>=0 && off<=(1<<20)) {
-            for (auto &x:value) x.abi|=regs[base].abi;
-            write={regs[base].rva,static_cast<std::uint32_t>(off),v[0].size/8u,value};
-        } else if (const auto addr=static_address(image,ip,ins,v[0]);addr)
-            write={*addr,direct,v[0].size/8u,value};
-    }
-    for (unsigned j=0;j<ins.operand_count;++j) {
-        if (v[j].type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v[j].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-        const auto dst=callback_register(v[j].reg.value);
-        if (dst>=48) continue;
-        regs[dst]=!j && v[j].size>=64 ? value[0] : Value{};
-        if (dst>=16) regs[dst+1]=!j && v[j].size==128 ? value[1] : Value{};
-    }
+        return result;
+    };
+    op.apply(load,[&](unsigned j,const auto &dst,DispatchPair value) {
+        if (j || !dst.size) return;
+        const auto base=op.address(dst);
+        if (base.kind==Value::Object) {
+            for (auto &x:value) x.abi|=base.abi;
+            write={base.id,base.off,dst.size/8u,value};
+        } else if (const auto addr=static_address(image,ip,ins,dst))
+            write={*addr,direct,dst.size/8u,value};
+    });
 }
 
 struct CallbackFlow {
@@ -181,13 +126,24 @@ struct CallbackFlow {
     std::map<std::uint32_t,Node> nodes;
 
     unsigned *slot(std::uint32_t ip,bool) {return &nodes[ip].index;}
-    bool merge(Registers &dst,const Registers &src) {return intersect(dst,src);}
+    // At a join, a literal must agree across all ordinary incoming paths.
+    // A conflicting definition, including a partial register write, kills it.
+    bool merge(DispatchRegisters &dst,const DispatchRegisters &src) {
+        bool changed=false;
+        for (unsigned i=0;i<dst.size();++i) {
+            auto &v=dst[i];
+            if (!v.kind) continue;
+            if (v.kind!=src[i].kind || v.id!=src[i].id || v.off!=src[i].off) {v={};changed=true;}
+            else if (!v.abi && src[i].abi) {v.abi=true;changed=true;}
+        }
+        return changed;
+    }
     bool visit(std::uint32_t) {
         if (!budget || ++visits>4096) return false;
         --budget;
         return true;
     }
-    bool step(std::uint32_t ip,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,Registers &regs) {
+    bool step(std::uint32_t ip,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,DispatchRegisters &regs) {
         auto &n=nodes.at(ip);
         n.end=ip+ins.length;
         // Recompute the candidate on every changed arrival. An earlier
@@ -197,14 +153,14 @@ struct CallbackFlow {
         if (ins.operand_count_visible==2 && v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && v[0].size==32) {
             const auto reg=v[0].reg.value;
             const auto id=callback_register(reg);
-            if (id<16 && regs[id].kind==Value::Input && regs[id].rva==id) {
+            if (id<16 && regs[id].kind==Value::Pointer && regs[id].id==id) {
                 if (m==ZYDIS_MNEMONIC_CMP && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
                     n.selector={reg,static_cast<std::uint32_t>(v[1].imm.value.u)};
                 if (m==ZYDIS_MNEMONIC_TEST && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && v[1].reg.value==reg)
                     n.selector={reg,0};
             }
         }
-        transfer(image,slots,ip,ins,v,regs,n.write);
+        transfer({image,ip,ins,v,regs},slots,n.write);
         if (terminal_instruction(ins,image.pe.subsystem)) {
             n.returns=returned=m==ZYDIS_MNEMONIC_RET && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR;
             return true;
@@ -257,9 +213,7 @@ struct CallbackFlow {
 void collect_writes(const Image &image,FilePointers &slots,std::uint32_t entry,std::uint32_t end,
                     unsigned &budget,Image::CallbackWrites &out,bool inferred) {
     CallbackFlow flow{image,slots,entry,end,budget,inferred};
-    Registers inputs{};
-    for (unsigned i:{1u,2u,8u,9u}) inputs[i]={i,Value::Input};
-    if (!transfer_walk(image,entry,end,inputs,flow) || (inferred && !flow.returned)) return;
+    if (!transfer_walk(image,entry,end,dispatch_inputs(),flow) || (inferred && !flow.returned)) return;
     auto &nodes=flow.nodes;
     // Reject overlapping decodes and writes immediately superseded in
     // the same block. An overwritten qword must not erase its sibling.
@@ -277,8 +231,8 @@ void collect_writes(const Image &image,FilePointers &slots,std::uint32_t entry,s
             // explains why this list is open, but is never itself an edge.
             // Do not advertise an unguarded setter if an input was checked.
             const bool path=(flow.linear && flow.returned) || (n.selector.reg!=ZYDIS_REGISTER_NONE &&
-                            value.rva!=callback_register(n.selector.reg));
-            const bool setter=(value.kind==Value::Input || value.kind==Value::Member) && path;
+                            value.id!=callback_register(n.selector.reg));
+            const bool setter=(value.kind==Value::Pointer || value.kind==Value::Member) && path;
             if (!setter && value.kind!=Value::Code) continue;
             const auto absolute=w.offset==direct;
             const auto variable=absolute ? w.variable+lane*8 : w.variable;
@@ -301,13 +255,13 @@ void collect_writes(const Image &image,FilePointers &slots,std::uint32_t entry,s
             if (setter) {
                 if (!group.setter) {
                     group.setter=entry;
-                    group.input=static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+value.rva);
+                    group.input=static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+value.id);
                     group.selector=n.selector;
-                    if (value.kind==Value::Member) group.member=value.offset;
+                    if (value.kind==Value::Member) group.member=value.off;
                 }
                 continue;
             }
-            group.rows.emplace_back(ip,value.rva);
+            group.rows.emplace_back(ip,value.id);
             group.abi|=value.abi;
         }
     }
