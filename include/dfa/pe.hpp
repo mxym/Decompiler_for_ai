@@ -42,13 +42,22 @@ struct PeInfo {
     std::vector<PeSection> sections;
     PeDirectoryInfo exception, debug;
     std::string error;
+    // The complete headers and section bytes suffice for image-only
+    // lookups. A symbol/debug stream can also depend on unmapped bytes.
+    bool self_contained = false;
 };
 struct PeCodeView {
     std::span<const std::uint8_t> guid;
     std::uint32_t age;
     std::string_view path;
 };
-// The returned views refer to the input mapping. Never follow the embedded path.
+struct PeCodeViews {
+    std::vector<PeCodeView> entries;
+    bool incomplete = false;
+};
+// Views borrow the input mapping. Never follow embedded paths. The plural
+// form is for reporting. Local symbol lookup requires a unique identity.
+PeCodeViews read_pe_codeviews(std::span<const std::uint8_t> data, const PeInfo &pe);
 std::optional<PeCodeView> read_pe_codeview(std::span<const std::uint8_t> data, const PeInfo &pe);
 std::string pe_section_label(const PeSection &section);
 PeInfo read_pe_layout(std::span<const std::uint8_t> data, PeDirectoryInfo *imports = nullptr,

@@ -37,11 +37,14 @@ add_library(dfa_core STATIC
     src/core/native_exception.cpp
     src/core/mapped_file.cpp
     src/core/native_cache.cpp
+    src/core/native_catalog.cpp
     src/core/native_apx.cpp
     src/core/native_call.cpp
     src/core/native_call_inputs.cpp
+    src/core/native_winapi.cpp
     src/core/native_call_peers.cpp
     src/core/native_stack_calls.cpp
+    src/core/native_sysv.cpp
     src/core/native_register_calls.cpp
     src/core/native_stack_reads.cpp
     src/core/native_call_path.cpp
@@ -52,6 +55,9 @@ add_library(dfa_core STATIC
     src/core/native_decompile.cpp
     src/core/native_debug.cpp
     src/core/native_elf.cpp
+    src/core/native_elf_relocations.cpp
+    src/core/native_elf_exception.cpp
+    src/core/native_elf_exit.cpp
     src/core/native_elf_split.cpp
     src/core/native_go.cpp
     src/core/native_go_stack.cpp
@@ -62,13 +68,17 @@ add_library(dfa_core STATIC
     src/core/native_function.cpp
     src/core/native_sources.cpp
     src/core/native_function_transfers.cpp
+    src/core/native_target_page.cpp
     src/core/native_callback_writes.cpp
     src/core/native_dispatch_targets.cpp
+    src/core/native_receiver_path.cpp
     src/core/native_factory.cpp
     src/core/native_regions.cpp
     src/core/native_cold.cpp
     src/core/native_rejoin.cpp
     src/core/native_schedule.cpp
+    src/core/native_cycle_regions.cpp
+    src/core/native_series.cpp
     src/core/native_return.cpp
     src/core/native_import.cpp
     src/core/native_layout.cpp
@@ -88,10 +98,14 @@ add_library(dfa_core STATIC
     src/core/native_flag_branch.cpp
     src/core/native_state_dispatch.cpp
     src/core/native_switch.cpp
+    src/core/native_switch_cases.cpp
+    src/core/native_key_chains.cpp
     src/core/native_resume.cpp
     src/core/native_switch_bounds.cpp
     src/core/native_xmm.cpp
     src/core/native_xref_index.cpp
+    src/core/native_xref_archive.cpp
+    src/core/native_xref_ahead.cpp
     src/core/native_pointer_returns.cpp
     src/core/native_xref_flow.cpp
     src/core/native_byte_dispatch.cpp
@@ -189,7 +203,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                       native_project native_debug native_fields native_large_fields native_pdb native_coff native_go native_callsite native_call_inputs native_stack_calls native_register_calls native_stride
                       native_alternatives native_paths native_rejoin native_dispatch native_state_dispatch native_integer_select native_flag_branch native_predicates native_loaded_conditions
                       native_frame native_spills native_returns native_exit native_notes native_sources
-                      native_slots native_stack_inputs native_object_transfers native_scalar_ssa native_integer_division native_outline native_switch_forms native_switch_matrix native_switch_closure native_resume native_export_loop native_export_xref native_seh native_throw_flow native_flow_values native_origin_joins native_origin_slots native_transfer_paths native_dispatch_targets)
+                      native_slots native_stack_inputs native_object_transfers native_scalar_ssa native_integer_division native_outline native_switch_forms native_switch_matrix native_switch_closure native_resume native_export_loop native_export_xref native_seh sys_core_eh sys_core_abi sys_sysv_paths sys_core_debug sys_core_flow sys_core_dataflow sys_infra_cli sys_infra_cache sys_infra_strings sys_infra_formats sys_infra_search sys_switch sys_key_chains sys_cycles sys_elf sys_catalog sys_simd sys_float_order sys_guard_call sys_call_groups sys_submissions sys_cleanup_exit sys_import_setup sys_slices sys_series sys_target_page sys_class_views sys_library_views native_throw_flow native_flow_values native_origin_joins native_origin_slots native_transfer_paths native_dispatch_targets)
             add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py" $<TARGET_FILE:dfa>)
         endforeach()

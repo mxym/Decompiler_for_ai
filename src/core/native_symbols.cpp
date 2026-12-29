@@ -18,6 +18,33 @@ void NativeSymbols::add_function(std::uint32_t rva,std::uint32_t size,std::strin
 const NativeSymbols &NativeSymbols::load(const Image &image) {
     std::call_once(once,[&] {
         reader(image,*this);
+        if (!protected_frames.empty()) {
+            // GCC can emit a throw-only cold FDE with no edge back to
+            // the hot function. Keep the previous physical record as a
+            // candidate. CFI and actual branches still have to agree.
+            std::ranges::sort(protected_frames,{},&ElfEhFrame::record);
+            for (std::size_t i=1;i<protected_frames.size();++i) {
+                auto &cur=protected_frames[i];
+                const auto &prev=protected_frames[i-1];
+                if (prev.record_end==cur.record && prev.cie==cur.cie && prev.lsda!=cur.lsda &&
+                    (i<2 || protected_frames[i-2].record!=prev.record) &&
+                    (i+1==protected_frames.size() || protected_frames[i+1].record!=cur.record))
+                    cur.previous=prev.begin;
+            }
+            std::ranges::sort(protected_frames,{},&ElfEhFrame::begin);
+        }
+        if (!protected_frames.empty() || large_frames) {
+            // A lookup for one LSDA, or a complete xref root scan,
+            // must not walk the ELF section table once per frame.
+            lsda_limits.reserve(protected_frames.size()+2*sections.size());
+            for (const auto &frame:protected_frames) lsda_limits.push_back(frame.lsda);
+            for (const auto &section:sections) if (section.size) {
+                lsda_limits.push_back(section.rva);
+                if (section.size<=UINT32_MAX-section.rva) lsda_limits.push_back(section.rva+section.size);
+            }
+            std::sort(lsda_limits.begin(),lsda_limits.end());
+            lsda_limits.erase(std::unique(lsda_limits.begin(),lsda_limits.end()),lsda_limits.end());
+        }
         // Dynamic and static tables often describe the same routine. Keep
         // aliases as roots but never infer a size from the next symbol.
         std::sort(ranges.begin(),ranges.end());

@@ -347,7 +347,6 @@ struct Form {
         if (ndd) {
             out.bits=ops[0].size;
             out.gprs=1u<<v;
-            return out;
         }
         for (unsigned i=0;i<ins.operand_count_visible;++i) {
             const auto &op=ops[i];
@@ -363,6 +362,9 @@ struct Form {
                 address.displacement=op.mem.disp.value;
                 address.lea64=ins.mnemonic==ZYDIS_MNEMONIC_LEA && ops[0].size==64;
             }
+            // NDD turns the legacy destination into a source. Retain the
+            // effective address but never apply its old write actions.
+            if (ndd) continue;
             if (reverse ? i!=1 : !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
             if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 out.memory=true;
@@ -381,7 +383,7 @@ struct Form {
         }
         // An unknown K1-K7 mask can suppress any memory update or
         // select an old lane. Keep the clobber, never a proven copy.
-        if (mask) return out;
+        if (ndd || mask) return out;
         if (!movbe && ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2) {
             auto &move=out.move;
             move.bits=ops[0].size;
@@ -531,9 +533,10 @@ std::uint32_t possible_flags(const Form &form,const ZydisDecodedInstruction &ins
 
 ApxInstruction decode_apx(Bytes bytes,std::uint64_t va,std::string *text,ApxWrites *writes,ApxVector *vector) {
     ApxInstruction result;
-    if (bytes.size()>=11 && bytes[0]==0xd5 && !(bytes[1]&0x88) && bytes[2]==0xa1) {
+    if (bytes.size()>=11 && bytes[0]==0xd5 && !bytes[1] && bytes[2]==0xa1) {
         // Intel 355828-007, 3.1.3.3. This is a VA, not a relative
-        // immediate and not a memory reference. Neither 66 nor 67 is legal.
+        // immediate and not a memory reference. No 66/67, W or REX2
+        // extension bits are legal on this encoding.
         result.length=11;
         result.transfer=ApxInstruction::Transfer::AbsoluteJump;
         for (unsigned i=0;i<8;++i) result.absolute_target|=std::uint64_t(bytes[3+i])<<(i*8);

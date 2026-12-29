@@ -67,6 +67,9 @@ PeInfo read_pe_layout(std::span<const std::uint8_t> data, PeDirectoryInfo *impor
     };
     pe.exception = dir(3);
     pe.debug = dir(6);
+    pe.self_contained = !pe.debug.present && !word<std::uint32_t>(coff+12) &&
+                        !word<std::uint32_t>(coff+16) && raw_end<=data.size() &&
+                        pe.headers_size>=first+40u*sections;
     if (imports) *imports = dir(1);
     if (xref) *xref = {dir(0), dir(9), dir(10), dir(12), dir(13), dir(5)};
     pe.valid = true;
@@ -78,49 +81,100 @@ std::string pe_section_label(const PeSection &section) {
     return name.empty() ? "<unnamed>" : name;
 }
 
-std::optional<PeCodeView> read_pe_codeview(std::span<const std::uint8_t> data, const PeInfo &pe) {
+PeCodeViews read_pe_codeviews(std::span<const std::uint8_t> data, const PeInfo &pe) {
     using Bytes = std::span<const std::uint8_t>;
+    using U32 = std::uint32_t;
+    using U64 = std::uint64_t;
+    PeCodeViews result;
     const auto &debug = pe.debug;
-    if (!pe.valid || !debug.present || debug.size % 28 || debug.size > 28 * 1024) return {};
-    auto part = [&](std::uint64_t offset, std::uint32_t size) -> Bytes {
+    if (!pe.valid || !debug.present) return result;
+    const bool dump = !pe.sections.empty() && pe.sections.front().dump_section;
+    const auto part = [&](U64 offset, U32 size) -> Bytes {
         if (offset > data.size() || size > data.size() - offset) return {};
         return data.subspan(static_cast<std::size_t>(offset), size);
     };
-    auto mapped = [&](std::uint32_t rva, std::uint32_t size) -> Bytes {
-        if (rva >= pe.image_size || size > pe.image_size - rva) return {};
-        for (const auto &sec : pe.sections) {
-            if (rva < sec.rva) continue;
-            const auto length = sec.vsize ? std::min(sec.raw_size, sec.vsize) : sec.raw_size;
-            const auto delta = rva - sec.rva;
-            if (delta >= length) continue;
-            if (size > length - delta) return {};
-            return part(sec.raw_offset + delta, size);
-        }
-        return {};
+
+    // Require a unique, contiguous, file-backed RVA mapping. The prefix
+    // maximum prevents a long earlier alias from hiding behind a short
+    // section. Binary search avoids a section walk per debug record.
+    struct Area {
+        U32 start;
+        U64 end, prior;
+        const PeSection *section;
     };
-    const auto dir = mapped(debug.rva, debug.size);
-    std::optional<PeCodeView> result;
-    for (std::size_t i = 0; i < dir.size(); i += 28) {
+    std::vector<Area> areas;
+    areas.reserve(pe.sections.size()+1);
+    if (!dump && pe.headers_size) areas.push_back({0, pe.headers_size, 0, nullptr});
+    for (const auto &sec : pe.sections) {
+        if (sec.virtual_bytes()) areas.push_back({sec.rva, U64(sec.rva)+sec.virtual_bytes(), 0, &sec});
+    }
+    std::ranges::sort(areas, {}, &Area::start);
+    U64 prior = 0;
+    for (auto &area : areas) {
+        area.prior = prior;
+        prior = std::max(prior, area.end);
+    }
+    const auto mapped = [&](U32 rva, U32 size) -> Bytes {
+        if (rva >= pe.image_size || size > pe.image_size - rva) return {};
+        const auto after = std::ranges::upper_bound(areas, rva, {}, &Area::start);
+        if (after == areas.begin() || (after != areas.end() && after->start < rva+size)) return {};
+        const auto &area = after[-1];
+        if (area.prior > rva || area.end < rva+size) return {};
+        const auto *s = area.section;
+        if (!s) return part(rva, size);
+        const auto delta = rva - s->rva;
+        if (delta > s->raw_size || size > s->raw_size - delta) return {};
+        return part(s->raw_offset + delta, size);
+    };
+
+    // A damaged sibling should not hide well-formed RSDS metadata. Bound
+    // work on malformed directories and make any incomplete scan visible.
+    constexpr U32 stride = 28, max_entries = 65536;
+    const auto n = std::min(max_entries, debug.size/stride);
+    result.incomplete = n*stride != debug.size;
+    const auto dir = mapped(debug.rva, n*stride);
+    if (dir.empty()) result.incomplete = true;
+    for (std::size_t i = 0; i < dir.size(); i += stride) {
         const auto *p = dir.data() + i;
-        if (word<std::uint32_t>(p + 12) != 2) continue;
-        const auto size = word<std::uint32_t>(p + 16);
-        if (size < 25 || size > 65536) continue;
-        const auto rva = word<std::uint32_t>(p + 20), offset = word<std::uint32_t>(p + 24);
-        const bool dump = !pe.sections.empty() && pe.sections.front().dump_section;
-        if (dump && !rva) continue;
+        if (word<U32>(p + 12) != 2) continue;
+        const auto size = word<U32>(p + 16);
+        const auto rva = word<U32>(p + 20), offset = word<U32>(p + 24);
+        if (size < 4 || size > 65536 || (!rva && (dump || !offset))) {
+            result.incomplete = true;
+            continue;
+        }
         const auto cv = rva ? mapped(rva, size) : part(offset, size);
-        if (cv.empty()) return {};
+        if (cv.empty() || (!dump && offset && cv.data() != part(offset, size).data())) {
+            result.incomplete = true;
+            continue;
+        }
         if (std::memcmp(cv.data(), "RSDS", 4)) continue;
-        if (!dump && offset && cv.data() != part(offset, size).data()) return {};
+        if (size < 25) {
+            result.incomplete = true;
+            continue;
+        }
         const auto guid = cv.subspan(4, 16);
-        const auto age = word<std::uint32_t>(cv.data() + 20);
+        const auto age = word<U32>(cv.data() + 20);
         const auto path = cv.subspan(24);
         const auto end = std::find(path.begin(), path.end(), 0);
-        if (result || !age || end == path.end() ||
-            std::all_of(guid.begin(), guid.end(), [](auto x){ return !x; })) return {};
-        result = PeCodeView{guid, age, {reinterpret_cast<const char *>(path.data()),
-                                       static_cast<std::size_t>(end - path.begin())}};
+        if (!age || end == path.end() || std::ranges::all_of(guid, [](auto x){ return !x; })) {
+            result.incomplete = true;
+            continue;
+        }
+        result.entries.push_back({guid, age, {reinterpret_cast<const char *>(path.data()),
+                                              static_cast<std::size_t>(end - path.begin())}});
     }
     return result;
+}
+
+std::optional<PeCodeView> read_pe_codeview(std::span<const std::uint8_t> data, const PeInfo &pe) {
+    const auto views = read_pe_codeviews(data, pe);
+    if (views.incomplete || views.entries.empty()) return {};
+    const auto &first = views.entries.front();
+    for (const auto &entry : views.entries) {
+        if (entry.age != first.age || !std::ranges::equal(entry.guid, first.guid) ||
+            entry.path != first.path) return {};
+    }
+    return first;
 }
 } // namespace dfa

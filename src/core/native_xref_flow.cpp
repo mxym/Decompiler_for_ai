@@ -1,6 +1,7 @@
 #include "native_conditions.hpp"
 #include "native_callback_lanes.hpp"
 #include "native_xref_flow.hpp"
+#include "native_xref_request.hpp"
 #include "native_pointer_returns.hpp"
 #include "native_dispatch_targets.hpp"
 #include "native_function.hpp"
@@ -38,6 +39,7 @@ bool TransferFlow::prepare_readers() {
     if (!available()) return false;
     for (auto &page:pages) {
         if (page.sorted) continue;
+        Request::check();
         std::sort(page.edges.begin(),page.edges.end());
         page.sorted=true;
     }
@@ -54,7 +56,11 @@ bool TransferFlow::spill() {
         pages[i].sorted=true;
     }
     count=0;
-    packing=std::async(std::launch::async | std::launch::deferred,pack,std::move(frozen));
+    packing=std::async(std::launch::async | std::launch::deferred,
+        [stop=Request::token()](std::vector<Page> items) {
+            Request context(stop);
+            return pack(std::move(items));
+        },std::move(frozen));
     return true;
 }
 std::optional<TransferFlow::Run> TransferFlow::pack(std::vector<Page> pages) {
@@ -66,6 +72,7 @@ std::optional<TransferFlow::Run> TransferFlow::pack(std::vector<Page> pages) {
     for (auto &page:pages) {
         run.offsets.push_back(offset);
         if (page.edges.empty()) continue;
+        Request::check();
         if (!page.sorted) std::sort(page.edges.begin(),page.edges.end());
         if (std::fwrite(page.edges.data(),sizeof(std::uint64_t),page.edges.size(),file.get())!=page.edges.size())
             return std::nullopt;
@@ -1100,7 +1107,8 @@ std::uint64_t TransferPaths::successor_rows(const Image &image,std::uint32_t ent
 // Reconstruct base + index*stride + field. A 32-bit CMP bounds a 64-bit
 // address index only when the code actually zero-extends the selected value.
 bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::uint32_t ip,
-                                const ZydisDecodedOperand &memory,TransferTargets &out) const {
+                                const ZydisDecodedOperand &memory,TransferTargets &out,
+                                  decltype(TransferTargets::selected) *ranges) const {
     int base=gpr(memory.mem.base),index=gpr(memory.mem.index);
     unsigned stride=index<0 ? 1 : memory.mem.scale;
     auto field=memory.mem.disp.value;
@@ -1110,6 +1118,13 @@ bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::ui
         if (!table || index<0) return false;
         field=0;
     }
+    // Graph edges and physical slots have different identities. A
+    // guarded range, a sparse mask and a literal can all have aliases.
+    // Index-only scans do not need the per-subscript representation.
+    auto publish=[&](std::uint64_t n,std::uint32_t target) {
+        if (std::find(out.values.begin(),out.values.end(),target)==out.values.end()) out.values.push_back(target);
+        if (ranges && n<=UINT32_MAX) out.selected.emplace_back(static_cast<std::uint32_t>(n),target);
+    };
     // An exact subscript needs only its own immutable slot. At a
     // join keep the base and index paired along each incoming path.
     // Never mix a base from one side with the row from the other.
@@ -1119,10 +1134,6 @@ bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::ui
         auto read=[&](std::uint64_t origin,std::uint64_t n) {
             const auto slot=image.from_va(origin+stride*n+memory.mem.disp.value);
             return slot ? slots.get(*slot) : std::nullopt;
-        };
-        auto publish=[&](std::uint64_t n,std::uint32_t target) {
-            if (std::find(out.values.begin(),out.values.end(),target)==out.values.end()) out.values.push_back(target);
-            if (n<=UINT32_MAX) out.selected.emplace_back(static_cast<std::uint32_t>(n),target);
         };
         auto select=[&](std::uint64_t origin,std::uint64_t n) {
             if (const auto target=read(origin,n)) publish(n,*target);
@@ -1375,24 +1386,36 @@ bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::ui
             if (std::any_of(guards.begin(),guards.begin()+filters,[&](const auto &g){return !g.accepts(i,stride);}))
                 continue;
             out.values.push_back(targets[i]);
+            if (ranges && filters) ranges->emplace_back(i,targets[i]);
         }
         std::sort(out.values.begin(),out.values.end());
         out.values.erase(std::unique(out.values.begin(),out.values.end()),out.values.end());
         return true;
     }
     const auto begin=static_cast<unsigned>(selected.value_or(0));
+    const auto existing=ranges ? ranges->size() : 0;
+    bool valid=true;
     for (unsigned i=begin;i<(selected ? begin+1 : count);++i) {
         if ((i & fixed.mask)!=fixed.bits ||
             std::any_of(guards.begin(),guards.begin()+filters,[&](const auto &g){return !g.accepts(i,stride);}))
             continue;
         const auto address=first+stride*i;
         if (address<0 || address+8>image.pe.image_size) {
-            out.complete=false;
+            valid=false;
             continue;
         }
         const auto target=slots.get(static_cast<std::uint32_t>(address));
-        if (!target) out.complete=false;
-        else if (std::find(out.values.begin(),out.values.end(),*target)==out.values.end()) out.values.push_back(*target);
+        if (!target) valid=false;
+        else {
+            if (std::find(out.values.begin(),out.values.end(),*target)==out.values.end()) out.values.push_back(*target);
+            if (ranges) ranges->emplace_back(i,*target);
+        }
+    }
+    if (!valid) {
+        // A partial range may contain unrelated adjacent pointers.
+        // Retain independent edges, never expose it as a slot mapping.
+        out.complete=false;
+        if (ranges) ranges->resize(existing);
     }
     return true;
 }
@@ -1799,6 +1822,24 @@ void TransferPaths::compared_target(const Image &image,std::uint32_t site,int re
         }
         if (m==ZYDIS_MNEMONIC_JMP && ins.raw.imm[0].is_relative) continue;
         if (branch && other<0 && m==ZYDIS_MNEMONIC_CMP) {
+            if (!equal && info && args[0].size==64 && args[1].size==64) {
+                for (unsigned i=0;i<2;++i) {
+                    if (args[i].type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr(args[i].reg.value)!=reg ||
+                        args[1-i].type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
+                    // A memory operand may compare against an interposable
+                    // implementation. Never mark it an unconditional edge.
+                    info->compared=true;
+                    if (!image.is_elf()) return;
+                    const auto word=static_address(image,ip,ins,args[1-i]);
+                    if (!word) return;
+                    const auto *slot=elf_class_binding(image,*word);
+                    if (slot && (slot->kind==ElfClassBinding::GlobalMethod || slot->kind==ElfClassBinding::Method)) {
+                        info->excluded=slot->target;
+                        info->local_comparison=true;
+                    }
+                    return;
+                }
+            }
             if (args[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || args[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
                 args[0].size!=64 || args[1].size!=64) return;
             const auto a=gpr(args[0].reg.value),b=gpr(args[1].reg.value);
@@ -1819,7 +1860,9 @@ void TransferPaths::compared_target(const Image &image,std::uint32_t site,int re
             if ((f.modified|f.set_0|f.set_1|f.undefined)&ZYDIS_CPUFLAG_ZF) return;
         }
         if (m!=ZYDIS_MNEMONIC_LEA && m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_ADD &&
-            m!=ZYDIS_MNEMONIC_SUB && m!=ZYDIS_MNEMONIC_POP && m!=ZYDIS_MNEMONIC_NOP) return;
+            m!=ZYDIS_MNEMONIC_SUB && m!=ZYDIS_MNEMONIC_POP && m!=ZYDIS_MNEMONIC_NOP &&
+            !(other>=0 && (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_CMP ||
+                           m==ZYDIS_MNEMONIC_CMOVZ || m==ZYDIS_MNEMONIC_CMOVNZ))) return;
         for (unsigned j=0;j<ins.operand_count;++j) {
             const auto &v=args[j];
             if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
@@ -2264,8 +2307,10 @@ std::string TransferPaths::callback(const Image &image,FilePointers &slots,std::
     PointerReturns expressions;
     auto input=[&](const auto &n,unsigned width) { return argument(image,site,n,width,out); };
     if (!pointer_returns(image,slots,site,ins,out,expressions,input,true) || !out.complete) return {};
-    if (!expressions.count && expressions.relative && expressions.values[0].base==ReturnedPointer::Base::Arm)
+    if (!expressions.count && expressions.relative && expressions.values[0].base==ReturnedPointer::Base::Arm) {
+        if (cases && cases->callbacks_only) return {};
         return guarded_callback(image,slots,site,expressions.values[0],expressions.relative,expressions.site,cases);
+    }
     if (conditional_only || !expressions.count) return {};
     for (unsigned i=0;i<expressions.count;++i) {
         const auto &v=expressions.values[i];
@@ -2400,9 +2445,13 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
         out.complete=false;
         return out;
     }
+    // Bounds on one path to a register jump do not bind the selector
+    // on its other paths. Keep these provisional rows separate from
+    // independently paired base/index facts until all definitions agree.
+    decltype(out.selected) ranges;
     auto table=[&](std::uint32_t ip,const ZydisDecodedOperand &memory) {
         const bool complete=out.complete;
-        if (pointer_table(image,slots,ip,memory,out)) return true;
+        if (pointer_table(image,slots,ip,memory,out,origin ? &ranges : nullptr)) return true;
         // A plain [reg+disp] can also be a single field. A failed table
         // hypothesis must not poison the independent path proof below.
         out.complete=complete;
@@ -2419,6 +2468,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
         const auto &mem=ops[0].mem;
         if (table(site,ops[0])) {
             if (out.values.empty()) out.complete=false;
+            else if (out.complete && !ranges.empty()) out.selected=std::move(ranges);
             return out;
         }
         if (ins.mnemonic==ZYDIS_MNEMONIC_JMP && mem.scale==8 && out.values.empty() &&
@@ -3328,6 +3378,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
     // Merged definitions can have separate tables for the same selector.
     if (!unique || !out.imports.empty()) out.byte_table.reset();
     out.complete &= !out.values.empty() || !out.imports.empty();
+    if (unique && out.complete && out.imports.empty() && out.selected.empty()) out.selected=std::move(ranges);
     if (explain && out.complete && out.imports.empty() && out.values.size()==2 && observations>=2 && observations<=evidence.size()) {
         const auto first=std::min(out.values[0],out.values[1]);
         PointerChoice selected;

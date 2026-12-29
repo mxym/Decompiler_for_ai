@@ -1,18 +1,23 @@
 #include "native_cache.hpp"
+#include "native_xref_request.hpp"
 #include "dfa/mapped_file.hpp"
 #include "dfa/path_utf8.hpp"
+#include "dfa/pe.hpp"
 #include "dfa/sha256.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <map>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
+#include <sstream>
 #include <windows.h>
 #include <winioctl.h>
 #include <cstddef>
@@ -62,9 +67,37 @@ std::filesystem::path cache_root() {
         return {};
     return root;
 }
+#ifdef _WIN32
+namespace {
+// PE xrefs use file-backed RVAs only. Omit raw alignment gaps and
+// trailing overlays when the layout guarantees that no out-of-section
+// metadata is needed. Other formats and incomplete layouts hash all bytes.
+MappedFile::Ranges image_ranges(const PeInfo *pe,std::size_t length) {
+    if (!pe || !pe->self_contained || !pe->headers_size || pe->headers_size>length) return {};
+    MappedFile::Ranges spans{{0,pe->headers_size}};
+    for (const auto &s:pe->sections) {
+        if (!s.raw_size) continue;
+        if (s.raw_offset>length || s.raw_size>length-s.raw_offset) return {};
+        spans.emplace_back(s.raw_offset,s.raw_offset+s.raw_size);
+    }
+    std::sort(spans.begin(),spans.end());
+    std::size_t n=1;
+    for (std::size_t i=1;i<spans.size();++i) {
+        auto &end=spans[n-1].second;
+        // Read across small alignment gaps to avoid reinitializing a tree.
+        if (spans[i].first<=end || spans[i].first-end<=(512u<<10))
+            end=std::max(end,spans[i].second);
+        else spans[n++]=spans[i];
+    }
+    if (n==1 && spans[0].second==length) return {};
+    spans.resize(n);
+    return spans;
+}
+} // namespace
+#endif
 std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t size, std::string_view purpose,
                                  CacheStamp mode, const MappedFile *source,
-                                 [[maybe_unused]] std::span<const std::uint8_t> unversioned_content) {
+                                 [[maybe_unused]] const PeInfo *layout) {
     std::error_code ec;
     auto root=cache_root();
     if (root.empty()) return {};
@@ -81,7 +114,7 @@ std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t 
 #endif
     // Some standard libraries round last_write_time to whole seconds.
     // New cache namespaces keep the full filesystem timestamp.
-    if (mode==CacheStamp::FileIdentity) {
+    if (mode==CacheStamp::FileIdentity || mode==CacheStamp::ImageContents) {
         const auto handle=source ? source->native_handle() : CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                                       nullptr,OPEN_EXISTING,0,nullptr);
         if (handle==INVALID_HANDLE_VALUE) return {};
@@ -101,16 +134,24 @@ std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t 
         const bool ok=versioned && GetFileInformationByHandleEx(handle,FileBasicInfo,&times,sizeof(times)) &&
                       GetFileInformationByHandle(handle,&info);
         if (!source) CloseHandle(handle);
-        if (!ok || !times.ChangeTime.QuadPart) {
-            // exFAT and some shares have no USN. Only a consumer that
-            // supplies its entire selected input can opt into this path.
-            if (unversioned_content.empty()) return {};
-            stamp="content-v1:"+sha256_bytes(unversioned_content);
-        } else {
+        if (ok && times.ChangeTime.QuadPart) {
             const auto id=(std::uint64_t(info.nFileIndexHigh)<<32)|info.nFileIndexLow;
             stamp=std::to_string(times.LastWriteTime.QuadPart)+":"+std::to_string(times.ChangeTime.QuadPart)+":"+
                   std::to_string(info.dwVolumeSerialNumber)+":"+std::to_string(id)+":"+std::to_string(journal.record.Usn);
         }
+        // A memory-mapped writer can close with new bytes visible before
+        // NTFS advances its USN or timestamps. Check all contributing bytes
+        // even with a USN. A search mask defers its check until load/save.
+        if (mode==CacheStamp::ImageContents) {
+            if (!source || source->size()!=size) return {};
+            const auto ranges=image_ranges(layout,size);
+            const auto content=source->content_stamp(xref::Request::token(),ranges);
+            xref::Request::check();
+            if (content.empty()) return {};
+            if (!stamp.empty()) stamp+=':';
+            stamp+=content;
+        }
+        if (stamp.empty()) return {};
     } else if (mode==CacheStamp::Precise) {
         WIN32_FILE_ATTRIBUTE_DATA info{};
         if (!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info)) return {};
@@ -118,7 +159,7 @@ std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t 
         stamp=std::to_string((std::uint64_t(ft.dwHighDateTime)<<32) | ft.dwLowDateTime);
     }
 #else
-    if (mode==CacheStamp::FileIdentity) {
+    if (mode==CacheStamp::FileIdentity || mode==CacheStamp::ImageContents) {
         struct stat info{};
         const auto stat_input=[&](struct stat &s) {
             return (source ? ::fstat(source->native_handle(),&s) : ::stat(path.c_str(),&s))==0;
@@ -215,8 +256,57 @@ bool visit_cache_files(const std::filesystem::path &root, std::wstring_view own,
     } while (FindNextFileW(handle, &entry));
     return GetLastError() == ERROR_NO_MORE_FILES;
 }
+
+unsigned region_hint(std::wstring_view name) {
+    // Directory entries have 64 hex digits. A collision just tries a file.
+    unsigned result=0;
+    for (auto ch:name.substr(0,4)) {
+        const auto c=ch|32;
+        result=(result<<4)|unsigned(ch>=L'0' && ch<=L'9' ? ch-L'0' :
+                                   c>=L'a' && c<=L'f' ? c-L'a'+10 : 0);
+    }
+    return result;
+}
 } // namespace
+
+CacheRegionHints::CacheRegionHints(const std::filesystem::path &root) {
+    if (!visit_cache_files(root,{},[&](std::wstring_view name,std::uint64_t,std::uint64_t) {
+            candidates_.set(region_hint(name));
+            return !xref::Request::stopped();
+        },[&]{ candidates_.reset(); })) candidates_.set();
+}
+
+bool CacheRegionHints::probe(const std::filesystem::path &path) {
+    const auto slot=region_hint(path.filename().native());
+    if (candidates_.test(slot)) return true;
+    // A publisher can install this file after we take the snapshot.
+    // Subsequent visits must see it, even within the same session.
+    candidates_.set(slot);
+    return false;
+}
 #endif
+
+namespace {
+// Publisher contention is normally just a directory scan and a rename.
+// Give competing writers a bounded chance to finish. Waiting for a builder
+// of this same input can take much longer and must still be cancellable.
+class LockRetry {
+    using Clock=std::chrono::steady_clock;
+    Clock::time_point deadline_;
+    unsigned attempts_=0;
+public:
+    explicit LockRetry(bool publishing)
+        : deadline_(publishing ? Clock::now()+std::chrono::milliseconds(500) : Clock::time_point::max()) {}
+    void competing_publisher() { deadline_=Clock::now()+std::chrono::seconds(8); }
+    bool pause() {
+        if (xref::Request::stopped() || Clock::now()>=deadline_) return false;
+        if (attempts_<4) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1u<<std::min(attempts_-4,3u)));
+        if (attempts_<7) ++attempts_;
+        return !xref::Request::stopped();
+    }
+};
+} // namespace
 
 XrefBuildLock::XrefBuildLock(const std::filesystem::path &index) {
     std::error_code ec;
@@ -233,26 +323,39 @@ XrefBuildLock::XrefBuildLock(const std::filesystem::path &index) {
     OVERLAPPED range{};
     range.Offset=static_cast<DWORD>(offset_);
     range.OffsetHigh=static_cast<DWORD>(offset_>>32);
-    if (LockFileEx(file,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&range)) {
-        handle_=file;
-        return;
-    }
-    if (GetLastError()==ERROR_LOCK_VIOLATION && LockFileEx(file,0,0,1,0,&range))
-        UnlockFileEx(file,0,1,0,&range);
+    LockRetry retry(false);
+    do {
+        if (LockFileEx(file,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&range)) {
+            handle_=file;
+            return;
+        }
+    } while (GetLastError()==ERROR_LOCK_VIOLATION && retry.pause());
     CloseHandle(file);
 #else
     path_=index;
     path_.replace_extension(".build");
-    const int fd=open(path_.c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0600);
-    if (fd<0) return;
-    if (flock(fd,LOCK_EX|LOCK_NB)==0) {
-        fd_=fd;
-        return;
-    }
-    if (errno==EWOULDBLOCK) {
-        while (flock(fd,LOCK_SH)<0 && errno==EINTR) {}
-    }
-    close(fd);
+    LockRetry retry(false);
+    do {
+        const int fd=open(path_.c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+        if (fd<0) return;
+        while (flock(fd,LOCK_EX|LOCK_NB)<0)
+            if ((errno!=EINTR && errno!=EWOULDBLOCK) || !retry.pause()) {
+                close(fd);
+                return;
+            }
+        // The previous owner unlinks its file before releasing the lock.
+        // Waiters that opened that old inode must compete on the new one.
+        struct stat held{},named{};
+        if (fstat(fd,&held)!=0) { close(fd); return; }
+        const auto found=lstat(path_.c_str(),&named)==0;
+        if (found && held.st_dev==named.st_dev && held.st_ino==named.st_ino) {
+            fd_=fd;
+            return;
+        }
+        const auto missing=!found && errno==ENOENT;
+        close(fd);
+        if (!missing && (!found || !S_ISREG(named.st_mode))) return;
+    } while (retry.pause());
 #endif
 }
 XrefBuildLock::~XrefBuildLock() {
@@ -277,21 +380,45 @@ XrefBuildLock::~XrefBuildLock() {
 // The kernel releases ownership on process exit. Keep the lock file in place
 // so concurrent openers always arbitrate on the same file.
 CacheLock::CacheLock(const std::filesystem::path &root) {
+    if (xref::Request::stopped()) return;
     std::error_code ec;
     std::filesystem::create_directories(root,ec);
     if (ec) return;
     const auto path=root/"writer.lock";
+    LockRetry retry(true);
 #ifdef _WIN32
     auto file=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
                           nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
     if (file==INVALID_HANDLE_VALUE) return;
+    // Byte zero remains the inter-version exclusion lock. Including byte
+    // one in the same atomic acquisition lets a contender recognize live
+    // publishers that may be draining a batch on a slow volume. Give them
+    // a longer, cancellable wait without hanging on a foreign one-byte lock.
+    constexpr DWORD flags=LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY;
     OVERLAPPED range{};
-    held=LockFileEx(file,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&range)!=0;
+    bool competing=false;
+    do {
+        held=LockFileEx(file,flags,0,2,0,&range)!=0;
+        if (held || GetLastError()!=ERROR_LOCK_VIOLATION) break;
+        if (!competing) {
+            OVERLAPPED signal{};
+            signal.Offset=1;
+            if (LockFileEx(file,flags,0,1,0,&signal)) UnlockFileEx(file,0,1,0,&signal);
+            else if (GetLastError()==ERROR_LOCK_VIOLATION) {
+                competing=true;
+                retry.competing_publisher();
+            }
+        }
+    } while (retry.pause());
     if (held) handle_=file;
     else CloseHandle(file);
 #else
     fd_=open(path.c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0600);
-    held=fd_>=0 && flock(fd_,LOCK_EX|LOCK_NB)==0;
+    if (fd_>=0) {
+        do {
+            held=flock(fd_,LOCK_EX|LOCK_NB)==0;
+        } while (!held && (errno==EWOULDBLOCK || errno==EINTR) && retry.pause());
+    }
     if (!held && fd_>=0) { close(fd_); fd_=-1; }
 #endif
 }
@@ -299,7 +426,7 @@ CacheLock::~CacheLock() {
 #ifdef _WIN32
     if (handle_) {
         OVERLAPPED range{};
-        UnlockFileEx(handle_,0,1,0,&range);
+        UnlockFileEx(handle_,0,2,0,&range);
         CloseHandle(handle_);
     }
 #else
@@ -339,10 +466,68 @@ bool has_room(const std::filesystem::path &root, const std::filesystem::path &ow
 #endif
 }
 
+// exFAT walks a directory on each miss. Creating a temporary file next
+// to thousands of cache entries and then looking it up again for rename
+// can cost more than the write itself. For a batch use a fresh, empty
+// child on the same volume. Never reuse or remove an existing directory.
+struct BatchFolder {
+    std::filesystem::path path;
+    BatchFolder([[maybe_unused]] const std::filesystem::path &root,[[maybe_unused]] std::size_t count) {
+#ifdef _WIN32
+        if (count<8) return;
+        path=root/(L".publish-"+std::to_wstring(GetCurrentProcessId()));
+        if (!CreateDirectoryW(path.c_str(),nullptr)) path.clear();
+#endif
+    }
+    ~BatchFolder() {
+#ifdef _WIN32
+        if (!path.empty()) RemoveDirectoryW(path.c_str());
+#endif
+    }
+    BatchFolder(const BatchFolder &)=delete;
+    BatchFolder &operator=(const BatchFolder &)=delete;
+};
+
+#ifdef _WIN32
+// For a new regional file the exclusive handle acts as the publication
+// barrier. Until a complete, charged record is ready, closing the handle
+// deletes it. Existing destinations still require an atomic replacement.
+template<class Admit>
+std::optional<bool> write_fresh_region(const std::filesystem::path &path,std::size_t limit,
+                                       const std::function<bool(std::ostream &)> &write,Admit &admit) {
+    const HANDLE handle=CreateFileW(path.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if (handle==INVALID_HANDLE_VALUE) return {};
+    FILE_DISPOSITION_INFO remove{TRUE};
+    if (!SetFileInformationByHandle(handle,FileDispositionInfo,&remove,sizeof(remove))) {
+        CloseHandle(handle);
+        DeleteFileW(path.c_str());
+        return {};
+    }
+    struct CloseFile { HANDLE h; ~CloseFile() { CloseHandle(h); } } guard{handle};
+    std::ostringstream stream(std::ios::binary);
+    if (!write(stream) || !stream || xref::Request::stopped()) return false;
+    const auto data=stream.view();
+    if (data.empty() || data.size()>limit || !admit(data.size())) return false;
+    DWORD written=0;
+    if (!WriteFile(handle,data.data(),static_cast<DWORD>(data.size()),&written,nullptr) ||
+        written!=data.size() || xref::Request::stopped()) return false;
+    remove.DeleteFile=FALSE;
+    return SetFileInformationByHandle(handle,FileDispositionInfo,&remove,sizeof(remove))!=0;
+}
+#endif
+
 template<class Admit>
 bool write_locked(const std::filesystem::path &path, std::size_t limit,
-                  const std::function<bool(std::ostream &)> &write, Admit admit) {
-    auto temporary = path;
+                  const std::function<bool(std::ostream &)> &write, Admit admit,
+                  const std::filesystem::path &stage={}) {
+    if (xref::Request::stopped()) return false;
+#ifdef _WIN32
+    // Only batch publishers use the auxiliary directory. Cap the extra
+    // write buffer, and keep the stream path for large indexes.
+    if (!stage.empty() && limit<=(256u<<10))
+        if (auto saved=write_fresh_region(path,limit,write,admit)) return *saved;
+#endif
+    auto temporary = stage.empty() ? path : stage/path.filename();
     temporary += ".tmp";
     struct Pending {
         const std::filesystem::path &path;
@@ -360,7 +545,8 @@ bool write_locked(const std::filesystem::path &path, std::size_t limit,
     const bool ok = write(file);
     const auto size = file.tellp();
     file.close();
-    if (ok && file && size >= 0 && static_cast<std::uintmax_t>(size) <= std::min(limit, xref_file_limit) &&
+    if (ok && file && !xref::Request::stopped() && size >= 0 &&
+        static_cast<std::uintmax_t>(size) <= std::min(limit, xref_file_limit) &&
         admit(static_cast<std::uintmax_t>(size))) {
 #ifdef _WIN32
         pending.cleanup = !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
@@ -431,7 +617,7 @@ bool older(const CachedFile &a, const CachedFile &b) { return a.written < b.writ
 // The directory lock covers this whole batch. Credit each replaced file only
 // after a successful rename, and charge every actual eviction immediately.
 bool write_with_evictions(std::span<CacheWrite> files, const std::filesystem::path &root,
-                          const std::filesystem::path &keep) {
+                          const std::filesystem::path &keep,const std::filesystem::path &stage) {
     std::map<std::filesystem::path::string_type, std::optional<std::uintmax_t>, std::less<>> destinations;
     for (const auto &file : files)
         if (file.write) destinations.try_emplace(file.path.filename().native());
@@ -457,6 +643,7 @@ bool write_with_evictions(std::span<CacheWrite> files, const std::filesystem::pa
         bool exhausted = false;
         file.saved = write_locked(file.path, file.limit, file.write, [&](std::uintmax_t size) {
             while (used - old.value_or(0) > xref_file_limit - size || count - old.has_value() >= xref_cache_file_count) {
+                if (xref::Request::stopped()) return false;
                 if (next == candidates.size()) {
                     exhausted = true;
                     return false;
@@ -474,7 +661,7 @@ bool write_with_evictions(std::span<CacheWrite> files, const std::filesystem::pa
             }
             written = size;
             return true;
-        });
+        },stage);
         if (exhausted) return false; // Individual retries may also evict earlier batch destinations.
         if (file.saved) {
             used = used - old.value_or(0) + written;
@@ -524,6 +711,7 @@ bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit
         if (used > total || files >= xref_cache_file_count) {
             std::sort(existing.begin(), existing.end(), older);
             for (const auto &old : existing) {
+                if (xref::Request::stopped()) return false;
                 evict(old);
                 if (used <= total && files < xref_cache_file_count) break;
             }
@@ -546,12 +734,13 @@ void save_cache_batch(std::span<CacheWrite> files, const std::filesystem::path &
     if (additions > 1 && bytes <= xref_file_limit) {
         CacheLock lock(root);
         if (!lock.held) return;
+        const BatchFolder stage(root,additions);
         if (has_room(root, {}, additions, bytes)) {
             for (auto &file : files)
-                if (file.write) file.saved = write_locked(file.path, file.limit, file.write, [](std::uintmax_t) { return true; });
+                if (file.write) file.saved = write_locked(file.path, file.limit, file.write, [](std::uintmax_t) { return true; },stage.path);
             return;
         }
-        if (write_with_evictions(files, root, keep)) return;
+        if (write_with_evictions(files, root, keep,stage.path)) return;
     }
     // Replacements and evictions need exact accounting of the current files.
     for (auto &file : files)

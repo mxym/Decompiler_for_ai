@@ -1,4 +1,5 @@
 #include "native_xref_replay.hpp"
+#include "native_xref_request.hpp"
 #include "native_xref_decode.hpp"
 #include "native_xref_indirect.hpp"
 #include <algorithm>
@@ -30,6 +31,7 @@ unsigned walk_source_span(const Image &image, std::uint32_t first, std::uint32_t
     unsigned steps = 0;
     while (!bytes.empty()) {
         ++steps;
+        if (!(steps&4095)) Request::check();
         direct = true;
         // Independent RIP-relative operands in regular runs can be read four
         // at a time. Check every opcode and ModR/M before assuming a length.

@@ -3,6 +3,11 @@
 
 namespace dfa::native {
 struct FocusedCall;
+// Find a visible expression containing a physical instruction. The same
+// source graph is used with or without serialization of the full map.
+std::optional<std::size_t> source_body_row(const FunctionCode &,FunctionBody &,std::uint32_t,bool compact);
+std::optional<std::size_t> source_scalar_row(std::span<const NativeLine>,const NativeSourceMap *,
+                                             std::uint32_t);
 // Build source sets for the visible text only. A page may contain multiple
 // independently rendered windows or an outline before the first block.
 void map_body_row(NativeAnswer &,const FunctionCode &,FunctionBody &,const BodyRow &,

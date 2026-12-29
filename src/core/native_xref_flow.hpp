@@ -84,6 +84,10 @@ struct DispatchInput {
     // Every ABI-only row aliases a destination already proved by a
     // different path. No additional edge may be published from this.
     bool same_local_targets=false;
+    // A GOT comparison excludes the local implementation only under
+    // the same binding hypothesis as the corresponding virtual slot.
+    bool local_comparison=false;
+    std::int32_t virtual_slot=0; // signed byte displacement from a proven vptr or vbptr
 };
 struct TransferTargets {
     std::vector<std::uint32_t> values;
@@ -163,7 +167,7 @@ private:
                                    TransferTargets &out,bool local,std::uint32_t arm=UINT32_MAX,
                                    std::uint32_t arm_base=0,unsigned limit=8192) const;
     bool pointer_table(const Image &image,FilePointers &slots,std::uint32_t ip,const ZydisDecodedOperand &memory,
-                       TransferTargets &out) const;
+                       TransferTargets &out,decltype(TransferTargets::selected) *ranges) const;
     std::uint32_t flag_states(const Image &image,std::uint32_t ip,std::uint32_t predicate,TransferTargets &out) const;
     std::uint32_t written_flags(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
                                 const ZydisDecodedOperand *operands,ZyanU32 live,TransferTargets &out) const;

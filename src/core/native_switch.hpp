@@ -49,6 +49,10 @@ struct SwitchTable {
         std::uint32_t header,load,address;
         unsigned index,base;
         bool copied=false;
+        // If the signed displacement is relative to a separate code
+        // label, closure must also re-check its value at the addition.
+        std::uint32_t sum=0,origin=0;
+        unsigned origin_reg=16;
         bool operator==(const Loop &) const = default;
     };
     std::optional<Loop> loop;
@@ -67,7 +71,17 @@ struct SwitchTable {
     std::uint32_t table_load=0,remap_load=0;
     // Full-register input at the first indexed read, before any remap.
     unsigned subscript=16;
+    // Range of the validated, contiguous table. Kept separately from
+    // pointer_slots, since relative offsets also admit local proofs.
+    std::uint32_t backing=0,backing_bytes=0;
+    // Populated once in a completed function map. A region intersects a
+    // dispatch if the first jump at or beyond its start has an earlier
+    // proof anywhere in its suffix, even with non-monotone proof starts.
+    std::uint32_t suffix_start=UINT32_MAX;
 };
+struct FlowInstruction;
+bool keep_closed_dispatch(const Image &,const std::map<std::uint32_t,SwitchTable> &,
+                          std::span<const FlowInstruction>,std::span<const std::uint32_t> overlaps);
 // True only if an unproved selector domain is the sole reason for a
 // partial listing. An alternate entry or a missing edge forbids replay.
 bool switch_coverage(const Image &image,std::map<std::uint32_t,SwitchTable> &tables,std::string &partial,
@@ -103,6 +117,10 @@ struct SwitchBound {
 struct SwitchFacts {
     struct Workspace;
     std::unique_ptr<Workspace> work;
+    // Worker-local graph state, shared completed proofs for a frozen image.
+    struct Memo;
+    std::shared_ptr<Memo> memo;
+    void prepare_memo();
     std::uint32_t version=0;
     enum class Scope { Index, Function, Scratch };
     Scope scope;

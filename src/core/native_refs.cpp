@@ -2,14 +2,18 @@
 #include "native_pdata.hpp"
 #include "native_decode.hpp"
 #include "native_exception.hpp"
+#include "native_elf.hpp"
 #include "native_cache.hpp"
 #include "native_xref_decode.hpp"
 #include "native_xref_linear.hpp"
 #include "native_xref_step.hpp"
 #include "native_xref_replay.hpp"
+#include "native_xref_archive.hpp"
 #include "native_xref_visited.hpp"
 #include "native_xref_indirect.hpp"
 #include "native_xref_flow.hpp"
+#include "native_xref_probes.hpp"
+#include "native_xref_ahead.hpp"
 #include "native_switch.hpp"
 #include "native_noreturn.hpp"
 #include "dfa/mapped_file.hpp"
@@ -44,9 +48,25 @@ std::uint32_t read32(const std::uint8_t *p) {
 template<class Seed>
 void metadata_roots(const Image &image, Stats &s, Seed seed) {
     if (image.symbols) {
-        s.issues|=SymbolRootsOnly;
+        s.issues|=SymbolRoots;
         for (const auto rva:image.executable_exports())
             if (seed(rva)) ++s.exports;
+        if (image.is_elf()) {
+            // ELF uses the two PE-only metadata counters for array and
+            // landing-pad roots. No ordinary incoming edge is implied.
+            Request::check();
+            for (const auto rva:elf_array_roots(image)) {
+                if (seed(rva)) ++s.tls;
+                else s.issues|=BadElfLoader;
+            }
+            if (!elf_loader_complete(image)) s.issues|=BadElfLoader;
+            Request::check();
+            for (const auto rva:elf_landing_roots(image)) {
+                if (seed(rva)) ++s.guard;
+                else s.issues|=BadElfLandings;
+            }
+            if (!elf_landings_complete(image)) s.issues|=BadElfLandings;
+        }
         return;
     }
     auto table = [&](const PeDirectoryInfo &dir) {
@@ -67,6 +87,7 @@ void metadata_roots(const Image &image, Stats &s, Seed seed) {
     if (pdata.size % 12 || (pdata.rva && !pdata.size)) s.issues |= BadPdata;
     std::uint32_t previous_end=0,group_end=0;
     for (; s.rows < count; ++s.rows) {
+        if (!(s.rows&255)) Request::check();
         const auto *row = rows.row(s.rows);
         const auto start = read32(row), end = read32(row + 4);
         if (!start || start >= end || end > image.pe.image_size) {
@@ -104,8 +125,9 @@ void metadata_roots(const Image &image, Stats &s, Seed seed) {
                     seed(p.entry);
                     for (auto target:p.continuations) if (target) seed(target);
                 }
-            } else if (!known && image.at(fn->handler_data)[0]==0xff &&
-                       image.at(fn->handler_data)[1]==0xff) pending_cleanups.push_back(*fn);
+            } else if (const auto header=image.at(fn->handler_data);
+                       !known && header.size()>=2 && header[0]==0xff && header[1]==0xff)
+                pending_cleanups.push_back(*fn);
         }
     }
     // A static personality can acquire a typed witness later in the table.
@@ -199,6 +221,7 @@ bool relocated_immediates(const Image &image, Seen seen, Add add) {
     data=data.first(std::min<std::size_t>(data.size(),dir.size));
     const auto &decoder=intel_decoder();
     while (!data.empty()) {
+        Request::check();
         if (data.size()<8) return false;
         const auto page=read32(data.data()), length=read32(data.data()+4);
         if ((page&4095) || length<8 || (length&3) || length>data.size()) return false;
@@ -281,7 +304,11 @@ public:
         }
         spare_.swap(buckets);
         flags_.swap(literal);
-        auto encode = [this] { return index_.flush(spare_, run_edges, false, region_, flags_, &checkpoint_); };
+        auto encode = [this,stop=Request::token()] {
+            Request context(stop);
+            Request::check();
+            return index_.flush(spare_, run_edges, false, region_, flags_, &checkpoint_);
+        };
         try {
             pending_ = std::async(std::launch::async, encode);
         } catch (const std::system_error &) {
@@ -320,11 +347,14 @@ struct TransferSite {
 void resolve_batch(const Image &image,TransferFlow &flow,const TransferPaths::Previous &previous,
                    std::span<TransferSite *const> jobs,std::span<TransferTargets> results,unsigned workers) {
     std::atomic_size_t cursor{};
+    const auto stop=Request::token();
     auto work=[&] {
+        DecoderScope decode;
+        Request context(stop);
         FilePointers local(image);
         for (;;) {
             const auto first=cursor.fetch_add(16,std::memory_order_relaxed);
-            if (first>=jobs.size()) break;
+            if (first>=jobs.size() || stop.stop_requested()) break;
             const auto end=std::min(first+16,jobs.size());
             for (auto i=first;i<end;++i) {
                 const auto &s=*jobs[i];
@@ -340,6 +370,7 @@ void resolve_batch(const Image &image,TransferFlow &flow,const TransferPaths::Pr
     }
     work();
     for (auto &job:running) job.get();
+    Request::check();
 }
 
 template<bool one_region>
@@ -370,25 +401,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     // instruction is in a different function. Reuse a failed table probe
     // only when its exact predecessor sequence and table graph agree.
     // The last address plus successive instruction lengths is lossless.
-    struct FailedProbe {
-        std::uint32_t jump,version;
-        std::uint8_t count;
-        std::array<std::uint8_t,std::tuple_size_v<SwitchSequence>-1> lengths;
-        bool matches(std::span<const std::uint32_t> ips,std::uint32_t graph) const {
-            if (count!=ips.size() || jump!=ips.back() || version!=graph) return false;
-            for (std::size_t i=1;i<ips.size();++i)
-                if (ips[i]-ips[i-1]!=lengths[i-1]) return false;
-            return true;
-        }
-        void record(std::span<const std::uint32_t> ips,std::uint32_t graph) {
-            jump=ips.back();
-            version=graph;
-            count=static_cast<std::uint8_t>(ips.size());
-            for (std::size_t i=1;i<ips.size();++i)
-                lengths[i-1]=static_cast<std::uint8_t>(ips[i]-ips[i-1]);
-        }
-    };
-    std::vector<FailedProbe> failures;
+    std::vector<SwitchPath> failures;
     NoReturnCalls exit_calls(image,true);
     const bool check_exits=image.is_elf() || windows_user_subsystem(image.pe.subsystem) || !image.nonreturning_imports().empty();
     std::vector<std::uint32_t> pending;
@@ -502,15 +515,18 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         std::uint64_t owner=0;
         std::map<std::uint32_t,SwitchTable> tables;
         std::uint32_t bytes=0,version=0;
+        std::uint64_t trail=0;
     };
     constexpr std::size_t table_budget=4u<<20;
     std::list<LocalTables> recent_tables;
     std::unordered_map<std::uint64_t,typename decltype(recent_tables)::iterator> owners;
     std::size_t table_bytes=0;
     SwitchFacts facts;
+    SwitchAhead ahead;
     std::uint64_t fact_owner=0;
     std::uint32_t table_version=0;
-    auto follow_switch = [&](std::uint32_t jump, std::uint32_t path_start,bool retry=false) {
+    auto follow_switch = [&](std::uint32_t jump,std::uint32_t path_start,bool retry=false,
+                             SwitchBatch::Probe *probe=nullptr) {
         auto fn=image.function_range(jump);
         if (!fn) fn=image.export_window(jump);
         const auto start=fn ? fn->first : 0u;
@@ -531,7 +547,14 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         const auto key=(jump*0x9e3779b9u)>>(32-14);
         if (retry && (!known || facts.version) && !failures.empty() && failures[key].matches(ips,facts.version))
             return false;
-        auto table=read_switch(image,ips,start,end,SwitchView::Destinations,known,&facts);
+        std::uint64_t ticket=0;
+        std::optional<SwitchTable> table;
+        if (!retry && (!known || !known->empty()) &&
+            ahead.take(owner,known ? cached->second->trail : 0,known ? known->size() : 0,ips,table,ticket))
+            facts.clear_walk();
+        else if (probe && probe->matches(start,end,facts.version,known,ips))
+            table=std::move(probe->table);
+        else table=read_switch(image,ips,start,end,SwitchView::Destinations,known,&facts);
         if (!table) {
             if (ips.size()>=3 && (!known || facts.version)) {
                 if (failures.empty()) failures.resize(1u<<14);
@@ -556,6 +579,9 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         const bool publish=!table->roots_only;
         if (publish) {
             switch_proofs.push_back({table->proof_start,jump,table->partial_paths});
+            if constexpr (!one_region) {
+                if (!retry && switch_proofs.size()==1) ahead.start(image);
+            }
             table_sites.insert(jump);
         }
         for (const auto dest : table->targets) {
@@ -575,13 +601,14 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 owners.emplace(owner,recent_tables.begin());
             } else recent_tables.splice(recent_tables.begin(),recent_tables,cached->second);
             auto &item=recent_tables.front();
-            const auto cost=sizeof(SwitchTable)+8*sizeof(void *)+table->selector.capacity()+
-                            (table->targets.capacity()+table->other_local.capacity()+table->case_pages.capacity())*
-                            sizeof(std::uint32_t)+table->aliases.capacity()*sizeof(SwitchTable::Destination);
+            const auto cost=xref::table_cost(*table);
             if (item.bytes+cost<=table_budget && item.tables.emplace(jump,std::move(*table)).second) {
                 // Eviction and later re-creation must never reuse a prior
                 // generation, even for the same owner and table count.
                 item.version=++table_version;
+                // A serial or unrelated insertion breaks the predicted
+                // prefix, even if the number of tables still agrees.
+                item.trail=ticket;
                 item.bytes+=static_cast<std::uint32_t>(cost);
                 table_bytes+=cost;
             }
@@ -595,9 +622,11 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         return publish;
     };
     std::array<std::uint8_t,256> scratch;
+    unsigned poll=0;
     auto walk = [&](std::uint32_t seed) {
         pending.push_back(seed);
         while (!pending.empty()) {
+            if (!(++poll&1023)) Request::check();
             auto ip = pending.back();
             pending.pop_back();
             if (ip >= image.pe.image_size || seen(ip))
@@ -614,6 +643,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             flow.touch(ip);
             auto previous = [&](std::uint32_t end) { return previous_start(end,path_start); };
             while (!bytes.empty() || ip<joined_end) {
+                if (!(++poll&1023)) Request::check();
                 if (bytes.size()<15 && ip<joined_end && bytes.size()<joined_end-ip) {
                     // A long straight-line walk may exhaust the initial
                     // window in the middle of an instruction. Keep the
@@ -776,6 +806,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         }
     };
     auto seed = [&](std::uint32_t addr) {
+        if (!(++poll&1023)) Request::check();
         if ((!addr && !image.symbols) || addr >= image.pe.image_size) return false;
         entries.mark(addr);
         flow.root(addr);
@@ -787,6 +818,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     try {
         if (image.has_entry() && !seed(image.pe.entry_rva)) stats.issues |= BadEntry;
         metadata_roots(image, stats, seed);
+        ahead.finish();
         // Of all labels in (first,last], the highest determines whether
         // any explicit edge skips the guard. Zero means no such label.
         auto last_entry=[&](std::uint32_t first,std::uint32_t last) -> std::uint32_t {
@@ -808,18 +840,66 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         std::vector<TransferSite *> jobs;
         std::vector<TransferTargets> results;
         const TransferPaths::Previous previous=[&](auto at){return previous_start(at,0);};
+        SwitchBatch batch;
+        const auto switch_workers=image.symbols || image.dump ? 1u :
+            std::clamp(std::thread::hardware_concurrency(),1u,4u);
+        auto candidate=[&](const DeferredSwitch &d) {
+            return !table_sites.contains(d.ip) && flow.changed((d.ip>480 ? d.ip-480 : 0)>>16,d.ip>>16,d.version);
+        };
+        auto prepare=[&](std::span<const DeferredSwitch> group) {
+            if (switch_workers<2 || group.size()<256) return false;
+            batch.reset(group.size());
+            for (std::size_t i=0;i<group.size();++i) {
+                if (!(i&127)) Request::check();
+                if (!candidate(group[i])) continue;
+                const auto ip=group[i].ip;
+                const auto fn=image.function_range(ip);
+                if (!fn || fn->second-fn->first>(256u<<10)) continue;
+                const auto [start,end]=*fn;
+                const auto owner=owners.find((std::uint64_t(start)<<32)|end);
+                const auto *known=owner==owners.end() ? nullptr : &owner->second->tables;
+                if (known && (known->contains(ip) || !owner->second->version)) continue;
+                const auto version=known ? owner->second->version : 0;
+                SwitchSequence sequence;
+                const auto ips=switch_window(sequence,ip,start,previous);
+                const auto key=(ip*0x9e3779b9u)>>(32-14);
+                if (ips.size()<3 || (!failures.empty() && failures[key].matches(ips,version))) continue;
+                batch.add(i,start,end,version,known,ips);
+            }
+            if (!batch.evaluate(image,facts,switch_workers)) return false;
+            fact_owner=0;
+            return true;
+        };
         for (;;) {
             // Each proof reads a fixed graph. Apply all discoveries together
             // to avoid re-sorting a predecessor page per recovered jump.
             found.clear();
             bool switched=false;
-            for (auto &d:deferred_switches) {
-                const auto ip=d.ip;
-                if (table_sites.contains(ip) || !flow.changed((ip>480 ? ip-480 : 0)>>16,ip>>16,d.version)) continue;
-                d.version=flow.version;
-                if (!follow_switch(ip,0,true)) continue;
-                if (d.site==SIZE_MAX || sites[d.site].unresolved) --stats.unresolved_jumps;
-                switched=true;
+            for (std::size_t first=0;first<deferred_switches.size();first+=SwitchBatch::width) {
+                const auto count=std::min(SwitchBatch::width,deferred_switches.size()-first);
+                auto group=std::span(deferred_switches).subspan(first,count);
+                bool prepared=false;
+                try {
+                    prepared=prepare(group);
+                } catch (const std::bad_alloc &) {
+                    // The optional probes must not turn a serially feasible
+                    // image into a failure. All workers have joined here.
+                    batch.release();
+                    facts.clear_walk();
+                    fact_owner=0;
+                }
+                for (std::size_t i=0;i<group.size();++i) {
+                    if (!(i&127)) Request::check();
+                    // An earlier success can change eligibility or replace
+                    // this owner's tables. Re-check both in discovery order.
+                    auto &d=group[i];
+                    if (!candidate(d)) continue;
+                    d.version=flow.version;
+                    if (!follow_switch(d.ip,0,true,prepared ? batch.get(i) : nullptr)) continue;
+                    if (d.site==SIZE_MAX || sites[d.site].unresolved) --stats.unresolved_jumps;
+                    switched=true;
+                }
+                batch.release();
             }
             auto apply=[&](TransferSite &s,const TransferTargets &proof) {
                 s.first_page=proof.first_page; s.last_page=proof.last_page;
@@ -847,7 +927,10 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                     static_cast<unsigned>((jobs.size()+127)/128)});
                 if (workers>1 && !prepared) prepared=flow.prepare_readers();
                 if (workers==1 || !prepared) {
-                    for (auto *s:jobs) apply(*s,flow.resolve(image,slots,s->ip,s->source,previous));
+                    for (auto *s:jobs) {
+                        if (!(++poll&15)) Request::check();
+                        apply(*s,flow.resolve(image,slots,s->ip,s->source,previous));
+                    }
                 } else {
                     results.resize(jobs.size());
                     resolve_batch(image,flow,previous,jobs,results,workers);
@@ -857,6 +940,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 jobs.clear();
             };
             for (auto &s:sites) {
+                if (!(++poll&1023)) Request::check();
                 if (table_sites.contains(s.ip) || !flow.changed(s.first_page,s.last_page,s.version)) continue;
                 s.version=flow.version;
                 if (s.primary!=UINT32_MAX && !last_entry(s.producer,s.ip)) {
@@ -931,6 +1015,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             return targets==indexed.targets;
         };
         for (const auto &[first,jump,partial]:switch_proofs) {
+            if (!(++poll&255)) Request::check();
             const auto alternate=last_entry(first,jump);
             if ((partial || alternate) && !recheck_switch(first,jump,alternate)) ++stats.unresolved_jumps;
         }
@@ -953,7 +1038,9 @@ void collect(const Image &image, EncodedIndex &index, std::uint32_t region = 0) 
     // Release visited pages, the worklist and pointer state before allocating
     // the final encoded run. Small inputs only need to encode at this point.
     const auto remaining = trace<one_region>(image, index, buckets, literal, region);
+    Request::check();
     if (remaining || !index.stats.edges) index.flush(buckets, remaining, true, region, literal);
+    Request::check();
 }
 
 std::filesystem::path region_path(const std::filesystem::path &file, std::uint32_t region) {
@@ -974,6 +1061,7 @@ bool region_on_disk(const std::filesystem::path &file, std::uint32_t id) {
 class RegionPublisher {
 public:
     static constexpr std::size_t memory_limit = 4u << 20;
+    static constexpr std::size_t queue_limit = 32u << 20;
     explicit RegionPublisher(std::filesystem::path directory)
         : directory_(std::move(directory)), worker_([this] { run(); }) {}
     ~RegionPublisher() {
@@ -993,10 +1081,14 @@ public:
                 if (revisit) queue_.splice(queue_.end(), queue_, known->second.queued);
                 return;
             }
-            if (!known->second.saved || !revisit || region_on_disk(directory_, id)) return;
+            if (!known->second.saved || !revisit || region_on_disk(directory_, id) ||
+                (bytes && xref::RegionArchives::contains(directory_,id))) return;
             scheduled_.erase(known);
         }
-        space_.wait(lock, [&] { return bytes <= memory_limit - retained_; });
+        while (bytes>queue_limit-retained_) {
+            xref::Request::check();
+            space_.wait_for(lock,std::chrono::milliseconds(8));
+        }
         const auto job = queue_.insert(queue_.end(), {id, index, bytes});
         try {
             scheduled_.emplace(id, Request{job, false});
@@ -1021,7 +1113,7 @@ public:
         if (it != scheduled_.end() && it->second.saved) scheduled_.erase(it);
     }
 private:
-    static constexpr std::size_t batch_size = 64;
+    static constexpr std::size_t batch_size = 64, recovery_batch = 512;
     struct Job {
         std::uint32_t id;
         std::shared_ptr<const xref::EncodedIndex> index;
@@ -1043,25 +1135,44 @@ private:
     std::thread worker_;
 
     void publish(std::span<Job> jobs) {
-        std::array<CacheWrite, batch_size> files;
+        std::vector<CacheWrite> files(jobs.size());
+        std::vector<xref::RegionArchives::Member> members;
         for (std::size_t i = 0; i < jobs.size(); ++i) {
             auto &job = jobs[i];
             auto &file = files[i];
             const auto ok = job.index->cache_region(region_path(directory_, job.id), job.id, directory_, &file);
             file.saved = ok && !file.write;
+            if (job.bytes && file.write) members.push_back({job.id,&file});
         }
-        save_cache_batch(std::span(files).first(jobs.size()), directory_);
+        // A global resident index shares one allocation across its
+        // writes. Recovered runs instead own separate buffers and would
+        // block the reader behind thousands of tiny file creations.
+        if (members.size()>=batch_size/4) {
+            xref::RegionArchives::save(directory_,members);
+            for (auto &file:files) if (file.saved) file.write={};
+        }
+        if (std::any_of(files.begin(),files.end(),[](const auto &f){return bool(f.write);}))
+            save_cache_batch(files, directory_);
         for (std::size_t i = 0; i < jobs.size(); ++i) jobs[i].saved = files[i].saved;
     }
     void run() {
-        std::array<Job, batch_size> batch;
+        std::array<Job, recovery_batch> batch;
         for (;;) {
             std::size_t count;
             {
                 std::unique_lock lock(mutex_);
                 ready_.wait(lock, [&] { return closing_ || !queue_.empty(); });
                 if (queue_.empty()) return;
-                count = std::min(batch_size, queue_.size());
+                const auto limit=queue_.front().bytes ? recovery_batch : batch_size;
+                // Flush on idle, pressure, transition to the full index,
+                // or session close. No delay on the calling thread.
+                while (!closing_ && queue_.back().bytes && retained_<queue_limit/2 && queue_.size()<limit) {
+                    const auto before=queue_.size();
+                    if (!ready_.wait_for(lock,std::chrono::milliseconds(24),[&] {
+                        return closing_ || before!=queue_.size();
+                    })) break;
+                }
+                count = std::min(limit, queue_.size());
                 for (std::size_t i = 0; i < count; ++i) {
                     auto &job = queue_.front();
                     scheduled_.at(job.id).queued = queue_.end();
@@ -1102,6 +1213,17 @@ ReferenceIndex::StoredRun::StoredRun(const std::filesystem::path &file) : mappin
 ReferenceIndex::ReferenceIndex() = default;
 ReferenceIndex::~ReferenceIndex() = default;
 
+void ReferenceIndex::expose(const std::shared_ptr<const StoredRun> &stored,
+                            const std::shared_ptr<const xref::EncodedIndex> &index,std::uint32_t region) {
+    const auto before=snapshot_.load();
+    if (before && before->stored==stored && before->index==index && before->region==region) return;
+    // A region has a trailing integrity digest. Readers borrow exactly
+    // the validated body while the shared mapping keeps it alive.
+    const auto bytes=stored ? (region==UINT32_MAX ? stored->bytes() : region_bytes_)
+                            : std::span<const std::uint8_t>{};
+    snapshot_.store(std::make_shared<const Snapshot>(Snapshot{stored,index,bytes,region}));
+}
+
 std::vector<std::uint32_t> ReferenceIndex::external_entries(const Image &image,std::uint32_t begin,
                                                              std::uint32_t end) const {
     if (end<=begin || end-begin>65536) return {};
@@ -1110,20 +1232,14 @@ std::vector<std::uint32_t> ReferenceIndex::external_entries(const Image &image,s
         for (const auto &page:entry_pages_)
             if (page.begin==begin && page.end==end) return page.roots;
     }
-    std::unique_lock lock(access,std::try_to_lock);
-    if (!lock) return {};
-    const auto *ready=built_.get();
-    std::span<const std::uint8_t> bytes;
-    bool region=false;
-    if (!ready) {
-        if (stored_ && stored_->valid() && directory_.empty()) bytes=stored_->bytes();
-        else if ((begin>>xref::bucket_shift)==mapped_region_ && ((end-1)>>xref::bucket_shift)==mapped_region_) {
-            ready=recovered_.get();
-            bytes=region_bytes_;
-            region=true;
-        }
-        if (!ready && bytes.empty()) return {};
+    const auto view=snapshot_.load();
+    const bool region=view && view->region!=UINT32_MAX;
+    if (!view || (region && ((begin>>xref::bucket_shift)!=view->region || ((end-1)>>xref::bucket_shift)!=view->region))) {
+        if (xref::Request::pending() || background_.load()) xref::Request::entries_pending();
+        return {};
     }
+    const auto *ready=view->index.get();
+    const auto bytes=view->bytes;
     // A split Win64 range can contain several entries that are reached
     // only by jumps from another runtime function. Seek past gaps in
     // the existing target index, without building or replaying a region.
@@ -1185,35 +1301,71 @@ void ReferenceIndex::publish(const std::filesystem::path &file, std::uint32_t id
 NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::path &file, std::uint32_t target,
                                   std::uint32_t limit, std::uint32_t skip, xref::Detail detail, xref::Selection selection) {
     const auto id = target >> xref::bucket_shift;
+    xref::Request::check();
+    if (built_ && retry_full_ && std::chrono::steady_clock::now()>=retry_at_) {
+        retry_full_=!built_->save(file);
+        retry_at_=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+        xref::Request::check();
+    }
     std::optional<XrefBuildLock> build_lock;
     if (!built_) {
         if (!file.empty()) {
             if (!stored_) {
-                stored_.emplace(file);
-                if (!stored_->valid()) {
+                auto stored=std::make_shared<StoredRun>(file);
+                if (!stored->valid()) {
                     build_lock.emplace(file);
+                    xref::Request::check();
                     // A peer can publish between our first open and lock
                     // acquisition, even when the exclusive lock is uncontended.
-                    stored_.emplace(file);
+                    stored=std::make_shared<StoredRun>(file);
                 }
-                if (stored_->valid()) directory_ = xref::EncodedIndex::checked_directory(stored_->bytes());
+                if (stored->valid()) {
+                    // Commit the owner and the view together. A cancelled
+                    // integrity check must leave both in their old state.
+                    const auto directory=xref::EncodedIndex::checked_directory(stored->bytes());
+                    stored_=std::move(stored);
+                    directory_=directory;
+                    build_lock.reset();
+                }
             }
             if (!directory_.empty()) {
                 if (auto answer = xref::EncodedIndex::empty_region(directory_, id, detail)) return std::move(*answer);
-            } else if (stored_->valid()) {
-                if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip, false, &image, detail, selection))
+            } else if (stored_ && stored_->valid()) {
+                if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip, false, &image, detail, selection)) {
+                    expose(stored_,{});
                     return std::move(*answer);
+                }
             }
             if (mapped_region_ != id) {
+                const auto path=region_path(file,id);
+                std::shared_ptr<StoredRun> next;
+#ifdef _WIN32
+                // A missing filename is a linear directory scan on exFAT.
+                // Pay for one inventory only on a series of distinct regions.
+                if (!region_hints_ && !directory_.empty() && published_.size()>=8)
+                    region_hints_=std::make_unique<CacheRegionHints>(file.parent_path());
+                if (!region_hints_ || region_hints_->probe(path))
+#endif
+                    next=std::make_shared<StoredRun>(path);
+                auto checked=next && next->valid() ? xref::EncodedIndex::checked_region(next->bytes(),id)
+                                                : std::span<const std::uint8_t>{};
+                if (checked.empty() && !directory_.empty()) {
+                    if (!archives_) archives_=std::make_unique<xref::RegionArchives>();
+                    auto member=archives_->read(file,id);
+                    if (!member.empty()) {
+                        next=std::make_shared<StoredRun>(std::move(member));
+                        checked=xref::EncodedIndex::checked_region(next->bytes(),id);
+                    }
+                }
                 recovered_.reset();
-                stored_region_.emplace(region_path(file, id));
+                stored_region_=std::move(next);
                 mapped_region_ = id;
-                region_bytes_ = stored_region_->valid() ? xref::EncodedIndex::checked_region(stored_region_->bytes(), id)
-                                                        : std::span<const std::uint8_t>{};
+                region_bytes_=checked;
             }
             if (!region_bytes_.empty()) {
                 if (auto answer = xref::EncodedIndex::from_disk(region_bytes_, target, limit, skip, true, &image, detail, selection)) {
                     published_.insert(id);
+                    expose(stored_region_,{},id);
                     return std::move(*answer);
                 }
             }
@@ -1226,8 +1378,9 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
             const bool no_scratch = replay_ && replay_->storage_limited();
             if (!recovered_ && (no_scratch || xref::EncodedIndex::within_replay_budget(directory_, replay_work_))) {
                 if (replay_work_ && !replay_) {
-                    replay_ = std::make_unique<xref::SourceReplay>();
-                    xref::EncodedIndex::prepare_replay(directory_, *replay_);
+                    auto prepared=std::make_unique<xref::SourceReplay>();
+                    xref::EncodedIndex::prepare_replay(directory_,*prepared);
+                    replay_=std::move(prepared);
                 }
                 if (auto recovered = xref::EncodedIndex::recover_region(directory_, image, id, replay_work_, replay_.get()))
                     recovered_ = std::make_shared<xref::EncodedIndex>(std::move(*recovered));
@@ -1235,14 +1388,15 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
                     // An unverified span still needs the normal reachable-code
                     // walk. Store only this region's edges during that walk.
                     // Repeated broad misses in a session share a full index.
-                    walked_region_ = true;
                     xref::EncodedIndex exact;
                     collect<true>(image, exact, id);
                     if (exact.stats.stop != xref::Complete) return exact.find(target, limit, skip, detail, selection);
+                    walked_region_ = true;
                     recovered_ = std::make_shared<xref::EncodedIndex>(std::move(exact));
                 }
             }
             if (recovered_) {
+                expose({},recovered_,id);
                 publish(file, id, recovered_);
                 return recovered_->find(target, limit, skip, detail, selection);
             }
@@ -1260,16 +1414,21 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
         if (!file.empty()) {
             regional_ = index.exceeds_disk_limit();
             if (!regional_) publisher_.reset();
-            if (!regional_ && index.save(file)) {
-                stored_.emplace(file);
+            retry_full_=!regional_ && !index.save(file);
+            xref::Request::check();
+            if (!regional_ && !retry_full_) {
+                stored_=std::make_shared<StoredRun>(file);
                 if (stored_->valid()) {
-                    if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip, false, &image, detail, selection))
+                    if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip, false, &image, detail, selection)) {
+                        expose(stored_,{});
                         return std::move(*answer);
+                    }
                 }
                 stored_.reset();
             }
         }
         built_ = std::make_shared<xref::EncodedIndex>(std::move(index));
+        expose({},built_);
     }
     if (regional_) {
         if (!directory_saved_) directory_saved_ = built_->save_directory(file);

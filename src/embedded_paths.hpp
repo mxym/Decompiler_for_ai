@@ -105,9 +105,12 @@ private:
     }
 
 public:
-    EmbeddedPaths(Bytes data,const DumpModule *module,std::string_view pdb,
+    EmbeddedPaths(Bytes data,const DumpModule *module,std::span<const std::string_view> pdb,
                   std::uint32_t limit,std::uint32_t skip) {
         std::unordered_set<std::string> seen;
+        // Already reported as CodeView metadata. Exclude every such
+        // path before computing this page's item count and continuation.
+        for (auto path:pdb) seen.emplace(path);
         const auto scan=[&](Bytes span,std::uint64_t base) {
             for (std::size_t i=0;i<span.size();) {
                 const auto *p=static_cast<const std::uint8_t *>(
@@ -119,7 +122,7 @@ public:
                 const bool wide=span[i]==0;
                 std::size_t start=0;
                 auto value=wide ? candidate<2>(span,dot,start) : candidate<1>(span,dot,start);
-                if (value.empty() || value==pdb || !seen.insert(value).second) continue;
+                if (value.empty() || !seen.insert(value).second) continue;
                 if (skip) {--skip;continue;}
                 if (items.size()==limit) {more=true;return;}
                 items.push_back({std::move(value),base+start,wide});

@@ -1,20 +1,110 @@
 # dfa 命令行
 
+在自动化脚本里可用 `dfa --help=json` 读取所有选项、会话语法和说明。交互查询用 `help` 查看会话命令，或输入 `help xref` 查看一项。下表由同一份命令定义生成，可用 `dfa --help=commands` 核对。每行左右分别是进程选项和会话写法，方括号内的部分可以省略。
+
+<!-- BEGIN DFA COMMANDS -->
+```text
+--explain=ADDR  /  explain ADDR [LIMIT [SKIP [FROM]]] [source-map[=off|full|delta]]
+--decompile=ADDR  /  decompile ADDR [LIMIT [SKIP [FROM]]] [source-map[=off|full|delta]]
+--asm=ADDR  /  asm ADDR [LIMIT]
+--function-asm=ADDR[,ADDR...]  /  function-asm ADDR[,ADDR...] [LIMIT [SKIP]]
+--linear-asm=ADDR|START..END|SECTION|all  /  linear-asm ADDR|START..END|SECTION|all [LIMIT|all]
+--bytes=ADDR|START..END  /  bytes ADDR|START..END [LIMIT]
+--xref=TARGET  /  xref TARGET [LIMIT [SKIP]] [&]
+--calls=FUNCTION  /  calls FUNCTION [LIMIT [SKIP]]
+--fields=FUNCTION  /  fields FUNCTION [LIMIT [SKIP]]
+--handlers=FUNCTION  /  handlers FUNCTION [LIMIT [SKIP]]
+--branch=ADDR  /  branch ADDR [LIMIT [SKIP [FROM]]]
+--origin=ADDR,OPERAND  /  origin ADDR,OPERAND [LIMIT [SKIP [FROM]]]
+--guards=ADDR  /  guards ADDR [LIMIT [SKIP [FROM]]]
+--functions[=FILTER]  /  functions [FILTER] [LIMIT [SKIP]]
+--exports[=FILTER]  /  exports [FILTER] [LIMIT [SKIP]]
+--symbols[=FILTER]  /  symbols [FILTER] [LIMIT [SKIP]]
+--switches[=ADDR]  /  switches [ADDR] [LIMIT [SKIP]]
+--ghidra=ADDR  /  ghidra ADDR [LIMIT [SKIP]]
+--search=TEXT  /  search TEXT
+--search-in=REGION  /  search-in REGION TEXT
+search-next
+--session
+--session-compact
+next [source-map[=off|full|delta]]
+wait
+cancel
+status
+--header[=paths|modules]
+--header-first
+--module=NAME|0xBASE|va:ADDR
+--dump-image=OUT.dmp
+--project=FILE
+--gpu=auto|off|on
+--native-limit=1..4096|all
+--native-skip=0..4294967295
+--from=ADDR
+--source-map[=full|delta|off]  /  source-map on|off|delta
+--search-index
+--search-ignore-case
+--search-encoding=auto|utf16le|utf16be
+--search-limit=N
+--max-depth=0..1024
+--report-lang=en|zh
+--json[=v1|v2]
+--json-v2
+--json-errors
+--help[=commands|json]  /  help [COMMAND]
+--version
+```
+<!-- END DFA COMMANDS -->
+
+## 自动化查询与 JSON v2
+
+新脚本可用 `dfa program.exe --session-compact --json-v2`，也可写 `--json=v2`。每一行输入对应一行 JSON。保留 `--json` 或 `--json=v1` 可以继续使用原有数字地址和字段。下文未注明版本的十进制 JSON 地址示例沿用 v1。
+
+v2 的查询结果标有 `"schema_version":"2.0"`。把行内 `at` 直接传给下一次查询。普通指令的 `at` 是 `0x` 开头的 RVA，文件偏移用 `off:0x…`，虚拟地址用 `va:0x…`。普通文件中可映射的搜索命中用 `str:0x…`、`wstr:0x…` 或 `bstr:0x…` 携带文件偏移，分别表示窄字符串、UTF-16LE 和 UTF-16BE。转储中按虚拟地址搜索时，`at` 直接使用模块内的 `rva:0x…`。独立搜索和两种会话都会给出十六进制 `offset`、`at`、编码和上下文，能确认时另给十六进制 `rva`、`va` 和 `section` 或 `segment`。v2 在独立搜索中用一个 `hits` 数组容纳整次查询，无命中时数组为空，退出码仍为 1。
+
+v2 拒绝在地址位置直接粘贴纯数字。用 `0x1000`、`rva:1000` 或 `dec:4096` 查询同一条指令。行数、跳过行数、调用序号和表下标仍用十进制。PE、ELF 和 Mach-O 的 64 位 x86 统一标为 `x86_64`，64 位 ARM 统一标为 `arm64`。单次 `--header-first --json-v2` 把文件头和查询结果放在 `header`、`result` 字段中。批处理和会话使用 `--header-first` 时先返回一个单独的文件头对象。
+
+v1 保留裸十六进制输入。当前页、搜索命中、调用点和引用等结果里的十进制地址若与下一次输入冲突，会话会提示两种写法。不超过 4096 行的正文页在精简会话中会跨页保留数字冲突记录，普通会话用 `0x`、`dec:`、`rva:`、`va:` 或 `off:` 明确指定的这类正文页也会保留。普通会话中以裸十六进制地址连续查询时，翻过的正文地址可能再次被当作十六进制。需要跨页复制数字时请写 `dec:` 或改用 v2 返回的 `at`。
+
+通过 `next` 字段续查。值为 `null` 表示当前视图没有后续页。`{"skip":12}` 对应 `--native-skip=12`，`{"at":"0x1020"}` 可直接替换原地址，`{"command":"search-next"}` 继续搜索。会话里统一输入 `next` 即可。覆盖范围见 `coverage.status`，未能核实的部分见 `coverage.unresolved` 和 `scope`。`reachable_only` 仅覆盖已探索的可达路径，`view` 只描述所选视图。读完当前页不保证找全所有目标。
+
+### 在不同结果间跳转
+
+会话中 `@N` 指最近一次成功查询的第 N 行，第一页和续页各自从 1 开始。v2 的 `first_handle` 指明本页第一项的长期编号，随后各项依次加一。下表的编号在同一会话内互相独立。编号只增不复用，每类保留最近 32 页且最多 16384 行，查询已经移出的编号会得到明确错误。
+
+| 前缀 | 对应结果 | 示例 |
+| --- | --- | --- |
+| `@call:` | `calls` 的调用点 | `explain @call:7 4` |
+| `@ref:` | `xref` 的引用点，包括 `wait` 返回的结果 | `guards @ref:3` |
+| `@sym:` | `functions`、`exports`、`symbols` 或 `switches` 的条目 | `asm @sym:1 6` |
+| `@hit:` | `search`、`search-in` 或后续页中的命中 | `xref @hit:2` |
+
+例如首次 `calls direct:entry` 返回 `"first_handle":"@call:1"` 且有两行时，`asm @call:2 1` 可查看第二个调用点。再查 `explain @call:2 4` 仍能回到该调用所在的正文页。翻页、参数错误和后台确认不会改变这个编号。显式使用 `@call:N`、`@ref:N` 时保留调用和读取点的证据，直接输入普通地址不会借用其他结果的证据。
+
+### 错误与恢复
+
+`--json-errors` 同时适用于单次查询、批量地址输入和会话。解析失败返回 2，读取或分析失败返回 3，输出写入失败返回 4。错误写入标准错误，流式模式在标准输出同一位置保留该行的错误对象，并继续读取后面的输入。多次失败时返回其中最高的退出码。每行输入最多 65536 字节，应为 UTF-8。超长或编码无效的输入只影响该行。
+
+v2 的错误对象含 `error_schema_version`、`error.kind`、`code`、`stage`、`message`、`retryable` 和 `hint`，能确定命令时还给出 `accepted` 语法。单次查询的错误写入标准错误。会话和批量输入在标准输出返回逐行错误，`line` 从 1 开始。加上 `--json-errors` 可同时在标准错误收到错误对象并在进程退出时获取失败码。
+
+v2 对已完成一部分的查询返回 `coverage.status` 为 `partial`，`coverage.unresolved` 列出具体原因，例如未读到的镜像字节、损坏的调试记录或已达到搜索上限。独立搜索只读取了部分可用内容时，标准错误也会给出带 `schema_version` 的 `partial_search` 警告。普通分页仍可按 `next` 继续。
+
 ## 原生静态查询
 
 PE 的可执行节可能只在内存中占有地址。DFA 区分原始大小为零、非零 RVA 的原始文件指针为零、节尾超出文件和虚拟尾部。点查这类地址会返回节名与原因，`--xref` 仍可查询指向它的引用。`--bytes=off:0` 始终读取文件头。PDB 路径只表示调试记录中的字符串，DFA 不会按该路径打开外部文件。
 
 | 选项 | 输出 |
 | --- | --- |
-| `--header` | 格式、文件字节数、架构和入口。PE 给出 RVA、可验证的 CodeView 路径 `pdb_path` 和缺少文件字节的可执行区间 `unbacked_code`。ELF 给出虚拟地址，Mach-O 的 LC_MAIN 给出文件偏移 |
+| `--header` | 格式、文件字节数、架构和入口。PE 给出 RVA、可验证的 CodeView 路径 `pdb_path` 或 `pdb_paths` 和缺少文件字节的可执行区间 `unbacked_code`。ELF 给出虚拟地址，Mach-O 的 LC_MAIN 给出文件偏移 |
 | `--header=paths` | 额外汇总绝对路径字符串。默认 12 条，用 `--native-limit` 和 `--native-skip` 翻页 |
 | `--header=modules` | 列出 Windows 转储里的模块名和加载基址，按模块表顺序分页 |
 | `--header-first` | 先输出文件头，再输出查询结果 |
+| `--functions[=过滤词]`、`--exports[=过滤词]`、`--symbols[=过滤词]` | 按名称子串列出函数入口、导出项或已知符号，匹配时忽略 ASCII 字母大小写。`functions * 3` 查看前三项，`functions 3` 搜索名称含字符 3 的条目 |
+| `--switches[=地址]` | 列出全镜像或指定函数中的分派点。扫描预算用完时将返回的 `scan:…` 游标原样传给 `--switches`，会话中用 `next` |
 | `--module=名称或0x基址或va:地址` | 选择 Windows 转储中的模块，见[运行时镜像](#运行时镜像) |
 | `--dump-image=文件` | 从转储另存所选模块的快照 |
 | `--search=文本 --search-in=区域` | 只在指定节或左闭右开的十六进制文件偏移范围内搜索 |
 | `--explain=RVA` | 自动选择汇编或伪 C。直接调用会尽量显示可继续查询的符号名。加 `--from=指令地址` 可查看函数内的局部正文。直接打开有入口的程序时默认解释入口 |
-| `--explain=call:地址` | 已知相对 CALL 或 Win64 常规导入表调用的位置时，直接打开包含该调用的正文页 |
+| `--explain=call:地址` | 已知相对 CALL、Win64 常规导入或 ELF64 已验证的 GOT 调用位置时，直接打开包含该调用的正文页 |
 | `--explain=caller:地址[,N]` | 已知被调函数地址时，取第 N 处直接 CALL 的原指令和正文。默认取第一处 |
 | `--origin=caller:地址[,N],操作数`、`--guards=caller:地址[,N]` | 直接追到第 N 处调用之前的寄存器或栈值来源，或查到达这处调用的条件 |
 | `--project=文件` | 从 UTF-8 文本读取已确认的名称、签名、结构体字段和注释。见[项目文件](#项目文件) |
@@ -29,7 +119,7 @@ PE 的可执行节可能只在内存中占有地址。DFA 区分原始大小为�
 | `--xref=RVA` | 引用该地址的来源。文本和 `--session-compact` 标明能确认的直接内存读写。用寄存器选位的 `bt/bts/btr/btc` 标注位串基址和索引寄存器，具体访问位置取决于索引。常规 JSON 使用 `memory` 类别 |
 | `--branch=RVA`、`--origin=RVA,操作数` | 分支条件或寄存器、栈位置的来源。可追溯寄存器复制、栈上保存与重载、地址的基址和索引、条件传送的候选值，以及整数乘除的隐式输入、商和余数。汇合处列出已知定义，简单循环可显示初值和每轮更新。可用 `--from=RVA` 指定起点，用 `next_skip` 翻阅证据 |
 | `--guards=RVA` | 反查到该指令的条件分支和已验证的跳表下标。按距离排序，同距离优先直接进入该块的跳表，再按 RVA 排序。缺少函数元数据时可用 `--from=入口` |
-| `--handlers=RVA` | 在函数入口列出异常表。在函数内指定一条指令时，按已恢复的保护区间筛选。会话中可用 `handlers 函数` → `explain @1` 或 `function-asm @1` |
+| `--handlers=RVA` | v2 默认查看该地址所属函数的已知异常表，支持 PE 与 ELF。`handlers pc:0x1234` 按精确保护区间筛选，`handlers func:0x1234` 显式查看所在函数。v1 的函数内部地址默认筛选保护区间，GNU 异常表没有匹配项时可回到所属函数并在范围说明中标记 |
 | `--function-asm=A,B,C` | 一次最多 4096 个地址，按输入顺序返回各函数的汇编页。每个地址独立分页并报告覆盖范围和错误 |
 
 当多个条件可以还原为对同一个整数的判断，且各分支回到同一位置时，`explain` 可把比较链写成 `switch (ecx) { 3 => eax+=[r8+16] }`。这里的 3 是进入判断时的值，已计入中途加减和位宽回绕。命中时只执行对应分支，未命中则直接继续。若某条路径仍使用加减结果或条件标志，相关运算会保留。用 `function-asm` 可核对原始比较和共享的尾部代码。这种简写不会产生间接引用或可用 `[*]` 查询的跳表。
@@ -37,6 +127,8 @@ PE 的可执行节可能只在内存中占有地址。DFA 区分原始大小为�
 普通文本省略正文已表明的汇编、伪 C 和调用列表标题。同页所有字段都带有相同条件时，条件只在页首显示一次。JSON 和会话保留表示类型与逐行字段条件。分页、局部分析范围和具体的中断原因仍然显示。
 
 在 `explain` 中，`mem32[rcx]=b"TEST"` 表示从 `rcx` 开始依次写入 `54 45 53 54` 四个字节。`b"…"` 按实际内存顺序显示，不附加结尾的零字节。`decompile` 和 `function-asm` 保留对应的数值或原指令。
+
+`explain` 可以把逐项核验过的长串直线整数运算归纳成公式。标有 `u64 wrap` 的公式按模 2⁶⁴ 的无符号运算求值。单独出现的寄存器名表示入口值，`m[]` 按显示顺序记录每次独立的内存读取，`v[]` 保存多处共用的中间值。`for i=a..b` 包含两端，`xor{… for i=a..b}` 表示依次对各项做异或归约。用 `decompile` 或 `function-asm` 可逐条核对完整计算。
 
 遇到已支持的 Intel APX 或 AVX10.2 增强浮点比较指令时，`explain` 和 `decompile` 使用按指令分页的汇编视图。可以继续查 `calls`、`explain call:`、`branch`、`guards` 和 `xref`。`{nf}` 表示指令保留原有标志，`ccmp` 和 `ctest` 的 `{dfv=…}` 列出条件不成立时置位的默认 OF、SF、ZF、CF，默认 PF 与 CF 相同。`vcomxss`、`vucomxsd` 等的条件说明会区分相等与无序。扩展寄存器按实际编号显示。尚未支持的指令编码仍会中止当前路径。
 
@@ -50,15 +142,17 @@ PE 的可执行节可能只在内存中占有地址。DFA 区分原始大小为�
 
 遇到跳出当前函数范围的条件分支，`explain` 会从跳转落点确认短路径末端的调用。例如 `if (ecx) __throw_length_error via +0x1044` 表示条件成立时跳到 `+0x1044`，那里准备参数并调用该导入函数。`asm +0x1044` 可直接查看这段代码。抛异常会结束当前正常路径，调用方仍可能捕获异常。`if (mem8[rcx]) int3` 表示条件断点，覆盖说明仍保留 `partial: interrupt transfer`。
 
-在代码段搜索时，字面量可能落在指令内部。比如 `search-in .text BOOK` 命中比较指令的立即数后，`asm @1 1` 会从已核实的指令起点显示整条比较，并给出命中的 RVA。无法确认边界时会注明。显式输入 `asm off:0x202 1` 始终从指定的文件偏移解码。
+在代码段搜索时，字面量可能落在指令内部。比如 `search-in .text BOOK` 命中比较指令的立即数后，`asm @1 1` 和 `explain @1 2` 都从已核实的指令起点打开，并给出命中的 RVA。无法确认边界时会注明。显式输入 `asm off:0x202 1` 始终从指定的文件偏移解码。
 
 会话中 `calls direct:地址`（独立命令 `--calls=direct:地址`）逐条列出该函数内已解码且目标可表示为映像 RVA 的相对 CALL。同目标的多处调用不合并，按每处实际指令地址编号，因此 `asm @2 1` 可查第二处。行内目标是文件里的直接目的地，包括可能的跳板，不是运行时实现。此模式不展开间接调用、尾跳和回调；若原函数覆盖不完整，仍会说明。无前缀的 `calls` 维持原分组。
 
 在带 GNU 异常表的 Win64 函数中，两种列表都标出经受保护调用进入的异常路径。`+0x10b0 ; EH` 表示这条调用位于独立处理路径上。`x3 (1 EH)` 表示同一目标共三处调用，其中一处来自异常路径，分组行定位到首个普通调用。多条路径共用的指令只计一次。`partial: EH walk` 表示异常路径未能完整验证，列表只保留普通调用。用 `calls direct:` 选中异常路径的调用后，`explain @N` 可直接查看该处的 `EH` 行。
 
-在 PE 或 ELF 会话中，紧接 `calls direct:地址` 或 `xref call:地址` 输入 `explain @N`，可直接打开含第 N 行那条直接 CALL 的原正文页。`next` 从该页之后继续。同一目标被调用多次时，按指令地址定位。`--session-compact` 中的分组 `calls` 取该行记录的首个调用点，PE 的普通 `xref` 也支持定位。只有能核对函数范围、E8 指令和正文行时才跳页。其他情况沿用原入口或片段。显式地址、行数、偏移和 FROM 不触发跳页。
+在 PE 或 ELF 会话中，紧接 `calls direct:地址` 或 `xref call:地址` 输入 `explain @N`，可直接打开含第 N 行那条直接 CALL 的原正文页。`next` 从该页之后继续。同一目标被调用多次时，按指令地址定位。`--session-compact` 中的分组 `calls` 取该行记录的首个调用点，PE 的普通 `xref` 也支持定位。只有能核对函数范围、E8 指令和正文行时才跳页。其他情况沿用原入口或片段。显式偏移和 FROM 优先。v1 的 `explain @N` 省略行数或请求少于 12 行时会聚焦调用，显式请求 12 行以上沿用旧版首页语义。v2 和显式 `@call:N`、`@ref:N` 在各种页长下都保留所选位置。
 
-已知调用指令地址时可直接用 `explain call:rva:38eab`，无需先列出调用。地址指向调用方里的 E8 指令或 Win64 下经核实的常规导入表调用。`next` 继续下一页，显式偏移按整个函数的正文计。指定 `call:` 后不能同时指定 FROM 或分支下标。无法核对指令或所在行时返回错误。普通 `explain rva:38eab` 仍从所属函数开头或相应片段起读。
+已知调用指令地址时可直接用 `explain call:rva:38eab`，无需先列出调用。地址指向调用方里的 E8 指令、Win64 下经核实的常规导入表调用，或 ELF64 下经核实的 RIP 相对 GOT 调用。`next` 继续下一页，显式偏移按整个函数的正文计。指定 `call:` 后不能同时指定 FROM 或分支下标。无法核对指令或所在行时返回错误。普通 `explain rva:38eab` 仍从所属函数开头或相应片段起读。
+
+对 x86-64 Linux，DFA 会核对依赖库、符号版本、重定位槽和 PLT 跳板。已确认的 libc 和 libm 固定参数调用按声明顺序显示整数和浮点寄存器。标有 `ABI` 的调用只说明声明规定的位置，调用方的赋值证据不完整。未确认的导入和可变参数调用不会套用固定参数表。
 
 Win64 可指定 `call [rip+导入槽]` 的指令地址。若同一基本块内的 `mov rsi,[rip+导入槽]` 直接给 `call rsi` 提供唯一目标，也可指定这条 CALL。寄存器形式要求已核实函数边界、完整控制流和只读的常规导入槽，加载与调用之间最多允许七条简单准备指令。跨调用的 ABI 推断、分支汇合处的候选目标和延迟导入不参与选页。两种导入调用都只支持显式选页，不计入 `calls direct:` 或 `xref call:`。单行中的 `[prior ecx=0x3e8@+0x1095]` 给出实际写入及来源地址，导入名本身不能证明参数个数。
 
@@ -208,6 +302,8 @@ Windows x64 图形和控制台 PE 中，`int 0x29` 表示 `__fastfail(ecx)`。�
 
 地址默认十六进制，也接受 `entry`、PE 导出名、`va:HEX`、`off:HEX`、`dec:十进制RVA` 和 `off:dec:十进制文件偏移`。导出名本身能读成十六进制数时，用 `export:add64` 指定名称。默认最多 12 行（`bytes` 为 12 字节），`--native-limit=N` 可取 1 至 4096。函数视图和 xref 将 `next_skip` 传给 `--native-skip=N` 翻页，取值为十进制 0 至 4294967295。线性汇编与原始字节的 `next_address` 可原样传回同一命令，也可在新会话中使用。
 
+`--native-skip` 以当前视图的显示行为单位。`explain` 和 `decompile` 的行数可能不同，跨视图请用 `--from=0x地址` 对齐同一条指令。例如 `--explain=entry --from=0x1040` 和 `--decompile=entry --from=0x1040` 从相同位置开始。会话里可输入 `decompile entry 12 0 0x1040`。
+
 若只需查直接调用点，使用 `xref call:13870`（独立命令 `--xref=call:13870`）。它只保留已有索引中的直接调用，不包括尾跳、间接调用或地址引用；先过滤，再应用行数与 `next_skip`。索引的覆盖限制仍然适用，`partial` 不表示已经找全调用点。未加 `call:` 时仍返回原有各类引用。会话中的 `xref call:@1` 沿用上一页的地址引用规则。
 
 会话中可把搜索命中的 `at` 直接传给 `xref` 或 `bytes`，把引用结果的 `at` 传给 `asm`。字符串查询包含命中处与可确认的字符串开头。先列直接代码引用，再列只读重定位指针及其读点，首次查询按页遍历文件中的重定位目录，之后换词可复用。按下标读取的表项会注明所需下标。从指针槽推测表基址时，最多向前检查 128 个八字节位置。指令明确给出映像相对表基址时，按已验证的下标范围查找，可覆盖更远的槽，同一基址的读取位置可用 `next` 翻到末页。`xref off:HEX` 始终只查精确地址。
@@ -312,6 +408,8 @@ xref 只沿受支持的静态入口遍历。缺少异常表、遇到解码中断
 
 `dfa program.exe --explain=entry --source-map` 输出 JSON。也可配合 `--decompile`、`--session`、`--session-compact` 或单独使用，单独使用时默认解释入口。普通查询不生成映射。
 
+会话中 `source-map on` 打开完整映射，`source-map delta` 改用差分编码，`source-map off` 关闭映射。只在一次查询及其续页中切换时，把 `source-map`、`source-map=off` 或 `source-map=delta` 写在最后。例如 `explain entry 5 source-map=delta`、`next source-map=full`。显式修改会话默认值时会清除当前续页的临时设置。v2 的完整映射使用十六进制字符串。若 `src_truncated` 为真，说明映射超过可记录范围，不宜用来排除其他指令。
+
 例如，下面一个正文块有两行。第一行合并了两个条件和一次写入，第二行是返回指令。
 
 ```json
@@ -321,6 +419,31 @@ xref 只沿受支持的静态入口遍历。缺少异常表、遇到解码中断
 把每个块的 `text` 按换行符切开，第 `i` 行对应 `src[i]`。数字和 `rva` 一样是十进制 RVA。比如 4102 等于 `0x1006`，会话里用 `asm rva:1006 1` 核对。每行的地址按升序去重，可能跨基本块、包含互斥的分支，也可能与其他行重叠。列表不表示运行顺序或完整的数据依赖链。
 
 只给当前页的正文块和合并显示的汇编添加 `src`。大括号、布局生成的跳转等没有独立指令的行可为 `[]`。部分表达式只记录可定位的主指令。状态导航、独立的异常调用和逐条汇编等已有单独 `rva` 的记录可省略 `src`。映射不改变 `next`、`@N`、正文选页和行数限制。
+
+`--source-map=delta` 或 `--source-map=compact` 将同一组地址无损编码为块内的 `src_delta` 字符串。字符值为它在 `0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_` 中的位置。每个整数从最低 5 位向高位分组，字符值的第 6 位为 1 表示该整数还有下一组。零表示空行。非零值减 1 后的最低位为 1 表示本行还有一个地址，其余位是 ZigZag 编码的 RVA 差值。每块的初始地址取自 `at` 或 `rva`。可用以下代码还原十进制 RVA。
+
+```python
+def source_rows(block):
+    alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
+    pc = int(block["at"], 16) if "at" in block else block["rva"]
+    value = shift = 0
+    row = []
+    for c in block["src_delta"]:
+        digit = alphabet.index(c)
+        value |= (digit & 31) << shift
+        if digit & 32:
+            shift += 5
+            continue
+        more = 0
+        if value:
+            z, more = divmod(value - 1, 2)
+            pc += (z >> 1) ^ -(z & 1)
+            row.append(pc)
+        if not more:
+            yield row
+            row = []
+        value = shift = 0
+```
 
 ## 按状态展开函数
 
@@ -344,7 +467,9 @@ explain 1200[3]
 
 `dfa program.exe --header=paths --json` 在普通头部信息之外返回 `paths`。每项含原文件字节偏移 `offset`、编码 `encoding` 和文本 `path`。同一文本保留首次命中，更多结果用 `next_skip` 续查。普通 `--header` 不做此扫描。
 
-扫描带扩展名的 Windows 盘符路径、UNC 共享路径和 Unix 目录下的绝对文件名。可读 UTF-8 或 UTF-16LE 的完整字符串，最多 2,048 个字节或 UTF-16 码元。转储只查所选模块的采集区间。命中可能来自诊断文本、依赖或测试数据，不能据此断定编译位置。PE 调试记录中的 `pdb_path` 单独列出。
+扫描带扩展名的 Windows 盘符路径、UNC 共享路径和 Unix 目录下的绝对文件名。可读 UTF-8 或 UTF-16LE 的完整字符串，最多 2,048 个字节或 UTF-16 码元。转储只查所选模块的采集区间。命中可能来自诊断文本、依赖或测试数据，不能据此断定编译位置。PE 调试记录中的路径单独列出，不占 `paths` 的分页行数。
+
+`--header` 按调试目录顺序列出通过校验的 RSDS 路径，重复的同一路径只列一次。只有一条时用 `pdb_path`，多条时用 `pdb_paths`。身份不同的记录标记 `pdb_multiple`，记录损坏或目录未能完整读取时标记 `pdb_incomplete`。保留可确认的路径供核对。只有身份唯一且记录完整时才尝试匹配本地 PDB。
 
 ## 运行时镜像
 
@@ -366,9 +491,9 @@ dfa ledger-only.dmp --session-compact
 `--dump-image` 从现有转储另存一个模块的快照。输出文件必须不存在。快照只含模块名、地址和已采集的模块内存范围，可以直接交给 DFA。其文件偏移会改变，模块 RVA 和加载基址不变。不要将快照当成可启动的 PE 或带线程信息的完整崩溃报告。
 
 * `--header=modules` 只读取模块目录。每页默认 12 项，JSON 的 `items` 提供 `module`、`image_base` 和 `image_size`，有 `next_skip` 时可以用 `--native-skip` 续查。模块表中可能有未采集内存的模块。
-* 支持 Windows Minidump 的内存列表和 64 位内存列表。代码与符号查询要求转储包含 PE 头及对应的页面。缺少头时仍可用明确的 RVA、VA 读已采集字节。
+* 支持 Windows Minidump 同时提供 `MemoryListStream` 与 `Memory64ListStream`。两份内存列表重合时逐字节核对，内容一致的区域只计一次，保留 64 位列表中的文件偏移。重合字节不同会报告冲突。代码与符号查询要求转储包含 PE 头及对应的页面。缺少头时仍可用明确的 RVA、VA 读已采集字节。
 * `off:` 始终指当前输入文件中的实际偏移。`--search` 和会话 `search` 默认只查所选模块的已采集部分。`--search-in=节名` 和 `search-in 节名 文本` 进一步限制区域。指定十六进制文件区间时直接在该区间查询。
-* 按 RVA 或 VA 读字节、搜索整个模块或指定节时，按虚拟地址顺序处理。相邻的字节可以存放在文件内不相邻的记录里。搜索返回起始字节在转储中的文件偏移。直接读 `off:` 或指定文件搜索区间时保留物理顺序。
+* 按 RVA 或 VA 读字节、搜索整个模块或指定节时，按虚拟地址顺序处理。相邻的字节可以存放在文件内不相邻的记录里。搜索的 `offset` 返回起始字节在转储中的文件偏移。v2 的 `at` 和 `bytes @hit:N` 沿用模块内的虚拟地址，能跨记录读取整个命中。直接读 `off:` 或指定文件搜索区间时保留物理顺序。
 * 同一节内相邻的指令和指针可以分布在多条转储记录中。反汇编、反编译和引用查询按虚拟地址读取，`off:` 仍取自原文件。若函数入口的首条指令跨入缺页，`truncated instruction at +0x1000, +0x1004 .text not captured` 表示首个缺失字节的 RVA 为 0x1004。
 * 缺页不会自动补零，搜索也不会跨缺页拼接字符串。搜索没有覆盖完整镜像时，单次命令在标准错误中说明，会话返回 `partial`。快照只反映采集当时的状态。
 * 原始转储和模块数据都可能包含私有信息。测试程序在 Windows 上可自行链接 `dfa_core`，在数据稳定且不会并发改变页面权限的位置调用下列接口。它只采集当前可执行映像中可读的已提交页，跳过保护页。该接口不接收其他进程的标识。
@@ -399,7 +524,9 @@ ELF 中用 `sym:名称` 查询时，如果同名符号对应多个可核实的�
 
 可显式写 `sym:名称@版本`；`sym:名称@@版本` 还要求该定义带默认版本标记。只有 ELF 节表与动态表互相核实且定位到唯一定义才解析。裸名称不会自动选默认版本，也不会从导入项推测本地实现。
 
-常规 C 函数在 ELF 和 Mach-O 上按 SysV 整数寄存器顺序编号。浮点数、结构体传值和隐藏参数可能改变它们在源代码参数表中的位置。解析符号或展开表达到预算会提示 `metadata budget reached`。`handlers` 只处理 PE 异常表。
+常规 C 函数在 ELF 和 Mach-O 上按 SysV 整数寄存器顺序编号。浮点数、结构体传值和隐藏参数可能改变它们在源代码参数表中的位置。解析符号或展开表达到预算会提示 `metadata budget reached`。
+
+`handlers` 支持 PE 异常表和 ELF 的 GNU 异常处理元数据。ELF 中函数有可核实的展开记录（FDE）却没有语言专用异常表（LSDA）时，查询正常返回空结果。完全没有有效展开记录时，工具无法据此确认异常路径。`handlers pc:0x1234` 只列保护该指令的区间，`handlers func:0x1234` 列出所属函数的所有已知区间。v2 默认使用函数视图。v1 查询函数内部地址时优先查看该指令，GNU 异常表无匹配时可能回到函数视图并在范围说明中提示。
 
 在保留 Go 运行时表的 x86-64 PE 和 ELF 中，剥离调试信息后仍可尝试按名称查询，例如 `explain main.main`。范围标有 `Go registers` 时，`fields` 里的 `entry.rax+0x8` 表示以入口 RAX 的值为基址、偏移 8 字节。参数顺序和返回值个数可能未知。
 
@@ -556,17 +683,29 @@ Customer+4 u16 tier
 
 ## 连续查询
 
-每种编码各自按顺序返回互不重叠的匹配。例如在 `AAA` 中搜索 `AA`，只返回第一处。在同一会话里用 `search-in` 缩小范围时，引擎可直接筛选此前已查完区间的命中，也会跳过已确认无匹配的前缀。新范围的起点若切进一次匹配，会从新起点重新确认重叠匹配。搜索输入出错后，`search-next` 继续上一条有效查询。
+窄字符串和宽字符串分别按顺序返回互不重叠的匹配。例如在 `AAA` 中搜索 `AA`，只返回第一处。在同一会话里用 `search-in` 缩小范围时，引擎可直接筛选此前已查完区间的命中，也会跳过已确认无匹配的前缀。新范围的起点若切进一次匹配，会从新起点重新确认重叠匹配。搜索输入出错后，`search-next` 继续上一条有效查询。
 
 大文件中重复出现的整块数据，经逐字节核对后可共用同一搜索词的无命中结果。核对包含块后的相邻字节，跨块字符串也能查到。
 
 `--session` 每行读取 `模式 地址 [行数 [跳过行数]]`，每行返回一个 JSON。行数为 1 至 4096。只有 `explain`、`decompile`、`branch`、`origin`、`guards` 可在跳过行数后追加起始地址，例如 `explain entry 12 0 +0x1030`。用 `next` 可以保留原目标和页长继续查询，包括按地址翻页的 `asm`、`linear-asm` 和 `bytes`。
 
-首次建索引时可输入 `xref 目标 [行数 [跳过行数]] &` 在后台查询。多个会话共用缓存时，可复用同一文件正在构建的索引。收到 `{"pending":"xref"}` 后可继续使用当前页，`wait` 取回引用结果并切换分页。两个会话入口都可用 `@1`、`@2` 引用上一条成功结果的第几项。例如 `search 订单` → `xref @1 3` → `next` → `asm @2 1` 查看第二页的第二处引用。单一模式的批量查询可写 `--xref=-` 或 `--asm=-`，每行只给地址。
+首次建索引时可输入 `xref 目标 [行数 [跳过行数]] &` 在后台查询。多个会话共用缓存时，可复用同一文件正在构建的索引。收到 `{"pending":"xref"}` 后可继续使用当前页，`status` 查看进度，`wait` 取回引用结果并切换分页，`cancel` 取消任务并保留当前页。关闭标准输入也会取消未取回的后台任务。
+
+后台任务还在运行时，v1 允许后续引用查询同步等待。v2 中需要同一索引的 `xref`、`caller:` 以及部分回调映射查询会在索引不可用时返回 `retryable: true`，保留原有句柄和分页位置。此时可用 `wait` 等待任务完成，再重试原查询。普通查询仍可读取已验证的证据。依赖外部入口而暂时读不到完整证据时，结果会提示 `external entries pending`。
+
+两个会话入口都可用 `@1`、`@2` 引用上一条成功结果的第几项。例如 `search 订单` → `xref @1 3` → `next` → `asm @2 1` 查看第二页的第二处引用。单一模式的批量查询可写 `--xref=-` 或 `--asm=-`，每行只给地址。
+
+`xref 0x1000&`、`xref @1 6&` 与在末尾符号前留空格等价。`status` 检查 `idle`、`running` 或 `ready` 状态，`cancel` 取消并丢弃未领取的后台结果。输入结束时自动请求取消。关闭输入前先用 `wait` 领取需要保留的引用页。
+
+对映射到只读数据的 `str:文件偏移`、`wstr:文件偏移`、`bstr:文件偏移`，`xref` 同时检查命中处和已核实的字符串开头。PE64 会列出只读 DIR64 重定位指针。可写 DIR64 槽标记 `initial writable`，仅代表初始值。只读 RVA32 表还要核实对应的 32 位读取指令，结果标记 `RVA32 candidate`，仍可能是同值整数。ELF64 固定地址程序支持有读取证据的绝对指针，共享库和位置无关程序按动态段的 RELATIVE 或 RELR 重定位还原初始地址。可写槽不会被当作运行期常量。
+
+表的地址行与读取指令分列，可用 `bytes @1 8` 查看槽字节，用 `asm @2 1` 查看读取。`if index=1` 表示下标为 1 时读到该槽。读者需要另行核对该路径和下标是否可达。补充搜索沿相邻已验证槽向前检查最多 128 个表首候选。超出工作量上限或重定位信息不完整时，`scope` 标记 `partial initial-table search`。
+
+`linear-asm .text all`、`linear-asm 0x1000..0x2000 all` 支持按选区一次导出。批量地址输入对应 `--linear-asm=- --native-limit=all`。启动会话时也可以给 `--native-limit=all`，它只让未指定行数的 `linear-asm` 输出全文，其他查询仍默认每页 12 行。每个选区输出一个完整 JSON 对象。会话按块保留指令游标以便 `asm @N` 回查，导出大范围时需要预留相应的输出空间。
 
 在 `--session-compact` 中，`explain` 可以写成 `if x { … }`、`while x { … }` 和 `loop { … }`。`loop` 等价于 `while (true)`。简单比较可以省略空格，`&&` 和 `||` 仍分隔各项。单行条件保留括号，例如 `if (ecx==edx || edx==[rax+8]) ret [eax=0]`。`--session` 保留块条件的外层括号。这些语法简写不改变正文分页和 `asm @1` 地址。两种会话在正文之后列出的 `EH` 调用点数量可能不同。
 
-`--session-compact` 省去重复地址和 xref 索引总量，保留覆盖范围、未解析的转移和解码中断等限制。`scope_ref:"prev"` 沿用紧邻上一条响应的顶层覆盖说明。搜索、字节、批量函数、报错和后台查询确认都会中断沿用。
+`--session-compact` 省去重复地址和 xref 索引总量，保留覆盖范围、未解析的转移和解码中断等限制。v1 的 `scope_ref:"prev"` 沿用紧邻上一条响应的顶层覆盖说明。搜索、字节、批量函数、报错和后台查询确认都会中断沿用。
 
 精简会话的 `fields` 中，`via prev` 沿用同页上一行的完整调用位置和次数。每页第一处都写出具体位置。行内 `rva` 和 `asm @N` 仍指向各自的字段指令。
 
@@ -589,11 +728,11 @@ guards 186a 3
 
 内置伪 C 和 xref 的依赖已随源码提供。Windows x64 另保留显式的 `--ghidra=RVA`，选择它时才需要可选的 Rizin/Ghidra 后端。安装工具为 `tools/install_native_backend.py`。
 
-字符串会话也可直接打开普通数据文件。`search` 将命令后第一个分隔符以后的内容作为完整关键词，可包含空格。搜索按所选范围内的偏移顺序，返回首个有命中的 1 MiB 区间。每页最多 `--native-limit` 条，默认 12。同一偏移有两种匹配时分别标注编码。`limited: true` 时用 `search-next` 续查，最后一页可能为空。`limited: false` 表示本次搜索已结束。`--search-ignore-case` 允许 ASCII 大小写折叠。`search-in` 接受 PE 段名或左闭右开的十六进制文件偏移区间，结果仍使用原文件偏移。
+字符串会话也可直接打开普通数据文件。`search` 和 `search-in` 会跳过关键词前的分隔空白，保留关键词中的空格和末尾空格。需要搜索前导空格时，用 `search --   TEXT` 查找以两个空格开头的 TEXT。搜索按所选范围内的偏移顺序，返回首个有命中的 1 MiB 区间。每页最多 `--native-limit` 条，默认 12。同一偏移有两种匹配时分别标注编码。`limited: true` 时用 `search-next` 续查，最后一页可能为空。`limited: false` 表示本次搜索已结束。`--search-ignore-case` 与 `--search-encoding` 和独立搜索的含义相同。`search-in` 接受 PE 段名或左闭右开的十六进制文件偏移区间，结果仍使用原文件偏移。
 
 无索引时从查询范围开头查找。只需要第一处命中时可用 `--native-limit=1`。会话在扫描大文件的同时记录已读块的特征。换词时可以排除这些块，尚未检查的区间仍参与搜索。覆盖完整且有足够区分度时会自动保存索引，下次打开可以复用。缓存目录不可用时，已读块的信息仍可在本次会话中复用。每一处命中都用原始字节核对。
 
-内存宽裕时 CPU 最多使用 8 个线程并行查找。Windows 上的普通本地文件达到物理内存大小时，顺序扫描用 4 MiB 窗口并发预读。自动模式下，首次搜索大范围时 CPU 可以先交付靠前的结果，后续候选区间可交给 GPU 和 CPU 协作。独立命令 `--search=关键词` 默认输出整个范围内的命中，追加 `--search-index` 可以显式建立索引。
+CPU 根据可用线程和可并行的区块数分配任务。Windows 独立搜索连续文件时，满足并行读取条件的 64 MiB 至 512 MiB 以下输入最多使用 8 路读取，512 MiB 起最多 16 路。可以用环境变量 `DFA_SEARCH_THREADS` 设置更低的正整数上限。超出物理内存的普通本地文件可用 4 MiB 窗口并发预读。独立命令 `--search=关键词` 默认输出整个范围内的命中，追加 `--search-index` 可以显式建立索引。
 
 同一会话反复换词时，`search` 和 `search-in` 可复用已读区域的子串过滤信息。至少四个可打印 ASCII 字符组成的词可加速两种编码的查找。匹配结果仍核对原始字节。信息按需保留在内存中，会话结束即释放。Windows 超大文件的直接读盘窗口会在交付后被覆盖，因此在这一遍扫描时就建立和使用过滤信息。其他词和未覆盖的区域沿用普通搜索。无需增加命令行选项。
 
@@ -607,7 +746,7 @@ guards 186a 3
 
 ### GPU 选择
 
-`--gpu=auto` 下，字符串搜索可以直接用 CPU 交付靠前的结果。扫描持续时，CPU 可以边查边启动 OpenCL 1.2 GPU，后续窗口复用设备。单个大函数的正文和可达汇编也可直接用 CPU 起读，会话已有 GPU 时可复用它预解码。驱动不可用或执行失败时，自动模式在 CPU 上继续。`--gpu=off` 全程使用 CPU。`--gpu=on` 在支持的路径上等待 GPU 就绪，驱动或内核出错时返回错误。构建所需的头文件和内核随仓库提供。
+`--gpu=auto` 下，字符串搜索先用 CPU 交付靠前的结果。有可用的 OpenCL 1.2 设备上下文时，后续窗口可以复用它。冷启动会先测量至少 64 MiB，剩余扫描量至少 2 GiB、预计节省的计算时间足够抵消初始化和传输成本时，才会尝试启动 GPU。单个大函数的正文和可达汇编也可直接用 CPU 起读，会话已有 GPU 时可复用它预解码。驱动不可用或执行失败时，自动模式在 CPU 上继续。`--gpu=off` 全程使用 CPU。`--gpu=on` 在支持的路径上等待 GPU 就绪，驱动或内核出错时返回错误。构建所需的头文件和内核随仓库提供。
 
 | 查询 | 执行方式 |
 | --- | --- |
@@ -619,23 +758,31 @@ guards 186a 3
 
 ## 文件和目录搜索
 
+`--max-depth=N` 将目录递归限制在 0 到 1024 层。0 表示只查输入目录中的普通文件。省略时沿用默认递归范围。独立命令可多次指定 `--search=文本`，并通过 `--search-limit=N` 限制总命中数。
+
 ```sh
 dfa directory --search=配置错误 --search=error --search-limit=5 --json
 dfa app.exe --search=hello --search-in=.rdata --json
 dfa app.exe --search=hello --search-index --json
 ```
 
-搜索读取 UTF-8 与 UTF-16LE 字符串，返回文件偏移。用 `--search-index` 构建可复用的块过滤器，`--search-ignore-case` 处理 ASCII 大小写。在支持的机器上自动启用 AVX2。
+搜索返回文件偏移。`--search-index` 构建可复用的块过滤器。在支持的机器上自动启用 AVX2。
 
-独立搜索的 JSON 保留十进制文件偏移 `offset`。PE、ELF 和 Mach-O 中能将整个命中唯一映射到地址时，另给十进制 `rva`、十六进制字符串 `va` 和可确认的节名 `section`。只知道装载段时用 `segment`。静态文件的 VA 使用首选基址，转储使用记录的模块基址。
+`--search-encoding=auto` 是默认设置。它同时查找 UTF-8、UTF-16LE 和 UTF-16BE 文本。若宽字符串前后各有一个零字节，两种字节序可能刚好相差一个字节。此时会检查选区的字节序标记、字符串边界和填充，仍无法确定时优先返回小端解释。单个 ASCII 字符默认只查窄字符和小端宽字符。用 `--search-encoding=utf16be` 或 `--search-encoding=utf16le` 可以单独核对指定字节序的完整匹配，包括单字符和未对齐的地址。
 
-可将 `at` 原样传给 `--bytes`。字符串的 `str:0x401` 或 `wstr:0x430` 也可直接用于 `--xref`，同时核对所在字符串的开头。转储的 `at` 使用模块 RVA，跨记录时仍按内存顺序读取。文件附加数据或映射不唯一的命中只带 `off:`，无映像地址。精简会话继续用 `@1` 等序号。
+`--search-ignore-case` 对纯 ASCII 关键词折叠英文字母，对含非 ASCII 字符的关键词采用 Unicode 15.0 单码点大小写折叠，支持 UTF-8 和两种 UTF-16 字节序。不会合并组合音标，也不会把 `ß` 展开为 `ss`。
+
+独立搜索的 v1 JSON 保留十进制文件偏移 `offset`。PE、ELF 和 Mach-O 中能将整个命中唯一映射到地址时，另给十进制 `rva`、十六进制字符串 `va` 和可确认的节名 `section`。只知道装载段时用 `segment`。静态文件的 VA 使用首选基址，转储使用记录的模块基址。
+
+可将 `at` 原样传给 `--bytes`。字符串的 `str:0x401`、`wstr:0x430` 或 `bstr:0x460` 也可直接用于 `--xref`，同时核对所在字符串的开头。转储的 `at` 使用模块 RVA，跨记录时仍按内存顺序读取。文件附加数据或映射不唯一的命中只带 `off:`，无映像地址。精简会话继续用 `@1` 等序号。
 
 ## 缓存与退出码
 
 会话在多处函数间来回查询时，会额外保留最近访问的完整函数分析结果，按估算内存 128 MiB 和 512 个函数淘汰。连续只看新函数会逐步释放这些结果。此缓存仅在会话内有效，进程总内存还包括索引、当前分析及分配器开销。
 
-用 `DFA_CACHE` 可指定独立缓存目录。Windows 默认在 `%LOCALAPPDATA%/dfa/cache`，其他系统默认使用临时目录下以 `dfa-` 开头的专用子目录。xref/查询缓存总配额为 256 MiB。
+用 `DFA_CACHE` 可指定独立缓存目录。Windows 默认在 `%LOCALAPPDATA%/dfa/cache`，其他系统默认使用临时目录下以 `dfa-` 开头的专用子目录。xref 和查询缓存共用 256 MiB 与 4096 个文件的存储配额。
+
+Windows 上的 xref 和 `--search-index` 使用文件身份或时间戳定位缓存，复用前还会核对影响结果的字节。内存映射写入可能先于 USN 或时间戳更新，因此 NTFS 和 exFAT 都做这项检查，也都支持大于 256 MiB 的文件。对头部与节数据完整、无独立符号和调试目录的 PE，xref 核对头部和全部原始节，跳过节间大空隙和文件尾附加数据。其余映像和搜索索引校验完整文件。工具保留只读句柄，按顺序合并 512 KiB 分块的 SHA-256 摘要。同一会话可复用已核验的摘要。其他进程有写权限冲突时跳过持久化复用。每个工作线程只保留 256 KiB 读取缓冲。没有持久化索引且未请求建索引的普通搜索不额外扫描输入。
 
 Linux 上，大文件跨进程复用索引以输入内容稳定为前提。其他进程通过持续打开的可写映射改动文件时，文件系统可能保留相同时间戳，xref 和搜索索引可能仍反映修改前的内容。
 

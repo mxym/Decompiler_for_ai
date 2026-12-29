@@ -7,6 +7,9 @@
 #include "native_switch.hpp"
 #include "native_stack_amount.hpp"
 #include "native_stack_reads.hpp"
+#include "native_stack_scalars.hpp"
+#include "native_stack_mask.hpp"
+#include "native_winapi.hpp"
 #include "native_value_bits.hpp"
 #include "native_decode.hpp"
 #include "native_xmm.hpp"
@@ -23,41 +26,6 @@ namespace dfa::native {
 namespace {
 using U32=std::uint32_t;
 constexpr int stack_span=8*static_cast<int>(WinStackWidths{}.size());
-// One bit per byte. Keep the common first eight slots in the low
-// word and split a store crossing the boundary without a wide shift.
-struct StackMask {
-    std::uint64_t low=0, high=0;
-    constexpr StackMask(std::uint64_t low=0,std::uint64_t high=0):low(low),high(high) {}
-    static StackMask bytes(std::int64_t first,unsigned count) {
-        const auto bits=fixed_width::low(count);
-        if (first>=64) return {0,bits<<(first-64)};
-        return {bits<<first,first+count>64 ? bits>>(64-first) : 0};
-    }
-    explicit operator bool() const {return low || high;}
-    bool operator==(const StackMask &) const=default;
-    StackMask operator~() const {return {~low,~high};}
-    StackMask operator&(StackMask v) const {return {low&v.low,high&v.high};}
-    StackMask operator|(StackMask v) const {return {low|v.low,high|v.high};}
-    StackMask &operator&=(StackMask v) {return *this=*this&v;}
-    StackMask &operator|=(StackMask v) {return *this=*this|v;}
-    unsigned slots() const {
-        return high ? 8+(std::bit_width(high)+7)/8 : (std::bit_width(low)+7)/8;
-    }
-    std::uint8_t width(unsigned i) const {
-        const auto used=unsigned((i<8 ? low : high)>>(8*(i%8)))&255u;
-        return used ? static_cast<std::uint8_t>(8*std::bit_ceil(unsigned(std::bit_width(used)))) : 0;
-    }
-    // Holes, including between the two words, cannot establish a
-    // contiguous prefix. Preserve the highest consumed byte per slot.
-    bool layout(WinStackWidths &out) const {
-        const unsigned count=slots();
-        for (unsigned i=0;i<count;++i) {
-            out[i]=width(i);
-            if (!out[i]) return false;
-        }
-        return true;
-    }
-};
 static_assert(stack_span==sizeof(StackMask)*8);
 using Reg=ZydisRegister;
 using Operand=ZydisDecodedOperand;
@@ -76,8 +44,11 @@ CallInputs runtime_inputs(View linkage,CallEnd &end,bool &byte_character) {
     const auto symbol=linkage.substr(split+1);
     const auto fixed=[](std::initializer_list<unsigned> widths,unsigned vectors=0) {
         CallInputs result;
-        std::copy(widths.begin(),widths.end(),result.bits.begin());
-        result.count=static_cast<unsigned>(widths.size());
+        if (widths.size()>4+result.stack.size()) return result;
+        result.count=std::min(4u,static_cast<unsigned>(widths.size()));
+        std::copy_n(widths.begin(),result.count,result.bits.begin());
+        for (unsigned i=4;i<widths.size();++i)
+            result.stack[i-4]=static_cast<std::uint8_t>(widths.begin()[i]);
         result.vectors=static_cast<std::uint8_t>(vectors);
         result.resolved=result.encoded=true;
         return result;
@@ -101,9 +72,52 @@ CallInputs runtime_inputs(View linkage,CallEnd &end,bool &byte_character) {
         end=CallEnd::Resumes;
         return fixed({64});
     }
+    if (pe_cxx_throw(linkage)) {
+        end=CallEnd::Unwinds;
+        return fixed({64,64});
+    }
+    if ((symbol=="longjmp" || symbol=="_longjmp") &&
+        (same_module("msvcrt.dll") || same_module("ucrtbase.dll") || same_module("ucrtbased.dll") ||
+         same_module("api-ms-win-crt-private-l1-1-0.dll") ||
+         same_module("api-ms-win-crt-runtime-l1-1-0.dll") || pe_vcruntime(module))) {
+        end=CallEnd::Unwinds;
+        return fixed({64,32});
+    }
+    if ((symbol=="__intrinsic_setjmp" || symbol=="__intrinsic_setjmpex") &&
+        (pe_vcruntime(module) || same_module("api-ms-win-crt-private-l1-1-0.dll"))) return fixed({64,64});
+    if (same_module("libwinpthread-1.dll")) {
+        if (symbol=="pthread_self") return fixed({});
+        if (symbol=="clock_gettime32" || symbol=="clock_gettime64" ||
+            symbol=="clock_getres32" || symbol=="clock_getres64") return fixed({32,64});
+    }
     // These imports often sit just behind a local wrapper. DWORD
     // flags are narrower than pointers and SIZE_T on Win64.
     if (same_module("kernel32.dll") || same_module("kernelbase.dll")) {
+        if (symbol=="RaiseException") return fixed({32,32,32,64});
+        if (symbol=="GetCurrentProcess" || symbol=="GetCurrentThread" ||
+            symbol=="GetCurrentThreadId" || symbol=="GetCurrentProcessId" ||
+            symbol=="GetCurrentProcessorNumber" || symbol=="GetLastError" ||
+            symbol=="GetTickCount" || symbol=="GetTickCount64" || symbol=="TlsAlloc")
+            return fixed({});
+        if (symbol=="QueryPerformanceCounter" || symbol=="QueryPerformanceFrequency" ||
+            symbol=="GetSystemTimeAsFileTime" || symbol=="GetSystemTimePreciseAsFileTime" ||
+            symbol=="GetSystemInfo" || symbol=="GetNativeSystemInfo" ||
+            symbol=="GetSystemTime" || symbol=="GetLocalTime" || symbol=="GetTimeZoneInformation" ||
+            symbol=="GetDynamicTimeZoneInformation" || symbol=="GetModuleHandleA" || symbol=="GetModuleHandleW" ||
+            symbol=="GetCurrentProcessorNumberEx") return fixed({64});
+        if (symbol=="FreeLibrary" || symbol=="CloseHandle" || symbol=="FindClose" ||
+            symbol=="SetEvent" || symbol=="ResetEvent" || symbol=="ReleaseMutex" ||
+            symbol=="GetThreadId" || symbol=="GetProcessId" || symbol=="GetFileType" ||
+            symbol=="LoadLibraryA" || symbol=="LoadLibraryW") return fixed({64});
+        if (symbol=="TlsGetValue" || symbol=="TlsFree") return fixed({32});
+        if (symbol=="TlsSetValue") return fixed({32,64});
+        if (symbol=="GetProcAddress") return fixed({64,64});
+        if (symbol=="LoadLibraryExA" || symbol=="LoadLibraryExW") return fixed({64,64,32});
+        if (symbol=="GetThreadTimes" || symbol=="GetProcessTimes") return fixed({64,64,64,64,64});
+        if (symbol=="InitializeCriticalSectionAndSpinCount") return fixed({64,32});
+        if (symbol=="InitializeCriticalSectionEx") return fixed({64,32,32});
+        if (symbol=="WideCharToMultiByte") return fixed({32,32,64,32,64,32,64,64});
+        if (symbol=="MultiByteToWideChar") return fixed({32,32,64,32,64,32});
         if (symbol=="EnterCriticalSection" || symbol=="LeaveCriticalSection" ||
             symbol=="TryEnterCriticalSection" || symbol=="InitializeCriticalSection" ||
             symbol=="DeleteCriticalSection" || symbol=="InitializeSRWLock" ||
@@ -116,7 +130,18 @@ CallInputs runtime_inputs(View linkage,CallEnd &end,bool &byte_character) {
         if (symbol=="VirtualQuery") return fixed({64,64,64});
         return {};
     }
+    if (same_module("user32.dll")) {
+        if (symbol=="ClipCursor" || symbol=="GetClipCursor" || symbol=="GetCursorPos" ||
+            symbol=="GetKeyboardState") return fixed({64});
+        if (symbol=="GetKeyState" || symbol=="GetAsyncKeyState") return fixed({32});
+        if (symbol=="MapVirtualKeyW" || symbol=="MapVirtualKeyA") return fixed({32,32});
+        if (symbol=="ToUnicode") return fixed({32,32,64,64,32,32});
+        if (symbol=="EnumDisplayMonitors") return fixed({64,64,64,64});
+        return {};
+    }
     const bool crt=same_module("msvcrt.dll") || same_module("ucrtbase.dll") || same_module("ucrtbased.dll");
+    if (symbol=="_errno" && (crt || same_module("api-ms-win-crt-runtime-l1-1-0.dll")))
+        return fixed({});
     if ((symbol=="getenv" || symbol=="_wgetenv") &&
         (crt || same_module("api-ms-win-crt-environment-l1-1-0.dll"))) return fixed({64});
     if ((symbol=="_time32" || symbol=="_time64") &&
@@ -456,7 +481,13 @@ std::optional<unsigned> template_parameter(View type) {
 
 // Use the demangler to locate the outer components and template lists. A
 // template of an enclosing class does not encode the function's return type.
-InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity) {
+using RecordKeys=std::array<std::string,4>;
+struct MemberKey {
+    View owner,arguments;
+    bool operator==(const MemberKey &) const = default;
+};
+InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity,RecordKeys *records=nullptr,
+                             MemberKey *member=nullptr) {
     if (raw.size()>1024 || raw.find_first_of(".@$")!=raw.npos) return {};
     char name[1025];
     std::copy(raw.begin(),raw.end(),name);
@@ -489,7 +520,7 @@ InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity) {
     bool wants_substitutions=false;
     for (std::size_t i=0;i<count;++i) wants_substitutions|=*positions[i]=='S';
     std::optional<ItaniumSubstitutions> substitutions;
-    if (wants_substitutions) substitutions.emplace();
+    if (wants_substitutions || records) substitutions.emplace();
     std::string prefix="t";
     View component;
     const char *template_args=nullptr;
@@ -540,13 +571,33 @@ InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity) {
         return {};
     if (substitutions) for (std::size_t i=0;i<arguments_count;++i)
         substitutions->arguments[i]=View(arguments[i],arguments[i+1]);
+    EncodedInputs layout;
+    layout.optional_object=nested && !object;
+    layout.qualified_member=object && nested && simple && !lifetime && !conversion && !template_result;
+    if (member && layout.qualified_member) {
+        const auto before=component.data()-name;
+        *member={raw.substr(0,before),raw.substr(before+component.size())};
+    }
     const auto resolve=[&](View type) {
         if (ordered && substitutions) {
             auto pending=type;
             ItaniumSubstitutions::Type resolved;
             if (substitutions->read(pending,resolved,sysv) && pending.empty()) {
                 if (resolved.width) return ItaniumSlot{ItaniumType::Integer,resolved.width};
-                if (resolved.record) return ItaniumSlot{ItaniumType::Record};
+                if (resolved.record) {
+                    // Keys are local to a comparison. A substitution
+                    // token alone (such as S0_) changes meaning with
+                    // the function's enclosing scope. Require a full
+                    // expansion into simple length-prefixed names.
+                    if (records && simple && !layout.optional_object && !lifetime &&
+                        !conversion && !template_result && layout.count<records->size() &&
+                        resolved.key.starts_with('t') && resolved.key.size()>1) {
+                        auto tail=View(resolved.key).substr(1);
+                        while (!tail.empty() && !ItaniumSubstitutions::component(tail).empty()) {}
+                        if (tail.empty()) (*records)[layout.count]=resolved.key;
+                    }
+                    return ItaniumSlot{ItaniumType::Record};
+                }
                 if (!resolved.argument.empty()) return itanium_slot(resolved.argument,sysv);
             } else ordered=false;
         }
@@ -555,8 +606,6 @@ InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity) {
         return itanium_slot(type,sysv);
     };
 
-    EncodedInputs layout;
-    layout.optional_object=nested && !object;
     layout.unknown_return=!lifetime;
     bool missing=false, incompatible=false;
     if (template_result) {
@@ -617,6 +666,7 @@ InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity) {
         }
     }
     if (incompatible) return {{},true};
+    if (records && !ordered) *records={};
     if (missing) return !sysv && layout.extended_win64() ? InputEncoding{{},true} : InputEncoding{};
     return {layout};
 }
@@ -761,19 +811,80 @@ struct InputProbe {
     // use these when a caller explicitly forwards an incoming XMM lane.
     std::array<std::uint8_t,4> helper_bits{};
     std::uint8_t helper_vectors=0;
+    // Every returning path has a checked bank, no inherited stack
+    // parameter and a RET or a transfer to another such routine.
+    bool closed_return=false;
+    // The low return byte is supplied on every ordinary exit.
+    // This is stronger than a checked parameter list (void returns).
+    bool supplies_rax=false;
+    bool scalar_import=false;
+    bool header_parameters=false;
 };
 
+// Called only after runtime_inputs established both provider and symbol.
+// These classifications describe the low return byte. Only an actual
+// integer result rules out a forwarded pointer on an otherwise open tail.
+WinImportResult import_result(View symbol) {
+    if (symbol=="malloc" || symbol=="calloc") return WinImportResult::Allocation;
+    if (symbol=="realloc" || symbol=="getenv" || symbol=="_wgetenv" || symbol=="_errno" ||
+        symbol=="fopen" || symbol=="_wfopen" || symbol=="memcpy" || symbol=="memset" ||
+        symbol=="memmove" || symbol=="GetCurrentProcess" || symbol=="GetCurrentThread" ||
+        symbol=="GetModuleHandleA" || symbol=="GetModuleHandleW" || symbol=="GetProcAddress" ||
+        symbol=="LoadLibraryA" || symbol=="LoadLibraryW" || symbol=="LoadLibraryExA" ||
+        symbol=="LoadLibraryExW" || symbol=="TlsGetValue" || symbol=="pthread_self")
+        return WinImportResult::Pointer;
+    if (symbol=="strlen" || symbol=="memcmp" || symbol=="GetCurrentThreadId" ||
+        symbol=="GetCurrentProcessId" || symbol=="GetCurrentProcessorNumber" ||
+        symbol=="GetLastError" || symbol=="GetTickCount" || symbol=="GetTickCount64" ||
+        symbol=="TlsAlloc" || symbol=="TlsFree" || symbol=="TlsSetValue" ||
+        symbol=="QueryPerformanceCounter" || symbol=="QueryPerformanceFrequency" ||
+        symbol=="GetTimeZoneInformation" || symbol=="GetDynamicTimeZoneInformation" ||
+        symbol=="FreeLibrary" || symbol=="CloseHandle" || symbol=="FindClose" ||
+        symbol=="GetThreadId" || symbol=="GetProcessId" || symbol=="GetFileType" ||
+        symbol=="SetEvent" || symbol=="ResetEvent" || symbol=="ReleaseMutex" ||
+        symbol=="GetKeyState" || symbol=="GetAsyncKeyState" || symbol=="GetKeyboardState" ||
+        symbol=="ClipCursor" || symbol=="GetClipCursor" || symbol=="GetCursorPos" ||
+        symbol=="MapVirtualKeyA" || symbol=="MapVirtualKeyW" || symbol=="ToUnicode" ||
+        symbol=="GetProcessTimes" || symbol=="GetThreadTimes" ||
+        symbol=="MultiByteToWideChar" || symbol=="WideCharToMultiByte" ||
+        symbol=="clock_gettime32" || symbol=="clock_gettime64" ||
+        symbol=="clock_getres32" || symbol=="clock_getres64") return WinImportResult::Scalar;
+    return WinImportResult::Unknown;
+}
 // A verified import is a fact about this image, independent of which
 // local bodies consumed the caller's remaining analysis allowance.
 // Keep direct thunks and memory-indirect imports on the same contract
 // path, even inside helpers where no further body can be opened.
-InputProbe import_probe(const Image &image,U32 target) {
+enum class ImportSite { General, OrdinaryCall };
+InputProbe runtime_probe(View name,WinImportResult *kind=nullptr,ImportSite site=ImportSite::General) {
     InputProbe result;
-    const auto name=ordinary_import_thunk_name(image,target);
-    if (name.empty() || (image.has_entry() && target==image.pe.entry_rva) || image.go_code(target)) return {};
     result.inputs=runtime_inputs(name,result.end,result.byte_character);
+    const bool header=site==ImportSite::OrdinaryCall && !name.empty() &&
+        !result.inputs.resolved && result.end==CallEnd::Returns;
+    if (header) result.inputs=win64_header_inputs(name,static_cast<unsigned>(result.inputs.stack.size()));
+    result.stack_bytes=StackMask::arguments(result.inputs.stack);
+    // Header declarations are input facts at a CALL only. Never
+    // transfer them as verified exits or as an RAX guarantee.
+    if (header) {
+        result.header_parameters=result.inputs.resolved;
+        return result;
+    }
+    const auto symbol=name.substr(name.find('!')+1);
+    result.closed_return=result.inputs.resolved && result.inputs.encoded && !result.stack_bytes &&
+        result.end==CallEnd::Returns && symbol!="__intrinsic_setjmp" && symbol!="__intrinsic_setjmpex";
+    const auto returned=result.closed_return ? import_result(symbol) : WinImportResult::Unknown;
+    if (kind) *kind=returned;
+    result.supplies_rax=returned!=WinImportResult::Unknown;
+    result.scalar_import=result.closed_return && result.inputs.count && result.inputs.count<=4 &&
+        result.inputs.vectors==(1u<<result.inputs.count)-1;
     return result;
 }
+InputProbe import_probe(const Image &image,U32 target,ImportSite site=ImportSite::General) {
+    const auto name=ordinary_import_thunk_name(image,target);
+    if (name.empty() || (image.has_entry() && target==image.pe.entry_rva) || image.go_code(target)) return {};
+    return runtime_probe(name,nullptr,site);
+}
+InputProbe guarded_transfer(const Image &image,U32 target,WinImportResult *kind=nullptr);
 
 // Reuse only probes that never consulted a descendant. The set of
 // active ancestors and already closed calls then cannot affect a hit.
@@ -1130,78 +1241,6 @@ bool descending_probe(const Image &image,U32 target) {
     return valid();
 }
 
-// One bit per Win64 stack position, doubles in the high half.
-// Incoming bytes must reach a numeric low-lane use before any clobber.
-// This changes spelling only, never the number or width of arguments.
-struct StackScalars {
-    U32 load=0,numeric=0,conflict=0;
-    void address(unsigned slot,unsigned bits,bool whole) {
-        const auto pos=1u<<slot;
-        if (whole && (bits==32 || bits==64)) load=bits==32 ? pos : pos<<16;
-        else conflict|=pos;
-    }
-    void use(U32 pos,unsigned bits) {
-        if (bits && (pos&0xffff ? bits==32 : bits==64)) numeric|=pos;
-        else conflict|=(pos|(pos>>16))&0xffff;
-    }
-    struct Local {
-        unsigned live=0;
-        // Each live lane holds just one bit index in the masks above.
-        std::array<std::uint8_t,16> lanes{};
-        void intersect(const Local &other) {
-            live&=other.live;
-            for (auto bits=live;bits;bits&=bits-1) {
-                const auto id=std::countr_zero(bits);
-                if (lanes[id]!=other.lanes[id]) live&=~(1u<<id);
-            }
-        }
-    };
-    void consume(Local &local,const Ins &ins,const Operand *ops) {
-        if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) {
-            local.live=0;
-            if (load) use(load,0);
-            return;
-        }
-        const bool move=ins.mnemonic==ZYDIS_MNEMONIC_MOVSS || ins.mnemonic==ZYDIS_MNEMONIC_MOVSD ||
-                        ins.mnemonic==ZYDIS_MNEMONIC_VMOVSS || ins.mnemonic==ZYDIS_MNEMONIC_VMOVSD;
-        const auto width=xmm_numeric_source_bits(ins);
-        const auto dest=ins.operand_count_visible && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ?
-            xmm_id(ops[0].reg.value) : -1;
-        U32 copy=0,written=0;
-        if (load) {
-            if (move && dest>=0 && xmm_load_copy(ins,ops)) copy=load;
-            else use(load,width);
-        }
-        if (local.live) for (unsigned i=0;i<ins.operand_count;++i) {
-            const auto &op=ops[i];
-            if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
-            const auto id=xmm_id(op.reg.value);
-            if (id<0 || id>=16 || !(local.live&(1u<<id))) continue;
-            if (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) written|=1u<<id;
-            if (!(op.actions&ZYDIS_OPERAND_ACTION_READ) || i>=ins.operand_count_visible) continue;
-            const auto value=1u<<local.lanes[id];
-            if (width && xmm_use_lanes(ins,ops,id)==(width==32 ? 1u : 3u)) use(value,width);
-            else if (dest>=0 && i+1==ins.operand_count_visible &&
-                     (xmm_full_copy(ins) || (move && xmm_scalar_result_bits(ins)==(value>>16 ? 64 : 32))))
-                copy=value;
-        }
-        local.live&=~written;
-        if (copy && dest>=0 && dest<16 && ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE) {
-            local.lanes[dest]=static_cast<std::uint8_t>(std::countr_zero(copy));
-            local.live|=1u<<dest;
-        }
-    }
-    unsigned mask(const WinStackWidths &widths) const {
-        unsigned result=0;
-        auto bits=((numeric^(numeric>>16))&0xffff)&~conflict;
-        for (;bits;bits&=bits-1) {
-            const auto i=std::countr_zero(bits);
-            if (widths[i]==((numeric&(1u<<i)) ? 32 : 64)) result|=1u<<i;
-        }
-        return result;
-    }
-};
-
 struct Probe {
     static constexpr unsigned win[]={1,2,8,9},sysv[]={7,6,2,1,8,9};
     static constexpr unsigned limit=2048,retry_limit=2*limit;
@@ -1239,6 +1278,7 @@ struct Probe {
     struct AbiState {
         unsigned off=0;
         std::array<int,16> stack;
+        WinImportRegisters imports;
         // Keep pointer candidates recovered from a helper or a local spill
         // separate from proven entry bytes used for the input widths.
         std::array<std::uint16_t,16> aliases{};
@@ -1267,6 +1307,7 @@ struct Probe {
         std::uint16_t bounds=0;
         bool bounded(int id) const { return id>=0 && (bounds&(1u<<id)); }
         unsigned vector=0;
+        WinVectorInputs extra_xmm;
         // Per 32-bit lane, a four-bit set of original XMM arguments.
         // Whole-register copies and lane-wise masks need a later use to
         // distinguish one scalar from packed data.
@@ -1276,6 +1317,7 @@ struct Probe {
             // including when a local handler resumes the caller.
             std::fill_n(xmm_origins.begin(),6,0u);
             vector=0;
+            extra_xmm={};
         }
         unsigned stored=0;
         // These writes count only when a return alias can be traced.
@@ -1409,6 +1451,9 @@ struct Probe {
     bool normal_exit=false;
     bool self_call=false,independent_return=false;
     bool direct_tail=false;
+    bool verified_tail=false,all_tails_closed=true,all_tails_fresh=true;
+    bool unknown_result_call=false,returns_call_result=false;
+    bool only_scalar_imports=true;
     bool open_tail=false,bounded_tails=true,tail_return=false;
     bool stack_overwrite=false;
     bool inherited_stack=false;
@@ -1434,8 +1479,10 @@ struct Probe {
     bool literal_exit=false;
     bool independent_scalar_exit=false;
     bool unchanged_rax_exit=false,inherited_result=false;
-    bool partial_rax_exit=false;
+    bool partial_rax_exit=false,inherited_bytes=false;
     bool input_conflict=false;
+    bool unsupported_vectors=false;
+    std::uint8_t reused_slot_vectors=0;
     bool physical_ready=false;
     unsigned high_reads=0;
     unsigned low_reads=0;
@@ -1520,6 +1567,7 @@ struct Probe {
         // Win64 tracks the four 32-bit parts of each possible XMM input
         // separately, one byte per part. SysV keeps its eight register bits.
         entry.vector=unix_abi ? 0xffu : 0x0f0f0f0fu;
+        if (!unix_abi) entry.extra_xmm=WinVectorInputs::entry();
     }
 
     bool frame_only=true,first_cell_only=false;
@@ -1740,11 +1788,13 @@ struct Probe {
         // a superset of pending writes/escapes already tests each such
         // alias, as long as all the live sources remain identical.
         if ((incoming.stored&~old.stored) || (incoming.forwarded_stores&~old.forwarded_stores) ||
-            (incoming.passed_addresses&~old.passed_addresses) || (incoming.vector&~old.vector)) return false;
+            (incoming.passed_addresses&~old.passed_addresses) || (incoming.vector&~old.vector) ||
+            !old.extra_xmm.covers(incoming.extra_xmm)) return false;
         incoming.stored=old.stored;
         incoming.forwarded_stores=old.forwarded_stores;
         incoming.passed_addresses=old.passed_addresses;
         incoming.vector=old.vector;
+        incoming.extra_xmm=old.extra_xmm;
         const auto dead=killed_before_read(old.off);
         // A narrow exit or an existing field can rule out a hidden
         // result pointer. Keep the path providing that evidence until
@@ -1760,7 +1810,9 @@ struct Probe {
             incoming.aliases[reg]=old.aliases[reg];
             incoming.call_results[reg]=old.call_results[reg];
             incoming.values[reg]=old.values[reg];
+            incoming.imports.slots[reg]=old.imports.slots[reg];
         }
+        incoming.imports.live=(incoming.imports.live&~dead)|(old.imports.live&dead);
         // Alias masks describe possible returns, not observed argument
         // reads. One path must cover every alias at its actual location.
         // Never union two paths or equate a call result to a direct copy.
@@ -2144,26 +2196,6 @@ struct Probe {
         const auto n=ins.operand_count_visible;
         return n>=2 && ops[n-1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
             ops[n-2].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[n-1].reg.value==ops[n-2].reg.value;
-    }
-    // Equal integer operands make an all-ones or all-zero mask. Never
-    // apply this to floating comparisons (NaNs), or to masked writes.
-    static bool constant_mask(const Ins &ins,const Operand *v) {
-        if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) return false;
-        switch (ins.mnemonic) {
-        case ZYDIS_MNEMONIC_PCMPEQB:case ZYDIS_MNEMONIC_PCMPEQW:
-        case ZYDIS_MNEMONIC_PCMPEQD:case ZYDIS_MNEMONIC_PCMPEQQ:
-        case ZYDIS_MNEMONIC_VPCMPEQB:case ZYDIS_MNEMONIC_VPCMPEQW:
-        case ZYDIS_MNEMONIC_VPCMPEQD:case ZYDIS_MNEMONIC_VPCMPEQQ:
-        case ZYDIS_MNEMONIC_PCMPGTB:case ZYDIS_MNEMONIC_PCMPGTW:
-        case ZYDIS_MNEMONIC_PCMPGTD:case ZYDIS_MNEMONIC_PCMPGTQ:
-        case ZYDIS_MNEMONIC_VPCMPGTB:case ZYDIS_MNEMONIC_VPCMPGTW:
-        case ZYDIS_MNEMONIC_VPCMPGTD:case ZYDIS_MNEMONIC_VPCMPGTQ:break;
-        default:return false;
-        }
-        const auto n=ins.operand_count_visible;
-        return (n==2 || n==3) && v[n-1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-            v[n-2].type==ZYDIS_OPERAND_TYPE_REGISTER && v[n-1].reg.value==v[n-2].reg.value &&
-            xmm_id(v[n-1].reg.value)>=0;
     }
     static bool counter_branch(const Ins &ins) {
         switch (ins.mnemonic) {
@@ -3183,6 +3215,72 @@ struct Probe {
         }
         return true;
     }
+    static unsigned extra_spill(const Ins &ins,const Operand *v) {
+        if (ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+            v[0].mem.base!=ZYDIS_REGISTER_RSP || v[0].mem.index!=ZYDIS_REGISTER_NONE ||
+            v[0].actions!=ZYDIS_OPERAND_ACTION_WRITE || ins.address_width!=64 ||
+            v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[1].actions!=ZYDIS_OPERAND_ACTION_READ ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT | ZYDIS_ATTRIB_HAS_LOCK))) return 0;
+        const auto x=xmm_id(v[1].reg.value);
+        if ((x!=4 && x!=5) || v[0].mem.disp.value!=8+x*8) return 0;
+        const auto m=ins.mnemonic;
+        if (v[0].size==32 && (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_VMOVSS)) return 1u<<(x-4);
+        if (v[0].size==64 && (m==ZYDIS_MNEMONIC_MOVSD || m==ZYDIS_MNEMONIC_VMOVSD)) return 1u<<(x-4);
+        return 0;
+    }
+    // A subsequent overwrite of exactly the bytes already read at a
+    // position is a separate physical effect. Keep it visible alongside
+    // the integer arguments. No escaping address, reload, intervening
+    // path or other vector use can be covered by this proof.
+    bool verify_reuse(const CallInputs &result) {
+        if (!reused_slot_vectors || !result.resolved || result.count!=4 || result.unresolved ||
+            result.trial || result.vectors || result.encoded || result.stack_floating ||
+            result.required || stack_argument_address || incomplete || uncertain_flow || !normal_exit ||
+            input_conflict || inconsistent_decode || exhausted || bytes.size()!=extent) return false;
+        unsigned consumed=0,stores=0;
+        for (auto code=bytes;!code.empty();) {
+            if (!budget.instructions) return false;
+            --budget.instructions;
+            Ins ins;
+            Operand v[ZYDIS_MAX_OPERAND_COUNT];
+            if (!intel_decoder().read_data_selected(code,ins,v)) return false;
+            code=code.subspan(ins.length);
+            if (ins.mnemonic==ZYDIS_MNEMONIC_RET)
+                return code.empty() && ins.length==1 && stores==reused_slot_vectors;
+            if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || ins.address_width!=64 ||
+                (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT | ZYDIS_ATTRIB_HAS_LOCK))) return false;
+            const auto spill=extra_spill(ins,v);
+            for (unsigned i=0;i<ins.operand_count;++i) {
+                const auto &op=v[i];
+                if (op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                    if (gpr_number(op.reg.value)==4 || (xmm_id(op.reg.value)>=0 && !spill)) return false;
+                } else if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                    const auto &mem=op.mem;
+                    if (mem.index==ZYDIS_REGISTER_RSP || mem.type!=ZYDIS_MEMOP_TYPE_MEM) return false;
+                    if (mem.base!=ZYDIS_REGISTER_RSP) {
+                        if (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return false;
+                        continue;
+                    }
+                    if (mem.index!=ZYDIS_REGISTER_NONE || mem.disp.value<40 || mem.disp.value%8 ||
+                        mem.disp.value>=40+stack_span) return false;
+                    const auto slot=static_cast<unsigned>((mem.disp.value-40)/8);
+                    if (result.stack[slot]!=op.size) return false;
+                    const auto bit=1u<<slot;
+                    if (stores&bit) return false;
+                    if (spill) {
+                        if (spill!=bit || !(consumed&bit)) return false;
+                        stores|=bit;
+                    } else {
+                        if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.actions!=ZYDIS_OPERAND_ACTION_READ ||
+                            i!=1 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(v[0].reg.value)<0)
+                            return false;
+                        consumed|=bit;
+                    }
+                }
+            }
+        }
+        return false;
+    }
     bool update(State &s,const Ins &ins,const Operand *ops,ZeroBits &zeros) {
         const auto m=ins.mnemonic;
         if (!flags(s,ins)) return false;
@@ -3205,6 +3303,15 @@ struct Probe {
         }
         if (restores_vector_state(m)) return false;
         if (m==ZYDIS_MNEMONIC_VZEROUPPER) return true;
+        if (s.extra_xmm && win64_extended_xmm_read(ins,ops,s.extra_xmm)) {
+            const auto spill=extra_spill(ins,ops);
+            if (!spill || depth || extended || layout || shared_lifetime || s.frame_escaped ||
+                s.stack[4]!=0 || s.bounded(4)) {
+                unsupported_vectors=input_conflict=true;
+                return false;
+            }
+            reused_slot_vectors|=static_cast<std::uint8_t>(spill);
+        }
         if (m==ZYDIS_MNEMONIC_VZEROALL) {
             untouched_xmm=0;
             s.vector=0;
@@ -3229,7 +3336,7 @@ struct Probe {
         }
 
         const bool clear=zero(ins,ops);
-        const bool mask_constant=(s.vector || has_lane_copies) && constant_mask(ins,ops);
+        const bool mask_constant=(s.vector || has_lane_copies) && xmm_constant_mask(ins,ops);
         // SBB r,r consumes CF, checked by flags() above. It does not
         // consume the old register or necessarily produce zero.
         const bool borrow=m==ZYDIS_MNEMONIC_SBB && ins.operand_count_visible==2 &&
@@ -3773,6 +3880,7 @@ struct Probe {
         auto pad=s;
         pad.off=found->entry-base;
         pad.exceptional=true;
+        pad.imports.call(false);
         const auto volatile_regs=initial_args|1u|(3u<<10);
         for (unsigned reg=0;reg<16;++reg) if (volatile_regs&(1u<<reg)) {
             pad.values[reg]={};
@@ -3890,10 +3998,19 @@ struct Probe {
             if (!memory(s,base+s.off-ins.length,dest,64,false,nullptr,nullptr,false,stack_target)) return false;
         }
         InputProbe child;
+        const auto site=tail ? ImportSite::General : ImportSite::OrdinaryCall;
         unsigned unchanged_self=0;
-        if (!unix_abi && dest.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-            const auto name=ordinary_import_target_name(image,base+s.off-ins.length,ins,dest);
-            child.inputs=runtime_inputs(name,child.end,child.byte_character);
+        if (!unix_abi && (dest.type==ZYDIS_OPERAND_TYPE_MEMORY ||
+            (dest.type==ZYDIS_OPERAND_TYPE_REGISTER && s.imports.live))) {
+            const auto name=dest.type==ZYDIS_OPERAND_TYPE_MEMORY ?
+                ordinary_import_target_name(image,base+s.off-ins.length,ins,dest) :
+                s.imports.name(image,base+s.off-ins.length,ins,dest);
+            child=runtime_probe(name,nullptr,site);
+            // A retained IAT value proves an ordinary imported argument
+            // layout. It must not suppress a continuation that CFG and
+            // unwind recovery still retain for this indirect transfer.
+            if (dest.type==ZYDIS_OPERAND_TYPE_REGISTER && !child.closed_return &&
+                !child.header_parameters && (!child.stack_bytes || child.end!=CallEnd::Returns)) child={};
             if (next) next->fixed_import=child.inputs.resolved && child.inputs.encoded;
         }
         if (dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative) {
@@ -3916,8 +4033,10 @@ struct Probe {
                         unchanged_self|=1u<<reg;
             } else if (destination>0 && destination<=UINT32_MAX) {
                 const auto at=static_cast<U32>(destination);
-                if (!unix_abi) child=import_probe(image,at);
+                if (!unix_abi) child=import_probe(image,at,site);
                 if (next) next->fixed_import=child.inputs.resolved && child.inputs.encoded;
+                if (!unix_abi && !child.inputs.resolved && child.end==CallEnd::Returns)
+                    child=guarded_transfer(image,at);
                 // Permit a longer chain of short, straight tail forwarders.
                 // Ordinary calls still share the fixed shallow depth budget.
                 if (!child.inputs.resolved && child.end==CallEnd::Returns &&
@@ -3936,6 +4055,11 @@ struct Probe {
                     child=late_helper(s,at);
                 }
             }
+        }
+        if ((child.inputs.unsupported_vectors && s.extra_xmm) ||
+            s.extra_xmm.transferred()) {
+            unsupported_vectors=input_conflict=true;
+            return false;
         }
         if (!depth) deferred_stop|=child.deferred_stop;
         bool passes_frame=false,passes_home=false;
@@ -4272,6 +4396,11 @@ struct Probe {
             (rax==HelperRax::Unchanged && !child.stored && (s.narrow_values&1u) &&
              !s.values[0].origin && !s.call_results[0] && !s.aliases[0]));
         if (tail) {
+            const bool checked=child.closed_return && !child.stack_bytes && !child.inputs.stack[0] &&
+                !passes_frame && !s.frame_escaped && !child.inputs.required && !child.inputs.unresolved;
+            verified_tail|=checked;
+            all_tails_closed&=checked;
+            all_tails_fresh&=checked && child.supplies_rax;
             unverified_tail|=!child.returning_prefix || !child.inputs.resolved ||
                 child.inputs.bounded_body || child.inputs.unresolved || child.inputs.required ||
                 child.inputs.encoded || !child.reads_stack_only;
@@ -4320,11 +4449,15 @@ struct Probe {
         // local helper whose complete body leaves that lane untouched.
         if (!depth && !layout && next && child.untouched_xmm)
             next->remember(s,child.untouched_xmm);
+        const auto kept_extra=s.extra_xmm.retained(child.untouched_xmm);
         s.clobber_volatile_xmm();
+        s.extra_xmm=kept_extra;
         s.flags=ZYDIS_CPUFLAG_DF;
         // The "came from a call" bit only guards checks on an encoded
         // return or on the outer query. In an anonymous helper, keep all
         // possible input aliases but let otherwise identical paths join.
+        unknown_result_call|=!child.supplies_rax && !narrow;
+        only_scalar_imports&=child.scalar_import;
         const auto result_tag=depth && !layout ? 0u : 1u;
         if (narrow) {
             s.narrow_values|=1u;
@@ -4499,6 +4632,8 @@ struct Probe {
                 return false;
             }
             const auto category=ins.meta.category;
+            if (!unix_abi && category!=ZYDIS_CATEGORY_CALL && category!=ZYDIS_CATEGORY_UNCOND_BR)
+                s.imports.step(image,base+s.off-ins.length,ins,ops);
             // As for register inputs, Win64 preserves XMM6..XMM15.
             if (category==ZYDIS_CATEGORY_CALL) stack_values.live&=~0x3fu;
             // A loop over an argument's home often ends at another
@@ -4560,6 +4695,10 @@ struct Probe {
                 derived_width=true;
             }
             if (category==ZYDIS_CATEGORY_RET) {
+                if (s.extra_xmm.returned()) {
+                    unsupported_vectors=input_conflict=true;
+                    return false;
+                }
                 if (s.exceptional || ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_count_visible ||
                     ins.operand_width!=64 || s.stack[4] || s.bounded(4)) return false;
                 retain_alternatives(s);
@@ -4569,6 +4708,8 @@ struct Probe {
                 }
                 const auto v=s.values[0];
                 inherited_result|=v.origin && (v.bytes&1u);
+                inherited_bytes|=v.origin && v.bytes;
+                returns_call_result|=(s.call_results[0]&1u)!=0;
                 // A byte or word copied into EAX can carry stale upper
                 // bytes of a nonvolatile register. Treat this exit as open,
                 // never as a use, a return-width proof or an alias proof.
@@ -4683,13 +4824,17 @@ struct Probe {
                     continue;
                 }
                 const bool tail=category==ZYDIS_CATEGORY_UNCOND_BR;
-                if (tail && dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                const bool indirect_tail=tail && dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE;
+                if (indirect_tail) {
                     if (local_dispatch(s,base+s.off-ins.length)) return !inconsistent_decode;
                     if (dest.type==ZYDIS_OPERAND_TYPE_REGISTER && bytes.size()<extent) window_dispatch=true;
-                    unknown_jump=true;
                 }
-                if (leaf_only && (!tail || dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)) return false;
+                if (leaf_only && (!tail || indirect_tail)) {
+                    unknown_jump|=indirect_tail;
+                    return false;
+                }
                 if (!tail && !origin && stack_allocation(s,ins)) {
+                    s.imports.call(false);
                     zeros={};
                     allocation.reset();
                     continue;
@@ -4705,16 +4850,25 @@ struct Probe {
                         descending_probe(image,static_cast<U32>(target))) {
                         if (!read(s,ZYDIS_REGISTER_RAX,64)) return false;
                         allocation.capture(bytes,starts,origin,s.off-ins.length,jump);
+                        s.imports.call(false);
                         s.flags=ZYDIS_CPUFLAG_DF;
                         continue;
                     }
                 }
                 next.stop=next.fixed_import=false;
-                if (!transfer(s,ins,ops,tail,&next,zeros.reloaded)) return false;
+                if (!transfer(s,ins,ops,tail,&next,zeros.reloaded)) {
+                    unknown_jump|=indirect_tail;
+                    return false;
+                }
+                if (indirect_tail && !next.fixed_import) unknown_jump=true;
+                uses_fixed_import|=next.fixed_import;
                 if (tail || next.stop) return true;
+                s.imports.call(next.fixed_import);
                 if (!depth && !unix_abi && !layout && !extended && !possible_handler && !cleanups &&
                     !shared_lifetime && !leaf_only && bytes.size()==extent &&
-                    (s.off==extent || bytes[s.off]==0xcc) &&
+                    (s.off==extent || bytes[s.off]==0xcc ||
+                     (extent-s.off<=8 && std::all_of(bytes.begin()+s.off,bytes.end(),
+                         [](auto b){return b==0x90 || b==0xcc;}))) &&
                     dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative) {
                     // A boundary or breakpoint is only a candidate.
                     // Require independent proof of no fall-through.
@@ -4998,7 +5152,18 @@ struct Probe {
         // return. A possible VTT could still shift the arguments. Use
         // only the fully observed bank and consecutive stack reads,
         // matching every declared width and every local setter.
-        if (shared_lifetime && (!extended || extended->unknown_return || extended->optional_object ||
+        // With only scalar parameters after this, a VTT would shift
+        // the very first scalar to XMM2. Require every declared low
+        // lane from XMM1 onward, a full receiver write and no other
+        // input. An independent local submission must match the bank.
+        const bool scalar_ctor=shared_lifetime && extended && !extended->unknown_return &&
+            !extended->optional_object && extended->count>=2 && extended->count<=4 &&
+            extended->floating==(1u<<extended->count)-2u && scalar_vectors==extended->floating &&
+            observed==1 && reads[win[0]]==64 && (direct_stores&(1u<<win[0])) &&
+            !integer.unresolved && !incomplete && !possible_handler && !self_call &&
+            !stack_bytes && !stack_overwrite && !written_slots && !scratch_homes && !require_home &&
+            !reused_homes && !indirect_return_storage && !return_entry_pointer && !returned_inputs;
+        if (shared_lifetime && !scalar_ctor && (!extended || extended->unknown_return || extended->optional_object ||
             !stack_bytes || (observed|scalar_vectors)!=15 || (scalar_vectors&~typed_vectors) ||
             written_slots || stack_overwrite || require_home || scratch_homes ||
             (indirect_return_storage&~(1u<<win[0])))) return {};
@@ -5059,6 +5224,7 @@ struct Probe {
         const bool named_gap=missing && extended && stack_bytes && !partial && std::popcount(occupied)>=2;
         if (missing && !named_gap && !caller_gap && (layout || extended || (missing&~integer.unresolved))) return {};
         WinCallTrial candidate;
+        candidate.site_only=scalar_ctor;
         candidate.peers=full_trial || (partial && stack_bytes) || open_float || caller_gap || forwarded_bank;
         candidate.vectors=static_cast<std::uint8_t>(scalar_vectors|trailing);
         if (!extended) candidate.typed_setup=static_cast<std::uint8_t>(scalar_vectors&~typed_vectors);
@@ -5505,7 +5671,7 @@ struct Probe {
             const bool returning=depth && !unix_abi && complete && !unknown_jump && !open_tail &&
                 (normal_exit || direct_tail) && !return_storage && !indirect_return_storage &&
                 !high_reads && inputs.count && !inputs.bounded_body;
-            return InputProbe{inputs,stored_inputs,returned_inputs,CallEnd::Returns,
+            InputProbe result{inputs,stored_inputs,returned_inputs,CallEnd::Returns,
                 frame_only && !incomplete && exit_seen,complete ? possible_returns : ~0u,separate,kept,unused,returning,
                 depth==1 && !unix_abi && exhausted && !rejected_flow && !input_conflict &&
                     !unknown_jump && !tail_transfer && !possible_handler && !return_storage &&
@@ -5523,6 +5689,16 @@ struct Probe {
                     inputs.resolved && inputs.count==1 && !inputs.vectors && !stack_bytes &&
                     !inputs.required && !inputs.unresolved && !inputs.encoded,
                 vectors,complete ? helper_rax() : HelperRax::Unknown};
+            result.closed_return=!unix_abi && complete && !incomplete && !unknown_jump && !open_tail &&
+                (normal_exit || verified_tail) && all_tails_closed && !possible_handler && !shared_lifetime &&
+                !stack_argument_address && !stack_bytes && !written_slots && !require_home && !scratch_homes &&
+                !return_storage && !indirect_return_storage && !padded_fallthrough && !self_call &&
+                inputs.resolved && !inputs.bounded_body && !inputs.unresolved && !inputs.required &&
+                !inputs.stack[0] && !inputs.alternatives && !inputs.trial;
+            result.supplies_rax=result.closed_return && all_tails_fresh && !inherited_result &&
+                !partial_rax_exit && !returned_inputs && !uncertain_flow &&
+                !(unknown_result_call && (depth || returns_call_result));
+            return result;
         };
         while (next_path<queued) {
             if (walk(path(next_path++))) continue;
@@ -5627,10 +5803,20 @@ struct Probe {
             !reused_homes && !require_home && !scratch_homes && normal_exit && !uncertain_flow &&
             !self_call && !direct_tail && !open_tail && !unknown_jump && !written_slots &&
             !scalar_vectors && !pending_vectors && !high_reads && !stored_inputs;
+        // Writing a pointee such as an ordinary out parameter does
+        // not rule out a scalar status. Every actual RET must define
+        // a narrow RAX, with no pointer echo, and every position must
+        // have a direct consumer. The aligned import remains an open
+        // exit. Demand independent definitions in this very caller.
+        const bool padded_scalar=padded_fallthrough && !independent_scalar_exit && narrow_exit &&
+            !wide_exit && !unchanged_rax_exit && !partial_rax_exit && !uncertain_return &&
+            !return_entry_pointer && !stack_bytes && !stack_overwrite && !addressed_slots &&
+            scalar_vectors && !layout && !extended && !shared_lifetime && !bounded_callee &&
+            !unsupported_vectors && !exhausted && !rejected_flow;
         if (require_trial && ((observed|typed_vectors)!=15 || (!stack_bytes && !scalar_vectors) ||
             (reused_homes && padded_fallthrough) ||
             (reused_homes&~observed) || returned_inputs || (uncertain_return && (stored_inputs || reused_homes)) ||
-            require_home || scratch_homes || !normal_exit || !independent_scalar_exit || uncertain_flow ||
+            require_home || scratch_homes || !normal_exit || (!independent_scalar_exit && !padded_scalar) || uncertain_flow ||
             return_storage || indirect_return_storage || self_call || direct_tail || open_tail || unknown_jump ||
             possible_handler || written_slots || (scalar_vectors&~typed_vectors))) input_conflict=true;
         if (require_home) {
@@ -5674,6 +5860,7 @@ struct Probe {
             auto scalar=require_trial ? CallInputs{} : scalar_layout(result,observed);
             if (!scalar.resolved && !scalar.stack[0] && !scalar.vectors)
                 scalar.trial=scalar_trial(result,observed);
+            if (scalar.trial && padded_scalar) scalar.trial.site_only=true;
             return summary(scalar);
         }
         // Keep these reads for the current call's physical display.
@@ -5785,7 +5972,18 @@ struct Probe {
             const bool observed_prefix=result.count && observed==(1u<<result.count)-1;
             // A normal exit with zero-extended EAX rules out echoing an
             // arbitrary return-storage pointer omitted by an Itanium name.
+            // A qualified member can leave this unused and forward its
+            // result from a verified, scalar-only import. The import has
+            // no address input, so it cannot fill a hidden destination.
+            // This supplies neither an RAX width nor an implicit setter.
+            const bool member_transfer=layout->qualified_member && !depth && !unix_abi &&
+                result.count>=2 && result.required==1 && observed==(1u<<result.count)-2u &&
+                uncertain_return && only_scalar_imports && normal_exit && !tail_transfer &&
+                !possible_handler && !incomplete && !uncertain_flow && !self_call && !high_only &&
+                !stored_inputs && !returned_inputs && !possible_returns && !return_entry_pointer &&
+                !return_storage && !indirect_return_storage;
             const bool return_corroborated=!layout->unknown_return || narrow_exit ||
+                member_transfer ||
                 (exit_seen && !uncertain_flow && !uncertain_return && !return_entry_pointer);
             const bool declared_trial=!depth && !unix_abi && observed && result.required &&
                 result.corroborate && layout->optional_object && result.count==layout->count &&
@@ -5894,9 +6092,14 @@ bool leaf_entry(const Image &image,U32 target,const PeSection &section) {
             const auto dest=std::int64_t(pc)+ins.length+ops[0].imm.value.s;
             if (dest>=start && dest<target) branches.set(static_cast<unsigned>(dest-start));
             else {
-                if (!closed || dest<=0 || dest>=UINT32_MAX) return false;
-                const auto piece=image.runtime_piece(static_cast<U32>(dest));
-                if (!piece || piece->entry!=dest || piece->begin!=dest) return false;
+                if (dest<=0 || dest>=UINT32_MAX || dest==target) return false;
+                const auto address=static_cast<U32>(dest);
+                const auto piece=image.runtime_piece(address);
+                // A preceding leaf may branch to an ordinary import
+                // thunk and return on its fallthrough arm. Keep the
+                // latter open until its own terminator is decoded.
+                if (!(closed && piece && piece->entry==dest && piece->begin==dest) &&
+                    !import_probe(image,address).inputs.resolved) return false;
             }
         }
         for (unsigned i=0;i<ins.operand_count;++i)
@@ -5904,6 +6107,79 @@ bool leaf_entry(const Image &image,U32 target,const PeSection &section) {
                 (ops[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) && gpr_number(ops[i].reg.value)==4) return false;
     }
     return closed && (branches&~starts).none();
+}
+
+// Validate the entire conditional leaf, including the null-result
+// exit. Every guard must inspect an unchanged integer position of
+// the independently authenticated provider. A local symbol naming
+// additional inputs, an unproved jump or an interior entry stops us.
+InputProbe guarded_transfer(const Image &image,U32 target,WinImportResult *kind) {
+    if (!image.import_directory.present || image.symbols) return {};
+    const auto original=image.at(target,true);
+    auto bytes=original;
+    if (bytes.size()<7) return {};
+    if (bytes.front()==0xf3 && !std::memcmp(bytes.data(),"\xf3\x0f\x1e\xfa",4))
+        bytes=bytes.subspan(4);
+    const unsigned prefix=bytes.front()>=0x40 && bytes.front()<=0x4f;
+    if (bytes[prefix]!=0x85 && bytes[prefix]!=0x83) return {};
+    if ((image.has_entry() && target==image.pe.entry_rva) || image.runtime_piece(target) ||
+        image.go_code(target) || image.vectorcall_entry(target)) return {};
+    const auto label=linkage_name(image,target);
+    if (!label || !label->primary.empty()) return {};
+    std::array<unsigned,4> guards{};
+    U32 failed=0;
+    InputProbe child;
+    WinImportResult result{};
+    for (unsigned i=0;i<4;++i) {
+        Ins ins;
+        Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(bytes,ins,ops) || ins.operand_count_visible!=2 ||
+            ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || (ops[0].size!=32 && ops[0].size!=64))
+            return {};
+        const auto reg=ops[0].reg.value;
+        const bool test=ins.mnemonic==ZYDIS_MNEMONIC_TEST &&
+            ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value==reg;
+        const bool cmp=ins.mnemonic==ZYDIS_MNEMONIC_CMP &&
+            ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !ops[1].imm.value.u;
+        if (!test && !cmp) return {};
+        const auto id=gpr_number(reg);
+        const auto slot=id==1 ? 0 : id==2 ? 1 : id==8 ? 2 : id==9 ? 3 : -1;
+        if (slot<0 || guards[slot]) return {};
+        guards[slot]=ops[0].size;
+        bytes=bytes.subspan(ins.length);
+        if (!intel_decoder().read(bytes,ins,ops) || ins.operand_count_visible!=1 ||
+            ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[0].imm.is_relative) return {};
+        bytes=bytes.subspan(ins.length);
+        const auto dest=std::int64_t(target)+static_cast<std::int64_t>(original.size()-bytes.size())+
+                        ops[0].imm.value.s;
+        if (dest<=0 || dest>UINT32_MAX) return {};
+        const auto addr=static_cast<U32>(dest);
+        if (ins.mnemonic==ZYDIS_MNEMONIC_JZ) {
+            if (failed && addr!=failed) return {};
+            failed=addr;
+            continue;
+        }
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_JNZ || bytes.size()<3 ||
+            (bytes[0]!=0x31 && bytes[0]!=0x33) || bytes[1]!=0xc0 || bytes[2]!=0xc3) return {};
+        const auto used=static_cast<unsigned>(original.size()-bytes.size()+3);
+        if (used>UINT32_MAX-target || (failed && failed!=target+used-3) ||
+            (addr>=target && addr<target+used) || (image.has_entry() && addr==image.pe.entry_rva) ||
+            image.go_code(addr) || image.runtime_piece(addr)) return {};
+        child=runtime_probe(ordinary_import_thunk_name(image,addr),&result);
+        const auto &in=child.inputs;
+        if (!child.closed_return || !child.supplies_rax || !in.count || in.count>guards.size() ||
+            in.vectors || in.unresolved || in.alternatives || in.required) return {};
+        for (unsigned n=0;n<guards.size();++n)
+            if (guards[n] && (n>=in.count || guards[n]!=in.bits[n])) return {};
+        const auto *section=image.readonly_section(target,used,true);
+        if (!section || image.inferred_length(target,used)!=used || !image.contiguous_code(target,used) ||
+            !image.loader_unchanged(target,used) || !leaf_entry(image,target,*section)) return {};
+        if (image.coff) if (const auto next=image.coff->load(image).next_named_address(target))
+            if (*next<target+used) return {};
+        if (kind) *kind=result;
+        return child;
+    }
+    return {};
 }
 
 // A tail transfer with no argument or stack changes can be checked
@@ -6040,8 +6316,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     if (encoding.incompatible) return {};
     const auto &layout=encoding.layout;
     const bool shared=!raw->alternate.empty();
-    if (!image.sysv_abi() && layout && layout->extended_win64() &&
-        (depth || (shared && layout->count<=4))) return {};
+    if (!image.sysv_abi() && layout && layout->extended_win64() && depth) return {};
     if (shared && !layout) return {};
 
     const auto bytes=image.at(target,true);
@@ -6083,6 +6358,12 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     Probe probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
                 inferred_leaf,shared,possible_handler);
     auto result=probe.run();
+    if (probe.unsupported_vectors) return {CallInputs{.unsupported_vectors=true}};
+    if (probe.reused_slot_vectors) {
+        if (!probe.verify_reuse(result.inputs)) return {CallInputs{.unsupported_vectors=true}};
+        result.inputs.reused_slot_vectors=probe.reused_slot_vectors;
+        return result;
+    }
     if (!depth && !image.sysv_abi() && !result.inputs.resolved && !result.inputs.encoded &&
         !result.inputs.trial && !result.inputs.caller_trial && piece && piece->win64_unwind &&
         piece->entry_end==piece->end)
@@ -6093,6 +6374,29 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     result.deferred_stop=probe.deferred_stop && !probe.input_conflict && !probe.inconsistent_decode &&
         !probe.displaced && !probe.return_storage && !probe.indirect_return_storage && !probe.unknown_jump &&
         (!depth || probe.normal_exit);
+    // A plain C symbol supplies no argument count. Require independent
+    // physical closure. A read-free direct tail is admissible only after
+    // its child proved the same stack bound. Caller setup is checked later.
+    const bool plain=!layout && !raw->primary.starts_with("_Z") &&
+        std::ranges::all_of(raw->primary,[](unsigned char c) {
+            return (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') || c=='_';
+        });
+    if (!depth && !image.sysv_abi() && !shared && plain && !result.inputs.count &&
+        !result.inputs.trial && !result.inputs.encoded && !result.inputs.unresolved &&
+        !result.inputs.stack[0] && !probe.inconsistent_decode && !probe.exhausted && !budget.cycles &&
+        probe.physical_ready && !probe.uncertain_flow && !probe.rejected_flow && !probe.incomplete &&
+        !probe.scalar_vectors && !probe.pending_vectors && !probe.stored_inputs && !probe.returned_inputs &&
+        !probe.displaced && !probe.frontier && !probe.addressed_slots && !probe.reused_homes &&
+        !probe.stack_argument_address && !probe.stack_bytes && !probe.written_slots &&
+        !probe.require_home && !probe.scratch_homes && !probe.return_storage && !probe.indirect_return_storage &&
+        std::ranges::none_of(Probe::win,[&](auto reg){return probe.reads[reg]!=0;}) &&
+        (result.closed_return || (!piece && probe.normal_exit && !probe.tail_transfer &&
+          result.inputs.resolved && result.inputs.closed_stack && !probe.inherited_result &&
+          !probe.partial_rax_exit)) &&
+        n==extent && image.readonly_section(target,n,true) && image.loader_unchanged(target,n)) {
+        result.inputs.empty_trial=true;
+        result.inputs.closed_stack=true;
+    }
     if (!depth && !image.sysv_abi() && !shared && (raw->primary.empty() || (layout && !layout->count)) &&
         piece && piece->win64_unwind && piece->entry_end==piece->end &&
         !result.inputs.count && !result.inputs.trial && !probe.input_conflict &&
@@ -6114,10 +6418,19 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             !probe.pending_vectors && !probe.scalar_vectors && !probe.require_home && !probe.scratch_homes &&
             !probe.reused_homes && !probe.padded_fallthrough && !probe.stored_inputs && !probe.returned_inputs &&
             !probe.displaced && std::ranges::none_of(Probe::win,[&](auto reg){return probe.reads[reg];})) {
+            // An explicit void parameter list can still have a
+            // receiver or result pointer in the first ordinal. An
+            // additional hidden ordinal would need the first one
+            // too. The direct, stored, returned and forwarded RCX
+            // checks exclude that case. Keep every ordinal for an
+            // anonymous body until onward transfers are checked.
+            const auto possible=layout && !layout->count ?
+                (1u<<Probe::win[0]) : probe.initial_args;
             if (probe.normal_exit && !probe.open_tail && !probe.direct_tail &&
-                !(probe.frontier&(1u<<Probe::win[0]))) {
+                !(probe.frontier&possible)) {
                 result.inputs.empty_trial=true;
                 result.inputs.closed_stack=true;
+                result.inputs.audit_empty_vectors=probe.deferred_vectors && !layout && !result.inputs.resolved;
             } else if (!probe.forwarded32 && !probe.forwarded64 && !probe.addressed_slots &&
                        !probe.rejected_flow && !result.inputs.resolved && !result.inputs.encoded) {
                 result.inputs.empty_peers=true;
@@ -6126,10 +6439,19 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     }
     if (!depth && !image.sysv_abi() && !shared && !result.inputs.count &&
         result.inputs.closed_stack && (result.inputs.resolved || result.inputs.empty_trial) &&
-        probe.normal_exit && !probe.inherited_result && !probe.uncertain_flow && !probe.returned_inputs &&
-        !probe.input_conflict && !probe.partial_rax_exit && !probe.open_tail && !probe.direct_tail &&
+        (probe.normal_exit || (result.closed_return && probe.verified_tail)) &&
+        !probe.inherited_result && !probe.uncertain_flow && !probe.returned_inputs &&
+        probe.all_tails_fresh && !(probe.unknown_result_call && probe.returns_call_result) &&
+        !probe.input_conflict && !probe.partial_rax_exit && !probe.open_tail &&
+        (!probe.direct_tail || result.closed_return) &&
         !probe.inconsistent_decode && !probe.exhausted)
         result.inputs.fresh_result=true;
+    if (!depth && !image.sysv_abi() && !layout && !result.inputs.count && !result.inputs.trial &&
+        !result.inputs.stack[0] && !result.inputs.encoded && probe.normal_exit && probe.frame_only &&
+        probe.inherited_bytes && !probe.terminal_import && !probe.open_tail && !probe.direct_tail) {
+        result.inputs.ambiguous_empty=true;
+        result.inputs.fresh_result=false;
+    }
     // Even an anonymous leaf with an indirect exit may have a definite
     // memory read before any branch. Pass only that positive witness,
     // never its open register bank or the suffix of its stack.
@@ -6645,6 +6967,67 @@ InputEncoding win64_site_encoding(const Image &image,U32 target) {
     return input_encoding(image,target,name->primary);
 }
 
+// Two different member names may transport an unchanged receiver.
+// Compare the whole qualified owner and exact argument spelling. A
+// different prefix changes the meaning of substitution references.
+// The symbols alone cannot disambiguate an aggregate-return shift.
+bool win64_same_member_inputs(const Image &image,U32 caller,U32 target,
+                              const CallInputs &in,unsigned &work) {
+    if (work<2 || image.sysv_abi() || caller==target || !in.resolved || !in.encoded ||
+        in.count<2 || in.count>4 || in.required!=1 || in.unresolved || in.vectors ||
+        in.stack[0] || in.trial || in.bounded_body || in.alternatives ||
+        image.vectorcall_entry(caller) || image.vectorcall_entry(target) ||
+        image.go_code(caller) || (image.has_entry() && image.pe.entry_rva==caller)) return false;
+    work-=2;
+    const auto named=[&](U32 entry,MemberKey &key) {
+        const auto name=linkage_name(image,entry);
+        if (!name || !name->alternate.empty() || !name->primary.starts_with("_ZN")) return false;
+        const auto sig=itanium_inputs(name->primary,false,4,nullptr,&key);
+        if (!sig.layout || !sig.layout->qualified_member || sig.layout->count!=in.count ||
+            sig.layout->floating || sig.incompatible || key.owner.empty()) return false;
+        for (unsigned i=0;i<in.count;++i)
+            if (!in.bits[i] || in.bits[i]!=sig.layout->bits[i]) return false;
+        return true;
+    };
+    MemberKey a,b;
+    if (!named(caller,a) || !named(target,b) || a!=b) return false;
+    const auto plain=[&](const WinEntryReads &r) {
+        return r.complete && r.normal && !r.conflict && !r.indexed && !r.escaped &&
+            !r.returned_storage && !r.modified && !r.self_call && !r.untraced &&
+            std::ranges::none_of(r.bytes,[](auto mask){return mask!=0;});
+    };
+    auto entry=cached_stack_reads(image,caller,work);
+    if (!plain(entry)) return false;
+    win64_forwarded_reads(image,entry,work);
+    if (!work || entry.gpr[0] || entry.demanded[0] || (entry.saved_home&1) ||
+        (entry.through&1) || entry.xmm[0]) return false;
+    const auto body=cached_stack_reads(image,target,work);
+    if (!plain(body) || body.through || body.gpr[0] || body.demanded[0] || body.xmm[0] ||
+        (body.saved_home&1)) return false;
+    for (unsigned i=1;i<in.count;++i) {
+        const auto mask=(1u<<(in.bits[i]/8))-1;
+        if (body.demanded[i]!=mask || entry.demanded[i]!=mask || body.xmm[i] || entry.xmm[i]) return false;
+    }
+    return true;
+}
+
+unsigned win64_matching_records(const Image &image,U32 caller,U32 target) {
+    if (image.sysv_abi() || caller==target || image.vectorcall_entry(caller) ||
+        image.vectorcall_entry(target) || image.go_code(caller)) return 0;
+    const auto named=[&](U32 entry,RecordKeys &keys) {
+        const auto name=linkage_name(image,entry);
+        if (!name || !name->alternate.empty() || !name->primary.starts_with("_Z")) return false;
+        constexpr unsigned capacity=static_cast<unsigned>(EncodedInputs{}.bits.size());
+        const auto sig=itanium_inputs(name->primary,false,capacity,&keys);
+        return sig.layout && !sig.incompatible && !sig.layout->optional_object;
+    };
+    RecordKeys a,b;
+    if (!named(caller,a) || !named(target,b)) return 0;
+    unsigned mask=0;
+    for (unsigned i=0;i<a.size();++i) if (!a[i].empty() && a[i]==b[i]) mask|=1u<<i;
+    return mask;
+}
+
 InputEncoding call_input_encoding(const Image &image,U32 target) {
     const auto name=linkage_name(image,target);
     auto result=name ? input_encoding(image,target,name->primary) : InputEncoding{{},true};
@@ -6717,7 +7100,8 @@ WinEntryReads cached_stack_reads(const Image &image,U32 target,unsigned &work) {
     }
     const auto before=work;
     const auto reads=win64_stack_reads(image,target,work);
-    if (allowance==win64_read_limit || allowance==win64_helper_limit) {
+    if (allowance==win64_read_limit || allowance==win64_helper_limit ||
+        allowance==win64_relay_limit) {
         std::lock_guard lock(cache.mutex);
         (*cache.reads)[index]={target,allowance,before-work,reads};
     }
@@ -6729,6 +7113,24 @@ CallInputs scalar_import_inputs(std::string_view linkage) {
     bool byte_character=false;
     const auto result=runtime_inputs(linkage,end,byte_character);
     return result.vectors ? result : CallInputs{};
+}
+
+CallInputs fixed_win64_import_inputs(std::string_view linkage,WinImportResult *kind,unsigned outgoing_slots) {
+    const auto result=runtime_probe(linkage,kind);
+    if (result.closed_return) return result.inputs;
+    if (!outgoing_slots || !result.stack_bytes || result.stack_bytes.slots()>outgoing_slots ||
+        !result.inputs.resolved || !result.inputs.encoded || result.end!=CallEnd::Returns) return {};
+    if (kind) *kind=import_result(linkage.substr(linkage.find('!')+1));
+    return result.inputs;
+}
+
+CallInputs guarded_win64_inputs(const Image &image,U32 target,WinImportResult &kind) {
+    return guarded_transfer(image,target,&kind).inputs;
+}
+
+bool fixed_win64_rax_result(std::string_view linkage) {
+    const auto result=runtime_probe(linkage);
+    return result.closed_return && result.supplies_rax && !result.inputs.vectors;
 }
 
 CallInputs call_inputs(const Image &image,U32 target) {
@@ -6745,6 +7147,8 @@ CallInputs call_inputs(const Image &image,U32 target) {
     constexpr unsigned win_closed_stack=1u<<13,win_scalar_layout=5,win_declared_stack=6;
     // A scalar tag with no register digits is never a real layout.
     const auto trial_key=(std::uint64_t(target)<<32)|win_scalar_layout;
+    const auto incompatible_key=(std::uint64_t(target)<<32)|7u;
+    if (memo==incompatible_key && !image.sysv_abi()) return {.unsupported_vectors=true};
     if (memo==trial_key && !image.sysv_abi()) {
         std::lock_guard lock(cache.mutex);
         const auto &slot=cache.trial(index,target);
@@ -6822,6 +7226,10 @@ CallInputs call_inputs(const Image &image,U32 target) {
     U32 forward=0;
     const auto initial=inspect(image,target,budget,0,nullptr,&forward);
     auto result=initial.inputs;
+    if (result.unsupported_vectors) {
+        word.store(incompatible_key,std::memory_order_relaxed);
+        return result;
+    }
     // Never change an already supported layout to make room for another
     // path. Require the retry to keep every observed slot and width.
     const bool child_stop=initial.deferred_stop && !budget.repeated && !initial.stack_bytes && !result.trial &&
@@ -6952,10 +7360,13 @@ CallInputs call_inputs(const Image &image,U32 target) {
             if (result.stack[i]>use.stack[i]) compatible=false;
         if (compatible) result.stack_use=use;
     }
+    if (!image.sysv_abi() && result.caller_trial && !budget.cycles)
+        win64_check_suffix(image,target,result);
     // Keep the single-word encoding and hot cache unchanged for
     // the common case. Longer layouts and declared scalar imports
     // need the full record. The compact scalar tag has no encoded bit.
     if (result.trial || result.stack_use || result.stack[8] || result.stack_floating || result.empty_peers ||
+        result.reused_slot_vectors || result.audit_empty_vectors || result.ambiguous_empty ||
         (result.encoded && (result.vectors || result.empty_trial))) {
         std::lock_guard lock(cache.mutex);
         if (!cache.trials) cache.trials=std::make_unique<Image::InputSummaries::Trials>();

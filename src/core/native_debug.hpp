@@ -28,7 +28,9 @@ public:
         unsigned gpr_bits() const {return kind==Kind::Float ? 0 : bits;}
         std::string description() const;
     };
-    struct Variable { std::string type,name; };
+    // Keep the integer storage spelling for ABI checks. The optional
+    // enum name does not imply that a particular value is enumerated.
+    struct Variable { std::string type,name,enumeration{}; };
     struct MemberOperator {
         unsigned inputs=0; // including this
         bool self_reference=false;
@@ -60,6 +62,9 @@ public:
         unsigned address_length=0;
         // A proved row-major rank-2 member; array_count is still the total.
         std::uint32_t array_columns=0;
+        // For a bit field, offset addresses the byte containing its
+        // least significant bit. bit_offset is relative to this byte.
+        unsigned bit_offset=0,bit_size=0;
     };
     // A local and a zero-based parameter occupy the same physical register
     // throughout [begin,end). Only a fully covered instruction can use it.
@@ -73,6 +78,11 @@ public:
         Variable result;
         std::vector<Variable> parameters;
         std::vector<Member> members;
+        struct VTable {
+            std::string record,owner;
+            std::uint32_t offset;
+        };
+        std::vector<VTable> vtables;
         std::vector<Alias> aliases;
         // A present but empty linkage name means that the declarations
         // cannot establish identity. Never fall back to the short name.

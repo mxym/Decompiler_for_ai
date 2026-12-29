@@ -219,6 +219,37 @@ std::string ordinary_import_target_name(const Image &image,std::uint32_t ip,cons
                                         const ZydisDecodedOperand &operand);
 std::string ordinary_import_thunk_name(const Image &image,std::uint32_t target);
 std::string compact_cpp_symbol(const Image &image,std::string_view raw,bool repeated);
+// A decoding session or worker owns its scratch until it leaves the
+// operation. Only a trivial borrowed pointer lives in thread-local storage.
+// Worker exits can overlap other decoders on MinGW. Do not run an owning
+// C++ TLS destructor during thread teardown. Nested queries reuse the
+// caller's workspace. Without one the decoder can always run uncached.
+class DecoderScope {
+    struct Cache : ZydisVisibleCache {
+        Cache() {
+            std::fill_n(tags, ZYDIS_VISIBLE_SLOTS, 0u);
+            std::fill_n(short_valid, ZYDIS_VISIBLE_EXTENDED_SETS, 0u);
+            std::fill_n(extended_state, ZYDIS_VISIBLE_EXTENDED_SETS, 0u);
+        }
+    };
+    inline static thread_local DecoderScope *current_=nullptr;
+    std::unique_ptr<Cache> cache_;
+    bool tried_=false;
+public:
+    DecoderScope() noexcept { if (!current_) current_=this; }
+    DecoderScope(const DecoderScope &)=delete;
+    DecoderScope &operator=(const DecoderScope &)=delete;
+    ~DecoderScope() { if (current_==this) current_=nullptr; }
+    static ZydisVisibleCache *cache() noexcept {
+        auto *scope=current_;
+        if (!scope) return nullptr;
+        if (!scope->tried_) {
+            scope->cache_.reset(new (std::nothrow) Cache);
+            scope->tried_=true;
+        }
+        return scope->cache_.get();
+    }
+};
 struct IntelDecoder {
     ZydisDecoder decoder;
     ZydisFormatter formatter;
@@ -230,17 +261,7 @@ struct IntelDecoder {
         // high bits. ZydisCalcAbsoluteAddress already handles EIP memory.
         ZydisFormatterSetProperty(&formatter, ZYDIS_FORMATTER_PROP_ADDR_PADDING_ABSOLUTE, 16);
     }
-    static ZydisVisibleCache *operand_cache() {
-        struct Cache : ZydisVisibleCache {
-            Cache() {
-                std::fill_n(tags, ZYDIS_VISIBLE_SLOTS, 0u);
-                std::fill_n(short_valid, ZYDIS_VISIBLE_EXTENDED_SETS, 0u);
-                std::fill_n(extended_state, ZYDIS_VISIBLE_EXTENDED_SETS, 0u);
-            }
-        };
-        static thread_local const std::unique_ptr<Cache> cache(new (std::nothrow) Cache);
-        return cache.get();
-    }
+    static ZydisVisibleCache *operand_cache() { return DecoderScope::cache(); }
     bool read(std::span<const std::uint8_t> bytes, ZydisDecodedInstruction &ins, ZydisDecodedOperand *visible) const {
         if (!visible)
             return ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, nullptr, bytes.data(), bytes.size(), &ins));

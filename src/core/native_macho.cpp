@@ -150,6 +150,7 @@ void read_macho_symbols(const Image &image,NativeSymbols &table) {
         if (!image.at(*rva,true).empty() && ((symbols[4]&1) || starts.empty()))
             table.add_function(*rva,0,label);
         else table.add_name(*rva,label);
+        if ((symbols[4]&0x11)==1) table.exported.emplace_back(label,*rva); // N_EXT, not N_PEXT
     }
 }
 

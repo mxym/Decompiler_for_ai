@@ -234,7 +234,7 @@ void guarded_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
         if (last==code.ops.end() || &last->second!=latch.op ||
             code.ops.at(latch.rva).incoming || code.transfers.contains(last->first)) continue;
         const auto after=std::uint64_t(last->first)+last->second.ins.length;
-        if (!single_entry(image,code,first,after)) continue;
+        if (code.intersects_dispatch(first->first,after) || !single_entry(image,code,first,after)) continue;
         const auto following=std::next(last);
         const bool adjacent=following!=code.ops.end() && (following->first==after || !latch.conditional());
         if (open && (!adjacent || tail+open>=size)) continue;
@@ -406,7 +406,7 @@ void structure_regions(const Image &image,const FunctionCode &code,FunctionBody 
 // still provide the original order.
 void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (!code.back_edge || code.overlap || code.fragment || !code.partial.empty() ||
-        !code.jumps.empty() || !code.switches.empty() || (image.project && image.project->has_comments())) return;
+        !code.jumps.empty() || !code.local_dispatch_closed() || (image.project && image.project->has_comments())) return;
     const auto &index=body.compact_rows;
     const auto size=index.empty() ? body.rows.size() : index.size();
     auto id=[&](std::size_t i) {return index.empty() ? i : index[i];};
@@ -509,7 +509,8 @@ void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
              &last->second!=head.op;++n) ++last;
         if (last==code.ops.end() || &last->second!=head.op || code.transfers.contains(last->first)) continue;
         const auto after=std::uint64_t(last->first)+last->second.ins.length;
-        if (!single_entry(image,code,first,after,enter.branch_edges())) continue;
+        if (code.intersects_dispatch(row(entry).rva,after) ||
+            !single_entry(image,code,first,after,enter.branch_edges())) continue;
 
         if (order.empty()) order.reserve(size);
         while (copied<entry) order.push_back(id(copied++));

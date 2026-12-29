@@ -50,10 +50,15 @@ inline bool between_stack_copies(const ZydisDecodedInstruction &ins,const ZydisD
 enum class StackContinuation { Unknown, Read, Restored };
 StackContinuation stack_continuation(const Image &,const FunctionCode &,std::uint32_t pc,
                                      std::uint32_t writer,unsigned offset,unsigned bits);
+// A result guard can bypass the reload on the failure arm. Use this
+// only with an independent, complete audit of all callee inputs.
+bool guarded_stack_reload(const Image &,const FunctionCode &,std::uint32_t pc,
+                          std::uint32_t writer,unsigned offset,unsigned bits,int frame_base);
 
 struct StackCallCache;
 bool confirm_register_peer(const Image &,std::span<const FlowInstruction>,std::uint32_t pc,
-                           const WinCallTrial &,std::shared_ptr<const StackCallCache> &cache);
+                           const WinCallTrial &,std::shared_ptr<const StackCallCache> &cache,
+                           bool &passed_pointer);
 bool confirm_stack_peer(const Image &,std::span<const FlowInstruction>,std::uint32_t pc,
                         const WinCallTrial &,unsigned &seen,std::shared_ptr<const StackCallCache> &cache);
 
@@ -71,9 +76,13 @@ public:
     bool extra(const Image &,const FunctionCode &,std::uint32_t entry,const CallWindow *,
                std::uint32_t pc,const CallInputs &layout);
 
+    // A fixed Win64 import still needs the actual setup on every edge.
+    bool imported(const Image &,const FunctionCode &,std::uint32_t entry,
+                  std::uint32_t pc,FunctionCode::KnownCall &call);
+
     bool bind_registers(const Image &,const FunctionCode &,std::uint32_t entry,
                         const CallWindow *,std::uint32_t pc,CallInputs &,
-                        FunctionCode::KnownCall &call,bool setup);
+                        FunctionCode::KnownCall &call,bool setup,bool consumes_result=false);
 
     // A successful check replaces only the layout at this instruction.
     // The target's cached input summary is never strengthened here.

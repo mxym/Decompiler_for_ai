@@ -15,6 +15,14 @@
 namespace dfa::native {
 struct Image;
 struct ElfFrames;
+struct ElfRelocations;
+struct ElfExceptions;
+struct ElfEhFrame {
+    std::uint32_t begin=0,end=0,lsda=0,personality=0;
+    bool indirect=false;
+    // Physical .eh_frame offsets, independent of the instruction order.
+    std::uint32_t cie=0,record=0,record_end=0,previous=UINT32_MAX;
+};
 
 // ELF and Mach-O names refer to the mapped input. Layout and named sections
 // are cheap to inspect. Read function and symbol tables only on first use.
@@ -28,6 +36,20 @@ struct NativeSymbols {
     std::vector<Section> sections;
     // Oversized GNU unwind indices stay mapped. Published by load().
     std::shared_ptr<const ElfFrames> large_frames;
+    // A validated static ELF can omit .eh_frame_hdr. Only these
+    // images keep an auxiliary key -> FDE offset map.
+    std::span<const std::uint8_t> unindexed_records;
+    std::uint32_t unindexed_base=0;
+    std::vector<std::pair<std::uint32_t,std::uint32_t>> unindexed_fdes;
+    // Independent lazy views. Point queries need not enumerate
+    // exception paths, resolver slots or xref seeds.
+    std::once_flag relocation_once,exceptions_once;
+    std::shared_ptr<const ElfRelocations> relocations;
+    std::shared_ptr<const ElfExceptions> exceptions;
+    std::vector<ElfEhFrame> protected_frames;
+    std::uint32_t elf_frame_header=0;
+    bool has_elf_unwind=false; // A usable FDE need not have an LSDA.
+    std::vector<std::uint32_t> lsda_limits;
     // Positive proofs for pairs of indexed ELF frames. Each atomic key
     // contains both entries, so concurrent decoders may only evict one.
     mutable std::array<std::atomic<std::uint64_t>,64> split_frames{};
@@ -36,6 +58,15 @@ struct NativeSymbols {
 
     NativeSymbols(Format format,Reader reader,Reader slot_reader=nullptr)
         : format(format), reader(reader), slot_reader(slot_reader) {}
+    using NamedAddress=std::pair<std::string_view,std::uint32_t>;
+    // Export identity is a property of the defining table and binding,
+    // independent of whether the label also has a private definition.
+    std::vector<NamedAddress> exported;
+    std::span<const NamedAddress> definitions() const { return names; }
+    std::span<const std::pair<std::uint32_t,std::string_view>> imported(const Image &image) {
+        load_slots(image);
+        return slots;
+    }
     void add_function(std::uint32_t rva,std::uint32_t size,std::string_view name);
     void add_name(std::uint32_t rva,std::string_view name);
     void ambiguous_name(std::uint32_t rva) { ambiguous_names.push_back(rva); }

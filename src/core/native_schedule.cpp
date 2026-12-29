@@ -2538,8 +2538,15 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
     };
     if (!restored.steps.empty()) {
         Graph direct{image,code,body,original,std::move(restored.steps)};
+        direct.duplicates=std::move(restored.sources);
         for (auto &expr:restored.predicates)
             direct.predicates.push_back({{std::move(expr[0]),std::move(expr[1])}});
+        // A recovered test is rendered from an expression. Link its
+        // representative row after any state-transition sources merge.
+        if (body.track_sources) for (unsigned i=root;i<direct.steps.size();++i) {
+            const auto &s=direct.steps[i];
+            if (s.kind==StepKind::Test && s.compound!=none) direct.predicates[s.compound].sources.push_back(i);
+        }
         direct.expressions=&expressions;
         if (const auto result_cost=arrange(direct)) {
             const auto raw=[](const BodyRow &r){return r.kind==Kind::Assembly || r.short_assembly();};

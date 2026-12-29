@@ -344,17 +344,21 @@ CallbackNotes callback_notes(const Image &image,std::uint32_t entry,const FlowLi
 
 CallbackNotes callback_page(const Image &image,std::uint32_t entry,const FlowListing &code,
                             std::span<const std::uint32_t> sites,CallPredecessors &saved,bool more,
-                            CallCases *cases) {
+                            CallCases *cases,std::span<CallCases> batch) {
     CallbackNotes notes;
+    if (!batch.empty() && batch.size()!=sites.size()) return notes;
     const bool conditional_only=code.partial=="interrupt transfer";
     if (sites.empty() || code.overlapping || (!code.partial.empty() && !conditional_only) || code.resume) return notes;
     xref::FilePointers slots(image);
     // Large functions can have millions of edges. Limit the index to a
     // basic block there, keeping a page of calls independent of graph size.
     auto collect=[&](const xref::TransferPaths &paths) {
+        std::size_t n=0;
         for (auto site:sites) {
             if (paths.decoded) paths.decoded->next_site();
-            auto note=paths.callback(image,slots,site,conditional_only,cases);
+            auto *selection=batch.empty() ? cases : &batch[n++];
+            if (!batch.empty()) selection->callbacks_only=true;
+            auto note=paths.callback(image,slots,site,conditional_only,selection);
             if (!note.empty()) notes.emplace(site,std::move(note));
         }
     };
@@ -615,7 +619,7 @@ static bool local_import_load(const Image &image,const xref::TransferPaths &path
 TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
                              TransferNotes &notes,std::vector<std::uint32_t> &destinations,ByteTables *bytes,
-                             ConditionalTables *conditional,std::vector<std::uint32_t> *call_entries,TransferView view) {
+                             ConditionalTables *conditional,std::vector<std::uint32_t> *call_entries,TransferView view,const FlowListing *parent) {
     // A one-hop field query consumes control-flow edges, including
     // indirect calls into the same function. Dispatch previews are
     // presentation only and can require a separate scan of the image.
@@ -625,6 +629,24 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                (op.flow==Flow::Call && op.target==UINT32_MAX);
     };
     if (std::none_of(ops.begin(),ops.end(),candidate)) return {true};
+    // A fragment can start after the one definition of a table base. Only
+    // reuse a closed parent graph when every instruction in the fragment
+    // is the same physical instruction. Never seed local register values.
+    if (parent && (!render || parent->overlapping || parent->resume || !parent->partial.empty() ||
+                   parent->apx || parent->switches.empty())) parent=nullptr;
+    if (parent) {
+        auto pos=parent->ops.begin();
+        for (const auto &op:ops) {
+            pos=std::lower_bound(pos,parent->ops.end(),op.ip,
+                [](const FlowInstruction &item,auto pc) {return item.ip<pc;});
+            if (pos==parent->ops.end() || pos->ip!=op.ip || pos->length!=op.length ||
+                pos->flow!=op.flow || pos->target!=op.target) {
+                parent=nullptr;
+                break;
+            }
+            ++pos;
+        }
+    }
     const std::span<const std::uint32_t> extra=call_entries ? std::span(*call_entries) : std::span<std::uint32_t>{};
     LocalPredecessors index(regions.initial.first,ops,switches,jumps,extra);
     auto paths=index.paths(image,ops);
@@ -648,13 +670,27 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             decoded.next_site();
             const bool jump=op.flow==Flow::IndirectJump;
             indirect_call|=!jump;
+            if (parent && jump) {
+                // This instruction redispatches to the table outside the
+                // selected arm. Leave all of its slots available on [*],
+                // without recursively rendering every sibling arm.
+                const auto hit=parent->switches.find(op.ip);
+                if (hit!=parent->switches.end()) {
+                    const auto &t=hit->second;
+                    if (!t.possible() && !t.prefix && !t.roots_only && !t.targets.empty()) {
+                        notes[op.ip].text=" ; dispatch +0x"+hex_rva(op.ip)+"[*] ("+
+                            std::to_string(t.targets.size())+" slots)";
+                        continue;
+                    }
+                }
+            }
             ZydisDecodedInstruction ins;
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
             xref::TransferTargets result;
             std::string origin;
             xref::DispatchInput info;
             auto call_reg=ZYDIS_REGISTER_NONE;
-            bool field_candidate=false;
+            bool field_candidate=false,receiver_operand=false;
             const auto code=image.at(op.ip,true);
             if (intel_decoder().read(code,ins,args) && ins.operand_count_visible==1 &&
                 ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && args[0].size==64) {
@@ -692,7 +728,11 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                     }
                 }
                 if (source.table || source.reg>=0) {
-                    const bool evidence=jump || (!image.symbols && (image.xref_dirs.relocations.present ||
+                    receiver_operand=ins.address_width==64 && (v.type==ZYDIS_OPERAND_TYPE_REGISTER ||
+                        (v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.mem.index==ZYDIS_REGISTER_NONE &&
+                         gpr_number(v.mem.base)>=0));
+                    const bool evidence=jump || (render && image.is_elf() && !elf_class_bindings(image).empty()) ||
+                        (!image.symbols && (image.xref_dirs.relocations.present ||
                         image.xref_dirs.exports.present || image.import_directory.present));
                     field_candidate=!jump && evidence && image.xref_dirs.exports.present && ops.size()<=512;
                     result=paths.resolve(image,slots,op.ip,source,evidence ? &origin : nullptr,
@@ -725,6 +765,31 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             }
             info.site=op.ip;
             DispatchPreview preview;
+            // The generic transfer walk cannot express an addition of
+            // two correlated register paths. Recover it only for a local
+            // view and only when metadata corroborates the adjustment.
+            if (render && receiver_operand && info.receiver<0 && !info.global && !info.instance &&
+                !info.getter && !info.constructor && !info.relative && !info.descriptor[0] &&
+                result.values.empty() && result.imports.empty() && ops.size()<=512 &&
+                (image.is_elf() ? !elf_class_bindings(image).empty() : image.xref_dirs.relocations.present)) {
+                auto adjusted=info;
+                bool abi_path=false;
+                if (xref::adjusted_receiver(image,paths,regions.initial.first,op.ip,args[0],adjusted,abi_path)) {
+                    auto evidence=xref::dispatch_evidence(image,slots,regions.initial,adjusted,ops,&preview,paths);
+                    if (!preview.mappings.rows.empty()) {
+                        // The view is not an edge. Leave the original
+                        // unresolved jump and all its graph flags intact.
+                        if (abi_path && !adjusted.abi_exclusion) evidence+=" (ABI)";
+                        if (adjusted.spill) evidence+=" if saved stack slot unchanged";
+                        preview.mappings.abi|=abi_path;
+                        preview.mappings.spill|=adjusted.spill;
+                        notes[op.ip].text+=evidence;
+                        origin.clear();
+                        field_candidate=false;
+                        info=adjusted;
+                    }
+                }
+            }
             constexpr std::string_view abi_tag=" (ABI)";
             const bool abi=origin.ends_with(abi_tag);
             auto share_abi=[&](std::string_view note) {
@@ -847,6 +912,10 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             if (!result.complete) text+=", ?";
             else if (!result.first_if.empty()) text+=" ; first if "+result.first_if;
             if (!origin.empty()) text+=" ; via "+origin;
+            if ((!jump || !result.first_if.empty()) && result.complete && result.imports.empty() &&
+                result.values.size()>1 && !result.byte_table)
+                note.choices=std::make_shared<const TransferNote::Choices>(
+                    TransferNote::Choices{std::move(result.values),std::move(result.first_if)});
         }
         // Discovery temporarily treats candidate table slots as roots,
         // even when a register jump later accounts for them. Keep them

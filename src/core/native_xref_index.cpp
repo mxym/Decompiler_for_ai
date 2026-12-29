@@ -1,4 +1,5 @@
 #include "native_xref_index.hpp"
+#include "native_xref_request.hpp"
 #include "native_cache.hpp"
 #include "native_xref_sources.hpp"
 #include "native_xref_replay.hpp"
@@ -28,13 +29,13 @@ void describe(NativeAnswer &result, const Stats &s, Detail detail) {
     result.scope = "reachable code only";
     if (detail==Detail::Full)
         result.scope += "; " + std::to_string(s.instructions) + " instructions; " + std::to_string(s.edges) + " refs";
-    const bool symbols=s.issues & SymbolRootsOnly;
+    const bool symbols=s.issues & SymbolRoots;
     if (!symbols && (detail==Detail::Full || s.rows<s.table_rows))
         result.scope += "; .pdata rows " + std::to_string(s.rows) + "/" + std::to_string(s.table_rows);
     if (detail==Detail::Full) {
         if (s.exports) result.scope += (symbols ? "; function roots=" : "; exports=") + std::to_string(s.exports);
-        if (s.tls) result.scope += "; TLS callbacks=" + std::to_string(s.tls);
-        if (s.guard) result.scope += "; CFG targets=" + std::to_string(s.guard);
+        if (s.tls) result.scope += (symbols ? "; ELF array roots=" : "; TLS callbacks=") + std::to_string(s.tls);
+        if (s.guard) result.scope += (symbols ? "; ELF landing pads=" : "; CFG targets=") + std::to_string(s.guard);
     }
     if (symbols) {
         if (!s.exports) result.scope += "; no function symbols";
@@ -54,6 +55,8 @@ void describe(NativeAnswer &result, const Stats &s, Detail detail) {
     if (s.issues & BadGuard) result.scope += "; incomplete CFG";
     if (s.issues & UnmappedFlow) result.scope += "; unmapped control flow";
     if (s.issues & BadRelocations) result.scope += "; incomplete code relocations";
+    if (s.issues & BadElfLoader) result.scope += "; incomplete ELF loader metadata";
+    if (s.issues & BadElfLandings) result.scope += "; incomplete ELF landing pads";
 }
 
 // Each block can be read on its own. Within a bucket the target delta is at
@@ -95,6 +98,7 @@ void radix(Bucket &bucket, Bucket &scratch, std::array<std::array<std::uint32_t,
     scratch.resize(bucket.size());
     auto *src = bucket.data(), *dst = scratch.data();
     for (unsigned digit = 0; digit < Digits; ++digit) {
+        Request::check();
         auto &bins = counts[digit];
         const auto shift = first_bit + digit * 8;
         if (bins[(src[0] >> shift) & 255] == bucket.size()) continue;
@@ -134,7 +138,13 @@ void sort_bucket(Bucket &bucket, Bucket &scratch) {
     }
     constexpr std::size_t max_radix_records = (16u << 20) / sizeof(std::uint64_t);
     if (bucket.size() > max_radix_records) {
-        std::sort(bucket.begin(), bucket.end());
+        if (Request::token().stop_possible()) {
+            unsigned poll=0;
+            std::sort(bucket.begin(),bucket.end(),[&](auto a,auto b) {
+                if (!(++poll&65535)) Request::check();
+                return a<b;
+            });
+        } else std::sort(bucket.begin(), bucket.end());
         return;
     }
     std::array<std::array<std::uint32_t, 256>, 7> counts{};
@@ -401,6 +411,7 @@ Bytes encode(std::vector<Bucket> &buckets, const Stats &s, std::uint32_t count, 
     std::array<std::uint8_t, group * 8> encoded;
     std::size_t row = index_header_size;
     for (std::size_t id = 0; id < buckets.size(); ++id) {
+        if (!(id&255)) Request::check();
         auto &bucket = buckets[id];
         if (bucket.empty()) continue;
         // A whole target range may already be a single arithmetic progression.
@@ -411,6 +422,7 @@ Bytes encode(std::vector<Bucket> &buckets, const Stats &s, std::uint32_t count, 
         bool uses_image = false;
         auto target_of = [base](std::uint64_t v) { return base | static_cast<std::uint32_t>(v >> 35); };
         for (std::size_t i = 0; i < bucket.size(); i += group) {
+            if (!(i&65535)) Request::check();
             const auto end = std::min(i + group, bucket.size());
             const auto start = written;
             auto target = target_of(bucket[i]);
@@ -934,6 +946,23 @@ void direct_calls(std::span<Hits> spans,std::uint32_t limit,std::uint32_t skip,N
     }
 }
 using View = std::span<const std::uint8_t>;
+// Hash and write in the usual byte order, but return to the stop check
+// regularly even when a single run is hundreds of megabytes.
+void consume_view(View data,std::ostream *out,Sha256Hasher *hasher=nullptr) {
+    while (!data.empty()) {
+        Request::check();
+        const auto block=data.first(std::min<std::size_t>(data.size(),1u<<20));
+        if (hasher) hasher->update(block);
+        if (out && !out->write(reinterpret_cast<const char *>(block.data()),
+                                static_cast<std::streamsize>(block.size()))) break;
+        data=data.subspan(block.size());
+    }
+}
+std::string digest_view(View data) {
+    Sha256Hasher hasher;
+    consume_view(data,nullptr,&hasher);
+    return hasher.finish();
+}
 
 constexpr std::uint32_t region_end(std::uint32_t target) {
     const auto last=target | bucket_mask;
@@ -1017,6 +1046,7 @@ void EncodedIndex::Part::find_shared(View run) {
     std::vector<std::uint32_t> table(std::bit_ceil(2u * groups));
     const auto shift = 32 - std::countr_zero(static_cast<unsigned>(table.size()));
     for (unsigned i = 0; i < groups; ++i) {
+        if (!(i&4095)) Request::check();
         const auto format = field(i, 12);
         if (!(format & source_set_flag)) continue;
         const auto f = frame(i);
@@ -1047,6 +1077,7 @@ std::vector<std::uint8_t> EncodedIndex::Part::compact() const {
     auto next = shared.begin();
     std::size_t written = header;
     for (unsigned i = 0; i < groups; ++i) {
+        if (!(i&4095)) Request::check();
         const auto row = index_header_size + i * slot;
         const auto begin = header + read32(run.data() + row + 8);
         const auto end = i + 1 == groups ? run.size() : header + read32(run.data() + row + slot + 8);
@@ -1073,6 +1104,7 @@ bool EncodedIndex::flush(std::vector<Bucket> &buckets, std::uint32_t count, bool
     auto &part = parts_.emplace_back();
     RunPlans plans{literal, part.plan_rows, part.plan_pool, plan_bytes_};
     auto bytes = encode(buckets, snapshot ? *snapshot : stats, count, previous, first_bucket, use_image ? &plans : nullptr);
+    Request::check();
     plan_bytes_ += part.plan_rows.size() + part.plan_pool.size();
     part.find_shared(bytes);
     resident_ += part.shared.capacity() * sizeof(part.shared[0]);
@@ -1127,7 +1159,7 @@ bool EncodedIndex::save(const std::filesystem::path &path) const {
             Bytes compact;
             if (!part.shared.empty()) compact = part.compact();
             const auto view = compact.empty() ? part.bytes() : View(compact);
-            out.write(reinterpret_cast<const char *>(view.data()), static_cast<std::streamsize>(view.size()));
+            consume_view(view,&out);
             if (!out) return false;
         }
         return true;
@@ -1253,6 +1285,7 @@ bool EncodedIndex::save_directory(const std::filesystem::path &path) const {
         Bucket records;
         Block block;
         while (next < region_count) {
+            Request::check();
             const auto id = next;
             next = region_count;
             head[set_header_size + id / 8] |= static_cast<std::uint8_t>(1u << (id % 8));
@@ -1282,10 +1315,7 @@ bool EncodedIndex::save_directory(const std::filesystem::path &path) const {
                      static_cast<std::uint32_t>(rows.size() / plan_row));
         put32(head.data() + index_header_size, static_cast<std::uint32_t>(stats.edges >> 32));
         Sha256Hasher hasher;
-        for (View part : {View(head), View(rows), View(pool)}) {
-            hasher.update(part);
-            if (!part.empty()) out.write(reinterpret_cast<const char *>(part.data()), static_cast<std::streamsize>(part.size()));
-        }
+        for (View part : {View(head), View(rows), View(pool)}) consume_view(part,&out,&hasher);
         const auto digest = hasher.finish();
         out.write(digest.data(), static_cast<std::streamsize>(digest.size()));
         return bool(out);
@@ -1328,10 +1358,7 @@ bool EncodedIndex::cache_region(const std::filesystem::path &path, std::uint32_t
     }
     auto write = [this, region, slices = std::move(slices)](std::ostream &out) {
         Sha256Hasher hasher;
-        auto write = [&](View data) {
-            hasher.update(data);
-            out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
-        };
+        auto write = [&](View data) { consume_view(data,&out,&hasher); };
         Bytes head(region_header_size + 4 * slices.size());
         write_header(head.data(), region_magic, stats, static_cast<std::uint32_t>(stats.edges),
                      static_cast<std::uint32_t>(slices.size()));
@@ -1372,7 +1399,7 @@ View EncodedIndex::checked_region(View file, std::uint32_t id) {
         std::memcmp(file.data(), region_magic.data(), region_magic.size()) ||
         read32(file.data() + set_header_size) != id) return {};
     const auto body = file.first(file.size() - 64);
-    const auto digest = sha256_bytes(body);
+    const auto digest = digest_view(body);
     return std::memcmp(file.data() + body.size(), digest.data(), digest.size()) ? View{} : body;
 }
 
@@ -1387,7 +1414,7 @@ View EncodedIndex::checked_directory(View file) {
         return {};
     }
     const auto body = file.first(file.size() - 64);
-    const auto digest = sha256_bytes(body);
+    const auto digest = digest_view(body);
     return std::memcmp(file.data() + body.size(), digest.data(), digest.size()) ? View{} : body;
 }
 
@@ -1423,12 +1450,16 @@ void EncodedIndex::prepare_replay(View directory, SourceReplay &replay) {
     const auto pool = directory.subspan(plan_table + n * plan_row);
     std::size_t previous = 0;
     for (unsigned i = 0; i < n; ++i) {
+        if (!(i&255)) Request::check();
         const auto *row = directory.data() + plan_table + i * plan_row;
         const auto offset = read32(row + 8), spans = read32(row + 12), literals = read32(row + 16);
         const auto bytes = (std::uint64_t(spans) + literals) * 8;
         if (offset < previous || offset > pool.size() || bytes > pool.size() - offset) return;
         const auto *p = pool.data() + offset;
-        for (unsigned j = 0; j < spans; ++j, p += 8) replay.include(read32(p), read32(p + 4));
+        for (unsigned j = 0; j < spans; ++j, p += 8) {
+            if (!(j&4095)) Request::check();
+            replay.include(read32(p), read32(p + 4));
+        }
         previous = offset + static_cast<std::size_t>(bytes);
     }
 }
@@ -1460,6 +1491,7 @@ std::optional<EncodedIndex> EncodedIndex::recover_region(View directory, const I
     std::uint32_t previous = 0;
     bool used_index = false;
     for (std::uint32_t i = 0; i < spans; ++i, p += 8) {
+        Request::check();
         const auto first = read32(p), last = read32(p + 4), tile = first >> source_tile_shift;
         if (last < first || (last >> source_tile_shift) != tile || (i && tile <= previous)) return {};
         const auto length = std::uint64_t(last) - first + 1;
@@ -1486,6 +1518,7 @@ std::optional<EncodedIndex> EncodedIndex::recover_region(View directory, const I
     if (records.size() != count - literals) return retry();
     work += count;
     for (std::uint32_t i = 0; i < literals; ++i, p += 8) {
+        if (!(i&4095)) Request::check();
         const auto key = read32(p) | (std::uint64_t(read32(p + 4)) << 32);
         if (key >> (35 + bucket_shift) || (key & 7) >= labels.size() || (spans && (key & 7) < IndirectCall)) return {};
         records.push_back(key);

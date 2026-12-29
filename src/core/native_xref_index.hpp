@@ -12,7 +12,7 @@ enum class Selection { All, DirectCalls };
 enum Stop : std::uint32_t { Complete, BitmapIO = 4, EdgeIO, PredecessorIO };
 enum Issue : std::uint32_t {
     BadEntry = 1, BadPdata = 2, BadExports = 4, BadTls = 8, BadGuard = 16, UnmappedFlow = 32, BadRelocations = 64,
-    SymbolRootsOnly = 128
+    SymbolRoots = 128, BadElfLoader = 256, BadElfLandings = 512
 };
 struct Stats {
     std::uint32_t instructions = 0, stops = 0;

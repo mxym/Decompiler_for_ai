@@ -103,11 +103,16 @@ constexpr std::optional<std::uint32_t> signed_high_divisor(std::uint64_t m,unsig
     return static_cast<std::uint32_t>(d);
 }
 
-// u = x >> pre, h = high64(u * m). The only admitted numerators are
-// h and h + ((u-h) >> 1), with full-width unsigned operands throughout.
-constexpr std::optional<std::uint64_t> high_divisor(std::uint64_t m,unsigned shift,
-                                                    unsigned pre=0,bool average=false) {
-    if (!m || shift>=64 || pre>=64 || (!average && m<=(UINT64_C(1)<<shift))) return {};
+// Let m be the raw immediate multiplier. For an unsigned corrected
+// high word the effective numerator is (2^64 + m), and the scale doubles.
+// Keep the ceiling and its residual together. This avoids native 128-bit
+// division, including on MSVC, and shares the exact proof with signed MUL.
+struct ScaledReciprocal {
+    std::uint64_t d,lo;
+    unsigned hi;
+};
+constexpr std::optional<ScaledReciprocal> scaled_reciprocal64(std::uint64_t m,unsigned shift,bool average) {
+    if (!m || shift>=64 || (!average && m<=(UINT64_C(1)<<shift))) return {};
     // B=2^64. Averaging gives floor(u*(B+m)/(2*B)) without overflow.
     // Maintain d=ceil(B*2^i/M), e=d*M-B*2^i, 0<=e<M, M=average*B+m.
     // The residual e is kept as hi*B+lo, including one extra bit.
@@ -126,6 +131,17 @@ constexpr std::optional<std::uint64_t> high_divisor(std::uint64_t m,unsigned shi
         if (d-subtract>UINT64_MAX-d) return {};
         d+=d-subtract;
     }
+    return ScaledReciprocal{d,lo,hi};
+}
+
+// u = x >> pre, h = high64(u * m). The only admitted numerators are
+// h and h + ((u-h) >> 1), with full-width unsigned operands throughout.
+constexpr std::optional<std::uint64_t> high_divisor(std::uint64_t m,unsigned shift,
+                                                    unsigned pre=0,bool average=false) {
+    const auto qd=scaled_reciprocal64(m,shift,average);
+    if (!qd || pre>=64) return {};
+    const auto [d,lo,hi]=*qd;
+    const unsigned k=shift+unsigned(average);
     if (d<2 || d>(UINT64_MAX>>pre)) return {};
     // u < B/2^pre. If e <= 2^(pre+k), then u*e < B*2^k and the
     // excess over u/d is strictly less than 1/d, too small to carry.
@@ -150,28 +166,64 @@ constexpr std::optional<std::uint64_t> high_divisor(std::uint64_t m,unsigned shi
     return d<<pre;
 }
 
-// Keep a small symbolic value for each register after an unsigned MUL.
-// Only a proved quotient or the exact remainder x - q*d can be published.
+// Sign correction truncates toward zero. As in signed_high_divisor,
+// the only admissible equality is at the negative endpoint of a positive
+// reciprocal. An exact product (zero error) would overcorrect multiples.
+constexpr std::optional<std::uint64_t> signed_reciprocal64(std::uint64_t m,unsigned shift,bool negative) {
+    const auto q=scaled_reciprocal64(m,shift,false);
+    if (!q || q->d<2 || q->d>INT64_MAX || !q->lo || q->hi) return {};
+    if (shift<63 && q->lo>(UINT64_C(2)<<shift)-unsigned(negative)) return {};
+    return q->d;
+}
+
+// Classify values in registers after the implicit EDX:EAX or RDX:RAX
+// product. No arithmetic on the unobserved low half is incorporated.
+// Factors on proved quotients are in the ring of the destination width.
 struct Reciprocal {
     using U64=std::uint64_t;
     U64 multiplier;
-    unsigned pre;
+    unsigned pre, width;
+    bool sign;
+    U64 mask_bits() const { return width==32 ? UINT32_MAX : UINT64_MAX; }
+    bool negative_m() const { return (multiplier>>(width-1))!=0; }
+
     struct Term {
-        enum Kind { Unknown,Input,High,Gap,Half,Average,Multiple,Remainder } kind=Unknown;
+        enum Kind { Unknown,Input,High,Gap,Half,Average,SignBit,SignMask,Multiple,Remainder } kind=Unknown;
         unsigned shift=0;
         U64 divisor=0,factor=1;
+        bool negative=false;
         explicit operator bool() const {return kind!=Unknown;}
     };
+    Term high() const {return {Term::High,0,0,1,sign && negative_m()};}
     Term resolve(Term value) const {
         if (value.kind!=Term::High && value.kind!=Term::Average) return value;
-        const auto divisor=high_divisor(multiplier,value.shift,pre,value.kind==Term::Average);
+        if (sign) return {}; // a signed high word still needs truncation
+        const bool average=value.kind==Term::Average;
+        if (width==32) {
+            const auto divisor=unsigned_divisor(multiplier,value.shift+(average ? 0u : 32u),
+                                                UINT32_MAX>>pre,average);
+            if (!divisor) return {};
+            return {Term::Multiple,0,U64(*divisor)<<pre};
+        }
+        const auto divisor=high_divisor(multiplier,value.shift,pre,average);
         if (!divisor) return {};
         return {Term::Multiple,0,*divisor};
     }
-    Term right(Term a,unsigned n) const {
+    Term truncate(Term high,bool reverse) const {
+        const auto m=high.negative ? (U64(0)-multiplier)&mask_bits() : multiplier;
+        std::optional<U64> d;
+        if (width==32) d=signed_high_divisor(m,32+high.shift,high.negative);
+        else d=signed_reciprocal64(m,high.shift,high.negative);
+        if (!d) return {};
+        return {Term::Multiple,0,*d,reverse!=high.negative ? mask_bits() : U64(1)};
+    }
+    Term right(Term a,unsigned n,bool arithmetic=false) const {
         if (!n) return a;
+        if (sign && n==width-1 && (a.kind==Term::High || a.kind==Term::Input))
+            return {arithmetic ? Term::SignMask : Term::SignBit,0,0,1,a.negative};
+        if (arithmetic!=sign) return {};
         if (a.kind==Term::Gap && n==1) return {Term::Half};
-        if ((a.kind==Term::High || a.kind==Term::Average) && a.shift+n<64) {
+        if ((a.kind==Term::High || a.kind==Term::Average) && a.shift+n<width) {
             a.shift+=n;
             return a;
         }
@@ -181,29 +233,47 @@ struct Reciprocal {
         if (n==1) return a;
         a=resolve(a);
         if (a.kind!=Term::Multiple) return {};
-        a.factor*=n;
+        a.factor=a.factor*n & mask_bits();
         return a;
     }
     Term mask(Term a,U64 bits) const {
         // Truncating low bits is a shift pair only for a contiguous mask.
-        if (!bits) return {};
+        bits&=mask_bits();
+        if (!bits || sign) return {};
         const unsigned n=std::countr_zero(bits);
-        if (bits!=(UINT64_MAX<<n)) return {};
+        if (bits!=((UINT64_MAX<<n)&mask_bits())) return {};
         return scale(right(a,n),UINT64_C(1)<<n);
     }
     Term combine(Term a,Term b,bool sub=false) const {
-        const auto high=[](Term t){return t.kind==Term::High && !t.shift;};
-        if (!pre && sub && a.kind==Term::Input && high(b)) return {Term::Gap};
-        if (!sub && ((high(a) && b.kind==Term::Half) || (high(b) && a.kind==Term::Half)))
+        const auto raw=[](Term t){return t.kind==Term::High && !t.shift;};
+        if (sign && (a.kind==Term::High || b.kind==Term::High)) {
+            // Adding x to high(x*m) is exact when m is negative. It
+            // replaces m by m+B. Subtracting x from a positive high
+            // word replaces m by m-B. Both results fit the signed word.
+            const bool reverse=a.kind!=Term::High;
+            if (reverse) { auto t=a; a=b; b=t; }
+            if (b.kind==Term::Input && raw(a) && multiplier && a.negative==negative_m() &&
+                (!reverse || !sub) && a.negative!=sub) {
+                a.negative=!a.negative;
+                return a;
+            }
+            // A sign bit taken before SAR is just as good as one taken
+            // after it. The sign of the original input is usable only
+            // for a positive effective multiplier.
+            if (a.negative!=b.negative || b.kind!=(sub ? Term::SignMask : Term::SignBit)) return {};
+            return truncate(a,sub && reverse);
+        }
+        if (!pre && sub && a.kind==Term::Input && raw(b)) return {Term::Gap};
+        if (!sub && ((raw(a) && b.kind==Term::Half) || (raw(b) && a.kind==Term::Half)))
             return {Term::Average};
         a=resolve(a);
         b=resolve(b);
         if (!sub && b.kind==Term::Input && a.kind==Term::Multiple) return combine(b,a,false);
         if (b.kind!=Term::Multiple) return {};
-        if (a.kind==Term::Input && b.factor==(sub ? b.divisor : U64(0)-b.divisor))
+        if (a.kind==Term::Input && b.factor==(sub ? b.divisor : (U64(0)-b.divisor)&mask_bits()))
             return {Term::Remainder,0,b.divisor};
         if (a.kind!=Term::Multiple || a.divisor!=b.divisor) return {};
-        a.factor+=sub ? U64(0)-b.factor : b.factor;
+        a.factor=(a.factor+(sub ? U64(0)-b.factor : b.factor))&mask_bits();
         return a;
     }
 };

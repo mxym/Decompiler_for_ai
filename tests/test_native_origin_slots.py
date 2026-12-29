@@ -967,8 +967,8 @@ def check_joins(exe, path):
         "late_alias": "4c 8d 54 24 10 "+save+load+"49 89 12 4c 8d 54 24 08 41 ff c8 75 ee",
         "stable_alias": "4c 8d 54 24 10 "+save+load+"49 89 12 4c 8d 54 24 10 41 ff c8 75 ee",
         "long_join": save+gate*35+load,
-        "too_many": save+gate*265+load,
-        "too_many_stores": save+"85 c9 74 05 48 89 54 24 08 "*4+load,
+        "many_blocks": save+gate*265+load,
+        "five_stores": save+"85 c9 74 05 48 89 54 24 08 "*4+load,
     }
     bodies = [bytes.fromhex(code+" c3") for code in cases.values()]
     data, starts = program(bodies)
@@ -985,11 +985,18 @@ def check_joins(exe, path):
         answer = results[name]
         assert str(answer).count("entry rcx (Win64 arg1)") == 1, (name, answer)
     for name in ("untouched", "mixed", "frame_changed", "sp_changed", "partial", "unknown",
-                 "unknown_index", "unknown_call", "possible_index", "uninitialized", "late_byte", "late_alias",
-                 "too_many", "too_many_stores"):
+                 "unknown_index", "unknown_call", "possible_index", "uninitialized", "late_byte", "late_alias"):
         answer = results[name]
         assert "stack store:" not in str(answer) and "entry rcx" not in str(answer), (name, answer)
     assert "stack store:" in str(results["long_join"]), results["long_join"]
+    # A long chain and the fifth alternative used to stop at unrelated
+    # block and row counts. Require every reaching CFG definition.
+    large=results["many_blocks"]
+    assert [line["rva"] for line in large["lines"]]==[end["many_blocks"]-5,start["many_blocks"]],large
+    assert "entry rcx (Win64 arg1)" in str(large) and "unresolved" not in large["scope"],large
+    five=results["five_stores"]
+    assert [line["rva"] for line in five["lines"][1:]]==[start["five_stores"]+9*i for i in range(5)],five
+    assert str(five).count("entry rdx (Win64 arg2)")==4 and "unresolved" not in five["scope"],five
     assert "Win64 arg5 slot" in str(results["argument"])
     assert "arg5 slot" not in str(results["mixed"])
     assert "additional sources unresolved" in results["earlier_unknown"]["scope"]
@@ -1048,7 +1055,9 @@ def check_nearby_paths(exe, path):
         (put+optional+other, "c3", 2),
         (optional+other, "c3", 0),
         (put+"85d2 7410 "+grow, "c3", 2),
-        (put+optional+other+optional+put+optional+put+optional+put, "c3", 0),
+        (put+optional+other+optional+put+optional+put+optional+put, "c3", 5),
+        # Five complete stores cannot hide a sixth arm with a partial write.
+        (put+optional+other+optional+put+optional+put+optional+put+"85d2 7404 88542421 ", "c3", 0),
         # A previous iteration can reach the read through the latch.
         (put, other+"41ffc8 75ef c3", 2),
         ("", other+"41ffc8 75ef c3", 0),
@@ -1244,6 +1253,18 @@ def check_vector_across_leaf(exe, path):
                 assert ("callee result unresolved" in answer["scope"]) != kept, (change, answer)
                 if kept:
                     assert ("assuming normal return" in answer["scope"]) == (change in ("0f 11 01", "f3 48 ab"))
+
+    # A normal helper would preserve XMM0, but loader-written code cannot
+    # certify this. Overlap the helper, then move the slot into padding.
+    for overlap in (False, True):
+        data, (target, start) = program([bytes.fromhex("31 c0 c3"), caller])
+        struct.pack_into("<i", data, 0x200+start-0x1000+9, target-start-13)
+        struct.pack_into("<II", data, 0x98+112+12*8, target if overlap else target+8, 8)
+        path.write_bytes(data)
+        query = f"origin {start+13:x},xmm0"
+        first, _, again = session(exe, path, query, f"origin {start+13:x},rax", query)
+        assert first == again and first["lines"][0]["rva"] == start+(8 if overlap else 4), first
+        assert ("callee result unresolved" in first["scope"]) == overlap, first
 
     # Replay both reaching definitions at a join. The helper itself
     # branches and never touches XMM4. A third arm ends at a breakpoint.

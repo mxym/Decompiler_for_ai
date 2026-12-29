@@ -1047,6 +1047,9 @@ def check(exe, root):
     empty[0x259:0x269] = bytes.fromhex("b8 00 00 00 00 48 83 c4 20 5d c3 cc cc cc cc cc")
     rows, resume, refs = query(empty, "handlers entry", "function-asm 10f4 4", "xref 10b0")
     assert "catch returns slot 0; protected PCs unknown" in rows["scope"] and "state PCs" not in text(rows), rows
+    point, whole = query(empty, "handlers pc:0x100d", "handlers func:0x100d")
+    assert not point["lines"] and "protected PCs unknown" in point["scope"], point
+    assert whole["lines"] == rows["lines"], whole
     assert targets(resume)[0] == 0x10f4 and targets(refs) == [0x10f4], (resume, refs)
     # A leaf catch may have an ordinary unwind record with no FuncInfo.
     # Both PUSH and SUB must then match the actual unwind operations.

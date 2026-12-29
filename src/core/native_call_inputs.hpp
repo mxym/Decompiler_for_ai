@@ -44,6 +44,14 @@ struct WinCallTrial {
     // An independent, full preparation was already verified in the
     // current owner. A matching projection must come from another.
     bool projected=false;
+    // All four integer inputs and the concrete stack widths have
+    // direct machine consumers. A second owner must agree without
+    // lending a setter to this owner or to a missing stack slot.
+    bool consumed_bank=false;
+    // The owner proved this particular site's next stack write to be
+    // a register save. It cannot witness its own extent, and the same
+    // spelling at any other site remains competing evidence.
+    std::uint32_t saved_site=0;
     bool open() const {return peers || site_only;}
     bool operator==(const WinCallTrial &) const = default;
     explicit operator bool() const {return bits[0]!=0;}
@@ -97,7 +105,7 @@ struct CallInputs {
     // machine read and the declared width differ or a slot was unread.
     unsigned required=0;
     // System V dword prefix or full Win64 integer reads with an
-    // ambiguous result pointer. Physical evidence only.
+    // ambiguous result pointer or open relay. Physical evidence only.
     unsigned entry_reads=0;
     // An unfinished frontier can carry further integer inputs.
     unsigned unresolved=0;
@@ -120,6 +128,14 @@ struct CallInputs {
     // A terminal path with no live entry arguments still requires
     // the caller to rule out any explicit preparation.
     bool empty_trial=false;
+    // An open transfer can receive original XMM lanes even after
+    // the whole GPR bank is overwritten. Require an independent
+    // entry audit before using this zero-input trial.
+    bool audit_empty_vectors=false;
+    // An anonymous ordinary leaf with no externally visible effect
+    // can simply be an eliminated method. A partial update of the
+    // incoming RAX does not remove this ambiguity.
+    bool ambiguous_empty=false;
     // At an otherwise empty entry, the low return byte does not
     // retain an incoming register on any ordinary exit. Only useful
     // if the caller actually consumes the result.
@@ -129,6 +145,12 @@ struct CallInputs {
     // reset here and matching independent callers are still required.
     bool empty_peers=false;
     WinStackUse stack_use{};
+    // An ordinary four-position Win64 layout cannot describe a live
+    // read of XMM4 or XMM5. Do not retry with a shorter physical prefix.
+    bool unsupported_vectors=false;
+    // Bits 0 and 1 record XMM4 and XMM5 stores into the matching,
+    // already consumed argument slots. These are visible side effects.
+    std::uint8_t reused_slot_vectors=0;
 };
 
 struct EncodedInputs {
@@ -137,6 +159,9 @@ struct EncodedInputs {
     unsigned floating=0;
     bool extended_win64() const { return count>4 || floating; }
     bool optional_object=false;
+    // A qualified, unambiguous Itanium member has an implicit
+    // receiver even when its machine body ignores that position.
+    bool qualified_member=false;
     // An ordinary Itanium name omits the return type.
     bool unknown_return=false;
 };
@@ -152,9 +177,28 @@ InputEncoding msvc_scalar_inputs(std::string_view raw);
 InputEncoding call_input_encoding(const Image &image,std::uint32_t target);
 // Call-site checks need both banks and must reject shared names.
 InputEncoding win64_site_encoding(const Image &,std::uint32_t target);
+bool win64_same_member_inputs(const Image &,std::uint32_t caller,std::uint32_t target,
+                              const CallInputs &,unsigned &work);
+// Same named type in the same unambiguous physical ordinal. This
+// identifies a transport only and supplies neither width nor arity.
+unsigned win64_matching_records(const Image &,std::uint32_t caller,std::uint32_t target);
 CallInputs call_inputs(const Image &image,std::uint32_t target);
 // Only pass a verified, ordinary Win64 import linkage.
 CallInputs scalar_import_inputs(std::string_view linkage);
+// A normal-return contract after verifying the loader slot and
+// provider. By default require a register-only contract. The entry
+// audit can also prove capacity below this function's return address.
+// A pointer or handle in RAX may designate an input object. Distinguish
+// that from an integer status and a fresh allocation, even for tail calls.
+enum class WinImportResult : std::uint8_t { Unknown, Pointer, Scalar, Allocation };
+CallInputs fixed_win64_import_inputs(std::string_view linkage,WinImportResult *kind=nullptr,
+                                     unsigned outgoing_slots=0);
+// A local leaf can guard a fixed imported call while leaving its
+// complete argument bank unchanged. This supplies only the layout.
+CallInputs guarded_win64_inputs(const Image &,std::uint32_t target,WinImportResult &kind);
+// Only for ordinary transfers to an authenticated provider. Neither
+// argument bank supplies a live return value across this boundary.
+bool fixed_win64_rax_result(std::string_view linkage);
 
 // Contiguous integer setups at verified direct calls. A fresh group
 // starts immediately after a returning call. Other groups are supporting
@@ -171,6 +215,9 @@ struct CallPeers {
     // A closed caller matching the requested register or stack group.
     // It may appear in both windows and can count only once.
     std::uint32_t matching_owner=0;
+    // A distinct weaker witness. A passed pointer never defines
+    // a count, a width or a fresh setup on its own.
+    std::uint32_t pointer_owner=0;
     bool supports_stack(unsigned n) const {
         return n && n<=WinStackWidths{}.size() && (stack_repeated&(1u<<(n-1))) && !(stack_seen>>n);
     }

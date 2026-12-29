@@ -1009,7 +1009,9 @@ def check_index_arithmetic(exe, root):
     data, ips = program([b"\xc3"] + [code for code, _ in cases])
     path = root/"arithmetic.dll"
     path.write_bytes(data)
-    commands = "".join(f"fields {ip:x}\nexplain {ip:x}\n" for ip in ips[1:])
+    # The generator knows the radix. 0x5760, for example, is unrelated
+    # to the decimal JSON value 5760 (= 0x1680) emitted much earlier.
+    commands = "".join(f"fields 0x{ip:x}\nexplain 0x{ip:x}\n" for ip in ips[1:])
     raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
                                   input=commands.encode(), timeout=60)
     lines = raw.splitlines()
@@ -1257,6 +1259,7 @@ def check_literal_indices(exe, root):
     load, scaled = "8b 04 01 c3", "8b 44 81 08 c3"
     fixed = [
         (seed + product + load, 20),
+        (seed + "b4 01 " + load, 0x104),           # EAX clears upper bits before AH is replaced
         ("31 c0 " + scaled, 8),
         ("b8 ff ff ff ff 48 63 c0 " + scaled, 4),  # MOVSXD, not a 32-bit move
         ("48 c7 c0 fe ff ff ff 48 6b c0 fd " + load, 6),
@@ -1277,7 +1280,8 @@ def check_literal_indices(exe, root):
     dynamic = [
         ("85 d2 74 05 " + seed + load, "rax"),       # bypassed definition
         (seed + "85 d2 74 02 ff c0 " + load, "rax"), # different definitions
-        (seed + "b4 01 " + load, "rax"),             # partial overwrite
+        ("b0 04 b4 01 " + load, "rax"),            # bits above AX still unknown
+        (seed + "88 d4 " + load, "rax"),            # input-dependent AH
         ("ba 04 00 00 00 99 8b 04 11 c3", "rdx"),   # implicit CDQ output
         (seed + "0f 45 c2 " + scaled, "rax*4"),      # conditional write
         ("b8 ff ff ff ff " + scaled, "rax*4"),      # unsigned offset too large

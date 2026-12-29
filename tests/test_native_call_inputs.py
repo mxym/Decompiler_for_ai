@@ -7732,13 +7732,20 @@ def check_restored_register_exit(exe, path):
         struct.pack_into("<III", data, 0x98 + 240 + 40 + 8, 32, 0x2000, 32)
         data.extend(bytes.fromhex("01 05 02 00 05 52 01") + bytes([save]))
         path.write_bytes(data)
-        row, view = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry"])
-        # The listing and the structured view must agree in a point
-        # query. The body already has the physical setter on its own row.
-        assert ("sub_1000(ecx)" in text(view)) == valid, (close, save, setup, row, view)
+        point = f"explain call:rva:{pc:x} 1 source-map"
+        row, view, asm, again = run(exe, path, [point, "explain entry 48 source-map",
+                                               "function-asm entry 48", point])
+        assert row == again and "mov ecx, 0x07" in text(asm)
+        assert ("sub_1000(ecx=7)" in text(view)) == valid, (close, save, setup, row, view)
         assert ("sub_1000(ecx=7)" in text(row)) == valid, (close, save, setup, row, view)
-        if not valid:
-            assert "sub_1000(" not in text(row)
+        if valid:
+            assert text(view).count("ecx=7") == 1
+            for a in (view, row):
+                sources = [src for line in a["lines"] for name, src in
+                           zip(line["text"].splitlines(), line["src"]) if "sub_1000(" in name]
+                assert sources == [[pc-5, pc]], (close, a)
+        else:
+            assert "sub_1000(" not in text(row) and "sub_1000(" not in text(view)
         assert "sub_1000(7)" not in text(row) and "unresolved indirect jump" in view["scope"], view
 
 

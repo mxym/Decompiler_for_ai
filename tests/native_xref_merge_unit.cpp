@@ -1,5 +1,7 @@
 #include "native_xref_index.hpp"
 #include "native_xref_replay.hpp"
+#include "native_xref_archive.hpp"
+#include "native_xref_ahead.hpp"
 #include "native_cache.hpp"
 #include "native_image.hpp"
 #include "native_switch.hpp"
@@ -15,6 +17,41 @@
 #include <future>
 #include <initializer_list>
 #include <random>
+
+bool check_switch_prefix() {
+    using namespace dfa::native;
+    using namespace dfa::native::xref;
+    // A plan records one negative check between the two discoveries.
+    // A lookalike owner can reach the same second jump with the same
+    // table count but a different set of known destinations.
+    const std::array<std::uint32_t,4> first{0x3410,0x3413,0x3417,0x341a};
+    const std::array<std::uint32_t,3> second{0x3210,0x3215,0x3218};
+    const std::array<std::uint32_t,3> miss{0x3310,0x3314,0x3318};
+    SwitchPlan plan;
+    plan.id=57;
+    plan.paths.emplace_back().record(first,0);
+    plan.paths.emplace_back().record(miss,1);
+    plan.paths.emplace_back().record(second,1);
+    plan.tables[first.back()].targets={0x3511,0x3520};
+    plan.tables[second.back()].targets={0x3611,0x3620};
+    plan.seal();
+    auto other=first;
+    ++other[1];
+    std::optional<SwitchTable> value;
+    std::uint64_t ticket=0;
+    if (plan.take(0,0,other,value,ticket) || plan.take(0,0,second,value,ticket) ||
+        plan.take(0,0,std::span(first).last(3),value,ticket)) return false;
+    if (!plan.take(0,0,first,value,ticket) || ticket!=57 || !value || value->targets.front()!=0x3511)
+        return false;
+    const auto active=ticket;
+    if (plan.take(0,0,first,value,ticket) || plan.take(0,1,second,value,ticket) ||
+        plan.take(58,1,second,value,ticket) || plan.take(active,2,second,value,ticket)) return false;
+    if (!plan.take(active,1,miss,value,ticket) || value || ticket || plan.take(active,1,miss,value,ticket))
+        return false;
+    if (!plan.take(active,1,second,value,ticket) || ticket!=57 || !value || value->targets.front()!=0x3611)
+        return false;
+    return !plan.take(active,1,second,value,ticket);
+}
 
 bool check_local_transfers() {
     using namespace dfa::native;
@@ -307,6 +344,81 @@ bool check_xref_source_sets() {
     return true;
 }
 
+bool check_xref_archives() {
+    using namespace dfa::native;
+    using namespace dfa::native::xref;
+    namespace fs=std::filesystem;
+    const auto root=fs::temp_directory_path()/
+        ("dfa-xref-archives-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!fs::create_directory(root)) return false;
+    struct Cleanup {
+        fs::path root;
+        ~Cleanup() { std::error_code ec; fs::remove_all(root,ec); }
+    } cleanup{root};
+    const auto directory=root/(std::string(64,'a')+".qix");
+    std::vector<Bucket> buckets(16);
+    for (unsigned id=0;id<16;++id)
+        buckets[id].push_back((std::uint64_t(0x100+id)<<35)|(std::uint64_t(0x1200+id)<<3)|Address);
+    EncodedIndex index;
+    index.stats.edges=16;
+    if (!index.flush(buckets,16,true) || !index.save_directory(directory)) return false;
+    std::array<CacheWrite,16> records;
+    for (unsigned id=0;id<16;++id)
+        if (!index.cache_region({},id,directory,&records[id]) || !records[id].write) return false;
+
+    std::promise<void> ready;
+    const auto release=ready.get_future().share();
+    std::array<std::future<bool>,8> writers;
+    for (unsigned i=0;i<8;++i)
+        writers[i]=std::async(std::launch::async,[&,i] {
+            std::array<RegionArchives::Member,2> pair{{{i,&records[i]},{i+8,&records[i+8]}}};
+            release.wait();
+            RegionArchives::save(directory,pair);
+            return records[i].saved && records[i+8].saved;
+        });
+    ready.set_value();
+    for (auto &writer:writers) if (!writer.get()) return false;
+    auto verify=[&](unsigned except=UINT32_MAX) {
+        RegionArchives reader;
+        for (unsigned id=0;id<16;++id) {
+            const auto member=reader.read(directory,id);
+            const auto view=EncodedIndex::checked_region(member,id);
+            if (id==except) {
+                if (!view.empty()) return false;
+                continue;
+            }
+            const auto reply=EncodedIndex::from_disk(view,(id<<16)+0x100+id,1,0,true);
+            if (!reply || reply->lines.size()!=1 || reply->lines[0].rva!=0x1200+id) return false;
+        }
+        return reader.read(directory,42).empty();
+    };
+    if (!verify() || RegionArchives::contains(directory,50)) return false;
+    const auto file=RegionArchives::path(directory,0);
+    const auto before=fs::file_size(file);
+    CacheWrite short_record{{},4096,[](std::ostream &out){ return bool(out<<"short"); }};
+    RegionArchives::Member wrong{2,&short_record};
+    RegionArchives::save(directory,{&wrong,1});
+    if (short_record.saved || fs::file_size(file)!=before || !verify()) return false;
+    // Make a known member the last one, then alter only its checksum.
+    RegionArchives::Member last{4,&records[4]};
+    RegionArchives::save(directory,{&last,1});
+    if (fs::file_size(file)!=before || !verify()) return false;
+    {
+        std::fstream f(file,std::ios::in|std::ios::out|std::ios::binary);
+        f.seekp(-1,std::ios::end);
+        f.put('!');
+    }
+    if (!verify(4) || RegionArchives::contains(directory,4)) return false;
+    RegionArchives::save(directory,{&last,1});
+    if (!verify() || !RegionArchives::contains(directory,4)) return false;
+    // A successful lookup pins the original bytes even across a replacement.
+    RegionArchives older;
+    if (older.read(directory,0).empty()) return false;
+    fs::resize_file(file,before-1);
+    RegionArchives truncated;
+    return truncated.read(directory,0).empty() && !older.read(directory,0).empty();
+}
+
 bool check_xref_cache_batch() {
     using namespace dfa::native;
     namespace fs = std::filesystem;
@@ -336,6 +448,43 @@ bool check_xref_cache_batch() {
     }
     waiter.get();
     if (!waits_for_owner) return false;
+    {
+        const auto folder=root/"independent";
+        if (!fs::create_directory(folder)) return false;
+        std::array<CacheWrite,12> burst{};
+        for (std::size_t i=0;i<burst.size();++i) {
+            const auto dst=folder/(std::string(64,"0123456789ab"[i])+".qix");
+            const auto bytes=std::string(16,static_cast<char>('A'+i));
+            burst[i]={dst,i==3 ? 15u : 16u,[dst,bytes,i](std::ostream &out) {
+                out.write(bytes.data(),8);
+                // While writing, the reader sees an older complete record
+                // or no readable record. It never sees the partial bytes.
+                std::ifstream reader(dst,std::ios::binary);
+                if (reader && reader.get()!='X') return false;
+                out.write(bytes.data()+8,8);
+                return i!=1 && i!=2;
+            }};
+        }
+        for (auto i:{0,1}) std::ofstream(burst[i].path,std::ios::binary)<<"X";
+#ifdef _WIN32
+        CacheRegionHints hints(folder);
+        if (!hints.probe(burst[1].path) || hints.probe(burst[6].path)) return false;
+#endif
+        save_cache_batch(burst,folder/"keep.qix");
+        for (std::size_t i=0;i<burst.size();++i) {
+            const auto &job=burst[i];
+            const bool ok=i==0 || i>=4;
+            if (job.saved!=ok || fs::exists(job.path)!=(ok || i==1)) return false;
+            if (!fs::exists(job.path)) continue;
+            std::ifstream in(job.path,std::ios::binary);
+            std::string payload;
+            in>>payload;
+            if (payload!=(ok ? std::string(16,static_cast<char>('A'+i)) : "X")) return false;
+        }
+#ifdef _WIN32
+        if (!hints.probe(burst[6].path)) return false;
+#endif
+    }
     for (auto [p, n] : {std::pair{keep, 1}, {replace, 5}, {broken, 4}, {victim, 32}, {filler, 0}, {foreign, 99}})
         std::ofstream(p, std::ios::binary) << std::string(n, 'a');
     fs::resize_file(filler, xref_file_limit - 42);

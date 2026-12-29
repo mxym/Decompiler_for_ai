@@ -1,13 +1,16 @@
 #include "native_project.hpp"
 #include "native_callsite.hpp"
 #include "native_function.hpp"
+#include "native_noreturn.hpp"
 #include "native_decode.hpp"
+#include "native_bit_writes.hpp"
 #include "native_field_index.hpp"
 #include "native_field_listing.hpp"
 #include "native_field_writes.hpp"
 #include "native_slot_writes.hpp"
 #include "native_stride.hpp"
 #include "native_use.hpp"
+#include "native_value_bits.hpp"
 #include "native_xmm.hpp"
 #include "native_xref_decode.hpp"
 #include <algorithm>
@@ -318,8 +321,8 @@ struct Pointer {
     unsigned path=0;
     std::int64_t offset=0;
     U32 load=0;
-    // A join is never a definite path. Only the untyped fields query
-    // consumes this index, never names, stack slots or call arguments.
+    // A join is never a definite path. Only the fields view consumes
+    // this index, never names, stack slots or call arguments.
     unsigned joined=0;
     bool tracked() const { return path || joined; }
     bool operator==(const Pointer &) const =default;
@@ -566,6 +569,98 @@ bool unknown_effect(const ZydisDecodedInstruction &ins) {
     case ZYDIS_CATEGORY_SGX: return true;
     default: return false;
     }
+}
+
+// Follow one register's bit positions through a contiguous extraction.
+// Each lane still names a bit of the measured load, or a known zero.
+// An unrelated instruction is harmless for a field-use observation,
+// but rules out replacing the entire routine by a getter expression.
+struct ExtractedBits {
+    U32 ip;
+    unsigned first,width,bits;
+    bool sign,returned;
+};
+std::optional<ExtractedBits> bit_projection(const Image &image,FunctionCode &code,const Field &field,unsigned &work) {
+    auto it=code.ops.find(field.first_read);
+    if (it==code.ops.end() || field.read!=1 || field.write || field.pointer || field.overlap ||
+        !field.bits || field.bits>64 || !work) return {};
+    const auto &load=it->second;
+    const auto m=load.ins.mnemonic;
+    if ((m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX &&
+         m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD) ||
+        load.ins.operand_count_visible!=2 || load.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        load.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || load.ops[1].size!=field.bits ||
+        load.ops[1].mem.index!=ZYDIS_REGISTER_NONE || load.ins.address_width!=64) return {};
+    const auto dst=slot(load.ops[0].reg.value);
+    const unsigned bits=load.ops[0].size;
+    if (dst>=16 || dst==4 || (bits!=32 && bits!=64) || field.bits>bits) return {};
+    std::array<int,64> source{};
+    source.fill(-1);
+    for (unsigned i=0;i<field.bits;++i) source[i]=static_cast<int>(i);
+    if (m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD)
+        std::fill(source.begin()+field.bits,source.begin()+bits,source[field.bits-1]);
+    bool standalone=dst==0 && !load.non_branch_entry && !load.remote_label && !load.incoming &&
+        (it==code.ops.begin() || (std::prev(it)==code.ops.begin() &&
+         code.ops.begin()->second.ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64 &&
+         code.ops.begin()->first+code.ops.begin()->second.ins.length==it->first));
+    std::optional<ExtractedBits> result;
+    auto next=it->first+load.ins.length;
+    for (++it;it!=code.ops.end() && work;++it) {
+        --work;
+        const auto &[ip,op]=*it;
+        const auto &ins=op.ins;
+        if (ip!=next || op.incoming || op.remote_label || op.non_branch_entry || unknown_effect(ins)) break;
+        next=ip+ins.length;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
+            if (result && standalone && std::next(it)==code.ops.end() &&
+                !ins.operand_count_visible && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR)
+                result->returned=true;
+            break;
+        }
+        if (!falls(image,op) || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE) break;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        const auto &out=op.ops[0];
+        if (!ins.operand_count_visible || out.type!=ZYDIS_OPERAND_TYPE_REGISTER || slot(out.reg.value)!=dst) {
+            standalone=false;
+            ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
+            const auto all=data_operands(image,ip,op,operands);
+            if (!all.data() || std::ranges::any_of(all,[&](const auto &v) {
+                return (v.type==ZYDIS_OPERAND_TYPE_REGISTER && slot(v.reg.value)==dst) ||
+                    (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (slot(v.mem.base)==dst || slot(v.mem.index)==dst));
+            })) break;
+            continue;
+        }
+        const auto kind=ins.mnemonic;
+        const unsigned n=out.size;
+        if (ins.operand_count_visible!=2 || op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || fixed_width::byte_shift(out.reg.value) ||
+            n>bits || (n!=8 && n!=16 && n!=32 && n!=64)) break;
+        if (kind==ZYDIS_MNEMONIC_AND) {
+            const auto mask=integer_literal(op);
+            if (!mask) break;
+            for (unsigned i=0;i<n;++i)
+                if (!((*mask>>i)&1)) source[i]=-1;
+        } else if (kind==ZYDIS_MNEMONIC_SHL || kind==ZYDIS_MNEMONIC_SHR || kind==ZYDIS_MNEMONIC_SAR) {
+            const auto count=static_cast<unsigned>(op.ops[1].imm.value.u)&(n==64 ? 63u : 31u);
+            if (!count || count>=n) break;
+            const auto prior=source;
+            for (unsigned i=0;i<n;++i) {
+                if (kind==ZYDIS_MNEMONIC_SHL) source[i]=i<count ? -1 : prior[i-count];
+                else source[i]=i+count<n ? prior[i+count] : kind==ZYDIS_MNEMONIC_SAR ? prior[n-1] : -1;
+            }
+        } else break;
+        if (n==32) std::fill(source.begin()+32,source.end(),-1);
+        result.reset();
+        if (source[0]<0) continue;
+        unsigned length=1;
+        while (length<bits && source[length]==source[length-1]+1) ++length;
+        if (length>=field.bits) continue;
+        const auto ext=source[length];
+        if (ext!=-1 && ext!=source[length-1]) continue;
+        if (std::all_of(source.begin()+length,source.begin()+bits,[&](int bit){return bit==ext;}))
+            result=ExtractedBits{ip,static_cast<unsigned>(source[0]),length,bits,ext!=-1,false};
+    }
+    return result;
 }
 
 // Start from actual comparison or mask operands. Keep the full
@@ -2120,7 +2215,7 @@ public:
     static constexpr auto &arguments=WinSlotWrites::arguments;
     static bool leaf_candidate(const Image &image,U32 entry,const FunctionCode &code) {
         return code.inferred && !code.bound && code.ops.size()<=64 &&
-               code.jumps.empty() && code.switches.empty() &&
+               code.jumps.empty() && code.local_dispatch_closed() &&
                std::ranges::binary_search(image.executable_exports(),entry);
     }
     WinInputSlots(const State &entry,bool assume,bool physical,bool transferred) :
@@ -2729,7 +2824,7 @@ struct InputSpills {
 
     Pointer reload(const Image &image,FunctionCode &code,U32 entry,U32 ip,Reg base,std::int64_t offset) {
         if (!budget || stores.empty() || code.ops.size()>8192 || code.ops.begin()->first!=entry ||
-            !code.partial.empty() || !code.jumps.empty() || !code.switches.empty()) return {};
+            !code.partial.empty() || !code.jumps.empty() || !code.local_dispatch_closed()) return {};
         if (std::none_of(stores.begin(),stores.end(),[&](const Store &s) {
             return s.base==base && s.offset==offset;
         })) return {};
@@ -2738,6 +2833,23 @@ struct InputSpills {
                 const auto &op=it->second;
                 const auto kind=op.ins.meta.category;
                 const bool branch=kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR;
+                if (branch && !op.direct && !code.switches.empty()) {
+                    // Revisit the spill on every distinct table predecessor.
+                    // A provisional slot cannot supply a stored identity.
+                    const auto table=code.switches.find(it->first);
+                    if (op.ins.mnemonic!=ZYDIS_MNEMONIC_JMP || table==code.switches.end() ||
+                        table->second.possible() || table->second.targets.empty() ||
+                        !table->second.other_local.empty()) { budget=0; return {}; }
+                    table->second.each_transfer([&](U32 target,unsigned count) {
+                        if (!budget) return;
+                        --budget;
+                        const auto dest=code.ops.find(target);
+                        if (dest==code.ops.end() || dest->second.incoming<count) budget=0;
+                        else incoming.push_back({target,it});
+                    });
+                    if (!budget) return {};
+                    continue;
+                }
                 if (unknown_effect(op.ins) || (kind==ZYDIS_CATEGORY_CALL && op.destination) ||
                     (branch && (!op.direct || (!op.destination && code.ops.contains(*op.direct))))) {
                     budget=0;
@@ -2906,6 +3018,7 @@ struct Project::ConditionalFields {
     LoopInputs graph;
     std::vector<NativeLine> rows;
     FieldListing *listing=nullptr;
+    const Project *debug=nullptr;
     enum class Probe { None, Initial, Home } probe=Probe::None;
     bool homes=false,dispatch=false,unresolved=false,retry_homes=false;
     unsigned select_budget=512,child_budget=256,address_budget=256;
@@ -2940,9 +3053,21 @@ struct Project::ConditionalFields {
             const auto &[ip,op]=*it;
             const auto &ins=op.ins;
             if (ip!=next || op.incoming || op.non_branch_entry || op.remote_label || unknown_effect(ins) ||
-                ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
-                ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || !falls(image,op)) break;
+                ins.meta.category==ZYDIS_CATEGORY_COND_BR || !falls(image,op)) break;
             next=ip+ins.length;
+            if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+                // A secondary base address is often kept in RBX across
+                // the first virtual call. Keep the captured pointer only,
+                // not any value previously read through that pointer.
+                if (!debug || CapturedIndex || op.linked() || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                    (op.direct && (*op.direct==next || image.go_code(*op.direct))) ||
+                    NoReturnCalls(image).returns_twice(ip,op.direct)) break;
+                for (unsigned i=0;i<16;++i)
+                    if (!nonvolatile_gpr(static_cast<Reg>(ZYDIS_REGISTER_RAX+i),image.sysv_abi()))
+                        active&=~(1u<<i);
+                continue;
+            }
+            if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE) break;
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
             const auto all=data_operands(image,ip,op,args);
             if (!all.data()) break;
@@ -3092,6 +3217,10 @@ struct Project::ConditionalFields {
                 if (!known(p) || at<INT32_MIN || at>INT32_MAX) return {};
                 if (p.joined) return bases->address(p,at,index,paths,true);
                 auto text=paths[p.path].address()+index+displacement(at);
+                if (debug && index.empty() && v.size==64) {
+                    const auto owner=debug->vtable_owner(paths[p.path].record,at);
+                    if (!owner.empty()) text+=" ("+std::string(owner)+" vptr)";
+                }
                 paths[p.path].witness(text,yes.path==no.path && yes.load!=no.load ? p.load : 0);
                 return text;
             };
@@ -3189,7 +3318,18 @@ std::size_t Project::bind(const Image &image,U32 entry,FunctionCode &code,const 
                        image.is_elf() && code.ops.size()<=12288 &&
                        (code.partial.empty() || code.switch_edges_closed)) &&
         !image.project && !code.automatic_types && source.empty() && !find(entry) && !image.go_code(entry);
-    bind_fields(image,entry,code,via,check ? &extra : nullptr);
+    // A debug declaration can name the original object, but must not
+    // erase a conditional adjustment to another subobject. Preserve
+    // the alternatives as field observations only. No propagation of
+    // the selected value into a named operand or another call.
+    if (!via && code.automatic_types.get()==this && !source.empty() && !image.project &&
+        code.bound && !code.inferred && !code.resume_rva && !code.overlap && !code.windowed &&
+        !code.fragment && !code.back_edge && code.partial.empty() && code.jumps.empty() &&
+        code.local_dispatch_closed() && !code.ops.empty() && code.ops.begin()->first==entry) {
+        extra.debug=this;
+        extra.homes=extra.dispatch=false;
+    }
+    bind_fields(image,entry,code,via,check || extra.debug ? &extra : nullptr);
     return extra.append(*this,image,entry,code,via);
 }
 
@@ -3218,7 +3358,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     // failures as well, so a repeated call never repeats a debug lookup.
     std::map<U32,std::unique_ptr<Project>> results;
     const bool complete=!via && fn && code.bound && !code.inferred && code.partial.empty() &&
-        code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
+        code.jumps.empty() && code.local_dispatch_closed() && code.ops.begin()->first==entry;
     bool track_results=complete && !source.empty() && !image.project;
     bool project_bases=complete && !go && image.project.get()==this;
     const auto returned=[&](const Path &path) {return !via && path.layout && path.layout!=this;};
@@ -3238,7 +3378,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         !code.inferred && !code.windowed && !code.resume_rva && code.partial.empty() &&
         code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
     const bool show_values=show_checks && !sysv && !code.windowed && !code.resume_rva &&
-        code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
+        code.jumps.empty() && code.local_dispatch_closed() && code.ops.begin()->first==entry;
     const auto owner=untyped_body && sysv && image.is_elf() && !replay && !listing &&
         !code.back_edge && code.ops.size()<=128 ? image.function_home(entry) : std::nullopt;
     bool slot_prefix=owner && owner->first==entry && owner->second==*code.bound;
@@ -3388,7 +3528,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     else if (!listing && code.back_edge) choices=false;
     JoinedBases joined;
     auto *bases=choices ? &joined : nullptr;
-    const bool select_fields=extra && !replay && !listing && ((!code.inferred && extra->homes) || choices);
+    const bool select_fields=extra && !replay && !listing &&
+        (extra->debug || (!code.inferred && extra->homes) || choices);
 
     struct Array { Reg base,index; unsigned path,stride; };
     std::vector<Array> arrays;
@@ -4224,6 +4365,10 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     if (extra && extra->homes && !replay) extra->retry_homes=input_slots.may_use_home();
     // Reinsert stand-alone address observations in instruction order.
     const bool indexed_rows=!replay && !output.empty();
+    std::string observed_bits;
+    std::unique_ptr<layout_detail::BitWrites> bit_writes;
+    unsigned bit_work=4096;
+    bool more_bits=false;
     for (unsigned id=0;id<fields.size();++id) {
         auto &field=fields[id];
         const bool retry_site=cas && field.read==1 && !field.write && !field.overlap && !field.pointer &&
@@ -4237,7 +4382,76 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         }
         if (loop || (extra && extra->retry_homes)) extra->collect(field,paths[field.path]);
         if (replay) continue;
-        auto text=note(field,paths[field.path]);
+        const auto &path=paths[field.path];
+        auto text=note(field,path);
+        if (!path.record.empty() && field.delta>=0 && field.delta<=UINT32_MAX) {
+            const auto &layout=path.layout ? *path.layout : *this;
+            if (!field.label.empty()) {
+                unsigned within=0;
+                if (const auto *name=layout.member(path.record,static_cast<U32>(field.delta),field.bits,within);
+                    name && !name->enumeration.empty()) text+=" enum "+name->enumeration;
+            }
+            if (field.bits==64) {
+                const auto owner=layout.vtable_owner(path.record,field.delta);
+                if (!owner.empty()) text+=" ("+std::string(owner)+" vptr)";
+            }
+            const auto parts=layout.bit_ranges(path.record,static_cast<U32>(field.delta),field.bits);
+            if (!parts.empty()) {
+                text+=" bits {"+parts+"}";
+                std::string extracted,updates_at;
+                if (!via && !listing && path.root && code.automatic_types.get()==this && fn &&
+                    !code.fragment && !code.windowed && !code.resume_rva && !code.overlap && code.partial.empty()) {
+                    if (field.write==1 && field.bits<=64 && field.path<=inputs.size() && !path.layout &&
+                        code.ops.begin()->first==entry) {
+                        if (!bit_writes) {
+                            std::vector<layout_detail::BitWrites::Input> values;
+                            for (const auto &v:fn->parameters) {
+                                const bool integer=!v.floating() && !v.storage() && v.record().empty() &&
+                                    (v.type.starts_with("u") || v.type.starts_with("i"));
+                                values.push_back({v.name,integer ? v.bits : 0u});
+                            }
+                            bit_writes=std::make_unique<layout_detail::BitWrites>(
+                                image,code,inputs,std::move(values),entry);
+                        }
+                        const auto values=bit_writes->describe(field.first_write,8ull*field.delta,
+                            field.bits,layout.bit_fields.find(path.record)->second);
+                        if (!values.empty()) {
+                            updates_at=" values@+"+hex_rva(field.first_write)+" {"+values+"}";
+                            text+=updates_at;
+                        }
+                    }
+                    if (const auto proof=bit_projection(image,code,field,bit_work)) {
+                        const auto &ranges=layout.bit_fields.find(path.record)->second;
+                        const auto found=ranges.find(8ull*field.delta+proof->first);
+                        if (found!=ranges.end() && found->second.width==proof->width &&
+                            found->second.signed_value==proof->sign) {
+                            extracted=path.select(found->second.name);
+                            text+=" extract "+extracted+" @+"+hex_rva(proof->ip);
+                            if (proof->returned && code.ops.begin()->first==entry && !code.inferred &&
+                                code.bound && code.ops.rbegin()->first+code.ops.rbegin()->second.ins.length==*code.bound &&
+                                fn->result.bits==proof->bits && fn->result.type.starts_with(proof->sign ? "i" : "u"))
+                                code.automatic_types->bit_result=extracted;
+                            extracted+="["+std::to_string(proof->first);
+                            if (proof->width>1) extracted+=".."+std::to_string(proof->first+proof->width-1);
+                            extracted+="]";
+                        }
+                    }
+                }
+                // Multi-field loads and stores must keep their physical
+                // widths. Supply a compact legend for those that lack a
+                // single exact expression, leaving operand syntax intact.
+                if (!via && !more_bits && (field.label.empty() || !updates_at.empty()) &&
+                    code.automatic_types.get()==this) {
+                    const auto legend=extracted.empty() ? path.address()+displacement(field.delta)+" {"+parts+"}"+updates_at
+                                                        : extracted;
+                    if (observed_bits.size()+legend.size()>384) more_bits=true;
+                    else {
+                        if (!observed_bits.empty()) observed_bits+=", ";
+                        observed_bits+=legend;
+                    }
+                }
+            }
+        }
         if (const auto it=bounds.find(field.path);it!=bounds.end()) append_offsets(text,it->second);
         if (retry_site) text+=" (lock cmpxchg: stores source if equal, old otherwise)";
         if (field.bits>=128) masked.append(text,id,field);
@@ -4245,6 +4459,11 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (show_values) assignments.append(image,entry,code,field,text,paths,fields,via!=nullptr);
         if (show_checks) integer_uses.append(text,id,field);
         output.push_back({field.ip,std::move(text)});
+    }
+    if (!observed_bits.empty()) {
+        auto &description=code.automatic_types->observed_layout;
+        description=source+", bitfields "+observed_bits;
+        if (more_bits) description+=", ...";
     }
     if (indexed_rows || listing || !order.empty())
         std::stable_sort(output.begin(),output.end(),[primary=image.is_elf() ? entry : 0](const auto &a,const auto &b) {

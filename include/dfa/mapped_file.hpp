@@ -6,6 +6,8 @@
 #include <optional>
 #ifdef _WIN32
 #include <functional>
+#include <mutex>
+#include <stop_token>
 #endif
 #include <span>
 #include <string>
@@ -26,6 +28,13 @@ public:
     const std::string& error() const noexcept { return error_; }
 #ifdef _WIN32
     void *native_handle() const noexcept { return file_; }
+    // Pin this particular opened file against writes and identify all
+    // its bytes. A memory-mapped write can be visible before a new USN.
+    bool pin_contents(std::stop_token stop={}) const;
+    // Omit unaddressable file gaps only for a self-contained image.
+    // The search index always covers the entire input.
+    std::string content_stamp(std::stop_token stop={},
+        std::span<const std::pair<std::size_t,std::size_t>> ranges={}) const;
 #else
     int native_handle() const noexcept { return fd_; }
 #endif
@@ -55,6 +64,9 @@ private:
 #ifdef _WIN32
     void* file_{reinterpret_cast<void*>(-1)};
     void* mapping_{nullptr};
+    mutable std::timed_mutex stamp_lock_;
+    mutable void *read_guard_=nullptr;
+    mutable std::string content_stamp_;
     std::optional<Ranges> early_ranges_;
 #else
     int fd_{-1};

@@ -33,8 +33,8 @@ unsigned slot(ZydisRegister reg) {
 // Discovery adds every destination of a closed switch to labels. It
 // can therefore invalidate a group in its own arm, without discarding
 // independent call sites in other arms. Do not rely on a table prefix.
-bool closed(const FlowListing &code) {
-    if (code.apx || code.overlapping || !code.partial.empty() || code.resume || code.switch_limited ||
+bool complete_edges(const FlowListing &code) {
+    if (code.apx || code.overlapping || code.resume || code.switch_limited ||
         !code.jumps.empty() || !code.call_entries.empty()) return false;
     for (const auto &[ip,table]:code.switches)
         if (table.possible() || table.prefix || !table.other_local.empty()) return false;
@@ -49,7 +49,7 @@ bool closed(const FlowListing &code) {
 struct PeerBody {
     std::vector<FlowInstruction> ops;
     std::vector<U32> labels,linked;
-    bool dispatch=false,external_cleanups=false;
+    bool dispatch=false,external_cleanups=false,local_only=false;
     bool transfer(U32 pc) const {
         return std::binary_search(linked.begin(),linked.end(),pc);
     }
@@ -125,8 +125,31 @@ struct PeerBodies {
             }
         }
         auto code=peer_listing(image,{owner.begin,owner.end},paths.gnu_roots && !paths.paths.empty() ? &paths : nullptr);
-        if (code.ops.empty() || !closed(code)) return {};
+        if (code.ops.empty() || !complete_edges(code)) return {};
+        // An aligned gap or the last breakpoint in a runtime range
+        // cannot add an entry through an earlier argument setup. Limit
+        // this evidence to projected, nonempty trials. The function
+        // itself remains partial and proves neither an exit nor a
+        // parameter count by itself.
+        auto &last=code.ops.back();
+        const bool local=!code.partial.empty();
+        if (local) {
+            if (owner.handler_flags || !owner.win64_unwind || std::uint64_t(last.ip)+last.length!=owner.end ||
+                !image.loader_unchanged(last.ip,last.length)) return {};
+            if (code.partial=="extent ends at fall-through" &&
+                padded_runtime_exit(image,owner.begin,owner.end,last.ip,last.length))
+                last.flow=Flow::Stop;
+            else if (code.partial=="interrupt transfer" && last.interrupt && last.length==1) {
+                const auto bytes=image.at(last.ip,true);
+                if (bytes.empty() || bytes[0]!=0xcc ||
+                    std::ranges::any_of(code.ops.begin(),code.ops.end()-1,
+                        [](const auto &op){return op.interrupt;})) return {};
+                last.interrupt=false;
+                last.flow=Flow::Stop;
+            } else return {};
+        }
         auto out=std::make_shared<PeerBody>();
+        out->local_only=local;
         out->dispatch=!code.switches.empty();
         out->external_cleanups=paths.msvc_roots;
         out->ops=std::move(code.ops);
@@ -378,7 +401,7 @@ bool forwarded_group(const Image &image,const PeerBody &code,Position call,const
                 src.mem.disp.value<std::int64_t(frame->bytes)+40) continue;
             const auto row=static_cast<unsigned>(it-code.ops.begin());
             const StackBlock block{std::span(code.ops).first(row+1)};
-            unsigned remaining=row+1;
+            unsigned remaining=StackBlock::single_read_work(row);
             const auto from=stack_origin(image,frame->begin,{&block,1},row,{0,src.size,0},remaining,cache);
             if (!from || from->incoming.empty() || !from->stores.empty() || from->assumes_call_frame) continue;
             const auto offset=from->incoming_address-40;
@@ -700,6 +723,7 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,PeerGroup
     if (code.external_cleanups &&
         (!trial || (!trial->stack[0] && !(trial->vectors && trial->bits[3])))) return;
     if (trial) {
+        if (trial->projected && trial->saved_site==pc) return;
         // An empty trial requires an actual returning call on every
         // incoming path. The caller's own entry can forward arguments.
         if (!*trial) {
@@ -908,6 +932,7 @@ PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCa
             p=bytes.data()+std::min<std::size_t>(owner->end-start,bytes.size()-4);
         }
         if (listing) {
+            if (listing->local_only && (!trial || !trial->projected || !*trial)) continue;
             observe(image,*listing,pc,target,group,guarded,ordinary,trial);
             // The short reverse scan can stop at a join or at a
             // distant definition. A complete forward projection of
@@ -918,10 +943,11 @@ PeerEvidence nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCa
                               !group.scalar_repeated && !result.scalar_repeated) &&
                 (group.projection || listing->ops.size()<=projection_budget)) {
                 if (!group.projection) projection_budget-=static_cast<unsigned>(listing->ops.size());
-                if (confirm_register_peer(image,listing->ops,pc,*trial,group.projection)) {
+                bool passed_pointer=false;
+                if (confirm_register_peer(image,listing->ops,pc,*trial,group.projection,passed_pointer)) {
                     if (registers) group.counts|=registers;
                     else group.scalar_repeated=true;
-                }
+                } else if (passed_pointer) result.pointer_owner=last;
             }
             result.stack_seen|=group.stack_seen;
             result.unpaired_stack|=group.unpaired_stack;
@@ -1025,9 +1051,20 @@ CallPeers win64_trial_peers(const Image &image,U32 target,const WinCallTrial &tr
     const auto distance=std::max(target,entry)-std::min(target,entry);
     const bool covered=distance<=peer_radius-peer_tile*3/2 &&
         image.contiguous_code(std::min(target,entry),distance+1);
-    const bool adjacent=count && !result.supports_stack(count) &&
-        (!result.matching_owner || result.matching_owner==entry);
-    if (covered && !adjacent) return result;
+    // A register trial may have seen only this same owner at the
+    // edge of a target-centred scan. One disjoint, bounded interval
+    // can provide a second owner. Retain every incompatible finding.
+    const bool adjacent=(count && !result.supports_stack(count) &&
+        (!result.matching_owner || result.matching_owner==entry)) ||
+        (!count && trial.projected && registers && result.matching_owner==entry &&
+         (result.counts&registers) && !(result.repeated&registers));
+    // A target-centred interval can spend its owner budget before
+    // reaching the actual caller. Recheck the caller's bounded tile
+    // when an independent owner is already known, even inside that
+    // interval. Overlap can never count the same owner twice.
+    const bool one_owner=!count && registers && trial.projected && result.matching_owner &&
+        result.matching_owner!=entry && (result.counts&registers) && !(result.repeated&registers);
+    if (covered && !adjacent && !one_owner) return result;
     const auto *section=image.readonly_section(entry,1,true);
     if (!section || entry<section->rva) return result;
     const U32 tile=entry-(entry-section->rva)%peer_tile;
@@ -1036,10 +1073,9 @@ CallPeers win64_trial_peers(const Image &image,U32 target,const WinCallTrial &tr
     PeerWindow window{start,tile-start+peer_tile*3/2};
     const auto left=target-std::min(target,peer_radius);
     const auto right=std::uint64_t(target)+peer_radius;
-    if (covered || (start>=left && std::uint64_t(tile)+peer_tile*3/2<=right &&
-                    image.contiguous_code(std::min(target,entry),std::size_t(distance)+1))) {
-        // Only unresolved stack trials can reuse the redundant caller
-        // window. Sample the nearer edge of the same code section once.
+    if (!one_owner && (covered || (start>=left && std::uint64_t(tile)+peer_tile*3/2<=right &&
+                    image.contiguous_code(std::min(target,entry),std::size_t(distance)+1)))) {
+        // Sample the nearer edge of the same code section once.
         if (!adjacent || section!=image.readonly_section(target,1,true)) return result;
         const auto end=image.available_end(entry,image.at(entry,true).size());
         const auto before=left-std::min(left,section->rva);
@@ -1080,6 +1116,8 @@ CallPeers win64_trial_peers(const Image &image,U32 target,const WinCallTrial &tr
             if (distinct) result.repeated|=registers;
         } else result.scalar_repeated|=next.scalar_repeated || distinct;
         if (!result.matching_owner) result.matching_owner=next.matching_owner;
+        if (next.pointer_owner && next.pointer_owner!=result.matching_owner)
+            result.pointer_owner=next.pointer_owner;
         return result;
     };
     {

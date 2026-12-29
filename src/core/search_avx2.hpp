@@ -26,6 +26,13 @@ inline bool has_search_avx2() {
 // the 32 possible starts at pos. The caller verifies the original bytes.
 unsigned avx2_candidates(const std::uint8_t *data, std::size_t &pos, std::size_t end, std::size_t anchor,
                          std::uint8_t first, std::uint8_t second, bool ignore_case);
+struct MaskedByte {
+    std::size_t offset=0;
+    std::uint8_t value=0,varying=0;
+    bool accepts(const std::uint8_t *p) const {return (p[offset]|varying)==value;}
+};
+unsigned avx2_masked_candidates(const std::uint8_t *data,std::size_t &pos,std::size_t end,
+                               MaskedByte first,MaskedByte second);
 struct SearchAnchors { std::size_t offset; std::uint8_t first, second; };
 unsigned avx2_pair_candidates(const std::uint8_t *data,std::size_t &pos,std::size_t end,
                               SearchAnchors a,SearchAnchors b,bool fold);

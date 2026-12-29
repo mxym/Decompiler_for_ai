@@ -1,6 +1,8 @@
 #include "native_image.hpp"
 #include "native_decode.hpp"
 #include "native_unwind.hpp"
+#include "native_exception.hpp"
+#include "native_noreturn.hpp"
 #include <algorithm>
 
 namespace dfa::native {
@@ -11,6 +13,8 @@ using Bytes=std::span<const std::uint8_t>;
 
 struct UnwindState {
     unsigned base=7,offset=8; // DWARF RSP+8 at a normal SysV call entry.
+    unsigned outgoing=0; // GNU argument area, independent of the CFA.
+    bool inherited() const {return base!=7 || offset!=8;}
     std::array<std::uint16_t,16> saved{}; // distance below CFA in 8-byte slots
     bool operator==(const UnwindState &) const = default;
 };
@@ -43,10 +47,12 @@ struct Frame {
     Span span;
 
     bool read(const Image &image,Span range,bool cold) {
-        const auto fde=plain_elf_frame(image,range.first,range.second);
+        const auto fde=plain_elf_frame(image,range.first,range.second,true);
         if (!fde || !fde->standard_cfa || fde->program.empty()) return false;
         // Most outgoing edges are tail calls to ordinary ABI entries.
-        if (cold && fde->program.front()!=0x0e && fde->program.front()!=0x0c) return false;
+        const auto first=fde->program.front();
+        if (cold && first!=0x0e && first!=0x0c && (first&0xc0)!=0x40 && (first<2 || first>4))
+            return false;
         span=range;
         Rules rules{fde->program};
         std::array<UnwindState,8> saved;
@@ -71,6 +77,10 @@ struct Frame {
                     if (!slot || *slot<2 || *slot>UINT16_MAX) return false;
                     state.saved[reg]=static_cast<std::uint16_t>(*slot);
                 }
+            } else if (op==0x2e) { // DW_CFA_GNU_args_size
+                const auto bytes=rules.read();
+                if (!bytes || *bytes%8) return false;
+                state.outgoing=*bytes;
             } else if (op==0x0a) {
                 if (depth==saved.size()) return false;
                 saved[depth++]=state;
@@ -90,7 +100,21 @@ struct Frame {
                 }
             } else return false;
         }
-        return !depth && (rows.front().state==UnwindState{})!=cold;
+        if (depth) return false;
+        if (!cold) return rows.front().state==UnwindState{};
+        if (rows.front().state.inherited()) return true;
+        // GCC may start the cold FDE just before a padding NOP and
+        // install the inherited rules at the first actual landing pad.
+        // A push or other prologue of equal length is a new frame.
+        if (rows.front().state!=UnwindState{} || rows.size()<2 || !rows[1].state.inherited() ||
+            rows[1].ip>=range.second || rows[1].ip-range.first>32) return false;
+        for (U32 ip=range.first;ip<rows[1].ip;) {
+            ZydisDecodedInstruction ins;
+            if (!intel_decoder().read(image.at(ip,true),ins,nullptr) || ins.length>rows[1].ip-ip ||
+                ins.mnemonic!=ZYDIS_MNEMONIC_NOP || !image.loader_unchanged(ip,ins.length)) return false;
+            ip+=ins.length;
+        }
+        return true;
     }
 
     bool contains(std::int64_t ip) const { return ip>=span.first && ip<span.second; }
@@ -130,7 +154,7 @@ struct Piece : Frame {
                     if (state!=other->at(target)) return false;
                     // A trap before the prologue can share a partition
                     // with other arms. Require a non-entry witness too.
-                    inherited|=state!=UnwindState{};
+                    inherited|=state.inherited();
                     seeds.push_back(target);
                 }
             }
@@ -143,15 +167,17 @@ struct Piece : Frame {
 
     // Only direct branches out of the primary range are roots. A
     // syntactic jump back after a RET cannot establish a connection.
-    bool returns_to(const Image &image,const Piece &hot,std::vector<U32> &work) {
+    bool returns_to(const Image &image,const Piece &hot,std::vector<U32> &work,
+                    const ExceptionPaths *language,bool consecutive=false) {
+        NoReturnCalls calls(image);
         const auto [first,end]=span;
         const auto bytes=image.at(first,true).first(end-first);
-        bool rejoined=false;
+        bool rejoined=false,terminal=false,unresolved=false;
         while (!work.empty()) {
             auto ip=work.back();
             work.pop_back();
             while (true) {
-                if (ip>=end || !instruction(ip)) return false;
+                if (ip<first || ip>=end || !instruction(ip)) return false;
                 auto &mark=starts[ip-first];
                 if (mark==3) break;
                 mark=3;
@@ -161,14 +187,34 @@ struct Piece : Frame {
                 const auto cat=ins.meta.category;
                 if (cat==ZYDIS_CATEGORY_RET) {
                     if (at(ip).base!=7 || at(ip).offset!=8) return false;
+                    unresolved=true;
                     break;
                 }
                 if (undefined_opcode(ins.mnemonic)) break;
+                if (language && cat==ZYDIS_CATEGORY_CALL) {
+                    // The only return to the hot epilogue may be via a
+                    // landing pad, not via ordinary fall-through.
+                    const auto &paths=language->paths;
+                    auto it=std::lower_bound(paths.begin(),paths.end(),ip,
+                        [](const auto &p,U32 pc){return p.end<=pc;});
+                    if (it!=paths.end() && it->begin<after) {
+                        if (it->begin>ip || after>it->end || !contains(it->entry) ||
+                            !instruction(it->entry)) return false;
+                        work.push_back(it->entry);
+                    }
+                    std::optional<U32> target;
+                    if (ins.raw.imm[0].is_relative) {
+                        const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
+                        if (dest<0 || dest>=image.pe.image_size) return false;
+                        target=static_cast<U32>(dest);
+                    }
+                    if (calls.stops(ip,target)) {terminal=true; break;}
+                }
                 if (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR) {
                     // A nested table cannot establish a return edge.
                     // Leave it to normal switch discovery once another
                     // path has independently connected the two FDEs.
-                    if (!ins.raw.imm[0].is_relative) break;
+                    if (!ins.raw.imm[0].is_relative) {unresolved=true; break;}
                     const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
                     if (contains(dest)) work.push_back(static_cast<U32>(dest));
                     else if (!hot.contains(dest) || dest==hot.span.first) {
@@ -179,6 +225,7 @@ struct Piece : Frame {
                             cat!=ZYDIS_CATEGORY_UNCOND_BR) return false;
                         const auto target=image.function_range(static_cast<U32>(dest));
                         if (!target || target->first!=dest) return false;
+                        unresolved=true;
                     } else {
                         const auto join=static_cast<U32>(dest);
                         if (!hot.instruction(join) || at(ip)!=hot.at(join)) return false;
@@ -190,18 +237,61 @@ struct Piece : Frame {
                 ip=after;
             }
         }
-        return rejoined;
+        // Terminal cold arms have no ordinary edge back. Require the
+        // adjacent FDE emitted under the same CIE, an inherited CFA,
+        // actual branches and a verified non-returning call.
+        return rejoined || (consecutive && terminal && !unresolved);
     }
 };
 
 bool corroborated(const Image &image,Span a,Span b) {
     Piece hot,cold;
     std::vector<U32> seeds;
-    return cold.read(image,b,true) && hot.read(image,a,false) &&
-           hot.scan(image,&cold,seeds) && !seeds.empty() && cold.scan(image,nullptr,seeds) &&
-           cold.returns_to(image,hot,seeds);
+    if (!cold.read(image,b,true) || !hot.read(image,a,false) ||
+        !hot.scan(image,&cold,seeds) || seeds.empty() || !cold.scan(image,nullptr,seeds)) return false;
+    const auto first=elf_eh_frame(image,a.first,a.second),second=elf_eh_frame(image,b.first,b.second);
+    if (!first && !second) return cold.returns_to(image,hot,seeds,nullptr);
+    if (!first || !second || first->personality!=second->personality || first->indirect!=second->indirect ||
+        first->lsda==second->lsda) return false;
+    const auto paths=elf_exception_paths(image,b.first,b.second);
+    return paths.format=="ELF LSDA" && elf_exception_paths(image,a.first,a.second).format=="ELF LSDA" &&
+           cold.returns_to(image,hot,seeds,&paths,second->previous==first->begin);
 }
 } // namespace
+
+// Handlers enumerate the physical LSDA of the selected FDE. For body
+// and call-site queries include an associated cold FDE only when a
+// matching inherited frame and an actual rejoin prove the relationship.
+// Keep the original protected PC ranges, not a single interval spanning
+// unrelated functions between the two pieces.
+ExceptionPaths elf_body_paths(const Image &image,U32 entry,U32 end) {
+    auto out=elf_exception_paths(image,entry,end);
+    if (out.format!="ELF LSDA" || end<=entry || end-entry>192*1024) return out;
+    const auto code=image.at(entry,true);
+    if (code.size()<end-entry || !image.contiguous_code(entry,end-entry)) return out;
+    FunctionRegions regions{image,{entry,end},true};
+    for (auto ip=entry;ip<end;) {
+        ZydisDecodedInstruction ins;
+        if (!intel_decoder().read(code.subspan(ip-entry,end-ip),ins,nullptr)) return out;
+        ip+=ins.length;
+        if (!ins.raw.imm[0].is_relative || (ins.meta.category!=ZYDIS_CATEGORY_COND_BR &&
+            ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR)) continue;
+        const auto dest=std::int64_t(ip)+ins.raw.imm[0].value.s;
+        if (dest<0 || dest>=image.pe.image_size || (dest>=entry && dest<end)) continue;
+        regions.locate(static_cast<U32>(dest),true);
+    }
+    if (!regions.pieces.empty()) {
+        for (const auto &[lo,hi]:regions.pieces) {
+            auto cold=elf_exception_paths(image,lo,hi);
+            if (cold.format!="ELF LSDA" || cold.paths.empty()) continue;
+            out.cleanup_only&=cold.cleanup_only;
+            out.paths.insert(out.paths.end(),std::make_move_iterator(cold.paths.begin()),
+                             std::make_move_iterator(cold.paths.end()));
+        }
+        std::ranges::sort(out.paths,{},&ExceptionPaths::Path::begin);
+    }
+    return out;
+}
 
 bool FunctionRegions::linked_elf_frame(Span other) {
     const auto [entry,end]=initial;
@@ -241,6 +331,13 @@ std::optional<Span> primary_elf_frame(const Image &image,U32 entry,U32 end) {
     std::optional<Span> parent;
     std::array<Span,8> tried;
     unsigned count=0;
+    if (const auto lang=elf_eh_frame(image,entry,end);lang && lang->previous!=UINT32_MAX) {
+        if (const auto prev=image.function_range(lang->previous);prev && prev->first==lang->previous) {
+            tried[count++]=*prev;
+            FunctionRegions candidate{image,*prev,true};
+            if (candidate.linked_elf_frame(cold)) parent=*prev;
+        }
+    }
     for (auto ip=entry;ip<end;) {
         ZydisDecodedInstruction ins;
         if (!intel_decoder().read(bytes.subspan(ip-entry,end-ip),ins,nullptr)) return {};

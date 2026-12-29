@@ -10,15 +10,15 @@ namespace dfa::search_detail {
 #if !defined(_MSC_VER)
 __attribute__((target("avx2")))
 #endif
-unsigned avx2_candidates(const std::uint8_t *data, std::size_t &pos, std::size_t end, std::size_t anchor,
-                         std::uint8_t first, std::uint8_t second, bool ignore_case) {
-    const auto a = _mm256_set1_epi8(static_cast<char>(first));
-    const auto b = _mm256_set1_epi8(static_cast<char>(second));
-    const auto fold_a = _mm256_set1_epi8(ignore_case && first >= 'a' && first <= 'z' ? 32 : 0);
-    const auto fold_b = _mm256_set1_epi8(ignore_case && second >= 'a' && second <= 'z' ? 32 : 0);
+static inline unsigned masked_candidates(const std::uint8_t *data,std::size_t &pos,std::size_t end,
+                                         MaskedByte first,MaskedByte second) {
+    const auto a = _mm256_set1_epi8(static_cast<char>(first.value));
+    const auto b = _mm256_set1_epi8(static_cast<char>(second.value));
+    const auto fold_a = _mm256_set1_epi8(static_cast<char>(first.varying));
+    const auto fold_b = _mm256_set1_epi8(static_cast<char>(second.varying));
     for (; end - pos >= 32; pos += 32) {
-        const auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + pos));
-        const auto y = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + pos + anchor));
+        const auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + pos + first.offset));
+        const auto y = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + pos + second.offset));
         const auto xs = _mm256_cmpeq_epi8(_mm256_or_si256(x, fold_a), a);
         const auto ys = _mm256_cmpeq_epi8(_mm256_or_si256(y, fold_b), b);
         const auto mask = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_and_si256(xs, ys)));
@@ -26,6 +26,21 @@ unsigned avx2_candidates(const std::uint8_t *data, std::size_t &pos, std::size_t
             return mask;
     }
     return 0;
+}
+#if !defined(_MSC_VER)
+__attribute__((target("avx2")))
+#endif
+unsigned avx2_masked_candidates(const std::uint8_t *data,std::size_t &pos,std::size_t end,
+                               MaskedByte first,MaskedByte second) {
+    return masked_candidates(data,pos,end,first,second);
+}
+#if !defined(_MSC_VER)
+__attribute__((target("avx2")))
+#endif
+unsigned avx2_candidates(const std::uint8_t *data,std::size_t &pos,std::size_t end,std::size_t anchor,
+                         std::uint8_t first,std::uint8_t second,bool ignore_case) {
+    const auto fold=[ignore_case](unsigned c)->std::uint8_t { return ignore_case && c>='a' && c<='z' ? 32 : 0; };
+    return masked_candidates(data,pos,end,{0,first,fold(first)},{anchor,second,fold(second)});
 }
 // Scan the narrow and UTF-16LE anchors in one memory pass. For ASCII first
 // bytes both encodings share a comparison. Verify candidate lanes on the host.
@@ -222,7 +237,7 @@ DFA_BLOCK_AVX2 void avx2_complete_mask(const std::uint8_t *data,std::size_t pos,
     }
     for (;pos<size;++pos) mark(pos);
 }
-// Two masks per vector find both ASCII and unaligned UTF-16LE runs.
+// Two masks per vector find ASCII and unaligned UTF-16 payloads.
 // The upper vector supplies lookahead for starts in the lower one.
 template<unsigned N>
 DFA_BLOCK_AVX2 static std::size_t printable_bits(const std::uint8_t *data,std::size_t size,LiteralBits &out) {
@@ -241,13 +256,50 @@ DFA_BLOCK_AVX2 static std::size_t printable_bits(const std::uint8_t *data,std::s
             out.mark(LiteralBits::narrow<N>(p+std::countr_zero(mask)));
         const auto pairs=ascii&(zero>>1);
         const auto b=pairs&(pairs>>2);
-        for (auto mask=unsigned(b&((N==3 ? pairs : b)>>4));mask;mask&=mask-1)
+        const auto wide=b&((N==3 ? ascii : pairs)>>4)&(ascii>>(2*N-2));
+        for (auto mask=unsigned(wide);mask;mask&=mask-1)
             out.mark(LiteralBits::wide<N>(p+std::countr_zero(mask)));
     }
     return pos ? pos-32 : 0;
 }
 DFA_BLOCK_AVX2 std::size_t avx2_literal_bits(const std::uint8_t *data,std::size_t size,LiteralBits &out,bool triples) {
     return triples ? printable_bits<3>(data,size,out) : printable_bits<4>(data,size,out);
+}
+
+// Dense text offers a possible gram on almost every byte. Set a byte
+// per folded triple and pack after the pass. This avoids a bitwise
+// read/modify/write chain on every repeated word. Extra binary triples
+// only admit additional candidates to the exact scan.
+DFA_BLOCK_AVX2 void avx2_compact_bits(std::span<const std::uint8_t> data,LiteralBits &out) {
+    alignas(32) std::uint8_t seen[65536]{};
+    std::size_t pos=0;
+    for (;data.size()-pos>=11;pos+=8) {
+        for (unsigned i=0;i<8;++i) {
+            std::uint32_t letters;
+            std::memcpy(&letters,data.data()+pos+i,4);
+            seen[LiteralBits::compact_key(letters)]=128;
+        }
+    }
+    for (;data.size()-pos>=3;++pos) seen[LiteralBits::compact_key(data.data()+pos)]=128;
+    if (data.size()>=5 && std::memchr(data.data(),0,data.size())) {
+        pos=0;
+        for (;data.size()-pos>=36;pos+=32) {
+            const auto *p=data.data()+pos;
+            const auto first=_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p+1));
+            const auto second=_mm256_loadu_si256(reinterpret_cast<const __m256i *>(p+3));
+            const auto zero=_mm256_cmpeq_epi8(_mm256_or_si256(first,second),_mm256_setzero_si256());
+            for (auto b=unsigned(_mm256_movemask_epi8(zero));b;b&=b-1)
+                seen[LiteralBits::compact_key<2>(p+std::countr_zero(b))]=128;
+        }
+        for (;data.size()-pos>=5;++pos) if (!data[pos+1] && !data[pos+3])
+            seen[LiteralBits::compact_key<2>(data.data()+pos)]=128;
+    }
+    for (std::size_t i=0;i<out.bits.size();++i) {
+        const auto *p=reinterpret_cast<const __m256i *>(seen+i*64);
+        const auto low=unsigned(_mm256_movemask_epi8(_mm256_load_si256(p)));
+        const auto high=unsigned(_mm256_movemask_epi8(_mm256_load_si256(p+1)));
+        out.bits[i]=low|(std::uint64_t(high)<<32);
+    }
 }
 #undef DFA_BLOCK_AVX2
 } // namespace dfa::search_detail

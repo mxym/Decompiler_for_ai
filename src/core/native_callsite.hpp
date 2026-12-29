@@ -56,6 +56,7 @@ struct FocusedCall {
     unsigned projected_copies=0;
     std::uint32_t site=0;
     std::string inline_call;
+    std::vector<std::uint32_t> constant_sources;
 };
 std::string focused_call_literals(const Image &,const FunctionCode &,FunctionBody &,std::uint32_t,std::uint32_t,
                                   FocusedCall &,bool listing=false,
@@ -67,7 +68,7 @@ struct CallArgumentValues {
 };
 CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &code,const BodyRow &call,
                                       std::span<const BodyRow *const> preceding,RenderStatement statement,
-                                      unsigned window_unused);
+                                      unsigned window_unused,bool local_setters);
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression=false,
                              std::span<const std::string> inputs={},bool show_inferred_inputs=true,

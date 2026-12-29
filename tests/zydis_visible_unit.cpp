@@ -85,6 +85,48 @@ bool check_live_operands() {
     return first && second;
 }
 
+bool check_decoder_scopes() {
+    using dfa::native::DecoderScope;
+    const auto decode=[] {
+        const std::array<std::uint8_t,3> data{0x48,0x89,0xc8};
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!dfa::native::intel_decoder().read(data,ins,ops) ||
+            ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.operand_count_visible!=2) return false;
+        return ops[0].reg.value==ZYDIS_REGISTER_RAX && ops[1].reg.value==ZYDIS_REGISTER_RCX;
+    };
+    if (DecoderScope::cache() || !decode()) return false;
+    {
+        DecoderScope session;
+        auto *owner=DecoderScope::cache();
+        if (!owner) return false;
+        {
+            DecoderScope nested;
+            if (DecoderScope::cache()!=owner || !decode()) return false;
+        }
+        for (unsigned iteration=0;iteration!=8;++iteration) {
+            std::array<bool,4> ok{};
+            {
+                std::array<std::jthread,4> workers;
+                for (unsigned i=0;i!=workers.size();++i) workers[i]=std::jthread([&,i] {
+                    if (DecoderScope::cache()) return;
+                    {
+                        DecoderScope local;
+                        auto *worker=DecoderScope::cache();
+                        if (!worker || worker==owner || !decode()) return;
+                        DecoderScope inner;
+                        if (DecoderScope::cache()!=worker || !decode()) return;
+                    }
+                    ok[i]=!DecoderScope::cache() && decode();
+                });
+            }
+            for (auto result:ok) if (!result) return false;
+            if (DecoderScope::cache()!=owner || !decode()) return false;
+        }
+    }
+    return !DecoderScope::cache() && decode();
+}
+
 bool check_hex_format() {
     ZydisDecoder decoder;
     ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
@@ -124,7 +166,7 @@ bool check_hex_format() {
 }
 
 int main() {
-    if (!check_hex_format() || !check_live_operands()) return 1;
+    if (!check_hex_format() || !check_live_operands() || !check_decoder_scopes()) return 1;
     // Reuse one cache across prefixes, decoder modes, truncations and colliding keys.
     auto cache = std::make_unique<ZydisVisibleCache>();
     const std::vector<std::vector<std::uint8_t>> forms{

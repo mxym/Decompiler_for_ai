@@ -103,6 +103,7 @@ struct Input {
     unsigned argument=0;
     bool zero=false;
     unsigned owner=0,first=0,end=0;
+    bool operator==(const Input &) const=default;
     bool separate_member(const Input &other) const {
         return owner && owner==other.owner && (end<=other.first || other.end<=first);
     }
@@ -196,6 +197,75 @@ struct Inputs {
     }
 };
 
+// A cold table may straddle a loop in address order. Follow only actual
+// predecessors of the preheader, joining registers individually. Incoming
+// counts include every table slot, but a repeated source instruction has a
+// single value. Distinct loads receive different identities across arms.
+struct PrefixGraph {
+    struct Source { It from; unsigned count; };
+    std::map<std::uint32_t,std::vector<Source>> edges;
+
+    void link(const FunctionCode &code) {
+        for (auto it=code.ops.begin();it!=code.ops.end();++it) {
+            const auto &op=it->second;
+            const auto category=op.ins.meta.category;
+            if (category!=ZYDIS_CATEGORY_COND_BR && category!=ZYDIS_CATEGORY_UNCOND_BR) continue;
+            if (op.direct && op.destination) edges[*op.direct].push_back({it,1});
+            else if (const auto table=code.switches.find(it->first);table!=code.switches.end())
+                table->second.each_transfer([&](auto ip,unsigned count) { edges[ip].push_back({it,count}); });
+        }
+    }
+
+    bool before(const Image &image,const FunctionCode &code,It first,It last,It gate,Inputs &inputs) const {
+        if (gate==code.ops.begin()) return true;
+        unsigned next=inputs.sources,work=96;
+        std::map<std::uint32_t,std::optional<Inputs>> after;
+        const auto falls=[&](It a,It b) {
+            return adjacent(a,b) && !a->second.as_flow(a->first,image.pe.subsystem).stops();
+        };
+        const auto visit=[&](const auto &self,It it) -> const Inputs * {
+            const auto &[ip,op]=*it;
+            if (!work || op.no_return || op.non_branch_entry || op.remote_label ||
+                (ip>=first->first && ip<=last->first)) return nullptr;
+            --work;
+            const auto [saved,fresh]=after.try_emplace(ip);
+            if (!fresh) return saved->second ? &*saved->second : nullptr; // reject cycles
+            Inputs state=inputs;
+            bool joined=false;
+            const auto merge=[&](It parent) {
+                const auto *incoming=self(self,parent);
+                if (!incoming) return false;
+                if (!joined) state=*incoming;
+                else for (unsigned i=0;i<state.values.size();++i)
+                    if (state.values[i]!=incoming->values[i]) state.values[i]={};
+                joined=true;
+                return true;
+            };
+            if (it!=code.ops.begin() && falls(std::prev(it),it) && !merge(std::prev(it))) return nullptr;
+            unsigned seen=0;
+            if (const auto at=edges.find(ip);at!=edges.end()) for (const auto &edge:at->second) {
+                if (!merge(edge.from)) return nullptr;
+                seen+=edge.count;
+            }
+            if (seen!=op.incoming || joined!=(it!=code.ops.begin())) return nullptr;
+            state.sources=next;
+            const auto cat=op.ins.meta.category;
+            if (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR) {
+                if (!plain_branch(op.ins.mnemonic) || (!op.direct && !code.switches.contains(ip))) return nullptr;
+            } else if (!state.advance(op)) return nullptr;
+            next=state.sources;
+            saved->second=state;
+            return &*saved->second;
+        };
+        const auto prev=std::prev(gate);
+        if (!falls(prev,gate)) return false;
+        const auto *state=visit(visit,prev);
+        if (!state) return false;
+        inputs=*state;
+        return true;
+    }
+};
+
 std::int64_t increment(const FunctionOp &op) {
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_INC) return 1;
     if (op.ins.operand_count_visible!=2) return 0;
@@ -209,7 +279,7 @@ std::int64_t increment(const FunctionOp &op) {
     return 0;
 }
 
-std::optional<ArrayWalk> inspect(const Image &image,const FunctionCode &code,It latch) {
+std::optional<ArrayWalk> inspect(const Image &image,const FunctionCode &code,It latch,const PrefixGraph &graph) {
     const auto test=std::prev(latch);
     auto step=std::prev(test);
     const auto &branch=latch->second;
@@ -279,8 +349,17 @@ std::optional<ArrayWalk> inspect(const Image &image,const FunctionCode &code,It 
     const auto first=rotated ? step : head;
     const auto last=rotated ? std::prev(finish) : latch;
     const auto gate=rotated ? std::prev(first) : first;
+    if (code.intersects_dispatch(gate->first,std::uint64_t(last->first)+last->second.ins.length)) return {};
     unsigned prefix=96;
-    for (auto i=code.ops.begin();i!=first;++i) {
+    if (!code.switches.empty()) {
+        if (rotated) {
+            const auto &op=gate->second;
+            if (op.incoming || op.non_branch_entry || op.ins.mnemonic!=ZYDIS_MNEMONIC_JMP || !op.direct ||
+                (op.direct!=head->first && (*op.direct<=last->first || gate==code.ops.begin() ||
+                 std::prev(gate)->second.direct!=head->first))) return {};
+        }
+        if (!graph.before(image,code,first,last,gate,inputs)) return {};
+    } else for (auto i=code.ops.begin();i!=first;++i) {
         const auto &op=i->second;
         if (!prefix-- || op.incoming || op.no_return) return {};
         if (i==gate) {
@@ -401,7 +480,7 @@ unsigned preserved_call_registers(const Image &image,std::uint32_t ip,const Func
 unsigned invariant_registers(const Image &image,const FunctionCode &code,std::uint32_t head,
                              unsigned back_edges,unsigned candidates) {
     if (!candidates || !back_edges || !code.back_edge || code.fragment || code.overlap || !code.partial.empty() ||
-        !code.switches.empty() || !code.jumps.empty()) return 0;
+        !code.local_dispatch_closed() || !code.jumps.empty()) return 0;
     auto first=code.ops.find(head);
     if (first==code.ops.end() || first->second.incoming!=back_edges) return 0;
     // Bound both passes per candidate. Locating the last back edge lets us
@@ -410,7 +489,7 @@ unsigned invariant_registers(const Image &image,const FunctionCode &code,std::ui
     unsigned budget=128;
     for (;last!=code.ops.end() && budget;++last,--budget)
         if (last->second.direct==head && --back_edges==0) break;
-    if (back_edges) return 0;
+    if (back_edges || code.intersects_dispatch(head,std::uint64_t(last->first)+last->second.ins.length)) return 0;
     unsigned live=candidates & ~(1u<<(ZYDIS_REGISTER_RSP-ZYDIS_REGISTER_RAX));
     unsigned probes=16;
     const auto forget=[&](Reg alias) {
@@ -458,10 +537,12 @@ unsigned invariant_registers(const Image &image,const FunctionCode &code,std::ui
 std::vector<ArrayWalk> array_walks(const Image &image,const FunctionCode &code) {
     std::vector<ArrayWalk> result;
     if (!code.back_edge || code.overlap || code.fragment || !code.partial.empty() || code.ops.size()<4 ||
-        !code.switches.empty() || !code.jumps.empty()) return result;
+        !code.local_dispatch_closed() || !code.jumps.empty()) return result;
+    PrefixGraph graph;
+    if (!code.switches.empty()) graph.link(code);
     for (auto i=std::next(code.ops.begin(),2);i!=code.ops.end();++i) {
         if (i->second.ins.meta.category!=ZYDIS_CATEGORY_COND_BR) continue;
-        if (auto walk=inspect(image,code,i)) result.push_back(std::move(*walk));
+        if (auto walk=inspect(image,code,i,graph)) result.push_back(std::move(*walk));
     }
     return result;
 }

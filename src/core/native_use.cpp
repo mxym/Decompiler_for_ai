@@ -58,13 +58,28 @@ Effect operands(const ZydisDecodedInstruction &ins,std::span<const ZydisDecodedO
 
 // A direct call can consume private arguments. Allow an old register to die
 // only at an unconditional overwrite in the actual straight-line prefix.
-// Even a near return with no reads can pass the original bits back.
+// A verified straight-line, memory-free return passes unread bits back
+// to the caller. It is not an overwrite. Continue the caller's search
+// for a use or an actual replacement in that case.
 Effect callee(const Image &image,const FunctionOp &op,Reg target,unsigned &left) {
     const auto &call=op.ins;
     if (!op.direct || !call.raw.imm[0].is_relative || call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
         call.opcode!=0xe8 || call.length!=5 || image.go_code(*op.direct)) return Effect::Unproved;
     auto bytes=image.at(*op.direct,true);
+    bool transparent=!op.linked();
+    if (auto body=image.runtime_piece(*op.direct)) {
+        // An interior call can target a shared return in this very
+        // frame. Do not classify that suffix as an independent helper.
+        transparent&=body->entry==*op.direct && body->begin==*op.direct && !body->handler;
+        if (body->end<=*op.direct) return Effect::Unproved;
+        bytes=bytes.first(std::min<std::size_t>(bytes.size(),body->end-*op.direct));
+    }
     const auto available=bytes.size();
+    const auto stable_prefix=[&]() {
+        const auto n=static_cast<unsigned>(available-bytes.size());
+        return image.contiguous_code(*op.direct,n) && image.readonly_section(*op.direct,n,true) &&
+               image.loader_unchanged(*op.direct,n);
+    };
     for (unsigned n=0;n<16 && left && !bytes.empty();++n) {
         --left;
         ZydisDecodedInstruction ins;
@@ -72,12 +87,23 @@ Effect callee(const Image &image,const FunctionOp &op,Reg target,unsigned &left)
         if (!intel_decoder().read_data(bytes,ins,args)) break;
         bytes=bytes.subspan(ins.length);
         if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        if (transparent && ins.mnemonic==ZYDIS_MNEMONIC_RET && ins.length==1 &&
+            ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && !ins.operand_count_visible &&
+            stable_prefix()) return Effect::Continue;
         if (!ordinary(ins) || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
             ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) break;
         const auto effect=operands(ins,{args,ins.operand_count},target);
         if (effect==Effect::Unproved) break;
-        if (effect==Effect::Dead)
-            return image.contiguous_code(*op.direct,available-bytes.size()) ? Effect::Dead : Effect::Unproved;
+        if (effect==Effect::Dead) return stable_prefix() ? Effect::Dead : Effect::Unproved;
+        if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) transparent=false;
+        for (unsigned i=0;i<ins.operand_count && transparent;++i) {
+            const auto &arg=args[i];
+            if (arg.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                (ins.mnemonic!=ZYDIS_MNEMONIC_LEA || full(arg.mem.base)==ZYDIS_REGISTER_RSP ||
+                 full(arg.mem.index)==ZYDIS_REGISTER_RSP)) transparent=false;
+            if (arg.type==ZYDIS_OPERAND_TYPE_REGISTER && full(arg.reg.value)==ZYDIS_REGISTER_RSP)
+                transparent=false;
+        }
     }
     return Effect::Unproved;
 }

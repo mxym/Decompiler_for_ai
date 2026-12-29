@@ -4,6 +4,8 @@
 
 namespace dfa::native::xref {
 inline constexpr std::uint32_t relative_preview=256;
+bool adjusted_receiver(const Image &,const TransferPaths &,std::uint32_t entry,std::uint32_t site,
+                       const ZydisDecodedOperand &,DispatchInput &,bool &abi);
 std::string vptr_name(const Image &image,std::uint32_t address);
 bool valid_arm(const Image &image,FunctionRegions::Span function,std::span<const FlowInstruction> ops,std::uint32_t ip);
 std::optional<std::uint32_t> conditional_target(const Image &image,FilePointers &slots,FunctionRegions::Span function,

@@ -275,6 +275,11 @@ def verify_comparisons(exe, path):
         assert arms == [part for i in range(6) for part in (f"{i} =>", f"eax+={10+i}")], arms
         assert "switch (" not in body(original) and "if (" in body(original)
         assert body(raw).count("cmp ") == 7
+        # Starting with the detailed or compact view must select the same
+        # tree and preserve every alternative on a cache hit.
+        prior, view, repeat = session(exe, path, "decompile walk 80", "explain walk 80", "decompile walk 80")
+        assert prior == repeat == original and view == brief, (prior, original, view)
+        assert all(f"eax += {value};" in body(prior) for value in range(10, 16)), prior
         # The first conditional is a real code edge. A presentation
         # change must not add indirect edges or switch slots to the index.
         target = next(row["rva"] for row in raw["lines"] if row["text"].startswith("add eax,"))

@@ -2,6 +2,8 @@
 #include "native_decode.hpp"
 #include "native_function.hpp"
 #include "native_xref_indirect.hpp"
+#include "native_xref_string_tables.hpp"
+#include "search_unicode.hpp"
 #include <bit>
 #include <list>
 
@@ -45,6 +47,7 @@ struct ReferenceIndex::RelocatedPointers {
     // needs only one bit per aligned slot, independent of duplicate fixups.
     const Image &image;
     xref::FilePointers verified;
+    xref::InitialTables initial;
     std::vector<std::uint32_t> by_page;
     std::vector<Page> pages;
     std::vector<Bitmap> unaligned;
@@ -164,27 +167,35 @@ ReferenceIndex::RelocatedPointers::RelocatedPointers(const Image &input) : image
     auto bytes = image.at(dir.rva);
     partial = bytes.size() < dir.size;
     bytes = bytes.first(std::min<std::size_t>(dir.size, bytes.size()));
+    const auto length=bytes.size();
     by_page.resize((std::uint64_t(image.pe.image_size) + 4095) / 4096, missing);
     while (bytes.size() >= 8) {
+        xref::Request::check();
         const auto base = xref::load_word<std::uint32_t>(bytes.data());
         const auto size = xref::load_word<std::uint32_t>(bytes.data()+4);
         if ((base & 4095) || size < 8 || size % 4 || size > bytes.size()) break;
+        const auto block_offset=static_cast<std::uint32_t>(length-bytes.size());
         const auto block = bytes.first(size);
         bytes = bytes.subspan(size);
         if (base >= image.pe.image_size) continue;
         // FilePointers accepts slots only in read-only data. A section can
         // start partway through a relocation page, so keep any overlap and
         // leave the exact slot checks to valid_slot().
-        if (std::none_of(image.pe.sections.begin(), image.pe.sections.end(), [base](const auto &s) {
-            return (s.characteristics & 0xe0000000u) == 0x40000000u &&
-                   s.rva < std::uint64_t(base) + 4096 &&
-                   base < std::uint64_t(s.rva) + (s.vsize ? s.vsize : s.raw_size);
-        })) continue;
+        bool immutable=false,writable=false;
+        for (const auto &s:image.pe.sections) {
+            if (s.rva>=std::uint64_t(base)+4096 || base>=std::uint64_t(s.rva)+s.virtual_bytes()) continue;
+            immutable|=(s.characteristics&0xe0000000u)==0x40000000u;
+            writable|=(s.characteristics&0xe0000000u)==0xc0000000u;
+        }
+        initial.block(base,block_offset,size,writable);
+        if (!immutable) continue;
         const auto contents = image.at(base);
         auto &index = by_page[base >> 12];
         Page *page = index == missing ? nullptr : &pages[index];
         for (std::size_t i = 8; i < size; i += 2) {
+            if (!(i&8191)) xref::Request::check();
             const auto fixup = xref::load_word<std::uint16_t>(block.data()+i);
+            if (fixup>>12==4) { i+=2; continue; }
             if (fixup >> 12 != 10) continue;
             const auto offset = fixup & 4095u;
             const auto target = image.from_va(raw(contents, base, offset));
@@ -208,6 +219,7 @@ ReferenceIndex::RelocatedPointers::RelocatedPointers(const Image &input) : image
         }
     }
     partial |= !bytes.empty();
+    initial.finish(partial);
 }
 
 bool ReferenceIndex::RelocatedPointers::valid_slot(std::uint32_t slot) {
@@ -238,21 +250,24 @@ auto ReferenceIndex::RelocatedPointers::select(std::uint32_t rva) -> Target & {
         targets.splice(targets.begin(),targets,hit);
         return *hit;
     }
-    auto &target=targets.emplace_front();
+    Target target;
     target.rva = rva;
     const auto bit = region_bit(rva);
-    for (const auto &page : pages)
+    for (const auto &page : pages) {
+        xref::Request::check();
         if (rva >= page.low && rva <= page.high && (page.regions & bit) && matches(page, rva, nullptr))
             target.pages.push_back(page.rva);
+    }
     if (!std::is_sorted(target.pages.begin(), target.pages.end())) std::sort(target.pages.begin(), target.pages.end());
     target.plain.resize(target.pages.size());
+    targets.push_front(std::move(target));
     std::size_t bytes=0;
     for (const auto &t:targets) bytes+=t.bytes();
     while (targets.size()>1 && (targets.size()>32 || bytes>(16u<<20))) {
         bytes-=targets.back().bytes();
         targets.pop_back();
     }
-    return target;
+    return targets.front();
 }
 
 const std::vector<std::uint32_t> &ReferenceIndex::RelocatedPointers::slots(Target &target, std::uint32_t page) {
@@ -377,10 +392,17 @@ std::optional<TableAccess> record_load(const Image &image,std::uint32_t lea,std:
             if (mem_base!=table_reg && !(mem_index==table_reg && mem.scale==1)) return {};
             const auto &idx=regs[mem_base==table_reg ? mem_index : mem_base];
             const auto stride=idx.scale*mem.scale;
-            if (!idx.wide || !stride) return {};
+            if (!stride) return {};
+            // A low-dword test cannot certify a complete 64-bit range. For
+            // a dense array it can still rule out individual small indices.
+            // Keep only a conditional read of a validated element, never
+            // treat the test as closing an indirect branch or table extent.
+            if (!idx.wide && (idx.scale!=1 || mem_base!=table_reg || mem.scale!=8 ||
+                              checked_width!=32 || mem.disp.value)) return {};
             const auto first=std::uint64_t(base)+mem.disp.value;
             return TableAccess{first,first+idx.maximum*stride,ip,stride,
-                               compare && !v[1].imm.value.u ? nonnull_read(image,next,end,read) : std::nullopt};
+                               compare && !v[1].imm.value.u ? nonnull_read(image,next,end,read) : std::nullopt,
+                               !idx.wide};
         } else if ((ins.operand_count_visible==2 || (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3)) &&
                    gpr(v[0]) && (v[0].actions & ZYDIS_OPERAND_ACTION_WRITE)) {
             const auto dst=id(v[0].reg.value);
@@ -406,27 +428,6 @@ std::optional<TableAccess> record_load(const Image &image,std::uint32_t lea,std:
         ip=next;
     }
     return {};
-}
-
-// A load directly following this verified LEA reads base + 8*index.
-// The result states the index needed to read the slot, never its runtime value.
-std::optional<std::uint32_t> indexed_load(const Image &image, std::uint32_t ip, std::uint32_t base) {
-    const auto bytes = image.at(ip, true);
-    ZydisDecodedInstruction ins;
-    ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-    const auto &decoder = intel_decoder();
-    if (!decoder.read(bytes,ins,op) || ins.mnemonic != ZYDIS_MNEMONIC_LEA ||
-        op[0].type != ZYDIS_OPERAND_TYPE_REGISTER || op[0].size != 64 ||
-        op[1].type != ZYDIS_OPERAND_TYPE_MEMORY || op[1].mem.base != ZYDIS_REGISTER_RIP ||
-        std::int64_t(ip)+ins.length+op[1].mem.disp.value != base) return {};
-    const auto reg = op[0].reg.value;
-    const auto size = ins.length;
-    if (!decoder.read(bytes.subspan(size),ins,op) || ins.mnemonic != ZYDIS_MNEMONIC_MOV || ins.address_width!=64 ||
-        op[1].type != ZYDIS_OPERAND_TYPE_MEMORY || op[1].size != 64 || op[1].mem.base != reg ||
-        op[1].mem.index == ZYDIS_REGISTER_NONE || op[1].mem.index == reg || op[1].mem.scale != 8 ||
-        op[1].mem.disp.value || op[1].mem.segment == ZYDIS_REGISTER_FS || op[1].mem.segment == ZYDIS_REGISTER_GS)
-        return {};
-    return ip + size;
 }
 
 // Some compilers materialize the image base and encode the table RVA in the
@@ -595,11 +596,47 @@ std::optional<std::uint32_t> ReferenceIndex::string_start(const Image &image,std
     return {};
 }
 
+std::optional<std::uint32_t> ReferenceIndex::big_string_start(const Image &image,std::uint32_t hit) {
+    const auto bytes=image.at(hit);
+    if (bytes.size()<2 || (bytes.front()&0xfc)==0xdc) return {};
+    for (const auto &s:big_strings_)
+        if (hit>=s.first && hit<s.end && !((hit-s.first)&1))
+            return s.verified ? std::optional{s.first} : std::nullopt;
+    const auto *section=image.readonly_section(hit,2);
+    if (!section) return {};
+    const auto data=image.at(section->rva);
+    const auto at=static_cast<std::size_t>(hit-section->rva);
+    if (at>=data.size() || data.size()-at<2) return {};
+    const auto unit=[&](std::size_t i){return (unsigned(data[i])<<8)|data[i+1];};
+    const auto text=[](unsigned c){return c==9 || c==10 || c==13 || (c>=32 && c!=127 && c!=0xfeff);};
+    constexpr std::size_t budget=8u<<20;
+    auto first=at;
+    while (first>=2 && at-first<budget && text(unit(first-2))) {
+        first-=2;
+        if (!((at-first)&65535)) xref::Request::check();
+    }
+    if (at-first>=budget || (first>=2 && unit(first-2) && unit(first-2)!=0xfeff)) return {};
+    auto end=at;
+    while (data.size()-end>=2 && end-first<budget && text(unit(end))) {
+        end+=2;
+        if (!((end-at)&65535)) xref::Request::check();
+    }
+    if (at==end || !image.readonly_section(section->rva+static_cast<std::uint32_t>(first),end-first)) return {};
+    const auto start=section->rva+static_cast<std::uint32_t>(first);
+    bool valid=data.size()-end>=2 && !unit(end) && image.readonly_section(start,end-first+2);
+    for (auto pos=first;valid && pos<end;) {
+        if (!((pos-first)&65535)) xref::Request::check();
+        valid=search_detail::unicode::decode(data.first(end),pos,2)!=UINT32_MAX;
+    }
+    big_strings_[next_big_string_++%big_strings_.size()]={start,section->rva+static_cast<std::uint32_t>(end),true,valid};
+    return valid ? std::optional{start} : std::nullopt;
+}
+
 NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesystem::path &cache,
                                         std::uint32_t hit, bool wide, std::uint32_t limit, std::uint32_t skip,
-                                        xref::Detail detail) {
+                                        xref::Detail detail,bool big_endian) {
     NativeAnswer answer;
-    const auto owner = string_start(image,hit,wide);
+    const auto owner=big_endian ? big_string_start(image,hit) : string_start(image,hit,wide);
     auto group = [&](std::uint32_t target, std::string suffix) {
         if (answer.lines.size() > limit) return;
         // Most interactive queries are the first page. Count a preceding
@@ -628,15 +665,22 @@ NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesyst
     if (answer.lines.size()<=limit && image.xref_dirs.relocations.present &&
         (owner || image.readonly_section(hit,wide ? 2 : 1))) {
         string_table_uses(image,cache,hit,owner.value_or(hit),limit,skip,answer);
-        return answer;
     }
-    answer.limited = answer.lines.size()>limit;
-    if (answer.limited) answer.lines.resize(limit);
+    if (answer.lines.size()>limit) {
+        answer.limited=true;
+        answer.lines.resize(limit);
+    }
+    if (!answer.limited && owner) {
+        if (!pointers_) pointers_.reset(new RelocatedPointers(image));
+        pointers_->initial.append(image,hit,*owner,limit,skip,answer,[&](auto slot,auto count,auto first) {
+            return find(image,cache,slot,count,first,xref::Detail::Silent);
+        });
+    }
     return answer;
 }
 
 void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem::path &cache,std::uint32_t hit,
-                                       std::uint32_t owner,std::uint32_t limit,std::uint32_t skip,NativeAnswer &answer,
+                                       std::uint32_t owner,std::uint32_t limit,std::uint32_t &skip,NativeAnswer &answer,
                                        bool single_slot) {
     if (!pointers_) pointers_.reset(new RelocatedPointers(image));
     auto &p=*pointers_;
@@ -683,6 +727,9 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
     constexpr unsigned distance_limit=128;
     auto image_tables=[&] {
         if (p.image_tables_ready) return;
+        // A cancelled traversal must not leave a prefix to be appended twice.
+        p.image_tables.clear();
+        p.table_ends.clear();
         constexpr unsigned batch=512;
         for (std::uint32_t first=0;;first+=batch) {
             const auto refs=find(image,cache,0,batch,first,xref::Detail::Silent);
@@ -700,6 +747,7 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
             const auto leaves=std::bit_ceil(p.image_tables.size());
             p.table_ends.resize(2*leaves);
             for (std::size_t i=0;i<p.image_tables.size();++i) {
+                if (!(i&1023)) xref::Request::check();
                 const auto &read=p.image_tables[i].read;
                 const auto piece=image.runtime_piece(read.lea);
                 p.table_ends[leaves+i]=piece ? displaced_end(image,read,piece->begin,piece->end) : UINT32_MAX;
@@ -803,14 +851,6 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
         image_tables();
         auto emit_read=[&](const TableRead &read,std::uint32_t base,unsigned n,std::uint32_t row,bool relative,
                            const std::optional<RelocatedPointers::Anchor> &anchor) {
-            if (anchor && anchor->entry) {
-                auto remember=[&](std::uint32_t site) {
-                    const auto word=(std::uint64_t(site)<<32)|anchor->start;
-                    reader_entries_[site%reader_entries_.size()].store(word,std::memory_order_relaxed);
-                };
-                remember(read.site);
-                if (read.second) remember(*read.second);
-            }
             auto text=[&] {return "table +0x"+hex_rva(base)+" reads slot +0x"+hex_rva(slot)+
                                   " if index="+std::to_string(read.index);};
             Position pos{group,slot,n,row,false,0,relative};
@@ -855,7 +895,7 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
                         bool bounded=false;
                         checked_read(site,base,slot,page.anchors[i],bounded,nullptr,&access);
                         if (!bounded && !guarded_lea(image,site)) {
-                            if (const auto load=indexed_load(image,site,base))
+                            if (const auto load=xref::adjacent_load(image,site,base,8))
                                 access={base,UINT32_MAX,*load,8,{},true};
                         }
                     }
@@ -893,7 +933,7 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
             // Discover them once, then tighten the range tree for later slots.
             if (p.table_ends[node]==UINT32_MAX && !table.incoming && !image.runtime_piece(table.read.lea)) {
                 const auto site=table.read.lea;
-                auto &roots=table.incoming.emplace();
+                std::vector<Anchor> roots;
                 if (const auto start=leaf_start(site);start && *start<=site && site-*start<=96)
                     roots.push_back({*start,true});
                 incoming(site,[&](Anchor source) {
@@ -905,6 +945,7 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
                     end=std::max(end,displaced_end(image,table.read,root.start,
                         std::uint64_t(root.start)+image.inferred_length(root.start,128)));
                 p.table_ends[node]=end;
+                table.incoming=std::move(roots);
                 for (auto parent=node/2;parent;parent/=2) {
                     const auto last_slot=std::max(p.table_ends[2*parent],p.table_ends[2*parent+1]);
                     if (p.table_ends[parent]==last_slot) break;
@@ -957,6 +998,7 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
         empty_until=0;
         auto page=std::lower_bound(matches.pages.begin(),matches.pages.end(),first & ~4095u);
         for (;page!=matches.pages.end();++page) {
+            xref::Request::check();
             planned=false;
             auto &plain=matches.plain[page-matches.pages.begin()];
             if (skip && first<=*page) {
@@ -978,7 +1020,7 @@ void ReferenceIndex::slot_uses(const Image &image,const std::filesystem::path &c
     if (bytes.size()<8 || !image.from_va(xref::load_word<std::uint64_t>(bytes.data()))) return;
     if (!pointers_) pointers_.reset(new RelocatedPointers(image));
     if (pointers_->valid_slot(slot)) {
-        const auto rest=answer.lines.empty() ? remaining_skip(image,cache,slot,skip) : 0;
+        auto rest=answer.lines.empty() ? remaining_skip(image,cache,slot,skip) : 0;
         string_table_uses(image,cache,slot,slot,limit,rest,answer,true);
     }
 }

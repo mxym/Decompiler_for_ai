@@ -1,4 +1,5 @@
 #include "search_blocks.hpp"
+#include "search_cache.hpp"
 #include "search_extents.hpp"
 #include "search_launch.hpp"
 #include <chrono>
@@ -6,6 +7,110 @@
 #include <random>
 
 namespace {
+bool check_content_stamp() {
+    using dfa::ContentStamp;
+    constexpr auto block=ContentStamp::leaf_size;
+    std::vector<std::uint8_t> data(block);
+    for (std::size_t i=0;i<block;++i) data[i]=static_cast<std::uint8_t>(i);
+    const auto first=ContentStamp::Leaf::from(data);
+    const std::string tail="boundary-7";
+    const auto last=ContentStamp::Leaf::from({reinterpret_cast<const std::uint8_t *>(tail.data()),tail.size()});
+    const auto size=block+tail.size();
+    ContentStamp complete(size),out_of_order(size),repeated(size),shortened(size);
+    complete.append(0,first);
+    if (!complete.finish(size).empty()) return false;
+    complete.append(block,last);
+    // Independently computed from Python hashlib, 2,048 copies of
+    // bytes(range(256)) followed by the ten bytes "boundary-7".
+    if (complete.finish(size)!="content-512k-v1:524298:"
+        "11b6365e540c06e597d42e0224a1d1fcb31b2c3b217625058a18c3b20ee22e90") return false;
+    out_of_order.append(block,last);
+    out_of_order.append(0,first);
+    repeated.append(0,first);
+    repeated.append(0,first);
+    repeated.append(block,last);
+    shortened.append(0,last);
+    shortened.append(block,last);
+    return complete.finish(size+1).empty() && out_of_order.finish(size).empty() &&
+        repeated.finish(size).empty() && shortened.finish(size).empty();
+}
+
+bool check_search_cache() {
+    dfa::search_detail::SearchCache<unsigned> cache;
+    *cache.replace(1,4,8,3)=101;
+    *cache.replace(2,4,8,3)=102;
+    if (*cache.find(1)!=101) return false;
+    *cache.replace(3,3,8,3)=103;
+    if (cache.find(2) || !cache.find(1) || *cache.find(3)!=103) return false;
+    // Growing a tile should reclaim its own reservation before eviction.
+    *cache.replace(3,4,8,3)=203;
+    if (!cache.find(1) || cache.replace(3,9,8,3) || *cache.find(3)!=203) return false;
+    *cache.replace(1,7,8,3)=301;
+    if (cache.find(3) || cache.replace(4,1,8,0)) return false;
+    cache.clear();
+    for (unsigned i=0;i<20;++i) *cache.replace(i,1,8,3)=i;
+    return !cache.find(16) && cache.find(17) && cache.find(18) && *cache.find(19)==19;
+}
+
+bool check_long_patterns() {
+    using namespace dfa::search_detail;
+    std::mt19937 random(481711);
+    for (unsigned trial=0;trial<1024;++trial) {
+        const auto n=32+random()%512,period=1+random()%19;
+        const bool wide=trial%2,fold=(trial/2)%2;
+        std::string text(n,'a');
+        for (std::size_t i=0;i<text.size();++i)
+            text[i]=i<period ? static_cast<char>('a'+random()%3) : text[i-period];
+        std::vector<std::uint8_t> source(8192);
+        const auto stride=wide ? 2u : 1u;
+        for (std::size_t i=0;i<source.size();i+=stride) {
+            source[i]=text[(i/stride)%period];
+            if (fold && random()%2) source[i]-=32;
+        }
+        if (trial%3) text[random()%n]='z';
+        const Pattern pattern(text,fold,wide);
+        if (trial%5) {
+            const auto at=random()%(source.size()-pattern.size());
+            for (std::size_t i=0;i<text.size();++i) {
+                source[at+stride*i]=text[i];
+                if (wide) source[at+stride*i+1]=0;
+            }
+        }
+        const auto begin=random()%97;
+        const auto end=source.size()-pattern.size()+1-random()%97;
+        auto reference=std::string::npos;
+        for (std::size_t i=begin;i<end;++i) if (pattern.matches(source.data()+i)) {reference=i;break;}
+        if (pattern.find(source,begin,end)!=reference) return false;
+    }
+    // UTF-16 bytes 41 and 61 can be different CJK characters. Only
+    // actual Latin units are foldable, even in a long periodic lookup.
+    for (bool be:{false,true}) for (unsigned variant=0;variant<72;++variant) {
+        const auto n=32+variant*5;
+        std::string word;
+        std::vector<std::uint8_t> source(8192);
+        for (std::size_t i=0;i<n;++i) {
+            word+=variant%3 ? "A" : "";
+            word+=i==n/2 ? "乁" : "乡";
+        }
+        const Pattern pattern(word,true,true,false,be);
+        auto put=[&](std::size_t pos,unsigned cp) {
+            source[pos+be]=static_cast<std::uint8_t>(cp);
+            source[pos+!be]=static_cast<std::uint8_t>(cp>>8);
+        };
+        for (std::size_t i=0;i<source.size();i+=2) put(i,variant%3 && i%4==0 ? 'a' : 0x4e61);
+        if (pattern.find(source,0,source.size())!=std::string::npos) return false;
+        const auto at=5000+variant;
+        auto pos=at;
+        for (std::size_t i=0;i<n;++i) {
+            if (variant%3) {put(pos,'a');pos+=2;}
+            put(pos,i==n/2 ? 0x4e41 : 0x4e61);
+            pos+=2;
+        }
+        if (pattern.find(source,0,at)!=std::string::npos || pattern.find(source,0,at+1)!=at) return false;
+    }
+    return true;
+}
+
 bool check_capture_misses() {
     using namespace dfa::search_detail;
     CapturedMisses history("week-total");
@@ -142,11 +247,143 @@ bool check_byte_pairs() {
     return index.complete(data.size(),key.kind) && selects(0,key) && selects(a,key) && selects(b,key);
 }
 
+bool check_shared_literals() {
+#if defined(DFA_SEARCH_TARGET_AVX2)
+    using namespace dfa::search_detail;
+    if (!has_search_avx2()) return true;
+    constexpr auto step=LiteralIndex::step;
+    std::mt19937 rng(10015);
+    std::vector<std::uint8_t> bytes(3*step);
+    for (auto &b:bytes) b=static_cast<std::uint8_t>('a'+rng()%7);
+    const std::string term="QRS_long_token";
+    for (std::size_t i=0;i<term.size();++i) {
+        bytes[step-1+2*i]=0;
+        bytes[step+2*i]=term[i];
+        bytes[2*step+1+i]=term[i];
+    }
+    for (bool mixed:{false,true}) {
+        if (mixed) std::fill_n(bytes.begin(),step/2,0);
+        for (auto kind:{LiteralKind::Quads,LiteralKind::Triples}) {
+            const auto other=kind==LiteralKind::Quads ? LiteralKind::Triples : LiteralKind::Quads;
+            LiteralIndex index;
+            if (!index.admit(0,bytes.size(),2u<<20)) return false;
+            auto scan=[&](LiteralKind which) {
+                index.observe(bytes,0,0,bytes.size(),bytes.size(),[](auto){return true;},nullptr,false,which);
+            };
+            scan(kind);
+            if (!index.complete(bytes.size(),kind) || index.complete(bytes.size(),other)==mixed) return false;
+            const auto charge=index.bytes();
+            scan(other);
+            if (!index.complete(bytes.size(),other) || (index.bytes()==charge)==mixed) return false;
+            for (const auto &key:{LiteralQuery("QRS"),LiteralQuery(term)}) {
+                bool wide=false,narrow=false;
+                index.select(key,0,bytes.size(),[&](auto lo,auto hi) {
+                    wide|=lo<=step && step<hi;
+                    narrow|=lo<=2*step+1 && 2*step+1<hi;
+                });
+                if (!wide || !narrow) return false;
+            }
+            if (index.admit(LiteralIndex::span,2*LiteralIndex::span,0) || index.bytes() ||
+                index.complete(bytes.size(),kind) || index.complete(bytes.size(),other)) return false;
+        }
+    }
+#endif
+    return true;
+}
+
+bool check_text_masks() {
+    using namespace dfa::search_detail;
+    for (const auto &r:unicode::folds) for (auto c=r.first;c<=r.last;c+=r.step) {
+        const auto expected=static_cast<std::uint32_t>(std::int64_t(c)+r.delta);
+        if (unicode::fold(c)!=expected || unicode::fold(expected)!=expected) return false;
+    }
+    if (unicode::fold(UINT32_MAX)!=UINT32_MAX) return false;
+
+    // Short and long spellings of the same initial letter can require
+    // different UTF-8 offsets. Keep exact-width matches at the vector tail.
+    const std::pair<std::string_view,std::string_view> forms[]={
+        {"\u0441\u0442\u0430","\u1c83\u1c84\u0410"},
+        {"\u1c83\u1c84\u0410","\u0421\u0422\u0430"},
+        {"\u212a\u017f\u00e9","kS\u00c9"},
+        {"ks\u00c9","\u212a\u017f\u00e9"},
+        {"caf\u00e9\u03b8","CAF\u00c9\u03f4"},
+        {"\u4e41\u4e61\u4e62","\u4e41\u4e61\u4e62"},
+        {"\U00010400ab","\U00010428AB"},
+        {"\u00df","\u1e9e"},
+    };
+    constexpr auto step=LiteralIndex::step;
+    std::mt19937 rng(901);
+    std::vector<std::uint8_t> bytes(4*step);
+    for (auto &c:bytes) c=static_cast<std::uint8_t>(0x80+rng()%9);
+    unsigned which=0;
+    struct Placement {
+        LiteralQuery key;
+        std::size_t at;
+    };
+    std::vector<Placement> inserted;
+    for (const auto &[needle,spelling]:forms) {
+        TextQuery text(needle,true);
+        for (unsigned kind=0;kind<3;++kind) {
+            const Pattern raw(spelling,false,kind!=0,false,kind==2);
+            for (unsigned shift=0;shift<70;++shift) {
+                std::vector<std::uint8_t> tail(shift,'.');
+                tail.insert(tail.end(),raw.keys().begin(),raw.keys().end());
+                const auto hit=text.find(tail,0,tail.size(),kind);
+                if (!hit || hit.at!=shift || hit.size!=raw.size()) return false;
+            }
+            const auto at=(kind+1)*step-1-64*which;
+            std::copy(raw.keys().begin(),raw.keys().end(),bytes.begin()+at);
+            inserted.push_back({LiteralQuery(needle,text),at});
+        }
+        ++which;
+    }
+    for (auto kind:{LiteralKind::Triples,LiteralKind::Quads}) {
+        LiteralIndex index;
+        if (!index.admit(0,bytes.size(),2u<<20)) return false;
+        index.observe(bytes,0,0,bytes.size(),bytes.size(),[](auto){return true;},nullptr,false,kind);
+        bool filtered=false;
+        for (const auto &item:inserted) {
+            bool kept=false;
+            std::size_t included=0;
+            index.select(item.key,0,bytes.size(),[&](auto lo,auto hi) {
+                kept|=lo<=item.at && item.at<hi;
+                included+=hi-lo;
+            });
+            if (!kept) return false;
+            filtered|=included<bytes.size();
+        }
+#if defined(DFA_SEARCH_TARGET_AVX2)
+        if (has_search_avx2() && !filtered) return false;
+#endif
+    }
+    return true;
+}
+
 bool check_literals() {
     using namespace dfa::search_detail;
     std::mt19937 random(314);
     std::array<std::uint8_t,320> buf{};
     for (unsigned shift=0;shift<32;++shift) {
+        // Keep the projected payload of a BE word with no zero after
+        // its final letter. Exercise both a complete vector and its tail.
+        for (unsigned n:{3u,4u}) for (bool at_end:{false,true}) {
+            std::array<std::uint8_t,128> big;
+            big.fill(0xff);
+            for (unsigned i=0;i<n;++i) {
+                big[shift+2*i]=0;
+                big[shift+2*i+1]=static_cast<std::uint8_t>('A'+i);
+            }
+            const auto bytes=std::span(big).first(at_end ? shift+2*n : big.size());
+            LiteralBits expected,actual;
+            expected.mark(LiteralQuery(n==3 ? "ABC" : "ABCD").hashes[0]);
+            std::size_t start=0;
+#if defined(DFA_SEARCH_TARGET_AVX2)
+            if (has_search_avx2()) start=avx2_literal_bits(bytes.data(),bytes.size(),actual,n==3);
+#endif
+            if (n==3) actual.scalar<3>(bytes.subspan(start));
+            else actual.scalar(bytes.subspan(start));
+            if (actual.bits!=expected.bits) return false;
+        }
         for (auto &b:buf) b=static_cast<std::uint8_t>(random());
         for (unsigned i=0;i<64;++i) {
             buf[shift+i]=static_cast<std::uint8_t>(32+(random()%95));
@@ -165,6 +402,19 @@ bool check_literals() {
             if (triples) fast.scalar<3>(data.subspan(pos));
             else fast.scalar(data.subspan(pos));
             if (fast.bits!=reference.bits) return false;
+#if defined(DFA_SEARCH_TARGET_AVX2)
+            if (!triples && has_search_avx2()) {
+                LiteralBits compact,scalar;
+                auto add=[&](std::uint16_t h){scalar.bits[h>>6]|=UINT64_C(1)<<(h&63);};
+                for (unsigned i=0;i+3<=n;++i) {
+                    add(LiteralBits::compact_key(data.data()+i));
+                    if (i+5<=n && !data[i+1] && !data[i+3])
+                        add(LiteralBits::compact_key<2>(data.data()+i));
+                }
+                avx2_compact_bits(data,compact);
+                if (compact.bits!=scalar.bits) return false;
+            }
+#endif
         }
     }
     if (LiteralQuery("Abcd").count!=1 || LiteralQuery("abc").kind!=LiteralKind::Triples ||
@@ -220,11 +470,31 @@ bool check_literals() {
 }
 
 int main() {
+    if (!check_content_stamp()) {
+        std::fputs("incomplete or incorrectly ordered content stamp\n",stderr);
+        return 1;
+    }
     using namespace dfa::search_detail;
     // The same remaining region can finish too soon on a faster host.
     static_assert(!SearchLaunch::useful(1,1,40) && SearchLaunch::useful(20,1,40));
     static_assert(!SearchLaunch::useful(500,2,0) && !SearchLaunch::useful(500,0,2));
-    if (!check_literals() || !check_byte_pairs() || !check_dense_pairs() || !check_capture_slice() ||
+    static_assert(!SearchLaunch::profitable(600,64u<<20,1u<<30));
+    static_assert(!SearchLaunch::profitable(600,16u<<20,2u<<30));
+    static_assert(!SearchLaunch::profitable(8,64u<<20,2u<<30));
+    static_assert(SearchLaunch::profitable(120,64u<<20,2u<<30));
+    if (!check_search_cache()) {
+        std::fputs("search cache replacement or eviction mismatch\n",stderr);
+        return 1;
+    }
+    if (!check_long_patterns()) {
+        std::fputs("long pattern mismatch\n",stderr);
+        return 1;
+    }
+    if (!check_text_masks()) {
+        std::fputs("Unicode spelling or shared mask mismatch\n",stderr);
+        return 1;
+    }
+    if (!check_literals() || !check_shared_literals() || !check_byte_pairs() || !check_dense_pairs() || !check_capture_slice() ||
         !check_capture_misses()) {
         std::fputs("literal mask mismatch or incomplete block exclusion\n",stderr);
         return 1;
@@ -248,6 +518,10 @@ int main() {
         if (mixed.matches(encoded.data())) return 1;
         encoded[i]^=32;
     }
+    BlockIndex empty({},0);
+    empty.observe({},0,0,0);
+    if (empty.count || empty.cacheable() || empty.load() || empty.has_blocks() || empty.select({},0,0))
+        return 1;
     const auto step=BlockIndex::min_block;
     std::vector<std::uint8_t> data(3*step+29,'.');
     const std::string marker="reference";

@@ -2,11 +2,72 @@
 #include "native_decode.hpp"
 #include "native_function.hpp"
 #include "native_pe_runtime.hpp"
+#include "native_noreturn.hpp"
+#include "native_pdata.hpp"
+#include "native_unwind.hpp"
 #include <bit>
 #include <cstring>
 #include <memory>
+#include <unordered_set>
 
 namespace dfa::native {
+// A directory page holds cheap layout tests, not decoded handlers.
+// A cache collision replaces the entire immutable page. The same row
+// order and budget of eight candidate walks per shape apply on every hit.
+struct Image::UnwindPeers {
+    static constexpr std::size_t rows=512;
+    enum Shape : std::uint8_t { Gnu=1, Seh=2, Fh4=4, SingleScope=8, UnwindOnly=16 };
+    struct Page {
+        std::size_t first;
+        std::array<std::uint32_t,rows> handlers{};
+        std::array<std::uint8_t,rows> shapes{};
+    };
+    std::array<std::shared_ptr<const Page>,16> pages;
+    std::mutex mutex;
+    std::shared_ptr<const Page> get(const Image &image,const RuntimeTable &table,std::size_t first) {
+        auto &slot=pages[(first/rows)%pages.size()];
+        {
+            std::lock_guard guard(mutex);
+            if (slot && slot->first==first) return slot;
+        }
+        auto page=std::make_shared<Page>();
+        page->first=first;
+        const auto end=std::min(first+rows,table.count());
+        for (auto i=first;i<end;++i) {
+            const auto peer=table.metadata_at(i).handler;
+            if (!peer) continue;
+            const auto header=image.at(peer->handler_data);
+            if (header.size()<4) continue;
+            const auto offset=i-first;
+            page->handlers[offset]=peer->handler;
+            auto &shape=page->shapes[offset];
+            if (header[0]==0xff && header[1]!=0xff) shape|=Gnu;
+            std::uint32_t info=0;
+            std::memcpy(&info,header.data(),4);
+            // A private scope table needs multiple records or an
+            // actual filter to be an independent witness.
+            if (info>1 && info<=8192) shape|=Seh;
+            else if (info==1 && header.size()>=20) {
+                std::uint32_t filter=0,jump=0;
+                std::memcpy(&filter,header.data()+12,4);
+                std::memcpy(&jump,header.data()+16,4);
+                shape|=filter>1 && jump ? Seh : SingleScope;
+            }
+            // A private FH4 witness must have a try block and its own
+            // IP map. A cleanup or a catch funclet alone cannot prove it.
+            if (info && peer->handler_flags) {
+                const auto raw=image.at(info);
+                if (raw.size()<4) continue;
+                if ((peer->handler_flags&1) && (raw[0]&0x93)==0x10) shape|=Fh4;
+                if ((peer->handler_flags&2) && (raw[0]&0x9b)==8) shape|=UnwindOnly;
+            }
+        }
+        std::lock_guard guard(mutex);
+        slot=page;
+        return page;
+    }
+};
+
 enum class ExceptionRootScan::Language : std::uint8_t { Unknown, Other, Gnu, GnuC, Fh3, Fh4, Seh, GsSeh };
 namespace {
 using Language=ExceptionRootScan::Language;
@@ -67,18 +128,17 @@ Language language(std::string_view name) {
     if (name=="__CxxFrameHandler3" || name=="__GSHandlerCheck_EH") return Language::Fh3;
     return name.empty() ? Language::Unknown : Language::Other;
 }
-// A statically linked Win64 language wrapper can precede the imported
-// frame handler with a check of the data immediately after FuncInfo's
-// RVA. Recognize the delegation by the four forwarded arguments, not by
-// finding a handler name somewhere in the wrapper.
-Personality delegated_cpp(const Image &im,std::uint32_t entry) {
+// A Win64 language wrapper can check the data after a FuncInfo RVA
+// or a variable-length scope table. Require all four forwarded inputs
+// and the gate through the same dispatcher record.
+Personality delegated_handler(const Image &im,std::uint32_t entry) {
     constexpr auto unknown=Language::Unknown;
     const auto row=im.runtime_piece(entry);
     if (!row || row->begin!=entry || row->entry!=entry || row->handler_data ||
         row->end-entry>256 || !im.contiguous_code(entry,row->end-entry)) return unknown;
     enum Source { None, Record, Frame, Context, Dispatcher, HandlerData, Trailer, Stack,
                   Mask, MaskOne, MaskTwo, MaskEither, One, Two, ZeroOrMinusOne, ZeroOrOne, OneOrTwo,
-                  RecordFlags, UnwindFlags };
+                  RecordFlags, UnwindFlags, ScopeCount, ScopeBytes, ScopeEnd, ScopeTrailer };
     const auto flag=[](Source s){return s==One ? 1 : s==Two ? 2 : s==OneOrTwo ? 3 : 0;};
     const auto masked=[](Source s){return s==MaskOne ? 1 : s==MaskTwo ? 2 : s==MaskEither ? 3 : 0;};
     const auto selection=[](int bits){return bits==1 ? MaskOne : bits==2 ? MaskTwo : bits==3 ? MaskEither : None;};
@@ -91,7 +151,7 @@ Personality delegated_cpp(const Image &im,std::uint32_t entry) {
     auto &r8=regs[id(ZYDIS_REGISTER_R8)], &r9=regs[id(ZYDIS_REGISTER_R9)];
     rcx=Record; rdx=Frame; r8=Context; r9=Dispatcher;
     regs[id(ZYDIS_REGISTER_RSP)]=Stack;
-    bool checked=false;
+    bool checked=false,scopes=false;
     enum { NoFlags, ZeroOnDispatch, CarryOnUnwind } flags=NoFlags;
     std::uint8_t tested=0;
     std::uint32_t skip=0;
@@ -114,9 +174,11 @@ Personality delegated_cpp(const Image &im,std::uint32_t entry) {
                 const auto base=regs[id(v.mem.base)];
                 if (base==Dispatcher && v.mem.disp.value==0x38 && v.size==64) return HandlerData;
                 if (base==Record && v.mem.disp.value==4 && v.size==32) return RecordFlags;
-                if (base==HandlerData && v.mem.disp.value==4) {
-                    if (ins.mnemonic==ZYDIS_MNEMONIC_LEA) return Trailer;
-                    if (v.size==32) return Mask;
+                if (base==HandlerData && !v.mem.disp.value && v.size==32 &&
+                    ins.mnemonic==ZYDIS_MNEMONIC_MOV) return ScopeCount;
+                if ((base==HandlerData || base==ScopeEnd) && v.mem.disp.value==4) {
+                    if (ins.mnemonic==ZYDIS_MNEMONIC_LEA) return base==ScopeEnd ? ScopeTrailer : Trailer;
+                    if (checked && v.size==32 && scopes==(base==ScopeEnd)) return Mask;
                 }
             }
             return None;
@@ -127,7 +189,9 @@ Personality delegated_cpp(const Image &im,std::uint32_t entry) {
             if (ins.raw.imm[0].is_relative && (dest<0 || dest>=im.pe.image_size ||
                 (dest>=entry && dest<row->end) || im.at(static_cast<std::uint32_t>(dest),true).empty())) return unknown;
             if (!checked) {
-                if (!ins.raw.imm[0].is_relative || rcx!=Frame || rdx!=Dispatcher || r8!=Trailer) return unknown;
+                if (!ins.raw.imm[0].is_relative || rcx!=Frame || rdx!=Dispatcher ||
+                    (r8!=Trailer && r8!=ScopeTrailer)) return unknown;
+                scopes=r8==ScopeTrailer;
                 checked=true;
                 for (std::uint8_t i=0;i<regs.size();++i)
                     if (!win64_nonvolatile_gpr(ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,i))) regs[i]=None;
@@ -143,12 +207,20 @@ Personality delegated_cpp(const Image &im,std::uint32_t entry) {
                     b.type!=ZYDIS_OPERAND_TYPE_REGISTER || b.reg.value!=ZYDIS_REGISTER_EAX) return unknown;
             }
             const auto bang=full.find('!');
-            if (bang==full.npos) return unknown;
+            if (bang==full.npos) {
+                // A local delegate is evidence for the per-owner gate
+                // only. The target still needs an independent witness.
+                if (ins.raw.imm[0].is_relative && tested && im.loader_unchanged(pc-ins.length,ins.length))
+                    return {unknown,tested,scopes,static_cast<std::uint32_t>(dest)};
+                return unknown;
+            }
             auto dll=full.substr(0,bang);
             for (char &c:dll) if (c>='A' && c<='Z') c=char(c+'a'-'A');
-            if (dll!="msvcrt.dll" && dll!="vcruntime140.dll" && dll!="vcruntime140d.dll" &&
-                dll!="vcruntime140_1.dll" && dll!="vcruntime140_1d.dll") return unknown;
             const auto name=std::string_view(full).substr(bang+1);
+            if (scopes && name=="__C_specific_handler" && (dll=="ntdll.dll" || dll=="msvcrt.dll" ||
+                dll=="vcruntime140.dll" || dll=="vcruntime140d.dll")) return {Language::GsSeh,tested,true};
+            if (scopes || (dll!="msvcrt.dll" && dll!="vcruntime140.dll" && dll!="vcruntime140d.dll" &&
+                dll!="vcruntime140_1.dll" && dll!="vcruntime140_1d.dll")) return unknown;
             if (name=="__CxxFrameHandler3") return {Language::Fh3,tested};
             if (name=="__CxxFrameHandler4") return {Language::Fh4,tested};
             return unknown;
@@ -176,7 +248,12 @@ Personality delegated_cpp(const Image &im,std::uint32_t entry) {
         if (a.type!=ZYDIS_OPERAND_TYPE_REGISTER || id(a.reg.value)<0) return unknown;
         auto &dst=regs[id(a.reg.value)];
         if (m==ZYDIS_MNEMONIC_MOV) dst=source(b);
-        else if (m==ZYDIS_MNEMONIC_LEA && a.size==64 && source(b)==Trailer) dst=Trailer;
+        else if (m==ZYDIS_MNEMONIC_LEA && a.size==64 && (source(b)==Trailer || source(b)==ScopeTrailer))
+            dst=source(b);
+        else if (!checked && m==ZYDIS_MNEMONIC_SHL && a.size==64 && dst==ScopeCount &&
+            b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && b.imm.value.u==4) dst=ScopeBytes;
+        else if (!checked && m==ZYDIS_MNEMONIC_ADD && a.size==64 && dst==ScopeBytes &&
+            source(b)==HandlerData) dst=ScopeEnd;
         else if (m==ZYDIS_MNEMONIC_SUB && !checked && a.reg.value==ZYDIS_REGISTER_RSP &&
                  b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) dst=None;
         else if (checked && !skip && (m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_SBB ||
@@ -224,26 +301,47 @@ Personality personality(const Image &im,std::uint32_t ip) {
     }
     auto named=language(im.export_label(ip));
     if (named==Language::Unknown && im.coff) named=language(im.coff_label(ip,96));
-    return named==Language::Unknown ? delegated_cpp(im,ip) : named;
+    return named==Language::Unknown ? delegated_handler(im,ip) : named;
 }
 
 // Only the wrapper code is shared. Its conditional call may be suppressed
 // by this particular .xdata record, even for identical handler addresses.
 Language owner_language(const Image &im,const Image::RuntimePiece &fn,Personality p) {
     if (!p.gate) return p.language;
-    if (!im.readonly_section(fn.handler_data,8) || im.at(fn.handler_data).size()<8 ||
-        !(im.at(fn.handler_data)[4]&p.gate&fn.handler_flags)) return Language::Other;
+    const auto header=im.at(fn.handler_data);
+    if (header.size()<8) return Language::Other;
+    unsigned offset=4;
+    if (p.scopes) {
+        const auto count=Reader{header,fn.handler_data}.word();
+        if (!count || count>8192) return Language::Other;
+        offset+=16*count;
+    }
+    if (header.size()<offset+4 || !im.readonly_section(fn.handler_data,offset+4) ||
+        !(header[offset]&p.gate&fn.handler_flags)) return Language::Other;
     return p.language;
 }
 std::string type_name(const Image &im,std::uint32_t type) {
     if (!type) return "(...)";
-    auto bytes=im.at(type);
-    require(bytes.size()>17 && bytes[16]=='.');
+    // The descriptor is display metadata, not an edge. Other producers
+    // (including Rust on MSVC) use ordinary identifiers instead of MSVC
+    // RTTI. A missing or malformed name must not drop sibling clauses.
+    const auto unknown=[&] { return "type "+at(type); };
+    const auto bytes=im.at(type);
+    if (bytes.size()<=17) return unknown();
     const auto max=std::min<std::size_t>(bytes.size()-16,256);
     const auto *name=reinterpret_cast<const char *>(bytes.data()+16);
     const auto *end=static_cast<const char *>(std::memchr(name,0,max));
-    require(end && end>name+1);
+    if (!end || end==name) return unknown();
     const std::string_view s(name,static_cast<std::size_t>(end-name));
+    if (s.front()!='.') {
+        // Do not let untrusted strings inject extra clauses, controls
+        // or a catch-all spelling into the textual record.
+        if (s.size()<=96 && std::all_of(s.begin(),s.end(),[](char c) {
+            return (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') ||
+                   c=='_' || c==':' || c=='$' || c=='@' || c=='.';
+        })) return std::string(s);
+        return unknown();
+    }
     if (s==".D") return "char";
     if (s==".C") return "signed char";
     if (s==".E") return "unsigned char";
@@ -259,7 +357,7 @@ std::string type_name(const Image &im,std::uint32_t type) {
     if (s=="._K") return "unsigned long long";
     if (s=="._N") return "bool";
     if (auto cls=msvc_class_name(s);!cls.empty()) return cls;
-    return "type "+at(type);
+    return unknown();
 }
 void target(const Image &im,std::uint32_t ip) {
     const auto code=im.at(ip,true);
@@ -282,18 +380,102 @@ std::string interval(std::uint32_t lo,std::uint32_t hi) {
 struct StateMap {
     struct Change { std::uint32_t pc,encoded; }; // state + 1, zero outside a try
     std::vector<Change> changes;
-    unsigned work=131072; // Bound the product of states and handlers.
-    template<class Active>
-    void describe(ExceptionPaths::Path &path,std::uint32_t end,Active active) {
-        if (changes.size()>work) return;
-        work-=static_cast<unsigned>(changes.size());
+    using Span=std::pair<std::uint32_t,std::uint32_t>;
+    struct Slice { unsigned first=0,last=0; };
+    std::vector<unsigned> ranks;
+    std::vector<Span> spans;
+    std::vector<Slice> nodes;
+    unsigned work=131072; // Charge every input span copied into a path.
+
+    // Each protected set is an interval, either in raw state order
+    // (try) or in preorder of the unwind tree (cleanup). Sort once per
+    // order. A large fan-out additionally stores the merged PC runs of
+    // canonical subintervals, so a long unwind chain needn't enumerate
+    // all its descendants afresh for every cleanup.
+    template<class Rank>
+    void prepare(std::uint32_t end,std::size_t paths,Rank rank) {
+        struct Run { unsigned state; Span pcs; };
+        std::vector<Run> ordered;
+        ordered.reserve(changes.size());
         for (std::size_t i=0;i<changes.size();++i) {
             const auto [pc,encoded]=changes[i];
             const auto next=i+1<changes.size() ? changes[i+1].pc : end;
-            if (!encoded || pc>=next || !active(encoded-1)) continue;
-            auto &ranges=path.ranges;
-            if (!ranges.empty() && ranges.back().second==pc) ranges.back().second=next;
-            else ranges.emplace_back(pc,next);
+            if (!encoded || pc>=next) continue;
+            const auto key=rank(encoded-1);
+            if (key==UINT32_MAX) continue;
+            if (!ordered.empty() && ordered.back().state==key && ordered.back().pcs.second==pc)
+                ordered.back().pcs.second=next;
+            else ordered.push_back({key,{pc,next}});
+        }
+        if (!std::ranges::is_sorted(ordered,{},&Run::state)) {
+            std::sort(ordered.begin(),ordered.end(),[](const auto &a,const auto &b) {
+                return a.state!=b.state ? a.state<b.state : a.pcs.first<b.pcs.first;
+            });
+        }
+        ranks.clear();
+        spans.clear();
+        nodes.clear();
+        ranks.reserve(ordered.size());
+        spans.reserve(ordered.size());
+        for (const auto &r:ordered) {
+            ranks.push_back(r.state);
+            spans.push_back(r.pcs);
+        }
+        if (paths*ranks.size()<=32768) return;
+        const auto count=static_cast<unsigned>(ranks.size());
+        const auto base=std::bit_ceil(count);
+        nodes.resize(2*base);
+        for (unsigned i=0;i<count;++i) nodes[base+i]={i,i+1};
+        for (auto k=base-1;k;--k) {
+            auto a=nodes[2*k],b=nodes[2*k+1];
+            if (b.first==b.last) { nodes[k]=a; continue; }
+            const auto first=static_cast<unsigned>(spans.size());
+            while (a.first<a.last || b.first<b.last) {
+                const auto next=b.first==b.last || (a.first<a.last && spans[a.first]<spans[b.first])
+                    ? spans[a.first++] : spans[b.first++];
+                if (spans.size()>first && spans.back().second==next.first) spans.back().second=next.second;
+                else spans.push_back(next);
+            }
+            nodes[k]={first,static_cast<unsigned>(spans.size())};
+        }
+    }
+    bool collect(unsigned lo,unsigned hi,std::vector<Span> &out) {
+        const auto bound=[&](unsigned x) {
+            return static_cast<unsigned>(std::lower_bound(ranks.begin(),ranks.end(),x)-ranks.begin());
+        };
+        auto first=bound(lo),last=bound(hi);
+        if (first==last) return true;
+        auto append=[&](Slice s) {
+            if (s.last-s.first>work) return false;
+            work-=s.last-s.first;
+            out.insert(out.end(),spans.begin()+s.first,spans.begin()+s.last);
+            return true;
+        };
+        if (nodes.empty()) {
+            if (!append({first,last})) return false;
+        } else {
+            const auto base=static_cast<unsigned>(nodes.size()/2);
+            for (first+=base,last+=base;first<last;first/=2,last/=2) {
+                if ((first&1) && !append(nodes[first++])) return false;
+                if ((last&1) && !append(nodes[--last])) return false;
+            }
+        }
+        if (out.size()<=1) return true;
+        std::ranges::sort(out);
+        std::size_t size=0;
+        for (const auto &r:out) {
+            if (size && out[size-1].second==r.first) out[size-1].second=r.second;
+            else out[size++]=r;
+        }
+        out.resize(size);
+        return true;
+    }
+    void describe(ExceptionPaths::Path &path,unsigned lo,unsigned hi) {
+        if (!collect(lo,hi,path.ranges)) {
+            path.ranges.clear();
+            path.pc_incomplete=true;
+            path.detail+="; state PC scan budget exhausted";
+            return;
         }
         if (path.ranges.empty()) return;
         path.detail+="; state PCs ";
@@ -366,14 +548,15 @@ const ExceptionPaths::Path *covering_pad(const std::vector<ExceptionPaths::Path>
 // byte window. FH3 return PCs still need a separate owner boundary check.
 struct HandlerExits {
     const Image &im;
-    unsigned left=4096;
+    unsigned left=16384;
     const std::vector<ExceptionPaths::Path> *pads=nullptr;
     bool cleanup=false;
     void describe(ExceptionPaths::Path &p,bool msvc,unsigned outer=0,
                   const Image::RuntimePiece *owner=nullptr,std::uint32_t info=0,
                   const ExceptionPaths *nested=nullptr) {
-        if (!owner && !cleanup && im.nonreturning_imports().unwinds.empty()) return;
-        if (!left) { p.detail+="; handler exit scan budget exhausted"; return; }
+        if (!owner && !cleanup && im.nonreturning_imports().unwinds.empty() &&
+            (!msvc || im.nonreturning_imports().raises.empty())) return;
+        if (!left) { p.exits_incomplete=true; p.detail+="; handler exit scan budget exhausted"; return; }
         const auto piece=im.runtime_piece(p.entry);
         if (!piece) return;
         const auto begin=piece->begin,end=piece->end;
@@ -392,54 +575,68 @@ struct HandlerExits {
             unsigned zero;
             bool operator==(const ExitState &) const = default;
         };
-        std::array<ExitState,96> pending,small;
-        std::span<ExitState> seen=small;
-        std::vector<ExitState> expanded;
-        unsigned todo=0,used=0;
+        struct StateHash {
+            std::size_t operator()(const ExitState &s) const noexcept {
+                const auto key=(std::uint64_t{s.continuation}<<32)|s.ip;
+                return std::hash<std::uint64_t>{}(key ^ (s.zero*0x9e3779b97f4a7c15ull));
+            }
+        };
+        // The metadata and instruction budgets already bound the number
+        // of seeds and successors. A busy join must not spend a second,
+        // smaller allowance merely because more successors are pending.
+        std::array<ExitState,48> small;
+        unsigned used=0;
+        std::optional<std::unordered_set<ExitState,StateHash>> visited;
+        auto enter=[&](const ExitState &state) {
+            if (used<small.size()) {
+                const auto last=small.begin()+used;
+                if (std::find(small.begin(),last,state)!=last) return false;
+                small[used++]=state;
+                return true;
+            }
+            if (!visited) visited.emplace(small.begin(),small.end());
+            return visited->insert(state).second;
+        };
+        std::vector<ExitState> pending;
         if (nested) {
             // A nested FH4 resume starts with fresh registers. Only seed
             // explicitly verified, local resume PCs, never cleanup entries.
-            expanded.resize(384);
-            seen=expanded;
-            for (const auto &action:nested->paths) for (auto pc:action.continuations) {
-                const ExitState start{pc,0,0};
-                if (pc<=begin || pc>=end || std::find(pending.begin(),pending.begin()+todo,start)!=pending.begin()+todo)
-                    continue;
-                if (todo+1>=pending.size()) { p.detail+="; handler exit scan budget exhausted"; return; }
-                pending[todo++]=start;
-            }
+            for (const auto &action:nested->paths) for (auto pc:action.continuations)
+                if (pc>begin && pc<end) pending.push_back({pc,0,0});
         }
-        pending[todo++]={p.entry,0,0};
-        std::array<std::uint32_t,96> rethrows;
-        unsigned sites=0;
+        pending.push_back({p.entry,0,0});
+        std::vector<std::uint32_t> rethrows,other_inputs;
+        std::unordered_set<std::uint32_t> return_pcs;
         bool resume=false,freed=false,linear=true;
         unsigned ended=0;
         const auto finish=[&](bool exhausted) {
-            if (msvc) for (unsigned i=0;i<sites;++i) {
-                // One shared _CxxThrowException call may also receive
-                // fresh exception objects on another incoming path.
-                const bool mixed=exhausted || std::any_of(seen.begin(),seen.begin()+used,[&](const auto &s) {
-                    return s.ip==rethrows[i] && s.zero!=3;
-                });
-                p.detail+=(mixed ? "; possible rethrow at " : "; rethrow at ")+at(rethrows[i]);
+            // One shared _CxxThrowException call may also receive fresh
+            // objects. Include every incoming continuation at that PC,
+            // including ones visited before the first rethrow.
+            if (!rethrows.empty()) std::ranges::sort(other_inputs);
+            for (auto site:rethrows) {
+                const bool mixed=exhausted || std::ranges::binary_search(other_inputs,site);
+                p.detail+=(mixed ? "; possible rethrow at " : "; rethrow at ")+at(site);
                 if (outer) p.detail+="; enclosing try #"+std::to_string(outer);
             }
-            if (exhausted) p.detail+="; handler exit scan budget exhausted";
+            if (exhausted) {
+                p.exits_incomplete=true;
+                p.detail+="; handler exit scan budget exhausted";
+            }
         };
-        while (todo) {
-            auto [ip,continuation,zero]=pending[--todo];
+        while (!pending.empty()) {
+            auto [ip,continuation,zero]=pending.back();
+            pending.pop_back();
             while (begin<=ip && ip<end) {
-                const ExitState state{ip,continuation,zero};
-                if (std::find(seen.begin(),seen.begin()+used,state)!=seen.begin()+used) break;
-                if (!left || used==seen.size()) return finish(true);
-                seen[used++]=state;
+                if (!enter({ip,continuation,zero})) break;
+                if (!left) return finish(true);
                 --left;
                 ZydisDecodedInstruction ins;
                 ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
                 if (!intel_decoder().read(im.at(ip,true),ins,ops) || ins.length>end-ip) break;
                 if (continuation && ins.mnemonic==ZYDIS_MNEMONIC_RET && !ins.operand_count_visible &&
                     ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-                    std::find(p.continuations.begin(),p.continuations.end(),continuation)==p.continuations.end())
+                    return_pcs.insert(continuation).second)
                     p.continuations.push_back(continuation);
                 if (terminal_instruction(ins,im.pe.subsystem) || ins.meta.category==ZYDIS_CATEGORY_INTERRUPT) break;
                 const auto next=ip+ins.length;
@@ -476,22 +673,21 @@ struct HandlerExits {
                         direct=static_cast<std::uint32_t>(dst);
                     }
                     if ((branch || jump) && direct && begin<=*direct && *direct<end) {
-                        if (todo==pending.size()) return finish(true);
-                        pending[todo++]={*direct,continuation,jump && carry ? zero : 0};
+                        pending.push_back({*direct,continuation,jump && carry ? zero : 0});
                     }
                     if (!branch) {
                         const auto symbol=exception_import(im,ip,ins,ops[0],direct);
-                        const bool vc=symbol=="msvcrt.dll!_CxxThrowException" ||
-                                      symbol=="vcruntime140.dll!_CxxThrowException" ||
-                                      symbol=="vcruntime140d.dll!_CxxThrowException";
+                        const bool vc=pe_cxx_throw(symbol) || (msvc && direct && zero==3 &&
+                            NoReturnCalls(im).cpp_throw_wrapper(*direct));
                         const auto abi=pe_exception_symbol(symbol);
                         const bool gnu=abi=="__cxa_rethrow";
                         const bool unwind=abi=="_Unwind_Resume";
-                        if ((msvc ? vc && zero==3 : gnu) &&
-                            std::find(rethrows.begin(),rethrows.begin()+sites,ip)==rethrows.begin()+sites) {
-                            if (sites==rethrows.size()) return finish(true);
-                            rethrows[sites++]=ip;
-                            if (!msvc) p.detail+="; rethrow at "+at(ip);
+                        // Setting both null arguments clears any carried
+                        // return PC, so this state is unique per rethrow.
+                        if (msvc && zero!=3) other_inputs.push_back(ip);
+                        if (msvc && vc && zero==3) rethrows.push_back(ip);
+                        if (!msvc && gnu) {
+                            p.detail+="; rethrow at "+at(ip);
                             if (pads) {
                                 // GCC's rethrow call may itself have an LSDA
                                 // record for an enclosing cleanup or catch.
@@ -531,6 +727,7 @@ struct HandlerExits {
 template<class Visit>
 void describe_tries(ExceptionPaths &out,std::vector<TryBlock> &tries,StateMap &map,std::uint32_t end,Visit visit) {
     std::vector<unsigned> order,stack;
+    if (!tries.empty()) map.prepare(end,out.paths.size(),[](unsigned state){ return state; });
     for (unsigned i=0;i<tries.size();++i) order.push_back(i);
     std::sort(order.begin(),order.end(),[&](auto i,auto j) {
         const auto &a=tries[i],&b=tries[j];
@@ -558,7 +755,7 @@ void describe_tries(ExceptionPaths &out,std::vector<TryBlock> &tries,StateMap &m
             auto &path=out.paths[t.first+j];
             path.detail+=detail;
             if (t.count>1) path.detail+="; clause "+std::to_string(j+1)+"/"+std::to_string(t.count);
-            map.describe(path,end,[&](auto s){return t.lo<=s && s<=t.hi;});
+            map.describe(path,t.lo,t.hi+1);
             visit(path,t.outer);
         }
     }
@@ -595,6 +792,9 @@ void describe_cleanups(ExceptionPaths &out,const std::vector<UnwindStep> &steps,
             i=steps[i-1].parent;
         }
     }
+    map.prepare(end,steps.size(),[&](unsigned state) {
+        return state<steps.size() ? tree[state+1].begin : UINT32_MAX;
+    });
     for (unsigned i=0;i<steps.size();++i) {
         const auto [parent,action]=steps[i];
         if (!action) continue;
@@ -603,9 +803,7 @@ void describe_cleanups(ExceptionPaths &out,const std::vector<UnwindStep> &steps,
         path.detail+="unwind state "+std::to_string(i)+" -> "+(parent ? std::to_string(parent-1) : "-1");
         if (const auto next=tree[parent].nearest)
             path.detail+="; next cleanup state "+std::to_string(next-1)+" at "+at(out.paths[steps[next-1].action-1].entry);
-        map.describe(path,end,[&](auto s) {
-            return s<steps.size() && tree[i+1].begin<=tree[s+1].begin && tree[s+1].begin<tree[i+1].end;
-        });
+        map.describe(path,tree[i+1].begin,tree[i+1].end);
     }
 }
 
@@ -670,7 +868,7 @@ void check_return_pcs(const Image &im,const Image::RuntimePiece &fn,
     }
 }
 
-ExceptionPaths seh(const Image &im,const Image::RuntimePiece &fn,Reader table,Language lang) {
+ExceptionPaths seh(const Image &im,const Image::RuntimePiece &fn,Reader table,Language lang,bool peer=false) {
     const bool named=lang!=Language::Unknown;
     const auto n=Budget{}.take(table.word());
     require(n && n<=table.bytes.size()/16 && im.readonly_section(fn.handler_data,4+16*n));
@@ -711,7 +909,7 @@ ExceptionPaths seh(const Image &im,const Image::RuntimePiece &fn,Reader table,La
     }
     // A lone constant filter or destructor under a private personality
     // lacks independent corroboration. Never seed roots from a layout guess.
-    require(named || filtered || n>1);
+    require(named || peer || filtered || n>1);
     check_scope_pcs(im,pcs);
     // Validate nesting in address order but preserve dispatch order in the
     // output. Split scopes may share the same filter and target. Identical
@@ -732,9 +930,10 @@ ExceptionPaths seh(const Image &im,const Image::RuntimePiece &fn,Reader table,La
         }
         stack.push_back(i);
     }
-    ExceptionPaths out{!named ? "SEH layout; personality unverified" :
+    ExceptionPaths out{peer ? "SEH layout; same handler verified" :
+                       !named ? "SEH layout; personality unverified" :
                        lang==Language::GsSeh ? "SEH (__GSHandlerCheck_SEH)" : "SEH (__C_specific_handler)"};
-    out.seh_roots=named;
+    out.seh_roots=named || peer;
     for (unsigned i=0;i<n;++i) {
         const auto &s=scopes[i];
         auto detail="for "+interval(s.begin,s.end);
@@ -756,6 +955,7 @@ struct Fh4Context {
     Budget budget;
     std::array<std::uint32_t,4> ancestors{};
     unsigned children=24;
+    bool peer=false;
 };
 
 // A separated FuncInfo names independently based IP maps. The table
@@ -826,14 +1026,21 @@ SplitMap fh4_separated(const Image &im,const Image::RuntimePiece &fn,StateMap &m
 
 // An FH4 child carries its own FuncInfo. Sharing a language wrapper or
 // simply landing in a row with the right code address is insufficient.
-struct CatchInfo { Image::RuntimePiece row; std::uint32_t info; };
-std::optional<CatchInfo> fh4_catch(const Image &im,std::uint32_t entry) {
+bool same_msvc_layout(const Image &,const Image::RuntimePiece &,bool,std::uint32_t);
+struct CatchInfo { Image::RuntimePiece row; std::uint32_t info; bool named; };
+std::optional<CatchInfo> fh4_catch(const Image &im,std::uint32_t entry,bool allow_private=false) {
     const auto child=im.runtime_piece(entry);
-    if (!child || child->entry!=entry || !child->handler_data ||
-        owner_language(im,*child,personality(im,child->handler))!=Language::Fh4) return {};
+    if (!child || child->entry!=entry || !child->handler || !child->handler_data) return {};
+    const auto lang=owner_language(im,*child,personality(im,child->handler));
+    const bool named=lang==Language::Fh4;
+    if (!named && (!allow_private || lang!=Language::Unknown)) return {};
     const auto info=data(im,child->handler_data).word();
-    if (!(data(im,info).word(1)&1)) return {};
-    return CatchInfo{*child,info};
+    const auto flags=data(im,info).word(1);
+    if (!(flags&1)) return {};
+    // The child can use a different routine from the parent. Verify it
+    // independently. A private catch can never act as a typed witness.
+    if (!named && ((flags&0x82) || !(flags&0x18) || !same_msvc_layout(im,*child,false,info))) return {};
+    return CatchInfo{*child,info,named};
 }
 
 struct FrameResult { unsigned width=0; std::int64_t offset=0; };
@@ -949,24 +1156,31 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
     if (flags&1) f.compressed();
     // FH4 has no format magic. A private personality requires corroborating
     // try, state, target and continuation records before displaying addresses.
-    require(named || (tb && ipmap && !(flags&2)));
+    const bool peer=!named && context.peer;
+    // A private layout can describe object records without establishing
+    // any control-flow fact. A proposed witness, promoted owner or root
+    // scan must also verify the unwind links and instruction boundaries.
+    const bool verify_private=!named && (peer || roots_only);
+    require(named || ((tb || (peer && uw)) && ipmap && !(flags&2) && (!(flags&1) || peer)));
+    if (verify_private) require((!tb || (fn.handler_flags&1)) && (!uw || (fn.handler_flags&2)));
     SplitMap split=SplitMap::Unverified;
     bool continuation=false;
     StateMap map;
     if (ipmap && (flags&2)) split=fh4_separated(im,fn,map,budget,ipmap,uw,!(flags&1) && (!roots_only || tb));
     else if (ipmap) fh4_states(im,map,budget,ipmap,fn.entry,fn.entry_end);
     const bool located_state=std::any_of(map.changes.begin(),map.changes.end(),[](auto s){return s.encoded!=0;});
-    ExceptionPaths out{named ? "MSVC FH4" : "FH4 layout; personality unverified"};
+    ExceptionPaths out{named ? "MSVC FH4" : peer ? "FH4 layout; same handler verified" :
+                                                  "FH4 layout; personality unverified"};
     // A nested catch may resume *inside the catch funclet*. Its own
     // state map and its own .pdata row must witness the transfer. Do not
     // borrow ranges or a continuation base from the parent. A separated
     // function requires a matching chain and explicit image-relative PCs.
-    out.msvc_roots=named && !(flags&3);
+    out.msvc_roots=(named || (peer && located_state)) && !(flags&3);
     out.cleanup_only=out.msvc_roots && !tb;
     const bool parent=out.msvc_roots && located_state && tb && fn.entry==fn.begin && fn.entry_end==fn.end;
     bool no_slots=false;
     const bool separated=split!=SplitMap::Unverified;
-    bool witnessed=named && tb && ((separated && (fn.handler_flags&1)) ||
+    bool witnessed=(named || peer) && tb && ((separated && (fn.handler_flags&1)) ||
                                    ((flags&3)==1 && fn.entry==fn.begin && fn.entry_end==fn.end));
     std::vector<unsigned> active;
     if (witnessed) {
@@ -1002,6 +1216,7 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
                 if (h&4) handlers.compressed();
                 const auto dest=handlers.word();
                 catch_target(im,dest);
+                if (!named) require(dest!=fn.entry);
                 if (dest==fn.entry) witnessed=false;
                 FrameResult result;
                 if (witnessed && split==SplitMap::Empty) {
@@ -1032,7 +1247,10 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
                     } else if (addr<fn.entry || addr>=fn.entry_end) {
                         require(named && (flags&3));
                         witnessed=false;
-                    } else if (out.msvc_roots || witnessed) resumes.push_back({fn.entry,fn.entry_end,addr});
+                    } else if (out.msvc_roots || witnessed || verify_private) {
+                        if (!named) require(addr!=fn.entry);
+                        resumes.push_back({fn.entry,fn.entry_end,addr});
+                    }
                     continuation=true;
                     path.continuations.push_back(addr);
                     path.detail+=(k ? ", " : "; continues ")+at(addr);
@@ -1041,10 +1259,14 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
             }
         }
     }
-    require(named || (located_state && continuation && !out.paths.empty()));
-    if (!resumes.empty() && (out.msvc_roots || witnessed)) {
+    // A catch that exits by throwing can have no ordinary continuation.
+    // It is not itself a witness. A different typed record on this
+    // handler must certify the layout. Unlocated tables remain purely
+    // descriptive and cannot seed analysis roots or protected ranges.
+    require(named || (tb ? !out.paths.empty() && (peer || (located_state && continuation)) : peer));
+    if (!resumes.empty() && (verify_private || out.msvc_roots || witnessed)) {
         check_scope_pcs(im,resumes);
-        out.msvc_roots=true;
+        if (witnessed) out.msvc_roots=true;
     }
     if (!roots_only || (parent && no_slots)) {
         // Some large catch funclets return an address instead of an
@@ -1058,9 +1280,10 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
             if (parent && p.continuations.empty() && (p.begin || !p.ranges.empty()) &&
                 proof.children && proof.budget.left && returns.left) {
                 try {
-                    if (const auto child=fh4_catch(im,p.entry)) {
+                    if (const auto child=fh4_catch(im,p.entry,peer)) {
                         --proof.children;
-                        const auto nested=fh4(im,child->row,child->info,true,true,proof);
+                        proof.peer=!child->named;
+                        const auto nested=fh4(im,child->row,child->info,child->named,true,proof);
                         if (nested.msvc_roots) {
                             returns.describe(p,true,outer,&fn,0,&nested);
                             if (!p.continuations.empty()) returned.push_back(&p);
@@ -1076,16 +1299,20 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
     if (uw) {
         auto entries=data(im,uw);
         const auto count=budget.take(entries.compressed());
-        // FH4 stores a backward byte distance, not a state number. State
-        // -1 is represented by a position just before the first entry.
-        std::vector<std::uint32_t> starts{entries.pos-1};
+        // The displacement is in bytes. An edge to state -1 lands
+        // before entry zero, in the count prefix. MSVC may target its
+        // first byte even when the compressed count spans several.
+        const auto first=entries.pos;
+        std::vector<std::uint32_t> starts{uw};
         std::vector<UnwindStep> steps;
         bool linked=true;
         for (const auto &change:map.changes) if (change.encoded>count) linked=false;
         for (unsigned i=0;i<count;++i) {
             const auto start=entries.pos,code=entries.compressed(),kind=code&3,delta=code>>2;
-            const auto previous=std::lower_bound(starts.begin(),starts.end(),start-delta);
-            if (!delta || delta>start || previous==starts.end() || *previous!=start-delta) linked=false;
+            const auto origin=start-delta;
+            const auto offset=origin>=uw && origin<first ? uw : origin;
+            const auto previous=std::lower_bound(starts.begin(),starts.end(),offset);
+            if (!delta || delta>start || previous==starts.end() || *previous!=offset) linked=false;
             if (linked && !roots_only)
                 steps.push_back({static_cast<unsigned>(previous-starts.begin()),kind ? out.paths.size()+1 : 0});
             starts.push_back(start);
@@ -1099,11 +1326,12 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
             }
             out.paths.push_back({dest,"cleanup",std::move(object)});
         }
-        // A private layout can still describe validated object records,
-        // but it must never supply unverified unwind relationships or roots.
-        require(linked || !named);
+        // The unwind map must agree with the states even when the
+        // personality was corroborated by a different runtime row.
+        require(linked || (!named && !verify_private));
         if (linked && !roots_only) describe_cleanups(out,steps,map,fn.entry_end);
     }
+    if (!named) require(!out.paths.empty());
     if (split==SplitMap::Empty && out.msvc_roots) {
         if (std::any_of(out.paths.begin(),out.paths.end(),[](const auto &p){return p.kind!="catch";}))
             out.msvc_roots=false;
@@ -1114,16 +1342,16 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
     // FH4 gives a catch with its own try or cleanup an independent
     // FuncInfo. Link its actions for navigation, but never transplant
     // the child's state numbers, PC ranges or entry roots into the parent.
-    if (named && !roots_only && depth+1<context.ancestors.size()) for (auto &p:out.paths) {
+    if ((named || peer) && !roots_only && depth+1<context.ancestors.size()) for (auto &p:out.paths) {
         if (!context.children || !budget.left) break;
         if (p.kind!="catch") continue;
         try {
-            const auto child=fh4_catch(im,p.entry);
+            const auto child=fh4_catch(im,p.entry,peer);
             if (!child) continue;
             --context.children;
             auto limit=context.ancestors.begin()+depth+1;
             if (std::find(context.ancestors.begin(),limit,child->info)!=limit) continue;
-            auto nested=fh4(im,child->row,child->info,true,false,context,depth+1);
+            auto nested=fh4(im,child->row,child->info,child->named,false,context,depth+1);
             unsigned displayed=0;
             for (const auto &action:nested.paths) {
                 if (displayed==2) { p.detail+="; more at "+at(p.entry); break; }
@@ -1138,9 +1366,15 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
     return out;
 }
 
+bool fh3_magic(std::uint32_t value) {
+    // EHFlags and the exception-specification list were appended to
+    // FuncInfo. Only its common seven-word prefix is consumed below.
+    const auto magic=value&0x1fffffffu;
+    return magic>=0x19930520 && magic<=0x19930522;
+}
 ExceptionPaths fh3(const Image &im,const Image::RuntimePiece &fn,std::uint32_t info,bool named,bool roots_only) {
     auto f=data(im,info);
-    require((f.word()&0x1fffffff)==0x19930522);
+    require(fh3_magic(f.word()));
     Budget budget;
     const auto states_count=budget.take(f.word()),uw=f.word(),count=budget.take(f.word()),tb=f.word();
     const auto ips=budget.take(f.word()),ip=f.word();
@@ -1832,7 +2066,7 @@ ExceptionPaths lsda(const Image &im,const Image::RuntimePiece &fn,bool named,boo
     out.gnu_roots=named || peer || typed_catch;
     out.cleanup_only=out.gnu_roots && !typed_catch;
     if (!roots_only) {
-        HandlerExits exits{im,4096,&out.paths};
+        HandlerExits exits{im,16384,&out.paths};
         GnuRoutes routes{im,fn};
         unsigned split_budget=8;
         for (std::size_t i=0;i<out.paths.size();++i) {
@@ -1870,6 +2104,7 @@ ExceptionPaths lsda(const Image &im,const Image::RuntimePiece &fn,bool named,boo
                 split.describe(fragment,false);
                 exits.left=split.left;
                 p.detail+=fragment.detail;
+                p.exits_incomplete|=fragment.exits_incomplete;
                 dispatch(cold.paths,&*part);
             } catch (const InvalidMetadata &) {
                 // Keep the explicit jump but do not infer an exception exit.
@@ -1879,16 +2114,127 @@ ExceptionPaths lsda(const Image &im,const Image::RuntimePiece &fn,bool named,boo
     }
     return out;
 }
-bool same_gnu_layout(const Image &im,const Image::RuntimePiece &fn) {
-    for (const auto &peer:im.nearby_typed_records(fn)) {
+// Look for typed witnesses on either side in increasing row distance.
+// The layout hints exclude non-candidates. The full owner and record
+// validation below still runs independently for each proposed witness.
+template<class Check>
+bool typed_neighbor(const Image &im,const Image::RuntimePiece &owner,Image::UnwindPeers::Shape kind,
+                    Check &&verify) {
+    using Index=Image::UnwindPeers;
+    const RuntimeTable table(im);
+    const auto pos=table.after(owner.entry);
+    if (!pos) return false;
+    const auto index=pos-1;
+    std::call_once(im.unwind_peers_once,[&]{im.unwind_peers=std::make_shared<Index>();});
+    auto &cache=*im.unwind_peers;
+    std::shared_ptr<const Index::Page> below,above;
+    unsigned left=8;
+    const auto consider=[&](std::size_t i,std::shared_ptr<const Index::Page> &page) {
+        const auto first=i-i%Index::rows;
+        if (!page || page->first!=first) page=cache.get(im,table,first);
+        const auto offset=i-first;
+        if (page->handlers[offset]!=owner.handler || !(page->shapes[offset]&kind)) return false;
+        const auto peer=table.metadata_at(i).handler;
+        if (!peer || peer->handler!=owner.handler || peer->handler_data==owner.handler_data ||
+            (peer->entry<owner.entry_end && owner.entry<peer->entry_end)) return false;
         try {
-            // An actual typed action, protected range and executable landing
-            // pad must all validate for a separate owner of the same routine.
-            lsda(im,peer,false,false,true);
-            return true;
-        } catch (const InvalidMetadata &) {}
+            return verify(*peer);
+        } catch (const InvalidMetadata &) {
+            --left;
+            return false;
+        }
+    };
+    // Bound even a cold miss on a multi-GiB PE to neighboring pages.
+    const auto count=table.count();
+    const auto radius=kind==Index::Gnu ? 256u : 2048u;
+    for (std::size_t d=1;left && d<=radius;++d) {
+        if (index>=d && consider(index-d,below)) return true;
+        if (left && index+d<count && consider(index+d,above)) return true;
+        if (index<d && index+d>=count) break;
+    }
+    // Static runtime objects commonly live far from their clients.
+    // Use one more bounded window around the handler itself. Share the
+    // original validation allowance and never re-check overlapping rows.
+    if (!left || kind==Index::Gnu) return false;
+    const auto pivot=table.after(owner.handler);
+    for (auto i=pivot>256 ? pivot-256 : 0;left && i<std::min(count,pivot+256);++i) {
+        if (i+radius>=index && i<=index+radius) continue;
+        if (consider(i,above)) return true;
     }
     return false;
+}
+
+bool same_gnu_layout(const Image &im,const Image::RuntimePiece &fn) {
+    return typed_neighbor(im,fn,Image::UnwindPeers::Gnu,[&](const Image::RuntimePiece &peer) {
+        // An actual typed action, protected range and executable landing
+        // pad must all validate for a separate owner of the same routine.
+        lsda(im,peer,false,false,true);
+        return true;
+    });
+}
+
+// A private handler has no import name. Corroborate the encoding with a
+// separate, non-overlapping owner using precisely the same routine. The
+// pair needs an independently verified typed record or filter. Check the
+// relation in both directions without using prior query results.
+bool same_msvc_layout(const Image &im,const Image::RuntimePiece &fn,bool scopes,std::uint32_t info) {
+    if (!fn.win64_unwind || fn.begin!=fn.entry || fn.end!=fn.entry_end) return false;
+    using Index=Image::UnwindPeers;
+    const auto kind=scopes ? Index::Seh : Index::Fh4;
+    const auto proxy=personality(im,fn.handler);
+    if (proxy.forwarded && proxy.scopes!=scopes) return false;
+    const auto gate_allows=[&](const Image::RuntimePiece &peer) {
+        return !proxy.gate || peer.handler!=fn.handler ||
+               owner_language(im,peer,proxy)!=Language::Other;
+    };
+    const auto verify=[&](const Image::RuntimePiece &peer) {
+        if (!gate_allows(peer)) return false;
+        auto header=data(im,peer.handler_data);
+        if (scopes) {
+            seh(im,peer,header,Language::Unknown);
+        } else {
+            const auto other=header.word();
+            if (other==info || !im.readonly_section(other,4) ||
+                fh3_magic(data(im,other).word())) return false;
+            Fh4Context witness;
+            fh4(im,peer,other,false,true,witness);
+        }
+        return true;
+    };
+    if (typed_neighbor(im,fn,kind,verify)) return true;
+    if (proxy.forwarded && proxy.forwarded!=fn.handler) {
+        // Only the handler key changes. The original owner's interval,
+        // handler data and validation work remain independent.
+        auto direct=fn;
+        direct.handler=proxy.forwarded;
+        if (typed_neighbor(im,direct,kind,verify)) return true;
+    }
+    // The only typed record may be this very owner. Validate it with
+    // no peer privileges before considering a single scope or cleanup.
+    try {
+        if (scopes) {
+            seh(im,fn,data(im,fn.handler_data),Language::Unknown);
+        } else {
+            if ((data(im,info).word(1)&0x93)!=0x10) return false;
+            Fh4Context witness;
+            fh4(im,fn,info,false,true,witness);
+        }
+    } catch (const InvalidMetadata &) { return false; }
+    return typed_neighbor(im,fn,scopes ? Index::SingleScope : Index::UnwindOnly,
+        [&](const Image::RuntimePiece &peer) {
+            if (!gate_allows(peer)) return false;
+            auto header=data(im,peer.handler_data);
+            if (scopes) {
+                seh(im,peer,header,Language::Unknown,true);
+            } else {
+                const auto other=header.word();
+                if (other==info || !im.readonly_section(other,4)) return false;
+                Fh4Context cleanup;
+                cleanup.peer=true;
+                require(fh4(im,peer,other,false,true,cleanup).cleanup_only);
+            }
+            return true;
+        });
 }
 enum class PathMode { Roots, Summary, Details };
 ExceptionPaths read_paths(const Image &im,const Image::RuntimePiece &fn,Language lang,bool known_gnu,PathMode mode) {
@@ -1905,18 +2251,22 @@ ExceptionPaths read_paths(const Image &im,const Image::RuntimePiece &fn,Language
         if (lang==Language::Unknown && header.bytes.size()>=4 && header.bytes.front()==0xff) {
             // The full scan already defers cleanups until a typed record
             // verifies this personality. No need for a local .pdata search.
-            if (roots_only) return lsda(im,fn,false,known_gnu,true);
             try {
-                return lsda(im,fn,false,known_gnu || (header.bytes[1]==0xff && same_gnu_layout(im,fn)),brief);
+                return lsda(im,fn,false,known_gnu || (!roots_only && header.bytes[1]==0xff && same_gnu_layout(im,fn)),brief);
             }
             catch (const InvalidMetadata &) {} // A private FH4 data RVA can also end in 0xff.
         }
         const auto info=header.word();
         if (lang==Language::Unknown && info && info<=8192 && !im.readonly_section(info,1))
-            return seh(im,fn,data(im,fn.handler_data),lang);
-        if (lang==Language::Fh3 || (lang==Language::Unknown && (data(im,info).word()&0x1fffffff)==0x19930522))
+            return seh(im,fn,data(im,fn.handler_data),lang,same_msvc_layout(im,fn,true,info));
+        if (lang==Language::Fh3 || (lang==Language::Unknown && fh3_magic(data(im,info).word())))
             return fh3(im,fn,info,lang==Language::Fh3,roots_only);
         Fh4Context context;
+        if (lang==Language::Unknown) {
+            const auto flags=data(im,info).word(1);
+            require(!(flags&0x82) && (flags&0x18));
+            context.peer=same_msvc_layout(im,fn,false,info);
+        }
         return fh4(im,fn,info,lang==Language::Fh4,roots_only,context);
     } catch (const InvalidMetadata &) {
         if (roots_only) return {};
@@ -1939,60 +2289,123 @@ ExceptionRootScan::Language ExceptionRootScan::identify(const Image::RuntimePiec
 ExceptionPaths ExceptionRootScan::describe(const Image::RuntimePiece &fn,bool details) {
     if (!fn.handler || !fn.handler_data || image.at(fn.handler,true).empty())
         return {"no language handler in PE unwind metadata"};
-    return read_paths(image,fn,identify(fn),false,details ? PathMode::Details : PathMode::Summary);
+    const auto language=identify(fn);
+    auto out=read_paths(image,fn,language,false,details ? PathMode::Details : PathMode::Summary);
+    if (details || !out.gnu_roots || (language!=Language::Gnu && language!=Language::GnuC) ||
+        fn.entry!=fn.begin || fn.end!=fn.entry_end || fn.end<=fn.begin ||
+        !image.fixed_stack_allocation(fn.end-1)) return out;
+    // A hot LSDA can legitimately contain zero landing pads: the
+    // throwing calls and their catch then live in a cold runtime row.
+    // Reachability is established by the ordinary decoder. The frame
+    // check below deliberately does not call describe() recursively.
+    collect_split_landing_pads(image,{fn.begin,fn.end},out);
+    return out;
+}
+ExceptionPaths ExceptionRootScan::gnu_cleanup(const Image::RuntimePiece &fn) {
+    if (!fn.handler || !fn.handler_data) return {};
+    const auto lang=identify(fn);
+    if (lang!=Language::Gnu && lang!=Language::GnuC) return {};
+    auto paths=read_paths(image,fn,lang,false,PathMode::Roots);
+    if (!paths.cleanup_only) return {};
+    return paths;
 }
 ExceptionPaths ExceptionRootScan::get(const Image::RuntimePiece &fn,bool known_gnu) {
     if (!fn.handler || !fn.handler_data) return {};
     const auto lang=identify(fn);
     if (lang==Language::Other) return {};
     if (lang==Language::Unknown) {
-        // Private FH and SEH layouts are descriptive only. A stripped GNU
-        // personality needs a typed LSDA before it can supply cleanup roots.
+        // Avoid a peer scan for arbitrary language data. Private FH3
+        // remains descriptive; a corroborated FH4/SEH record must still
+        // validate every individual entry before it can supply roots.
         const auto header=image.at(fn.handler_data);
-        if (header.size()<4 || header[0]!=0xff || (!known_gnu && header[1]==0xff)) return {};
+        if (header.size()<4) return {};
+        if (header[0]==0xff && !known_gnu && header[1]==0xff) return {};
+        if (header[0]!=0xff) {
+            const auto info=Reader{header,fn.handler_data}.word();
+            if (!info) return {};
+            if (info>8192 || image.readonly_section(info,1)) {
+                const auto raw=image.at(info);
+                if (raw.size()<4 || !(raw[0]&0x18) || (raw[0]&0x82) ||
+                    fh3_magic(Reader{raw,info}.word())) return {};
+            }
+        }
     }
     return read_paths(image,fn,lang,known_gnu,PathMode::Roots);
 }
+
+// With no saved nonvolatiles, a matching frame size alone is weak
+// evidence. Require an actual protected CALL and a separate, direct
+// landing jump to the start of the inherited runtime row. Never
+// follow a tail jump from an ordinary block on this evidence alone.
+bool inherited_landing(const Image &image,const Image::RuntimePiece &hot,const Image::RuntimePiece &cold) {
+    ExceptionRootScan scan(image);
+    const auto paths=scan.get(hot,false);
+    if (paths.format!="GCC LSDA" || paths.paths.empty() || scan.get(cold,false).format!="GCC LSDA")
+        return false;
+    const auto &decoder=intel_decoder();
+    for (const auto &p:paths.paths) {
+        ZydisDecodedInstruction call,jump;
+        if (p.entry<hot.begin || p.entry>=hot.end || p.begin>=p.end ||
+            !decoder.read(image.at(p.entry,true),jump,nullptr) || jump.length>hot.end-p.entry ||
+            jump.mnemonic!=ZYDIS_MNEMONIC_JMP || !jump.raw.imm[0].is_relative ||
+            std::int64_t(p.entry)+jump.length+jump.raw.imm[0].value.s!=cold.begin ||
+            !decoder.read(image.at(p.begin,true),call,nullptr) || call.length>p.end-p.begin ||
+            call.meta.category!=ZYDIS_CATEGORY_CALL || call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+            (p.entry<p.begin+call.length && p.begin<p.entry+jump.length)) continue;
+        if (image.loader_unchanged(p.entry,jump.length) && image.loader_unchanged(p.begin,call.length))
+            return true;
+    }
+    return false;
+}
+
+bool FunctionRegions::linked_mingw_frame(Span other) {
+    if (image.symbols || !bounded || initial.second<=initial.first || other.second<=other.first) return false;
+    const auto hot=image.runtime_piece(initial.first);
+    const auto cold=image.runtime_piece(other.first);
+    if (!hot || !cold || hot->entry!=initial.first || hot->entry_end!=initial.second ||
+        cold->entry!=other.first || cold->entry_end!=other.second || hot->handler!=cold->handler ||
+        !hot->handler_data || !cold->handler_data || hot->handler_data==cold->handler_data) return false;
+    const auto a=image.at(hot->handler_data),b=image.at(cold->handler_data);
+    if (a.empty() || b.empty() || a[0]!=0xff || b[0]!=0xff ||
+        !image.matches_cold_frame(hot->end-1,*cold)) return false;
+    // Both LSDAs need an identified MinGW personality. Matching stack
+    // depth or a plausible displacement into another function is weak.
+    ExceptionRootScan scan(image);
+    return scan.get(*hot,false).format=="GCC LSDA" && scan.get(*cold,false).format=="GCC LSDA";
+}
+
+std::optional<std::pair<std::uint32_t,std::uint32_t>>
+primary_mingw_frame(const Image &image,const Image::RuntimePiece &cold) {
+    if (image.symbols || !cold.handler_data || !cold.handler || !cold.win64_unwind) return {};
+    const auto candidates=image.split_frames(cold);
+    if (candidates.empty()) return {};
+    ExceptionRootScan scan(image);
+    if (scan.get(cold,false).format!="GCC LSDA") return {};
+    std::optional<FunctionRegions::Span> owner;
+    // Bound the sum of decoded owner listings. Never let the order of
+    // sibling rows select one of two possible parents.
+    std::size_t left=32768;
+    for (const auto &hot:candidates) {
+        if (hot.handler_data==cold.handler_data) continue;
+        const auto paths=scan.get(hot,false);
+        if (paths.format!="GCC LSDA") continue;
+        if (!left) return {};
+        const auto listing=peer_listing(image,{hot.begin,hot.end},&paths);
+        if (listing.ops.size()>=left || listing.overlapping || listing.resume || listing.switch_limited) return {};
+        left-=listing.ops.size()+1;
+        const auto dest=std::ranges::lower_bound(listing.ops,cold.begin,{},&FlowInstruction::ip);
+        if (dest==listing.ops.end() || dest->ip>=cold.end) continue;
+        if (owner) return {};
+        owner=FunctionRegions::Span{hot.begin,hot.end};
+    }
+    return owner;
+}
+
 std::vector<std::uint32_t> ExceptionRootScan::split_entries(const Image::RuntimePiece &cold) {
     std::vector<std::uint32_t> entries;
-    const auto lang=identify(cold);
-    if (lang!=Language::Gnu && lang!=Language::GnuC) return entries;
-    unsigned left=2048,walks=8;
-    // A raw displacement is a cheap reason to inspect a possible
-    // sibling. Only edges reached in its actual listing count.
-    const auto possible_edge=[&](const Image::RuntimePiece &owner) {
-        auto bytes=image.at(owner.begin,true);
-        bytes=bytes.first(std::min<std::size_t>(owner.end-owner.begin,bytes.size()));
-        for (unsigned i=0;i+2<=bytes.size();++i) {
-            if (bytes[i]==0xeb || (bytes[i]&0xf0)==0x70) {
-                const auto to=std::int64_t(owner.begin)+i+2+std::bit_cast<std::int8_t>(bytes[i+1]);
-                if (to>=cold.begin && to<cold.end) return true;
-            }
-            if (i+5>bytes.size() || (bytes[i]!=0xe9 && !(i && bytes[i-1]==0x0f && (bytes[i]&0xf0)==0x80))) continue;
-            std::int32_t delta;
-            std::memcpy(&delta,bytes.data()+i+1,4);
-            const auto to=std::int64_t(owner.begin)+i+5+delta;
-            if (to>=cold.begin && to<cold.end) return true;
-        }
-        return false;
-    };
-    for (const auto &owner:image.split_frames(cold)) {
-        const auto paths=read_paths(image,owner,lang,false,PathMode::Roots);
-        if (!paths.gnu_roots) continue;
-        bool linked=false;
-        for (const auto &p:paths.paths) {
-            if (!left--) return {};
-            const auto jump=landing_jump(image,p.entry,owner.end);
-            if (!jump || *jump<cold.begin || *jump>=cold.end) continue;
-            linked=true;
-            if (*jump>cold.begin) entries.push_back(*jump);
-        }
-        // A normal branch or a switch can share the cold record
-        // with cleanups. Never infer fallthrough past a noreturn call.
-        if (!walks || owner.end-owner.begin>65536 || (!linked && !possible_edge(owner))) continue;
-        --walks;
+    const auto collect=[&](const Image::RuntimePiece &owner,const ExceptionPaths &paths) {
         const auto code=peer_listing(image,{owner.begin,owner.end},&paths);
-        if (code.overlapping || code.resume || code.switch_limited) continue;
+        if (code.overlapping || code.resume || code.switch_limited) return;
         for (const auto &[ip,table]:code.switches) {
             if (table.possible() || table.prefix || table.roots_only || ip<owner.begin || ip>=owner.end) continue;
             table.each_transfer([&](std::uint32_t dest,unsigned) {
@@ -2010,14 +2423,71 @@ std::vector<std::uint32_t> ExceptionRootScan::split_entries(const Image::Runtime
                 std::int64_t(op.ip)+branch.length+branch.raw.imm[0].value.s==op.target)
                 entries.push_back(op.target);
         }
+    };
+    if (image.is_elf()) {
+        // A split ELF range can start with a terminal pad. Require a
+        // unique matching CFI/rejoin or terminal proof first, then take
+        // only the edges actually reached from the other FDE.
+        const auto parent=primary_elf_frame(image,cold.begin,cold.end);
+        if (!parent) return {};
+        const auto owner=image.runtime_piece(parent->first);
+        if (!owner || owner->begin!=parent->first || owner->end!=parent->second) return {};
+        const auto paths=elf_body_paths(image,owner->begin,owner->end);
+        if (paths.format=="ELF LSDA") collect(*owner,paths);
+    } else {
+        const auto lang=identify(cold);
+        if (lang!=Language::Gnu && lang!=Language::GnuC) return entries;
+        unsigned left=2048,walks=8;
+        // A raw displacement is a cheap reason to inspect a possible
+        // sibling. Only edges reached in its actual listing count.
+        const auto possible_edge=[&](const Image::RuntimePiece &owner) {
+            auto bytes=image.at(owner.begin,true);
+            bytes=bytes.first(std::min<std::size_t>(owner.end-owner.begin,bytes.size()));
+            for (unsigned i=0;i+2<=bytes.size();++i) {
+                if (bytes[i]==0xeb || (bytes[i]&0xf0)==0x70) {
+                    const auto to=std::int64_t(owner.begin)+i+2+std::bit_cast<std::int8_t>(bytes[i+1]);
+                    if (to>=cold.begin && to<cold.end) return true;
+                }
+                if (i+5>bytes.size() || (bytes[i]!=0xe9 && !(i && bytes[i-1]==0x0f && (bytes[i]&0xf0)==0x80))) continue;
+                std::int32_t delta;
+                std::memcpy(&delta,bytes.data()+i+1,4);
+                const auto to=std::int64_t(owner.begin)+i+5+delta;
+                if (to>=cold.begin && to<cold.end) return true;
+            }
+            return false;
+        };
+        for (const auto &owner:image.split_frames(cold)) {
+            const auto paths=read_paths(image,owner,lang,false,PathMode::Roots);
+            if (!paths.gnu_roots) continue;
+            bool linked=false;
+            for (const auto &p:paths.paths) {
+                if (!left--) return {};
+                const auto jump=landing_jump(image,p.entry,owner.end);
+                if (!jump || *jump<cold.begin || *jump>=cold.end) continue;
+                linked=true;
+                if (*jump>cold.begin) entries.push_back(*jump);
+            }
+            // A normal branch or a switch can share the cold record
+            // with cleanups. Never infer fallthrough past a noreturn call.
+            if (!walks || owner.end-owner.begin>65536 || (!linked && !possible_edge(owner))) continue;
+            --walks;
+            collect(owner,paths);
+        }
     }
     std::sort(entries.begin(),entries.end());
     entries.erase(std::unique(entries.begin(),entries.end()),entries.end());
     return entries;
 }
+std::string ExceptionPaths::scope() const {
+    auto result=format;
+    if (split_incomplete) result+="; partial: nested EH";
+    if (std::ranges::any_of(paths,&Path::pc_incomplete)) result+="; incomplete protected ranges";
+    if (std::ranges::any_of(paths,&Path::exits_incomplete)) result+="; incomplete handler exits";
+    return result;
+}
 NativeAnswer ExceptionPaths::page(unsigned limit,unsigned skip) const {
     NativeAnswer answer;
-    answer.scope=format;
+    answer.scope=scope();
     const auto first=std::min<std::size_t>(skip,paths.size());
     const auto end=first+std::min<std::size_t>(limit,paths.size()-first);
     for (auto i=first;i<end;++i) {

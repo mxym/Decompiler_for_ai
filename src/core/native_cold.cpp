@@ -127,7 +127,9 @@ std::optional<Arm> analyze(const Layout &view,std::size_t test,std::size_t enclo
     if (start==view.code.ops.end() || start==view.code.ops.begin() ||
         !view.stops(std::prev(start)->second)) return {};
     const auto exit=view.last_op(start);
-    if (exit==view.code.ops.end()) return {};
+    if (exit==view.code.ops.end() ||
+        view.code.intersects_dispatch(start->first,std::uint64_t(exit->first)+exit->second.ins.length) ||
+        view.code.intersects_dispatch(head.rva,std::uint64_t(head.rva)+1)) return {};
     // Calls, a return or the final transfer must all stay in the view.
     // An elided jump to a physically adjacent block is a fall-through here.
     const auto &[ip,tail]=*exit;
@@ -153,6 +155,7 @@ std::optional<Arm> analyze(const Layout &view,std::size_t test,std::size_t enclo
             last>block+1 && last-block<=18) {
             const auto join=view.label(*tail.direct);
             if (join<view.size && join>test && (join<block || block<test) &&
+                !view.code.intersects_dispatch(head.rva,*tail.direct) &&
                 join-test<=17 && view.row(join).indented==head.indented &&
                 view.scope(test+1,join,head.indented,limit,flat) && view.fallthrough(head,*tail.direct))
                 return Arm{test,block,last,join,true,flat};
@@ -170,7 +173,7 @@ std::optional<Arm> analyze(const Layout &view,std::size_t test,std::size_t enclo
 
 void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (!code.has_targets || code.overlap || code.fragment || !code.partial.empty() ||
-        !code.jumps.empty() || !code.switches.empty() || (image.project && image.project->has_comments())) return;
+        !code.jumps.empty() || !code.local_dispatch_closed() || (image.project && image.project->has_comments())) return;
     const Layout view{image,code,body,body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size()};
     std::vector<Arm> arms;
     // A nested test may have its own detached target. Never remove that

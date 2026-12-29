@@ -3,9 +3,23 @@
 #include "native_decode.hpp"
 #include "native_xmm.hpp"
 #include "dfa/native_query.hpp"
+#include <array>
 #include <memory>
 
 namespace dfa::native {
+// One cache per caller analysis. A slot collision can only make the
+// next proof slower. It never changes the mask or its logical cost.
+class DirectLeafCache {
+    struct Entry {
+        std::uint32_t target=0;
+        unsigned untouched=0,cost=0;
+    };
+    std::array<Entry,64> slots{};
+public:
+    static constexpr unsigned max_work=193; // entry plus the bounded instruction walk
+    unsigned lookup(const Image &,std::uint32_t ip,const ZydisDecodedInstruction &,unsigned &work);
+};
+
 // On normal fall-through, these string operations must have drained
 // the count, including the case that it was already zero. CMPS and
 // SCAS may stop on the result of the comparison instead.
@@ -122,6 +136,9 @@ struct OriginScan {
     // Only an explicit register query can switch from a GPR to the
     // vector source of a transfer. Nested operands do not inherit it.
     bool follow_xmm=false, xmm_bits=false;
+    // Only a complete straight-line entry-to-RET query can also use
+    // the integer leaf's proof of a multiply/shift result.
+    bool complete_return=false;
     JoinedInputs *xmm_joined=nullptr;
     bool pending_base = false;
     // Leading full GPR definitions remain evidence even when an earlier
@@ -146,7 +163,13 @@ struct OriginScan {
 struct FlowInstruction;
 struct StackBlock {
     std::span<const FlowInstruction> code;
-    std::uint64_t parents=0;
+    std::vector<unsigned> parents{};
+    // Only used by earlier_stack_writes. An exceptional edge leaves
+    // this prefix through its final call, never its normal successor.
+    bool unwinds=false;
+    // One straight-line block ending at the read. The forward pass
+    // includes the read, the reverse pass only the preceding writes.
+    static constexpr unsigned single_read_work(unsigned load) { return 2*load+1; }
 };
 struct StackOrigin {
     struct Store {
@@ -163,11 +186,22 @@ struct StackOrigin {
     enum class Step { Earlier, Stored, Unknown };
     Step preceding(const Image &image,std::span<const FlowInstruction> code,const FlowInstruction *load,
                    const OriginScan::StackRead &read,OriginCache &cache,std::int64_t &slot);
+    bool normalize_stores();
     std::vector<Store> stores;
     std::string incoming;
     bool assumes_call_frame=false;
     std::int64_t incoming_address=0; // Offset from the entry RSP, when incoming is set.
 };
+// History across an exception boundary is evidence of previous writes,
+// never a reaching definition suitable for a call prototype or expression.
+struct EarlierStackWrites {
+    std::vector<StackOrigin::Store> stores;
+    std::vector<NativeLine> aliases;
+    std::vector<std::uint32_t> calls;
+};
+std::optional<EarlierStackWrites> earlier_stack_writes(const Image &image,std::uint32_t entry,
+        std::span<const StackBlock> blocks,unsigned load,const OriginScan::StackRead &read,
+        unsigned &remaining,OriginCache &cache);
 std::optional<OriginScan::StackRead> stack_operand(std::string_view name);
 bool valid_origin_operand(std::string_view name);
 struct BaseRelation {

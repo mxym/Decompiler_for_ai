@@ -14,8 +14,13 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "content_stamp.hpp"
 #include "dfa/path_utf8.hpp"
 #include "search_disk_win.hpp"
+#include <atomic>
+#include <memory>
+#include <thread>
+#include <utility>
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -102,6 +107,127 @@ MappedFile::MappedFile(const std::filesystem::path& path) {
 }
 MappedFile::~MappedFile(){reset();}
 #ifdef _WIN32
+namespace {
+struct ReadPin {
+    HANDLE handle;
+    explicit ReadPin(HANDLE file):handle(ReOpenFile(file,GENERIC_READ,FILE_SHARE_READ,0)) {}
+    ~ReadPin() { if (handle!=INVALID_HANDLE_VALUE) CloseHandle(handle); }
+    ReadPin(const ReadPin &)=delete;
+    ReadPin &operator=(const ReadPin &)=delete;
+
+    bool read(std::size_t offset,std::span<std::uint8_t> bytes) const {
+        while (!bytes.empty()) {
+            OVERLAPPED range{};
+            range.Offset=static_cast<DWORD>(offset);
+            range.OffsetHigh=static_cast<DWORD>(std::uint64_t(offset)>>32);
+            DWORD n=0;
+            if (!ReadFile(handle,bytes.data(),static_cast<DWORD>(bytes.size()),&n,&range) || !n) return false;
+            offset+=n;
+            bytes=bytes.subspan(n);
+        }
+        return true;
+    }
+};
+
+// Hash every byte. All workers use independent file positions on the same
+// pinned file. Only one 256 KiB buffer per worker is resident. Feeding the
+// ordered leaf digests to the root makes the result independent of scheduling.
+std::string content_tree(const ReadPin &file,std::size_t start,std::size_t size,std::stop_token stop) {
+    constexpr std::size_t block=ContentStamp::leaf_size, window=256u<<10, batch=4096;
+    constexpr unsigned max_workers=24;
+    const auto blocks=1+(size-1)/block;
+    const auto available=std::clamp(std::thread::hardware_concurrency(),1u,max_workers);
+    const auto workers=std::min<std::size_t>(available,1+(blocks-1)/4);
+    std::vector<ContentStamp::Leaf> digests(std::min(blocks,batch));
+    ContentStamp root(size);
+    for (std::size_t first=0;first<blocks;first+=batch) {
+        const auto count=std::min(batch,blocks-first);
+        std::atomic_size_t cursor{};
+        std::atomic_bool failed{};
+        auto work=[&](const ReadPin &reader) {
+            try {
+                auto memory=std::make_unique_for_overwrite<std::uint8_t[]>(std::min(window,size));
+                while (!failed.load(std::memory_order_relaxed) && !stop.stop_requested()) {
+                    const auto i=cursor.fetch_add(1,std::memory_order_relaxed);
+                    if (i>=count) break;
+                    const auto offset=(first+i)*block;
+                    const auto length=std::min(block,size-offset);
+                    Sha256Hasher leaf;
+                    for (std::size_t at=0;at<length;at+=window) {
+                        const std::span bytes(memory.get(),std::min(window,length-at));
+                        if (!reader.read(start+offset+at,bytes)) { failed=true; return; }
+                        leaf.update(bytes);
+                    }
+                    digests[i]=ContentStamp::Leaf::finish(leaf,length);
+                }
+            } catch (const std::bad_alloc &) { failed=true; }
+        };
+        {
+            std::array<std::jthread,max_workers-1> threads;
+            for (std::size_t i=1;i<std::min(workers,count) && !stop.stop_requested();++i) {
+                try {
+                    threads[i-1]=std::jthread([&] {
+                        const ReadPin reader(file.handle);
+                        if (reader.handle!=INVALID_HANDLE_VALUE) work(reader);
+                    });
+                } catch (const std::system_error &) { break; }
+            }
+            work(file);
+        }
+        if (failed || stop.stop_requested()) return {};
+        for (std::size_t i=0;i<count;++i) root.append((first+i)*block,digests[i]);
+    }
+    return root.finish(size);
+}
+} // namespace
+
+bool MappedFile::pin_contents(std::stop_token stop) const {
+    if (!valid() || !size_) return false;
+    std::unique_lock lock(stamp_lock_,std::defer_lock);
+    while (!lock.try_lock_for(std::chrono::milliseconds(8)))
+        if (stop.stop_requested()) return false;
+    if (read_guard_) return true;
+    // ReOpenFile follows the original object even if its path was replaced.
+    // A conflicting writer or an unsupported provider disables reuse.
+    ReadPin pin(file_);
+    LARGE_INTEGER length{};
+    if (pin.handle==INVALID_HANDLE_VALUE || !GetFileSizeEx(pin.handle,&length) ||
+        static_cast<std::uint64_t>(length.QuadPart)!=size_) return false;
+    read_guard_=std::exchange(pin.handle,INVALID_HANDLE_VALUE);
+    return true;
+}
+
+std::string MappedFile::content_stamp(std::stop_token stop, std::span<const Ranges::value_type> ranges) const {
+    if (!pin_contents(stop)) return {};
+    std::unique_lock lock(stamp_lock_,std::defer_lock);
+    while (!lock.try_lock_for(std::chrono::milliseconds(8)))
+        if (stop.stop_requested()) return {};
+    if (ranges.empty() && !content_stamp_.empty()) return content_stamp_;
+    ReadPin pin(read_guard_);
+    if (pin.handle==INVALID_HANDLE_VALUE) return {};
+    try {
+        if (!ranges.empty()) {
+            // Bind positions as well as contents. Never let a digest of only
+            // these intervals stand in for the whole input in another query.
+            Sha256Hasher hash;
+            std::size_t last=0;
+            for (const auto &[start,end]:ranges) {
+                if (start<last || end<=start || end>size_ || stop.stop_requested()) return {};
+                const auto part=content_tree(pin,start,end-start,stop);
+                if (part.empty()) return {};
+                const auto record=std::to_string(start)+":"+part+"\n";
+                hash.update({reinterpret_cast<const std::uint8_t *>(record.data()),record.size()});
+                last=end;
+            }
+            return "image-ranges-v1:"+hash.finish();
+        }
+        auto stamp=content_tree(pin,0,size_,stop);
+        if (stamp.empty()) return {};
+        content_stamp_=std::move(stamp);
+        return content_stamp_;
+    } catch (const std::bad_alloc &) { return {}; }
+}
+
 bool MappedFile::read_disk_windows(std::size_t &offset, std::size_t end, std::size_t lookahead,
                                    const WindowVisitor &visit,std::span<const Ranges::value_type> ranges,
                                    std::size_t origin) const {
@@ -181,6 +307,8 @@ MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
     metadata_=std::move(o.metadata_);o.metadata_.exists=false;
 #ifdef _WIN32
     file_=o.file_;mapping_=o.mapping_;o.file_=reinterpret_cast<void*>(-1);o.mapping_=nullptr;
+    read_guard_=std::exchange(o.read_guard_,nullptr);
+    content_stamp_=std::move(o.content_stamp_);
     early_ranges_ = std::move(o.early_ranges_);
 #else
     fd_=o.fd_;o.fd_=-1;
@@ -193,6 +321,9 @@ void MappedFile::reset() noexcept {
     data_=nullptr;
     if(mapping_)CloseHandle(static_cast<HANDLE>(mapping_));
     mapping_=nullptr;
+    if(read_guard_)CloseHandle(read_guard_);
+    read_guard_=nullptr;
+    content_stamp_.clear();
     early_ranges_.reset();
     if(file_!=reinterpret_cast<void*>(-1))CloseHandle(static_cast<HANDLE>(file_));
     file_=reinterpret_cast<void*>(-1);

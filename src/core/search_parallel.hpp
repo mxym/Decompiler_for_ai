@@ -2,7 +2,9 @@
 #include "search_pattern.hpp"
 #include "search_extents.hpp"
 #include <atomic>
+#include <charconv>
 #include <condition_variable>
+#include <cstdlib>
 #include <mutex>
 #include <semaphore>
 #include <system_error>
@@ -10,17 +12,30 @@
 #include <type_traits>
 
 namespace dfa::search_detail {
-inline unsigned search_workers() {
-    static const auto count = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+inline unsigned search_worker_limit() {
+    static const auto count=[] {
+        const auto available=std::clamp(std::thread::hardware_concurrency(),1u,32u);
+        if (const auto *value=std::getenv("DFA_SEARCH_THREADS")) {
+            unsigned limit=0;
+            const auto end=value+std::char_traits<char>::length(value);
+            const auto result=std::from_chars(value,end,limit);
+            if (limit && result.ec==std::errc{} && result.ptr==end) return std::min(limit,available);
+        }
+        return available;
+    }();
     return count;
+}
+inline unsigned search_workers() {
+    // A 2 MiB buffered window has at most eight independent block probes.
+    return std::min(search_worker_limit(),8u);
 }
 
 // One outstanding sequential read into the next window. The worker owns the
 // reader until finish() or destruction, including early stops and exceptions.
-template<class Read> class NextRead {
+template<class Read,class Destination=std::uint8_t *> class NextRead {
     std::counting_semaphore<2> requested{0};
     std::binary_semaphore ready{0};
-    std::uint8_t *dest=nullptr;
+    Destination dest{};
     std::size_t size=0;
     bool success=false;
     Read &read;
@@ -46,7 +61,7 @@ public:
             requested.release();
         }
     }
-    void start(std::uint8_t *where,std::size_t count) {
+    void start(Destination where,std::size_t count) {
         dest=where;
         size=count;
         if (reader.joinable()) requested.release();
@@ -165,9 +180,9 @@ public:
         }
         return batch.first(n);
     }
-    ParallelSearch() {
-        threads.reserve(search_workers() - 1);
-        for (unsigned i = 1; i < search_workers(); ++i) {
+    explicit ParallelSearch(unsigned workers=search_workers()) {
+        threads.reserve(workers-1);
+        for (unsigned i = 1; i < workers; ++i) {
             try { threads.emplace_back([this] { worker(); }); }
             catch (const std::system_error &) { break; }
             catch (const std::bad_alloc &) { break; }

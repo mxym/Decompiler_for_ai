@@ -17,6 +17,10 @@ class NoReturnCalls {
     const Image &image;
     const NoReturnImports *slots=nullptr;
     std::pair<std::uint32_t,std::uint32_t> elf_caller{};
+    // Exceptional predecessors never supply an ordinary fall-through.
+    // Keep the current caller only, exactly as for its FDE range.
+    std::vector<std::uint32_t> elf_pads;
+    bool elf_pads_known=false;
     struct Page {
         std::array<std::uint8_t,1024> results{};
         std::bitset<4096> possible_branching;
@@ -38,10 +42,15 @@ class NoReturnCalls {
     // A throw has no normal fall-through, but a surrounding catch can return.
     enum class Stop { None, Exit, Unwind };
     Stop classify(std::int64_t slot) const;
+    bool raise_slot(std::int64_t slot) const;
+    bool noncontinuable(std::uint32_t site,bool cpp_wrapper=false) const;
+    Stop at_transfer(std::uint32_t site,std::int64_t slot) const;
     std::int64_t transfer_slot(std::uint32_t ip, bool jump) const;
     Stop through_slot(std::uint32_t ip, bool jump) const;
     std::int64_t elf_slot(std::uint32_t ip, std::optional<std::uint32_t> direct) const;
     bool elf_wrapper(std::uint32_t entry) const;
+    bool elf_runtime_exit(std::uint32_t entry) const;
+    const NoReturnImports::Definition *elf_definition(std::int64_t slot) const;
     enum class ElfEnd : std::uint8_t { Unknown=1, Imported, Closed };
     bool elf_cold_exit(std::uint32_t entry) const;
     ElfEnd elf_chain(std::uint32_t entry) const;
@@ -56,10 +65,13 @@ class NoReturnCalls {
 public:
     explicit NoReturnCalls(const Image &input, bool whole_image=false);
     bool stops(std::uint32_t ip, std::optional<std::uint32_t> direct);
+    bool returns_twice(std::uint32_t ip, std::optional<std::uint32_t> direct);
+    bool cpp_throw_wrapper(std::uint32_t entry);
     struct BranchExit {std::uint32_t slot=0; bool stack=false;};
     BranchExit branch_exit(std::uint32_t target,unsigned &budget);
     bool ends_switch_arm(std::uint32_t target);
     bool ends_cold_arm(std::uint32_t ip, std::uint32_t direct);
+    bool elf_exit_site(std::uint32_t ip, std::optional<std::uint32_t> direct,unsigned length);
     bool same_frame_exit_tail(std::uint32_t entry, const struct FlowInstruction &tail);
 };
 

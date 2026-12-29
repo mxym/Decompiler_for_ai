@@ -1,5 +1,6 @@
 #include "native_decode.hpp"
 #include "native_elf.hpp"
+#include "native_exception.hpp"
 #include "native_image.hpp"
 #include "native_function.hpp"
 #include "native_noreturn.hpp"
@@ -9,6 +10,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <set>
 
 namespace dfa::native {
 namespace {
@@ -517,6 +519,220 @@ bool Image::matches_cleanup_frame(std::uint32_t begin,std::uint32_t end,std::spa
     return layout && layout->row.end==end && contiguous_code(begin,layout->prologue);
 }
 
+namespace {
+struct FrameSaves {
+    using FrameOp=Image::FrameOp;
+    std::array<FrameOp,19> proof;
+    unsigned count=0,pushed=0,xmm=0;
+
+    bool decode(const Image &image,const Image::StackAllocation &frame,bool strict);
+};
+bool FrameSaves::decode(const Image &image,const Image::StackAllocation &frame,bool strict) {
+    if (frame.bytes>UINT32_MAX-64) return false;
+    unsigned used=0;
+    bool allocated=false;
+    for (auto ip=frame.begin;ip<frame.body;) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(image.at(ip,true),ins,v) || ins.length>frame.body-ip) return false;
+        ip+=ins.length;
+        const auto end=ip-frame.begin;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
+            const unsigned id=ZydisRegisterGetId(v[0].reg.value);
+            if (allocated || id>=16 || (used&(1u<<id)) || count>=8) return false;
+            used|=1u<<id;
+            proof[count++]={FrameOp::Push,end,id,0};
+        } else if (ins.mnemonic==ZYDIS_MNEMONIC_SUB || ins.mnemonic==ZYDIS_MNEMONIC_ADD) {
+            if (allocated) return false;
+            allocated=true;
+            pushed=count;
+            proof[count++]={FrameOp::Allocate,end,0,frame.bytes};
+        } else if (xmm_store_copy(ins,v)) {
+            // XMM saves after SUB keep their offset in the split
+            // record. Verify unique registers and disjoint slots,
+            // as well as the memory operand checked by the prologue.
+            if (!allocated || count==proof.size()) return false;
+            const auto id=unsigned(v[1].reg.value-ZYDIS_REGISTER_XMM0);
+            const auto slot=static_cast<unsigned>(v[0].mem.disp.value);
+            if (id<6 || id>15 || (xmm&(1u<<id)) || (slot&15) || frame.bytes<16 ||
+                slot>frame.bytes-16) return false;
+            for (auto i=pushed+1;i<count;++i) if (proof[i].value==slot) return false;
+            xmm|=1u<<id;
+            proof[count++]={FrameOp::SaveXmm,end,id,slot};
+        } else if (allocated || (strict && ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64 &&
+                                 ins.mnemonic!=ZYDIS_MNEMONIC_NOP)) return false;
+    }
+    const auto depth=frame.bytes+8*pushed;
+    return allocated && depth%16==8;
+}
+
+struct FrameChain {
+    std::set<std::uint32_t> entries;
+    bool private_writes=true,recursive=false;
+};
+
+// An unwind record describes how to unwind, not how a normal exit was
+// compiled. Require matching reloads at each RET or jump out of the
+// range. No branch may enter partway through a restore sequence. A
+// direct tail with a distinct frame is checked in turn, with the same
+// work account. Unsupported stack changes cannot protect a scalar.
+bool vector_exits(const Image &image,const Image::StackAllocation &frame,const FrameSaves &saves,
+                  unsigned &work,std::uint32_t &tail,unsigned &mask,FrameChain &chain) {
+    const auto n=frame.end-frame.body;
+    if (!n || n>std::uint64_t(work)*ZYDIS_MAX_INSTRUCTION_LENGTH) return false;
+    std::vector<std::uint8_t> marks(n);
+    bool released=false,terminal=false;
+    unsigned restored=0,left=saves.pushed;
+    for (auto ip=frame.body;ip<frame.end;) {
+        if (!work) return false;
+        --work;
+        FunctionOp op;
+        const auto &ins=op.ins;
+        if (!intel_decoder().read(image.at(ip,true),op.ins,op.ops) ||
+            !ins.length || ins.length>frame.end-ip || ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
+            ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN) return false;
+        const auto end=ip+ins.length;
+        const auto &a=op.ops[0],&b=op.ops[1];
+        const auto m=ins.mnemonic;
+        const auto flow=op.as_flow(ip,image.pe.subsystem).flow;
+        const auto mark=ip-frame.body;
+        const auto here=ip;
+        ip=end;
+        if (!restored && !released) marks[mark]|=1u;
+        terminal=false;
+        if (released && left) {
+            if (m!=ZYDIS_MNEMONIC_POP || ins.operand_width!=64 ||
+                a.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                unsigned(gpr_number(a.reg.value))!=saves.proof[--left].reg) return false;
+            continue;
+        }
+        if (flow==Flow::Jump || flow==Flow::Conditional || flow==Flow::Stop) {
+            if (flow!=Flow::Stop) {
+                if (!ins.raw.imm[0].is_relative) return false;
+                const auto dst=std::int64_t(end)+ins.raw.imm[0].value.s;
+                if (dst>=frame.body && dst<frame.end) {
+                    if (restored || released) return false;
+                    marks[dst-frame.body]|=2u;
+                    continue;
+                }
+                if (flow!=Flow::Jump || dst<=0 || dst>=image.pe.image_size || (tail && tail!=dst)) return false;
+                tail=static_cast<std::uint32_t>(dst);
+            } else if (m!=ZYDIS_MNEMONIC_RET || ins.operand_count_visible ||
+                       ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64) return false;
+            if (!released) return false;
+            released=false;
+            left=saves.pushed;
+            restored=0;
+            terminal=true;
+            continue;
+        }
+        if (released || flow==Flow::IndirectJump) return false;
+        if (m==ZYDIS_MNEMONIC_ADD && a.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            a.reg.value==ZYDIS_REGISTER_RSP && b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+            b.imm.value.s==frame.bytes) {
+            if (restored!=saves.xmm) return false;
+            released=true;
+            continue;
+        }
+        if (xmm_full_copy(ins) && xmm_load_copy(ins,op.ops) && a.size==128 && b.size==128 &&
+            frame_slot(b,ins.address_width) &&
+            b.mem.base==ZYDIS_REGISTER_RSP && a.reg.value>=ZYDIS_REGISTER_XMM6 &&
+            a.reg.value<=ZYDIS_REGISTER_XMM15) {
+            const auto id=unsigned(a.reg.value-ZYDIS_REGISTER_XMM0);
+            const auto match=std::find_if(saves.proof.begin()+saves.pushed+1,saves.proof.begin()+saves.count,
+                [&](const auto &s) {return s.reg==id && b.mem.disp.value==s.value;});
+            if (match!=saves.proof.begin()+saves.count) {
+                restored|=1u<<id;
+                continue;
+            }
+        }
+        if (restored) {
+            if (ins.operand_count_visible==2 && a.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                ((xmm_full_copy(ins) && a.reg.value==ZYDIS_REGISTER_XMM0) ||
+                 (m==ZYDIS_MNEMONIC_MOV && gpr_number(a.reg.value)==0))) continue;
+            return false;
+        }
+        if (flow==Flow::Call) {
+            if (frame.outgoing()<32 || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+            // A recursive edge pushes a new return address. Induct
+            // on finite normal returns only, keeping the intersection
+            // of masks for the whole tail chain. Each activation must
+            // write only below its incoming frame and in its homes.
+            if (ins.mnemonic==ZYDIS_MNEMONIC_CALL && ins.operand_width==64 &&
+                ins.raw.imm[0].is_relative && ins.raw.imm[0].value.s) {
+                const auto target=std::int64_t(end)+ins.raw.imm[0].value.s;
+                if (target>0 && target<=UINT32_MAX &&
+                    chain.entries.contains(static_cast<std::uint32_t>(target))) {
+                    chain.recursive=true;
+                    continue;
+                }
+            }
+            // An unchecked callee could write above its four homes
+            // into a saved slot. Check every nested stack footprint,
+            // including calls reached on just one branch.
+            const auto kept=win64_private_call_mask(image,here,work);
+            if (!kept) return false;
+            mask&=(kept>>16)|saves.xmm;
+            continue;
+        }
+        if (!win64_frame_data(ins)) return false;
+        if (m==ZYDIS_MNEMONIC_VZEROALL) mask&=saves.xmm;
+        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
+        const auto operands=data_operands(image,here,op,all);
+        if (!operands.data()) return false;
+        for (const auto &operand:operands) {
+            if (operand.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                if (gpr_number(operand.reg.value)==4) return false;
+                const auto reg=xmm_id(operand.reg.value);
+                if (reg>=6 && reg<16 && (operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
+                    mask&=~(1u<<reg)|saves.xmm;
+                continue;
+            }
+            if (operand.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
+            const auto write=operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
+            if (gpr_number(operand.mem.base)!=4) {
+                if (write && saves.xmm) return false;
+                if (write) chain.private_writes=false;
+                continue;
+            }
+            if (!frame_slot(operand,ins.address_width) || operand.mem.disp.value<0 ||
+                (write && (!operand.size || (operand.size&7) ||
+                 (m!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,op.ops)))) ||
+                std::uint64_t(operand.mem.disp.value)+(operand.size+7u)/8>frame.outgoing()) return false;
+        }
+    }
+    return terminal && std::ranges::find(marks,2)==marks.end();
+}
+} // namespace
+
+unsigned win64_restored_scalars(const Image &image,std::uint32_t target,unsigned &work) {
+    if (!target || image.sysv_abi()) return 0;
+    unsigned mask=0xffc0;
+    FrameChain chain;
+    while (mask && target) {
+        if (!work) return 0;
+        --work;
+        if (!chain.entries.insert(target).second) return 0;
+        const auto fn=image.runtime_piece(target);
+        if (!fn || !fn->win64_unwind || fn->entry!=target || fn->begin!=target ||
+            fn->end!=fn->entry_end || fn->handler_flags || image.go_code(target) ||
+            !image.readonly_section(target,fn->end-target,true) ||
+            !image.loader_unchanged(target,fn->end-target)) return 0;
+        const auto frame=image.fixed_stack_allocation(fn->end-1);
+        if (!frame || frame->begin!=target || frame->end!=fn->end || frame->probe_call ||
+            (frame->first_save!=UINT32_MAX && frame->first_save>=frame->bytes) || frame->body-target>work)
+            return 0;
+        work-=frame->body-target;
+        FrameSaves saves;
+        if (!saves.decode(image,*frame,true) ||
+            !image.matches_frame(target,fn->end,std::span(saves.proof).first(saves.count))) return 0;
+        target=0;
+        if (!vector_exits(image,*frame,saves,work,target,mask,chain) ||
+            (chain.recursive && !chain.private_writes)) return 0;
+    }
+    return mask;
+}
+
 // A split Win64 cold range can start in an already established frame.
 // Its offset-zero unwind records describe saved slots instead of PUSHes.
 // Compare that layout to both the primary instructions and their records.
@@ -528,41 +744,11 @@ bool Image::matches_cold_frame(std::uint32_t site,const RuntimePiece &cold) cons
         owner->handler!=cold.handler || owner->handler_flags!=cold.handler_flags || !owner->handler_data ||
         (cold.begin<owner->end && owner->begin<cold.end)) return false;
     const auto frame=fixed_stack_allocation(site);
-    if (!frame || frame->begin!=owner->begin || frame->end!=owner->end || frame->bytes>UINT32_MAX-64) return false;
-    std::array<FrameOp,19> proof;
-    unsigned used=0,count=0,pushed=0,xmm=0;
-    bool allocated=false;
-    for (auto ip=frame->begin;ip<frame->body;) {
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!intel_decoder().read(at(ip,true),ins,v) || ins.length>frame->body-ip) return false;
-        ip+=ins.length;
-        const auto end=ip-frame->begin;
-        if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
-            const unsigned id=ZydisRegisterGetId(v[0].reg.value);
-            if (allocated || id>=16 || (used&(1u<<id)) || count>=8) return false;
-            used|=1u<<id;
-            proof[count++]={FrameOp::Push,end,id,0};
-        } else if (ins.mnemonic==ZYDIS_MNEMONIC_SUB || ins.mnemonic==ZYDIS_MNEMONIC_ADD) {
-            if (allocated) return false;
-            allocated=true;
-            pushed=count;
-            proof[count++]={FrameOp::Allocate,end,0,frame->bytes};
-        } else if (xmm_store_copy(ins,v)) {
-            // XMM saves after SUB keep their offset in the split
-            // record. Verify unique registers and disjoint slots,
-            // as well as the memory operand checked by the prologue.
-            if (!allocated || count==proof.size()) return false;
-            const auto id=unsigned(v[1].reg.value-ZYDIS_REGISTER_XMM0);
-            const auto slot=static_cast<unsigned>(v[0].mem.disp.value);
-            if (id<6 || id>15 || (xmm&(1u<<id)) || (slot&15)) return false;
-            for (auto i=pushed+1;i<count;++i) if (proof[i].value==slot) return false;
-            xmm|=1u<<id;
-            proof[count++]={FrameOp::SaveXmm,end,id,slot};
-        } else if (allocated) return false;
-    }
+    FrameSaves saves;
+    if (!frame || frame->begin!=owner->begin || frame->end!=owner->end || !saves.decode(*this,*frame,false))
+        return false;
+    auto &[proof,count,pushed,xmm]=saves;
     const auto depth=frame->bytes+8*pushed;
-    if (!allocated || (!pushed && !xmm) || depth%16!=8) return false;
     const auto ops=std::span(proof).first(count);
     if (!matches_cleanup_frame(owner->begin,owner->end,ops)) return false;
     for (unsigned i=0;i<pushed;++i)
@@ -570,7 +756,7 @@ bool Image::matches_cold_frame(std::uint32_t site,const RuntimePiece &cold) cons
     proof[pushed]={FrameOp::Allocate,0,0,depth};
     for (unsigned i=pushed+1;i<count;++i) proof[i].end=0;
     const auto layout=fixed_layout(*this,cold.begin,ops,FrameCheck::Cold);
-    return layout && layout->row.end==cold.end;
+    return layout && layout->row.end==cold.end && (pushed || xmm || inherited_landing(*this,*owner,cold));
 }
 
 // A bounded lookup for a fixed Win64 frame when the caller's entry lies
@@ -693,32 +879,19 @@ std::vector<Image::RuntimePiece> Image::split_frames(const RuntimePiece &cold) c
         if (!owner || owner->handler!=cold.handler) continue;
         if (!work--) return {};
         if (!matches_cold_frame(peer.end-1,cold)) continue;
-        if (frames.size()==32) return {};
         frames.push_back(*owner);
     }
     return frames;
 }
 
-std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece &owner) const {
-    const RuntimeTable table(*this);
-    const auto pos=next_runtime(table,owner.entry);
-    std::vector<RuntimePiece> candidates;
-    if (!pos) return candidates;
-    const auto index=pos-1;
-    // Bound cold local lookups by 6 KiB of .pdata even on a multi-GiB PE.
-    auto consider=[&](std::size_t i) {
-        const auto row=integer<RuntimeRow>(table.row(i));
-        if (row.begin==owner.entry) return;
-        const auto peer=table.metadata(row.begin,row.end,row.unwind).handler;
-        if (peer && peer->handler==owner.handler && at(peer->handler_data)[0]==0xff && at(peer->handler_data)[1]!=0xff)
-            candidates.push_back(*peer);
-    };
-    for (std::size_t d=1;d<=256 && candidates.size()<8;++d) {
-        if (index>=d) consider(index-d);
-        if (index+d<table.size()/12) consider(index+d);
-        if (index<d && index+d>=table.size()/12) break;
-    }
-    return candidates;
+std::size_t RuntimeTable::after(std::uint32_t rva) const {
+    return next_runtime(*this,rva);
+}
+
+RuntimeTable::Metadata RuntimeTable::metadata_at(std::size_t i) const {
+    if (i>=count()) return {};
+    const auto entry=integer<RuntimeRow>(row(i));
+    return metadata(entry.begin,entry.end,entry.unwind);
 }
 
 // Bound a forward check of the gap after a verified unwind row.
@@ -1068,7 +1241,7 @@ std::string_view import_symbol(const Image &image, std::uint64_t thunk, std::arr
     if (record.size()<3) return {};
     // A long MSVC signature can still have a short, explicit path. The
     // larger input window is never copied verbatim into the output.
-    return identifier(record.subspan(2),compact && record[2]=='?' ? 1024 : 256);
+    return identifier(record.subspan(2),compact && (record[2]=='?' || record[2]=='_') ? 1024 : 256);
 }
 
 enum class ImportView { Raw, Slot, Thunk, Exit, Contract };
@@ -1081,7 +1254,7 @@ std::string slot_label(const Image &image,std::uint32_t slot,ImportView view,boo
     std::array<char,8> ordinal;
     if (image.symbols) {
         name=image.symbols->slot_name(image,slot);
-        if (name.empty() || name.size()>(compact ? 256u : 96u) ||
+        if (name.empty() || name.size()>(compact ? 1024u : 96u) ||
             !std::all_of(name.begin(),name.end(),identifier_character)) return {};
     } else {
         if (!image.has_imports()) return {};
@@ -1129,6 +1302,12 @@ std::string Image::import_slot_name(std::uint32_t slot) const {
     return slot_label(*this,slot,ImportView::Raw,false);
 }
 
+std::span<const Image::ImportRange> Image::pe_import_ranges() const {
+    if (symbols || !has_imports()) return {};
+    std::call_once(import_once,[&] { imports.emplace(import_ranges(*this)); });
+    return *imports;
+}
+
 std::optional<std::uint32_t> Image::import_slot(std::string_view qualified) const {
     const auto bang = qualified.find('!');
     if (!has_imports() || !bang || bang == qualified.npos || bang + 1 == qualified.size()) return {};
@@ -1169,9 +1348,11 @@ const NoReturnImports &Image::nonreturning_imports() const {
             const bool rtl=dll=="ntdll.dll";
             const auto runtime=pe_runtime(dll);
             const bool ssp=dll=="libssp-0.dll";
-            const bool vc=dll=="vcruntime140.dll" || dll=="vcruntime140d.dll";
+            const bool vc=pe_vcruntime(dll);
+            const bool sjlj=crt || vc || dll=="api-ms-win-crt-private-l1-1-0.dll";
+            const bool raise=win || dll=="api-ms-win-core-errorhandling-l1-1-0.dll";
             const bool stl=dll=="msvcp140.dll" || dll=="msvcp140d.dll";
-            if (!crt && !win && !rtl && runtime==PeRuntime::Other && !ssp && !vc && !stl) continue;
+            if (!sjlj && !raise && !rtl && runtime==PeRuntime::Other && !ssp && !stl) continue;
             const auto lookup=at(range.lookup);
             for (std::uint32_t i=0;i<range.count;++i) {
                 const auto item=integer<std::uint64_t>(lookup.data()+8ull*i);
@@ -1187,9 +1368,16 @@ const NoReturnImports &Image::nonreturning_imports() const {
                     (win && (name=="ExitProcess" || name=="ExitThread")) ||
                     (rtl && (name=="RtlExitUserProcess" || name=="RtlExitUserThread")))
                     exit_slots.exits.push_back(range.first+8*i);
-                else if ((pe_cxx_abi(runtime) && (name=="__cxa_throw" || name=="__cxa_rethrow")) ||
+                else if (raise && name=="RaiseException")
+                    exit_slots.raises.push_back(range.first+8*i);
+                else if (sjlj && (name=="setjmp" || name=="_setjmp" || name=="_setjmpex" ||
+                                  name=="__intrinsic_setjmp" || name=="__intrinsic_setjmpex"))
+                    exit_slots.setjmps.push_back(range.first+8*i);
+                else if ((sjlj && (name=="longjmp" || name=="_longjmp")) ||
+                         (pe_cxx_abi(runtime) && (name=="__cxa_throw" || name=="__cxa_rethrow")) ||
                          (runtime==PeRuntime::Libstdcpp && !libstdcpp_throw_abi(name).empty()) ||
-                         (pe_unwinder(runtime) && name=="_Unwind_Resume") || (vc && name=="_CxxThrowException") ||
+                         (pe_unwinder(runtime) && name=="_Unwind_Resume") ||
+                         ((vc || dll=="msvcrt.dll") && name=="_CxxThrowException") ||
                          (stl && (name=="?_Xbad_alloc@std@@YAXXZ" || name=="?_Xbad_function_call@std@@YAXXZ" ||
                                   name=="?_Xinvalid_argument@std@@YAXPEBD@Z" || name=="?_Xlength_error@std@@YAXPEBD@Z" ||
                                   name=="?_Xout_of_range@std@@YAXPEBD@Z" || name=="?_Xoverflow_error@std@@YAXPEBD@Z" ||
@@ -1199,6 +1387,8 @@ const NoReturnImports &Image::nonreturning_imports() const {
         }
         std::sort(exit_slots.exits.begin(),exit_slots.exits.end());
         std::sort(exit_slots.unwinds.begin(),exit_slots.unwinds.end());
+        std::sort(exit_slots.raises.begin(),exit_slots.raises.end());
+        std::sort(exit_slots.setjmps.begin(),exit_slots.setjmps.end());
     });
     return exit_slots;
 }
@@ -1233,7 +1423,8 @@ static std::string thunk_label(const Image &image,std::uint32_t ip,ImportView vi
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     if (!intel_decoder().read(bytes,ins,ops) || ins.mnemonic!=ZYDIS_MNEMONIC_JMP ||
         ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible!=1) return {};
-    if (view==ImportView::Contract && !image.readonly_section(entry,ip-entry+ins.length,true)) return {};
+    if (view==ImportView::Contract && (!image.readonly_section(entry,ip-entry+ins.length,true) ||
+        !image.loader_unchanged(entry,ip-entry+ins.length))) return {};
     return target_label(image,ip,ins,ops[0],view,repeated);
 }
 
@@ -1259,7 +1450,7 @@ bool ordinary_import_thunk(const Image &image,std::uint32_t target) {
 std::string ordinary_import_target_name(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
                                         const ZydisDecodedOperand &operand) {
     if (!image.import_directory.present) return {};
-    if (!image.readonly_section(ip,ins.length,true)) return {};
+    if (!image.readonly_section(ip,ins.length,true) || !image.loader_unchanged(ip,ins.length)) return {};
     return target_label(image,ip,ins,operand,ImportView::Contract,false);
 }
 
@@ -1268,6 +1459,7 @@ std::string ordinary_import_thunk_name(const Image &image,std::uint32_t target) 
     return thunk_label(image,target,ImportView::Contract,false);
 }
 bool Image::loader_unchanged(std::uint32_t slot,unsigned width) const {
+    if (is_elf()) return elf_unrelocated(*this,slot,width);
     const auto &directory=xref_dirs.iat;
     if (directory.present && std::uint64_t(slot)<std::uint64_t(directory.rva)+directory.size &&
         std::uint64_t(slot)+width>directory.rva) return false;

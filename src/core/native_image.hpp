@@ -21,6 +21,21 @@ std::string hex_rva(std::uint64_t value);
 std::string msvc_class_name(std::string_view raw);
 struct NoReturnImports {
     std::vector<std::uint32_t> exits, unwinds;
+    // A raise can return unless its noncontinuable flag is established.
+    // The remaining slot lists are ABI evidence, never terminal by themselves.
+    std::vector<std::uint32_t> raises, setjmps;
+    // Views into the static table, never the mapping of a previous image.
+    struct LibcSlot {std::uint32_t slot; std::string_view name,inputs;};
+    std::vector<LibcSlot> libc;
+    // A self-referencing ELF PLT slot is only a candidate. Its complete
+    // local definition must still be checked before dropping fall-through.
+    struct Definition {std::uint32_t slot,begin,end; bool unwind;};
+    std::vector<Definition> definitions;
+    const Definition *definition(std::int64_t slot) const {
+        if (slot<0 || slot>UINT32_MAX || definitions.empty()) return nullptr;
+        const auto it=std::ranges::lower_bound(definitions,std::uint32_t(slot),{},&Definition::slot);
+        return it!=definitions.end() && it->slot==slot ? &*it : nullptr;
+    }
     // An optional setup operation in a C++ cleanup, never a stop itself.
     std::optional<std::uint32_t> begin_catch;
     // One image, one ABI. Cache a target and its proof in the same
@@ -32,7 +47,7 @@ struct NoReturnImports {
         const auto hash=(target^(target>>12))*2654435761u;
         return (*proofs)[hash>>(32-proof_bits)];
     }
-    bool empty() const { return exits.empty() && unwinds.empty(); }
+    bool empty() const { return exits.empty() && unwinds.empty() && raises.empty(); }
 };
 
 struct Image {
@@ -48,7 +63,16 @@ struct Image {
     // A dump has no adjacent image file.
     const std::filesystem::path *input_path=nullptr;
     mutable std::unique_ptr<DebugTypes> debug;
-    mutable std::unique_ptr<PdbTypes> pdb;
+    // Displaying an S_PUB32 must not turn on ABI hints for later commands.
+    // Share the physical mapping, but only the type lookup opens that view.
+    mutable std::once_flag pdb_once;
+    mutable std::unique_ptr<PdbTypes> pdb_file;
+    mutable PdbTypes *pdb=nullptr;
+    PdbTypes *local_pdb() const {
+        if (symbols || !input_path) return nullptr;
+        std::call_once(pdb_once,[this]{pdb_file=std::make_unique<PdbTypes>(*this,*input_path);});
+        return pdb_file.get();
+    }
     bool is_elf() const { return symbols && symbols->format==NativeSymbols::Format::Elf; }
     bool is_macho() const { return symbols && symbols->format==NativeSymbols::Format::MachO; }
     bool sysv_abi() const { return symbols!=nullptr; }
@@ -90,6 +114,7 @@ struct Image {
     bool has_imports() const { return symbols || import_directory.present || xref_dirs.delay_imports.present; }
     mutable std::optional<std::vector<ImportRange>> imports;
     mutable std::once_flag import_once;
+    std::span<const ImportRange> pe_import_ranges() const;
     std::string import_slot_name(std::uint32_t slot) const;
     std::optional<std::uint32_t> import_slot(std::string_view qualified) const;
     struct RuntimePiece {
@@ -119,7 +144,9 @@ struct Image {
     bool matches_cleanup_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const;
     bool matches_cold_frame(std::uint32_t site,const RuntimePiece &cold) const;
     std::vector<RuntimePiece> split_frames(const RuntimePiece &cold) const;
-    std::vector<RuntimePiece> nearby_typed_records(const RuntimePiece &owner) const;
+    struct UnwindPeers;
+    mutable std::once_flag unwind_peers_once;
+    mutable std::shared_ptr<UnwindPeers> unwind_peers;
     std::optional<std::pair<std::uint32_t,std::uint32_t>> function_range(std::uint32_t rva) const {
         if (auto p=runtime_piece(rva)) return std::pair{p->begin,p->end};
         return {};
@@ -146,6 +173,8 @@ struct Image {
     std::optional<std::uint32_t> coff_rva(std::string_view name) const;
     std::string coff_label(std::uint32_t rva,std::size_t limit) const;
     std::string compact_callee(std::uint32_t rva,bool repeated=false) const;
+    std::string public_callee(std::uint32_t rva,bool repeated=false) const;
+    std::optional<std::uint32_t> incremental_target(std::uint32_t entry) const;
     std::string data_operand(std::uint32_t rva) const;
     std::string display_name(std::uint32_t rva,std::size_t limit=96) const {
         if (project) if (auto name=project->label(rva);!name.empty()) return std::string(name);
@@ -354,6 +383,7 @@ struct FunctionRegions {
     std::vector<std::uint32_t> unrelated;
 
     bool linked_elf_frame(Span other);
+    bool linked_mingw_frame(Span other);
 
     // Probe one byte past a fall-through to distinguish a known entry from
     // the end of the file-backed span or the caller's scan window.
@@ -374,8 +404,12 @@ struct FunctionRegions {
         }
         const auto p = image.runtime_piece(ip);
         if (!p || (p->begin <= initial.first && initial.first < p->end)) return {};
-        if (p->entry!=*owner && (!branch || fragment || !image.is_elf() || *owner!=initial.first ||
-            !linked_elf_frame({p->begin,p->end}))) return {};
+        if (p->entry!=*owner) {
+            if (!branch || fragment || *owner!=initial.first) return {};
+            const Span cold{p->begin,p->end};
+            if (!(image.is_elf() ? linked_elf_frame(cold) :
+                  !image.symbols && p->win64_unwind && p->handler && linked_mingw_frame(cold))) return {};
+        }
         pieces.emplace_back(p->begin, p->end);
         return pieces.back();
     }

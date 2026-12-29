@@ -154,7 +154,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     auto valid=identifier;
     const bool use_pdb=!info && !image.symbols && image.input_path;
     if (use_pdb) {
-        if (!image.pdb) image.pdb=std::make_unique<PdbTypes>(image,*image.input_path);
+        if (!image.pdb) image.pdb=image.local_pdb();
         DebugTypes::ReturnHint other;
         auto pdb_evidence=DebugTypes::EntryEvidence::Unavailable;
         // A prototype used only to label a call needs no local records.
@@ -267,6 +267,9 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         if (!win64) std::erase_if(item.parameters,[](const auto &p){return p.floating();});
     }
     result->source=origin+item.declaration;
+    if (!info->result.enumeration.empty()) result->source+=", return enum "+info->result.enumeration;
+    for (const auto &param:info->parameters)
+        if (!param.enumeration.empty()) result->source+=", "+param.name+" enum "+param.enumeration;
     if (info->hidden_result) {
         // Project operands and fields use physical GPR slots. Keep the
         // hidden pointer out of the declaration and out of typed calls.
@@ -304,19 +307,39 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
             record_bytes=0;
         }
         if (!member_path(v.name) || !bits) return {};
+        if (field.record_bytes) {
+            if (!record_bytes)
+                record_bytes=result->record_sizes.try_emplace(field.record,field.record_bytes).first->second;
+            if (record_bytes!=field.record_bytes) return {};
+        }
+        if (field.bit_size) {
+            if (!record_bytes || field.bit_offset>=8 || field.bit_size>bits || bits>64 ||
+                field.array_count || field.union_id || field.address_length || field.array_columns ||
+                (v.type!="bool" && !v.type.starts_with("i") && !v.type.starts_with("u"))) return {};
+            const auto first=std::uint64_t(field.offset)*8+field.bit_offset;
+            const auto limit=first+field.bit_size;
+            if (limit>std::uint64_t(record_bytes)*8) return {};
+            auto &parts=result->bit_fields[field.record];
+            const auto next=parts.lower_bound(first);
+            if ((next!=parts.end() && next->first<limit) ||
+                (next!=parts.begin() && std::prev(next)->first+std::prev(next)->second.width>first)) return {};
+            parts.emplace_hint(next,first,BitField{field.bit_size,v.name,v.type.starts_with("i")});
+            // Only a whole, independently addressable byte range can
+            // replace an expression. Never take the address of it.
+            if (field.bit_offset || (field.bit_size!=8 && field.bit_size!=16 &&
+                field.bit_size!=32 && field.bit_size!=64) || v.type=="bool") continue;
+            bits=field.bit_size;
+            v.type=v.type.substr(0,1)+std::to_string(bits);
+        }
         // Keep an entire fixed array in one interval. Never allocate one
         // layout node per element, even for multi-megabyte inline tables.
         Variable member{std::move(v.type),std::move(v.name),bits,field.array_count,field.union_id,
-                        field.address_length,field.array_columns};
+                        field.address_length,field.array_columns,std::move(v.enumeration)};
         if (field.array_count && (!field.record_bytes || member.storage() || !member.record().empty())) return {};
         if (field.array_columns && (!field.array_count || field.array_count%field.array_columns)) return {};
         const auto end=field.offset+member.bytes();
         if (end>UINT32_MAX) return {};
-        if (field.record_bytes) {
-            if (!record_bytes)
-                record_bytes=result->record_sizes.try_emplace(field.record,field.record_bytes).first->second;
-            if (record_bytes!=field.record_bytes || end>record_bytes) return {};
-        }
+        if (field.record_bytes && end>record_bytes) return {};
         auto &fields=record->second;
         auto after=fields.empty() || fields.rbegin()->first<field.offset ?
             fields.end() : fields.lower_bound(field.offset);
@@ -324,6 +347,12 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
             (after!=fields.begin() && std::prev(after)->first+std::prev(after)->second.bytes()>field.offset))
             return {};
         fields.emplace_hint(after,field.offset,std::move(member));
+    }
+    for (const auto &table:info->vtables) {
+        if (!valid(table.record) || !valid(table.owner)) continue;
+        auto &names=result->virtual_tables[table.record];
+        const auto [it,inserted]=names.emplace(table.offset,table.owner);
+        if (!inserted && it->second!=table.owner) it->second.clear();
     }
     for (auto &alias:info->aliases) {
         const auto *input=item.input(alias.argument);
@@ -457,6 +486,31 @@ View Project::comment(U32 rva) const {
     const auto *item=find(rva);
     return item ? View(item->comment) : View{};
 }
+std::string Project::bit_ranges(View record,U32 offset,unsigned bits) const {
+    if (record.empty() || bit_fields.empty() || !bits || bits>64) return {};
+    const auto type=bit_fields.find(record);
+    if (type==bit_fields.end()) return {};
+    const auto start=std::uint64_t(offset)*8;
+    const auto &fields=type->second;
+    std::string names;
+    for (auto it=fields.lower_bound(start);it!=fields.end() && it->first<start+bits;++it) {
+        const auto first=it->first-start;
+        const auto end=first+it->second.width;
+        if (end>bits) break;
+        if (!names.empty()) names+=", ";
+        names+=it->second.name+"["+std::to_string(first);
+        if (end>first+1) names+=".."+std::to_string(end-1);
+        names+="]";
+    }
+    return names;
+}
+View Project::vtable_owner(View record,std::int64_t offset) const {
+    if (record.empty() || offset<0 || offset>UINT32_MAX || virtual_tables.empty()) return {};
+    const auto type=virtual_tables.find(record);
+    if (type==virtual_tables.end()) return {};
+    const auto name=type->second.find(static_cast<U32>(offset));
+    return name==type->second.end() ? View{} : View(name->second);
+}
 const Project::Variable *Project::member(View record,U32 offset,unsigned bits,unsigned &within) const {
     within=0;
     if (record.empty() || record=="void" || (!source.empty() && record=="fn") || width(record)) return nullptr;
@@ -514,6 +568,10 @@ void Project::annotate(NativeAnswer &answer,std::optional<U32> subject) const {
 void Project::name_values(U32 entry,const FunctionCode &code,std::span<NativeLine> fields,std::string *leaf) const {
     const auto *fn=find(entry);
     if (!fn || fn->parameters.empty()) return;
+    if (leaf && fields.empty() && code.automatic_types.get()==this && !bit_result.empty()) {
+        *leaf=bit_result;
+        return;
+    }
     std::map<std::string,const Variable *,std::less<>> locals;
     struct Atom {
         std::string text;

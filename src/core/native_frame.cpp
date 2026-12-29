@@ -245,7 +245,7 @@ struct Frame {
 unsigned recursive_input(const Image &image,const FunctionCode &code) {
     using It=decltype(code.ops)::const_iterator;
     const auto entry=code.ops.begin();
-    if (!entry->second.non_branch_entry || !code.switches.empty()) return 0;
+    if (!entry->second.non_branch_entry || !code.local_dispatch_closed()) return 0;
     unsigned pointer=0,calls=0;
     std::vector<It> pending{entry};
     std::optional<std::int64_t> slot;
@@ -282,6 +282,7 @@ unsigned recursive_input(const Image &image,const FunctionCode &code) {
     }
     if (slot || !pointer || !calls || calls!=entry->second.incoming) return 0;
     std::set<U32> seen;
+    std::size_t dispatch_budget=code.ops.size()*8+256;
     while (!pending.empty()) {
         auto it=pending.back();
         pending.pop_back();
@@ -304,6 +305,21 @@ unsigned recursive_input(const Image &image,const FunctionCode &code) {
             if (overwritten) break;
             const auto cat=op.ins.meta.category;
             if (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR) {
+                if (!op.direct && m==ZYDIS_MNEMONIC_JMP) {
+                    const auto table=code.switches.find(ip);
+                    if (table==code.switches.end() || table->second.possible() ||
+                        table->second.targets.empty()) return 0;
+                    bool complete=true;
+                    table->second.each_transfer([&](U32 target,unsigned count) {
+                        if (!complete || !dispatch_budget) { complete=false; return; }
+                        --dispatch_budget;
+                        const auto dest=code.ops.find(target);
+                        if (dest==code.ops.end() || dest->second.incoming<count) complete=false;
+                        else pending.push_back(dest);
+                    });
+                    if (!complete) return 0;
+                    break;
+                }
                 if (!op.direct || !op.destination) return 0;
                 pending.push_back(code.ops.find(*op.direct));
                 if (cat==ZYDIS_CATEGORY_UNCOND_BR) break;
@@ -319,7 +335,7 @@ unsigned recursive_input(const Image &image,const FunctionCode &code) {
 // Account for every entry and exclude calls into the middle of the frame.
 bool plain_recursion(const FunctionCode &code) {
     const auto &[start,entry]=*code.ops.begin();
-    if (!entry.non_branch_entry || !code.switches.empty()) return false;
+    if (!entry.non_branch_entry || !code.local_dispatch_closed()) return false;
     unsigned calls=0;
     for (const auto &[ip,op]:code.ops) {
         if (ip!=start && op.non_branch_entry) return false;
@@ -708,7 +724,8 @@ void copy_rows(const Image &image,const FunctionCode &code,const FunctionBody &b
         // Count only full-width kills in the straight block ending at a
         // return. A jump around even one restore invalidates that copy.
         if (op.incoming) restored=0;
-        if (op.incoming || ++steps>24 || ins.meta.category==ZYDIS_CATEGORY_CALL ||
+        const bool selector=code.intersects_dispatch(ip,std::uint64_t(ip)+ins.length);
+        if (op.incoming || selector || ++steps>24 || ins.meta.category==ZYDIS_CATEGORY_CALL ||
             ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR)
             prologue=false;
         if (!prologue && !active) return;
@@ -726,7 +743,8 @@ void copy_rows(const Image &image,const FunctionCode &code,const FunctionBody &b
         if (op.no_return || terminal_instruction(ins,image.pe.subsystem) ||
             ins.meta.category==ZYDIS_CATEGORY_INTERRUPT || ins.meta.category==ZYDIS_CATEGORY_SYSCALL) return;
         if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) {
-            if (!op.direct || !op.destination) return;
+            if ((!op.direct || !op.destination) &&
+                (m!=ZYDIS_MNEMONIC_JMP || !code.switches.contains(ip) || code.switches.at(ip).possible())) return;
             if (ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) restored=0;
         }
         if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
@@ -741,6 +759,10 @@ void copy_rows(const Image &image,const FunctionCode &code,const FunctionBody &b
         for (unsigned j=0;j<ins.operand_count_visible && active;++j) {
             const auto bits=active&operands(v[j]);
             if (!bits) continue;
+            if (selector) {
+                active&=~bits;
+                continue;
+            }
             if (!j && ((m==ZYDIS_MNEMONIC_POP && saved_register(op)!=ZYDIS_REGISTER_NONE) ||
                        (m==ZYDIS_MNEMONIC_MOV && home(v[1])))) {
                 restored|=bits;
@@ -895,7 +917,7 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
                                         const Locals &locals,bool pdb,FramePurpose purpose) {
     const bool register_exits=purpose!=FramePurpose::Locals;
     const bool local_writes=purpose==FramePurpose::CallWrites || purpose==FramePurpose::CleanupWrites;
-    if (!code.jumps.empty() || !code.switches.empty() || code.ops.empty()) return {};
+    if (!code.jumps.empty() || !code.local_dispatch_closed() || code.ops.empty()) return {};
     const auto shadow=image.sysv_abi() ? 0u : 32u;
     unsigned saved=0,allocation=0,remaining=0;
     bool closing=false,returned=false,calls=false;
@@ -1028,7 +1050,20 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
             closing=true;
             continue;
         }
-        if (branch && (!op.direct || !op.destination)) return {};
+        if (branch && (!op.direct || !op.destination)) {
+            const auto table=code.switches.find(ip);
+            if (m!=ZYDIS_MNEMONIC_JMP || table==code.switches.end() || table->second.possible() ||
+                table->second.targets.empty()) return {};
+            // Every target is in the fixed part of this frame. The
+            // epilogue checks above prohibit an entry after teardown.
+            bool complete=true;
+            table->second.each_transfer([&](U32 target,unsigned count) {
+                if (!complete) return;
+                const auto dest=code.ops.find(target);
+                if (target<body || dest==code.ops.end() || dest->second.incoming<count) complete=false;
+            });
+            if (!complete) return {};
+        }
         if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
             if (m!=ZYDIS_MNEMONIC_CALL || op.destination || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
                 allocation<shadow || (saved+allocation)%16!=8) return {};
@@ -1296,7 +1331,7 @@ void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &cod
 // for normal returns. Every operation remains visible, in machine order.
 std::optional<U32> shared_epilogue(const Image &image,const FunctionCode &code,std::span<const RestoreRange> restores) {
     if (restores.empty() || image.sysv_abi() || image.project || !code.bound || code.inferred || code.windowed ||
-        !code.switches.empty() || !code.transfers.empty()) return {};
+        !code.local_dispatch_closed() || !code.jumps.empty() || !code.transfers.empty()) return {};
     const auto entry=code.ops.begin()->first;
     unsigned count=0,allocation=0,saved=0,spills=0;
     std::array<Reg,8> pushes{};
@@ -1371,7 +1406,8 @@ std::optional<U32> shared_epilogue(const Image &image,const FunctionCode &code,s
     const auto ref=image.at(base.first,true);
     if (length>ref.size()) return {};
     for (const auto &[first,last]:restores) {
-        if (last-first!=length || !check(first,last,count,allocation,spills)) return {};
+        if (last-first!=length || code.intersects_dispatch(first,std::uint64_t(last)+1) ||
+            !check(first,last,count,allocation,spills)) return {};
         if (first==base.first) continue;
         const auto bytes=image.at(first,true);
         if (bytes.size()<length || !std::equal(ref.begin(),ref.begin()+length,bytes.begin())) return {};
@@ -1399,7 +1435,7 @@ void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &bod
     unsigned depth=0;
     auto hidden=frame_rows(image,code,checks,depth);
     const bool frame=!hidden.empty();
-    if (code.switches.empty()) copy_rows(image,code,body,checks,hidden);
+    if (code.local_dispatch_closed()) copy_rows(image,code,body,checks,hidden);
     if (hidden.empty()) {
         if (plain_leaf(image,code,body)) compact_results(image,code,body,{});
         return;

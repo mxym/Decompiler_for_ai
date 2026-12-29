@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <malloc.h>
+#include <memory>
 #include <span>
 #include <windows.h>
 #include <winioctl.h>
@@ -15,6 +16,51 @@
 #include <vector>
 
 namespace dfa::search_detail {
+// Independent file pointers let cached reads run on multiple workers. Every
+// buffer includes both context sides and the lookahead of the last possible
+// start. A slot is reused only after the foreground has committed its range.
+class ParallelReadSlot {
+    HANDLE file_=INVALID_HANDLE_VALUE;
+    std::unique_ptr<std::uint8_t[]> owned_;
+    std::span<std::uint8_t> data_;
+public:
+    std::span<const std::uint8_t> bytes;
+    std::size_t base=0,begin=0,end=0,first=0;
+    double compute_ms=0;
+    ParallelReadSlot()=default;
+    ParallelReadSlot(const ParallelReadSlot &)=delete;
+    ParallelReadSlot &operator=(const ParallelReadSlot &)=delete;
+    ~ParallelReadSlot() { if (file_!=INVALID_HANDLE_VALUE) CloseHandle(file_); }
+    bool open(HANDLE original,std::size_t capacity,std::span<std::uint8_t> host={}) {
+        file_=ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,0);
+        if (file_==INVALID_HANDLE_VALUE) return false;
+        if (host.size()<capacity) {
+            owned_.reset(new(std::nothrow) std::uint8_t[capacity]);
+            if (!owned_) return false;
+            host={owned_.get(),capacity};
+        }
+        data_=host.first(capacity);
+        return true;
+    }
+    bool read(std::size_t lo,std::size_t hi,std::size_t length,std::size_t context,std::size_t ahead,
+              std::size_t origin=0) {
+        base=lo-std::min(lo,context);
+        begin=lo-base;
+        end=hi-base;
+        const auto size=end+std::min(ahead,length-hi);
+        bytes={};
+        if (size>data_.size() || size>MAXDWORD || origin>SIZE_MAX-base) return false;
+        const auto absolute=origin+base;
+        OVERLAPPED range{};
+        range.Offset=static_cast<DWORD>(absolute);
+        range.OffsetHigh=static_cast<DWORD>(std::uint64_t(absolute)>>32);
+        DWORD n=0;
+        if (!ReadFile(file_,data_.data(),static_cast<DWORD>(size),&n,&range) || n!=size) return false;
+        bytes=data_.first(size);
+        return true;
+    }
+};
+
 class DiskReadQueue {
     struct Slot {
         OVERLAPPED operation{};

@@ -2,6 +2,8 @@
 
 #include "native_integer.hpp"
 #include <algorithm>
+#include <array>
+#include <vector>
 
 namespace dfa::native::fixed_width {
 
@@ -13,10 +15,17 @@ struct Facts {
     using U64=std::uint64_t;
     U64 known=0,value=0,lo=0,hi=UINT64_MAX;
 
+    // No values (contradiction) and all values (no evidence) are
+    // distinct, including at a join. Keep the old empty() convention
+    // for consumers asking only whether any usable evidence exists.
+    static constexpr Facts bottom() { return {0,0,1,0}; }
+    static constexpr Facts top() { return {}; }
+    constexpr bool is_bottom() const { return lo>hi; }
+    constexpr bool is_top() const { return !known && !lo && hi==UINT64_MAX; }
     static constexpr Facts exact(U64 v) { return {UINT64_MAX,v,v,v}; }
     static constexpr Facts bits(U64 k,U64 v) { return {k,k&v,k&v,v|~k}; }
-    constexpr bool full() const { return known==UINT64_MAX; }
-    constexpr bool empty() const { return !known && !lo && hi==UINT64_MAX; }
+    constexpr bool full() const { return known==UINT64_MAX && !is_bottom(); }
+    constexpr bool empty() const { return is_top() || is_bottom(); }
 
     // Smallest integer >= x matching (n & k) == v. At the highest
     // disagreement, a forced one wins immediately. A forced zero needs
@@ -36,31 +45,43 @@ struct Facts {
     constexpr Facts range(U64 first,U64 last) const {
         first=std::max(first,lo);
         last=std::min(last,hi);
+        if (first>last) return bottom();
         if ((first^value)&known) first=next(first,known,value);
         if ((last^value)&known) last=~next(~last,known,known^value);
-        if (first>last || ((first^value)&known) || ((last^value)&known)) return {};
+        if (first>last || ((first^value)&known) || ((last^value)&known)) return bottom();
         if (first==last) return exact(first);
         const auto prefix=~(2*std::bit_floor(first^last)-1);
         return {known|prefix,value|(first&prefix),first,last};
     }
 
     constexpr Facts constrain(U64 k,U64 v) const {
-        if ((v^value)&known&k) return {};
+        if (is_bottom() || ((v^value)&known&k)) return bottom();
         return bits(known|k,value|(v&k)).range(lo,hi);
     }
 
     constexpr Facts join(Facts b) const {
-        if (empty() || b.empty()) return {};
+        if (is_bottom()) return b;
+        if (b.is_bottom()) return *this;
+        if (is_top() || b.is_top()) return top();
         const auto common=known&b.known&~(value^b.value);
         return bits(common,value).range(std::min(lo,b.lo),std::max(hi,b.hi));
     }
 
     constexpr Facts slice(unsigned width,unsigned shift=0) const {
-        if (width==64 && !shift) return *this;
+        if (is_bottom() || (width==64 && !shift)) return *this;
         const auto mask=low(width);
         const auto out=bits((known>>shift)|~mask,(value>>shift)&mask);
         if (((lo^hi)>>shift)&~mask) return out;
         return out.range((lo>>shift)&mask,(hi>>shift)&mask);
+    }
+
+    // A narrow write replaces only its selected bits. The prior range
+    // need not hold after replacing an interior byte.
+    constexpr Facts insert(unsigned width,unsigned shift,Facts part) const {
+        if (is_bottom() || part.is_bottom()) return bottom();
+        const auto mask=low(width)<<shift;
+        return bits((known&~mask)|((part.known<<shift)&mask),
+                    (value&~mask)|((part.value<<shift)&mask));
     }
 
     // Adding a bound to a subregister never implies an upper-half write.
@@ -70,12 +91,13 @@ struct Facts {
         if (!((lo^hi)&~mask))
             return range((lo&~mask)|first,(lo&~mask)|last);
         const auto part=slice(width).range(first,last);
+        if (part.is_bottom()) return bottom();
         return constrain(part.known&mask,part.value);
     }
 
     constexpr Facts extend(unsigned width,bool sign,unsigned shift=0) const {
         const auto v=slice(width,shift);
-        if (!sign || width==64) return v;
+        if (v.is_bottom() || !sign || width==64) return v;
         const auto high=~low(width),top=U64{1}<<(width-1);
         if (!(v.known&top)) return bits(v.known&~high,v.value);
         return v.value&top ? Facts{v.known,v.value|high,v.lo|high,v.hi|high} : v;
@@ -84,6 +106,7 @@ struct Facts {
     // Match the low contiguous known bits of modular arithmetic. Higher
     // bits can depend on carries from the first unknown bit.
     static constexpr Facts arithmetic(ZydisMnemonic op,unsigned width,Facts x,Facts y) {
+        if (x.is_bottom() || y.is_bottom()) return bottom();
         const auto mask=low(width);
         if (x.full() && y.full()) {
             if (const auto result=fold(op,width,x.value,y.value)) return exact(*result);
@@ -122,10 +145,13 @@ struct Facts {
         case ZYDIS_MNEMONIC_SHL:
         case ZYDIS_MNEMONIC_SHR:
         case ZYDIS_MNEMONIC_SAR: {
-            const auto count=width-1;
+            // AL and AX use the same five-bit shift count as EAX.
+            // Shifting one whole byte/word is not the identity.
+            const auto count=width==64 ? 63u : 31u;
             if ((y.known&count)!=count) return bits(~mask,0);
             const auto n=static_cast<unsigned>(b&count);
             if (!n) return x;
+            if (n>=width && op!=ZYDIS_MNEMONIC_SAR) return exact(0);
             if (op==ZYDIS_MNEMONIC_SHR)
                 return bits((x.known>>n)|~low(width-n),a>>n).range(x.lo>>n,x.hi>>n);
             if (op==ZYDIS_MNEMONIC_SAR)
@@ -144,64 +170,119 @@ struct Facts {
 // when their signed ranges straddle zero or the upper half is unknown.
 struct Bound {
     using U64=std::uint64_t;
-    U64 first,last,bias,known=0,value=0;
+    struct Interval {
+        U64 first,last;
+        void intersect(const Interval &b) {
+            first=std::max(first,b.first);
+            last=std::min(last,b.last);
+        }
+        void clear() { first=1; last=0; }
+        bool empty() const { return first>last; }
+    };
+    // Signed and unsigned order need independent bounds. Folding
+    // either into the other can lose one complete comparison when
+    // the signed interval crosses zero.
+    Interval natural,signed_order;
+    U64 known=0,value=0,nonzero=0;
+    std::optional<U64> excluded;
     unsigned width,shift;
+    // Exclusions and nonzero tests are not closed under intersection.
+    // Borrow the corresponding guards from the enclosing query frames
+    // until apply returns. No reference is carried by the result.
+    const Bound *previous=nullptr;
 
     // A flipped sign bit puts a signed comparison in unsigned order.
     // Use the low nibble of Jcc, inverted on the fall-through edge.
     Bound(unsigned cc,unsigned bits,unsigned offset,U64 rhs,const Bound *pending,bool bit_test=false)
-        : first(0),last(fixed_width::low(bits)),bias(cc>=12 ? U64{1}<<(bits-1) : 0),
-          width(bits),shift(offset) {
+        : natural{0,fixed_width::low(bits)},signed_order(natural),width(bits),shift(offset) {
+        rhs&=natural.last;
         if (bit_test) {
             if (cc==4) known=rhs;
-            if (cc==5 && std::has_single_bit(rhs)) known=value=rhs;
+            if (cc==5) {
+                if (!rhs) natural.clear();
+                else if (std::has_single_bit(rhs)) known=value=rhs;
+                else nonzero=rhs;
+            }
         } else {
-            const auto limit=rhs^bias;
+            auto &r=cc>=12 ? signed_order : natural;
+            const auto limit=cc>=12 ? rhs^(U64{1}<<(bits-1)) : rhs;
             switch (cc) {
             case 2: case 12: // below, less
-                if (limit) last=limit-1;
+                if (limit) r.last=limit-1;
+                else r.clear();
                 break;
-            case 3: case 13: first=limit; break; // at least
-            case 4: first=last=limit; break;     // equal
-            case 6: case 14: last=limit; break;  // at most
+            case 3: case 13: r.first=limit; break; // at least
+            case 4: r.first=r.last=limit; break;   // equal
+            case 5: excluded=rhs; break;           // unequal
+            case 6: case 14: r.last=limit; break;  // at most
             case 7: case 15: // above, greater
-                if (limit<last) first=limit+1;
+                if (limit<r.last) r.first=limit+1;
+                else r.clear();
                 break;
             }
         }
         if (!pending || pending->width!=width || pending->shift!=shift) return;
-        if (!((pending->value^value)&pending->known&known)) {
-            known|=pending->known;
-            value|=pending->value;
-        }
-        if (pending->bias==bias) {
-            first=std::max(first,pending->first);
-            last=std::min(last,pending->last);
-        } else if (bit_test) {
-            first=pending->first;
-            last=pending->last;
-            bias=pending->bias;
-        }
+        if ((pending->value^value)&pending->known&known) natural.clear();
+        natural.intersect(pending->natural);
+        signed_order.intersect(pending->signed_order);
+        known|=pending->known;
+        value|=pending->value;
+        previous=pending->nonzero || pending->excluded ? pending : pending->previous;
+    }
+
+    Facts masked(Facts part) const {
+        if (part.is_bottom() || !nonzero || (part.value&nonzero)) return part;
+        auto possible=nonzero&~part.known;
+        if (!possible) return Facts::bottom();
+        if (std::has_single_bit(possible)) return part.constrain(possible,possible);
+        // At a rejected endpoint all selected free bits are zero.
+        // Setting the least of them gives the closest possible
+        // successor. For the predecessor, borrow into that same bit.
+        // Higher forced bits would require at least as large a step.
+        const auto bit=possible&(~possible+1);
+        const auto k=part.known|bit;
+        const auto lo=(part.lo&nonzero) ? part.lo : Facts::next(part.lo,k,part.value|bit);
+        const auto hi=(part.hi&nonzero) ? part.hi : ~Facts::next(~part.hi,k,part.known^part.value);
+        part=part.range(lo,hi);
+        possible&=~part.known;
+        if (!(part.value&nonzero) && !possible) return Facts::bottom();
+        if (!(part.value&nonzero) && std::has_single_bit(possible))
+            return part.constrain(possible,possible);
+        return part;
+    }
+
+    Facts filter(Facts part) const {
+        if (part.is_bottom() || !excluded || *excluded<part.lo || *excluded>part.hi)
+            return masked(part);
+        const auto before=*excluded==part.lo ? Facts::bottom() : masked(part.range(part.lo,*excluded-1));
+        const auto after=*excluded==part.hi ? Facts::bottom() : masked(part.range(*excluded+1,part.hi));
+        return before.join(after);
+    }
+
+    Facts refine(Facts part) const {
+        for (auto guard=this;guard && !part.is_bottom();guard=guard->previous)
+            part=guard->filter(part);
+        return part;
     }
 
     Facts apply(Facts x) const {
-        if (first>last) return {};
+        if (natural.empty() || signed_order.empty() || x.is_bottom()) return Facts::bottom();
         const auto mask=fixed_width::low(width);
         auto part=x.slice(width,shift);
-        if (known) {
-            part=part.constrain(known,value);
-            if (part.empty()) return {};
-        }
-        const auto lo=first^bias,hi=last^bias;
-        if (lo<=hi) part=part.range(lo,hi);
-        else {
-            // The negative and non-negative halves can each be empty
-            // after a bit test. Both have a known sign if reachable.
-            const auto neg=part.range(lo,mask),pos=part.range(0,hi);
-            part=neg.empty() ? pos : pos.empty() ? neg : neg.join(pos);
-        }
-        if (part.empty()) return {};
-        if (width==64) return part;
+        if (known) part=part.constrain(known,value);
+        if (natural.first || natural.last!=mask) part=part.range(natural.first,natural.last);
+        if (part.is_bottom()) return part;
+        if (signed_order.first || signed_order.last!=mask) {
+            const auto sign=U64{1}<<(width-1);
+            const auto lo=signed_order.first^sign,hi=signed_order.last^sign;
+            if (lo<=hi) part=refine(part.range(lo,hi));
+            else {
+                // Test both sign halves before joining their hull.
+                const auto neg=refine(part.range(lo,mask)),pos=refine(part.range(0,hi));
+                part=neg.join(pos);
+            }
+        } else part=refine(part);
+        if (part.is_bottom() || width==64) return part;
         x=x.constrain((part.known&mask)<<shift,part.value<<shift);
         if (!shift) x=x.restrict_low(width,part.lo,part.hi);
         return x;
@@ -210,6 +291,223 @@ struct Bound {
 
 inline unsigned byte_shift(ZydisRegister r) {
     return r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH ? 8 : 0;
+}
+
+// Keep the identity of a value across register copies and AND masks.
+// Each conditional transfer supplied to step() must be an actual edge
+// on the path. Unknown writes, alternate entries and memory operations
+// terminate the proof in the caller.
+class EdgeConstraints {
+    using U64=std::uint64_t;
+    struct Source {
+        unsigned id;
+        U64 mask;
+        std::optional<U64> literal{};
+    };
+    struct Operand {
+        Source source;
+        unsigned width,shift;
+        U64 right;
+        bool test;
+    };
+    struct Edge {
+        unsigned id,width,shift,cc;
+        U64 value;
+        bool test;
+        U64 retained=UINT64_MAX;
+
+        Facts apply(Facts x,unsigned offset) const {
+            if (retained!=UINT64_MAX && retained!=low(width)) {
+                // Compare the projected value, then lift back only
+                // bits actually copied from the original register.
+                // A zero introduced by AND cannot constrain its input.
+                const auto prior=x.slice(width,offset);
+                if (prior.is_bottom()) return prior;
+                const auto masked=Facts::bits(prior.known|~retained,prior.value&retained);
+                const auto part=Bound(cc,width,0,value,nullptr).apply(masked);
+                if (part.is_bottom()) return part;
+                return x.constrain((part.known&retained)<<offset,(part.value&retained)<<offset);
+            }
+            return Bound(cc,width,offset,value,nullptr,test).apply(x);
+        }
+    };
+    std::array<Source,16> regs{};
+    unsigned next=0;
+    std::optional<Operand> flags;
+    std::vector<Edge> path;
+
+    static bool ordinary(const ZydisDecodedInstruction &ins) {
+        return ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+            !(ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK)) &&
+            ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR;
+    }
+    static bool conditional(const ZydisDecodedInstruction &ins) {
+        return ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
+            ((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
+             (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80));
+    }
+    std::optional<Edge> edge(const ZydisDecodedInstruction &ins,bool taken) const {
+        if (!flags || !ordinary(ins) || !conditional(ins)) return {};
+        auto cc=unsigned(ins.opcode&15)^!taken;
+        const auto &[source,width,shift,right,test]=*flags;
+        const auto mask=(source.mask>>shift)&low(width);
+        if (test) {
+            if (cc<=3) // OF and CF are clear.
+                return Edge{source.id,width,shift,cc&1 ? 4u : 5u,0,true};
+            if (cc==6 || cc==7) cc-=2;
+            if (cc==8 || cc==9 || cc==12 || cc==13)
+                return Edge{source.id,width,shift,cc&1 ? 4u : 5u,mask&right&(U64{1}<<(width-1)),true};
+            if (cc==14 || cc==15) return Edge{source.id,width,shift,cc,0,false,mask&right};
+            if (cc!=4 && cc!=5) return {};
+            return Edge{source.id,width,shift,cc,mask&right,true};
+        }
+        if (cc<2 || (cc>7 && cc<12)) return {};
+        if (!right && (cc==4 || cc==5)) return Edge{source.id,width,shift,cc,mask,true};
+        return Edge{source.id,width,shift,cc,right,false,mask};
+    }
+    bool possible(const Edge &last) const {
+        auto physical=Facts::top();
+        for (const auto &e:path) if (e.id==last.id)
+            physical=e.apply(physical,e.shift);
+        physical=last.apply(physical,last.shift);
+        // An earlier exclusion or multi-bit nonzero test may only become
+        // decisive after the last comparison fixes the relevant bits.
+        for (auto it=path.rbegin();it!=path.rend();++it) if (it->id==last.id)
+            physical=it->apply(physical,it->shift);
+        if (physical.is_bottom()) return false;
+        // Keep the two sign halves separate. Joining them too early
+        // loses a bound such as i32(x)<5 when RAX[63:32] is unknown.
+        const auto sign=U64{1}<<(last.width-1);
+        const auto part=physical.slice(last.width,last.shift);
+        auto positive=part.range(0,sign-1);
+        auto negative=part.range(sign,low(last.width));
+        const auto intersect=[&](const Edge &e) {
+            positive=e.apply(positive,0);
+            negative=e.apply(negative,0);
+        };
+        for (const auto &e:path)
+            if (e.id==last.id && e.width==last.width && e.shift==last.shift) intersect(e);
+        intersect(last);
+        for (auto it=path.rbegin();it!=path.rend();++it)
+            if (it->id==last.id && it->width==last.width && it->shift==last.shift) intersect(*it);
+        return !positive.is_bottom() || !negative.is_bottom();
+    }
+public:
+    EdgeConstraints() {
+        for (auto &r:regs) r={next++,UINT64_MAX};
+    }
+    bool step(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,bool taken=false) {
+        if (!ordinary(ins)) return false;
+        const auto m=ins.mnemonic;
+        if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) return true;
+        if (conditional(ins)) {
+            if (const auto e=edge(ins,taken)) path.push_back(*e);
+            // A Jcc observes the flags without changing them. Another
+            // Jcc may use the same writer after flag-preserving moves.
+            return true;
+        }
+        if (ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+        const auto left=gpr_number(v[0].reg.value);
+        const auto right=v[1].type==ZYDIS_OPERAND_TYPE_REGISTER ? gpr_number(v[1].reg.value) : -1;
+        const bool literal=v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
+        if (left<0 || (right<0 && !literal)) return false;
+        const unsigned width=v[0].size;
+        if (width!=8 && width!=16 && width!=32 && width!=64) return false;
+        const auto mask=low(width);
+        auto &src=regs[left];
+        const auto immediate=literal ? v[1].imm.value.u&mask : mask;
+        if (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_CMP) {
+            const bool test=m==ZYDIS_MNEMONIC_TEST;
+            if (literal || (test && v[0].reg.value==v[1].reg.value))
+                flags=Operand{src,width,byte_shift(v[0].reg.value),immediate,test};
+            else if (!test && v[0].reg.value==v[1].reg.value)
+                flags=Operand{Source{next++,mask,U64{0}},width,0,0,false};
+            else if (right>=0 && regs[right].literal) {
+                const auto &rhs=regs[right];
+                const auto known=((*rhs.literal&rhs.mask)>>byte_shift(v[1].reg.value))&mask;
+                flags=Operand{src,width,byte_shift(v[0].reg.value),known,test};
+            }
+            else flags.reset();
+            return true;
+        }
+        if (width!=32 && width!=64) return false;
+        if (m==ZYDIS_MNEMONIC_MOVZX && right>=0 && !byte_shift(v[1].reg.value)) {
+            src=regs[right];
+            src.mask&=low(v[1].size);
+            return true;
+        }
+        if (m==ZYDIS_MNEMONIC_MOV) {
+            src=literal ? Source{next++,mask,immediate} : regs[right];
+            src.mask&=mask;
+            return true;
+        }
+        if (m==ZYDIS_MNEMONIC_AND && literal) {
+            src.mask&=immediate;
+            flags=Operand{src,width,0,mask,true};
+            return true;
+        }
+        if (m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_ADD ||
+            m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_SUB) {
+            const bool clear=right==left && (m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB);
+            std::optional<U64> number;
+            if (clear) number=0;
+            else if (src.literal && (literal || regs[right].literal))
+                number=fold(m,width,*src.literal&src.mask,
+                            literal ? immediate : *regs[right].literal&regs[right].mask);
+            src={next++,mask,number};
+            if (clear || m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_AND)
+                flags=Operand{src,width,0,mask,true};
+            else flags.reset();
+            return true;
+        }
+        return false;
+    }
+
+    // Only publish a direction when one arm is proven impossible
+    // and the other still has values. An already-unreachable branch
+    // cannot supply a useful flag predicate.
+    std::optional<bool> forced(const ZydisDecodedInstruction &branch) const {
+        if (flags && flags->source.literal && ordinary(branch) && conditional(branch)) {
+            const auto &[source,width,shift,right,test]=*flags;
+            const auto cc=unsigned(branch.opcode&15);
+            const auto lhs=((*source.literal&source.mask)>>shift)&low(width);
+            const auto result=test ? lhs&right : (lhs-right)&low(width);
+            const auto sign=U64{1}<<(width-1);
+            if (cc<=1) return bool(!test && ((lhs^right)&(lhs^result)&sign))!=bool(cc&1);
+            if (cc==8 || cc==9) return bool(result&sign)!=bool(cc&1);
+            if (cc==10 || cc==11) return unsigned(std::popcount(std::uint8_t(result))&1)==(cc&1);
+            // TEST establishes the same arithmetic flags as comparing
+            // the masked value against zero.
+            if ((cc>=2 && cc<=7) || cc>=12)
+                return !Bound(cc,width,0,test ? 0 : right,nullptr)
+                    .apply(Facts::exact(test ? lhs&right : lhs)).is_bottom();
+        }
+        const auto yes=edge(branch,true),no=edge(branch,false);
+        if (!yes || !no) return {};
+        const auto a=possible(*yes),b=possible(*no);
+        if (a==b) return {};
+        return a;
+    }
+};
+
+// A leaf expression may bypass a conditional only along a unique
+// contiguous prefix. Never bypass a read or a binding needed by a
+// guarded expression. This pass only observes register operations.
+inline std::optional<bool> constrained_edge(const auto &code,std::uint32_t branch) {
+    if (code.fragment || code.windowed || code.overlap || code.resume_rva || !code.partial.empty() ||
+        code.apx || !code.switches.empty() || !code.jumps.empty() || code.ops.empty()) return {};
+    EdgeConstraints constraints;
+    auto next=std::uint64_t(code.ops.begin()->first);
+    for (const auto &[ip,op]:code.ops) {
+        if (ip!=next || op.incoming || op.non_branch_entry || op.indirect_entry ||
+            op.remote_label || op.no_return || op.names) return {};
+        if (ip==branch) return constraints.forced(op.ins);
+        next+=op.ins.length;
+        if (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
+            (!op.direct || *op.direct==next || !op.destination)) return {};
+        if (!constraints.step(op.ins,op.ops)) return {};
+    }
+    return {};
 }
 
 inline bool literal_barrier(const ZydisDecodedInstruction &ins,unsigned subsystem) {

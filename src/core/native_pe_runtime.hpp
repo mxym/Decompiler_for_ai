@@ -1,7 +1,19 @@
 #pragma once
+#include "Zydis.h"
+#include <cstdint>
 #include <string_view>
 
 namespace dfa::native {
+struct Image;
+bool win64_frame_data(const ZydisDecodedInstruction &);
+// Bits 0..15 denote untouched GPRs and 16..31 XMM low halves.
+// Writes at the call are confined to the callee frame, its homes
+// and disjoint fixed image data. Zero means unproved.
+unsigned win64_private_call_mask(const Image &image,std::uint32_t ip,unsigned &work);
+// XMM6..15, by physical register number. This supplies a precision fact
+// only, after checking writes, saves and normal exits of a direct target.
+unsigned win64_restored_scalars(const Image &image,std::uint32_t target,unsigned &work);
+
 // One spelling of a PE import can have different contracts in different
 // DLLs. Match the whole provider, ignoring case only in its file name.
 inline bool pe_module_is(std::string_view name,std::string_view lower) {
@@ -11,6 +23,18 @@ inline bool pe_module_is(std::string_view name,std::string_view lower) {
         if ((c>='A' && c<='Z' ? c+'a'-'A' : c)!=lower[i]) return false;
     }
     return true;
+}
+
+inline bool pe_vcruntime(std::string_view dll) {
+    return pe_module_is(dll,"vcruntime140.dll") || pe_module_is(dll,"vcruntime140d.dll") ||
+           pe_module_is(dll,"vcruntime140_1.dll") || pe_module_is(dll,"vcruntime140_1d.dll");
+}
+
+inline bool pe_cxx_throw(std::string_view linkage) {
+    const auto split=linkage.find('!');
+    if (split==linkage.npos || linkage.substr(split+1)!="_CxxThrowException") return false;
+    const auto dll=linkage.substr(0,split);
+    return pe_vcruntime(dll) || pe_module_is(dll,"msvcrt.dll");
 }
 
 enum class PeRuntime { Other, Libstdcpp, Libcxx, Libgcc, Libunwind };

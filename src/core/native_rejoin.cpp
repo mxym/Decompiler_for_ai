@@ -42,7 +42,8 @@ struct Block {
     std::pmr::vector<Line> lines;
     Index label=none,prev=none,next=none;
     unsigned incoming=0;
-    bool pinned=false,removed=false,external=false;
+    unsigned external=0;
+    bool pinned=false,removed=false,dispatch=false;
 };
 struct Edge {
     Index to=none;
@@ -133,6 +134,22 @@ class Joins {
         }
         blocks.back().lines.reserve(size-begin);
 
+        // Physical aliases count independently even if the display only
+        // mentions a destination once. A hidden target may already have
+        // been structured elsewhere. It cannot be relabelled here.
+        for (const auto &[ip,table]:code.switches) {
+            bool complete=true;
+            table.each_transfer([&](auto target,unsigned count) {
+                const auto it=labels.find(target);
+                if (it==labels.end()) { complete=false; return; }
+                auto &b=blocks[it->second];
+                if (b.external>b.incoming || count>b.incoming-b.external) { complete=false; return; }
+                b.external+=count;
+                b.pinned=b.dispatch=true;
+            });
+            if (!complete) return false;
+        }
+
         // An else closes one arm and opens the other at the parent's depth.
         // Otherwise a jump in the first arm could capture the second arm.
         unsigned depth=0;
@@ -154,6 +171,9 @@ class Joins {
                 }
             }
             if (annotated(code,r)) blocks[block].pinned=true;
+            if (r.kind==Kind::SwitchPage || code.intersects_dispatch(r.rva,
+                std::uint64_t(r.rva)+(r.op ? r.op->ins.length : 1)))
+                blocks[block].pinned=blocks[block].dispatch=true;
             blocks[block].lines.push_back(resolve(id,depth,r));
             if (pivot || opens(r)) ++depth;
         }
@@ -324,7 +344,8 @@ class Joins {
     // its single action. Keep the complete row, including its target.
     bool invert(Index id,Edge out) {
         auto &b=blocks[id];
-        if (b.next==none || b.lines.size()<2 || b.lines.back().id>=UINT32_MAX ||
+        if (b.dispatch || b.next==none || blocks[b.next].dispatch ||
+            b.lines.size()<2 || b.lines.back().id>=UINT32_MAX ||
             annotated(code,at(b.lines.back()))) return false;
         if (!out.jump && (!stops(b) || at(b.lines.back()).op->non_branch_entry ||
             blocks[b.next].lines.size()!=1 || !stops(blocks[b.next]))) return false;
@@ -344,7 +365,7 @@ class Joins {
     // fall-through or the next label may have lost its final predecessor.
     bool join_next(Index id,Edge out) {
         auto &b=blocks[id];
-        if (b.next==none) return false;
+        if (b.dispatch || b.next==none || blocks[b.next].dispatch) return false;
         auto &next=blocks[b.next];
         bool drop=false;
         if (out.to!=b.next) return false;
@@ -621,7 +642,7 @@ class Joins {
     // A label inside must have every incoming edge in this interval.
     bool island(Index id,Index &fuel) {
         auto &b=blocks[id];
-        if (b.removed) return false;
+        if (b.removed || b.dispatch) return false;
         for (Index k=0;k<b.lines.size() && fuel;++k) {
             --fuel;
             const auto test=b.lines[k];
@@ -1243,7 +1264,7 @@ public:
             }
             endings(size);
             const auto saved=body.alternatives.size();
-            if (!cleanup && chains(size)) {
+            if (!cleanup && code.switches.empty() && chains(size)) {
                 // A moved arm can expose a new common suffix. Run the
                 // local rules once on this order, without another graph.
                 if (nodes.size()>=6) Joins(image,code,body).run(body.compact_rows.size(),true);
@@ -1437,9 +1458,7 @@ bool eligible(const Image &image,const FunctionCode &code) {
 } // namespace
 
 void compact_joins(const Image &image,const FunctionCode &code,FunctionBody &body) {
-    // The join planner recounts direct edges and cannot reconstruct
-    // the extra entries of an indirect jump. Guard folding is local.
-    if (!eligible(image,code) || !code.jumps.empty() || !code.switches.empty()) return;
+    if (!eligible(image,code) || !code.jumps.empty() || !code.local_dispatch_closed()) return;
     const auto size=body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size();
     if (size<4) return;
     const auto at=[&](Index i) -> const Row & {

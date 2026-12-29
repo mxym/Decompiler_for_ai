@@ -16,6 +16,9 @@ struct Step {
 struct StateGraph {
     std::vector<Step> steps;
     std::vector<std::array<std::string,2>> predicates;
+    // A surviving business step and a source step on its proved
+    // dispatch path. Apply these links only if this layout wins.
+    std::vector<std::pair<unsigned,unsigned>> sources;
 };
 StateGraph state_dispatch(const Image &image,const FunctionCode &code,FunctionBody &body,
                           std::span<const std::size_t> ids,std::span<const Step> steps,unsigned root);

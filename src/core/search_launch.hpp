@@ -18,9 +18,20 @@ public:
         constexpr double startup_ms=200.0;
         return done && left && elapsed_ms*static_cast<double>(left)>startup_ms*static_cast<double>(done);
     }
+    static constexpr bool profitable(double host_ms,std::size_t done,std::size_t left) {
+        // The driver, compilation, staging and transfers all belong to this
+        // command. A small first window can include file-open and page-fault
+        // costs, so sample a full host wave before extrapolating. Do not
+        // start OpenCL on the last 2 GiB or on a faster CPU search.
+        if (done<(64u<<20) || left<(std::size_t{2}<<30) || !useful(host_ms,done,left)) return false;
+        constexpr double startup_ms=350.0;
+        constexpr double transferred_per_ms=2.5*(1u<<30)/1000.0;
+        const auto projected=host_ms*static_cast<double>(left)/static_cast<double>(done);
+        return projected>startup_ms+static_cast<double>(left)/transferred_per_ms;
+    }
     bool ready(std::size_t done,std::size_t left) const {
         const std::chrono::duration<double,std::milli> duration=Clock::now()-started;
-        return useful(duration.count(),done,left);
+        return profitable(duration.count(),done,left);
     }
     void skip(std::size_t count) { remaining-=std::min(count,remaining); }
     bool offer(std::size_t count,std::size_t minimum) {

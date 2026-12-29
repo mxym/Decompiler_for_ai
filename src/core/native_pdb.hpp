@@ -9,6 +9,11 @@ class PdbTypes {
 public:
     bool matches_public(const Image &image,std::uint32_t entry,std::string_view decorated,
                         std::string_view declared) const;
+    // The contributing module omitted its symbol stream. A matching
+    // function public and PE export identify only a name, never an ABI.
+    std::string public_only(const Image &image,std::uint32_t entry) const;
+    // A unique function public at this exact address. Display only.
+    std::string public_label(const Image &image,std::uint32_t entry) const;
     PdbTypes(const Image &image,const std::filesystem::path &input);
     bool available() const {return state!=nullptr;}
     ~PdbTypes();

@@ -17,6 +17,8 @@ struct SearchOptions {
     std::uint32_t max_depth=0xffffffffu;
     bool chinese_labels=false;
     GpuMode gpu=GpuMode::Auto;
+    bool json_v2=false;
+    bool big_only=false,little_only=false;
 };
 struct SearchStats {
     std::uint64_t files=0, bytes=0, matches=0, unreadable=0;

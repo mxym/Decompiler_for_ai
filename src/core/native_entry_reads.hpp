@@ -108,6 +108,15 @@ struct EntryReads {
         if (bits==16) return 3;
         return fixed_width::byte_shift(reg) ? 2 : 1;
     }
+    static unsigned address_bytes(const ZydisDecodedInstruction &ins,
+                                  const ZydisDecodedOperand *v,ZydisRegister reg) {
+        // LEA truncates the computed address to the destination.
+        // An actual load still needs every bit of its address, even
+        // when the loaded scalar is only a byte.
+        const unsigned bits=ins.mnemonic==ZYDIS_MNEMONIC_LEA && ins.operand_count_visible==2 ?
+            std::min<unsigned>(ins.address_width,v[0].size) : ins.address_width;
+        return bytes(reg,bits);
+    }
     bool inspect(const Image &image,const FlowInstruction &op,Live &live) {
         if (op.flow==Flow::Call || op.flow==Flow::IndirectJump || op.interrupt || op.no_return) return false;
         ZydisDecodedInstruction ins;
@@ -147,7 +156,7 @@ struct EntryReads {
             if (a.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 if (xmm_id(a.mem.index)>=0) return false;
                 for (auto base:{a.mem.base,a.mem.index})
-                    if (const auto id=gpr_number(base);id>=0) read(id,bytes(base,ins.address_width),i,base);
+                    if (const auto id=gpr_number(base);id>=0) read(id,address_bytes(ins,v,base),i,base);
                 // Positive stack witnesses only. Consider plain scalar
                 // loads, not bit strings, prefetches or masked accesses.
                 if ((!i && fixed_memory_assignment(ins,v)) || i>=ins.operand_count_visible ||

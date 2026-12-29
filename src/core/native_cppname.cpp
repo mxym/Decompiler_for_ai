@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstring>
 #include <optional>
+#include <unordered_set>
 
 namespace dfa::native {
 namespace {
@@ -33,11 +35,40 @@ struct TemplatePath {
     View rest;
     MsFunction &fn;
     unsigned budget=64;
+    // Only for an address-unique PDB public. Its type arguments are
+    // skipped, never used to infer a parameter, class or return width.
+    bool public_display=false;
+
+    bool nested_type(unsigned depth) {
+        if (depth>10 || rest.empty()) return false;
+        if (rest.starts_with("$$V")) { rest.remove_prefix(3);return true; }
+        if (rest.starts_with("$$A6A")) {
+            rest.remove_prefix(5);
+            if (!argument(depth+1)) return false;
+            if (rest.starts_with("XZ")) { rest.remove_prefix(2);return true; }
+            while (!rest.starts_with("@Z")) if (!argument(depth+1)) return false;
+            rest.remove_prefix(2);
+            return true;
+        }
+        // References, pointers and cv-qualified template arguments.
+        if (rest.starts_with("$$C")) rest.remove_prefix(3);
+        else {
+            if (rest.starts_with("$$Q")) rest.remove_prefix(3);
+            else if (View("APQRS").find(rest[0])!=View::npos) rest.remove_prefix(1);
+            else return false;
+            if (rest.starts_with('E')) rest.remove_prefix(1);
+        }
+        if (rest.empty() || View("ABCD").find(rest[0])==View::npos) return false;
+        rest.remove_prefix(1);
+        return argument(depth+1);
+    }
 
     bool argument(unsigned depth) {
         if (!budget || rest.empty()) return false;
         --budget;
         const auto code=rest.front();
+        if (public_display && (View("APQRS").find(code)!=View::npos || rest.starts_with("$$")))
+            return nested_type(depth);
         rest.remove_prefix(1);
         if (View("CDEFGHIJKMNOX").find(code)!=View::npos) return true;
         if (code=='_' && !rest.empty() && View("JKNQSUW").find(rest.front())!=View::npos) {
@@ -48,20 +79,38 @@ struct TemplatePath {
             rest.remove_prefix(2); // small unsigned integral constant
             return true;
         }
+        if (public_display && code=='$' && rest.starts_with('0')) {
+            rest.remove_prefix(1);
+            const auto end=rest.find('@');
+            if (!end || end>16 || rest.substr(0,end).find_first_not_of("ABCDEFGHIJKLMNOP")!=View::npos)
+                return false;
+            rest.remove_prefix(end+1);
+            return true;
+        }
         if (code=='W' && rest.starts_with('4')) rest.remove_prefix(1);
         else if (code!='U' && code!='V' && code!='T') return false;
         return path(depth+1);
     }
 
     bool path(unsigned depth=0) {
-        if (depth>4 || rest.empty() || rest.front()=='@') return false;
+        if (depth>(public_display ? 10u : 4u) || rest.empty() || rest.front()=='@') return false;
         while (!rest.empty() && rest.front()!='@') {
             if (!budget) return false;
             --budget;
+            // A back-reference inside an elided type never supplies a
+            // displayed component. Keep the outer path fully explicit.
+            if (public_display && depth && rest.front()>='0' && rest.front()<='9') {
+                rest.remove_prefix(1);
+                continue;
+            }
             const bool templated=rest.starts_with("?$");
             if (templated) rest.remove_prefix(2);
             const auto end=rest.find('@');
-            if (end==View::npos || !explicit_name(rest.substr(0,end))) return false;
+            if (end==View::npos) return false;
+            const auto atom=rest.substr(0,end);
+            if (!explicit_name(atom) && !(public_display && depth && !templated &&
+                atom.size()==41 && atom.starts_with("<lambda_") && atom.back()=='>' &&
+                atom.substr(8,32).find_first_not_of("0123456789abcdefABCDEF")==View::npos)) return false;
             if (!depth) {
                 if (fn.count==fn.names.size()) return false;
                 if (templated) fn.templates|=1u<<fn.count;
@@ -83,7 +132,7 @@ struct TemplatePath {
 // Read only the scoped name at the front of a conventional x64 MSVC
 // function symbol. A name component must be explicit. Back references,
 // local scopes, conversion operators and adjustor thunks stay decorated.
-std::optional<MsFunction> ms_function(View raw,bool display=false,bool inputs=false) {
+std::optional<MsFunction> ms_function(View raw,bool display=false,bool inputs=false,bool public_display=false) {
     if (raw.size()<8 || raw.size()>(display ? 1024u : 256u) || !raw.starts_with('?') || raw.back()!='Z') return {};
     raw.remove_prefix(1);
     char special=0;
@@ -96,7 +145,7 @@ std::optional<MsFunction> ms_function(View raw,bool display=false,bool inputs=fa
     MsFunction fn;
     auto type=raw.substr(stop+2);
     if (display && raw.find("?$")<stop) {
-        TemplatePath path{raw,fn};
+        TemplatePath path{raw,fn,public_display ? 192u : 64u,public_display};
         if (!path.path()) return {};
         type=path.rest;
     } else {
@@ -130,8 +179,11 @@ std::optional<MsFunction> ms_function(View raw,bool display=false,bool inputs=fa
     return fn;
 }
 
-std::string microsoft_function(View raw) {
-    const auto fn=ms_function(raw,true);
+std::string microsoft_function(View raw,bool public_display=false) {
+    if (public_display && (raw.starts_with("??2@YA") || raw.starts_with("??3@YA")) &&
+        raw.ends_with("@Z") && raw.find_first_not_of("?@_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==View::npos)
+        return raw[2]=='2' ? "operator new" : "operator delete";
+    const auto fn=ms_function(raw,true,false,public_display);
     if (!fn) return {};
     const auto &names=fn->names;
     auto count=fn->count;
@@ -260,9 +312,9 @@ std::string cpp_function(const Image &image,View raw) {
     if (!image.symbols && raw.starts_with('?')) return microsoft_function(raw);
     if (image.is_macho() && raw.starts_with("__Z")) raw.remove_prefix(1);
     // Keep version tags, compiler clones, special names and thunks exact.
-    if (raw.size()<4 || raw.size()>256 || !raw.starts_with("_Z") ||
+    if (raw.size()<4 || raw.size()>1024 || !raw.starts_with("_Z") ||
         raw[2]=='G' || raw[2]=='T' || raw[2]=='Z' || raw.find_first_of(".@$")!=raw.npos) return {};
-    char input[257],out[192]{};
+    char input[1025],out[192]{};
     std::copy(raw.begin(),raw.end(),input);
     input[raw.size()]='\0';
     if (!itanium::Demangle(input,out,sizeof(out))) return {};
@@ -399,8 +451,8 @@ DebugTypes::ReturnHint DebugTypes::ReturnHint::msvc_export(const Image &image,st
     return MsTypes{fn->signature}.read(*fn);
 }
 
-std::string compact_cpp_symbol(const Image &image,View raw,bool repeated) {
-    auto fn=cpp_function(image,raw);
+namespace {
+std::string abbreviation(std::string fn,bool repeated) {
     // A repeat retains its exact address. Only abbreviate an ordinary
     // function identifier, never a conversion operator or a special name.
     if (repeated) {
@@ -416,9 +468,136 @@ std::string compact_cpp_symbol(const Image &image,View raw,bool repeated) {
     return fn;
 }
 
+} // namespace
+
+std::string compact_cpp_symbol(const Image &image,View raw,bool repeated) {
+    auto fn=cpp_function(image,raw);
+    if (fn.empty() && raw.size()>64 && raw.starts_with("_Z")) {
+        // Keep clone identity. Neither the unadorned name nor the clone
+        // inherits a signature here. Versions and other suffixes stay raw.
+        const auto pos=raw.find('.');
+        auto tag=pos==raw.npos ? View{} : raw.substr(pos);
+        if (tag.starts_with(".isra.")) tag.remove_prefix(6);
+        else if (tag.starts_with(".constprop.")) tag.remove_prefix(11);
+        else tag={};
+        if (!tag.empty() && tag.size()<=10 && tag.find_first_not_of("0123456789")==View::npos) {
+            fn=cpp_function(image,raw.substr(0,pos));
+            if (!fn.empty()) fn+=raw.substr(pos);
+        }
+    }
+    return abbreviation(std::move(fn),repeated);
+}
+
+// A PE incremental-link table is outside function ranges and consists of
+// adjacent rel32 thunks. Isolated tail calls, hot-patch slots, and jumps
+// into the middle of a body do not establish a second entry point.
+std::optional<std::uint32_t> Image::incremental_target(std::uint32_t entry) const {
+    if (symbols || dump || pe.machine!=0x8664 || !pe.pe64 || !entry || entry>=pe.image_size) return {};
+    const auto code=at(entry,true);
+    if (code.size()<5 || code.front()!=0xe9 || runtime_piece(entry)) return {};
+    for (unsigned before: {5u,0u,10u}) {
+        if (entry<before) continue;
+        const auto start=entry-before;
+        const auto data=at(start,true);
+        if (data.size()<15 || pe.image_size-start<15 || data[0]!=0xe9 || data[5]!=0xe9 || data[10]!=0xe9 ||
+            !contiguous_code(start,15) || !readonly_section(start,15,true) ||
+            !loader_unchanged(start,15)) continue;
+        bool valid=true;
+        std::uint32_t result=0;
+        for (unsigned i=0;i<15;++i) {
+            if (runtime_piece(start+i)) {valid=false;break;}
+            if (i%5) continue;
+            std::int32_t delta;
+            std::memcpy(&delta,data.data()+i+1,4);
+            const auto dest=std::int64_t(start)+i+5+delta;
+            if (dest<=0 || dest>=pe.image_size || (dest>=start && dest<start+15)) {valid=false;break;}
+            const auto target=static_cast<std::uint32_t>(dest);
+            if (at(target,true).empty()) {valid=false;break;}
+            if (i==before) result=target;
+        }
+        if (!valid || !result) continue;
+        if (const auto fn=runtime_piece(result);fn && (fn->entry!=result || fn->begin!=result)) return {};
+        return result;
+    }
+    return {};
+}
+
+std::string Image::public_callee(std::uint32_t target,bool repeated) const {
+    if (project || symbols || !input_path || go_code(target)) return {};
+    const auto *local=local_pdb();
+    if (!local || !local->available()) return {};
+    auto raw=local->public_label(*this,target);
+    if (raw.empty())
+        if (const auto implementation=incremental_target(target))
+            raw=local->public_label(*this,*implementation);
+    if (raw.starts_with('?')) {
+        auto fn=microsoft_function(raw,true);
+        if (fn.size()<=96) return abbreviation(std::move(fn),repeated);
+    }
+    return {};
+}
+
+// A header is a navigation shortcut to a witnessed operation, not a claim
+// that a whole routine is equivalent to that operation. Keep overloads and
+// compiler clones separate even when their abbreviated names are equal.
+NativeAnswer library_outline(const Image &image,const FunctionCode &code,FunctionBody &body,bool map) {
+    NativeAnswer result;
+    if (image.project || code.fragment || code.inferred || code.windowed || code.overlap ||
+        !code.bound || !code.partial.empty() || code.resume_rva) return result;
+    const auto size=body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size();
+    if (size<=2*default_native_limit || code.ops.size()>4096) return result;
+
+    std::array<std::uint32_t,default_native_limit> visible;
+    for (unsigned i=0;i<visible.size();++i)
+        visible[i]=(body.compact_rows.empty() ? body.rows[i] : body.compact_at(body.compact_rows[i])).rva;
+    struct Operation {
+        std::string name;
+        std::uint32_t target;
+        std::vector<std::uint32_t> sites;
+    };
+    std::vector<Operation> actions;
+    std::unordered_set<std::uint32_t> checked;
+    for (const auto &[ip,op]:code.ops) {
+        if (op.ins.meta.category!=ZYDIS_CATEGORY_CALL || op.no_return || !op.direct ||
+            !op.ins.raw.imm[0].is_relative) continue;
+        const auto target=*op.direct;
+        if (auto it=std::ranges::find(actions,target,&Operation::target);it!=actions.end()) {
+            it->sites.push_back(ip);
+            continue;
+        }
+        if (actions.size()==2 || !checked.emplace(target).second) continue;
+        if (std::ranges::find(visible,ip)!=visible.end()) continue;
+
+        // Classify the referenced declaration, never a substring or the
+        // caller's name. A raw mangled name cannot contain C++ scope tokens.
+        auto raw=image.display_name(target,1024);
+        auto name=compact_cpp_symbol(image,raw,false);
+        if (raw.empty()) {
+            name=import_thunk_name(image,target,true);
+            if (name.empty()) name=image.public_callee(target);
+            else if (name.starts_with("got:")) name.erase(0,4);
+            else if (const auto pos=name.rfind('!');pos!=name.npos) name.erase(0,pos+1);
+        }
+        if (!name.starts_with("std::") || name.size()>80) continue;
+        actions.push_back({std::move(name),target,{ip}});
+    }
+    for (auto &op:actions) {
+        auto text="call "+op.name+" +0x"+hex_rva(op.target);
+        if (op.sites.size()>1) text+=" x"+std::to_string(op.sites.size());
+        auto &line=result.lines.emplace_back(NativeLine{op.sites.front(),std::move(text)});
+        if (map) {
+            line.has_sources=true;
+            auto &group=result.sources.emplace_back();
+            group.rvas=std::move(op.sites);
+            group.ends.push_back(static_cast<std::uint32_t>(group.rvas.size()));
+        }
+    }
+    return result;
+}
+
 std::string Image::compact_callee(std::uint32_t target,bool repeated) const {
     if (project) if (auto label=project->label(target);!label.empty()) return std::string(label);
-    auto name=display_name(target,256);
+    auto name=display_name(target,1024);
     if (!name.empty()) {
         if (go_code(target))
             return "+0x"+hex_rva(target)+(repeated || name.size()>96 ? "" : " -> "+name);
@@ -430,7 +609,9 @@ std::string Image::compact_callee(std::uint32_t target,bool repeated) const {
             return "+0x"+hex_rva(target)+" -> "+fn;
     }
     auto where="+0x"+hex_rva(target);
+    const bool unlabeled=name.empty();
     name=import_thunk_name(*this,target,true,repeated);
+    if (name.empty() && unlabeled) name=public_callee(target,repeated);
     if (name.empty()) return where;
     return where+" -> "+name;
 }

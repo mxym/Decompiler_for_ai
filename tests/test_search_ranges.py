@@ -1,5 +1,6 @@
 """Exercise batch filters and sparse-file boundaries through the public CLI."""
 import ctypes
+import hashlib
 import json
 import struct
 import zlib
@@ -22,9 +23,19 @@ def sparse(file):
         None, 0, None, 0, ctypes.byref(returned), None))
 
 
+def content_stamp(path):
+    root = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(512 << 10):
+            root.update(hashlib.sha256(chunk).hexdigest().encode("ascii"))
+    return f"ARSCHK01content-512k-v1:{path.stat().st_size}:{root.hexdigest()}".encode("ascii")
+
+
 def check_saved_index(path, created, budget):
     # Windows search indexes require a file version independent of timestamps.
     # Detect the volume capability separately from whether DFA wrote a file.
+    saved, = created
+    assert saved.stat().st_size < budget
     if os.name == "nt":
         kernel = ctypes.windll.kernel32
         root = ctypes.create_unicode_buffer(32768)
@@ -32,10 +43,9 @@ def check_saved_index(path, created, budget):
         assert kernel.GetVolumePathNameW(str(path), root, len(root))
         assert kernel.GetVolumeInformationW(root.value, None, 0, None, None, ctypes.byref(flags), None, 0)
         if not flags.value & 0x02000000:  # FILE_SUPPORTS_USN_JOURNAL
-            assert not created, created
-            return None
-    saved, = created
-    assert saved.stat().st_size < budget
+            # A timestamp may locate a cache file. Only an independently
+            # verified digest of every byte admits a negative block mask.
+            assert saved.read_bytes().startswith(content_stamp(path)), saved
     return saved
 
 
@@ -622,12 +632,15 @@ def main():
         blocks=(dense.stat().st_size+(256<<10)-1)//(256<<10)
         payload=b"\xff"*(64*blocks)
         legacy=b"ARSBLK01"+struct.pack("<I",zlib.crc32(payload))+payload
-        if saved is None:
-            # No disk cache key on this volume. Keep a foreign index in
-            # the cache directory to check isolation and directory traversal.
-            print("[INFO] No USN journal support, checked that no index was published")
-            saved=cache/"dfa-xrefs-v1"/"foreign.qix"
-            saved.parent.mkdir(parents=True,exist_ok=True)
+        if saved.read_bytes().startswith(b"ARSCHK01"):
+            prefix=content_stamp(dense)
+            # A structurally valid negative mask with the wrong content
+            # fingerprint must not hide any existing matches.
+            bad=prefix[:-1]+(b"0" if prefix[-1:]!=b"0" else b"1")
+            negative=bytes(len(payload))
+            saved.write_bytes(bad+b"ARSBLK01"+struct.pack("<I",zlib.crc32(negative))+negative)
+            assert query(binary,dense,words,"--search-ignore-case")==expected_rows
+            legacy=prefix+legacy
         saved.write_bytes(legacy)
         assert query(binary,dense,words,"--search-index","--search-ignore-case")==expected_rows
         assert session_hits(binary, dense, ["Control02Test"], "--search-ignore-case") == [

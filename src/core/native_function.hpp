@@ -17,6 +17,7 @@ extern "C" {
 #include <tuple>
 
 namespace dfa::native {
+struct SysVCall;
 // The first exceptional exit must not hide an independent missing edge
 // discovered later. A reason is emitted at most once per function.
 inline void note_incomplete(std::string &partial,std::string_view reason) {
@@ -28,6 +29,17 @@ struct TransferNote {
     // A complete same-block MOV from an ordinary IAT slot. Keep this
     // separate from display-only alternatives and ABI qualifications.
     bool register_import=false;
+    // Retain the actual targets for [*]. Never parse a formatted
+    // transfer note to infer either the addresses or the condition.
+    struct Choices {
+        std::vector<std::uint32_t> targets;
+        std::string first_if;
+    };
+    std::shared_ptr<const Choices> choices;
+    std::size_t storage_bytes() const {
+        return text.capacity()+(choices ? sizeof(Choices)+2*sizeof(void*)+
+            choices->targets.capacity()*sizeof(std::uint32_t)+choices->first_if.capacity() : 0);
+    }
 };
 using TransferNotes=std::map<std::uint32_t,TransferNote>;
 using CallbackNotes=std::map<std::uint32_t,std::string>;
@@ -73,6 +85,8 @@ struct FlowListing : AssemblyListing {
 // Check the gap after a final NOP up to an independent runtime entry.
 // This proves only that there is no additional local edge in that gap.
 bool padded_runtime_exit(const Image &image,std::uint32_t entry,std::uint32_t end);
+bool padded_runtime_exit(const Image &image,std::uint32_t entry,std::uint32_t end,
+                         std::uint32_t last,unsigned length);
 inline void append_transfer(const TransferNotes &notes,std::uint32_t ip,std::string &text) {
     if (const auto it=notes.find(ip); it!=notes.end()) text+=it->second.text;
 }
@@ -92,6 +106,8 @@ std::vector<CallbackBinding> callback_bindings(const Image &image,FlowSession &f
                                                std::uint32_t site,const CallerLookup &lookup);
 CallbackNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
                              std::span<const std::uint32_t> sites,CallCases *cases=nullptr);
+std::optional<NativeAnswer> target_page(const Image &image,FlowSession &flow,FlowRange range,std::uint32_t site,
+                                        unsigned limit,unsigned skip,bool source_map);
 enum class TransferView { Full, Edges };
 struct RelativeArmTable {
     std::uint32_t jump,base;
@@ -114,7 +130,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
                              TransferNotes &notes,std::vector<std::uint32_t> &destinations,ByteTables *bytes=nullptr,
                              ConditionalTables *conditional=nullptr,std::vector<std::uint32_t> *call_entries=nullptr,
-                             TransferView view=TransferView::Full);
+                             TransferView view=TransferView::Full,const FlowListing *parent=nullptr);
 inline bool register_name(std::string_view name) {
     if (name.size()>5) return false;
     for (int i=ZYDIS_REGISTER_AL;i<=ZYDIS_REGISTER_R15;++i)
@@ -248,9 +264,15 @@ struct FieldCache {
         return slots[(target*0x9e3779b1u)>>23];
     }
 };
+struct FunctionBody;
+struct FunctionCode;
+NativeAnswer library_outline(const Image &image,const FunctionCode &code,FunctionBody &body,bool map);
+
 struct FunctionCode {
     explicit FunctionCode(std::pmr::memory_resource *storage) : ops(storage) {}
     std::pmr::map<std::uint32_t, FunctionOp> ops;
+    // A naked --from at the same byte does not have the table entry proof.
+    std::uint32_t switch_parent=UINT32_MAX;
     std::map<std::uint32_t,OperandNames> operand_names;
     // The expression evaluator loses individual load addresses. It may use
     // a cast only if every access to this argument/offset/width agreed.
@@ -277,6 +299,8 @@ struct FunctionCode {
         bool show_target=false;
         // Physical inputs inferred from the target, for explain only.
         bool observed=false;
+        // Complete local setup matching an ordinary named Win64 import.
+        bool fixed_import=false;
         bool incomplete=false,sequence_setup=false;
         std::uint8_t inputs=0,prepared=0;
         std::uint8_t bytes=0,words=0;
@@ -302,9 +326,15 @@ struct FunctionCode {
         using PreparedValues=std::array<PreparedValue,xmm_base+4>;
         std::shared_ptr<const PreparedValues> prepared_values;
         std::uint8_t vectors=0;
+        // Physical vector stores into already consumed incoming stack slots.
+        // These are separate evidence, never inferred positional arguments.
+        std::uint8_t reused_slot_vectors=0;
+        // Returned output pointers. This alone cannot establish an sret prototype.
+        std::uint8_t result_buffer_candidates=0;
         std::uint8_t negative_literals=0;
         std::uint16_t stack_floating=0;
         std::shared_ptr<const Literals> literals;
+        std::shared_ptr<const SysVCall> sysv;
     };
     std::map<std::uint32_t,KnownCall> known_calls;
     TransferNotes transfers;
@@ -326,6 +356,21 @@ struct FunctionCode {
     bool abi_edges = false;
     bool switch_edges_closed = false;
     bool separate_cleanup = false;
+    // With a closed table link_targets() counts every physical case edge
+    // (including aliases). A pass must still prove its own entry and join
+    // counts, and must not move the dispatch or split its selector proof.
+    bool local_dispatch_closed() const {
+        return switches.empty() || (switch_edges_closed && partial.empty() && !fragment && !overlap &&
+                                    !windowed && !resume_rva);
+    }
+    bool intersects_dispatch(std::uint32_t begin,std::uint64_t end) const {
+        if (end<=begin) return false;
+        for (auto it=switches.lower_bound(begin);it!=switches.end();++it) {
+            if (it->second.suffix_start!=UINT32_MAX) return it->second.suffix_start<end;
+            if (it->second.proof_start<end) return true;
+        }
+        return false;
+    }
     // A one-byte breakpoint may resume at the following instruction.
     // If it is already decoded, local comparisons have known inputs.
     // Scheduling and call grouping require stronger control-flow facts.
@@ -410,10 +455,18 @@ struct FloatResult { unsigned bits=0; bool file_constants=false; };
 unsigned floating_written(const FunctionOp &op,unsigned prior,unsigned width);
 std::optional<std::string> float_leaf(const Image &image, const FunctionCode &code, std::uint32_t entry,
                                       FloatResult &result,std::vector<NativeLine> &fields);
+std::string ordered_float_condition(const FunctionOp &select,const std::string &a,const std::string &b);
+struct ScalarProgram {
+    std::vector<NativeLine> rows;
+    NativeSourceMap sources;
+    unsigned fp_bits=0,gpr_bits=0;
+    bool file_constants=false;
+};
+ScalarProgram ordered_scalars(const Image &,const FunctionCode &,std::uint32_t start);
 // Rows refer to decoded instructions owned by this function's arena.
 enum class BodyRowKind : std::uint8_t {
     Text, Statement, CallSetup, ForwardCall, ReturnValue, FloatReturn, Assembly, ShortAssembly, Vector,
-    Update, PointerLoad, Copy, Stack, MoveList, Condition, LoadedCondition, FlagCondition, Select, SwitchPage
+    Update, PointerLoad, Copy, Stack, MoveList, Condition, LoadedCondition, FlagCondition, Select, SwitchPage, CaseUpdate
 };
 enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken, ElseIf, WhileTaken, BreakIf, BreakUnless, ContinueIf, LatchUnless };
 struct BodyRow {
@@ -432,16 +485,18 @@ struct BodyRow {
     RegionForm region = RegionForm::None;
     std::uint8_t result_bits = 0;
     // One-based chain of original row IDs for merged expressions.
-    std::uint16_t source_rows = 0;
+    std::uint32_t source_rows = 0;
     union {
         // Conditional rows and compact JMP exits. A one-based row id,
         // never a pointer into a vector a layout pass could reallocate.
         std::uint32_t inline_action = 0;
         std::uint32_t first_case;
+        // CaseUpdate only. A physical branch to the common continuation.
+        std::uint32_t case_jump;
         // CallSetup only. One-based entry register per move (three bits).
         std::uint32_t entry_inputs;
     };
-    // One-based link into FunctionBody::projected_e8_sites. A compound
+    // One-based link into FunctionBody::projected_sites. A compound
     // predicate can contain multiple calls and can move between layouts.
     std::uint32_t projected_calls = 0;
     const FunctionOp *op;
@@ -493,22 +548,27 @@ struct FunctionBody {
     std::vector<Cleanup> cleanups;
     // Indirection for compact groups and elided frame bookkeeping.
     std::vector<std::size_t> compact_rows;
+    // Optional full pseudocode layout. Its rows do not share mutable
+    // spelling or pagination state with the compact explanation.
+    std::vector<BodyRow> ordered_rows;
+    bool ordered_checked=false;
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
     // Retain identities across vector moves, joins and reordered arms.
     // Only an explicit mapping request allocates the links. Per-window
     // plans have at most 4096 input instructions.
-    struct SourceLink { std::uint16_t input,previous; };
+    struct SourceLink { std::uint32_t input,previous; };
     std::vector<SourceLink> source_links;
-    bool track_sources=false;
+    bool track_sources=false,sources_incomplete=false;
     void include_source(BodyRow &row,std::size_t id) {
-        if (!track_sources || id>UINT16_MAX || source_links.size()>=UINT16_MAX) return;
-        source_links.push_back({static_cast<std::uint16_t>(id),row.source_rows});
-        row.source_rows=static_cast<std::uint16_t>(source_links.size());
+        if (!track_sources) return;
+        if (id>=UINT32_MAX || source_links.size()>=UINT32_MAX) {sources_incomplete=true;return;}
+        source_links.push_back({static_cast<std::uint32_t>(id),row.source_rows});
+        row.source_rows=static_cast<std::uint32_t>(source_links.size());
     }
     struct ProjectedCall { std::uint32_t site,previous,input,test; };
-    std::vector<ProjectedCall> projected_e8_sites;
+    std::vector<ProjectedCall> projected_sites;
     // Replaying a compact call must preserve all expressions consumed
     // by the original fold. Only full copies can use an entry origin.
     struct ProjectedSetup {
@@ -552,17 +612,29 @@ struct FunctionBody {
     // Applies only to local writes presented by an explicit call query.
     std::optional<bool> call_exits;
     void project_call(BodyRow &row,std::uint32_t site,std::size_t input=UINT32_MAX,std::size_t test=UINT32_MAX) {
-        if (site==UINT32_MAX || projected_e8_sites.size()>=4096) return;
-        projected_e8_sites.push_back({site,row.projected_calls,static_cast<unsigned>(input),static_cast<unsigned>(test)});
-        row.projected_calls=static_cast<std::uint32_t>(projected_e8_sites.size());
+        if (site==UINT32_MAX) return;
+        if (projected_sites.size()>=UINT32_MAX) {sources_incomplete=true;return;}
+        projected_sites.push_back({site,row.projected_calls,static_cast<unsigned>(input),static_cast<unsigned>(test)});
+        row.projected_calls=static_cast<std::uint32_t>(projected_sites.size());
     }
     bool projects(const BodyRow &row,std::uint32_t site) const {
-        for (auto i=row.projected_calls;i;i=projected_e8_sites[i-1].previous)
-            if (projected_e8_sites[i-1].site==site) return true;
+        for (auto i=row.projected_calls;i;i=projected_sites[i-1].previous)
+            if (projected_sites[i-1].site==site) return true;
         return false;
     }
     BodyRow &compact_at(std::size_t index) {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
+    }
+    // Selection, mapping and pagination must use the very same row
+    // coordinates as the requested view, including reordered case arms.
+    std::size_t view_size(bool compact) const {
+        if (compact) return compact_rows.empty() ? rows.size() : compact_rows.size();
+        return ordered_rows.empty() ? rows.size() : ordered_rows.size();
+    }
+    BodyRow &view_at(bool compact,std::size_t index) {
+        if (compact && !compact_rows.empty()) return compact_at(compact_rows[index]);
+        if (!compact && !ordered_rows.empty()) return ordered_rows[index];
+        return rows[index];
     }
     std::size_t assembly_anchor_cost = 0;
     // Nonzero only when the body wraps from the primary region to a
@@ -604,6 +676,11 @@ std::optional<std::uint32_t> shared_epilogue(const Image &image,const FunctionCo
                                               std::span<const RestoreRange> restores);
 std::string dispatch_update(const Image &image,const FunctionCode &code,const BodyRow &load,const BodyRow &use);
 std::string compact_operation(const Image &image,const FunctionCode &code,FunctionBody &body,BodyRow row);
+void compact_case_updates(const Image &image,const FunctionCode &code,FunctionBody &body);
+void compact_key_chains(const Image &image,const FunctionCode &code,FunctionBody &body);
+void order_case_updates(const Image &image,const FunctionCode &code,FunctionBody &body);
+std::string full_case_operation(const Image &,const FunctionCode &,FunctionBody &,BodyRow);
+void structure_cycles(const Image &image,const FunctionCode &code,FunctionBody &body,bool compact);
 // A Win64 frame pointer established after the complete fixed allocation.
 // The saves and bias must also agree with the function's unwind codes.
 struct Win64PointerFrame {
@@ -679,9 +756,22 @@ public:
     }
 };
 
+// A plan lives only with its owning function, including when first built
+// without source-map output. A miss is remembered for subsequent pages.
+struct SeriesView {
+    bool checked=false;
+    std::unique_ptr<NativeAnswer> plan;
+    std::size_t storage_bytes() const;
+    std::optional<NativeAnswer> page(const Image &,FlowRange,const FunctionCode &,
+                                     std::uint32_t limit,std::uint32_t skip,BodyFormat);
+    std::optional<NativeAnswer> page(const Image &,FlowRange,const FlowListing &,
+                                     std::uint32_t limit,std::uint32_t skip,BodyFormat);
+};
+
 // One entry in the per-session cache, bounded by the discovery instruction budget.
 struct RecentFunction {
     InstructionStorage pool;
+    SeriesView series;
     std::optional<FunctionCode> code;
     std::vector<decltype(FunctionCode::ops)::const_iterator> assembly_checkpoints;
     std::uint32_t entry = 0;
@@ -712,6 +802,7 @@ struct RecentFunction {
     void reset(std::uint32_t start) {
         body.reset();
         unwind={};
+        series={};
         assembly_checkpoints.clear();
         code.reset();
         pool.rewind();
@@ -736,6 +827,7 @@ std::optional<std::vector<FlowInstruction>> unwind_call_sites(const Image &image
 NativeAnswer large_cleanup_call(const Image &image,const FlowListing &code,FlowRange range,
                                 const ExceptionPaths &paths,std::optional<std::vector<NativeLine>> &cache,
                                 std::uint32_t pc,unsigned limit,unsigned skip);
+void collect_split_landing_pads(const Image &image,FlowRange range,ExceptionPaths &paths);
 // Bounded reachability for independent call setup checks. Verified
 // exception roots are entry barriers, never normal predecessor edges.
 FlowListing peer_listing(const Image &image,FlowRange range,const ExceptionPaths *cleanups);
@@ -744,11 +836,16 @@ FlowListing peer_listing(const Image &image,FlowRange range,const ExceptionPaths
 NativeAnswer apx_assembly_page(const Image &image,FlowRange range,unsigned limit,unsigned skip,
                                BodyFormat format,const FlowListing *listing=nullptr);
 bool listed_call(const Image &image,const FlowInstruction &item,BodyFormat format,const TransferNotes *transfers);
+// Borrowed only for this decode. Only the parent RVA enters the cache key.
+struct SelectedArm {
+    const FlowListing *listing=nullptr;
+    std::uint32_t owner=UINT32_MAX;
+};
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
                               bool fragment = false, bool *large = nullptr,BodyFormat format={},
                               const FlowListing *listing=nullptr,FieldCache *cache=nullptr,
-                              const ExceptionPaths *exception_paths=nullptr);
+                              const ExceptionPaths *exception_paths=nullptr,SelectedArm arm={});
 
 // A transient view used while preparing a decoded window. Its source
 // index belongs to the listing and is also used by direct call queries.
@@ -760,7 +857,10 @@ struct CallWindow {
 // Each function keeps its row offsets. All large functions in the session
 // share the heavier decoded windows, including their reusable operand pools.
 struct LargeBodyPages {
-    using Offsets = std::vector<std::array<std::size_t,2>>;
+    struct Offsets {
+        std::vector<std::array<std::size_t,2>> rows;
+        SeriesView series;
+    };
     struct Window {
         RecentFunction function;
         FlowRange range{};
@@ -769,6 +869,6 @@ struct LargeBodyPages {
     std::list<Window> recent;
     NativeAnswer page(const Image &image, FlowRange range, Offsets &offsets, const CallWindow &view,
                       NativeMode mode, std::uint32_t limit, std::uint32_t skip,BodyFormat format={},
-                      unsigned outline_count=0,bool local_writes=false);
+                      unsigned outline_count=0,bool local_writes=false,bool anchor_probe=false);
 };
 } // namespace dfa::native

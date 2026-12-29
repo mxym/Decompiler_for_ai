@@ -106,11 +106,31 @@ Shape shape(ZydisMnemonic m,ZydisInstructionCategory cat) {
 bool masked(const ZydisDecodedInstruction &ins) {
     return ins.avx.mask.reg>ZYDIS_REGISTER_K0 && ins.avx.mask.reg<=ZYDIS_REGISTER_K7;
 }
+// VEX.128 VPINSRD takes the inserted dword from a scalar register
+// and all other dwords from the first source before the write.
+bool dword_insert(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
+    return ins.mnemonic==ZYDIS_MNEMONIC_VPINSRD && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX &&
+        ins.avx.vector_length==128 && ins.operand_count_visible==4 &&
+        v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && v[0].size==128 &&
+        v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && v[1].size==128 &&
+        v[0].reg.value>=ZYDIS_REGISTER_XMM0 && v[0].reg.value<=ZYDIS_REGISTER_XMM15 &&
+        v[1].reg.value>=ZYDIS_REGISTER_XMM0 && v[1].reg.value<=ZYDIS_REGISTER_XMM15 &&
+        v[2].type==ZYDIS_OPERAND_TYPE_REGISTER && v[2].size==32 &&
+        v[2].reg.value>=ZYDIS_REGISTER_EAX && v[2].reg.value<=ZYDIS_REGISTER_R15D &&
+        v[3].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
+}
 }
 XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,unsigned wanted) {
     XmmWrite w;
     w.affected=wanted;
     if (!ins.operand_count_visible || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return w;
+    if (dword_insert(ins,v)) {
+        const auto slot=1u<<(v[3].imm.value.u&3);
+        w.known=true;
+        w.inputs[1]=wanted&~slot;
+        if (wanted&slot) w.inputs[2]=1;
+        return w;
+    }
     const auto spec=shape(ins.mnemonic,ins.meta.category);
     unsigned arg[5]{}, n=0;
     for (unsigned i=0;i<ins.operand_count_visible;++i) {
@@ -124,12 +144,21 @@ XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
         return v[a].type==ZYDIS_OPERAND_TYPE_REGISTER && v[b].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                v[a].reg.value==v[b].reg.value;
     };
+    const auto low=wanted&spec.low, upper=wanted&~spec.low;
+    const auto controlled=spec.form==ScalarMove || spec.form==Binary ||
+        spec.form==Unary || spec.form==Fma ? low : wanted;
+    const auto zeroing=masked(ins) && ins.avx.mask.mode==ZYDIS_MASK_MODE_ZEROING;
     auto copy=[&](unsigned src,unsigned dst_lanes,unsigned src_lanes) {
-        if (dst_lanes==src_lanes && same(0,src)) w.affected&=~dst_lanes;
+        if (dst_lanes==src_lanes && same(0,src)) {
+            // A self-copy is a definition under {z}. Only the explicit
+            // source supplies enabled lanes, even if it aliases the result.
+            const auto selected=zeroing ? dst_lanes&controlled : 0;
+            w.affected&=~(dst_lanes&~selected);
+            w.inputs[src]|=selected;
+        }
         else w.inputs[src]|=src_lanes;
     };
     w.known=true;
-    const auto low=wanted&spec.low, upper=wanted&~spec.low;
     switch (spec.form) {
     case Copy: copy(last,wanted,wanted); break;
     case Low: copy(last,low,low); w.zero=upper; break;
@@ -205,20 +234,42 @@ XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
         break;
     default: break;
     }
-    if (masked(ins)) {
-        const auto controlled=spec.form==ScalarMove || spec.form==Binary || spec.form==Unary || spec.form==Fma ? low : wanted;
-        if (controlled) {
-            w.masked=true;
-            if (ins.avx.mask.mode==ZYDIS_MASK_MODE_ZEROING) {
-                w.inputs[0]|=controlled&~w.affected;
-                w.affected|=controlled;
-            }
-            else { w.inputs[0]|=controlled; w.zero&=~controlled; }
+    if (masked(ins) && (controlled&w.affected)) {
+        w.masked=!zeroing || (controlled&w.affected&~w.zero);
+        if (!zeroing) {
+            w.inputs[0]|=controlled&w.affected;
+            w.zero&=~controlled;
         }
     }
     return w;
 }
+// Narrow a masked register copy only when a proved k-register value
+// determines each enabled element. Byte and word copies can combine
+// enabled and disabled elements within one 32-bit provenance lane.
+void xmm_copy_mask(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,
+                   std::uint64_t mask,XmmWrite &write) {
+    if (!write.masked || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX ||
+        shape(ins.mnemonic,ins.meta.category).form!=Copy || ins.operand_count_visible!=3 ||
+        v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || v[1].reg.value!=ins.avx.mask.reg ||
+        v[2].type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(v[2].reg.value)<0) return;
+    const auto bits=v[0].element_size;
+    if (bits!=8 && bits!=16 && bits!=32 && bits!=64) return;
+    for (unsigned lane=0;lane<4;++lane) {
+        const unsigned first=lane*32/bits, last=(lane*32+31)/bits;
+        const auto controls=((1u<<(last-first+1))-1)<<first;
+        const auto bit=1u<<lane;
+        if (!(write.affected&bit)) continue;
+        if ((mask&controls)==controls) write.inputs[0]&=~bit;
+        if (!(mask&controls)) {
+            write.inputs[2]&=~bit;
+            if (ins.avx.mask.mode==ZYDIS_MASK_MODE_ZEROING) write.zero|=bit;
+        }
+    }
+}
+
 unsigned xmm_use_lanes(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,unsigned id) {
+    if (dword_insert(ins,v) && xmm_id(v[1].reg.value)==int(id))
+        return 15u&~(1u<<(v[3].imm.value.u&3));
     const auto spec=shape(ins.mnemonic,ins.meta.category);
     auto bits=scalar_compare_width(ins.mnemonic);
     switch (ins.mnemonic) {
@@ -247,10 +298,150 @@ unsigned xmm_use_lanes(const ZydisDecodedInstruction &ins,const ZydisDecodedOper
     }
     return 15;
 }
+bool xmm_constant_mask(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
+    // Same-source integer comparisons produce a constant. Neither
+    // masked writes nor floating comparisons share that guarantee.
+    if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) return false;
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_PCMPEQB:case ZYDIS_MNEMONIC_PCMPEQW:
+    case ZYDIS_MNEMONIC_PCMPEQD:case ZYDIS_MNEMONIC_PCMPEQQ:
+    case ZYDIS_MNEMONIC_VPCMPEQB:case ZYDIS_MNEMONIC_VPCMPEQW:
+    case ZYDIS_MNEMONIC_VPCMPEQD:case ZYDIS_MNEMONIC_VPCMPEQQ:
+    case ZYDIS_MNEMONIC_PCMPGTB:case ZYDIS_MNEMONIC_PCMPGTW:
+    case ZYDIS_MNEMONIC_PCMPGTD:case ZYDIS_MNEMONIC_PCMPGTQ:
+    case ZYDIS_MNEMONIC_VPCMPGTB:case ZYDIS_MNEMONIC_VPCMPGTW:
+    case ZYDIS_MNEMONIC_VPCMPGTD:case ZYDIS_MNEMONIC_VPCMPGTQ:break;
+    default:return false;
+    }
+    const auto n=ins.operand_count_visible;
+    return (n==2 || n==3) && v[n-1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        v[n-2].type==ZYDIS_OPERAND_TYPE_REGISTER && v[n-1].reg.value==v[n-2].reg.value &&
+        xmm_id(v[n-1].reg.value)>=0;
+}
+
+void WinVectorInputs::join(const WinVectorInputs &other) {
+    for (auto pending=other.active;pending;pending&=pending-1) {
+        const auto i=std::countr_zero(pending);
+        bytes[i]|=other.bytes[i];
+    }
+    active|=other.active;
+}
+bool WinVectorInputs::covers(const WinVectorInputs &other) const {
+    if (other.active&~active) return false;
+    for (auto pending=other.active;pending;pending&=pending-1) {
+        const auto i=std::countr_zero(pending);
+        if (other.bytes[i]&~bytes[i]) return false;
+    }
+    return true;
+}
+namespace {
+unsigned dword_bytes(unsigned lanes) {
+    return ((lanes&1u) ? 0x000fu : 0u) | ((lanes&2u) ? 0x00f0u : 0u) |
+           ((lanes&4u) ? 0x0f00u : 0u) | ((lanes&8u) ? 0xf000u : 0u);
+}
+unsigned insert_width(ZydisMnemonic m) {
+    switch (m) {
+    case ZYDIS_MNEMONIC_PINSRB:case ZYDIS_MNEMONIC_VPINSRB:return 1;
+    case ZYDIS_MNEMONIC_PINSRW:case ZYDIS_MNEMONIC_VPINSRW:return 2;
+    case ZYDIS_MNEMONIC_PINSRD:case ZYDIS_MNEMONIC_VPINSRD:return 4;
+    case ZYDIS_MNEMONIC_PINSRQ:case ZYDIS_MNEMONIC_VPINSRQ:return 8;
+    default:return 0;
+    }
+}
+unsigned extract_width(ZydisMnemonic m) {
+    switch (m) {
+    case ZYDIS_MNEMONIC_PEXTRB:case ZYDIS_MNEMONIC_VPEXTRB:return 1;
+    case ZYDIS_MNEMONIC_PEXTRW:case ZYDIS_MNEMONIC_VPEXTRW:return 2;
+    case ZYDIS_MNEMONIC_PEXTRD:case ZYDIS_MNEMONIC_VPEXTRD:
+    case ZYDIS_MNEMONIC_EXTRACTPS:case ZYDIS_MNEMONIC_VEXTRACTPS:return 4;
+    case ZYDIS_MNEMONIC_PEXTRQ:case ZYDIS_MNEMONIC_VPEXTRQ:return 8;
+    default:return 0;
+    }
+}
+unsigned element_bytes(unsigned width,std::uint64_t index) {
+    return ((1u<<width)-1)<<(width*(index&(16/width-1)));
+}
+} // namespace
+
+bool win64_extended_xmm_read(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,
+                             WinVectorInputs &live) {
+    if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL)
+        for (unsigned i=0;i<16;++i) live.set(i,0);
+    if (!live || !ins.operand_count_visible) return false;
+    unsigned mentions=0;
+    for (unsigned i=0;i<ins.operand_count_visible;++i) {
+        if (v[i].type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
+        const auto x=xmm_id(v[i].reg.value);
+        if (x>=0 && live.bytes[x]) mentions|=1u<<i;
+    }
+    if (!mentions) return false;
+    const bool vector_dest=v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(v[0].reg.value)>=0 &&
+        (v[0].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE);
+    const auto effect=vector_dest ? xmm_write(ins,v,15) : XmmWrite{};
+    const bool constant=xmm_constant_mask(ins,v);
+    const auto n=ins.operand_count_visible;
+    if (n>=3 && v[n-1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !masked(ins)) {
+        const auto insert=insert_width(ins.mnemonic);
+        if (insert && vector_dest && v[0].size==128 && (n==3 || n==4) &&
+            v[n-3].type==ZYDIS_OPERAND_TYPE_REGISTER && v[n-3].size==128) {
+            const int old=xmm_id(v[n-3].reg.value);
+            if (old>=0) {
+                live.set(xmm_id(v[0].reg.value),
+                         live.bytes[old]&~element_bytes(insert,v[n-1].imm.value.u));
+                return false;
+            }
+        }
+        const auto extract=extract_width(ins.mnemonic);
+        if (extract && n==3 && (mentions&2) && v[1].size==128)
+            return (live.bytes[xmm_id(v[1].reg.value)]&element_bytes(extract,v[2].imm.value.u))!=0;
+    }
+    // CVTSI2SD followed by MOVAPS transfers two unmodified upper
+    // lanes. Defer only those lanes, keeping them observable after
+    // the copy. A real low input must still veto the ordinary ABI.
+    if (vector_dest && ins.operand_count_visible==2 && (mentions&2u) &&
+        v[0].size==128 && v[1].size==128 && xmm_full_copy(ins) && !masked(ins) &&
+        v[0].actions==ZYDIS_OPERAND_ACTION_WRITE) {
+        const auto dst=xmm_id(v[0].reg.value),src=xmm_id(v[1].reg.value);
+        const auto old=live.bytes[src];
+        if (!(old&15u)) {
+            live.set(dst,old);
+            return false;
+        }
+    }
+    for (unsigned i=0;i<ins.operand_count_visible;++i) {
+        if (!(mentions&(1u<<i)) || constant) continue;
+        const auto x=xmm_id(v[i].reg.value);
+        // Implicit upper-lane preservation is not itself a consumption.
+        const auto read=effect.known ? effect.inputs[i] :
+            (v[i].actions&ZYDIS_OPERAND_ACTION_MASK_READ) ? xmm_use_lanes(ins,v,x) : 0u;
+        if (live.bytes[x]&dword_bytes(read)) return true;
+    }
+    if ((mentions&1) && vector_dest && !effect.masked &&
+        !(v[0].actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) {
+        const auto kill=constant ? 15u : effect.known ? effect.affected :
+            v[0].actions==ZYDIS_OPERAND_ACTION_WRITE && v[0].size>=128 ? 15u : 0u;
+        const auto dst=xmm_id(v[0].reg.value);
+        live.set(dst,live.bytes[dst]&~dword_bytes(kill));
+    }
+    return false;
+}
+
 unsigned xmm_packed_float_bits(const ZydisDecodedInstruction &ins) {
     const auto spec=shape(ins.mnemonic,ins.meta.category);
     if (spec.form!=Packed || !spec.low || masked(ins)) return 0;
     return spec.low==1 ? 32u : 64u;
+}
+bool xmm_integer_conversion(const ZydisDecodedInstruction &ins) {
+    if (masked(ins)) return false;
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_CVTSI2SS: case ZYDIS_MNEMONIC_VCVTSI2SS:
+    case ZYDIS_MNEMONIC_CVTSI2SD: case ZYDIS_MNEMONIC_VCVTSI2SD:
+    case ZYDIS_MNEMONIC_VCVTUSI2SS: case ZYDIS_MNEMONIC_VCVTUSI2SD:
+        return true;
+    default:
+        return ins.meta.category==ZYDIS_CATEGORY_CONVERT &&
+               !xmm_scalar_result_bits(ins) && xmm_numeric_source_bits(ins)!=0;
+    }
 }
 unsigned xmm_numeric_source_bits(const ZydisDecodedInstruction &ins) {
     if (masked(ins)) return 0;

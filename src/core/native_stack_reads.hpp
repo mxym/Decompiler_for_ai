@@ -1,8 +1,23 @@
 #pragma once
 #include "native_call_inputs.hpp"
+#include "Zydis.h"
 #include <memory>
+#include <string>
 
 namespace dfa::native {
+// Exact, unchanged pointers loaded from read-only non-delay IAT slots.
+// Shared by the primary ABI walk and the separate entry-use audit. A
+// slot identifies its owner in the loaded image, never an arbitrary VA.
+struct WinImportRegisters {
+    std::array<std::uint32_t,16> slots{};
+    unsigned live=0;
+    bool operator==(const WinImportRegisters &) const = default;
+    void merge(const WinImportRegisters &);
+    void step(const Image &,std::uint32_t ip,const ZydisDecodedInstruction &,const ZydisDecodedOperand *);
+    std::string name(const Image &,std::uint32_t ip,const ZydisDecodedInstruction &,
+                     const ZydisDecodedOperand &) const;
+    void call(bool fixed);
+};
 struct WinReadLinks;
 // Independently verifiable pre-write uses, indexed by physical
 // position. The bitmaps describe bytes for integers and stack slots,
@@ -13,6 +28,10 @@ struct WinEntryReads {
     // scalar is ultimately consumed. Numeric precision needs its
     // own evidence, separate from either of the two read masks.
     std::array<std::uint8_t,4> consumed{},numeric{};
+    // IEEE exponent checks on exact low-lane bit copies, by width.
+    // Never sufficient to assign a scalar type without the caller.
+    std::array<std::uint8_t,4> exponent{};
+    std::uint8_t closed_classifier=0;
     WinStackWidths bytes{};
     // Lanes consumed after register transports. They may refine an
     // oversized load only in a closed walk with no address escape.
@@ -20,27 +39,75 @@ struct WinEntryReads {
     // Physical reads include transports. This mask counts the
     // incoming GPR bytes that reach a real consumer as well.
     std::array<std::uint8_t,4> demanded{};
+    // Direct GPR dereference at offset zero before a write or call
+    // can change the pointee. Only for a checked by-address relay.
+    std::array<std::uint8_t,4> pointed_bits{};
+    // A full original argument stored through a different argument,
+    // directly or after one intact relay into a verified helper.
+    std::uint8_t stored_inputs=0;
+    // A saved home value reloaded into the same position in a
+    // freshly populated outgoing bank. Still a transport, not a
+    // consumer. Keep it separate from arithmetic / address reads.
+    std::array<std::uint8_t,4> restored{},routed{};
     bool escaped=false;
+    bool local_escape=false,nonhome_escape=false;
     // An arithmetic use gives a scalar interpretation. A bit copy
     // alone has no numeric type.
     std::uint16_t floating=0;
+    // Typed low lanes loaded from these physical stack slots and
+    // consumed after one or more moves, for direct relays only.
+    std::uint32_t scalar_slots=0;
+    std::uint16_t scalar_conflict=0;
     std::uint8_t typed=0;
     bool complete=false,normal=false,scalar_result=false,conflict=false;
+    // Every normal exit has its own full accumulator value. Even
+    // this does not exclude a pass-through XMM0 without a matching
+    // accumulator use at the precise caller, with no vector use.
+    bool integer_exits=false,touches_xmm0=false;
+    // A return instruction immediately after an independent, full
+    // return-register definition, with no runtime function record.
+    bool unframed_return=false;
+    // Every normal exit returns the value (including null) from a
+    // verified allocator. No lifetime or ownership claim is implied.
+    bool allocator_result=false;
+    bool terminated=false;
     // Incoming RCX/RDX written before use and returned in RAX on
     // every normal path. An incidental pointer return is not enough.
     std::uint8_t returned_storage=0;
+    // Additional vetoes for *displaying* a possible return buffer.
+    // Do not change the conservative physical-only ABI classification.
+    std::uint8_t buffer_exclusions=0;
     bool independent_return=false;
     // Original values still in argument locations on entry to a
     // nested call. They may be forwarded even without a local read.
     std::uint8_t through=0,prior_contents=0,modified=0;
     bool self_call=false,indexed=false;
+    // Complete physical register inspection only. Never authorizes
+    // a width, count, or absence of stack inputs for this function.
+    bool registers_only=false;
+    std::uint8_t saved_home=0;
+    // Present only when all self edges independently re-establish
+    // this same contiguous bank. A scalar reduction also needs a
+    // corresponding result consumer at the outer call.
+    std::array<std::uint8_t,4> self_inputs{};
+    std::uint8_t self_scalar=0;
+    // No read, write or address dependency on a reachable instruction.
+    // GPRs are in the low nibble, XMM0..3 in the high nibble. Only a
+    // complete leaf or a checked scalar recurrence can publish this.
+    std::uint8_t untouched=0;
     std::uint8_t untraced=0,downstream=0;
     std::uint16_t return_lanes=0;
+    std::uint8_t return_kinds=0;
+    // An unchanged XMM1..3 reaching XMM0 on one arm and an actual
+    // same-precision scalar computation on another. The caller must
+    // still produce a fresh scalar of that precision.
+    unsigned returned_scalar(unsigned ordinal) const;
     std::shared_ptr<const WinReadLinks> links;
 };
 
 inline constexpr unsigned win64_read_limit=2048;
 inline constexpr unsigned win64_helper_limit=192;
+inline constexpr unsigned win64_relay_limit=512;
 
 // A bounded refinement of one call only. All selected literal
 // registers must be complete, including their upper dwords.
@@ -51,10 +118,27 @@ struct WinPathInputs {
 };
 WinEntryReads win64_path_reads(const Image &,std::uint32_t target,unsigned &work,const WinPathInputs &);
 struct FunctionCode;
+struct FunctionOp;
+std::uint8_t win64_residual_inputs(const Image &,std::uint32_t ip,const FunctionOp &,
+                                    std::uint8_t pending);
 WinEntryReads win64_stack_reads(const Image &,std::uint32_t target,unsigned &work,
                                const FunctionCode *owner=nullptr);
+WinEntryReads win64_unframed_return(const Image &,std::uint32_t target,unsigned &work);
 // Resolve only direct forwarding edges needed by a register-only
 // question. The original cache never contains transitive evidence.
 void win64_forwarded_reads(const Image &,WinEntryReads &,unsigned &work);
+// Only prove consumption of missing integer bytes. No inference
+// of count or stack width from the register transport itself.
+void win64_check_suffix(const Image &,std::uint32_t target,CallInputs &);
+void win64_integer_consumers(const Image &,WinEntryReads &,unsigned required,unsigned &work);
+bool win64_addressed_reads(const Image &,WinEntryReads &,const WinStackWidths &,unsigned &work);
+bool win64_integer_use(const ZydisDecodedInstruction &,const ZydisDecodedOperand *);
+bool win64_empty_at_owner(const Image &,std::uint32_t owner,const WinEntryReads &,bool integer,unsigned &work);
+bool win64_empty_chain(const Image &,std::uint32_t owner,const WinEntryReads &,bool integer,unsigned &work);
+// owner is the outer caller. The low nibble identifies GPRs, the
+// high nibble XMM ordinals in the callee's entry bank. This excludes
+// consumers only, and never proves a caller assignment or a count.
+bool win64_unused_bank(const Image &,std::uint32_t owner,const WinEntryReads &,
+                       std::uint8_t mask,unsigned &work);
 WinEntryReads cached_stack_reads(const Image &,std::uint32_t target,unsigned &work);
 } // namespace dfa::native

@@ -1,8 +1,11 @@
 #pragma once
+#include "content_stamp.hpp"
 #include "native_cache.hpp"
 #include "search_pattern.hpp"
+#include "search_period.hpp"
 #include "search_parallel.hpp"
 #include "search_literals.hpp"
+#include "search_saved_literals.hpp"
 #include "dfa/mapped_file.hpp"
 #include "miniz.h"
 #include <algorithm>
@@ -12,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 
 namespace dfa::search_detail {
 // Two necessary conditions: a folded byte must occur and each successive
@@ -102,36 +106,6 @@ inline BlockMask word_mask(std::span<const std::uint8_t> data) {
     return mask;
 }
 
-// Inspect a small prefix for a repeating record, then prove periodicity
-// with one contiguous comparison. A sampled match alone is never sufficient.
-inline std::size_t verified_period(std::span<const std::uint8_t> data) {
-    const auto used=data.size();
-    if (used>=512) {
-        const auto probe=std::min<std::size_t>(4096,used/2);
-        std::size_t offset=1;
-        // Bound header searches even for padded rows with a frequent first
-        // byte and a different identifier in every row.
-        unsigned proofs=0;
-        for (unsigned candidates=0; offset<=probe && candidates<128 && proofs<2; ++candidates) {
-            const auto *candidate=static_cast<const std::uint8_t *>(
-                std::memchr(data.data()+offset,data[0],probe-offset+1));
-            if (!candidate) break;
-            const auto period=static_cast<std::size_t>(candidate-data.data());
-            offset=period+1;
-            const auto length=used-period;
-            // Neighboring rows can share their header. Sample distant fields
-            // before spending a whole-block comparison on a potential period.
-            if (std::memcmp(candidate,data.data(),32) ||
-                std::memcmp(candidate+length/2,data.data()+length/2,32) ||
-                std::memcmp(candidate+length-32,data.data()+length-32,32))
-                continue;
-            ++proofs;
-            if (!std::memcmp(candidate+32,data.data()+32,length-32)) return period;
-        }
-    }
-    return 0;
-}
-
 inline BlockMask file_block_mask(std::span<const std::uint8_t> data, std::size_t used) {
     if (const auto period=verified_period(data.first(used))) {
         // Include the transition to the next block, whose contents may
@@ -161,11 +135,24 @@ class BlockIndex {
   public:
     static constexpr std::size_t prefix = 64, min_block = 256u << 10;
     static constexpr std::size_t min_file = 8u << 20;
-    std::size_t step = min_block, count;
+    std::size_t step = min_block, count = 0;
 
-    BlockIndex(const std::filesystem::path &file, std::size_t length, const MappedFile *source = nullptr)
+    BlockIndex(const std::filesystem::path &file, std::size_t length, const MappedFile *source = nullptr,
+               [[maybe_unused]] bool learn=true)
         : size_(length) {
+        if (!length) return;
         key_ = native::cache_path(file, length, "search-blocks-v1", native::CacheStamp::FileIdentity, source);
+#ifdef _WIN32
+        if (source && source->valid() && source->size()==length) {
+            // USN or timestamp only locates a possible index. Neither
+            // admits a negative result before a complete content check.
+            // A cache miss without --search-index needs no extra read.
+            if (key_.empty()) key_=native::cache_path(file,length,"search-pinned-v1",native::CacheStamp::Precise);
+            content_=source;
+            if (learn && !key_.empty() && !source->pin_contents()) key_.clear();
+            save_content_=learn && !key_.empty();
+        }
+#endif
         while ((length - 1) / step >= (16u << 20) / legacy_size)
             step *= 2;
         count = 1 + (length - 1) / step;
@@ -174,11 +161,26 @@ class BlockIndex {
     bool cacheable() const { return !key_.empty(); }
     bool loaded() const { return !runs.empty(); }
     bool has_blocks() const { return loaded() || captured_count!=0; }
-    std::size_t literal_bytes() const { return literals.bytes(); }
+    std::size_t literal_bytes() const { return literals.bytes()+saved_literals.bytes(); }
+    static bool selective(const BlockMask &mask) {
+        return mask.bits!=full_block_mask().bits ||
+            std::any_of(mask.grams.begin(),mask.grams.end(),[](auto v){return v!=UINT64_MAX;});
+    }
+    // Checking the path is only a scheduling hint. A missing file may
+    // appear by load(), and a present file has not proved any exclusion.
+    bool may_verify_contents() const {
+#ifdef _WIN32
+        std::error_code ec;
+        return content_ && !loaded() && cacheable() && std::filesystem::is_regular_file(key_,ec);
+#else
+        return false;
+#endif
+    }
 
     bool prepare_literals(std::size_t first,std::size_t last,std::size_t budget,LiteralKind kind) {
         literals.collect();
-        return last<=size_ && !literals.complete(size_,kind) && literals.admit(first,last,budget);
+        const auto stored=saved_literals.bytes();
+        return last<=size_ && budget>stored && !literals.complete(size_,kind) && literals.admit(first,last,budget-stored);
     }
     enum class Capture { Local, Mapped, Streamed };
     void observe_again(std::span<const std::uint8_t> bytes,std::size_t origin,std::size_t first,
@@ -198,7 +200,7 @@ class BlockIndex {
     // The saved mask includes the following prefix - 1 bytes. It filters
     // candidate starts, so an exact match may extend beyond a selected run.
     std::optional<BlockSelection> select(std::span<const BlockMask> words, std::size_t begin, std::size_t end,
-                                         const LiteralQuery &literal={}) const {
+                                         const LiteralQuery &literal={},std::span<const LiteralQuery> keys={}) const {
         if (!has_blocks() || end > size_ || begin > end)
             return {};
         BlockSelection selection;
@@ -210,8 +212,12 @@ class BlockIndex {
             else
                 selection.ranges.emplace_back(first - begin, last - begin);
         };
+        if (keys.empty() && literal.active()) keys={&literal,1};
+        const auto summary=saved_literals.select(keys);
         auto visit=[&](std::size_t first,std::size_t last,const BlockMask *mask) {
-            if (!mask || mask->includes_any(words)) literals.select(literal,first,last,include);
+            if (!mask || mask->includes_any(words)) summary.filter(first,last,[&](auto lo,auto hi) {
+                literals.select(literal,lo,hi,include);
+            });
         };
         if (loaded()) {
             auto run=std::upper_bound(runs.begin(),runs.end(),begin/step,
@@ -260,7 +266,7 @@ class BlockIndex {
     // available to the search. Only complete file-aligned blocks and their
     // trailing prefix can exclude future matches. Holes stay eligible.
     void observe(std::span<const std::uint8_t> bytes,std::size_t origin,std::size_t first,std::size_t end,
-                 ParallelSearch *workers=nullptr) {
+                 ParallelSearch *workers=nullptr,bool streamed=false) {
         if (loaded() || first>=end || end>bytes.size() ||
             origin>size_ || bytes.size()>size_-origin) return;
         const auto visible=origin+bytes.size(), finish=origin+end;
@@ -273,12 +279,7 @@ class BlockIndex {
                 std::vector<std::size_t> ids;
                 for (auto id=head;id<last;++id) if (!known(id)) ids.push_back(id);
                 if (!ids.empty()) {
-                    std::vector<BlockMask> masks(ids.size());
-                    workers->each_index(ids.size(),[&](std::size_t i) noexcept {
-                        const auto begin=ids[i]*step, stop=block_end(ids[i]), used=stop-begin;
-                        masks[i]=file_block_mask(bytes.subspan(begin-origin,used+std::min(prefix-1,size_-stop)),used);
-                    });
-                    for (std::size_t i=0;i<ids.size();++i) remember(ids[i],masks[i]);
+                    learn_blocks(bytes,origin,pos,finish,ids,*workers,streamed);
                 }
             }
         }
@@ -307,20 +308,140 @@ class BlockIndex {
             remember(id,pending_mask);
             pending_end=SIZE_MAX;
         }
+        finish_capture();
+    }
+
+#ifdef _WIN32
+    // A parallel file read owns one complete content leaf. Its workers
+    // share no mutable index state. The foreground commits only complete
+    // read results, in byte order, before reusing the I/O buffers.
+    struct StreamLeaf {
+        static constexpr std::size_t width=ContentStamp::leaf_size;
+        static_assert(min_block==LiteralIndex::step && width%min_block==0 && prefix-1==LiteralIndex::overlap);
+        std::array<BlockMask,width/min_block> masks;
+        std::array<LiteralIndex::Block,width/min_block> text;
+        ContentStamp::Leaf digest;
+        bool complete=false;
+    };
+    bool stage_stream(std::size_t offset,std::size_t pages,bool masks,bool text,LiteralKind kind) {
+        if (masks && !offset && save_content_ && !captured_stamp && size_>=min_file &&
+            selective(file_block_mask(content_->bytes().first(min_block+prefix-1),min_block)))
+            captured_stamp.emplace(size_);
+        return text && literals.can_stage(pages*(StreamLeaf::width/min_block),kind);
+    }
+    void build_stream(StreamLeaf &result,std::span<const std::uint8_t> bytes,std::size_t base,std::size_t owned,
+                      bool masks,bool text,LiteralKind kind) const noexcept {
+        if (step!=min_block || base%StreamLeaf::width || base>=size_ || owned!=std::min(StreamLeaf::width,size_-base) ||
+            bytes.size()<owned+std::min(prefix-1,size_-base-owned)) return;
+        for (std::size_t off=0;off<owned;off+=min_block) {
+            const auto length=std::min(min_block,owned-off);
+            const auto view=bytes.subspan(off,length+std::min(prefix-1,size_-base-off-length));
+            if (masks && !known((base+off)/min_block))
+                result.masks[off/min_block]=file_block_mask(view,length);
+            if (text && literals.needs(base+off,kind))
+                result.text[off/min_block].build(view,kind,false);
+        }
+        if (masks && captured_stamp && base>=captured_stamp->next())
+            result.digest=ContentStamp::Leaf::from(bytes.first(owned));
+        result.complete=true;
+    }
+    void commit_stream(StreamLeaf &page,std::size_t base,std::size_t owned,bool masks,bool text,LiteralKind kind) {
+        if (!page.complete) return;
+        for (std::size_t off=0;off<owned;off+=min_block) {
+            const auto i=off/min_block,id=(base+off)/min_block;
+            if (masks && !known(id)) remember(id,page.masks[i]);
+            if (text && page.text[i].words) {
+                try { literals.commit(base+off,kind,std::move(page.text[i])); }
+                catch (const std::bad_alloc &) { text=false; }
+            }
+        }
+        if (masks && captured_stamp && base==captured_stamp->next())
+            captured_stamp->append(base,page.digest);
+        if (masks) finish_capture();
+    }
+#endif
+private:
+    void finish_capture() {
         if (captured_count==count) {
             for (std::size_t id=0;id<count;++id)
                 append(captured[id/page_blocks]->masks[id%page_blocks],static_cast<std::uint32_t>(id+1));
+            auto stamp=std::move(captured_stamp);
             clear_capture();
-            save();
+#ifdef _WIN32
+            // A hit near EOF may finish the last small interval serially.
+            // The held file mapping supplies just these unfinished leaves.
+            if (stamp && size_-stamp->next()<=(4u<<20))
+                for (auto pos=stamp->next();pos<size_;pos=stamp->next())
+                    stamp->append(pos,ContentStamp::Leaf::from(content_->bytes().subspan(
+                        pos,std::min(ContentStamp::leaf_size,size_-pos))));
+#endif
+            save(stamp ? &*stamp : nullptr);
         }
     }
 
-    bool load() {
+public:
+    template<class Probe=std::nullptr_t>
+    bool load([[maybe_unused]] std::span<const BlockMask> interested={},[[maybe_unused]] Probe probe={},
+              [[maybe_unused]] std::span<const LiteralQuery> keys={},std::size_t budget=SIZE_MAX) {
         if (loaded()) return true;
         if (key_.empty()) return false;
         MappedFile saved(key_);
-        const auto bytes = saved.bytes();
+        auto bytes = saved.bytes();
         if (!saved.valid() || bytes.size() < 12) return false;
+        std::span<const std::uint8_t> stored;
+#ifdef _WIN32
+        if (content_) {
+            if (std::memcmp(bytes.data(),"ARSCHK01",8)) return false;
+            const auto tag=ContentStamp::prefix(size_);
+            const auto n=tag.size()+ContentStamp::hex_size;
+            if (bytes.size()<8+n+12 || std::memcmp(bytes.data()+8,tag.data(),tag.size())) return false;
+            stored=bytes.subspan(8,n);
+            bytes=bytes.subspan(8+n);
+        }
+#endif
+        SavedLiterals extra;
+        if (!std::memcmp(bytes.data(),SavedLiterals::magic.data(),8)) {
+            constexpr auto header=SavedLiterals::header_size;
+            if (bytes.size()<header+12 || bytes.size()>12+count*legacy_size) return false;
+            const auto n=read32(bytes.data()+8),crc=read32(bytes.data()+12);
+            if (!n || n>bytes.size()-header-12) return false;
+            const auto payload=bytes.subspan(header,n);
+            bytes=bytes.subspan(header+n);
+            if (SavedLiterals::checksum(payload,read32(bytes.data()+8),stored)!=crc) return false;
+            const auto room=budget-std::min(budget,literals.bytes());
+            try { if (!extra.decode(payload,size_,room)) return false; }
+            catch (const std::bad_alloc &) {return false;}
+        }
+        std::vector<MaskRun> valid;
+        auto accept=[&] {
+#ifdef _WIN32
+            if (content_) {
+                // Unverified masks can only choose a *full* byte scan.
+                // Avoid hashing a large file for an index which admits
+                // every block anyway. Explicit builders always verify.
+                if (!interested.empty() && !extra.excludes(keys) && std::ranges::all_of(valid,[&](const auto &run) {
+                    return run.mask.includes_any(interested);
+                })) return false;
+                if constexpr (!std::is_same_v<Probe,std::nullptr_t>) {
+                    // A real nearby hit may justify scanning the prefix
+                    // directly. The probe cannot advance a search cursor.
+                    std::size_t previous=0;
+                    for (const auto &run:valid) {
+                        const auto end=block_end(run.end-1);
+                        if (run.mask.includes_any(interested) && probe(previous,end)) return false;
+                        previous=end;
+                    }
+                }
+                const auto stamp=content_->content_stamp();
+                if (stamp.size()!=stored.size() || std::memcmp(stored.data(),stamp.data(),stamp.size()))
+                    return false;
+            }
+#endif
+            runs.swap(valid);
+            saved_literals=std::move(extra);
+            clear_capture();
+            return true;
+        };
         const auto check = read32(bytes.data() + 8);
         if (!std::memcmp(bytes.data(), "ARSBLK01", 8)) {
             const auto raw = bytes.subspan(12);
@@ -329,10 +450,11 @@ class BlockIndex {
                 BlockMask mask;
                 std::memcpy(mask.bits.data(), raw.data() + i * legacy_size, legacy_size);
                 mask.grams.fill(UINT64_MAX);
-                append(mask, static_cast<std::uint32_t>(i + 1));
+                const auto end=static_cast<std::uint32_t>(i+1);
+                if (!valid.empty() && valid.back().mask==mask) valid.back().end=end;
+                else valid.push_back({mask,end});
             }
-            clear_capture();
-            return true;
+            return accept();
         }
         if (bytes.size() < 16 || std::memcmp(bytes.data(), "ARS4R", 5)) return false;
         const bool packed = !std::memcmp(bytes.data()+5, "Z01", 3);
@@ -351,7 +473,7 @@ class BlockIndex {
             payload = unpacked;
         }
         if (payload.size() != length || checksum(payload) != check) return false;
-        std::vector<MaskRun> valid(rows);
+        valid.resize(rows);
         std::uint32_t prior = 0;
         for (auto &run : valid) {
             run.end = read32(payload.data());
@@ -361,22 +483,18 @@ class BlockIndex {
             payload = payload.subspan(row_size);
         }
         if (prior != count) return false;
-        runs.swap(valid);
-        clear_capture();
-        return true;
+        return accept();
     }
 
-    void save() const {
+    void save([[maybe_unused]] const ContentStamp *observed=nullptr,SavedLiterals *assembled=nullptr) const {
         if (key_.empty() || runs.empty() || runs.back().end != count) return;
-        std::size_t selective = 0, begin = 0;
+        std::size_t useful = 0, begin = 0;
         for (const auto &run : runs) {
             const auto end = run.end == count ? size_ : std::size_t(run.end)*step;
-            if (run.mask.bits != full_block_mask().bits ||
-                std::any_of(run.mask.grams.begin(),run.mask.grams.end(),[](auto n){return n!=UINT64_MAX;}))
-                selective += end-begin;
+            if (selective(run.mask)) useful+=end-begin;
             begin = end;
         }
-        if (selective < size_/16) return;
+        if (useful < size_/16) return;
 
         const auto raw_size=count*legacy_size;
         std::vector<std::uint8_t> data(runs.size()*row_size);
@@ -412,7 +530,48 @@ class BlockIndex {
             check=checksum(data);
             tag="ARSBLK01";
         }
-        native::save_cache_stream(key_, 16 + (16u<<20), [&](std::ostream &file) {
+        std::string stamp;
+#ifdef _WIN32
+        if (content_) {
+            // Pinning happened before the first observed byte. Fingerprint
+            // only a complete selective index, outside the publication lock.
+            if (!save_content_) return;
+            // A partial parallel read, a short leaf or an I/O fallback
+            // cannot prove the version. In that case hash the pinned file.
+            if (observed) stamp=observed->finish(size_);
+            if (stamp.empty()) stamp=content_->content_stamp();
+            if (stamp.empty()) return;
+        }
+#endif
+        // A single atomic write and one cache entry keep both filters
+        // under the original byte quota. Old base indexes remain valid.
+        std::vector<std::uint8_t> extra;
+        if (grouped && step==min_block && data.size()+4+SavedLiterals::header_size<raw_size) {
+            try {
+                SavedLiterals folded;
+                const bool ready=assembled && assembled->complete(size_);
+                if (ready || folded.collect(literals,size_)) {
+                    auto payload=std::move(ready ? *assembled : folded).encode();
+                    if (data.size()+4+SavedLiterals::header_size+payload.size()<=raw_size)
+                        extra=std::move(payload);
+                }
+            } catch (const std::bad_alloc &) {}
+        }
+        const auto head=stamp.empty() ? 0 : 8+stamp.size();
+        const auto crc=extra.empty() ? 0u : SavedLiterals::checksum(extra,check,
+            {reinterpret_cast<const std::uint8_t *>(stamp.data()),stamp.size()});
+        native::save_cache_stream(key_, head+16+(16u<<20), [&](std::ostream &file) {
+            if (!stamp.empty()) {
+                file.write("ARSCHK01",8);
+                file.write(stamp.data(),static_cast<std::streamsize>(stamp.size()));
+            }
+            if (!extra.empty()) {
+                const auto size=static_cast<std::uint32_t>(extra.size());
+                file.write(SavedLiterals::magic.data(),8);
+                file.write(reinterpret_cast<const char *>(&size),4);
+                file.write(reinterpret_cast<const char *>(&crc),4);
+                file.write(reinterpret_cast<const char *>(extra.data()),static_cast<std::streamsize>(size));
+            }
             file.write(tag, 8);
             file.write(reinterpret_cast<const char *>(&check), 4);
             if (grouped) {
@@ -429,14 +588,20 @@ class BlockIndex {
     static constexpr std::size_t row_size = 4 + sizeof(BlockMask);
     std::size_t size_;
     std::filesystem::path key_;
+#ifdef _WIN32
+    const MappedFile *content_=nullptr;
+    bool save_content_=false;
+#endif
     std::vector<MaskRun> runs;
     LiteralIndex literals;
+    SavedLiterals saved_literals;
     static constexpr std::size_t page_blocks=256;
     struct CapturePage {
         std::bitset<page_blocks> known;
         std::array<BlockMask,page_blocks> masks;
     };
     std::vector<std::unique_ptr<CapturePage>> captured;
+    std::optional<ContentStamp> captured_stamp;
     std::size_t captured_count=0, pending_end=SIZE_MAX;
     BlockMask pending_mask;
     std::size_t block_end(std::size_t id) const { return id+1==count ? size_ : (id+1)*step; }
@@ -451,7 +616,47 @@ class BlockIndex {
         page->masks[id%page_blocks]=mask;
         ++captured_count;
     }
-    void clear_capture() { captured.clear(); captured_count=0; pending_end=SIZE_MAX; }
+    // A large session sweep is already looking at these bytes. Pair two
+    // adjacent mask jobs with one ordered file digest. A short first page
+    // starts no digest, and incomplete or discontinuous captures can still
+    // use the ordinary pinned-file verification at publication.
+    void learn_blocks(std::span<const std::uint8_t> bytes,std::size_t origin,[[maybe_unused]] std::size_t pos,
+                      [[maybe_unused]] std::size_t finish,std::span<const std::size_t> ids,ParallelSearch &workers,
+                      [[maybe_unused]] bool streamed) {
+        constexpr auto leaf=ContentStamp::leaf_size;
+        std::size_t start=0,n=0;
+#ifdef _WIN32
+        if (save_content_ && (streamed || bytes.data()==content_->bytes().data()+origin)) {
+            const auto threshold=streamed ? min_file : ParallelSearch::window_size;
+            if (!captured_stamp && !origin && pos<=min_block && finish>=std::min(size_,threshold) &&
+                bytes.size()>=min_block+prefix-1 &&
+                selective(file_block_mask(bytes.first(min_block+prefix-1),min_block)))
+                captured_stamp.emplace(size_);
+            if (captured_stamp) {
+                start=captured_stamp->next();
+                const auto last=finish==size_ ? size_ : finish/leaf*leaf;
+                if (start>=origin && start<last && last-start<=ParallelSearch::window_size+leaf)
+                    n=1+(last-start-1)/leaf;
+            }
+        }
+#endif
+        std::vector<BlockMask> masks(ids.size());
+        std::vector<ContentStamp::Leaf> digests(n);
+        const std::size_t batch=n ? 2 : 1;
+        workers.each_index(std::max(n,1+(ids.size()-1)/batch),[&](std::size_t i) noexcept {
+            for (auto j=i*batch;j<std::min(ids.size(),(i+1)*batch);++j) {
+                const auto begin=ids[j]*step,stop=block_end(ids[j]),used=stop-begin;
+                masks[j]=file_block_mask(bytes.subspan(begin-origin,used+std::min(prefix-1,size_-stop)),used);
+            }
+            if (i<n) {
+                const auto at=start+i*leaf;
+                digests[i]=ContentStamp::Leaf::from(bytes.subspan(at-origin,std::min(leaf,size_-at)));
+            }
+        });
+        for (std::size_t i=0;i<n;++i) captured_stamp->append(start+i*leaf,digests[i]);
+        for (std::size_t i=0;i<ids.size();++i) remember(ids[i],masks[i]);
+    }
+    void clear_capture() { captured.clear(); captured_stamp.reset(); captured_count=0; pending_end=SIZE_MAX; }
     static std::uint32_t read32(const std::uint8_t *p) {
         std::uint32_t value;
         std::memcpy(&value, p, 4);

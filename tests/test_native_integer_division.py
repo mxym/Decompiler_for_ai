@@ -1,6 +1,7 @@
 """Static integer division and remainder classes. Never execute the generated functions."""
 from pathlib import Path
 import random
+import struct
 import sys
 import tempfile
 
@@ -199,6 +200,127 @@ def check_last_interval(exe, path):
                     assert " / " not in output, output
 
 
+def check_implicit_products(exe, path):
+    """Both halves of MUL/IMUL are overwritten. The dividend must survive independently."""
+    correct, rejected = [], []
+    for bits in (32, 64):
+        size = 1 << bits
+        prefix = "48 " if bits == 64 else ""
+
+        def mul(n, signed):
+            word = (n % size).to_bytes(bits//8, "little").hex()
+            return prefix+"b8 "+word+" "+prefix+("f7 e9 " if signed else "f7 e1 ")
+
+        def op(t):
+            return prefix+t+" "
+
+        def add(code, result):
+            correct.append((bytes.fromhex(code+"c3"), result))
+
+        for d in (3, 5, 7, 9, 11, 15, 23, 37, 77, 127):
+            s = d.bit_length()-1
+            # For signed division choose both the short and the add/sub
+            # correction when the multiplier fits the corresponding word.
+            for shift in {s-1, s}:
+                scale = size << shift
+                m = (scale+d-1)//d
+                if m*d-scale >= 2 << shift:
+                    continue
+                adjust = m >= size//2
+                for negative in (False, True):
+                    before = mul(-m if negative else m, True)
+                    if adjust:
+                        before += op("29 ca" if negative else "01 ca")
+                    if shift:
+                        before += op(f"c1 fa {shift:02x}")
+                    sign = op("89 d0")+op(f"c1 e8 {bits-1:02x}")
+                    q = before+sign+op("01 d0")
+                    num = -d if negative else d
+                    add(q, f"i{bits}(arg1) / {num}")
+                    add(q+op(f"6b c0 {num%256:02x}")+op("29 c1")+op("89 c8"),
+                        f"i{bits}(arg1) % {d}")
+                    # Move the sign extraction above IMUL. Its source can be an
+                    # independent argument or a truncated copy, both invalid.
+                    rb, rr = ("49 ", "4c ") if bits == 64 else ("41 ", "44 ")
+                    saved = rb+"89 c8 "+rb+f"c1 f8 {bits-1:02x} "
+                    head = saved+before
+                    reverse = rr+"89 c0 "+op("29 d0")
+                    if not negative:
+                        add(head+reverse, f"i{bits}(arg1) / -{d}")
+                        add(head+reverse+op(f"6b c0 {(-d)%256:02x}")+op("29 c1")+op("89 c8"),
+                            f"i{bits}(arg1) % {d}")
+                        add(head+rr+"29 c2 "+op("89 d0"), f"i{bits}(arg1) / {d}")
+                        add(head.replace("c1 f8", "c1 e8")+rr+"01 c2 "+op("89 d0"),
+                            f"i{bits}(arg1) / {d}")
+                        rejected += [head.replace("89 c8", "89 d0")+reverse,
+                                     head.replace("c1 f8", "c1 e8")+reverse]
+                        if bits == 64:
+                            rejected.append("41 89 c8 41 c1 f8 1f "+before+reverse)
+                    else:
+                        rejected.append(head+reverse)
+                    # A sign bit of the input is NOT a correction for
+                    # a negative reciprocal. Changing a single shift bit
+                    # or consuming the low half is not valid either.
+                    if negative:
+                        rejected.append(before+op("89 c8")+op(f"c1 e8 {bits-1:02x}")+op("01 d0"))
+                    elif not adjust:
+                        add(before+op("89 c8")+op(f"c1 f8 {bits-1:02x}")+op("29 c2")+op("89 d0"),
+                            f"i{bits}(arg1) / {d}")
+                    rejected += [before+op("89 d0")+op(f"c1 e8 {bits-2:02x}")+op("01 d0"),
+                                 before+op("01 d0"), before+sign+op("29 d0")]
+
+            # The averaged form also covers divisors that do not fit a
+            # direct unsigned high-half reciprocal.
+            scale = size << (s+1)
+            m = (scale+d-1)//d-size
+            avg = (mul(m, False)+op("89 c8")+op("29 d0")+op("d1 e8")+
+                   op("8d 04 02")+op(f"c1 e8 {s:02x}"))
+            add(avg, f"u{bits}(arg1) / {d}")
+            add(avg+op(f"6b c0 {d:02x}")+op("29 c1")+op("89 c8"), f"u{bits}(arg1) % {d}")
+            rejected += [avg.replace("d1 e8", "d1 f8"), avg.replace("8d 04 02", "8d 04 42")]
+
+        # Exact powers need no sign adjustment. It would add one to
+        # already exact negative multiples and must remain visible.
+        rejected += [mul(size//4, True)+op("89 d0")+op(f"c1 e8 {bits-1:02x}")+op("01 d0")]
+        direct = mul((size*2+2)//3, False)+op("d1 ea")+op("89 d0")
+        add(direct, f"u{bits}(arg1) / 3")
+        add(op("89 c8")+op("c1 e8 03")+direct.replace("b8 ", "ba ").replace("f7 e1", "f7 e2"),
+            f"u{bits}(arg1) / 24")
+        rejected += [direct.replace("d1 ea", "66 d1 ea"), direct.replace("d1 ea", "d1 fa")]
+
+    for (_, expected), got in zip(correct, decompile(exe, path, [b for b, _ in correct]), strict=True):
+        assert expected in got, (expected, got)
+    for bad, got in zip(rejected, decompile(exe, path, [bytes.fromhex(b+"c3") for b in rejected]), strict=True):
+        assert " / " not in got and " % " not in got, (bad, got)
+
+
+def check_early_sign(exe, path):
+    from test_native_elf import framed
+
+    # GCC overwrites the original input register with the sign before
+    # IMUL and copies the sign to the return register after IMUL.
+    path = path.with_suffix(".so")
+    for bits in (32, 64):
+        for d in (3, 7, 11, 13):
+            shift = d.bit_length()-2
+            scale = 1 << (bits+shift)
+            m = (scale+d-1)//d
+            if m*d-scale >= 2 << shift:
+                continue
+            p = "48 " if bits == 64 else ""
+            code = p+"ba "+m.to_bytes(bits//8, "little").hex()+" "
+            code += p+"89 f8 "+p+f"c1 ff {bits-1:02x} "+p+"f7 ea "+p+"89 f8 "
+            if shift:
+                code += p+f"c1 fa {shift:02x} "
+            raw = bytes.fromhex(code+p+"29 d0 c3")
+            data = framed()
+            data[0x230:0x230+len(raw)] = raw
+            struct.pack_into("<I", data, 0x334, len(raw))
+            path.write_bytes(data)
+            for row in query(exe, path, ["explain 1030 80", "decompile 1030 80"]):
+                assert f"i{bits}(arg1) / -{d}" in text(row), row
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         exe, path = Path(sys.argv[1]).resolve(), Path(temp)/"quotient.dll"
@@ -206,3 +328,5 @@ if __name__ == "__main__":
         check_quotients(exe, path)
         check_wide(exe, path)
         check_last_interval(exe, path)
+        check_implicit_products(exe, path)
+        check_early_sign(exe, path)

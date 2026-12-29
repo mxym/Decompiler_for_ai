@@ -217,6 +217,17 @@ def check(exe, root):
         call = b"\xff\x15"+struct.pack("<i", 0x2080-site-6) if indirect else branch(0xe8, site, 0x10d0)
         return code + call + bytes.fromhex(tail)
 
+    for issue in ("", "writable", "returning", "not-start", "missing-frame"):
+        code = b"\xc3" if issue == "returning" else wrapper()
+        data = fixture(code, frame="" if issue == "missing-frame" else "01 04 01 00 04 42 00 00")
+        data[0x200:0x205] = branch(0xe8, 0x1000, 0x1095)
+        for pc in (0x1090, 0x1095, 0x109a):
+            dst = (0x1041 if issue == "not-start" else 0x1040) if pc == 0x1095 else 0x10e0
+            data[pc-0xe00:pc-0xe00+5] = branch(0xe9, pc, dst)
+        if issue == "writable":
+            struct.pack_into("<I", data, 0x98+240+36, 0xe0000020)
+        verify("incremental-"+issue, data, not issue)
+
     for indirect in (False, True):
         # Both paths must end at the throw. Even if INT3 resumes, the
         # following instruction is the call, never a return.

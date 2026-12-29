@@ -24,6 +24,9 @@ public:
     };
     Metadata metadata(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const;
     std::size_t size() const { return length; }
+    std::size_t count() const { return length/12; }
+    std::size_t after(std::uint32_t rva) const;
+    Metadata metadata_at(std::size_t i) const;
     const std::uint8_t *row(std::size_t i) const {
         const auto offset=i*12;
         if (offset+12<=head.size()) return head.data()+offset;

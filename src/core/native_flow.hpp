@@ -53,6 +53,10 @@ struct BodyFormat {
     // must find the actual instruction and its unique row.
     bool require_call=false;
     bool source_map=false;
+    // Ordinary result handles may select any *mapped* instruction.
+    // They have no effect on the proof required by the call: selector.
+    bool focus_source=false;
+    bool maps_input() const { return source_map || focus_source; }
 };
 inline constexpr std::string_view no_call_row="no verified direct call row at this address";
 inline NativeAnswer no_call_page() {
@@ -69,7 +73,7 @@ struct DispatchMappings {
     // a selection owns just the rows needed for that query.
     using Rows=std::vector<std::pair<std::uint32_t,std::uint32_t>>;
     std::span<const Rows::value_type> rows;
-    bool descriptors=false,abi=false,spill=false,writers=false;
+    bool descriptors=false,abi=false,spill=false,writers=false,local_elf=false;
     struct Storage {
         Rows targets;
         // Sorted (vptr, store RVA) pairs for observed field bindings.
@@ -97,6 +101,7 @@ struct CallCases {
     // Forwarded callbacks are selected by destination RVA, not by a
     // switch input. The wrapper may return before reaching the transfer.
     bool callback=false,optional=false;
+    bool callbacks_only=false;
 };
 struct DispatchPreview {
     std::uint32_t count=0;
@@ -123,7 +128,7 @@ public:
     InstructionPosition position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start=nullptr,
                                  InstructionNeighbors *nearby=nullptr);
     NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent=nullptr,
-                       bool direct_only=false,const ExceptionPaths *paths=nullptr);
+                       bool direct_only=false,const ExceptionPaths *paths=nullptr,bool terse=false);
     NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, BodyFormat format,
                       const ExceptionPaths *paths=nullptr);
     struct CaseTarget {
@@ -133,6 +138,7 @@ public:
         bool guarded_index=false,abi_index=false;
         int abi_from=-1,replacement=-1;
         bool abi_table=false;
+        bool closed_switch=false;
     };
     DispatchMappings dispatch_mappings(FlowRange range,std::uint32_t at);
     CallCases call_cases(FlowRange range,std::uint32_t at,std::optional<std::uint64_t> input);
@@ -157,7 +163,7 @@ public:
     std::optional<NativeAnswer> secondary_local(FlowRange range,std::span<const std::uint32_t> entries,
                        std::uint32_t target,std::optional<NativeMode> mode,std::string_view reg,unsigned limit,unsigned skip,
                        std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries,bool compact=false,
-                       std::vector<std::uint32_t> *slot_roots=nullptr);
+                       std::vector<std::uint32_t> *slot_roots=nullptr,const ExceptionPaths *paths=nullptr);
     std::optional<NativeAnswer> conditional_local(FlowRange range,std::uint32_t target,std::optional<NativeMode> mode,
                        std::string_view reg,unsigned limit,unsigned skip,bool compact);
 

@@ -19,7 +19,7 @@ public:
     static std::unique_ptr<Project> automatic(const Image &image,std::uint32_t entry,
                                                DebugTypes::ReturnHint *hint=nullptr,bool read_locals=true,
                                                DebugTypes::EntryEvidence *evidence=nullptr);
-    std::string_view description() const {return source;}
+    std::string_view description() const {return observed_layout.empty() ? source : observed_layout;}
     bool from_pdb() const {return pdb_signature;}
     const DebugTypes::Locals &local_variables() const {return debug_locals;}
     const std::optional<std::string> &linkage() const {return debug_linkage;}
@@ -48,6 +48,11 @@ public:
         const auto *p=item ? item->input(index) : nullptr;
         return p ? Parameter{p->name,p->bits,p->reference()} : Parameter{};
     }
+    std::string_view parameter_record(std::uint32_t entry,unsigned index) const {
+        const auto *item=find(entry);
+        const auto *p=item ? item->input(index) : nullptr;
+        return p ? p->record() : std::string_view{};
+    }
     std::string_view floating_parameter(std::uint32_t entry,unsigned lane,unsigned bits) const {
         if (lane>=floating_inputs.size() || floating_inputs[lane].bits!=bits || !find(entry)) return {};
         return floating_inputs[lane].name;
@@ -74,6 +79,7 @@ private:
         std::uint64_t union_id=0;
         unsigned address_length=0;
         std::uint32_t array_columns=0;
+        std::string enumeration{};
         std::uint64_t bytes() const {
             return std::uint64_t(array_count ? array_count : 1u)*(bits/8);
         }
@@ -111,11 +117,16 @@ private:
     };
     using Fields=std::map<std::uint32_t,Variable>;
     std::map<std::string,Fields,std::less<>> records;
+    struct BitField { unsigned width; std::string name; bool signed_value; };
+    // Ordered separately from byte-addressable fields. A machine word
+    // can contain several declarations and unnamed padding at once.
+    std::map<std::string,std::map<std::uint64_t,BitField>,std::less<>> bit_fields;
+    std::map<std::string,std::map<std::uint32_t,std::string>,std::less<>> virtual_tables;
     std::map<std::string,std::uint32_t,std::less<>> record_sizes;
     std::map<std::string,std::uint32_t,std::less<>> names;
     std::map<std::uint32_t,Item> items;
     std::vector<DebugTypes::Alias> aliases;
-    std::string source;
+    std::string source,observed_layout,bit_result;
     DebugTypes::Locals debug_locals;
     bool pdb_signature=false,commented=false,mixed=false;
     std::uint32_t read_names=0;
@@ -124,6 +135,8 @@ private:
     std::vector<FloatInput> floating_inputs;
     const Item *find(std::uint32_t rva) const;
     const Variable *member(std::string_view record,std::uint32_t offset,unsigned bits,unsigned &within) const;
+    std::string bit_ranges(std::string_view record,std::uint32_t offset,unsigned bits) const;
+    std::string_view vtable_owner(std::string_view record,std::int64_t offset) const;
     void parse(const Image &image,std::string_view line);
 };
 } // namespace dfa::native

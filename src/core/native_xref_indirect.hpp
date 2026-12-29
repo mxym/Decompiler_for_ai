@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_image.hpp"
+#include "native_elf.hpp"
 #include "native_apx.hpp"
 #include "native_decode.hpp"
 #include "native_xref_step.hpp"
@@ -52,6 +53,15 @@ class FilePointers {
     friend struct TransferPaths;
 
     std::optional<std::uint32_t> read(std::uint32_t slot,bool code_only,bool writable=false,bool location=false) {
+        if (image.is_elf()) {
+            if (const auto p=elf_loaded_pointer(image,slot)) {
+                if (p->relro==writable) return {};
+                if (location) return slot;
+                if (!p->target || image.at(p->target,code_only).empty()) return {};
+                return p->target;
+            }
+            if (!location || elf_relro(image,slot,8)) return {};
+        }
         const auto &iat = image.xref_dirs.iat;
         if (iat.present && std::uint64_t(slot) < std::uint64_t(iat.rva) + iat.size &&
              std::uint64_t(slot) + 8 > iat.rva) return {};
@@ -92,7 +102,8 @@ public:
     // from each site's guards and control-flow proof.
     const ByteTable *byte_table(std::uint32_t base) {
         if (last_table && last_table->address==base) return last_table.get();
-        if (std::uint64_t(base)+256*8>image.pe.image_size || !image.readonly_section(base,256*8)) return nullptr;
+        if (std::uint64_t(base)+256*8>image.pe.image_size ||
+            (!image.readonly_section(base,256*8) && !(image.is_elf() && elf_relro(image,base,256*8)))) return nullptr;
         ByteTable result;
         result.address=base;
         for (unsigned i=0;i<result.entries.size();++i) {

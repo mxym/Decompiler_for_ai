@@ -50,12 +50,16 @@ Device::Device(const std::atomic_bool *closing) {
     DFA_LOAD(EnqueueReadBuffer);
     DFA_LOAD(EnqueueWriteBuffer);
     DFA_LOAD(EnqueueFillBuffer);
+    DFA_LOAD(Flush);
+    DFA_LOAD(Finish);
     DFA_LOAD(ReleaseMemObject);
     DFA_LOAD(ReleaseKernel);
     DFA_LOAD(ReleaseProgram);
     DFA_LOAD(ReleaseCommandQueue);
     DFA_LOAD(ReleaseContext);
 #undef DFA_LOAD
+    EnqueueMapBuffer=reinterpret_cast<decltype(EnqueueMapBuffer)>(symbol("clEnqueueMapBuffer"));
+    EnqueueUnmapMemObject=reinterpret_cast<decltype(EnqueueUnmapMemObject)>(symbol("clEnqueueUnmapMemObject"));
     cl_uint n = 0;
     if (cancelled() || GetPlatformIDs(0, nullptr, &n) || !n || cancelled())
         return;
@@ -112,6 +116,7 @@ Device::Device(const std::atomic_bool *closing) {
             if (std::all_of(kernels.begin(), kernels.end(), [](auto k) { return k != nullptr; })) {
                 resident_budget = std::min<std::uint64_t>(c.memory / 8, UINT64_C(2) << 30);
                 max_allocation = c.max_alloc;
+                selected_device=c.id;
                 error.clear();
                 return;
             }
@@ -149,6 +154,8 @@ Device::~Device() {
         ReleaseProgram(program);
     if (queue)
         ReleaseCommandQueue(queue);
+    if (staging)
+        ReleaseCommandQueue(staging);
     if (context)
         ReleaseContext(context);
 #ifdef _WIN32
@@ -205,6 +212,10 @@ Device *Device::poll(GpuMode mode, bool start_auto) {
     }
     return get(mode, false);
 }
+bool Device::preparing() {
+    const auto &opening=local_device().opening;
+    return opening.valid() && opening.wait_for(std::chrono::seconds(0))!=std::future_status::ready;
+}
 bool Device::reserve(Buffer &b, std::size_t bytes, cl_mem_flags flags) {
     if (!bytes || bytes > max_allocation)
         return false;
@@ -224,6 +235,41 @@ bool Device::write(const Buffer &b, const void *p, std::size_t n, std::size_t of
         return false;
     uploaded += n;
     return true;
+}
+Device::HostMemory::HostMemory(Device &owner,std::size_t size):owner_(owner) {
+    if (!owner_.EnqueueMapBuffer || !owner_.EnqueueUnmapMemObject ||
+        !owner_.reserve(storage_,size,CL_MEM_READ_WRITE|CL_MEM_ALLOC_HOST_PTR)) return;
+    cl_int result=0;
+    const auto mapped=owner_.EnqueueMapBuffer(owner_.queue,storage_.value,CL_TRUE,CL_MAP_READ|CL_MAP_WRITE,
+                                              0,size,0,nullptr,nullptr,&result);
+    if (result==CL_SUCCESS) data_=static_cast<std::uint8_t *>(mapped);
+    if (!data_) storage_.reset();
+}
+Device::HostMemory::~HostMemory() {
+    if (data_ && owner_.EnqueueUnmapMemObject(owner_.queue,storage_.value,data_,0,nullptr,nullptr)==CL_SUCCESS)
+        owner_.Finish(owner_.queue);
+}
+bool Device::Upload::start(const Buffer &b,const void *p,std::size_t n) {
+    if (active_ || n>b.size || !n || owner_.staging_unavailable) return false;
+    if (!owner_.staging) {
+        cl_int rc=0;
+        owner_.staging=owner_.CreateCommandQueue(owner_.context,owner_.selected_device,0,&rc);
+        if (!owner_.staging) {owner_.staging_unavailable=true;return false;}
+    }
+    if (owner_.Flush(owner_.queue)!=CL_SUCCESS ||
+        owner_.EnqueueWriteBuffer(owner_.staging,b.value,CL_FALSE,0,n,p,0,nullptr,nullptr)!=CL_SUCCESS)
+        return false;
+    active_=true;
+    owner_.uploaded+=n;
+    // Finish below is the synchronization point even when an implementation
+    // defers work until the first explicit wait.
+    owner_.Flush(owner_.staging);
+    return true;
+}
+bool Device::Upload::wait() {
+    if (!active_) return true;
+    active_=false;
+    return owner_.Finish(owner_.staging)==CL_SUCCESS;
 }
 bool Device::read(const Buffer &b, void *p, std::size_t n, std::size_t offset) {
     if (offset > b.size || n > b.size - offset ||

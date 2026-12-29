@@ -59,6 +59,11 @@ struct RowSources {
     void physical(const BodyRow &row,bool compact,bool action=true) {
         const auto first=code.ops.find(row.rva);
         if (first==code.ops.end()) return;
+        if (row.kind==Kind::CaseUpdate) {
+            append(row.rva);
+            if (row.case_jump) append(row.case_jump);
+            return;
+        }
         if (row.kind==Kind::Text) {
             // Structural labels and braces have a layout anchor solely
             // for navigation. Expressions can retain a physical anchor.
@@ -134,7 +139,7 @@ struct RowSources {
     void project(FunctionBody &body,const BodyRow &row,Word selected) {
         const auto size=body.rows.size()+body.alternatives.size();
         for (auto i=row.projected_calls;i;) {
-            const auto &call=body.projected_e8_sites[i-1];
+            const auto &call=body.projected_sites[i-1];
             i=call.previous;
             if (selected!=UINT32_MAX && selected!=call.site) continue;
             append(call.site);
@@ -142,25 +147,45 @@ struct RowSources {
             if (call.test<size) physical(body.compact_at(call.test),true,selected==UINT32_MAX);
         }
     }
-    // A composed row refers to inputs in the persistent plan. Traverse
-    // those links only for the compact spelling that consumed the inputs.
-    // The limit bounds duplication when several children share a tail.
-    unsigned remaining=512;
-    void composed(FunctionBody &body,const BodyRow &row,unsigned depth=0) {
-        if (!remaining) return;
-        --remaining;
-        if (depth>=16) return;
-        if (row.kind!=Kind::Text || !row.source_rows) physical(row,true);
-        if (row.has_action() || (row.kind==Kind::Statement && row.compact_exit() &&
-            row.op && row.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP && row.inline_action))
-            composed(body,body.compact_at(row.inline_action-1),depth+1);
-        for (auto link=row.source_rows;link && link<=body.source_links.size() && remaining;) {
-            const auto [id,previous]=body.source_links[link-1];
-            link=previous;
-            if (id<body.rows.size()+body.alternatives.size())
-                composed(body,body.compact_at(id),depth+1);
-        }
-        if (!row.source_rows) project(body,row,UINT32_MAX);
+    // Source rows form a DAG. Replaying a common suffix recursively
+    // made the mapping depend on nesting depth and duplicate paths.
+    // Queue each input once, normally in inline storage. The sort in
+    // finish() makes the visitation order irrelevant to the wire format.
+    void composed(FunctionBody &body,const BodyRow &row,bool &truncated) {
+        const auto size=body.rows.size()+body.alternatives.size();
+        std::array<Word,16> small;
+        std::size_t count=0;
+        std::vector<Word> pending;
+        std::vector<bool> visited;
+        const auto enqueue=[&](Word id) {
+            if (id>=size) {truncated=true;return;}
+            if (visited.empty()) {
+                if (std::find(small.begin(),small.begin()+count,id)!=small.begin()+count) return;
+                if (count<small.size()) {small[count++]=id;return;}
+                visited.resize(size);
+                for (const auto queued:small) visited[queued]=true;
+            }
+            if (visited[id]) return;
+            pending.push_back(id);
+            visited[id]=true;
+        };
+        const auto expand=[&](const BodyRow &part) {
+            if (part.kind!=Kind::Text || !part.source_rows) physical(part,true);
+            if (part.has_action() || (part.kind==Kind::Statement && part.compact_exit() &&
+                part.op && part.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP && part.inline_action))
+                enqueue(part.inline_action-1);
+            for (auto link=part.source_rows;link;) {
+                if (link>body.source_links.size()) {truncated=true;break;}
+                const auto [id,previous]=body.source_links[link-1];
+                if (previous>=link) {truncated=true;break;}
+                link=previous;
+                enqueue(id);
+            }
+            if (!part.source_rows) project(body,part,UINT32_MAX);
+        };
+        expand(row);
+        for (std::size_t i=0;i<count;++i) expand(body.compact_at(small[i]));
+        for (std::size_t i=0;i<pending.size();++i) expand(body.compact_at(pending[i]));
     }
     void finish(std::string_view text) {
         const auto begin=group.rvas.begin()+(group.ends.empty() ? 0 : group.ends.back());
@@ -176,15 +201,46 @@ struct RowSources {
 };
 } // namespace
 
+std::optional<std::size_t> source_body_row(const FunctionCode &code,FunctionBody &body,Word ip,bool compact) {
+    if (!code.ops.contains(ip)) return {};
+    const auto n=body.view_size(compact);
+    NativeSourceMap scratch;
+    RowSources sources{code,scratch};
+    for (std::size_t i=0;i<n;++i) {
+        const auto &row=body.view_at(compact,i);
+        scratch.rvas.clear();
+        bool truncated=false;
+        if (compact) sources.composed(body,row,truncated);
+        else sources.physical(row,false);
+        if (std::ranges::find(scratch.rvas,ip)!=scratch.rvas.end()) return i;
+    }
+    return {};
+}
+
+std::optional<std::size_t> source_scalar_row(std::span<const NativeLine> rows,const NativeSourceMap *inputs,Word ip) {
+    if (inputs && inputs->ends.size()==rows.size()) {
+        const auto it=std::ranges::find(inputs->rvas,ip);
+        if (it!=inputs->rvas.end()) {
+            const auto row=std::ranges::upper_bound(inputs->ends,static_cast<Word>(it-inputs->rvas.begin()));
+            if (row!=inputs->ends.end()) return row-inputs->ends.begin();
+        }
+    }
+    const auto it=std::ranges::find(rows,ip,&NativeLine::rva);
+    if (it!=rows.end()) return it-rows.begin();
+    return {};
+}
+
 void map_body_row(NativeAnswer &answer,const FunctionCode &code,FunctionBody &body,const BodyRow &row,
                   bool compact,std::string_view text,const FocusedCall *focus,Word predicate) {
     RowSources out{code,source_group(answer)};
     if (!compact) out.physical(row,false);
     else if (predicate!=UINT32_MAX) out.project(body,row,predicate);
-    else out.composed(body,row);
+    else out.composed(body,row,answer.src_truncated);
+    if (compact && body.sources_incomplete) answer.src_truncated=true;
     if (focus) {
         if (focus->argument_source) out.physical(*focus->argument_source,true);
         for (auto pc:focus->assigned) if (pc) out.append(pc);
+        for (auto pc:focus->constant_sources) out.append(pc);
     }
     out.finish(text);
 }

@@ -488,6 +488,10 @@ unsigned local_candidate(const Image &image,const FunctionCode &code,const Funct
         const auto &row=body.rows[end-1];
         if (!row.op || !row.op->ins.operand_count_visible) return 0;
         const auto &op=*row.op;
+        // An assignment that doubles as a case label is observable on
+        // that edge. Only consume an independent, local return suffix.
+        if (!code.switches.empty() && (op.incoming || op.non_branch_entry ||
+            code.intersects_dispatch(row.rva,std::uint64_t(ret.rva)+ret.op->ins.length))) return 0;
         const bool boolean=zeroed_comparison(image,code,body.rows,end);
         const unsigned size=boolean ? 32 : op.ops[0].size;
         if ((bits && bits!=size) || (size!=32 && size!=64)) return 0;
@@ -555,12 +559,13 @@ struct VectorSpills {
     }
 };
 
+bool closed_tables(const Image &image,const FunctionCode &code);
 unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBody &body) {
-    if (!code.jumps.empty() || !code.switches.empty()) return 0;
+    if (!code.jumps.empty() || !code.local_dispatch_closed() || !closed_tables(image,code)) return 0;
     unsigned found=0;
     auto bits=local_candidate(image,code,body,found);
     bool joined=false,guarded=false;
-    if (!bits && code.bound && !code.inferred && !body.split_entry) {
+    if (!bits && code.bound && !code.inferred && !body.split_entry && code.switches.empty()) {
         ExitValues values{image,code,{}};
         bits=values.collect(body,found);
         joined=values.count!=0;
@@ -585,7 +590,8 @@ unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBod
             if (!found) return 0;
             --found;
         } else if ((kind==ZYDIS_CATEGORY_CALL && op.destination) ||
-                   ((kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) && !op.destination))
+                   ((kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) && !op.destination &&
+                    !code.switches.contains(ip)))
             return 0;
     }
     if (vector.pending || (vector.stored && (vector.other_read || !code.bound || code.inferred))) return 0;
@@ -763,7 +769,7 @@ bool literal_copy(const Image &image,const BodyRow &write,const BodyRow &result)
 }
 
 void compact_literals(const Image &image,const FunctionCode &code,FunctionBody &body) {
-    if (!code.bound || code.inferred || code.windowed || image.project || !code.switches.empty() ||
+    if (!code.bound || code.inferred || code.windowed || image.project || !code.local_dispatch_closed() ||
         !code.transfers.empty() || code.fragment || code.overlap || !code.partial.empty()) return;
     auto &index=body.compact_rows;
     const auto n=index.empty() ? body.rows.size() : index.size();
@@ -772,7 +778,9 @@ void compact_literals(const Image &image,const FunctionCode &code,FunctionBody &
     for (std::size_t i=0;i<n;++i) {
         const auto current=id(i);
         const auto &r=body.rows[current];
-        if (kept && r.result_bits>=32 && r.op && literal_copy(image,body.rows[id(kept-1)],r)) {
+        if (kept && r.result_bits>=32 && r.op && literal_copy(image,body.rows[id(kept-1)],r) &&
+            (code.switches.empty() || (!body.rows[id(kept-1)].op->incoming &&
+             !code.intersects_dispatch(body.rows[id(kept-1)].rva,std::uint64_t(r.rva)+r.op->ins.length)))) {
             if (index.empty()) {
                 index.resize(n);
                 for (std::size_t j=0;j<n;++j) index[j]=j;

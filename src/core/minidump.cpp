@@ -126,7 +126,9 @@ DumpModule select_module(Bytes data,Bytes list,std::string_view selector) {
     return result;
 }
 
-void collect_ranges(Bytes data,Bytes list,bool large,DumpModule &module) {
+constexpr std::size_t max_ranges=1u<<20;
+
+void collect_ranges(Bytes data,Bytes list,bool large,const DumpModule &module,std::vector<DumpRange> &ranges) {
     if (list.empty()) return;
     const auto count=large ? field<U64>(list,0) : field(list,0);
     U64 file=large ? field<U64>(list,8) : 0;
@@ -143,17 +145,13 @@ void collect_ranges(Bytes data,Bytes list,bool large,DumpModule &module) {
         if (lo<hi) {
             const auto offset=file+(lo-address);
             slice(data,offset,hi-lo);
-            if (module.ranges.size()>=1048576) throw std::runtime_error("too many ranges in one module");
-            module.ranges.push_back({static_cast<U32>(lo-module.base),static_cast<U32>(hi-lo),offset});
+            if (ranges.size()>=max_ranges) throw std::runtime_error("too many ranges in one module");
+            ranges.push_back({static_cast<U32>(lo-module.base),static_cast<U32>(hi-lo),offset});
         }
         file+=size;
     }
-}
-
-// Coalesce contiguous bytes without allocating the virtual image. Holes and
-// noncontiguous file storage remain boundaries for instruction decoding.
-void normalize(DumpModule &module) {
-    auto &ranges=module.ranges;
+    // Keep the per-stream overlap checks even when the other stream
+    // covers the same address. A malformed list is not an empty list.
     std::ranges::sort(ranges,{},&DumpRange::rva);
     std::size_t written=0;
     for (auto range:ranges) {
@@ -169,6 +167,65 @@ void normalize(DumpModule &module) {
         ranges[written++]=range;
     }
     ranges.resize(written);
+}
+
+// A full-memory stream may cover only a few bytes in this module. Walk
+// both ordered interval lists, using each MemoryList fragment on either
+// side of an overlap. Keep the Memory64 offset for an identical overlap.
+// Distinct byte values at the same VA cannot describe a single snapshot.
+void supplement(Bytes data,std::vector<DumpRange> &full,std::vector<DumpRange> &fragments) {
+    if (fragments.empty()) return;
+    if (full.empty()) {
+        full.swap(fragments);
+        return;
+    }
+    std::vector<DumpRange> result;
+    result.reserve(std::min(max_ranges,full.size()+fragments.size()));
+    const auto append=[&](DumpRange item) {
+        if (!result.empty()) {
+            auto &prev=result.back();
+            if (prev.rva+prev.size==item.rva && prev.offset+prev.size==item.offset) {
+                prev.size+=item.size;
+                return;
+            }
+        }
+        if (result.size()>=max_ranges) throw std::runtime_error("too many ranges in one module");
+        result.push_back(item);
+    };
+    std::size_t i=0;
+    for (auto part:fragments) {
+        const auto end=part.rva+part.size;
+        auto at=part.rva;
+        const auto offset=[&](U32 rva) { return part.offset+(rva-part.rva); };
+        while (i<full.size() && full[i].rva<end) {
+            const auto &run=full[i];
+            const auto next=run.rva+run.size;
+            if (next>at) {
+                if (at<run.rva) {
+                    append({at,run.rva-at,offset(at)});
+                    at=run.rva;
+                }
+                const auto bytes=std::min(end,next)-at;
+                const auto first=run.offset+(at-run.rva);
+                if (first!=offset(at) && std::memcmp(data.data()+first,data.data()+offset(at),bytes))
+                    throw std::runtime_error("conflicting minidump Memory64List and MemoryList bytes");
+                at+=bytes;
+                if (next>end) break;
+            }
+            append(run);
+            ++i;
+        }
+        if (at<end) append({at,end-at,offset(at)});
+    }
+    while (i<full.size()) append(full[i++]);
+    full.swap(result);
+}
+
+// Adjacent RVAs stored in disjoint physical runs can still form an
+// instruction or a string. Never allocate the virtual image.
+void describe_ranges(DumpModule &module) {
+    const auto &ranges=module.ranges;
+    const auto written=ranges.size();
     U32 end=0;
     for (auto i=written;i;) {
         const auto &range=ranges[--i];
@@ -211,11 +268,11 @@ DumpModulePage dump_module_page(Bytes data,U32 skip,U32 limit) {
 DumpModule read_dump_module(Bytes data,std::string_view selector) {
     const Streams streams(data);
     auto result=select_module(data,streams.modules,selector);
-    // Full memory dumps may have a second list of thread stack fragments.
-    // Prefer the full stream and never incorporate another module.
-    collect_ranges(data,streams.memory64,true,result);
-    if (result.ranges.empty()) collect_ranges(data,streams.memory,false,result);
-    normalize(result);
+    std::vector<DumpRange> fragments;
+    collect_ranges(data,streams.memory64,true,result,result.ranges);
+    collect_ranges(data,streams.memory,false,result,fragments);
+    supplement(data,result.ranges,fragments);
+    describe_ranges(result);
     return result;
 }
 

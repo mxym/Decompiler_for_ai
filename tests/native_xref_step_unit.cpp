@@ -92,6 +92,8 @@ bool check_xref_pages();
 bool check_xref_offsets();
 bool check_xref_recovery();
 bool check_xref_cache_batch();
+bool check_xref_archives();
+bool check_switch_prefix();
 bool check_xref_source_sets();
 bool check_transfer_cache();
 
@@ -100,6 +102,8 @@ int main() {
     if (!check_xref_pages()) { std::fputs("xref page mismatch\n", stderr); return 1; }
     if (!check_xref_offsets()) { std::fputs("xref source offset mismatch\n", stderr); return 1; }
     if (!check_xref_recovery()) { std::fputs("xref recovery mismatch\n", stderr); return 1; }
+    if (!check_switch_prefix()) { std::fputs("switch graph identity mismatch\n", stderr); return 1; }
+    if (!check_xref_archives()) { std::fputs("xref region archive mismatch\n", stderr); return 1; }
     if (!check_xref_cache_batch()) { std::fputs("xref cache admission mismatch\n", stderr); return 1; }
     if (!check_xref_source_sets()) { std::fputs("xref source replay mismatch\n", stderr); return 1; }
     if (!check_transfer_cache()) { std::fputs("local transfer cache mismatch\n", stderr); return 1; }

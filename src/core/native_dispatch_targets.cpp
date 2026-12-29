@@ -1,8 +1,11 @@
 #include "native_dispatch_targets.hpp"
 #include "native_callback_lanes.hpp"
+#include "native_project.hpp"
 #include "native_function.hpp"
 #include "native_xref_decode.hpp"
+#include <bit>
 #include <bitset>
+#include <tuple>
 #include <map>
 
 namespace dfa::native {
@@ -47,11 +50,17 @@ struct Image::DispatchCatalog {
     std::vector<std::pair<std::uint32_t,std::uint32_t>> views;
     std::map<std::pair<bool,std::string>,std::uint32_t> names;
     std::map<std::pair<std::uint32_t,std::uint32_t>,std::uint32_t> subobjects;
-    // PE DWARF member types have unqualified spellings. Keep only
+    // (complete type, static subobject offset, displacement slot) -> address point
+    std::map<std::tuple<std::uint32_t,std::uint32_t,std::int32_t>,std::uint32_t> virtual_bases;
+    // DWARF member types have unqualified spellings. Keep only
     // unambiguous identities. Batch assembly can query this concurrently.
     mutable std::map<std::string_view,std::uint32_t> members;
     mutable std::mutex debug_mutex;
     mutable std::unique_ptr<DebugTypes> debug;
+    mutable std::unique_ptr<PdbTypes> pdb;
+    mutable std::once_flag members_once;
+    mutable std::uint32_t parameter_entry=UINT32_MAX;
+    mutable std::array<std::uint32_t,6> parameter_types{};
 };
 
 namespace xref {
@@ -263,22 +272,56 @@ Method signature(View s) {
     return result;
 }
 
+// ELF vtables and RTTI commonly reside in the relro part of a writable
+// PT_LOAD. Their symbol-backed words are usable for conditional views
+// only. The ordinary pointer loader intentionally ignores those words.
+bool layout_storage(const Image &image,std::uint32_t at,std::uint32_t bytes) {
+    if (image.readonly_section(at,bytes)) return true;
+    return image.is_elf() && elf_relro(image,at,bytes) && image.at(at).size()>=bytes && image.at(at,true).empty();
+}
+bool layout_raw(const Image &image,std::uint32_t at,std::uint32_t bytes) {
+    return !image.is_elf() || elf_unrelocated(image,at,bytes);
+}
+std::optional<std::uint32_t> layout_pointer(const Image &image,FilePointers &slots,std::uint32_t at,
+                                             ElfClassBinding::Kind kind) {
+    if (image.is_elf()) {
+        if (const auto *b=elf_class_binding(image,at)) {
+            if (b->kind!=kind || !b->target) return {};
+            return b->target;
+        }
+    }
+    return kind==ElfClassBinding::Method ? slots.get(at) : slots.mapped(at);
+}
+
 enum class ClassKind { Plain, Single, Multiple };
 View class_encoding(const Image &image,FilePointers &slots,std::uint32_t meta,ClassKind &kind) {
-    if (!image.readonly_section(meta,16)) return {};
-    const auto vptr=slots.mapped(meta),string=slots.mapped(meta+8);
-    if (!vptr || *vptr<16 || !string) return {};
-    const auto label=image.import_slot_name(*vptr-16);
-    if (label.ends_with("!_ZTVN10__cxxabiv120__si_class_type_infoE")) kind=ClassKind::Single;
-    else if (label.ends_with("!_ZTVN10__cxxabiv121__vmi_class_type_infoE")) kind=ClassKind::Multiple;
-    else if (label.ends_with("!_ZTVN10__cxxabiv117__class_type_infoE")) kind=ClassKind::Plain;
-    else return {};
+    if (!layout_storage(image,meta,16)) return {};
+    const auto string=layout_pointer(image,slots,meta+8,ElfClassBinding::TypeName);
+    if (!string) return {};
+    if (image.is_elf()) {
+        const auto *vptr=elf_class_binding(image,meta);
+        if (!vptr) return {};
+        switch (vptr->kind) {
+        case ElfClassBinding::Single: kind=ClassKind::Single; break;
+        case ElfClassBinding::Multiple: kind=ClassKind::Multiple; break;
+        case ElfClassBinding::Plain: kind=ClassKind::Plain; break;
+        default: return {};
+        }
+    } else {
+        const auto vptr=slots.mapped(meta);
+        if (!vptr || *vptr<16) return {};
+        const auto label=image.import_slot_name(*vptr-16);
+        if (label.ends_with("!_ZTVN10__cxxabiv120__si_class_type_infoE")) kind=ClassKind::Single;
+        else if (label.ends_with("!_ZTVN10__cxxabiv121__vmi_class_type_infoE")) kind=ClassKind::Multiple;
+        else if (label.ends_with("!_ZTVN10__cxxabiv117__class_type_infoE")) kind=ClassKind::Plain;
+        else return {};
+    }
     auto bytes=image.at(*string);
     bytes=bytes.first(std::min<std::size_t>(bytes.size(),512));
     const auto end=std::find(bytes.begin(),bytes.end(),0);
     if (end==bytes.end()) return {};
     const auto count=static_cast<std::size_t>(end-bytes.begin());
-    if (!image.readonly_section(*string,count+1)) return {};
+    if (!image.readonly_section(*string,count+1) || !layout_raw(image,*string,static_cast<std::uint32_t>(count+1))) return {};
     return {reinterpret_cast<const char *>(bytes.data()),count};
 }
 
@@ -345,6 +388,8 @@ struct Base {
     std::uint32_t meta,offset;
     std::string name;
     ClassKind kind=ClassKind::Plain;
+    std::int32_t slot=0;
+    std::uint32_t source=0;
 };
 
 // The MSVC base array is already flattened. Its PMDs are relative to
@@ -358,6 +403,7 @@ bool ms_bases(const Image &image,const Table &table,std::vector<Base> &out,unsig
     const auto *array=image.at(word(h+12)).data();
     struct Subtree { unsigned end; bool visible; };
     std::vector<Subtree> parents{{count,true}};
+    std::uint32_t dynamic_base=0;
     for (unsigned i=1;i<count;++i) {
         while (parents.back().end<=i) parents.pop_back();
         const auto record=word(array+i*4);
@@ -370,7 +416,11 @@ bool ms_bases(const Image &image,const Table &table,std::vector<Base> &out,unsig
         const bool visible=parents.back().visible && !(flags&~0x40u) && word(b+12)==UINT32_MAX &&
                            !word(b+16) && offset<=(1u<<24) && !(offset&7);
         if (size) parents.push_back({i+1+size,visible});
-        if (!visible) continue;
+        const auto vbptr=word(b+12),slot=word(b+16);
+        const bool dynamic=table.top && !size && parents.back().visible && (flags&~0x40u)==0x10 &&
+                           !offset && vbptr<=1u<<24 && !(vbptr&7) && slot && slot<=4096 && !(slot&3);
+        if (table.top && vbptr!=UINT32_MAX && !dynamic) return false;
+        if (!visible && !dynamic) continue;
         if (flags&0x40) {
             if (!image.readonly_section(record,28)) return false;
             const auto hierarchy=word(b+24);
@@ -383,15 +433,25 @@ bool ms_bases(const Image &image,const Table &table,std::vector<Base> &out,unsig
         }
         auto name=ms_type(image,meta);
         if (name.empty()) return false;
-        out.push_back({meta,offset,std::move(name)});
+        if (dynamic) {
+            // Caller has already required one address point for this
+            // complete type. Additionally require exactly one distinct
+            // virtual base. Multiple paths through a diamond may name it.
+            if ((dynamic_base && dynamic_base!=meta) || -table.top<=vbptr) return false;
+            dynamic_base=meta;
+            out.push_back({meta,static_cast<std::uint32_t>(-table.top),std::move(name),ClassKind::Plain,
+                           static_cast<std::int32_t>(slot),vbptr});
+        } else if (!table.top) out.push_back({meta,offset,std::move(name)});
     }
     return true;
 }
 
 // Itanium class metadata uses direct bases. Only public, nonvirtual
-// offsets compose by addition. Bound both the per-type and image work,
+// offsets compose by addition. Virtual paths need a separately verified
+// address point and offset word. Bound both the per-type and image work,
 // so a graph with cycles or repeated diamonds cannot expand indefinitely.
-bool gnu_bases(const Image &image,FilePointers &slots,const Table &table,std::vector<Base> &out,unsigned &fuel) {
+bool gnu_bases(const Image &image,FilePointers &slots,const Image::DispatchCatalog &catalog,
+               const Table &table,std::vector<Base> &out,unsigned &fuel) {
     ClassKind kind;
     if (class_name(image,slots,table.meta,kind).empty()) return false;
     for (std::size_t i=0;i<=out.size();++i) {
@@ -399,23 +459,41 @@ bool gnu_bases(const Image &image,FilePointers &slots,const Table &table,std::ve
         const auto offset=i ? out[i-1].offset : 0;
         const auto layout=i ? out[i-1].kind : kind;
         if (layout==ClassKind::Plain) continue;
-        if (!image.readonly_section(meta,24)) return false;
+        if (!layout_storage(image,meta,24)) return false;
         const auto *p=image.at(meta).data();
         const bool multiple=layout==ClassKind::Multiple;
         const auto count=multiple ? load_word<std::uint32_t>(p+20) : 1u;
         if (!count || count>fuel || count>256-out.size() ||
-            (multiple && ((load_word<std::uint32_t>(p+16)&~3u) || !image.readonly_section(meta,24+16*count))))
+            (multiple && ((load_word<std::uint32_t>(p+16)&~3u) || !layout_storage(image,meta,24+16*count) ||
+                          !layout_raw(image,meta+16,8))))
             return false;
         fuel-=count;
         for (unsigned j=0;j<count;++j) {
+            if (multiple && !layout_raw(image,meta+32+j*16,8)) return false;
             const auto flags=multiple ? load_word<std::uint64_t>(p+32+j*16) : UINT64_C(2);
-            if ((flags&255)!=2 || (flags>>8)>(1u<<24)-offset || (flags&0x700)) continue;
-            const auto base=slots.mapped(meta+(multiple ? 24+j*16 : 16));
+            if ((flags&254)!=2 || (flags&0x700)) continue;
+            auto delta=std::bit_cast<std::int64_t>(flags)>>8;
+            std::int32_t distance=0;
+            if (flags&1) {
+                // A public virtual base names a negative word in the
+                // vtable of the current subobject. The word, not the
+                // encoded offset in __vmi_class_type_info, moves 'this'.
+                const auto it=catalog.subobjects.find({table.meta,offset});
+                if (it==catalog.subobjects.end() || it->second==UINT32_MAX || delta>-24 || delta< -4096) continue;
+                const auto &src=catalog.tables[it->second];
+                if (src.hierarchy || -delta>src.address) continue;
+                distance=static_cast<std::int32_t>(delta);
+                const auto at=static_cast<std::uint32_t>(src.address+delta);
+                if (!layout_storage(image,at,8) || !layout_raw(image,at,8)) continue;
+                delta=load_word<std::int64_t>(image.at(at).data());
+            }
+            if (delta < -std::int64_t(offset) || delta>(1<<24)-std::int64_t(offset) || delta%8) continue;
+            const auto base=layout_pointer(image,slots,meta+(multiple ? 24+j*16 : 16),ElfClassBinding::TypeInfo);
             if (!base || *base==meta || *base==table.meta) return false;
             ClassKind base_kind;
             auto name=class_name(image,slots,*base,base_kind);
             if (name.empty()) return false;
-            out.push_back({*base,offset+static_cast<std::uint32_t>(flags>>8),std::move(name),base_kind});
+            out.push_back({*base,static_cast<std::uint32_t>(offset+delta),std::move(name),base_kind,distance,offset});
         }
     }
     return true;
@@ -437,18 +515,36 @@ void index_types(const Image &image,FilePointers &slots,Image::DispatchCatalog &
     unsigned fuel=131072;
     std::vector<Base> bases;
     for (const auto &[key,id]:catalog.subobjects) {
-        if (key.second || id==UINT32_MAX || !fuel) continue;
+        if (id==UINT32_MAX || !fuel) continue;
         const auto &t=catalog.tables[id];
+        if (key.second) {
+            if (!t.hierarchy) continue;
+            // Some MSVC layouts have a vbptr at zero and only the
+            // virtual base owns a vfptr. Do not guess between siblings.
+            const auto first=catalog.subobjects.lower_bound({t.meta,0});
+            const auto after=std::next(first);
+            if (first->first!=key || (after!=catalog.subobjects.end() && after->first.first==t.meta)) continue;
+        }
         bases.clear();
-        if (!(t.hierarchy ? ms_bases(image,t,bases,fuel) : gnu_bases(image,slots,t,bases,fuel))) continue;
+        if (!(t.hierarchy ? ms_bases(image,t,bases,fuel) : gnu_bases(image,slots,catalog,t,bases,fuel))) continue;
         std::sort(bases.begin(),bases.end(),[](const auto &a,const auto &b){return a.meta<b.meta;});
-        for (std::size_t i=0;i<bases.size();++i) {
+        for (std::size_t i=0,last;i<bases.size();i=last) {
             const auto &b=bases[i];
-            if ((i && bases[i-1].meta==b.meta) || (i+1<bases.size() && bases[i+1].meta==b.meta)) continue;
+            last=i+1;
+            bool unique=true;
+            while (last<bases.size() && bases[last].meta==b.meta) {
+                unique&=b.slot && bases[last].slot && bases[last].offset==b.offset;
+                ++last;
+            }
+            if (!unique) continue;
             const auto it=catalog.subobjects.find({t.meta,b.offset});
             if (it==catalog.subobjects.end() || it->second==UINT32_MAX) continue;
             auto &sub=catalog.tables[it->second];
             if (sub.hierarchy!=t.hierarchy) continue;
+            for (auto j=i;j<last;++j) if (bases[j].slot) {
+                auto [row,fresh]=catalog.virtual_bases.emplace(std::tuple{t.meta,bases[j].source,bases[j].slot},it->second);
+                if (!fresh && row->second!=it->second) row->second=UINT32_MAX;
+            }
             sub.subobject=true;
             remember(t.hierarchy!=0,b.name,b.meta);
             catalog.views.emplace_back(b.meta,it->second);
@@ -460,27 +556,35 @@ void index_types(const Image &image,FilePointers &slots,Image::DispatchCatalog &
 void collect(const Image &image,FilePointers &slots) {
     auto catalog=std::make_shared<Image::DispatchCatalog>();
     std::vector<std::uint32_t> cells;
-    if (!relocations(image,0,[&](auto addr){if (!(addr&7)) cells.push_back(addr);})) return;
+    if (image.is_elf()) {
+        const auto bindings=elf_class_bindings(image);
+        if (std::none_of(bindings.begin(),bindings.end(),[](const auto &b) {
+            return b.kind==ElfClassBinding::Plain || b.kind==ElfClassBinding::Single || b.kind==ElfClassBinding::Multiple;
+        })) return;
+        for (const auto &p:elf_relative_pointers(image)) if (p.relro) cells.push_back(p.slot);
+        for (const auto &b:bindings)
+            if (b.kind==ElfClassBinding::Method || b.kind==ElfClassBinding::TypeInfo) cells.push_back(b.slot);
+    } else if (!relocations(image,0,[&](auto addr){if (!(addr&7)) cells.push_back(addr);})) return;
     if (!std::is_sorted(cells.begin(),cells.end())) std::sort(cells.begin(),cells.end());
     for (std::size_t i=1;i<cells.size() && catalog->tables.size()<16384;++i) {
         const auto addr=cells[i];
-        if (addr<8 || cells[i-1]!=addr-8 || !image.readonly_section(addr-8,16)) continue;
-        const auto header=slots.mapped(addr-8);
-        if (!header || !image.readonly_section(*header,16)) continue;
-        const auto first=slots.get(addr);
+        if (addr<8 || cells[i-1]!=addr-8 || !layout_storage(image,addr-8,16)) continue;
+        const auto header=layout_pointer(image,slots,addr-8,ElfClassBinding::TypeInfo);
+        if (!header || !layout_storage(image,*header,16)) continue;
+        const auto first=layout_pointer(image,slots,addr,ElfClassBinding::Method);
         if (!first) continue;
         std::uint32_t meta=*header;
         std::int64_t top=0;
         std::uint32_t hierarchy=0;
         ClassKind kind;
         std::string name;
-        if (load_word<std::uint32_t>(image.at(*header).data())==1)
+        if (!image.is_elf() && load_word<std::uint32_t>(image.at(*header).data())==1)
             name=msvc_table(image,*header,meta,top,hierarchy);
-        else if (addr>=16 && image.readonly_section(addr-16,24)) {
+        else if (addr>=16 && layout_storage(image,addr-16,24) && layout_raw(image,addr-16,8)) {
             top=load_word<std::int64_t>(image.at(addr-16).data());
             if (top>0 || top<-(1<<24) || (top&7)) continue;
             const auto encoding=class_encoding(image,slots,meta,kind);
-            if (!top && !encoding.empty() && kind==ClassKind::Single && i+3<cells.size() &&
+            if (!image.is_elf() && !top && !encoding.empty() && kind==ClassKind::Single && i+3<cells.size() &&
                 cells[i+1]==addr+8 && cells[i+2]==addr+16 && cells[i+3]==addr+24 &&
                 image.readonly_section(addr,32) && atomic_control_block(image,slots,meta) &&
                 slots.get(addr+8) && slots.get(addr+16)) {
@@ -494,7 +598,7 @@ void collect(const Image &image,FilePointers &slots) {
         catalog->owners.emplace_back(*first,id);
         unsigned count=1;
         while (i+count<cells.size() && count<4096 && std::uint64_t(addr)+8*count==cells[i+count]) {
-            const auto target=slots.get(cells[i+count]);
+            const auto target=layout_pointer(image,slots,cells[i+count],ElfClassBinding::Method);
             if (!target) break;
             catalog->owners.emplace_back(*target,id);
             ++count;
@@ -555,24 +659,92 @@ struct Candidates {
     }
 };
 
+void index_records(const Image::DispatchCatalog &catalog) {
+    // The views point into the finalized, immutable name map. Reject
+    // short names shared by different types or linkage namespaces.
+    std::call_once(catalog.members_once,[&] {
+        for (const auto &[key,meta]:catalog.names) {
+            const View name=key.second;
+            const auto sep=name.rfind("::");
+            const auto short_name=sep==name.npos ? name : name.substr(sep+2);
+            auto [it,unique]=catalog.members.emplace(short_name,meta);
+            if (!unique && it->second!=meta) it->second=0;
+        }
+    });
+}
+
+// The declaration is display evidence, not a candidate source for a CFG
+// walk. Batch listings may resolve slots concurrently, so the foreground
+// query's mutable debug reader is never borrowed by a worker.
+std::uint32_t declared_receiver(const Image &image,const Image::DispatchCatalog &catalog,
+                                std::uint32_t entry,unsigned position) {
+    if (image.vectorcall_entry(entry) || image.go_code(entry)) return 0;
+    index_records(catalog);
+    auto resolve=[&](View name) -> std::uint32_t {
+        if (name.empty() || name.find_first_of("*&")!=View::npos) return 0;
+        if (name.find("::")==View::npos) {
+            const auto found=catalog.members.find(name);
+            return found!=catalog.members.end() ? found->second : 0;
+        }
+        const auto a=catalog.names.find({false,std::string(name)});
+        const auto b=catalog.names.find({true,std::string(name)});
+        if (a!=catalog.names.end()) return b==catalog.names.end() ? a->second : 0;
+        return b==catalog.names.end() ? 0 : b->second;
+    };
+    if (image.project && image.project->typed(entry))
+        return resolve(image.project->parameter_record(entry,position));
+
+    std::lock_guard lock(catalog.debug_mutex);
+    // One replaceable declaration per image, also for misses. This never
+    // changes a caller's node or edge budget. Avoid rebuilding a large
+    // class for every virtual method call through the same parameter.
+    if (catalog.parameter_entry!=entry) {
+        std::array<std::uint32_t,6> parameters{};
+        if (!catalog.debug) catalog.debug=std::make_unique<DebugTypes>(image);
+        auto declaration=catalog.debug->lookup(image,entry);
+        if (!declaration && !image.symbols && image.input_path) {
+            if (!catalog.pdb) catalog.pdb=std::make_unique<PdbTypes>(image,*image.input_path);
+            declaration=catalog.pdb->lookup(image,entry);
+        }
+        if (declaration && declaration->entry==entry && !declaration->hidden_result) {
+            unsigned index=0;
+            for (const auto &p:declaration->parameters) {
+                if (image.sysv_abi() && (p.type=="f32" || p.type=="f64")) continue;
+                if (index==parameters.size()) break;
+                View name=p.type;
+                if (name.ends_with('*') || name.ends_with('&'))
+                    parameters[index]=resolve(name.substr(0,name.size()-1));
+                ++index;
+            }
+        }
+        catalog.parameter_types=parameters;
+        catalog.parameter_entry=entry;
+    }
+    return catalog.parameter_types[position];
+}
+
+unsigned receiver_position(const Image &image,int reg) {
+    static constexpr int windows[]={1,2,8,9};
+    static constexpr int sysv[]={7,6,2,1,8,9};
+    const std::span<const int> regs=image.sysv_abi() ? std::span<const int>(sysv) : std::span<const int>(windows);
+    return static_cast<unsigned>(std::find(regs.begin(),regs.end(),reg)-regs.begin());
+}
+
 std::string virtual_targets(const Image &image,FilePointers &slots,std::uint32_t entry,const DispatchInput &info,
                             DispatchPreview *preview,std::span<const FlowInstruction> ops) {
-    if ((info.receiver!=1 && info.receiver!=2) || info.slot<0 || info.slot>=32768 || (info.slot&7) ||
+    const auto position=receiver_position(image,info.receiver);
+    if (position>=(image.sysv_abi() ? 6u : 4u) || info.slot<0 || info.slot>=32768 || (info.slot&7) ||
         info.adjustment>(1<<24) || info.adjustment<-(1<<24) || (info.adjustment&7) ||
-        image.symbols || !image.xref_dirs.relocations.present) return {};
+        (image.symbols ? !image.is_elf() : !image.xref_dirs.relocations.present)) return {};
     auto lookup=[&] {
         auto label=image.export_label(entry,512);
         if (label.empty() && image.coff) label=image.coff_label(entry,512);
         return signature(label);
     };
-    Method method;
-    if (info.receiver==2) {
-        method=lookup();
-        if (method.argument.empty() || method.free || info.adjustment<0) return {};
-    }
     std::call_once(image.dispatch_once,[&]{ collect(image,slots); });
     if (!image.dispatch_catalog || image.dispatch_catalog->tables.empty()) return {};
-    if (info.receiver==1) method=lookup();
+    const bool supplied=image.project && image.project->typed(entry);
+    const auto method=!supplied && position<2 ? lookup() : Method{};
     const auto &catalog=*image.dispatch_catalog;
     const auto &tables=catalog.tables;
     const auto &owners=catalog.owners;
@@ -589,16 +761,27 @@ std::string virtual_targets(const Image &image,FilePointers &slots,std::uint32_t
             normal.erase(std::unique(normal.begin(),normal.end()),normal.end());
             preview->mappings.own(std::move(rows),{},std::move(normal),info.guard);
             preview->mappings.abi|=info.abi_exclusion;
+            preview->mappings.local_elf=image.is_elf();
         }
         auto note=matches.render(catalog," ; if ",{},info.guard);
-        if (!preview || (!result.limited && !matches.limited) || preview->mappings.rows.empty())
-            return note+result.render(catalog);
-        note+=budget && matches.choices.empty() ? result.render(catalog," ; if ",preview->mappings.rows) : result.render(catalog);
-        return note+" ; +0x"+hex_rva(info.site)+"[*]";
+        if (!preview || (!result.limited && !matches.limited) || preview->mappings.rows.empty()) {
+            note+=result.render(catalog);
+        } else {
+            note+=budget && matches.choices.empty() ? result.render(catalog," ; if ",preview->mappings.rows) : result.render(catalog);
+            note+=" ; +0x"+hex_rva(info.site)+"[*]";
+        }
+        if (image.is_elf() && !note.empty()) note+=" (if locally bound)";
+        return note;
     };
     auto emit=[&](std::uint32_t id) {
         const auto &source=tables[id];
-        if (info.adjustment) {
+        if (info.virtual_slot) {
+            const auto offset=info.adjustment-(info.virtual_slot<0 ? source.top : 0);
+            if (offset<0 || offset>(1<<24) || bool(source.hierarchy)!=(info.virtual_slot>0)) return;
+            const auto pos=catalog.virtual_bases.find({source.meta,static_cast<std::uint32_t>(offset),info.virtual_slot});
+            if (pos==catalog.virtual_bases.end() || pos->second==UINT32_MAX) return;
+            id=pos->second;
+        } else if (info.adjustment) {
             // A secondary thunk may subtract from 'this', or an ordinary
             // method may select a known base at a positive displacement.
             const auto offset=info.adjustment-source.top;
@@ -610,7 +793,7 @@ std::string virtual_targets(const Image &image,FilePointers &slots,std::uint32_t
         }
         const auto &table=tables[id];
         if ((table.top && !table.subobject) || info.slot/8>=table.count) return;
-        const auto target=slots.get(table.address+static_cast<std::uint32_t>(info.slot));
+        const auto target=layout_pointer(image,slots,table.address+static_cast<std::uint32_t>(info.slot),ElfClassBinding::Method);
         if (!target) return;
         if (*target==info.excluded) {
             // Only navigate an already decoded equal arm. A vtable match
@@ -635,28 +818,41 @@ std::string virtual_targets(const Image &image,FilePointers &slots,std::uint32_t
         --budget;
         const auto &table=tables[it->second];
         if (!table.top && table.type==method.owner && method.microsoft==bool(table.hierarchy)) method_slot=true;
-        if (info.receiver==1 && !method.free) emit(it->second);
+        if (!position && !supplied && !method.free) emit(it->second);
     }
-    // A namespace-qualified Itanium name alone cannot distinguish a static
-    // function. Require a member qualifier or a corroborating virtual slot.
-    if (info.receiver==2 && (method.free || (!method.member && !method_slot))) return {};
-    // In a static C++ helper the first pointer parameter occupies RCX.
-    // Its class qualifier alone does not prove an implicit 'this' when
-    // a distinct first-argument class is also consistent with the ABI.
-    if (info.receiver==1 && !method.member && !method.free && !method_slot &&
-        !method.argument.empty() && method.owner!=method.argument) return render();
-    const auto &type=info.receiver==2 || method.free ? method.argument : method.owner;
-    if (type.empty() || info.adjustment<0) return render();
-    const auto found=catalog.names.find({method.microsoft,type});
-    if (found==catalog.names.end() || !found->second) return render();
-    const auto exact=catalog.subobjects.find({found->second,0});
+    // A qualified Itanium name can denote a static function. Use a
+    // second register as the first explicit argument only with evidence
+    // for an implicit receiver. Plain C exports need typed metadata.
+    const bool member=method.member || method_slot;
+    const bool ambiguous=!member && !method.free && !method.argument.empty() &&
+                         method.owner!=method.argument;
+    const auto &type=position || method.free ? method.argument : method.owner;
+    if (info.adjustment<0) return render();
+    std::uint32_t meta=0;
+    bool derived=false;
+    if (!type.empty() && (position ? member : !ambiguous)) {
+        const auto found=catalog.names.find({method.microsoft,type});
+        if (found==catalog.names.end() || !found->second) return render();
+        meta=found->second;
+        derived=member || method.free;
+    } else {
+        meta=declared_receiver(image,catalog,entry,position);
+        if (!meta) return render();
+        derived=true;
+    }
+    if (info.virtual_slot>0) {
+        const auto dest=catalog.virtual_bases.find({meta,static_cast<std::uint32_t>(info.adjustment),info.virtual_slot});
+        if (dest!=catalog.virtual_bases.end() && dest->second!=UINT32_MAX) emit(dest->second);
+        return render();
+    }
+    const auto exact=catalog.subobjects.find({meta,0});
     if (exact!=catalog.subobjects.end() && exact->second!=UINT32_MAX) emit(exact->second);
     const auto &views=catalog.views;
-    auto view=std::lower_bound(views.begin(),views.end(),std::pair{found->second,std::uint32_t{0}});
-    for (;view!=views.end() && view->first==found->second;++view) {
+    auto view=std::lower_bound(views.begin(),views.end(),std::pair{meta,std::uint32_t{0}});
+    for (;view!=views.end() && view->first==meta;++view) {
         if (!budget) { result.limited=true; break; }
         --budget;
-        if (!method.member && !method_slot && !method.free && tables[view->second].meta!=found->second) continue;
+        if (!derived && tables[view->second].meta!=meta) continue;
         emit(view->second);
     }
     return render();
@@ -1896,17 +2092,7 @@ std::string field_targets(const Image &image,FilePointers &slots,FunctionRegions
         std::lock_guard lock(catalog.debug_mutex);
         if (!catalog.debug) catalog.debug=std::make_unique<DebugTypes>(image);
         declaration=catalog.debug->lookup(image,fn.first);
-        // Only build this auxiliary index for actual DWARF declarations.
-        // Its views point into the already finalized, immutable name map.
-        if (declaration && catalog.members.empty()) {
-            for (const auto &[key,meta]:catalog.names) {
-                const View name=key.second;
-                const auto sep=name.rfind("::");
-                const auto short_name=sep==name.npos ? name : name.substr(sep+2);
-                auto [it,unique]=catalog.members.emplace(short_name,meta);
-                if (!unique && it->second!=meta) it->second=0;
-            }
-        }
+        if (declaration) index_records(catalog);
     }
     if (!declaration && !info.compared && !info.excluded) return from_stores();
     if (!declaration || declaration->hidden_result || source->argument>=declaration->parameters.size() ||
@@ -2451,6 +2637,8 @@ std::string dispatch_evidence(const Image &image,FilePointers &slots,FunctionReg
                               const DispatchInput &info,std::span<const FlowInstruction> ops,
                               DispatchPreview *conditional,const TransferPaths &paths) {
     if (info.relative) return relative_targets(image,slots,function,info,ops,conditional,paths);
+    if (info.local_comparison)
+        return info.receiver>=0 ? virtual_targets(image,slots,function.first,info,conditional,ops) : std::string{};
     auto note=info.excluded ? " ; != +0x"+hex_rva(info.excluded) : std::string{};
     if (info.abi_exclusion) note+=" (ABI)";
     if (info.compared && !info.excluded) return note;

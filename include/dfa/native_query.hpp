@@ -6,6 +6,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,7 +15,15 @@ namespace dfa {
 bool has_native_entry(std::span<const std::uint8_t> bytes);
 inline constexpr std::uint32_t default_native_limit=12;
 enum class NativeMode { None, Assembly, References, Branch, Origin, Explain, Decompile, FunctionAssembly, Ghidra,
-                        Session, Search, SearchNext, Guards, LinearAssembly, Bytes, Handlers, Calls, Fields };
+                        Session, Search, SearchNext, Guards, LinearAssembly, Bytes, Handlers, Calls, Fields,
+                        Functions, Exports, Symbols, Switches };
+
+// A text hit can identify bytes in the middle of an instruction. Use
+// this one contract for explicit str: offsets and session hit handles.
+inline constexpr bool search_instruction(NativeMode mode) {
+    return mode==NativeMode::Assembly || mode==NativeMode::Explain || mode==NativeMode::Decompile ||
+           mode==NativeMode::Origin || mode==NativeMode::Guards || mode==NativeMode::Branch;
+}
 
 struct NativeLine {
     std::uint32_t rva;
@@ -24,8 +33,8 @@ struct NativeLine {
     bool comments_rendered = false;
     // The optional source groups follow the order of marked lines.
     bool has_sources = false;
-    // Internal, meaningful only in a state summary.
-    std::uint16_t state_value = 0;
+    // Keep the actual subscript, including non-contiguous 32-bit indices.
+    std::uint32_t state_value = 0;
 };
 
 // One group per rendered block. Each newline-separated text row owns
@@ -42,7 +51,17 @@ struct NativeAnswer {
     bool limited = false;
     std::optional<std::uint32_t> next_rva;
     bool partial_xref = false;
-    struct Hit { std::uint64_t offset; std::string_view encoding; bool mapped = false; };
+    struct Hit {
+        std::uint64_t offset;
+        std::string_view encoding;
+        bool mapped = false;
+        std::uint32_t size=0;
+        std::optional<std::uint32_t> rva{};
+        std::uint64_t va=0;
+        std::string section{},context{};
+        bool segment=false;
+        bool captured=false;
+    };
     std::vector<Hit> hits;
     bool native_hits = false, partial_search = false;
     std::string requested_address;
@@ -54,6 +73,7 @@ struct NativeAnswer {
     // A state row is a conditional expression, even when two rows point
     // to one instruction. Session @N must keep the physical selector.
     std::uint32_t state_origin = UINT32_MAX;
+    bool dispatch_directory = false;
     std::vector<std::uint64_t> reader_entries;
     // A branch overview can stop before a long switch listing. Its next
     // page starts at the first unshown body row, even if the preview is empty.
@@ -72,6 +92,7 @@ struct NativeAnswer {
     bool caller_lookup = false;
     std::optional<NativeLine> selected_call = std::nullopt;
     std::vector<NativeSourceMap> sources;
+    bool src_truncated = false;
     std::uint32_t rows_consumed(std::uint32_t limit) const {
         return preview_body_rows.value_or(limit-outline_rows);
     }
@@ -97,6 +118,18 @@ struct NativeRequest {
 
     // Collect addresses only for rendered pseudo-code on this request.
     bool source_map = false;
+    // Background reference walks must stop before their owning session closes.
+    std::stop_token stop{};
+    bool hit_details=false;
+    bool handler_owner=false;
+    // An explicitly selected calls/xref row can point to a data access or
+    // an indirect branch. It may select a page, never assert a call edge.
+    std::uint32_t selected_instruction=UINT32_MAX;
+    bool search_big_endian=false, search_little_endian=false;
+    // A session can ask for a retryable response only when a foreground
+    // lookup needs the same unfinished background reference index.
+    bool pending_xref=false, wait_for_xref=true;
+    bool captured_hit=false;
 
     bool selects_caller() const {
         return (mode==NativeMode::Explain || mode==NativeMode::Origin || mode==NativeMode::Guards) &&

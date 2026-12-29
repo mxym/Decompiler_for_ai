@@ -30,7 +30,7 @@ std::optional<U32> relative_rva(const Image &image,std::int64_t at,std::int64_t 
 // GNU and Clang C++ may use different widths for the personality, LSDA
 // and initial PC. Return the PC width only for a known combination.
 // Check the references without chasing a slot or adding exception edges.
-unsigned elf_pc_width(const Image &image,Bytes cie,Bytes fde,std::int64_t pc,U32 back) {
+unsigned elf_pc_width(const Image &image,Bytes cie,Bytes fde,std::int64_t pc,U32 back,ElfEhFrame *language) {
     if (!image.is_elf() || cie.size()<25 || std::memcmp(cie.data()+8,"\x01zPLR\0\x01\x78\x10",9) ||
         (cie[17]!=7 && cie[17]!=11) || cie.size()<18u+cie[17]) return 0;
     const unsigned width=cie[17]-3;
@@ -43,19 +43,30 @@ unsigned elf_pc_width(const Image &image,Bytes cie,Bytes fde,std::int64_t pc,U32
     const unsigned data=9+2*pc_width;
     if (!pc_width || fde.size()<data+width || fde[data-1]!=width) return 0;
     const auto base=pc+4-back;
-    const auto mapped=[&](Bytes record,std::int64_t origin,unsigned at,unsigned bytes,bool executable) {
+    const auto mapped=[&](Bytes record,std::int64_t origin,unsigned at,unsigned bytes,bool executable,U32 &rva) {
         const auto value=width==4 ? field<U32>(record,at) : field<U64>(record,at);
         if (!value) return false;
         const auto target=absolute ? image.from_va(value) : relative_rva(image,origin+at,signed_field(record,at,width));
-        return target && (std::int64_t(*target)+bytes<=base || *target>=pc+std::int64_t(fde.size())) &&
+        if (!target) return false;
+        rva=*target;
+        return (std::int64_t(*target)+bytes<=base || *target>=pc+std::int64_t(fde.size())) &&
                image.at(*target,executable).size()>=bytes;
     };
-    if (!mapped(cie,base,19,absolute ? 1 : 8,absolute) || !mapped(fde,pc,data,4,false)) return 0;
+    U32 handler,table;
+    if (!mapped(cie,base,19,absolute ? 1 : 8,absolute,handler) ||
+        !mapped(fde,pc,data,4,false,table)) return 0;
+    if (language) {
+        language->lsda=table;
+        language->personality=handler;
+        language->indirect=!absolute;
+    }
     return pc_width;
 }
 } // namespace
 
-std::optional<std::pair<U32,U32>> frame_range(const Image &image,Bytes records,U32 frame,U32 offset) {
+std::optional<std::pair<U32,U32>> frame_range(const Image &image,Bytes records,U32 frame,U32 offset,
+                                             ElfEhFrame *language) {
+    if (language) *language={};
     if (offset>records.size() || records.size()-offset<17) return {};
     const auto record=records.subspan(offset);
     const auto length=field<U32>(record,0),back=field<U32>(record,4);
@@ -74,12 +85,19 @@ std::optional<std::pair<U32,U32>> frame_range(const Image &image,Bytes records,U
         if (length<5+2*width || record[8+2*width]) return {};
     } else {
         width=elf_pc_width(image,cie.first(std::size_t(cie_length)+4),
-                           record.first(std::size_t(length)+4),pc,back);
+                           record.first(std::size_t(length)+4),pc,back,language);
         if (!width) return {};
     }
     const auto start=relative_rva(image,pc+8,signed_field(record,8,width));
     const auto size=signed_field(record,8+width,width);
     if (!start || size<=0 || U64(size)>image.at(*start,true).size()) return {};
+    if (language && language->lsda) {
+        language->cie=offset+4-back;
+        language->record=offset;
+        if (U64(offset)+4+length<=UINT32_MAX) language->record_end=offset+4+length;
+        language->begin=*start;
+        language->end=static_cast<U32>(*start+size);
+    }
     return std::pair{*start,static_cast<U32>(*start+size)};
 }
 

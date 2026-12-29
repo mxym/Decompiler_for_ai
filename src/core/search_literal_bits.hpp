@@ -34,6 +34,13 @@ struct LiteralBits {
         bits[h>>22]|=UINT64_C(1)<<((h>>16)&63);
     }
     static bool printable(unsigned c) { return c>=32 && c<=126; }
+    static std::uint16_t compact_key(std::uint32_t letters) {
+        const auto key=(letters&UINT32_C(0x00ffffff))|UINT32_C(0x00202020);
+        return static_cast<std::uint16_t>((key*UINT32_C(0x9e3779b1))>>16);
+    }
+    template<unsigned Stride=1> static std::uint16_t compact_key(const std::uint8_t *p) {
+        return compact_key(p[0]|(unsigned(p[Stride])<<8)|(unsigned(p[2*Stride])<<16));
+    }
     void pairs(std::span<const std::uint8_t> data) {
         for (std::size_t i=1;i<data.size();++i) {
             const auto key=data[i-1] | (unsigned(data[i])<<8);
@@ -42,15 +49,19 @@ struct LiteralBits {
     }
     template<unsigned N=4> void scalar(std::span<const std::uint8_t> data) {
         constexpr auto letters=(1u<<N)-1,units=((1u<<(2*N))-1)/3;
-        unsigned chars=0,pairs=0;
+        unsigned chars=0,zeroes=0;
         for (std::size_t i=0;i<data.size();++i) {
             chars=(chars<<1)|unsigned(printable(data[i]));
-            pairs=(pairs<<1)|unsigned(!data[i] && (chars&2));
+            zeroes=(zeroes<<1)|unsigned(!data[i]);
             if ((chars&letters)==letters) mark(narrow<N>(data.data()+i-(N-1)));
-            if ((pairs&units)==units) mark(wide<N>(data.data()+i-(2*N-1)));
+            // Only internal zeroes belong to both UTF-16 spellings. A
+            // real BE string can end at its last printable byte or EOF.
+            if ((chars&units)==units && (zeroes&(units>>1))==(units>>1))
+                mark(wide<N>(data.data()+i-(2*N-2)));
         }
     }
 };
 // Returns the first start still needing the scalar tail.
 std::size_t avx2_literal_bits(const std::uint8_t *data,std::size_t size,LiteralBits &out,bool triples=false);
+void avx2_compact_bits(std::span<const std::uint8_t> data,LiteralBits &out);
 } // namespace dfa::search_detail

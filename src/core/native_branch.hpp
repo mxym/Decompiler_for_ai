@@ -62,6 +62,7 @@ inline bool integer_writer(ZydisMnemonic m) {
 // or memory bit-string offset supplies a fact here.
 inline U32 produced(ZydisMnemonic m,unsigned width,Facts a,Facts b,bool same) {
     using namespace xref::conditions;
+    if (a.is_bottom() || b.is_bottom()) return 0;
     const auto mask=fixed_width::low(width),sign=U64{1}<<(width-1);
     const auto bit=[&](U64 at,U32 flag) { return !(a.known&at) ? UINT32_MAX : a.value&at ? flag : ~flag; };
     switch (m) {
@@ -185,9 +186,7 @@ struct Values {
                 else return {};
                 const auto old=before(pos,r);
                 const auto shift=fixed_width::byte_shift(dst.reg.value);
-                const auto mask=fixed_width::low(dst.size)<<shift;
-                return Facts::bits((old.known&~mask)|((part.known<<shift)&mask),
-                                   (old.value&~mask)|((part.value<<shift)&mask));
+                return old.insert(dst.size,shift,part);
             }
         }
         return {};

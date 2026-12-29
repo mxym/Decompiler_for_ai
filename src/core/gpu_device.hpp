@@ -41,7 +41,8 @@ private:
     decltype(&clReleaseMemObject) release = nullptr;
 };
 
-// Each calling thread owns its queue and kernels. Session buffers never cross queues.
+// Each calling thread owns its kernels, execution queue and optional
+// upload queue. Search buffers stay on the same OpenCL context.
 class Device {
 public:
     // Initialize on the first eligible request. Auto falls back if the driver is unavailable.
@@ -49,9 +50,38 @@ public:
     // The caller can process the current work on its CPU while the driver
     // opens. Forced GPU mode still waits and propagates driver errors.
     static Device *poll(GpuMode mode,bool start_auto);
+    static bool preparing();
     ~Device();
     bool reserve(Buffer &buffer, std::size_t bytes, cl_mem_flags flags);
     bool write(const Buffer &buffer, const void *data, std::size_t bytes, std::size_t offset = 0);
+    // An optional driver-backed host allocation for repeated direct file
+    // reads. Its mapped address is the source of writes to other buffers.
+    // No kernel or copy command refers to the mapped storage itself.
+    class HostMemory {
+        Device &owner_;
+        Buffer storage_;
+        std::uint8_t *data_=nullptr;
+    public:
+        HostMemory(Device &owner,std::size_t size);
+        HostMemory(const HostMemory &)=delete;
+        HostMemory &operator=(const HostMemory &)=delete;
+        ~HostMemory();
+        std::uint8_t *data() const {return data_;}
+    };
+    // A second in-order queue stages the next search tile while the first
+    // kernel runs. Destruction also waits on early returns and exceptions so
+    // OpenCL can never read a borrowed host buffer after it has been reused.
+    class Upload {
+        Device &owner_;
+        bool active_=false;
+    public:
+        explicit Upload(Device &owner):owner_(owner) {}
+        Upload(const Upload &)=delete;
+        Upload &operator=(const Upload &)=delete;
+        ~Upload() { wait(); }
+        bool start(const Buffer &buffer,const void *data,std::size_t bytes);
+        bool wait();
+    };
     bool read(const Buffer &buffer, void *data, std::size_t bytes, std::size_t offset = 0);
     bool fill(const Buffer &buffer, cl_uint value, std::size_t bytes);
     template <class... Args> bool run(Task task, std::size_t workers, const Args &...args) {
@@ -73,6 +103,9 @@ private:
     void *library = nullptr;
     cl_context context = nullptr;
     cl_command_queue queue = nullptr;
+    cl_device_id selected_device = nullptr;
+    cl_command_queue staging = nullptr;
+    bool staging_unavailable=false;
     cl_program program = nullptr;
     static constexpr auto count = static_cast<unsigned>(Task::Count);
     std::array<cl_kernel, count> kernels{};
@@ -96,7 +129,11 @@ private:
     DFA_CL_PROC(EnqueueNDRangeKernel);
     DFA_CL_PROC(EnqueueReadBuffer);
     DFA_CL_PROC(EnqueueWriteBuffer);
+    DFA_CL_PROC(EnqueueMapBuffer);
+    DFA_CL_PROC(EnqueueUnmapMemObject);
     DFA_CL_PROC(EnqueueFillBuffer);
+    DFA_CL_PROC(Flush);
+    DFA_CL_PROC(Finish);
     DFA_CL_PROC(ReleaseMemObject);
     DFA_CL_PROC(ReleaseKernel);
     DFA_CL_PROC(ReleaseProgram);

@@ -2,6 +2,7 @@
 #include "dfa/minidump.hpp"
 #include "search_parallel.hpp"
 #include "search_selection.hpp"
+#include "search_text.hpp"
 #include <optional>
 
 namespace dfa::search_detail {
@@ -90,6 +91,55 @@ struct CapturedPlan {
             found.fetch_or(bit,std::memory_order_relaxed);
         });
         return found.load(std::memory_order_relaxed);
+    }
+};
+
+// Recover surrounding bytes in RVA order. A hit can cross several physical
+// fragments, but must never skip a hole in virtual memory.
+struct CapturedExcerpt {
+    CapturedWindow block;
+    std::size_t prefix=0;
+    bool select(const SearchSelection &view,std::span<const std::uint8_t> data,
+                std::size_t rva,std::size_t length,std::size_t radius) {
+        const auto after=std::ranges::upper_bound(view.rvas,rva);
+        if (after==view.rvas.begin() || !length) return false;
+        const auto i=static_cast<std::size_t>(after-view.rvas.begin()-1);
+        const auto within=rva-view.rvas[i];
+        if (within>=view.ranges[i].second) return false;
+        prefix=CapturedPlan::Chunk{i,within,1}.seek(block,view,radius);
+        const auto extra=length-1;
+        return block.read(view,data,extra+std::min(radius,SIZE_MAX-extra),prefix+1) &&
+               block.bytes.size()>=prefix && length<=block.bytes.size()-prefix;
+    }
+};
+
+// A run-wide BOM only applies up to the next virtual hole. Ordered hits
+// can share this interval even when the capture uses one record per byte.
+class CapturedOrder {
+    std::size_t first_=0,end_=0;
+    ByteOrder order_{};
+public:
+    ByteOrder at(const SearchSelection &view,unicode::Bytes data,std::size_t base) {
+        if (base<first_ || base>=end_) {
+            const auto after=std::ranges::upper_bound(view.rvas,base);
+            if (after==view.rvas.begin()) return {3,false};
+            const auto adjacent=[&](std::size_t i) {
+                return view.rvas[i]+view.ranges[i].second==view.rvas[i+1];
+            };
+            auto i=static_cast<std::size_t>(after-view.rvas.begin()-1),j=i;
+            while (i && adjacent(i-1)) --i;
+            while (j+1<view.rvas.size() && adjacent(j)) ++j;
+            first_=view.rvas[i];
+            end_=view.rvas[j]+view.ranges[j].second;
+            if (end_-first_<2) order_={3,false};
+            else {
+                const auto [file,n]=view.ranges[i];
+                const auto other=n>1 ? file+1 : view.ranges[i+1].first;
+                const std::array head{data[file],data[other]};
+                order_=ByteOrder::detect(head);
+            }
+        }
+        return {order_.kind,bool((base-first_)&1)};
     }
 };
 
