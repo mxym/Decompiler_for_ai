@@ -4054,29 +4054,13 @@ public:
 static std::uint32_t producer_states(const Instruction &op) {
     using namespace xref::conditions;
     const auto &ins=op.ins;
-    const auto &effects=*ins.cpu_flags;
-    auto possible=matching(effects.set_0|effects.set_1,effects.set_1);
-    if (ins.mnemonic==ZYDIS_MNEMONIC_NEG) return possible&(cf^zf);
-    if (ins.mnemonic==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3 &&
-        op.op[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op.op[2].imm.value.u<=1) return possible&~(of|cf);
-    if (ins.operand_count_visible!=2) return possible;
-    const auto &a=op.op[0],&b=op.op[1];
-    const bool same=a.type==ZYDIS_OPERAND_TYPE_REGISTER && b.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-        a.reg.value==b.reg.value;
-    const auto m=ins.mnemonic;
-    if (scalar_compare_width(m)) {
-        // A self-comparison can still be unordered, setting CF, PF and ZF.
-        const auto ordered=~pf & (same ? zf&~cf : ~(zf&cf));
-        return possible & ~(of|sf) & (ordered|(cf&pf&zf));
-    }
-    const unsigned width=a.size;
-    if (width!=8 && width!=16 && width!=32 && width!=64) return possible;
-    if (b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-        (m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR)) {
-        const auto value=b.imm.value.u&fixed_width::low(width);
-        return possible & branch::produced(m,width,branch::Facts{}.slice(width),branch::Facts::exact(value),false);
-    }
-    return binary_states(possible,m,width,b,same);
+    const bool same=ins.operand_count_visible==2 && op.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        op.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.op[0].reg.value==op.op[1].reg.value;
+    const auto possible=branch::instruction_states(ins,op.op,same);
+    if (!scalar_compare_width(ins.mnemonic) || ins.operand_count_visible!=2) return possible;
+    // A self-comparison can still be unordered, setting CF, PF and ZF.
+    const auto ordered=~pf & (same ? zf&~cf : ~(zf&cf));
+    return possible & ~(of|sf) & (ordered|(cf&pf&zf));
 }
 
 ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,std::uint32_t *states,

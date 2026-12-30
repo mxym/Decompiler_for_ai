@@ -1,6 +1,7 @@
 #include "native_resume.hpp"
 #include "native_decode.hpp"
-#include "native_conditions.hpp"
+#include "native_micro_ir.hpp"
+#include "native_value_flags.hpp"
 #include "native_dispatch_targets.hpp"
 #include "native_function.hpp"
 #include "native_xref_indirect.hpp"
@@ -209,7 +210,7 @@ struct Step {
     ZyanU32 changed=0;
     std::uint8_t address_width=0,copy_width=0;
     std::uint16_t killed=0;
-    bool stops=false,other_store=false;
+    bool stops=false,other_store=false,indexed_bit=false;
 };
 struct Row {
     struct Call { Word site,target; };
@@ -309,10 +310,10 @@ class ResumeWalk {
             (s.op==ZYDIS_MNEMONIC_MOVSB || s.op==ZYDIS_MNEMONIC_MOVSW ||
              s.op==ZYDIS_MNEMONIC_MOVSD || s.op==ZYDIS_MNEMONIC_MOVSQ))
             s.copy_width=ins.operand_width/8;
-        if (ins.cpu_flags) {
-            const auto &f=*ins.cpu_flags;
-            s.changed=f.modified|f.set_0|f.set_1|f.undefined;
-        }
+        const MicroOp op{&ins,{args,ins.operand_count},{}};
+        s.changed=op.flags().written;
+        s.killed=static_cast<std::uint16_t>(op.gprs().written);
+        s.indexed_bit=bit_string_index(ins,args) && args[0].type==ZYDIS_OPERAND_TYPE_MEMORY;
         if (xref::conditions::flag_branch(ins) ||
             (ins.opcode_map==ZYDIS_OPCODE_MAP_0F &&
              (s.category==ZYDIS_CATEGORY_CMOV || s.category==ZYDIS_CATEGORY_SETCC)))
@@ -328,11 +329,8 @@ class ResumeWalk {
             s.stops=exits.stops(ip,s.target==missing ? std::nullopt : std::optional{s.target});
         for (unsigned i=0;i<ins.operand_count;++i) {
             const auto &v=args[i];
-            if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                if (const auto id=gpr_number(v.reg.value);id>=0) s.killed|=1u<<id;
-            } else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY &&
-                       (i || !ins.operand_count_visible || ins.address_width!=64)) s.other_store=true;
+            if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                (i || !ins.operand_count_visible || ins.address_width!=64 || s.indexed_bit)) s.other_store=true;
         }
         return &s;
     }
@@ -723,18 +721,16 @@ class ResumeWalk {
             using namespace xref::conditions;
             f.flags=forget(f.flags,s.changed);
             const auto bits=s.a.size;
-            if (bits==8 || bits==16 || bits==32 || bits==64) {
+            if (!s.indexed_bit && (branch::integer_writer(s.op) || s.op==ZYDIS_MNEMONIC_SBB)) {
                 const auto a=f.read(s.a,bits,slot,width), b=f.read(s.b,bits,slot,width);
-                if (a.known(bits) && b.known(bits) && (s.op==ZYDIS_MNEMONIC_TEST || s.op==ZYDIS_MNEMONIC_CMP))
-                    f.flags=known_flags(bits,a.number,b.number,s.op==ZYDIS_MNEMONIC_TEST);
-                else {
-                    const bool same=reg(s.a)>=0 && reg(s.a)==reg(s.b);
-                    f.flags=binary_states(f.flags,s.op,bits,s.b,same);
-                    if (a.kind==Value::Result && a.member_bits==bits &&
-                        ((s.op==ZYDIS_MNEMONIC_TEST && same) ||
-                         (s.op==ZYDIS_MNEMONIC_CMP && b.known(bits) && !b.number)))
-                        f.flags&=a.number ? sf&~zf : ~sf;
-                }
+                const bool same=s.a.type==ZYDIS_OPERAND_TYPE_REGISTER && s.b.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    s.a.reg.value==s.b.reg.value;
+                const auto literal=[&](Value v) {return v.known(bits) ? std::optional{v.number} : std::nullopt;};
+                f.flags&=forget(branch::operand_states(s.op,bits,literal(a),literal(b),same),~s.changed);
+                if (a.kind==Value::Result && a.member_bits==bits &&
+                    ((s.op==ZYDIS_MNEMONIC_TEST && same) ||
+                     (s.op==ZYDIS_MNEMONIC_CMP && b.known(bits) && !b.number)))
+                    f.flags&=a.number ? sf&~zf : ~sf;
             }
         }
         const auto dest=reg(s.a);

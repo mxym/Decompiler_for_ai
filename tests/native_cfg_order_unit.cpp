@@ -665,6 +665,16 @@ void arithmetic_states() {
     }
     for (unsigned width:{8u,16u,32u,64u}) {
         const auto neg=std::uint64_t{1}<<(width-1);
+        require(!(branch::operand_states(ZYDIS_MNEMONIC_CMP,width,{},0)&(cc::cf|cc::of)), "compare zero");
+        require(!(branch::operand_states(ZYDIS_MNEMONIC_CMP,width,{},neg)&(cc::sf^cc::of)), "signed minimum");
+        require(!(branch::operand_states(ZYDIS_MNEMONIC_SUB,width,{},neg-1)&~(cc::zf|(cc::sf^cc::of))),
+                "signed maximum");
+        const auto add_sign=branch::operand_states(ZYDIS_MNEMONIC_ADD,width,{},neg);
+        require(add_sign==branch::operand_states(ZYDIS_MNEMONIC_ADD,width,neg,{}) &&
+                add_sign && !(add_sign&~(cc::sf^cc::of)), "sign bias");
+        require(branch::operand_states(ZYDIS_MNEMONIC_SBB,width,{},{},true)==
+                (cc::known_flags(width,0,0,false)|cc::known_flags(width,0,1,false)), "same source borrow");
+        require(branch::operand_states(ZYDIS_MNEMONIC_SBB,width,{},{})==UINT32_MAX,"independent carry input");
         require(!(branch::operand_states(ZYDIS_MNEMONIC_OR,width,{},neg)&(cc::zf|~cc::sf)),"forced sign");
         require(branch::operand_states(ZYDIS_MNEMONIC_SUB,width,{},{},true)==cc::known_flags(width,0,0,false),
                 "same source subtraction");

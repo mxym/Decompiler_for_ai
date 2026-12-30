@@ -1,5 +1,5 @@
 #include "native_apx.hpp"
-#include "native_conditions.hpp"
+#include "native_value_flags.hpp"
 #include "native_decode.hpp"
 #include "native_xmm.hpp"
 #include <charconv>
@@ -508,7 +508,6 @@ std::string mnemonic(const Form &form,const ZydisDecodedInstruction &ins) {
 }
 
 std::uint32_t possible_flags(const Form &form,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
-    using namespace xref::conditions;
     if (form.enhanced) {
         // CF, PF, ZF, SF, OF in increasing bit order. A self comparison
         // can still be unordered because a floating operand can be NaN.
@@ -516,13 +515,7 @@ std::uint32_t possible_flags(const Form &form,const ZydisDecodedInstruction &ins
         constexpr auto unordered=1u<<0b11011,equal=1u<<0b11100,less=1u<<0b10001,greater=1u;
         return unordered|equal|(same ? 0 : less|greater);
     }
-    const auto &flags=*ins.cpu_flags;
-    auto computed=matching(flags.set_0|flags.set_1,flags.set_1);
-    if (ins.mnemonic==ZYDIS_MNEMONIC_NEG) computed&=cf^zf;
-    if (ins.mnemonic==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3 &&
-        ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[2].imm.value.u<=1) computed&=~(of|cf);
-    if (ins.operand_count_visible==2)
-        computed=binary_states(computed,ins.mnemonic,ops[0].size,ops[1],form.equal_gprs(ops));
+    const auto computed=branch::instruction_states(ins,ops,ins.operand_count_visible==2 && form.equal_gprs(ops));
     if (form.scc<0 || form.scc==10) return computed;
     // CCMP/CTEST copy default CF to PF. Keep both outcomes when the
     // source condition is unknown, including any correlations.

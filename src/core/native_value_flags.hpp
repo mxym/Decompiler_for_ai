@@ -36,6 +36,7 @@ inline U32 comparisons(unsigned width,Facts a,Facts b) {
     };
     order(0,cf);
     order(sign,sf^of);
+    if (!b.hi) states&=~of;
     return states;
 }
 
@@ -66,6 +67,9 @@ inline U32 produced(ZydisMnemonic m,unsigned width,Facts a,Facts b,bool same) {
         const auto v=same ? (m==ZYDIS_MNEMONIC_XOR ? Facts::exact(0) : a) : Facts::arithmetic(m,width,a,b);
         return result_states(width,v)&~(of|cf);
     }
+    case ZYDIS_MNEMONIC_SBB:
+        // Equal operands leave either zero or -1 according to carry-in.
+        return same ? ~of&pf&~(cf^sf)&(cf^zf) : UINT32_MAX;
     case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_SUB:
         return same ? known_flags(width,0,0,false) : comparisons(width,a,b);
     case ZYDIS_MNEMONIC_NEG: return comparisons(width,Facts::exact(0),a)&(cf^zf);
@@ -81,6 +85,7 @@ inline U32 produced(ZydisMnemonic m,unsigned width,Facts a,Facts b,bool same) {
             if ((a.value^b.value)&sign) states&=~of;
             else states&=a.value&sign ? sf^of : ~(sf^of);
         } else if (!a.hi || !b.hi) states&=~of;
+        else if ((a.full() && a.value==sign) || (b.full() && b.value==sign)) states&=sf^of;
         return states;
     }
     case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR: {
@@ -102,7 +107,6 @@ inline U32 produced(ZydisMnemonic m,unsigned width,Facts a,Facts b,bool same) {
     }
 }
 
-
 // Shared projection for callers that only know literals and a mask of
 // possible input bits. Truncate immediates at the operation width.
 inline U32 operand_states(ZydisMnemonic m,unsigned width,std::optional<U64> x,std::optional<U64> y,
@@ -112,5 +116,20 @@ inline U32 operand_states(ZydisMnemonic m,unsigned width,std::optional<U64> x,st
     const auto a=x ? Facts::exact(*x&mask) : Facts::bits(~(allowed&mask),0);
     const auto b=same ? a : y ? Facts::exact(*y&mask) : Facts::bits(~mask,0);
     return produced(m,width,a,b,same);
+}
+
+// Only the decoder knows which operands name the same physical register
+// (including APX extensions). Use the same projection as the value flow.
+inline U32 instruction_states(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,bool same) {
+    using namespace xref::conditions;
+    const auto &f=*ins.cpu_flags;
+    const auto fixed=matching(f.set_0|f.set_1,f.set_1);
+    const auto m=ins.mnemonic;
+    if (m==ZYDIS_MNEMONIC_NEG) return fixed&(cf^zf);
+    if (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3 &&
+        ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[2].imm.value.u<=1) return fixed&~(of|cf);
+    if (ins.operand_count_visible!=2 || (!integer_writer(m) && m!=ZYDIS_MNEMONIC_SBB)) return fixed;
+    const auto y=ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ? std::optional<U64>{ops[1].imm.value.u} : std::nullopt;
+    return fixed&operand_states(m,ops[0].size,{},y,same);
 }
 } // namespace dfa::native::branch
