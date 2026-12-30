@@ -394,8 +394,7 @@ struct IndexLiteral {
         ip-=len;
         uses.depends_on(ip);
         const auto bytes=image.at(ip,true);
-        const auto *d=path.decoded ? path.decoded->read(ip,bytes,local) :
-            intel_decoder().read_data(bytes,local.ins,local.ops) ? &local : nullptr;
+        const auto *d=path.decoded ? path.decoded->read(ip,bytes,local) : TransferDecode::once(bytes,local);
         // An ordinary Jcc leaves the GPRs unchanged on fall-through.
         // A separately arriving branch was excluded above.
         if (!d || d->ins.length!=len) return nullptr;
@@ -549,9 +548,7 @@ std::optional<std::uint64_t> TransferPaths::constant(const Image &image,std::uin
         if (!incoming(image,ip,taken,ins,v,out)) return {};
         const auto m=ins.mnemonic;
         if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST ||
-            ((ins.meta.category==ZYDIS_CATEGORY_COND_BR || m==ZYDIS_MNEMONIC_JMP) && ins.raw.imm[0].is_relative &&
-             (m==ZYDIS_MNEMONIC_JMP || (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80) ||
-              (ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70)))) continue;
+            flag_branch(ins) || (m==ZYDIS_MNEMONIC_JMP && ins.raw.imm[0].is_relative)) continue;
         if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_LEA &&
             m!=ZYDIS_MNEMONIC_XOR && m!=ZYDIS_MNEMONIC_SUB && m!=ZYDIS_MNEMONIC_AND &&
             m!=ZYDIS_MNEMONIC_ADD && m!=ZYDIS_MNEMONIC_OR &&
@@ -1424,12 +1421,6 @@ std::uint32_t TransferPaths::written_flags(const Image &image,std::uint32_t ip,c
     if ((!unary && !bit_and && m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_SUB &&
          m!=ZYDIS_MNEMONIC_ADD && m!=ZYDIS_MNEMONIC_XOR && m!=ZYDIS_MNEMONIC_OR) ||
         ins.operand_count_visible!=(unary ? 1 : 2)) return fixed;
-    ZydisDecodedInstruction decoded;
-    ZydisDecodedOperand local[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-    if (!operands) {
-        if (!intel_decoder().read(image.at(ip,true),decoded,local)) return fixed;
-        operands=local;
-    }
     const auto &lhs=operands[0];
     const unsigned width=lhs.size;
     if (width!=8 && width!=16 && width!=32 && width!=64) return fixed;
@@ -1466,7 +1457,8 @@ std::uint32_t TransferPaths::flag_states(const Image &image,std::uint32_t ip,std
     for (unsigned n=0;n<32;++n) {
         bool taken;
         ZydisDecodedInstruction ins;
-        if (!incoming(image,ip,taken,ins,nullptr,out)) return possible;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!incoming(image,ip,taken,ins,ops,out)) return possible;
         if (flag_branch(ins)) {
             const auto branch=condition_set(ins.opcode);
             possible &= forget(taken ? branch : ~branch,~live);
@@ -1478,7 +1470,7 @@ std::uint32_t TransferPaths::flag_states(const Image &image,std::uint32_t ip,std
             const auto &f=*ins.cpu_flags;
             const auto changed=(f.modified|f.set_0|f.set_1|f.undefined)&live;
             if (!changed) continue;
-            possible &= written_flags(image,ip,ins,nullptr,changed,out);
+            possible &= written_flags(image,ip,ins,ops,changed,out);
             live &= ~changed;
             if (!live || !(possible&predicate) || !(possible&~predicate)) return possible;
         }
@@ -1756,7 +1748,7 @@ static std::uint32_t preserved_comparison(const TransferPaths &paths,const Image
         auto check=[&](std::uint32_t before) {
             ZydisDecodedInstruction ins;
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data(image.at(before,true),ins,args)) {failed=true;return;}
+            if (!intel_decoder().read_data_selected(image.at(before,true),ins,args)) {failed=true;return;}
             found=true;
             const auto category=ins.meta.category;
             if (category==ZYDIS_CATEGORY_INTERRUPT || category==ZYDIS_CATEGORY_SYSCALL ||
@@ -2414,7 +2406,7 @@ const TransferDecode::Data *TransferDecode::read(std::uint32_t ip,std::span<cons
                 auto &page=cache.pages[n/block];
                 if (!page) page=std::make_unique_for_overwrite<Data[]>(block);
                 auto &rec=page[n%block];
-                if (!intel_decoder().read_data(bytes,rec.ins,rec.ops)) return nullptr;
+                if (!once(bytes,rec)) return nullptr;
                 rec.ip=ip;
                 rec.written.ready=false;
                 tag=static_cast<std::uint16_t>(++cache.count);

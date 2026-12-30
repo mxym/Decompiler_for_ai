@@ -26,7 +26,7 @@ struct TransferDecode {
     };
     // A single-pass projection never pays for a page of decoded rows.
     static const Data *once(std::span<const std::uint8_t> bytes,Data &scratch) {
-        return intel_decoder().read_data(bytes,scratch.ins,scratch.ops) ? &scratch : nullptr;
+        return intel_decoder().read_data_selected(bytes,scratch.ins,scratch.ops) ? &scratch : nullptr;
     }
     const Data *read(std::uint32_t ip,std::span<const std::uint8_t> bytes,Data &scratch);
     // Call only between independent outer walks. A nested proof may
