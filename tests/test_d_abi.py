@@ -419,6 +419,47 @@ def outgoing_cycles(exe, path):
     assert all("mem32[rsp+32]=7" in rows[i] for i in (2, 4)), rows
 
 
+def masked_after_address(exe, path):
+    from test_native_switch_closure import emit, fixture
+
+    # Both dispatches inherit one table address. A write after ADD
+    # cannot change a computed target unless it writes the target.
+    targets = [0x1060+8*i for i in range(4)]
+    for issue in ("", "counter", "reuse", "index", "partial", "base", "target", "entry", "cycle", "exit"):
+        d = fixture()
+        emit(d, 0, "4c8d15 f90f0000 85d2 7505 eb13")
+        emit(d, 0x10, "eb2e" if issue != "entry" else "4531d2 eb2b")
+        jumps = []
+        for off in (0x20, 0x40):
+            head = "8b01 6683e003" if issue == "partial" else "0fb601 83e003"
+            if issue == "index":
+                head += " 31c0"
+            head += " 4d631c82"
+            if issue == "base":
+                head += " 4531d2"
+            head += " 4d01d3 "+{"counter":"41ffc0", "reuse":"4531d2", "target":"4531db"}.get(issue, "31c0")
+            emit(d, off, head+" 41ffe3")
+            jumps.append(0x1000+off+len(B(head)))
+        for i in range(4):
+            emit(d, 0x60+8*i, f"b8 0{i}000000 c3")
+        if issue == "cycle":
+            emit(d, 0x60, "4531d2 ebbb")
+        if issue == "exit":
+            emit(d, 0x60, "ffe0")
+        struct.pack_into("<4i", d, 0x400, *(ip-0x2000 for ip in targets))
+        path.write_bytes(d)
+        a, refs, b = run(exe, path, ["explain entry 128", "xref 1060", "decompile entry 128"])
+        valid = issue in ("", "counter", "reuse")
+        for answer in (a,b):
+            assert text(answer).count("switch (") == (2 if valid else 0), (issue, answer)
+        if valid:
+            assert [r["rva"] for r in refs["lines"]] == jumps, refs
+            for page in run(exe, path, [f"explain {pc:x}[*] 16" for pc in jumps]):
+                assert [r["rva"] for r in page["lines"]] == targets, page
+        elif issue in ("target", "base", "partial"):
+            assert not refs["lines"], (issue, refs)
+
+
 def retried_selector(exe, path):
     from test_native_switch_closure import emit, fixture
 
@@ -456,6 +497,7 @@ def retried_selector(exe, path):
 
 
 def dispatch_order(exe, path):
+    masked_after_address(exe, path)
     retried_selector(exe, path)
     # A join between LEA and MOVZX retains the resolved targets but loses
     # the byte-table marker. Its block can precede the first marked one.

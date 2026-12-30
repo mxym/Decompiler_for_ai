@@ -91,7 +91,7 @@ bool scheduled_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperan
 // stay absolute until a lookup clips both ends to the requested suffix.
 struct Definitions {
     std::array<std::uint32_t,16> gprs{};
-    std::uint32_t stores=0,ranges=0,splits=0,flags=0;
+    std::uint32_t stores=0,ranges=0,splits=0,flags=0,updates=0;
 
     void observe(unsigned i,const MicroOp &op) {
         const auto bit=1u<<i;
@@ -1729,7 +1729,7 @@ std::optional<SwitchTable> ConditionalSlots::pointers() const {
 
 std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t end,SwitchView view,
                                    const std::map<std::uint32_t,SwitchTable> *known,
-                                   bool *proposed,bool scheduled_update,SwitchFacts *facts) {
+                                   bool *proposed,SwitchFacts *facts) {
     const auto &image=source.image;
     const auto start=source.start;
     if (w.empty() || (w.size()<=2 && !pointer_load(w.back().address_width,w.back().a))) return {};
@@ -1743,15 +1743,16 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
     const auto &v=w[access];
     auto mem=access==jump ? v.a : v.b;
     const int load=address>=0 ? address : access;
+    // Once the destination is formed, a subsequent unrelated
+    // definition cannot change either address operand. dispatch()
+    // verified the final producer, including intervening copies.
+    const bool scheduled_update=address<0 && w.bits(add,w.defs.updates);
     if (address>=0) {
         const auto &indexed=w[address].b.mem;
         mem.mem.base=indexed.base;
         mem.mem.index=indexed.index;
         mem.mem.scale=indexed.scale;
         mem.mem.disp.value+=indexed.disp.value;
-        // Scheduled writes after the address was formed cannot change
-        // the selected slot. producer() already checked every use.
-        scheduled_update=false;
     }
     const bool fixed=pointers && mem.mem.base==ZYDIS_REGISTER_NONE;
     const unsigned width=mem.mem.scale;
@@ -2337,8 +2338,10 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
     const bool masked_loop=!table_base && !computed && unguarded;
     if (masked_loop) {
         computed=bounds({});
-        if (!computed || computed->partial || computed->maximum+1!=count) return {};
-        table_base=computed->base;
+        if (computed) {
+            if (computed->partial || computed->maximum+1!=count) return {};
+            table_base=computed->base;
+        } else if (!masked || remap || !same_base || base_write>=0 || !relative32) return {};
     }
     // A compiler can duplicate the dispatch at each opcode handler.
     // The first read has a local LEA. A later masked load, including
@@ -2361,7 +2364,8 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
             }
         }
     }
-    const bool needs_base_proof=!table_base && (relative32 || rva_table) && same_base && !remap && guard>=0;
+    const bool needs_base_proof=!table_base && (relative32 || rva_table) && same_base && !remap &&
+        (guard>=0 || masked_loop);
     bool carried=false;
     if (needs_base_proof) {
         if (view==SwitchView::Local) return {};
@@ -2518,7 +2522,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
         out.loop=physical.recheck(selector_copy,*anchor,true);
     else if ((view==SwitchView::Cases || retry_default || separate || carried || incoming || scheduled_bound) &&
         width==4 && !remap && same_base && (computed || same_selector || hoisted))
-        out.loop=physical.recheck(hoisted && !computed && !same_selector ? selector_begin : v.ip,*anchor);
+        out.loop=physical.recheck(hoisted && !computed && !same_selector && !masked_loop ? selector_begin : v.ip,*anchor);
     if (view==SwitchView::Cases && fixed && !remap && (computed || same_selector))
         out.loop=physical.recheck(v.ip,0);
     // Keep the physical slot order until loop proof is complete.
@@ -2534,12 +2538,18 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
         }
         if (through_cfg) out.partial_paths=true;
     }
+    // A local mask proves only the span when an unresolved sibling
+    // obstructs the incoming walk. Revalidate every proposed base
+    // and index together before publishing any such table.
+    const bool pending_mask=masked_loop && needs_base_proof;
+    if (closing && !out.loop && relative32 && masked && !remap && same_base)
+        out.loop=physical.recheck(v.ip,*anchor);
     const bool verify_slots=computed && !needs_bound_proof && !through_cfg;
     // A copied selector can require a second table to close every path.
     // Preserve slot order even when the first bound was only a probe.
     const bool copied_loop=view==SwitchView::Destinations && separate && relative32 && !image.symbols &&
                            out.loop && count<=1024 && end-start<=65536;
-    const bool ordered=view==SwitchView::Cases || verify_slots || retry_default || retry_arms ||
+    const bool ordered=view==SwitchView::Cases || pending_mask || verify_slots || retry_default || retry_arms ||
         carried || copied_loop || inherited_table;
     if (ordered) out.targets.reserve(count);
     std::vector<std::uint32_t> starts;
@@ -2721,7 +2731,7 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
     }
     // Sibling dispatches can provide the missing edges. Check all
     // their table reads together before publishing a count.
-    if ((incoming || scheduled_bound || retry_arms) && out.partial_paths && !closing) {
+    if ((incoming || scheduled_bound || retry_arms || pending_mask) && out.partial_paths && !closing) {
         if (!out.loop || !closed_switch_loop(image,start,w[jump].ip,out,facts)) return {};
         out.partial_paths=false;
     }
@@ -2837,15 +2847,15 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     Definitions defs;
     const Window sequence{std::span(decoded).first(ips.size()),defs};
     unsigned first=static_cast<unsigned>(ips.size());
-    bool guard=false,extended=false,scheduled_update=false,pushed_constant=false;
+    bool guard=false,extended=false,pushed_constant=false;
     unsigned independent=0;
     std::optional<SwitchTable> provisional;
     SelectorInputs source{image,ips,start};
     auto prove=[&](Window window) {
         if (!source.admitted || window.offset<source.admitted->offset) source.admitted.emplace(window);
         bool proposed=false;
-        auto result=resolve(source,window,end,view,known,&proposed,scheduled_update,facts);
-        if (!result && proposed) result=resolve(source,window,end,view,known,nullptr,scheduled_update,facts);
+        auto result=resolve(source,window,end,view,known,&proposed,facts);
+        if (!result && proposed) result=resolve(source,window,end,view,known,nullptr,facts);
         // A maximum for a locally constructed constant, even one
         // outside this suffix, does not make lower slots reachable.
         // Delegate the actual inputs and joins to transfer analysis.
@@ -2948,7 +2958,7 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
             const bool pushed=m==ZYDIS_MNEMONIC_PUSH && reg(ops[0],64) &&
                               decoded[ips.size()-1].a.type==ZYDIS_OPERAND_TYPE_MEMORY;
             if (ip+ins.length!=ips[i+1] || (!modeled(m) && !earlier && !packed && !scheduled && !split && !pushed)) break;
-            if (update && !scheduled_update) {
+            if (update && !defs.updates) {
                 // An independent mask or incoming edge in the suffix
                 // may already supply a table. Never replace it with a
                 // smaller table from an unrelated preceding comparison.
@@ -2969,8 +2979,8 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
                     // on a different register. Keep looking for its default.
                     provisional=std::move(prior);
                 }
-                scheduled_update=true;
             }
+            if (update) defs.updates|=1u<<i;
             // Prefer the shorter proof. Pulling unrelated producers past a
             // prior branch can otherwise create a spurious alternate entry.
             // A suffix starting at the second JA would appear to be a
