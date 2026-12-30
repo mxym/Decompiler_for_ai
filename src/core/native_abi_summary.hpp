@@ -97,7 +97,7 @@ struct AbiEquation {
     }
 };
 
-// Append-only FIFO discovery also drives the ordinary cycle solver.
+// Append-only discovery retains earlier rows for later transfers.
 // Domains with a stable ordering on a fixed component can use a heap.
 template<class Rows,class Visit,class Later=std::nullptr_t>
 bool abi_work(Rows &rows,Visit visit,Later later=nullptr,std::size_t first=0) {
@@ -141,6 +141,10 @@ bool solve_abi(Node &root,AbiBudget &work,Update update,Later later=nullptr) {
         }
         pending.assign(members.rbegin(),members.rend());
         for (auto *node:pending) node->queued=true;
+        // Each member can be queued only once at a time. A FIFO visit
+        // takes the pointer by value, so its slot can be reused even
+        // when the first notification immediately requeues that node.
+        std::size_t write=0,ready=pending.size();
         const auto evaluate=[&](Node *next) {
             if (!work.spend()) return false;
             auto &row=*next;
@@ -150,12 +154,24 @@ bool solve_abi(Node &root,AbiBudget &work,Update update,Later later=nullptr) {
             for (auto *user:row.users) {
                 if (user->scc.active || user->scc.low!=component || user->queued) continue;
                 user->queued=true;
-                pending.push_back(user);
-                if constexpr (ordered) std::push_heap(pending.begin(),pending.end(),later);
+                if constexpr (ordered) {
+                    pending.push_back(user);
+                    std::push_heap(pending.begin(),pending.end(),later);
+                } else {
+                    pending[write]=user;
+                    if (++write==pending.size()) write=0;
+                    ++ready;
+                }
             }
             return true;
         };
-        return abi_work(pending,evaluate,later);
+        if constexpr (ordered) return abi_work(pending,evaluate,later);
+        for (std::size_t read=0;ready;) {
+            --ready;
+            if (!evaluate(pending[read])) return false;
+            if (++read==pending.size()) read=0;
+        }
+        return true;
     };
     const auto mark=[](Node *n)->ComponentMark & {return n->scc;};
     return visit_components(&root,mark,edge,solve);
