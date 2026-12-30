@@ -385,6 +385,30 @@ def check_history(exe, path):
     assert "entry rcx" not in str(handler) and "exception entry" in handler["scope"]
     assert "exception entry" in guards["scope"] and "normal flow" in shared["scope"]
 
+    # The primary owner includes its exceptional predecessors. A real
+    # fragment still starts at the requested instruction inside the pad.
+    sample=invoice(flags=1)
+    sample[0x218:0x220]=bytes.fromhex("85d2 7409 4889d1 90")
+    path.write_bytes(sample)
+    for compact in (False,True):
+        for query,where in (("branch 101a",0x1018),("guards 1020",0x101a),("origin 1020,rcx",0x101c)):
+            anchor=query+" 32 0 1000"
+            plain,=session(exe,path,query,compact=compact)
+            pinned,_,after=session(exe,path,anchor,"explain 1000",anchor,compact=compact)
+            assert plain==pinned==after,(plain,pinned,after)
+            assert any(r["rva"]==where for r in pinned["lines"]),pinned
+            assert "exception entry" in plain["scope"] and "entry rcx" not in str(plain),plain
+        fragment,=session(exe,path,"origin 1020,rcx 32 0 101f",compact=compact)
+        assert not any(r["rva"]==0x101c for r in fragment["lines"]),fragment
+
+    # A normal branch in a protected region keeps the explicit owner's
+    # protected range, even when the branch itself uses compact flags.
+    sample[0x212:0x216]=bytes.fromhex("85d2 7418")
+    path.write_bytes(sample)
+    for compact in (False,True):
+        normal,=session(exe,path,"branch 1014 32 0 1000",compact=compact)
+        assert "normal flow" in normal["scope"] and "[+0x100d,+0x1018)" in normal["scope"],normal
+
 
 def check_xmm_transfers(exe, path):
     # Ask at the integer use. A later XMM overwrite must not replace

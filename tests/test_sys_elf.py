@@ -151,6 +151,16 @@ def check(exe, root):
     assert addresses(normal) == [0x1000, 0x1005], normal
     assert addresses(calls) == [0x1000, 0x1008, 0x1010] and "EH" in calls["scope"], calls
     assert addresses(side) == [0x1008] and side["lines"][0]["src"] == [[0x1008]], side
+    # An explicit FDE start must retain the second LSDA landing edge
+    # and the same qualification on its personality routine.
+    for payload, commands in [("85d2 7401 90 c3", ("branch 1012", "guards 1014")),
+                              ("b903000000 c3", ("origin 1015,ecx",))]:
+        nested = data.copy()
+        nested[0x210:0x216] = bytes.fromhex(payload)
+        for command in commands:
+            plain, pinned = query(nested, command, command+" 32 0 1000")
+            assert plain == pinned and plain["lines"], (plain, pinned)
+            assert "landing pad +0x1010" in plain["scope"] and "personality unverified" in plain["scope"], plain
     # Sharing an implementation with a landing pad must not fabricate
     # a second ordinary call. Direct navigation still has both sites.
     for dest in (0x1020, 0x1060):

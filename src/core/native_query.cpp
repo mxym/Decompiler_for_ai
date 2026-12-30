@@ -946,6 +946,25 @@ struct FunctionLocations {
         }
         return result;
     }
+    // Preserve a normal answer, including its protected PC range.
+    // A pinned primary owner can still reach a cleanup through unwind
+    // edges. A fragment never inherits its enclosing entry's facts.
+    std::optional<NativeAnswer> missing_point(native::FlowRange range,std::uint32_t at,
+            const NativeRequest &request,bool handler,std::string_view reg,unsigned limit) const {
+        if (request.from.empty()) {
+            if (handler) return {}; // Already tried the handler roots.
+        } else if (!handler || !exceptions) return {};
+        const auto owner=image.runtime_piece(at);
+        if (!owner) return {};
+        const native::ExceptionPaths *paths=nullptr;
+        if (handler) {
+            if (!primary_range(*owner,range.start,range.end) || !exception_key(image,*owner)) return {};
+            paths=&exceptions->get(*owner);
+            if (!paths->trusted()) return {};
+        }
+        return secondary_evidence(*owner,paths,at,request.mode,reg,limit,
+            request.mode==NativeMode::Guards ? request.skip : 0,request.mode!=NativeMode::Origin && request.terse_blocks);
+    }
     // An exception transfer starts a different data-flow context. Never
     // merge its incoming registers or flags into the ordinary function.
     std::optional<std::uint32_t> exception_root(const native::Image::RuntimePiece &owner,
@@ -1377,10 +1396,11 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             const auto *saved=history && entry && verified ? history->decoded(range) : nullptr;
             auto result=flow->local(range,*rva,mode,reg,limit,entry,saved,terse,
                 graph_paths(image,range,exceptions));
-            if (from.empty() && containing && !handler && result.lines.empty() && result.error.empty()) {
-                if (const auto owner=image.runtime_piece(*rva))
-                    if (auto side=locations.secondary_evidence(*owner,nullptr,*rva,mode,reg,limit,0,terse))
-                        return std::move(*side);
+            if (containing && result.lines.empty() && result.error.empty()) {
+                if (auto side=locations.missing_point(range,*rva,request,handler,reg,limit)) {
+                    eh={};
+                    return std::move(*side);
+                }
             }
             if (mode==NativeMode::Branch && result.lines.empty() && result.error.empty()) {
                 auto instruction=native::branch_instruction(image,*rva,terse);
@@ -2205,14 +2225,12 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                 const auto *saved=verified ? history.decoded(*range) : nullptr;
                 auto result = flow->guards(*range,*target,request.limit,request.skip,saved,request.terse_blocks,
                     graph_paths(image,*range,exceptions));
-                if (request.from.empty() && !handler && result.lines.empty() && result.error.empty()) {
-                    FunctionLocations locations{image,flow,gpu,&recent,&index};
-                    if (const auto owner=image.runtime_piece(*target))
-                        if (auto side=locations.secondary_evidence(*owner,nullptr,*target,request.mode,{},
-                                                                  request.limit,request.skip,request.terse_blocks)) {
-                            annotate(*side);
-                            return std::move(*side);
-                        }
+                if (result.lines.empty() && result.error.empty()) {
+                    FunctionLocations locations{image,flow,gpu,&recent,&index,{},0,&exceptions};
+                    if (auto side=locations.missing_point(*range,*target,request,handler,{},request.limit)) {
+                        annotate(*side);
+                        return std::move(*side);
+                    }
                 }
                 FunctionLocations::qualify(result,verified,nearby);
                 annotate(result,{handler},request.location);
