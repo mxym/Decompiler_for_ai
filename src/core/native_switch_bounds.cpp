@@ -36,8 +36,13 @@ struct Value {
 };
 struct Compare {
     int reg=-1;
-    unsigned width=0;
+    std::uint16_t width=0;
+    // For BT, bit names the index and limit holds the tested mask.
+    // Keep reg invalid so scalar compare consumers see no equality.
+    std::int16_t bit=-1;
     std::uint64_t limit=0;
+    Compare()=default;
+    Compare(int id,unsigned bits,std::uint64_t rhs) : reg(id),width(static_cast<std::uint16_t>(bits)),limit(rhs) {}
     bool operator==(const Compare &) const = default;
 };
 // Each arm can expose new facts at a shared target. Keep byte-sized
@@ -57,6 +62,8 @@ using WidenLimits=std::array<std::uint32_t,16>;
 struct Parts {
     std::uint16_t word=UINT16_MAX;
     std::uint8_t byte=UINT8_MAX;
+    // BT on a bounded index supplies a low-byte floor for its next use.
+    std::uint8_t minimum=0;
     void constrain(unsigned width,std::uint64_t high) {
         if (width==16 && high<word) word=static_cast<std::uint16_t>(high);
         if (high<byte) byte=static_cast<std::uint8_t>(high);
@@ -364,6 +371,7 @@ struct State : SelectorRegisters {
         }
         // MOV and SETcc preserve flags. A surviving dword copy can
         // still witness a comparison against the overwritten register.
+        if (compare.bit==static_cast<int>(reg)) compare={};
         if (compare.reg==static_cast<int>(reg)) {
             const auto live=compare.width==64 ? wide[reg] : copies[reg];
             if (live) compare.reg=std::countr_zero(live);
@@ -464,6 +472,7 @@ struct State : SelectorRegisters {
                 }
             }
             combine(lower[i],other.lower[i]);
+            combine(parts[i].minimum,other.parts[i].minimum);
             auto &old=regs[i];
             const auto &added=other.regs[i];
             changed|=parts[i].merge(other.parts[i],old.low_maximum,added.low_maximum,back_edges,rows);
@@ -478,7 +487,7 @@ struct State : SelectorRegisters {
             if (old.rva!=unknown_rva && old.rva!=added.rva) { old.rva=unknown_rva; changed=true; }
         }
         if (pushed && pushed!=other.pushed) { pushed.reset(); changed=true; }
-        if (compare.reg>=0 && compare!=other.compare) { compare={}; changed=true; }
+        if ((compare.reg>=0 || compare.bit>=0) && compare!=other.compare) { compare={}; changed=true; }
         if (restoring && restoring!=other.restoring) { restoring=0; changed=true; }
         if (sp!=unknown && sp!=other.sp) { sp=unknown; slots={}; changed=true; }
         if (bp!=unknown && bp!=other.bp) { bp=unknown; changed=true; }
@@ -774,11 +783,11 @@ void stack_effect(State &s,const Image &image,std::uint32_t ip,const ZydisDecode
 // Use the same fixed-width domain as branches, origins and arguments.
 // A successful check on a low subregister alone cannot prove that the
 // upper half is zero. Project only the bits consumed at this use.
-fixed_width::KnownFacts input_fact(const State &s,unsigned id,unsigned width) {
+fixed_width::KnownFacts input_fact(const State &s,unsigned id,unsigned width,std::uint32_t minimum=0) {
     using F=fixed_width::KnownFacts;
     using B=fixed_width::Facts;
     const auto &r=s.regs[id];
-    const auto lo=s.lower[id];
+    const auto lo=std::max(s.lower[id],minimum);
     // Enumerated alternatives describe the low dword only.
     if (width<=32 || r.maximum<=UINT32_MAX) {
         const auto choices=s.domain(id);
@@ -831,7 +840,7 @@ IndexDefinition index_definition(const State &s,const Image &image,std::uint32_t
         // the low 32 bits of the address matter to a 32-bit LEA.
         const auto request=width<32 && static_cast<unsigned>(src)==dst ? 64u : high_byte(reg) ? 16u :
             std::min<unsigned>(width,ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,reg));
-        return input_fact(s,static_cast<unsigned>(src),request);
+        return input_fact(s,static_cast<unsigned>(src),request,s.parts[src].minimum);
     };
     auto load=[](const auto &,unsigned)->std::optional<std::uint64_t> {return {};};
     auto fact=fixed_width::written_gpr(op,access,read,load,true,true);
@@ -967,6 +976,16 @@ void update(State &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstr
         return compare_inputs(s,ins,v);
     if (writes_flags || ins.meta.category==ZYDIS_CATEGORY_CALL) s.outcomes=15;
     if (writes_flags) s.compare={};
+    if (writes_flags && ins.mnemonic==ZYDIS_MNEMONIC_BT && ins.operand_count_visible==2) {
+        // BT on a register wraps its subscript modulo the operand width.
+        // Use the known low mask only when all possible indices fit it.
+        const auto bits=number(v[0]),index=number(v[1]);
+        if (bits>=0 && index>=0 && s.lower[bits]==s.regs[bits].low_maximum &&
+            s.regs[index].low_maximum < std::min(32u,unsigned(v[0].size))) {
+            s.compare.bit=static_cast<std::int16_t>(index);
+            s.compare.limit=s.lower[bits];
+        }
+    }
     stack_effect(s,image,ip,ins,v,calls);
     if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
         s.pushed.reset();
@@ -1188,6 +1207,18 @@ bool refine(State &s,ZydisMnemonic branch,bool taken) {
         const unsigned parents=((outcomes&saved.one_flags) ? saved.on_one : 0u) |
             ((outcomes&saved.zero_flags) ? saved.on_zero : 0u);
         if (!parents || (parents!=7 && !constrain_comparison(s,saved.source,parents))) return false;
+    }
+    if (cmp.bit>=0 && (!(outcomes&3) || !(outcomes&12))) {
+        const auto ones=static_cast<std::uint32_t>(cmp.limit);
+        const auto last=std::min(s.regs[cmp.bit].low_maximum,31u);
+        const auto positions=((outcomes&12) ? ones : ~ones)&(UINT32_MAX>>(31-last));
+        if (!positions) return false;
+        // BT constrains the byte consumed by a later normalization.
+        // It does not establish the density of an unmodified selector.
+        auto &lane=s.parts[cmp.bit];
+        lane.minimum=std::max(lane.minimum,static_cast<std::uint8_t>(std::countr_zero(positions)));
+        lane.constrain(16,31u-std::countl_zero(positions));
+        return true;
     }
     return constrain_comparison(s,cmp,outcomes);
 }

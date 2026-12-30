@@ -21,6 +21,7 @@
 #include "native_call_predecessors.hpp"
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -964,6 +965,88 @@ void input_equations() {
     }
 }
 
+void input_table_image(Image &image) {
+    auto &pe=image.pe;
+    pe.pe64=true; pe.machine=0x8664; pe.subsystem=3; pe.image_size=0x3000;
+    pe.sections.push_back({".text",0x1000,160,0,160,0x60000020});
+    pe.sections.push_back({".rdata",0x2000,16,160,16,0x40000040});
+    pe.exception.rva=0x1080;
+    pe.exception.size=12;
+}
+
+void input_table_rows(std::array<std::uint8_t,176> &bytes,unsigned start) {
+    for (unsigned i=0;i<3;++i) {
+        const std::uint32_t relative=start+8*i-0x1000;
+        std::memcpy(bytes.data()+160+i*4,&relative,4);
+    }
+}
+
+// An unsigned bound and the carry from BT restrict an index jointly.
+// Each arm may establish a different subset before subtracting the bias.
+void bit_selected_tables() {
+    const auto check=[](bool expected,unsigned change=0,std::initializer_list<std::uint8_t> patch={},
+                        unsigned bits=0x70,unsigned maximum=6,bool raw=false) {
+        std::array<std::uint8_t,176> bytes{
+            0x0f,0xb6,0xc2,0x83,0xf8,6,0x77,0x38,      // EAX = DL, JA exit
+            0x41,0xb8,0x70,0,0,0,0x41,0x0f,0xa3,0xc0    // BT R8D,EAX
+        };
+        bytes[5]=static_cast<std::uint8_t>(maximum);
+        bytes[10]=static_cast<std::uint8_t>(bits);
+        std::fill(bytes.begin()+0x12,bytes.begin()+0x1e,0x90);
+        const std::uint8_t dispatch[]{
+            0x73,0x20,0x0f,0xb6,0xc8,0x83,0xc1,0xfc, // JNC exit, ECX = AL - 4
+            0x4c,0x8d,0x15,0xd3,0x0f,0,0,0x49,0x63,4,0x8a,0x4c,1,0xd0,0xff,0xe0
+        };
+        std::ranges::copy(dispatch,bytes.begin()+0x1e);
+        std::ranges::copy(patch,bytes.begin()+change);
+        bytes[129]=bytes[133]=bytes[137]=0x10;
+        bytes[132]=0x60;
+        bytes[136]=0x90;
+        bytes[144]=1;
+        if (raw) {
+            // No normalization. The original check already covers the
+            // physical interval including the slot bypassed by BT.
+            std::fill(bytes.begin()+0x20,bytes.begin()+0x26,0x90);
+            bytes[0x30]=0x82; // index the table with RAX directly
+        }
+        bytes[0x40]=bytes[0x48]=bytes[0x50]=0xc3;
+        input_table_rows(bytes,0x40);
+        Image image{std::span<const std::uint8_t>(bytes)};
+        input_table_image(image);
+        FlowListing trial;
+        if (raw) {
+            const auto bound=switch_bound(image,0x1000,0x1060,0x102d,0x1034,0,10,{});
+            require(bound && bound->maximum==maximum && bound->dense,"BT changed unadjusted table");
+            return;
+        }
+        const auto run=[&](unsigned &work) {
+            return close_input_tables(image,trial,0x1000,0x1060,UINT32_MAX,0,work);
+        };
+        unsigned work=4096;
+        require(run(work)==expected,"BT index bounds");
+        if (!expected) return;
+        unsigned exact=4096-work,low=exact-1;
+        require(!run(low) && !low && run(exact) && !exact,"BT index work");
+        require(trial.switches.size()==1 && trial.switches.at(0x1034).targets==
+                std::vector<std::uint32_t>{0x1040,0x1048,0x1050},"BT slot order");
+    };
+    check(true);
+    check(true,0,{},6,2,true);
+    check(true,0x1e,{0x72},0x0f);                    // JC exit
+    check(true,14,{0x66,0x41,0x0f,0xa3,0xc0});       // modulo 16 is harmless
+    check(true,0x12,{0x72,12,0x41,0xb8,0x20,0,0,0,0x41,0x0f,0xa3,0xc0},0x50);
+    check(false,0x12,{0x72,12,0x41,0xb8,0x21,0,0,0,0x41,0x0f,0xa3,0xc0},0x50);
+    check(false,6,{0x90,0x90});                      // e.g. DL=36 also selects bit 4
+    check(false,14,{0x66,0x41,0x0f,0xa3,0xc0},0x70,22);
+    check(false,0x1e,{0x75});                        // ZF does not witness CF
+    check(false,0x12,{0xf9});                        // STC replaces CF
+    check(false,0x12,{0xb0,0});                      // low index changed
+    check(false,0x12,{0x0f,0xb6,0xc1});              // unrelated index
+    check(false,0x12,{0x75,12});                     // edge around the carry test
+    check(false,0,{},0x71);                          // index zero wraps AL - 4
+    check(false,0,{},0xf0,7);                        // no verified fourth slot
+}
+
 // The caller restricts EDX, not RDX. Entry zero leaves before the
 // decrement. One self-call passes n-1, a second one in case 2 passes 3.
 // All three indexed edges must be checked before that bound can escape.
@@ -1000,19 +1083,10 @@ void input_tables() {
             bytes[149]=0x30;
             bytes[150]=bytes[151]=0;
         }
-        for (unsigned n=160;n<172;n+=4) {
-            bytes[n]=0x24+(n-160)*2;
-            bytes[n+1]=0xf0;
-            bytes[n+2]=bytes[n+3]=0xff;
-        }
+        input_table_rows(bytes,0x24);
         std::ranges::copy(replacement,bytes.begin()+change);
         Image image{std::span<const std::uint8_t>(bytes)};
-        auto &pe=image.pe;
-        pe.pe64=true; pe.machine=0x8664; pe.subsystem=3; pe.image_size=0x3000;
-        pe.sections.push_back({".text",0x1000,160,0,160,0x60000020});
-        pe.sections.push_back({".rdata",0x2000,16,160,16,0x40000040});
-        pe.exception.rva=0x1080;
-        pe.exception.size=12;
+        input_table_image(image);
         FlowListing trial;
         const auto attempt=[&](unsigned gpr,unsigned high,unsigned credit,bool expected) {
             unsigned work=credit;
@@ -1154,6 +1228,7 @@ int main() {
         projections();
         case_slots();
         input_tables();
+        bit_selected_tables();
         partition();
         exceptions();
         micro_leases();
