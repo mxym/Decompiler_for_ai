@@ -419,6 +419,48 @@ def outgoing_cycles(exe, path):
     assert all("mem32[rsp+32]=7" in rows[i] for i in (2, 4)), rows
 
 
+def conditional_target(exe, path):
+    import json
+    import subprocess
+    from test_native_switch_closure import emit, fixture
+
+    # The sum is an image address. CMOVNZ replaces every such sum.
+    # A copy preserves ZF, while a later TEST, DEC or XOR replaces it.
+    for issue in ("direct", "saved", "inverse", "flags", "flag_copy", "increment", "logical"):
+        d = fixture()
+        emit(d, 0, "4c8d15 f90f0000 85ff 752d eb03")
+        jumps = []
+        for off in (0x10, 0x38):
+            code = "0fb601 83e003 4d631c82 4d01d3 "
+            if issue in ("saved", "flag_copy"):
+                code += "4d89d9 "
+            code += {"flags": "85d2 ", "flag_copy": "85d2 ", "increment": "ffca ",
+                     "logical": "31d2 "}.get(issue, "")
+            code += "4d0f" + ("44" if issue == "inverse" else "45")
+            if issue in ("saved", "flag_copy"):
+                emit(d, off, code+"ca 41ffe1")
+            else:
+                emit(d, off, code+"da 41ffe3")
+            jumps.append(0x1000+off+len(B(code))+1)
+        targets = [0x1060+8*i for i in range(4)]
+        for i, target in enumerate(targets):
+            emit(d, target-0x1000, f"b8 0{i}000000 c3")
+        struct.pack_into("<4i", d, 0x400, *(x-0x2000 for x in targets))
+        path.write_bytes(d)
+        cmds = ["xref 1060"]+[f"explain {pc:x}[*] 4" for pc in jumps]
+        for step in (1, -1):
+            raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                          input=("\n".join(cmds[::step])+"\n").encode())
+            refs, *pages = map(json.loads, raw.splitlines()[::step])
+            replaced = issue in ("direct", "saved")
+            assert [r["rva"] for r in refs["lines"]] == ([] if replaced else jumps), (issue, refs)
+            for page in pages:
+                if replaced:
+                    assert "no conditional mappings" in page.get("error", ""), (issue, page)
+                else:
+                    assert [r["rva"] for r in page["lines"]] == targets, (issue, page)
+
+
 def widened_spill(exe, path):
     from test_native_switch_closure import emit, fixture
 
@@ -536,6 +578,7 @@ def retried_selector(exe, path):
 
 
 def dispatch_order(exe, path):
+    conditional_target(exe, path)
     widened_spill(exe, path)
     masked_after_address(exe, path)
     retried_selector(exe, path)

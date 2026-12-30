@@ -3254,6 +3254,13 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                     } else enqueue(ip,{gpr(ops[1].mem.base)},flags,next);
                 } else if (!low && m==ZYDIS_MNEMONIC_ADD && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                            ops[1].size==64 && ops[1].reg.value!=v.reg.value) {
+                    // A CMOVNZ keeps this 64-bit sum only if it is zero.
+                    // Test the flags required after ADD, before its own
+                    // writes are forgotten for earlier instructions.
+                    if (!(required&~zf) && path.empty() && !image.from_va(0)) {
+                        out.complete=false;
+                        return;
+                    }
                     // Recover the address calculation even when a bound
                     // cannot be proved. Never enumerate adjacent offsets.
                     auto before=ip;
