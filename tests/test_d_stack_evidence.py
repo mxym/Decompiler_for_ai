@@ -233,6 +233,60 @@ def relay_inputs(exe, path):
         assert "[in " not in row and "mem32[rsp+32]=7" in row, row
 
 
+def relay_operands(exe, path):
+    # Recover RDX from R14 across the first helper, then from RCX
+    # across a partial use. The last leaf consumes one whole copy.
+    full = B("4889d0 48c1f82f 4883f803 c3")
+    def case(operand=full, relay=B("4889ca"),
+             partial=B("f7c200ffffff"), aux=B("31c0 c3"), peer=FIFTH):
+        body = B("4156 4883ec30 4989d6 8b442460 0301 4401c0 410301 488d542420")
+        end = B("4883c430 415e c3")
+        helper = 0x1000+((len(body)+13+len(end)+15) & -16)
+        middle = helper+((len(aux)+15) & -16)
+        body += direct(0xe8, 0x1000+len(body), helper)+B("4c89f2")
+        body += direct(0xe8, 0x1000+len(body), middle)+end
+        # Keep the use beyond the short input trial.
+        copy = B("4883ec28")+B("90")*640+B("4889d1")+partial+relay
+        final = middle+((len(copy)+10+15) & -16)
+        copy += direct(0xe8, middle+len(copy), final)+B("4883c428 c3")
+        parts = [body, aux, copy, operand]
+        commands = []
+        for setup in (FIFTH, peer, FIFTH):
+            start = 0x1000+sum((len(p)+15) & -16 for p in parts)
+            pc = start+4+len(setup)
+            parts.append(B("4883ec48")+setup+direct(0xe8, pc, 0x1000)+B("4883c448 c3"))
+            commands += [f"explain call:rva:{pc:x} 1", f"explain {start:x} 128"]
+        data, entries = program(parts)
+        struct.pack_into("<I", data, 0x98+16, entries[4])
+        append_unwind(data, ["01060200 0652 02e0", "01000000", "01040100 04420000",
+                             "01000000"]+["01040100 04820000"]*3)
+        path.write_bytes(data)
+        rows = [text(item) for item in run(exe, path, commands+commands[::-1], mode="--session-compact")]
+        assert rows[:6] == rows[6:][::-1], rows
+        return rows[4:6]
+
+    for focus, body in (case(), case(B("4883fa02 0f95c0 c3")), case(partial=B("b201 85d2")),
+                        case(B("c3"), partial=B("4883fa02")),
+                        case(relay=B("85c9 7405 4889ca eb03 4889ca"))):
+        assert "sub_1000(entry.rcx,entry.rdx,entry.r8d,entry.r9,mem32[rsp+32]=7)" in focus, focus
+        assert "sub_1000(rcx,rdx,r8d,r9,u32(7))" in body, body
+
+    # A partial read remains useful. Even a byte union of 0xff,
+    # split copies and unknown endpoints must not close the call.
+    for focus, body in (case(B("c3")), case(B("c3"), partial=B("84d2 48f7c200ffffff")),
+                        case(B("8bc2 c1f81f c3")), case(B("4889d0 48c1f840 c3")),
+                        case(B("4889d0 4883c8ff c3")), case(B("4889d0 4839c0 c3")),
+                        case(B("b201")+full), case(B("4889d0 84c0 7404 48c1f82f c3")),
+                        case(B("4883fa02 0f95c0 ffe0")), case(relay=B("4889ca b201")),
+                        case(relay=B("4889ca 85c9 7402 b200")),
+                        case(relay=B("85c9 7405 4889ca eb03 4c89c2"))):
+        assert "[in rcx,rdx,r8d,r9,mem32[rsp+32]=7]" in focus, focus
+        assert "sub_1000(" not in body, body
+    for focus, body in (case(aux=B("4531f6 c3")), case(peer=FIFTH+SIXTH),
+                        case(peer=B("48c744242007000000"))):
+        assert "[in " not in focus and "sub_1000(" not in focus+body, (focus, body)
+
+
 def extended_inputs(exe, path):
     # Forward the full integer bank, copy a stack prefix unchanged,
     # then append an immediate or a field read. A possible receiver
@@ -332,6 +386,7 @@ if __name__ == "__main__":
         physical_prefix(exe, path)
         extended_inputs(exe, path)
         relay_inputs(exe, path)
+        relay_operands(exe, path)
         first_transfers(exe, path)
         sparse_stack(exe, path)
         joined_error(exe, path)

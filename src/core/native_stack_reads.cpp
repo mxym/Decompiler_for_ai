@@ -869,7 +869,7 @@ std::string ordinary_call(const Image &image,U32 ip,const Ins &ins,const Operand
 }
 
 struct EntryCheck {
-    enum class Kind { Relay, Helper, Leaf, Direct } kind;
+    enum class Kind { Relay, Helper, Leaf, Direct, Operand } kind;
     unsigned mask;
     void cross(const Image &,Entry &,U32 target,unsigned &work) const;
 };
@@ -893,9 +893,10 @@ struct EntryFlow {
     WinCallPath *path=nullptr;
     EntryCheck *check=nullptr;
     bool direct_first() const {return check && check->kind==EntryCheck::Kind::Direct;}
-    unsigned relay_position() const {
-        return check && check->kind==EntryCheck::Kind::Relay ? std::countr_zero(check->mask) : 0;
+    bool selected_relay() const {
+        return check && (check->kind==EntryCheck::Kind::Relay || check->kind==EntryCheck::Kind::Operand);
     }
+    unsigned relay_position() const {return selected_relay() ? std::countr_zero(check->mask) : 0;}
     PrivateCopies *private_copies=nullptr;
     std::shared_ptr<WinReadLinks> links;
     unsigned link_limit=1+work/16;
@@ -1195,7 +1196,7 @@ struct EntryFlow {
     // Copying a register does not itself make its upper bits live.
     // Process reads before kills (including when source and dest are
     // the same). A conditional write cannot discard a live old lane.
-    void consume(Entry &s,const Ins &ins,const Operand *v) {
+    void consume(Entry &s,const Ins &ins,const Operand *v,bool head=false) {
         const auto m=ins.mnemonic;
         const bool pair=ins.operand_count_visible==2 && v[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
             v[1].type==ZYDIS_OPERAND_TYPE_REGISTER;
@@ -1274,7 +1275,15 @@ struct EntryFlow {
                     }
                     const bool fixed=pair && v[0].reg.value==v[1].reg.value &&
                         (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_SBB);
-                    s.copies[id].consume(reads,mask,!spill,!fixed && local_integer(s,ins));
+                    const bool arithmetic=!fixed && local_integer(s,ins);
+                    s.copies[id].consume(reads,mask,!spill,arithmetic);
+                    if (head && selected_relay() && arithmetic && mask==255 && i<ins.operand_count_visible &&
+                        s.copies[id].intact_copy && s.copies[id].full==check->mask &&
+                        (a.actions&ZYDIS_OPERAND_ACTION_READ) && ins.operand_count_visible==2 &&
+                        v[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                        (pair || (v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && m!=ZYDIS_MNEMONIC_OR)) &&
+                        (ins.meta.category!=ZYDIS_CATEGORY_SHIFT || (!pair && (v[1].imm.value.u&63))))
+                        reads.relay_operand=true;
                 }
             }
         }
@@ -1688,7 +1697,7 @@ struct EntryFlow {
             reads.conflict=true;
             return false;
         }
-        consume(s,ins,v);
+        consume(s,ins,v,head && !level && !other_transfer);
         vector_access(s,ins,v);
         s.lanes.step(reads,ins,v);
         EntryReads::Registers used;
@@ -2315,6 +2324,13 @@ struct EntryFlow {
         const auto &op=cfg.instructions[i];
         const auto ip=op.ip;
         if (ip<first || ip>=end || op.length>end-ip) return Route::Reject;
+        // This endpoint is positive-only. Stop before leaving the
+        // entry block. walk() still charges every discovered row.
+        if (check && check->kind==EntryCheck::Kind::Operand &&
+            (reads.relay_operand || cfg.owner[i] || op.flow!=Flow::Next)) {
+            reads.complete=false;
+            return Route::Done;
+        }
         const auto operation=cfg.micro_ir().read(image,ip,op.length);
         if (!operation || operation.ins->meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) {
             reads.conflict=true;
@@ -2930,7 +2946,8 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
             }
             if (physical) {
                 const auto j=std::countr_zero(need);
-                if (!edge.intact_copy || edge.integer[j][j]!=255) continue;
+                if (!edge.intact_copy || edge.integer[j][j]!=255 || (!start && !(edge.whole[j]&need))) continue;
+                route.checked=true;
                 route.bytes={};
                 route.bytes[j][j]=edge.integer[j][j];
             } else if (pointer) {
@@ -2945,8 +2962,9 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                 const auto limit=checked && budget.remaining>win64_read_limit+reserve ?
                     win64_read_limit : win64_relay_limit;
                 auto left=limit;
-                EntryCheck check{EntryCheck::Kind::Direct,1};
-                const auto child=direct ? inspect_reads(image,edge.target,left,nullptr,nullptr,nullptr,false,0,0,&check) :
+                const bool endpoint=physical && !start;
+                EntryCheck check{endpoint ? EntryCheck::Kind::Operand : EntryCheck::Kind::Direct,need};
+                const auto child=(direct || endpoint) ? inspect_reads(image,edge.target,left,nullptr,nullptr,nullptr,false,0,0,&check) :
                     physical ? win64_stack_reads(image,edge.target,left,nullptr,need) : cached_stack_reads(image,edge.target,left);
                 budget.spend(limit-left);
                 if (child.conflict || child.self_call || child.returned_storage) continue;
@@ -2956,7 +2974,20 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                     home=true;
                 node.closed=child.normal && !child.escaped &&
                     ((child.complete && !child.indexed) || (checked && child.registers_only));
-                if (pointer) {
+                bool propagate=child.through&15;
+                if (physical) {
+                    if (!endpoint && (!child.complete || !child.normal || child.indexed)) continue;
+                    const auto j=std::countr_zero(need);
+                    const bool integer=child.gpr[j]==255 && !child.xmm[j] && !child.consumed[j];
+                    if (integer && child.relay_operand && left) {
+                        node.facts.checked[j]=node.facts.read[j]=255;
+                        propagate=false;
+                    } else {
+                        if (endpoint) continue;
+                        node.facts.read[j]=child.demanded[j];
+                        propagate=integer && (child.through&need) && !(child.untraced&need);
+                    }
+                } else if (pointer) {
                     // Only an actual dereference is a positive endpoint.
                     // A later escape or terminal exit cannot erase it,
                     // but cannot authorize another transfer either.
@@ -2968,24 +2999,23 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                     node.closed&=child.complete && !child.indexed && !(child.untraced&1);
                     if (child.first_load && child.gpr[0]==255 && child.demanded[0]==255) node.facts.read[0]=255;
                     else if (!direct && !node.closed) continue;
+                    propagate&=(direct || node.closed) && !node.facts.read[0];
                 } else {
-                    if (physical ? !child.complete || !child.normal || child.indexed :
-                        checked && !node.closed) continue;
+                    if (checked && !node.closed) continue;
                     node.facts.read=child.demanded;
                     for (unsigned i=0;i<4;++i) node.facts.restored[i][i]=child.restored[i];
                 }
                 ++reserve;
                 node.valid=true;
-                if (node.closed) node.facts.checked=node.facts.read;
-                if (!physical && child.links && (child.through&15) &&
-                    (!pointer || ((direct || node.closed) && !node.facts.read[0]))) {
+                if (!physical && node.closed) node.facts.checked=node.facts.read;
+                if (propagate && child.links) {
                     node.links=child.links;
                     expand.push_back(&node);
                 }
             }
             if (!node.valid) continue;
             ++reserve;
-            route.checked&=node.closed;
+            if (!physical) route.checked&=node.closed;
             row.connect(node,route);
         }
     };
@@ -3000,7 +3030,8 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
     for (unsigned j=0;j<slots;++j) {
         if (!(need&(1u<<j))) continue;
         out.demanded[j]|=root.facts.read[j];
-        if (root.facts.checked[j]) out.downstream|=static_cast<Byte>(1u<<j);
+        if (physical) out.relay_operand=root.facts.checked[j]==255;
+        else if (root.facts.checked[j]) out.downstream|=static_cast<Byte>(1u<<j);
         if (!checked && j+1<slots)
             for (unsigned i=0;i<4;++i) if (i!=j) out.routed[j]|=root.facts.restored[i][j];
     }

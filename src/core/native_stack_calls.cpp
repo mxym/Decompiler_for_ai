@@ -4047,9 +4047,9 @@ struct WinStackCalls::Index {
             if (to->modified && (to->modified!=1 || !(to->prior_contents&from->prior_contents&1) ||
                 !(extended ? from->first_load : to->first_load))) return false;
             if (extended) {
-                // Do not upgrade the newly appended physical stores
-                // to an arity. A copied prefix cannot count as a
-                // second independent group of new stack writes.
+                // A copied prefix cannot count as a second independent
+                // group. For fresh stores require one real operand for
+                // the relay and exact widths at every other position.
                 for (unsigned i=0;i<to->bytes.size();++i) {
                     if (from->bytes[i]!=(i<copied ? to->bytes[i] : 0)) return false;
                     if (i<use.count && (!WinEntryReads::physical_width(to->needed[i]) ||
@@ -4058,7 +4058,8 @@ struct WinStackCalls::Index {
                 if (appended) proof.relayed=trial.relayed;
                 else proof.excluded_owner=entry;
                 use.relayed=15;
-                use.physical=true;
+                use.physical=!appended || !to->relay_operand || to->gpr!=to->demanded ||
+                    !to->observed_positions(use,15,true);
             } else {
                 if (from->bytes!=to->bytes || stack_peers<(relay ? 1u : 2u)) return false;
                 const auto expected=1u<<(use.count-1);

@@ -67,6 +67,9 @@ struct WinEntryReads {
     std::array<std::uint8_t,4> restored{},routed{};
     bool escaped=false;
     bool local_escape=false,nonhome_escape=false;
+    // A selected relay reached a single full-width integer operand
+    // in an entry block. A union of partial reads is not a witness.
+    bool relay_operand=false;
     // An arithmetic use gives a scalar interpretation. A bit copy
     // alone has no numeric type.
     std::uint16_t floating=0;
