@@ -6976,13 +6976,16 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                             evidence=="mem"+std::to_string(dst.size)+input) input=evidence;
                         if (input==evidence || (same && evidence.find('=')==evidence.npos &&
                             input.starts_with(evidence+"="))) {
-                            if (!focus || !same) shown_stack|=1u<<slot;
-                            else if (slot<static_cast<int>(values.size()-4)) {
-                                auto &origin=values[4+slot];
-                                origin=stack_argument(image,*observed,unsigned(slot),&code,
-                                                      selected ? focus : nullptr,statement);
-                                if (origin==evidence || origin==input+"@+0x"+hex_rva(at)) shown_stack|=1u<<slot;
+                            // A focused query may replace the stored
+                            // register with its source at the same PC.
+                            // Keep one assignment in execution order.
+                            if (focus && same) {
+                                auto origin=stack_argument(image,*observed,unsigned(slot),&code,
+                                                           selected ? focus : nullptr,statement);
+                                if (origin!=evidence && origin!=input+"@+0x"+hex_rva(at))
+                                    input=std::move(origin);
                             }
+                            shown_stack|=1u<<slot;
                         }
                     }
                 }

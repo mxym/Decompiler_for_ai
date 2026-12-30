@@ -711,6 +711,17 @@ def sparse_stack(exe, path):
     assert "[in rcx,r9,mem64[rsp+32]=rsp+56@+0x101f]" in cold, cold
     assert "[in rcx,r9,mem64[rsp+32]=rsp+56]" in full, full
 
+    # The fifth argument already appears in the local setup. A
+    # focused query must refine its source there, without appending
+    # another version for the same physical store.
+    target = B("488b442428 480301 4803c2 4401c0 4401c8 85c0 7402 ffe3 c3")
+    for load, source in (("488d0566000000", "image+0x109b"), ("488b4310", "[rbx+16]")):
+        setup = B("4889f2 4889442428 31c0 " + load + " 4889442420 41b902000000 41b803000000 4889d9")
+        cold, full = submissions(exe, path, target, setup)
+        assert cold.count("mem64[rsp+32]") == 1 and "[in rdx=rsi]" in cold, cold
+        assert f"mem64[rsp+32]={source}@+" in cold, cold
+        assert full.count("mem64[rsp+32]") == 1 and "sub_1000(" not in full, full
+
 
 def dispatch_inputs(exe, path):
     from test_d_abi import table_call
