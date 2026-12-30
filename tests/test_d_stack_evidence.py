@@ -163,6 +163,48 @@ def named_locals(exe, path):
         assert "rsp" in compact and "return u32(fee + vat)" not in compact+full, (compact, full)
 
 
+def saved_copies(exe, path):
+    # The two arms meet just before RET. Every arm must restore the
+    # same saved register, including when the frame stays visible.
+    from test_native_frame import bill
+    file = path.with_suffix(".so")
+
+    def compact(code, hidden):
+        file.write_bytes(bill(B(code)))
+        cmds = ["explain 1000 40", "decompile 1000 40", "function-asm 1000 40", "explain 1000 40"]
+        brief, full, raw, again = run(exe, file, cmds)
+        assert brief == again and "rbx = order;" in text(full) and "mov rbx, rdi" in text(raw)
+        row = text(brief)
+        assert ("rbx=order" not in row) == hidden, (code, row)
+        return row
+
+    load = "488b4b08 "
+    for call in ("", "e817000000 "):
+        first = "53 4889fb "+call+load
+        for left, right in (("5b", "5b"), ("5b", "90"), ("5d", "5b"), ("90", "5b")):
+            body = compact(first+"85f6 7403 "+left+" eb01 "+right+" c3", left == right)
+            if left == right:
+                assert ("push rbx" in body) == (not call) and "order->line" in body
+
+    # Same register but the wrong slot, or an overwritten byte of its
+    # saved value, does not give a matching restore. A local below
+    # the save is independent and remains visible.
+    compact("5355 4889fb "+load+"5b5dc3", False)
+    compact("53 4889fb "+load+"88542407 5bc3", False)
+    compact("48895c24f8 4889fb 885424ff "+load+"488b5c24f8 c3", False)
+    # After PUSH the first SysV stack argument starts at +16. The
+    # return slot is not an ordinary incoming stack argument.
+    compact("53 4889fb 488b442410 "+load+"5bc3", True)
+    compact("53 4889fb 488b442408 "+load+"5bc3", False)
+    computed = compact("5355 89f0 50 4889fb e813000000 "+load+"4883c408 5d5bc3", True)
+    assert "push rax" in computed and "rsp+=8" in computed
+    kept = compact("53 4883ec10 4889fb "+load+"89542404 4883c410 5bc3", True)
+    assert "[rsp+4]=edx" in kept and "push rbx" in kept
+    for start, end, hidden in (("f8", "f8", True), ("f8", "f0", False), ("80", "80", True),
+                               ("fc", "fc", False), ("08", "08", False)):
+        compact("48895c24"+start+" 4889fb "+load+"488b5c24"+end+" c3", hidden)
+
+
 def frame_inputs(exe, path):
     # A matched declaration cannot justify hiding a SysV save when
     # the callee may still observe the original nonvolatile input.
@@ -753,6 +795,7 @@ if __name__ == "__main__":
         sparse_stack(exe, path)
         joined_error(exe, path)
         frame_inputs(exe, path)
+        saved_copies(exe, path)
         named_locals(exe, path)
         private_index(exe, path)
         biased_indexes(exe, path)
