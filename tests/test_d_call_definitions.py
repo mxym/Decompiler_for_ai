@@ -745,6 +745,23 @@ def updated_inputs(exe, path):
         supplied(setter + "4929c0 " + extra, False)
 
 
+def object_tails(exe, path):
+    first, other = B("4889d9"), B("4889f9")
+    for load, closes in (
+            ("ff6108", True), ("488b4108 ffe0", True), ("488b01 488b4008 ffe0", True),
+            ("488b4108 4989c3 31c0 41ffe3", True), ("488b4108 89c0 ffe0", False),
+            ("488b4108 04ff ffe0", False), ("488b4108 4801c8 ffe0", False),
+            ("488b01 488d04c8 ffe0", False), ("488b04c9 ffe0", False),
+            ("488b01 488b04c8 ffe0", False), ("488b01 488b04c8 488b4008 ffe0", True),
+            ("488b01 488d04c8 488b4008 ffe0", True), ("488b01 ff24c8", False)):
+        arm = B(load)
+        for guard in (False, True):
+            body = B("4885c9 74") + bytes([len(arm)]) + arm + B("31c0 c3") if guard else arm
+            for page in submissions(exe, path, body, first, other):
+                assert ("sub_1000(" in page) == closes, (load, guard, page)
+
+
+
 def dispatch_inputs(exe, path):
     from test_d_abi import table_call
 
@@ -773,6 +790,7 @@ def dispatch_inputs(exe, path):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         updated_inputs(sys.argv[1], Path(tmp) / "updated-inputs.dll")
+        object_tails(sys.argv[1], Path(tmp) / "object-tails.dll")
         dispatch_inputs(sys.argv[1], Path(tmp) / "dispatch-inputs.dll")
         carried_uses(sys.argv[1], Path(tmp) / "uses.dll")
         repeated_scalars(sys.argv[1], Path(tmp) / "repeated.dll")

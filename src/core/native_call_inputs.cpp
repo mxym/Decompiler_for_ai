@@ -1389,6 +1389,13 @@ struct InputTransfer : InputConclusion {
         unsigned narrow_values=0;
         // Entry object whose pre-existing field is still in RAX.
         unsigned field_result=0;
+        // A pointer loaded through an object may back a tail call.
+        // Its address and its value are different facts.
+        std::uint16_t member=0,address=0;
+        void retain_members(unsigned mask) {
+            member&=mask;
+            address&=mask;
+        }
         // Nonzero only at the entry to a repeated local store loop.
         U32 repeated_store=0;
         StackMask outgoing=0;
@@ -1491,6 +1498,7 @@ struct InputTransfer : InputConclusion {
     std::vector<Point> points;
     unsigned pending_rows=0;
     bool dispatch_replay=false,computed_exit=false,guarding=false;
+    bool member_tails=false;
     // A local write is a loop candidate only on the current linear path.
     struct CursorStore { U32 ip=0; int id=-1,offset=0; } cursor;
 
@@ -1754,6 +1762,7 @@ struct InputTransfer : InputConclusion {
     }
     bool merge(State &old,const State &s,bool visited) {
         if (old.repeated_store!=s.repeated_store) return false;
+        if (visited && ((old.member&~s.member) || (old.address&~s.address))) return false;
         // Keep register identity exact on the first pass. Retry joins
         // can retain one real state covering the other's pending uses.
         if (!refine && (old.narrow_values!=s.narrow_values || old.flags!=s.flags)) return false;
@@ -1774,7 +1783,10 @@ struct InputTransfer : InputConclusion {
                 const auto weaker=s.facts.lost(old.facts);
                 const auto literal=old.facts.literal;
                 auto values=old.stack_values;
+                const auto members=old.member,addresses=old.address;
                 old=s;
+                old.member&=members;
+                old.address&=addresses;
                 old.stack_values.intersect(values);
                 old.facts.retain(~weaker);
                 old.facts.literal&=literal;
@@ -1795,6 +1807,8 @@ struct InputTransfer : InputConclusion {
             return true;
         }
         old.stack_values.intersect(s.stack_values);
+        old.member&=s.member;
+        old.address&=s.address;
         old.facts.retain(~lost);
         old.facts.literal&=s.facts.literal;
         old.outgoing&=s.outgoing;
@@ -2658,6 +2672,7 @@ struct InputTransfer : InputConclusion {
         s.facts.retain(~((1u<<1)|(1u<<7)));
         s.aliases[1]=s.aliases[7]=s.call_results[1]=s.call_results[7]=0;
         constexpr unsigned changed=(1u<<1)|(1u<<7);
+        s.retain_members(~changed);
         s.preserved&=~changed;
         s.copies&=~changed;
         untouched&=~changed;
@@ -2698,6 +2713,7 @@ struct InputTransfer : InputConclusion {
         s.stack[6]=end;
         s.stack[1]=no_stack;
         constexpr unsigned changed=(1u<<1)|(1u<<6)|(1u<<7);
+        s.retain_members(~changed);
         for (const auto i:{1,6,7}) {
             s.values[i]={};
             s.aliases[i]=s.call_results[i]=0;
@@ -3045,12 +3061,15 @@ struct InputTransfer : InputConclusion {
             exchange_bits(s.bounds);
             exchange_bits(s.copies);
             exchange_bits(s.narrow_values);
+            exchange_bits(s.member);
+            exchange_bits(s.address);
             exchange_bits(s.facts.zero);
             exchange_bits(s.facts.nonzero);
             exchange_bits(s.facts.whole);
             exchange_bits(s.facts.literal);
         } else {
             s.copies&=~pair;
+            s.retain_members(~pair);
             s.narrow_values|=pair;
             s.facts.retain(~pair);
         }
@@ -3164,6 +3183,7 @@ struct InputTransfer : InputConclusion {
             numbers.changed_sp();
             s.stack[5]=no_stack;
             s.values[5]={};
+            s.retain_members(~(1u<<5));
             s.aliases[5]=0;
             s.call_results[5]=0;
             s.copies&=~(1u<<5);
@@ -3532,20 +3552,44 @@ struct InputTransfer : InputConclusion {
         const auto latest=copy && (s.copies&(1u<<copy_src));
         const auto prior_narrow=s.narrow_values;
         unsigned field=0;
-        if (!depth && !unix_abi && !layout && dst==0 && load_from_memory &&
-            m==ZYDIS_MNEMONIC_MOV && ops[0].size==64 && ops[1].mem.index==ZYDIS_REGISTER_NONE &&
-            ops[1].mem.disp.value>0 && ins.address_width==64) {
-            const auto base_reg=gpr_number(ops[1].mem.base);
-            if (base_reg>=0) {
-                const auto v=prior[base_reg];
-                if (v.origin && v.bytes==255)
-                    field=(1u<<(v.origin-1))&initial_args&~(s.stored|s.forwarded_stores|s.passed_addresses);
+        bool member=false,address=false;
+        if ((member_tails || (!depth && !unix_abi && !layout && dst==0 && load_from_memory)) &&
+            dst>=0 && ops[0].size==64 && ins.address_width==64) {
+            if (load_from_memory && m==ZYDIS_MNEMONIC_MOV) {
+                const auto &mem=ops[1].mem;
+                const int src=gpr_number(mem.base);
+                if (src>=0) {
+                    const auto v=prior[src];
+                    const auto origin=v.origin && v.bytes==255 ? (1u<<(v.origin-1))&initial_args : 0u;
+                    const bool object=origin || ((s.member|s.address)&(1u<<src));
+                    if (mem.index==ZYDIS_REGISTER_NONE) {
+                        if (dst==0 && mem.disp.value>0)
+                            field=origin&~(s.stored|s.forwarded_stores|s.passed_addresses);
+                        member=object;
+                        // A private reload is a possible object base, never
+                        // a loaded callback or proof the pointer was read.
+                        address=restored.inputs && !restored.result && !s.frame_escaped &&
+                            !s.bounded(4) && s.stack[4]!=no_stack && restored.at>=s.stack[4]+32;
+                    } else address=object;
+                } else address=mem.base==ZYDIS_REGISTER_RIP && mem.index==ZYDIS_REGISTER_NONE;
+            } else if (copy) {
+                member=s.member&(1u<<copy_src);
+                address=s.address&(1u<<copy_src);
+            } else if (m==ZYDIS_MNEMONIC_LEA && ops[1].mem.index!=ZYDIS_REGISTER_NONE) {
+                const int src=gpr_number(ops[1].mem.base);
+                address=src>=0 && (s.member&(1u<<src));
             }
         }
         for (unsigned i=0;i<ins.operand_count;++i) {
             const auto &op=ops[i];
             if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
             const auto id=gpr_number(op.reg.value);
+            if (member_tails && id>=0) {
+                const auto bit=1u<<id;
+                s.retain_members(~bit);
+                if (!i && member) s.member|=bit;
+                if (!i && address) s.address|=bit;
+            }
             if (id==0) {
                 changed_rax=true;
                 s.field_result=!i ? field : 0u;
@@ -3728,6 +3772,7 @@ struct InputTransfer : InputConclusion {
         pad.unknown_direction=false;
         pad.copies=pad.separate=0;
         pad.preserved=pad.field_result=0;
+        pad.retain_members(nonvolatile);
         pad.facts.retain(nonvolatile);
         pad.clobber_volatile_xmm();
         const auto at=graph->index_at(found->entry);
@@ -4295,6 +4340,13 @@ struct InputTransfer : InputConclusion {
             for (unsigned i=child_inputs.count;i<slots.size();++i) spare|=1u<<slots[i];
         s.field_result=0;
         s.swap_exit=false;
+        if (member_tails) {
+            s.retain_members(nonvolatile);
+            // A volatile value after a call can be the base of a field
+            // access, never an intact input or a callback by itself.
+            // Further arithmetic on it will clear this provenance.
+            s.address|=(initial_args|(3u<<10)|(narrow ? 0u : 1u))&~child.untouched;
+        }
         s.preserved&=child.untouched&spare;
         for (unsigned reg=0;reg<16;++reg) if ((initial_args|1u|(3u<<10))&(1u<<reg)) {
             const auto v=s.values[reg];
@@ -4719,12 +4771,12 @@ struct InputTransfer : InputConclusion {
             if (indirect_tail) {
                 if (local_dispatch(s,index)) return inconsistent_decode ? Route::Reject : Route::Done;
                 // A computed jump can reach a local arm that was not
-                // part of the ordinary prefix. Only an intact incoming
-                // target or a simple memory tail can still support a
-                // caller-only proof before the table walk.
+                // part of the ordinary prefix. Keep direct object tails
+                // equivalent whether loaded here or in a preceding move.
                 if (dest.type==ZYDIS_OPERAND_TYPE_REGISTER) {
                     const int id=gpr_number(dest.reg.value);
-                    computed_exit|=id<0 || !s.values[id].origin || s.values[id].bytes!=255;
+                    computed_exit|=id<0 || ((!s.values[id].origin || s.values[id].bytes!=255) &&
+                        (!((s.member|s.imports.live)&(1u<<id)) || s.stack[4] || s.bounded(4)));
                 } else if (dest.type==ZYDIS_OPERAND_TYPE_MEMORY)
                     computed_exit|=dest.mem.index!=ZYDIS_REGISTER_NONE;
             }
@@ -4908,6 +4960,8 @@ struct InputTransfer : InputConclusion {
         // consumes one prepared unit, including cache hits and loops.
         budget.rows(pending_rows);
         graph=&*body->graph;
+        member_tails=!depth && !unix_abi && !layout && std::ranges::any_of(graph->instructions,
+            [](const auto &row){return row.flow==Flow::IndirectJump;});
         points.resize(pending_rows);
         const auto start=graph->index_at(base);
         const auto ok=start!=FunctionCFG::absent && arrive(start,initial) && arrivals.project(*graph,*this);
@@ -6359,6 +6413,10 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     InputTransfer probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
                 inferred_leaf,shared,possible_handler);
     auto result=probe.run();
+    // The independent caller/entry checks also need the veto. Without
+    // it, a normal return on the other arm can re-admit the same prefix.
+    if (!depth && !image.sysv_abi() && !layout && probe.computed_exit && probe.unknown_jump)
+        result.inputs.open_dispatch=true;
     if (result.inputs.stack_conflict) return result;
     if (probe.unsupported_vectors) return {CallInputs{.unsupported_vectors=true}};
     if (probe.reused_slot_vectors) {
@@ -6734,6 +6792,11 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
                 return result;
             }
         }
+        if (result.inputs.open_dispatch && !extended->dispatches.empty() &&
+            !extended->unknown_jump && !extended->uncertain_flow && !extended->inconsistent_decode &&
+            !extended->input_conflict && !extended->exhausted && !extra.cycles &&
+            (more.inputs.resolved || more.inputs.trial || more.inputs.caller_trial))
+            result.inputs.open_dispatch=false;
         if (scalar_replay && !typed) {
             // A copy alone is no scalar proof. Require an actual typed
             // use on replay. An integer-only gap needs a closed layout.

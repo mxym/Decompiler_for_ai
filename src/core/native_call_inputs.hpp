@@ -161,6 +161,8 @@ struct CallInputs {
     bool unsupported_vectors=false;
     // A callee may write these bytes before their only apparent entry read.
     bool stack_conflict=false;
+    // A computed exit may hide unvisited code that consumes more inputs.
+    bool open_dispatch=false;
     // Bits 0 and 1 record XMM4 and XMM5 stores into the matching,
     // already consumed argument slots. These are visible side effects.
     std::uint8_t reused_slot_vectors=0;
