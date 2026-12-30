@@ -60,7 +60,7 @@ struct FocusedCall {
 };
 std::string focused_call_literals(const Image &,const FunctionCode &,FunctionBody &,std::uint32_t,std::uint32_t,
                                   FocusedCall &,bool listing=false,
-                                  std::uint32_t landing=0);
+                                  std::uint32_t landing=0,RenderStatement statement=nullptr);
 const FunctionBody::CallOrigins *focused_origins(const Image &,const FunctionCode &,FunctionBody &,std::uint32_t);
 struct CallArgumentValues {
     std::array<std::string,6> values;

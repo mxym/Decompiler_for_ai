@@ -2847,9 +2847,11 @@ struct Binding {
             if (slot.literal>=use.stack[i]) {
                 const auto written=slot.literal==slot.bits && !slot.mixed ? slot.bits : Byte{};
                 v={Value::Number,truncate(slot.value,written ? written : use.stack[i]),written};
+                if (use.physical && written && slot.source) v.writer=slot.writer;
                 any=true;
             } else if (!slot.mixed && use.stack[i]==64 && slot.pointer>=0) {
                 v={Value::Address,static_cast<U64>(slot.pointer)};
+                if (use.physical) v.writer=slot.writer;
                 any=true;
             } else if (slot.source && !slot.mixed && (slot.source<=16 ||
                        (use.stack[i]>=32 && (slot.scalar || (use.floating&(1u<<i)))))) {

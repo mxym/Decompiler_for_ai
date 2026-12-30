@@ -5863,7 +5863,7 @@ static std::string stack_store_source(const Image &image,const FunctionCode &cod
 // or a setter before a stack spill. Keep those instructions in the body.
 // Label the physical write separately from proven arguments.
 std::string focused_call_literals(const Image &image,const FunctionCode &code,FunctionBody &body,U32 call,U32 row_start,
-                                 FocusedCall &focus,bool listing,U32 landing) {
+                                 FocusedCall &focus,bool listing,U32 landing,RenderStatement statement) {
     if (image.sysv_abi() || image.is_elf() || image.project || code.inferred ||
         code.automatic_types || code.ops.empty()) return {};
     if (!code.windowed && !code.bound) return {};
@@ -5914,8 +5914,12 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         // already supplies the scalar value.
         if (local_inputs)
             copies=site.inputs&~(site.vectors|site.entry_reads|(site.literals ? site.literals->mask : 0u))&15u;
-        if (!site.incomplete && !recursive && !listing && !landing) {
-            arguments=&site;
+        // For an open layout, expand a physical bank independently
+        // of arity. Keep sparse stack projections location-only when
+        // the intervening register positions are not even known.
+        if (site.incomplete ? copies && (!site.stack[0] || site.inputs==15) :
+            copies || (!recursive && !listing && !landing)) arguments=&site;
+        if (!site.incomplete && arguments) {
             using Call=FunctionCode::KnownCall;
             if (site.prepared_values && site.stack_floating)
                 for (unsigned i=0;i<site.stack.size() && site.stack[i];++i)
@@ -6073,13 +6077,33 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     const auto add=[&](U32 pc,std::string key,std::string value) {
         write(pc,key+"="+value);
     };
-    if (prior_copies) prior_copies=read_entry_prefix<false>(image,*at->second.direct,prior_copies);
+    // The caller can have a verified load before a group of stack
+    // assignments even when the callee layout is open. Quote only its
+    // own point and only if the target reads that physical position.
+    unsigned computed=statement && local_inputs ? (wanted&writes.computed&~literals.mask) : 0;
+    for (auto mask=computed;mask;mask&=mask-1) {
+        const auto i=std::countr_zero(mask);
+        const auto pc=writes.assigned[i];
+        const auto op=code.ops.find(pc);
+        if (!pc || pc>=row_start || op==code.ops.end() || writes.frame[i] || local_address(i) ||
+            !image.loader_unchanged(pc,op->second.ins.length)) computed&=~(1u<<i);
+    }
+    if (prior_copies || computed) {
+        const auto read=read_entry_prefix<false>(image,*at->second.direct,prior_copies|computed);
+        prior_copies&=read;
+        computed&=read;
+    }
     unsigned pending_vectors=0;
     for (unsigned i=0;i<writes.gpr.size();++i) {
         if (prior_copies&(1u<<i)) {
             const auto &op=code.ops.find(writes.assigned[i])->second;
             add(writes.assigned[i],ZydisRegisterGetString(op.ops[0].reg.value),
                 ZydisRegisterGetString(op.ops[1].reg.value));
+        }
+        if (computed&(1u<<i)) {
+            const auto pc=writes.assigned[i];
+            write(pc,statement(image,pc,code.ops.find(pc)->second,true,false));
+            focus.assigned[i]=pc;
         }
         if (wanted&(1u<<i))
             if (const auto addr=local_address(i))
@@ -6120,7 +6144,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     }
     if ((pending_vectors&lanes) || stack_scalars)
         focused_scalars(image,code,body,pending_vectors&lanes,doubles,stack_scalars,focus);
-    const bool extra_vectors=!lanes && !arguments && !recursive && local_inputs &&
+    const bool extra_vectors=!lanes && (!arguments || arguments->incomplete) && !recursive && local_inputs &&
         (std::ranges::any_of(writes.xmm,[](U32 pc){return pc!=0;}) || image.vectorcall_entry(*at->second.direct));
     if (pending_vectors || extra_vectors) {
         const auto used=lanes ? lanes&pending_vectors :
@@ -6744,7 +6768,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         // A partial register list adds detail only when it conveys a
         // value, a distinct width, or a proved caller-side definition.
         evidenced_inputs=(observed->literals ? observed->literals->mask : 0u)|observed->prepared;
-        evidenced_inputs|=frame|constants|(selected ? (focus->copied|focus->image_addresses) : 0);
+        evidenced_inputs|=frame|constants|(selected ? (focus->copied|focus->image_addresses|focus->computed) : 0);
         if (observed->stack[0] || observed->sysv) evidenced_inputs|=observed->inputs;
         // A jump into this setup can skip the earlier call entirely.
         // Keep a missing byte/word input on the shared setup, even when
@@ -6965,15 +6989,15 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 const auto slot=(dst.mem.disp.value-32)/8;
                 if (slot<static_cast<int>(observed->stack.size()) && dst.size==observed->stack[slot]) {
                     const auto *value=observed->prepared_values ? &(*observed->prepared_values)[slot] : nullptr;
-                    if (value && value->writer==at && observed->inputs!=15) {
-                        using Value=FunctionCode::KnownCall::PreparedValue;
-                        if ((value->kind==Value::Address || value->kind==Value::Number) &&
-                            op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
-                            input=stack_argument(image,*observed,unsigned(slot),focus ? &code : nullptr);
+                    using Value=FunctionCode::KnownCall::PreparedValue;
+                    const bool same=value && value->writer==at;
+                    const bool resolved=same && (value->kind==Value::Address || value->kind==Value::Number) &&
+                        op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER;
+                    if (resolved || (same && observed->inputs!=15)) {
+                        if (resolved) input=stack_argument(image,*observed,unsigned(slot));
                         shown_stack|=1u<<slot;
                     } else {
                         const auto evidence=stack_argument(image,*observed,unsigned(slot));
-                        const bool same=value && value->writer==at;
                         if (same && value->single_source && input.starts_with("[rsp+") &&
                             evidence=="mem"+std::to_string(dst.size)+input) input=evidence;
                         if (input==evidence || (same && evidence.find('=')==evidence.npos &&
@@ -7203,8 +7227,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 joined+="image+0x"+hex_rva(focus->image_rva[i]);
                 continue;
             }
-            if (selected && (focus->computed&(1u<<i)) && !(sequenced&(1u<<i)) &&
-                !site.incomplete && literal.empty()) {
+            if (selected && (focus->computed&(1u<<i)) && !(sequenced&(1u<<i)) && literal.empty()) {
                 const auto pc=focus->assigned[i];
                 const auto writer=code.ops.find(pc);
                 if (writer!=code.ops.end() && snapshot_covers(writer->second.ops[0].size,bits)) {

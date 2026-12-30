@@ -1035,14 +1035,14 @@ def saved_above_arguments(exe, path):
     # into unrelated registers. Two other caller bodies must agree
     # about the stack extent, even if this owner contains more sites.
     def case(*, save="4c89442428", left="4c8b542428 4c01d0", right="488b542428 4839da 7602 31c0",
-             peers=2, reverse=False, competing=False, child="", prep="", nested=()):
+             peers=2, reverse=False, competing=False, child="", prep="", nested=(), setup=FIFTH+REGS):
         before, unwind, end = FRAME
         parts, sites = list(nested) or [LEAF], []
         fall, taken = B(left)+end, B(right)+end
         if child:
             parts.append(B(child))
             target, owner = program(parts+[B("c3")])[1][1:]
-            pc = owner+len(before+B(save)+FIFTH+REGS)+5+4+(len(taken) if reverse else 0)
+            pc = owner+len(before+B(save)+setup)+5+4+(len(taken) if reverse else 0)
             fall = B(prep)+direct(0xe8,pc+len(B(prep)),target)+fall
         index = len(parts)
         if reverse:
@@ -1051,7 +1051,7 @@ def saved_above_arguments(exe, path):
         for i in range(peers+1):
             start = program(parts+[B("c3")])[1][-1]
             extra = B("48c744242809000000") if competing and i == peers else b""
-            prefix = before + (B(save) if not i else extra) + FIFTH + REGS
+            prefix = before + (B(save) if not i else extra) + setup
             pc = start + len(prefix)
             parts.append(prefix + direct(0xe8, pc, 0x1000) + (end if i else arms))
             sites.append(pc)
@@ -1070,6 +1070,19 @@ def saved_above_arguments(exe, path):
         for label in ("sub_1000(", "if Win64 frames"):
             assert (label in focused) == (label in rows[1]), rows
         return focused
+
+    # The helper crosses the last observed slot. Even with an open
+    # layout the selected row must show the actual load once, unless
+    # overwritten, and preserve the resolved address of the store.
+    pro, end = B("4883ec28"), B("4883c428 c3")
+    prefix = pro+B("4c8b542450 488b01 4801d0 4c01c0 4c01c8 4c01d0")
+    dest = (len(prefix)+5+len(end)+15) & ~15
+    parts = [prefix+direct(0xe8, len(prefix), dest)+end, pro+B("8b442455")+end]
+    load, store = B("498b542430"), B("488d442430 4889442420")
+    for i, setup in enumerate((load+store, store+load, load+store+B("ba07000000"))):
+        row = case(nested=parts, setup=setup+B("41b908000000 4889f1 4d89f0"))
+        assert ("[r12+48]" in row) == (i<2) and "sub_1000(" not in row, row
+        assert row.count("mem64[rsp+32]") == 1 and "rsp+48" in row, row
 
     # A disputed word follows argument five. Its full reload proves
     # a caller save only if the nested byte accesses stay in range.

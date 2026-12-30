@@ -6129,7 +6129,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                         i=item.previous;
                     }
                     prior_literals=focused_call_literals(image,neighbours ? *neighbours : code,body,
-                                                         format.call_site,start,focus);
+                                                         format.call_site,start,focus,false,0,statement);
                 }
             }
         }
