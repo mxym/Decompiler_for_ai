@@ -114,12 +114,12 @@ def first_transfers(exe, path):
     homes = B("4c89442450 4c894c2458 4c8d4c2450 4c894c2428")
     load = B("488b4110 c3")
 
-    def case(middle=homes, last=load, upper=B("498b00 4885c0 7407"), peer=two, add=b""):
+    def case(middle=homes, last=load, upper=B("498b00 4885c0 7407"), peer=two, add=b"", first=one):
         root, pc = invoke(B("56 53 4883ec28 4c89c6 4989d0 488d542420 4489cb"), 0x1000,
                           B("8b06 01d8 03442460 85c0 4883c428 5b 5e c3"))
         test, pc = invoke(B("4883ec28")+upper, pc, B("31c0 4883c428 c3"))
         home, _ = invoke(B("4883ec38")+middle, pc, B("4883c438 c3"))
-        setups = [B("90"), one+add, peer]
+        setups = [B("90"), first+add, peer]
         parts = [root, test, home, last]
         for setup in setups:
             pc = 0x1000+sum((len(p)+15) & -16 for p in parts)+4+len(setup)
@@ -155,6 +155,31 @@ def first_transfers(exe, path):
                  case(middle=homes+B("66895c245f")), case(add=B("b107")), case(add=B("41b102")),
                  case(add=B("c644242300")), case(peer=two+SIXTH), case(peer=B("90"))):
         for row in rows:
+            assert "sub_1000(" not in row, row
+
+
+    # A separate caller can tail out on one branch. On the other,
+    # RDX survives from entry and RCX has an explicit new value.
+    # There is no matching peer to vote for a missing consumer.
+    def solo(branch="75", **options):
+        arm = B("85ff "+branch+"06 4883c448 ffe0")
+        setup = FIFTH+B("4189f9 4c8d442430 4889f1 4183e101")
+        return case(first=B("90"), peer=arm+setup, **options)[2:]
+
+    for rows in (solo(), solo("74"), solo(middle=homes+B("85d2 7401 90"))):
+        assert "sub_1000(rsi,rdx,rsp+48,r9d,mem32[rsp+32]=7)" in rows[0], rows
+        assert "sub_1000(rcx,rdx,r8,r9d,u32(7))" in rows[1], rows
+    # Preserve the ordinary, fully closed consumer even if no pointer
+    # load would be available under the more restrictive home rule.
+    for row in solo(middle=b"", last=B("4889c8 4801c0 c3")):
+        assert "sub_1000(" in row, row
+    for change in (homes[10:], B("4489442450")+homes[5:], fork(homes[:5])+homes[5:],
+                   homes+B("85d2 7403 4889d1"), homes+B("480f44ca"), homes+B("ffd0"),
+                   homes+B("66895c245f"), homes+B("66895c2437")):
+        for row in solo(middle=change):
+            assert "sub_1000(" not in row, row
+    for last in ("4889c8 c3", "65488b4110 c3", "488b4110 488909 c3", "89c9 8b01 c3"):
+        for row in solo(last=B(last)):
             assert "sub_1000(" not in row, row
 
 

@@ -657,6 +657,9 @@ struct Entry {
     Byte receiver_exit=0;
     U32 address_call=0,return_call=0;
     bool escaped=false,nonhome_escape=false,before_self=true;
+    bool initialized_home(int pos) const {
+        return pos>=8 && pos<base_slot && !(pos%8) && ((home>>(pos-8))&255)==255;
+    }
     void capture(int pos) {
         if (pos!=unknown && pos<8) return;
         escaped=true;
@@ -1848,6 +1851,7 @@ struct EntryFlow {
             if (path && id!=4) {
                 if (const auto position=path->relative(id)) value=*position;
             }
+            if (direct_first() && id!=4 && value>=0 && !s.initialized_home(value)) return false;
             if (value!=none && id!=4 && id!=5) s.expose_frame();
             s.relative[id]=value;
             auto &alias=s.result_alias[id];
@@ -2880,9 +2884,11 @@ struct DemandStart {
     bool closed=false;
 };
 
-void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const DemandStart> starts,
+// A missing first argument may have stopped only because another
+// ordinal's home address escaped. Report that boundary separately.
+bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const DemandStart> starts,
                     unsigned &work,Byte checked=0,WinConsumer mode=WinConsumer::Closed) {
-    if (starts.empty() || !out.links || work<win64_relay_limit) return;
+    if (starts.empty() || !out.links || work<win64_relay_limit) return false;
     unsigned slots=4;
     const bool pointer=mode==WinConsumer::FirstLoad;
     const bool direct=pointer && !out.gpr[0];
@@ -2893,8 +2899,8 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
         for (unsigned i=0;i<slots;++i)
             if ((out.through&(1u<<i)) && !out.demanded[i] && !out.xmm[i]) need|=static_cast<Byte>(1u<<i);
     }
-    if (!need) return;
-
+    if (!need) return false;
+    bool home=false;
     Demand root;
     struct Body : Demand {
         std::shared_ptr<const WinReadLinks> links;
@@ -2944,6 +2950,10 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                     physical ? win64_stack_reads(image,edge.target,left,nullptr,need) : cached_stack_reads(image,edge.target,left);
                 budget.spend(limit-left);
                 if (child.conflict || child.self_call || child.returned_storage) continue;
+                if (checked==1 && mode==WinConsumer::Closed && !out.gpr[0] && out.bytes[0] &&
+                    child.normal && child.complete && child.escaped && !child.nonhome_escape && !child.indexed &&
+                    !child.gpr[0] && (child.through&1) && edge.intact_copy && (edge.whole[0]&1))
+                    home=true;
                 node.closed=child.normal && !child.escaped &&
                     ((child.complete && !child.indexed) || (checked && child.registers_only));
                 if (pointer) {
@@ -2986,7 +2996,7 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
     abi_work(expand,[&](Body *node){follow(*node,*node->links,nullptr);return true;});
     const bool solved=solve_abi(root,budget,Demand::update);
     work-=allowance-budget.remaining;
-    if (!solved) return;
+    if (!solved) return false;
     for (unsigned j=0;j<slots;++j) {
         if (!(need&(1u<<j))) continue;
         out.demanded[j]|=root.facts.read[j];
@@ -2994,6 +3004,7 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
         if (!checked && j+1<slots)
             for (unsigned i=0;i<4;++i) if (i!=j) out.routed[j]|=root.facts.restored[i][j];
     }
+    return home && !out.demanded[0];
 }
 } // namespace
 
@@ -3062,8 +3073,13 @@ void win64_integer_consumers(const Image &image,WinEntryReads &out,unsigned requ
         original[i][i]=255;
     }
     if (!pending || (physical && !std::has_single_bit(pending))) return;
-    const DemandStart start{out.links,original,!physical && !(mode==WinConsumer::FirstLoad && !out.gpr[0])};
-    consumed_bytes(image,out,{&start,1},work,pending,mode);
+    DemandStart start{out.links,original,!physical && !(mode==WinConsumer::FirstLoad && !out.gpr[0])};
+    if (consumed_bytes(image,out,{&start,1},work,pending,mode)) {
+        // Spend only the remaining allowance on the stricter, unchanged
+        // RCX path. Only an actual load can contribute a positive read.
+        start.closed=false;
+        consumed_bytes(image,out,{&start,1},work,1,WinConsumer::FirstLoad);
+    }
 }
 
 // Only a real consumer of a transported low scalar can use an
