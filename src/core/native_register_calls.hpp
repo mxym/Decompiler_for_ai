@@ -47,6 +47,7 @@ struct WinRegisterSetup {
     // A pending argument may be a local address on one branch and
     // have no setter on another. This is never a positive submission.
     Byte dereferenced=0;
+    Byte carried_address=0,partial_live=0;
     bool unset_arm=false,partial_stack=false;
     Byte next_scalar=0;
     // Other physical lanes consumed together with XMM0 in the

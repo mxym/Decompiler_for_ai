@@ -851,11 +851,67 @@ def dispatch_inputs(exe, path):
         assert "sub_1000(" not in row and "ecx=3" in row, (target, row)
 
 
+def table_spill_inputs(exe, path):
+    from test_native_stack_calls import FRAME
+    from test_native_call_inputs import add_crt_import
+
+    # The third pointer is never read until after a fixed-arity CRT
+    # call on one switch arm. The other arms must not invent its use.
+    def project(slot=0x30, before="", after="", vary="", reload="488b4c2438",
+                use="488901", module="ucrtbase.dll"):
+        pre, unwind, post = FRAME
+        table = 0x2018
+        body = bytearray(b"\xcc"*512)
+        head = pre+B(f"4c894424{slot:02x} 488b02 8b01 83f803")
+        head += B("77")+struct.pack("b", 0x40-len(head)-2)+B("89c0 4c8d1d")
+        head += struct.pack("<i", table-0x1000-len(head)-4)+B("49630483 4c01d8 ffe0")
+        body[:len(head)] = head
+        tail = B("31c0")+post
+        body[0x40:0x40+len(tail)] = body[0x50:0x50+len(tail)] = tail
+        arm = B("31c9 "+before+" ff15")
+        arm += struct.pack("<i", 0x2160-0x1060-len(arm)-4)
+        arm += B(after+f" 488b4424{slot:02x} 488b00 ")+post
+        body[0x60:0x60+len(arm)] = arm
+
+        # An independent call has the entry pointer. At the join the
+        # other arm reloads and dereferences a pointer via a local.
+        group = B("488d542420 4c8d442428")
+        code = pre+B("48894c2438 85c0 74")+bytes([len(group)+len(post)+5])+group
+        first = 0x1200+len(code)
+        code += direct(0xe8,first,0x1000)+post
+        carried = B("41b902000000 "+reload+" "+use+" 85c0 7401 90")
+        code += B("85c0 74")+bytes([len(carried)])+carried+B(vary)+group
+        second = 0x1200+len(code)
+        code += direct(0xe8,second,0x1000)+post
+        data, _ = program([body, code])
+        struct.pack_into("<I", data, 0x98+16, 0x1200)
+        data += struct.pack("<4i", *(dest-table for dest in (0x1040,0x1050,0x1040,0x1060)))
+        struct.pack_into("<III", data, 0x98+240+48, 40, 0x2000, 40)
+        append_unwind(data, [unwind, unwind])
+        add_crt_import(data, module, "free")
+        path.write_bytes(data)
+        queries = [f"explain call:rva:{site:x} 1" for site in (second, first, second)]
+        last, _, again = map(text, run(exe, path, queries, mode="--session-compact"))
+        assert last == again
+        return last
+
+    expected = "sub_1000(rcx,rdx=rsp+32,rsp+40)"
+    assert project() == expected
+    for args in (dict(slot=0x18), dict(after="4889442430"), dict(after="c644243701"),
+                 dict(before="488d4c2430"), dict(before="f30f2cc3"), dict(before="4403442470"),
+                 dict(reload="8b4c2438"), dict(reload="488b4c2418"), dict(use=""),
+                 dict(use="488901 b101"), dict(vary="41b901000000"), dict(module="plugin.dll")):
+        row = project(**args)
+        assert "sub_1000(" not in row, (args, row)
+    assert project(before="4401c8") == expected[:-1]+",r9d)"
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         updated_inputs(sys.argv[1], Path(tmp) / "updated-inputs.dll")
         object_tails(sys.argv[1], Path(tmp) / "object-tails.dll")
         dispatch_inputs(sys.argv[1], Path(tmp) / "dispatch-inputs.dll")
+        table_spill_inputs(sys.argv[1], Path(tmp) / "table-spill.dll")
         carried_uses(sys.argv[1], Path(tmp) / "uses.dll")
         repeated_scalars(sys.argv[1], Path(tmp) / "repeated.dll")
         copied_bytes(sys.argv[1], Path(tmp) / "copies.dll")

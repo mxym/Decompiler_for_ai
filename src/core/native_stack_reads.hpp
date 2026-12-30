@@ -89,6 +89,7 @@ struct WinEntryReads {
     // this does not exclude a pass-through XMM0 without a matching
     // accumulator use at the precise caller, with no vector use.
     bool integer_exits=false,touches_xmm0=false;
+    bool vector_operand=false;
     // Before each potential relay the receiver was replaced by a
     // whole pointer load rooted at RIP. A single direct result call
     // with the same evidence in RAX can also reach every normal exit.
@@ -128,6 +129,7 @@ struct WinEntryReads {
     // Complete physical register inspection only. Never authorizes
     // a width, count, or absence of stack inputs for this function.
     bool registers_only=false;
+    bool table_body=false;
     std::uint8_t saved_home=0;
     // Present only when all self edges independently re-establish
     // this same contiguous bank. A scalar reduction also needs a
@@ -230,6 +232,6 @@ bool win64_empty_chain(const Image &,std::uint32_t owner,const WinEntryReads &,b
 // consumers only, and never proves a caller assignment or a count.
 bool win64_no_receiver(const Image &,std::uint32_t owner,const WinEntryReads &,bool repeated,unsigned &work);
 bool win64_unused_bank(const Image &,std::uint32_t owner,const WinEntryReads &,
-                       std::uint8_t mask,unsigned &work);
+                       std::uint8_t mask,unsigned &work,bool scalar_caller=false);
 WinEntryReads cached_stack_reads(const Image &,std::uint32_t target,unsigned &work);
 } // namespace dfa::native

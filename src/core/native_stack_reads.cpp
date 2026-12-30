@@ -602,6 +602,10 @@ struct Entry {
         }
     }
 
+    static int merged_address(int a,int b,bool partition) {
+        if (a==b) return a;
+        return partition && a<0 && b<0 && a!=unknown && b!=unknown ? private_mix : unknown;
+    }
     void join(const Entry &other,Byte &unverified,bool partition) {
         if (repetitions!=other.repetitions) repetitions.reset();
         clear_direction&=other.clear_direction;
@@ -611,13 +615,8 @@ struct Entry {
         for (unsigned i=0;i<staged_pointer.size();++i)
             staged_pointer[i]&=other.staged_pointer[i];
         for (unsigned i=0;i<bytes.size();++i) bytes[i]|=other.bytes[i];
-        for (unsigned i=0;i<relative.size();++i) {
-            auto &value=relative[i];
-            const auto next=other.relative[i];
-            if (value==next) continue;
-            value=partition && i!=4 && value<0 && next<0 && value!=unknown && next!=unknown ?
-                  private_mix : unknown;
-        }
+        for (unsigned i=0;i<relative.size();++i)
+            relative[i]=merged_address(relative[i],other.relative[i],partition && i!=4);
         for (unsigned i=0;i<result_alias.size();++i) {
             unverified|=static_cast<Byte>(result_alias[i]^other.result_alias[i]);
             result_alias[i]&=other.result_alias[i];
@@ -693,14 +692,20 @@ struct Entry {
         }
         return static_cast<Byte>(pending);
     }
-    void call(bool trusted,bool allocates,unsigned preserved,bool followed) {
+    void call(bool trusted,bool allocates,unsigned preserved,bool followed,bool private_path) {
         image_loads=0;
         reset_outgoing();
         stack_values={};
         imports.call(trusted);
         repetitions.reset();
         clear_direction&=trusted;
-        expose_frame();
+        if (private_path) {
+            // The checked import has no stack inputs and never
+            // received a frame address on this path.
+            for (auto &copy:frame)
+                if (copy.pos<relative[4]+int(win64_abi.shadow)) copy={};
+            scalar_saves={};
+        } else expose_frame();
         invalidate();
         uncertain_write();
         restored={};
@@ -1167,6 +1172,8 @@ struct EntryFlow {
     unsigned &work;
     const FunctionCode *owner=nullptr;
     WinEntryReads reads{};
+    bool private_path=false;
+    Byte private_sources=0;
     EntryReads registers{false};
     AbiBody::Ptr local;
     // Each verified tail retains its graph only for this inspection.
@@ -1359,6 +1366,7 @@ struct EntryFlow {
             return guarded_win64_inputs(image,static_cast<U32>(dest),result);
         }();
         if (!in.resolved || in.count>4 || in.unresolved || in.required || in.alternatives) return false;
+        if (private_path && (name.empty() || in.stack[0])) return false;
         if (in.stack[0] && (StackMask::arguments(in.stack)&~s.outgoing)) return false;
         // Never treat an arbitrary integer return (for example
         // memcpy's destination) as independent of a result buffer.
@@ -1763,7 +1771,10 @@ struct EntryFlow {
         if (!std::has_single_bit(source[0]) || source[0]<65536u) return;
         for (unsigned i=1;i<4;++i)
             if ((mask&Copies::lane[i]) && source[i]!=source[0]) return;
-        s.frame[std::countr_zero(source[0])-16]={pos,mask};
+        const auto index=std::countr_zero(source[0])-16;
+        s.frame[index]={pos,mask};
+        if (mask==255 && pos>=s.relative[4]+int(win64_abi.shadow))
+            private_sources|=Byte(1u<<index);
     }
 
     static bool real_memory_source(const Ins &ins,unsigned size) {
@@ -2139,11 +2150,15 @@ struct EntryFlow {
     void vector_access(const Entry &s,const Ins &ins,const Operand *v) {
         if (reads.touches_xmm0 && other_vector) return;
         if (ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(ins.mnemonic)) {
-            reads.touches_xmm0=other_vector=true;
+            reads.vector_operand=reads.touches_xmm0=other_vector=true;
             return;
         }
         for (unsigned i=0;i<ins.operand_count;++i) {
-            if (v[i].type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(v[i].reg.value)!=0) continue;
+            if (v[i].type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
+            const auto reg=xmm_id(v[i].reg.value);
+            if (reg<0) continue;
+            reads.vector_operand=true;
+            if (reg!=0) continue;
             reads.touches_xmm0=true;
             if (i<2 && ins.operand_count_visible==2 && ins.address_width==64 &&
                 v[0].size==128 && v[1].size==128 && xmm_full_copy(ins) &&
@@ -2476,7 +2491,11 @@ struct EntryFlow {
             int value=i ? none : dest;
             if (!id) s.accumulator=accumulator_write(s.accumulator,ins,v,i);
             const bool conditional=(a.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)!=0;
-            if ((conditional || a.size<32) && s.relative[id]!=value) value=unknown;
+            if (conditional && !i && id!=4 && a.size==64 && fixed_tables && !check &&
+                ins.meta.category==ZYDIS_CATEGORY_CMOV && n==2 &&
+                v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(v[1].reg.value)>=0) {
+                value=Entry::merged_address(s.relative[id],s.relative[gpr_number(v[1].reg.value)],true);
+            } else if ((conditional || a.size<32) && s.relative[id]!=value) value=unknown;
             if (path && id!=4) {
                 if (const auto position=path->relative(id)) value=*position;
             }
@@ -2519,6 +2538,7 @@ struct EntryFlow {
     }
 
     void follow(Entry s,std::int64_t target,unsigned depth) {
+        if (private_path) return;
         other_transfer=other_vector=true;
         // A direct tail transfer has no pushed return address. Carry
         // surviving entry bytes, not the other function's prototype.
@@ -2578,6 +2598,7 @@ struct EntryFlow {
             reads.independent_return|=more.independent_return;
         if (more.normal) returning(more.returned_storage,more.allocator_result,more.status_bytes);
         reads.touches_xmm0|=more.touches_xmm0;
+            reads.vector_operand|=more.vector_operand;
         reads.written_gpr|=more.written_gpr;
         reads.buffer_exclusions|=more.buffer_exclusions;
         reads.scalar_result|=more.scalar_result;
@@ -3343,6 +3364,9 @@ struct EntryFlow {
             }
             WinImportResult result{};
             const bool trusted=imported(s,ins,v,next,result);
+            if (private_path && (!trusted || s.frame_exposed || s.escaped ||
+                std::ranges::any_of(EntryReads::win,[&](int r){return s.relative[r]!=none;})))
+                return Route::Done;
             if (auto *frames=bounds();frames && frames->list) {
                 const auto sp=s.relative[4];
                 if (!win64_abi.call_frame(sp) || s.escaped || reads.conflict || level)
@@ -3423,7 +3447,7 @@ struct EntryFlow {
                 s.return_call=next;
             if (check && !direct_first() && !check->frames && !terminal) check->cross(image,s,op.target,work);
             s.call(trusted,trusted && result==WinImportResult::Allocation,saved,
-                   bounds() && !trusted && op.target!=UINT32_MAX);
+                   bounds() && !trusted && op.target!=UINT32_MAX,private_path);
             if (recurrence) s.lanes.kinds[0]=recurrence;
             reads.escaped|=s.escaped;
             reads.local_escape|=s.escaped;
@@ -3469,7 +3493,7 @@ struct EntryFlow {
                 return Route::Done;
             }
             if (!check && kind==ZYDIS_CATEGORY_UNCOND_BR && imported(s,ins,v,next,result)) {
-                reads.touches_xmm0=other_vector=true;
+                reads.vector_operand=reads.touches_xmm0=other_vector=true;
                 reads.independent_return|=s.before_self;
                 reads.prior_contents|=s.prior_contents;
                 reads.modified|=s.modified;
@@ -3536,6 +3560,10 @@ struct EntryFlow {
             if (!work) return false;
             --work;
             const auto route=instruction(i,s,test,fixed);
+            if (private_path && (s.frame_exposed || s.escaped || reads.conflict)) {
+                stopped=true;
+                return !reads.conflict;
+            }
             if (pointer.wanted && !pointer.written) {
                 if (pointer.seen==pointer.wanted) pointer.block=id;
                 if (pointer.block!=FunctionCFG::absent && work && work<=unseen) check_pointers();
@@ -3762,6 +3790,26 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
     start.bytes.fill(255);
     audit.walk(start);
     auto &out=audit.reads;
+    out.table_body=audit.local && !audit.local->switches.empty();
+    if (audit.fixed_tables && !retry && !check && out.table_body && out.complete && out.normal &&
+        !out.conflict && !out.returned_storage && audit.private_sources && steps>audit.local->ops.size()) {
+        // Positive witness only. The ordinary walk must cover every
+        // arm. Replay its graph along paths that never form a private
+        // alias, using the same frame copies and the remaining credit.
+        auto wanted=audit.private_sources;
+        for (unsigned i=0;i<4;++i)
+            if (out.gpr[i]!=255 || out.demanded[i] || out.xmm[i] || out.consumed[i])
+                wanted&=Byte(~(1u<<i));
+        if (wanted) {
+            EntryFlow branch{image,target,*end,steps};
+            branch.local=std::move(audit.local);
+            branch.fixed_tables=branch.private_path=true;
+            branch.walk(start);
+            audit.local=std::move(branch.local);
+            if (steps && !branch.reads.conflict) for (unsigned i=0;i<4;++i)
+                if ((wanted&(1u<<i)) && branch.reads.demanded[i]==255) out.demanded[i]=255;
+        }
+    }
     if (audit.links) {
         if (check && check->kind==EntryCheck::Kind::Relay) audit.links->relay=static_cast<Byte>(check->mask);
         audit.links->frame_vector=audit.vector_load && audit.frame_store && !audit.other_vector;
@@ -4695,7 +4743,7 @@ namespace {
 // function. The consumer must actually see RAX, and no continuation
 // may read that same vector result. A reference before this call is
 // relevant only if a back edge can still reach it with the value live.
-enum class Scope { Entry, Site, Continuation, Receiver, RepeatedReceiver };
+enum class Scope { Entry, Site, Continuation, Receiver, RepeatedReceiver, ScalarCaller };
 bool unused_bank(const Image &,U32,const WinEntryReads &,Byte,bool,unsigned &,Scope=Scope::Entry,
                  const FunctionCode *code=nullptr,U32 next=0);
 
@@ -4968,7 +5016,13 @@ bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank
     // whole-vector copy. The possible identity must have no local
     // consumer or relay and die before this caller reads it or
     // returns. Never publish this as an entry fact.
-    const bool copy=!continuation && !integer && carries_vector(out,bank);
+    // A fully resubmitted integer bank and an observed accumulator
+    // result can leave XMM0 untouched on the way out. An unused
+    // volatile return carrier is not itself a vector argument.
+    const bool scalar=scope==Scope::ScalarCaller;
+    if (scalar && ((bank&15) || out.vector_operand || out.touches_xmm0 ||
+        (out.return_lanes && out.return_lanes!=15))) return false;
+    const bool copy=!scalar && !continuation && !integer && carries_vector(out,bank);
     if (copy && (site || !code || bank!=255 || out.return_lanes!=15 || !out.links->frame_vector ||
         out.scalar_result || out.terminated || (out.through&16) ||
         !ignores_vector(image,*code,next_ip,out.links->owner,VectorUse::Copy,work))) return false;
@@ -5000,6 +5054,18 @@ bool unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank
             // discharge that obligation.
             if ((bank==255 || receiver) && !site &&
                 std::ranges::any_of(child.bytes,[](Byte b){return b!=0;})) return false;
+            if (scalar) {
+                // A GPR home exposed to a CRT helper cannot contain
+                // an incoming vector if neither level ever names one.
+                // Do not follow further vector relays or an open edge.
+                if ((mask&15) || !child.complete || !child.normal || child.indexed ||
+                    child.conflict || child.self_call || child.returned_storage ||
+                    child.vector_operand || child.touches_xmm0 || !unconsumed(child,mask,false) ||
+                    ((child.untraced|child.through)&mask) ||
+                    (child.return_lanes && child.return_lanes!=15)) return false;
+                covered|=edge.possible;
+                continue;
+            }
             if (receiver && mask && (!child.complete || child.indexed)) return false;
             // A non-scalar wrapper needs its own local context. Check
             // its actual recipient or the exact producer of the exit
@@ -5080,8 +5146,9 @@ bool win64_no_receiver(const Image &image,U32 owner,const WinEntryReads &out,boo
     return !out.downstream && unused_bank(image,owner,out,3,false,work,scope);
 }
 
-bool win64_unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank,unsigned &work) {
-    return unused_bank(image,owner,out,bank,false,work);
+bool win64_unused_bank(const Image &image,U32 owner,const WinEntryReads &out,Byte bank,unsigned &work,
+                       bool scalar_caller) {
+    return unused_bank(image,owner,out,bank,false,work,scalar_caller ? Scope::ScalarCaller : Scope::Entry);
 }
 
 // Local preparation can establish a prefix, but it cannot exclude
