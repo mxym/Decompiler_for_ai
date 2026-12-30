@@ -44,7 +44,7 @@ def origins(exe,path):
         code=bytes.fromhex(move+writes+"c3")
         write_fixture(path,code)
         ip=0x1000+len(code)-1
-        value,brief,full=session(exe,path,f"origin {ip:x},rax","explain 1000","decompile 1000")
+        value,brief,full=session(exe,path,f"origin {ip:x},rax","explain 1000","explain detail=full 1000")
         assert "bits "+low in text(value)[0] and "bits "+high in str(value),value
         assert "entry "+src in str(value) and "entry "+source in str(value),value
         assert f"arg{arg}" in str(brief) and text(brief)[0]+";" in str(full),(brief,full)
@@ -208,7 +208,7 @@ def branches(exe,path):
         code,ip=guarded(first,j1,second,j2)
         write_fixture(path,code)
         guards,branch,brief,full=session(exe,path,f"guards {ip+2:x}",f"branch {ip:x}",
-                                         "explain 1000","decompile 1000",compact=True)
+                                         "explain 1000","explain detail=full 1000",compact=True)
         assert ("impossible edge" in str(guards))==dead,(code,guards)
         assert ("always taken" in str(branch))==dead,(code,branch)
         assert (text(brief)==["return 0"])==dead,(code,brief)
@@ -236,7 +236,7 @@ def branches(exe,path):
         ip=0x1000+len(code)-2
         write_fixture(path,code+bytes.fromhex("b87f000000 c3"))
         guards,branch,short,full=session(exe,path,f"guards {ip+2:x}",f"branch {ip:x}",
-                                        "explain 1000","decompile 1000",compact=True)
+                                        "explain 1000","explain detail=full 1000",compact=True)
         assert ("impossible edge" in str(guards))==dead,(group,guards)
         assert ("always taken" in str(branch))==dead,(group,branch)
         assert (text(short)==["return 0"])==dead,(group,short)
@@ -255,7 +255,7 @@ def indices(exe,path):
         ("85c0 7402 31d2 b205",None),         # an entry can skip the clear
     ):
         write_fixture(path,bytes.fromhex(prefix+access))
-        fields,brief,listing=session(exe,path,"fields 1000","explain 1000","function-asm 1000")
+        fields,brief,listing=session(exe,path,"fields 1000","explain 1000","asm func:1000")
         assert "rdx*4" in str(listing),listing
         if offset is None:
             assert "rdx*4" in str(fields),fields
@@ -278,7 +278,7 @@ def products(exe,path):
             write_fixture(path,code)
             reg="rax" if width==64 else "eax"
             origin,brief,full=session(exe,path,f"origin {0x1000+len(code)-1:x},{reg}",
-                                      "explain 1000","decompile 1000")
+                                      "explain 1000","explain detail=full 1000")
             for result in (origin,brief,full):
                 assert (" / 7" in str(result))!=changed,result
             if not changed:
@@ -309,7 +309,7 @@ def products(exe,path):
             data=bytes.fromhex(" ".join(parts[:index]+[gap]+parts[index:]))
             write_fixture(path,data)
             pc=0x1000+len(data)-1
-            return session(exe,path,f"origin {pc:x},{reg} 64","explain 1000","decompile 1000")
+            return session(exe,path,f"origin {pc:x},{reg} 64","explain 1000","explain detail=full 1000")
         for i in range(2,len(parts)):
             rows,short,full=interleaved(i,"41b908000000 0f1f4000 458d4901")
             assert len(text(rows))==7 and abi in text(rows)[-1] and "high product" in text(rows)[4],rows
@@ -386,7 +386,7 @@ def jmpabs(exe,path):
         data,starts=program([body,b"\xc3"])
         assert starts[1]==0x1010
         path.write_bytes(data)
-        assembly,refs,calls,brief=session(exe,path,"function-asm entry","xref 1010","calls entry","explain entry")
+        assembly,refs,calls,brief=session(exe,path,"asm func:entry","xref 1010","calls entry","explain entry")
         assert not text(calls),calls
         assert text(assembly)==text(brief),(assembly,brief)
         if prefix:

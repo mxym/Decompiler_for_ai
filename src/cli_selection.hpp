@@ -8,6 +8,63 @@ namespace dfa::cli {
 inline bool decimal_token(std::string_view text) {
     return !text.empty() && text.find_first_not_of("0123456789")==text.npos;
 }
+// Resolve the assembly view before validating addresses, limits or handles.
+// The same dispatch runs on argv, each batch row and each session command.
+inline std::string assembly_view(NativeMode &mode,std::string_view &target) {
+    using M=NativeMode;
+    if (mode!=M::Assembly) return {};
+    if (target.starts_with("func:")) {
+        target.remove_prefix(5);
+        mode=M::FunctionAssembly;
+        if (target.empty() || target=="all" || target.starts_with("section:") ||
+            target.starts_with("linear:") || target.find("..")!=target.npos)
+            return "expected func:ADDR[,ADDR...]";
+    } else if (target.starts_with("section:")) {
+        mode=M::LinearAssembly;
+        const auto name=target.substr(8);
+        // The linear reader also accepts addresses. Do not reinterpret a
+        // missing section as an entry, an all-sections cursor or a number.
+        if (name.empty() || name=="-" || name=="entry" || name=="all" ||
+            name.find_first_of("@,:![]")!=name.npos || name.find("..")!=name.npos ||
+            name.starts_with("0x") || name.starts_with("0X") || name.front()=='+' ||
+            name.starts_with("sub_") || name.starts_with("fn_") || name.starts_with("image+") ||
+            (name.starts_with('L') && name.find_first_not_of("0123456789abcdefABCDEF",1)==name.npos) ||
+            name.find_first_not_of("0123456789abcdefABCDEF")==name.npos)
+            return "expected an unambiguous section name";
+    } else if (target.starts_with("linear:")) {
+        target.remove_prefix(7);
+        mode=M::LinearAssembly;
+        if (target.empty() || target.find("..")!=target.npos ||
+            !(target=="entry" || target.starts_with('@') || target.starts_with('+') ||
+              target.starts_with("0x") || target.starts_with("0X") ||
+              target.find_first_not_of("0123456789abcdefABCDEF")==target.npos ||
+              target.starts_with("rva:") || target.starts_with("dec:") || target.starts_with("va:") ||
+              target.starts_with("off:") || target.starts_with("sym:") || target.starts_with("name:") ||
+              target.starts_with("export:") || target.starts_with("sub_") || target.starts_with("fn_") ||
+              target.starts_with("image+") || (target.starts_with('L') && target.size()>1 &&
+                  target.find_first_not_of("0123456789abcdefABCDEF",1)==target.npos)))
+            return "expected linear:ADDR, linear:sym:NAME or section:NAME";
+    } else if (target=="all" || target.starts_with("all@") || target.starts_with("section@")) {
+        mode=M::LinearAssembly;
+    } else if (!target.starts_with("sym:") && !target.starts_with("export:") && !target.starts_with("name:")) {
+        const auto split=target.find("..");
+        if (split!=target.npos) {
+            if (!split || split+2==target.size() || target.find("..",split+2)!=target.npos)
+                return "expected START..END with an exclusive end";
+            mode=M::LinearAssembly;
+        } else if (target.starts_with('.')) return "use section:NAME for a section";
+    }
+    return {};
+}
+// An unmatched section can fall back to a symbol in the native linear
+// reader. Reject that ambiguity before writing any rows, even for "all".
+inline std::string select_section(const SessionLookup &lookup,NativeRequest &q) {
+    if (q.mode!=NativeMode::LinearAssembly || !q.location.starts_with("section:")) return {};
+    q.location.remove_prefix(8);
+    if (lookup({NativeMode::Bytes,q.location,1,0,{}}).error.empty())
+        return "section name also resolves as an address, use an explicit START..END range";
+    return {};
+}
 template<class N>
 bool parse_decimal(std::string_view text,N &n) {
     if (text.empty()) return false;
@@ -23,6 +80,8 @@ inline std::size_t separator(std::string_view input) {
 }
 inline std::string explicit_address(std::string_view input,NativeMode mode) {
     if (uses_filter(mode) || mode==NativeMode::Search || mode==NativeMode::SearchNext) return {};
+    if (mode==NativeMode::LinearAssembly && (input.starts_with("all@") || input.starts_with("section@")))
+        input.remove_prefix(input.find('@')+1);
     for (const auto prefix:{std::string_view("direct:"),std::string_view("caller:"),std::string_view("call:"),
                             std::string_view("func:"),std::string_view("pc:")})
         if (input.starts_with(prefix)) { input.remove_prefix(prefix.size()); break; }
@@ -336,10 +395,12 @@ struct SessionPage {
 
     static std::optional<SessionPage> after(const dfa::NativeRequest &q, const dfa::NativeAnswer &result,bool compact) {
         using M = dfa::NativeMode;
-        if (!result.limited && std::none_of(result.functions.begin(), result.functions.end(),
-                                             [](const auto &fn) { return fn.limited; })) return {};
+        // A script may drain a search until it reads an empty page. Keep
+        // its EOF cursor until a different query replaces the result.
         if (q.mode == M::Search || q.mode == M::SearchNext)
             return SessionPage{M::SearchNext, {}, {}, q.limit, 0};
+        if (!result.limited && std::none_of(result.functions.begin(), result.functions.end(),
+                                             [](const auto &fn) { return fn.limited; })) return {};
         if (!result.next_address.empty())
             return SessionPage{q.mode, result.next_address, {}, q.limit, 0};
         if (result.next_rva) {

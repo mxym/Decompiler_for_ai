@@ -105,7 +105,7 @@ def measure(exe, binary, work):
     expected = fixtures(binary)
     entries = sorted(expected)
     commands = "".join(f"fields rva:{ip:x} 4096\n" for ip in entries)
-    replies = subprocess.check_output([exe, binary, "--session-compact", "--gpu=off"],
+    replies = subprocess.check_output([exe, binary, "--session", "--json=v1", "--gpu=off"],
                                       input=commands.encode(), timeout=120).splitlines()
     direct = {entry: dfa_fields(json.loads(row)) for entry, row in zip(entries, replies, strict=True)}
     source = {}

@@ -8,14 +8,15 @@ import tempfile
 from test_native_callsite import text
 from test_native_predicates import guarded
 from test_native_query import program
+from cli_views import session_row
 
 
 def install(exe, path, instructions):
     data, starts = program([bytes.fromhex(t) for t in instructions])
     path.write_bytes(data)
-    cmds = [f"{verb} {start:x} 80" for start in starts
-            for verb in ("explain", "function-asm", "decompile", "explain")]
-    output = subprocess.check_output([exe, path, "--session-compact", "--source-map", "--gpu=off"],
+    cmds = [session_row(verb, f"{start:x} 80") for start in starts
+            for verb in ("explain", "asm func:", "explain detail=full", "explain")]
+    output = subprocess.check_output([exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
                                      input=("\n".join(cmds)+"\n").encode())
     replies = [json.loads(b) for b in output.splitlines()]
     assert len(replies) == len(cmds)

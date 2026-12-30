@@ -207,7 +207,7 @@ def check(exe, root):
 
     def ask(data, prototype=None):
         path.write_bytes(data)
-        cmd = [exe, path, "--session", "--gpu=off", "--source-map"]
+        cmd = [exe, path, "--json=v1", "--session=full", "--gpu=off", "--source-map"]
         if prototype:
             project.write_text("1000 i32 draw(" + prototype + ")\n", encoding="utf-8")
             cmd.append("--project=" + str(project))

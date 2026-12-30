@@ -45,7 +45,7 @@ def check_conditions(exe, path):
 
     ip = entries[6]
     full, first, asm, again = run(exe, path, [
-        f"decompile {ip:x}", f"explain {ip:x} 1", "asm @1 4", f"explain {ip:x} 20",
+        f"explain detail=full {ip:x}", f"explain {ip:x} 1", "asm @1 4", f"explain {ip:x} 20",
     ])
     assert "mem8[mem64[rcx]+4]" in text(full), full
     assert first["lines"][0]["rva"] == asm["lines"][0]["rva"] == ip
@@ -65,7 +65,7 @@ def check_shared_return(exe, path):
         body = block + bytes([distance]) + update + body
     data, (ip,) = program([body])
     path.write_bytes(data)
-    brief, raw = run(exe, path, [f"explain {ip:x} 40", f"function-asm {ip:x} 40"])
+    brief, raw = run(exe, path, [f"explain {ip:x} 40", f"asm func:{ip:x} 40"])
     view = text(brief)
     assert "goto " not in view and "return -1" in view and "return 0" in view, view
     assert view.count("mem8[[rcx+8]+4]") == view.count("mem32[r8]+=1") == 2, view

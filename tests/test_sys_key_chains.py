@@ -76,7 +76,7 @@ def run(exe, top):
 
     def query(raw, *cmd, mapped=True):
         img.write_bytes(raw)
-        argv = [exe, img, "--session-compact", "--gpu=off"]
+        argv = [exe, img, "--json=v1", "--session", "--gpu=off"]
         if mapped:
             argv.append("--source-map")
         answers = subprocess.check_output(
@@ -92,13 +92,13 @@ def run(exe, top):
     def pack(code):
         return (exported(code), framed([(0x1000, code, "")]))
 
-    explain, full = "explain 0x1000 128", "decompile 0x1000 128"
+    explain, full = "explain 0x1000 128", "explain detail=full 0x1000 128"
     expected = ("switch (edx) {0:pass, [2,6]:ecx^=5, 7:ecx=rol32(ecx,3), "
                 "-3:ecx-=1, 15:ecx*=0x123, 26:ecx=~ecx, default:ecx+=34}")
     for reverse in (False, True):
         code, truth = build(reverse=reverse)
         for data in pack(code):
-            a, b, asm, c, short = query(data, explain, full, "function-asm 0x1000 128", explain, "explain 0x1000 1")
+            a, b, asm, c, short = query(data, explain, full, "asm func:0x1000 128", explain, "explain 0x1000 1")
             assert a == c and expected in lines(a) and lines(short) == [expected], (reverse, a, short)
             assert a["lines"][0]["src"][0] == truth and not a.get("src_truncated"), a
             assert "switch (" not in str(b) and "switch (" not in str(asm)

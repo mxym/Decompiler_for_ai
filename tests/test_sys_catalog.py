@@ -15,7 +15,7 @@ from test_sys_switch import buckets, paired_extensions, twin
 
 def run(exe, path, data, *queries):
     path.write_bytes(data)
-    raw = subprocess.check_output([exe, path, "--session", "--gpu=off", "--json-v2"],
+    raw = subprocess.check_output([exe, path, "--session=full", "--gpu=off", "--json=v2"],
                                   input=("\n".join(queries)+"\n").encode(), timeout=20,
                                   env=dict(os.environ, DFA_CACHE=str(path.parent / "cache")))
     answers = list(map(json.loads, raw.splitlines()))
@@ -73,7 +73,7 @@ def check(exe, root):
     # named row keeps its index after visiting a different result.
     slots, more, chosen, explicit, other = run(
         exe, path, buckets(29), "explain 0x1000[*] 2", "next", "explain @1 3",
-        "explain 0x101b[2] 3", "decompile @sym:1 3")
+        "explain 0x101b[2] 3", "explain detail=full @sym:1 3")
     assert sites(slots) == ["0x1028", "0x1030"] and sites(more)[0] == "0x1038", more
     assert chosen["lines"] == explicit["lines"] and sites(chosen) == ["0x1038"], chosen
     assert sites(other) == ["0x1028"], other

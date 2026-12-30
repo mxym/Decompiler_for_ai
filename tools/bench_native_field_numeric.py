@@ -111,7 +111,7 @@ def check(exe, image, details, compare=False, masks=False):
     items = list(examples(compare, masks))
     commands = "".join("fields "+name+" 64\n" for name, _, _ in items)
     rows = list(map(json.loads, subprocess.check_output(
-        [exe, image, "--session", "--gpu=off"], input=commands.encode(), timeout=60).splitlines()))
+        [exe, image, "--session=full", "--json=v1", "--gpu=off"], input=commands.encode(), timeout=60).splitlines()))
     if len(rows) != len(items) or any("error" in row or row["limited"] for row in rows):
         raise RuntimeError(f"{image}: missing, failed or truncated query")
     count = Counter()

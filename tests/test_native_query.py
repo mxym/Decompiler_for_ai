@@ -12,6 +12,7 @@ import tempfile
 
 from native_explain_cases import check_explain_cases
 from native_xref_cases import check_xref_cases, check_transfer_flags, check_transfer_batches
+from cli_views import view_args
 
 
 def image():
@@ -57,12 +58,12 @@ def check_display_pages(exe, tmp, large):
     path=Path(tmp)/"call-pages.exe"
     path.write_bytes(views)
     def listing(commands,*options):
-        raw=subprocess.check_output([exe,path,"--session","--gpu=off",*options],
+        raw=subprocess.check_output([exe,path, "--json=v1","--session=full","--gpu=off",*options],
                                     input=("\n".join(commands)+"\n").encode(),timeout=30)
         return list(map(json.loads,raw.splitlines()))
-    pages=["calls entry 1","calls entry 1 1","function-asm entry 3","function-asm entry 3 3"]
+    pages=["calls entry 1","calls entry 1 1","asm func:entry 3","asm func:entry 3 3"]
     first=listing(pages)
-    warm=listing(["explain entry 3",*pages,"decompile entry 8",*pages])
+    warm=listing(["explain entry 3",*pages,"explain detail=full entry 8",*pages])
     assert first==warm[1:5]==warm[6:],(first,warm)
     assert first[0]["lines"][0]["rva"]==0x1007 and "0x2400" in first[0]["lines"][0]["text"]
     assert "x2" in first[1]["lines"][0]["text"]
@@ -94,7 +95,7 @@ def check_display_pages(exe, tmp, large):
             tail+=bytes.fromhex("48 8d 05")+struct.pack("<i",0x2b00+i-sites[-1])+b"\xff\xd0"
         tail+=b"\xe9"+struct.pack("<i",hot+8-cold-len(tail)-5)
         split(hot,cold,head,tail,0x1100)
-        cmds=["explain entry 512",f"calls rva:{cold:x} 32","function-asm entry 512"]
+        cmds=["explain entry 512",f"calls rva:{cold:x} 32","asm func:entry 512"]
         body,calls,raw=listing(cmds)
         assert [calls,raw,body]==listing([*cmds[1:],cmds[0]])
         assert len(raw["lines"])==4+192+2*len(sites)+1
@@ -111,7 +112,7 @@ def check_display_pages(exe, tmp, large):
             cold_op=bytes.fromhex("48 89 d1" if rebase else "c7 01 2a 00 00 00")
             jump=b"\xe9"+struct.pack("<i",hot+11-cold-len(cold_op)-5)
             split(hot,cold,main,cold_op+jump)
-            cmds=["fields entry",f"explain rva:{cold:x} 32","decompile entry 32"]
+            cmds=["fields entry",f"explain rva:{cold:x} 32","explain detail=full entry 32"]
             fields,body,detail=listing(cmds)
             assert [detail,body,fields]==listing(cmds[::-1])
             assert body["lines"][0]["rva"]==detail["lines"][0]["rva"]==hot
@@ -125,7 +126,7 @@ def check_display_pages(exe, tmp, large):
     # A fall-through across the split is a real back edge. Entering at
     # the increment would execute it unconditionally on the first visit.
     split(0x1800,0x17fe,bytes.fromhex("85 d2 0f 84 f6 ff ff ff 89 11 31 c0 c3"),bytes.fromhex("ff c2"))
-    body,detail,fields=listing(["explain entry 32","decompile entry 32","fields entry"])
+    body,detail,fields=listing(["explain entry 32","explain detail=full entry 32","fields entry"])
     for page in (body,detail):
         line=page["lines"][0]
         assert line["rva"]==0x1800 and line["text"].index("if")<line["text"].index("edx++")
@@ -139,7 +140,7 @@ def check_display_pages(exe, tmp, large):
     project=Path(tmp)/"split.dfa"
     project.write_text("1800 u32 set_value(u64 p, u32 value)\n1802 ; check zero\n"
                        "1808 ; primary store\n1000 ; other store\n1006 ; clear result\n",encoding="utf-8")
-    for cmd in ("decompile","explain"):
+    for cmd in ("explain detail=full","explain"):
         full,one,rest=listing([cmd+" entry 32",cmd+" entry 3",cmd+" entry 32 3"],"--project="+str(project))
         text=full["lines"][0]["text"]
         assert text==one["lines"][0]["text"]+"\n"+rest["lines"][0]["text"]
@@ -209,10 +210,10 @@ def check_inline_assembly_scope(exe, directory):
     data[0x200:0x200+len(framed)] = framed
     path.write_bytes(data)
 
-    for mode, address, asm_row in (("decompile", "1033", 1), ("explain", "entry", 2)):
-        request = f"--{mode}={address}"
+    for mode, address, asm_row in (("explain detail=full", "1033", 1), ("explain", "entry", 2)):
+        request = view_args(mode, address)
         def query(*flags):
-            return json.loads(subprocess.check_output([exe, path, request, "--json", *flags], timeout=30))
+            return json.loads(subprocess.check_output([exe, path, *request, "--json=v1", *flags], timeout=30))
 
         full = query()
         first = query("--native-limit=1")
@@ -220,15 +221,15 @@ def check_inline_assembly_scope(exe, directory):
         scope = full["scope"]
         assert scope.startswith("pseudo-C") and "inline assembly" in scope, full
         assert first["scope"] == inline["scope"] == scope
-        expected = "asm { rcl eax, 0x01 }" if mode == "decompile" else "rcl eax, 1"
-        evidence = 0x1035 if mode == "decompile" else 0x1006
+        expected = "asm { rcl eax, 0x01 }" if mode == "explain detail=full" else "rcl eax, 1"
+        evidence = 0x1035 if mode == "explain detail=full" else 0x1006
         assert inline["lines"] == [{"rva": evidence, "text": expected}], inline
         assert "rcl" not in first["lines"][0]["text"]
         commands = f"{mode} {address} 1\n{mode} {address} 1 {asm_row}\n{mode} {address}\n".encode()
-        for session in ("--session", "--session-compact"):
-            output = subprocess.check_output([exe, path, session], input=commands, timeout=30)
+        for session in ("--session=full", "--session"):
+            output = subprocess.check_output([exe, path, "--json=v1", session], input=commands, timeout=30)
             answers = list(map(json.loads, output.splitlines()))
-            if session == "--session-compact":
+            if session == "--session":
                 for answer in answers[1:]:
                     assert answer.pop("scope_ref") == "prev"
                     answer["scope"] = answers[0]["scope"]
@@ -247,8 +248,8 @@ def check_distinct_direct_calls(exe, directory):
         "calls direct:entry", "asm @1 1", "calls direct:entry", "asm @2 1", "calls entry",
         "asm 1000 1", "calls direct:@1", "asm 1000 1", "calls direct:4096", "calls direct:dec:4096",
         "calls direct:direct:entry")
-    for mode in ("--session", "--session-compact"):
-        raw = subprocess.check_output([exe, path, mode, "--gpu=off"],
+    for mode in ("--session=full", "--session"):
+        raw = subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"],
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         old, direct, first, second, _, one, _, two, again, _, from_row, _, ambiguity, decimal, nested = map(
             json.loads, raw.splitlines())
@@ -262,14 +263,14 @@ def check_distinct_direct_calls(exe, directory):
         assert ambiguity["error"].startswith("ambiguous address: previous JSON dec:4096"), ambiguity
         assert "error" in nested, nested
     single=json.loads(subprocess.check_output(
-        [exe, path, "--calls=direct:1000", "--json", "--gpu=off"], timeout=30))
+        [exe, path, "--calls=direct:1000", "--json=v1", "--gpu=off"], timeout=30))
     assert [(r["rva"], r["text"]) for r in single["lines"]] == [(0x1004, "+0x1020"), (0x1009, "+0x1020")]
 
 
 def call_pages(exe, path, tmp, mode, *commands):
     # Keep these fixtures separate from the single-index cache tests below.
     env = dict(os.environ, DFA_CACHE=str(Path(tmp) / "direct-call-page-cache"))
-    result = subprocess.run([exe, path, mode, "--json", "--gpu=off"], env=env,
+    result = subprocess.run([exe, path, mode, "--json=v1", "--gpu=off"], env=env,
                             input=("\n".join(commands)+"\n").encode(),
                             capture_output=True, check=True, timeout=20)
     assert not result.stderr, result.stderr
@@ -305,12 +306,12 @@ def check_call_scope(exe, tmp):
             struct.pack_into("<I", data, 0x98+240+off, 24+len(info))
         path.write_bytes(data + info)
         command = f"explain call:{site:x} 1"
-        for mode in ("--session", "--session-compact"):
+        for mode in ("--session=full", "--session"):
             whole, one, after, again, full = call_pages(
                 exe, path, tmp, mode, "explain 1000", command, "next", command, "explain 1000")
             assert whole == full and one == again and "EAX result?" in full["scope"], whole
             assert after["scope"] == full["scope"] and "1020" in one["lines"][0]["text"], (one, after)
-            if mode == "--session":
+            if mode == "--session=full":
                 assert one["scope"] == full["scope"], one
             else:
                 assert set(one["scope"].split("; ")) == {"pseudo-C", *expected}, one
@@ -336,7 +337,7 @@ def check_pe_call_pages(exe, tmp):
         assert entries == [0x1000, target]
         path = Path(tmp) / f"direct-{n}.exe"
         path.write_bytes(data)
-        for mode in ("--session", "--session-compact"):
+        for mode in ("--session=full", "--session"):
             def ask(*commands):
                 return call_pages(exe, path, tmp, mode, *commands)
             listing, focused, after, home, head, plain = ask(
@@ -358,14 +359,14 @@ def check_pe_call_pages(exe, tmp):
             custom, following = ask(f"explain call:rva:{second:x} 7", "next")
             assert custom["next_skip"] > 7 and custom["next_skip"] % 7 == 0, custom
             assert ask(f"explain 1000 7 {custom['next_skip']-7}", "next") == [custom, following]
-            if mode=="--session" and n==22:
+            if mode=="--session=full" and n==22:
                 command=[exe,path,f"--explain=call:0x{second:x}","--gpu=off"]
-                single=json.loads(subprocess.check_output([*command,"--json"],timeout=10))
+                single=json.loads(subprocess.check_output([*command,"--json=v1"],timeout=10))
                 assert single==focused,(single,focused)
                 text=subprocess.check_output(command,timeout=10).decode()
                 assert f"continue --native-skip={focused['next_skip']}" in text,text
                 page=json.loads(subprocess.check_output(
-                    [*command,"--json",f"--native-skip={focused['next_skip']}"],timeout=10))
+                    [*command,"--json=v1",f"--native-skip={focused['next_skip']}"],timeout=10))
                 assert page==after,(page,after)
             refs = ask(f"xref call:{target:x}", "explain @2", "next")
             assert refs[1:] == [focused, after], (n, refs)
@@ -383,7 +384,7 @@ def check_pe_call_pages(exe, tmp):
                 assert direct[0] == direct[1] == direct[3] and direct[0]["call"]["rva"] == first
                 assert direct[0]["lines"] == home["lines"]
                 one = json.loads(subprocess.check_output(
-                    [exe,path,f"--explain=caller:{target:x},2","--gpu=off","--json"],
+                    [exe,path,f"--explain=caller:{target:x},2","--gpu=off","--json=v1"],
                     env=dict(os.environ, DFA_CACHE=str(Path(tmp) / "direct-call-page-cache")),timeout=10))
                 assert one["call"] == proof and one["lines"] == focused["lines"]
                 rows = ask("calls direct:1000", "explain @2 12", "calls direct:1000", "asm @2 1",
@@ -415,11 +416,11 @@ def check_pe_call_pages(exe, tmp):
         assert entries[2:] == [0x1200, 0x1210]
         path = Path(tmp) / f"predicate-{exit_op}.exe"
         path.write_bytes(data)
-        rows = call_pages(exe, path, tmp, "--session-compact", "calls direct:1000", "explain @2",
+        rows = call_pages(exe, path, tmp, "--session", "calls direct:1000", "explain @2",
                           "calls direct:1000", "explain @3", "calls 1000", "explain @2",
                           "xref 1210", "explain @1", "calls direct:1000", "explain @4")
         assert rows[1] == rows[5] and rows[3] == rows[7], rows
-        exact=call_pages(exe,path,tmp,"--session-compact",
+        exact=call_pages(exe,path,tmp,"--session",
                          *(f"explain call:rva:{r['rva']:x}" for r in rows[0]["lines"]))
         assert exact[1:]==[rows[1],rows[3],rows[9]],exact
         assert "1200(" in rows[1]["lines"][0]["text"] and "1210(" in rows[3]["lines"][0]["text"], rows
@@ -468,7 +469,7 @@ def check_selected_import_pages(exe, tmp):
     install(code, (first, second))
     target = "call iat[prices.dll!ReportCost]"
     query = f"explain call:rva:{second:x}"
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         home, later, after, early, again, last = call_pages(exe, path, tmp, mode,
             "explain entry 12", query+" 1", "next", "explain call:1009 1", query+" 1", "explain entry 12")
         assert home == last and later == again and later["next_skip"] > 4096
@@ -481,7 +482,7 @@ def check_selected_import_pages(exe, tmp):
         assert call_pages(exe, path, tmp, mode, f"explain entry 3 {page['next_skip']-3}", "next") == [page, following]
     for option in ("wrong_slot", "delayed"):
         install(code, (first, second), **{option: True})
-        bad = call_pages(exe, path, tmp, "--session-compact", query+" 1", query+" 1 2")
+        bad = call_pages(exe, path, tmp, "--session", query+" 1", query+" 1 2")
         assert all(r.get("error") for r in bad), bad
 
     # A register fed by the ordinary IAT still denotes a register CALL.
@@ -493,7 +494,7 @@ def check_selected_import_pages(exe, tmp):
     line = "call r14 -> prices.dll!ReportCost"
     code = frame + bytes.fromhex("b9e8030000") + load + call + call + tail
     install(code, (0x1009,), operand=load)
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         before, calls, one, after, again, other, more, full, direct, raw = call_pages(exe, path, tmp, mode,
             "explain entry", "calls entry", "explain call:@1 1", "next", "explain call:rva:1010 1",
             "explain call:1013 1", "explain call:1010 1 4", "explain entry", "calls direct:entry", "asm 1010 1")
@@ -510,7 +511,7 @@ def check_selected_import_pages(exe, tmp):
         prefix = frame + bytes.fromhex(setup)
         ip = 0x1000 + len(prefix)
         install(prefix + load + call + tail, (ip,), operand=load)
-        one, = call_pages(exe, path, tmp, "--session-compact", f"explain call:rva:{ip+7:x} 1")
+        one, = call_pages(exe, path, tmp, "--session", f"explain call:rva:{ip+7:x} 1")
         expected = f" [prior {prior}@+0x1004]" if prior else ""
         assert one["lines"] == [{"rva": ip+7, "text": line+expected}], one
 
@@ -522,7 +523,7 @@ def check_selected_import_pages(exe, tmp):
         ip = 0x1000 + len(prefix)
         install(code, (ip,), operand=load)
         query = f"explain call:rva:{ip+12:x}"
-        one, after, again, invalid = call_pages(exe, path, tmp, "--session-compact",
+        one, after, again, invalid = call_pages(exe, path, tmp, "--session",
             query+" 1", "next", query+" 1", f"explain call:rva:{ip:x} 1")
         assert one == again and invalid.get("error")
         assert one["lines"] == [{"rva": ip+7, "text": "call r14 [ecx=41] -> prices.dll!ReportCost"}], one
@@ -537,11 +538,11 @@ def check_selected_import_pages(exe, tmp):
         body = prefix + load + bytes.fromhex(between)
         install(body + call + end, (0x1000+len(prefix),), operand=load)
         query = f"explain call:rva:{0x1000+len(body):x} 1"
-        bad = call_pages(exe, path, tmp, "--session-compact", query, query+" 1")
+        bad = call_pages(exe, path, tmp, "--session", query, query+" 1")
         assert all(r.get("error") for r in bad), (before, between, bad)
     for option in ("wrong_slot", "delayed", "writable"):
         install(frame + load + call + tail, (0x1004,), operand=load, **{option: True})
-        bad, = call_pages(exe, path, tmp, "--session-compact", "explain call:100b 1")
+        bad, = call_pages(exe, path, tmp, "--session", "explain call:100b 1")
         assert bad.get("error"), (option, bad)
 
     # A scheduled arm rejoins an earlier block. Its final import is part
@@ -556,7 +557,7 @@ def check_selected_import_pages(exe, tmp):
         body += bytes(0x80 - len(body)) + bytes.fromhex("31c0 c3")
         install(body, [pc])
         selected = f"explain call:rva:{pc:x} 1"
-        before, action, after, test, repeat, full = call_pages(exe, path, tmp, "--session-compact",
+        before, action, after, test, repeat, full = call_pages(exe, path, tmp, "--session",
             "explain entry", selected, "next", "explain call:1011 1", selected, "explain entry")
         assert action == repeat and before == full and action["lines"][0]["rva"] == 0x1004
         line = "if (!(mem8[rcx] & 1)" + " && call(+0x1080).eax" * count + ") " + target
@@ -573,7 +574,7 @@ def check_direct_call_selector(exe, tmp):
     assert entries==[0x1000,0x1020]
     path=Path(tmp)/"direct-call-selector.exe"
     path.write_bytes(data)
-    for mode in ("--session","--session-compact"):
+    for mode in ("--session=full","--session"):
         def ask(*rows):
             return call_pages(exe,path,tmp,mode,*rows)
         normal,expected=ask("explain 1000","explain call:1010")
@@ -594,7 +595,7 @@ def check_direct_call_selector(exe, tmp):
     data,entries=program([guarded,b"\xc3"])
     assert entries==[0x1000,0x1020]
     path.write_bytes(data)
-    for mode in ("--session","--session-compact"):
+    for mode in ("--session=full","--session"):
         selected,following,cmp,jump=call_pages(exe,path,tmp,mode,"explain call:1012 1","next",
                                                "explain call:1009","explain call:1010")
         line=selected["lines"][0]
@@ -607,8 +608,8 @@ def check_direct_call_selector(exe, tmp):
     data,entries=program([bytes.fromhex("4883ec28 67e806000000 4883c428 c3"),
                           bytes.fromhex("678b05f9ffffff 6775f6 c3")])
     path.write_bytes(data)
-    selected,call,asm,linear=call_pages(exe,path,tmp,"--session-compact",
-        "explain caller:1010 1","asm 1004 1","asm 1010 2","linear-asm 1010..101b 3")
+    selected,call,asm,linear=call_pages(exe,path,tmp,"--session",
+        "explain caller:1010 1","asm 1004 1","asm 1010 2","asm 1010..101b 3")
     assert selected["call"]==call["lines"][0]
     assert int(selected["call"]["text"].split()[1],16)==0x140001010,selected
     for page in (asm,linear):
@@ -627,7 +628,7 @@ def check_compound_call_selection(exe, tmp):
         data,entries=program([code,bytes.fromhex("8bc1 c3")])
         assert entries==[0x1000,0x1040]
         path.write_bytes(data)
-        for mode in ("--session","--session-compact"):
+        for mode in ("--session=full","--session"):
             full,refs,b,tail,a,again,ordinary,second=call_pages(exe,path,tmp,mode,
                 "explain entry","xref call:1040 2","explain call:@2 1","next",
                 "explain call:100d 1","next","explain entry","explain call:101b")
@@ -662,10 +663,10 @@ def check_revisited_callers(exe, tmp):
     calls = [f"explain call:rva:{start+12:x} 1" for start in entries]
     def page(i):
         start = entries[i]
-        return [calls[i], "next", f"decompile {start:x} 12", f"function-asm {start:x} 16",
+        return [calls[i], "next", f"explain detail=full {start:x} 12", f"asm func:{start:x} 16",
                 f"explain {start:x} 12", f"origin {start+12:x},rdx", calls[i]]
 
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         cold = call_pages(exe, path, tmp, mode, *page(11))
         assert all("error" not in row for row in cold) and cold[0] == cold[-1], cold
         prefix = calls[:12]+[calls[0]]+calls[12:36]
@@ -697,7 +698,7 @@ def check_cold_call_pages(exe, tmp):
         path.write_bytes(data)
 
     def sessions(*commands):
-        for mode in ("--session","--session-compact"):
+        for mode in ("--session=full","--session"):
             yield call_pages(exe,path,tmp,mode,*commands)
 
     # Two sources to one root still give one body and a repeatable next
@@ -763,7 +764,7 @@ def check_explain_direct_call_page(exe, tmp):
     def ask(mode,*commands):
         return call_pages(exe, path, tmp, mode, *commands)
 
-    for mode in ("--session","--session-compact"):
+    for mode in ("--session=full","--session"):
         baseline,second,continuation,fragment=ask(mode,"explain 1000","next","next","explain 1000 12 0 1058")
         assert "sub_10d0(11)" in baseline["lines"][0]["text"],baseline
         assert "sub_10d0(41)" in second["lines"][0]["text"] and second["next_skip"]==24,second
@@ -804,7 +805,7 @@ def check_focused_prior_copies(exe, tmp):
         commands=("explain 1000","next","calls direct:1000","explain @1",
                   "calls direct:1000","explain @1","calls direct:1000","explain @2",
                   f"explain 1000 12 0 {site:x}")
-        result=subprocess.run([exe,path,mode,"--json","--gpu=off"],
+        result=subprocess.run([exe,path,mode,"--json=v1","--gpu=off"],
                               input=("\n".join(commands)+"\n").encode(),
                               env=dict(os.environ,DFA_CACHE=str(Path(tmp)/"focused-copy-cache")),
                               capture_output=True,check=True,timeout=20)
@@ -839,7 +840,7 @@ def check_focused_prior_copies(exe, tmp):
         path=Path(tmp)/f"focused-copies-{name}.elf"
         path.write_bytes(data)
         suffix=f" [prior edi=ecx@+0x{edi:x},esi=edx@+0x{esi:x}]"
-        for mode in ("--session","--session-compact"):
+        for mode in ("--session=full","--session"):
             old_first,old_next,listing,focused,relisted,again,_,bad,fragment=ask(path,mode,site)
             assert listing==relisted and listing["lines"][0]["rva"]==site,listing
             assert focused==again,(name,mode,focused,again)
@@ -881,7 +882,7 @@ def check_explain_projected_e8_page(exe, tmp):
     path.write_bytes(raw)
 
     def ask(mode,*queries):
-        r=subprocess.run([exe,path,mode,"--json","--gpu=off"],
+        r=subprocess.run([exe,path,mode,"--json=v1","--gpu=off"],
                          input=("\n".join(queries)+"\n").encode(),
                          capture_output=True,check=True,timeout=20)
         assert not r.stderr,r.stderr
@@ -895,7 +896,7 @@ def check_explain_projected_e8_page(exe, tmp):
             scope=row.get("scope")
         return rows
 
-    for mode in ("--session","--session-compact"):
+    for mode in ("--session=full","--session"):
         home,middle,third,next_page=ask(mode,"explain 1000","next","next","next")
         assert "ecx=sub_10f0(11).eax" in home["lines"][0]["text"],home
         assert "ecx=sub_10f0(41).eax" in third["lines"][0]["text"],third
@@ -922,7 +923,7 @@ def check_explain_projected_e8_page(exe, tmp):
     struct.pack_into("<QQ",raw,64+56+32,0x100,0x100)
     path=Path(tmp)/"projected-direct-call-cycle-pages.elf"
     path.write_bytes(raw)
-    for mode in ("--session","--session-compact"):
+    for mode in ("--session=full","--session"):
         home,*pages=ask(mode,"explain 1000",*["next"]*5)
         assert home["outline_rows"]==1 and home["next_skip"]==11,home
         page_idx=next(i for i,p in enumerate(pages) if any(
@@ -941,7 +942,7 @@ def check_pe_coverage(exe, tmp):
     sh = 0x98 + 240
 
     def batch(*queries):
-        replies = subprocess.check_output([exe, path, "--session-compact"],
+        replies = subprocess.check_output([exe, path, "--json=v1", "--session"],
                                           env=dict(os.environ, DFA_CACHE=str(Path(tmp) / "coverage-cache")),
                                           input=("\n".join(queries) + "\n").encode())
         result = list(map(json.loads, replies.splitlines()))
@@ -949,7 +950,7 @@ def check_pe_coverage(exe, tmp):
         return result
 
     def header():
-        return json.loads(subprocess.check_output([exe, path, "--header", "--json"]))
+        return json.loads(subprocess.check_output([exe, path, "--header", "--json=v1"]))
 
     for size, pointer, reason in ((0, 0x200, "raw_size=0"), (0, 0, "raw_size=0"),
                                   (0x100, 0, "raw_offset=0"), (0x100, 0x700, "truncated section")):
@@ -957,13 +958,13 @@ def check_pe_coverage(exe, tmp):
         struct.pack_into("<II", data, sh + 16, size, pointer)
         path.write_bytes(data)
         assert header()["unbacked_code"] == [dict(section=".text", rva=4096, bytes=256, reason=reason)]
-        rows = batch("decompile entry", "asm 1001", "linear-asm .text", "linear-asm 1004",
-                     "bytes va:140001000", "search-in .text MZ", "calls 1000", "explain 1000",
-                     "search-in .rdata hello", "bytes off:0 2")
+        rows = batch("explain detail=full entry", "asm 1001", "asm section:.text", "asm 1004",
+                     "bytes va:140001000", "search region=.text MZ", "calls 1000", "explain 1000",
+                     "search region=.rdata hello", "bytes off:0 2")
         for item in rows[:-2]:
             assert reason in item.get("error", "") and ".text" in item["error"], item
         assert all("error" not in item for item in rows[-2:]), rows
-        err = subprocess.run([exe, path, "--decompile=entry", "--json-errors"], capture_output=True)
+        err = subprocess.run([exe, path, "--explain=entry", "--detail=full", "--json=v1"], capture_output=True)
         assert err.returncode == 3 and reason in json.loads(err.stderr)["error"]["message"], err
 
     data = image()
@@ -972,7 +973,7 @@ def check_pe_coverage(exe, tmp):
     assert header()["unbacked_code"][0]["rva"] == 0x1080
     ok, blank, gap, fragment, code, mixed = batch(
         "calls entry", "bytes 107f 1", "bytes 1080", "explain entry 1 0 1080",
-        "decompile entry 1 0 va:140001080", "function-asm entry,rva:1080")
+        "explain detail=full entry 1 0 va:140001080", "asm func:entry,rva:1080")
     assert "lines" in ok and "error" not in blank and "virtual tail" in gap["error"], (ok, blank, gap)
     first, second = mixed["functions"]
     assert first["answer"]["lines"] and second["answer"] == fragment == code == gap, mixed
@@ -981,11 +982,11 @@ def check_pe_coverage(exe, tmp):
     struct.pack_into("<II", data, sh+16, 0x100, len(data)-2)
     data[-2:] = b"\xe8\x1b"
     path.write_bytes(data)
-    a, b, c = batch("explain entry", "decompile entry", "function-asm entry")
+    a, b, c = batch("explain entry", "explain detail=full entry", "asm func:entry")
     assert a == b == c and "+0x1002 .text" in a["error"] and "truncated section" in a["error"], a
     for arg in ("4097", "-2", "0", "", "1.5"):
-        p = subprocess.run([exe, path, "--decompile=1000", "--native-limit="+arg], capture_output=True)
-        assert p.returncode == 2 and b"1..4096" in p.stderr and b"--linear-asm" in p.stderr, p
+        p = subprocess.run([exe, path, "--explain=1000", "--detail=full", "--native-limit="+arg], capture_output=True)
+        assert p.returncode == 2 and b"1..4096" in p.stderr and b"--asm" in p.stderr, p
 
     # A virtual-only data target is still a legitimate reference destination.
     data = image()
@@ -1023,12 +1024,12 @@ def main():
         check_explain_cases(exe, Path(tmp), program)
 
         def query(*args):
-            proc = subprocess.run([exe, path, *args, "--json"], capture_output=True, timeout=30)
+            proc = subprocess.run([exe, path, *args, "--json=v1"], capture_output=True, timeout=30)
             assert proc.returncode == 0, proc.stderr
             return json.loads(proc.stdout)
 
         def batch(mode, requests, *args):
-            proc = subprocess.run([exe, path, mode+"=-", *args], input=requests, capture_output=True, timeout=30)
+            proc = subprocess.run([exe, path, "--json=v1", mode+"=-", *args], input=requests, capture_output=True, timeout=30)
             assert proc.returncode == 0, proc.stderr
             return [json.loads(line) for line in proc.stdout.splitlines()]
 
@@ -1044,8 +1045,8 @@ def main():
         data[0x492:0x499]=b"GetTime"
         data[0x200:0x207]=bytes.fromhex("ff 15 3a100000 c3")
         path.write_bytes(data)
-        for view in ("--asm=entry","--decompile=entry","--function-asm=entry","--explain=entry"):
-            assert any("Demo.dll!GetTime" in x["text"] for x in query(view)["lines"])
+        for view in (("--asm=entry",), ("--explain=entry","--detail=full"), ("--asm=func:entry",), ("--explain=entry",)):
+            assert any("Demo.dll!GetTime" in x["text"] for x in query(*view)["lines"])
         struct.pack_into("<Q",data,0x460,(1<<63)|17)
         path.write_bytes(data)
         assert "Demo.dll!#17" in query("--asm=entry")["lines"][0]["text"]
@@ -1064,16 +1065,15 @@ def main():
         assert "entry_rva" not in query("--header")
         proc=subprocess.run([exe,path,"--asm=entry"],capture_output=True)
         assert proc.returncode and b"no entry point" in proc.stderr
-        missing, present = query("--function-asm=entry,1000")["functions"]
+        missing, present = query("--asm=func:entry,1000")["functions"]
         assert "no entry point" in missing["answer"]["error"] and present["answer"]["lines"]
         path=primary
         header = query("--header")
         assert header["format"]=="PE" and header["entry_rva"]==0x1000
-        full = subprocess.run([exe,path,"--header-first","--json"],capture_output=True,check=True)
-        first, report = full.stdout.split(b"\n",1)
-        assert json.loads(first)==header and json.loads(report)==query()
-        session = subprocess.run([exe,path,"--session"],check=True,capture_output=True,
-            input=b"asm entry 1\nasm 0x1005 1\nexplain 1020\nwrong entry\nfunction-asm 1020 1 1\ndecompile 1020 2 1\n")
+        report = subprocess.check_output([exe, path, "--json=v1"])
+        assert len(report.splitlines()) == 1 and json.loads(report) == query()
+        session = subprocess.run([exe,path, "--json=v1","--session=full"],check=True,capture_output=True,
+            input=b"asm entry 1\nasm 0x1005 1\nexplain 1020\nwrong entry\nasm func:1020 1 1\nexplain detail=full 1020 2 1\n")
         rows = [json.loads(line) for line in session.stdout.splitlines()]
         assert rows[0].pop("next_address")=="0x1005"
         assert rows[0]==query("--asm=entry","--native-limit=1")
@@ -1082,19 +1082,19 @@ def main():
         # JSONL must remain valid after a typo at the UTF-8 preview boundary.
         words = ("a"*47+"é", "b"*46+"界", "c"*45+"🙂", "d"*46+"éz", "e"*49)
         clipped = ("a"*47, "b"*46, "c"*45, "d"*46+"é", "e"*48)
-        for mode in ("--session", "--session-compact"):
+        for mode in ("--session=full", "--session"):
             commands = "\n".join((*words, "asm entry 1", "")).encode("utf-8")
-            reply = subprocess.run([exe,path,mode], input=commands,
+            reply = subprocess.run([exe,path, "--json=v1",mode], input=commands,
                                    capture_output=True,check=True)
             decoded = [json.loads(line) for line in reply.stdout.decode("utf-8").splitlines()]
             assert decoded[:-1] == [{"error":"unknown session command: "+w} for w in clipped]
             assert decoded[-1]["lines"][0]["rva"] == 0x1000
         assert rows[2]==query("--explain=1020")
-        assert rows[4]==query("--function-asm=1020","--native-limit=1","--native-skip=1")
-        assert rows[5]==query("--decompile=1020","--native-limit=2","--native-skip=1")
+        assert rows[4]==query("--asm=func:1020","--native-limit=1","--native-skip=1")
+        assert rows[5]==query("--explain=1020", "--detail=full","--native-limit=2","--native-skip=1")
         assert query("--asm=+0x1020")==query("--asm=0x140001020")==query("--asm=1020")
-        compact = subprocess.run([exe,path,"--session-compact"],check=True,capture_output=True,
-                                 input=b"xref 1030\nxref 1030\nfunction-asm entry,1020 1\nxref 1030\n"
+        compact = subprocess.run([exe,path, "--json=v1","--session"],check=True,capture_output=True,
+                                 input=b"xref 1030\nxref 1030\nasm func:entry,1020 1\nxref 1030\n"
                                        b"search MZ\nxref 1030\nwrong entry\nxref 1030\nbytes entry 1\n"
                                        b"xref 1030\nxref 1030 &\nwait\nxref 1030\n")
         scopes=[json.loads(line) for line in compact.stdout.splitlines()]
@@ -1107,13 +1107,13 @@ def main():
         assert result["lines"][0]["text"].startswith("call")
         assert query("--asm=off:200") == result == query("--asm=va:140001000")
         raw = primary.read_bytes()[0x200:0x208]
-        for mode in ("--session", "--session-compact"):
+        for mode in ("--session=full", "--session"):
             commands = (b"bytes str:0x200..str:0x208 4\nnext\n"
                         b"bytes wstr:0x200..wstr:0x208 8\n"
                         b"bytes str:0x200..off:0x208 8\n"
                         b"bytes str:0x200..rva:0x208 8\n"
                         b"bytes wstr:0x208..wstr:0x200 8\n")
-            reply = subprocess.run([exe,path,mode],input=commands,capture_output=True,check=True)
+            reply = subprocess.run([exe,path, "--json=v1",mode],input=commands,capture_output=True,check=True)
             pages = [json.loads(line) for line in reply.stdout.splitlines()]
             assert pages[0] == {"bytes":raw[:4].hex(" "), "next_address":"off:0x204..off:0x208"}
             assert pages[1] == {"bytes":raw[4:].hex(" ")}
@@ -1142,8 +1142,8 @@ def main():
         assert batch("--asm", b"") == []
         assert batch("--xref", b"1020\noff:400\n") == [calls, query("--xref=off:400")]
         assert batch("--origin", b"1047,edx\n","--from=1040") == [query("--origin=1047,edx","--from=1040")]
-        assert batch("--decompile", b"1020\n1020","--native-limit=1","--native-skip=1") == [
-            query("--decompile=1020","--native-limit=1","--native-skip=1")]*2
+        assert batch("--explain", b"1020\n1020", "--detail=full","--native-limit=1","--native-skip=1") == [
+            query("--explain=1020", "--detail=full","--native-limit=1","--native-skip=1")]*2
         branch = query("--branch=1049", "--from=1040")
         assert [x["rva"] for x in branch["lines"]] == [0x1049, 0x1047], branch
         assert "SF = 1" in branch["lines"][0]["text"]
@@ -1160,7 +1160,7 @@ def main():
             data[0x200:0x200+len(instructions)] = instructions
             branch_input.write_bytes(data)
             location = 0x1000 + len(prefix)
-            raw = subprocess.check_output([exe, branch_input, f"--branch={location:x}", "--from=1000", "--json"])
+            raw = subprocess.check_output([exe, branch_input, f"--branch={location:x}", "--from=1000", "--json=v1"])
             lines = json.loads(raw)["lines"]
             sources = writer if isinstance(writer, tuple) else (writer,) if writer else ()
             assert [line["rva"] for line in lines] == [location, *sources], lines
@@ -1170,18 +1170,15 @@ def main():
         assert [x["rva"] for x in origin["lines"]] == [0x1045,0x1040], origin
         jump = query("--explain=1030")
         assert len(jump["lines"]) == 1 and jump["lines"][0]["text"].startswith("jmp"), jump
-        pseudo = query("--decompile=1020")
+        pseudo = query("--explain=1020", "--detail=full")
         assert "return" in pseudo["lines"][0]["text"] and "+ 7" in pseudo["lines"][0]["text"], pseudo
         assert "arg1" in pseudo["lines"][0]["text"], pseudo
-        first = query("--decompile=1020", "--native-limit=1")
+        first = query("--explain=1020", "--detail=full", "--native-limit=1")
         assert first["next_skip"] == 1
-        second = query("--decompile=1020", "--native-skip=1")
+        second = query("--explain=1020", "--detail=full", "--native-skip=1")
         assert first["lines"][0]["text"] + "\n" + second["lines"][0]["text"] == pseudo["lines"][0]["text"]
-        assert query("--decompile=1020", "--native-skip=4096")["lines"] == []
-        if "--with-backend" in sys.argv:
-            other = query("--ghidra=1020")
-            assert "arg1" in other["lines"][0]["text"] and "+ 7" in other["lines"][0]["text"], other
-            assert query("--ghidra=1020") == other
+        assert query("--explain=1020", "--detail=full", "--native-skip=4096")["lines"] == []
+        assert subprocess.run([exe, path, "--ghidra=1020"], capture_output=True).returncode == 2
         for arg in ("--asm=off:400", "--asm=garbage", "--asm=off:ffff"):
             assert subprocess.run([exe, path, arg], capture_output=True).returncode != 0
         def function(name, machine_code):
@@ -1191,7 +1188,7 @@ def main():
             data[0x200:0x200+len(body)] = body
             path = Path(tmp) / (name+".exe")
             path.write_bytes(data)
-            answer = query("--decompile=entry")
+            answer = query("--explain=entry", "--detail=full")
             return "\n".join(line["text"] for line in answer["lines"])
 
         # Known Win64 leaf functions. All fixtures are parsed as data.
@@ -1230,7 +1227,7 @@ def main():
         assert "return (mem16[arg1 + 6] & 7) * 3 + 5;" in bucket,bucket
         lazy=function("unconditional-load","0f b7 41 06 85 d2 41 0f 44 c0 c3")
         assert lazy=="v1 = mem16[arg1 + 6];\nreturn (u32(arg2) == 0 ? u32(arg3) : v1);",lazy
-        raw=query("--function-asm=entry")["lines"]
+        raw=query("--asm=func:entry")["lines"]
         assert raw[0]=={"rva":0x1000,"text":"movzx eax, word ptr [rcx+0x06]"} and raw[2]["text"]=="cmovz eax, r8d"
         address32=function("address-size","67 0f b7 41 06 83 c0 05 c3")
         assert "mem16[u32(" in address32,address32
@@ -1251,13 +1248,13 @@ def main():
         assert doubled.count("mem32[") == 1 and "v1 = mem32[arg1];\nreturn u32(v1 + v1);" in doubled,doubled
         store = function("store", "89 11 c3")
         assert "mem32[arg1] = u32(arg2);" in store, store
-        assert query("--function-asm=entry")["lines"] == [
+        assert query("--asm=func:entry")["lines"] == [
             {"rva": 0x1000, "text": "mov [rcx], edx"}, {"rva": 0x1002, "text": "ret"}]
         tls = function("seg", "65 48 8b 04 25 60 00 00 00 c3")
         assert "gs.base" in tls, tls
         loop = function("loop", "01 c8 ff ca 75 fa c3")
         assert "do {" in loop and "} while (edx != 0);" in loop and "edx--;" in loop, loop
-        assert query("--function-asm=entry")["lines"][1] == {"rva": 0x1002, "text": "dec edx"}
+        assert query("--asm=func:entry")["lines"][1] == {"rva": 0x1002, "text": "dec edx"}
         cleared = function("zero-xmm", "66 0f ef c0 c3")
         assert "xmm0 = 0;" in cleared and "asm {" not in cleared, cleared
         low = function("low-xmm", "66 48 0f 6e c1 66 48 0f 7e 02 f3 0f 7e ca c3")
@@ -1270,20 +1267,20 @@ def main():
         simd = function("simd", "66 0f ef c1 c3")
         assert "asm { pxor xmm0, xmm1 }" in simd, simd
         assert query("--explain=entry")["scope"].startswith("assembly")
-        joined = query("--function-asm=entry")
+        joined = query("--asm=func:entry")
         assert [row["rva"] for row in joined["lines"]] == [0x1000, 0x1004]
         assert joined["lines"][1]["text"] == "ret"
-        part=query("--function-asm=entry","--native-limit=1")
-        rest=query("--function-asm=entry","--native-skip=1")
+        part=query("--asm=func:entry","--native-limit=1")
+        rest=query("--asm=func:entry","--native-skip=1")
         assert part["next_skip"]==1 and rest["lines"]==[{"rva":0x1004,"text":"ret"}]
         flag = function("live-carry", "01 d0 11 c8 c3")
         assert "asm { add eax, edx }" in flag and "asm { adc eax, ecx }" in flag, flag
         indirect = function("indirect", "ff e0")
         assert "jump_to(rax)" in indirect and "partial:" in query("--explain=entry")["scope"]
         intr = function("interrupt", "cd 2e b8 07 00 00 00 c3")
-        assert "eax = 7;" in intr and "interrupt transfer" in query("--function-asm=entry")["scope"]
+        assert "eax = 7;" in intr and "interrupt transfer" in query("--asm=func:entry")["scope"]
         overlap = function("overlap", "75 01 b8 00 00 00 00 c3")
-        assert "overlapping instruction streams" in query("--decompile=entry")["scope"], overlap
+        assert "overlapping instruction streams" in query("--explain=entry", "--detail=full")["scope"], overlap
         # Compare the lifted expression to the input program's known arithmetic
         # on boundary values. Neither the target nor arbitrary text is executed.
         rng = random.Random(301)
@@ -1308,17 +1305,17 @@ def main():
         large[0x200:0x200+5001] = b"\x90"*5000+b"\xc3"
         path=Path(tmp)/"function-budget.exe"
         path.write_bytes(large)
-        bounded=query("--function-asm=entry","--native-limit=3")
+        bounded=query("--asm=func:entry","--native-limit=3")
         assert "4096-instruction budget" in bounded["scope"] and bounded["next_skip"]==3
         # Seek forwards and backwards, then evict a function from the two-entry session cache.
         pages = [("entry", n) for n in (0, 63, 64, 4095, 4096, 97, 128, 65)]
         pages.extend([("1400", 192), ("1800", 256), ("entry", 448), ("1800", 64)])
-        requests = "".join(f"function-asm {addr} 3 {skip}\n" for addr, skip in pages).encode()
-        session = subprocess.run([exe, path, "--session"], input=requests, capture_output=True, check=True, timeout=30)
+        requests = "".join(f"asm func:{addr} 3 {skip}\n" for addr, skip in pages).encode()
+        session = subprocess.run([exe, path, "--json=v1", "--session=full"], input=requests, capture_output=True, check=True, timeout=30)
         answers = [json.loads(line) for line in session.stdout.splitlines()]
         assert len(answers) == len(pages)
         for (addr, skip), answer in zip(pages, answers):
-            assert answer == query(f"--function-asm={addr}", "--native-limit=3", f"--native-skip={skip}")
+            assert answer == query(f"--asm=func:{addr}", "--native-limit=3", f"--native-skip={skip}")
         check_display_pages(exe, tmp, large)
 
         # Exercise independent index blocks and resume exactly at a block boundary.
@@ -1393,7 +1390,7 @@ def main():
         path = Path(tmp) / "live-index.exe"
         path.write_bytes(image())
         before_files = set(idx.parent.glob("*.qix"))
-        with subprocess.Popen([exe, path, "--xref=-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        with subprocess.Popen([exe, path, "--json=v1", "--xref=-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:
                 proc.stdin.write(b"1020\n")
                 proc.stdin.flush()

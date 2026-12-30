@@ -44,11 +44,10 @@ public:
     }
 };
 
-// A batch input line, an interactive "linear-asm ... all", and a standalone
+// A batch input line, an interactive "asm START..END all", and a standalone
 // --native-limit=all selection have identical bounds and continuation rules.
-template<class Prefix>
-NativeAnswer write_full_listing(const SessionLookup &lookup,std::string_view start,bool json,bool v2,
-                                Prefix prefix,bool wrap,LinearListing *history=nullptr) {
+inline NativeAnswer write_full_listing(const SessionLookup &lookup,std::string_view start,bool json,bool v2,
+                                       LinearListing *history=nullptr) {
     std::string cursor(start),scope;
     bool first=true;
     for (;;) {
@@ -56,7 +55,6 @@ NativeAnswer write_full_listing(const SessionLookup &lookup,std::string_view sta
         if (!page.error.empty() && first) return page;
         if (first) {
             scope=page.scope;
-            prefix();
             if (json) {
                 std::cout<<'{';
                 if (v2) std::cout<<v2_version<<',';
@@ -77,7 +75,7 @@ NativeAnswer write_full_listing(const SessionLookup &lookup,std::string_view sta
                     v2_coverage(std::cout,page.error.empty() ? "view" : "partial",scope);
                     std::cout<<",\"next\":null";
                 }
-                std::cout<<(wrap ? "}}\n" : "}\n");
+                std::cout<<"}\n";
             } else if (!scope.empty()) std::cout<<scope<<'\n';
             std::cout.flush();
             break;

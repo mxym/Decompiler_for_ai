@@ -81,7 +81,7 @@ def check(exe, root):
         return result
 
     def query(*args):
-        return json.loads(run(*args, "--json").stdout)
+        return json.loads(run(*args, "--json=v1").stdout)
 
     for reverse in (False, True):
         # A single Memory64 byte cannot mask any earlier captured bytes.
@@ -90,7 +90,7 @@ def check(exe, root):
         assert query("--header")["captured_bytes"] == 4097
         hit = query("--search=ItemName")
         assert hit["offset"] == data.index(b"ItemName") and hit["rva"] == 0
-        limited = run("--search=ItemName", "--json-v2")
+        limited = run("--search=ItemName", "--json=v2")
         assert json.loads(limited.stdout)["coverage"] == {"status": "partial", "unresolved": ["incomplete image"]}
         assert json.loads(limited.stderr) == {"schema_version": "2.0", "warning": "partial_search",
                                              "reason": "incomplete image"}
@@ -118,28 +118,29 @@ def check(exe, root):
         assert "call" in query("--asm=entry", "--native-limit=1")["lines"][0]["text"]
         assert query("--search=hello")["offset"] == len(data) - sum(len(raw) for _, raw in chunks) + sum(
             len(raw) for addr, raw in chunks if addr > 0x2000)
-        assert not run("--search=OtherModule", "--json", code=1).stdout
+        assert not run("--search=OtherModule", "--json=v1", code=1).stdout
         terms = ("byteorder", "привет", "über")
-        commands = ["search-in .rdata " + term for term in terms]
-        replies = list(map(json.loads, run("--session", "--search-ignore-case", commands=commands).stdout.splitlines()))
+        commands = ["search region=.rdata " + term for term in terms]
+        replies = list(map(json.loads, run("--session=full", "--json=v1", "--search-ignore-case",
+                                           commands=commands).stdout.splitlines()))
         assert len(replies) == len(terms)
         for term, reply, (rva, _, encoding) in zip(terms, replies, marks):
-            row = query("--search=" + term, "--search-ignore-case", "--search-in=.rdata")
+            row = query("--search=" + term, "--search-ignore-case", "--region=.rdata")
             assert (row["rva"], row["encoding"]) == (rva, encoding), row
             assert [(r["offset"], r["encoding"]) for r in reply["hits"]] == [(row["offset"], encoding)], reply
 
-        details = run("--session", "--json-v2", "--search-ignore-case", commands=commands)
+        details = run("--session=full", "--json=v2", "--search-ignore-case", commands=commands)
         for term, reply in zip(terms, map(json.loads, details.stdout.splitlines())):
-            row = json.loads(run("--search=" + term, "--search-ignore-case", "--search-in=.rdata",
-                                 "--json-v2").stdout)["hits"][0]
+            row = json.loads(run("--search=" + term, "--search-ignore-case", "--region=.rdata",
+                                 "--json=v2").stdout)["hits"][0]
             assert reply["hits"][0]["context"] == row["context"] and term.casefold() in row["context"].casefold()
 
     # Displayed context is confined to the selected captured run. Heap
     # strings in the preceding record and a following DLL are not leaked.
     for large in (False, True):
         source.write_bytes(fixture(large))
-        direct = json.loads(run("--search=invoice", "--json-v2").stdout)
-        stream = json.loads(run("--session", "--json-v2", commands=["search invoice"]).stdout)
+        direct = json.loads(run("--search=invoice", "--json=v2").stdout)
+        stream = json.loads(run("--session=full", "--json=v2", commands=["search invoice"]).stdout)
         assert [h["context"] for h in direct["hits"]] == [h["context"] for h in stream["hits"]]
         assert stream["hits"][1]["context"] == "invoice note"
 
@@ -159,16 +160,16 @@ def check(exe, root):
                                       (BASE + 0x2000 + 1, payload[1:cut]), (BASE + 0x2000, payload[:1])])
     pack_into("<I", data, 32 + 24 + 4 + 8, 0x2000 + size)
     source.write_bytes(data)
-    rows = json.loads(run("--json-v2", "--search=über", "--search-ignore-case", "--search-in=.rdata").stdout)
+    rows = json.loads(run("--json=v2", "--search=über", "--search-ignore-case", "--region=.rdata").stdout)
     assert [(h["encoding"], int(h["rva"], 16) - 0x2000) for h in rows["hits"]] == [
         ("utf16be", at) for at in positions]
-    sequence = ["search-in .rdata über"] + ["search-next"] * 4
-    details = run("--session", "--json-v2", "--search-ignore-case", "--native-limit=1", commands=sequence)
+    sequence = ["search region=.rdata über"] + ["next"] * 4
+    details = run("--session=full", "--json=v2", "--search-ignore-case", "--native-limit=1", commands=sequence)
     hits = [h for r in map(json.loads, details.stdout.splitlines()) for h in r["hits"]]
     assert hits == [{k: row[k] for k in hits[0]} for row in rows["hits"]]
     raw = "ÜBER".encode("utf-16be").hex(" ")
     assert query("--bytes=" + hits[-1]["at"], "--native-limit=8")["bytes"] == raw
-    data = run("--session", "--json-v2", "--search-ignore-case", "--native-limit=1",
+    data = run("--session=full", "--json=v2", "--search-ignore-case", "--native-limit=1",
                commands=sequence + ["bytes @hit:3 8"])
     assert json.loads(data.stdout.splitlines()[-1])["bytes"] == raw
 
@@ -198,11 +199,11 @@ def check(exe, root):
 
     # Distinct bytes at the same VA cannot form one coherent image.
     source.write_bytes(mixed([(12, b"new")], [(10, b"--old")]))
-    err = run("--header", "--json-errors", code=3)
+    err = run("--header", "--json=v1", code=3)
     assert not err.stdout and "conflicting" in json.loads(err.stderr)["error"]["message"]
     assert query("--header=modules")["modules"] == 1
     source.write_bytes(mixed([(0, b"valid")], [(9, b"broken")])[:-1])
-    err = run("--header", "--json-errors", code=3)
+    err = run("--header", "--json=v1", code=3)
     assert not err.stdout and "truncated" in json.loads(err.stderr)["error"]["message"]
 
     # Distinct RSDS records, identical path text, an unrelated path list,
@@ -228,7 +229,7 @@ def check(exe, root):
         broken = bytearray(pe)
         pack_into("<I", broken, offset, value)
         source.write_bytes(broken)
-        header = json.loads(run("--header", "--json-v2").stdout)
+        header = json.loads(run("--header", "--json=v2").stdout)
         assert header["pdb_path"] == second and header["pdb_incomplete"]
         assert header["coverage"]["status"] == "partial"
         assert "incomplete PDB records" in header["coverage"]["unresolved"]

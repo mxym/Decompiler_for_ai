@@ -56,7 +56,9 @@ def functions(path, per_range):
 
 
 def page(exe, path, ip, mode, limit=None, skip=0):
-    cmd = [exe, path, f"--{mode}={ip:x}", "--json"]
+    args = {"function-asm": [f"--asm=func:0x{ip:x}"],
+            "decompile": [f"--explain=0x{ip:x}", "--detail=full"]}
+    cmd = [exe, path, *args.get(mode, [f"--{mode}=0x{ip:x}"]), "--json=v1"]
     if limit is not None:
         cmd.extend([f"--native-limit={limit}", f"--native-skip={skip}"])
     raw = subprocess.run(cmd, capture_output=True, check=True).stdout.decode("utf8").rstrip("\r\n")
@@ -68,12 +70,13 @@ def reader(exe, path, session):
     if not session:
         yield partial(page, exe, path)
         return
-    with subprocess.Popen([exe, path, session], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+    with subprocess.Popen([exe, path, session, "--json=v1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         scope = None
 
         def read(ip, mode, limit=None, skip=0, *, suffix=""):
             nonlocal scope
-            command = f"{mode} rva:{ip:x}{suffix}"
+            prefix = {"function-asm": "asm func:", "decompile": "explain detail=full "}.get(mode, mode + " ")
+            command = f"{prefix}rva:{ip:x}{suffix}"
             if limit is not None:
                 command += f" {limit} {skip}"
             proc.stdin.write((command + "\n").encode("ascii"))
@@ -121,10 +124,8 @@ def main():
     parser.add_argument("executable", type=Path)
     parser.add_argument("input", type=Path)
     parser.add_argument("--per-range", type=int, default=24)
-    group = parser.add_mutually_exclusive_group()
-    for flag in ("--session", "--session-compact"):
-        group.add_argument(flag, action="store_const", const=flag, dest="session",
-                           help=f"measure explain and follow-up calls together using {flag}")
+    parser.add_argument("--session", nargs="?", choices=("compact", "full"), const="compact",
+                        help="measure explain and follow-up calls together, optionally with full rows")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.per_range < 1:
@@ -136,7 +137,8 @@ def main():
     addresses = functions(args.input, args.per_range)
     if args.session:
         random.Random(7107).shuffle(addresses)
-    with reader(args.executable.resolve(), args.input.resolve(), args.session) as read:
+    flag = "--session=full" if args.session == "full" else "--session" if args.session else None
+    with reader(args.executable.resolve(), args.input.resolve(), flag) as read:
         for ip in addresses:
             row = {"rva": ip}
             if args.session:

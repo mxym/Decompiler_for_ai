@@ -99,17 +99,17 @@ def check_elf_symbol_versions(path, query):
 
     path.write_bytes(fixture())
     for spelling, rva in (("add_tax@OLD",0x1020),("add_tax@NEW",0x1030),("add_tax@@NEW",0x1030)):
-        result=query("--function-asm=sym:"+spelling)
+        result=query("--asm=func:sym:"+spelling)
         assert result["lines"][0]["rva"]==rva, result
-    assert "ambiguous" in query("--function-asm=sym:add_tax",error=True)
+    assert "ambiguous" in query("--asm=func:sym:add_tax",error=True)
     for spelling in ("add_tax@@OLD","add_tax@UNKNOWN"):
-        assert "invalid or unmapped" in query("--function-asm=sym:"+spelling,error=True)
+        assert "invalid or unmapped" in query("--asm=func:sym:"+spelling,error=True)
     unknown = fixture()
     struct.pack_into("<I", unknown, 0x700+7*64+4, 1)
     for data in (fixture(duplicate_default=True),fixture(moved=True),unknown):
         path.write_bytes(data)
-        assert "invalid or unmapped" in query("--function-asm=sym:add_tax@@NEW",error=True)
-        assert "ambiguous" in query("--function-asm=sym:add_tax",error=True)
+        assert "invalid or unmapped" in query("--asm=func:sym:add_tax@@NEW",error=True)
+        assert "ambiguous" in query("--asm=func:sym:add_tax",error=True)
 
 
 def check_large_index(path, query):
@@ -140,7 +140,7 @@ def check_large_index(path, query):
         out.write(struct.pack("<IIiiI", 16, 24, 0x1030-(0x2000+size+28), 5, 0))
 
     def extent():
-        answer = query("--function-asm=1030")
+        answer = query("--asm=func:1030")
         assert "metadata budget" in answer["scope"], answer
         assert "inferred extent" not in answer["scope"], answer
         return [row["rva"] for row in answer["lines"]]
@@ -151,7 +151,7 @@ def check_large_index(path, query):
             out.write(struct.pack("<I", value))
 
     assert extent() == [0x1030]
-    assert query("--function-asm=1032")["lines"][0]["rva"] == 0x1030
+    assert query("--asm=func:1032")["lines"][0]["rva"] == 0x1030
     put(0x700+3*64+4, 2)  # the static symbol says six bytes
     assert extent() == [0x1030, 0x1035]
     put(0x700+3*64+4, 0)
@@ -177,7 +177,7 @@ def check_cleanup(path, query):
     data = cleanup_frame()
     path.write_bytes(data)
     assert query("--xref=1020")["lines"] == [{"rva": 0x1030, "text": "call"}]
-    body = query("--function-asm=1032")
+    body = query("--asm=func:1032")
     assert [row["rva"] for row in body["lines"]] == [0x1030], body
     # The CIE/FDE lengths, encodings, two references and the indexed
     # start are independent checks. No guessed boundary on disagreement.
@@ -254,7 +254,7 @@ def check_unindexed(path, query):
     data = unindexed()
     path.write_bytes(data)
     assert query("--xref=1020")["lines"] == [{"rva": 0x1030, "text": "call"}]
-    assert [x["rva"] for x in query("--function-asm=1032")["lines"]] == [0x1030, 0x1035]
+    assert [x["rva"] for x in query("--asm=func:1032")["lines"]] == [0x1030, 0x1035]
     # Verify the complete chain, the CIE back-reference, executable section
     # ownership and the section's actual file mapping. A defective header
     # cannot be ignored even if a readable .eh_frame remains.
@@ -339,7 +339,7 @@ def check_lazy_plt(path, query):
     for ibt in (False, True):
         data = lazy_plt(ibt)
         path.write_bytes(data)
-        stub = query("--function-asm=1050")["lines"]
+        stub = query("--asm=func:1050")["lines"]
         assert stub[0]["rva"] == 0x1050 and all(0x1050 <= x["rva"] < 0x1060 for x in stub), stub
         if not ibt:
             assert "got:add_tax" in stub[0]["text"], stub
@@ -349,10 +349,10 @@ def check_lazy_plt(path, query):
             bad = bytearray(data)
             bad[pos] ^= 1
             path.write_bytes(bad)
-            assert query("--function-asm=1050")["lines"][0]["rva"] == 0x1040, (ibt, hex(pos))
+            assert query("--asm=func:1050")["lines"][0]["rva"] == 0x1040, (ibt, hex(pos))
         struct.pack_into("<I", data, 0x334, 22)
         path.write_bytes(data)
-        assert query("--function-asm=1050")["lines"][0]["rva"] == 0x1040
+        assert query("--asm=func:1050")["lines"][0]["rva"] == 0x1040
 
 
 def check_origin(exe, root):
@@ -362,7 +362,7 @@ def check_origin(exe, root):
     def origins(*addresses):
         path.write_bytes(data)
         commands = "".join(f"origin {address}\n" for address in addresses)
-        output = subprocess.check_output([exe, path, "--session"], input=commands.encode(),
+        output = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=commands.encode(),
                                          env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=30)
         assert b"Win64" not in output
         return [json.loads(row) for row in output.splitlines()]
@@ -430,8 +430,8 @@ def check_scalar_elf(exe, path, env, query):
         path.write_bytes(data)
         return query("--explain=1000")
 
-    def session(commands, mode="--session"):
-        out = subprocess.check_output([exe, path, mode], input=("\n".join(commands)+"\n").encode(),
+    def session(commands, mode="--session=full"):
+        out = subprocess.check_output([exe, path, "--json=v1", mode], input=("\n".join(commands)+"\n").encode(),
                                       timeout=30, env=env)
         pages = list(map(json.loads, out.splitlines()))
         assert len(pages) == len(commands) and all("lines" in p for p in pages), pages
@@ -444,14 +444,14 @@ def check_scalar_elf(exe, path, env, query):
     assert load in str(page) and "xmm1.f32 >= xmm0.f32" in str(page), page
     assert load+suffix in str(page), page
     old_shape = json.loads(json.dumps(page).replace(suffix, ""))
-    for early, late in (("decompile", "explain"), ("explain", "decompile")):
+    for early, late in (("explain detail=full", "explain"), ("explain", "explain detail=full")):
         a, b, one, raw, again = session([early+" 1000", late+" 1000", "explain 1000 1",
                                          "asm @1 1", "explain 1000"])
-        full, brief = (a, b) if early == "decompile" else (b, a)
+        full, brief = (a, b) if early == "explain detail=full" else (b, a)
         assert "/* file" not in str(full) and brief == again == page
         assert one["limited"] and one["next_skip"] == 1 and one["lines"][0]["text"] == load+suffix, one
         assert raw["lines"][0]["rva"] == 0x1000 and raw["lines"][0]["text"].startswith("movss "), raw
-    assert "/* file" not in str(session(["explain 1000"], "--session-compact"))
+    assert "/* file" not in str(session(["explain 1000"], "--session"))
 
     # Independent intervening lanes, then the destination's old low64
     # is a real arithmetic input, not the later result being compared.
@@ -484,9 +484,9 @@ def check_scalar_elf(exe, path, env, query):
         observed = answer(bad)
         assert observed == old_shape, (offset, value, observed)
         if offset in (0x2048, 0x3028):  # unknown relocation / oversized table
-            for early, late in (("decompile", "explain"), ("explain", "decompile")):
+            for early, late in (("explain detail=full", "explain"), ("explain", "explain detail=full")):
                 a, b, again = session([early+" 1000", late+" 1000", "explain 1000"])
-                full, brief = (a, b) if early == "decompile" else (b, a)
+                full, brief = (a, b) if early == "explain detail=full" else (b, a)
                 assert "/* file" not in str(full) and brief == again == old_shape
 
 
@@ -495,7 +495,7 @@ def check(exe, root):
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
     def query(*args, error=False):
-        result = subprocess.run([exe, path, *args, "--json", "--json-errors"], env=env,
+        result = subprocess.run([exe, path, *args, "--json=v1"], env=env,
                                 capture_output=True, timeout=30)
         if error:
             assert result.returncode == 3, result
@@ -516,13 +516,13 @@ def check(exe, root):
         assert "entry arg regs" not in query("--guards=invoice")["scope"]
         assert tax == query(f"--asm=va:{base+0x1020:x}") == query("--asm=off:220") == query("--asm=rva:1020")
         assert tax["lines"][-1] == {"rva": 0x1023, "text": "ret"}
-        assert query("--function-asm=1022")["lines"] == tax["lines"]
-        assert query("--linear-asm=sym:add_tax")["lines"] == tax["lines"]
-        assert query("--linear-asm=.text", "--native-limit=2")["next_address"] == "0x100c..0x104b"
+        assert query("--asm=func:1022")["lines"] == tax["lines"]
+        assert query("--asm=linear:sym:add_tax")["lines"] == tax["lines"]
+        assert query("--asm=section:.text", "--native-limit=2")["next_address"] == "0x100c..0x104b"
         assert query("--calls=invoice")["lines"] == [{"rva": 0x1000, "text": "add_tax"}]
         assert query("--calls=refund")["lines"] == [{"rva": 0x1030, "text": "add_tax"}]
         assert "Win64" not in str(query("--explain=invoice"))
-        answer = query("--decompile=add_tax")
+        answer = query("--explain=add_tax", "--detail=full")
         assert "arg1 + 7" in answer["lines"][0]["text"] and "SysV" in answer["scope"], answer
         refs = query("--xref=add_tax")
         assert [row["rva"] for row in refs["lines"]] == [0x1000, 0x1030], refs
@@ -533,8 +533,8 @@ def check(exe, root):
         assert query("--guards=1044")["lines"][0]["rva"] == 0x1042
         assert "test edi" in str(query("--branch=1042")["lines"])
 
-    commands = b"search-in .rodata USD\nxref @1\nfunction-asm @1 1\nnext\n"
-    output = subprocess.check_output([exe, path, "--session"], env=env, input=commands, timeout=30)
+    commands = b"search region=.rodata USD\nxref @1\nasm func:@1 1\nnext\n"
+    output = subprocess.check_output([exe, path, "--json=v1", "--session=full"], env=env, input=commands, timeout=30)
     hits, refs, first, rest = map(json.loads, output.splitlines())
     assert hits["hits"][0]["at"] == "str:0x300" and refs["lines"][0]["rva"] == 0x1005
     assert first["lines"][0]["rva"] == 0x1000 and rest["lines"][0]["rva"] == 0x1005
@@ -565,8 +565,8 @@ def check(exe, root):
     data = framed()
     path.write_bytes(data)
     assert query("--xref=1020")["lines"] == [{"rva": 0x1030, "text": "call"}]
-    assert query("--function-asm=1032")["lines"][0]["rva"] == 0x1030
-    assert not query("--linear-asm=1030", "--native-limit=2")["limited"]
+    assert query("--asm=func:1032")["lines"][0]["rva"] == 0x1030
+    assert not query("--asm=linear:1030", "--native-limit=2")["limited"]
     data[0x330] ^= 1  # FDE and index disagree about the same start address.
     path.write_bytes(data)
     assert not query("--xref=1020")["lines"]
@@ -609,15 +609,15 @@ def check(exe, root):
     assert "unmapped" in query("--asm=add_tax", error=True)
     assert query("--calls=invoice")["lines"][0]["text"] == "+0x1020"
     expected = "ambiguous ELF symbol (rva:1020, rva:1030)"
-    assert query("--function-asm=sym:add_tax", error=True) == expected
+    assert query("--asm=func:sym:add_tax", error=True) == expected
     assert query("--explain=export:add_tax", error=True) == expected
     assert "unmapped" in query("--asm=sym:add", error=True)  # no prefix matches
     # A failed explicit lookup keeps both the paging cursor and @N anchors.
-    commands = (b"function-asm entry 1\nfunction-asm sym:add_tax 1\nnext\n"
+    commands = (b"asm func:entry 1\nasm func:sym:add_tax 1\nnext\n"
                 b"explain sym:add_tax[1]\nasm @1 1\n"
-                b"function-asm rva:1020,sym:add_tax,rva:1030 1\n")
-    for mode in ("--session", "--session-compact"):
-        replies = subprocess.check_output([exe, path, mode], env=env, input=commands, timeout=30)
+                b"asm func:rva:1020,sym:add_tax,rva:1030 1\n")
+    for mode in ("--session=full", "--session"):
+        replies = subprocess.check_output([exe, path, "--json=v1", mode], env=env, input=commands, timeout=30)
         first, error, following, selector, anchor, batch = map(json.loads, replies.splitlines())
         assert first["lines"][0]["rva"] == 0x1000
         assert error["error"] == selector["error"] == expected
@@ -631,7 +631,7 @@ def check(exe, root):
     data[0x460:0x464] = data[0x478:0x47c] = data[0x430:0x434]
     struct.pack_into("<Q", data, 0x488, 0)
     path.write_bytes(data)
-    assert query("--function-asm=sym:add_tax", error=True) == expected
+    assert query("--asm=func:sym:add_tax", error=True) == expected
     struct.pack_into("<Q", data, 0x488, 11)
     path.write_bytes(data)
     assert query("--fields=sym:add_tax", error=True) == "ambiguous ELF symbol (rva:1020, rva:1030, rva:1040)"
@@ -685,7 +685,7 @@ def check_entry_move_list_geometry(exe, root):
      "variable":("48 29 cc","48 01 cc",None,"sub rsp, rcx"),
     }
     def run(exe,path,mode,cmds):
-     out=subprocess.check_output([exe,path,mode,"--gpu=off"],input=("\n".join(cmds)+"\n").encode())
+     out=subprocess.check_output([exe,path, "--json=v1",mode,"--gpu=off"],input=("\n".join(cmds)+"\n").encode())
      ans=list(map(json.loads,out.splitlines())); scope=None
      for r in ans:
         if r.pop("scope_ref",None)=="prev": r["scope"]=scope
@@ -699,13 +699,13 @@ def check_entry_move_list_geometry(exe, root):
         code=bytes.fromhex(" ".join((pre,reads,stores,post,"c3")))
         path.write_bytes(framed([(0x1000,b"\xc3",""),(0x1020,code,"")]))
         ip=0x1020+len(bytes.fromhex(pre))
-        for mode in ("--session","--session-compact"):
-            queries=["explain 1020 40","function-asm 1020 40","explain 1020 2","next","next","explain 1020 40"]
+        for mode in ("--session=full","--session"):
+            queries=["explain 1020 40","asm func:1020 40","explain 1020 2","next","next","explain 1020 40"]
             ans=run(exe,path,mode,queries)
             assert all("error" not in r for r in ans),ans
             full,raw,p1,p2,p3,again=ans
             assert full==again and not full["limited"],ans
-            offsets=f"entry_rsp+{coords}" if coords and mode=="--session" else "rsp+32..48"
+            offsets=f"entry_rsp+{coords}" if coords and mode=="--session=full" else "rsp+32..48"
             amount="rcx" if case=="variable" else "24"
             expected=[f"rsp-={amount}"]
             if writes[case]:

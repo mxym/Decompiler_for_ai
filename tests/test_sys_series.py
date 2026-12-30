@@ -193,7 +193,7 @@ def check(exe, root):
     pc = pc[1:]
 
     def run(cmd, *flags):
-        r = subprocess.check_output([exe, path, "--session", "--gpu=off", *flags],
+        r = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *flags],
             input=("\n".join(cmd)+"\n").encode(), env=dict(os.environ, DFA_CACHE=str(root/"cache")), timeout=30)
         result = list(map(json.loads, r.splitlines()))
         assert len(result) == len(cmd)
@@ -222,8 +222,8 @@ def check(exe, root):
             mem = {(c+8*i) & MASK: v for i,v in enumerate(items)}
             actual = evaluate(text, rcx=a, rdx=b, r8=c, r9=d, mem64=mem)
             assert actual == expected(kind, n, a, b, c, d, items), (kind, text, j, actual)
-        raw, page, again, rest, asm = run([f"decompile {addr:#x} 1", f"explain {addr:#x} 1",
-            full[i], f"explain {addr:#x} 255 1", f"function-asm {addr:#x} 1"], "--source-map")
+        raw, page, again, rest, asm = run([f"explain detail=full {addr:#x} 1", f"explain {addr:#x} 1",
+            full[i], f"explain {addr:#x} 255 1", f"asm func:{addr:#x} 1"], "--source-map")
         assert raw["limited"] and "u64 wrap" not in raw["scope"] and asm["limited"]
         assert again == out and page["limited"] and page["next_skip"] == 1
         assert body(page)+"\n"+body(rest) == text

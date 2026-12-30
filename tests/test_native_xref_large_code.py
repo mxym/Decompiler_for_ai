@@ -74,13 +74,13 @@ def check(exe, sample, make, cache):
     if make == spill and os.name == "nt":
         # Loss of temporary storage must not publish an incomplete reusable index.
         missing = str(sample.parent / "absent-temp-dir")
-        failed = subprocess.check_output([exe, sample, "--xref=-"], input=commands.splitlines()[0] + b"\n",
+        failed = subprocess.check_output([exe, sample, "--json=v1", "--xref=-"], input=commands.splitlines()[0] + b"\n",
                                          env=dict(env, TMP=missing, TEMP=missing), timeout=180)
         row = json.loads(failed)
         assert row["coverage"] == "partial" and "temporary bitmap I/O failed" in row["scope"], row
         assert not list(cache.rglob("*.qix"))
     def rows():
-        result = subprocess.check_output([exe, sample, "--xref=-"], env=env, input=commands, timeout=180)
+        result = subprocess.check_output([exe, sample, "--json=v1", "--xref=-"], env=env, input=commands, timeout=180)
         return [json.loads(line) for line in result.splitlines()]
     first = rows()
     assert len(first) == len(queries)
@@ -106,7 +106,7 @@ def indirect_after_spill(exe, root):
     sample.write_bytes(header(base,size,base) + body + bytes.fromhex("ff d0 c3 c3 c3") + bytes((-size)%512))
     cache = root / "indirect-cache"
     def rows(**extra):
-        proc = subprocess.check_output([exe, sample, "--xref=-"], input=f"{first:x}\n{second:x}\n".encode(),
+        proc = subprocess.check_output([exe, sample, "--json=v1", "--xref=-"], input=f"{first:x}\n{second:x}\n".encode(),
                                        env=dict(os.environ, DFA_CACHE=str(cache), **extra), timeout=90)
         return [json.loads(row) for row in proc.splitlines()]
     if os.name == "nt":

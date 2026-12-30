@@ -13,10 +13,10 @@ namespace {
 using Mode = NativeMode;
 struct Options {
     std::filesystem::path path, project, snapshot;
-    Mode mode = Mode::None;
+    Mode mode = Mode::None, detail = Mode::Explain;
     std::string address, from;
     std::uint32_t limit = default_native_limit, skip = 0;
-    bool json = false, zh = false, compact = false, header = false, header_first = false;
+    bool json = false, compact = false, header = false;
     bool all_rows = false, overview = true, paths = false, modules = false, v2 = false;
     bool encoding_option=false;
     SourceMap source=SourceMap::Off;
@@ -30,7 +30,7 @@ template<class T> T number(std::string_view value, T lo, T hi, std::string_view 
     if (r.ec != std::errc{} || r.ptr != value.data() + value.size() || n < lo || n > hi)
         throw std::invalid_argument("invalid " + std::string(name) + " (expected decimal " +
             std::to_string(lo) + ".." + std::to_string(hi) +
-            (name == "--native-limit" ? ", or all with --linear-asm)" : ")"));
+            (name == "--native-limit" ? ", or all for a linear --asm sweep)" : ")"));
     return n;
 }
 
@@ -40,7 +40,7 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
     std::optional<bool> json_version;
     auto version=[&](bool v2) {
         if (json_version && *json_version!=v2)
-            throw std::invalid_argument("conflicting JSON versions, choose --json=v1 or --json-v2");
+            throw std::invalid_argument("conflicting JSON versions, choose --json=v1 or --json=v2");
         json_version=v2;
         o.v2=v2;
         o.json=true;
@@ -51,7 +51,8 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
         o.mode=m;
         o.address=val;
     };
-    for (std::string_view arg:args) {
+    for (std::size_t i=0;i<args.size();++i) {
+        const std::string_view arg=args[i];
         current=nullptr;
         if (literal || !arg.starts_with("--")) {
             if (!o.path.empty()) throw std::invalid_argument("expected one input path");
@@ -60,15 +61,19 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
         }
         if (arg=="--") { literal=true; continue; }
         const auto equal=arg.find('=');
-        const bool assigned=equal!=arg.npos;
+        bool assigned=equal!=arg.npos;
         const auto key=arg.substr(0,equal);
-        const auto value=assigned ? arg.substr(equal+1) : std::string_view{};
+        auto value=assigned ? arg.substr(equal+1) : std::string_view{};
         current=CommandRegistry::named(key.substr(2));
         if (!current || !current->cli())
             throw std::invalid_argument("unknown or incomplete option: "+std::string(arg));
+        if (!assigned && current->action==Action::Search && i+1<args.size() && !args[i+1].starts_with("--")) {
+            value=args[++i];
+            assigned=true;
+        }
         auto invalid=[&] {
             if (current->action==Action::Limit)
-                throw std::invalid_argument("invalid --native-limit (expected decimal 1..4096, or all with --linear-asm)");
+                throw std::invalid_argument("invalid --native-limit (expected decimal 1..4096, or all for a linear --asm sweep)");
             throw std::invalid_argument("expected "+current->option());
         };
         if (assigned ? current->argument.empty() || value.empty() :
@@ -76,22 +81,27 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
         const auto u32=[&](std::uint32_t low,std::uint32_t high=UINT32_MAX) { return number(value,low,high,key); };
         const auto action=current->action;
         auto &used=seen[static_cast<unsigned>(action)];
-        if (used && action!=Action::Query && action!=Action::Search && action!=Action::Json &&
-            action!=Action::JsonV2 && action!=Action::Errors)
+        if (used && action!=Action::Query && action!=Action::Search && action!=Action::Json)
             throw std::invalid_argument("duplicate option: "+std::string(key));
         used=true;
         switch (action) {
-        case Action::Query: mode(current->mode,value); break;
+        case Action::Query: {
+            auto view=current->mode;
+            if (auto error=assembly_view(view,value); !error.empty()) throw std::invalid_argument(error);
+            mode(view,value);
+            break;
+        }
         case Action::Json:
             if (assigned && value!="v1" && value!="v2") invalid();
-            if (assigned) version(value=="v2");
-            o.json=true;
+            version(value!="v1");
             break;
-        case Action::JsonV2: version(true); break;
-        case Action::Errors: break;
+        case Action::Detail:
+            if (const auto detail=body_detail(value)) o.detail=*detail;
+            else invalid();
+            break;
         case Action::Source:
-            o.source=assigned ? source_mode(value).value_or(SourceMap::Off) : SourceMap::Full;
-            if (assigned && !source_mode(value)) invalid();
+            if (const auto source=source_mode(assigned ? value : "full")) o.source=*source;
+            else invalid();
             o.json=true;
             break;
         case Action::Header:
@@ -102,15 +112,11 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
             break;
         case Action::Dump: o.snapshot=path_from_utf8(value); break;
         case Action::Module: o.search.module=value; break;
-        case Action::HeaderFirst: o.header_first=true; break;
         case Action::Project: o.project=path_from_utf8(value); break;
-        case Action::Language:
-            if (value!="en" && value!="zh") invalid();
-            o.zh=value=="zh";
-            break;
-        case Action::Session: case Action::Compact:
+        case Action::Session:
+            if (assigned && value!="full") invalid();
             mode(Mode::Session,"-");
-            o.compact=action==Action::Compact;
+            o.compact=!assigned;
             break;
         case Action::Gpu:
             if (value=="on") o.gpu=GpuMode::On;
@@ -128,7 +134,7 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
             if (o.search.needle.empty()) o.search.needle=value;
             else o.search.extra_needles.emplace_back(value);
             break;
-        case Action::SearchIn: o.search.region=value; break;
+        case Action::Region: o.search.region=value; break;
         case Action::IgnoreCase: o.search.ignore_case=true; break;
         case Action::Encoding:
             o.encoding_option=true;
@@ -145,38 +151,39 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
     }
     current=nullptr;
     if (o.path.empty()) throw std::invalid_argument("expected an input file or search directory");
-    if (seen[static_cast<unsigned>(Action::Source)]) {
+    if (seen[static_cast<unsigned>(Action::Source)] || seen[static_cast<unsigned>(Action::Detail)]) {
         if (o.mode==Mode::None && !o.header && o.search.needle.empty() && o.snapshot.empty())
             mode(Mode::Explain,"entry");
         if (!has_sources(o.mode) && o.mode!=Mode::Session)
-            throw std::invalid_argument("--source-map requires --explain, --decompile or a session");
+            throw std::invalid_argument("--source-map and --detail require --explain or --session");
     }
+    if (o.mode==Mode::Explain) o.mode=o.detail;
+    if (o.address=="-") o.json=true;
+    o.v2=o.json && json_version.value_or(true);
     if (o.modules && (o.paths || !o.search.module.empty()))
         throw std::invalid_argument("--header=modules cannot be combined with --module or --header=paths");
-    if (o.header && (o.mode!=Mode::None || o.header_first))
-        throw std::invalid_argument("--header cannot be combined with a native query or --header-first");
-    if (o.header_first && !o.search.needle.empty())
-        throw std::invalid_argument("--header-first requires a file or a native query");
-    if (!o.snapshot.empty() && (o.mode!=Mode::None || o.header || o.header_first ||
+    if (o.header && o.mode!=Mode::None)
+        throw std::invalid_argument("--header cannot be combined with a native query");
+    if (!o.snapshot.empty() && (o.mode!=Mode::None || o.header ||
         !o.search.needle.empty() || !o.project.empty()))
         throw std::invalid_argument("--dump-image reads one Windows minidump, optionally with --module");
     if (!o.project.empty() && (o.header || !o.search.needle.empty()))
         throw std::invalid_argument("--project requires a native query or session");
     if (!o.search.needle.empty() && (o.mode!=Mode::None || o.header))
         throw std::invalid_argument("--search cannot be combined with another action");
-    if (!o.search.region.empty() && o.search.needle.empty()) throw std::invalid_argument("--search-in requires --search");
+    if (!o.search.region.empty() && o.search.needle.empty()) throw std::invalid_argument("--region requires --search");
     if (o.search.needle.empty() && (((o.search.build_index || o.search.ignore_case || o.encoding_option) && o.mode!=Mode::Session) ||
         o.search.max_matches || o.search.max_depth!=UINT32_MAX))
         throw std::invalid_argument("search options require --search");
     if (!o.from.empty() && !accepts_from(o.mode))
-        throw std::invalid_argument("--from requires --explain, --decompile, --branch, --origin or --guards");
-    if (o.all_rows && o.mode==Mode::Session) {
-        // "all" changes only the default for linear-asm. It must not
+        throw std::invalid_argument("--from requires --explain, --branch, --origin or --guards");
+    if (o.all_rows && (o.mode==Mode::Session || (o.mode==Mode::Assembly && o.address=="-"))) {
+        // "all" changes only the default for linear sweeps. It must not
         // expand an unrelated explain, xref or search to 4096 rows.
         o.limit=default_native_limit;
         o.overview=!seen[static_cast<unsigned>(Action::Skip)];
     } else if (o.all_rows && o.mode!=Mode::LinearAssembly) {
-        throw std::invalid_argument("--native-limit=all requires a --linear-asm selection or session");
+        throw std::invalid_argument("--native-limit=all requires a linear --asm selection or session");
     }
     if (o.skip && pages_by_address(o.mode))
         throw std::invalid_argument("use the next address for assembly and byte queries");
@@ -188,11 +195,10 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
     o.search.json_lines=o.json;
     o.search.json_v2=o.v2;
     o.search.gpu=o.gpu;
-    o.search.chinese_labels=o.zh;
     return o;
 }
 
-int search(const Options &o, bool json_errors) {
+int search(const Options &o) {
     const auto s = search_tree_streaming(o.path, o.search);
     if (!s.error.empty()) throw std::runtime_error(s.error);
     if (!s.files) throw std::runtime_error("no readable regular input files found");
@@ -211,24 +217,21 @@ int search(const Options &o, bool json_errors) {
         std::cerr<<"\"warning\":\"partial_search\",";
     };
     if (s.partial) {
-        if (json_errors || o.v2) {
+        if (o.json) {
             warning();
             std::cerr<<"\"reason\":\"incomplete image\"}\n";
-        } else std::cerr << (o.zh ? "仅搜索了可用的镜像字节\n" : "partial search (available image bytes only)\n");
+        } else std::cerr << "partial search (available image bytes only)\n";
     }
     if (s.unreadable) {
         const auto path = path_utf8(s.first_unreadable);
-        if (json_errors || o.v2) {
+        if (o.json) {
             warning();
             std::cerr << "\"unreadable\":" << s.unreadable
                       << ",\"first_path\":\"" << cli_json_escape(path) << "\"}\n";
-        } else std::cerr << (o.zh ? "搜索未完成：无法读取的路径数=" : "Search incomplete: unreadable=") << s.unreadable
-                       << (o.zh ? "  首个路径=" : "  first=") << path << '\n';
+        } else std::cerr << "Search incomplete: unreadable=" << s.unreadable << "  first=" << path << '\n';
     }
     if (!o.json) {
-        if (o.zh) std::cout << (s.limit_reached ? "已达到搜索上限：文件数=" : s.unreadable ? "搜索部分完成：文件数=" : "搜索完成：文件数=") << s.files
-                            << (s.limit_reached ? " 输入文件字节数=" : " 字节数=") << s.bytes << " 命中数=" << s.matches << '\n';
-        else std::cout << (s.limit_reached ? "Search limit reached: files=" : s.unreadable ? "Search partial: files=" : "Search complete: files=") << s.files
+        std::cout << (s.limit_reached ? "Search limit reached: files=" : s.unreadable ? "Search partial: files=" : "Search complete: files=") << s.files
                        << (s.limit_reached ? " input_file_bytes=" : " bytes=") << s.bytes << " matches=" << s.matches << '\n';
     }
     return s.matches ? 0 : 1;
@@ -272,7 +275,7 @@ bool default_entry_view(std::span<const std::uint8_t> data) {
     return has_native_entry(data);
 }
 
-int run(Options o,bool json_errors) {
+int run(Options o) {
     if (!o.snapshot.empty()) {
         MappedFile input(o.path);
         if (!input.valid()) throw std::runtime_error(input.error());
@@ -286,66 +289,54 @@ int run(Options o,bool json_errors) {
                 v2_coverage(std::cout,"captured",{},{module.captured<module.size ? "incomplete module capture" : ""});
             }
             std::cout<<"}\n";
-        } else std::cout<<module.name<<"  "<<module.captured<<(o.zh ? " 字节\n" : " bytes\n");
+        } else std::cout<<module.name<<"  "<<module.captured<<" bytes\n";
         return 0;
     }
-    if (!o.search.needle.empty()) return search(o,json_errors);
+    if (!o.search.needle.empty()) return search(o);
     const bool stream=o.address=="-";
-    const bool wrap=o.v2 && o.header_first && !stream;
-    std::ostringstream header;
-    if (o.header || o.header_first || o.mode==Mode::None) {
+    if (o.header || o.mode==Mode::None) {
         MappedFile input(o.path);
         if (!input.valid()) throw std::runtime_error(input.error());
-        if (o.header || o.header_first) {
+        if (o.header) {
             if (o.modules) print_modules(input.bytes(),o.json,o.limit,o.skip,o.v2);
-            else print_header(input.bytes(),o.json,o.zh,dump_query_selector(input.bytes(),o.search.module,o.address),
-                              o.paths ? o.limit : 0,o.skip,o.v2,wrap ? header : std::cout);
-            if (o.header) return 0;
-            if (stream) std::cout.flush();
+            else print_header(input.bytes(),o.json,dump_query_selector(input.bytes(),o.search.module,o.address),
+                              o.paths ? o.limit : 0,o.skip,o.v2);
+            return 0;
         }
         if (o.mode==Mode::None && o.project.empty() && o.search.module.empty() && !default_entry_view(input.bytes())) {
-            if (!o.header_first) print_header(input.bytes(),o.json,o.zh,{},0,0,o.v2);
-            if (wrap) std::cout<<header.str();
+            print_header(input.bytes(),o.json,{},0,0,o.v2);
             return 0;
         }
     }
-    auto prefix=[&] {
-        if (!wrap) return;
-        auto text=header.str();
-        if (text.ends_with('\n')) text.pop_back();
-        std::cout<<'{'<<v2_version<<",\"header\":"<<text<<",\"result\":";
-    };
     if (o.mode==Mode::None) { o.mode=Mode::Explain; o.address="entry"; }
-    JsonFormat format{o.v2,false,false,json_errors,o.source};
+    JsonFormat format{o.v2,false,false,o.source};
     format.location=o.address;
-    int status=0;
     const auto path=path_utf8(o.path);
     format.path=path;
     auto answer=visit_native_session(o.path,o.mode,[&](const SessionLookup &lookup) {
         if (stream) {
             const StreamOptions settings{o.mode,o.limit,o.skip,o.from,
-                                         o.compact,o.overview,o.v2,json_errors,o.all_rows,o.source,path,
+                                         o.compact,o.overview,o.v2,o.all_rows,o.detail,o.source,path,
                                          o.search.big_only,o.search.little_only};
-            return read_native_addresses(lookup,settings,status);
+            return read_native_addresses(lookup,settings);
         }
-        if (o.all_rows) return write_full_listing(lookup,o.address,o.json,o.v2,prefix,wrap);
         NativeRequest request{o.mode,o.address,o.limit,o.skip,o.from,!o.json,o.overview};
+        if (auto error=select_section(lookup,request); !error.empty()) throw std::invalid_argument(error);
+        if (o.all_rows) return write_full_listing(lookup,request.location,o.json,o.v2);
         request.source_map=o.source!=SourceMap::Off;
         request.handler_owner=o.v2;
         return lookup(request);
     },o.gpu,o.search.ignore_case,o.project,o.search.module,o.address);
     if (!answer.error.empty()) throw std::runtime_error(answer.error);
-    if (stream || o.all_rows) return status;
+    if (stream || o.all_rows) return 0;
     if (o.json) {
-        prefix();
-        write_native_json(answer,o.mode,o.limit,o.skip,format,!wrap);
-        if (wrap) std::cout<<"}\n";
+        write_native_json(answer,o.mode,o.limit,o.skip,format);
     } else {
         for (const auto &item : answer.functions) {
             std::cout << item.requested_address << '\n';
             write_native_lines(item.lines,false);
             if (item.error.empty()) write_text_scope(item.scope,item.lines.empty());
-            else if (!json_errors) std::cout << item.error << '\n';
+            else std::cout << item.error << '\n';
             if (item.resume_rva) std::cout << "resume_from 0x" << std::hex << *item.resume_rva << std::dec << '\n';
             if (item.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip)+o.limit << '\n';
         }
@@ -362,12 +353,7 @@ int run(Options o,bool json_errors) {
         else if (answer.next_rva) std::cout << "continue --asm=0x" << std::hex << *answer.next_rva << std::dec << '\n';
         else if (answer.limited) std::cout << "continue --native-skip=" << std::uint64_t(answer.selected_page_skip.value_or(o.skip)) + answer.rows_consumed(o.limit) << '\n';
     }
-    if (json_errors)
-        for (const auto &item:answer.functions) if (!item.error.empty()) {
-            std::cerr<<json_error(3,"native",item.error,o.v2,path,CommandRegistry::query(o.mode))<<'\n';
-            status=3;
-        }
-    return status;
+    return 0;
 }
 }
 } // namespace dfa::cli
@@ -383,25 +369,37 @@ int main(int argc, char **argv) {
 #endif
     const auto options_end=std::find(args.begin(),args.end(),"--");
     auto enabled=[&](std::string_view name){return std::find(args.begin(),options_end,name)!=options_end;};
-    bool v2=enabled("--json-v2") || enabled("--json=v2");
+    // A malformed argument may precede the option that selects the wire
+    // format. Determine the error envelope without depending on that order.
+    const bool implicit_json=std::any_of(args.begin(),options_end,[](std::string_view arg) {
+        if (!arg.starts_with("--")) return false;
+        arg.remove_prefix(2);
+        const auto eq=arg.find('=');
+        const auto *spec=CommandRegistry::named(arg.substr(0,eq));
+        return spec && (spec->action==Action::Session || spec->action==Action::Source ||
+            spec->action==Action::Json || (spec->action==Action::Query && eq!=arg.npos &&
+                (arg.substr(eq+1)=="-" || (spec->mode==Mode::Assembly && arg.ends_with(":-")))));
+    });
+    bool v2=implicit_json && !enabled("--json=v1");
     if (enabled("--help") || enabled("--help=commands") || enabled("--help=json")) {
         help(enabled("--help=json") ? "json" : enabled("--help=commands") ? "commands" : "",v2);
         return 0;
     }
     if (enabled("--version")) { std::cout<<"dfa " DFA_VERSION "\n"; return 0; }
-    const bool json_errors=enabled("--json-errors");
+    bool json_errors=implicit_json;
     std::string_view stage="argument_parsing";
     std::string input;
     const Command *command=nullptr;
     try {
         auto options=parse(args,command);
         v2=options.v2;
+        json_errors=options.json;
         input=dfa::path_utf8(options.path);
         if (!options.snapshot.empty()) stage="dump_image";
         else if (!options.search.needle.empty()) stage="search";
         else if (options.header) stage="header";
         else stage="native";
-        const auto status=run(std::move(options),json_errors);
+        const auto status=run(std::move(options));
         std::cout.flush();
         if (!std::cout) { stage="output"; throw std::runtime_error("standard output write failed"); }
         return status;

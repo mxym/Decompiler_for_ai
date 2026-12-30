@@ -14,12 +14,12 @@ from test_native_query import program as functions
 def run(exe, root):
     path = root / "apx.exe"
 
-    def query(code, *commands, end=None, session="--session-compact"):
+    def query(code, *commands, end=None, session="--session"):
         data = program(bytes.fromhex(code))
         if end is not None:
             struct.pack_into("<I", data, 0x4e4, end)
         path.write_bytes(data)
-        raw = subprocess.check_output([exe, path, session, "--gpu=off"],
+        raw = subprocess.check_output([exe, path, "--json=v1", session, "--gpu=off"],
                                       input=("\n".join(commands)+"\n").encode(), timeout=20)
         pages = list(map(json.loads, raw.splitlines()))
         assert len(pages) == len(commands)
@@ -100,8 +100,8 @@ def run(exe, root):
     for first in range(0, len(forms), 6):
         group = forms[first:first+6]
         code = "".join(raw for raw, text in group) + "c3"
-        pages = query(code, "asm entry 10", "function-asm entry 10", "explain entry 10",
-                      "decompile entry 10", "linear-asm entry 10")
+        pages = query(code, "asm entry 10", "asm func:entry 10", "explain entry 10",
+                      "explain detail=full entry 10", "asm linear:entry 10")
         ip = 0x1000
         for i, (raw, text) in enumerate(group):
             for page in pages:
@@ -112,8 +112,8 @@ def run(exe, root):
     code = ("55 62dcfc10fff7 d50853 d5488d0d 2e100000 d5488b0d 26100000 "
             "626cbc1001f2 31c0 626c1c0539da 7405 e851000000 d5085b 62fc84108fc0 5d c3")
     site = "explain call:102a 1"
-    for session in ("--session", "--session-compact"):
-        for preload in ((), ("function-asm entry", "calls entry", "xref call:1080", "branch 1028")):
+    for session in ("--session=full", "--session"):
+        for preload in ((), ("asm func:entry", "calls entry", "xref call:1080", "branch 1028")):
             pages = query(code, *preload, site, "next", "calls entry", "xref call:1080", "xref 2040",
                           "branch 1028", "guards 102a", "explain call:1029 1", site, session=session)
             page, rest, calls, refs, address, branch, guards, wrong, again = pages[len(preload):]
@@ -135,7 +135,7 @@ def run(exe, root):
 
     # An indirect call retains its physical input and normal return edge.
     # It supplies no direct-call claim and does not preserve prior flags.
-    for session in ("--session", "--session-compact"):
+    for session in ("--session=full", "--session"):
         calls, before, after, branch, indirect, direct, refs = query(
             "d51889c9 31c0 d510ffd1 7405 e86f000000 c3", "calls entry",
             "origin 1006,r17", "origin 100a,r17", "branch 100a",
@@ -149,8 +149,8 @@ def run(exe, root):
         # display it, but reachable pages and the index must not include it.
         code = "d500a11010004001000000 e870000000 e86b000000 c3"
         asm, body, calls, edge, refs, wrong, target, linear = query(
-            code, "asm entry", "function-asm entry", "calls entry", "xref 1010", "xref call:1080",
-            "explain call:100b 1", "explain call:1010 1", "linear-asm entry 4", session=session)
+            code, "asm entry", "asm func:entry", "calls entry", "xref 1010", "xref call:1080",
+            "explain call:100b 1", "explain call:1010 1", "asm linear:entry 4", session=session)
         assert asm["lines"] == [{"rva": 0x1000, "text": "jmpabs 0x140001010"}]
         assert [v["rva"] for v in body["lines"]] == [0x1000, 0x1010, 0x1015]
         assert [(row["rva"], row["text"]) for row in edge["lines"]] == [(0x1000, "jump")]
@@ -161,7 +161,7 @@ def run(exe, root):
     for raw, op in (("d511ffe7", "jmp r31"), ("d530ff24ec", "jmp qword ptr [r20+r21*8]")):
         ip = 0x1000 + len(raw)//2
         asm, body, direct, refs = query(raw + "e8" + struct.pack("<I", 0x1080-ip-5).hex() + "c3",
-                                        "asm entry", "function-asm entry", f"explain call:{ip:x} 1", "xref call:1080")
+                                        "asm entry", "asm func:entry", f"explain call:{ip:x} 1", "xref call:1080")
         assert asm["lines"] == body["lines"] == [{"rva": 0x1000, "text": op}]
         assert "unresolved indirect jump" in body["scope"] and "error" in direct and not refs["lines"]
     # RCX is not R17. A fixed RIP slot is separately identifiable.
@@ -179,24 +179,24 @@ def run(exe, root):
                                ("48b98010004001000000 d51889c9", "d510ffd1", "r17")):
         at = 0x1000 + len(bytes.fromhex(prefix))
         calls, refs, body, direct = query(prefix + call + "c3", "calls entry", "xref 1080",
-                                           "function-asm entry", f"explain call:{at:x} 1")
+                                           "asm func:entry", f"explain call:{at:x} 1")
         assert calls["lines"] == [{"rva": at, "text": f"call {name} -> +0x1080"}]
         assert refs["lines"] == [{"rva": at, "text": "indirect-call"}]
         assert calls["lines"][0] in body["lines"] and "error" in direct
     code = "d5488d0d09000000 d510ffe1 e86f000000 e86a000000 c3"
-    for session in ("--session", "--session-compact"):
-        refs, calls, body, target = query(code, "xref 1080", "calls entry", "function-asm entry",
+    for session in ("--session=full", "--session"):
+        refs, calls, body, target = query(code, "xref 1080", "calls entry", "asm func:entry",
                                           "explain call:1011 1", session=session)
         assert [row["rva"] for row in body["lines"]] == [0x1000, 0x1008, 0x1011, 0x1016]
         assert "jmp r17 -> +0x1011" in str(body)
         for result in (refs, calls, target):
             assert [row["rva"] for row in result["lines"]] == [0x1011], result
     for clobber in ("d51089c9", "d510b138", "d5c844c9", "d51059", "90"*7):
-        body, refs = query(load + clobber + "d510ffe1 c3", "function-asm entry", "xref 1080")
+        body, refs = query(load + clobber + "d510ffe1 c3", "asm func:entry", "xref 1080")
         assert not refs["lines"] and "unresolved indirect jump" in body["scope"]
     # A second entry into the jump bypasses the assignment. Its known
     # path still has a reference, but cannot certify a unique destination.
-    body, refs = query("85c9 740b " + load + "d510ffe1 c3", "function-asm entry", "xref 1080")
+    body, refs = query("85c9 740b " + load + "d510ffe1 c3", "asm func:entry", "xref 1080")
     assert body["lines"][-1]["text"] == "jmp r17" and "unresolved indirect jump" in body["scope"]
     assert refs["lines"] == [{"rva": 0x100f, "text": "indirect-jump"}]
     assert "unresolved jumps" in refs["scope"]
@@ -540,7 +540,7 @@ def run(exe, root):
                 "d508a10000000000000000", "66d500a10000000000000000", "67d500a10000000000000000"):
         ip = 0x1001+len(raw)//2
         asm, call, refs = query("55"+raw+"e8"+struct.pack("<I", 0x1080-ip-5).hex()+"c3",
-                                "function-asm entry", f"explain call:{ip:x} 1", "xref call:1080")
+                                "asm func:entry", f"explain call:{ip:x} 1", "xref call:1080")
         assert asm["lines"] == [{"rva": 0x1000, "text": "push rbp"}] and "invalid" in asm["scope"], asm
         assert "error" in call and not refs["lines"], (raw, call, refs)
 
@@ -548,7 +548,7 @@ def run(exe, root):
     for raw in ("62dcfc10fff7", "d518bd120000e875000000", "62bc84108184fc4433221188776655",
                 "d500a11010004001000000", "d530ff24ec", "62a97aaf6f4ce4ff"):
         for cut in range(1, len(raw)//2):
-            full, partial = query("55"+raw+"c3", "asm 1001 1", "function-asm entry", end=0x1001+cut)
+            full, partial = query("55"+raw+"c3", "asm 1001 1", "asm func:entry", end=0x1001+cut)
             assert full["lines"][0]["rva"] == 0x1001
             assert len(partial["lines"]) == 1 and "invalid" in partial["scope"], (raw, cut, partial)
 
@@ -580,7 +580,7 @@ def run(exe, root):
     middle = entries[-1] + len(bytes.fromhex(base + prefix + save))
     commands.append(f"origin rva:{middle:x},mem64[rsp+32]")
     counts = [count for _, count in cases] + [1]
-    raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
                                   input=("\n".join(commands + commands[::-1]) + "\n").encode(), timeout=20)
     pages = list(map(json.loads, raw.splitlines()))
     assert len(pages) == len(counts)*2

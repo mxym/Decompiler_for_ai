@@ -7,6 +7,7 @@ import sys
 import tempfile
 
 from test_native_query import program
+from cli_views import session_row
 
 
 def check(exe, root):
@@ -22,11 +23,11 @@ def check(exe, root):
     path.write_bytes(data)
     project.write_text("100a ; jump\n100c ; alternate\n1012 ; end\n", encoding="utf-8")
     commands = []
-    for mode in ("explain", "decompile"):
+    for mode in ("explain", "explain detail=full"):
         commands += [f"{mode} {entry:x} 20", f"{mode} {entry:x} 2", "next", "next",
                      f"{mode} {entry:x} 1 2", "asm @1 1", f"{mode} {entry:x} 1 3"]
     commands += [f"explain {x:x} 20" for x in (side, shared, early, chain)]
-    out = subprocess.check_output([exe, path, "--session-compact", "--project=" + str(project)],
+    out = subprocess.check_output([exe, path, "--json=v1", "--session", "--project=" + str(project)],
                                   env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=30,
                                   input=("\n".join(commands) + "\n").encode())
     rows = [json.loads(line)["lines"][0] for line in out.splitlines()]
@@ -43,7 +44,7 @@ def check(exe, root):
     outside, joined, returned, both = [row["text"] for row in rows[-4:]]
     assert "{" not in outside and f"goto L{side+9:x}" in outside, outside
     assert joined=="if (!r8d) ret\nif ecx {\n mem32[rdx]=1\n ret\n}\nmem32[rdx]=2\nret", joined
-    physical = subprocess.check_output([exe, path, "--session"], input=f"decompile {shared:x} 40\n".encode())
+    physical = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=f"explain detail=full {shared:x} 40\n".encode())
     shared_text = "\n".join(row["text"] for row in json.loads(physical)["lines"])
     assert f"goto L{shared+23:x}" in shared_text and f"L{shared+23:x}:" in shared_text, shared_text
     assert "\n ret\n}\nmem32[rdx]=2" in returned, returned
@@ -57,8 +58,8 @@ def check(exe, root):
     image, targets=program([bytes.fromhex(guard+ending) for ending in
                             ("01 d0 cc", "01 d0 cc c3", "39 d0 74 01 cc ff e0", "01 d0 cd 2e c3", "cc")])
     path.write_bytes(image)
-    commands=[f"decompile {ip:x} 20" for ip in targets]
-    result=subprocess.check_output([exe,path,"--session"],timeout=30,
+    commands=[f"explain detail=full {ip:x} 20" for ip in targets]
+    result=subprocess.check_output([exe,path, "--json=v1","--session=full"],timeout=30,
                                    input=("\n".join(commands)+"\n").encode())
     answers=[json.loads(line) for line in result.splitlines()]
     assert all("partial: interrupt transfer" in a["scope"] for a in answers),answers
@@ -83,15 +84,15 @@ def check_regions(exe, root):
     ))))
     path = root / "records.dll"
     path.write_bytes(data)
-    commands = [f"{mode} {ip:x} 40" for mode in ("explain", "decompile") for ip in sites]
+    commands = [f"{mode} {ip:x} 40" for mode in ("explain", "explain detail=full") for ip in sites]
     # Every page start must keep the original evidence address, including
     # braces that share their address with the actual continuation.
     offsets = [0, 4, 6, 14, 17, 19, 22, 22]
-    for mode in ("explain", "decompile"):
+    for mode in ("explain", "explain detail=full"):
         commands += [f"{mode} {sites[3]:x} 1"] + ["next"] * (len(offsets)-1)
         for i in range(len(offsets)):
             commands += [f"{mode} {sites[3]:x} 1 {i}", "asm @1 1"]
-    out = subprocess.check_output([exe, path, "--session-compact"], timeout=30,
+    out = subprocess.check_output([exe, path, "--json=v1", "--session"], timeout=30,
                                   input=("\n".join(commands)+"\n").encode())
     answers = [json.loads(line) for line in out.splitlines()]
     assert len(answers) == len(commands) and all("error" not in x for x in answers), answers
@@ -153,7 +154,7 @@ def check_assignment_choices(exe, root):
     image, ips = program([body for body, _ in yes]+no)
     path = root/"choices.dll"
     path.write_bytes(image)
-    replies = run(exe, path, [f"{mode} {ip:x} 40" for ip in ips for mode in ("explain", "decompile")])
+    replies = run(exe, path, [f"{mode} {ip:x} 40" for ip in ips for mode in ("explain", "explain detail=full")])
     for ip, (_, expected), small, full in zip(ips, yes, replies[::2], replies[1::2]):
         if "{:x}" in expected:
             expected = expected.format(ip+0x4a)
@@ -181,7 +182,7 @@ def check_status_reads(exe, root):
     cases += [before+"85 d2 9f 75 f4 c3"]  # an AF reader on the back edge
     image, ips = program([bytes.fromhex(code) for code in cases])
     path.write_bytes(image)
-    replies = run(exe, path, [f"decompile {ip:x} 40" for ip in ips])
+    replies = run(exe, path, [f"explain detail=full {ip:x} 40" for ip in ips])
     for q in replies[:len(writers)]:
         assert "if (ecx != 4) mem32[rcx] = eax;" in text(q) and "flags = cmp32" not in text(q), q
     for q in replies[len(writers):]:
@@ -191,7 +192,7 @@ def check_status_reads(exe, root):
     # overwriting it. Do not stop checking after just the logical operation.
     path.write_bytes(program([bytes.fromhex(before+"e8 04 00 00 00 c3"),
                               bytes.fromhex("85 d2 9f c3")])[0])
-    q, = run(exe, path, ["decompile 1000 40"])
+    q, = run(exe, path, ["explain detail=full 1000 40"])
     assert "flags = cmp32(ecx, 4);" in text(q), q
 
     # Each transfer targets the following aligned function. INC supplies
@@ -217,7 +218,7 @@ def check_status_reads(exe, root):
     ]
     image, ips = program([bytes.fromhex(body) for a, b, _ in pairs for body in (a, b)])
     path.write_bytes(image)
-    replies = run(exe, path, [f"{mode} {ip:x} 40" for ip in ips[::2] for mode in ("explain", "decompile")])
+    replies = run(exe, path, [f"{mode} {ip:x} 40" for ip in ips[::2] for mode in ("explain", "explain detail=full")])
     for (_, _, fold), small, full in zip(pairs, replies[::2], replies[1::2]):
         assert "flags = cmp32(" in text(full), full
         assert text(small).startswith("if (" if fold else "cmp "), small
@@ -294,7 +295,7 @@ def check_lazy_inputs(exe, root):
     path = root/"lazy-inputs.dll"
     path.write_bytes(image)
     replies = run(exe, path, [f"{cmd} {ip:x} 40" for ip in ips
-                              for cmd in ("decompile", "explain", "decompile")])
+                              for cmd in ("explain detail=full", "explain", "explain detail=full")])
     for i, (_, _, _, term) in enumerate(cases):
         full, brief, again = replies[3*i:3*i+3]
         assert full==again, (full, again)
@@ -330,8 +331,8 @@ def check_shared_assignments(exe, root):
     image, ips = program([arms(op) for op in variants])
     path = root/"shared-assignments.dll"
     path.write_bytes(image)
-    rows = run(exe, path, [f"{cmd} {ip:x} 40" for ip in ips
-                           for cmd in ("function-asm", "explain", "function-asm")])
+    rows = run(exe, path, [session_row(cmd, f"{ip:x} 40") for ip in ips
+                           for cmd in ("asm func:", "explain", "asm func:")])
     for i, ip in enumerate(ips):
         assembly, brief, again = rows[3*i:3*i+3]
         assert assembly==again and text(assembly).count("mov eax, [rdx+0x18]")>=2, assembly
@@ -370,8 +371,8 @@ def check_shared_flag_tails(exe, root):
     image, ips = program(cases)
     path = root/"shared-flag-tails.dll"
     path.write_bytes(image)
-    replies = run(exe, path, [f"{cmd} {ip:x} 40" for ip in ips
-                              for cmd in ("function-asm", "explain", "function-asm")])
+    replies = run(exe, path, [session_row(cmd, f"{ip:x} 40") for ip in ips
+                              for cmd in ("asm func:", "explain", "asm func:")])
     for i, ip in enumerate(ips):
         asm, brief, again = replies[3*i:3*i+3]
         assert asm==again and text(asm).count("cmp ")==2, asm
@@ -422,13 +423,13 @@ def check_flag_paths(exe, root):
                "72 02 39 d0 89 01 74 02 89 02 c3")
     image, ips = program(list(map(bytes.fromhex, samples)))
     path.write_bytes(image)
-    replies = run(exe, path, [f"decompile {ip:x} 32" for ip in ips])
+    replies = run(exe, path, [f"explain detail=full {ip:x} 32" for ip in ips])
     first, second = map(text, replies[:2])
     assert "if (eax != edx) {" in first and "flags =" not in first, first
     assert "if (r8d != 0) mem32[rdx] = eax;" in second and "test32" not in second, second
     reload = text(replies[2])
     assert "xmm0" in reload and "xmm1" in reload and "if (eax != edx)" in reload and "flags =" not in reload, reload
-    pages = run(exe, path, [f"decompile {ips[0]:x} 1", "next"])
+    pages = run(exe, path, [f"explain detail=full {ips[0]:x} 1", "next"])
     assert [page["lines"][0]["rva"]-ips[0] for page in pages] == [2, 4], pages
     for item in replies[3:]:
         assert "flags = cmp32" in text(item) and "ZF" in text(item), item
@@ -462,7 +463,7 @@ def check_float_pairs(exe, root):
         expr = name+"(xmm0.f32, f32[rcx])" if fn else "xmm0.f32 "+name+" f32[rcx]"
         expressions[expr] = [op(x, 0.) for x in values]
         expressions["!"+expr if fn else "!("+expr+")"] = [not op(x, 0.) for x in values]
-    for mode in ("decompile", "explain"):
+    for mode in ("explain detail=full", "explain"):
         replies = run(exe, path, [f"{mode} {ip:x} 20" for ip in ips])
         for (a,b,skip), reply in zip(pairs,replies):
             body = text(reply)
@@ -470,7 +471,7 @@ def check_float_pairs(exe, root):
             if len(set(stores)) == 1:
                 assert "ucomiss" in body, (a,b,skip,body)
                 continue
-            store = "mem32[rdx] = eax;" if mode=="decompile" else "[rdx]=eax"
+            store = "mem32[rdx] = eax;" if mode=="explain detail=full" else "[rdx]=eax"
             assert body.startswith("if (") and (") "+store+"\n") in body, (a,b,skip,body)
             expr = body[4:body.index(") "+store)]
             assert expressions.get(expr) == stores and body.count("[rcx]")==1, (a,b,skip,body,stores)
@@ -504,7 +505,7 @@ def check_bit_conditions(exe, root):
                "45 85 c0 74 03 0f a3 c8 "+guard)  # another entry at JNB
     image, ips = program(list(map(bytes.fromhex, samples)))
     path.write_bytes(image)
-    replies = run(exe, path, [f"decompile {ip:x} 30" for ip in ips])
+    replies = run(exe, path, [f"explain detail=full {ip:x} 30" for ip in ips])
     narrow, ordinary, inverse, low, high, preserved, *raw = map(text, replies)
     assert "((u16(ax) >> (cx & 15)) & 1) != 0" in narrow, narrow
     assert "((u32(eax) >> (ecx & 31)) & 1) != 0" in ordinary and "ecx &= 7" in ordinary, ordinary
@@ -512,7 +513,7 @@ def check_bit_conditions(exe, root):
     assert "(ax & 2) != 0" in low and "(rax & 0x8000000000000000) != 0" in high, (low, high)
     assert "cmp32(edi, esi)" in preserved and "setz" in preserved, preserved
     assert all("bt " in body for body in raw), raw
-    brief, evidence = run(exe, path, [f"explain {ips[3]:x} 30", "function-asm 1000 30"])
+    brief, evidence = run(exe, path, [f"explain {ips[3]:x} 30", "asm func:1000 30"])
     assert "if (ax & 2)" in text(brief) and "bt ax, cx" in text(evidence), (brief, evidence)
 
 
@@ -528,7 +529,7 @@ def check_float_back_edges(exe, root):
                "45 85 c0 74 09 "+first+"c3")  # another entry at JNE
     image, ips = program(list(map(bytes.fromhex, samples)))
     path.write_bytes(image)
-    for mode in ("decompile", "explain"):
+    for mode in ("explain detail=full", "explain"):
         replies = run(exe, path, [f"{mode} {ip:x} 30" for ip in ips])
         either, bypass, *raw = map(text, replies)
         assert "} while (xmm0.f32 != f32[rcx])" in either and either.count("[rcx]")==1, either
@@ -543,7 +544,7 @@ def check_compact_label(exe, root):
     path.write_bytes(program([bytes.fromhex("75 02 8b 01 89 02 31 c0 c3")])[0])
     full, first, load, label, store, expanded, again = run(exe, path, [
         "explain 1000 20", "explain 1000 1", "next", "next", "asm @1 1",
-        "decompile 1000 20", "explain 1000 20"])
+        "explain detail=full 1000 20", "explain 1000 20"])
     assert text(full).splitlines()[:3] == list(map(text, (first,load,label)))
     assert text(label) == "L1004: [rdx]=eax" and text(store) == "mov [rdx], eax"
     assert store["lines"][0]["rva"] == label["lines"][0]["rva"] == 0x1004
@@ -566,8 +567,8 @@ def check_rotated_loops(exe, root):
     image, ips = program([bytes.fromhex(code) for code in rows])
     path.write_bytes(image)
     commands = [f"explain {ip:x} 40" for ip in ips]
-    commands += ["decompile 1000 40", "explain 1000 1", "next", "next", "next", "next",
-                 "explain 1000 1 0", "asm @1 1", "explain 1000 40", "decompile 1000 40"]
+    commands += ["explain detail=full 1000 40", "explain 1000 1", "next", "next", "next", "next",
+                 "explain 1000 1 0", "asm @1 1", "explain 1000 40", "explain detail=full 1000 40"]
     answers = run(exe,path,commands)
     basic, leave, prefix, side, update, skip = map(text,answers[:len(rows)])
     assert basic == "while (edx) {\n [rcx]=eax\n edx--\n}\nret", basic
@@ -610,8 +611,8 @@ def check_memory_conditions(exe, root):
             "89 11 "+dec+"74 01 c3 48 8b 41 08 ff 60 30")  # unresolved indirect tail
     data, sites=program([bytes.fromhex(s) for s in rows])
     path.write_bytes(data)
-    modes=("decompile","explain","function-asm","decompile")
-    answers=run(exe,path,[f"{mode} {ip:x} 40" for ip in sites for mode in modes])
+    modes=("explain detail=full","explain","asm func:","explain detail=full")
+    answers=run(exe,path,[session_row(mode, f"{ip:x} 40") for ip in sites for mode in modes])
     full, compact, raw, repeated=[list(map(text,answers[i::4])) for i in range(4)]
     assert full==repeated
     assert "if (--mem64[rcx] != 0)" in full[0] and full[0].count("mem64[rcx]")==1, full[0]
@@ -632,7 +633,7 @@ def check_memory_conditions(exe, root):
     assert "sub qword ptr [rcx]" in compact[14] and "adc" in compact[14], compact[14]
     assert "sub qword ptr [rcx]" in compact[15] and "partial:" in answers[15*4+1]["scope"]
     assert "sub qword ptr [rcx]" in compact[7] and "adc" in compact[7], compact[7]
-    note,=run(exe,path,["decompile 1000"],"1004 ; at zero\n")
+    note,=run(exe,path,["explain detail=full 1000"],"1004 ; at zero\n")
     assert text(note).count("// at zero")==1 and "--mem64" not in text(note), note
 
 
@@ -653,7 +654,7 @@ def check_conditional_entry(exe, root):
     data, sites = program([bytes.fromhex(s) for s in rows])
     path.write_bytes(data)
     commands = [f"explain {ip:x} 50" for ip in sites]
-    commands += ["decompile 1000 50", "explain 1000 1", "next", "asm @1 1", "explain 1000 50"]
+    commands += ["explain detail=full 1000 50", "explain 1000 1", "next", "asm @1 1", "explain 1000 50"]
     replies = run(exe,path,commands)
     walk, two, direct, *extra = map(text,replies[:len(rows)])
     assert walk == ("if (!edx) return 0\nwhile (mem32[rdx] != 3) {\n edx=[rdx]\n"
@@ -694,8 +695,8 @@ def check_guarded_loops(exe, root):
     data, sites = program([bytes.fromhex(s) for s in rows])
     path.write_bytes(data)
     commands = [f"explain {ip:x} 30" for ip in sites]
-    commands += ["decompile 1000 30", "explain 1000 1 3", "asm @1 2", "explain 1000 30",
-                 "decompile 1000 30"]
+    commands += ["explain detail=full 1000 30", "explain 1000 1 3", "asm @1 2", "explain 1000 30",
+                 "explain detail=full 1000 30"]
     answers = run(exe, path, commands)
     header, load, merged, two, shared = map(text, answers[:len(rows)])
     assert header == "while (edx) {\n [rcx]=eax\n edx--\n if (!r8d) break\n}\nret", header
@@ -722,14 +723,14 @@ def check_detached(exe, root):
     )])
     path = root/"prices.dll"
     path.write_bytes(image)
-    commands = ["decompile 1000 30", "explain 1000 30", "decompile 1000 30", "explain 1000 30"]
+    commands = ["explain detail=full 1000 30", "explain 1000 30", "explain detail=full 1000 30", "explain 1000 30"]
     commands += ["explain 1000 1", "next", "next"]
-    commands += ["explain 1000 1 0", "asm @1 2", "decompile 1000 1 5", "asm @1 1"]
+    commands += ["explain 1000 1 0", "asm @1 2", "explain detail=full 1000 1 5", "asm @1 1"]
     commands += [f"explain {ip:x} 40" for ip in sites[1:]]
 
     def query(args, project=None):
         flags = ["--project="+str(project)] if project else []
-        raw = subprocess.check_output([exe, path, "--session-compact", *flags],
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session", *flags],
                                       input=("\n".join(args)+"\n").encode(), timeout=30)
         return [json.loads(line)["lines"][0] for line in raw.splitlines()]
 
@@ -766,13 +767,13 @@ def check_nested_arms(exe, root):
     path.write_bytes(data)
 
     def run(commands):
-        out = subprocess.check_output([exe, path, "--session-compact"],
+        out = subprocess.check_output([exe, path, "--json=v1", "--session"],
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return [json.loads(l)["lines"][0] for l in out.splitlines()]
 
     inner = " if r8d {\n  [rdx+12]=eax\n  [rdx+16]=eax\n }\n"
     for i, ip in enumerate(sites[:2]):
-        commands = [f"decompile {ip:x}", f"explain {ip:x} 30", f"decompile {ip:x}"]
+        commands = [f"explain detail=full {ip:x}", f"explain {ip:x} 30", f"explain detail=full {ip:x}"]
         full, brief, again = run(commands)
         assert full == again and "goto" in full["text"], full
         expected = ("if ecx {\n" + (inner if i else "") + " [rdx]=eax\n} else {\n" +
@@ -796,11 +797,11 @@ def check_detached_chain(exe, root):
     path = root / "rates.dll"
     path.write_bytes(image)
     offsets = [0,23,28,23,43,23,4,33,10,16,10,38,0,19,22]
-    commands = ["decompile 1000 48", "explain 1000 48", "decompile 1000 48"]
+    commands = ["explain detail=full 1000 48", "explain 1000 48", "explain detail=full 1000 48"]
     commands += ["explain 1000 1"] + ["next"]*(len(offsets)-1)
     commands += ["explain 1000 1 8", "asm @1 1", "explain 1000 1 4", "asm @1 1"]
     commands += [f"explain {addr:x} 48" for addr in sites[1:]]
-    raw = subprocess.check_output([exe,path,"--session-compact"], timeout=30,
+    raw = subprocess.check_output([exe,path, "--json=v1","--session"], timeout=30,
                                   input=("\n".join(commands)+"\n").encode())
     rows = [json.loads(line)["lines"][0] for line in raw.splitlines()]
     full, brief, again = rows[:3]
@@ -834,7 +835,7 @@ def check_detached_exits(exe, root):
     path=root/"alternatives.dll"
     path.write_bytes(image)
     results=run(exe,path,[f"explain {ip:x} 32" for ip in ips] +
-                ["decompile 1000 32", "explain 1000 1"] + ["next"]*7 + ["explain 1000 32"])
+                ["explain detail=full 1000 32", "explain 1000 1"] + ["next"]*7 + ["explain 1000 32"])
     first, child, shared, physical = map(text,results[:4])
     assert "} else {\n if (!r8d) ret\n [rdx]=eax\n}" in first, first
     assert first.endswith("[rcx+4]=edx\nret") and "return " not in first, first
@@ -874,10 +875,10 @@ def check_shared_closes(exe, root):
     image, sites = program([bytes.fromhex(code) for code in codes])
     path = root/"ledger.dll"
     path.write_bytes(image)
-    for mode in ("explain", "decompile"):
+    for mode in ("explain", "explain detail=full"):
         commands = [f"{mode} {ip:x} 60" for ip in sites]
         commands += [f"{mode} {sites[0]:x} 1 {i}" for i in range(10)]
-        raw = subprocess.check_output([exe, path, "--session-compact"], timeout=30,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session"], timeout=30,
                                       input=("\n".join(commands)+"\n").encode())
         rows = [json.loads(x)["lines"][0] for x in raw.splitlines()]
         nested, joined, top, side, masked, signed, carry, shift = [r["text"] for r in rows[:len(sites)]]
@@ -914,8 +915,8 @@ def check_joined_paths(exe, root):
     path = root/"joined.dll"
     path.write_bytes(data)
     commands = [f"explain {ip:x} 60" for ip in addresses]
-    results = run(exe, path, ["decompile 1000 60", "function-asm 1000 60"] + commands +
-                  ["decompile 1000 60", "function-asm 1000 60", "explain 1000 60"])
+    results = run(exe, path, ["explain detail=full 1000 60", "asm func:1000 60"] + commands +
+                  ["explain detail=full 1000 60", "asm func:1000 60", "explain 1000 60"])
     assert results[:2] == results[-3:-1] and results[2] == results[-1]
     assert "goto L100c" in text(results[0]) and "jnz +0x100c" in text(results[1])
     walk, side, entry, width, polarity, split = map(text, results[2:-3])
@@ -967,7 +968,7 @@ def check_shared_update(exe, root):
         "c7 01 6b000000 c3 c7 01 6c000000 c3")
     path = root/"updates.dll"
     path.write_bytes(program([code])[0])
-    queries = ["function-asm 1000 64","decompile 1000 64","explain 1000 64"]
+    queries = ["asm func:1000 64","explain detail=full 1000 64","explain 1000 64"]
     raw, full, compact, again, expanded = run(exe, path, queries+queries[:2])
     assert raw == again and full == expanded
     expected = """mem32[rcx]=101

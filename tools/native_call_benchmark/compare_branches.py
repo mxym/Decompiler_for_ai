@@ -27,7 +27,7 @@ def sites(args, name, collector=None):
     pages = [(int(x.split()[1], 16), 0) for x in cmds[a+b:]]
     failed = []
     while pages:
-        commands = [f'function-asm 0x{ip:x} 4096 {skip}' for ip, skip in pages]
+        commands = [f'asm func:0x{ip:x} 4096 {skip}' for ip, skip in pages]
         extra = []
         for i, *_, raw in s.query(args, name, commands, range(len(pages)), "asm"):
             entry, skip = pages[i]

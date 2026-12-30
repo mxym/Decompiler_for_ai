@@ -65,17 +65,17 @@ def check(exe, root):
     env = dict(os.environ, DFA_CACHE=str(root / "index"))
 
     def run(*args, data=None, code=0):
-        p = subprocess.run([exe, src, *args], capture_output=True, env=env, input=data, timeout=30)
+        p = subprocess.run([exe, src, *(("--json=v1",) if data is not None else ()), *args], capture_output=True, env=env, input=data, timeout=30)
         assert p.returncode == code, (args, p)
         return p
 
     def query(*args):
-        return json.loads(run(*args, "--json").stdout)
+        return json.loads(run(*args, "--json=v1").stdout)
 
     def session(*commands, module="", limit=1):
         opts = ["--module="+module] if module else []
         data = ("\n".join(commands)+"\n").encode()
-        p = run(*opts, "--gpu=off", "--session-compact", f"--native-limit={limit}", data=data)
+        p = run(*opts, "--gpu=off", "--session", f"--native-limit={limit}", data=data)
         rows = list(map(json.loads, p.stdout.splitlines()))
         assert len(rows) == len(commands), rows
         return rows
@@ -124,15 +124,15 @@ def check(exe, root):
         run("--bytes="+va, f"--module=0x{BASE:x}", code=3)
         run("--header", "--module=va:0x", code=3)
         assert b"not captured" in run(f"--bytes=va:{SECOND+0x1200:x}", code=3).stderr
-        header, reply = map(json.loads,run("--header-first", "--explain="+va, "--json").stdout.splitlines())
+        header, reply = query("--header", selector), query("--explain="+va)
         assert header["image_base"] == SECOND and "21" in str(reply["lines"])
-        assert query("--decompile="+va) == query("--decompile=1000", selector)
+        assert query("--explain="+va, "--detail=full") == query("--explain=1000", "--detail=full", selector)
         assert query("--origin="+f"va:0x{SECOND+0x1005:x},eax") == query("--origin=1005,eax", selector)
         assert query("--xref=call:"+va) == query("--xref=call:1000", selector)
-        for flag in ("--bytes=", "--asm=", "--linear-asm="):
+        for flag in ("--bytes=", "--asm=", "--asm=linear:"):
             page = query(flag+va, "--native-limit=1")
             assert page["next_address"].startswith("va:"), page
-            more = query(flag+page["next_address"])
+            more = query(flag.removesuffix("linear:")+page["next_address"])
             if flag == "--bytes=":
                 assert page["bytes"]+" "+more["bytes"] == "b8 15 00 00 00 c3"
             else:
@@ -154,38 +154,38 @@ def check(exe, root):
         assert selected["lines"] == query("--origin=1000,rcx")["lines"]
         assert b"direct code address" in run("--guards=caller:1020", "--module=totals.dll", code=3).stderr
         assert "call" not in query("--guards=caller:1000", "--module=totals.dll")
-        for opt in ("--bytes=1008", "--asm=100a", "--decompile=100f"):
-            assert "not captured" in run(opt, code=3).stderr.decode()
-        gap, fragment, group = session("function-asm 1008", "decompile entry 1 0 1008",
-                                       "function-asm entry,1008,1020")
+        for opt in (("--bytes=1008",), ("--asm=100a",), ("--explain=100f", "--detail=full")):
+            assert "not captured" in run(*opt, code=3).stderr.decode()
+        gap, fragment, group = session("asm func:1008", "explain detail=full entry 1 0 1008",
+                                       "asm func:entry,1008,1020")
         first, missing, last = group["functions"]
         assert missing["answer"] == fragment == gap and "+0x1008 .text not captured" in gap["error"]
         assert first["answer"]["lines"] and last["answer"]["lines"], group
-        full = query("--linear-asm=.text", "--native-limit=all")
+        full = query("--asm=section:.text", "--native-limit=all")
         assert "not captured" in full["scope"]
         assert {0x1000, 0x1010, 0x1020} <= {x["rva"] for x in full["lines"]}
-        page = query("--linear-asm=.text", "--native-limit=1")
+        page = query("--asm=section:.text", "--native-limit=1")
         got = page["lines"]
         while page["limited"]:
             assert len(got) <= len(full["lines"])
-            page = query("--linear-asm="+page["next_address"], "--native-limit=1")
+            page = query("--asm="+page["next_address"], "--native-limit=1")
             got.extend(page["lines"])
         assert got == full["lines"]
-        hits = list(map(json.loads, run("--search=invoice", "--json").stdout.splitlines()))
+        hits = list(map(json.loads, run("--search=invoice", "--json=v1").stdout.splitlines()))
         assert len(hits) == 2 and any(hit["encoding"] == "utf16le" for hit in hits), hits
         assert all("heap" not in h["context"] and "DLL" not in h["context"] for h in hits), hits
         for h, rva in zip(hits, [0x2000, 0x2080]):
             assert (h["at"], h["rva"], h["va"]) == ("rva:"+hex(rva), rva, hex(BASE+rva)), h
             assert h["section"] == ".rdata", h
-        selected = run("--search=invoice", "--json", "--search-in=.rdata").stdout
+        selected = run("--search=invoice", "--json=v1", "--region=.rdata").stdout
         assert list(map(json.loads, selected.splitlines())) == hits
-        a, b, gap = session("search invoice", "search-next", "search-in .text AB")
+        a, b, gap = session("search invoice", "next", "search region=.text AB")
         assert a.get("partial") and a["limited"] and b.get("partial"), (a, b)
         assert [h["offset"] for p in (a, b) for h in p["hits"]] == [h["offset"] for h in hits]
         assert not gap["hits"] and gap.get("partial"), gap
         one, = session("search invoice", module="totals.dll")
         assert one["hits"][0]["offset"] == data.index(b"invoice DLL"), one
-        run("--search=AB", "--search-in=.text", code=1)
+        run("--search=AB", "--region=.text", code=1)
         run("--search=heap", code=1)
         # The exported file is again a minidump. It cannot contain the
         # extra heap range or a path from the original module list.
@@ -198,26 +198,26 @@ def check(exe, root):
         assert "project".encode("utf-16le") not in before
         assert b"new path" in run(arg, code=3).stderr and before == dest.read_bytes()
         run(arg, "--header", code=2)
-        raw = subprocess.check_output([exe, dest, "--header", "--json"])
+        raw = subprocess.check_output([exe, dest, "--header", "--json=v1"])
         saved = json.loads(raw)
         assert saved["modules"] == 1 and saved["image_base"] == BASE
         assert saved["unbacked_code"] == label["unbacked_code"]
-        assert json.loads(subprocess.check_output([exe, dest, "--decompile=1020", "--json"])) == query("--decompile=1020")
+        assert json.loads(subprocess.check_output([exe, dest, "--explain=1020", "--detail=full", "--json=v1"])) == query("--explain=1020", "--detail=full")
 
     # Adjacent records form a single instruction span. Report its first
     # missing byte only when decoding actually requires another byte.
     spans = [(BASE, image()[:0x200]), (BASE+0x1002, b"\0\0"),
              (BASE+0x1000, b"\xe8\x1b"), (BASE+0x1020, b"\x60")]
     src.write_bytes(dump([(BASE, "report.exe")], spans))
-    a, b, c, batch, invalid = session("explain entry", "decompile entry", "function-asm entry",
-                                       "function-asm entry,1020", "explain 1020")
+    a, b, c, batch, invalid = session("explain entry", "explain detail=full entry", "asm func:entry",
+                                       "asm func:entry,1020", "explain 1020")
     assert a == b == c == batch["functions"][0]["answer"] and "+0x1004 .text not captured" in a["error"]
     assert "error" in invalid and "not captured" not in invalid["error"], invalid
-    error = run("--explain=entry", "--json-errors", code=3)
+    error = run("--explain=entry", "--json=v1", code=3)
     assert not error.stdout and json.loads(error.stderr)["error"]["message"] == a["error"]
     spans.append((BASE+0x1004, b"\0\xc3"))
     src.write_bytes(dump([(BASE, "report.exe")], spans))
-    assert "call" in query("--function-asm=entry")["lines"][0]["text"]
+    assert "call" in query("--asm=func:entry")["lines"][0]["text"]
 
     # RVA and VA requests traverse VA-adjacent bytes, even if file offsets
     # run backwards. Byte pages stop at an actual missing address.
@@ -243,13 +243,13 @@ def check(exe, root):
 
         data = fixture(large=large, split=False)
         src.write_bytes(data)
-        pair = query("--search=AB", "--search-in=.text")
+        pair = query("--search=AB", "--region=.text")
         assert pair["needle"] == "AB" and pair["offset"] == data.index(b"\xc3 A")+2, pair
         assert query("--search=AB") == pair
         assert pair["at"] == "rva:0x1007" and pair["section"] == ".text", pair
         assert query("--bytes="+pair["at"], "--native-limit=2")["bytes"] == "41 42"
-        assert query("--search=BA", "--search-in=.text")["offset"] == data.index(b"BA\xb8")
-        whole, area, gone, more = session("search AB", "search-in .text AB", "search-in .rdata AB", "search AB")
+        assert query("--search=BA", "--region=.text")["offset"] == data.index(b"BA\xb8")
+        whole, area, gone, more = session("search AB", "search region=.text AB", "search region=.rdata AB", "search AB")
         assert whole["hits"] == area["hits"] == more["hits"] and not gone["hits"], (whole, area, more)
         assert [x["offset"] for x in whole["hits"]] == [pair["offset"]]
 
@@ -261,12 +261,12 @@ def check(exe, root):
         data = dump([(BASE, "report.exe")], parts[::-1], large=large)
         src.write_bytes(data)
         want = [(len(data)-1-i, enc) for i, enc in ((0, "ascii"), (2, "ascii"), (6, "ascii"), (9, "utf16le"))]
-        narrow = list(map(json.loads, run("--json", "--search=AA", "--search-ignore-case").stdout.splitlines()))
+        narrow = list(map(json.loads, run("--json=v1", "--search=AA", "--search-ignore-case").stdout.splitlines()))
         assert [(h["offset"], h["encoding"]) for h in narrow] == want, narrow
-        pages = session("search aa", "search-next", "search-next", "search-next", "search-next")
+        pages = session("search aa", "next", "next", "next", "next")
         assert [(h["offset"], h["encoding"]) for p in pages for h in p["hits"]] == want, pages
         assert not pages[-1]["hits"] and not pages[-1]["limited"]
-        words = list(map(json.loads, run("--json", "--search=aa", "--search=|a").stdout.splitlines()))
+        words = list(map(json.loads, run("--json=v1", "--search=aa", "--search=|a").stdout.splitlines()))
         assert [(h["offset"], h["encoding"]) for h in words if h["needle"] == "aa"] == want, words
         assert len([h for h in words if h["needle"] == "|a"]) >= 2
 
@@ -278,15 +278,15 @@ def check(exe, root):
     data = dump([(BASE, "report.exe")], parts)
     pack_into("<I", data, 32+2*12+4+8, len(payload))
     src.write_bytes(data)
-    matches = list(map(json.loads, run("--json", "--search=Paris").stdout.splitlines()))
+    matches = list(map(json.loads, run("--json=v1", "--search=Paris").stdout.splitlines()))
     expected = [len(data)-3, len(data)-len(payload)+4]
     assert [h["offset"] for h in matches] == expected, matches
-    pages = session("search Paris", "search-next", "search-next")
+    pages = session("search Paris", "next", "next")
     assert [h["offset"] for p in pages for h in p["hits"]] == expected, pages
-    assert query("--search=Paris", f"--search-in=0..{len(data):x}")["offset"] == expected[-1]
+    assert query("--search=Paris", f"--region=0..{len(data):x}")["offset"] == expected[-1]
     src.write_bytes(fixture(header=False))
     assert "not captured" in query("--header")["missing"]
-    assert b"not captured" in run("--decompile=entry", code=3).stderr
+    assert b"not captured" in run("--explain=entry", "--detail=full", code=3).stderr
     assert query("--bytes=rva:1020")["bytes"] == "b8 2a 00 00 00 c3"
     assert query("--bytes=va:%x" % (BASE+0x1020))["bytes"] == "b8 2a 00 00 00 c3"
     assert b"not captured" in run("--bytes=entry", code=3).stderr
@@ -313,7 +313,7 @@ def check(exe, root):
     for buf in (b"MDMP", fixture()[:41], fixture()[:100], fixture()[:-550],
                 dump([(BASE, "a")], [(BASE, small), (BASE+4, small)])):
         src.write_bytes(buf)
-        p = run("--header", "--json-errors", code=3)
+        p = run("--header", "--json=v1", code=3)
         assert not p.stdout and json.loads(p.stderr)["error"]["message"], p
 
     # A physical record can end inside a single instruction. Splitting
@@ -322,9 +322,9 @@ def check(exe, root):
     pack_into("<II", header, 0x98+240+16, 0, 0)
     seq = bytes.fromhex("4883ec28 b902000000 e812000000 4883c428 c3")
     seq += b"\xcc"*(32-len(seq)) + bytes.fromhex("8d410a c3")
-    commands = ("asm entry", "linear-asm entry..1013", "linear-asm .text",
-                "function-asm entry", "calls entry", "xref 1020", "origin 1009,rcx",
-                "explain entry", "decompile entry")
+    commands = ("asm entry", "asm entry..1013", "asm section:.text",
+                "asm func:entry", "calls entry", "xref 1020", "origin 1009,rcx",
+                "explain entry", "explain detail=full entry")
     src.write_bytes(dump([(BASE, "app.exe")], [(BASE, header), (BASE+0x1000, seq)]))
     reference = session(*commands, limit=64)
     assert "call" in reference[0]["lines"][2]["text"] and reference[5]["lines"][0]["rva"] == 0x1009
@@ -337,11 +337,11 @@ def check(exe, root):
             # The address of the first byte is a physical file offset.
             call = query("--asm=off:%x" % data.rindex(b"\xe8"), "--native-limit=1")
             assert call["lines"] == reference[0]["lines"][2:3], call
-            page = query("--linear-asm=.text", "--native-limit=2")
+            page = query("--asm=section:.text", "--native-limit=2")
             got = list(page["lines"])
             while page["limited"]:
                 assert len(got) < len(reference[2]["lines"])
-                page = query("--linear-asm="+page["next_address"], "--native-limit=2")
+                page = query("--asm="+page["next_address"], "--native-limit=2")
                 got.extend(page["lines"])
             assert got == reference[2]["lines"]
         # The register producer was decoded from a physical record and
@@ -363,7 +363,7 @@ def check(exe, root):
         asm, calls, refs = session("asm entry", "calls entry", "xref 1020", limit=64)
         assert len(asm["lines"]) == 2 and "truncated" in asm["scope"], asm
         assert not calls["lines"] and not refs["lines"], (calls, refs)
-        run("--linear-asm=entry..1013", code=3)
+        run("--asm=entry..1013", code=3)
 
     # The exception directory itself can exceed a decode window. Put
     # the last instructions of a long NOP path on either side of a cache
@@ -390,7 +390,7 @@ def check(exe, root):
                 (BASE+start+13, text[13:]), (BASE+start, text[:13]), (BASE+pdata, rows[:7])])
     pack_into("<I", data, 32+2*12+4+8, size)
     src.write_bytes(data)
-    tail, refs, call = session(f"linear-asm {last:x}", f"xref {target:x}", f"asm {site:x}", limit=8)
+    tail, refs, call = session(f"asm linear:{last:x}", f"xref {target:x}", f"asm {site:x}", limit=8)
     assert [row["rva"] for row in tail["lines"]] == [last, last+3] and "runtime-function" in tail["scope"], tail
     assert refs["lines"] == [{"rva": site, "text": "call"}] and "decode stops" not in refs["scope"], refs
     assert "call" in call["lines"][0]["text"], call
@@ -401,12 +401,12 @@ def check(exe, root):
     data = dump([(BASE, "slices.exe")], [(BASE, header)] + [
         (BASE+0x2000+6*i, b"tok") for i in range(37)])
     src.write_bytes(data)
-    first, tail, again = session("search-in .rdata tok", "search-next", "search-in .rdata tok", limit=32)
+    first, tail, again = session("search region=.rdata tok", "next", "search region=.rdata tok", limit=32)
     assert len(first["hits"]) == 32 and first["limited"] and not tail["limited"], (first, tail)
     assert first == again and first["partial"] and tail["partial"]
     expected = list(range(len(data)-111, len(data), 3))
     assert [h["offset"] for h in first["hits"] + tail["hits"]] == expected
-    pages = session("search tok", *(["search-next"] * 36))
+    pages = session("search tok", *(["next"] * 36))
     assert [p["hits"][0]["offset"] for p in pages] == expected and not pages[-1]["limited"], pages
     miss, = session("search kt")
     assert not miss["hits"] and miss["partial"] and not miss["limited"], miss
@@ -429,7 +429,7 @@ def check(exe, root):
     if check_large:
         assert query("--bytes=1020")["bytes"] == "b8 2a 00 00 00 c3"
         assert query("--search=print")["offset"] == shift+huge.index(b"print")
-        assert "42" in str(query("--decompile=1020"))
+        assert "42" in str(query("--explain=1020", "--detail=full"))
 
     # Both partly truncated bytes and virtual tails must be marked on
     # positive and empty results. Ordinary zero bytes remain searchable.
@@ -440,18 +440,18 @@ def check(exe, root):
         else:
             pack_into("<I", data, 0x98+240+40+16, 16)
         src.write_bytes(data)
-        found, missing = session("search-in .rdata hello", "search-in .rdata invoice")
+        found, missing = session("search region=.rdata hello", "search region=.rdata invoice")
         assert found["hits"] and found.get("partial") and missing.get("partial") and not missing["hits"]
-        assert b"partial" in run("--search=hello", "--search-in=.rdata").stderr
-        assert b"partial" in run("--search=invoice", "--search-in=.rdata", code=1).stderr
+        assert b"partial" in run("--search=hello", "--region=.rdata").stderr
+        assert b"partial" in run("--search=invoice", "--region=.rdata", code=1).stderr
 
     src.write_bytes(image())
     assert b"minidump" in run("--asm=entry", "--module=x", code=3).stderr
-    assert query("--search=hello", "--search-in=.rdata")["offset"] == 0x400
-    assert query("--search=hello", "--search-in=400..405")["offset"] == 0x400
-    run("--search=hello", "--search-in=400..404", code=1)
-    run("--search=hello", "--search-in=.text", code=1)
-    run("--search-in=.rdata", code=2)
+    assert query("--search=hello", "--region=.rdata")["offset"] == 0x400
+    assert query("--search=hello", "--region=400..405")["offset"] == 0x400
+    run("--search=hello", "--region=400..404", code=1)
+    run("--search=hello", "--region=.text", code=1)
+    run("--region=.rdata", code=2)
 
 
 def check_fragmented_search(src, session, run):
@@ -497,11 +497,11 @@ def check_fragmented_search(src, session, run):
     src.write_bytes(payload)
     offsets = {pos: len(payload)-(len(pages)-i)*page for i, pos in enumerate(pages)}
     want = [(offsets[pos-pos%page]+pos%page, "utf16le" if wide else "ascii") for pos, wide in marks]
-    command = "search-in .rdata "+tag
-    warmup = ["search-in .rdata absent-%d" % i for i in range(3)]
-    follow = ["search-next"]*len(marks)
-    rows = iter(session(*warmup, command, "search-in .missing x", *follow,
-                        "search-in .rdata skip-gap", command, *follow))
+    command = "search region=.rdata "+tag
+    warmup = ["search region=.rdata absent-%d" % i for i in range(3)]
+    follow = ["next"]*len(marks)
+    rows = iter(session(*warmup, command, "search region=.missing x", *follow,
+                        "search region=.rdata skip-gap", command, *follow))
     for _ in warmup:
         missing = next(rows)
         assert not missing["hits"] and missing["partial"], missing
@@ -515,23 +515,23 @@ def check_fragmented_search(src, session, run):
     # A partial block at the section edge cannot rule out a cross-section
     # match. A raw byte selection must not inherit any stitched evidence.
     suffix = tag+"-outside"
-    repeated = ["search-in .rdata "+label+str(i) for i in range(4)]
+    repeated = ["search region=.rdata "+label+str(i) for i in range(4)]
     edge, whole, raw, missing, *both = session(
-        *warmup, "search-in .rdata "+suffix, "search "+suffix,
-        f"search-in 0..{len(payload):x} "+suffix, "search skip-gap", *repeated,
-        "search "+label, "search-next", "search-in .rdata "+label, "search-next")[len(warmup):]
+        *warmup, "search region=.rdata "+suffix, "search "+suffix,
+        f"search region=0..{len(payload):x} "+suffix, "search skip-gap", *repeated,
+        "search "+label, "next", "search region=.rdata "+label, "next")[len(warmup):]
     assert not edge["hits"] and not raw["hits"] and not missing["hits"]
     assert [h["offset"] for h in whole["hits"]] == [want[-1][0]], whole
     assert not any(row["hits"] for row in both[:len(repeated)])
     actual = [(h["offset"], h["encoding"]) for row in both[len(repeated):] for h in row["hits"]]
     assert actual == [(offsets[pos-pos%page]+pos%page, enc.replace("-", "")) for pos, enc in positions]*2, actual
-    check = session(*repeated, "search-in .rdata "+detail, "search-next", "search-next")[len(repeated):]
+    check = session(*repeated, "search region=.rdata "+detail, "next", "next")[len(repeated):]
     assert [(h["offset"], h["encoding"]) for row in check for h in row["hits"]] == [
         (offsets[pos-pos%page]+pos%page, enc.replace("-", "")) for pos, enc in detail_marks], check
-    batch = run("--search="+tag, "--search=skip-gap", "--search-in=.rdata", "--json", "--gpu=off")
+    batch = run("--search="+tag, "--search=skip-gap", "--region=.rdata", "--json=v1", "--gpu=off")
     assert [(h["offset"], h["encoding"]) for h in map(json.loads, batch.stdout.splitlines())] == want
     words = [tag, "skip-gap", "pick-list-17", "pick-list", "missing", "overdue", "pending", "cancelled"]
-    batch = run(*["--search="+w for w in words], "--search-in=.rdata", "--json")
+    batch = run(*["--search="+w for w in words], "--region=.rdata", "--json=v1")
     matches = list(map(json.loads, batch.stdout.splitlines()))
     assert [(h["offset"], h["encoding"]) for h in matches if h["needle"] == tag] == want
     picked = [h for h in matches if h["needle"] != tag]
@@ -551,10 +551,10 @@ def check_fragmented_search(src, session, run):
     second = offsets[6*mib]
     payload[second:second+6] = b"-total"
     src.write_bytes(payload)
-    areas = session("search-in .text "+tag, "search-in .rdata "+label, "search-in .data "+label,
-                    "search July-total", "search-in 0..4 MDMP", "search-in .text July-total",
-                    "search-in .rdata July-total", "search-in .data "+tag, "search-in .unknown z",
-                    "search-next", "search-in .text "+tag)
+    areas = session("search region=.text "+tag, "search region=.rdata "+label, "search region=.data "+label,
+                    "search July-total", "search region=0..4 MDMP", "search region=.text July-total",
+                    "search region=.rdata July-total", "search region=.data "+tag, "search region=.unknown z",
+                    "next", "search region=.text "+tag)
     assert "error" in areas[8] and areas[1]["partial"] and not areas[2].get("partial")
     assert not areas[5]["hits"] and not areas[6]["hits"]
     points = [offsets[pos-pos%page]+pos%page for pos, _ in positions]
@@ -562,8 +562,8 @@ def check_fragmented_search(src, session, run):
         want[0][0], *points, start, 0, want[3][0], want[4][0], want[0][0]], areas
     # The two sections both miss. Reuse those results only where they
     # cannot conceal a start spanning the section edge in the module.
-    turns = ["search-in .text July-total", "search-in .rdata July-total",
-             "search July-total", "search-next", "search-in 0..4 MDMP"]
+    turns = ["search region=.text July-total", "search region=.rdata July-total",
+             "search July-total", "next", "search region=0..4 MDMP"]
     replies = session(*(turns*2))
     assert replies[:len(turns)] == replies[len(turns):], replies
     assert [[h["offset"] for h in r["hits"]] for r in replies[:len(turns)]] == [
@@ -577,7 +577,7 @@ def check_fragmented_search(src, session, run):
                                         (BASE+0x2000, data[:cut])])
     pack_into("<I", short, 32+24+4+8, image_size)
     src.write_bytes(short)
-    picked = json.loads(run("--search=pick-list-17", "--search-in=.rdata", "--json", "--gpu=off").stdout)
+    picked = json.loads(run("--search=pick-list-17", "--region=.rdata", "--json=v1", "--gpu=off").stdout)
     assert picked["offset"] == len(short)-4 and context.decode() in picked["context"], picked
 
     # One short page per record with holes in between. After a hit the
@@ -587,7 +587,7 @@ def check_fragmented_search(src, session, run):
         for i in range(0, 6*mib, page)])
     pack_into("<I", pieces, 32+24+4+8, image_size)
     src.write_bytes(pieces)
-    first, second, end = session("search-in .rdata q", "search-next", "search-next", limit=8)
+    first, second, end = session("search region=.rdata q", "next", "next", limit=8)
     assert first["limited"] and not second["limited"] and not end["limited"], (first, second, end)
     for row, delta in ((first, 0), (second, 5*mib)):
         assert [h["offset"] for h in row["hits"]] == [len(pieces)-6*mib+delta]*2
@@ -600,7 +600,7 @@ def check_fragmented_search(src, session, run):
     records = unpack_from("<I", alias, 52)[0]+4
     pack_into("<I", alias, records+16+12, len(alias)-2)
     src.write_bytes(alias)
-    reply = json.loads(run("--session", "--gpu=off", data=b"search-in .rdata ABCD\n").stdout)
+    reply = json.loads(run("--session=full", "--gpu=off", data=b"search region=.rdata ABCD\n").stdout)
     assert reply["hits"][0]["at"].startswith("off:"), reply
 
 

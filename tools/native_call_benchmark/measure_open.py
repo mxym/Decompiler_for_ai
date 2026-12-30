@@ -31,7 +31,7 @@ def reopen(tool, executable, binary, previous, out):
 def run_local(executable, binary, entries, out):
     # Open by address directly. Avoid loading the test image in the scorer.
     elapsed, texts = [], []
-    with subprocess.Popen([executable, binary, "--session-compact", "--gpu=off"],
+    with subprocess.Popen([executable, binary, "--session", "--json=v1", "--gpu=off"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         for entry in entries:
             began = time.perf_counter_ns()

@@ -196,7 +196,7 @@ def machine(seed, form, flaw=None, choice=None):
 
 
 def query(exe, path, commands):
-    reply = subprocess.run([exe, path, "--session", "--gpu=off"],
+    reply = subprocess.run([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                            input=("\n".join(commands)+"\n").encode(), check=True,
                            capture_output=True, timeout=60)
     rows = list(map(json.loads, reply.stdout.splitlines()))
@@ -237,7 +237,7 @@ def check(exe, path):
         if "jump" in labels and seed < 2:
             command = f"explain rva:{ip+labels['jump']:x}[*] 4096"
             detail, raw, before, compact, after = query(exe, path, [
-                f"decompile rva:{ip:x} 4096", f"function-asm rva:{ip:x} 4096",
+                f"explain detail=full rva:{ip:x} 4096", f"asm func:rva:{ip:x} 4096",
                 command, f"explain rva:{ip:x} 4096", command])
             assert "switch (" in listing(detail) and "jmp r9" in listing(raw)
             assert listing(compact) == text and before == after
@@ -280,7 +280,7 @@ def check_call(exe, path, choice):
     assert helper == entry+labels["helper"]
     path.write_bytes(image)
     site = entry+labels["call"]
-    commands = ["explain entry 4096", "decompile entry 4096", "function-asm entry 4096",
+    commands = ["explain entry 4096", "explain detail=full entry 4096", "asm func:entry 4096",
                 f"explain call:rva:{site:x} 1", "calls entry 4096"]
     compact, detail, raw, focused, calls = query(exe, path, commands)
     text = listing(compact)

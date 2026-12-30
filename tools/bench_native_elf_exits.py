@@ -89,7 +89,7 @@ def fields(lines):
 def compare(before, after, path, readelf):
     stats = Counter()
     targets = set()
-    with reader(before, path, "--session") as old, reader(after, path, "--session") as new:
+    with reader(before, path, "--session=full") as old, reader(after, path, "--session=full") as new:
         for ip, site, callee in candidates(path, readelf):
             (a, x), (b, y) = (view(q, ip, "function-asm") for q in (old, new))
             # A suffix in the middle of an instruction is not a CALL.

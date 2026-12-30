@@ -6,6 +6,7 @@ import tempfile
 
 from test_native_callsite import run, text
 from test_native_query import program
+from cli_views import session_row
 
 
 def check(exe, root):
@@ -16,19 +17,19 @@ def check(exe, root):
 
     def exercise(code, source="", extra=""):
         path.write_bytes(program([bytes.fromhex(code), bytes.fromhex("8d 04 11 c3")])[0])
-        raw = run(exe, path, ["function-asm 1000 80"])[0]
+        raw = run(exe, path, ["asm func:1000 80"])[0]
         ips = [row["rva"] for row in raw["lines"]]
         notes = [f"ticket_{ip:x}" for ip in ips]
         project = source + "".join(f"{ip:x} ; {note}\n" for ip, note in zip(ips, notes)) + extra
-        modes = ("explain", "decompile", "function-asm")
-        replies = run(exe, path, [f"{m} 1000 80" for m in modes], project)
+        modes = ("explain", "explain detail=full", "asm func:")
+        replies = run(exe, path, [session_row(m, "1000 80") for m in modes], project)
         for mode, reply in zip(modes, replies):
             body = text(reply)
             assert re.findall(r"ticket_[0-9a-f]+", body) == notes, (mode, body, notes)
             assert "unrelated" not in body, body
             # Start a fresh lookup on every line, including a page split
             # between a label and a statement with the same address.
-            pages = run(exe, path, [f"{mode} 1000 1 {i}" for i in range(len(body.splitlines()))], project)
+            pages = run(exe, path, [session_row(mode, f"1000 1 {i}") for i in range(len(body.splitlines()))], project)
             assert "\n".join(map(text, pages)) == body, (mode, body, pages)
         return text(replies[0]), project
 

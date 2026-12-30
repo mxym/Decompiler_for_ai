@@ -10,6 +10,7 @@ import tempfile
 from test_native_query import program
 from test_native_scalar_ssa import caller, callee, call_body, install
 from test_native_state_dispatch import machine, listing, query
+from cli_views import session_row
 
 
 def state(outer, helper, escape=False):
@@ -146,9 +147,9 @@ def detached_dispatch(exe, path):
         image, pcs, stores = dispatch_tail(decision=decision)
         path.write_bytes(image)
         point = f"explain call:rva:{pcs['call']:x} 1"
-        commands = ["explain entry 4096", "calls entry 4096", point, "function-asm entry 4096"]
+        commands = ["explain entry 4096", "calls entry 4096", point, "asm func:entry 4096"]
         reply = subprocess.check_output(
-            [exe, path, "--session-compact", "--source-map", "--gpu=off"],
+            [exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
             input=("\n".join(commands)+"\n").encode(), timeout=30)
         short, calls, single, raw = map(json.loads, reply.splitlines())
         text = listing(short)
@@ -297,7 +298,7 @@ def dispatcher(exe, path):
             image, call = state(mode, helper, escape)
             path.write_bytes(image)
             page, body, calls, raw = query(exe, path, [
-                f"{m} entry 4096" for m in ("explain", "decompile", "calls", "function-asm")])
+                session_row(m, "entry 4096") for m in ("explain", "explain detail=full", "calls", "asm func:")])
             text = listing(page)
             assert (slot not in text) == private, (mode, helper, escape, text)
             assert slot in listing(body) and "call" in listing(raw)
@@ -322,7 +323,7 @@ def guarded(exe, path):
 
 def cases(exe, path):
     addr, = install(path, [switch_loop()])
-    commands = [f"{m} {addr:x} 4096" for m in ("explain", "decompile", "fields")]
+    commands = [f"{m} {addr:x} 4096" for m in ("explain", "explain detail=full", "fields")]
     explanation, body, fields = map(listing, query(exe, path, commands))
     choice = "switch (u32(arg3)) {0:11, 1:22, 2:11, 3:33, default:44}"
     for text in (explanation, body):
@@ -331,7 +332,7 @@ def cases(exe, path):
     assert "arg1[i*16]+0x0 read32" in fields, fields
 
     reply = subprocess.check_output(
-        [exe, path, "--session-compact", "--source-map", "--gpu=off"],
+        [exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
         input=(commands[0] + "\n").encode(), timeout=30)
     lines = json.loads(reply)["lines"]
     sources = [src for line in lines for text, src in zip(line["text"].splitlines(), line["src"])
@@ -355,7 +356,7 @@ def cases(exe, path):
         assert text.count(choice) == text.count(second) == 1 and "goto" not in text, text
         assert text.index(choice) < text.index(second) and "* v1) + v1" in text, text
     reply = subprocess.check_output(
-        [exe, path, "--session-compact", "--source-map", "--gpu=off"],
+        [exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
         input=(commands[0] + "\n").encode(), timeout=30)
     parts = [set(row) for line in json.loads(reply)["lines"] for row in line["src"]]
     assert len(parts)==2 and parts[0].isdisjoint(parts[1]), parts

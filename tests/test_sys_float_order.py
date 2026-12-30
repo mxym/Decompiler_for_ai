@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from test_native_query import program
+from cli_views import session_row
 
 
 def chain(bits, count, kind=""):
@@ -67,7 +68,7 @@ def flatten(answer):
 
 
 def fetch(exe, path, commands):
-    run = subprocess.run([exe, path, "--session-compact", "--source-map", "--gpu=off"],
+    run = subprocess.run([exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
                          input="".join(c + "\n" for c in commands).encode(),
                          capture_output=True, timeout=15, check=True)
     answers = [json.loads(line) for line in run.stdout.splitlines()]
@@ -147,7 +148,7 @@ def main(exe, path):
     path.write_bytes(data)
     cmds = []
     for entry in entries:
-        cmds += [f"{cmd} {entry:#x} 80" for cmd in ("explain", "decompile", "function-asm", "explain")]
+        cmds += [session_row(cmd, f"{entry:#x} 80") for cmd in ("explain", "explain detail=full", "asm func:", "explain")]
     answers = fetch(exe, path, cmds)
     for i, (bits, count, kind) in enumerate(checks):
         brief, full, raw, again = answers[4*i:4*i+4]

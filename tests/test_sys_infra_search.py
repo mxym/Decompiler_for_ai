@@ -19,7 +19,9 @@ def check(exe, root):
         extra = {} if workers is None else {"DFA_SEARCH_THREADS": str(workers)}
         argv = [exe, path, "--gpu=" + gpu, *options]
         if commands:
-            argv.append("--session")
+            argv.append("--session=full")
+            if "--json=v2" not in options:
+                argv.append("--json=v1")
         result = subprocess.run(argv, capture_output=True, timeout=45, env=dict(env, **extra),
                                 input=("\n".join(commands) + "\n").encode() if commands else None)
         assert result.returncode in ((0,) if commands else (0, 1)), (argv, result.stderr[:500])
@@ -28,7 +30,7 @@ def check(exe, root):
         return result.stdout, result.stderr
 
     def standalone(*words, options=(), gpu="off", workers=None):
-        data, _ = invoke([*("--search=" + word for word in words), "--json", *options],
+        data, _ = invoke([*("--search=" + word for word in words), "--json=v1", *options],
                          gpu=gpu, workers=workers)
         return list(map(json.loads, data.splitlines()))
 
@@ -53,7 +55,7 @@ def check(exe, root):
     compare("AB", [(1, "utf16le")])
     compare("AB", [(1, "utf16le")], ("--search-encoding=utf16le",))
     compare("AB", [(0, "utf16be")], ("--search-encoding=utf16be",))
-    full, be, le = session("search AB", "search-in 0..4 AB", "search-in 1..5 AB")
+    full, be, le = session("search AB", "search region=0..4 AB", "search region=1..5 AB")
     assert [(page["hits"][0]["offset"], page["hits"][0]["encoding"]) for page in (full, be, le)] == [
         (1, "utf16le"), (0, "utf16be"), (1, "utf16le")]
     # At a shared payload the longer word can begin a byte earlier than
@@ -94,7 +96,7 @@ def check(exe, root):
     # nested selection can change the only reported byte span.
     raw = b"\xfe\xff" + ("a" * 600 + "clip" + "b" * 600).encode("utf-16-be")
     path.write_bytes(raw)
-    full, clipped, again = session("search clip", f"search-in 2..{len(raw):x} clip", "search clip")
+    full, clipped, again = session("search clip", f"search region=2..{len(raw):x} clip", "search clip")
     assert full == again and full["hits"][0]["offset"] == 1202
     assert full["hits"][0]["encoding"] == "utf16be"
     assert clipped["hits"][0]["encoding"] == "utf16le" and clipped["hits"][0]["offset"] == 1203
@@ -147,7 +149,7 @@ def check(exe, root):
     pe[0x200:0x208] = bytes.fromhex("48 8d 05") + struct.pack("<i", 0x2020 - 0x1007) + b"\xc3"
     path.write_bytes(pe)
     assert standalone("入口")[0]["at"] == "bstr:0x424"
-    hits, refs, code = session("search 入口", "xref @hit:1", "asm @ref:1 1", options=("--json-v2",))
+    hits, refs, code = session("search 入口", "xref @hit:1", "asm @ref:1 1", options=("--json=v2",))
     assert hits["hits"][0]["at"] == "bstr:0x424" and hits["hits"][0]["context"] == "订单入口", hits
     assert "string start +0x2020" in refs["lines"][0]["text"], refs
     assert code["lines"][0]["at"] == "0x1000"
@@ -166,8 +168,8 @@ def check(exe, root):
     assert standalone(quick, options=("--search-index",)) == indexed
     for n in (1, 2, 3, 4):
         assert standalone(quick, options=(f"--search-limit={n}",)) == indexed[:n]
-    pages = session("search-in 0..1900 " + quick, "search " + quick, "search-next", "search-next",
-                    "search-next", options=("--native-limit=1",))
+    pages = session("search region=0..1900 " + quick, "search " + quick, "next", "next",
+                    "next", options=("--native-limit=1",))
     assert [[h["offset"] for h in page["hits"]] for page in pages] == [[71], [71], [2048], [positions[2]], []]
 
     # Cross many CPU reader boundaries, including a split between the two
@@ -213,7 +215,7 @@ def check(exe, root):
     # The unaligned range begins on the first hit and cuts the final one.
     # Multiple readers must still return physical offsets, clipped context
     # and the same early-stop boundary as a single sequential reader.
-    selected = (f"--search-in={marks[0][0]:x}..{size - 1:x}",)
+    selected = (f"--region={marks[0][0]:x}..{size - 1:x}",)
     clipped = standalone(*many, options=selected, workers=1)
     assert [row["offset"] for row in clipped] == [row["offset"] for row in reference[:-1]]
     assert clipped[0]["context"].startswith(needle)
@@ -250,7 +252,7 @@ def check(exe, root):
             assert len(expected) == count and expected[left]["offset"] == 5 * step - 5
             assert standalone(*batch, gpu="on", workers=1) == expected
             assert standalone(*batch, gpu="on", options=("--search-limit=2",)) == expected[:2]
-        _, trace = invoke(["--search=" + needle, "--json"], gpu="on")
+        _, trace = invoke(["--search=" + needle, "--json=v1"], gpu="on")
         assert b"dfa GPU" in trace and b"search=0 " not in trace, trace
 
     # Equal tiles and equal right halos, but only the second tile has a
@@ -263,7 +265,7 @@ def check(exe, root):
         for _ in range(2):
             output.write(payload + b"." * (tile - len(payload) - 1) + b"\0")
         output.write(payload + b"." * 255)
-    commands = ["search " + word, "search-next"]
+    commands = ["search " + word, "next"]
     golden = session(*commands)
     assert [r["hits"] for r in golden] == [
         [{"offset": end - 1, "encoding": "utf16be"}] for end in (tile * 2, tile * 3)]
@@ -285,7 +287,7 @@ def check(exe, root):
             output.write(edge.encode("utf-16-be"))
         output.seek(65 * step - 4)
         output.write("ABC".encode("utf-16-be"))
-    commands = ["search " + edge] + ["search-next"] * 5
+    commands = ["search " + edge] + ["next"] * 5
     expected = [[places[0]], places[1:3], [places[3]], [places[4]], [places[5]], []]
     for mode in (["off", "on"] if allow_gpu else ["off"]):
         replies = session("search missing-edge", *(commands * 2), "search xxx", "search ABC",
@@ -295,7 +297,7 @@ def check(exe, root):
         assert actual == expected * 2, (mode, actual)
         assert all(row["encoding"] == "utf16be" for page in replies for row in page["hits"])
         assert replies[-1]["hits"][0]["offset"] == 65 * step - 4
-        singles = session(*commands, "search-next", gpu=mode, options=("--native-limit=1",))
+        singles = session(*commands, "next", gpu=mode, options=("--native-limit=1",))
         assert [[h["offset"] for h in p["hits"]] for p in singles] == [[pos] for pos in places] + [[]]
 
     if allow_gpu:
@@ -312,12 +314,12 @@ def check(exe, root):
                 output.write(probe.encode())
             output.seek(4096)
             output.write(dense.encode() * 4101)
-        commands = ["search " + probe] + ["search-next"] * 3
+        commands = ["search " + probe] + ["next"] * 3
         raw, trace = invoke(("--native-limit=8",), commands, gpu="on")
         pages = list(map(json.loads, raw.splitlines()))
         assert b"dfa GPU" in trace and b" search=0 " not in trace, trace
         assert [[h["offset"] for h in p["hits"]] for p in pages] == [[pos] for pos in sites] + [[]]
-        replies = session("search " + dense, "search-next", *commands, gpu="on", options=("--native-limit=8",))
+        replies = session("search " + dense, "next", *commands, gpu="on", options=("--native-limit=8",))
         assert [h["offset"] for p in replies[:2] for h in p["hits"]] == [
             4096 + i * len(dense) for i in range(16)]
         assert [p["hits"] for p in replies[2:]] == [p["hits"] for p in pages]
@@ -343,7 +345,7 @@ def check(exe, root):
         assert [r["offset"] for r in standalone(word, options=("--search-index",))] == [early, original]
         for slot in cache.rglob("*.qix"):
             slot.write_bytes(old)
-        pages = session("search " + word, "search-next", "search-next", options=("--native-limit=1",))
+        pages = session("search " + word, "next", "next", options=("--native-limit=1",))
         assert [[r["offset"] for r in page["hits"]] for page in pages] == [[early], [original], []]
 
         # The writer predates the session, so there is no stable read
@@ -358,7 +360,7 @@ def check(exe, root):
                     output.seek(offset)
                     output.write(b"InitialLabel")
                     output.flush()
-                    with subprocess.Popen([exe, path, "--session", "--gpu=" + mode], stdin=subprocess.PIPE,
+                    with subprocess.Popen([exe, path, "--json=v1", "--session=full", "--gpu=" + mode], stdin=subprocess.PIPE,
                                           stdout=subprocess.PIPE, env=env) as proc:
                         def find(word):
                             proc.stdin.write(("search " + word + "\n").encode())

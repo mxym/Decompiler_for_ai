@@ -40,7 +40,7 @@ def builder_lock(index):
 
 
 def xref(exe, path, cache):
-    raw = subprocess.check_output([exe, path, "--xref=call:1020", "--json", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--xref=call:1020", "--json=v1", "--gpu=off"],
                                   env=dict(os.environ, DFA_CACHE=str(cache)), timeout=30)
     return json.loads(raw)["lines"]
 
@@ -60,7 +60,7 @@ def check(exe, root, reader):
     baseline = [{"rva": 0x1000, "text": "call"}]
 
     def session(path):
-        return subprocess.Popen([exe, path, "--session-compact", "--gpu=off"],
+        return subprocess.Popen([exe, path, "--json=v1", "--session", "--gpu=off"],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
 
     def send(proc, row):
@@ -191,18 +191,18 @@ def pending_session(exe, root, reader):
     sample.write_bytes(data + b"\x01\0\0\0")
     cache = root / "pending"
     env = dict(os.environ, DFA_CACHE=str(cache))
-    command = [exe, sample, "--session", "--gpu=off"]
+    command = [exe, sample, "--session=full", "--gpu=off"]
     find = "xref call:0x1030"
     local = ["explain call:0x101d 1", "origin 0x101d,rcx", "guards 0x101d"]
     callers = ["explain caller:0x1030,1 1", "origin caller:0x1030,1,rcx", "guards caller:0x1030,1"]
     commands = [find, *local, *callers]
-    reference = subprocess.check_output([*command, "--json-v2"], env=env, timeout=10,
+    reference = subprocess.check_output([*command, "--json=v2"], env=env, timeout=10,
                                         input=("\n".join(commands)+"\n").encode())
     expected = list(map(json.loads, reference.splitlines()))
     assert [r["lines"][0]["at"] for r in expected] == ["0x101d"] + ["0x1019", "0x1014", "0x101b"]*2
     index, = cache.rglob("*.qix")
 
-    for version, finish in (("--json-v2", "eof"), ("--json-v2", "wait"), ("--json", "wait")):
+    for version, finish in (("--json=v2", "eof"), ("--json=v2", "wait"), ("--json=v1", "wait")):
         index.unlink(missing_ok=True)
         with subprocess.Popen([*command, version], env=env, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
@@ -216,10 +216,10 @@ def pending_session(exe, root, reader):
 
             try:
                 with builder_lock(index):
-                    if version == "--json-v2":
+                    if version == "--json=v2":
                         assert ask("functions * 1")["first_handle"] == "@sym:1"
                     assert ask(find+"&")["pending"] == "xref"
-                    if version == "--json-v2":
+                    if version == "--json=v2":
                         for cmd in commands:
                             err = ask(cmd)["error"]
                             assert err["retryable"] and "pending" in err["message"], (cmd, err)
@@ -238,7 +238,7 @@ def pending_session(exe, root, reader):
                         ready = reader.submit(p.stdout.readline)
                         time.sleep(0.05)
                         assert not ready.done()
-                if version == "--json-v2":
+                if version == "--json=v2":
                     assert ask("wait") == expected[0]
                     assert ask("asm @sym:1 1")["lines"][0]["at"] == "0x1000"
                     assert ask("asm @ref:1 1")["lines"][0]["at"] == "0x101d"
@@ -269,7 +269,7 @@ def mapped_update(exe, root):
     pos = sample.stat().st_size - len(word)
 
     def search(build=False):
-        result = subprocess.run([exe, sample, "--search="+word.decode(), "--gpu=off", "--json",
+        result = subprocess.run([exe, sample, "--search="+word.decode(), "--gpu=off", "--json=v1",
                                  *(["--search-index"] if build else [])], env=env, capture_output=True, timeout=20)
         assert not result.stderr and result.returncode in (0, 1)
         return [json.loads(row)["offset"] for row in result.stdout.splitlines()]
@@ -349,7 +349,7 @@ def large_file(exe, root):
     # insert the first occurrence into a previously rejected late block.
     cache = root / "search-cache"
     env = dict(os.environ, DFA_CACHE=str(cache))
-    command = [exe, path, "--search=late-hit-98765", "--json", "--gpu=off"]
+    command = [exe, path, "--search=late-hit-98765", "--json=v1", "--gpu=off"]
     def search(build):
         proc = subprocess.run([*command, *(["--search-index"] if build else [])],
                               env=env, capture_output=True, timeout=30)

@@ -46,7 +46,7 @@ def pe_call(exe, path, bodies, setup="", names=(), slots=(0x1000, 0x1020),
             first = 0x200 + dest - 0x1000 - len(alignment)
             data[first:first + len(alignment)] = alignment
     path.write_bytes(data)
-    commands = [f"explain {entry:x}", f"function-asm {entry:x} 48", f"explain {entry:x}"]
+    commands = [f"explain {entry:x}", f"asm func:{entry:x} 48", f"explain {entry:x}"]
     first, asm, repeat = run(exe, path, commands)
     assert first == repeat
     assert any(line["rva"] == entry + len(allocate) for line in asm["lines"])
@@ -238,7 +238,7 @@ def check_frame_addresses(exe, path):
         setup = "48 8d 6c24 20 " + tail
         pe_call(exe, path, [bytes.fromhex("48 8b 01 c3")], setup, slots=(0x1000, 0x1010), frame=0x58)
         pc = 0x1014 + len(bytes.fromhex(setup))
-        for mode in ("--session", "--session-compact"):
+        for mode in ("--session=full", "--session"):
             rows = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry"] * 2, mode=mode)
             assert text(rows[0]) == text(rows[2]) and text(rows[1]) == text(rows[3]), rows
             assert ("sub_1000(rsp+32)" in text(rows[0])) == valid, (tail, rows)
@@ -255,8 +255,8 @@ def check_frame_addresses(exe, path):
         pe_call(exe, path, [leaf], setup, slots=(0x1000, 0x1010), frame=0x48, after=tail)
         query = f"explain call:rva:{pc:x} 1"
         whole, focused, again = run(exe, path, ["explain entry", query, "explain entry"],
-                                    mode="--session-compact")
-        cold, = run(exe, path, [query], mode="--session-compact")
+                                    mode="--session")
+        cold, = run(exe, path, [query], mode="--session")
         scope = None
         for page in (whole, focused, again):
             if page.pop("scope_ref", None) == "prev":
@@ -439,7 +439,7 @@ def check_fresh_setup(exe, path):
         data[off:off+5] = direct(0xe8, site, 0x1000)
         queries.append(f"explain {ip:x} 48")
     path.write_bytes(data)
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         answers = run(exe, path, queries+queries[::-1], mode=mode)
         for i, result in enumerate(answers[:len(queries)]):
             assert text(result) == text(answers[-1-i]), result
@@ -594,7 +594,7 @@ def check_nested_inputs(exe, path):
         struct.pack_into("<I", data, 0x98 + 16, entries[3])
         path.write_bytes(data)
         queries = ["explain 1040", "explain 1060"]
-        for mode in ("--session", "--session-compact"):
+        for mode in ("--session=full", "--session"):
             first = run(exe, path, queries, mode=mode)
             reverse = run(exe, path, queries[::-1], mode=mode)
             for dest, answer, other in zip(entries[1:3], first, reversed(reverse)):
@@ -617,7 +617,7 @@ def check_nested_inputs(exe, path):
             append_unwind(data, unwind)
         path.write_bytes(data)
         queries = [f"explain call:rva:{site:x} 1" for site in sites]
-        rows = run(exe, path, queries, mode="--session-compact")
+        rows = run(exe, path, queries, mode="--session")
         # The same setup at two addresses must have the same evidence.
         # Its MOVSS/MOVSD positions, when displayed, belong to each caller.
         expected = text(rows[0])
@@ -740,9 +740,9 @@ def check_scalar_trials(exe, path):
         commands = [f"explain {entry:x} 128" for entry in entries[1:]]
         if focus:
             commands = [f"explain call:rva:{site:x} 1" for site in sites]
-        results = [text(r) for r in run(exe, path, commands, mode="--session-compact")]
+        results = [text(r) for r in run(exe, path, commands, mode="--session")]
         if len(commands) > 1:
-            cold = run(exe, path, commands[::-1], mode="--session-compact")
+            cold = run(exe, path, commands[::-1], mode="--session")
             assert results == [text(r) for r in reversed(cold)]
         return results
 
@@ -1872,7 +1872,7 @@ def check_biased_frame(exe, path):
             struct.pack_into("<III", data, 0x98+240+40+8, size, 0x2000, size)
         path.write_bytes(data)
         selected, full = run(exe, path, [f"explain call:rva:{ip:x} 1", "explain entry 64"],
-                             mode="--session-compact")
+                             mode="--session")
         return text(selected), text(full)
 
     rows = site()
@@ -1913,7 +1913,7 @@ def check_shared_suffix(exe, path):
         struct.pack_into("<III", data, 0x98+240+40+8, offset+4, 0x2000, offset+4)
         data.extend(bytes.fromhex("01000000"))
         path.write_bytes(data)
-        result = run(exe, path, [f"explain call:rva:{ip:x} 1" for ip in pcs], mode="--session-compact")
+        result = run(exe, path, [f"explain call:rva:{ip:x} 1" for ip in pcs], mode="--session")
         return [text(row) for row in result]
 
     pair = views()
@@ -1951,7 +1951,7 @@ def check_tail_replacement(exe, path):
         if unwind:
             append_unwind(data, ["01050200 0532 0130"])
         path.write_bytes(data)
-        rows = run(exe, path, [f"explain call:rva:{pc:x} 1" for pc in pcs], mode="--session-compact")
+        rows = run(exe, path, [f"explain call:rva:{pc:x} 1" for pc in pcs], mode="--session")
         return [text(row) for row in rows]
 
     shown = verify()
@@ -2025,8 +2025,8 @@ def check_peer_arithmetic(exe, path):
         data, entries = program(parts)
         struct.pack_into("<I", data, 0x98 + 16, entries[1])
         path.write_bytes(data)
-        a, b = run(exe, path, commands, mode="--session-compact")
-        repeat = run(exe, path, commands[::-1], mode="--session-compact")
+        a, b = run(exe, path, commands, mode="--session")
+        repeat = run(exe, path, commands[::-1], mode="--session")
         assert [text(b), text(a)] == [text(r) for r in repeat]
         return "sub_1000(" in text(a)
 
@@ -2186,7 +2186,7 @@ def check_input_terminal(exe, path):
         struct.pack_into("<I", data, 0x98 + 16, entries[1])
         struct.pack_into("<H", data, 0x98 + 68, subsystem)
         path.write_bytes(data)
-        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session")
         return text(row)
 
     for subsystem in (2, 3):
@@ -2242,7 +2242,7 @@ def check_input_call_end(exe, path):
             struct.pack_into("<III", data, 0x98 + 240 + 40 + 8, 44, 0x2000, 44)
             struct.pack_into("<I", data, table + 20, 0x2024)
         path.write_bytes(data)
-        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session")
         return text(row)
 
     for after in ("", "cc", "cc 030a c3"):
@@ -2273,7 +2273,7 @@ def check_input_child_stop(exe, path):
         path.write_bytes(data)
         if reverse:
             queries.reverse()
-        first, second, again = run(exe, path, queries + queries[:1], mode="--session-compact")
+        first, second, again = run(exe, path, queries + queries[:1], mode="--session")
         assert text(first) == text(again)
         return (text(second), text(first)) if reverse else (text(first), text(second))
 
@@ -2323,7 +2323,7 @@ def check_repeated_stack_setup(exe, path):
         struct.pack_into("<I", data, 0x98+16, entry)
         path.write_bytes(data)
         a, _, b = run(exe, path, ["explain entry", f"explain {other:x}", "explain entry"],
-                      mode="--session-compact")
+                      mode="--session")
         assert text(a) == text(b), (a, b)
         return f"sub_{base:x}(" in text(a)
 
@@ -2381,7 +2381,7 @@ def check_late_helpers(exe, path):
             data, _ = program([bytes.fromhex("89 c8 c3"), bytes.fromhex("89 c8 01 d0 44 01 c0 c3"), caller])
             struct.pack_into("<I", data, 0x98 + 16, 0x1020)
             path.write_bytes(data)
-            row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+            row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session")
             assert text(row) == "sub_1010(ecx,edx," + ("r8d" if change else "10") + ")", row
 
 
@@ -2558,8 +2558,8 @@ def check_explained_assembly(exe, path):
     assert entries == [0x1000, 0x1010]
     struct.pack_into("<I", binary, 0x98+16, entries[1])
     path.write_bytes(binary)
-    raw, focused, whole, again = run(exe, path, ["function-asm 1010 20", f"explain call:rva:{site:x}",
-                                                "explain 1010 20", "function-asm 1010 20"])
+    raw, focused, whole, again = run(exe, path, ["asm func:1010 20", f"explain call:rva:{site:x}",
+                                                "explain 1010 20", "asm func:1010 20"])
     assert raw == again and "sub_1000(" not in text(raw)
     assert any(row["rva"] == site and "call +0x1000" in row["text"] for row in raw["lines"]), raw
     assert "sub_1000(rcx)" in text(focused) and "sub_1000(rcx)" in text(whole), (focused, whole)
@@ -2741,7 +2741,7 @@ def check_peer_setups(exe, path):
     for fresh in (True, False):
         peer = (frame + (reset if fresh else b"") + bytes.fromhex("48 89 d9"), end, 1)
         queries = image(leaf, [(frame + branch + v, end, 1) for v in variants] + [peer])
-        for mode in ("--session", "--session-compact"):
+        for mode in ("--session=full", "--session"):
             results = run(exe, path, queries+queries[::-1], mode=mode)
             for i, item in enumerate(results[:len(variants)]):
                 assert text(item) == text(results[-1-i]), item
@@ -2916,7 +2916,7 @@ def check_local_layout(exe, path):
             data.extend(struct.pack("<I", len(symbol)+5) + symbol + b"\0")
         path.write_bytes(data)
         q = f"explain call:rva:{pc:x} 1"
-        first, whole, repeat = run(exe, path, [q, "explain entry", q], mode="--session-compact")
+        first, whole, repeat = run(exe, path, [q, "explain entry", q], mode="--session")
         assert text(first) == text(repeat), (first, repeat)
         ordered = "sub_1000(" in text(first)
         assert ordered == ("sub_1000(" in text(whole)), (first, whole)
@@ -3068,7 +3068,7 @@ def check_outgoing_space(exe, path):
             append_unwind(data, ["01000000", unwind])
         path.write_bytes(data)
         cmd = f"explain call:rva:{pc:x} 1"
-        one, whole, again = run(exe, path, [cmd, "explain entry", cmd], mode="--session-compact")
+        one, whole, again = run(exe, path, [cmd, "explain entry", cmd], mode="--session")
         assert text(one) == text(again), (one, again)
         for row in (one, whole):
             assert ("sub_1000(" in text(row)) == valid, (start, unwind, gap, chain, recur, row)
@@ -3152,7 +3152,7 @@ def check_empty_fanout(exe, path):
         struct.pack_into("<I", data, 0x408+12*i, 0x2080)
     path.write_bytes(data)
     jobs = [f"explain call:rva:{first+i*6:x} 1" for i in range(guards)]
-    replies = run(exe, path, jobs, mode="--session-compact")
+    replies = run(exe, path, jobs, mode="--session")
     assert len(replies) == guards
     assert all("sub_1000()" in text(row) for row in replies), replies
 
@@ -3228,7 +3228,7 @@ def check_empty_peers(exe, path):
         struct.pack_into("<I", data, 0x98+16, entries[1])
         path.write_bytes(data)
         jobs = points + ["explain entry", points[0]]
-        replies = run(exe, path, jobs, mode="--session-compact")
+        replies = run(exe, path, jobs, mode="--session")
         row = text(replies[0])
         assert row == text(replies[-1]), (groups, replies)
         assert ("sub_1000()" in row) == ("sub_1000()" in text(replies[-2])), replies
@@ -3269,7 +3269,7 @@ def check_forwarded_stack_peers(exe, path):
         append_unwind(data, ["01000000", unwind] + [peer]*(len(groups)-1))
         struct.pack_into("<I", data, 0x98+16, entries[1])
         path.write_bytes(data)
-        replies = run(exe, path, calls + ["explain entry", calls[0]], mode="--session-compact")
+        replies = run(exe, path, calls + ["explain entry", calls[0]], mode="--session")
         line = text(replies[0])
         assert line == text(replies[-1]) and ("sub_1000(" in line) == valid, (groups, replies)
         assert ("sub_1000(" in text(replies[-2])) == valid, replies
@@ -3339,7 +3339,7 @@ def check_msvc_stack_peer(exe, path):
                 struct.pack_into("<Ii", data, 0x4d0+i*8, at, state)
         path.write_bytes(data)
         commands = ["explain entry", "explain 1000", "explain entry"]
-        first, peer, again = run(exe, path, commands, mode="--session-compact")
+        first, peer, again = run(exe, path, commands, mode="--session")
         assert text(first) == text(again) and ("sub_1080(" in text(first)) == valid, (cleanup, first, peer)
 
     check(True, 0x1050)
@@ -3452,7 +3452,7 @@ def check_focused_literals(exe, path):
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
         views = ["explain entry", ask, "next", "explain entry", ask]
-        whole, row, resume, after, again = run(exe, path, views, mode="--session-compact")
+        whole, row, resume, after, again = run(exe, path, views, mode="--session")
         assert text(whole) == text(after) and text(row) == text(again)
         assert "[prior " not in text(whole) + text(resume)
         return text(row), text(whole)
@@ -3719,7 +3719,7 @@ def check_table_writes(exe, path):
         case[pos:pos+len(patch)] = patch
         path.write_bytes(case)
         ask = "explain call:rva:1052 1"
-        row, body, repeat = run(exe, path, [ask, "explain entry 80", ask], mode="--session-compact")
+        row, body, repeat = run(exe, path, [ask, "explain entry 80", ask], mode="--session")
         assert text(row) == text(repeat) and " [prior " not in text(body), (row, body)
         assert "unresolved indirect jump" in row["scope"], row
         assert ("r8d=39" in text(row)) == (not patch), (pos, row)
@@ -3743,7 +3743,7 @@ def check_window_row(exe, path):
         struct.pack_into("<I", data, 0x98+16, base)
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
-        row, follow, _, repeat = run(exe, path, [ask, "next", "explain entry", ask], mode="--session-compact")
+        row, follow, _, repeat = run(exe, path, [ask, "next", "explain entry", ask], mode="--session")
         assert text(row) == text(repeat)
         assert follow["lines"][0]["rva"] == pc+5, (row, follow)
         return text(row)
@@ -3774,7 +3774,7 @@ def check_call_group_history(exe, path):
         struct.pack_into("<I", data, 0x98+16, 0x1010)
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
-        a, body, b = run(exe, path, [ask, "explain entry 1024", ask], mode="--session-compact")
+        a, body, b = run(exe, path, [ask, "explain entry 1024", ask], mode="--session")
         assert text(a) == text(b)
         if live:
             assert text(a) == "sub_1000(r12)" and "rcx=r12\nebp=eax\nsub_1000(rcx)" in text(body)
@@ -3795,7 +3795,7 @@ def check_prior_copies(exe, path):
         struct.pack_into("<I", data, 0x98+16, 0x1010)
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
-        a, body, b = run(exe, path, [ask, "explain entry 32", ask], mode="--session-compact")
+        a, body, b = run(exe, path, [ask, "explain entry 32", ask], mode="--session")
         assert a["lines"] == b["lines"] and "[prior " not in text(body)
         return text(a)
 
@@ -3819,8 +3819,8 @@ def check_selected_image_inputs(exe, path):
         struct.pack_into("<I", data, 0x98+16, 0x1010)
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
-        before, a, asm, b, after = run(exe, path, ["explain entry 32", ask, "function-asm entry 32",
-                                                  ask, "explain entry 32"], mode="--session-compact")
+        before, a, asm, b, after = run(exe, path, ["explain entry 32", ask, "asm func:entry 32",
+                                                  ask, "explain entry 32"], mode="--session")
         assert before["lines"] == after["lines"] and a["lines"] == b["lines"]
         return text(a), text(before), text(asm)
 
@@ -3854,8 +3854,8 @@ def check_selected_flag_bytes(exe, path):
         struct.pack_into("<I", data, 0x98+16, 0x1010)
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
-        a, b, asm, c = run(exe, path, [ask, "explain entry 32", "function-asm entry 32", ask],
-                            mode="--session-compact")
+        a, b, asm, c = run(exe, path, [ask, "explain entry 32", "asm func:entry 32", ask],
+                            mode="--session")
         assert text(a) == text(c)
         return text(a), text(b), asm["lines"]
 
@@ -3884,7 +3884,7 @@ def check_selected_flag_bytes(exe, path):
     assert starts == [0x1000, 0x1020]
     struct.pack_into("<I", data, 0x98+16, 0x1020)
     path.write_bytes(data)
-    a, b = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry 32"], mode="--session-compact")
+    a, b = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry 32"], mode="--session")
     assert text(a).startswith("if sub_1000(") and text(a).endswith(").eax {"), text(a)
     assert "mem8[rsp+40]=setnz@+0x1031" in text(a) and "if sub_1000(" in text(b)
     assert "mem32[rsp+48]=1" in text(a)
@@ -3912,7 +3912,7 @@ def check_open_copies(exe, path):
         struct.pack_into("<I", data, 0x98 + 16, 0x1010)
         path.write_bytes(data)
         one = f"explain call:rva:{pc:x} 1"
-        a, b, again = run(exe, path, [one, "explain entry 24", one], mode="--session-compact")
+        a, b, again = run(exe, path, [one, "explain entry 24", one], mode="--session")
         expected = "call +0x1000" + (f" [in {inputs}]" if inputs else "")
         assert text(a) == text(again) == expected, (store, move, clobber, a)
         assert "sub_1000(" not in text(b) and "rcx=rbx" in text(b), b
@@ -3977,7 +3977,7 @@ def check_selected_copies(exe, path):
         struct.pack_into("<I", data, 0x98 + 16, 0x1010)
         path.write_bytes(data)
         one = f"explain call:rva:{pc:x} 1"
-        a, b, c = run(exe, path, [one, "explain entry 32", one], mode="--session-compact")
+        a, b, c = run(exe, path, [one, "explain entry 32", one], mode="--session")
         assert text(a) == text(c) == f"sub_1000({want})", (setup, middle, a, c)
         assert "sub_1000(rcx)" in text(b) and "eax+=[rcx]" in text(b), b
 
@@ -3991,7 +3991,7 @@ def check_selected_copies(exe, path):
         struct.pack_into("<I", data, 0x98 + 16, 0x1010)
         path.write_bytes(data)
         one = f"explain call:rva:{pc:x} 1"
-        a, b, c = run(exe, path, [one, "explain entry 32", one], mode="--session-compact")
+        a, b, c = run(exe, path, [one, "explain entry 32", one], mode="--session")
         assert text(a) == text(c) == f"sub_1000({want})", (branch, a, c)
         assert "sub_1000(rcx)" in text(b) and "rcx=[rsi+16]" in text(b), b
 
@@ -4039,7 +4039,7 @@ def check_cross_calls(exe, path):
             struct.pack_into("<III", data, 0x98+240+40+8, 40, 0x3000, 40)
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
-        one, tail, _, two = run(exe, path, [ask, "next", "explain entry", ask], mode="--session-compact")
+        one, tail, _, two = run(exe, path, [ask, "next", "explain entry", ask], mode="--session")
         assert text(one) == text(two) and tail["lines"][0]["rva"] == pc+5, (one, tail, two)
         return text(one)
 
@@ -4086,7 +4086,7 @@ def check_peer_save(exe, path):
         struct.pack_into("<I", data, 0x98+16, entries[-1])
         path.write_bytes(data)
         asks = [f"explain call:rva:{k:x} 1" for k in (pc, probe, pc)]
-        a, b, c = run(exe, path, asks, mode="--session-compact")
+        a, b, c = run(exe, path, asks, mode="--session")
         assert text(a) == text(c) and "sub_1000(" not in text(b), (a, b, c)
         return text(a)
 
@@ -4124,11 +4124,11 @@ def check_window_literals(exe, path):
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
         if open_window:
-            row, tail, _, repeat = run(exe, path, [ask, "next", "explain entry", ask], mode="--session-compact")
+            row, tail, _, repeat = run(exe, path, [ask, "next", "explain entry", ask], mode="--session")
             assert text(row) == text(repeat) and "partial: unresolved indirect jump" in row["scope"], row
             assert tail["lines"][0]["rva"] == pc+5, tail
             return text(row)
-        row, _, repeat = run(exe, path, [ask, "explain entry", ask], mode="--session-compact")
+        row, _, repeat = run(exe, path, [ask, "explain entry", ask], mode="--session")
         assert text(row) == text(repeat)
         return text(row)
 
@@ -4173,7 +4173,7 @@ def check_late_calls(exe, path):
     struct.pack_into("<I", data, 0x98 + 16, entry)
     path.write_bytes(data)
     queries = [f"explain call:rva:{sites[i]:x} 1" for i in (301, 300, 299, 256, 255, 301, 298)]
-    rows = [text(v) for v in run(exe, path, queries, mode="--session-compact")]
+    rows = [text(v) for v in run(exe, path, queries, mode="--session")]
     assert rows[0] == rows[3] == rows[4] == rows[5] == "sub_1000(rcx=rsi,rdx=rbx)", rows
     assert "mem32[rsp+32]=2" in rows[1] and "r8d=7" in rows[2], rows
     assert all("sub_1000(" not in v for v in rows[1:3]), rows
@@ -4207,7 +4207,7 @@ def check_mixed_call_budget(exe, path):
         struct.pack_into("<I", data, 0x98 + 16, start)
         path.write_bytes(data)
         commands = [f"explain call:rva:{pc:x} 1" for pc in (site, last)]
-        rows = [text(r) for r in run(exe, path, commands, mode="--session-compact")]
+        rows = [text(r) for r in run(exe, path, commands, mode="--session")]
         assert rows == ["sub_1000(rcx=rbx,edx=4)", "sub_1010(ecx=5)"], rows
 
 
@@ -4241,13 +4241,13 @@ def check_repeated_call_window(exe, path):
         struct.pack_into("<I", data, 0x98 + 16, entry)
         path.write_bytes(data)
         line = "sub_1000(rbx,rdx," + ("r8d" if reads else "3") + ")"
-        first, second = run(exe, path, ["explain 1040 1800", "explain 1040 4096 1800"], mode="--session-compact")
+        first, second = run(exe, path, ["explain 1040 1800", "explain 1040 4096 1800"], mode="--session")
         lines = text(first).splitlines() + text(second).splitlines()
         assert first["limited"] and not second["limited"], len(lines)
         assert lines.count(line) == 540 and lines[-3] == line, (lines.count(line), lines[-10:])
         assert ("r8d=3" in lines[-8:]) == reads, lines[-10:]
         query = f"explain 1040 1 {len(lines)-3}"
-        focused, raw, again = run(exe, path, [query, "asm @1 1", query], mode="--session-compact")
+        focused, raw, again = run(exe, path, [query, "asm @1 1", query], mode="--session")
         assert text(focused) == text(again) == line, (focused, again)
         assert focused["lines"][0]["rva"] == raw["lines"][0]["rva"] == site, (focused, raw)
 
@@ -4269,7 +4269,7 @@ def check_stack_immediates(exe, path):
         focused = f"explain call:rva:{pc:x} 1"
         full = f"explain rva:{start:x} 64"
         first, body, origin, assembly, repeat, again = run(exe, path, [
-            focused, full, f"origin rva:{pc:x},{register}", f"function-asm rva:{start:x} 64",
+            focused, full, f"origin rva:{pc:x},{register}", f"asm func:rva:{start:x} 64",
             focused, full])
         assert first == repeat and body == again
         assert any(line["rva"] == pc for line in assembly["lines"])
@@ -4307,7 +4307,7 @@ def check_stack_immediates(exe, path):
         assert focused == f"{reg}=sub_1000(1).{suffix}", focused
         assert focused in body and "push " not in body and "pop " not in body and "xchg " not in body, body
         assert "push " in assembly and "pop rcx" in assembly and "xchg " in assembly, assembly
-        full, = run(exe, path, ["decompile rva:1010 32"])
+        full, = run(exe, path, ["explain detail=full rva:1010 32"])
         assert "push " in text(full) and "xchg " in text(full), text(full)
     live = pair("6a01 59", "4889c8 c3", after="4889c8")[1]
     assert "push 1\npop rcx" in live and "rax=rcx" in live, live
@@ -4329,7 +4329,7 @@ def check_register_transfers(exe, path):
         data, _ = program([leaf, prefix + direct(0xe8, pc, 0x1000) + bytes.fromhex("4883c428 c3")])
         struct.pack_into("<I", data, 0x98 + 16, start)
         path.write_bytes(data)
-        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session")
         return text(row)
 
     # Moving a value is not consumption. Both sides of an exchange
@@ -4474,7 +4474,7 @@ def variable_stack(exe, path, probe, guard):
     def match(expected, **case):
         target, pc = image(**case)
         ask = f"explain call:rva:{pc:x} 1"
-        first, whole, again = run(exe, path, [ask, "explain entry", ask], mode="--session-compact")
+        first, whole, again = run(exe, path, [ask, "explain entry", ask], mode="--session")
         assert text(first) == text(again), (first, again)
         for item in (first, whole):
             line = text(item)
@@ -4541,7 +4541,7 @@ def variable_stack(exe, path, probe, guard):
         store, pc = image(origin=True, tail=tail, **case)
         ask = f"origin rva:{pc:x},mem32[rsp+32]"
         point = f"origin rva:{pc:x},mem32[rbp-32]"
-        first, other, again = run(exe, path, [ask, point, ask], mode="--session-compact")
+        first, other, again = run(exe, path, [ask, point, ask], mode="--session")
         assert first["lines"] == again["lines"]
         if expected:
             assert first["lines"] == [{"rva": store, "text": "u32(7)"}], first
@@ -5048,7 +5048,7 @@ def check_helper_return_width(exe, path):
         path.write_bytes(data)
         command = f"explain call:rva:{pc:x} 1"
         first, _, _, last = run(exe, path, [command, "explain 1000", "explain 1020", command],
-                                mode="--session-compact")
+                                mode="--session")
         assert text(first) == text(last)
         return text(first)
 
@@ -5222,7 +5222,7 @@ def check_string_count_literals(exe, path):
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
         row, source, body, again = run(exe, path, [ask, f"origin rva:{pc:x},rcx", "explain entry", ask],
-                                      mode="--session-compact")
+                                      mode="--session")
         assert text(row) == text(again) and "[prior " not in text(body)
         return text(row), text(source), text(body)
 
@@ -5255,7 +5255,7 @@ def check_recursive_stack_writes(exe, path):
         struct.pack_into("<I", data, 0x98 + 16, 0x1000)
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
-        first, body, repeat = run(exe, path, [ask, "explain entry", ask], mode="--session-compact")
+        first, body, repeat = run(exe, path, [ask, "explain entry", ask], mode="--session")
         assert text(first) == text(repeat) and "[prior " not in text(body)
         return text(first)
 
@@ -5275,7 +5275,7 @@ def check_recursive_and_atomic(exe, path):
         code = bytes.fromhex("48 83 ec 28 85 c9 74 0a 01 ca 83 e9 01")
         code += direct(0xe8, start+len(code), start+offset) + bytes.fromhex("31 c0 48 83 c4 28 c3")
         pe_call(exe, path, [code], "b9 03000000 ba 07000000", ("_Z5totalii",), (start, 0x1000))
-        body, asm = run(exe, path, ["explain 1020 32", "function-asm 1020 32"])
+        body, asm = run(exe, path, ["explain 1020 32", "asm func:1020 32"])
         assert ("total(" in text(body)) == (offset == 0), body
         assert f"call +0x{start+offset:x}" in text(asm), asm
 
@@ -5287,7 +5287,7 @@ def check_recursive_and_atomic(exe, path):
     code += direct(0xe8, ip, start) + bytes.fromhex("31 d2") + bytes.fromhex("01 ca 31 ca") * 7
     code += bytes.fromhex("89 d0 48 83 c4 28 c3")
     pe_call(exe, path, [code], "b9 03000000 ba 07000000", ("_Z5totalii",), (start, 0x1000))
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         listing, selected, after, home, second, expected, following = run(exe, path, [
             "calls direct:1020", "explain @1", "next", "explain 1020", "next", "next", "next"], mode=mode)
         assert listing["lines"][0]["rva"] == ip
@@ -5343,7 +5343,7 @@ def check_stack_load_literals(exe, path):
         set_call_literal(data, "Q", 0x1234567890abcdef, writable, reloc)
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
-        row, body, again = run(exe, path, [ask, "explain entry", ask], mode="--session-compact")
+        row, body, again = run(exe, path, [ask, "explain entry", ask], mode="--session")
         assert text(row) == text(again)
         return text(body), text(row)
 
@@ -5406,7 +5406,7 @@ def check_copied_store_literals(exe, path):
         ask = f"explain call:rva:{pc:x} 1"
         origin = f"origin rva:{pc:x},mem64[rsp+32]"
         body, row, value, again, repeat = run(exe, path, ["explain entry", ask, origin, ask, "explain entry"],
-                                              mode="--session-compact")
+                                              mode="--session")
         assert text(row) == text(again) and text(body) == text(repeat)
         assert "[prior " not in text(body) and "sub_1000(" not in text(row)
         return text(row), text(value)
@@ -5457,7 +5457,7 @@ def check_scalar_constants(exe, path):
         set_call_literal(data, kind, number, writable, reloc)
         path.write_bytes(data)
         cmd = f"explain call:rva:{pc:x} 1"
-        row, assembly, again = run(exe, path, [cmd, "function-asm entry 24", cmd], mode="--session-compact")
+        row, assembly, again = run(exe, path, [cmd, "asm func:entry 24", cmd], mode="--session")
         assert text(row) == text(again)
         assert any(line["rva"] == 0x1014 for line in assembly["lines"])
         return text(row)
@@ -5760,7 +5760,7 @@ def check_cleanup_inputs(exe, path):
         pad += b"\xff\x15" + struct.pack("<i", 0x22c0-0x1018-len(pad)-6)
         data[0x218:0x218+len(pad)] = pad
         path.write_bytes(data)
-        shown = text(run(exe, path, ["explain 1000"], mode="--session-compact")[0])
+        shown = text(run(exe, path, ["explain 1000"], mode="--session")[0])
         assert ("EH sub_1050(ecx,edx)" in shown) == valid, (setup, reads, offset, shown)
 
     def cleanup(setup, offset, target, tail="", save=0x30):
@@ -5781,7 +5781,7 @@ def check_cleanup_inputs(exe, path):
         data[0x218:0x218+len(pad)] = pad
         path.write_bytes(data)
         query = f"explain call:rva:{pc:x} 1"
-        first, normal, repeat = run(exe, path, [query, "explain 1000", query], mode="--session-compact")
+        first, normal, repeat = run(exe, path, [query, "explain 1000", query], mode="--session")
         assert first == repeat and text(first).startswith("EH "), first
         if tail:
             assert "unresolved indirect jump" in normal["scope"], normal
@@ -5921,7 +5921,7 @@ def check_remote_trials(exe, path):
         struct.pack_into("<I", data, 0x98+16, callers[0][0])
         path.write_bytes(data)
         queries = [f"explain call:rva:{pc:x} 1" for pc in where]
-        result = run(exe, path, queries + queries[::-1], mode="--session-compact")
+        result = run(exe, path, queries + queries[::-1], mode="--session")
         rows = [text(x) for x in result]
         assert rows == rows[::-1], rows
         assert all(("sub_1000(" in row) == expect for row in rows), rows
@@ -5963,7 +5963,7 @@ def check_indirect_child(exe, path):
         data[0x40c:0x418] = data[0x418:0x424]
         struct.pack_into("<I", data, 0x98+140, 24)
         path.write_bytes(data)
-        view, = run(exe, path, ["explain entry"], mode="--session-compact")
+        view, = run(exe, path, ["explain entry"], mode="--session")
         assert ("sub_1000(rdi,xmm1.f64)" in text(view)) == valid, view
 
 
@@ -6055,7 +6055,7 @@ def check_stack_scalar_types(exe, path):
     show(mem)
     pc = 0x1020 + 4 + len(bytes.fromhex(prep)) + 8
     focus = f"explain call:rva:{pc:x} 1"
-    one, body, asm, two = run(exe, path, [focus, "explain 1020", "function-asm 1020 64", focus])
+    one, body, asm, two = run(exe, path, [focus, "explain 1020", "asm func:1020 64", focus])
     assert one == two and "mem32[rsp+32]=0x3f800000" in text(one)
     assert "f32(1)" in text(body) and "0x3f800000" in text(asm).lower()
 
@@ -6084,7 +6084,7 @@ def check_stack_scalar_types(exe, path):
             set_call_literal(data, "f" if width == 32 else "d", number, offset=0x28, **attrs)
         path.write_bytes(data)
         focus = f"explain call:rva:{pc:x} 1"
-        one, body, two = run(exe, path, [focus, "explain entry 64", focus], mode="--session-compact")
+        one, body, two = run(exe, path, [focus, "explain entry 64", focus], mode="--session")
         assert one["lines"] == two["lines"] and "entry.xmm" not in text(body)
         return text(one)
 
@@ -6145,7 +6145,7 @@ def check_focused_scalar_sources(exe, path):
         struct.pack_into("<I", data, 0x98 + 16, starts[1])
         path.write_bytes(data)
         focus = f"explain call:rva:{pc:x} 1"
-        first, whole, again = run(exe, path, [focus, "explain entry 64", focus], mode="--session-compact")
+        first, whole, again = run(exe, path, [focus, "explain entry 64", focus], mode="--session")
         assert first["lines"] == again["lines"] and "[prior " not in text(whole)
         return text(first)
 
@@ -6214,7 +6214,7 @@ def check_focused_scalar_sources(exe, path):
             data[0x424:0x428] = bytes.fromhex("01000000")
         path.write_bytes(data)
         focus = f"explain call:rva:{pc:x} 1"
-        first, whole, again = run(exe, path, [focus, "explain entry 64", focus], mode="--session-compact")
+        first, whole, again = run(exe, path, [focus, "explain entry 64", focus], mode="--session")
         assert first["lines"] == again["lines"] and "[prior " not in text(whole) and "entry.xmm" not in text(whole)
         return text(first), first["scope"]
 
@@ -6387,7 +6387,7 @@ def check_dispatch_inputs(exe, path):
         if conflict:
             data[0x258:0x260] = bytes.fromhex("4c 89 c1") + direct(0xe9, 0x105b, 0x1070)
         path.write_bytes(data)
-        line, = run(exe, path, ["explain call:rva:1070 1"], mode="--session-compact")
+        line, = run(exe, path, ["explain call:rva:1070 1"], mode="--session")
         assert ("sub_1080(rcx)" if conflict else "sub_1080(entry.rcx)") in text(line), line
 
 
@@ -6419,7 +6419,7 @@ def check_bounded_frame_indices(exe, path):
         struct.pack_into("<III", data, section+8, 32, 0x2000, 32)
         path.write_bytes(data)
         query = f"explain call:rva:{pc:x} 1"
-        first, _, again = run(exe, path, [query, "explain 1030", query], mode="--session-compact")
+        first, _, again = run(exe, path, [query, "explain 1030", query], mode="--session")
         assert first["lines"] == again["lines"]
         if valid:
             assert text(first) == "sub_1030(rbx,edx=2,3,4,mem32[rsp+32]=7)", (guard, access, first)
@@ -6455,7 +6455,7 @@ def check_loop_switch_inputs(exe, path):
         variant[0x248:0x248+len(case)] = case
         path.write_bytes(variant)
         query = f"explain call:rva:{pc:x} 1"
-        first, body, again = run(exe,path,[query,"explain 1000",query],mode="--session-compact")
+        first, body, again = run(exe,path,[query,"explain 1000",query],mode="--session")
         assert first["lines"] == again["lines"]
         expected = "sub_1000(rbx,edx=2,3,4,mem32[rsp+32]=7)"
         if change or entry != 0x100a:
@@ -6501,7 +6501,7 @@ def check_window_switch_inputs(exe, path):
         struct.pack_into("<III", data, section+8, 40, 0x2000, 40)
         path.write_bytes(data)
         query = f"explain call:rva:{pc:x} 1"
-        first, _, again = run(exe, path, [query, "explain 1000", query], mode="--session-compact")
+        first, _, again = run(exe, path, [query, "explain 1000", query], mode="--session")
         assert first["lines"] == again["lines"]
         if fault:
             assert "sub_1000(" not in text(first), (fault, first)
@@ -6543,7 +6543,7 @@ def check_shared_switch_inputs(exe, path):
         variant[0x280:0x280+len(tail)] = tail
         struct.pack_into("<I", variant, 0x4e4, 0x1080+len(tail))
         path.write_bytes(variant)
-        first, _, again = run(exe,path,[query,"guards 1000",query],mode="--session-compact")
+        first, _, again = run(exe,path,[query,"guards 1000",query],mode="--session")
         assert first == again
         if invalid or extra:
             assert "sub_1000(" not in text(first), first
@@ -7125,7 +7125,7 @@ def check_focused_stack_entries(exe, path):
     narrow = "4d89c5 85c0 7403 4589c5"
 
     def inspect(prefix, after="", *, wide=False, store64=False, last=False, delayed=None,
-                mode="--session-compact"):
+                mode="--session"):
         child = bytes.fromhex(("488b442428" if wide else "8b442428") +
                               " 0301 03c2 4401c0 4401c8 85c0 7406 ff2500010000 c3")
         head = bytes.fromhex("4883ec38 " + prefix)
@@ -7148,7 +7148,7 @@ def check_focused_stack_entries(exe, path):
         assert body["lines"] == old["lines"], (body, old)
         return text(first), first.get("scope", "")
 
-    for mode in ("--session-compact", "--session"):
+    for mode in ("--session", "--session=full"):
         assert inspect(same, mode=mode)[0].endswith(",entry.r8d)")
         assert inspect(same, "4d89cd", mode=mode)[0].endswith(",entry.r8d)")
         assert inspect(same, last=True, mode=mode)[0].endswith(",entry.r8d)")
@@ -7212,7 +7212,7 @@ def check_focused_stack_entries(exe, path):
 def check_focused_origins(exe, path):
     # A one-line selection has no surrounding assignments. Publish only
     # the bits common to all incoming paths at the actual CALL.
-    def select(setup="", *, mode="--session-compact", delayed=None, reverse=False, save="48 89 d3"):
+    def select(setup="", *, mode="--session", delayed=None, reverse=False, save="48 89 d3"):
         head = bytes.fromhex("48 83 ec 28")
         if delayed is not None:
             head += bytes.fromhex(save)
@@ -7236,7 +7236,7 @@ def check_focused_origins(exe, path):
             assert body["lines"] == old["lines"] and first["lines"] == after["lines"]
         return text(first), text(body), first.get("scope", "")
 
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         assert select(mode=mode)[0] == "sub_1000(entry.rcx)"
         line, body, _ = select("48 89 d1", mode=mode, reverse=True)
         assert line == "sub_1000(entry.rdx)" and "sub_1000(rdx)" in body, (line, body)
@@ -7309,7 +7309,7 @@ def check_focused_origins(exe, path):
         struct.pack_into("<Q", data, 0x700 + 64 + 32, 0x50 + len(caller))
         struct.pack_into("<QQ", data, 0x448 + 8, 0x1050, len(caller))
         path.write_bytes(data)
-        line, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+        line, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session")
         assert text(line) == f"add_tax({expected})", line
 
 
@@ -7327,7 +7327,7 @@ def check_direct_math(exe, path):
         add_crt_import(data, "ucrtbase.dll", name)
         path.write_bytes(data)
         cmd = f"explain call:rva:{where:x} 1"
-        row, brief, raw, again = run(exe, path, [cmd, "explain entry", "function-asm entry 32", cmd], mode="--session-compact")
+        row, brief, raw, again = run(exe, path, [cmd, "explain entry", "asm func:entry 32", cmd], mode="--session")
         call = f"iat[ucrtbase.dll!{name}]({expected[name]})"
         assert text(row) == text(again) == call and call in text(brief), (row, brief)
         assert any(x["rva"] == where and "call [" in x["text"] for x in raw["lines"]), raw
@@ -7336,7 +7336,7 @@ def check_direct_math(exe, path):
         data, _ = program([body if change != "register" else prep + bytes.fromhex("ffd0 4883c428 c3")])
         add_crt_import(data, "ucrtbase.dll", "sinf", writable=change == "writable", delayed=change == "delayed")
         path.write_bytes(data)
-        row = json.loads(subprocess.check_output([exe, path, "--session-compact"], input=(cmd+"\n").encode(),
+        row = json.loads(subprocess.check_output([exe, path, "--json=v1", "--session"], input=(cmd+"\n").encode(),
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
         assert "error" in row, (change, row)
 
@@ -7357,7 +7357,7 @@ def check_fixed_helper(exe, path):
         struct.pack_into("<I", data, 0x98+16, entry)
         add_crt_import(data, "ucrtbase.dll", "sin")
         path.write_bytes(data)
-        first, middle = run(exe, path, ["explain entry", "explain 1000"], mode="--session-compact")
+        first, middle = run(exe, path, ["explain entry", "explain 1000"], mode="--session")
         assert entries[-1] == entry
         assert ("sub_1000(6)" in text(first)) == (not extra), (first, middle)
 
@@ -7386,7 +7386,7 @@ def check_math_import(exe, path):
         struct.pack_into("<I", data, 0x98+16, entries[-2])
         add_crt_import(data, module, symbol, **options)
         path.write_bytes(data)
-        rows = run(exe, path, [*commands, "explain 1000", commands[0]], mode="--session-compact")
+        rows = run(exe, path, [*commands, "explain 1000", commands[0]], mode="--session")
         first = text(rows[0])
         assert first == text(rows[-1]), rows
         # Only the layout is shared. Each load address is local to the
@@ -7429,7 +7429,7 @@ def check_declared_scalar_cache(exe, path):
     struct.pack_into("<I", data, 0x98+16, 0x1010)
     add_crt_import(data, "ucrtbase.dll", "floor")
     path.write_bytes(data)
-    first, other, again = run(exe, path, ["explain 1010", "explain 1020", "explain 1010"], mode="--session-compact")
+    first, other, again = run(exe, path, ["explain 1010", "explain 1020", "explain 1010"], mode="--session")
     assert "floor(xmm0.f64)" in text(first) and text(first) == text(other) == text(again), (first, other, again)
 
 
@@ -7522,7 +7522,7 @@ def check_empty_terminal(exe, path):
         path.write_bytes(data)
         point = f"explain call:rva:{pc:x} 1"
         body = f"explain {entry:x}"
-        first, full, repeat = run(exe, path, [point, body, point], mode="--session-compact")
+        first, full, repeat = run(exe, path, [point, body, point], mode="--session")
         assert text(first) == text(repeat), (first, repeat)
         shown = f"sub_{target:x}()"
         assert (shown in text(first)) == (shown in text(full)), (first, full)
@@ -7584,7 +7584,7 @@ def check_empty_terminal(exe, path):
         data[0x44c:0x454] = bytes((255, 255, 1, 4, 14, 2, 22, action))
         data[0x4c0:0x4c8] = bytes.fromhex("01 04 01 00 04 42 00 00")
         path.write_bytes(data)
-        view = text(run(exe, path, ["explain entry"], mode="--session-compact")[0])
+        view = text(run(exe, path, ["explain entry"], mode="--session")[0])
         assert ("sub_1050()" in view) == valid, (save, pad, action, view)
 
 
@@ -7738,7 +7738,7 @@ def check_restored_register_exit(exe, path):
         path.write_bytes(data)
         point = f"explain call:rva:{pc:x} 1 source-map"
         row, view, asm, again = run(exe, path, [point, "explain entry 48 source-map",
-                                               "function-asm entry 48", point])
+                                               "asm func:entry 48", point])
         assert row == again and "mov ecx, 0x07" in text(asm)
         assert ("sub_1000(ecx=7)" in text(view)) == valid, (close, save, setup, row, view)
         assert ("sub_1000(ecx=7)" in text(row)) == valid, (close, save, setup, row, view)
@@ -7772,7 +7772,7 @@ def check_tail_writes(exe, path):
         struct.pack_into("<III", data, 0x98 + 240 + 40 + 8, size, 0x2000, size)
         path.write_bytes(data)
         focus = f"explain call:rva:{pc:x} 1"
-        first, body, raw, again = run(exe, path, [focus, "explain 1010", "function-asm 1010 48", focus])
+        first, body, raw, again = run(exe, path, [focus, "explain 1010", "asm func:1010 48", focus])
         assert first == again and "unresolved indirect jump" in body["scope"], body
         assert "mov edx, 0x5D" in text(raw), raw
         return text(first)
@@ -8071,10 +8071,10 @@ def check_return_storage_display(exe, path):
     call_line = next(line for line in text(visible).splitlines() if "call " in line)
     assert call_line == f"call +0x{writer_at:x} -> writeValue [in edx=7]", visible
 
-    assembly, calls = run(exe, path, [f"function-asm rva:{immediate:x} 32", f"calls rva:{immediate:x} 32"])
+    assembly, calls = run(exe, path, [f"asm func:rva:{immediate:x} 32", f"calls rva:{immediate:x} 32"])
     call_at = immediate + len(setup)
     row_index = next(i for i, row in enumerate(assembly["lines"]) if row["rva"] == call_at)
-    cold_asm, = run(exe, path, [f"function-asm rva:{immediate:x} 1 {row_index}"])
+    cold_asm, = run(exe, path, [f"asm func:rva:{immediate:x} 1 {row_index}"])
     assert cold_asm["lines"] == [assembly["lines"][row_index]] and calls["lines"][0]["rva"] == call_at
     pages = run(exe, path, [f"explain rva:{immediate:x} 1 {i}" for i in range(len(text(visible).splitlines()))])
     cold_call = next(row for page in pages for row in page.get("lines", []) if "call " in row["text"])
@@ -8108,12 +8108,12 @@ def check_win64_homes(exe, path):
         path.write_bytes(data)
 
         query = f"explain rva:{entry:x} 32"
-        visible, assembly, calls, repeat = run(exe, path, [query, f"function-asm rva:{entry:x} 32",
+        visible, assembly, calls, repeat = run(exe, path, [query, f"asm func:rva:{entry:x} 32",
                                                          f"calls rva:{entry:x} 32", query])
         assert visible == repeat
         assert calls["lines"][0]["rva"] == site
         raw_index = next(i for i, row in enumerate(assembly["lines"]) if row["rva"] == site)
-        cold_asm, = run(exe, path, [f"function-asm rva:{entry:x} 1 {raw_index}"])
+        cold_asm, = run(exe, path, [f"asm func:rva:{entry:x} 1 {raw_index}"])
         assert cold_asm["lines"] == [assembly["lines"][raw_index]]
         return text(visible)
 

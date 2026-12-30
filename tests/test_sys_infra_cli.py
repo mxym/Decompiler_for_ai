@@ -49,25 +49,44 @@ def check(exe, root):
         return result
 
     def stream(*commands, v2=True, compact=True, path=pe):
-        mode = "--session-compact" if compact else "--session"
-        proc = run(path, mode, "--json-v2" if v2 else "--json", stdin=("\n".join(commands) + "\n").encode())
+        mode = "--session" if compact else "--session=full"
+        proc = run(path, mode, "--json" if v2 else "--json=v1", stdin=("\n".join(commands) + "\n").encode())
         result = list(map(json.loads, proc.stdout.splitlines()))
         assert len(result) == len(commands) and not proc.stderr, (commands, result, proc.stderr)
         return result
 
-    grammar = json.loads(run("--help=json").stdout)["commands"]
+    registry = json.loads(run("--help=json").stdout)
+    grammar = registry["commands"]
     names = [c["name"] for c in grammar]
     assert len(names) == len(set(names))
-    assert {"functions", "symbols", "switches", "exports", "max-depth", "ghidra", "source-map"} <= set(names)
+    assert {"functions", "symbols", "switches", "exports", "region", "detail", "source-map"} <= set(names)
+    assert [item["name"] for item in registry["experimental"]] == ["gpu"]
+    assert "gpu" not in names
+    removed = {"ghidra": "=entry", "report-lang": "=zh", "header-first": "", "json-v2": "",
+               "json-errors": "", "session-compact": "", "decompile": "=entry", "function-asm": "=entry",
+               "linear-asm": "=all", "search-in": "=.text", "search-next": ""}
+    assert not set(names).intersection(removed)
+    for name, tail in removed.items():
+        fail = run(pe, "--" + name + tail, "--json", status=2)
+        assert not fail.stdout and "unknown" in json.loads(fail.stderr)["error"]["message"]
+    for name in ("ghidra", "decompile", "function-asm", "linear-asm", "search-next", "search-in"):
+        err, = stream(name + " entry")
+        assert "unknown session command" in err["error"]["message"]
     session_grammar, detail = stream("help", "help xref")
     assert session_grammar["schema_version"] == detail["schema_version"] == "2.0"
     assert session_grammar["commands"] == [c for c in grammar if "session" in c]
     assert detail["commands"] == [c for c in grammar if c["name"] == "xref"]
     table = run("--help=commands").stdout.decode().replace("\r\n", "\n")
+    assert table.splitlines() == ["  /  ".join(cmd[k] for k in ("option", "session") if k in cmd)
+                                  for cmd in grammar]
+    assert "--gpu" not in table
     docs = Path(__file__).resolve().parents[1] / "docs" / "CLI.md"
     contract = docs.read_text(encoding="utf-8").split("<!-- BEGIN DFA COMMANDS -->\n", 1)[1]
     assert contract.split("\n<!-- END DFA COMMANDS -->", 1)[0] == "```text\n" + table + "```"
     help_text = run("--help").stdout.decode()
+    assert "Experimental" in help_text and "--gpu=" in help_text
+    assert all("--" + name not in help_text for name in removed if name != "search-in")
+    assert "--search-in=" not in help_text
     for entry in grammar:
         for key in ("option", "session"):
             if key in entry:
@@ -75,49 +94,70 @@ def check(exe, root):
 
     elf = root / "program.elf"
     elf.write_bytes(elf_image())
-    joined = json.loads(run(pe, "--header-first", "--explain=entry", "--json=v2").stdout)
-    assert joined["header"]["at"] == joined["result"]["lines"][0]["at"] == "0x1000"
-    assert joined["header"]["machine"] == json.loads(run(elf, "--header", "--json-v2").stdout)["machine"] == "x86_64"
-    assert joined["result"]["next"] is None and joined["schema_version"] == "2.0"
-    data = json.loads(run(pe, "--bytes=entry", "--native-limit=3", "--json-v2").stdout)
+    header = json.loads(run(pe, "--header", "--json").stdout)
+    result = json.loads(run(pe, "--explain=entry", "--json=v2").stdout)
+    assert result == json.loads(run(pe, "--explain=entry", "--json").stdout)
+    assert header["at"] == result["lines"][0]["at"] == "0x1000"
+    assert header["machine"] == json.loads(run(elf, "--header", "--json").stdout)["machine"] == "x86_64"
+    assert result["next"] is None and result["schema_version"] == "2.0"
+    data = json.loads(run(pe, "--bytes=entry", "--native-limit=3", "--json").stdout)
     assert data["at"] == "0x1000" and data["next"]["at"].startswith("0x1003..")
-    # Ordinary v1 output remains two documents in the legacy streaming form.
-    assert len(run(pe, "--header-first", "--json").stdout.splitlines()) == 2
+    assert json.loads(run(pe, "--asm=entry", "--json=v1").stdout)["lines"][0]["rva"] == 0x1000
+    default = json.loads(run(pe, "--session", stdin=b"explain entry\n").stdout)
+    assert default == stream("explain entry")[0] and default["schema_version"] == "2.0"
+    concise, expanded = stream("explain entry", "explain detail=full entry")
+    rows = run(pe, "--session", "--detail=full", stdin=b"explain entry\nexplain detail=compact entry\n")
+    assert list(map(json.loads, rows.stdout.splitlines())) == [expanded, concise]
+    assert json.loads(run(pe, "--detail=full", "--json").stdout) == json.loads(
+        run(pe, "--explain=entry", "--detail=full", "--json").stdout)
+    for addr in ("entry", "func:entry", "section:.text", "linear:entry", "0x1000..0x1008", "all"):
+        body = json.loads(run(pe, "--asm=" + addr, "--native-limit=2", "--json").stdout)
+        assert body == stream("asm " + addr + " 2", compact=False)[0], addr
+    for bad in ("--asm=func:", "--asm=section:entry", "--asm=section:all", "--asm=0x1000..",
+                "--asm=func:0x1000..0x1004", "--asm=linear:", "--detail=other",
+                "--asm=linear:all@0x1000", "--asm=linear:__text", "--asm=func:all", "--asm=section:L1000",
+                "--source-map=compact", "--source-map=on", "--region=.rdata", "--session=invalid", "--search"):
+        msg = run(pe, bad, "--json", status=2)
+        assert not msg.stdout and json.loads(msg.stderr)["error"]["kind"] == "usage", bad
+    run(pe, "--asm=entry", "--detail=full", "--json", status=2)
+    run(pe, "--asm=func:entry", "--native-limit=all", "--json", status=2)
+    run(pe, "--asm=0x1000..1008", "--json", status=2)
+    run(pe, "--asm=func:entry,1008", "--json", status=2)
+    run(pe, "--search", "a", "--region=.text", "--region=.rdata", "--json", status=2)
+    for bad, implied in [("--unknown", "--session"), ("--asm=entry", "--source-map"),
+                         ("--native-limit=0", "--asm=-")]:
+        proc = run(pe, bad, implied, status=2)
+        assert json.loads(proc.stderr)["error_schema_version"] == "2.0" and not proc.stdout
 
-    # All execution paths have a machine-readable error contract. A rejected
-    # command must never consume a subsequent input line.
-    for mode, bad, good in [("--session", "bad", "asm entry 1"),
-                            ("--session-compact", "search   ", "asm entry 1"),
+    # Recoverable stream errors occupy exactly one response. The next
+    # request still runs and stderr stays free of duplicate responses.
+    for mode, bad, good in [("--session=full", "bad", "asm entry 1"),
+                            ("--session", "search   ", "asm entry 1"),
                             ("--asm=-", "nonsense", "entry"), ("--xref=-", "nonsense", "entry")]:
         code = 2 if mode.startswith("--session") else 3
-        proc = run(pe, mode, "--json-errors", stdin=f"{bad}\n{good}\n".encode(), status=code)
+        proc = run(pe, mode, "--json", stdin=f"{bad}\n{good}\n".encode())
         line, ok = map(json.loads, proc.stdout.splitlines())
-        assert line == json.loads(proc.stderr)
-        assert line["error_schema_version"] == "1.0" and line["error"]["line"] == 1
+        assert not proc.stderr and line["error_schema_version"] == "2.0" and line["error"]["line"] == 1
         assert line["error"]["code"] == code and "lines" in ok
-    proc = run(pe, "--session", "--json-v2", "--json-errors", status=2,
-               stdin=b"asm 1000\n\xff\n" + b"x"*65537 + b"\nasm entry 1\n")
-    errors = list(map(json.loads, proc.stderr.splitlines()))
-    assert [e["error"]["line"] for e in errors] == [1, 2, 3] and "accepted" in errors[0]["error"]
+    proc = run(pe, "--session", stdin=b"asm 1000\n\xff\n" + b"x"*65537 + b"\nasm entry 1\n")
+    *errors, ok = map(json.loads, proc.stdout.splitlines())
+    assert not proc.stderr and [e["error"]["line"] for e in errors] == [1, 2, 3]
+    assert "accepted" in errors[0]["error"] and ok["lines"][0]["at"] == "0x1000"
     assert all(e["error_schema_version"] == "2.0" and not e["error"]["retryable"] for e in errors)
-    assert list(map(json.loads, proc.stdout.splitlines()))[:-1] == errors
-    assert json.loads(proc.stdout.splitlines()[-1])["lines"][0]["at"] == "0x1000"
-    assert json.loads(run(pe, "--json-v2", "--asm=1000", status=2).stderr)["error"]["stage"] == "argument_parsing"
-    assert json.loads(run(pe, "--json-v2", "--asm=dec:4096").stdout)["lines"][0]["at"] == "0x1000"
+    assert json.loads(run(pe, "--json", "--asm=1000", status=2).stderr)["error"]["stage"] == "argument_parsing"
+    assert json.loads(run(pe, "--json", "--asm=dec:4096").stdout)["lines"][0]["at"] == "0x1000"
     err = run(pe, "--json=v2", "--json=v1", status=2)
     assert "conflicting" in json.loads(err.stderr)["error"]["message"]
-    partial = run(pe, "--function-asm=entry,no_such_name", "--json-errors", status=3)
-    assert json.loads(partial.stderr)["error"]["code"] == 3 and b"call" in partial.stdout
-    for version in ("--json", "--json-v2"):
-        for command, row, stage in (("--function-asm=entry,no_such_name", b"", "native"),
-                                    ("--function-asm=-", b"entry,no_such_name\n", "batch"),
-                                    ("--session", b"function-asm entry,no_such_name\n", "session")):
-            partial = run(pe, version, command, "--json-errors", stdin=row, status=3)
+    for version in ("--json=v1", "--json"):
+        for command, row, stage in (("--asm=func:entry,no_such_name", b"", "native"),
+                                    ("--asm=func:-", b"entry,no_such_name\n", "batch"),
+                                    ("--session", b"asm func:entry,no_such_name\n", "session")):
+            partial = run(pe, version, command, stdin=row)
             batch = json.loads(partial.stdout)
             good, bad = batch["functions"]
-            assert good["answer"]["lines"] and bad["answer"] == json.loads(partial.stderr)
-            assert bad["answer"]["error"]["stage"] == stage
-            if version == "--json-v2":
+            assert good["answer"]["lines"] and "error" in bad["answer"] and not partial.stderr
+            if version == "--json":
+                assert bad["answer"]["error"]["stage"] == stage and bad["answer"]["error"]["code"] == 3
                 assert batch["coverage"]["status"] == "partial"
                 assert "incomplete function in batch" in batch["coverage"]["unresolved"]
 
@@ -141,13 +181,13 @@ def check(exe, root):
         assert [row["at"] for row in whole["lines"]] == ["0x1025", "0x1055", "0x1085"]
         assert whole["lines"] == head["lines"] + middle["lines"] + last["lines"]
         assert suffix["coverage"]["status"] == "view"
-        resumed = json.loads(run(catalog, "--switches=" + head["next"]["at"], "--json-v2").stdout)
+        resumed = json.loads(run(catalog, "--switches=" + head["next"]["at"], "--json").stdout)
         assert resumed["lines"] == whole["lines"][1:]
         for page in (head, middle, last, whole, resumed):
             assert page["coverage"]["status"] == expected, page
     catalog.write_bytes(exported(leaf()))
     for verb in ("functions", "symbols", "exports"):
-        by_name = json.loads(run(catalog, f"--{verb}=WaL", "--json-v2").stdout)
+        by_name = json.loads(run(catalog, f"--{verb}=WaL", "--json").stdout)
         assert by_name["lines"] == [{"at": "0x1000", "text": "walk"}]
     site, instruction = stream("switches", "asm @sym:1 1", path=catalog)
     assert site["lines"][0]["at"] == instruction["lines"][0]["at"] == "0x1032"
@@ -179,7 +219,7 @@ def check(exe, root):
             q = stream(direct, f"xref {address:#x} 1", "explain @1 1 source-map=full", "next",
                        "asm @ref:1 1", "explain @ref:1 3 source-map=delta", direct,
                        "explain @ref:1 1", "explain @ref:1 1 1", "explain entry 1 1",
-                       f"explain call:{ip:#x} 1", "decompile @ref:1 1 source-map", "next",
+                       f"explain call:{ip:#x} 1", "explain detail=full @ref:1 1 source-map", "next",
                 path=data_site, compact=compact)
             assert q[0]["lines"] == q[6]["lines"] != q[7]["lines"], q
             assert q[1]["lines"][0]["at"] == q[4]["lines"][0]["at"] == hex(ip)
@@ -203,7 +243,7 @@ def check(exe, root):
     for compact in (False, True):
         calls, focus, point, later, after = stream(
             "calls direct:entry", "explain @call:1 1 source-map", f"explain call:{ip:#x} 1 source-map",
-            "decompile @call:1 1 source-map", "next", path=distinct, compact=compact)
+            "explain detail=full @call:1 1 source-map", "next", path=distinct, compact=compact)
         assert calls["lines"][0]["at"] == hex(ip)
         assert focus["lines"] == point["lines"] and "edx=1" in focus["lines"][0]["text"], focus
         assert hex(ip) in later["lines"][0]["src"][0] and after["lines"][0]["at"] == hex(ip + 5), later
@@ -217,13 +257,13 @@ def check(exe, root):
 
     # The same selection has the same address and context in every JSON v2
     # view. A section cannot borrow preview bytes from its predecessor.
-    direct = json.loads(run(pe, "--search=hello", "--json-v2").stdout)
+    direct = json.loads(run(pe, "--search=hello", "--json").stdout)
     assert direct["coverage"] == {"status": "searched", "unresolved": []}
-    capped = json.loads(run(pe, "--search=hello", "--search-limit=1", "--json-v2").stdout)
+    capped = json.loads(run(pe, "--search=hello", "--search-limit=1", "--json").stdout)
     assert capped["limited"] and capped["coverage"] == {"status": "partial", "unresolved": ["match limit reached"]}
-    scoped = json.loads(run(pe, "--search=hello", "--search-in=.rdata", "--json-v2").stdout)
+    scoped = json.loads(run(pe, "--search", "hello", "--region=.rdata", "--json").stdout)
     for compact in (True, False):
-        rows = stream("search    hello", "search-in .rdata    hello", "search  ", "bytes @hit:1 5",
+        rows = stream("search    hello", "search region=.rdata    hello", "search  ", "bytes @hit:1 5",
                       "search --  hello", compact=compact)
         for key in ("at", "offset", "rva", "va", "section", "encoding"):
             assert rows[0]["hits"][0][key] == rows[1]["hits"][0][key]
@@ -235,17 +275,17 @@ def check(exe, root):
         assert hit["offset"] == "0x400" and hit["rva"] == "0x2000" and hit["at"] == "str:0x400"
         assert rows[2]["error"]["kind"] == "usage" and rows[3]["bytes"] == "68 65 6c 6c 6f"
         assert not rows[4]["hits"]
-    assert json.loads(run(pe, "--search=no_match_here", "--json-v2", status=1).stdout)["hits"] == []
+    assert json.loads(run(pe, "--search=no_match_here", "--json", status=1).stdout)["hits"] == []
     raw = root / "spaces.bin"
     raw.write_bytes(b"abc   xyz")
     assert stream("search --   xyz", path=raw)[0]["hits"][0]["offset"] == "0x4"
     mid = root / "middle.exe"
     mid.write_bytes(program([b"\x90\xb8abcd\xc3"])[0])
-    found, asm, body = stream("search-in .text abcd", "asm @1 1", "explain @hit:1 1", path=mid)
+    found, asm, body = stream("search region=.text abcd", "asm @1 1", "explain @hit:1 1", path=mid)
     assert found["hits"][0]["rva"] == "0x1002"
     assert asm["lines"][0]["at"] == body["lines"][0]["at"] == "0x1001", (asm, body)
     for compact in (True, False):
-        rows = stream("search-in .text abcd", "decompile @1 1", "decompile str:0x202 1", "asm @hit:1 1",
+        rows = stream("search region=.text abcd", "explain detail=full @1 1", "explain detail=full str:0x202 1", "asm @hit:1 1",
                       "next", "origin @hit:1,rax", "guards @hit:1", "bytes @hit:1 4", "asm off:0x202 1",
                       path=mid, compact=compact)
         assert rows[1]["lines"] == rows[2]["lines"] and rows[1]["lines"][0]["at"] == "0x1001"
@@ -271,14 +311,14 @@ def check(exe, root):
     # semantics as ordinary asm once the current page has changed.
     regular = stream("explain entry 1", "asm 0x1100 1", "asm 4096 1", v2=False, compact=False, path=many)
     assert regular[-1]["lines"][0]["rva"] == 0x4096, regular
-    bulk, tail = stream("linear-asm 0x1000..0x111d1 all", "asm @66001 1", path=many)
+    bulk, tail = stream("asm 0x1000..0x111d1 all", "asm @66001 1", path=many)
     assert len(bulk["lines"]) == 66001 and not bulk["limited"]
     assert tail["lines"][0]["at"] == "0x111d0"
-    batch = run(many, "--linear-asm=-", "--native-limit=all", "--json-v2", stdin=b"0x1000..0x111d1\n")
+    batch = run(many, "--asm=-", "--native-limit=all", "--json", stdin=b"0x1000..0x111d1\n")
     assert json.loads(batch.stdout) == bulk
-    for mode in ("--session", "--session-compact"):
-        proc = run(many, mode, "--native-limit=all", "--json-v2",
-                   stdin=b"linear-asm 0x1000..0x2050\nlinear-asm 0x1000..0x2050 3\nnext\nasm entry\n")
+    for mode in ("--session=full", "--session"):
+        proc = run(many, mode, "--native-limit=all", "--json",
+                   stdin=b"asm 0x1000..0x2050\nasm 0x1000..0x2050 3\nnext\nasm entry\n")
         full, first, second, regular = map(json.loads, proc.stdout.splitlines())
         assert len(full["lines"]) == 0x1050 and not full["limited"]
         assert first["lines"] + second["lines"] == full["lines"][:6] and second["limited"]
@@ -287,8 +327,8 @@ def check(exe, root):
     arithmetic = root / "arithmetic.exe"
     arithmetic.write_bytes(program([bytes.fromhex("8bc1 03c2 83c007 6bc00b c3")])[0])
     for v2 in (False, True):
-        rows = stream("decompile entry source-map", "source-map delta", "decompile entry",
-                      "decompile entry source-map=off", "decompile entry 1", "next source-map=full",
+        rows = stream("explain detail=full entry source-map", "source-map delta", "explain detail=full entry",
+                      "explain detail=full entry source-map=off", "explain detail=full entry 1", "next source-map=full",
                       "source-map off", "next", path=arithmetic, v2=v2)
         assert len(rows[0]["lines"]) == len(rows[2]["lines"]) > 0
         for mapped, packed in zip(rows[0]["lines"], rows[2]["lines"]):

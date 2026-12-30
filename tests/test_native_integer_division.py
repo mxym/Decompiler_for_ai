@@ -10,7 +10,7 @@ from test_native_scalar_ssa import install, query, text, loop, finish
 
 def decompile(exe, path, cases):
     ips = install(path, cases)
-    return [text(row) for row in query(exe, path, [f"decompile {ip:x} 80" for ip in ips])]
+    return [text(row) for row in query(exe, path, [f"explain detail=full {ip:x} 80" for ip in ips])]
 
 
 def predicate(width, m, bias, rotate, bound, *, strict=False, swapped=False, inverse=False, signed_cmp=False):
@@ -317,7 +317,7 @@ def check_early_sign(exe, path):
             data[0x230:0x230+len(raw)] = raw
             struct.pack_into("<I", data, 0x334, len(raw))
             path.write_bytes(data)
-            for row in query(exe, path, ["explain 1030 80", "decompile 1030 80"]):
+            for row in query(exe, path, ["explain 1030 80", "explain detail=full 1030 80"]):
                 assert f"i{bits}(arg1) / -{d}" in text(row), row
 
 

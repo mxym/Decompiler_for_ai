@@ -10,6 +10,7 @@ import tempfile
 
 from test_native_query import image, program
 from native_xmm_cases import check_float_returns, check_xmm
+from cli_views import view_args
 
 
 def check_call_sources(path, query, session):
@@ -390,16 +391,18 @@ def check(exe, root):
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
     def run(*args, commands=None, source=None):
+        if commands is not None:
+            args = (*args, "--json=v1")
         return subprocess.run([exe, source or path, *args], input=commands, capture_output=True,
                               text=True, encoding="utf-8", env=env, timeout=40)
 
     def query(*args, source=None):
-        result = run(*args, "--json", source=source)
+        result = run(*args, "--json=v1", source=source)
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
     def session(commands, *flags):
-        result = run("--session", *flags, commands=commands)
+        result = run("--session=full", *flags, commands=commands)
         assert result.returncode == 0, result.stderr
         return [json.loads(line) for line in result.stdout.splitlines()]
 
@@ -408,7 +411,7 @@ def check(exe, root):
     data[0x20c:0x20e] = bytes.fromhex("c3 0f")
     path.write_bytes(data)
     expected = [0x1000,0x1002,0x1003,0x1005,0x1006,0x1007,0x100c,0x100d]
-    whole = query("--linear-asm=1000..100e", "--native-limit=all")
+    whole = query("--asm=1000..100e", "--native-limit=all")
     assert [line["rva"] for line in whole["lines"]] == expected
     assert whole["lines"][-1]["text"].startswith("db ")
     assert query("--asm=1000")["lines"] == whole["lines"][:1]
@@ -417,14 +420,14 @@ def check(exe, root):
     assert "linear-asm" not in str(structured) and "fallback" not in structured
     cursor, joined = "1000..100e", []
     while cursor:
-        page, = session(f"linear-asm {cursor} 2\n")
+        page, = session(f"asm {cursor} 2\n")
         joined += page["lines"]
         cursor = page.get("next_address")
     assert joined == whole["lines"]
     # Deliberately end in the middle of MOV. No byte outside the selection may complete it.
-    assert query("--linear-asm=1007..1008")["lines"] == [{"rva":0x1007,"text":"db 0xb8"}]
-    assert run("--linear-asm=1000..2001").returncode
-    assert query("--linear-asm=off:2ff..off:300")["lines"] == [{"rva":0x10ff,"text":"db 0x00"}]
+    assert query("--asm=1007..1008")["lines"] == [{"rva":0x1007,"text":"db 0xb8"}]
+    assert run("--asm=1000..2001").returncode
+    assert query("--asm=off:2ff..off:300")["lines"] == [{"rva":0x10ff,"text":"db 0x00"}]
     assert query("--bytes=10ff..off:300")["bytes"]=="00"
     assert query("--bytes=1007..100c")["bytes"] == "b8 34 12 00 00"
     assert query("--bytes=off:dec:519..off:20c")["bytes"] == "b8 34 12 00 00"
@@ -435,12 +438,12 @@ def check(exe, root):
     mapped,_=program([stream])
     extra=root/"linear-repeat.exe"
     extra.write_bytes(mapped)
-    linear=query(f"--linear-asm=1000..{0x1000+len(stream):x}","--native-limit=all",source=extra)
+    linear=query(f"--asm=1000..{0x1000+len(stream):x}","--native-limit=all",source=extra)
     rows=linear["lines"]
     for index in (0,1):
         assert len({rows[k*4+index]["text"] for k in range(5)})==5
     assert rows[3]["text"]!=rows[15]["text"] and rows[19]["text"]=="db 0xb8"
-    assert query("--linear-asm=off:200..off:20e", "--native-limit=all")["lines"] == joined
+    assert query("--asm=off:200..off:20e", "--native-limit=all")["lines"] == joined
     raw = root/"raw.bin"
     raw.write_bytes(bytes(range(47)))
     view = "off:0x1..off:0x2f"
@@ -462,7 +465,7 @@ def check(exe, root):
     collision, addresses = program(bodies)
     assert addresses[2] == 0x3ac0
     path.write_bytes(collision)
-    commands = [f"function-asm {ip:x}\n" for ip in addresses[3:]]
+    commands = [f"asm func:{ip:x}\n" for ip in addresses[3:]]
     for order in (range(6), reversed(range(6))):
         indices = list(order)
         replies = session("".join(commands[j] for j in indices), "--gpu=off")
@@ -483,7 +486,7 @@ def check(exe, root):
         assert starts==[0x1000,0x1020]
         struct.pack_into("<H",data,0x98+68,subsystem)
         path.write_bytes(data)
-        asm,calls,refs,body,raw_view=session("function-asm entry\ncalls entry\nxref 1020\ndecompile entry\nlinear-asm 1009..1017\n")
+        asm,calls,refs,body,raw_view=session("asm func:entry\ncalls entry\nxref 1020\nexplain detail=full entry\nasm 1009..1017\n")
         live=[0x1011] if known else [0x100b,0x1011]
         assert [r["rva"] for r in asm["lines"] if r["text"].startswith("call ")]==live
         assert [r["rva"] for r in refs["lines"] if r["text"]=="call"]==live
@@ -499,7 +502,7 @@ def check(exe, root):
         blob,entries=program([caller,bytes.fromhex(helper),b"\xc3"])
         assert entries==[0x1000,0x1010,0x1020]
         path.write_bytes(blob)
-        one,batch,refs=session("function-asm entry\nfunction-asm entry,1010,1020\nxref 1020\n")
+        one,batch,refs=session("asm func:entry\nasm func:entry,1010,1020\nxref 1020\n")
         assert (0x1005 in {row["rva"] for row in one["lines"]})==returns
         assert batch["functions"][0]["answer"]["lines"]==one["lines"]
         assert (0x1005 in {row["rva"] for row in refs["lines"]})==returns
@@ -514,15 +517,15 @@ def check(exe, root):
     struct.pack_into("<I",blob,second+8,1)
     blob[second_raw]=0xc3
     path.write_bytes(blob)
-    full=query("--linear-asm=all","--native-limit=all")
+    full=query("--asm=all","--native-limit=all")
     assert [r["rva"] for r in full["lines"]] == list(range(0x1000,0x1000+4112))+[second_rva]
     cursor="all"
     for n in (0, 4096):
-        page=query("--linear-asm="+cursor,"--native-limit=4096")
+        page=query("--asm="+cursor,"--native-limit=4096")
         assert page["lines"]==full["lines"][n:n+4096]
         cursor=page.get("next_address")
     assert cursor is None
-    assert "ret" in run("--linear-asm=all","--native-limit=all").stdout
+    assert "ret" in run("--asm=all","--native-limit=all").stdout
 
     # Read distinct pages after the shared operand windows have turned over.
     # Each function has different immediates and independently numbered body rows.
@@ -530,7 +533,7 @@ def check(exe, root):
             for i in range(10)]
     binary,starts=program(bodies)
     path.write_bytes(binary)
-    groups=[[f"explain {s:x} 5 4150",f"decompile {s:x} 7 4201",f"function-asm {s:x} 3 4150",
+    groups=[[f"explain {s:x} 5 4150",f"explain detail=full {s:x} 7 4201",f"asm func:{s:x} 3 4150",
              f"guards {s+14:x} 1"] for s in starts]
     requests=[cmd for group in groups for cmd in group]
     reference=dict(zip(requests,session("\n".join(requests)+"\n","--gpu=off"),strict=True))
@@ -542,8 +545,8 @@ def check(exe, root):
     literal=image()
     literal[0x200:0x20a]=bytes.fromhex("81 39 42 4f 4f 4b 75 01 c3 c3")
     path.write_bytes(literal)
-    cmd="search-in .text BOOK\nasm @1 1\nnext\n"
-    for mode in ("--session","--session-compact"):
+    cmd="search region=.text BOOK\nasm @1 1\nnext\n"
+    for mode in ("--session=full","--session"):
         found,asm,more=map(json.loads,run(mode,commands=cmd).stdout.splitlines())
         assert found["hits"][0]["offset"]==0x202,found
         assert asm["lines"][0]["rva"]==0x1000 and asm["lines"][0]["text"].startswith("cmp "),asm
@@ -562,34 +565,34 @@ def check(exe, root):
     assert query("--bytes="+at,"--native-limit=4")["bytes"]=="65 6c 6c 6f"
     assert session(f"xref {at}\nasm {ref['rva']} 1\n")[1]["error"].startswith("ambiguous address")
     assert query("--asm=dec:"+str(ref["rva"]),"--native-limit=1")["lines"][0]["rva"]==ref["rva"]
-    compact=run("--session-compact",commands="search ello\nxref @1\nasm @1 1\nasm @2\nbytes @1 2\n")
+    compact=run("--session",commands="search ello\nxref @1\nasm @1 1\nasm @2\nbytes @1 2\n")
     a,b,c,d,e=map(json.loads,compact.stdout.splitlines())
     assert "at" not in a["hits"][0] and "at" not in b["lines"][0]
     assert b["lines"][0]["rva"]==c["lines"][0]["rva"]==ref["rva"]
     assert "error" in d and e["bytes"]=="48 8d"
     # Keep the resolved cursor across bad input; @N always addresses the new page.
-    first,bad,second,done,raw=session("function-asm entry 2\nasm @99 1\nnext\nnext\nasm @1 1\n")
+    first,bad,second,done,raw=session("asm func:entry 2\nasm @99 1\nnext\nnext\nasm @1 1\n")
     invalid, count, skipped, address, unknown, resumed = session(
-        "function-asm entry 2 0 +0x1000\nasm entry 4097\nbytes entry 1 2\ncalls\n"
+        "asm func:entry 2 0 +0x1000\nasm entry 4097\nbytes entry 1 2\ncalls\n"
         "nonexistent entry\n  asm entry 1\n")
     assert "FROM requires" in invalid["error"] and "1 to 4096" in count["error"]
     assert "next address" in skipped["error"] and "address after calls" in address["error"]
     assert "unknown session command" in unknown["error"] and resumed["lines"][0]["rva"] == 0x1000
     assert [l["rva"] for l in first["lines"]]==[0x1000,0x1005] and "error" in bad
     assert second["lines"]==[{"rva":0x100c,"text":"ret"}] and "error" in done and raw["lines"]==second["lines"]
-    batch,lookup=session("function-asm entry,1020 2\nasm @3 1\n")
+    batch,lookup=session("asm func:entry,1020 2\nasm @3 1\n")
     assert lookup["lines"][0]["rva"]==batch["functions"][1]["answer"]["lines"][0]["rva"]
     # Compact continuations skip exhausted and failed members. Keep duplicate
     # addresses, the batch envelope for a sole survivor, and flattened @N.
-    commands="function-asm 1020,entry,invalid,1020 1\nnext\nasm @99\nnext\nasm @1 1\n"
+    commands="asm func:1020,entry,invalid,1020 1\nnext\nasm @99\nnext\nasm @1 1\n"
     complete=session(commands)
-    compact=run("--session-compact",commands=commands)
+    compact=run("--session",commands=commands)
     first,second,bad,last,lookup=map(json.loads,compact.stdout.splitlines())
     assert first==complete[0] and "error" in bad
     assert second["functions"]==[item for item in complete[1]["functions"] if "error" not in item["answer"]]
     assert last["functions"]==[complete[3]["functions"][1]]
     assert last["functions"][0]["answer"]["lines"]==lookup["lines"]==[{"rva":0x100c,"text":"ret"}]
-    duplicates=run("--session-compact",commands="function-asm entry,1020,entry 2\nnext\nasm @2 1\n")
+    duplicates=run("--session",commands="asm func:entry,1020,entry 2\nnext\nasm @2 1\n")
     _,pair,lookup=map(json.loads,duplicates.stdout.splitlines())
     assert [f["address"] for f in pair["functions"]]==["entry","entry"]
     assert pair["functions"][1]["answer"]["lines"]==lookup["lines"]
@@ -603,13 +606,13 @@ def check(exe, root):
     path.write_bytes(program([b"\x90\x90\xc3"+b"\x90"*0x3100])[0])
     commands=("asm entry 2\ncalls entry\nasm 4097 1\nexplain entry 1 0 4098\n"
               "asm dec:4097 1\nasm 0x4097 1\nexplain entry 1 0 dec:4098\n")
-    page,_,bad,origin,dec,hex_page,body=map(json.loads,run("--session-compact",commands=commands).stdout.splitlines())
+    page,_,bad,origin,dec,hex_page,body=map(json.loads,run("--session",commands=commands).stdout.splitlines())
     assert "dec:4097" in bad["error"] and "0x4097" in bad["error"]
     assert "dec:4098" in origin["error"] and body["lines"][0]["rva"]==page["next_rva"]
     assert dec["lines"]==page["lines"][1:] and hex_page["lines"][0]["rva"]==0x4097
-    commands=("asm entry 2\nfunction-asm @1,4097 1\nasm 0x1000..4098 1\n"
-              "function-asm @1,dec:4097 1\n")
-    _,later,endpoint,explicit=map(json.loads,run("--session-compact",commands=commands).stdout.splitlines())
+    commands=("asm entry 2\nasm func:@1,4097 1\nasm 0x1000..4098 1\n"
+              "asm func:@1,dec:4097 1\n")
+    _,later,endpoint,explicit=map(json.loads,run("--session",commands=commands).stdout.splitlines())
     assert "dec:4097" in later["error"] and "dec:4098" in endpoint["error"]
     assert len(explicit["functions"])==2,explicit
     assert session("asm entry 2\ncalls entry\nasm 4097 1\n")[-1]==hex_page
@@ -619,19 +622,19 @@ def check(exe, root):
     data, entries = program([b"\x90"*4096+b"\xc3", b"\xc3", b"\xcc"*(0x8200-0x2020), b"\x90"*8+b"\xc3"])
     assert entries == [0x1000, 8208, 0x2020, 0x8200]
     path.write_bytes(data)
-    wide = "function-asm entry,0x2010 4096\n"
-    commands = (wide+"function-asm @1,8208,4096 1\nasm 0x1000..8208 1\n"
-                "function-asm @1,0x1000,8208,8208 1\nexplain 8208[0]\n"
-                "function-asm @4097,dec:8208,0x8208,8209 1\n")
+    wide = "asm func:entry,0x2010 4096\n"
+    commands = (wide+"asm func:@1,8208,4096 1\nasm 0x1000..8208 1\n"
+                "asm func:@1,0x1000,8208,8208 1\nexplain 8208[0]\n"
+                "asm func:@4097,dec:8208,0x8208,8209 1\n")
     wide_page, later, endpoint, repeated, selector, explicit = map(
-        json.loads, run("--session-compact", commands=commands).stdout.splitlines())
+        json.loads, run("--session", commands=commands).stdout.splitlines())
     assert sum(len(x["answer"]["lines"]) for x in wide_page["functions"]) == 4097
     for error in (later, endpoint, repeated, selector):
         assert "dec:8208" in error["error"] and "0x8208" in error["error"], error
     assert [x["answer"]["lines"][0]["rva"] for x in explicit["functions"][:3]] == [8208, 8208, 0x8200]
     assert len(explicit["functions"]) == 4
-    _, error, tail, fresh = map(json.loads, run("--session-compact", commands=
-        wide+"function-asm @1,8208 1\nnext\nasm 8208 1\n").stdout.splitlines())
+    _, error, tail, fresh = map(json.loads, run("--session", commands=
+        wide+"asm func:@1,8208 1\nnext\nasm 8208 1\n").stdout.splitlines())
     assert "dec:8208" in error["error"]
     assert tail["functions"][0]["answer"]["lines"][0]["rva"] == 0x2000
     assert fresh["lines"][0]["rva"] == 0x8208
@@ -649,14 +652,14 @@ def check(exe, root):
         body[0x30:0x39]=bytes.fromhex("48 ff c2 48 39 ca 75")+bytes([back,0xc3])
         struct.pack_into("<ii",body,0x50,0x18-0x50,0x20-0x50)
         path.write_bytes(program([body])[0])
-        for mode in ("explain","decompile","function-asm","calls"):
-            view=query("--"+mode+"=entry","--native-limit=64")
+        for mode in ("explain","explain detail=full","asm func:","calls"):
+            view=query(*view_args(mode, "entry"),"--native-limit=64")
             assert ("alternate entry" not in view["scope"])==verified,(writes,back,mode,view)
-            if mode in ("explain","decompile"):
+            if mode in ("explain","explain detail=full"):
                 assert ("switch (" in str(view))==verified and "1:+0x1020" in str(view),view
                 for index in (0,1):
                     def arm(address):
-                        return query(f"--{mode}={address:x}[{index}]","--native-limit=5")
+                        return query(*view_args(mode, f"{address:x}[{index}]"),"--native-limit=5")
                     assert arm(0x100a)==arm(0x1016)==arm(0x1000)
         # A size-optimized loop branches to its exit comparison before the
         # selector load. The comparison sits outside the switch decode window.
@@ -688,7 +691,7 @@ def check(exe, root):
     result=query("--explain=entry","--native-limit=64")
     assert "switch (" in str(result) and "1:+0x1023" in str(result) and "unresolved" not in result["scope"]
     assert query("--xref=1023")["lines"]==[{"rva":0x1015,"text":"indirect-jump"}]
-    batch=query("--function-asm=entry,entry","--gpu=off")["functions"]
+    batch=query("--asm=func:entry,entry","--gpu=off")["functions"]
     assert all(any(row["rva"]==0x1021 for row in f["answer"]["lines"]) for f in batch)
     # Table subscripts derived from a wrapped 32-bit range, an exclusive
     # upper bound or an immediately reloaded field. Check the independent
@@ -738,7 +741,7 @@ def check(exe, root):
     struct.pack_into("<II",cold,0x98+136,0x20a0,36)
     struct.pack_into("<9I",cold,0x4a0,0x1000,0x1024,0,0x1040,0x1046,0,0x1050,0x1051,0)
     path.write_bytes(cold)
-    for mode in ("explain","decompile"):
+    for mode in ("explain","explain detail=full"):
         preview,fragment,interior,unrelated,repeat=session(
             f"{mode} entry\n{mode} entry 2 0 1040\n{mode} entry 2 0 1041\n"
             f"{mode} entry 2 0 1050\n{mode} entry 2 0 1040\n")
@@ -783,7 +786,7 @@ def check(exe, root):
     path.write_bytes(extra)
     assert query("--xref=1026")["lines"]==ambiguous["lines"]
     assert "possible targets (" in str(query("--explain=entry","--native-limit=64"))
-    recovered=query("--function-asm=entry,entry","--gpu=off")["functions"]
+    recovered=query("--asm=func:entry,entry","--gpu=off")["functions"]
     assert all(any(row["rva"]==0x1026 for row in f["answer"]["lines"]) for f in recovered)
 
     earlier=bytearray(data)
@@ -824,9 +827,9 @@ def check(exe, root):
     rva,size=struct.unpack_from("<II",blob,0x98+136)
     struct.pack_into("<II",blob,0x98+136,rva+12,size-12)
     path.write_bytes(blob)
-    one=query("--function-asm=entry")
+    one=query("--asm=func:entry")
     assert "jmp +0x1010" in str(one) and all(row["rva"]<neighbor for row in one["lines"])
-    assert all(x["answer"]==one for x in query("--function-asm=entry,entry")["functions"])
+    assert all(x["answer"]==one for x in query("--asm=func:entry,entry")["functions"])
 
     # A Win64 leaf without unwind data still has provable instruction boundaries.
     leaf=bytes.fromhex("89 c8 89 05 18 00 00 00 c3")
@@ -834,10 +837,10 @@ def check(exe, root):
     pdata,size=struct.unpack_from("<II",blob,0x98+136)
     struct.pack_into("<II",blob,0x98+136,pdata+12,size-12)
     path.write_bytes(blob)
-    for mode in ("explain","decompile","function-asm","calls"):
-        assert query("--"+mode+"=1002")==query("--"+mode+"=entry")
-        assert "inside a decoded instruction" in run("--"+mode+"=1003").stderr
-    for mode in ("explain","decompile","branch","origin","guards"):
+    for mode in ("explain","explain detail=full","asm func:","calls"):
+        assert query(*view_args(mode, "1002"))==query(*view_args(mode, "entry"))
+        assert "inside a decoded instruction" in run(*view_args(mode, "1003")).stderr
+    for mode in ("explain","explain detail=full","branch","origin","guards"):
         address="1008,eax" if mode=="origin" else "1008"
         middle,=session(f"{mode} {address} 8 0 1003\n")
         assert "inside a decoded instruction" in middle.get("error",""),middle
@@ -851,12 +854,12 @@ def check(exe, root):
     gap, _ = program([bytes.fromhex("eb 04 41 89 01 c3 31 c0 c3")])
     path.write_bytes(gap)
     cold,first,second,again=session("explain entry 8 0 1003\nexplain entry 8 0 1002\n"
-                                    "decompile entry 8 0 1003\nexplain entry 8 0 1003\n")
+                                    "explain detail=full entry 8 0 1003\nexplain entry 8 0 1003\n")
     for page in (cold,first,second,again):
         assert "boundary unverified; decoded +0x1000, +0x1006" in page["scope"],page
     assert cold==again and cold["lines"][0]["rva"]==0x1003,cold
     path.write_bytes(blob)
-    batch=query("--function-asm=entry,1002,1003")["functions"]
+    batch=query("--asm=func:entry,1002,1003")["functions"]
     assert batch[0]["answer"]==batch[1]["answer"] and "error" in batch[2]["answer"]
     assert query("--asm=1003","--native-limit=1")["lines"][0]["rva"]==0x1003
     # The user can still enter a possible block when an indirect jump hides
@@ -890,7 +893,7 @@ def check(exe, root):
     data[0x220:0x235]=bytes.fromhex("85 d2 7e 1e 89 d1 e8 75 00 00 00 85 c0 74 13 e8 7c 00 00 00 c3")
     data[0x260:0x26c]=bytes.fromhex("89 d0 85 c0 74 05 e8 35 00 00 00 c3")
     path.write_bytes(data)
-    for mode in ("--session","--session-compact"):
+    for mode in ("--session=full","--session"):
         pages=run(mode,commands="calls 0x1020 1\nguards @1\ncalls 0x1020 1\nnext\nasm @1 1\nguards @1\n"
                   "calls 0x1020 2\nguards @2 4 0 0x102b\ncalls 0x1020 1\norigin @1,ecx\n")
         _,first,_,_,_,second,_,explicit,_,origin=map(json.loads,pages.stdout.splitlines())
@@ -900,13 +903,13 @@ def check(exe, root):
         assert "starting instruction boundary unverified" in first["scope"] and "Win64 arg" not in str(origin)
         assert origin["lines"][0]["rva"]==0x1024
         mixed=run(mode,commands="calls 0x1060\nguards @1\nbranch @1\norigin @2,eax\n"
-                  "calls 0x1024 1\nguards @1\ncalls 0x1020 1\nexplain @1 4\nfunction-asm 0x1020 4\nguards @4\nguards 0x1026\n")
+                  "calls 0x1024 1\nguards @1\ncalls 0x1020 1\nexplain @1 4\nasm func:0x1020 4\nguards @4\nguards 0x1026\n")
         _,other,branch,source,_,short,_,body,_,again,raw=map(json.loads,mixed.stdout.splitlines())
         assert [r["rva"] for r in other["lines"]]==[0x1064]
         assert [r["rva"] for r in branch["lines"]]==[0x1064,0x1062] and source["lines"][0]["rva"]==0x1060
         assert body["lines"][0]["rva"]==0x1020 and first["lines"]==again["lines"]
         assert not short["lines"] and not raw["lines"]
-        pages=run(mode,commands="calls 0x1020 2\nfunction-asm @1,@2 1\nnext\n")
+        pages=run(mode,commands="calls 0x1020 2\nasm func:@1,@2 1\nnext\n")
         _,batch,more=map(json.loads,pages.stdout.splitlines())
         assert [fn["answer"]["lines"][0]["rva"] for fn in batch["functions"]]==[0x1026,0x102f]
         assert [fn["answer"]["lines"][0]["rva"] for fn in more["functions"]]==[0x102b,0x1034]
@@ -926,7 +929,7 @@ def check(exe, root):
     guarded[0x212:0x21c]=bytes.fromhex("48 8b 05 97 10 00 00 ff d0 c3")
     path.write_bytes(guarded)
     calls,asm,body,placeholder,ordinary,slot=session(
-        "calls entry\nfunction-asm entry\nexplain entry\nxref 1020\nxref 1040\nxref 20b0\n")
+        "calls entry\nasm func:entry\nexplain entry\nxref 1020\nxref 1040\nxref 20b0\n")
     for view in (calls,asm,body):
         text="\n".join(row["text"] for row in view["lines"])
         assert "CFG check" in text and "CFG dispatch via rax" in text and "-> +0x1020" not in text,text
@@ -987,7 +990,7 @@ def check(exe, root):
     for spelling,label in ((b"count","count"),(b"face","export:face")):
         linked[0x470:0x476]=spelling.ljust(6,b"\0")
         path.write_bytes(linked)
-        view,raw,target,source=session(f"explain 0x1000\nfunction-asm 0x1000\nasm {label} 1\norigin 0x1005,eax 8 0 0x1000\n")
+        view,raw,target,source=session(f"explain 0x1000\nasm func:0x1000\nasm {label} 1\norigin 0x1005,eax 8 0 0x1000\n")
         assert "call "+label in str(view["lines"]) and "call +0x1020" in str(raw["lines"])
         assert target["lines"][0]["rva"]==0x1020 and "call "+label+" (Win64 return register)" in str(source)
     aliases=bytearray(linked)
@@ -1026,16 +1029,16 @@ def check(exe, root):
         ("rdx:rax = umulwide(rax, mem64[rdx])",),
         ("ax = i8(al)", "(al, ah) = sdivrem(ax, dl)"),
     )):
-        body = query(f"--decompile={starts[index]:x}")
+        body = query(f"--explain={starts[index]:x}", "--detail=full")
         assert all(word in str(body["lines"]) for word in fragments), body
     path.write_bytes(program([bytes.fromhex("c4 e2 fb f6 c1 c3")])[0])
-    mulx, source = session("decompile entry\norigin 1005,rax\n")
+    mulx, source = session("explain detail=full entry\norigin 1005,rax\n")
     assert "rax = umulhi(rdx, rcx)" in str(mulx["lines"]) and "(high product)" in source["lines"][0]["text"]
     path.write_bytes(program([bytes.fromhex("48 f7 e2 70 03 74 01 c3 c3")])[0])
     overflow, zero = session("branch 1003\nbranch 1005\n")
     assert overflow["lines"][1]["rva"] == 0x1000 and "unsigned product overflows" in overflow["lines"][1]["text"]
     assert "unresolved" in zero["scope"] and all(row["rva"] != 0x1000 for row in zero["lines"])
-    assert "asm { mul rdx }" in str(query("--decompile=entry")["lines"])
+    assert "asm { mul rdx }" in str(query("--explain=entry", "--detail=full")["lines"])
 
     # A full byte rotate preserves AL and ZF while replacing CF. Through
     # carry, nine bits form a whole cycle and both old flags survive.
@@ -1074,7 +1077,7 @@ def check(exe, root):
         struct.pack_into("<i",switch,table+4*i,case-table)
     blob,_=program([switch])
     path.write_bytes(blob)
-    a,b,refs=session("function-asm entry 4096\nfunction-asm entry 4096 4096\nxref 13000 4096\n","--gpu=off")
+    a,b,refs=session("asm func:entry 4096\nasm func:entry 4096 4096\nxref 13000 4096\n","--gpu=off")
     heads={row["rva"] for page in (a,b) for row in page["lines"]}
     assert a["limited"] and not b["limited"] and "partial" not in a["scope"]
     assert all(0x1000+cases+18*i in heads for i in range(count))
@@ -1093,8 +1096,8 @@ def check(exe, root):
         explicit=query("--explain=entry",f"--from={dest:x}","--gpu=off")
         assert part==explicit and part["lines"][0]["rva"]==dest,(i,part)
         assert query(f"--explain={0x1000+len(prefix)-2:x}[{i}]","--gpu=off")==part
-    _,via_row=session("explain entry\ndecompile @2\n","--gpu=off")
-    assert via_row==query("--decompile=entry",f"--from={overview['lines'][1]['rva']:x}","--gpu=off")
+    _,via_row=session("explain entry\nexplain detail=full @2\n","--gpu=off")
+    assert via_row==query("--explain=entry", "--detail=full",f"--from={overview['lines'][1]['rva']:x}","--gpu=off")
     for selection in (f"@1[{count}]","@1[-1]","@1[1x]","@1[]"):
         _,bad=session(f"explain entry\nexplain {selection}\n","--gpu=off")
         assert "error" in bad,bad
@@ -1129,8 +1132,8 @@ def check(exe, root):
     evens="["+",".join(str(i) for i in range(0,32,2))+"]:+0x1084"
     assert evens not in str(overview["lines"])
     assert evens in str(after_outline["lines"]) and "37:+0x108c" in str(after_outline["lines"])
-    full=query("--decompile=entry","--native-limit=4096")["lines"]
-    page=query("--decompile=entry","--native-skip=7","--native-limit=12")
+    full=query("--explain=entry", "--detail=full","--native-limit=4096")["lines"]
+    page=query("--explain=entry", "--detail=full","--native-skip=7","--native-limit=12")
     def logical_rows(lines):
         return [text for line in lines for text in line["text"].splitlines()]
     assert logical_rows(page["lines"])==logical_rows(full)[7:19] and "outline_rows" not in page
@@ -1159,7 +1162,7 @@ def check(exe, root):
             body+=b"\xb8"+struct.pack("<I",i)+b"\xc3"
         body+=bytes(0x100-len(body))+struct.pack("<9I",*arms)
         path.write_bytes(program([body])[0])
-        asm=query("--function-asm=entry","--native-limit=100")
+        asm=query("--asm=func:entry","--native-limit=100")
         sites={line["rva"] for line in asm["lines"]}
         assert [a for a in arms if a in sites]==arms[:expected],asm
         for i in (7,8):
@@ -1167,7 +1170,7 @@ def check(exe, root):
             assert any(row["rva"]==jump for row in refs["lines"])==(i<expected),(maximum,i,refs)
     # A prior partial reason must not conceal the large assembly coverage cap.
     path.write_bytes(program([b"\xcd\x80"+b"\x90"*(1<<20)+b"\xc3"])[0])
-    capped=query("--function-asm=entry","--native-limit=1","--gpu=off")
+    capped=query("--asm=func:entry","--native-limit=1","--gpu=off")
     assert "interrupt transfer" in capped["scope"] and "instruction budget" in capped["scope"]
 
     # The other successor can enter the same diagnostic on a later test/visit.
@@ -1194,7 +1197,7 @@ def check(exe, root):
     widths = bytes.fromhex("fe 01 66 ff 01 ff 01 48 ff 01 f2 0f 2a 01 f2 48 0f 2a 01 "
                            "f3 0f 2a 01 c4 e1 fb 2a 01 d9 01 dd 01 c3")
     path.write_bytes(program([widths])[0])
-    listing = query("--function-asm=entry", "--native-limit=32")["lines"][:-1]
+    listing = query("--asm=func:entry", "--native-limit=32")["lines"][:-1]
     expected = ["byte", "word", "dword", "qword", "dword", "qword", "dword", "qword", "dword", "qword"]
     assert len(listing) == len(expected) and all(width + " ptr [" in row["text"] for width, row in zip(expected, listing)), listing
 
@@ -1210,23 +1213,23 @@ def check(exe, root):
     struct.pack_into("<Q",data,0x480,0x2090)
     data[0x492:0x497]=b"exit\0"
     path.write_bytes(data)
-    single=query("--function-asm=entry")
+    single=query("--asm=func:entry")
     assert single["lines"]==[{"rva":0x1000,"text":"call +0x1020 ; noreturn"}],single
-    assert all(x["answer"]==single for x in query("--function-asm=entry,entry")["functions"])
+    assert all(x["answer"]==single for x in query("--asm=func:entry,entry")["functions"])
     assert query("--calls=1020")["lines"]==[{"rva":0x1025,"text":"+0x1040 -> ucrtbase.dll!exit ; noreturn"}]
     assert query("--calls=entry")["lines"]==[{"rva":0x1000,"text":"+0x1020 ; noreturn"}]
-    assert len(query("--linear-asm=1000..100b")["lines"])==3
+    assert len(query("--asm=1000..100b")["lines"])==3
     # An import through a direct tail jump retains both the thunk and name.
     # Tail jumps do not enter the reachable-call list.
     data[0x260:0x265]=b"\xe9"+struct.pack("<i",0x1040-0x1065)
     path.write_bytes(data)
     for addr in ("1020","1060"):
-        for mode in ("asm","function-asm","explain","decompile"):
-            view=query(f"--{mode}={addr}")
+        for mode in ("asm","asm func:","explain","explain detail=full"):
+            view=query(*view_args(mode, addr))
             assert "ucrtbase.dll!exit" in str(view) and "1040" in str(view),view
     assert not query("--calls=1060")["lines"]
-    batch=query("--function-asm=1020,1060")["functions"]
-    assert all(item["answer"]==query("--function-asm="+item["address"]) for item in batch)
+    batch=query("--asm=func:1020,1060")["functions"]
+    assert all(item["answer"]==query("--asm=func:"+item["address"]) for item in batch)
     # A throw terminates a normal path, not necessarily the function that
     # calls the throwing helper. Keep exact module and symbol qualification.
     for dll, name, stops in (("libstdc++-6.dll","__cxa_throw",True),
@@ -1249,9 +1252,9 @@ def check(exe, root):
         # And a direct call through the IAT.
         throw[0x260:0x268]=bytes.fromhex("ff 15 1a 10 00 00 90 c3")
         path.write_bytes(throw)
-        assert len(query("--function-asm=entry")["lines"])==3
+        assert len(query("--asm=func:entry")["lines"])==3
         assert (len(query("--calls=1020")["lines"])==1)==stops
-        direct_exit=query("--function-asm=1060")["lines"]
+        direct_exit=query("--asm=func:1060")["lines"]
         assert (len(direct_exit)==1)==stops
         assert ("noreturn" in direct_exit[0]["text"])==stops, (dll, name, direct_exit)
         assert (not query("--xref=1080")["lines"])==stops
@@ -1290,7 +1293,7 @@ def check(exe, root):
             imports[0x224]=0xc3
             path.write_bytes(imports)
             commands="calls entry 3\nnext\nasm @2 1\n"
-            compact=list(map(json.loads,run("--session-compact",commands=commands).stdout.splitlines()))
+            compact=list(map(json.loads,run("--session",commands=commands).stdout.splitlines()))
             full=session(commands)
             for page,original in zip(compact[:2],full[:2],strict=True):
                 a,b,c=page["lines"]
@@ -1310,7 +1313,7 @@ def check(exe, root):
         if change=="foreign import": variant[0x450]=ord("x")
         else: variant[0x220:0x225]=bytes.fromhex("74 09 90 90 90")
         path.write_bytes(variant)
-        assert {"rva":0x100a,"text":"ret"} in query("--function-asm=entry")["lines"]
+        assert {"rva":0x100a,"text":"ret"} in query("--asm=func:entry")["lines"]
 
     branching=bytearray(data)
     branching[0x205:0x20a]=bytes.fromhex("e8 66 00 00 00")
@@ -1325,7 +1328,7 @@ def check(exe, root):
         sample=bytearray(branching)
         sample[0x229:0x229+len(arm)]=arm
         path.write_bytes(sample)
-        body=query("--function-asm=entry")
+        body=query("--asm=func:entry")
         callers=query("--xref=1070")
         assert ({"rva":0x100a,"text":"ret"} in body["lines"])==falls_through, body
         assert ("noreturn" in body["lines"][0]["text"])!=falls_through, body
@@ -1347,7 +1350,7 @@ def check(exe, root):
         path.write_bytes(sample)
         expected=[0x1000] if stops else [0x1000,0x1005]
         assert [r["rva"] for r in query("--calls=entry")["lines"]]==expected,pos
-        assert [r["rva"] for r in query("--function-asm=entry")["lines"]]==expected+([] if stops else [0x100a]),pos
+        assert [r["rva"] for r in query("--asm=func:entry")["lines"]]==expected+([] if stops else [0x100a]),pos
         # The returning cold arm itself also calls 1070 in this variant.
         refs=query("--xref=1070")["lines"]
         assert [r["rva"] for r in refs]==expected[1:]+([0x1060] if pos==0x261 else []),(pos,refs)
@@ -1366,7 +1369,7 @@ def check(exe, root):
         sample=bytearray(paired)
         sample[pos:pos+len(edit)]=edit
         path.write_bytes(sample)
-        body=query("--function-asm=entry")
+        body=query("--asm=func:entry")
         assert ({"rva":0x100a,"text":"ret"} in body["lines"])==bool(edit), (pos,body)
         assert ("noreturn" in body["lines"][0]["text"])!=bool(edit), (pos,body)
         callers=query("--xref=1070")
@@ -1669,7 +1672,7 @@ def check(exe, root):
     data[0x200+cursor-0x1000]=0xc3
     path.write_bytes(data)
     plain=query("--xref=2000")
-    detailed=json.loads(run("--session-compact",commands="xref 2000 16\n").stdout)
+    detailed=json.loads(run("--session",commands="xref 2000 16\n").stdout)
     assert [r["text"] for r in plain["lines"]]==["memory"]*4+["address"]+["memory"]*5
     assert [r["text"] for r in detailed["lines"]]==(
         ["read","write","read/write","read/conditional-write","address"]+["bit-string base (index ecx)"]*4+["read/write"])
@@ -2044,12 +2047,12 @@ def check(exe, root):
         if mutation=="invalid flags": sample[0x468]=0x29
         if mutation=="truncated": sample[0x46a]=255
         path.write_bytes(sample)
-        single,group=session("function-asm entry 32\nfunction-asm entry,entry 32\n")
+        single,group=session("asm func:entry 32\nasm func:entry,entry 32\n")
         ips=[line["rva"] for line in single["lines"]]
         assert 0x1010 not in ips and (0x1030 in ips)==(mutation=="valid"),(mutation,single)
         assert all(item["answer"]==single for item in group["functions"])
         if mutation=="valid":
-            assert query("--function-asm=1030","--native-limit=32")==single
+            assert query("--asm=func:1030","--native-limit=32")==single
             assert query("--guards=1005","--from=1030")["lines"]==[]
             assert "error" not in query("--explain=entry","--from=1030")
         assert run("--explain=entry","--from=1010").returncode
@@ -2061,7 +2064,7 @@ def check(exe, root):
         struct.pack_into("<I",sample,0x420+12+8,0x20b0)
         sample[0x4b0]=1
         path.write_bytes(sample)
-        body,fragment,local,batch=session("decompile entry\nexplain 1030 12 0 1030\nguards 1005\nfunction-asm entry,1030,1010 16\n")
+        body,fragment,local,batch=session("explain detail=full entry\nexplain 1030 12 0 1030\nguards 1005\nasm func:entry,1030,1010 16\n")
         note="exception paths not traversed (handler +0x1010)"
         for answer in (body,fragment,local,*[row["answer"] for row in batch["functions"][:2]]):
             assert (note in answer["scope"])==(flags!=0 and handler==0x1010),answer
@@ -2190,15 +2193,15 @@ def check(exe, root):
         data[0x200:0x200+len(getter)]=getter
         data[0x400:0x401+len(marker)]=marker+b"\0"
         path.write_bytes(data)
-        for mode in ("explain","decompile"):
-            text=str(query("--"+mode+"=entry")["lines"])
+        for mode in ("explain","explain detail=full"):
+            text=str(query(*view_args(mode, "entry"))["lines"])
             assert ("/* bytes" in text)==preview and ('return image+0x2000' in text)==(ret==b"\xc3")
 
     data,addr=program([bytes.fromhex("0f b6 01 01 d0 89 c0 48 c1 e0 11 c3"),
                        bytes.fromhex("b8 0a 00 00 00 48 89 ca c3"),
                        bytes.fromhex("66 0f 2e c0 7a 01 c3 c3")])
     path.write_bytes(data)
-    wide,pair,pred,guards=session(f"decompile {addr[0]:x}\ndecompile {addr[1]:x}\nbranch {addr[2]+4:x}\nguards {addr[2]+7:x}\n")
+    wide,pair,pred,guards=session(f"explain detail=full {addr[0]:x}\nexplain detail=full {addr[1]:x}\nbranch {addr[2]+4:x}\nguards {addr[2]+7:x}\n")
     assert "u64(u32(" in str(wide) and ")) << 17" in str(wide),wide
     assert "rdx = rcx" in str(pair) and "return 10" not in str(pair),pair
     assert all("isnan(xmm0.f64)" in str(q) and "ucomisd" in str(q) for q in (pred,guards))
@@ -2208,7 +2211,7 @@ def check(exe, root):
     assert "islessgreater" in str(later) and any(row["rva"]==addr[0] for row in later["lines"]),later
     data,addr=program([bytes.fromhex("48 89 ca b8 0a 00 00 00 c3")])
     path.write_bytes(data)
-    reordered=query("--decompile=entry")
+    reordered=query("--explain=entry", "--detail=full")
     assert "rdx = rcx" in str(reordered) and "return 10" not in str(reordered),reordered
 
 

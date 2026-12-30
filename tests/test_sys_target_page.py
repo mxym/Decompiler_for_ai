@@ -21,7 +21,7 @@ def check(exe, root):
     def answer(data, *cmds):
         path.write_bytes(data)
         output = subprocess.check_output(
-            [exe, path, "--session", "--gpu=off", "--source-map"],
+            [exe, path, "--json=v1", "--session=full", "--gpu=off", "--source-map"],
             input=("\n".join(cmds)+"\n").encode(), timeout=30,
             env=dict(os.environ, DFA_CACHE=str(root / "cache")))
         rows = list(map(json.loads, output.splitlines()))

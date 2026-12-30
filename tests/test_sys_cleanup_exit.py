@@ -140,8 +140,8 @@ def shared_landing(landing=True):
 
 def check_shared_landing(exe, root):
     path = root / "shared-landing.dll"
-    queries = ["explain 1000", "decompile 1000", "fields 1000", "origin 1016,rdx",
-               "guards 1016", "function-asm 1000", "handlers 1000"]
+    queries = ["explain 1000", "explain detail=full 1000", "fields 1000", "origin 1016,rdx",
+               "guards 1016", "asm func:1000", "handlers 1000"]
     for landing in (True, False):
         path.write_bytes(shared_landing(landing))
         answers = run(exe, path, queries)
@@ -165,7 +165,7 @@ def check(exe, root):
         path = root/f"{kind}.dll"
         path.write_bytes(image(kind))
         before, pads, raw, full, after = run(exe, path, [
-            "calls 1050", "handlers 1000", "function-asm 1050", "explain 1050", "calls 1050"])
+            "calls 1050", "handlers 1000", "asm func:1050", "explain 1050", "calls 1050"])
         stop = kind in ("straight", "shared", "branch")
         assert before == after and len(before["lines"]) == (1 if stop else 2), (kind, before, pads, raw)
         assert ("noreturn" in text(raw)) == stop and ("10b0" in text(full)) != stop, (kind, raw, full)
@@ -179,8 +179,8 @@ def check(exe, root):
     data[0x220:0x22e] = bytes.fromhex("488b4c2420 4889c3 ff15") + struct.pack("<i", 0x22c0-0x102e)
     path.write_bytes(data)
     query = b"handlers entry\ncalls @2 2\nexplain @call:1 1\nexplain 0x1028 1\nasm @call:1 1\n"
-    for mode in ("--session", "--session-compact"):
-        proc = subprocess.run([exe, path, mode, "--json-v2", "--source-map"], input=query,
+    for mode in ("--session=full", "--session"):
+        proc = subprocess.run([exe, path, mode, "--json=v2", "--source-map"], input=query,
                               capture_output=True, timeout=15, check=True)
         pads, calls, selected, plain, listing = map(json.loads, proc.stdout.splitlines())
         assert "cleanup" in text(pads) and "_Unwind_Resume" in text(calls), (pads, calls)

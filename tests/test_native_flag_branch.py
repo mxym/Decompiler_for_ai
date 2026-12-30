@@ -95,7 +95,7 @@ def paths(exe, path):
     replies = query(exe, path, [f"explain rva:{ip:x} 64" for ip in entries])
     for (code, expected), reply in zip(cases, replies, strict=True):
         assert expected in listing(reply), (code, expected, listing(reply))
-    commands = ["explain entry 64", "decompile entry 64", "function-asm entry 64"]
+    commands = ["explain entry 64", "explain detail=full entry 64", "asm func:entry 64"]
     brief, detail, raw = query(exe, path, commands)
     assert listing(brief) == listing(replies[0]) and "dec ecx" in listing(raw)
     assert query(exe, path, commands[::-1])[::-1] == [brief, detail, raw]
@@ -278,7 +278,7 @@ def scans(exe, path):
     replies = query(exe, path, [f"explain rva:{ip:x} 64" for ip in entries])
     for (code, expected), reply in zip(cases, replies, strict=True):
         assert expected in listing(reply), (code, listing(reply))
-    first, raw = query(exe, path, ["explain entry 1 1", "function-asm entry 64"])
+    first, raw = query(exe, path, ["explain entry 1 1", "asm func:entry 64"])
     assert first["lines"][0]["rva"] == entries[0]+5 and "while" in first["lines"][0]["text"]
     assert [(line["rva"], line["text"].split()[0]) for line in raw["lines"][2:5]] == [
         (entries[0]+5, "cmp"), (entries[0]+9, "lea"), (entries[0]+13, "jb")], raw

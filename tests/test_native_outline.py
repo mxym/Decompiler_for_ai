@@ -10,8 +10,8 @@ from test_native_query import program
 
 
 def query(exe, path, *commands, compact=False):
-    mode = "--session-compact" if compact else "--session"
-    data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+    mode = "--session" if compact else "--session=full"
+    data = subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"],
                                    input=("\n".join(commands) + "\n").encode(), timeout=30)
     replies = [json.loads(line) for line in data.splitlines()]
     assert len(replies) == len(commands)
@@ -185,7 +185,7 @@ def rich_cycle(exe, path):
         addr=f"0x{head:x}"
         for history, alias, numeric in (
             ((ask, "explain @1"), "explain @1 12 12", f"explain {addr} 12 12"),
-            ((ask, "explain @1"), "decompile @1", f"decompile {addr}"),
+            ((ask, "explain @1"), "explain detail=full @1", f"explain detail=full {addr}"),
             ((ask, "explain @1", "asm @1 1"), "explain @1", f"explain {addr}"),
             ((ask, "explain @1"), f"explain @1 12 0 {addr}", f"explain {addr} 12 0 {addr}"),
             ((ask,), "explain @1 12 12", f"explain {addr} 12 12 {addr}"),
@@ -195,7 +195,7 @@ def rich_cycle(exe, path):
         assert not any("outline_rows" in r for r in (warm, after, second, body, part, direct, explicit))
     for opt in ("--native-limit=12", "--native-skip=0", "--from=0x1000"):
         direct = json.loads(subprocess.check_output(
-            [exe, path, "--explain=entry", "--gpu=off", "--json", opt], timeout=30))
+            [exe, path, "--explain=entry", "--gpu=off", "--json=v1", opt], timeout=30))
         assert "outline_rows" not in direct and direct["lines"] == warm["lines"]
     # A cycle anchor uses one row of its own. The body then charges
     # independent entry copies against the same budget as a plain page.
@@ -250,7 +250,7 @@ def table_preview(exe, path):
     for compact in (False, True):
         head, following, again, arm, _, table, _, body = query(
             exe, path, "explain entry", "next", "explain entry", "explain @1[23]",
-            "explain entry", "explain @1[*] 128", "explain entry", "decompile entry 128", compact=compact)
+            "explain entry", "explain @1[*] 128", "explain entry", "explain detail=full entry 128", compact=compact)
         expected = head.copy()
         if compact:
             del expected["scope"]
@@ -278,7 +278,7 @@ def table_preview(exe, path):
     code[0x100:] = b"".join(struct.pack("<i", 0x40+8*(i%8)-0x100) for i in range(67))
     path.write_bytes(program([code])[0])
     head, full, detail, again = query(exe, path, "explain entry", "explain entry 128",
-                                      "decompile entry 128", "explain entry 128")
+                                      "explain detail=full entry 128", "explain entry 128")
     assert full == again
     assert "31:+0x1078" in str(detail) and "63:+0x1078" in str(detail)
     pages = query(exe, path, f"explain entry 1 {head['next_skip']}", "next", "next")

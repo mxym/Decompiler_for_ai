@@ -8,20 +8,6 @@
 #include <sstream>
 #include <unordered_set>
 namespace dfa::cli {
-static std::string_view header_label_zh(std::string_view label) {
-    static constexpr std::pair<std::string_view,std::string_view> labels[] = {
-        {"unknown", "未知格式"}, {"script", "脚本"}, {"JavaScript-like script", "类 JavaScript 脚本"},
-        {"PE executable", "PE 可执行文件"}, {"MZ/DOS-like", "类 MZ/DOS 格式"},
-        {"ELF-like", "类 ELF 格式"}, {"JVM Class", "JVM 类文件"}, {"Mach-O/JVM candidate", "Mach-O/JVM"},
-        {"CPython bytecode", "CPython 字节码"}, {"V8 JavaScript code cache", "V8 JavaScript 代码缓存"},
-        {"V8 code-cache candidate", "V8 代码缓存"}, {"Unreal IoStore TOC", "Unreal IoStore 目录表"},
-        {"entry_rva", "入口相对虚拟地址"}, {"entry_va", "入口虚拟地址"}, {"entry_file_offset", "入口文件偏移"}
-    };
-    for (const auto &[en,zh] : labels)
-        if (label == en) return zh;
-    return label;
-}
-
 static std::string pe_machine_name(std::uint16_t machine) {
     switch (machine) {
         case 0x014c: return "x86";
@@ -74,7 +60,7 @@ static void finish_header(std::ostream &out,bool more,std::uint64_t next,
     if (more) out<<"{\"skip\":"<<next<<'}';
     else out<<"null";
 }
-static void pe_metadata(const PeInfo &pe,std::size_t bytes,const PdbMetadata &pdb,bool json,bool chinese,bool v2,std::ostream &out) {
+static void pe_metadata(const PeInfo &pe,std::size_t bytes,const PdbMetadata &pdb,bool json,bool v2,std::ostream &out) {
     if (!pe.valid) return;
     if (json) {
         if (pdb.paths.size()==1) out << ",\"pdb_path\":\"" << cli_json_escape(pdb.paths.front()) << '"';
@@ -89,8 +75,8 @@ static void pe_metadata(const PeInfo &pe,std::size_t bytes,const PdbMetadata &pd
     } else {
         for (auto path:pdb.paths) out << "  PDB " << path;
         if (pdb.distinct && pdb.paths.size()<2)
-            out << (chinese ? "  PDB 多条标识" : "  multiple PDB identities");
-        if (pdb.incomplete) out << (chinese ? "  PDB 记录不完整" : "  incomplete PDB records");
+            out << "  multiple PDB identities";
+        if (pdb.incomplete) out << "  incomplete PDB records";
     }
     unsigned count=0;
     for (const auto &s:pe.sections) {
@@ -107,7 +93,7 @@ static void pe_metadata(const PeInfo &pe,std::size_t bytes,const PdbMetadata &pd
                       << ",\"bytes\":" << declared-actual << ",\"reason\":\"" << s.missing_reason(actual) << "\"}";
         } else if (count<4) {
             out << "  " << name << " +0x" << std::hex << rva << std::dec
-                      << (chinese ? " 无文件内容 (" : " no file bytes (") << s.missing_reason(actual) << ')';
+                      << " no file bytes (" << s.missing_reason(actual) << ')';
         }
         ++count;
     }
@@ -139,7 +125,7 @@ void print_modules(std::span<const std::uint8_t> data,bool json,std::uint32_t li
     } else if (next<page.total) std::cout << "continue --native-skip=" << next << '\n';
 }
 
-void print_header(std::span<const std::uint8_t> data, bool json, bool chinese, std::string_view module,
+void print_header(std::span<const std::uint8_t> data, bool json, std::string_view module,
                   std::uint32_t path_limit,std::uint32_t path_skip,bool v2,std::ostream &out) {
     const bool dump=minidump_file(data);
     if (!dump && !module.empty()) throw std::invalid_argument("--module requires a Windows minidump");
@@ -213,7 +199,7 @@ void print_header(std::span<const std::uint8_t> data, bool json, bool chinese, s
             const auto prefix=address_kind=="entry_va" ? "va:" : address_kind=="entry_file_offset" ? "off:" : "";
             out<<",\"at\":\""<<prefix<<hex_address(entry)<<'"';
         }
-        pe_metadata(pe,data.size(),pdb,json,chinese,v2,out);
+        pe_metadata(pe,data.size(),pdb,json,v2,out);
         if (paths) {
             out << ",\"paths\":[";
             for (std::size_t i=0;i<paths->items.size();++i) {
@@ -233,18 +219,18 @@ void print_header(std::span<const std::uint8_t> data, bool json, bool chinese, s
             pdb.incomplete ? "incomplete PDB records" : ""});
         out << "}\n";
     } else {
-        out << (chinese ? header_label_zh(format) : std::string_view(format)) << "  " << data.size() << (chinese ? " 字节" : " bytes");
-        if (weak_hint) out << (chinese ? "（候选）" : " (candidate)");
+        out << format << "  " << data.size() << " bytes";
+        if (weak_hint) out << " (candidate)";
         if (dump) {
             out << "  " << selected.name << "  0x" << std::hex << selected.base << std::dec
-                      << "  " << selected.captured << '/' << selected.size << (chinese ? " 字节已采集" : " captured");
+                      << "  " << selected.captured << '/' << selected.size << " captured";
             if (selected.total>1) out << "  #" << selected.index+1 << '/' << selected.total;
             if (!pe.valid) out << "  " << pe.error;
         }
         if (!machine.empty()) out << "  " << machine;
-        if (!address_kind.empty()) out << "  " << (chinese ? header_label_zh(address_kind) : address_kind)
+        if (!address_kind.empty()) out << "  " << address_kind
                                              << " 0x" << std::hex << entry << std::dec;
-        pe_metadata(pe,data.size(),pdb,json,chinese,v2,out);
+        pe_metadata(pe,data.size(),pdb,json,v2,out);
         out << '\n';
         if (paths) {
             for (const auto &item:paths->items)

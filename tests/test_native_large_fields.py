@@ -9,6 +9,7 @@ from pathlib import Path
 
 from test_native_elf import framed
 from test_native_query import image
+from cli_views import session_row
 
 
 def pe(code, slots=()):
@@ -41,7 +42,7 @@ def run(exe, root):
     def ask(data, *commands):
         path = root / "line_items.bin"
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                          input=("\n".join(commands) + "\n").encode(), env=env, timeout=30)
         return list(map(json.loads, result.splitlines()))
 
@@ -57,7 +58,7 @@ def run(exe, root):
         data = fixture(code)
         command = f"fields {entry:x}"
         full, first, second, page, last = ask(data, command, command + " 2", "next",
-                                             f"function-asm {entry:x} 4 4098", command)
+                                             f"asm func:{entry:x} 4 4098", command)
         assert full == last and first["lines"] + second["lines"] == full["lines"], full
         assert [line["rva"] for line in page["lines"]] == [entry + n for n in (4102, 4106, 4109, 4112)], page
         assert [(line["rva"], line["text"]) for line in full["lines"]] == [
@@ -66,8 +67,8 @@ def run(exe, root):
             (entry + 4106, "*(arg1+0x10)+0x18 read32"),
         ], full
         # Either query may have populated the session's flow listing.
-        for prior in ("calls", "function-asm"):
-            _, repeated = ask(data, f"{prior} {entry:x} 2", command)
+        for prior in ("calls", "asm func:"):
+            _, repeated = ask(data, session_row(prior, f"{entry:x} 2"), command)
             assert full == repeated, (full, repeated)
 
     # Operand and output limits are independent. Keep the first and last
@@ -98,7 +99,7 @@ def run(exe, root):
         prefix = pad + bytes.fromhex(branch)
         data = fixture(prefix + bytes.fromhex(store))
         cmd = f"fields {entry:x}"
-        first, page, again = ask(data, cmd, f"function-asm {entry:x} 2 4099", cmd)
+        first, page, again = ask(data, cmd, f"asm func:{entry:x} 2 4099", cmd)
         assert first == again and "conditional field accesses" in first["scope"], first
         assert "4096-instruction budget" in first["scope"]
         assert [(v["rva"], v["text"]) for v in first["lines"]] == [

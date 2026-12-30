@@ -229,7 +229,7 @@ def kept_registers(exe, path):
             path.write_bytes(data)
             query = f"origin 1008,{reg}"
             direct, via, _, again = session(exe, path, query, f"origin 100b,{result}",
-                                             "function-asm 1040 16", query, compact=vector)
+                                             "asm func:1040 16", query, compact=vector)
             assert direct == again, (direct, again)
             expected = [0x1000] if keep else [0x1003] if vector else []
             assert [row["rva"] for row in direct["lines"]] == expected, direct
@@ -552,7 +552,7 @@ def carried_limits(exe, path):
             add_crt_import(data, "msvcrt.dll", import_name, delayed=delay)
         path.write_bytes(data)
         query = f"origin {a+use:x},rbx 128 0 {a:x}"
-        other = f"origin {others[0]+use:x},rbx" if twin else f"function-asm {b:x}"
+        other = f"origin {others[0]+use:x},rbx" if twin else f"asm func:{b:x}"
         cold, view, alternate, warm = session(exe, path, query, "explain 1000 128", other, query)
         if twin:
             assert ("mov ebx, 0x17" in text(alternate)) != valid, (cold, alternate)
@@ -874,7 +874,7 @@ def restored_registers(exe, path):
         reg, result = ("xmm6.f32", "xmm0.f32") if vector else ("rbx", "rax")
         query = f"origin 1008,{reg}"
         direct, via, _, again = session(exe, path, query, f"origin 100b,{result}",
-                                         "function-asm 1040 16", query, compact=vector)
+                                         "asm func:1040 16", query, compact=vector)
         assert direct == again, (direct, again)
         source = 0x1000 if restored else 0x1003
         assert [r["rva"] for r in direct["lines"]] == [source], (helper, direct)
@@ -1187,7 +1187,7 @@ def conditional_saves(exe, path):
     query, calls = install(repeat=2)
     for compact in (False, True):
         full, brief, first, second, last, _, warm = session(
-            exe, path, query, "explain 1000", query + " 1", "next", "next", "function-asm 1080", query,
+            exe, path, query, "explain 1000", query + " 1", "next", "next", "asm func:1080", query,
             compact=compact)
         assert full == warm and "unresolved" in full["scope"], full
         assert "entry.rdx" not in str(brief) and "[if reached" not in str(brief), brief
@@ -1312,7 +1312,7 @@ def protected_arguments(exe, path):
         append_unwind(data, ["01040100 04820000", "01000000", "01010100 01300000"])
         path.write_bytes(data)
         query = f"origin {ip:x},rbx"
-        answer, _, again = session(exe, path, query, "function-asm 1040", query)
+        answer, _, again = session(exe, path, query, "asm func:1040", query)
         assert answer == again and ("unresolved" not in answer["scope"]) == safe, (disp, middle, answer)
         assert [r["rva"] for r in answer["lines"]] == [0x1004 if safe else ip-5], answer
 
@@ -1343,7 +1343,7 @@ def qualified_frames(exe, path):
         info = bytes((9, len(head), 2, 0, len(head), 0x32, len(head)-4, saved << 4))
         append_unwind(data, ["01000000", (info + struct.pack("<I", handler)).hex()])
         path.write_bytes(data)
-        brief, _, again = session(exe, path, f"explain {begin:x}", f"function-asm {leaf:x}",
+        brief, _, again = session(exe, path, f"explain {begin:x}", f"asm func:{leaf:x}",
                                    f"explain {begin:x}")
         assert brief == again, brief
         valid = not first and saved == 3
@@ -1402,7 +1402,7 @@ def result_parts(exe, path):
             data = framed_elf(dict(zip(starts, bodies)))
         path.write_bytes(data)
         commands = [f"origin 100d,{reg}" for reg in expect]
-        replies = session(exe, path, *commands, "function-asm 1010 16", *commands[::-1])
+        replies = session(exe, path, *commands, "asm func:1010 16", *commands[::-1])
         assert replies[:len(commands)] == replies[:len(commands):-1], replies
         for answer, (reg, sources) in zip(replies, expect.items()):
             expected = [0x1008] if sources is None else sources
@@ -1472,7 +1472,7 @@ def returned_values(exe, path):
     for compact in (False, True):
         full, branch, first, second, last, _, warm = session(
             exe, path, query, "branch @2", "origin 1005,eax 24", "next", "next",
-            f"function-asm {entry:x} 4", query, compact=compact)
+            f"asm func:{entry:x} 4", query, compact=compact)
         assert full == warm and "conditional return candidates" in full["scope"], full
         assert not full["limited"] and not last["limited"]
         assert full["lines"] == first["lines"] + second["lines"] + last["lines"]
@@ -1508,7 +1508,7 @@ def returned_values(exe, path):
                               (bytes.fromhex("0f1f8000000000")*2350 + pair, False),
                               (bytes.fromhex("31c0 85c9 7401 b831c0c300 c3"), False)):
             entry = install(helper)
-            cold, _, _, warm = session(exe, path, query, f"function-asm {entry:x} 16",
+            cold, _, _, warm = session(exe, path, query, f"asm func:{entry:x} 16",
                                        f"origin {entry+len(helper)-1:x},eax", query)
             assert cold == warm and ("conditional return candidates" in cold["scope"]) == valid, cold
             if not valid:

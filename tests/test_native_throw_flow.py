@@ -7,6 +7,7 @@ from pathlib import Path
 from test_native_callsite import run, text
 from test_native_elf_exits import closed_frames
 from test_native_query import image, program
+from cli_views import session_row
 
 
 def branch(opcode, site, target):
@@ -65,7 +66,7 @@ def breakpoints(exe, path):
     }
     contents, addresses = program([bytes.fromhex(code) for code in cases.values()])
     path.write_bytes(contents)
-    commands = [f"{verb} {pc:x}" for pc in addresses for verb in ("explain", "decompile", "function-asm")]
+    commands = [session_row(verb, f"{pc:x}") for pc in addresses for verb in ("explain", "explain detail=full", "asm func:")]
     replies = run(exe, path, commands)
     assert all("interrupt transfer" in r["scope"] for r in replies), replies
     s = dict(zip(cases, map(text, replies[::3])))
@@ -99,7 +100,7 @@ def detached_exits(exe, root):
         path = root/(label+".exe")
         path.write_bytes(data)
         brief, raw, full, repeat, tail = run(exe, path, [
-            "explain entry", "function-asm entry", "decompile entry", "explain entry", "explain entry 1 1"])
+            "explain entry", "asm func:entry", "explain detail=full entry", "explain entry", "explain entry 1 1"])
         assert brief == repeat and "jnz +0x1044" in text(raw) and "throw" not in text(raw), (brief, raw)
         assert "1044" in text(full) and "1044" in text(brief)
         assert tail["lines"][0]["text"] == text(brief).splitlines()[1]
@@ -133,7 +134,7 @@ def detached_exits(exe, root):
         path = root/"frame-exit.exe"
         path.write_bytes(data)
         brief, raw, full, repeat = run(exe, path, [
-            "explain entry", "function-asm entry", "decompile entry", "explain entry"], project)
+            "explain entry", "asm func:entry", "explain detail=full entry", "explain entry"], project)
         assert brief == repeat and "jnz +0x1044" in text(raw)
         assert "push rbx" in text(raw) and "pop rbx" in text(raw)
         assert "push(rbx)" in text(full) and "pop(rbx)" in text(full)
@@ -159,7 +160,7 @@ def detached_exits(exe, root):
                                           "soname": library, "indirect": indirect})
             path = root/f"detached-{library}-{indirect}.so"
             path.write_bytes(data)
-            brief, raw = run(exe, path, ["explain 1000", "function-asm 1000"])
+            brief, raw = run(exe, path, ["explain 1000", "asm func:1000"])
             assert ("if (edi) got:__throw_length_error via +0x1020" in text(brief)) == matches, brief
             assert "jnz +0x1020" in text(raw) and "throw" not in text(raw), raw
 
@@ -188,7 +189,7 @@ def forwarding_flags(exe, path):
                            forward + branch(0xe9, pc+16+len(forward), pc+32), bytes.fromhex(final)])
     data, pcs = program(bodies)
     path.write_bytes(data)
-    commands = [f"{q} {ip:x}" for ip in pcs[::3] for q in ("explain", "function-asm")]
+    commands = [session_row(q, f"{ip:x}") for ip in pcs[::3] for q in ("explain", "asm func:")]
     answers = run(exe, path, commands)
     for i, (_, _, merged) in enumerate(cases*2):
         brief, raw = answers[2*i:2*i+2]
@@ -205,7 +206,7 @@ def check(exe, root):
         path = root/(label+".exe")
         path.write_bytes(data)
         calls, raw, brief, refs, again = run(exe, path, [
-            "calls entry", "function-asm entry", "explain entry", "xref 10e0", "calls entry"])
+            "calls entry", "asm func:entry", "explain entry", "xref 10e0", "calls entry"])
         assert len(calls["lines"]) == (1 if stop else 2) and calls == again, (label, calls, again)
         assert ("noreturn" in text(raw)) == stop and (len(raw["lines"]) == 1) == stop, (label, raw)
         assert ("10e0" not in text(brief)) == stop, (label, brief)

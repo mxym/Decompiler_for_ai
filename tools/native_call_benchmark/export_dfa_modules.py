@@ -50,7 +50,7 @@ class BenchSession(Session):
             yield from reply.get("hits" if search else "lines", ())
             if not reply.get("limited"):
                 return
-            command = "search-next" if search else "next"
+            command = "next"
         raise RuntimeError(f"Unfinished page sequence: {command}")
 
 
@@ -75,7 +75,7 @@ def collect(session, out, name, entries, anchors, plan):
         # address of a linear sweep gives its length even at a return.
         block = anchors.pe.get_section_by_rva(pc)
         end = min(pc + 16, block.VirtualAddress + min(block.Misc_VirtualSize, block.SizeOfRawData))
-        page = session.ask(f"linear-asm rva:{pc:x}..{end:x} 1")
+        page = session.ask(f"asm rva:{pc:x}..{end:x} 1")
         lines = page.get("lines")
         if lines and lines[0]["rva"] == pc:
             following = page.get("next_address", "").split("..")[0]
@@ -90,7 +90,7 @@ def collect(session, out, name, entries, anchors, plan):
                 calls.append([entry, row["rva"], int(match[1], 16)])
             else:
                 errors["unparsed_call"] += 1
-        for row in session.pages(f"function-asm rva:{entry:x} 4096", errors):
+        for row in session.pages(f"asm func:rva:{entry:x} 4096", errors):
             match = re.match(r"(?:j\w+|loop\w*)\s+\+0x([\da-fA-F]+)\b", row["text"])
             if match:
                 jumps.append([entry, row["rva"], int(match[1], 16)])
@@ -99,7 +99,7 @@ def collect(session, out, name, entries, anchors, plan):
             reverse.append([row["rva"], target])
     _, offset, size = section(anchors.pe)
     for i, word in enumerate(plan["words"]):
-        for hit in session.pages(f"search-in .rdata {word}", errors, search=True):
+        for hit in session.pages(f"search region=.rdata {word}", errors, search=True):
             width = 2 if hit["encoding"] == "utf16le" else 1
             pos = hit["offset"] - offset
             if 0 <= pos <= size - width * len(word):

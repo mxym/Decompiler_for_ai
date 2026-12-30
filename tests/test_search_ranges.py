@@ -50,14 +50,14 @@ def check_saved_index(path, created, budget):
 
 
 def query(binary, path, words, *flags):
-    proc = subprocess.run([binary, path, *("--search=" + w for w in words), *flags, "--json"],
+    proc = subprocess.run([binary, path, *("--search=" + w for w in words), *flags, "--json=v1"],
                           check=True, capture_output=True, timeout=60)
     return [json.loads(line) for line in proc.stdout.splitlines()]
 
 
 def session_hits(binary, path, words, *flags):
     commands = "".join(f"search {word}\n" for word in words)
-    output = subprocess.check_output([binary, path, "--session", *flags], input=commands.encode(), timeout=20)
+    output = subprocess.check_output([binary, path, "--json=v1", "--session=full", *flags], input=commands.encode(), timeout=20)
     return [json.loads(line)["hits"] for line in output.splitlines()]
 
 
@@ -69,7 +69,7 @@ def check_image_locations(binary, tmp):
     path = tmp / "orders.bin"
 
     def one(*flags):
-        return json.loads(subprocess.check_output([binary, path, "--json", *flags], timeout=15))
+        return json.loads(subprocess.check_output([binary, path, "--json=v1", *flags], timeout=15))
 
     def file_only(row):
         assert row["at"] == f'off:0x{row["offset"]:x}', row
@@ -84,7 +84,7 @@ def check_image_locations(binary, tmp):
     hits = query(binary, path, ["hello"], "--search-index", "--gpu=off")
     assert query(binary, path, ["hello"]) == hits
     # An explicitly restricted search also clips its context at the section start.
-    selected = query(binary, path, ["hello"], "--search-in=.rdata")
+    selected = query(binary, path, ["hello"], "--region=.rdata")
     assert selected == [dict(hits[0], context=hits[0]["context"][48:]), hits[1]], selected
     assert [h["offset"] for h in hits] == [0x400, 0x430, 0x4fe, len(data)-5], hits
     assert [h["at"] for h in hits[:2]] == ["str:0x400", "wstr:0x430"], hits
@@ -180,7 +180,7 @@ def check_many_prefixes(binary, path):
         data[511:521] = "\u0161Bill".encode("utf-16le")
         path.write_bytes(bytes(13)+data+bytes(2))
         rows = query(binary, path, words, "--gpu=off", "--search-ignore-case",
-                     f"--search-in=d..{13+len(data):x}")
+                     f"--region=d..{13+len(data):x}")
         got = [(h["offset"]-13, words.index(h["needle"]), h["encoding"]) for h in rows]
         assert got == marks, got
 
@@ -217,7 +217,7 @@ def check_continuous_search(binary, path):
     assert [(h["offset"], words.index(h["needle"])) for h in hits] == expected, hits
     assert query(binary, path, small, "--gpu=auto") == [h for h in hits if h["needle"] in small]
     assert query(binary, path, words, "--gpu=off", "--search-limit=1") == hits[:1]
-    selected = f"--search-in={mib-3:x}..{129*mib+7:x}"
+    selected = f"--region={mib-3:x}..{129*mib+7:x}"
     chosen = query(binary, path, ["Receipt"], "--gpu=off", selected)
     assert [h["offset"] for h in chosen] == [mib-3, 3*mib-3, 129*mib], chosen
     assert chosen[0]["context"].startswith("Receipt-AB") and chosen[-1]["context"].endswith("Receipt")
@@ -235,9 +235,9 @@ def check_continuous_search(binary, path):
     # A complete negative sweep may prepare the very next search. Keep
     # both clipped edges and the unaligned wide starts eligible.
     region = selected.split("=", 1)[1]
-    commands = [f"search-in {region} ledger-night", f"search-in {region} {field.upper()}",
-                *(["search-next"]*4), f"search-in {region} receipt", *(["search-next"]*3)]
-    output = subprocess.check_output([binary, path, "--gpu=off", "--session-compact",
+    commands = [f"search region={region} ledger-night", f"search region={region} {field.upper()}",
+                *(["next"]*4), f"search region={region} receipt", *(["next"]*3)]
+    output = subprocess.check_output([binary, path, "--json=v1", "--gpu=off", "--session",
                                       "--search-ignore-case", "--native-limit=1"],
                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
     replies = list(map(json.loads, output.splitlines()))
@@ -278,7 +278,7 @@ def check_gapped_capture(binary, path):
         out.seek(lo+2*size-3)
         out.write(b"joined")
     batch = [field, "xyxyxy", "joined", "billed", "sold", "credit", "debit", "card"]
-    selected = "--search-in=.rdata"
+    selected = "--region=.rdata"
     rows = query(binary, path, batch, selected, "--gpu=off")
     assert [h["offset"]-lo for h in rows] == [starts[0], size, *starts[1:]], rows
     assert rows[1]["context"].startswith("xyxyxy") and rows[-1]["context"].endswith(field)
@@ -287,9 +287,9 @@ def check_gapped_capture(binary, path):
     assert query(binary, path, ["xyxyxy"], selected, "--gpu=off") == rows[1:2]
     # Session workers can reject whole chunks, but a hit must be verified
     # against the original run. A later hit may need several continuations.
-    commands = ["search-in .rdata joined", f"search-in .rdata {field}", *(["search-next"]*4),
-                "search-in .rdata joined"]
-    output = subprocess.check_output([binary, path, "--gpu=off", "--session-compact", "--native-limit=1"],
+    commands = ["search region=.rdata joined", f"search region=.rdata {field}", *(["next"]*4),
+                "search region=.rdata joined"]
+    output = subprocess.check_output([binary, path, "--json=v1", "--gpu=off", "--session", "--native-limit=1"],
                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
     replies = list(map(json.loads, output.splitlines()))
     assert len(replies) == len(commands) and not replies[0]["hits"] and not replies[-1]["hits"], replies
@@ -323,36 +323,33 @@ def check_periodic_index(binary, tmp, cache):
     assert query(binary, path, words) == expected
 
 
-def check_localized_quick_queries(binary, tmp):
+def check_english_quick_queries(binary, tmp):
     from header_fixtures import minimal_elf, minimal_pe
 
-    zh = "--report-lang=zh"
     path = tmp / "文件.bin"
     def output(*args):
         return subprocess.check_output([binary, path, *args], timeout=20).decode("utf-8").splitlines()
 
     macho = struct.pack("<IiiIIIII", 0xfeedfacf, 0x01000007, 3, 2, 1, 24, 0, 0)
     macho += struct.pack("<IIQQ", 0x80000028, 24, 56, 0) + b"\0"
-    for payload, english, chinese in (
-            (b"data", "unknown  4 bytes", "未知格式  4 字节"),
-            (b"\0asm", "WebAssembly  4 bytes (candidate)", "WebAssembly  4 字节（候选）"),
-            (minimal_pe(), "PE  1024 bytes  x86  entry_rva 0x1000", "PE  1024 字节  x86  入口相对虚拟地址 0x1000"),
-            (minimal_elf(), "ELF  512 bytes  x86-64  entry_va 0x400080", "ELF  512 字节  x86-64  入口虚拟地址 0x400080"),
-            (macho, "Mach-O  57 bytes  x86_64  entry_file_offset 0x38", "Mach-O  57 字节  x86_64  入口文件偏移 0x38")):
+    for payload, english in (
+            (b"data", "unknown  4 bytes"),
+            (b"\0asm", "WebAssembly  4 bytes (candidate)"),
+            (minimal_pe(), "PE  1024 bytes  x86  entry_rva 0x1000"),
+            (minimal_elf(), "ELF  512 bytes  x86-64  entry_va 0x400080"),
+            (macho, "Mach-O  57 bytes  x86_64  entry_file_offset 0x38")):
         path.write_bytes(payload)
         assert output("--header") == [english]
-        assert output("--header", zh) == [chinese]
-        assert output("--header", "--json") == output("--header", "--json", zh)
+        assert len(output("--header", "--json=v2")) == 1
 
     path.write_bytes("ticket 已完成".encode("utf-8"))
     args = ["--search=ticket", "--search=other"]
-    assert output(*args, zh) == [
-        f'[命中] {path}  偏移=0x0  ascii  搜索词="ticket"  ticket 已完成',
-        "搜索完成：文件数=1 字节数=16 命中数=1",
+    assert output(*args) == [
+        f'[HIT] {path}  off=0x0  ascii  needle="ticket"  ticket 已完成',
+        "Search complete: files=1 bytes=16 matches=1",
     ]
-    assert output(*args, "--search-limit=1", zh)[-1] == "已达到搜索上限：文件数=1 输入文件字节数=16 命中数=1"
-    assert output(*args)[0] == f'[HIT] {path}  off=0x0  ascii  needle="ticket"  ticket 已完成'
-    assert output(*args, "--json", zh) == output(*args, "--json")
+    assert output(*args, "--search-limit=1")[-1] == "Search limit reached: files=1 input_file_bytes=16 matches=1"
+    assert json.loads(output(*args, "--json=v2")[0])["hits"][0]["offset"] == "0x0"
 
 
 def check_session_filter(binary,tmp,cache):
@@ -373,15 +370,15 @@ def check_session_filter(binary,tmp,cache):
     path.write_bytes(data)
     before=set(cache.rglob("*.qix"))
     def run(commands):
-        output=subprocess.check_output([binary,path,"--session","--gpu=off","--search-index","--native-limit=1"],
+        output=subprocess.check_output([binary,path, "--json=v1","--session=full","--gpu=off","--search-index","--native-limit=1"],
                                        input=commands.encode(),timeout=20)
         return [json.loads(s) for s in output.splitlines()]
-    early,inside=run("search early\nsearch-in 81..880083 missing-order-number\n")
+    early,inside=run("search early\nsearch region=81..880083 missing-order-number\n")
     assert early["hits"]==[{"offset":30,"encoding":"ascii"}] and not inside["hits"]
     assert set(cache.rglob("*.qix"))==before
     # A new word may skip a proven middle range, but must still verify the
     # prefix, the incomplete edge blocks and the unseen end of the file.
-    pages=run("search-in 81..880083 missing-order-number\nsearch omitted-tail\nsearch 海外单据\n")
+    pages=run("search region=81..880083 missing-order-number\nsearch omitted-tail\nsearch 海外单据\n")
     assert pages[1]["hits"]==[{"offset":len(data)-15,"encoding":"ascii"}] and not pages[2]["hits"]
     check_saved_index(path, set(cache.rglob("*.qix")) - before, 8192)
     for word,at,encoding in needles:
@@ -430,7 +427,7 @@ def check_hot_literals(binary, tmp):
     # Build on repeated visits, change both endpoints and drain all pages
     # after a late hit. Exact matching must also reject the aliases.
     for gpu in ("off", "auto"):
-        with subprocess.Popen([binary, path, "--session-compact", "--native-limit=1", "--search-ignore-case",
+        with subprocess.Popen([binary, path, "--json=v1", "--session", "--native-limit=1", "--search-ignore-case",
                                "--gpu="+gpu], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             def query_pages(command):
                 hits=[]
@@ -441,22 +438,22 @@ def check_hot_literals(binary, tmp):
                     hits.extend((hit["offset"],hit["encoding"]) for hit in page["hits"])
                     if not page.get("limited"):
                         return hits
-                    command="search-next"
+                    command="next"
                 raise AssertionError(hits)
             for i in range(5):
                 assert not query_pages(f"search unavailable-record-{i}")
             lo, hi = points[0][0]+1, points[-1][0]+10
-            assert query_pages(f"search-in {lo:x}..{hi:x} {marker}")==points[1:-1]
+            assert query_pages(f"search region={lo:x}..{hi:x} {marker}")==points[1:-1]
             for i in range(8):
                 assert not query_pages(f"search 未知单据-{i}")
             assert query_pages("search "+mixed)==mixed_points
             assert not query_pages("search "+mixed.replace("\u0141","\u0161"))
             assert not query_pages("search "+mixed.replace("\u4161","\u6161"))
-            assert query_pages(f"search-in {21*step:x}..{72*step:x} {mixed}")==mixed_points[1:2]
+            assert query_pages(f"search region={21*step:x}..{72*step:x} {mixed}")==mixed_points[1:2]
             for code in ("QTY", "VAT", "PDB"):
                 query_pages("search "+code)
             assert query_pages("search SKU")==labels
-            assert query_pages(f"search-in {35*step:x}..{49*step:x} sKu")==[
+            assert query_pages(f"search region={35*step:x}..{49*step:x} sKu")==[
                 (pos, enc) for pos, enc in labels if 35*step <= pos and pos+(3 if enc=="ascii" else 6) <= 49*step]
             assert query_pages("search "+marker)==points
             assert not query_pages("search "+marker[:-1]+"!")
@@ -486,11 +483,11 @@ def check_boundary_search(binary, tmp):
     other = tmp / "other.bin"
     other.write_bytes(b"other-tag")
     for source in (path, empty):
-        proc = subprocess.run([binary, source, "--search=other-tag", "--json"], capture_output=True)
+        proc = subprocess.run([binary, source, "--search=other-tag", "--json=v1"], capture_output=True)
         assert proc.returncode == 1 and not proc.stdout and not proc.stderr, proc
     assert query(binary, other, ["other-tag"])[0]["offset"] == 0
-    for flag in ("--search-in=.text", "--search-in=2..1"):
-        proc = subprocess.run([binary, path, flag, "--search=end-tag", "--json", "--json-errors"],
+    for flag in ("--region=.text", "--region=2..1"):
+        proc = subprocess.run([binary, path, flag, "--search=end-tag", "--json=v1"],
                               capture_output=True)
         assert proc.returncode == 3 and not proc.stdout and json.loads(proc.stderr)["error"]["stage"] == "search"
 
@@ -513,17 +510,18 @@ def check_partial_directory(binary, tmp):
     assert handle not in (None,wintypes.HANDLE(-1).value)
     try:
         for word, expected in (("HiddenTag",1),("VisibleTag",0)):
-            proc = subprocess.run([binary,directory,"--search="+word,"--json","--json-errors"],capture_output=True)
+            proc = subprocess.run([binary,directory,"--search="+word,"--json=v1"],capture_output=True)
             assert proc.returncode == expected and bool(proc.stdout) == (expected == 0)
             assert json.loads(proc.stderr) == {"warning":"partial_search","unreadable":1,"first_path":str(locked)}
-            localized = subprocess.run([binary, directory, "--search="+word, "--report-lang=zh"], capture_output=True,
-                                       encoding="utf-8", timeout=20)
-            assert localized.returncode == expected
-            assert localized.stderr.splitlines() == [f"搜索未完成：无法读取的路径数=1  首个路径={locked}"]
-            assert localized.stdout.splitlines()[-1] == f"搜索部分完成：文件数=1 字节数=10 命中数={1-expected}"
-            machine = subprocess.run([binary, directory, "--search="+word, "--json", "--json-errors", "--report-lang=zh"],
-                                     capture_output=True, timeout=20)
-            assert (machine.returncode, machine.stdout, machine.stderr) == (proc.returncode, proc.stdout, proc.stderr)
+            plain = subprocess.run([binary, directory, "--search", word], capture_output=True,
+                                   encoding="utf-8", timeout=20)
+            assert plain.returncode == expected
+            assert plain.stderr.splitlines() == [f"Search incomplete: unreadable=1  first={locked}"]
+            assert plain.stdout.splitlines()[-1] == f"Search partial: files=1 bytes=10 matches={1-expected}"
+            machine = subprocess.run([binary, directory, "--search", word, "--json=v2"], capture_output=True, timeout=20)
+            assert machine.returncode == expected
+            assert json.loads(machine.stderr)["first_path"] == str(locked)
+            assert len(json.loads(machine.stdout)["hits"]) == 1-expected
     finally:
         kernel.CloseHandle(handle)
 
@@ -577,7 +575,7 @@ def main():
         # A selected standalone range must retain the leading zero of a wide
         # match in a hole but cannot borrow the byte before the selection.
         for lo, first in ((65535, 0), (65536, 1)):
-            flags = ["--search-ignore-case", f"--search-in={lo:x}..{length-1:x}"]
+            flags = ["--search-ignore-case", f"--region={lo:x}..{length-1:x}"]
             replies = []
             for path in (dense, holes):
                 rows = query(binary, path, words, *flags)
@@ -588,13 +586,13 @@ def main():
             assert replies[0] == replies[1]
         # Expand and shrink the selected area, cutting through data and holes.
         # Include an unaligned UTF-16LE hit starting in the preceding hole.
-        commands = (f"search-in 0x800005..0x{length:x} Control11Test\n"
-                    "search-in 0xffff..0x900005 ĀB\n"
-                    "search-in 0x10000..0x900005 ĀB\n"
-                    "search-in 0xffffd..0x100001 control02test\n"
+        commands = (f"search region=0x800005..0x{length:x} Control11Test\n"
+                    "search region=0xffff..0x900005 ĀB\n"
+                    "search region=0x10000..0x900005 ĀB\n"
+                    "search region=0xffffd..0x100001 control02test\n"
                     "search control02test\n"
-                    "search-in 0x4ffff9..0x900005 测aNCHOR\n")
-        replies = subprocess.check_output([binary,holes,"--session-compact","--gpu=off"],
+                    "search region=0x4ffff9..0x900005 测aNCHOR\n")
+        replies = subprocess.check_output([binary,holes, "--json=v1","--session","--gpu=off"],
                                           input=commands.encode(),timeout=20)
         assert [[h["offset"] for h in json.loads(line)["hits"]] for line in replies.splitlines()] == [
             [length-13], [65535], [], [], [(1<<20)-3], [(5<<20)-7]],replies
@@ -611,8 +609,8 @@ def main():
         for limit in (1,3,10):
             found=query(binary,fragment,["q"],"--gpu=off",f"--search-limit={limit}")
             assert [r["offset"] for r in found]==offsets[:limit],found
-        commands = "search q\n"+"search-next\n"*3
-        replies = subprocess.check_output([binary,fragment,"--session-compact","--gpu=off"],
+        commands = "search q\n"+"next\n"*3
+        replies = subprocess.check_output([binary,fragment, "--json=v1","--session","--gpu=off"],
                                           input=commands.encode(),timeout=20)
         assert [r["offset"] for line in replies.splitlines() for r in json.loads(line)["hits"]]==offsets,replies
         terms=["q","missing_item","other"]+[f"unused{i}" for i in range(9)]
@@ -672,19 +670,19 @@ def main():
         lookup.write_bytes(b"banana")
         text=subprocess.check_output([binary,lookup,"--search=ban","--search=banana"]).decode("utf8")
         assert 'needle="ban"' in text and 'needle="banana"' in text
-        for args in (["--json", "--header", lookup], ["--json", lookup, "--header"], [lookup, "--json", "--header"]):
+        for args in (["--json=v1", "--header", lookup], ["--json=v1", lookup, "--header"], [lookup, "--json=v1", "--header"]):
             header = subprocess.run([binary, *args], capture_output=True)
             assert header.returncode == 0 and json.loads(header.stdout)["bytes"] == lookup.stat().st_size, header
-        for name in ("--version", "--json-errors", "--"):
+        for name in ("--version", "--json=v2", "--"):
             (lookup.parent / name).write_bytes(b"literal-path")
-            literal = subprocess.run([binary, "--json", "--search=literal-path", "--", name],
+            literal = subprocess.run([binary, "--json=v1", "--search=literal-path", "--", name],
                                      cwd=lookup.parent, capture_output=True)
             assert literal.returncode == 0 and json.loads(literal.stdout)["offset"] == 0, literal
         for action in ("--header", "--explain=entry"):
-            mixed = subprocess.run([binary, lookup, "--search=txt", action, "--json-errors"], capture_output=True)
+            mixed = subprocess.run([binary, lookup, "--search=txt", action, "--json=v1"], capture_output=True)
             assert mixed.returncode == 2 and not mixed.stdout
             assert "--search cannot be combined" in json.loads(mixed.stderr)["error"]["message"]
-        missing=subprocess.run([binary,lookup,"--search-ignore-case","--json-errors"],capture_output=True)
+        missing=subprocess.run([binary,lookup,"--search-ignore-case","--json=v1"],capture_output=True)
         assert missing.returncode==2 and not missing.stdout and "--search" in json.loads(missing.stderr)["error"]["message"]
         assert [r["offset"] for r in query(binary,lookup,["ana"])]==[1]
         lookup.write_text("订单编号 Ticket123 已完成",encoding="utf-8")
@@ -696,14 +694,14 @@ def main():
         index_file=next(cache.rglob("*.qix"))
         magic=index_file.read_bytes()[:8].decode("ascii")
         assert query(binary,index_file,[magic])[0]["offset"]==0
-        gone=subprocess.run([binary,Path(tmp),"--search="+magic,"--json"],capture_output=True)
+        gone=subprocess.run([binary,Path(tmp),"--search="+magic,"--json=v1"],capture_output=True)
         assert gone.returncode==1 and not gone.stdout, (gone.returncode, gone.stdout[:512], gone.stderr[:512])
         # Only the configured directory is private. Preserve ordinary input
         # directories with the same name, including from a relative root.
         unrelated = Path(tmp)/"project"/"dfa-xrefs-v1"/"sample.txt"
         unrelated.parent.mkdir(parents=True)
         unrelated.write_text(magic, encoding="ascii")
-        listed = subprocess.check_output([binary, ".", "--search="+magic, "--json"], cwd=tmp)
+        listed = subprocess.check_output([binary, ".", "--search="+magic, "--json=v1"], cwd=tmp)
         assert Path(json.loads(listed)["file"]).name == unrelated.name, listed
         current=Path(tmp)/"current.txt"
         replacement=Path(tmp)/"updated.txt"
@@ -714,7 +712,7 @@ def main():
         shutil.copy2(replacement,current)
         for flags in ([],["--search-index"],[]):
             assert query(binary,current,["NewLabel"],*flags)[0]["offset"]==0
-        old = subprocess.run([binary, current, "--search=OldLabel", "--json"], capture_output=True)
+        old = subprocess.run([binary, current, "--search=OldLabel", "--json=v1"], capture_output=True)
         assert old.returncode == 1 and not old.stdout and not old.stderr
         if os.name=="nt":
             # CopyFile2 also copies ChangeTime. Install two saved versions with
@@ -736,12 +734,12 @@ def main():
             shutil.copy2(replacement,current)
             assert query(binary,current,["SameTime"])[0]["offset"]==0
         for limit in (1, (1 << 64) - 1):
-            bad = subprocess.run([binary, current, "--header", "--json-errors", f"--search-limit={limit}"],
+            bad = subprocess.run([binary, current, "--header", "--json=v1", f"--search-limit={limit}"],
                                  capture_output=True)
             assert bad.returncode == 2 and json.loads(bad.stderr)["error"]["message"] == "search options require --search"
         check_boundary_search(binary, Path(tmp))
         check_periodic_index(binary, Path(tmp), cache)
-        check_localized_quick_queries(binary, Path(tmp))
+        check_english_quick_queries(binary, Path(tmp))
         check_partial_directory(binary, Path(tmp))
         check_session_filter(binary,Path(tmp),cache)
         check_hot_literals(binary,Path(tmp))

@@ -9,6 +9,7 @@ import tempfile
 
 from test_native_elf import image as elf
 from test_native_query import image as pe
+from cli_views import view_args
 
 
 def u32(n):
@@ -1404,9 +1405,9 @@ def check_integer_locations(exe, path, env, query):
 
     shifted = pair(shifted_body, (b"\x52", b"\x51", b"\x58", b"\x59"))
     path.write_bytes(shifted)
-    cmds = ("explain 1020\nfunction-asm 1020\nexplain 1030\ndecompile 1020\n"
+    cmds = ("explain 1020\nasm func:1020\nexplain 1030\nexplain detail=full 1020\n"
             "fields 1020\nexplain 1020 1 1\nexplain 1030\nexplain 1020\n")
-    output = subprocess.check_output([exe, path, "--session"], env=env, input=cmds.encode(), timeout=30)
+    output = subprocess.check_output([exe, path, "--json=v1", "--session=full"], env=env, input=cmds.encode(), timeout=30)
     first, raw, neighbor, full, fields, page, after, last = map(json.loads, output.splitlines())
     expected = "return u32(units * 3 + duty)"
     assert neighbor == after and neighbor["lines"] == [{"rva": 0x1030, "text": expected}], neighbor
@@ -1422,7 +1423,7 @@ def check_integer_locations(exe, path, env, query):
     # A conflicting second parameter is sufficient; unrelated inputs may
     # be optimized away. Missing or fragmented evidence alone is not.
     second = pair(bytes.fromhex("8d 04 7f 01 d0 c3"), (b"\x55", b"\x51", None, None))
-    assert query(second)["lines"] == query(second, "--function-asm=1020")["lines"]
+    assert query(second)["lines"] == query(second, "--asm=func:1020")["lines"]
     unclear = pair(default_body, (None, b"\x5a\x93\x02\x93\x02", b"\xa3\x01\x58\x9f", b"\x52"))
     assert query(unclear)["lines"] == [{"rva": 0x1020, "text": expected}]
     # The local input evidence does not change callers or user declarations.
@@ -1462,7 +1463,7 @@ def check_units(exe, path, env):
     path.write_bytes(data+bytes(offset-len(data))+code)
     order = [1, 2, 1, 3, 0, 3, 2, *range(count), 1, count-1, 0, 3, 1]
     cmds = "".join(f"explain {0x1100+16*i:x}\n" for i in order)
-    output = subprocess.check_output([exe, path, "--session"], env=env, input=cmds.encode(), timeout=30)
+    output = subprocess.check_output([exe, path, "--json=v1", "--session=full"], env=env, input=cmds.encode(), timeout=30)
     results = list(map(json.loads, output.splitlines()))
     assert len(results) == len(order)
     first = {}
@@ -1482,7 +1483,7 @@ def check(exe, root):
 
     def query(data, option="--explain=1020", *extra):
         path.write_bytes(data)
-        out = subprocess.check_output([exe, path, option, "--json", *extra], env=env, timeout=30)
+        out = subprocess.check_output([exe, path, option, "--json=v1", *extra], env=env, timeout=30)
         return json.loads(out)
 
     check_integer_locations(exe, path, env, query)
@@ -1497,11 +1498,11 @@ def check(exe, root):
         answer = query(packed_win64(issue))
         assert "Point" not in answer["scope"], (issue, answer)
     record = returned_record()
-    for mode in ("explain", "decompile"):
+    for mode in ("explain", "explain detail=full"):
         for issue, operand in ((None, "rax->fee"), ("local", "chosen->fee")):
-            answer = query(returned_record(issue=issue), f"--{mode}=1000")
+            answer = query(returned_record(issue=issue), *view_args(mode, "1000"))
             assert operand in str(answer["lines"]), answer
-    asm = query(record, "--function-asm=1000")
+    asm = query(record, "--asm=func:1000")
     assert "fee" not in str(asm) and "rax" in str(asm), asm
     rows = query(record, "--fields=1000")["lines"]
     assert [(row["rva"], row["text"]) for row in rows] == [
@@ -1527,11 +1528,11 @@ def check(exe, root):
     for make, sections in ((with_elf, metadata(va)), (with_elf, metadata(va, True)),
                            (with_pe, metadata(0x140001020))):
         data = make(sections)
-        for mode in ("explain", "decompile"):
-            answer = query(data, f"--{mode}=1020")
+        for mode in ("explain", "explain detail=full"):
+            answer = query(data, *view_args(mode, "1020"))
             assert "DWARF u16 add_tax(Order* order)" in answer["scope"], answer
             assert "return order->line->tax" in answer["lines"][0]["text"], answer
-        asm = query(data, "--function-asm=1020")
+        asm = query(data, "--asm=func:1020")
         assert "DWARF" not in str(asm) and "order" not in str(asm), asm
         assert [line["rva"] for line in asm["lines"]] == [0x1020, 0x1024, 0x1028]
         assert path.read_bytes() == data
@@ -1553,18 +1554,18 @@ def check(exe, root):
         assert text[1] == "+0x1020 -> add_tax(7)", text
         page = query(sample, "--explain=entry", "--native-limit=1", "--native-skip=1")
         assert page["lines"][0]["text"] == text[1], page
-        source = query(sample, "--decompile=entry")["lines"][0]["text"]
+        source = query(sample, "--explain=entry", "--detail=full")["lines"][0]["text"]
         assert source.count("/* +0x1020 */") == 2 and "add_tax(25)" in source, source
     overload = query(linked_call("overload"), "--explain=entry")["lines"][0]["text"]
     assert "+0x1020 -> billing::add_tax(25)" in overload and "+0x1030 -> billing::add_tax(7)" in overload
     for result in ("u32", "void", "f32"):
         sample = linked_call("indexed", hint=result)
-        answer = query(sample, "--decompile=1020")
+        answer = query(sample, "--explain=1020", "--detail=full")
         assert f"DWARF return {result}" in answer["scope"] and "factor" not in str(answer)
         if result != "u32":
             assert "return " not in str(answer["lines"]), answer
         assert "[edi=25]" in str(query(sample, "--explain=entry"))
-        assert "DWARF" not in str(query(sample, "--function-asm=1020"))
+        assert "DWARF" not in str(query(sample, "--asm=func:1020"))
     # The returned object consists solely of item. A partial write to AL
     # still does not provide the full 64-bit result.
     for kind in (None, "gcc"):
@@ -1579,7 +1580,7 @@ def check(exe, root):
                  "sret", "virtual", "base", "identity", "frame", "destructor"):
         answer = query(pointer_result(kind, win=True))
         assert ".item in RAX" not in answer["scope"], (kind, answer)
-    partial = query(pointer_result("partial"), "--decompile=1020")
+    partial = query(pointer_result("partial"), "--explain=1020", "--detail=full")
     assert "return " not in str(partial["lines"]), partial
     for kind in ("indirect", "multiple", "offset", "padding", "virtual", "base", "sret",
                  "no_input", "identity", "ambiguous"):
@@ -1631,7 +1632,7 @@ def check(exe, root):
         answer = query(sample, "--fields=1020")
         assert f"DWARF Totals {label}, sret@rcx (result address)" in answer["scope"], answer
         assert receiver+"->amount" in str(answer["lines"]) and "sret->tax" in str(answer["lines"]), answer
-        body = query(sample, "--decompile=1020")
+        body = query(sample, "--explain=1020", "--detail=full")
         assert "return " not in str(body["lines"]) and "result?" not in body["scope"], body
         assert "rax=sret" in str(body["lines"]).replace(" ", ""), body
     for case in ("first", "second", "missing", "padding", "overlap", "mixed", "conflict",
@@ -1650,14 +1651,14 @@ def check(exe, root):
             fp = "f64 rate@xmm0, " if case == "mixed" else ""
             name = f"Totals totals({fp}Totals* order, i32 units)"
         assert "DWARF "+name+", sret@rdi (result address)" in answer["scope"], answer
-        for view in ("--explain=1020", "--decompile=1020"):
-            body = query(sample, view)
+        for detail in ("compact", "full"):
+            body = query(sample, "--explain=1020", "--detail=" + detail)
             assert "return " not in str(body["lines"]) and "result?" not in body["scope"], body
             assert "rax=sret" in str(body["lines"]).replace(" ", ""), body
         receiver = "this" if case == "postfix" else "order"
         assert receiver+"->amount" in str(answer["lines"]) and "sret->tax" in str(answer["lines"]), answer
-        assert "DWARF" not in str(query(sample, "--function-asm=1020"))
-    result = query(hidden_result(), "--decompile=1020")
+        assert "DWARF" not in str(query(sample, "--asm=func:1020"))
+    result = query(hidden_result(), "--explain=1020", "--detail=full")
     assert "sret->amount = order->amount" in str(result["lines"]) and "sret->tax = units" in str(result["lines"])
     caller = query(hidden_result(), "--explain=entry")
     assert "sret" not in str(caller) and "totals(" not in str(caller["lines"]), caller
@@ -1703,9 +1704,9 @@ def check(exe, root):
         assert answer["lines"] == [{"rva": 0x1020, "text": assign+"\n"+result}], answer
         page = query(data, "--explain=1020", "--native-skip=1", "--native-limit=1")
         assert page["lines"] == [{"rva": 0x1024, "text": result}], page
-        full = query(data, "--decompile=1020")
+        full = query(data, "--explain=1020", "--detail=full")
         assert full["lines"] == [{"rva": 0x1020, "text": assign+";\n"+result+";"}], full
-        asm = query(data, "--function-asm=1020")["lines"]
+        asm = query(data, "--asm=func:1020")["lines"]
         assert [(r["rva"], r["text"].split()[0]) for r in asm] == [
             (0x1020, "addsd"), (0x1024, "subsd"), (0x1029, "ret")], asm
         assert raw is None or asm == raw, asm
@@ -1726,7 +1727,7 @@ def check(exe, root):
         price = "order.price" if kind else "order->price"
         assert f"{price} + units" in str(answer["lines"]), answer
         assert price in str(query(mixed, "--fields=1020")["lines"])
-        assert "fee" not in str(query(mixed, "--decompile=1020")["lines"])
+        assert "fee" not in str(query(mixed, "--explain=1020", "--detail=full")["lines"])
     for kind in ("duplicate", "piece", "missing", "gpr", "variadic", "stack", "win"):
         assert "DWARF " not in query(mixed_record(kind))["scope"], kind
     # MinGW uses the same physical slot number for GPR and XMM inputs.
@@ -1738,7 +1739,7 @@ def check(exe, root):
         expected = "tax + "+price if kind == "scalar_ok" else price+" + units"
         assert expected in str(answer["lines"]), answer
         assert "tax" not in str(query(mixed, "--explain=entry")), answer
-    body = query(mixed_record("holes", win=True), "--decompile=1020")["lines"]
+    body = query(mixed_record("holes", win=True), "--explain=1020", "--detail=full")["lines"]
     assert not any(word in str(body) for word in ("price", "fee", "tax", "units")), body
     # Two independent SysV register sequences. The seventh integer is
     # at CFA+0, even with an XMM argument on either side of that slot.
@@ -1803,8 +1804,8 @@ def check(exe, root):
     slot = with_elf(metadata(va, issue="union"))
     assert "return bits16(order->line->tax)" in str(query(slot))
     assert "order->line->tax +0x6 read16 union? value|amount" in str(query(slot, "--fields=1020"))
-    for mode in ("explain", "decompile", "function-asm"):
-        assert "union?" not in str(query(slot, f"--{mode}=1020"))
+    for mode in ("explain", "explain detail=full", "asm func:"):
+        assert "union?" not in str(query(slot, *view_args(mode, "1020")))
     for issue in ("union_many", "union_long", "union_invalid", "union_duplicate", "union_offset"):
         raw = with_elf(metadata(va, issue=issue))
         text = str(query(raw, "--fields=1020"))
@@ -1852,7 +1853,7 @@ def check(exe, root):
     path.write_bytes(shared)
     order = (0x1020, 0x1030, 0x1040, 0x1030, 0x1020)
     cmds = "".join(f"explain {ip:x}\n" for ip in order)
-    output = subprocess.check_output([exe, path, "--session"], env=env, input=cmds.encode(), timeout=30)
+    output = subprocess.check_output([exe, path, "--json=v1", "--session=full"], env=env, input=cmds.encode(), timeout=30)
     a, b, conflict, again_b, again_a = map(json.loads, output.splitlines())
     assert "order->line->tax" in str(a["lines"]) and a == again_a, a
     assert "order->another->discountDue" in str(b["lines"]) and b == again_b, b
@@ -1884,7 +1885,7 @@ def check(exe, root):
         # an identical access without the function-local cast in alias mode.
         for first, second in ((0x1020, 0x1030), (0x1030, 0x1020)):
             cmds = "".join(f"fields {ip:x}\n" for ip in (first, second, 0x1040, first))
-            output = subprocess.check_output([exe, path, "--session"], env=env, input=cmds.encode(), timeout=30)
+            output = subprocess.check_output([exe, path, "--json=v1", "--session=full"], env=env, input=cmds.encode(), timeout=30)
             a, b, control, again = map(json.loads, output.splitlines())
             assert a == again, (mode, a, again)
             last, matrix = (a, b) if first == 0x1020 else (b, a)
@@ -1938,10 +1939,10 @@ def check(exe, root):
     assert "line.data" not in str(scalar_body["lines"]), scalar_body
     bare_body = query(bare)
     assert "order->line" not in str(bare_body["lines"]), bare_body
-    machine = query(bare, "--function-asm=1020")["lines"]
+    machine = query(bare, "--asm=func:1020")["lines"]
     assert [row["rva"] for row in machine] == [0x1020, 0x1024], machine
     for candidate in (matrix, scalar_twin):
-        assert query(candidate, "--function-asm=1020")["lines"] == machine
+        assert query(candidate, "--asm=func:1020")["lines"] == machine
     # The same six cells and the same read at +0x10 have different column
     # numbers. A flat index or a hard-wired zero column must fail here.
     pair = []
@@ -1953,7 +1954,7 @@ def check(exe, root):
         assert shown["lines"] == [{"rva": 0x1020, "text": "return " + field}], shown
         assert query(sample, "--fields=1020")["lines"] == [
             {"rva": 0x1020, "text": f"{field} +0x{10 + delta:x} read16"}]
-        raw = query(sample, "--function-asm=1020")["lines"]
+        raw = query(sample, "--asm=func:1020")["lines"]
         assert [row["rva"] for row in raw] == [0x1020, 0x1027], raw
         if delta == 6:
             pair.append((sample[0x220:0x229], raw))
@@ -1967,10 +1968,10 @@ def check(exe, root):
     assert query(matrix)["lines"] == [{"rva": 0x1020, "text": expected}]
     assert query(matrix, "--fields=1020")["lines"] == [
         {"rva": 0x1020, "text": "order->line.data[1][0] +0x10 read16"}]
-    asm = query(matrix, "--function-asm=1020")["lines"]
+    asm = query(matrix, "--asm=func:1020")["lines"]
     assert [row["rva"] for row in asm] == [0x1020, 0x1024, 0x1027], asm
     bare = array_record(count=6, dimensions=(2, 3), offset=6, signed_body=added, untyped=True)
-    assert query(bare, "--function-asm=1020")["lines"] == asm
+    assert query(bare, "--asm=func:1020")["lines"] == asm
     getter = bytes.fromhex("0f b7 47 10 c3")
     for params, member in (({}, "data[3]"), ({"scalar_twin": True}, "value")):
         existing = array_record(count=6, offset=6, signed_body=getter, **params)
@@ -1983,7 +1984,7 @@ def check(exe, root):
     assert plain["lines"] and "line.data" not in str(plain["lines"]), plain
     assert query(across, "--fields=1020")["lines"] == [
         {"rva": 0x1020, "text": "order+0x12 read32"}]
-    raw = query(across, "--function-asm=1020")["lines"]
+    raw = query(across, "--asm=func:1020")["lines"]
     assert [row["rva"] for row in raw] == [0x1020, 0x1026], raw
     for negative in (
         {"dimensions": (2, 2, 2), "count": 8}, {"dimensions": (2, 0)},
@@ -2008,7 +2009,7 @@ def check(exe, root):
                          (0x11, field+" = "+lane), (0x58, lane+" += "+field)):
             data[start:start+9] = bytes([prefix, 0x0f, op, 0x41 if legacy else 0x47,
                                          10+size, 0x31, 0xc0, 0x90, 0xc3])
-            full = query(data, "--decompile=1020")
+            full = query(data, "--explain=1020", "--detail=full")
             assert expr in str(full["lines"]) and "bits" not in str(full["lines"]), full
     for fp, width, offset in ((2, 2, 2), (8, 4, 4), (4, 8, 0), (4, 4, 2)):
         assert "line.data" not in str(query(array_record(fp=fp, width=width, offset=offset)))
@@ -2024,10 +2025,10 @@ def check(exe, root):
             assert "->tax" not in str(answer) and "Detail" not in str(answer), (kind, issue, answer)
 
         local = cast_record(kind, local=True)
-        for mode in ("explain", "decompile"):
-            answer = query(local, f"--{mode}=1020")
+        for mode in ("explain", "explain detail=full"):
+            answer = query(local, *view_args(mode, "1020"))
             assert "mem16[&line->tax]++" in str(answer["lines"]), answer
-        asm = query(local, "--function-asm=1020")
+        asm = query(local, "--asm=func:1020")
         assert "line->" not in str(asm) and "rax" in str(asm), asm
         for issue in ("short", "late", "entry_value", "truncated", "other_reg", "ambiguous", "collision", "scalar"):
             answer = query(cast_record(kind, issue, local=True))
@@ -2037,8 +2038,8 @@ def check(exe, root):
     data = stack_record()
     answer = query(data)
     assert "draft.fee=cents" in str(answer["lines"]), answer
-    assert "mem32[&draft.fee]" in str(query(data, "--decompile=1020")["lines"])
-    assert "draft" not in str(query(data, "--function-asm=1020"))
+    assert "mem32[&draft.fee]" in str(query(data, "--explain=1020", "--detail=full")["lines"])
+    assert "draft" not in str(query(data, "--asm=func:1020"))
     assert "draft=cents" in str(query(stack_record("scalar"))["lines"])
     narrow = query(stack_record("narrow"))
     assert str(narrow["lines"]).count("draft.fee") == 1, narrow
@@ -2069,7 +2070,7 @@ def check(exe, root):
     data = stack_record(cfi=True, win=True)
     answer = query(data)
     assert "draft.fee=cents" in str(answer["lines"]), answer
-    assert "draft" not in str(query(data, "--function-asm=1020"))
+    assert "draft" not in str(query(data, "--asm=func:1020"))
     for issue in ("missing", "duplicate", "spill", "nested"):
         answer = query(stack_record(issue, cfi=True, win=True))
         assert "DWARF" in answer["scope"] and "draft" not in str(answer["lines"]), answer

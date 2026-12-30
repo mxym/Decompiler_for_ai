@@ -7,6 +7,7 @@ import sys
 import tempfile
 
 from test_native_query import program
+from cli_views import session_row
 
 
 def ring(count, write=False, out_of_line=False):
@@ -50,13 +51,13 @@ def exercise(exe, folder):
 
     def request(queries):
         res = subprocess.check_output(
-            [exe, path, "--session-compact", "--source-map", "--gpu=off"],
+            [exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
             input=("\n".join(queries)+"\n").encode(), timeout=25,
             env=dict(os.environ,DFA_CACHE=str(folder/"cache")))
         return list(map(json.loads, res.splitlines()))
 
     for (code, labels, refs), at in zip(cases, starts[1:], strict=True):
-        commands = [f"{mode} 0x{at:x} 100" for mode in ("decompile","explain","function-asm")]
+        commands = [session_row(mode, f"0x{at:x} 100") for mode in ("explain detail=full","explain","asm func:")]
         forward = request(commands)
         backward = request(list(reversed(commands)))[::-1]
         for a,b in zip(forward, backward, strict=True):

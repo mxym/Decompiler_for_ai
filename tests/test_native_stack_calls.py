@@ -54,7 +54,7 @@ def view(exe, path, target, setups, *, frame=FRAME, after=b"", children=(), page
     exact = [f"explain call:rva:{site:x} 1" for site in sites]
     whole = [f"explain {entry:x} 128" for entry in callers]
     commands = exact + whole + exact[::-1]
-    results = [text(r) for r in run(exe, path, commands, mode="--session-compact")]
+    results = [text(r) for r in run(exe, path, commands, mode="--session")]
     n = len(sites)
     assert results[:n] == results[2*n:][::-1], results
     if not pages:
@@ -463,7 +463,7 @@ def shared_byte_routes(exe, path):
         if change=="mutable":
             struct.pack_into("<I", data, section+36, 0xc0000040)
         path.write_bytes(data)
-        commands = [f"xref {last:x} 256", "function-asm entry 4"]
+        commands = [f"xref {last:x} 256", "asm func:entry 4"]
         if ordinary:
             commands += [f"explain {jumps[-1]:x}[{count-1}] 1", f"explain call:rva:{call:x} 1"]
         if recursive and change!="interior":
@@ -550,8 +550,8 @@ def alias_rows(exe, path):
         struct.pack_into("<I", data, 0x98+16, entry)
         path.write_bytes(data)
         queries = [f"explain call:rva:{call:x} 1", f"explain {jump:x}[3] 2",
-                   f"xref {targets[4]:x} 8", "function-asm entry 1"]
-        result, row, refs, body = run(exe, path, queries, mode="--session-compact")
+                   f"xref {targets[4]:x} 8", "asm func:entry 1"]
+        result, row, refs, body = run(exe, path, queries, mode="--session")
         good = change in ("", "window")
         answer = text(result)
         assert (NAME in answer)==good, (change, result)
@@ -612,8 +612,8 @@ def masked_rows(exe, path):
         path.write_bytes(data)
         outside = change in ("later", "writable")
         commands = ["explain entry 64"] if outside else [
-            f"explain call:rva:{call:x} 1", f"explain {jump:x}[*] 20", "function-asm entry 1"]
-        result, *pages = run(exe, path, commands, mode="--session-compact")
+            f"explain call:rva:{call:x} 1", f"explain {jump:x}[*] 20", "asm func:entry 1"]
+        result, *pages = run(exe, path, commands, mode="--session")
         assert (NAME in text(result))==(change in ("", "added")), (change, result)
         if not outside:
             assert len(pages[0]["lines"])==10, (change, pages[0])
@@ -856,7 +856,7 @@ def recursive_sources(exe, path):
         path.write_bytes(data)
         queries = [f"explain call:rva:{pc:x} 1" for pc in sites]
         rows = [text(r) for r in run(exe, path, queries+["explain 1000 48"]+queries,
-                                     mode="--session-compact")]
+                                     mode="--session")]
         n = len(queries)
         assert rows[:n] == rows[n+1:], rows
         assert rows[n].count(NAME) == sum(NAME in row for row in rows[:n]), rows
@@ -1060,7 +1060,7 @@ def full_store_width(exe, path):
         setup = ADDR+B("488b03 "+store+" 31c0")+REGS
         rows = view(exe, path, LEAF, [setup])
         expect(rows, [True])
-        whole, = run(exe, path, ["explain entry 48"], mode="--session-compact")
+        whole, = run(exe, path, ["explain entry 48"], mode="--session")
         assert f"mem{width}[rsp+32]" in text(whole), (rows, whole)
         assert "mem32[rsp+32]" not in text(whole) or width==32, whole
 

@@ -63,7 +63,7 @@ def run(exe, directory):
         commands.append(f"explain {entry:x} 128")
         if second < 2:
             commands.append(f"explain {entry+jump:x}[*] 128")
-    response = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+    response = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
         input=("\n".join(commands) + "\n").encode(), timeout=60,
         env=dict(os.environ, DFA_CACHE=str(directory / "cache")))
     answers = iter(map(json.loads, response.splitlines()))

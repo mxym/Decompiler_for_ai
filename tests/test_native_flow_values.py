@@ -9,10 +9,11 @@ import tempfile
 from pathlib import Path
 
 from test_native_query import program
+from cli_views import session_row
 
 
 def session(exe, path, commands):
-    raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=60)
     replies = list(map(json.loads, raw.splitlines()))
     assert len(replies) == len(commands)
@@ -60,8 +61,8 @@ def check_edges(exe, path):
     ]
     data, ips = program([b"\xc3"]+[bytes.fromhex(code) for code, _ in cases])
     path.write_bytes(data)
-    verbs = ("explain", "fields", "function-asm")
-    rows = [f"{q} {ip:x} 128" for ip in ips[1:] for q in verbs]
+    verbs = ("explain", "fields", "asm func:")
+    rows = [session_row(q, f"{ip:x} 128") for ip in ips[1:] for q in verbs]
     results = session(exe, path, rows)
     assert results == list(reversed(session(exe, path, list(reversed(rows)))))
     for i, (code, offset) in enumerate(cases):
@@ -103,10 +104,10 @@ def check_stores(exe, path):
         assert want in body, (code, body)
         page = body.index(want)
         ip = ips[1+i]
-        commands.extend([f"function-asm {ip:x} 128", f"decompile {ip:x} 128",
+        commands.extend([f"asm func:{ip:x} 128", f"explain detail=full {ip:x} 128",
                          f"explain {ip:x} 1 {page}", "asm @1 1",
-                         f"function-asm {ip:x} 128", f"decompile {ip:x} 128"])
-    raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                         f"asm func:{ip:x} 128", f"explain detail=full {ip:x} 128"])
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=30)
     replies = list(map(json.loads, raw.splitlines()))
     assert len(replies) == len(commands)
@@ -150,8 +151,8 @@ def check_byte_literals(exe, path):
     items = show+[(raw, []) for raw in keep]
     data, ips = program([b"\xc3"]+[bytes.fromhex(code) for code, _ in items])
     path.write_bytes(data)
-    replies = session(exe, path, [f"{cmd} {ip:x} 128" for ip in ips[1:]
-                                  for cmd in ("decompile", "explain", "function-asm", "decompile", "explain")])
+    replies = session(exe, path, [session_row(cmd, f"{ip:x} 128") for ip in ips[1:]
+                                  for cmd in ("explain detail=full", "explain", "asm func:", "explain detail=full", "explain")])
     for i, (raw, want) in enumerate(items):
         detail, body, listing, again, repeat = replies[5*i:5*i+5]
         assert body == repeat and detail == again and 'b"' not in detail+listing, (raw, body, detail)

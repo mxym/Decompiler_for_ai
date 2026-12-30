@@ -163,8 +163,8 @@ def measure(args, path):
     if args.fields:
         operands = Cs(CS_ARCH_X86, CS_MODE_64)
         operands.detail = True
-    prior = reader(args.before, path, "--session") if args.before else nullcontext()
-    with frame_image(path, args.readelf) as frame, reader(args.dfa, path, "--session") as read, prior as old:
+    prior = reader(args.before, path, "--session=full") if args.before else nullcontext()
+    with frame_image(path, args.readelf) as frame, reader(args.dfa, path, "--session=full") as read, prior as old:
         image = Image(*frame)
         for entry in image.sample():
             lines, scope = view(read, entry, "function-asm")

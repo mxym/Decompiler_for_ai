@@ -36,7 +36,7 @@ def leaf():
 
 
 def session(exe, path, *queries):
-    raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                   input=("\n".join(queries)+"\n").encode(), timeout=30)
     return list(map(json.loads, raw.splitlines()))
 
@@ -201,7 +201,7 @@ def verify_translated(exe, path):
         for store in (True, False):
             path.write_bytes(exported(translated(width=width, store=store)))
             full, raw, original, again, *pages = session(
-                exe, path, "explain walk 128", "function-asm walk 128", "decompile walk 128",
+                exe, path, "explain walk 128", "asm func:walk 128", "explain detail=full walk 128",
                 "explain walk 128", *("explain walk 4 "+str(n) for n in range(0, 16, 4)))
             text = body(full)
             assert "switch ("+reg+") {" in text and "goto " not in text, full
@@ -223,7 +223,7 @@ def verify_leaf(exe, path):
     path.write_bytes(exported(leaf()))
     brief, table, fields, xref, full, again = session(
         exe, path, "explain walk 80", "explain 1032[*]", "fields walk", "xref 1010",
-        "function-asm walk 80", "explain walk 80")
+        "asm func:walk 80", "explain walk 80")
     assert brief == again and "partial:" not in brief["scope"], brief
     assert "0:+0x1010, 1:+0x1015, default:+0x101a" in body(brief), brief
     assert table["scope"] == "switch; 2 slots", table
@@ -238,10 +238,10 @@ def verify_leaf(exe, path):
     def plain(*args):
         return subprocess.check_output([exe, path, *args], timeout=30, text=True)
 
-    for mode in ("--explain=walk", "--decompile=walk", "--function-asm=walk,walk"):
-        text = plain(mode, "--native-limit=80")
+    for mode in (("--explain=walk",), ("--explain=walk", "--detail=full"), ("--asm=func:walk,walk",)):
+        text = plain(*mode, "--native-limit=80")
         assert "pseudo-C" not in text and "assembly" not in text and "inferred extent" not in text, text
-        assert "continue --native-skip=2" in plain(mode, "--native-limit=2")
+        assert "continue --native-skip=2" in plain(*mode, "--native-limit=2")
     text = plain("--fields=walk")
     assert text.count("first pass") == 1 and text.count("arg1+") == 4 and "Win64 inputs" not in text
     assert "no calls" in plain("--calls=walk")
@@ -254,7 +254,7 @@ def verify_leaf(exe, path):
         path.write_bytes(exported(changed))
         table, fields = session(exe, path, "explain 1032[*]", "fields walk")
         assert "possible" in table["scope"] and "first pass" not in body(fields), (table, fields)
-        assert "partial:" in plain("--function-asm=walk", "--native-limit=80")
+        assert "partial:" in plain("--asm=func:walk", "--native-limit=80")
     for data in (exported(leaf(), other=0x1023), exported(leaf(), writable=True)):
         path.write_bytes(data)
         brief, table = session(exe, path, "explain walk 80", "explain 1032[*]")
@@ -265,7 +265,7 @@ def verify_comparisons(exe, path):
     for width, reg in ((8, "cl"), (32, "ecx")):
         path.write_bytes(exported(comparisons(width=width)))
         brief, original, raw, again, *pages = session(
-            exe, path, "explain walk 80", "decompile walk 80", "function-asm walk 80",
+            exe, path, "explain walk 80", "explain detail=full walk 80", "asm func:walk 80",
             "explain walk 80", *("explain walk 5 "+str(n) for n in range(0, 20, 5)))
         assert brief == again
         lines = body(brief).splitlines()
@@ -277,7 +277,7 @@ def verify_comparisons(exe, path):
         assert body(raw).count("cmp ") == 7
         # Starting with the detailed or compact view must select the same
         # tree and preserve every alternative on a cache hit.
-        prior, view, repeat = session(exe, path, "decompile walk 80", "explain walk 80", "decompile walk 80")
+        prior, view, repeat = session(exe, path, "explain detail=full walk 80", "explain walk 80", "explain detail=full walk 80")
         assert prior == repeat == original and view == brief, (prior, original, view)
         assert all(f"eax += {value};" in body(prior) for value in range(10, 16)), prior
         # The first conditional is a real code edge. A presentation

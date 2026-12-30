@@ -41,7 +41,7 @@ def executable_bytes(path):
 
 
 def query(program, path, env, measure_memory):
-    cmd = [program, path, "--xref=entry", "--native-limit=1", "--json"]
+    cmd = [program, path, "--xref=entry", "--native-limit=1", "--json=v1"]
     start = perf_counter()
     peak = 0
     with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:

@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 from test_native_elf import image
+from cli_views import session_row
 
 
 def framed(rows, writable=False, frame_address=0x2000):
@@ -347,7 +348,7 @@ def check_delegated(query):
 
 
 def check_first_visit(query):
-    commands = [f"{name} rva:1000 64" for name in ("explain", "decompile", "calls", "function-asm")]
+    commands = [session_row(name, "rva:1000 64") for name in ("explain", "explain detail=full", "calls", "asm func:")]
     fields = "fields rva:1000 64"
     data = first_visit()
     page, *after = query(data, fields, *commands)
@@ -405,7 +406,7 @@ def check_direct_call_navigation(query):
     data = framed([(target,bytes.fromhex("8d 47 09 c3"),""), (entry,code,"")])
     struct.pack_into("<QQ", data, 64+56+32, 0x100, 0x100)
     calls, asm, a, b, initial = query(data, f"calls {entry:x} 1", "asm @1 1",
-                                    f"guards {first:x}", f"guards {second:x}", f"function-asm {entry:x}")
+                                    f"guards {first:x}", f"guards {second:x}", f"asm func:{entry:x}")
     assert not calls["limited"] and len(calls["lines"]) == 1, calls
     assert calls["lines"][0]["rva"] == asm["lines"][0]["rva"] == first
     assert calls["lines"][0]["text"] == f"+0x{target:x} x2 ; also at +0x{second:x}", calls
@@ -422,7 +423,7 @@ def run(exe, directory):
 
     def query(data, *commands):
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
             input=("\n".join(commands)+"\n").encode(), timeout=20)
         answers = list(map(json.loads, result.splitlines()))
         assert len(answers) == len(commands)
@@ -436,8 +437,8 @@ def run(exe, directory):
                        "bad-join", "stack", "saved", "join-cfa", "ordinary", "malformed",
                        "restore-underflow", "cfi-middle", "writable"):
             hot, cold, data = pair(reverse, change)
-            body, asm, calls, fields = query(data, *(f"{cmd} rva:{hot:x} 64"
-                for cmd in ("explain", "function-asm", "calls", "fields")))
+            body, asm, calls, fields = query(data, *(session_row(cmd, f"rva:{hot:x} 64")
+                for cmd in ("explain", "asm func:", "calls", "fields")))
             accepted = change in ("", "rbp", "restore", "clobber", "opaque")
             addresses = {row["rva"] for row in asm["lines"]}
             assert (cold in addresses) == accepted, (change, asm)
@@ -453,7 +454,7 @@ def run(exe, directory):
 
         hot, cold, data = pair(reverse, "calls")
         first, second, raw, both = query(data, f"calls rva:{hot:x} 1", "next",
-            f"function-asm rva:{hot:x} 64", f"calls rva:{hot:x} 64")
+            f"asm func:rva:{hot:x} 64", f"calls rva:{hot:x} 64")
         assert first["lines"]+second["lines"] == both["lines"], (first, second, both)
         assert [v["rva"] for v in both["lines"]] == [hot+12, hot+17], both
         assert "x2" in both["lines"][1]["text"], both
@@ -465,7 +466,7 @@ def run(exe, directory):
         site = cold+16
         cmd = f"explain rva:{site:x}"
         page, arm, asm, refs, fields, again = query(data, cmd+"[*] 8", cmd+"[3] 8",
-            f"function-asm rva:{hot:x} 64", f"xref {cases[0]:x}", f"fields rva:{hot:x} 32", cmd+"[*] 8")
+            f"asm func:rva:{hot:x} 64", f"xref {cases[0]:x}", f"fields rva:{hot:x} 32", cmd+"[*] 8")
         assert [r["rva"] for r in page["lines"]] == cases and again == page, (page, again)
         assert arm["lines"][0]["rva"] == cases[3], arm
         addresses = [r["rva"] for r in asm["lines"]]
@@ -485,7 +486,7 @@ def run(exe, directory):
         for change in ("", "relay", "main", "wrong", "bypass", "closed", "returns", "closed-copy", "returns-copy"):
             hot, site, data, cases = guarded(reverse, change)
             cmd = f"explain rva:{site:x}[*] 8"
-            page, asm, again, xref = query(data, cmd, f"function-asm rva:{hot:x} 64", cmd, f"xref {cases[0]:x}")
+            page, asm, again, xref = query(data, cmd, f"asm func:rva:{hot:x} 64", cmd, f"xref {cases[0]:x}")
             assert page == again, (change, page, again)
             assert site in [r["rva"] for r in asm["lines"]], (change, asm)
             confirmed = change not in ("wrong", "bypass", "returns", "returns-copy")
@@ -515,8 +516,8 @@ def run(exe, directory):
 
     for change in ("", "add", "discard", "recursive", "args", "skip", "short", "swapped", "overwrite"):
         hot, site, data, cases = tail_switch(change)
-        body, calls, asm, fields, slots = query(data, *(f"{cmd} rva:{hot:x} 64"
-            for cmd in ("explain", "calls", "function-asm", "fields")), f"explain rva:{site:x}[*] 8")
+        body, calls, asm, fields, slots = query(data, *(session_row(cmd, f"rva:{hot:x} 64")
+            for cmd in ("explain", "calls", "asm func:", "fields")), f"explain rva:{site:x}[*] 8")
         confident = change in ("", "add", "discard", "recursive", "args")
         assert [x["rva"] for x in slots["lines"]] == cases, (change, slots)
         assert slots["scope"].startswith("switch;") == confident, (change, slots)
@@ -557,8 +558,8 @@ def check_one_paid_return_arm(exe, tmp):
         path = tmp / ("return-arm-"+case.replace(" ", "-")+".elf")
         path.write_bytes(framed([(caller,prefix+probe,""),(helper,callee,""),(child,first,"")]))
         command=f"origin {caller+len(prefix):x},eax\n"
-        for mode in ("--session", "--session-compact"):
-            result = subprocess.run([exe,path,mode,"--json","--gpu=off"], input=command.encode(),
+        for mode in ("--session=full", "--session"):
+            result = subprocess.run([exe,path,mode,"--json=v1","--gpu=off"], input=command.encode(),
                                     capture_output=True, check=True, timeout=20)
             assert not result.stderr, result.stderr
             reply=json.loads(result.stdout)
@@ -588,8 +589,8 @@ def check_one_paid_return_arm(exe, tmp):
     callee = inverse+jump(b"\xe9", helper+4, backward_child)+b"\x90"*48+first
     path = tmp / "return-arm-budget.elf"
     path.write_bytes(framed([(caller,front+probe,""),(helper,callee,""),(backward_child,first,"")]))
-    for mode in ("--session", "--session-compact"):
-        raw = subprocess.check_output([exe,path,mode,"--json","--gpu=off"], input=b"origin 1009,eax\n")
+    for mode in ("--session=full", "--session"):
+        raw = subprocess.check_output([exe,path,mode,"--json=v1","--gpu=off"], input=b"origin 1009,eax\n")
         reply = json.loads(raw)
         assert [row["rva"] for row in reply["lines"]] == [caller+4], reply
         assert "callee result unresolved" in reply["scope"] and "other paths not proved" not in reply["scope"], reply

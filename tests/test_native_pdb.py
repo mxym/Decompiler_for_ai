@@ -546,7 +546,7 @@ def check(exe, root):
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
     def query(*args):
-        raw = subprocess.check_output([exe, dll, *args, "--json"], env=env, timeout=30)
+        raw = subprocess.check_output([exe, dll, *args, "--json=v1"], env=env, timeout=30)
         return json.loads(raw)
 
     def body(answer):
@@ -562,12 +562,12 @@ def check(exe, root):
     # Even an existing, matching absolute RSDS path outside the input
     # directory is ignored. A wrong GUID or either wrong age is ignored too.
     default = query("--explain=entry")
-    raw = query("--function-asm=entry")
-    raw_byte = query("--function-asm=1050")
-    assert "return " not in body(query("--decompile=1050"))
-    assert "return " not in body(query("--decompile=1060"))
+    raw = query("--asm=func:entry")
+    raw_byte = query("--asm=func:1050")
+    assert "return " not in body(query("--explain=1050", "--detail=full"))
+    assert "return " not in body(query("--explain=1060", "--detail=full"))
     # A prior write to RAX can supply the other bits of a partial write.
-    assert "0xffffffffffff0000" in body(query("--decompile=1080"))
+    assert "0xffffffffffff0000" in body(query("--explain=1080", "--detail=full"))
     assert "PDB " not in default["scope"] and "arg1" in body(default)
     if os.name != "nt":
         local.symlink_to(external)
@@ -582,7 +582,7 @@ def check(exe, root):
     subtotal = query("--explain=entry")
     assert "PDB u32 subtotal(Invoice* bill)" in subtotal["scope"]
     assert body(subtotal) == "return u32(bill->quantity * bill->price - bill->rebate)"
-    assert query("--function-asm=entry") == raw
+    assert query("--asm=func:entry") == raw
     assert "PDB " not in query("--explain=1040")["scope"]
     assert "PDB " not in query("--explain=1000", "--from=1003")["scope"]
 
@@ -591,7 +591,7 @@ def check(exe, root):
     local.write_bytes(other.read_bytes())
     other.unlink()
     cmd = b"explain 1010\nexplain 1020 1\nnext\nexplain 1030\nexplain 1000\n"
-    answers = subprocess.check_output([exe, dll, "--session"], input=cmd, env=env, timeout=30)
+    answers = subprocess.check_output([exe, dll, "--json=v1", "--session=full"], input=cmd, env=env, timeout=30)
     nested, first, second, narrow, again = map(json.loads, answers.splitlines())
     assert again == subtotal
     assert body(nested) == "return bill->buyer->tier"
@@ -604,9 +604,9 @@ def check(exe, root):
     word = query("--explain=1060")
     assert body(byte) == "return bill->buyer->month" and "AL result" in byte["scope"]
     assert body(word) == "return bill->buyer->tier" and "AX result" in word["scope"]
-    assert "return " not in body(query("--decompile=1070"))
+    assert "return " not in body(query("--explain=1070", "--detail=full"))
     assert body(query("--explain=1080")) == "return u8(bill->buyer->tier)"
-    assert raw_byte == query("--function-asm=1050") and "mov al, [rdx+0x06]" in body(raw_byte)
+    assert raw_byte == query("--asm=func:1050") and "mov al, [rdx+0x06]" in body(raw_byte)
     assert body(query("--explain=1090")) == "return bill->header.totals.fee"
     assert body(query("--explain=10a0")) == "return bill->header.buyer->tier"
     assert body(query("--explain=10b0")) == "return mem32[bill + 28]"
@@ -632,7 +632,7 @@ def check(exe, root):
     assert "PDB u32 mix(Invoice& sale, Invoice* item)" in mixed["scope"]
     assert body(mixed) == "return u32(sale.quantity + item->price)"
     assert body(query("--explain=1150")) == "return bill->header.rates[1]"
-    assert "return bill->header.rates[0];" in body(query("--decompile=1160"))
+    assert "return bill->header.rates[0];" in body(query("--explain=1160", "--detail=full"))
     assert body(query("--fields=1150")) == "bill->header.rates[1] +0x2e read16"
     for entry in ("1170", "1180", "1190", "11a0"):
         assert "rates" not in body(query("--explain="+entry))
@@ -654,14 +654,14 @@ def check(exe, root):
 
     local.write_bytes(matrix(matrix_issue="scalar"))
     assert body(query("--explain=1150")) == "return bill->header.value"
-    scalar_asm = query("--function-asm=1150")
+    scalar_asm = query("--asm=func:1150")
     for row, sub, prev in ((6, "[1][0]", "[0][2]"), (4, "[1][1]", "[1][0]")):
         local.write_bytes(matrix(row_bytes=row))
         label = "bill->header.rates" + sub
         assert body(query("--explain=1150")) == "return " + label
         assert query("--fields=1150")["lines"] == [{"rva": 0x1150, "text": label + " +0x2e read16"}]
-        assert "return bill->header.rates" + prev + ";" in body(query("--decompile=1160"))
-        assert query("--function-asm=1150")["lines"] == scalar_asm["lines"]
+        assert "return bill->header.rates" + prev + ";" in body(query("--explain=1160", "--detail=full"))
+        assert query("--asm=func:1150")["lines"] == scalar_asm["lines"]
         for entry in ("1170", "1180", "1190"):
             assert "rates" not in body(query("--explain=" + entry))
     local.write_bytes(matrix(extent=8, row_bytes=4))
@@ -695,7 +695,7 @@ def check(exe, root):
         for order in (("1150", "1160"), ("1160", "1150")):
             pages = order + order[::-1]
             cmds = "".join("explain " + entry + "\n" for entry in pages)
-            rows = subprocess.check_output([exe, dll, "--session"], input=cmds.encode(), env=env, timeout=30)
+            rows = subprocess.check_output([exe, dll, "--json=v1", "--session=full"], input=cmds.encode(), env=env, timeout=30)
             answers = [json.loads(row) for row in rows.splitlines()]
             assert len(answers) == len(pages)
             for addr, answer in zip(pages, answers):
@@ -715,7 +715,7 @@ def check(exe, root):
         language = record(kind, (b"\xd0" if kind == 1 else b"") + b"\x03" + bytes(27))
         local.write_bytes(pdb(compiler=language, zero_return=3))
         assert "PDB " not in query("--explain=entry")["scope"]
-        assert query("--function-asm=entry") == raw
+        assert query("--asm=func:entry") == raw
         local.write_bytes(pdb(compiler=language, zero_return=0x75))
         assert "PDB u32 subtotal()" in query("--explain=entry")["scope"]
     for language in (0, 1, 21):
@@ -731,7 +731,7 @@ def check(exe, root):
         assert body(answer) == f"return u32({receiver}->quantity + item->price)", answer
     local.write_bytes(pdb(method="separate"))
     cmd = b"explain 1140\nexplain 1000\n"
-    output = subprocess.check_output([exe, dll, "--session"], input=cmd, env=env, timeout=30)
+    output = subprocess.check_output([exe, dll, "--json=v1", "--session=full"], input=cmd, env=env, timeout=30)
     scoped, unscoped = map(json.loads, output.splitlines())
     assert "orders::Invoice* this, other::Invoice* item" in scoped["scope"], scoped
     assert body(scoped) == "return u32(this->quantity + item->balance)"
@@ -822,7 +822,7 @@ def check(exe, root):
     local.write_bytes(pdb(method="instance", public=publics(decorated)))
     text = body(query("--explain=entry"))
     assert "+0x1140 -> orders::Invoice::mix(" in text, text
-    assert "/* +0x1140 */" in body(query("--decompile=entry"))
+    assert "/* +0x1140 */" in body(query("--explain=entry", "--detail=full"))
     for error in ("address", "duplicate", "flags", "size", "index"):
         local.write_bytes(pdb(method="instance", public=publics(decorated, error)))
         text = body(query("--explain=entry"))
@@ -921,8 +921,8 @@ def check(exe, root):
     assert "PDB constructor orders::Invoice::Invoice(orders::Invoice* this, u32 units)" in answer["scope"]
     assert "this->quantity +0x8 write32" in body(answer)
     assert "orders::Invoice::Invoice(" not in body(query("--explain=entry"))
-    for mode in ("--explain=1140", "--decompile=1140"):
-        view = query(mode)
+    for detail in ("compact", "full"):
+        view = query("--explain=1140", "--detail=" + detail)
         assert "return " not in body(view) and "result?" not in view["scope"], view
         assert "rax=this" in body(view).replace(" ", ""), view
     local.write_bytes(pdb(method="ctor_home", result_type=3))
@@ -958,7 +958,7 @@ def check(exe, root):
     local.write_bytes(pdb(method="mixed_ok", public=publics(symbol)))
     dll.write_bytes(data)
     assert "price" not in body(query("--fields=1140"))  # RDX has no integer input
-    assert "factor" not in body(query("--decompile=1140"))
+    assert "factor" not in body(query("--explain=1140", "--detail=full"))
     data[0x340:0x347] = bytes.fromhex("8b 41 08 44 01 c0 c3")
     dll.write_bytes(data)
     answer = query("--explain=1140")
@@ -1009,7 +1009,7 @@ def check(exe, root):
         symbol = b"?mix@Invoice@orders@@QEAA" + encoding + b"M@Z"
         dll.write_bytes(image(external, symbol))
         local.write_bytes(pdb(method="floating", public=publics(symbol), result_type=tid))
-        answer = query("--decompile=1140")
+        answer = query("--explain=1140", "--detail=full")
         assert f"PDB return {expected}" in answer["scope"] and "mix(" not in str(answer), answer
         if expected in ("void", "f32"):
             assert "return " not in body(answer), answer
@@ -1043,13 +1043,13 @@ def check(exe, root):
         assert "PDB void local_post" in result["scope"], result
         return body(result)
 
-    raw = query("--function-asm=11b0")
+    raw = query("--asm=func:11b0")
     for records in ((var(), span(), frame()), (frame(), var(), record(0x1144, pack("<I", 0))),
                     (frame(), record(0x1111, pack("<IIH", 0, 0x75, 335) + b"amount\0"))):
         result = storage(*records)
         assert "amount=cents" in result and "eax=amount" in result, result
-        assert "mem32[&amount]" in body(query("--decompile=11b0"))
-        assert query("--function-asm=11b0") == raw
+        assert "mem32[&amount]" in body(query("--explain=11b0", "--detail=full"))
+        assert query("--asm=func:11b0") == raw
         row = query("--explain=11b0", "--native-limit=1", "--native-skip=1")
         assert row["lines"] == [{"rva": 0x11b4, "text": "amount=cents"}], row
     one = storage(var(), span(length=3), frame())
@@ -1086,8 +1086,8 @@ def check(exe, root):
 
     header = (var(b"draft", 0x2013), span())
     assert "draft.totals.amount=cents" in access("89 54 24 04", *header)
-    assert "mem32[&draft.totals.amount]" in body(query("--decompile=11b0"))
-    raw = body(query("--function-asm=11b0"))
+    assert "mem32[&draft.totals.amount]" in body(query("--explain=11b0", "--detail=full"))
+    raw = body(query("--asm=func:11b0"))
     assert "[rsp" in raw and "draft" not in raw, raw
     assert "draft.rates[1]" in access("0f b7 44 24 0e", *header)
     assert "rax=draft.buyer" in access("48 8b 44 24 10", *header)
@@ -1119,8 +1119,8 @@ def check(exe, root):
     pair = "8b 43 08 8b 53 0c"
     result = access(pair, ptr, register())
     assert "eax=line->quantity" in result and "edx=line->price" in result, result
-    assert "mem32[&line->quantity]" in body(query("--decompile=11b0"))
-    raw = body(query("--function-asm=11b0"))
+    assert "mem32[&line->quantity]" in body(query("--explain=11b0", "--detail=full"))
+    raw = body(query("--asm=func:11b0"))
     assert "[rbx" in raw and "line->" not in raw, raw
     assert "line->quantity=cents" in access("89 53 08", ptr, register())
     assert "line->header.rates[1]" in access("0f b7 43 2e", ptr, register())

@@ -364,7 +364,7 @@ def inspect_gaps(directory, executable, details, encoder):
                 if "jcc" in metrics:
                     # A branch-only view can decode a raw instruction in
                     # a gap. Demand an actual row in the selected graph.
-                    reply = ask(packet, f"function-asm rva:{pc:x} 4096")
+                    reply = ask(packet, f"asm func:rva:{pc:x} 4096")
                     counts["jcc"] += 1
                     counts["jcc_resolved"] += int(targeted_jump(reply, pc, target))
                     if len(metrics) == 1:

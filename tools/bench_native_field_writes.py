@@ -121,7 +121,7 @@ def constants():
 
 def check(exe, image, details, copy, samples):
     commands = "".join(f"fields export:{name} 64\n" for name, *_ in samples)
-    replies = subprocess.check_output([exe, image, "--session-compact", "--gpu=off"],
+    replies = subprocess.check_output([exe, image, "--session", "--json=v1", "--gpu=off"],
                                       input=commands.encode("ascii"), timeout=60).splitlines()
     if len(replies) != len(samples):
         raise RuntimeError(f"missing replies for {image}")

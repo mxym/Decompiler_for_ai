@@ -45,7 +45,7 @@ def pages(p, query):
 
 
 def capture(exe, image, limit, cache, timeout):
-    cmd = [exe, image, "--session-compact", "--json-v2", "--gpu=off", "--json-errors"]
+    cmd = [exe, image, "--session", "--json", "--gpu=off"]
     with subprocess.Popen(cmd, env=dict(os.environ, DFA_CACHE=cache),
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         timer = Timer(timeout, p.kill)

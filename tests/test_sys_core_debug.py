@@ -111,7 +111,7 @@ def check_dwarf(exe, path):
     )
     for body, want, reject in cases:
         path.write_bytes(packed_dwarf(store=body))
-        fields, view, plain, again = run(exe, path, ["fields 1020", "explain 1020", "decompile 1020", "fields 1020"])
+        fields, view, plain, again = run(exe, path, ["fields 1020", "explain 1020", "explain detail=full 1020", "fields 1020"])
         assert fields == again and "write" in text(fields), (body, fields, again)
         for observed in (text(fields), view["scope"], plain["scope"]):
             assert want in observed and reject not in observed, (body, observed)

@@ -43,7 +43,7 @@ def check(exe, root):
 
     def run(data, *commands, note=""):
         path.write_bytes(data)
-        cli = [exe, path, "--session"]
+        cli = [exe, path, "--json=v1", "--session=full"]
         if note:
             project = root/"bill.dfa"
             project.write_text(note, encoding="utf8")

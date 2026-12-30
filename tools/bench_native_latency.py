@@ -49,7 +49,7 @@ def foreground(exe, target, addresses, cold_ms=None):
     """Run a fixed set of explain requests, then verify the cold index against a new process."""
     with tempfile.TemporaryDirectory() as cache:
         env = dict(os.environ, DFA_CACHE=cache)
-        cmd = [exe, target, "--session-compact", "--gpu=off"]
+        cmd = [exe, target, "--session", "--json=v1", "--gpu=off"]
         with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             def ask(command):
                 start = time.perf_counter_ns()
@@ -115,7 +115,7 @@ def xref_latency(exe, target, addresses, rounds):
 
 def profile(exe, target, addresses, stream, scanner=None):
     timings = {"version": [], "asm_cli": []}
-    cmd = [exe, target, "--native-limit=4", "--json"]
+    cmd = [exe, target, "--native-limit=4", "--json=v1"]
     session = None
     try:
         if stream:
@@ -200,7 +200,7 @@ def scan_latency(exe, target, addresses, args):
         idle = profile(exe, target, addresses, not args.no_stream)
         start = time.perf_counter()
         with subprocess.Popen(
-            [exe, args.scan_file, "--json", "--search=" + args.tail_needle],
+            [exe, args.scan_file, "--json=v1", "--search=" + args.tail_needle],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         ) as scan:
             try:

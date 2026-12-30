@@ -27,7 +27,7 @@ def long_arm(exe, path):
         prefix = bytes.fromhex("ba03000000 85c0 74") + bytes([len(alt)]) + alt
         write_fixture(path, prefix + access)
         origin = f"origin {0x1000+len(prefix):x},rdx 64"
-        commands = ("fields 1000", "explain 1000 100", origin, "function-asm 1000 100")
+        commands = ("fields 1000", "explain 1000 100", origin, "asm func:1000 100")
         fields, brief, sources, assembly = session(exe, path, *commands)
         assert "rdx*4" in str(assembly), assembly
         assert (text(fields) == ["arg1+0x14 read32"]) == fixed, (suffix, fields)

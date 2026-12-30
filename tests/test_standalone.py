@@ -19,7 +19,7 @@ def main():
         env = dict(os.environ, DFA_CACHE=str(cache), AUTO_REFIRST_CACHE=str(unrelated))
 
         def run(path, *args, status=0):
-            proc = subprocess.run([exe, path, *args, "--json", "--json-errors"], cwd=root, env=env,
+            proc = subprocess.run([exe, path, *args, "--json=v1"], cwd=root, env=env,
                                   capture_output=True, timeout=30)
             assert proc.returncode == status, (proc.returncode, proc.stdout, proc.stderr)
             return json.loads(proc.stderr if status else proc.stdout)
@@ -62,7 +62,7 @@ def main():
         tail = run(paths, "--header=paths", "--native-limit=2", "--native-skip=2")
         assert first["next_skip"] == 2 and "next_skip" not in tail
         assert first["paths"] + tail["paths"] == expected
-        for other in ("--asm=entry", "--decompile=entry", "--header-first"):
+        for other in ("--asm=entry", "--explain=entry", "--detail=full"):
             assert run(program, "--header", other, status=2)["error"]["kind"] == "usage"
 
         # A trailer outside the mapped image must not change the default entry

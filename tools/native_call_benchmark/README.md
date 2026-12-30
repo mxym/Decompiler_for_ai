@@ -37,7 +37,7 @@ python -m unittest discover -s "$bench"
 
 Pass `--unique-export-names` to `export_dfa_calls.py` and save a separate JSONL to attribute calls whose ordinary display identifies a target by export name alone. This option takes exact names from the analyzed PE, requires both the name and its address to be unique, and verifies attribution using the paged body and the machine E8. Apply the same extraction rule to both versions of a comparison. Keep the original extraction rules and results when publishing a revised score.
 
-可选的 `--source-map` 用于核对分支重排后单行显示的调用。导出器在 DFA 提供的行内 RVA 上独立解码，只接受唯一、目标一致的直接调用。源地址缺失的普通行仍按分页定位，多调用行仍检查路径顺序。配合 `--session-compact --unique-export-names` 时，两版都要加上相同选项并分别保存。常规模块计时和历史口径保持不变。
+可选的 `--source-map` 用于核对分支重排后单行显示的调用。导出器在 DFA 提供的行内 RVA 上独立解码，只接受唯一、目标一致的直接调用。源地址缺失的普通行仍按分页定位，多调用行仍检查路径顺序。配合 `--session=compact --unique-export-names` 时，两版都要加上相同选项并分别保存。常规模块计时和历史口径保持不变。
 
 Use `--source-map` to check single calls on reordered rows. The exporter decodes each mapped instruction independently and requires exactly one direct call to the displayed target. Rows lacking a map still use pagination. Expressions with several calls retain the path-order checks. Use the same options for both executables and separate output files. The default module timings and historical extraction mode are unchanged.
 
@@ -77,7 +77,7 @@ python "$bench/run_modules.py" dfa $dfa $manifest "$data/candidate"
 python "$bench/score_modules.py" $manifest "$data/measure" "$data/candidate-report" --dfa-captures "$data/candidate" --check-gaps $dfa
 ```
 
-- `summary.json` 记录总量、项目等权均值、每个文件的结果和可选的补查。每组仅统计有合格样本的项目，缺失整份采集会中止评分。补查不改变原分数。`--check-gaps` 还会用缺失的条件分支地址查询 `function-asm`，单独统计首 4,096 行中地址和目标均匹配的条件跳转。
+- `summary.json` 记录总量、项目等权均值、每个文件的结果和可选的补查。每组仅统计有合格样本的项目，缺失整份采集会中止评分。补查不改变原分数。`--check-gaps` 还会用缺失的条件分支地址查询 `asm func:ADDR`，单独统计首 4,096 行中地址和目标均匹配的条件跳转。
 - `per_image.csv` 每个文件、每个工具一行。分母为零表示该文件无相应测试点。`differences.csv` 保留调用、引用、分支、跳表和实参未匹配处的 RVA。
 - `measure_session.py` 逐文件、逐类命令启动 DFA 精简会话，统计首屏请求和 JSON 回复的总 token。用 `measure_call_values.py` 另测指定调用点的常量追问。
 - 对照样本的编译器记录只用于校验、选取问题或评分。请将工具输出、数据库、日志、原文件及调试信息留在本地。
@@ -105,13 +105,13 @@ python "$bench/measure_fields.py" score $fields @dlls --dfa $dfa
 
 ## 调用点分页 / Call navigation
 
-`export_dfa_calls.py` 默认用普通会话，追加 `--session-compact` 可单独导出精简正文。两种会话共用评分器。以下命令另测从调用列表到目标正文页的开销，可重复传入 `--pair`。
+`export_dfa_calls.py` 固定 `--json=v1` 的数值地址以保持基准可比。导出脚本默认调用 `dfa --session=full`，给脚本追加 `--session=compact` 可改用 `dfa --session` 导出紧凑正文。两种会话共用评分器。以下命令另测从调用列表到目标正文页的开销，可重复传入 `--pair`。
 
-`export_dfa_calls.py` defaults to ordinary sessions. Use `--session-compact` to export the compact body separately for the same scorer. To measure navigation from the call list to a matching page, repeat `--pair` for each input.
+`export_dfa_calls.py` pins numeric JSON v1 for reproducible scoring. It calls `dfa --session=full` by default. Pass `--session=compact` to the exporter to use `dfa --session`. To measure navigation from the call list to a matching page, repeat `--pair` for each input.
 
 ```powershell
 python -m pip install tiktoken
-python "$bench/export_dfa_calls.py" path/to/dfa.exe "$out/tinyxml2.dll" "$out/tinyxml2.entries" "$out/tinyxml2.compact.jsonl" --session-compact --unique-export-names
+python "$bench/export_dfa_calls.py" path/to/dfa.exe "$out/tinyxml2.dll" "$out/tinyxml2.entries" "$out/tinyxml2.compact.jsonl" --session=compact --unique-export-names
 python "$bench/score.py" "$out/tinyxml2.truth.json" "$out/tinyxml2.compact.jsonl" dfa
 python "$bench/measure_call_pages.py" path/to/dfa.exe --pair "$out/tinyxml2.dll" "$out/tinyxml2.truth.json"
 ```

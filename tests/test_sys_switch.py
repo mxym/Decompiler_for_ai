@@ -432,7 +432,7 @@ def run(exe, root):
     def query(data, *commands):
         path.write_bytes(data)
         raw_out = subprocess.check_output(
-            [exe, path, "--session", "--gpu=off"],
+            [exe, path, "--json=v1", "--session=full", "--gpu=off"],
             input=("\n".join(commands)+"\n").encode(),
             timeout=20, env=dict(os.environ, DFA_CACHE=str(root / "cache")))
         answers = list(map(json.loads, raw_out.splitlines()))
@@ -447,8 +447,8 @@ def run(exe, root):
             for issue in changes + (("no-edge",) if distance else ()):
                 data, jump = field_table(width, distance, issue)
                 a, b, c, d, again = query(
-                    data, "function-asm 0x1000 80", "xref 0x1040", "calls direct:0x1000",
-                    "explain call:0x1050 1", "function-asm 0x1000 80")
+                    data, "asm func:0x1000 80", "xref 0x1040", "calls direct:0x1000",
+                    "explain call:0x1050 1", "asm func:0x1000 80")
                 assert a == again and "partial" in a["scope"], (width, distance, issue, a)
                 assert all(x["rva"] != jump for x in b["lines"]), (issue, b)
                 assert [x["rva"] for x in c["lines"]] == ([] if issue else [0x1050]), (issue, c)
@@ -456,7 +456,7 @@ def run(exe, root):
                 assert any(x["rva"] == 0x1050 for x in a["lines"]) == (not issue), (issue, a)
     for issue in ("", "clobber", "alternate", "interior", "unguarded", "writable"):
         data, jump = retry_table(issue)
-        a, b, c = query(data, "function-asm 0x1000 80", "xref 0x1058", "switches 0x1000")
+        a, b, c = query(data, "asm func:0x1000 80", "xref 0x1058", "switches 0x1000")
         assert ("partial" in a["scope"]) == bool(issue), (issue, a)
         assert [x["rva"] for x in b["lines"]] == ([] if issue else [jump]), (issue, b)
         assert any("switch eax[0..3]" in x["text"] for x in c.get("lines", ())) == (not issue), (issue, c)
@@ -475,8 +475,8 @@ def run(exe, root):
         for issue in ("", "no-call", "low", "replace", "alternate", "bound", "mutable"):
             data, sites, targets = threaded(elf=elf, change=issue, helper=issue!="no-call")
             physical, catalog, slots, expanded, edges, short, again = query(
-                data, "function-asm 0x1000 80", "switches 0x1000 8", "explain 0x1000[*] 8",
-                "decompile 0x1000 100", "xref 0x1060 16", "explain 0x1000 100", "function-asm 0x1000 80")
+                data, "asm func:0x1000 80", "switches 0x1000 8", "explain 0x1000[*] 8",
+                "explain detail=full 0x1000 100", "xref 0x1060 16", "explain 0x1000 100", "asm func:0x1000 80")
             assert physical == again and "error" not in physical, (elf, issue, physical, again)
             confirmed = [line["rva"] for line in edges["lines"]]
             # Select an arm twice, interleaved with a raw --from at the
@@ -484,7 +484,7 @@ def run(exe, root):
             branch = f"explain {sites[0]:#x}[0] 20"
             plain = f"explain 0x1000 20 0 {targets[0]:#x}"
             arm, local, detailed, replay, raw_again, sibling = query(
-                data, branch, plain, branch.replace("explain", "decompile"), branch, plain,
+                data, branch, plain, branch.replace("explain", "explain detail=full"), branch, plain,
                 f"explain {sites[0]:#x}[1] 20")
             assert arm == replay and local == raw_again, (elf, issue, arm, replay, local, raw_again)
             assert "dispatch +" not in str(local), local
@@ -511,7 +511,7 @@ def run(exe, root):
         data, jump = shared_object(kind)
         mapping = f"explain 0x{jump:x}[*] 8"
         a, b, full, c = query(data, "switches 0x1000", mapping,
-                              "function-asm 0x1000 128", mapping)
+                              "asm func:0x1000 128", mapping)
         assert "partial" not in a["scope"] and "[0..2]" in str(a), (kind, a)
         assert b == c and len(b["lines"]) == len(labels), (kind, b, c)
         assert set(labels) <= {v["rva"] for v in full["lines"]}, (kind, full)
@@ -546,7 +546,7 @@ def run(exe, root):
         for kind in ("reg", "mem", "copy", "word", "wide", "skip"):
             for bad in ("", "base", "bypass"):
                 data, ip = conditional_select(kind, call=call, base_changed=bad=="base", bypass=bad=="bypass")
-                listing, cases = query(data, "function-asm 0x1000 128", f"explain {ip:#x}[*] 8")
+                listing, cases = query(data, "asm func:0x1000 128", f"explain {ip:#x}[*] 8")
                 closed = not bad and kind in ("reg", "mem", "copy")
                 assert cases.get("scope", "").startswith("switch;") == closed, (kind, call, bad, cases)
                 assert ("partial" in listing["scope"]) != closed, (kind, call, bad, listing)
@@ -595,7 +595,7 @@ def run(exe, root):
 
     data, jump = collided(0x71)
     mapping = f"explain 0x{jump:x}[*] 12"
-    for before in (("calls 1000", "explain 1000"), ("decompile 1000", "function-asm 1000")):
+    for before in (("calls 1000", "explain 1000"), ("explain detail=full 1000", "asm func:1000")):
         _, body, info, page, repeated = query(data, *before, "switches 1000", mapping, before[1])
         assert body == repeated and "overlapping instruction streams" in body["scope"], (body, repeated)
         assert "[0..2]" in str(info) and "partial" in info["scope"], info
@@ -613,8 +613,8 @@ def run(exe, root):
     struct.pack_into("<ii", data, 0x40c, -0xfb8, -0xfb8)
     path.write_bytes(data)
     raw_out = subprocess.check_output(
-        [exe, path, "--session-compact", "--source-map", "--gpu=off"],
-        input=(f"explain 1000 64\ndecompile 1000 64\nexplain 1000 64\n"
+        [exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
+        input=(f"explain 1000 64\nexplain detail=full 1000 64\nexplain 1000 64\n"
                f"explain 0x{jump:x}[*] 14\n").encode(),
         timeout=20, env=dict(os.environ, DFA_CACHE=str(root / "cache")))
     view, physical, again, slots = map(json.loads, raw_out.splitlines())

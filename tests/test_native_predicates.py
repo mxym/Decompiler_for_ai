@@ -9,6 +9,7 @@ import tempfile
 
 from test_native_callsite import run, text
 from test_native_query import assert_branch_equivalent, image as pe_image, program
+from cli_views import session_row
 
 
 def views(exe, path, bodies):
@@ -47,7 +48,7 @@ def check_fixed_branches(exe, root):
     path.write_bytes(blob)
     queries = [f"branch {ip+3:x}" for ip in starts]
     replies = run(exe, path, queries)
-    compact = run(exe, path, queries, mode="--session-compact")
+    compact = run(exe, path, queries, mode="--session")
     for ip, reply, brief, want in zip(starts, replies, compact, expected):
         assert verdict(reply) is want and verdict(brief) is want, (reply, brief, want)
         assert_branch_equivalent(reply, brief, ip+3, ip+6)
@@ -81,12 +82,12 @@ def check_fixed_branches(exe, root):
     assert "partial" in replies[-3]["scope"] and "xor eax, eax" in text(replies[-3])
     at = sites[-2]
     rows = run(exe, path, [f"guards {at+2:x}", f"guards {at+3:x}", f"branch {at:x} 1", "next",
-                           f"asm @1 1", f"branch {at:x}", f"function-asm {starts[-1]:x}"])
+                           f"asm @1 1", f"branch {at:x}", f"asm func:{starts[-1]:x}"])
     assert "impossible edge" in text(rows[0]) and "fixed edge" in text(rows[1])
     assert all("test byte ptr [rcx]" in text(rows[i]) for i in (0,1,3,4))
     assert rows[2]["lines"]+rows[3]["lines"] == rows[5]["lines"] and verdict(rows[2]) is True
     assert "lock and" in text(replies[-1]) and "lock and" in text(rows[-1])
-    compact = run(exe, path, [f"branch {at:x} 1", "next", f"branch {at:x}"], mode="--session-compact")
+    compact = run(exe, path, [f"branch {at:x} 1", "next", f"branch {at:x}"], mode="--session")
     assert compact[0]["lines"] + compact[1]["lines"] == compact[2]["lines"], compact
     assert compact[1]["lines"] == rows[3]["lines"] and verdict(compact[0]) is True
 
@@ -97,12 +98,12 @@ def check_fixed_branches(exe, root):
     path.write_bytes(blob)
     queries = [f"branch {start+2:x}" for start in starts[:-1]]
     full = run(exe, path, queries)
-    compact = run(exe, path, queries, mode="--session-compact")
+    compact = run(exe, path, queries, mode="--session")
     assert compact[0]["lines"][0]["text"] == f"jnz +0x{starts[0]:x}", compact[0]
     for a, b in zip(full[1:4], compact[1:4]):
         assert a["lines"] == b["lines"], (a, b)
-    for mode in ("--session", "--session-compact"):
-        error = json.loads(subprocess.check_output([exe, path, mode], input=f"branch {starts[-1]+2:x}\n".encode()))
+    for mode in ("--session=full", "--session"):
+        error = json.loads(subprocess.check_output([exe, path, "--json=v1", mode], input=f"branch {starts[-1]+2:x}\n".encode()))
         assert "conditional branch" in error["error"], error
 
 
@@ -197,8 +198,8 @@ def check_branch_values(exe, root):
     sites = [ip+len(body)-4 for ip,body in zip(starts,bodies)]
     queries = [q for ip in sites for q in (f"branch {ip:x}", f"guards {ip+3:x} 1")]
     rows = run(exe,path,queries)
-    compact = run(exe,path,queries,mode="--session-compact")
-    for expected, mode in ((rows, "--session"), (compact, "--session-compact")):
+    compact = run(exe,path,queries,mode="--session")
+    for expected, mode in ((rows, "--session=full"), (compact, "--session")):
         reverse = run(exe,path,queries[::-1],mode=mode)
         assert [text(row) for row in expected] == [text(row) for row in reverse[::-1]]
     for i, (full, brief) in enumerate(zip(rows,compact)):
@@ -224,7 +225,7 @@ def check_branch_values(exe, root):
     assert f"from +0x{starts[-1]+6:x} or eax" in text(rows[-1])
     assert f"from +0x{starts[-2]:x} ecx=0" in text(rows[-3]) and "edx=4" not in text(rows[-3])
     assert all("eax=" not in text(row) for row in rows[-8:-4])
-    assert "movzx" in text(run(exe,path,[f"function-asm {starts[-1]:x}"])[0])
+    assert "movzx" in text(run(exe,path,[f"asm func:{starts[-1]:x}"])[0])
 
 
 def check_stack_branches(exe, root):
@@ -268,7 +269,7 @@ def check_stack_branches(exe, root):
     path.write_bytes(data)
     sites = [ip+len(body)-4 for ip,body in zip(starts,bodies)]
     queries = [q for ip in sites for q in (f"branch {ip:x}",f"guards {ip+3:x} 1")]
-    for mode in ("--session","--session-compact"):
+    for mode in ("--session=full","--session"):
         rows = run(exe,path,queries,mode=mode)
         reverse = run(exe,path,queries[::-1],mode=mode)
         assert [text(row) for row in rows]==[text(row) for row in reverse[::-1]]
@@ -333,7 +334,7 @@ def check_entry_reads(exe, root):
     path.write_bytes(blob)
     queries = [f"guards {ip:x}" for ip in starts]
     rows = run(exe,path,queries)
-    reverse = run(exe,path,queries[::-1],mode="--session-compact")
+    reverse = run(exe,path,queries[::-1],mode="--session")
     assert [row["scope"] for row in rows] == [row["scope"] for row in reverse[::-1]]
     prefix = "Win64 entry arg regs read: "
     for ip,(_,want),row in zip(starts,cases,rows):
@@ -390,7 +391,7 @@ def check_prefix_reads(exe, root):
     path.write_bytes(blob)
     queries = [f"guards {ip:x}" for ip in starts]
     normal = run(exe,path,queries)
-    reverse = run(exe,path,queries[::-1],mode="--session-compact")
+    reverse = run(exe,path,queries[::-1],mode="--session")
     assert [r["scope"] for r in normal]==[r["scope"] for r in reverse[::-1]]
     marker = "; Win64 prefix reads (partial): "
     for ip,(_,expected),row in zip(starts,cases,normal):
@@ -399,7 +400,7 @@ def check_prefix_reads(exe, root):
         assert "entry arg regs read" not in row["scope"]
     assert f"arg5 slot@+0x{starts[-2]:x}" in normal[-2]["scope"]
     assert all(f"arg{i} slot@" in normal[-1]["scope"] for i in range(5,9))
-    interior,asm,entry = run(exe,path,[f"guards {starts[0]+5:x}",f"function-asm {starts[0]:x}",queries[0]])
+    interior,asm,entry = run(exe,path,[f"guards {starts[0]+5:x}",f"asm func:{starts[0]:x}",queries[0]])
     assert marker not in str(interior) and marker not in str(asm) and entry==normal[0]
 
 
@@ -428,7 +429,7 @@ def check_copy_consumers(exe, root):
     path.write_bytes(data)
     queries = [f"guards {ip:x}" for ip in starts]
     rows = run(exe,path,queries)
-    again = run(exe,path,queries[::-1],mode="--session-compact")
+    again = run(exe,path,queries[::-1],mode="--session")
     assert [r["scope"] for r in rows] == [r["scope"] for r in again[::-1]]
     for ip,row,(_,src,use,offset) in zip(starts,rows,positive):
         assert f"{src}@+0x{ip:x}->{use}@+0x{ip+offset:x}" in row["scope"], row
@@ -463,7 +464,7 @@ def check_forwarded_reads(exe, root):
         struct.pack_into("<i",data,512+pc-0x1000+1,dest-(pc+5))
         expected[starts[i]] = [f"{reg}:fwd@+0x{pc:x}->{op}@+0x{dest+off:x}" for reg,op,off in reads]
     path.write_bytes(data)
-    for mode,order in (("--session",list(expected)),("--session-compact",list(reversed(expected)))):
+    for mode,order in (("--session=full",list(expected)),("--session",list(reversed(expected)))):
         rows = run(exe,path,[f"guards {ip:x}" for ip in order],mode=mode)
         for ip,row in zip(order,rows):
             scope = row["scope"]
@@ -506,7 +507,7 @@ def check_forwarded_copies(exe, root):
     path.write_bytes(data)
     queries = [f"guards {ip:x}" for ip in expected]
     rows = run(exe,path,queries)
-    again = run(exe,path,queries[::-1],mode="--session-compact")
+    again = run(exe,path,queries[::-1],mode="--session")
     assert [r["scope"] for r in rows] == [r["scope"] for r in again[::-1]]
     for row,wanted in zip(rows,expected.values()):
         scope = row["scope"]
@@ -530,7 +531,7 @@ def check_paired_tests(exe, root):
     ]
     data, ips = program(cases)
     path.write_bytes(data)
-    rows = [text(row) for row in run(exe, path, [f"decompile {ip:x} 30" for ip in ips])]
+    rows = [text(row) for row in run(exe, path, [f"explain detail=full {ip:x} 30" for ip in ips])]
     assert "u32(i32(arg1) <=> i32(arg2))" in rows[0], rows[0]
     assert "u32(i32(arg2) <=> i32(arg1))" in rows[1], rows[1]
     assert all("return u32(u32(arg1) <=> u32(arg2));" in rows[i] for i in (2, 7)), rows
@@ -561,7 +562,7 @@ def check_loop_steps(exe, root):
     path = root/"increments.dll"
     path.write_bytes(data)
     pages = run(exe, path, [f"explain {ip:x} 40" for ip in ips] +
-                ["explain 1000 1 2", "asm @1 1", "decompile 1000 40", "explain 1000 40"])
+                ["explain 1000 1 2", "asm @1 1", "explain detail=full 1000 40", "explain 1000 40"])
     rows = list(map(text, pages[:len(ips)]))
     for i, predicate in enumerate(("++rax != 122", "--rax != rdx", "rdx != (rax+=8)",
                                    "i32(--eax) > i32(edx)", "u64(++rax) < u64(rdx)")):
@@ -621,7 +622,7 @@ def check_choices(exe, root):
     path = root/"choices.dll"
     path.write_bytes(data)
     replies = run(exe, path, [f"{cmd} {ip:x} 48" for ip in ips
-                              for cmd in ("decompile", "explain", "decompile")])
+                              for cmd in ("explain detail=full", "explain", "explain detail=full")])
     assert replies[::3] == replies[2::3]
     rows = [text(reply) for reply in replies[1::3]]
     for i, expr in ((0, "eax not in {1..4,8}"), (2, "al not in {9,10,13}"), (3, "ah not in {9,32}"),
@@ -653,7 +654,7 @@ def check_sparse(exe, root):
     values = list(range(1, 256, 4))
     path = root/"sparse.dll"
     path.write_bytes(program([chain(values)])[0])
-    a, b, c = run(exe, path, ["explain 1000 40", "function-asm 1000 256", "explain 1000 40"])
+    a, b, c = run(exe, path, ["explain 1000 40", "asm func:1000 256", "explain 1000 40"])
     assert a==c and text(b).count("cmp eax,")==len(values)
     rows = [line.strip() for line in text(a).splitlines()]
     groups = (len(rows)-4)//2
@@ -715,7 +716,7 @@ def check_float(exe, root):
     data, starts = program(guards)
     compact.write_bytes(data)
     commands = [f"guards {ip+len(body)-delta:x} 1" for ip, body in zip(starts,guards) for delta in (2,1)]
-    replies = run(exe,compact,commands,mode="--session-compact")
+    replies = run(exe,compact,commands,mode="--session")
     cases = [(form, j) for form in forms for j in jumps]
     rows = views(exe, root/"ordered.dll", [f"{form[0]} {j:x} 02 89 02 c3" for form, j in cases])
     for i, (((_, a, b, saved), j), body) in enumerate(zip(cases, rows)):
@@ -796,7 +797,7 @@ def check_float_branches(exe, root):
             struct.pack_into("<Q",data,0x400+8*i,raw)
             struct.pack_into("<III",data,0x480+12*i,entry,entry+len(code),0)
             cmds = [f"branch {ip:x}",f"guards {ip+3:x}"]
-            commands.extend([*cmds,f"function-asm {entry:x}",*cmds])
+            commands.extend([*cmds,f"asm func:{entry:x}",*cmds])
         struct.pack_into("<II",data,0x98+136,0x2080,12*len(pairs))
         if writable:
             struct.pack_into("<I",data,0x98+240+40+36,0xc0000040)
@@ -977,11 +978,11 @@ def check_compact_guards(exe, root):
     image, ips = program([bytes.fromhex(body) for helper in helpers for body in (guard, helper)])
     path.write_bytes(image)
     first = "if (ecx != 4 && mem32[rdx] != 6) [rcx]=eax"
-    for order in (("decompile", "explain"), ("explain", "decompile")):
-        replies = run(exe, path, [f"{mode} 1000 40" for mode in (*order, "fields", "function-asm",
-                                                                 "explain", "decompile")])
+    for order in (("explain detail=full", "explain"), ("explain", "explain detail=full")):
+        replies = run(exe, path, [session_row(mode, "1000 40") for mode in (*order, "fields", "asm func:",
+                                                                 "explain", "explain detail=full")])
         brief, full = replies[4:]
-        assert brief == replies[order.index("explain")] and full == replies[order.index("decompile")]
+        assert brief == replies[order.index("explain")] and full == replies[order.index("explain detail=full")]
         assert text(brief).splitlines() == [first, "jmp +0x1020"], brief
         assert text(full).count("flags = cmp32(") == 2 and text(full).count("mem32[rdx]") == 1, full
         assert [line["text"].split()[0] for line in replies[3]["lines"]] == ["cmp", "jz", "cmp", "jz", "mov", "jmp"]
@@ -989,8 +990,8 @@ def check_compact_guards(exe, root):
     for row in run(exe, path, [f"explain {ip:x} 40" for ip in ips[2::2]]):
         assert text(row).count("cmp ") == 2 and "&&" not in text(row), row
     # Evict the first plan, then alternate single-row pages in both views.
-    commands = [f"decompile {ip:x} 1" for ip in ips[1:]]
-    commands.extend(["explain 1000 1", "decompile 1000 1", "explain 1000 1 1", "decompile 1000 1 2"])
+    commands = [f"explain detail=full {ip:x} 1" for ip in ips[1:]]
+    commands.extend(["explain 1000 1", "explain detail=full 1000 1", "explain 1000 1 1", "explain detail=full 1000 1 2"])
     a, b, c, d = run(exe, path, commands)[-4:]
     for row, expected, address in ((a, first, 0x1000), (b, "flags = cmp32(ecx, 4);", 0x1000),
                                    (c, "jmp +0x1020", 0x100c), (d, "flags = cmp32(mem32[rdx], 6);", 0x1005)):
@@ -1005,12 +1006,12 @@ def check_view_ownership(exe, root):
     others = [bytes.fromhex(f"89 c8 83 c0 {i:02x} c3") for i in range(1, 8)]
     data, ips = program([entry, bytes.fromhex("03 c1 c3"), *others])
     path.write_bytes(data)
-    modes = ("explain", "decompile")
+    modes = ("explain", "explain detail=full")
     cold = {m: run(exe, path, [f"{m} entry 40"])[0] for m in modes}
     for reply in cold.values():
         body = text(reply)
         assert "-> +0x100e" in body and "L100e:" in body and "goto L1015" in body, reply
-    assert "&&" not in text(cold["explain"]) and text(cold["decompile"]).count("flags = cmp32(") == 2
+    assert "&&" not in text(cold["explain"]) and text(cold["explain detail=full"]).count("flags = cmp32(") == 2
 
     fill = [f"explain {ip:x} 1" for ip in ips[2:]]
     for source, other in (modes, modes[::-1]):
@@ -1019,7 +1020,7 @@ def check_view_ownership(exe, root):
         first, second = f"{source} entry 40", f"{other} entry 40"
         skip = 2 if other == "explain" else 3
         rows = run(exe, path, [first, second, *fill, second, f"{other} entry 1 {skip}",
-                               "next", "asm @1 1", "function-asm entry 20", first])
+                               "next", "asm @1 1", "asm func:entry 20", first])
         assert rows[0] == rows[-1] == cold[source] and rows[1] == rows[-6] == cold[other], rows
         label, raw, assembly = rows[-4:-1]
         assert text(label).startswith("L100e:") and label["lines"][0]["rva"] == 0x100e, label
@@ -1109,8 +1110,8 @@ def check_views(exe, root):
     path = root/"samples.dll"
     path.write_bytes(program([bytes.fromhex("0f 2e 01 0f 28 d0 72 02 89 02 c3")])[0])
     full, move, gate, raw, brief, again, asm = run(exe, path, [
-        "decompile 1000 40", "explain 1000 1", "next", "asm @1 2",
-        "explain 1000 40", "decompile 1000 40", "function-asm 1000 40"])
+        "explain detail=full 1000 40", "explain 1000 1", "next", "asm @1 2",
+        "explain 1000 40", "explain detail=full 1000 40", "asm func:1000 40"])
     assert full == again and "ucomiss" in text(full) and "CF" in text(full), full
     assert move["lines"][0]["rva"]==0x1003 and gate["lines"][0]["rva"]==0x1006
     assert text(raw).startswith("jb ") and text(brief)==text(move)+"\n"+text(gate)+"\nret"
@@ -1119,8 +1120,8 @@ def check_views(exe, root):
 
     path.write_bytes(program([bytes.fromhex(guarded("0f 28 c1 f3 0f 58 c2 83 f9 01 b9 99020000 48 0f 45 ca"))])[0])
     full, vector, ops, choice, select, brief, again, repeat = run(exe, path, [
-        "decompile 1000 40", "explain 1000 1 1", "asm @1 2",
-        "explain 1000 1 2", "asm @1 3", "explain 1000 40", "decompile 1000 40", "explain 1000 40"])
+        "explain detail=full 1000 40", "explain 1000 1 1", "asm @1 2",
+        "explain 1000 1 2", "asm @1 3", "explain 1000 40", "explain detail=full 1000 40", "explain 1000 40"])
     assert full==again and brief==repeat and "cmovnz" in text(full)
     assert "inline assembly" not in brief["scope"] and text(vector)+"\n"+text(choice) in text(brief)
     for page, assembly, ip, expected in ((vector, ops, 0x1005, ["movaps", "addss"]),

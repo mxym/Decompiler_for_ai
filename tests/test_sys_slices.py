@@ -65,10 +65,10 @@ def check(exe, root):
     reads = ["4889c8 8a02 664489c0 c3", "4889c8 8a22 664489c0 c3"]
     data, pcs = program([b"\xc3"] + [bytes.fromhex(c) for c in [k for k, _ in CASES] + partial + reads])
     path.write_bytes(data)
-    queries = "".join(f"{q} 0x{pc:x}\n" for pc in pcs[1:] for q in ("decompile", "explain")).encode()
+    queries = "".join(f"{q} 0x{pc:x}\n" for pc in pcs[1:] for q in ("explain detail=full", "explain")).encode()
 
     def run(*extra):
-        raw = subprocess.check_output([exe, path, "--session", "--gpu=off", *extra],
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *extra],
             input=queries, timeout=30, env=dict(os.environ, DFA_CACHE=str(root/"cache")))
         return [json.loads(x) for x in raw.splitlines()]
 

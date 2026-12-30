@@ -19,7 +19,7 @@ def check(exe, root):
             ("48 89 c8", "void", ""),
             ("f2 0f 58 c1", "u32", "")]:
         path.write_bytes(program([bytes.fromhex(code+" c3")])[0])
-        brief, full = run(exe, path, ["explain 1000", "decompile 1000"],
+        brief, full = run(exe, path, ["explain 1000", "explain detail=full 1000"],
                           "1000 "+ty+" show(Item* entry)\nItem+8 u64 total\n")
         if expr:
             assert text(brief) == "return "+expr and "return "+expr+";" in text(full), (brief, full)
@@ -33,7 +33,7 @@ def check(exe, root):
 
     def query(tail, ty="u32", note="", commands=None):
         path.write_bytes(program([bytes.fromhex(prefix+tail+" c3")])[0])
-        return run(exe, path, commands or ["explain 1000 40", "decompile 1000 40"],
+        return run(exe, path, commands or ["explain 1000 40", "explain detail=full 1000 40"],
                    "1000 "+ty+declarations+note)
 
     for code, ty, expr in [
@@ -51,7 +51,7 @@ def check(exe, root):
         assert text(full) == "entry->paid = cost;\nreturn "+expr+";", full
     # RET is still independently accessible after folding a result.
     page, last, asm, full, fields, again = query("8b 41 08", commands=[
-        "explain 1000 1", "next", "asm @1 2", "function-asm 1000 40",
+        "explain 1000 1", "next", "asm @1 2", "asm func:1000 40",
         "fields 1000 10", "explain 1000 1 1"])
     assert text(page) == "entry->paid=cost" and text(last) == text(again) == "return entry->total"
     assert last["lines"][0]["rva"] == again["lines"][0]["rva"] == 0x1003
@@ -82,7 +82,7 @@ def check(exe, root):
     choose = "41 0f 45 c0"  # cmovnz eax,r8d
     for prepare in ("85 d2 b8 07000000 ", "b8 07000000 85 d2 "):
         compact, full, page, raw = query(prepare+choose, commands=[
-            "explain 1000", "decompile 1000", "explain 1000 1 1", "asm @1 3"])
+            "explain 1000", "explain detail=full 1000", "explain 1000 1 1", "asm @1 3"])
         assert text(compact) == "entry->paid=cost\nreturn (cost ? r8d : 7)", compact
         assert text(full).endswith("return (cost != 0 ? r8d : 7);"), full
         assert text(page) == text(compact).splitlines()[-1]
@@ -107,13 +107,13 @@ def check(exe, root):
         compact, full = query("31 c0 85 d2 0f 95 c0", ty)
         assert text(compact) == "entry->paid=cost\nreturn (cost != 0)", compact
         assert text(full).endswith("return (cost != 0);"), full
-    raw, = run(exe, path, ["decompile 1000"])
+    raw, = run(exe, path, ["explain detail=full 1000"])
     assert "EAX result?" in raw["scope"] and "return (edx != 0)" in text(raw), raw
     for tail in ("b8 00010000 85 d2 0f 95 c0", "31 c0 85 c0 0f 94 c0",
                  "85 d2 74 02 31 c0 85 d2 0f 95 c0", "31 c0 39 10 0f 95 c0"):
         typed = text(query(tail)[1])
         assert "return (" not in typed and "al = " in typed, typed
-        untyped, = run(exe, path, ["decompile 1000"])
+        untyped, = run(exe, path, ["explain detail=full 1000"])
         assert "return " not in text(untyped) and "result?" not in untyped["scope"], untyped
     # Truncation of a wider load must remain explicit and every alternate
     # entry into an exit must also supply the entire return register.
@@ -122,13 +122,13 @@ def check(exe, root):
                  "48 89 ca b8 07000000",        # possible RDX:RAX pair
                  "0f 28 c1 b8 07000000"):       # independent XMM0 result
         query(tail)
-        untyped, = run(exe, path, ["decompile 1000"])
+        untyped, = run(exe, path, ["explain detail=full 1000"])
         assert "return " not in text(untyped), untyped
 
     # The return-site annotation must not migrate to the earlier load.
     for note in ("1006 ; finish line\n", "1006 done\n"):
         compact, full = query("8b 41 08", note=note,
-                              commands=["explain 1000 1 2", "decompile 1000 1 2"])
+                              commands=["explain 1000 1 2", "explain detail=full 1000 1 2"])
         for answer in (compact, full):
             last = answer["lines"][-1]
             assert last["rva"] == 0x1006 and "return eax" in last["text"], answer
@@ -150,7 +150,7 @@ def check(exe, root):
             ("88 c8 0f b6 c4", ""),
             ("b0 42 0f b6 c4", "")]:
         path.write_bytes(program([bytes.fromhex(tail+" c3")])[0])
-        full = text(run(exe, path, ["decompile 1000"])[0])
+        full = text(run(exe, path, ["explain detail=full 1000"])[0])
         if expr:
             assert "return "+expr+";" in full, (tail, full)
         else:
@@ -176,19 +176,19 @@ def check_restored_results(exe, root):
     )
     image, ips = program([bytes.fromhex(s) for s in programs])
     path.write_bytes(image)
-    cases = run(exe,path,[f"decompile {p:x} 32" for p in ips])
+    cases = run(exe,path,[f"explain detail=full {p:x} 32" for p in ips])
     for i in (0,1,8,10):
         reg = "rax" if i==1 else "eax"
         assert (reg.upper()+" result?") in cases[i]["scope"], cases[i]
         assert text(cases[i]).count("return "+reg+";") == (2 if i==8 else 1), cases[i]
     for i in (2,3,4,5,6,7,9):
         assert "result?" not in cases[i]["scope"] and "return " not in text(cases[i]), cases[i]
-    compact, full, raw = run(exe,path,["explain 1000 32","decompile 1000 32","function-asm 1000 32"])
+    compact, full, raw = run(exe,path,["explain 1000 32","explain detail=full 1000 32","asm func:1000 32"])
     assert "return mem32[rcx+8]" in text(compact) and "pop " not in text(compact), compact
     assert full == cases[0] and "pop rsi" in text(raw) and "pop rbx" in text(raw), (full,raw)
     declared, = run(exe,path,["explain 1000 32"],"1000 void post(u64 ptr, u32 amount)\n")
     assert "return " not in text(declared) and "result?" not in declared["scope"], declared
-    marked, = run(exe,path,["decompile 1000 32"],"100f ; restore\n")
+    marked, = run(exe,path,["explain detail=full 1000 32"],"100f ; restore\n")
     assert "result?" not in marked["scope"] and text(marked).count("// restore")==1, marked
 
 
@@ -208,8 +208,8 @@ def check_shared_values(exe, root):
             code += bytes((0x74, (target-len(code)-2) % 256))
         path.write_bytes(program([code+bytes.fromhex("89 d0")+closing])[0])
         signature = "1000 "+result+" post(Item* item, u32 count, u32 fallback)\n"
-        full, short, raw, again = run(exe, path, ["decompile 1000 64", "explain 1000 64",
-                                                "function-asm 1000 64", "decompile 1000 64"], signature+note)
+        full, short, raw, again = run(exe, path, ["explain detail=full 1000 64", "explain 1000 64",
+                                                "asm func:1000 64", "explain detail=full 1000 64"], signature+note)
         assert full == again and text(raw).count("jz ") == 2, (full, raw, again)
         return text(short), text(full)
 
@@ -243,8 +243,8 @@ def check_untyped_cleanup(exe, root):
             code += bytes((0x45, 0x85, 0xc0, 0x75, 2, 0xeb, (7-len(code)-7) % 256))
         code += bytes.fromhex("89 51 04 48 83 c4 20 5b c3")
         path.write_bytes(program([code])[0])
-        first, brief, raw, again = run(exe, path, ["decompile 1000 64", "explain 1000 64",
-                                                 "function-asm 1000 64", "decompile 1000 64"], note)
+        first, brief, raw, again = run(exe, path, ["explain detail=full 1000 64", "explain 1000 64",
+                                                 "asm func:1000 64", "explain detail=full 1000 64"], note)
         assert first==again and "result?" not in brief["scope"] and "return " not in text(brief), brief
         assert "L1007" in text(first) and "push rbx" in text(raw), (first, raw)
         return text(brief)
@@ -268,7 +268,7 @@ def check_untyped_cleanup(exe, root):
         "53 48 83 ec 20 48 89 cb eb 11 48 8b 43 20 48 85 c0 74 1a 48 39 d8 74 15 48 89 c3 "
         "48 89 d9 80 7b 08 06 75 e6 48 89 0a 48 83 c4 20 5b c3 31 c0 48 83 c4 20 5b c3")
     path.write_bytes(program([walk])[0])
-    before, brief, after = run(exe, path, ["decompile 1000 64", "explain 1000 64", "decompile 1000 64"])
+    before, brief, after = run(exe, path, ["explain detail=full 1000 64", "explain 1000 64", "explain detail=full 1000 64"])
     assert before == after and "goto L101b" in text(before), before
     assert text(brief) == ("rbx=rcx\nwhile (true) {\n rcx=rbx\n if (mem8[rbx+8] == 6) break\n"
                            " rax=[rbx+32]\n if (!rax || rax == rbx) ret [eax=0]\n"
@@ -298,8 +298,8 @@ def check_split_cleanup(exe, root):
         else:
             code += bytes((0xeb, (common+bypass-len(code)-2) % 256))
         path.write_bytes(program([code])[0])
-        full, brief, raw, again = run(exe, path, ["decompile 1000 48", "explain 1000 48",
-                                                 "function-asm 1000 48", "decompile 1000 48"], note)
+        full, brief, raw, again = run(exe, path, ["explain detail=full 1000 48", "explain 1000 48",
+                                                 "asm func:1000 48", "explain detail=full 1000 48"], note)
         assert full == again and text(raw).count("ret")==1, (full, raw, again)
         return brief
 
@@ -329,7 +329,7 @@ def check_split_cleanup(exe, root):
     # jump to RET. Only the nested check gets a new conditional exit.
     guarded = bytes.fromhex("48 85 c9 74 10 85 d2 75 07 89 11 45 85 c0 74 05 89 51 04 eb 02 31 c0 c3")
     path.write_bytes(program([guarded])[0])
-    first, brief, again, page, raw = run(exe, path, ["decompile 1000", "explain 1000", "decompile 1000",
+    first, brief, again, page, raw = run(exe, path, ["explain detail=full 1000", "explain 1000", "explain detail=full 1000",
                                                    "explain 1000 1 3", "asm @1 2"])
     assert first==again and text(first).count("goto L1015")==1, first
     assert text(brief)==("if (rcx) {\n if (!edx) {\n  [rcx]=edx\n  if (!r8d) ret [eax=0]\n"
@@ -351,8 +351,8 @@ def check_shared_jumps(exe, root):
         code += bytes.fromhex("89 11")+prefix+b"\xe9"
         code += (7-len(code)-4).to_bytes(4, "little", signed=True)
         path.write_bytes(program([code])[0])
-        first, brief, again, raw = run(exe, path, ["decompile 1000", "explain 1000", "decompile 1000",
-                                                 "function-asm 1000"], note)
+        first, brief, again, raw = run(exe, path, ["explain detail=full 1000", "explain 1000", "explain detail=full 1000",
+                                                 "asm func:1000"], note)
         assert first==again and text(raw).count("ret")==1, raw
         return text(brief)
 
@@ -400,8 +400,8 @@ def check_switch_exits(exe, root):
         if callee:
             functions.append(bytes.fromhex(callee))
         path.write_bytes(program(functions)[0])
-        full, brief, raw, again = run(exe, path, ["decompile 1000 64", "explain 1000 64",
-                                                 "function-asm 1000 64", "decompile 1000 64"], note)
+        full, brief, raw, again = run(exe, path, ["explain detail=full 1000 64", "explain 1000 64",
+                                                 "asm func:1000 64", "explain detail=full 1000 64"], note)
         assert full==again and "jmp rax" in text(raw) and text(raw).count("ret")==1, (full, raw)
         t = text(brief)
         entry = 0x1000+len(bytes.fromhex(start))
@@ -465,13 +465,13 @@ def check_vector_temporaries(exe, root):
     )
     data, sites=program([bytes.fromhex(s+"8b 41 20 c3") for s in code])
     path.write_bytes(data)
-    answers=run(exe,path,[f"decompile {ip:x} 36" for ip in sites])
+    answers=run(exe,path,[f"explain detail=full {ip:x} 36" for ip in sites])
     for r in answers[:3]:
         assert "EAX result?" in r["scope"] and "return " in text(r), r
         assert "mem128[rcx] = xmm0;" in text(r), r
     for r in answers[3:]:
         assert "result?" not in r["scope"] and "return " not in text(r), r
-    declared,=run(exe,path,["decompile 1000"],"1000 void clear(u64 p)\n")
+    declared,=run(exe,path,["explain detail=full 1000"],"1000 void clear(u64 p)\n")
     assert "result?" not in declared["scope"] and "return " not in text(declared), declared
 
 
@@ -495,16 +495,16 @@ def check_common_exits(exe, root):
     )
     data, sites = program([bytes.fromhex(s) for s in rows])
     path.write_bytes(data)
-    answers = run(exe, path, [f"decompile {ip:x} 40" for ip in sites])
+    answers = run(exe, path, [f"explain detail=full {ip:x} 40" for ip in sites])
     for answer, reg in zip(answers, ("eax", "eax", "rax")):
         assert reg.upper()+" result?" in answer["scope"] and "return "+reg+";" in text(answer), answer
     for answer in answers[3:5]:
         assert "AL result?" in answer["scope"] and "return " in text(answer), answer
     for answer in answers[5:]:
         assert "result?" not in answer["scope"] and "return " not in text(answer), answer
-    skip, = run(exe, path, ["decompile 1000"], "1000 void store(u64 p, u32 count)\n")
+    skip, = run(exe, path, ["explain detail=full 1000"], "1000 void store(u64 p, u32 count)\n")
     assert "return " not in text(skip) and "result?" not in skip["scope"], skip
-    kept, = run(exe, path, ["decompile 1000"], "1009 ; share cleanup\n")
+    kept, = run(exe, path, ["explain detail=full 1000"], "1009 ; share cleanup\n")
     assert "result?" not in kept["scope"] and text(kept).count("// share cleanup")==1, kept
 
 
@@ -522,7 +522,7 @@ def check_return_sources(exe, root):
     cases += [arms("b4 03", "41 ff c0", setcc)]
     data, sites = program(cases)
     path.write_bytes(data)
-    queries = [f"decompile {ip:x} 48" for ip in sites]
+    queries = [f"explain detail=full {ip:x} 48" for ip in sites]
     answers = run(exe, path, queries + queries[::-1])
     assert answers[:len(sites)] == answers[:len(sites)-1:-1], answers
     for i, answer in enumerate(answers[:len(sites)]):
@@ -534,7 +534,7 @@ def check_return_sources(exe, root):
     data, sites = program(cases)
     path.write_bytes(data)
     notes = "".join(f"{ip:x} u32 choose{i}(u64 p, u32 k)\n" for i, ip in enumerate(sites))
-    answers = run(exe, path, [f"decompile {ip:x} 48" for ip in sites], notes)
+    answers = run(exe, path, [f"explain detail=full {ip:x} 48" for ip in sites], notes)
     for i, answer in enumerate(answers):
         assert ("return " in text(answer)) == (i == 0), answer
 
@@ -569,8 +569,8 @@ def check_guarded_results(exe, root):
         assert "result?" not in answers[i]["scope"], answers[i]
     for ip, r in zip(sites[:3], answers):
         a, b, full, raw, again = run(exe, path, [
-            f"explain {ip:x} 1", f"explain {ip:x} 1 1", f"decompile {ip:x}",
-            f"function-asm {ip:x}", f"explain {ip:x} 32"])
+            f"explain {ip:x} 1", f"explain {ip:x} 1 1", f"explain detail=full {ip:x}",
+            f"asm func:{ip:x}", f"explain {ip:x} 32"])
         assert text(a)+"\n"+text(b) == text(r) and again == r, (a, b, r)
         assert "return eax;" in text(full) and "ret" in text(raw), (full, raw)
     kept, = run(exe, path, ["explain 1000"], "1004 ; compare units\n")
@@ -591,7 +591,7 @@ def check_computed_results(exe, root):
     )
     data, sites = program([bytes.fromhex("89 11 "+s+" c3") for s in rows])
     path.write_bytes(data)
-    answers = run(exe, path, [f"decompile {ip:x}" for ip in sites])
+    answers = run(exe, path, [f"explain detail=full {ip:x}" for ip in sites])
     for r, expr in zip(answers, ("mem32[mem64[rcx]+8]", "u32(mem32[rcx+4] + 3)", "(edx != 0 ? r8d : edx)")):
         assert "EAX result?" in r["scope"] and "return "+expr+";" in text(r), r
     for r in answers[3:]:
@@ -599,7 +599,7 @@ def check_computed_results(exe, root):
     short, raw = run(exe, path, ["explain entry 1 1", "asm @1 2"])
     assert text(short) == "return mem32[mem64[rcx]+8]" and raw["lines"][0]["rva"] == 0x1002
     for note in ("1000 void work(u64 p, u32 units)\n", "1005 ; final load\n"):
-        kept, = run(exe, path, ["decompile entry"], note)
+        kept, = run(exe, path, ["explain detail=full entry"], note)
         assert "return " not in text(kept), kept
 
 
@@ -621,7 +621,7 @@ def check_live_copies(exe, root):
         assert text(r).splitlines()[0] == expected, r
     for r in answers[3:]:
         assert "=rax=" not in text(r) and "=eax=" not in text(r), r
-    full, page, raw, again = run(exe, path, ["decompile entry", "explain entry 1", "asm @1 2", "decompile entry"])
+    full, page, raw, again = run(exe, path, ["explain detail=full entry", "explain entry 1", "asm @1 2", "explain detail=full entry"])
     assert full == again and "rax = mem64[rdx+8];" in text(full), full
     assert text(page) == "[rcx]=rax=[rdx+8]" and len(raw["lines"]) == 2, (page, raw)
     noted, = run(exe, path, ["explain entry"], "1004 ; copy result\n")
@@ -644,7 +644,7 @@ def check_partial_zero_masks(exe, root):
     data, sites = program([bytes.fromhex(code) for code in words])
     path.write_bytes(data)
     a, b, dynamic, nonzero, upper, flags = run(
-        exe, path, [f"decompile {ip:x}" for ip in sites[1:]])
+        exe, path, [f"explain detail=full {ip:x}" for ip in sites[1:]])
     assert "return (arg1 & 0xffffffffffff0000);" in text(a), a
     assert "return (arg1 & 0xffffffffffffff00);" in text(b), b
     assert "return (arg1 & 0xffffffffffff0000 | u16(arg2));" in text(dynamic), dynamic
@@ -652,7 +652,7 @@ def check_partial_zero_masks(exe, root):
     high = text(upper)
     assert "return 0" not in high and ("xor ax, ax" in high or "ax = 0;" in high), upper
     assert "xor ax, ax" in text(flags) and "adc rdx," in text(flags), flags
-    aw, ab = run(exe, path, [f"function-asm {ip:x}" for ip in sites[1:3]])
+    aw, ab = run(exe, path, [f"asm func:{ip:x}" for ip in sites[1:3]])
     assert aw["lines"][1]["rva"] == sites[1]+3 and "xor ax, ax" in text(aw), aw
     assert ab["lines"][1]["rva"] == sites[2]+3 and "mov al, 0" in text(ab), ab
 
@@ -680,7 +680,7 @@ def check_literal_returns(exe, root):
     assert bodies[7].endswith("ebx=0\nreturn rbx"), bodies[7]
     site = sites[1]
     full, page, raw, again = run(exe, path, [
-        f"decompile {site:x}", f"explain {site:x} 1 2", "asm @1 3", f"decompile {site:x}"])
+        f"explain detail=full {site:x}", f"explain {site:x} 1 2", "asm @1 3", f"explain detail=full {site:x}"])
     assert full == again and "r8d = 7;" in text(full) and "return r8;" in text(full), full
     assert text(page) == "return 7" and [r["rva"] for r in raw["lines"]] == [
         site+10, site+16, site+19], (page, raw)
@@ -710,7 +710,7 @@ def check_register_bit_updates(exe, root):
         # A three-instruction ordinary reply may legitimately prefer
         # assembly to its longer ABI-qualified expression. Verify the
         # value through the existing decompile mode, not a cost override.
-        reply, raw = run(exe, path, [f"decompile {site:x}", f"function-asm {site:x}"])
+        reply, raw = run(exe, path, [f"explain detail=full {site:x}", f"asm func:{site:x}"])
         body = text(reply)
         if i < 5:
             expected = "return u64(arg1 | 32);" if i < 3 else "return u32(arg1 & 0xffffffdf);"
@@ -742,7 +742,7 @@ def check_secondary_xmm_write(exe, root):
         struct.pack_into("<i", data, 0x334, len(code))
         data[0x230:0x230+len(code)] = code
         path.write_bytes(data)
-        ordinary, full, raw = run(exe, path, ["explain 1030", "decompile 1030", "function-asm 1030"])
+        ordinary, full, raw = run(exe, path, ["explain 1030", "explain detail=full 1030", "asm func:1030"])
         assert not ordinary["limited"] and not full["limited"], (ordinary, full)
         if lost:
             for row in (ordinary, full):

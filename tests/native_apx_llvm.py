@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 from test_native_query import program
+from cli_views import session_row
 
 
 def instructions():
@@ -85,9 +86,9 @@ def check(exe, llvm_mc, root):
     data, starts = program([b"".join(raw for raw, _ in group) for group in groups])
     path = root / "matrix.exe"
     path.write_bytes(data)
-    commands = [f"{command} rva:{ip:x} {len(group)}" for group, ip in zip(groups, starts)
-                for command in ("asm", "function-asm", "decompile")]
-    raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+    commands = [session_row(command, f"rva:{ip:x} {len(group)}") for group, ip in zip(groups, starts)
+                for command in ("asm", "asm func:", "explain detail=full")]
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
                                   input=("\n".join(commands) + "\n").encode(), timeout=60)
     pages = raw.splitlines()
     assert len(pages) == len(commands)

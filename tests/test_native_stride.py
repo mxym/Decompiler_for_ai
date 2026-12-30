@@ -23,7 +23,7 @@ def check(exe, root):
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
     def session(commands, *args):
-        out = subprocess.check_output([exe, path, "--session-compact", *args], env=env, timeout=30,
+        out = subprocess.check_output([exe, path, "--json=v1", "--session", *args], env=env, timeout=30,
                                       input=("\n".join(commands) + "\n").encode())
         replies = list(map(json.loads, out.splitlines()))
         assert len(replies) == len(commands), replies
@@ -35,7 +35,7 @@ def check(exe, root):
     path.write_bytes(program([joined])[0])
     first, = session(["fields entry"])
     assert first == [(0x1010, "arg1+0x18 read32")], first
-    for mode in ("explain", "decompile"):
+    for mode in ("explain", "explain detail=full"):
         body, after, raw, again = session([mode+" entry", "fields entry", "asm @1 1", "fields entry"])
         assert " && " in body[0][1] and first == after == again, (body, after)
         assert raw[0][0] == 0x1010 and "mov eax" in raw[0][1], raw

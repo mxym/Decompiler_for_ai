@@ -22,7 +22,7 @@ def check_guard_actions(exe, root):
     path = root/"guard-actions.dll"
     path.write_bytes(data)
     for ip, (_, action) in zip(sites, cases):
-        full = f"decompile {ip:x} 48"
+        full = f"explain detail=full {ip:x} 48"
         before, brief, page, raw, after = run(exe, path, [
             full, f"explain {ip:x} 48", f"explain {ip:x} 1 3", "asm @1 1", full])
         assert before == after and not brief["limited"], brief
@@ -35,7 +35,7 @@ def check_guard_actions(exe, root):
     data, _ = program([bytes.fromhex(mixed+"45 89 ca"+tail)])
     path.write_bytes(data)
     normal, = run(exe, path, ["explain 1000 1 3"])
-    out = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+    out = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
                                   input=b"explain 1000 1 3\nasm @1 1\n", timeout=30)
     tight, raw = map(json.loads, out.splitlines())
     assert text(normal) == "if (ecx == edx || edx == [rax+8]) r10d=r9d", normal
@@ -59,7 +59,7 @@ def check_guards(exe, root):
     data, sites = program([encode(g, set(), memory) for g, memory in cases])
     path = root/"guards.dll"
     path.write_bytes(data)
-    modes = ("decompile", "explain", "decompile")
+    modes = ("explain detail=full", "explain", "explain detail=full")
     replies = run(exe, path, [f"{mode} {ip:x} 80" for ip in sites for mode in modes])
     for (graph, _), first, brief, again in zip(cases, replies[::3], replies[1::3], replies[2::3]):
         assert first == again
@@ -201,7 +201,7 @@ def check_assignments(exe, root):
     for (_, evidence), reply in zip(no, replies[len(yes):]):
         assert evidence in text(reply) and " ? " not in text(reply) and "/2" not in text(reply), reply
     full, gate, raw, store, again = run(exe, path, [
-        "decompile 1000 80", "explain 1000 1", "asm @1 1", "explain 1000 1 1", "decompile 1000 80"])
+        "explain detail=full 1000 80", "explain 1000 1", "asm @1 1", "explain 1000 1 1", "explain detail=full 1000 80"])
     assert full == again and ">> 31" in text(full) and ">> 1" in text(full)
     assert text(gate) == yes[0][1] and text(raw) == "test ecx, ecx"
     assert store["lines"][0]["rva"] == 0x1000+len(yes[0][0])-3
@@ -232,7 +232,7 @@ def check_half_leaves(exe, root):
     data, ips = program([bytes.fromhex(s+" c3") for s in [code for code, _ in yes]+no])
     path = root/"halves.dll"
     path.write_bytes(data)
-    replies = run(exe, path, [f"{mode} {ip:x} 80" for ip in ips for mode in ("explain", "decompile")])
+    replies = run(exe, path, [f"{mode} {ip:x} 80" for ip in ips for mode in ("explain", "explain detail=full")])
     for (_, expected), brief, full in zip(yes, replies[::2], replies[1::2]):
         assert text(brief) == expected and " / 2" in text(full), (brief, full)
     for reply in replies[len(yes)*2:]:
@@ -258,7 +258,7 @@ def check_labelled_actions(exe, root):
     for code, expected in cases:
         path.write_bytes(program([bytes.fromhex("8b 01 c3"), bytes.fromhex(code)])[0])
         full, brief, page, raw, again = run(exe, path, [
-            "decompile 1010", "explain 1010", "explain 1010 1 1", "asm @1 1", "decompile 1010"])
+            "explain detail=full 1010", "explain 1010", "explain 1010 1 1", "asm @1 1", "explain detail=full 1010"])
         assert full == again and "goto L1014" in text(brief), (full, brief, again)
         assert text(page) == "L1014: "+expected and text(page) in text(brief), brief
         assert raw["lines"][0]["rva"] == 0x1014, raw
@@ -283,7 +283,7 @@ def check_shared_prefix(exe, root):
         assert text(answer) == "[rdx]=ecx\n"+middle+"\n[rdx]=rax\nret", answer
     assert "rax=[r8]" in text(replies[-1]) and "rax=[r9]" in text(replies[-1]), replies[-1]
     ip = sites[2]
-    full, = run(exe, path, [f"decompile {ip:x} 20"])
+    full, = run(exe, path, [f"explain detail=full {ip:x} 20"])
     assert text(full).count("rax = mem64[r8];") == 2, full
     for skip, offset in enumerate((2, 7, 15), 1):
         page, raw = run(exe, path, [f"explain {ip:x} 1 {skip}", "asm @1 1"])
@@ -296,14 +296,14 @@ def check_dispatch(exe, root):
     from test_native_transfer_paths import BASE, program as dispatch
 
     path = root / "local-cases.dll"
-    modes = ["decompile entry 64", "explain entry 64", "decompile entry 64"]
+    modes = ["explain detail=full entry 64", "explain entry 64", "explain detail=full entry 64"]
     body = bytes.fromhex("39 d1 44 89 c0 75 03 44 89 0b 89 03 c3")
 
     def views(data):
         path.write_bytes(data)
         full, brief, again = run(exe, path, modes)
         assert full == again
-        replay = run(exe, path, ["function-asm entry 64", *modes])
+        replay = run(exe, path, ["asm func:entry 64", *modes])
         assert replay[1:] == [full, brief, again], replay
         return text(full), text(brief)
 

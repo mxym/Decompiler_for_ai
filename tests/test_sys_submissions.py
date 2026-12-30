@@ -16,7 +16,7 @@ def anchored(exe, path, entry, pc):
     hit = f"explain call:rva:{pc:x} 1"
     whole = f"explain {entry:x} 48"
     a, b, c, d, e = [text(r) for r in run(exe, path, [hit, whole, hit, whole, hit],
-                                          mode="--session-compact")]
+                                          mode="--session")]
     assert a == c == e and b == d
     return a, b
 
@@ -163,8 +163,8 @@ def terminal_peer(exe, path):
         append_unwind(data, ["01040100 04420000", info, info, "01000000"])
         path.write_bytes(data)
         qs = [f"explain call:rva:{pc:x} 1" for pc in sites]
-        queries = qs+[f"function-asm {entries[2]:x} 16"]+qs[::-1]
-        a, b, _, d, e = [text(r) for r in run(exe, path, queries, mode="--session-compact")]
+        queries = qs+[f"asm func:{entries[2]:x} 16"]+qs[::-1]
+        a, b, _, d, e = [text(r) for r in run(exe, path, queries, mode="--session")]
         assert a == e and b == d
         return a, b
 

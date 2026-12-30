@@ -115,7 +115,7 @@ def main():
             env = dict(os.environ, DFA_CACHE=str(cache))
             if os.name == "nt":
                 env.update(TMP=str(root / "missing-temp"), TEMP=str(root / "missing-temp"))
-            again = subprocess.run([args.binary.resolve(), sample, f"--xref={target:x}", "--native-limit=1", "--json"],
+            again = subprocess.run([args.binary.resolve(), sample, f"--xref={target:x}", "--native-limit=1", "--json=v1"],
                                    env=env, capture_output=True, check=True)
             result = json.loads(again.stdout)
             source = 0x1000 + 7 * ordinal + (args.mixed_widths and ordinal % 64 == 63)

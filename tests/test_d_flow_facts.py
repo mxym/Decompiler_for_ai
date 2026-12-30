@@ -34,7 +34,7 @@ def check(exe, path):
     for source, values in cases:
         prefix = bytes.fromhex(source)
         write_fixture(path, prefix + bytes.fromhex(load + " c3"))
-        commands = ("fields 1000", "explain 1000", "function-asm 1000")
+        commands = ("fields 1000", "explain 1000", "asm func:1000")
         fields, _, raw = session(exe, path, *commands)
         assert "rax*4" in str(raw), raw
         again = session(exe, path, *reversed(commands))[-1]

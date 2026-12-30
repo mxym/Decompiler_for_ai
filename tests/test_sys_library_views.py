@@ -34,8 +34,8 @@ def sample(names):
 
 
 def query(exe, path, *commands, compact=True, project=None):
-    mode = "--session-compact" if compact else "--session"
-    args = [exe, path, mode, "--gpu=off", "--source-map"]
+    mode = "--session" if compact else "--session=full"
+    args = [exe, path, "--json=v1", mode, "--gpu=off", "--source-map"]
     if project is not None:
         args.append("--project=" + str(project))
     data = subprocess.check_output(args, input=("\n".join(commands)+"\n").encode(), timeout=20)
@@ -98,7 +98,7 @@ def run(exe, root):
     assert "+0x1010 x2" in heads[0]["text"] and "+0x1020" in heads[1]["text"], heads
     assert page["lines"][2:] == ten["lines"] and following["lines"] == other["lines"], page
     assert page["lines"] == again["lines"]
-    brief, full = query(exe, path, "calls 0x1030", "decompile 0x1030 4096")
+    brief, full = query(exe, path, "calls 0x1030", "explain detail=full 0x1030 4096")
     literal, = query(exe, path, "calls 0x1030", compact=False)
     for key in names():
         assert key.decode() in body(literal) and key.decode() in body(full), (literal, full)
@@ -154,7 +154,7 @@ def run(exe, root):
     path.write_bytes(exported_thunk())
     a, b, direct, physical, detail, impl = query(
         exe, path, "calls process_item", "calls 0x1010", "calls direct:process_item",
-        "explain 0x1005", "decompile process_item", "decompile 0x1010")
+        "explain 0x1005", "explain detail=full process_item", "explain detail=full 0x1010")
     assert a["lines"] == b["lines"] and a["lines"][0]["rva"] == 0x1014, a
     assert "function +0x1010" in a["scope"] and "function +0x1010" in detail["scope"], (a, detail)
     assert detail["lines"] == impl["lines"], (detail, impl)

@@ -23,7 +23,7 @@ def check(exe, root):
                 struct.pack_into("<I", image, 0x98+240+off, 12+len(info))
             image += info
         path.write_bytes(image)
-        return tuple(map(text, run(exe, path, ["explain 1000 60", "decompile 1000 60", "function-asm 1000 60"], project)))
+        return tuple(map(text, run(exe, path, ["explain 1000 60", "explain detail=full 1000 60", "asm func:1000 60"], project)))
 
     # MSVC commonly locates both SAVE_NONVOL records at the end of
     # SUB RSP even though the two stores precede PUSH RDI.
@@ -159,7 +159,7 @@ def check(exe, root):
     assert "[rsp+32]=rbx" in small and "[rsp+96]" in small and small.count("[rsp+40]")==2, small
     for body in (full, raw):
         assert "push" in body and "pop" in body, body
-    first, page, anchor, complete = run(exe, path, ["explain 1000 1", "next", "asm @1 1", "decompile 1000"])
+    first, page, anchor, complete = run(exe, path, ["explain 1000 1", "next", "asm @1 1", "explain detail=full 1000"])
     assert "rsp=entry.rsp-56" in first["scope"] and "rsp=entry.rsp-56" in page["scope"]
     assert text(first) == "[rsp+32]=rbx=rcx" and first["lines"][0]["rva"] == 0x1005, first
     assert "entry.rsp" not in complete["scope"] and anchor["lines"][0]["rva"] == 0x100d, anchor
@@ -197,7 +197,7 @@ def check(exe, root):
         jump = b"\xe9" + struct.pack("<i",dest-len(body)-5)
         data, _ = program([body+jump+bytes.fromhex("48 83 c4 20 5b c3"),bytes.fromhex(callee)])
         path.write_bytes(data)
-        return tuple(map(text,run(exe,path,["explain entry", "decompile entry","function-asm entry"])))
+        return tuple(map(text,run(exe,path,["explain entry", "explain detail=full entry","asm func:entry"])))
     small,full,raw = tail("83 c1 01 89 c8 c3")
     assert "push" not in small and "rsp" not in small and "jmp +0x1020" in small, small
     assert all("push" in s and "rsp" in s and "pop" in s for s in (full,raw)), (full,raw)

@@ -9,6 +9,7 @@ from test_native_call_inputs import add_crt_import, append_unwind, direct
 from test_native_query import program
 from test_native_callsite import run, text
 from test_native_stack_calls import B, FIFTH, LEAF, REGS, SIXTH, fork, view
+from cli_views import session_row
 
 
 # Preserve R13 and RDI in the caller's unwind record.
@@ -114,7 +115,7 @@ def biased_indexes(exe, path):
         add_crt_import(data, module, symbol)
         path.write_bytes(data)
         cmds = [f"explain call:rva:{pc:x} 1", f"explain {start:x} 128"]
-        rows = [text(item) for item in run(exe, path, cmds+cmds[::-1], mode="--session-compact")]
+        rows = [text(item) for item in run(exe, path, cmds+cmds[::-1], mode="--session")]
         assert rows[:2] == rows[2:][::-1], rows
         return rows[:2]
 
@@ -145,8 +146,8 @@ def named_locals(exe, path):
         data = data.replace(struct.pack("<QI", 0x401020, 20), struct.pack("<QI", 0x401020, len(body)))
         data[0x220:0x220+len(body)] = body
         file.write_bytes(indexed_frame(data, len(body), bytes([0x44, 14, 32, 0x40+len(body)-5, 14, 8])))
-        compact, full, raw, again = run(exe, file, ["explain 1020", "decompile 1020",
-                                                    "function-asm 1020", "explain 1020"])
+        compact, full, raw, again = run(exe, file, ["explain 1020", "explain detail=full 1020",
+                                                    "asm func:1020", "explain 1020"])
         assert compact == again and "fee" not in text(raw)
         return text(compact), text(full)
 
@@ -171,7 +172,7 @@ def saved_copies(exe, path):
 
     def compact(code, hidden):
         file.write_bytes(bill(B(code)))
-        cmds = ["explain 1000 40", "decompile 1000 40", "function-asm 1000 40", "explain 1000 40"]
+        cmds = ["explain 1000 40", "explain detail=full 1000 40", "asm func:1000 40", "explain 1000 40"]
         brief, full, raw, again = run(exe, file, cmds)
         assert brief == again and "rbx = order;" in text(full) and "mov rbx, rdi" in text(raw)
         row = text(brief)
@@ -215,7 +216,7 @@ def frame_inputs(exe, path):
         data = bill(caller)
         data[0x220:0x229] = B("53 "+move+" 8bc3 90 5bc3")
         file.write_bytes(data)
-        body, asm, again = run(exe, file, ["explain 1000", "function-asm 1000", "explain 1000"])
+        body, asm, again = run(exe, file, ["explain 1000", "asm func:1000", "explain 1000"])
         assert body == again and "mov rbx, rdi" in text(asm), (body, asm, again)
         # BSF/BSR leave the register undefined on a zero source.
         assert ("rbx=order" in text(body)) == (move not in ("488bdf", "89fb90")), (move, body)
@@ -226,7 +227,7 @@ def frame_inputs(exe, path):
     for op in ("4889442420", "66448944244e", "4889642420", "0fa30c24",
                "66448944244f", "4889e5", "9c", "678b0424", "654889442420"):
         path.write_bytes(program([B("53 4883ec20 "+op+" 8b442450 4883c420 5b c3")])[0])
-        views = run(exe, path, ["explain 1000", "decompile 1000", "function-asm 1000"], decl)
+        views = run(exe, path, ["explain 1000", "explain detail=full 1000", "asm func:1000"], decl)
         assert "price" not in text(views[2])
         for row in views[:2]:
             assert ("price" in text(row)) == (op in ("4889442420", "66448944244e")), (op, row)
@@ -268,9 +269,9 @@ def joined_declarations(exe, path):
     path.write_bytes(data)
     signature = " u32 settle{}(u32 id, u32 qty, u32 fee, u32 tax, u32 amount, Order* item)\n"
     decl = "".join(f"{entries[i]:x}"+signature.format(i) for i, _ in cases)
-    for mode in ("--session", "--session-compact"):
-        queries = [f"{view} {entries[i]:x} 1024" for i, _ in cases
-                   for view in ("explain", "decompile", "function-asm", "explain")]
+    for mode in ("--session=full", "--session"):
+        queries = [session_row(view, f"{entries[i]:x} 1024") for i, _ in cases
+                   for view in ("explain", "explain detail=full", "asm func:", "explain")]
         rows = iter(run(exe, path, queries, decl, mode=mode))
         for i, mask in cases:
             a, b, asm, again = (next(rows) for _ in range(4))
@@ -290,7 +291,7 @@ def joined_declarations(exe, path):
         for offset in (0x428, 0x528):
             struct.pack_into("<Q", data, offset, len(body))
         target.write_bytes(data)
-        for row in run(exe, target, ["explain invoice", "decompile invoice"], decl):
+        for row in run(exe, target, ["explain invoice", "explain detail=full invoice"], decl):
             assert ("amount" in text(row)) == (byte == 20) and "item" in text(row), row
 
 
@@ -317,7 +318,7 @@ def joined_error(exe, path):
         append_unwind(data, [unwind, "01000000"]+["01040100 04820000"]*2)
         add_crt_import(data, module, symbol)
         path.write_bytes(data)
-        rows = [text(item) for item in run(exe, path, cmds+cmds[::-1], mode="--session-compact")]
+        rows = [text(item) for item in run(exe, path, cmds+cmds[::-1], mode="--session")]
         assert rows[:4] == rows[4:][::-1], rows
         return rows[:4]
 
@@ -408,7 +409,7 @@ def first_transfers(exe, path):
         cmds = []
         for addr, setup in zip(entries[5:], setups[1:]):
             cmds += [f"explain call:rva:{addr+4+len(setup):x} 1", f"explain {addr:x} 128"]
-        rows = [text(item) for item in run(exe, path, cmds+cmds[::-1], mode="--session-compact")]
+        rows = [text(item) for item in run(exe, path, cmds+cmds[::-1], mode="--session")]
         assert rows[:4] == rows[4:][::-1], rows
         return rows[:4]
 
@@ -537,7 +538,7 @@ def relay_operands(exe, path):
         append_unwind(data, ["01060200 0652 02e0", "01000000", "01040100 04420000",
                              "01000000"]+["01040100 04820000"]*3)
         path.write_bytes(data)
-        rows = [text(item) for item in run(exe, path, commands+commands[::-1], mode="--session-compact")]
+        rows = [text(item) for item in run(exe, path, commands+commands[::-1], mode="--session")]
         assert rows[:6] == rows[6:][::-1], rows
         return rows[4:6]
 
@@ -601,7 +602,7 @@ def partial_table_reads(exe, path):
     early = B("8b442428 0301 03c2 4401c0 4401c8 03442440 85ff 7403 31c0 c3")
 
     def case(loads=p+q, *, extra=b"", selector=B("418d42f9"), order=(0, 1, 0, 1), bad=False, pad=1150,
-             mixed=False, wild=True, mode="--session-compact"):
+             mixed=False, wild=True, mode="--session"):
         table = 0x2000+12*(3 if mixed else 2)
         code = early+B("448b542428")+extra+selector+B("83f803 7710 4c8d1d")
         code += struct.pack("<i", table-0x1004-len(code))+B("49630483 4c01d8 ffe0 c3")
@@ -637,7 +638,7 @@ def partial_table_reads(exe, path):
         return out[0], out[1]
 
     for focus, body in (case(), case(q+p, selector=B("418d42fa"), order=(1, 0, 1, 0),
-                                        mixed=True, mode="--session")):
+                                        mixed=True, mode="--session=full")):
         assert "[in mem32[rsp+32],"+pair+",mem32[rsp+56]=11]" in focus and focus in body, (focus, body)
         assert "sub_1000(" not in focus+body
     # Removing the caller's earlier uncertain write must not convert
@@ -726,7 +727,7 @@ def tail_tables(exe, path):
             add_crt_import(data,"ucrtbase.dll",terminal)
         path.write_bytes(data)
         cmds = [f"explain call:rva:{pc:x} 1", f"explain {owner:x} 128", f"explain {child:x} 2048"]
-        rows = [text(item) for item in run(exe, path, cmds+cmds[::-1], mode="--session-compact")]
+        rows = [text(item) for item in run(exe, path, cmds+cmds[::-1], mode="--session")]
         assert rows[:3] == rows[3:][::-1], rows[:2]
         return rows[:2]
 
@@ -809,7 +810,7 @@ def physical_prefix(exe, path):
     for gap, live in ((B("90"), True), (B("4531e4"), False)):
         row = case(gap, target=target, store=store)
         assert copy+"@+0x1040" in row, row
-        body = text(run(exe, path, ["explain 1020 128"], mode="--session-compact")[0])
+        body = text(run(exe, path, ["explain 1020 128"], mode="--session")[0])
         assert ("[in "+copy+"]" in body) == live, body
         if not live:
             assert "[in mem64[rsp+32]]" in body, body
@@ -836,7 +837,7 @@ def physical_prefix(exe, path):
     # Inline assignment, single-line page and focused query agree.
     case(target=target, store=store)
     queries = ["explain call:rva:1059 1", "explain 1020 128", "explain 1020 1 9"]
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         for result in run(exe, path, queries+queries[::-1], mode=mode):
             row = text(result)
             assert row.count("mem64[rsp+32]") == 1 and copy in row, row

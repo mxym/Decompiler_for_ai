@@ -53,7 +53,7 @@ def preservation(exe, path):
         append_unwind(data, ["01000000"]*3+[unwind])
         path.write_bytes(data)
         focus = [f"explain call:rva:{site:x} 1" for site in sites]
-        full, *checks = run(exe, path, ["explain entry 4096", *focus[::-1], *focus], mode="--session-compact")
+        full, *checks = run(exe, path, ["explain entry 4096", *focus[::-1], *focus], mode="--session")
         assert text(full).count("sub_1000(") == (20 if clobbers else 40), text(full)
         for i, answer in enumerate(checks[40:]):
             assert text(answer) == text(checks[39-i]), (i, answer, checks[39-i])
@@ -77,7 +77,7 @@ def chain_view(exe, path, parts, setups, *, provider=None):
     path.write_bytes(data)
     whole = [f"explain {addr:x} 128" for addr in callers]
     exact = [f"explain call:rva:{pc:x} 1" for pc in sites]
-    rows = [text(r) for r in run(exe, path, exact+whole+exact[::-1], mode="--session-compact")]
+    rows = [text(r) for r in run(exe, path, exact+whole+exact[::-1], mode="--session")]
     n = len(setups)
     assert rows[:n] == rows[2*n:][::-1], rows
     for single, full in zip(rows[:n], rows[n:2*n]):
@@ -208,7 +208,7 @@ def incoming_prefix(exe, path):
         path.write_bytes(data)
         points = [f"explain call:rva:{pc:x} 1" for pc in sites]
         whole = [f"explain {addr:x} 128" for addr in entries[base:base+len(sites)]]
-        rows = [text(r) for r in run(exe, path, points+whole+points[::-1], mode="--session-compact")]
+        rows = [text(r) for r in run(exe, path, points+whole+points[::-1], mode="--session")]
         n = len(points)
         assert rows[:n] == rows[2*n:][::-1], rows
         for short, full in zip(rows[:n], rows[n:2*n]):
@@ -359,7 +359,7 @@ def recursive_numeric(exe, path):
     def check(target, pc, unwind, prep=b"", after="f20f59c6", frame=FRAME):
         outer, = view(exe, path, target, [prep], after=B(after), target_unwind=unwind, frame=frame)
         exact = f"explain call:rva:{pc:x} 1"
-        replies = run(exe, path, [exact, "explain 1000 128", exact], mode="--session-compact")
+        replies = run(exe, path, [exact, "explain 1000 128", exact], mode="--session")
         row, full, again = map(text, replies)
         assert row == again and ("sub_1000(" in row) == ("sub_1000(" in full), replies
         if "sub_1000(" in row:
@@ -670,7 +670,7 @@ def restored_scalars(exe, path):
         if external:
             add_crt_import(data, *external)
         path.write_bytes(data)
-        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+        row, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session")
         return text(row)
 
     good = (save+B("0f57f6")+undo).hex()
@@ -735,7 +735,7 @@ def declared_scalars(exe, path):
         view(exe, path, body, [setup], linkage=label, pages=True)
         tokens = [f"explain call:rva:{pc:x} 1" for pc in (first, second)]
         results = run(exe, path, [tokens[1], f"explain {entry:x} 128", tokens[0], tokens[1]],
-                      mode="--session-compact")
+                      mode="--session")
         back, full, first_row, second_row = map(text, results)
         assert back == second_row, results
         out = []
@@ -912,7 +912,7 @@ def real_spills(exe, path):
         append_unwind(data, ["01040100 04420000"]*2)
         add_crt_import(data, module, name, **kwargs)
         path.write_bytes(data)
-        rows = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry"], mode="--session-compact")
+        rows = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry"], mode="--session")
         for row in rows:
             assert ("sub_1000(" in text(row)) == expected, (load, module, name, row)
             if expected:
@@ -953,7 +953,7 @@ def record_transit(exe, path):
         data.extend(struct.pack("<I", 4+len(strings))+strings)
         path.write_bytes(data)
         query = f"explain call:rva:{pc:x} 1"
-        row, whole, repeat = run(exe, path, [query, f"explain {start:x}", query], mode="--session-compact")
+        row, whole, repeat = run(exe, path, [query, f"explain {start:x}", query], mode="--session")
         assert text(row) == text(repeat), (row, repeat)
         for result in (row, whole):
             assert ("demo::Part::insert(" in text(result)) == expected, (name, adjust, result)
@@ -1135,7 +1135,7 @@ def local_literals(exe, path):
     for end, good in (("4883c448 48ffe0", True), ("48ffe0", False)):
         setup = B("b9fa000000 ba04000000")+B("89770c")*4
         row, = view(exe, path, target, [setup], frame=(*FRAME[:2], B(end)))
-        full, = run(exe, path, ["explain entry 256"], mode="--session-compact")
+        full, = run(exe, path, ["explain entry 256"], mode="--session")
         value = "sub_1000(ecx=250,edx=4)"
         assert (value in row) == (value in text(full)) == good, (row, full)
         assert "unresolved indirect jump" in full["scope"], full
@@ -1205,7 +1205,7 @@ def unframed_getters(exe, path):
             append_unwind(data, ["01000000", "01040100 04420000"])
             path.write_bytes(data)
             jobs = [f"explain call:rva:{pc:x} 1", "explain entry 32"]
-            for result in run(exe, path, jobs+jobs[:1], mode="--session-compact"):
+            for result in run(exe, path, jobs+jobs[:1], mode="--session"):
                 assert ("sub_1000()" in text(result)) == valid, (guard, leaf, result)
 
     # No unwind record on the helper. A prior temporary reaches its
@@ -1223,7 +1223,7 @@ def unframed_getters(exe, path):
         data[table+12:table+24] = data[table+24:table+36]
         struct.pack_into("<I", data, 0x98+140, 24)
         path.write_bytes(data)
-        answer, full = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry 32"], mode="--session-compact")
+        answer, full = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry 32"], mode="--session")
         assert ("sub_1010()" in text(answer)) == ("sub_1010()" in text(full)), (answer, full)
         return "sub_1010()" in text(answer)
 
@@ -1296,7 +1296,7 @@ def fixed_stack_import(exe, path):
         add_crt_import(data, provider, "ToUnicode", **options)
         path.write_bytes(data)
         query = f"explain call:rva:{pc:x} 1"
-        one, full, repeat = run(exe, path, [query, "explain entry 32", query], mode="--session-compact")
+        one, full, repeat = run(exe, path, [query, "explain entry 32", query], mode="--session")
         assert text(one) == text(repeat), (one, repeat)
         assert ("sub_1000()" in text(one)) == ("sub_1000()" in text(full)), (one, full)
         return "sub_1000()" in text(one)
@@ -1325,7 +1325,7 @@ def zero_wrapper(exe, path):
             append_unwind(data, ["01040100 04620000", "01040100 04420000"])
             add_crt_import(data, module, "QueryPerformanceCounter", **options)
             path.write_bytes(data)
-            answer, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+            answer, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session")
             assert ("sub_1000()" in text(answer)) == (module == "KERNEL32.dll"), (module, options, answer)
 
 
@@ -1347,7 +1347,7 @@ def guarded_import(exe, path):
         add_crt_import(data, provider, "calloc", **options)
         path.write_bytes(data)
         query = "explain call:rva:1029 1"
-        row, full = run(exe, path, [query, "explain entry 32"], mode="--session-compact")
+        row, full = run(exe, path, [query, "explain entry 32"], mode="--session")
         assert ("sub_1000()" in text(row)) == ("sub_1000()" in text(full)), (row, full)
         return "sub_1000()" in text(row)
 
@@ -1377,7 +1377,7 @@ def retained_import(exe, path):
         add_crt_import(data, provider, symbol, **options)
         path.write_bytes(data)
         query = f"explain call:rva:{pc:x} 1"
-        answer, full, repeat = run(exe, path, [query, "explain entry 32", query], mode="--session-compact")
+        answer, full, repeat = run(exe, path, [query, "explain entry 32", query], mode="--session")
         assert text(answer) == text(repeat), (answer, repeat)
         assert ("sub_1000()" in text(answer)) == ("sub_1000()" in text(full)), (answer, full)
         return "sub_1000()" in text(answer)
@@ -1424,7 +1424,7 @@ def allocation_result(exe, path):
         struct.pack_into("<24s", data, file+0x178, provider.encode())
         struct.pack_into("<H16s", data, file+0x1e0, 0, b"free")
         path.write_bytes(data)
-        rows = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry 128"], mode="--session-compact")
+        rows = run(exe, path, [f"explain call:rva:{pc:x} 1", "explain entry 128"], mode="--session")
         assert ("sub_1000()" in text(rows[0])) == ("sub_1000()" in text(rows[1])), rows
         return "sub_1000()" in text(rows[0])
 
@@ -1470,7 +1470,7 @@ def zero_boundary(exe, path):
         add_crt_import(data, provider, name, **options)
         path.write_bytes(data)
         query = f"explain call:rva:{pc:x} 1"
-        row, full, repeat = run(exe, path, [query, "explain entry 32", query], mode="--session-compact")
+        row, full, repeat = run(exe, path, [query, "explain entry 32", query], mode="--session")
         assert text(row) == text(repeat), (row, repeat)
         assert ("sub_1000()" in text(row)) == ("sub_1000()" in text(full)), (row, full)
         return "sub_1000()" in text(row)
@@ -1524,8 +1524,8 @@ def sysv(exe, path):
         site = 0x1000+len(B(head))
         caller = B(head)+direct(0xe8, site, 0x1080)+B(end)
         path.write_bytes(framed_elf({0x1000: caller, 0x1080: B(callee), **(extra or {})}))
-        commands = ["explain 1000 256", f"explain call:rva:{site:x} 1", "function-asm 1000 256"]
-        full, focus, listing, again = run(exe, path, commands+commands[:1], mode="--session-compact")
+        commands = ["explain 1000 256", f"explain call:rva:{site:x} 1", "asm func:1000 256"]
+        full, focus, listing, again = run(exe, path, commands+commands[:1], mode="--session")
         assert text(full) == text(again) and "sub_1080(" not in text(listing), (full, listing)
         assert ("sub_1080(" in text(full)) == ("sub_1080(" in text(focus)), (full, focus)
         return text(full)
@@ -1554,7 +1554,7 @@ def sysv(exe, path):
 
     pair = {a: cycle(a, b) for a, b in ((0x1080, 0x10c0), (0x10c0, 0x1080))}
     assert "sub_1080(rdi,rsi)" in invoke(pair[0x1080].hex(), extra=pair)
-    a, b = run(exe, path, ["explain 1080 32", "explain 10c0 32"], mode="--session-compact")
+    a, b = run(exe, path, ["explain 1080 32", "explain 10c0 32"], mode="--session")
     assert "tail sub_10c0(rdi,rsi)" in text(a) and "tail sub_1080(rdi,rsi)" in text(b), (a, b)
     # An SCC with no returning base case must not bootstrap a signature.
     assert "sub_1080(" not in invoke("e93b000000", extra={0x10c0: direct(0xe9, 0x10c0, 0x1080)})
@@ -1615,7 +1615,7 @@ def sysv_imports(exe, path):
             data[0x200:0x200+len(caller)] = caller
             struct.pack_into("<Q", data, 0x518+16, len(caller))
             path.write_bytes(data)
-            answer, listing = run(exe, path, ["explain 1000 32", "function-asm 1000 32"], mode="--session-compact")
+            answer, listing = run(exe, path, ["explain 1000 32", "asm func:1000 32"], mode="--session")
             line = text(answer)
             assert ("(rdi,rsi,rdx)" in line) == (not options), (indirect, options, line)
             if not options:

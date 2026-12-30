@@ -44,8 +44,8 @@ def check_capture_batches(run, mode, tmp):
     path = tmp / "bill.dmp"
     path.write_bytes(payload)
     first = len(payload)-len(data)-len(label)
-    rows, trace = run(path, "search-in .rdata skip-gap\nsearch-in .rdata invoice-note\n"
-                      "search-next\nsearch-next\nsearch-in .rdata .\nsearch-next\n", "--native-limit=1")
+    rows, trace = run(path, "search region=.rdata skip-gap\nsearch region=.rdata invoice-note\n"
+                      "next\nnext\nsearch region=.rdata .\nnext\n", "--native-limit=1")
     assert not rows[0]["hits"] and not rows[3]["hits"] and not rows[3]["limited"], rows
     assert [(h["offset"], h["encoding"]) for row in rows[1:3] for h in row["hits"]] == [
         (first+mib-5, "ascii"), (first+5*mib-7+len(label), "utf16le")], rows
@@ -53,8 +53,8 @@ def check_capture_batches(run, mode, tmp):
     assert [row["hits"][0]["offset"] for row in rows[4:]] == [first, first+1], rows
     if mode == "on":
         assert 0 < int(re.search(r"\bsearch=(\d+)", trace)[1]) < 32, trace
-    prep = "".join(f"search-in .rdata missing-card-{i}\n" for i in range(4))
-    rows, _ = run(path, prep+f"search-in .rdata {extra}\nsearch-next\nsearch-next\n", "--native-limit=1")
+    prep = "".join(f"search region=.rdata missing-card-{i}\n" for i in range(4))
+    rows, _ = run(path, prep+f"search region=.rdata {extra}\nnext\nnext\n", "--native-limit=1")
     assert [(h["offset"], h["encoding"]) for row in rows for h in row["hits"]] == [
         (first+near, "ascii"), (first+far+len(label), "utf16le")], rows
     assert not rows[-1]["limited"] and not rows[-1]["hits"], rows
@@ -65,7 +65,7 @@ def check(exe, mode, tmp):
 
     def run(path, commands, *flags, gpu=mode):
         proc = subprocess.run(
-            [exe, path, "--session", "--gpu=" + gpu, *flags],
+            [exe, path, "--json=v1", "--session=full", "--gpu=" + gpu, *flags],
             input=commands.encode(),
             env=env,
             capture_output=True,
@@ -81,7 +81,7 @@ def check(exe, mode, tmp):
 
     tiny = tmp / "mixed.exe"
     tiny.write_bytes(image())
-    cmds = "search-in .rdata hello\nsearch-in 400..405 hello\nsearch-in 400..404 hello\nsearch-in bad hello\n"
+    cmds = "search region=.rdata hello\nsearch region=400..405 hello\nsearch region=400..404 hello\nsearch region=bad hello\n"
     rows, trace = run(tiny, cmds)
     assert (
         rows[0]
@@ -91,7 +91,7 @@ def check(exe, mode, tmp):
     assert rows[2]["hits"] == [] and "error" in rows[3]
     if mode == "on":
         assert re.search(r"search=[1-9]", trace), trace
-        first, first_trace = run(tiny, "search-in .rdata hello\n", gpu="auto")
+        first, first_trace = run(tiny, "search region=.rdata hello\n", gpu="auto")
         assert first == rows[:1] and "dfa GPU" not in first_trace, first_trace
     else:
         assert "dfa GPU" not in trace, trace
@@ -106,7 +106,7 @@ def check(exe, mode, tmp):
         struct.pack_into("<i",blob,0x200+ip-0x1000+1,starts[n+(i%2)]-(ip+5))
     dispatch=tmp/"fail-calls.exe"
     dispatch.write_bytes(blob)
-    batch,trace=run(dispatch,"function-asm "+",".join(hex(ip) for ip in starts[:n])+" 8\n")
+    batch,trace=run(dispatch,"asm func:"+",".join(hex(ip) for ip in starts[:n])+" 8\n")
     for i,item in enumerate(batch[0]["functions"]):
         ip=starts[i]
         assert [r["rva"] for r in item["answer"]["lines"]]==([ip] if i%2 else [ip,ip+5,ip+10])
@@ -121,8 +121,8 @@ def check(exe, mode, tmp):
     data[63:65]=data[(2<<20)+1:(2<<20)+3]=b"X\0"
     slices.write_bytes(data)
     outer, before = run(slices,"search X\n","--native-limit=5")
-    rows, after = run(slices,"search X\nsearch-in 3f..40 X\nsearch-in 41..100000 X\n"
-                             "search-in 10..41 X\nsearch-next\n","--native-limit=5")
+    rows, after = run(slices,"search X\nsearch region=3f..40 X\nsearch region=41..100000 X\n"
+                             "search region=10..41 X\nnext\n","--native-limit=5")
     assert rows[0]==outer[0] and rows[0]["limited"]
     hits=[{"offset":63,"encoding":k} for k in ("ascii","utf16le")]
     assert rows[1:]==[{"hits":hits[:1],"limited":False},{"hits":[],"limited":False},
@@ -132,7 +132,7 @@ def check(exe, mode, tmp):
 
     # Reopening a common search must keep it live while one-off scopes fill the cache.
     missing = "search absent-from-entire-file\n"
-    ranges = [f"search-in {i:x}..{i + 1:x} local-{i}\n" for i in range(70)]
+    ranges = [f"search region={i:x}..{i + 1:x} local-{i}\n" for i in range(70)]
     cold, cold_trace = run(tiny, missing + "".join(ranges))
     interleaved = "".join(cmd + (missing if i % 5 == 4 else "") for i, cmd in enumerate(ranges))
     hot, hot_trace = run(tiny, missing + interleaved)
@@ -171,7 +171,7 @@ def check(exe, mode, tmp):
     indexed.write_bytes(entries)
     # Each interval owns starts, including hits straddling a device prefix
     # or a worker claim. Changing the word can reuse the same device prefixes.
-    seam_commands = "search prefix seam\n" + "search-next\n" * 3 + "search unrelated-marker\n"
+    seam_commands = "search prefix seam\n" + "next\n" * 3 + "search unrelated-marker\n"
     seam_pages, seam_trace = run(indexed, seam_commands)
     assert [(hit["offset"], hit["encoding"]) for row in seam_pages for hit in row["hits"]] == seam_hits
     assert [row["limited"] for row in seam_pages] == [True, True, True, False, False]
@@ -189,7 +189,7 @@ def check(exe, mode, tmp):
         payload = record.upper().encode("utf-16le" if encoding=="utf16le" else "ascii")
         contents[at:at+len(payload)] = payload
     periodic.write_bytes(contents)
-    rows, _ = run(periodic, f"search {record}\nsearch-next\nsearch-next\n", "--search-ignore-case")
+    rows, _ = run(periodic, f"search {record}\nnext\nnext\n", "--search-ignore-case")
     assert [(h["offset"],h["encoding"]) for page in rows for h in page["hits"]]==expected,rows
 
     # Several windows have the same sampled bytes. A difference inside the
@@ -208,7 +208,7 @@ def check(exe, mode, tmp):
         stream.write(b"bus-route")
         stream.seek(5 * tile)
         stream.write(b"-route")
-    rows, _ = run(repeated, "search first-miss\nsearch bus-route\nsearch-next\nsearch-next\n")
+    rows, _ = run(repeated, "search first-miss\nsearch bus-route\nnext\nnext\n")
     assert [row["hits"] for row in rows] == [[], [{"offset": 3 * tile + 5181, "encoding": "ascii"}],
                                              [{"offset": 5 * tile - 3, "encoding": "ascii"}], []]
     # After learning an index, a large candidate run can begin inside a tile.
@@ -225,14 +225,14 @@ def check(exe, mode, tmp):
             stream.seek(at)
             stream.write("Shipping-label".encode("utf-16le" if wide_hit else "ascii"))
             expected.append({"offset": at, "encoding": "utf16le" if wide_hit else "ascii"})
-    cmds = ("search learn-catalog\nsearch Shipping-label\n" + "search-next\n" * (len(expected)-1) +
-            f"search-in {9*block+40:x}..{45*block:x} Shipping-label\n")
+    cmds = ("search learn-catalog\nsearch Shipping-label\n" + "next\n" * (len(expected)-1) +
+            f"search region={9*block+40:x}..{45*block:x} Shipping-label\n")
     selected, _ = run(selection, cmds, "--native-limit=1")
     assert selected[0]["hits"] == [] and selected[-1]["hits"] == expected[1:2], selected
     assert [r["hits"] for r in selected[1:-1]] == [[hit] for hit in expected], selected
     # Disjoint scan blocks can finish out of order. Check tied encodings,
     # pagination and a final narrow match that ends at the view boundary.
-    scoped = f"search-in {view:x}..{q_positions[-1] + 1:x} Q\n" + "search-next\n" * 3
+    scoped = f"search region={view:x}..{q_positions[-1] + 1:x} Q\n" + "next\n" * 3
     pages, _ = run(indexed, scoped, gpu="off")
     assert [hit for page in pages for hit in page["hits"]] == [
         {"offset": at, "encoding": encoding}
@@ -245,7 +245,7 @@ def check(exe, mode, tmp):
     assert first_page == pages[:1]
     if mode == "on":
         assert re.search(r"\bsearch=1\b", first_trace), first_trace
-    lower_q = f"search-in {view:x}..{q_positions[-1] + 1:x} q\n"
+    lower_q = f"search region={view:x}..{q_positions[-1] + 1:x} q\n"
     cycle = scoped + lower_q
     one, once_trace = run(indexed, cycle)
     twice, twice_trace = run(indexed, cycle * 2)
@@ -254,12 +254,12 @@ def check(exe, mode, tmp):
         counters = r"\b(?:search|upload)=(\d+)"
         assert re.findall(counters, twice_trace) == re.findall(counters, once_trace)
     first_q = scoped.splitlines()[0] + "\n"
-    partial, _ = run(indexed, first_q + lower_q + first_q + "search-next\n", "--native-limit=1")
+    partial, _ = run(indexed, first_q + lower_q + first_q + "next\n", "--native-limit=1")
     assert partial[0] == partial[2] and partial[2]["hits"] + partial[3]["hits"] == pages[0]["hits"]
     end = second + len(wide)
-    cmds = (f"search {word.lower()}\nsearch-next\nsearch-next\n"
-            f"search-in {first + 1:x}..{end:x} {word.lower()}\n"
-            f"search-in {first + 1:x}..{end - 1:x} {word.lower()}\n"
+    cmds = (f"search {word.lower()}\nnext\nnext\n"
+            f"search region={first + 1:x}..{end:x} {word.lower()}\n"
+            f"search region={first + 1:x}..{end - 1:x} {word.lower()}\n"
             f"search {long_word}\nsearch no-such-literal\n")
     flags = ("--native-limit=1", "--search-ignore-case")
     golden, _ = run(indexed, cmds, *flags, gpu="off")
@@ -267,7 +267,7 @@ def check(exe, mode, tmp):
         [{"offset": first, "encoding": "utf8"}], [{"offset": second, "encoding": "utf16le"}], [],
         [{"offset": second, "encoding": "utf16le"}], [], [{"offset": third, "encoding": "ascii"}], [],
     ]
-    built = subprocess.run([exe, indexed, "--search=" + word, "--search-index", "--json", "--gpu=" + mode],
+    built = subprocess.run([exe, indexed, "--search=" + word, "--search-index", "--json=v1", "--gpu=" + mode],
                            capture_output=True, check=True, env=env, timeout=60)
     assert [json.loads(row)["offset"] for row in built.stdout.splitlines()] == [first, second]
     if mode == "on":
@@ -306,14 +306,14 @@ def check(exe, mode, tmp):
             stream.write(b"end-marker")
         sparse_rows, _ = run(
             sparse,
-            f"search end-marker\nsearch-in {near - 10:x}..{near + 10:x} end-marker\n",
+            f"search end-marker\nsearch region={near - 10:x}..{near + 10:x} end-marker\n",
         )
         assert (
             sparse_rows[0]
             == sparse_rows[1]
             == {"hits": [{"offset": near, "encoding": "ascii"}], "limited": False}
         )
-        pages, _ = run(sparse, f"search-in {start:x}..{near:x} {word}\nsearch-next\nsearch-next\n",
+        pages, _ = run(sparse, f"search region={start:x}..{near:x} {word}\nnext\nnext\n",
                        "--native-limit=1", gpu="off")
         assert [page["hits"] for page in pages] == [
             [{"offset": a, "encoding": "utf8"}], [{"offset": b, "encoding": "utf16le"}], [],
@@ -330,7 +330,7 @@ def check(exe, mode, tmp):
                 stream.write(b"\x01B\0" if i in (2,67) else b"record.")
             stream.write(b"end-marker")
         def matched(gpu):
-            result=subprocess.run([exe,shards,"--search=ĀB","--search=end-marker","--json","--gpu="+gpu],
+            result=subprocess.run([exe,shards,"--search=ĀB","--search=end-marker","--json=v1","--gpu="+gpu],
                                   env=env,check=True,capture_output=True,timeout=30)
             return [json.loads(row) for row in result.stdout.splitlines()]
         got=matched(mode)
@@ -349,7 +349,7 @@ def check(exe, mode, tmp):
     raw.write_bytes(data)
     # The first match straddles a logical page and a device tile. The second
     # page can only contain the later hit. Rejecting a bad range keeps the cursor.
-    commands = f"search {text.lower()}\nsearch-in bad other\nsearch-next\nsearch-next\n"
+    commands = f"search {text.lower()}\nsearch region=bad other\nnext\nnext\n"
     pages, _ = run(raw, commands, "--search-ignore-case")
     assert pages[0] == {"hits": [{"offset": boundary - 3, "encoding": "utf16le"}], "limited": True}
     assert "error" in pages[1]
@@ -362,7 +362,7 @@ def check(exe, mode, tmp):
         "--search=AA",
         "--search=aaa",
         "--search-ignore-case",
-        "--json",
+        "--json=v1",
     ]
     for extra in ([], ["--search-limit=9"], ["--search=a", "--search-limit=15"]):
 
@@ -372,7 +372,7 @@ def check(exe, mode, tmp):
             )
 
         assert search_output(mode) == search_output("off")
-    commands = f"search {text.lower()}\nsearch-next\nsearch aaa\nsearch-next\nsearch-in 7c..7e a\nsearch-next\n"
+    commands = f"search {text.lower()}\nnext\nsearch aaa\nnext\nsearch region=7c..7e a\nnext\n"
     rows, _ = run(raw, commands, "--native-limit=1", "--search-ignore-case")
     assert [r["hits"][0] for r in rows[:2]] == [
         {"offset": boundary - 3, "encoding": "utf16le"},
@@ -385,9 +385,9 @@ def check(exe, mode, tmp):
     ]
     # A bad scope change must leave the current result and its cursor intact.
     # Overlapping positive queries use each range's own nonoverlapping starts.
-    calls = ("search aaa\nsearch-in 0..100 \nsearch-next\n"
-             "search-in 139..13c aaa\nsearch-in 138..13b aaa\nsearch aaa\n"
-             "search never-in-this-file\nsearch-in 0..100 never-in-this-file\nsearch-next\n")
+    calls = ("search aaa\nsearch region=0..100 \nnext\n"
+             "search region=139..13c aaa\nsearch region=138..13b aaa\nsearch aaa\n"
+             "search never-in-this-file\nsearch region=0..100 never-in-this-file\nnext\n")
     rows, _ = run(raw, calls, "--native-limit=1", "--search-ignore-case")
     assert "error" in rows[1] and rows[2]["hits"][0]["offset"]==315, rows
     assert [rows[i]["hits"][0]["offset"] for i in (0,3,4,5)]==[312,313,312,312], rows
@@ -406,7 +406,7 @@ def check(exe, mode, tmp):
     at = (1 << 20) - 19
     decoys[at:at + len(needle)] = needle.upper().encode()
     raw.write_bytes(decoys)
-    rows, _ = run(raw, "search " + needle + "\nsearch-next\n", "--search-ignore-case")
+    rows, _ = run(raw, "search " + needle + "\nnext\n", "--search-ignore-case")
     assert rows == [{"hits": [{"offset": at, "encoding": "ascii"}], "limited": True},
                     {"hits": [], "limited": False}]
     # Many terms have the same prefix and differ only after both encodings'
@@ -423,23 +423,23 @@ def check(exe, mode, tmp):
     mixed[-1]=ord("~")
     raw.write_bytes(mixed)
     flags=["--search="+w for w in [*words,"A","~"]]
-    proc=subprocess.check_output([exe,raw,*flags,"--search-ignore-case","--json","--gpu="+mode],timeout=60)
+    proc=subprocess.check_output([exe,raw,*flags,"--search-ignore-case","--json=v1","--gpu="+mode],timeout=60)
     rows=[(r["offset"],r["needle"],r["encoding"]) for r in map(json.loads,proc.splitlines())]
     assert [r for r in rows if r[1]!="A"]==[(40,selected,"ascii"),(at,selected,"utf16le"),(len(mixed)-1,"~","ascii")],rows
     assert [r[1:] for r in rows if r[0]==at]==[(selected,"utf16le"),("A","ascii"),("A","utf16le")],rows
     raw.write_bytes(b"a" * 20000)
-    dense, _ = run(raw, "search a\nsearch-next\n", "--native-limit=4096")
+    dense, _ = run(raw, "search a\nnext\n", "--native-limit=4096")
     assert [hit["offset"] for page in dense for hit in page["hits"]] == list(
         range(8192)
     )
     raw.write_bytes(b"." * 17 + b"a" * 300)
-    dense_cycle = "search a\nsearch-next\nsearch q\n"
+    dense_cycle = "search a\nnext\nsearch q\n"
     twice, _ = run(raw, dense_cycle * 2, "--native-limit=256")
     assert twice[:3] == twice[3:]
     assert [h["offset"] for page in twice[:2] for h in page["hits"]] == list(range(17, 317))
     raw.write_bytes(b"a" * 20000)
     legacy = subprocess.run(
-        [exe, raw, "--search=a", "--search-limit=30", "--json", "--gpu=" + mode],
+        [exe, raw, "--search=a", "--search-limit=30", "--json=v1", "--gpu=" + mode],
         capture_output=True,
         check=True,
     )
@@ -455,7 +455,7 @@ def check(exe, mode, tmp):
         command = "search word\n"
         result, _ = run(raw, command)
         assert result == run(raw, command, gpu="off")[0]
-        flags = ("--search=word", "--search=WORD", "--search=absent", "--json")
+        flags = ("--search=word", "--search=WORD", "--search=absent", "--json=v1")
         output = subprocess.check_output([exe, raw, *flags, "--gpu=" + mode])
         reference = subprocess.check_output([exe, raw, *flags, "--gpu=off"])
         assert output == reference and len(output.splitlines()) == 2 * count
@@ -501,11 +501,11 @@ def check(exe, mode, tmp):
     code.write_bytes(pe)
     addrs = [f"{a:x}" for a in starts]
     for limit, skip in [(5, 0), (2, 3), (65, 5), (1, 4095), (1, 4096)]:
-        cmd = f"function-asm {','.join(addrs)} {limit} {skip}\n"
+        cmd = f"asm func:{','.join(addrs)} {limit} {skip}\n"
         result, trace = run(code, cmd)
         golden, _ = run(
             code,
-            "".join(f"function-asm {a} {limit} {skip}\n" for a in addrs),
+            "".join(f"asm func:{a} {limit} {skip}\n" for a in addrs),
             gpu="off",
         )
         assert [f["answer"] for f in result[0]["functions"]] == golden, (
@@ -520,16 +520,16 @@ def check(exe, mode, tmp):
             dispatches = re.search(rf"\b{kernel}=(\d+)", trace)
             assert dispatches and int(dispatches[1]) >= 2, trace
     if mode == "on":
-        cmd = f"function-asm {starts[0]:x},{starts[1]:x} 3\n"
+        cmd = f"asm func:{starts[0]:x},{starts[1]:x} 3\n"
         answers, first_trace = run(code, cmd, gpu="auto")
         assert answers == run(code, cmd, gpu="off")[0] and "dfa GPU" not in first_trace, first_trace
 
     # Cached instruction order must work with new page sizes, inferred or
     # partial listings, duplicate ranges, and alternate addresses in one function.
-    first_batch = f"function-asm {','.join(addrs)} 5\n"
+    first_batch = f"asm func:{','.join(addrs)} 5\n"
     selected = ",".join((addrs[9], addrs[6], "unmapped", f"{starts[0]+2:x}", addrs[9], addrs[-1]))
-    requests = [first_batch, f"function-asm {selected} 3 4\n",
-                f"function-asm {selected} 65 4100\n", f"function-asm {selected} 1\n"]
+    requests = [first_batch, f"asm func:{selected} 3 4\n",
+                f"asm func:{selected} 65 4100\n", f"asm func:{selected} 1\n"]
     session, reused_trace = run(code, "".join(requests))
     assert session == [run(code, request, gpu="off")[0][0] for request in requests]
     if mode == "on":
@@ -558,9 +558,9 @@ def check(exe, mode, tmp):
     pe, entries = program(parts)
     code.write_bytes(pe)
     commands = [f"{ip:x}" for ip in reversed(entries)]
-    request = f"function-asm {','.join(commands)} 8\n"
-    rows, batch_trace = run(code, request + "search-in 0..2 MZ\n")
-    single, _ = run(code, "".join(f"function-asm {ip} 8\n" for ip in commands), gpu="off")
+    request = f"asm func:{','.join(commands)} 8\n"
+    rows, batch_trace = run(code, request + "search region=0..2 MZ\n")
+    single, _ = run(code, "".join(f"asm func:{ip} 8\n" for ip in commands), gpu="off")
     assert [item["answer"] for item in rows[0]["functions"]] == single
     assert [(hit["offset"], hit["encoding"]) for hit in rows[1]["hits"]] == [(0, "ascii")]
     if mode == "on":
@@ -573,7 +573,7 @@ def check(exe, mode, tmp):
     roots = [f"{entries[i]:x}" for i in (0, 1)]
     aliases = [f"{entries[i % 2] + i % 16:x}" for i in range(96)]
     def batch_command(addresses):
-        return f"function-asm {','.join(addresses)} 8\n"
+        return f"asm func:{','.join(addresses)} 8\n"
 
     unique, unique_trace = run(code, batch_command(roots))
     repeated, repeated_trace = run(code, batch_command(aliases))
@@ -597,7 +597,7 @@ def check(exe, mode, tmp):
                  + [(first + len(prefix) + 15 * n + k) for n in range(271) for k in (0, 2, 4, 7, 9, 12)]
                  + [first + len(prefix) + 271 * 15])
     skips = (0, 127, 129, 1996, 1999, 2000, 2303, len(addresses)-2, len(addresses))
-    cmd = "".join(f"function-asm {first:x},{starts[1]:x} 5 {skip}\n" for skip in skips)
+    cmd = "".join(f"asm func:{first:x},{starts[1]:x} 5 {skip}\n" for skip in skips)
     pages,_ = run(code,cmd)
     for skip,page in zip(skips,pages):
         body = page["functions"][0]["answer"]

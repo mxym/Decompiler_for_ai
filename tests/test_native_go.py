@@ -104,14 +104,14 @@ def check(exe, root):
 
     def run(data, *commands):
         path.write_bytes(data)
-        out = subprocess.check_output([exe, path, "--session"], timeout=15,
+        out = subprocess.check_output([exe, path, "--json=v1", "--session=full"], timeout=15,
                                       input=("\n".join(commands)+"\n").encode())
         return list(map(json.loads, out.splitlines()))
 
     target = "main.(*Order).Tax"
     for modern in (True, False):
         site, calls, body, inside, other = run(fixture(modern), "asm sym:"+target+" 1",
-            "calls main.invoice", "explain main.invoice", "function-asm 1021", "asm billing/order.Subtotal 1")
+            "calls main.invoice", "explain main.invoice", "asm func:1021", "asm billing/order.Subtotal 1")
         assert site["lines"][0]["rva"] == 0x1020 and other["lines"][0]["rva"] == 0x1030
         assert calls["lines"][0]["text"] == target and "+0x1020 -> "+target in str(body), body
         assert [r["rva"] for r in inside["lines"]] == [0x1020, 0x1024]
@@ -123,8 +123,8 @@ def check(exe, root):
         data[0x220:0x225] = bytes.fromhex("48 8b 48 08 c3")
         data[0x230:0x236] = bytes.fromhex("48 89 c8 89 d3 c3")
         data[0x240:0x244] = bytes.fromhex("8d 47 07 c3")
-        fields, method, pair, first, fourth, c = run(data, "fields 1020", "decompile 1020",
-            "decompile 1030", "origin 1024,rcx", "origin 1030,rdi", "origin 1040,rdi")
+        fields, method, pair, first, fourth, c = run(data, "fields 1020", "explain detail=full 1020",
+            "explain detail=full 1030", "origin 1024,rcx", "origin 1030,rdi", "origin 1040,rdi")
         assert "entry.rax+0x8 read64" in str(fields) and "Go registers" in fields["scope"], fields
         assert "entry rax" in str(first) and "entry rdi" in str(fourth), (first,fourth)
         assert "SysV integer arg1" in str(c), c
@@ -138,8 +138,8 @@ def check(exe, root):
 
     for pe_file in (False, True):
         data = retry_body(pe_file)
-        raw, fields, short, page, site, full, again = run(data, "decompile 1000", "fields 1000",
-            "explain 1000", "explain 1000 1 1", "asm @1 1", "function-asm 1000", "decompile 1000")
+        raw, fields, short, page, site, full, again = run(data, "explain detail=full 1000", "fields 1000",
+            "explain 1000", "explain 1000 1 1", "asm @1 1", "asm func:1000", "explain detail=full 1000")
         assert "entry.rax+0x8 read64" in str(fields), fields
         assert "save rax @rsp+8" in str(short) and "goto L1000" in str(short), short
         assert "runtime.morestack_noctxt" in str(short) and "restore" in str(short), short
@@ -174,7 +174,7 @@ def check(exe, root):
 
     for modern, end in ((False, 0), (True, 0x1025)):
         site, inside, refs, body = run(windows(modern, end), "asm sym:"+target+" 1",
-            "function-asm 1021", "xref 1020", "explain main.invoice")
+            "asm func:1021", "xref 1020", "explain main.invoice")
         assert site["lines"][0]["rva"] == 0x1020 and inside["lines"][0]["rva"] == 0x1020
         assert {r["rva"] for r in refs["lines"]} == {0x1000, 0x1030}, refs
         assert "+0x1020 -> "+target in str(body) and "Win64 arg" not in str(body), body

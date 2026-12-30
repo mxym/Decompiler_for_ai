@@ -33,9 +33,9 @@ def check(exe, path):
         append_unwind(data, ["01000000", "01040100 04420000"])
         path.write_bytes(data)
         focus = f"explain call:rva:{site:x} 1"
-        for mode in ("--session", "--session-compact"):
-            commands = [focus, "explain 1010", "decompile 1010", "function-asm 1010", focus]
-            output = subprocess.check_output([exe, path, mode, "--source-map"],
+        for mode in ("--session=full", "--session"):
+            commands = [focus, "explain 1010", "explain detail=full 1010", "asm func:1010", focus]
+            output = subprocess.check_output([exe, path, "--json=v1", mode, "--source-map"],
                                              input=("\n".join(commands)+"\n").encode())
             one, brief, full, listing, again = map(json.loads, output.splitlines())
             assert one["lines"] == again["lines"], (one, again)

@@ -138,7 +138,7 @@ def competing_writes(exe, path):
         data += struct.pack("<IIIhHBBI", 0, 4, 0x10, 1, 0x20, 2, 0, 5 + len(name)) + name + b"\0"
         path.write_bytes(data)
         focus = f"explain call:rva:{pc:x} 1"
-        first, _, repeat = run(exe, path, [focus, "explain entry 8", focus], mode="--session-compact")
+        first, _, repeat = run(exe, path, [focus, "explain entry 8", focus], mode="--session")
         assert text(first) == text(repeat)
         return "Meter::read(" in text(first)
 
@@ -220,7 +220,7 @@ def home_and_vector_saves(exe, path):
         data, _ = program([head + body + tail])
         append_unwind(data, [f"010f0600 0f68{spill}00 " + records])
         path.write_bytes(data)
-        brief, full = run(exe, path, ["explain 1000 128", "decompile 1000 128"])
+        brief, full = run(exe, path, ["explain 1000 128", "explain detail=full 1000 128"])
         assert "push(rsi)" in text(full)
         return "push" not in text(brief)
 
@@ -251,7 +251,7 @@ def recursive_frames(exe, path):
         data, _ = program([body])
         append_unwind(data, ["01050200 0552 0130"])
         path.write_bytes(data)
-        brief, full, again = run(exe, path, ["explain 1000 128", "decompile 1000 128", "explain 1000 128"])
+        brief, full, again = run(exe, path, ["explain 1000 128", "explain detail=full 1000 128", "explain 1000 128"])
         assert brief == again and "push(rbx)" in text(full)
         assert ("push" not in text(brief)) == valid, (use, after, brief)
         assert ("rsp=entry.rsp-56" in brief["scope"]) == valid, brief
@@ -317,7 +317,7 @@ def submissions(exe, path, target, *setups, callback=None):
         callback_cell(data, starts[1] if callback == "other" else callback)
     path.write_bytes(data)
     focus = f"explain call:rva:{pc:x} 1"
-    cold, full, repeat = run(exe, path, [focus, f"explain {starts[-1]:x} 128", focus], mode="--session-compact")
+    cold, full, repeat = run(exe, path, [focus, f"explain {starts[-1]:x} 128", focus], mode="--session")
     assert text(cold) == text(repeat)
     return text(cold), text(full)
 
@@ -491,7 +491,7 @@ def local_inputs(exe, path):
         path.write_bytes(data)
         for compact in (False, True):
             cold, = session(exe, path, "fields 1000", compact=compact)
-            for view in ("explain 1000", "function-asm 1000"):
+            for view in ("explain 1000", "asm func:1000"):
                 _, fields, handlers = session(exe, path, view, "fields 1000", "handlers 1000", compact=compact)
                 assert cold == fields, (prefix, cold, fields)
                 assert bool(handlers["lines"]) == landing, handlers
@@ -528,7 +528,7 @@ def landing_wrappers(exe, path):
                     return [f"{base}[rdx*4]+0x{8+offset:x} read64 [normal path]"]
                 return [f"{base}+0x{28+offset:x} read64"]
 
-            queries = (f"fields {start:x}", "fields 1000", "explain 1000", "function-asm 1000")
+            queries = (f"fields {start:x}", "fields 1000", "explain 1000", "asm func:1000")
             for compact in (False, True):
                 parent, callee, *_ = session(exe, path, *queries, compact=compact)
                 *_, other, warm = session(exe, path, *reversed(queries), compact=compact)
@@ -891,7 +891,7 @@ def table_spill_inputs(exe, path):
         add_crt_import(data, module, "free")
         path.write_bytes(data)
         queries = [f"explain call:rva:{site:x} 1" for site in (second, first, second)]
-        last, _, again = map(text, run(exe, path, queries, mode="--session-compact"))
+        last, _, again = map(text, run(exe, path, queries, mode="--session"))
         assert last == again
         return last
 

@@ -42,8 +42,8 @@ def run(exe, root):
     data, starts = pe_functions([code] * 8)
     path = root / "relocated-callback.exe"
     path.write_bytes(data)
-    queries = "".join(f"function-asm rva:{ip:x} 40\n" for ip in starts)
-    out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=queries.encode(), timeout=20)
+    queries = "".join(f"asm func:rva:{ip:x} 40\n" for ip in starts)
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=queries.encode(), timeout=20)
     answers = list(map(json.loads, out.splitlines()))
     assert len(answers) == len(starts)
     assert all("unresolved indirect jump" in item["scope"] for item in answers)
@@ -54,8 +54,8 @@ def run(exe, root):
     # Two distinct arms exceed the state budget if transparent runs
     # consume a slot for every instruction. Preserve both sources.
     path.write_bytes(pe_functions([selector(1216, 0)])[0])
-    out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
-                                  input=b"function-asm entry 4096\n", timeout=20)
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+                                  input=b"asm func:entry 4096\n", timeout=20)
     answer = json.loads(out)
     assert "unresolved indirect jump" in answer["scope"]
     assert answer["lines"][-1]["text"] in choices, answer["lines"][-1]
@@ -70,8 +70,8 @@ def run(exe, root):
                         b"\xeb" + bytes([len(c)]) + c + b"\xff\xe0")
     data, starts = pe_functions(variants)
     path.write_bytes(data)
-    queries = "".join(f"function-asm rva:{ip:x} 32\n" for ip in starts)
-    out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=queries.encode(), timeout=20)
+    queries = "".join(f"asm func:rva:{ip:x} 32\n" for ip in starts)
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=queries.encode(), timeout=20)
     assert len(out.splitlines()) == len(variants)
     for answer in map(json.loads, out.splitlines()):
         last = answer["lines"][-1]["text"]
@@ -81,12 +81,12 @@ def run(exe, root):
     def check(name, data, site, expected, *, call=False, via=None, partial=False, condition=None):
         path = root / f"{name}.exe"
         path.write_bytes(data)
-        commands = ["explain entry 128", "decompile entry 128", "function-asm entry 128"]
+        commands = ["explain entry 128", "explain detail=full entry 128", "asm func:entry 128"]
         if call:
             commands.append("calls entry")
         targets = (0x1080, 0x1090, 0x10a0)
         commands.extend(f"xref {addr:x}" for addr in targets)
-        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                          input=("\n".join(commands) + "\n").encode(), timeout=20)
         pages = list(map(json.loads, result.splitlines()))
         edge = "indirect-call" if call else "indirect-jump"
@@ -214,8 +214,8 @@ def run(exe, root):
         struct.pack_into("<I", data, 0x12e4, 0x1e81)
         path = root / f"long-field-{length}.exe"
         path.write_bytes(data)
-        out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
-            input=b"function-asm entry 4096\nxref 1e80\n", timeout=20)
+        out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            input=b"asm func:entry 4096\nxref 1e80\n", timeout=20)
         view, refs = map(json.loads, out.splitlines())
         found = [v["rva"] for v in refs["lines"] if v["text"]=="indirect-jump"]
         assert found == ([site] if expected else []), (length, refs)
@@ -236,8 +236,8 @@ def run(exe, root):
         struct.pack_into("<Q", data, 0x5e0, BASE+0x11c0)
         path = root / f"walk-array-{padding}.exe"
         path.write_bytes(data)
-        out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
-            input=b"function-asm entry 512\nxref 11c0\n", timeout=20)
+        out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            input=b"asm func:entry 512\nxref 11c0\n", timeout=20)
         view, refs = map(json.loads, out.splitlines())
         site = 0x1000+len(code)-2
         row = next(v for v in view["lines"] if v["rva"]==site)
@@ -264,8 +264,8 @@ def run(exe, root):
         struct.pack_into("<I", data, 0x4e4, site+3)
         path = root / f"visitor-{change}.exe"
         path.write_bytes(data)
-        out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
-            input=b"function-asm entry 512\ncalls entry 64\nxref 11c0\n", timeout=20)
+        out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            input=b"asm func:entry 512\ncalls entry 64\nxref 11c0\n", timeout=20)
         asm, calls, refs = map(json.loads, out.splitlines())
         for page in (asm, calls):
             if change=="earlier":
@@ -340,7 +340,7 @@ def run(exe, root):
               via="r13+u32[r13+rax*4+0x10c0]" if name=="unknown" else None)
         path = root / f"rva-row-{name}.exe"
         commands = "".join(f"explain {site:x}[{i}] 1\n" for i in range(3))
-        out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(), timeout=20)
+        out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands.encode(), timeout=20)
         assert len(out.splitlines())==3
         for i, row in enumerate(map(json.loads, out.splitlines())):
             if valid and i==1:
@@ -368,8 +368,8 @@ def run(exe, root):
         data[0x260:0x260+len(helper)] = helper
         path = root / f"import-{name}.exe"
         path.write_bytes(data)
-        raw_pages = subprocess.check_output([exe, path, "--session", "--gpu=off"],
-            input=b"function-asm entry 128\ncalls entry\nxref 2160\nxref 2168\nxref 1080\n", timeout=20)
+        raw_pages = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            input=b"asm func:entry 128\ncalls entry\nxref 2160\nxref 2168\nxref 1080\n", timeout=20)
         body, calls, first, second, local = map(json.loads, raw_pages.splitlines())
         for page, symbol in ((first, "io.dll!Print"), (second, "io.dll!Flush"), (local, "+0x1080")):
             uses = [(row["rva"], row["text"]) for row in page["lines"]
@@ -661,7 +661,7 @@ def run(exe, root):
             struct.pack_into("<II", data, 0x98 + 112 + 12 * 8, iat, 8)
         path = root / f"callback-{name}.exe"
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                          input=b"calls entry\nxref 1080\nxref 1090\n", timeout=20)
         page, *refs = map(json.loads, result.splitlines())
         assert len(page["lines"]) == 1, (name, page)
@@ -692,7 +692,7 @@ def run(exe, root):
     # Their destination is a separate function, not a fragment of the wrapper.
     def bindings(name, *cmds):
         path = root / f"callback-{name}.exe"
-        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
             input=("\n".join(cmds)+"\n").encode(), timeout=20)
         return list(map(json.loads, result.splitlines()))
 
@@ -724,7 +724,7 @@ def run(exe, root):
         assert missing.get("error") and known["lines"] == [{"rva": 0x10a0, "text": "callback"}]
 
     first, one, second, two, wrong1, wrong2, bare = bindings("two",
-        "explain 1007[*]", "explain 1007[0x1080]", "explain 1013[*]", "decompile 1013[0x1090]",
+        "explain 1007[*]", "explain 1007[0x1080]", "explain 1013[*]", "explain detail=full 1013[0x1090]",
         "explain 1007[0x1090]", "explain 1013[0x1080]", "explain 1060[*]")
     for page, opened, call, target in ((first, one, 0x1007, 0x1080), (second, two, 0x1013, 0x1090)):
         assert [r["rva"] for r in page["lines"]] == [target], page
@@ -784,7 +784,7 @@ def run(exe, root):
         (root / f"callback-{name}.exe").write_bytes(data)
         jump = 0x1100 + len(wrapper) - 2
         return site, bindings(name, f"explain {jump:x}[*]", f"explain {jump:x}[0x1080]",
-                              f"explain {jump:x}[0x1090]", "xref 1080", "function-asm 1100")
+                              f"explain {jump:x}[0x1090]", "xref 1080", "asm func:1100")
 
     for label, opts in (("vector", {}), ("scalar", dict(scalar=True)), ("saved", dict(saved=b""))):
         site, (rows, chosen, manager, refs, original) = recorded(f"owner-{label}", **opts)
@@ -894,7 +894,7 @@ def run(exe, root):
         data[0x560:0x570] = raw("01 04 01 00 04 e2 00 00 01 04 01 00 04 62 00 00")
         (root / f"callback-{label}.exe").write_bytes(data)
         return site, bindings(label, f"explain {jump:x}[*]", f"explain {jump:x}[0x1080]",
-                              f"explain {jump:x}[0x10a0]", "xref 1080", "xref 10a0", "function-asm 1100")
+                              f"explain {jump:x}[0x10a0]", "xref 1080", "xref 10a0", "asm func:1100")
 
     for label, target, opts in (("virtual-first", 0x1080, {}),
                                 ("virtual-adjacent", 0x1080, dict(fault="adjacent")),
@@ -1016,7 +1016,7 @@ def run(exe, root):
             struct.pack_into("<i", data, 0x440 if name=="reserved" else 0x444, 0)
         path = root / f"domain-{name}.exe"
         path.write_bytes(data)
-        pages = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+        pages = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
             input=b"calls entry\ncalls entry\nxref 1080\nxref 1090\nxref 10a0\nxref 10b0\n", timeout=20)
         first, again, *refs = map(json.loads, pages.splitlines())
         assert first["lines"] == again["lines"], (name, first, again)
@@ -1027,7 +1027,7 @@ def run(exe, root):
         # callee's other unguarded callers do not inherit these facts.
         call = 0x1000+len(head)
         def ask(*queries):
-            answer = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            answer = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                 input=("\n".join(queries)+"\n").encode(), timeout=20)
             return list(map(json.loads, answer.splitlines()))
         if not expected:
@@ -1035,7 +1035,7 @@ def run(exe, root):
             assert page.get("error"), (name, page)
         if name in ("upper", "mask", "unrelated-interrupt", "and-wide", "zero-extend"):
             first, second, choice, past, raw_slots, ref = ask(
-                f"explain {call:x}[*] 1", "next", f"decompile {call:x}[0x1]",
+                f"explain {call:x}[*] 1", "next", f"explain detail=full {call:x}[0x1]",
                 f"explain {call:x}[0x2]", f"explain {0x1060+len(body)-2:x}[*]", "xref 1090")
             assert first["limited"] and first["lines"][0]["rva"] == 0x1080, (name, first)
             assert second["lines"][0]["rva"] == 0x1090, (name, second)
@@ -1153,8 +1153,8 @@ def run(exe, root):
     data[0x230] = 0xc3
     path = root / "first-state.exe"
     path.write_bytes(data)
-    out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
-                                  input=b"function-asm entry 128\nexplain entry 128\ndecompile entry 128\n", timeout=20)
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+                                  input=b"asm func:entry 128\nexplain entry 128\nexplain detail=full entry 128\n", timeout=20)
     for page in map(json.loads, out.splitlines()):
         assert "unresolved indirect jump" in page["scope"], page
         assert " -> +0x1020, ?" in str(page["lines"]), page
@@ -1238,7 +1238,7 @@ def run(exe, root):
         struct.pack_into("<ii", fixture, 0x440, 0x1030-0x2040, 0x1038-0x2040)
         path = root / ("abi-table-" + name + ".exe")
         path.write_bytes(fixture)
-        out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+        out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                       input=b"explain 1018[0] 4\nexplain 1018[1] 4\nxref 1038\n", timeout=20)
         first, selected, refs = map(json.loads, out.splitlines())
         assert "assuming ABI" not in first.get("scope", ""), first
@@ -1265,9 +1265,9 @@ def run(exe, root):
             case[0x244:0x24b] = raw("b9 03 00 00 00 eb c6")
             path = root / ("abi-loop-" + label + ".exe")
             path.write_bytes(case)
-            out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=(
+            out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=(
                 b"explain 1018[3] 2\nexplain 1018[2] 2\nexplain 1018[0] 2\n"
-                b"function-asm entry 128\nxref 1044\nxref 102f\n"), timeout=20)
+                b"asm func:entry 128\nxref 1044\nxref 102f\n"), timeout=20)
             third, second, unused, listing, *refs = map(json.loads, out.splitlines())
             for page, previous in ((second, 1), (third, 2)):
                 scope = page.get("scope", "")
@@ -1294,8 +1294,8 @@ def run(exe, root):
         struct.pack_into("<i", many, 0x440+4*n, 0x11c0+n-0x2040)
     path = root / "shared-state-path.exe"
     path.write_bytes(many)
-    commands = ["function-asm entry 512"] + [f"xref {0x11c0+i:x}" for i in range(12)]
-    out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+    commands = ["asm func:entry 512"] + [f"xref {0x11c0+i:x}" for i in range(12)]
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=20)
     listing, *refs = map(json.loads, out.splitlines())
     assert "unresolved" not in listing.get("scope", ""), listing.get("scope")
@@ -1328,7 +1328,7 @@ def run(exe, root):
         check("forward-bounded-" + name, fixture, jump, set(), partial=True)
         path = root / ("forward-bounded-" + name + ".exe")
         commands = "".join(f"explain {jump:x}[{i}] 4\n" for i in range(3))
-        result = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(), timeout=20)
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands.encode(), timeout=20)
         for row, addr in zip(result.splitlines(), (0x1080, 0x1090, 0x10a0), strict=True):
             page = json.loads(row)
             assert page["lines"][0]["rva"] == addr, (name, page)
@@ -1381,8 +1381,8 @@ def run(exe, root):
         path = root / ("rewrite-" + name + ".exe")
         path.write_bytes(fixture)
         site = 0x100e + len(setup)
-        commands = f"function-asm entry 128\nexplain {site:x}[1] 4\nxref 1090\n"
-        out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(), timeout=20)
+        commands = f"asm func:entry 128\nexplain {site:x}[1] 4\nxref 1090\n"
+        out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands.encode(), timeout=20)
         asm, page, refs = map(json.loads, out.splitlines())
         assert ("=> [2] +0x10a0" in str(asm["lines"])) == remap, (name, asm)
         assert page["lines"][0]["rva"] == 0x1090, (name, page)
@@ -1410,13 +1410,13 @@ def run(exe, root):
     data[0x230] = data[0x240] = 0xc3
     path = root / "finite-states.exe"
     path.write_bytes(data)
-    out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
-                                  input=b"function-asm entry 128\nexplain entry 128\ndecompile entry 128\n", timeout=20)
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+                                  input=b"asm func:entry 128\nexplain entry 128\nexplain detail=full entry 128\n", timeout=20)
     for page in map(json.loads, out.splitlines()):
         assert "partial:" not in page["scope"] and " -> +0x1020, +0x1040" in str(page["lines"]), page
         assert all(v["rva"]!=0x1030 for v in page["lines"]), page
 
-    selected = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+    selected = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                     input=b"explain 1013[1] 2\nexplain 1013[2] 2\nexplain 1013[0] 2\n", timeout=20)
     first, second, hole = map(json.loads, selected.splitlines())
     assert first["lines"][0]["rva"] == 0x1020 and second["lines"][0]["rva"] == 0x1040, (first, second)
@@ -1468,8 +1468,8 @@ def run(exe, root):
 
     def inspect(buf):
         path.write_bytes(buf)
-        cmd = b"function-asm entry 64\nexplain 100a[0] 3\nexplain 100a[255] 3\nexplain 100a[256] 3\nxref 1046\n"
-        result = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=cmd, timeout=20)
+        cmd = b"asm func:entry 64\nexplain 100a[0] 3\nexplain 100a[255] 3\nexplain 100a[256] 3\nxref 1046\n"
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=cmd, timeout=20)
         return list(map(json.loads, result.splitlines()))
 
     page, first, last, beyond, refs = inspect(data)
@@ -1486,7 +1486,7 @@ def run(exe, root):
         struct.pack_into("<Q", scheduled, 0x600+i*8, BASE+0x1016+(i % 9)*6)
     path.write_bytes(scheduled)
     form, target = map(json.loads, subprocess.check_output(
-        [exe, path, "--session"], input=b"function-asm entry 48\nexplain 1014[255] 4\n", timeout=20
+        [exe, path, "--json=v1", "--session=full"], input=b"asm func:entry 48\nexplain 1014[255] 4\n", timeout=20
     ).splitlines())
     assert "9 targets" in str(form) and target["lines"][0]["rva"] == 0x1028, (form, target)
 
@@ -1499,9 +1499,9 @@ def run(exe, root):
         code = raw("0f b6 16 48 8d 05 f6 11 00 00 " + step + " 48 8b 04 d0 49 89 d5 ff e0")
         scheduled[0x200:0x216] = code
         path.write_bytes(scheduled)
-        cmd = b"function-asm entry 48\nexplain 1014[255] 4\nxref 1028\n"
+        cmd = b"asm func:entry 48\nexplain 1014[255] 4\nxref 1028\n"
         form, target, refs = map(json.loads, subprocess.check_output(
-            [exe, path, "--session", "--gpu=off"], input=cmd, timeout=20
+            [exe, path, "--json=v1", "--session=full", "--gpu=off"], input=cmd, timeout=20
         ).splitlines())
         if valid:
             assert "9 targets" in str(form) and target["lines"][0]["rva"] == 0x1028, (step, form, target)
@@ -1538,9 +1538,9 @@ def run(exe, root):
         for i in range(256):
             buf.extend(struct.pack("<Q", BASE + starts[1 + i % count]))
         path.write_bytes(buf)
-        cmd = f"function-asm entry 12\nexplain {jump:x}[255] 1\n"
+        cmd = f"asm func:entry 12\nexplain {jump:x}[255] 1\n"
         return list(map(json.loads, subprocess.check_output(
-            [exe, path, "--session", "--gpu=off"], input=cmd.encode(), timeout=20
+            [exe, path, "--json=v1", "--session=full", "--gpu=off"], input=cmd.encode(), timeout=20
         ).splitlines())), starts[1 + 255 % count]
 
     # Below the join limit the addresses can already be known, but a
@@ -1563,7 +1563,7 @@ def run(exe, root):
         struct.pack_into("<Q", guarded, 0x600+i*8, 0x401010+min(i,2)*6)
     path.write_bytes(guarded)
     guarded_page, excluded = map(json.loads, subprocess.check_output(
-        [exe, path, "--session"], input=b"function-asm entry 48\nxref 101c\n", timeout=20
+        [exe, path, "--json=v1", "--session=full"], input=b"asm func:entry 48\nxref 101c\n", timeout=20
     ).splitlines())
     assert " -> +0x1010, +0x1016" in str(guarded_page) and not excluded["lines"], (guarded_page, excluded)
 

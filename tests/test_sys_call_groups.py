@@ -47,7 +47,7 @@ def repeated_sites(exe, path):
         path.write_bytes(data)
         full = f"explain {entry:x} 4096"
         first, last = (f"explain call:{ip:x} 1" for ip in (sites[0], sites[-1]))
-        rows = run(exe, path, [last, full, first, full, last], mode="--session-compact")
+        rows = run(exe, path, [last, full, first, full, last], mode="--session")
         a, b, c, d, e = map(text, rows)
         assert a == e and b == d, (n, alt)
         count = b.count("sub_1000(")

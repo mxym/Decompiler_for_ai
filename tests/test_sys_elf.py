@@ -98,7 +98,7 @@ def check(exe, root):
     def query(data, *queries):
         path.write_bytes(data)
         result = subprocess.check_output(
-            [exe, path, "--session", "--gpu=off", "--source-map"],
+            [exe, path, "--json=v1", "--session=full", "--gpu=off", "--source-map"],
             input=("\n".join(queries) + "\n").encode(),
             timeout=30, env=dict(os.environ, DFA_CACHE=str(root / "cache")))
         answers = list(map(json.loads, result.splitlines()))
@@ -120,7 +120,7 @@ def check(exe, root):
             ({}, dict(personality=True), False)]:
             entry = "50 85ff "+jcc+call+" 8b4714 59 c3"
             data = closed_frames(caller=entry, imports=dict(opts, indirect=indirect), **frame)
-            commands = ("function-asm 1000 20", "calls 1000", "explain 1000 32", "fields 1000")
+            commands = ("asm func:1000 20", "calls 1000", "explain 1000 32", "fields 1000")
             raw, calls, body, fields, *later = query(data, *commands, *reversed(commands))
             assert (fields, body, calls, raw) == tuple(later)
             for ans in (raw, calls, body):
@@ -131,7 +131,7 @@ def check(exe, root):
         for suffix in ("85c0 75fc 59 c3", "8b4714 59 c3"):
             body = "50 85ff 7400 "+call+" "+suffix
             data = closed_frames(caller=body, imports=dict(indirect=indirect))
-            raw, calls = query(data, "function-asm 1000 20", "calls 1000")
+            raw, calls = query(data, "asm func:1000 20", "calls 1000")
             assert "noreturn" not in str((raw, calls)), (body, raw, calls)
             assert 0x100a+indirect in addresses(raw), raw
 
@@ -143,7 +143,7 @@ def check(exe, root):
     data = pads()
     page, tail, protected, outside, normal, calls, owner, side = query(
         data, "handlers entry 1", "next", "handlers pc:1000", "handlers pc:1005",
-        "function-asm entry", "calls direct:entry", "handlers func:1005", "explain call:1008 1")
+        "asm func:entry", "calls direct:entry", "handlers func:1005", "explain call:1008 1")
     assert page["limited"] and not tail["limited"] and addresses(page) == [0x1008], page
     assert addresses(tail) == [0x1010] and page["lines"] + tail["lines"] == owner["lines"], tail
     assert addresses(protected) == [0x1008] and not outside["lines"], (protected, outside)
@@ -204,7 +204,7 @@ def check(exe, root):
         sample = split_frames(**opts)
         cold_site = 0x1020+len(bytes.fromhex(opts.get("padding", "90")))
         primary, side, both, raw, again = query(sample, "calls direct:1000 64", "handlers 1020",
-                                               "calls direct:1020 64", "function-asm 1000", "calls direct:1000 64")
+                                               "calls direct:1020 64", "asm func:1000", "calls direct:1000 64")
         assert primary == again and not side["lines"], (opts, primary, side)
         assert addresses(primary) == ([0x1005, cold_site] if ok else [0x1005]), (opts, primary)
         assert cold_site not in addresses(raw), raw
@@ -217,8 +217,8 @@ def check(exe, root):
     for opts in ({}, {"args": 8}):
         single, owner, asm, wrong, whole = query(
             split_frames(separate=True, **opts),
-            "explain call:0x1023 1", "calls direct:0x1020 20", "function-asm 0x1023 4",
-            "explain call:0x1024 1", "function-asm 0x1000 32")
+            "explain call:0x1023 1", "calls direct:0x1020 20", "asm func:0x1023 4",
+            "explain call:0x1024 1", "asm func:0x1000 32")
         assert "error" in wrong and 0x1023 not in addresses(whole), (wrong, whole)
         if opts:
             assert "error" in single and 0x1023 not in addresses(owner) + addresses(asm)
@@ -227,8 +227,8 @@ def check(exe, root):
         assert addresses(single) == [0x1023] and "EH" in str(single), single
         assert single["lines"][0]["src"] == [[0x1023]] and addresses(asm)[0] == 0x1023
         result = subprocess.check_output(
-            [exe, path, "--session-compact", "--json-v2", "--gpu=off", "--source-map"],
-            input=b"calls direct:0x1020 20\nexplain @call:2 1\nfunction-asm @call:2 1\n",
+            [exe, path, "--session", "--json=v2", "--gpu=off", "--source-map"],
+            input=b"calls direct:0x1020 20\nexplain @call:2 1\nasm func:@call:2 1\n",
             timeout=30, env=dict(os.environ, DFA_CACHE=str(root / "cache")))
         page, focused, raw = map(json.loads, result.splitlines())
         assert page["first_handle"] == "@call:1" and focused["lines"][0]["src"] == [["0x1023"]]
@@ -245,7 +245,7 @@ def check(exe, root):
             (dict(duplicate=True), False), (dict(slot_version=2), False),
             (dict(delta=1), False), (dict(library="other.so"), False),
             (dict(repeat_id=True), False), (dict(bad_hash=True), False)]:
-        asm, = query(self_defined(**opts), "function-asm 0x1000")
+        asm, = query(self_defined(**opts), "asm func:0x1000")
         assert ("noreturn" in str(asm)) == valid, (opts, asm)
 
 

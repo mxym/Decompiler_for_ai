@@ -15,7 +15,7 @@ from test_native_query import eval_u32, program
 
 
 def query(exe, path, commands):
-    output = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+    output = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                      input=("\n".join(commands)+"\n").encode())
     rows = [json.loads(line) for line in output.splitlines()]
     assert len(rows) == len(commands) and not any("error" in row for row in rows), rows
@@ -184,7 +184,7 @@ def check_flow(exe, path):
     assert guard.count("v2 = ") == 2 and guard.endswith("return v2"), guard
     ip, = install(path, [bytes.fromhex(guarded)])
     full, edge, asm, again = query(exe, path, [
-        f"decompile {ip:x} 80", f"explain {ip:x} 1 1", "asm @1 1", f"explain {ip:x} 80"])
+        f"explain detail=full {ip:x} 80", f"explain {ip:x} 1 1", "asm @1 1", f"explain {ip:x} 80"])
     assert text(full).startswith("v1 = mem8[arg1 + 4];\nv2 = u32(v1 & 17);\nif (v2 == 0) {"), full
     assert "v4 = mem16[arg1 + 6];" in text(full) and text(full).endswith("return v3;"), full
     assert text(edge) == guard.splitlines()[1] and text(asm).startswith("jz ") and text(again) == guard
@@ -209,8 +209,8 @@ def check_flow(exe, path):
         assert "rbp" in row and "ecx=v2" not in row, row
 
     ip, = install(path, [bytes.fromhex(loop)])
-    rows = query(exe, path, [f"explain {ip:x} 1", "next", "next", "asm @1 1", f"decompile {ip:x} 80",
-                             f"function-asm {ip:x} 80", f"explain {ip:x} 80"])
+    rows = query(exe, path, [f"explain {ip:x} 1", "next", "next", "asm @1 1", f"explain detail=full {ip:x} 80",
+                             f"asm func:{ip:x} 80", f"explain {ip:x} 80"])
     assert [text(r) for r in rows[:3]] == d.splitlines()[:3]
     assert rows[2]["lines"][0]["rva"] == rows[3]["lines"][0]["rva"] and text(rows[3]).startswith("jb ")
     assert "};" not in text(rows[4]) and "{;" not in text(rows[4]) and "return v1;" in text(rows[4])
@@ -240,7 +240,7 @@ def check_call_values(exe, path):
         struct.pack_into("<i", part, pos, ips[0]-ip-pos-4)
     assert ips == install(path, [four]+code)
     rows = query(exe, path, [f"explain {ip:x}" for ip in ips[1:]] +
-                 [f"decompile {ips[2]:x}", f"function-asm {ips[2]:x} 100"])
+                 [f"explain detail=full {ips[2]:x}", f"asm func:{ips[2]:x} 100"])
     for r, order in zip(rows, orders):
         args = ",".join(f"arg{i+1}" for i in order)
         assert text(r) == f"return u64(sub_{ips[0]:x}({args}) + 1)", (order, r)
@@ -259,7 +259,7 @@ def check_call_values(exe, path):
     assert "u32(arg2)" in row and "u32(arg1)" in row, row
     row = call_body(exe, path, begin+"48 87 11"+call+add+end, pair)
     assert row.splitlines()[:3] == ["xchg [rcx], rdx", "sub_1030(rcx,rdx)", "rax++"], row
-    raw, leaf = query(exe, path, ["function-asm 1010 12", "function-asm 1030 2"])
+    raw, leaf = query(exe, path, ["asm func:1010 12", "asm func:1030 2"])
     assert [(item["rva"], item["text"].split()[0]) for item in raw["lines"] if 0x1014 <= item["rva"] <= 0x1017] == [
         (0x1014, "xchg"), (0x1017, "call")], raw
     assert "rcx+rdx*2" in text(leaf), leaf
@@ -336,7 +336,7 @@ def check_call_declarations(exe, path):
             assert f"({expected})" in text(brief), brief
         for bad in ("_Z3feeii", "_Z3feeid", "_Z3feeiz", "_ZN10arithmetic8floatingIdEEjjT_"):
             entry, target, call = install_call(bad, setup)
-            brief, full, raw = run(exe, path, [f"explain {entry:x}", f"decompile {entry:x}", f"function-asm {entry:x}"])
+            brief, full, raw = run(exe, path, [f"explain {entry:x}", f"explain detail=full {entry:x}", f"asm func:{entry:x}"])
             assert "v0 = " not in text(brief) and f"({expected})" not in text(brief), brief
             assert "call" in text(brief) and "call" in text(full), (brief, full)
             expected_raw = [row["text"] for row in raw["lines"] if row["rva"] == call]
@@ -376,7 +376,7 @@ def check_accessors(exe, path):
     ]
     ips = install(path, [bytes.fromhex(code) for code, _, _ in tests])
     for ip, (_, brief, offsets) in zip(ips, tests):
-        commands = [f"decompile {ip:x} 80", f"explain {ip:x} 80"]
+        commands = [f"explain detail=full {ip:x} 80", f"explain {ip:x} 80"]
         for i in range(len(offsets)):
             commands.extend((f"explain {ip:x} 1 {i}", "asm @1 1"))
         detail, result, *pages = query(exe, path, commands)
@@ -455,7 +455,7 @@ def check_load_comparisons(exe, path):
     expected = "return (u8(m->code) < u8(f->limit))"
     assert check() == expected
     full, second, b, short, a, ids = run(exe, path, [
-        "decompile 1020", "decompile 1020 1 1", "asm @1 1",
+        "explain detail=full 1020", "explain detail=full 1020 1 1", "asm @1 1",
         "explain 1020 1", "asm @1 1", "fields 1020"], sig)
     assert text(full) == "v1 = m->code;\nv2 = f->limit;\nreturn (u8(v1) < u8(v2));", full
     assert text(short) == expected and not short["limited"], short
@@ -505,7 +505,7 @@ def check_read_uses(exe, path):
     narrow = frame+"48 8b 41 08 89 02 48 89 c8"+finish
     a, b = install(path, [bytes.fromhex(code) for code in (read, narrow)])
     result, load, detail, again, store, write, tail = query(exe, path, [
-        f"explain {a:x} 1", "asm @1 1", f"decompile {a:x} 80", f"explain {a:x} 80",
+        f"explain {a:x} 1", "asm @1 1", f"explain detail=full {a:x} 80", f"explain {a:x} 80",
         f"explain {b:x} 1", "asm @1 1", f"explain {b:x} 1 1"])
     assert text(result) == text(again) == "return u32(mem16[mem64[arg1 + 8] + 4] + 7)"
     assert text(detail).splitlines() == ["v1 = mem64[arg1 + 8];", "v2 = mem16[v1 + 4];", "return u32(v2 + 7);"]
@@ -579,7 +579,7 @@ def check_read_uses(exe, path):
         project = signature+f"1040 u32 {name}(u32 fee)\n"
         view, page, asm, full, again, raw = run(exe, path, [
             "explain 1010", "explain 1010 1 1", "asm @1 1",
-            "decompile 1010", "explain 1010", "function-asm 1010 16"], project)
+            "explain detail=full 1010", "explain 1010", "asm func:1010 16"], project)
         call = f"call(+0x1040 {name}, ecx=3)"
         want = ["v1 = mem32[item]", call, "return v1"]
         assert view["scope"] == "pseudo-C; EAX result; project u32 quote(u32* item)", view
@@ -721,8 +721,8 @@ def check_join_copies(exe, path):
     late = exits.replace("41 89 11 41 8b 00", "41 8b 00 41 89 11")
     first, second = install(path, [bytes.fromhex(code) for code in (exits, late)])
     full, brief, page, asm, again, delayed = query(exe, path, [
-        f"decompile {first:x} 80", f"explain {first:x} 80", f"explain {first:x} 1 3",
-        "asm @1 1", f"decompile {first:x} 80", f"explain {second:x} 80"])
+        f"explain detail=full {first:x} 80", f"explain {first:x} 80", f"explain {first:x} 1 3",
+        "asm @1 1", f"explain detail=full {first:x} 80", f"explain {second:x} 80"])
     assert text(full) == text(again) and text(full).endswith("return v1;"), full
     assert text(brief).count("return mem32[") == 3 and text(brief).count("mem32[arg4]") == 1, brief
     assert text(page).strip() == "return mem32[arg3+8]" and text(asm).startswith("mov eax,"), (page, asm)
@@ -749,7 +749,7 @@ def check_join_copies(exe, path):
     assert "if (v2==0) return v1\n v1 = v2" in keep, keep
     simple = "48 89 c8 48 85 c0 74 0d f6 40 05 10 75 06 48 8b 40 10 eb ef c3 31 c0 c3"
     ip, = install(path, [bytes.fromhex(simple)])
-    step, asm, full = query(exe, path, [f"explain {ip:x} 1 3", "asm @1 1", f"decompile {ip:x} 40"])
+    step, asm, full = query(exe, path, [f"explain {ip:x} 1 3", "asm @1 1", f"explain detail=full {ip:x} 40"])
     assert text(step).strip() == "v1 = mem64[v1+16]" and text(asm).startswith("mov rax,"), step
     assert step["lines"][0]["rva"] == asm["lines"][0]["rva"] == ip+14
     assert "v2=mem64[v1+16];\n v1 = v2;" in text(full), full
@@ -832,7 +832,7 @@ def check_guard_ranges(exe, path):
     ip, = install(path, [bytes.fromhex(store)])
     first, jump, write, mov, full, brief = query(exe, path, [
         f"explain {ip:x} 1", "asm @1 1", f"explain {ip:x} 1 1", "asm @1 1",
-        f"decompile {ip:x} 30", f"explain {ip:x} 30"])
+        f"explain detail=full {ip:x} 30", f"explain {ip:x} 30"])
     assert first["lines"][0]["rva"] == jump["lines"][0]["rva"] == ip+3 and text(jump).startswith("jz ")
     assert write["lines"][0]["rva"] == mov["lines"][0]["rva"] == ip+10 and text(mov).startswith("mov ")
     assert text(brief) == "if (u8(arg1) >= 2) return 7\nmem8[arg2]=u8(arg1)\nreturn 0", brief
@@ -846,7 +846,7 @@ def check_indexed(exe, path):
             "8b 45 f8 3b 45 18 72 dd 8b 45 fc"+finish)
     ip, = install(path, [bytes.fromhex(code)])
     brief, full, first, top, back, again = query(exe, path, [
-        f"explain {ip:x} 32", f"decompile {ip:x} 32", f"explain {ip:x} 1", "next", "asm @1 1",
+        f"explain {ip:x} 32", f"explain detail=full {ip:x} 32", f"explain {ip:x} 1", "next", "asm @1 1",
         f"explain {ip:x} 32"])
     assert text(brief).splitlines() == ["u32 v1=0", "for (u32 v2=0; v2<u32(arg2); v2++) {",
         " v1+=mem32[arg1 + u64(v2) * 4]", "}", "return v1"], brief
@@ -878,7 +878,7 @@ def check_wide_indices(exe, path):
         " if (mem32[arg1+v1*4]!=0) return u32(v1)", "}", "return u32(arg2)"], nonzero
     assert zero == nonzero.replace("!=0", "==0"), zero
     ip, = install(path, [bytes.fromhex(scan)])
-    full, = query(exe, path, [f"decompile {ip:x} 48"])
+    full, = query(exe, path, [f"explain detail=full {ip:x} 48"])
     assert "while (mem32[" in text(full) and text(full).count("mem32[") == 1, full
     # A fresh read at exactly the same address after the scan still runs.
     reload = scan.replace("74 1c", "74 1d").replace("74 0c", "74 0d").replace("44 89 c8", "42 8b 04 89")
@@ -901,8 +901,8 @@ def check_unrolled(exe, path):
     for op, expr in (("47", "min(v1, mem32[arg1+i*4])"), ("42", "max(v1, mem32[arg1+i*4])"),
                      ("4c", "max(i32(v1), i32(mem32[arg1+i*4]))")):
         ip, = install(path, [bytes.fromhex(pairs.replace("0f 47", "0f "+op))])
-        full, brief, body, back, again = query(exe, path, [f"decompile {ip:x} 80",
-            f"explain {ip:x} 80", f"explain {ip:x} 1 3", "asm @1 1", f"decompile {ip:x} 80"])
+        full, brief, body, back, again = query(exe, path, [f"explain detail=full {ip:x} 80",
+            f"explain {ip:x} 80", f"explain {ip:x} 1 3", "asm @1 1", f"explain detail=full {ip:x} 80"])
         assert text(full) == text(again) and text(full).count("mem32[") == 4, full
         assert text(brief).count("mem32[") == 2 and "for (u64 i=1; i<u32(arg2); i++)" in text(brief), brief
         assert expr in text(body) and back["lines"][0]["rva"] == ip+0x50, (body, back)
@@ -920,8 +920,8 @@ def check_multiple_latches(exe, path):
              "01 d0 83 c2 01 39 d1 74 13 f6 c2 01 75 f2 "
              "44 8d 04 52 83 c2 01 44 01 c0 39 d1 75 ed c3 b8 02 00 00 00 c3")
     ip, = install(path, [bytes.fromhex(split)])
-    view, raw, full, again = query(exe, path, [f"explain {ip:x} 48", f"function-asm {ip:x} 64",
-        f"decompile {ip:x} 48", f"explain {ip:x} 48"])
+    view, raw, full, again = query(exe, path, [f"explain {ip:x} 48", f"asm func:{ip:x} 64",
+        f"explain detail=full {ip:x} 48", f"explain {ip:x} 48"])
     body = text(view)
     assert text(again) == body and "repeat u32(arg1)" in body and "return 0" in body, view
     assert "v1 + v2" in body and "v2 * 3" in body and " & 1" in body, view
@@ -1006,7 +1006,7 @@ def check_register_only_values(exe, path):
         data[0x230:0x230+len(code)] = code
         struct.pack_into("<I", data, 0x334, len(code))  # exact FDE end
         path.write_bytes(data)
-        page, raw = query(exe, path, ["explain 1030", "function-asm 1030 64"])
+        page, raw = query(exe, path, ["explain 1030", "asm func:1030 64"])
         assert not raw["limited"] and raw["lines"][-1] == {
             "rva": 0x1030 + len(code) - 1, "text": "ret"}, raw
         if not supported:
@@ -1064,7 +1064,7 @@ def check_multiple_exits(exe, path):
     ips = install(path, [bytes.fromhex(c) for c in (guarded_sum, guarded_limit)])
     for ip in ips:
         brief, full, first, original = query(exe, path, [
-            f"explain {ip:x} 64", f"decompile {ip:x} 64", f"explain {ip:x} 1", "asm @1 1"])
+            f"explain {ip:x} 64", f"explain detail=full {ip:x} 64", f"explain {ip:x} 1", "asm @1 1"])
         assert text(brief).endswith("\n"+read) and "arg1==0" in text(first), brief
         assert "arg1==0 || u32(arg2)==0" in text(full), full
         assert first["lines"][0]["rva"] == original["lines"][0]["rva"] == ip+3
@@ -1118,8 +1118,8 @@ def check_multiple_exits(exe, path):
     # still maps back to the first instruction in the loop.
     ip, = install(path, [bytes.fromhex(array)])
     full, head, tail, asm, brief, again = query(exe, path, [
-        f"decompile {ip:x} 64", f"explain {ip:x} 2", "next", "asm @1 1",
-        f"explain {ip:x} 64", f"decompile {ip:x} 64"])
+        f"explain detail=full {ip:x} 64", f"explain {ip:x} 2", "next", "asm @1 1",
+        f"explain {ip:x} 64", f"explain detail=full {ip:x} 64"])
     assert text(full) == text(again) and "do {" in text(full) and "} while " in text(full), full
     assert text(brief) == read and text(head)+"\n"+text(tail) == "\n".join(read.splitlines()[:4])
     assert tail["lines"][0]["rva"] == asm["lines"][0]["rva"] == ip+16 and "add " in text(asm), asm
@@ -1144,7 +1144,7 @@ def check_multiple_exits(exe, path):
 
     sites = install(path, [bytes.fromhex(s) for s in checks])
     first, guard, asm, raw, output, again = query(exe, path, [f"explain {sites[0]:x} 1", "next", "asm @1 1",
-        f"function-asm {sites[0]:x} 64", f"decompile {sites[2]:x} 64", f"explain {sites[0]:x} 64"])
+        f"asm func:{sites[0]:x} 64", f"explain detail=full {sites[2]:x} 64", f"explain {sites[0]:x} 64"])
     assert text(first)+"\n"+text(guard) == "\n".join(mark.splitlines()[:2])
     assert guard["lines"][0]["rva"] == asm["lines"][0]["rva"] and text(asm).startswith("jnz ")
     assert text(raw).count("ret") == 2 and text(again) == mark

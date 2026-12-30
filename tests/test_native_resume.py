@@ -14,7 +14,7 @@ def inspect(exe, root, data, *queries, compact=False):
     path = root / "dispatch.exe"
     path.write_bytes(data)
     raw = subprocess.check_output(
-        [exe, path, "--session-compact" if compact else "--session", "--gpu=off"],
+        [exe, path, "--json=v1", "--session" if compact else "--session=full", "--gpu=off"],
         input=("\n".join(queries) + "\n").encode(),
         env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=15)
     answers = list(map(json.loads, raw.splitlines()))
@@ -204,8 +204,8 @@ def check_views(exe, root):
     for compact in (True, False):
         first, following, explicit, half, tail, picked, same, raw, direct, asm, old = inspect(
             exe, root, data, "explain entry", "next", "explain entry 12",
-            "explain entry[*] 2", "next", "decompile @2 6", "decompile entry[3] 6",
-            f"decompile {jump:x}[3] 6", "explain entry[*]", "asm @4 1",
+            "explain entry[*] 2", "next", "explain detail=full @2 6", "explain detail=full entry[3] 6",
+            f"explain detail=full {jump:x}[3] 6", "explain entry[*]", "asm @4 1",
             f"explain {jump:x}[*] 8", compact=compact)
         assert "u8[rcx+0x4]" in first["scope"] and "selector range unproven" in first["scope"], first
         assert first["outline_rows"] == 4 and first["next_skip"] == 0, first
@@ -413,7 +413,7 @@ def check_sparse(exe, root):
     for compact in (False, True):
         one, two, pair, more, shifted, full = inspect(
             exe, root, data, "explain entry[*] 1", "next", "explain entry[*] 2", "next",
-            "decompile entry[*] 2 1", "explain entry[*] 16", compact=compact)
+            "explain detail=full entry[*] 2 1", "explain entry[*] 16", compact=compact)
         assert one["lines"] == [standalone(0)] and two["lines"] == [standalone(1)], (one, two)
         assert pair["lines"] == [page["lines"][0], standalone(1)], pair
         assert more["lines"] == [page["lines"][2], standalone(3)], more

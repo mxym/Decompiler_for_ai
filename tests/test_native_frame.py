@@ -35,7 +35,7 @@ def check(exe, root):
 
     def pe(code, note=""):
         path.write_bytes(program([bytes.fromhex(code)])[0])
-        compact, full, raw = run(exe, path, ["explain 1000 40", "decompile 1000 40", "function-asm 1000 40"], note)
+        compact, full, raw = run(exe, path, ["explain 1000 40", "explain detail=full 1000 40", "asm func:1000 40"], note)
         return text(compact), text(full), text(raw)
 
     # A frame shorthand retains both original boundaries. ADC reads
@@ -93,7 +93,7 @@ def check(exe, root):
             assert len(bytes.fromhex(code)) == 9
             data[0x220:0x229] = bytes.fromhex(code)
         path.write_bytes(data)
-        return tuple(map(text, run(exe, path, ["explain 1000 40", "decompile 1000 40", "function-asm 1000 40"], note)))
+        return tuple(map(text, run(exe, path, ["explain 1000 40", "explain detail=full 1000 40", "asm func:1000 40"], note)))
 
     compact, full, raw = elf()
     assert "rbx" not in compact and "rsp" not in compact and "order->line" in compact, compact
@@ -126,9 +126,9 @@ def check_interleaved_saves(exe, root):
 
     write()
     raw, full, page, following, explicit, whole, after, again, brief = run(exe, path, [
-        "function-asm 1000 64", "decompile 1000 64", "explain 1000", "next",
-        "explain 1000 12", "explain 1000 64", "function-asm 1000 64",
-        "decompile 1000 64", "explain 1000"])
+        "asm func:1000 64", "explain detail=full 1000 64", "explain 1000", "next",
+        "explain 1000 12", "explain 1000 64", "asm func:1000 64",
+        "explain detail=full 1000 64", "explain 1000"])
     assert page == brief and raw == after and full == again
     assert text(page).startswith("enter 0\npush r15..r12,rbx\nr15=rcx\nr14=rdx\nr13=r8\nr12=r9\nrsp-=32\n")
     assert "if (eax) {" in text(page) and "[rdx+12]" in text(page), page
@@ -162,7 +162,7 @@ def check_terminal_path(exe, root):
 
     def views(data, note=""):
         path.write_bytes(data)
-        brief, full, raw = run(exe, path, ["explain 1000 64", "decompile 1000 64", "function-asm 1000 64"], note)
+        brief, full, raw = run(exe, path, ["explain 1000 64", "explain detail=full 1000 64", "asm func:1000 64"], note)
         assert "push(rbx)" in text(full) and "push rbx" in text(raw), (full, raw)
         return text(brief)
 
@@ -194,8 +194,8 @@ def check_fixed_exits(exe, root):
                 struct.pack_into("<I", image, 0x98+240+off, 12+len(info))
             image += info
         path.write_bytes(image)
-        full, brief, raw, again = run(exe, path, ["decompile 1000 64", "explain 1000 64",
-                                                 "function-asm 1000 64", "decompile 1000 64"], project)
+        full, brief, raw, again = run(exe, path, ["explain detail=full 1000 64", "explain 1000 64",
+                                                 "asm func:1000 64", "explain detail=full 1000 64"], project)
         assert full == again and "push" in text(full) and "pop rbx" in text(raw), (full, raw)
         return brief
 

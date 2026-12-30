@@ -117,7 +117,7 @@ def imported_tail(*, restore=True, **options):
 
 def check_imported_tails(query):
     def check(data, closed):
-        listing, catalog = query(data, b"function-asm 1000 64\nswitches 1000 8\n")
+        listing, catalog = query(data, b"asm func:1000 64\nswitches 1000 8\n")
         assert ("partial" in listing["scope"]) != closed, listing
         assert len(catalog["lines"]) == 1, catalog
         text = catalog["lines"][0]["text"]
@@ -285,7 +285,7 @@ def check_closed_frames(query):
               (closed_frames(end, imports=dict(throwing, info=0x22)), False)]
     for data, expected in cases:
         assembly, body, batch, calls, fields = query(data, (
-            b"function-asm 1000\nexplain 1000\nfunction-asm 1000,1020\ncalls 1000\nfields 1000\n"))
+            b"asm func:1000\nexplain 1000\nasm func:1000,1020\ncalls 1000\nfields 1000\n"))
         assert "inferred extent" not in assembly["scope"]
         first = batch["functions"][0]["answer"]
         for result in (assembly, body, first, calls):
@@ -293,7 +293,7 @@ def check_closed_frames(query):
         assert ("extent ends at fall-through" in fields["scope"]) != expected, fields
     # A proven closed callee never removes an in-body continuation.
     data = closed_frames(loop, trailer="b8 2a000000 c3")
-    raw, = query(data, b"function-asm 1000\n")
+    raw, = query(data, b"asm func:1000\n")
     assert [x["rva"] for x in raw["lines"]] == [0x1000, 0x1001, 0x1006, 0x100b]
     assert "noreturn" not in str(raw)
 
@@ -317,7 +317,7 @@ def check_closed_joins(query):
         ]:
             data = closed_frames(*helpers, caller=caller, **options)
             struct.pack_into("<Q", data, 24, 0)
-            commands = [b"function-asm 1000", b"calls 1000", b"fields 1000", b"explain 1000 80"]
+            commands = [b"asm func:1000", b"calls 1000", b"fields 1000", b"explain 1000 80"]
             raw, calls, fields, body = query(data, b"\n".join(commands)+b"\n")
             reverse = query(data, b"\n".join(reversed(commands))+b"\n")
             assert reverse == [body, fields, calls, raw], (helpers, options, reverse)
@@ -334,7 +334,7 @@ def check_closed_joins(query):
     for caller in ("50 e8 1a000000 85 c0 75 fc 59 c3",
                    "50 85 f6 75 07 e8 16000000 eb 05 e8 0f000000 eb f7"):
         data = closed_frames(direct, caller=caller)
-        raw, calls = query(data, b"function-asm 1000\ncalls 1000\n")
+        raw, calls = query(data, b"asm func:1000\ncalls 1000\n")
         assert "noreturn" not in str((raw, calls)), (raw, calls)
 
 
@@ -369,7 +369,7 @@ def exit_dispatch(helper=True, gap="66 90", terminal=True, peer=True, independen
 
 
 def check_exit_dispatch(query):
-    cmds = [b"function-asm 1000 64", b"switches 1000 8", b"calls 1000 8", b"explain 1000 64",
+    cmds = [b"asm func:1000 64", b"switches 1000 8", b"calls 1000 8", b"explain 1000 64",
             b"explain 101c[*] 8"]
     for opts, closed in (
             ({}, True), (dict(helper=False), True), (dict(gap="90"), True),
@@ -404,7 +404,7 @@ def check_same_frame_import_joins(query):
         (body, dict(imports=dict(name="ordinary")), []),
     ):
         data = closed_frames(caller=code, **({"imports": {}} | options))
-        raw, calls, body_page = query(data, b"function-asm 1000\ncalls 1000\nexplain 1000 80\n")
+        raw, calls, body_page = query(data, b"asm func:1000\ncalls 1000\nexplain 1000 80\n")
         assert [r["rva"] for r in raw["lines"] if "noreturn" in r["text"]] == expected, raw
         assert 0x100a in [r["rva"] for r in raw["lines"]], raw
         assert any(r["text"] == "ret" for r in raw["lines"]), raw
@@ -422,7 +422,7 @@ def check_detached_joins(query):
         d = 5 + len(bytes.fromhex(gap))
         caller = f"50 85 f6 75 {d:02x} e8 46 00 00 00 {gap} 8b 47 14 59 c3"
         data = closed_frames(caller=caller, imports=imports)
-        cmds = (b"function-asm 1000", b"calls 1000", b"explain 1000 80")
+        cmds = (b"asm func:1000", b"calls 1000", b"explain 1000 80")
         raw, calls, body = query(data, b"\n".join(cmds)+b"\n")
         assert [body, calls, raw] == query(data, b"\n".join(reversed(cmds))+b"\n")
         positions = {line["rva"] for line in raw["lines"]}
@@ -437,14 +437,14 @@ def check_detached_joins(query):
             ("50 85 f6 74 0e 85 ff 75 05 e8 42000000 8b 47 14 59 c3 ff e0", dict(name="ordinary"), False),
             ("50 85 f6 74 0f 85 ff eb 00 e8 42000000 85 c0 75 fc 59 c3 ff e0", {}, False)):
         data = closed_frames(caller=caller, imports=imports)
-        raw, calls = query(data, b"function-asm 1000\ncalls 1000\n")
+        raw, calls = query(data, b"asm func:1000\ncalls 1000\n")
         for view in (raw, calls):
             assert "partial:" in view["scope"], view
             assert ("noreturn" in str(view)) == closed, (caller, view)
         assert any(row["rva"] == 0x100e for row in raw["lines"]), raw
     # Padding plus a self-loop is not an independent predecessor.
     data = closed_frames(caller="50 e8 4a000000 66 90 85 c0 75 fc 59 c3", imports={})
-    assert "noreturn" not in str(query(data, b"function-asm 1000\ncalls 1000\n"))
+    assert "noreturn" not in str(query(data, b"asm func:1000\ncalls 1000\n"))
     # The ordinary arm survives even in an LSDA frame. An invalid LSDA
     # cannot be treated as a plain zR record and used to certify the cut.
     for pad, known, closed in ((15, True, True), (40, True, False), (15, False, False)):
@@ -463,7 +463,7 @@ def check_detached_joins(query):
         struct.pack_into("<H", data, 16, 2)
         struct.pack_into("<Q", data, 0x3f8, 0x1040)
         raw, calls, body, handlers = query(
-            data, b"function-asm 1000\ncalls 1000\nexplain 1000 80\nhandlers 1000\n")
+            data, b"asm func:1000\ncalls 1000\nexplain 1000 80\nhandlers 1000\n")
         for page in (raw, calls, body):
             assert ("noreturn" in str(page)) == closed, (pad, page, handlers)
         if closed:
@@ -485,7 +485,7 @@ def check_call_groups(query):
             code += b"\xe8"+struct.pack("<i", 0x1050-site-5)
         data[0x200:0x200+len(code)] = code
         struct.pack_into("<Q", data, 0x528, len(code))
-        first, raw, again = query(data, b"calls 1000\nfunction-asm 1000\ncalls 1000\n")
+        first, raw, again = query(data, b"calls 1000\nasm func:1000\ncalls 1000\n")
         assert first == again and len(first["lines"]) == 1, (first, again)
         assert first["lines"][0]["text"].endswith(f" x{count} ; at +0x{site:x} noreturn"), first
         assert [r["rva"] for r in raw["lines"] if "noreturn" in r["text"]] == [site], raw
@@ -605,7 +605,7 @@ def check(exe, root):
 
     def query(data, commands=b"fields 1000\nexplain 1000 80\n"):
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
                                          input=commands, env=env, timeout=20)
         return list(map(json.loads, result.splitlines()))
 

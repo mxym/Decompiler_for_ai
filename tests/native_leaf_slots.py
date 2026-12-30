@@ -63,13 +63,13 @@ def check_unused_stack_read(exe, root):
         struct.pack_into("<Q", elf, offset, len(twice))
     elf_path.write_bytes(elf)
     sig = "add_tax u32 existing(" + ", ".join(f"u32 x{i}" for i in range(10)) + ", i32 tail)\n"
-    other, asm = run(exe, elf_path, ["explain add_tax", "function-asm add_tax 8"], sig)
+    other, asm = run(exe, elf_path, ["explain add_tax", "asm func:add_tax 8"], sig)
     assert "mem32[entry_rsp +" not in text(other), other
     assert [(r["rva"], r["text"]) for r in asm["lines"]] == [
         (0x1020, "mov eax, [rsp+0x28]"), (0x1024, "mov eax, [rsp+0x28]"), (0x1028, "ret")], asm
 
     ordinary, raw, full = pe(initial+body, commands=(
-        "explain 1010", "function-asm 1010 16", "decompile 1010"))
+        "explain 1010", "asm func:1010 16", "explain detail=full 1010"))
     assert text(ordinary).splitlines()[-1] == result, ordinary
     assert text(ordinary).splitlines() == [marked, result] and not ordinary["limited"], ordinary
     assert text(full).splitlines() == [marked+";", result+";"] and not full["limited"], full
@@ -106,7 +106,7 @@ def check_fixed_stack_events(exe, root):
         assert entries == [0x1000, 0x1010]
         path.write_bytes(fixture)
         ordinary, raw, one, asm1, two, asm2 = run(exe, path, (
-            "explain 1010", "function-asm 1010 16",
+            "explain 1010", "asm func:1010 16",
             "explain 1010 1", "asm @1 1", "explain 1010 1 1", "asm @1 1"))
         first, last = text(ordinary).splitlines()
         assert first == "v1 = "+physical and last.startswith("return "), ordinary
@@ -132,7 +132,7 @@ def check_fixed_stack_events(exe, root):
     for padding in ("", "90", "9090", "6690", "0f1f00", "6790", "670f1f00", "670f1f440000"):
         fixture, _ = program([b"\xc3", initial+bytes.fromhex(padding)+tail])
         path.write_bytes(fixture)
-        ordinary, raw = run(exe, path, ("explain 1010", "function-asm 1010 16"))
+        ordinary, raw = run(exe, path, ("explain 1010", "asm func:1010 16"))
         rendered = text(ordinary).splitlines()
         assert rendered[0] == "v1 = "+physical and len(rendered) == 2, ordinary
         assert not ordinary["limited"] and rendered[-1].count(physical) == 1, ordinary
@@ -140,7 +140,7 @@ def check_fixed_stack_events(exe, root):
             expected = rendered
         assert rendered == expected, (padding, ordinary)
         compact = json.loads(subprocess.check_output(
-            [exe, path, "--session-compact", "--gpu=off"], input=b"explain 1010\n"))
+            [exe, path, "--json=v1", "--session", "--gpu=off"], input=b"explain 1010\n"))
         assert text(compact).replace(" ", "") == text(ordinary).replace(" ", ""), compact
         reads = [r["rva"] for r in raw["lines"] if "[rsp+0x28]" in r["text"]]
         assert reads == [0x1010, 0x101d+len(bytes.fromhex(padding))], raw
@@ -149,7 +149,7 @@ def check_fixed_stack_events(exe, root):
         declared = run(exe, path, ("explain 1010",), decl)[0]
         project = path.with_suffix(".dfa")
         declared_compact = json.loads(subprocess.check_output(
-            [exe, path, "--session-compact", "--gpu=off", "--project="+str(project)],
+            [exe, path, "--json=v1", "--session", "--gpu=off", "--project="+str(project)],
             input=b"explain 1010\n"))
         project.unlink()
         for named in (declared, declared_compact):
@@ -167,9 +167,9 @@ def check_fixed_stack_events(exe, root):
         code = initial+bytes.fromhex("6690 "+intervening)+tail
         fixture, _ = program([b"\xc3", code])
         path.write_bytes(fixture)
-        ordinary, raw = run(exe, path, ("explain 1010 24", "function-asm 1010 16"))
+        ordinary, raw = run(exe, path, ("explain 1010 24", "asm func:1010 16"))
         compact = json.loads(subprocess.check_output(
-            [exe, path, "--session-compact", "--gpu=off"], input=b"explain 1010 24\n"))
+            [exe, path, "--json=v1", "--session", "--gpu=off"], input=b"explain 1010 24\n"))
         assert raw["lines"][2]["rva"] == 0x1016, raw
         assert raw["lines"][0]["text"] == "mov eax, [rsp+0x28]", raw
         assert raw["lines"][-2]["text"] == "add eax, [rsp+0x28]", raw
@@ -179,9 +179,9 @@ def check_fixed_stack_events(exe, root):
 
     fixture, _ = program([b"\xc3", bytes.fromhex("8b442428 6690 8b442428 03442430 c3")])
     path.write_bytes(fixture)
-    ordinary, raw = run(exe, path, ("explain 1010 24", "function-asm 1010 16"))
+    ordinary, raw = run(exe, path, ("explain 1010 24", "asm func:1010 16"))
     compact = json.loads(subprocess.check_output(
-        [exe, path, "--session-compact", "--gpu=off"], input=b"explain 1010 24\n"))
+        [exe, path, "--json=v1", "--session", "--gpu=off"], input=b"explain 1010 24\n"))
     assert [r["rva"] for r in raw["lines"] if "[rsp+" in r["text"]] == [0x1010, 0x1016, 0x101a], raw
     for answer in (ordinary, compact):
         shown = text(answer).replace(" ", "").replace("0x28", "40").replace("0x30", "48")
@@ -195,10 +195,10 @@ def check_fixed_stack_events(exe, root):
             ("85 d2 74 04 89 44 24 28", "test edx, edx", ("[rsp+40]=eax", "mov[rsp+40],eax"))):
         fixture, _ = program([b"\xc3", initial + bytes.fromhex("6790 "+effect) + tail])
         path.write_bytes(fixture)
-        for mode in ("--session", "--session-compact"):
+        for mode in ("--session=full", "--session"):
             answer, raw = map(json.loads, subprocess.check_output(
-                [exe, path, mode, "--gpu=off"],
-                input=b"explain 1010 40\nfunction-asm 1010 24\n").splitlines())
+                [exe, path, "--json=v1", mode, "--gpu=off"],
+                input=b"explain 1010 40\nasm func:1010 24\n").splitlines())
             assert raw["lines"][2]["rva"] == 0x1016 and raw["lines"][2]["text"] == raw_prefix, raw
             assert raw["lines"][0]["text"] == "mov eax, [rsp+0x28]", raw
             assert raw["lines"][-2]["text"] == "add eax, [rsp+0x28]", raw
@@ -208,7 +208,7 @@ def check_fixed_stack_events(exe, root):
     # ADD reads the old EAX, unlike the NOP's memory-shaped operand.
     fixture, _ = program([b"\xc3", initial+bytes.fromhex("01c1")+tail])
     path.write_bytes(fixture)
-    ordinary, raw = run(exe, path, ("explain 1010", "function-asm 1010 16"))
+    ordinary, raw = run(exe, path, ("explain 1010", "asm func:1010 16"))
     assert "v1 = "+physical not in text(ordinary), ordinary
     assert [r["rva"] for r in raw["lines"] if "[rsp+0x28]" in r["text"]] == [0x1010, 0x101f], raw
 
@@ -217,7 +217,7 @@ def check_fixed_stack_events(exe, root):
     # or lose any physical read in the instruction-backed first answer.
     fixture, _ = program([b"\xc3", bytes.fromhex("8b442428 8b442428 03442430 c3")])
     path.write_bytes(fixture)
-    ordinary, raw = run(exe, path, ("explain 1010", "function-asm 1010 16"))
+    ordinary, raw = run(exe, path, ("explain 1010", "asm func:1010 16"))
     shown = text(ordinary).replace(" ", "").replace("0x28", "40").replace("0x30", "48")
     assert not ordinary["limited"] and "v1=" not in shown, ordinary
     assert shown.count("[rsp+40]") == 2 and shown.count("[rsp+48]") == 1, ordinary
@@ -231,7 +231,7 @@ def check_fixed_stack_events(exe, root):
     fixture, _ = program([b"\xc3", code])
     path.write_bytes(fixture)
     decl = "1010 u32 quote(u32 a, u32 b, u32 c, u32 d, i32 tail)\n"
-    ordinary, raw = run(exe, path, ("explain 1010", "function-asm 1010 16"), decl)
+    ordinary, raw = run(exe, path, ("explain 1010", "asm func:1010 16"), decl)
     assert text(ordinary).splitlines() == ["v1 = mem32[entry_rsp + 40]", "return u32(tail)"], ordinary
     assert [(r["rva"],r["text"]) for r in raw["lines"]] == [
         (0x1010, "mov eax, [rsp+0x28]"), (0x1014, "nop"),
@@ -266,7 +266,7 @@ def check(exe, root):
                 "return u32((local1 + local2) * 3)"]
     assert pe(band).splitlines() == expected
     full, raw, row, anchor, next_row, branch = run(
-        exe, path, ["decompile 1010 80", "function-asm 1010 80",
+        exe, path, ["explain detail=full 1010 80", "asm func:1010 80",
                     "explain 1010 1", "asm @1 1", "explain 1010 1 1", "asm @1 1"], decl)
     assert text(full).splitlines() == [s+";" for s in expected]
     assert "rbp" in text(raw) and not any(s in text(raw) for s in ("local1", "nItems"))
@@ -293,7 +293,7 @@ def check(exe, root):
         decl_zx = f"1010 i32 unpack(Word* w)\nWord+0 i{src} letter\n"
         result = f"u{src}(w->letter)"
         assert pe(load, decl_zx, "", " c3") == "return "+result
-        brief, full, fields, asm = run(exe, path, ["explain 1010", "decompile 1010",
+        brief, full, fields, asm = run(exe, path, ["explain 1010", "explain detail=full 1010",
                                                   "fields 1010", "asm @1 2"], decl_zx)
         assert text(brief) == "return "+result and f"return {result};" in text(full)
         assert text(fields) == f"w->letter +0x0 read{src}"
@@ -314,7 +314,7 @@ def check(exe, root):
     delta = "0f b6 41 04 0f b6 4a 05 29 c8"
     fixed = "return u32(u8(lhs->lead) - u8(rhs->key))"
     assert pe(delta, pair, "", " c3") == fixed
-    full, reads, left, _, right = run(exe, path, ["decompile 1010", "fields 1010", "asm @1 1",
+    full, reads, left, _, right = run(exe, path, ["explain detail=full 1010", "fields 1010", "asm @1 1",
                                                   "fields 1010", "asm @2 1"], pair)
     assert fixed+";" in text(full)
     assert [r["rva"] for r in reads["lines"]] == [0x1010, 0x1014]
@@ -329,7 +329,7 @@ def check(exe, root):
     reverse_delta = "0f b6 42 05 0f b6 49 04 29 c8"
     reverse_form = "return u32(u8(rhs->key) - u8(lhs->lead))"
     assert pe(reverse_delta, pair, "", " c3") == reverse_form
-    full, reads, left, _, right = run(exe, path, ["decompile 1010", "fields 1010", "asm @1 1",
+    full, reads, left, _, right = run(exe, path, ["explain detail=full 1010", "fields 1010", "asm @1 1",
                                                   "fields 1010", "asm @2 1"], pair)
     assert reverse_form+";" in text(full)
     assert text(reads).splitlines() == ["rhs->key +0x5 read8", "lhs->lead +0x4 read8"]
@@ -448,7 +448,7 @@ def check(exe, root):
         body = f"31 c0 {cmp} 39 18 0f 92 c0"  # CMP [rcx],24; SETB AL
         expected = f"return (u{bits}(data->hour) < 24)"
         assert pe(body, sig, "", " c3") == expected
-        brief, full, reads, asm = run(exe, path, ["explain 1010", "decompile 1010",
+        brief, full, reads, asm = run(exe, path, ["explain 1010", "explain detail=full 1010",
                                                  "fields 1010", "asm @1 2"], sig)
         assert text(brief) == expected and expected+";" in text(full)
         assert text(reads) == f"data->hour +0x0 read{bits}"
@@ -469,7 +469,7 @@ def check(exe, root):
             f"v1 = a->rank\nreturn (u8(b->key) {op} u8(v1))")
     assert pe(low, names, "55 48 89 e5 ", " 5d c3") == "return (u8(a->rank) < u8(b->key))"
     full, reads, first, _, second = run(exe, path, [
-        "decompile 1010", "fields 1010", "asm @1 1", "fields 1010", "asm @2 1"], names)
+        "explain detail=full 1010", "fields 1010", "asm @1 1", "fields 1010", "asm @2 1"], names)
     assert "return (u8(a->rank) < u8(b->key));" in text(full)
     assert [r["rva"] for r in reads["lines"]] == [0x1014, 0x1019]
     assert text(first).startswith("mov cl, ") and text(second).startswith("cmp cl, ")
@@ -578,7 +578,7 @@ def check(exe, root):
     expected = "return (u16(item->sample) >> 8)"
     for body in (word+high, "66 8b 41 04 "+high, "0f b7 49 04 0f b6 c5", "0f b7 51 04 0f b6 c6"):
         assert pe(body, sample, "", " c3") == expected
-        full, read, asm = run(exe, path, ["decompile 1010", "fields 1010", "asm @1 2"], sample)
+        full, read, asm = run(exe, path, ["explain detail=full 1010", "fields 1010", "asm @1 2"], sample)
         assert expected+";" in text(full) and text(read) == "item->sample +0x4 read16"
         assert read["lines"][0]["rva"] == asm["lines"][0]["rva"] == 0x1010
         assert asm["lines"][1]["rva"] == 0x1014
@@ -606,7 +606,7 @@ def check(exe, root):
     for kind in ("u8", "i8", "bool"):
         assert pe(above_ax, status.replace("u8", kind), "", " c3") == expect_ax
     assert pe(above_ax, status.replace("i16", "u16"), "", " c3") == "return ((item->sample >> 8) > 199)"
-    full, read, raw = run(exe, path, ["decompile 1010", "fields 1010", "asm @1 4"], status)
+    full, read, raw = run(exe, path, ["explain detail=full 1010", "fields 1010", "asm @1 4"], status)
     assert expect_ax+";" in text(full)
     assert text(read) == "item->sample +0x4 read16"
     assert [r["rva"] for r in read["lines"]] == [0x1010]
@@ -669,7 +669,7 @@ def check(exe, root):
         assert pe(byte_ff, sig, "", " c3") == "return (bits8(rec->tag) == 0xff)"
         assert pe(byte_ff.replace("94", "95"), sig, "", " c3") == "return (bits8(rec->tag) != 0xff)"
     fields, anchor, raw = run(exe, path, [
-        "fields 1010", "asm @1 1", "function-asm 1010 8"], byte_decl)
+        "fields 1010", "asm @1 1", "asm func:1010 8"], byte_decl)
     assert text(fields) == "rec->tag +0x4 read8" and fields["lines"][0]["rva"] == 0x1010
     assert text(anchor) == "cmp byte ptr [rcx+0x04], 0xFF"
     assert [r["rva"] for r in raw["lines"]] == [0x1010, 0x1014, 0x1017]
@@ -752,7 +752,7 @@ def check(exe, root):
     split = compare+"77 0a "+read+"c3 "+gap+preset
     assert pe(split, gate, "", "c3") == correct
     full, first, cmp_row, second, branch_row, fields, value_row = run(
-        exe, path, ["decompile 1010", "explain 1010 1", "asm @1 1",
+        exe, path, ["explain detail=full 1010", "explain 1010 1", "asm @1 1",
                     "explain 1010 1 1", "asm @1 1", "fields 1010", "asm @2 1"], gate)
     assert text(full).splitlines() == [s+";" for s in correct.splitlines()]
     assert [text(first), text(second)] == correct.splitlines()
@@ -913,7 +913,7 @@ def check_reverse_byte_order(exe, root):
         return run(exe, target, commands, signature)
 
     leaf, fields, asm, origin = show("8a 4e 01 31 c0 3a 4f 05 0f 92 c0 c3", [
-        "explain 1020", "fields 1020", "function-asm 1020 16", "origin rva:1025,cl"])
+        "explain 1020", "fields 1020", "asm func:1020 16", "origin rva:1025,cl"])
     assert text(leaf) == "return (u8(f->limit) < u8(m->code))"
     assert [r["rva"] for r in asm["lines"]] == [0x1020, 0x1023, 0x1025, 0x1028, 0x102b]
     assert [(r["rva"],r["text"]) for r in fields["lines"]] == [
@@ -923,14 +923,14 @@ def check_reverse_byte_order(exe, root):
     for reg, cmp in (("4e", "4f"), ("56", "57")):
         for cc, op in (("92", "<"), ("93", ">="), ("96", "<="), ("97", ">")):
             body = f"8a {reg} 01 31 c0 3a {cmp} 05 0f {cc} c0 c3"
-            direct, full = show(body, ["explain 1020", "decompile 1020"])
+            direct, full = show(body, ["explain 1020", "explain detail=full 1020"])
             expected = f"return (u8(f->limit) {op} u8(m->code))"
             assert text(direct) == expected and expected+";" in text(full), (body, direct, full)
             swapped = show(body.replace("3a", "38"), ["explain 1020"])[0]
             assert text(swapped) == f"v1 = f->limit\nreturn (u8(m->code) {op} u8(v1))", swapped
 
     leaf, fields, asm = show("0f b6 47 05 38 46 01 0f 92 c0 0f b6 c0 c3", [
-        "explain 1020", "fields 1020", "function-asm 1020 16"])
+        "explain 1020", "fields 1020", "asm func:1020 16"])
     assert text(leaf) == "v1 = m->code\nreturn (u8(f->limit) < u8(v1))"
     assert [(r["rva"],r["text"]) for r in fields["lines"]] == [
         (0x1020, "m->code +0x5 read8"), (0x1024, "f->limit +0x1 read8")]
@@ -955,7 +955,7 @@ def check_split_exits(exe, root):
 
     expected = "return (value <= rate ? u32(rate + 1) : u32(value + 1))"
     row, full, asm, first, last = show(head+arms, [
-        "explain 1020 60", "decompile 1020 60", "function-asm 1020 60",
+        "explain 1020 60", "explain detail=full 1020 60", "asm func:1020 60",
         "asm 102c 1", "asm 1031 1"])
     assert text(row) == expected and expected+";" in text(full)
     assert [s["rva"] for s in asm["lines"] if s["text"] == "ret"] == [0x102c, 0x1031]
@@ -1047,7 +1047,7 @@ def check_read_names(exe, root):
         path.write_bytes(program([bytes.fromhex(code)])[0])
         decl = "1000 i32 equal(void* v1, void* v2)\n"
         brief, full, first, second, asm = run(exe, path, [
-            "explain 1000", "decompile 1000", "explain 1000 1", "next", "asm @1 1"], decl)
+            "explain 1000", "explain detail=full 1000", "explain 1000 1", "next", "asm @1 1"], decl)
         expect = [f"v3 = mem{bits}[v2]", f"return (mem{bits}[v1] == v3)"]
         assert text(brief).splitlines() == expect
         assert text(full).splitlines() == [s+";" for s in expect]
@@ -1118,7 +1118,7 @@ def check_mixed_rate(exe, root):
         path.write_bytes(mixed_rate(names))
         fp, lot, wide, index, _ = names.split()
         brief, full, page, anchor, raw = run(exe, path, [
-            "explain 1020", "decompile 1020", "explain 1020 1 2", "asm @1 1", "function-asm 1020"],
+            "explain 1020", "explain detail=full 1020", "explain 1020 1 2", "asm @1 1", "asm func:1020"],
             "1020 receipt\n")
         assert f"DWARF u32 bill(f32 {fp}@xmm0, Lot* {lot}, f64 {wide}@xmm1, u32 {index}," in brief["scope"]
         expect = [f"{size} = {lot}->seats", f"if ({index} >= {size}) return 0", f"{rate} = {lot}->rate",
@@ -1141,8 +1141,8 @@ def check_named(exe, root):
     for version, spans in ((4, None), (5, None), (5, [(7, 13)])):
         path.write_bytes(named_charge(version, intervals=spans))
         row, asm, full, raw, tail = run(
-            exe, path, ["explain 1020 1", "asm @1 1", "decompile 1020 40",
-                        "function-asm 1020 40", "explain 1020 1 1"])
+            exe, path, ["explain 1020 1", "asm @1 1", "explain detail=full 1020 40",
+                        "asm func:1020 40", "explain 1020 1 1"])
         assert "DWARF u32 add_tax(u32 units)" in row["scope"]
         assert row["limited"] and text(row) == expected[0] and text(tail) == expected[1]
         assert row["lines"][0]["rva"] == asm["lines"][0]["rva"] == 0x1027

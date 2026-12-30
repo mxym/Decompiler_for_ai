@@ -104,8 +104,8 @@ def call_results(exe, path):
         path.write_bytes(image)
         site = entry+len(start)
         focus = f"explain call:rva:{site:x} 1"
-        commands = [focus, "next", "calls entry 8", "explain entry 64", "decompile entry 64",
-                    "function-asm entry 64", focus, "next", "asm @1 2"]
+        commands = [focus, "next", "calls entry 8", "explain entry 64", "explain detail=full entry 64",
+                    "asm func:entry 64", focus, "next", "asm @1 2"]
         first, second, calls, whole, detail, raw, again, following, pair = query(exe, path, commands)
         assert first == again and following == second
         assert [row["rva"] for row in calls["lines"]] == [site]
@@ -168,7 +168,7 @@ def conditional_moves(exe, path):
     for code, row in zip(bad, rows[len(good):]):
         text = listing(row)
         assert "cmov(" not in text and "cmov" in text, (code, text)
-    commands = ["explain entry 64", "decompile entry 64", "function-asm entry 64"]
+    commands = ["explain entry 64", "explain detail=full entry 64", "asm func:entry 64"]
     compact, detail, raw = query(exe, path, commands)
     assert listing(compact) == listing(rows[0])
     assert listing(detail).count("cmovnz") == listing(raw).count("cmovnz") == 2
@@ -260,7 +260,7 @@ def cases(exe, path):
             actual = x if negated & sign else negated
             assert actual == abs(x-2*sign if x >= sign else x)
 
-    commands = ["explain entry 64", "decompile entry 64", "function-asm entry 64"]
+    commands = ["explain entry 64", "explain detail=full entry 64", "asm func:entry 64"]
     brief, detail, raw = query(exe, path, commands)
     assert "abs(" in listing(brief) and "cmovs" in listing(detail) and "cmovs" in listing(raw)
     assert query(exe, path, commands[::-1])[::-1] == [brief, detail, raw]

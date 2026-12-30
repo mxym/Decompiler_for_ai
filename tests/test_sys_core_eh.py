@@ -241,7 +241,7 @@ def check_seh_page(exe, path):
     data[0x232:0x234] = bytes.fromhex("eb ec")
     path.write_bytes(data)
     exact = "explain call:rva:1020 1"
-    a, b, c = run(exe, path, [exact, "explain 1020 1", exact], mode="--session-compact")
+    a, b, c = run(exe, path, [exact, "explain 1020 1", exact], mode="--session")
     assert text(a) == text(b) == text(c) == "call +0x10b0", (a, b, c)
     assert "shared EH block" in a["scope"] and a["next_skip"] == 1, a
     assert a["lines"][0]["rva"] == 0x1020, a
@@ -366,7 +366,7 @@ def check_exits(exe, path):
             code += b"\xff\x15"+struct.pack("<i", 0x2080-site-6) if indirect else branch(0xe8, site, 0x10d0)
             code += bytes.fromhex("48 83 c4 28 c3")
             path.write_bytes(fixture(code, name="RaiseException", dll="KERNEL32.dll"))
-            calls, raw, refs, repeat = run(exe, path, ["calls entry", "function-asm entry",
+            calls, raw, refs, repeat = run(exe, path, ["calls entry", "asm func:entry",
                                                        "xref 10e0", "calls entry"])
             assert calls == repeat and len(calls["lines"]) == (1 if stop else 2), (setup, calls)
             assert ("noreturn" in text(raw)) == stop, (setup, raw)
@@ -378,7 +378,7 @@ def check_exits(exe, path):
                                         ("private.dll", "longjmp", False),
                                         ("vcruntime140.dll", "__intrinsic_setjmp", False)):
             path.write_bytes(fixture(code, name=symbol, dll=provider))
-            raw, = run(exe, path, ["function-asm entry"])
+            raw, = run(exe, path, ["asm func:entry"])
             assert ("noreturn" in text(raw)) == stop, (provider, symbol, raw)
 
 
@@ -454,7 +454,7 @@ def check_nested_cold(exe, path):
             data, pc = nested_cold(saved, broken=fault)
             path.write_bytes(data)
             a, b, c, raw, page, repeat = run(exe, path, [
-                "calls direct:entry 128", "handlers entry", "handlers 1050", "function-asm entry 50",
+                "calls direct:entry 128", "handlers entry", "handlers 1050", "asm func:entry 50",
                 "calls direct:entry 2 2", "calls direct:entry 128"])
             expect = [pc]
             if not fault:
@@ -470,9 +470,9 @@ def check_nested_cold(exe, path):
             assert not any(0x1050 <= x["rva"] < 0x109c for x in raw["lines"]), raw
             assert len(b["lines"]) == 1 and len(c["lines"]) == 4, (b, c)
             if fault in ("", "short"):
-                commands = ["calls direct:entry 128", "explain @call:3 1", "decompile @call:3 1",
+                commands = ["calls direct:entry 128", "explain @call:3 1", "explain detail=full @call:3 1",
                             "handlers @call:3 1", "asm @call:3 1"]
-                raw_lines = subprocess.check_output([exe, path, "--session-compact", "--json-v2"],
+                raw_lines = subprocess.check_output([exe, path, "--session", "--json=v2"],
                                                     input=("\n".join(commands)+"\n").encode()).splitlines()
                 result, *pages = map(json.loads, raw_lines)
                 assert (result["coverage"]["status"] == "partial") == bool(fault), result
@@ -539,7 +539,7 @@ def check_cleanup_calls(exe, path):
         data[0x218:0x218+len(pad)] = pad
         path.write_bytes(data)
         query = f"explain call:rva:{pc:x} 1"
-        row, full, repeat = run(exe, path, [query, "explain entry 32", query], mode="--session-compact")
+        row, full, repeat = run(exe, path, [query, "explain entry 32", query], mode="--session")
         assert text(row).startswith("EH ") and text(row) == text(repeat), (row, repeat)
         assert ("EH sub_1050(" in text(row)) == ("EH sub_1050(" in text(full)), (row, full)
         return "EH sub_1050(" in text(row)

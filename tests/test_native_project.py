@@ -9,6 +9,7 @@ import tempfile
 from test_native_query import program
 from test_native_elf import image as elf
 from test_native_macho import image as macho
+from cli_views import view_args
 
 
 def check(exe, root):
@@ -57,7 +58,7 @@ Invoice+24 u32 state
     original = project.read_bytes()
 
     def query(*args, error=False, use=True):
-        cmd = [exe, image, *args, "--json", "--json-errors"]
+        cmd = [exe, image, *args, "--json=v1"]
         if use:
             cmd.append("--project=" + str(project))
         p = subprocess.run(cmd, env=env, capture_output=True, timeout=30)
@@ -76,7 +77,7 @@ Invoice+24 u32 state
     assert "project u32 subtotal(Invoice* bill)" in query("--explain=1000")["scope"]
     assert "账单入口" in str(query("--asm=caller")["lines"])
     assert "subtotal" in str(query("--calls=caller")["lines"])
-    assert "subtotal" in str(query("--decompile=caller")["lines"])
+    assert "subtotal" in str(query("--explain=caller", "--detail=full")["lines"])
     assert "rax->quantity" in body("total"), body("total")
     for name in ("shorter", "longer", "untyped", "replaced"):
         assert "quantity" not in body(name), (name, body(name))
@@ -86,12 +87,12 @@ Invoice+24 u32 state
     assert query("--bytes=subtotal") == query("--bytes=1000", use=False)
     assert query("--xref=subtotal")["lines"] == [{"rva": 0x1030, "text": "call // 账单入口"}]
     assert query("--xref=1000", use=False)["lines"] == [{"rva": 0x1030, "text": "call"}]
-    assert query("--function-asm=read_tier")["lines"] == query("--function-asm=1010", use=False)["lines"]
+    assert query("--asm=func:read_tier")["lines"] == query("--asm=func:1010", use=False)["lines"]
     assert "n + 7" in body("name:fee")
     assert "bill" not in str(query("--explain=1000", use=False))
     assert query("--asm=fee", error=True)
     assert query("--asm=subtotal", use=False, error=True)
-    cmd = [exe, image, "--session-compact", "--project=" + str(project)]
+    cmd = [exe, image, "--json=v1", "--session", "--project=" + str(project)]
     out = subprocess.check_output(cmd, env=env, timeout=30,
                                   input=b"explain post 1\nnext\nnext\nexplain read_tier\nexplain read_tier\n")
     pages = list(map(json.loads, out.splitlines()))
@@ -136,7 +137,7 @@ def check_declared_arrays(exe, root):
     array = "Order+0xa u16 line.data[4]\n"
 
     def query(mode, entry=entries[0], *, declared=True, error=False):
-        cmd = [exe, image, f"--{mode}={entry:x}", "--json", "--json-errors", "--gpu=off"]
+        cmd = [exe, image, *view_args(mode, f"{entry:x}"), "--json=v1", "--gpu=off"]
         if declared:
             cmd.append("--project=" + str(project))
         p = subprocess.run(cmd, env=env, capture_output=True, timeout=30)
@@ -154,9 +155,9 @@ def check_declared_arrays(exe, root):
     assert shown["lines"][0]["rva"] == entries[0], shown
     assert query("fields")["lines"] == [{"rva": entries[0], "text": "order->line.data[2] +0xe read16"}]
     for entry in entries:
-        raw_reply = query("function-asm", entry, declared=False)
+        raw_reply = query("asm func:", entry, declared=False)
         assert raw_reply["lines"][0]["rva"] == entry, raw_reply
-        assert query("function-asm", entry)["lines"] == raw_reply["lines"]
+        assert query("asm func:", entry)["lines"] == raw_reply["lines"]
     for entry in entries[1:]:  # One-past-end, misalignment, other widths, runtime subscript.
         for mode in ("explain", "fields"):
             answer = query(mode, entry)
@@ -228,7 +229,7 @@ def check_declared_arrays(exe, root):
                         (13, "counts[2] +0x10 read32"), (15, "totals[2] +0x10 read64")):
         site = sites[i]
         assert query("fields", site)["lines"] == [{"rva": site, "text": "item->" + evidence}]
-        assert query("function-asm", site)["lines"] == query("function-asm", site, declared=False)["lines"]
+        assert query("asm func:", site)["lines"] == query("asm func:", site, declared=False)["lines"]
 
 
 if __name__ == "__main__":

@@ -32,10 +32,10 @@ def probe(exe, file, setup, target, helpers=None, *, end="4883c408 c3", tail=Fal
     entries = {0x1000: caller, 0x1080: B(target), **(helpers or {})}
     file.write_bytes(framed_elf(entries))
     main = "explain 1000 96"
-    ask = [main, "function-asm 1000 96"]
+    ask = [main, "asm func:1000 96"]
     if not tail:
         ask += [f"explain call:0x{site:x} 1"]
-    first, raw, *other = run(exe, file, ask+[main], mode="--session-compact")
+    first, raw, *other = run(exe, file, ask+[main], mode="--session")
     assert text(first) == text(other[-1]) and "sub_1080(" not in text(raw), (first, raw, other)
     if not tail:
         assert ("sub_1080(" in text(first)) == ("sub_1080(" in text(other[0])), (first, other)
@@ -81,8 +81,8 @@ def check_imports(exe, file):
                 ("getpid", dict(prefix="bf03000000"), "")]:
             ip = imported(file, name, indirect=indirect, **options)
             ask = f"explain call:0x{ip:x} 1"
-            one, raw, all_rows, again = run(exe, file, [ask, "function-asm 1000 32", "explain 1000 32", ask],
-                                            mode="--session-compact")
+            one, raw, all_rows, again = run(exe, file, [ask, "asm func:1000 32", "explain 1000 32", ask],
+                                            mode="--session")
             target = "got:"+name if indirect else "sub_1050"
             assert target+"("+args+")" in text(all_rows), (name, indirect, all_rows)
             assert target+"(" not in text(raw) and text(one) == text(again), (raw, one, again)
@@ -105,10 +105,10 @@ def check_imports(exe, file):
                 ("strlen", dict(defined=True)), ("strlen", dict(missing=True)),
                 ("strlen", dict(flags=2)), ("printf", {}), ("open", {}), ("setjmp", {})]:
             imported(file, name, indirect=indirect, **options)
-            row, = run(exe, file, ["explain 1000 32"], mode="--session-compact")
+            row, = run(exe, file, ["explain 1000 32"], mode="--session")
             assert "sub_1050(" not in text(row) and "got:"+name+"(" not in text(row), row
     imported(file, "strlen", duplicate=True)
-    row, = run(exe, file, ["explain 1000 32"], mode="--session-compact")
+    row, = run(exe, file, ["explain 1000 32"], mode="--session")
     assert "sub_1050(" not in text(row), row
 
 
@@ -133,9 +133,9 @@ def focus_constants(exe, file):
         ip = imported(file, "memcpy", prefix=setup)
         one = f"explain call:0x{ip:x} 1"
         all_rows = "explain 0x1000 32"
-        commands = [one, all_rows, one, "function-asm 0x1000 32", all_rows]
+        commands = [one, all_rows, one, "asm func:0x1000 32", all_rows]
         result = subprocess.check_output(
-            [exe, file, "--session-compact", "--gpu=off", "--source-map"],
+            [exe, file, "--json=v1", "--session", "--gpu=off", "--source-map"],
             input=("\n".join(commands)+"\n").encode(), timeout=30)
         cold, body, warm, raw, again = map(json.loads, result.splitlines())
         assert "got:memcpy" in text(cold) and text(cold) == text(warm), (setup, cold, warm)
@@ -149,7 +149,7 @@ def focus_constants(exe, file):
             assert "rdx=42" not in text(cold), (setup, cold)
     # Argument positions five and six are GPRs, not Win64 stack slots.
     ip = imported(file, "mmap", prefix="41b908000000 89db")
-    row, = run(exe, file, [f"explain call:0x{ip:x} 1"], mode="--session-compact")
+    row, = run(exe, file, [f"explain call:0x{ip:x} 1"], mode="--session")
     assert "r9=8" in text(row) and "rsp+" not in text(row), row
 
 
@@ -167,9 +167,9 @@ def positions(exe, file):
             ("4889df", "85c0 7403 4889c7", "rbx")]:
             pc = imported(file, "strlen", indirect=indirect, prefix=mov, after=after)
             ask = f"explain call:{pc:#x} 1"
-            requests = [ask, "function-asm 1000 32", "explain 1000 48", ask]
+            requests = [ask, "asm func:1000 32", "explain 1000 48", ask]
             result = subprocess.check_output(
-                [exe, file, "--session-compact", "--source-map", "--gpu=off"],
+                [exe, file, "--json=v1", "--session", "--source-map", "--gpu=off"],
                 input=("\n".join(requests)+"\n").encode(), timeout=30)
             one, raw, page, again = map(json.loads, result.splitlines())
             assert one["lines"] == again["lines"], (one, again)
@@ -195,8 +195,8 @@ def scalar_arguments(exe, file):
                 ("calloc", "bf04000000 48890c24 be13000000", "4,19", [0x1001, 0x1006, 0x100a])):
             pc = imported(file, name, prefix=setup, indirect=indirect)
             target = "got:"+name if indirect else "sub_1050"
-            commands = [f"explain call:{pc:x} 1", "explain 1000 32", "function-asm 1000 32"]
-            result = subprocess.check_output([exe, file, "--session-compact", "--source-map", "--gpu=off"],
+            commands = [f"explain call:{pc:x} 1", "explain 1000 32", "asm func:1000 32"]
+            result = subprocess.check_output([exe, file, "--json=v1", "--session", "--source-map", "--gpu=off"],
                                              input=("\n".join(commands+commands[::-1])+"\n").encode(), timeout=30)
             answers = list(map(json.loads, result.splitlines()))
             assert [a["lines"] for a in answers[:3]] == [a["lines"] for a in answers[:2:-1]]
@@ -221,7 +221,7 @@ def scalar_arguments(exe, file):
                 ("bf2d000000 40b709", ""), ("bf2d000000 ffd3", ""),
                 (diamond("bf2d000000","bf2e000000"), "")):
             pc = imported(file, "malloc", indirect=indirect, prefix=setup, after=after)
-            one, body = run(exe, file, [f"explain call:{pc:x} 1", "explain 1000 32"], mode="--session-compact")
+            one, body = run(exe, file, [f"explain call:{pc:x} 1", "explain 1000 32"], mode="--session")
             target = "got:malloc" if indirect else "sub_1050"
             for page in (one, body):
                 assert target+"(45)" not in text(page), (setup, after, page)
@@ -233,7 +233,7 @@ def scalar_arguments(exe, file):
         # and the physical register in the one-row result.
         for store, expr in (("48893c24", "[rsp]=rdi"), ("48890c3c", "[rsp+45]=rcx")):
             pc = imported(file, "malloc", indirect=indirect, prefix="bf2d000000 "+store)
-            one, body = run(exe, file, [f"explain call:{pc:x} 1", "explain 1000 32"], mode="--session-compact")
+            one, body = run(exe, file, [f"explain call:{pc:x} 1", "explain 1000 32"], mode="--session")
             assert target+"(rdi=45)" in text(one), one
             listing = text(body)
             assert listing.index("edi=45") < listing.index(expr) < listing.index(target+"(45)"), listing

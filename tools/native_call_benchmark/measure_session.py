@@ -20,13 +20,13 @@ def tasks(binary, sites):
     entries = spread(sorted({r["caller"] for r in sites.values()}), 64)
     targets = spread(sorted({r["target"] for r in sites.values()}), 64)
     pcs = spread(sorted(int(pc) for pc, r in sites.items() if strict(r)), 64)
-    for label in ("explain", "asm", "function-asm", "fields", "calls direct"):
-        yield label, [f"{label} rva:{e:x}" if label != "calls direct" else f"calls direct:rva:{e:x}"
-                      for e in entries]
+    for label, prefix in (("explain", "explain "), ("asm", "asm "), ("asm func", "asm func:"),
+                          ("fields", "fields "), ("calls direct", "calls direct:")):
+        yield label, [f"{prefix}rva:{e:x}" for e in entries]
     yield "xref call", [f"xref call:rva:{e:x}" for e in targets]
     yield "explain call", [f"explain call:rva:{e:x} 1" for e in pcs]
     yield "origin", [f"origin rva:{pc:x},rcx" for pc in pcs]
-    yield "search-in", [f"search-in .rdata {word}" for word in words_for(pe.get_data(start, size))]
+    yield "search", [f"search region=.rdata {word}" for word in words_for(pe.get_data(start, size))]
     yield "switch", [f"explain rva:{pc:x}[*]" for pc in sorted(tables(pe, ranges))]
 
 

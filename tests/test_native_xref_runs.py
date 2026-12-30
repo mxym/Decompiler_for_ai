@@ -25,7 +25,7 @@ def xref_page(raw):
 
 
 def session(exe, sample, cache, commands, **env):
-    rows = subprocess.check_output([exe, sample, "--session"], input="".join(c + "\n" for c in commands).encode(),
+    rows = subprocess.check_output([exe, sample, "--json=v1", "--session=full"], input="".join(c + "\n" for c in commands).encode(),
                                    env=dict(os.environ, DFA_CACHE=str(cache), **env), timeout=180)
     return [xref_page(line) for line in rows.splitlines()]
 
@@ -298,7 +298,7 @@ def above_disk_quota(exe, root):
     else:
         import fcntl
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    with subprocess.Popen([exe, sample, "--session"], env=dict(os.environ, DFA_CACHE=str(busy_cache)),
+    with subprocess.Popen([exe, sample, "--json=v1", "--session=full"], env=dict(os.environ, DFA_CACHE=str(busy_cache)),
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         query = f"xref {address(nearby):x} 1\n".encode()
         for attempt in range(2):

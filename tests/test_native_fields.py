@@ -12,6 +12,7 @@ from test_native_elf import framed
 from test_native_elf import image as elf
 from test_native_macho import image as macho
 from test_native_query import image, program
+from cli_views import session_row
 
 
 def check_loaded_object(exe, root):
@@ -36,7 +37,7 @@ def check_loaded_object(exe, root):
         return entry, site
 
     def read(*commands, typed=False):
-        args = [exe, path, "--session-compact", "--gpu=off"]
+        args = [exe, path, "--json=v1", "--session", "--gpu=off"]
         if typed:
             args.append("--project="+str(project))
         out = subprocess.check_output(args, env=env, input=("\n".join(commands)+"\n").encode(), timeout=30)
@@ -83,7 +84,7 @@ def check_loaded_object(exe, root):
     install()
     outer = "1020 u32 getFee(Order* order)\nOrder+8 Item* item\nItem+4 u32 price\n"
     project.write_text(outer + "1010 u32 read(Item* part)\n1010 ; from child\n")
-    whole, body, again = read("fields getFee", "decompile getFee", "fields getFee", typed=True)
+    whole, body, again = read("fields getFee", "explain detail=full getFee", "fields getFee", typed=True)
     assert whole == again and "order->item->price" in str(whole) and "from child" in str(whole), whole
     assert "order->item->price" not in str(body), body
     for text in [outer+"1010 u32 read(u32 key)\n", outer+"1010 u32 read(Other* part)\n",
@@ -101,12 +102,12 @@ def check_object_inputs(exe, root):
         path.write_bytes(program([bytes.fromhex(body)])[0])
 
     def read(*commands):
-        out = subprocess.check_output([exe, path, "--session-compact"], env=env,
+        out = subprocess.check_output([exe, path, "--json=v1", "--session"], env=env,
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return list(map(json.loads, out.splitlines()))
 
     def body():
-        answer, = read("decompile 1000 40")
+        answer, = read("explain detail=full 1000 40")
         return "\n".join(row["text"] for row in answer["lines"])
 
     # The original RCX is dead when RBX supplies the other two addresses.
@@ -121,7 +122,7 @@ def check_object_inputs(exe, root):
     assert page["lines"] == [{"rva": 0x1004, "text": "eax=[arg1+4]"}], page
     assert raw["lines"][0]["rva"] == 0x1004 and "rcx" in str(raw["lines"]), raw
     assert "mem32[arg1+8]" in body()
-    view = json.loads(subprocess.check_output([exe, path, "--explain=entry", "--from=1001", "--json"],
+    view = json.loads(subprocess.check_output([exe, path, "--explain=entry", "--from=1001", "--json=v1"],
                                               env=env, timeout=30))
     assert "fragment" in view["scope"] and "arg1" not in str(view["lines"]), view
 
@@ -220,7 +221,7 @@ def check_home_inputs(exe, root):
         return addresses[2:]
 
     def session(commands, *args):
-        out = subprocess.check_output([exe, path, "--session", "--gpu=off", *args], env=env,
+        out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *args], env=env,
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return list(map(json.loads, out.splitlines()))
 
@@ -231,7 +232,7 @@ def check_home_inputs(exe, root):
         assert [x["text"] for x in row["lines"]] == expected, (pre, tail, row)
     labels = root / "homes.dfa"
     labels.write_text(f"{addresses[0]:x} u32 units(u32 code, Item* item)\nItem+12 u32 units\n")
-    named, raw = session([f"fields {addresses[0]:x}", f"function-asm {addresses[0]:x}"], "--project="+str(labels))
+    named, raw = session([f"fields {addresses[0]:x}", f"asm func:{addresses[0]:x}"], "--project="+str(labels))
     assert [x["text"] for x in named["lines"]] == ["item->units +0xc read32"], named
     assert "item->units" not in str(raw)
 
@@ -384,7 +385,7 @@ def check_first_slot_inputs(exe, root):
     addr = addresses[1]
     queries = [f"fields {ip:x}" for ip in addresses[1:]]
     queries += [f"explain {addr:x}", f"fields {addr:x} 1", "next", f"explain {addr:x}"]
-    out = subprocess.check_output([exe, path, "--session", "--gpu=off"], env=env,
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], env=env,
                                   input=("\n".join(queries)+"\n").encode(), timeout=30)
     *rows, before, first, second, after = map(json.loads, out.splitlines())
     assert len(rows) == len(cases)
@@ -520,7 +521,7 @@ def check_slot_writes(exe, root):
     entries = entries[2::2]
 
     def run(commands, *args):
-        raw = subprocess.check_output([exe, path, "--session", "--gpu=off", *args], env=env,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *args], env=env,
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return list(map(json.loads, raw.splitlines()))
 
@@ -535,8 +536,8 @@ def check_slot_writes(exe, root):
     decl = "u32 update(Item* old, Item* replacement)\n"
     project.write_text(f"{entries[0]:x} {decl}Item+52 u32 count\n", encoding="ascii")
     ip = entries[0]
-    small, full, raw, fields = run([f"explain {ip:x} 40", f"decompile {ip:x} 40",
-                                   f"function-asm {ip:x} 40", f"fields {ip:x}"], "--project="+str(project))
+    small, full, raw, fields = run([f"explain {ip:x} 40", f"explain detail=full {ip:x} 40",
+                                   f"asm func:{ip:x} 40", f"fields {ip:x}"], "--project="+str(project))
     for answer in (small, full, fields):
         assert "replacement->count" in str(answer) and "old->count" not in str(answer), answer
     assert "replacement->count" not in str(raw)
@@ -549,7 +550,7 @@ def check_joined_bases(exe, root):
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
     def ask(*commands, args=()):
-        raw = subprocess.check_output([exe, path, "--session", "--gpu=off", *args], env=env,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *args], env=env,
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return list(map(json.loads, raw.splitlines()))
 
@@ -746,7 +747,7 @@ def check_pointer_choices(exe, root):
     path.write_bytes(data)
 
     def run(commands, *args):
-        raw = subprocess.check_output([exe, path, "--session", "--gpu=off", *args], env=env,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *args], env=env,
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return list(map(json.loads, raw.splitlines()))
 
@@ -833,7 +834,7 @@ def check_bound_helpers(exe, root):
     addresses = write(bodies, range(1, len(bodies)))[1:]
 
     def query(*commands):
-        raw = subprocess.check_output([exe, path, "--session", "--gpu=off"], env=env,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], env=env,
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return list(map(json.loads, raw.splitlines()))
 
@@ -894,7 +895,7 @@ def check_bound_helpers(exe, root):
         caller.extend(bytes.fromhex("48 83 c4 20 5b c3"))
         write(bodies+[caller], range(1, len(sites)-1), caller_info, callee_info)
         commands = f"fields {entry:x} 128\nfields {entry:x} 128\n"
-        raw = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(),
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands.encode(),
                                       env=env, timeout=30)
         first, second = map(json.loads, raw.splitlines())
         assert first == second and "error" not in first and not first["limited"], first
@@ -937,7 +938,7 @@ def check_bound_helpers(exe, root):
     entries = install(order)
     for indices in (list(range(len(entries))), list(reversed(range(len(entries))))):
         commands = "".join(f"fields {entries[i]:x} 100\n" for i in indices)
-        replies = subprocess.check_output([exe, path, "--session", "--gpu=off"], env=env,
+        replies = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], env=env,
                                           input=commands.encode(), timeout=30).splitlines()
         assert len(replies) == len(order)
         for i, reply in zip(indices, replies):
@@ -959,8 +960,8 @@ def check_bound_helpers(exe, root):
     _, (_, target, entry) = program(helpers + [b"\xc3"])
     jump = b"\xe9" + struct.pack("<i", target-entry-5)
     write(helpers + [jump], [1])
-    commands = f"fields {entry:x}\nfunction-asm {target:x}\nfields {target:x}\nfields {entry:x}\n"
-    raw = subprocess.check_output([exe, path, "--session", "--gpu=off"], env=env,
+    commands = f"fields {entry:x}\nasm func:{target:x}\nfields {target:x}\nfields {entry:x}\n"
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], env=env,
                                   input=commands.encode(), timeout=30)
     via, listing, direct, repeated = map(json.loads, raw.splitlines())
     assert via == repeated and via["lines"] == direct["lines"], via
@@ -979,7 +980,7 @@ def check_bound_helpers(exe, root):
         _, (_, target, entry) = program(helpers + [b"\xc3"])
         jump = b"\xe9" + struct.pack("<i", target-entry-5)
         write(helpers + [jump], [1])
-        row = json.loads(subprocess.check_output([exe, path, "--session", "--gpu=off"], env=env,
+        row = json.loads(subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], env=env,
                                                 input=f"fields {entry:x}\n".encode(), timeout=30))
         assert [x["text"] for x in row["lines"]] == [f"arg1+0x{k:x} read32" for k in expected], row
         assert "partial: callee" in row["scope"] and reason in row["scope"], row
@@ -1021,7 +1022,7 @@ def check_index_arithmetic(exe, root):
     # The generator knows the radix. 0x5760, for example, is unrelated
     # to the decimal JSON value 5760 (= 0x1680) emitted much earlier.
     commands = "".join(f"fields 0x{ip:x}\nexplain 0x{ip:x}\n" for ip in ips[1:])
-    raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
                                   input=commands.encode(), timeout=60)
     lines = raw.splitlines()
     assert len(lines) == 2 * len(cases)
@@ -1033,7 +1034,7 @@ def check_index_arithmetic(exe, root):
 
 
 def index_views(exe, path, *commands):
-    raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=30)
     result = list(map(json.loads, raw.splitlines()))
     assert len(result) == len(commands)
@@ -1106,7 +1107,7 @@ def check_index_choices(exe, root):
     data[0x230:0x230+len(code)] = code
     struct.pack_into("<I", data, 0x334, len(code))
     path.write_bytes(data)
-    whole, _, repeat, raw = index_views(exe, path, "fields 1030", "explain 1030", "fields 1030", "function-asm 1030")
+    whole, _, repeat, raw = index_views(exe, path, "fields 1030", "explain 1030", "fields 1030", "asm func:1030")
     assert whole == repeat and whole["lines"] == [{"rva": 0x1037, "text": dynamic+pair}], whole
     assert "rdi+rax*8" in str(raw), raw
 
@@ -1312,7 +1313,7 @@ def check_literal_indices(exe, root):
     path.write_bytes(data)
     at = ips[1]
     def ask(commands, *options):
-        raw = subprocess.check_output([exe, path, "--session-compact", *options],
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session", *options],
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         result = list(map(json.loads, raw.splitlines()))
         assert len(commands) == len(result) and all("lines" in r for r in result), result
@@ -1325,7 +1326,7 @@ def check_literal_indices(exe, root):
         assert field.startswith(f"arg1[{reg}]"), (code, field)
     assert results[-2].startswith("arg1+0x14 read/write32 write@"), results[-2]
     guarded = ips[1+next(i for i,(code,_) in enumerate(fixed) if code.startswith("48 83 fa 05 75"))]
-    brief, field, assembly = ask([f"{name} {guarded:x}" for name in ("explain", "fields", "function-asm")])
+    brief, field, assembly = ask([session_row(name, f"{guarded:x}") for name in ("explain", "fields", "asm func:")])
     assert "arg2 != 5" in brief and "mem32[arg1 + 28]" in brief and field == "arg1+0x1c read32", (brief, field)
     assert "rdx*4" in assembly and "cmp rdx" in assembly, assembly
     flags, reload, _, reuse = ask([f"explain {ip:x}" for ip in ips[-4:]])
@@ -1335,7 +1336,7 @@ def check_literal_indices(exe, root):
 
     # Reordering queries must not change the machine operands or lose a
     # declared field. The constant belongs to the use, never to the SIB.
-    cmds = [f"{name} {at:x}" for name in ("function-asm", "fields", "explain", "decompile", "function-asm")]
+    cmds = [session_row(name, f"{at:x}") for name in ("asm func:", "fields", "explain", "explain detail=full", "asm func:")]
     raw, field, brief, full, again = ask(cmds)
     assert raw == again and "imul" in raw and "rcx+rax" in raw, raw
     assert field == results[0] and brief == "return mem32[arg1 + 20]" and brief in full, (brief, full)
@@ -1365,8 +1366,8 @@ def check_guarded_entry_slot(exe, root):
         data[0x230:0x230+len(raw)]=raw
         struct.pack_into("<I",data,0x334,len(raw))
         path.write_bytes(data)
-        for mode in ("--session","--session-compact"):
-            output=subprocess.check_output([exe,path,mode,"--gpu=off"],
+        for mode in ("--session=full","--session"):
+            output=subprocess.check_output([exe,path, "--json=v1",mode,"--gpu=off"],
                 input=b"fields 1030 20\nfields 1030 1\nnext\n",env=env,timeout=30)
             full,first,tail=map(json.loads,output.splitlines())
             assert not full["limited"],full
@@ -1405,7 +1406,7 @@ def check(exe, root):
     env=dict(os.environ,DFA_CACHE=str(root/"cache"))
 
     def query(*args):
-        p=subprocess.run([exe,path,*args,"--json","--json-errors"],capture_output=True,env=env,timeout=30)
+        p=subprocess.run([exe,path,*args,"--json=v1"],capture_output=True,env=env,timeout=30)
         assert p.returncode==0,p
         return json.loads(p.stdout)
 
@@ -1428,7 +1429,7 @@ def check(exe, root):
     assert pages[0]["next_skip"]==2 and not pages[1]["limited"]
     assert pages[0]["lines"]+pages[1]["lines"]==query("--fields=entry")["lines"]
     commands=b"explain entry\nfields entry 2\nnext\nasm @1 1\nfields entry 20\n"
-    replies=list(map(json.loads,subprocess.check_output([exe,path,"--session-compact"],input=commands,env=env).splitlines()))
+    replies=list(map(json.loads,subprocess.check_output([exe,path, "--json=v1","--session"],input=commands,env=env).splitlines()))
     assert [x["text"] for x in replies[4]["lines"]]==accesses,replies
     assert replies[3]["lines"][0]["rva"]==0x1008,replies
 
@@ -1618,7 +1619,7 @@ def check(exe, root):
     pe("89 d0 89 41 08 48 8b 42 08 c3")
     assert fields(0x1000,project)==["bill->paid +0x8 write32"]
     pe("48 85 c9 74 04 89 51 08 c3 c3")
-    assert "bill" in str(query("--decompile=update",project)["lines"])
+    assert "bill" in str(query("--explain=update", "--detail=full",project)["lines"])
     labels.write_text("1000 u32 tier(Invoice* bill)\nInvoice+0 Customer* buyer\nCustomer+4 u16 grade\n")
     pe("48 89 c8 48 83 c0 10 8b 40 04 c3")
     assert fields()==["arg1+0x14 read32"]
@@ -1686,7 +1687,7 @@ def check(exe, root):
         assert "edx+=[bill+12]" in text and "[bill+12]=edx" in text and "wrongTax" not in text,text
         assert query("--fields=adjust",project)["lines"]==[
             {"rva":0x1022,"text":"bill+0xc read/write32 write@+1025"}]
-        assert query("--function-asm=1010",project)["lines"]==query("--function-asm=1010")["lines"]
+        assert query("--asm=func:1010",project)["lines"]==query("--asm=func:1010")["lines"]
     # Do not invent the original base through a changed frame, an
     # overwritten spill, a branch, a nested pointer or a derived address.
     for code,raw in (
@@ -1722,7 +1723,7 @@ def check(exe, root):
         (0x100d,"arg1+0x10 read64 f64 input to comisd")],numeric
     commands=b"fields entry 2\nnext\nasm @1 1\n"
     first,rest,raw=map(json.loads,subprocess.check_output(
-        [exe,path,"--session-compact"],input=commands,env=env).splitlines())
+        [exe,path, "--json=v1","--session"],input=commands,env=env).splitlines())
     assert first["lines"]+rest["lines"]==numeric
     assert raw["lines"][0]["rva"]==0x1009 and "ucomiss" in raw["lines"][0]["text"]
     # Conversions report the source width, not that of the result.
@@ -1772,8 +1773,8 @@ def check(exe, root):
     compact=body()
     assert "rsp" not in compact and "push" not in compact and "pop" not in compact,compact
     assert compact.count("ret")==2 and "[rcx+8]" in compact and "[rcx+16]" in compact,compact
-    for option in ("--decompile=entry","--function-asm=entry"):
-        full=str(query(option,"--native-limit=80")["lines"])
+    for option in (("--explain=entry","--detail=full"), ("--asm=func:entry",)):
+        full=str(query(*option,"--native-limit=80")["lines"])
         assert "push" in full and full.count("pop")==2 and "rsp" in full,full
     for case in (two.replace("74 09","74 07"),           # edge skips the restore
                  two[:-5]+"5f c3",                      # wrong saved register
@@ -1799,7 +1800,7 @@ def check(exe, root):
     assert "v0 = total(bill)" in typed and "v1 = bill->paid" in typed,typed
     # EAX and the surviving pointer used at +1019 are distinct. Never
     # mistake an original parameter, field, or callee for a local ID.
-    raw=query("--function-asm=net",project)["lines"]
+    raw=query("--asm=func:net",project)["lines"]
     for arg,target,member,result,loaded in (
         ("v0","total","paid","v1","v2"),
         ("v1","total","paid","v0","v2"),
@@ -1816,16 +1817,16 @@ def check(exe, root):
         assert reply["lines"]==[{"rva":0x1014,"text":"\n".join(rows)}],reply
         if arg!="v0" or target!="total":
             continue
-        assert query("--function-asm=net",project)["lines"]==raw
+        assert query("--asm=func:net",project)["lines"]==raw
         assert {"rva":0x1019,"text":"v0->paid +0x14 read32"} in query("--fields=net",project)["lines"]
-        for order in (["explain","decompile"],["decompile","explain"]):
+        for order in (["explain","explain detail=full"],["explain detail=full","explain"]):
             cmds=[mode+" net" for mode in order]+["explain net 1","next","asm @1 1","explain net"]
-            out=subprocess.check_output([exe,path,"--session",project],env=env,timeout=30,
+            out=subprocess.check_output([exe,path, "--json=v1","--session=full",project],env=env,timeout=30,
                                         input=("\n".join(cmds)+"\n").encode())
             x,y,one,two,asm,again=map(json.loads,out.splitlines())
             answers=dict(zip(order,(x,y)))
             assert answers["explain"]["lines"]==again["lines"]==reply["lines"]
-            assert answers["decompile"]["lines"]==[{"rva":0x1014,"text":";\n".join(rows)+";"}]
+            assert answers["explain detail=full"]["lines"]==[{"rva":0x1014,"text":";\n".join(rows)+";"}]
             assert one["lines"]==[{"rva":0x1014,"text":rows[0]}] and one["next_skip"]==1,one
             assert two["lines"]==[{"rva":0x1019,"text":rows[1]}] and two["next_skip"]==2,two
             assert asm["lines"][0]["rva"]==0x1019,asm
@@ -1849,7 +1850,7 @@ def check(exe, root):
         assert answer["lines"]==[{"rva":0x1000,"text":"bill->paid +0x14 read32"}],answer
         assert "possible callee accesses via load at +0x1014" in answer["scope"],answer
         assert fields(at)==["arg1+0x14 read32"]
-        answers=list(map(json.loads,subprocess.check_output([exe,path,"--session",project],
+        answers=list(map(json.loads,subprocess.check_output([exe,path, "--json=v1","--session=full",project],
                     input=b"explain read\nfields read\nasm @1 1\nfields read\n",env=env).splitlines()))
         assert answers[1]==answers[3] and answers[2]["lines"][0]["rva"]==0x1000,answers
     _,at=pe("8b 42 04 c3","48 89 ca b2 01 e9 e6ffffff")
@@ -1906,7 +1907,7 @@ def check(exe, root):
     assert "mem8[&sym:arg1]" in str(query("--explain=check",project))
     data[name:name+5]=b"x+y1\0"
     path.write_bytes(data)
-    assert "image+0x2000" in str(query("--decompile=entry")["lines"])
+    assert "image+0x2000" in str(query("--explain=entry", "--detail=full")["lines"])
     assert "x+y1" not in body()
 
     for data,offset,rva in ((elf(),0x220,0x1020),(macho(),0x320,0x320)):

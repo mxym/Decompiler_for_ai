@@ -60,7 +60,7 @@ def measure(executable, binary, truth, encoder, route="list"):
         raise ValueError((binary, command, match.pattern, "missing call or page budget exhausted"))
 
     def start():
-        return subprocess.Popen([executable, binary, "--session-compact", "--gpu=off"],
+        return subprocess.Popen([executable, binary, "--session", "--json=v1", "--gpu=off"],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     # Discovery and the sequential oracle must not populate the measured

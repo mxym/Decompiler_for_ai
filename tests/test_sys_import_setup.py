@@ -55,8 +55,8 @@ def check(exe, root):
         path.write_bytes(data)
 
         def query(*options):
-            qs = b"decompile entry 100\nexplain entry 100\nexplain entry 1\ndecompile entry 100\nexplain entry 100\n"
-            result = subprocess.check_output([exe, path, "--session", "--gpu=off", *options],
+            qs = b"explain detail=full entry 100\nexplain entry 100\nexplain entry 1\nexplain detail=full entry 100\nexplain entry 100\n"
+            result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *options],
                 input=qs, timeout=20, env=dict(os.environ, DFA_CACHE=str(root/"cache")))
             a, b, _, again, second = map(json.loads, result.splitlines())
             assert a == again and b == second, (kind, b, second)
@@ -111,7 +111,7 @@ def staged_import(exe, root):
         path.write_bytes(data)
         q = f"explain call:rva:{site:x} 1"
         queries = [q, "explain entry 48", q, "explain entry 48", q]
-        a, b, c, d, e = [text(r) for r in run(exe, path, queries, mode="--session-compact")]
+        a, b, c, d, e = [text(r) for r in run(exe, path, queries, mode="--session")]
         assert a == c == e and b == d
         return a, b
 
@@ -157,8 +157,8 @@ def imported_wrapper(exe, path):
         if site_view:
             site = 0x1000+len(start)
             target = f"explain call:rva:{site:x} 1"
-            commands = [target, "explain 1000 48", "decompile 1000 48", target]
-            raw = subprocess.check_output([exe, path, "--session-compact", "--source-map"],
+            commands = [target, "explain 1000 48", "explain detail=full 1000 48", target]
+            raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--source-map"],
                                           input=("\n".join(commands)+"\n").encode())
             first, whole, plain, final = map(json.loads, raw.splitlines())
             assert all("error" not in q for q in (first, whole, plain, final)), raw
@@ -171,7 +171,7 @@ def imported_wrapper(exe, path):
                 assert text(first) in text(whole)
             return text(first)
         query = f"explain call:rva:{pc:x} 1"
-        a, b, c = run(exe, path, [query, "explain entry 48", query], mode="--session-compact")
+        a, b, c = run(exe, path, [query, "explain entry 48", query], mode="--session")
         assert text(a) == text(c)
         assert ("sub_1000()" in text(a)) == ("sub_1000()" in text(b)), (a, b)
         return text(a)

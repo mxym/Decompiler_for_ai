@@ -2,6 +2,7 @@
 import struct
 
 from test_native_query import image, program
+from cli_views import view_args
 
 
 def check_xmm(path, query, session):
@@ -228,7 +229,7 @@ def check_float_returns(path,query,session):
     bodies=[bytes.fromhex(code)+b"\xc3" for code in [p[0] for p in positive]+keep_body]
     data,entries=program(bodies)
     path.write_bytes(data)
-    views=session("".join(f"decompile {ip:x}\n" for ip in entries))
+    views=session("".join(f"explain detail=full {ip:x}\n" for ip in entries))
     for view,(_,expression) in zip(views,positive):
         assert "XMM0.f" in view["scope"] and "return "+expression+";" in str(view["lines"]),view
     for view in views[len(positive):]:
@@ -243,7 +244,7 @@ def check_float_returns(path,query,session):
               "f2 0f 10 01 f2 0f 58 02 f2 0f 5c c0"]
     data, entries = program([bytes.fromhex(code)+b"\xc3" for code in bodies])
     path.write_bytes(data)
-    results = session("".join(f"decompile {e:x}\n" for e in entries))
+    results = session("".join(f"explain detail=full {e:x}\n" for e in entries))
     expected = ["v1 = f64[arg1];\nreturn v1 + f64[arg2];",
                 "v1 = f64[arg1];\nreturn v1 - f64[arg1];",
                 "a=f32[arg1 + 4];\na*=f32[arg1];\nreturn a + f32[arg2];",
@@ -256,12 +257,12 @@ def check_float_returns(path,query,session):
     assert first["lines"][0]["text"]+"\n"+second["lines"][0]["text"] == whole["lines"][0]["text"]
 
     entry = entries[2]
-    view = query(f"--decompile={entry:x}", "--source-map")
+    view = query(f"--explain={entry:x}", "--detail=full", "--source-map")
     assert view["lines"] == [{"rva": entry, "text": expected[2],
                               "src": [[entry], [entry + 5], [entry + 9, entry + 13]]}], view
     entry = entries[-1]
-    for command in ("explain", "decompile"):
-        view = query(f"--{command}={entry:x}", "--source-map")
+    for command in ("explain", "explain detail=full"):
+        view = query(*view_args(command, f"{entry:x}"), "--source-map")
         text = expected[-1].replace(";", "") if command == "explain" else expected[-1]
         assert view["lines"] == [{"rva": entry, "text": text,
                                   "src": [[entry], [entry + 4], [entry + 8, entry + 12]]}], view
@@ -280,7 +281,7 @@ def check_float_returns(path,query,session):
             struct.pack_into("<II",case,0x98+112+5*8,0x20b0,12)
             struct.pack_into("<IIHH",case,0x4b0,0x2000,12,0xa004,0)
         path.write_bytes(case)
-        answer=query("--decompile=1000")
+        answer=query("--explain=1000", "--detail=full")
         expected="-0.0" if kind=="fixed" else "f64[image+0x2000]"
         assert "return arg1 + "+expected+";" in str(answer["lines"]),answer
 
@@ -299,7 +300,7 @@ def check_float_returns(path,query,session):
             data[at:at+len(name)+1]=name+b"\0"
             at+=len(name)+1
         path.write_bytes(data)
-        direct,alias,translated,origin=session("explain 1000\nexplain alias\ndecompile alias\norigin 1008,xmm0.f32\n")
+        direct,alias,translated,origin=session("explain 1000\nexplain alias\nexplain detail=full alias\norigin 1008,xmm0.f32\n")
         assert direct==alias,direct
         assert ("XMM0.f32 low lane" in translated["scope"])!=vector,translated
         if vector: assert "Win64 arguments" not in direct["scope"],direct

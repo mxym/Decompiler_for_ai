@@ -30,8 +30,8 @@ DEFAULT_WORDS = (
 
 def measure(executable, target, words, gpu, region=""):
     results, durations = [], []
-    command = f"search-in {region} " if region else "search "
-    with subprocess.Popen([executable.resolve(), target, "--session-compact", f"--gpu={gpu}"],
+    command = f"search region={region} " if region else "search "
+    with subprocess.Popen([executable.resolve(), target, "--session", "--json=v1", f"--gpu={gpu}"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
             for word in words:

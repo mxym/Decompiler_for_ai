@@ -28,7 +28,7 @@ def check(exe, root):
     assert "L1023" not in compact and "rsp" not in compact and compact.count("bill->due") == 1
     pos = compact.splitlines().index("return bill->due")
     first, rest, row, raw, full, same = run(exe, path, ["explain 1000 4", "next",
-        f"explain 1000 1 {pos}", "asm @1 4", "decompile 1000 60", "explain 1000 60"], declaration)
+        f"explain 1000 1 {pos}", "asm @1 4", "explain detail=full 1000 60", "explain 1000 60"], declaration)
     assert text(first)+"\n"+text(rest) == compact == text(same)
     assert row["lines"][0]["rva"] == 0x1020 and text(row) == "return bill->due"
     assert [x["rva"] for x in raw["lines"]] == [0x1020, 0x1023, 0x1027, 0x1028]

@@ -55,7 +55,7 @@ def check_transfer_flags(exe, tmp, program):
     blob,_=program(bodies)
     path.write_bytes(blob)
     for _ in range(2):
-        rows=subprocess.check_output([exe,path,"--xref=-","--native-limit=4096"],input=b"1000\n1010\n",
+        rows=subprocess.check_output([exe,path, "--json=v1","--xref=-","--native-limit=4096"],input=b"1000\n1010\n",
                                      env=dict(os.environ,DFA_CACHE=str(Path(tmp)/"flag-cache")),timeout=30)
         for row,truth in zip(map(json.loads,rows.splitlines()),expected,strict=True):
             found={v["rva"] for v in row["lines"] if v["text"]=="indirect-call"}
@@ -74,11 +74,11 @@ def check_transfer_flags(exe, tmp, program):
             blob,_=program([body])
             path=Path(tmp)/f"local-target-{wide}-{jump}.exe"
             path.write_bytes(blob)
-            queries=["function-asm entry 32 "+str(len(padding)), "explain entry 32", "decompile entry 32",
-                     "function-asm entry,entry 32 "+str(len(padding)), f"xref {dest:x} 16"]
+            queries=["asm func:entry 32 "+str(len(padding)), "explain entry 32", "explain detail=full entry 32",
+                     "asm func:entry,entry 32 "+str(len(padding)), f"xref {dest:x} 16"]
             # A large function uses independent 4096-op windows. Its leading
             # NOP run is compressed by the body renderer.
-            rows=subprocess.check_output([exe,path,"--session-compact","--gpu=off"],
+            rows=subprocess.check_output([exe,path, "--json=v1","--session","--gpu=off"],
                  input=("\n".join(queries)+"\n").encode(),env=dict(os.environ,DFA_CACHE=str(Path(tmp)/"local-cache")))
             asm,explain,decompile,batch,refs=map(json.loads,rows.splitlines())
             copies = [item["answer"] for item in batch["functions"]]
@@ -108,7 +108,7 @@ def check_transfer_batches(exe, tmp, program):
     commands = "".join(f"xref {target:x} 8 {skip}\n" for target, skip in pages).encode()
     expected = None
     for cache in ("batch-a", "batch-b", "batch-a"):
-        raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"], input=commands,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"], input=commands,
             env=dict(os.environ, DFA_CACHE=str(Path(tmp) / cache)), timeout=30)
         if expected is not None:
             assert raw == expected
@@ -140,7 +140,7 @@ def check_xref_identity(exe, root, image):
     env = dict(os.environ, DFA_CACHE=str(cache))
 
     def rows(request):
-        answers = subprocess.check_output([exe,path,"--session-compact","--gpu=off"],
+        answers = subprocess.check_output([exe,path, "--json=v1","--session","--gpu=off"],
                                           input=request,env=env,timeout=30)
         return [json.loads(line)["lines"] for line in answers.splitlines()]
 
@@ -186,7 +186,7 @@ def check_xref_cases(exe, tmp, image):
     def query(data, name, *locations):
         path = root / (name + ".exe")
         path.write_bytes(data)
-        args = [exe, path, "--xref=-"]
+        args = [exe, path, "--json=v1", "--xref=-"]
         inputs = ("\n".join(locations) + "\n").encode()
         def rows():
             out = subprocess.check_output(args, input=inputs, env=env, timeout=20)
@@ -509,8 +509,8 @@ def check_xref_cases(exe, tmp, image):
         assert ("unresolved" in a["scope"])==(variant not in ("gcc","msvc","call")), (variant,a)
         if variant in ("gcc", "msvc", "call", "bad-slot", "writable"):
             path = root / f"pointer-table-{variant}.exe"
-            commands = b"explain entry 32\ndecompile entry 32\nfunction-asm entry 32\n"
-            raw = subprocess.check_output([exe, path, "--session-compact"], env=env, input=commands)
+            commands = b"explain entry 32\nexplain detail=full entry 32\nasm func:entry 32\n"
+            raw = subprocess.check_output([exe, path, "--json=v1", "--session"], env=env, input=commands)
             for page in map(json.loads, raw.splitlines()):
                 text = "\n".join(item["text"] for item in page["lines"])
                 if variant == "writable":
@@ -558,7 +558,7 @@ def check_xref_cases(exe, tmp, image):
         assert [edge in a["lines"] for a in answers]==[valid,valid,False],(variant,answers)
         assert ("unresolved calls" not in answers[0]["scope"])==valid,(variant,answers)
         path=root/f"record-table-{variant}.exe"
-        raw=subprocess.check_output([exe,path,"--session-compact"],env=env,input=b"calls entry\nexplain entry 48\n")
+        raw=subprocess.check_output([exe,path, "--json=v1","--session"],env=env,input=b"calls entry\nexplain entry 48\n")
         for page in map(json.loads,raw.splitlines()):
             assert (" -> +0x1080, +0x10a0" in str(page))==valid,(variant,page)
 
@@ -601,8 +601,8 @@ def check_xref_cases(exe, tmp, image):
             answers=query(data,key,*(f"{v:x}" for v in targets))
             edge=line(site,"indirect-call")
             assert {i for i,a in enumerate(answers) if edge in a["lines"]}==allowed,(key,answers)
-            raw=subprocess.check_output([exe,root/(key+".exe"),"--session-compact"],env=env,
-                                        input=b"calls entry\nfunction-asm entry 32\nexplain entry 32\n")
+            raw=subprocess.check_output([exe,root/(key+".exe"), "--json=v1","--session"],env=env,
+                                        input=b"calls entry\nasm func:entry 32\nexplain entry 32\n")
             for page in map(json.loads,raw.splitlines()):
                 assert {i for i,t in enumerate(targets) if f"+0x{t:x}" in str(page)}==allowed,(key,page)
 
@@ -633,7 +633,7 @@ def check_xref_cases(exe, tmp, image):
 
     # Acknowledging a background query preserves the foreground answer.
     commands = "asm entry 1\nxref 2040 1 &\nxref 2040 &\nasm @1 1\nwait\nnext\nwait\n"
-    pages = subprocess.check_output([exe, root / "absolute-fields.exe", "--session"], env=env,
+    pages = subprocess.check_output([exe, root / "absolute-fields.exe", "--json=v1", "--session=full"], env=env,
                                     input=commands.encode(), timeout=20).splitlines()
     asm, ack, busy, same, first, second, empty = map(json.loads, pages)
     assert ack == {"pending":"xref"} and "error" in busy and "error" in empty
@@ -687,7 +687,7 @@ def check_xref_cases(exe, tmp, image):
     assert index.stat().st_size < 1100, index.stat().st_size
     for skip in (0, 255, 256, 511, 512, 699, 700, 701):
         page = json.loads(subprocess.check_output([exe, root / "nearby.exe", "--xref=8000",
-                         "--native-limit=3", f"--native-skip={skip}", "--json"], env=env))
+                         "--native-limit=3", f"--native-skip={skip}", "--json=v1"], env=env))
         assert page["lines"] == expected[0x8000][skip:skip + 3]
         assert page["limited"] == (skip + 3 < 700)
 
@@ -721,14 +721,14 @@ def check_xref_cases(exe, tmp, image):
         damaged = bytearray(original)
         struct.pack_into("<I", damaged, field, value)
         index.write_bytes(damaged)
-        row = json.loads(subprocess.check_output([exe, root / "offsets.exe", f"--xref={targets[0]:x}", "--json"], env=env))
+        row = json.loads(subprocess.check_output([exe, root / "offsets.exe", f"--xref={targets[0]:x}", "--json=v1"], env=env))
         assert row["lines"] == [expected[targets[0]]] and index.read_bytes() == original
 
     # A version 7 packed frame with no exceptions stays readable in place.
     packed_v7 = b"ARXREF07" + original[8:]
     index.write_bytes(packed_v7)
     inputs = "".join(f"{target:x}\n" for target in targets).encode()
-    result = subprocess.check_output([exe, root / "offsets.exe", "--xref=-"], input=inputs, env=env)
+    result = subprocess.check_output([exe, root / "offsets.exe", "--json=v1", "--xref=-"], input=inputs, env=env)
     assert list(map(json.loads, result.splitlines())) == rows and index.read_bytes() == packed_v7
     # Build a version 6 byte-aligned frame from the known PE addresses.
     # Each source occupies two bytes, with two final padding bytes.
@@ -744,7 +744,7 @@ def check_xref_cases(exe, tmp, image):
         legacy.extend(bytes(2))
         legacy.extend(b - a for a, b in zip(chunk, chunk[1:]))
     index.write_bytes(legacy)
-    result = subprocess.check_output([exe, root / "offsets.exe", "--xref=-"], input=inputs, env=env)
+    result = subprocess.check_output([exe, root / "offsets.exe", "--json=v1", "--xref=-"], input=inputs, env=env)
     assert list(map(json.loads, result.splitlines())) == rows and index.read_bytes() == legacy
 
     # Keep the grid for mostly seven-byte slots even when the first source and
@@ -773,7 +773,7 @@ def check_xref_cases(exe, tmp, image):
         damaged[position] = byte
         index.write_bytes(damaged)
         row = json.loads(subprocess.check_output([exe, root / "mixed-offsets.exe", f"--xref={targets[0]:x}",
-                                                  "--json"], env=env))
+                                                  "--json=v1"], env=env))
         assert row["lines"] == [expected[targets[0]]] and index.read_bytes() == original
 
     # Export ordinals, TLS and Guard CF supply roots without fabricating calls.
@@ -796,7 +796,7 @@ def check_xref_cases(exe, tmp, image):
     assert row["lines"] == [line(ip, "address") for ip in (0x1010, 0x1020, 0x1030)], row
     assert "TLS callbacks=1" in row["scope"] and "CFG targets=1" in row["scope"]
     assert empty["lines"] == [] and empty["coverage"] == "partial" and not empty["limited"]
-    direct = json.loads(subprocess.check_output([exe, root / "roots.exe", "--xref=2190", "--json"], env=env))
+    direct = json.loads(subprocess.check_output([exe, root / "roots.exe", "--xref=2190", "--json=v1"], env=env))
     assert direct["lines"] == row["lines"] and direct["coverage"] == row["coverage"]
     # Partial metadata in each table must preserve other valid discoveries.
     struct.pack_into("<I", data, 0x414, 0xffffffff)

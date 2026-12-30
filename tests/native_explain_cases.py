@@ -2,6 +2,7 @@
 import json
 import struct
 import subprocess
+from cli_views import session_row
 
 
 def check_explain_cases(exe, directory, program):
@@ -217,19 +218,19 @@ def check_explain_cases(exe, directory, program):
     huge_addr = starts[-1]
 
     def session(commands):
-        out = subprocess.check_output([exe, path, "--session"], input=("\n".join(commands) + "\n").encode(), timeout=30)
+        out = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=("\n".join(commands) + "\n").encode(), timeout=30)
         return [json.loads(line) for line in out.splitlines()]
 
     def query(name, *options):
-        return json.loads(subprocess.check_output([exe, path, f"--explain={name:x}", "--json", *options], timeout=30))
+        return json.loads(subprocess.check_output([exe, path, f"--explain={name:x}", "--json=v1", *options], timeout=30))
 
     def content(answer):
         return "\n".join(line["text"] for line in answer["lines"])
 
-    forced = dict(zip(samples, session([f"decompile {at:x}" for at in addr.values()]), strict=True))
+    forced = dict(zip(samples, session([f"explain detail=full {at:x}" for at in addr.values()]), strict=True))
     # Warming the flow cache before a rich query must not change labels,
     # partial coverage or decoded operands, even after cache slot reuse.
-    warm = session([cmd for at in addr.values() for cmd in (f"calls {at:x}", f"decompile {at:x}")])
+    warm = session([cmd for at in addr.values() for cmd in (f"calls {at:x}", f"explain detail=full {at:x}")])
     for name, answer in zip(samples, warm[1::2], strict=True):
         assert answer == forced[name], (name, answer, forced[name])
     text = {name: content(ans) for name, ans in forced.items()}
@@ -275,7 +276,7 @@ def check_explain_cases(exe, directory, program):
     address = addr["invalid_opcode"] + 2
     raw, = session([f"asm {address:x} 4"])
     assert len(raw["lines"]) == 1 and raw["lines"][0]["rva"] == address and "ud1" in content(raw)
-    batch, = session([f"function-asm {address:x},{address:x}"])
+    batch, = session([f"asm func:{address:x},{address:x}"])
     for item in batch["functions"]:
         assert "ud1" in content(item["answer"]) and "xor" not in content(item["answer"])
     assert "return u32" not in text["far_return"] and "asm { ret" in text["far_return"]
@@ -297,7 +298,7 @@ def check_explain_cases(exe, directory, program):
     assert text["framed_store"] == "mem32[arg1 + 20] += u32(arg2);\nret();"
     assert text["entry_store"] == "mem32[arg1 + 4] = u32(arg2);\nret();"
     assert forced["entry_store"]["lines"][0]["rva"] == addr["entry_store"] + 4
-    entry_asm, = session([f"function-asm {addr['entry_store']:x}"])
+    entry_asm, = session([f"asm func:{addr['entry_store']:x}"])
     assert entry_asm["lines"][0] == {"rva": addr["entry_store"], "text": "endbr64"}
     for name in ("locked_add", "store_segment", "store_address32", "store_reused_pointer",
                  "framed_stack", "framed_base", "unbalanced", "skip_restore"):
@@ -382,10 +383,10 @@ def check_explain_cases(exe, directory, program):
     assert "return (u32(arg2) != 0 ? arg3 : u64(i32(arg1)));" in text["cdqe_flags"]
     for name in ("short_cdqe", "short_cwde", "paired_cdq"):
         assert "return " not in text[name]
-    raw_index, = session([f"function-asm {addr['signed_index']:x}"])
+    raw_index, = session([f"asm func:{addr['signed_index']:x}"])
     assert "cdqe" in content(raw_index) and "arg" not in content(raw_index)
     payment = addr["payment"]
-    a, b, c, raw, again, fragment = session([f"explain {payment:x} 1", "next", "next", f"function-asm {payment:x}",
+    a, b, c, raw, again, fragment = session([f"explain {payment:x} 1", "next", "next", f"asm func:{payment:x}",
                                              f"explain {payment:x}", f"explain {payment:x} 12 0 {payment+3:x}"])
     assert [row["lines"][0]["rva"] for row in (a, b, c)] == [payment, payment+3, payment+10]
     assert [a["next_skip"], b["next_skip"], c["limited"]] == [1, 2, False]
@@ -444,7 +445,7 @@ def check_explain_cases(exe, directory, program):
     assert "r8d = min(u32(ecx), u32(edx));" in text["min_landing"],text["min_landing"]
     assert "cmovbe" in text["min_interrupted"] and "min(" not in text["min_interrupted"],text["min_interrupted"]
     assert "r10 = max(i64(rdx), i64(r9));" in text["max_scheduled"],text["max_scheduled"]
-    select, evidence = session([f"decompile {addr['min_landing']:x} 1 1", "asm @1 3"])
+    select, evidence = session([f"explain detail=full {addr['min_landing']:x} 1 1", "asm @1 3"])
     assert "min(" in content(select) and select["lines"][0]["rva"]==addr["min_landing"]+6, select
     assert [line["text"].split()[0] for line in evidence["lines"]]==["cmp","mov","cmovbe"], evidence
     for name in ("min_side_entry","select_flags","select_memory"):
@@ -477,7 +478,7 @@ def check_explain_cases(exe, directory, program):
     fragment = query(leaf, f"--from={leaf + 2:x}")
     assert "fragment" in fragment["scope"] and "arg1" not in content(fragment)
     commands = [f"explain {huge_addr:x} 1", f"explain {huge_addr:x} 12 0 {resume}",
-                f"decompile {leaf:x}", f"explain {leaf:x} 12 0 {leaf + 2:x}", f"explain {leaf:x}",
+                f"explain detail=full {leaf:x}", f"explain {leaf:x} 12 0 {leaf + 2:x}", f"explain {leaf:x}",
                 f"explain {huge_addr:x} 12 0 {b['resume_from']}", f"explain {huge_addr:x} 1"]
     assert session(commands) == [a, b, forced["leaf"], fragment, query(leaf), c, a]
     for bad in (leaf - 1, leaf + len(bodies["leaf"]), huge_addr):
@@ -505,7 +506,7 @@ def check_explain_cases(exe, directory, program):
             struct.pack("<i",len(other)) + other + bytes.fromhex("c7 01 33 00 00 00 c3"))
     image, (start,) = program([body])
     path.write_bytes(image)
-    for mode in ("explain","decompile"):
+    for mode in ("explain","explain detail=full"):
         full, = session([f"{mode} {start:x} 128"])
         lines = content(full).splitlines()
         assert not full["limited"] and all(sum("="+v in s.replace(" ","") for s in lines)==1 for v in ("17","34","51")), lines
@@ -516,7 +517,7 @@ def check_explain_cases(exe, directory, program):
         assert [s for page in pages for s in content(page).splitlines()]==lines
         frag, = session([f"{mode} {start:x} 6 0 {start+6:x}"])
         assert "fragment" in frag["scope"] and "resume_from" in frag
-    for query_mode in ("explain","decompile","branch","origin","guards"):
+    for query_mode in ("explain","explain detail=full","branch","origin","guards"):
         where = f"{start:x},rcx" if query_mode=="origin" else f"{start:x}"
         bad, = session([f"{query_mode} {where} 1 0 {start+1:x}"])
         assert "inside a decoded instruction" in bad.get("error",""),bad
@@ -537,7 +538,7 @@ def check_explain_cases(exe, directory, program):
                 code += use
             image, (start,) = program([code])
             path.write_bytes(image)
-            answer, raw = session([f"explain {start:x} 32", f"function-asm {start:x} 5 {4303 if backwards else 0}"])
+            answer, raw = session([f"explain {start:x} 32", f"asm func:{start:x} 5 {4303 if backwards else 0}"])
             rendered = content(answer)
             assert ("test ecx, ecx" in rendered)==preserved, answer
             assert ("if (!ecx)" in rendered)==(not preserved), answer
@@ -550,7 +551,7 @@ def check_explain_cases(exe, directory, program):
     later = bytes.fromhex("89 41 04 44 8b 42 10 44 89 41 0c 44 89 41 18 c3")
     image, (start,) = program([early + b"\x90"*4091 + later])
     path.write_bytes(image)
-    for mode in ("explain", "decompile"):
+    for mode in ("explain", "explain detail=full"):
         full, = session([f"{mode} {start:x} 32"])
         body_text = content(full)
         assert "return " not in body_text and "result?" not in full["scope"], full
@@ -569,7 +570,7 @@ def check_explain_cases(exe, directory, program):
     for padding in (0, 256*1024):
         image, (start,) = program([single + b"\xcc"*padding])
         path.write_bytes(image)
-        commands = [f"explain {start:x}", f"decompile {start:x}", f"fields {start:x}"]
+        commands = [f"explain {start:x}", f"explain detail=full {start:x}", f"fields {start:x}"]
         direct = session(commands)
         assert direct == session([f"calls {start:x}", *commands])[1:]
         ordinary.append(direct)
@@ -587,14 +588,14 @@ def check_explain_cases(exe, directory, program):
     continued = query(start, "--from=" + inferred["resume_from"])
     assert "fragment" in continued["scope"] and "resume_from" not in continued
     assert "[rcx]=edx" in content(continued) or "mov [rcx], edx" in content(continued)
-    single, batch, cached = session(["function-asm entry 1 4095", "function-asm entry,entry 1 4095",
-                                     "function-asm entry,entry 1 4095"])
+    single, batch, cached = session(["asm func:entry 1 4095", "asm func:entry,entry 1 4095",
+                                     "asm func:entry,entry 1 4095"])
     assert single["resume_from"] == inferred["resume_from"] and batch == cached
     assert all(item["answer"] == single for item in batch["functions"])
     # A return immediately before the next entry has no fall-through.
     image[0x200 + 4095] = 0xc3
     path.write_bytes(image)
-    single, batch = session(["function-asm entry 1 4095", "function-asm entry,entry 1 4095"])
+    single, batch = session(["asm func:entry 1 4095", "asm func:entry,entry 1 4095"])
     assert content(single) == "ret" and "resume_from" not in single
     assert all(item["answer"] == single for item in batch["functions"])
 
@@ -606,13 +607,13 @@ def check_explain_cases(exe, directory, program):
     image, (start,) = program([bytes.fromhex("89 11")*budget + tail_code + bytes.fromhex("41 89 01 90 c3")])
     path.write_bytes(image)
     tail=start+2*budget
-    single=f"function-asm entry 4 {budget-4}"
-    batch=f"function-asm entry,entry 4 {budget-4}"
+    single=f"asm func:entry 4 {budget-4}"
+    batch=f"asm func:entry,entry 4 {budget-4}"
     for commands in ([single,batch],[batch,batch,single]):
         for result in session(commands):
             for page in ([item["answer"] for item in result["functions"]] if "functions" in result else [result]):
                 assert not page["limited"] and int(page["resume_from"],16)==tail and page["lines"][-1]["rva"]==tail-2
-    for mode in ("explain","decompile"):
+    for mode in ("explain","explain detail=full"):
         first,last = session([f"{mode} {start:x} 1", f"{mode} {start:x} 3 0 {tail:x}"])
         assert "1048576" in first["scope"] and int(first["resume_from"],16)==tail and first["limited"]
         assert last["lines"][0]["rva"]==tail and "fragment" in last["scope"] and "resume_from" not in last
@@ -640,7 +641,7 @@ def check_explain_cases(exe, directory, program):
     struct.pack_into("<I", image, header + 36, 0x60000020)
     image += overlay
     path.write_bytes(image)
-    overlap, single, batch = session([f"decompile {start:x}", f"function-asm {start:x}", f"function-asm {start:x},{start:x}"])
+    overlap, single, batch = session([f"explain detail=full {start:x}", f"asm func:{start:x}", f"asm func:{start:x},{start:x}"])
     assert [item["answer"] for item in batch["functions"]] == [single, single]
     assert "eax = 42;" in content(overlap) and "NOPs" not in content(overlap), overlap
 
@@ -782,8 +783,8 @@ def check_explain_cases(exe, directory, program):
     image, starts = program([bytes.fromhex("53 55 56 57 " + b + " 5f 5e 5d 5b c3") for b in cases.values()])
     path.write_bytes(image)
     addr = dict(zip(cases, starts))
-    result = iter(session([f"{mode} {ip:x} 128" for ip in starts
-                           for mode in ("explain", "decompile", "function-asm", "explain")]))
+    result = iter(session([session_row(mode, f"{ip:x} 128") for ip in starts
+                           for mode in ("explain", "explain detail=full", "asm func:", "explain")]))
     auto, full, asm = {}, {}, {}
     for name in cases:
         first, explicit, raw, repeated = (next(result) for _ in range(4))
@@ -827,7 +828,7 @@ def check_explain_cases(exe, directory, program):
         assert "r8=[rcx]\n" in auto[name], (name, auto[name])
     for name in ("copy_signed", "nested_signed", "nested_store"):
         anchor = addr[name]+4
-        one, raw = session([f"explain {addr[name]:x} 1 1", f"function-asm {addr[name]:x} 1 5"])
+        one, raw = session([f"explain {addr[name]:x} 1 1", f"asm func:{addr[name]:x} 1 5"])
         assert one["lines"][0]["rva"] == anchor and content(one) == auto[name].splitlines()[1]
         assert raw["lines"][0]["rva"] > anchor and "r8" in content(raw), (name, raw)
     assert "i32(edx) <= i32(u16(mem16[rcx+10]))" in full["cmp_loaded_right"]
@@ -861,7 +862,7 @@ def check_explain_cases(exe, directory, program):
     for suffix in ("zero", "cl", "carry", "overflow", "unsupported", "cond"):
         assert "asm {" in full["scale_"+suffix], (suffix, full["scale_"+suffix])
     site = addr["scale_static"]
-    merged, raw = session([f"decompile {site:x} 1 1", f"function-asm {site:x} 1 5"])
+    merged, raw = session([f"explain detail=full {site:x} 1 1", f"asm func:{site:x} 1 5"])
     assert merged["lines"][0]["rva"] == site+4 and f"mem64[image+0x{site+4:x}]" in content(merged), merged
     assert raw["lines"][0]["rva"] == site+11 and "shr rax" in content(raw), raw
     assert "ecx=(ecx<<16)|edx" in auto["chain_pack"]
@@ -881,7 +882,7 @@ def check_explain_cases(exe, directory, program):
     assert "asm { add ecx, edx" in full["chain_flags"]
     assert "ecx=(ecx<<16)|edx\necx^=eax" in auto["chain_bound"]
     site = addr["chain_static"]
-    merged, raw = session([f"decompile {site:x} 1 1", f"function-asm {site:x} 1 6"])
+    merged, raw = session([f"explain detail=full {site:x} 1 1", f"asm func:{site:x} 1 6"])
     assert merged["lines"][0]["rva"] == site+4 and f"mem32[image+0x{site+4:x}]" in content(merged), merged
     assert raw["lines"][0]["rva"] == site+13 and "or eax" in content(raw), raw
     assert "edx+=[rcx]\nr8d=0" in auto["consumed"] and "r8d=[rcx]" not in auto["consumed"]
@@ -910,7 +911,7 @@ def check_explain_cases(exe, directory, program):
     assert "repeat 320 { eax+=3 }" in auto["update_run"]
     assert "repeat 12 { xmm0.f64+=xmm1.f64 }" in auto["fp_run"]
     assert "repeat" not in auto["changed"] and "repeat" not in auto["read_run"]
-    for mode, name in (("explain", "vectors"), ("decompile", "vectors"), ("explain", "consumed")):
+    for mode, name in (("explain", "vectors"), ("explain detail=full", "vectors"), ("explain", "consumed")):
         ip = addr[name]
         first, second = session([f"{mode} {ip:x} 1 1", f"{mode} {ip:x} 1 2"])
         expected = auto[name] if mode == "explain" else full[name]

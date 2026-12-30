@@ -144,10 +144,10 @@ def check_stack_transfers(exe, root):
     # must not coalesce their otherwise identical printed operands.
     combo, sites = pe.caller(indexed, "48 8b 4c 24 30 48 89 4c 24 20", fifth, home=True)
     pe.write(path)
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         answer, = session(exe, path, [f"fields {combo:x}"], mode=mode)
         address = f"+0x{sites[0]:x}"
-        second_site = "prev" if mode == "--session-compact" else address
+        second_site = "prev" if mode == "--session" else address
         assert [(row["rva"], row["text"]) for row in answer["lines"]] == [
             (indexed, f"arg1[rdx*4]+0x0 read32 via {address}"),
             (indexed+5, f"arg1[rdx*4]+0x0 read32 via {second_site}"),
@@ -159,7 +159,7 @@ def check_stack_transfers(exe, root):
         assert asm["lines"][0]["rva"] == indexed+5, asm
         assert small["lines"][0]["text"].endswith("via "+address), small
         expected = {"rva": indexed+5, "text": f"arg1[rdx*4]+0x0 read32 via {address}"}
-        if mode == "--session":
+        if mode == "--session=full":
             expected["at"] = f"0x{indexed+5:x}"
         assert tail["lines"] == [expected], tail
         entries = list(cases) + list(reversed(cases))
@@ -259,7 +259,7 @@ def check_returned_objects(exe, root):
     case(identity, valid=False)
     shown, (site,) = pe.caller(child, read+"89 48 04 48 89 48 08", wide=True)
     pe.write(path)
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         rows = session(exe, path, [f"fields {ip:x} 64" for ip in expected], mode=mode)
         for (ip, want), row in zip(expected.items(), rows):
             found = [(r["rva"], r["text"]) for r in row["lines"] if " rax@+" in r["text"]]
@@ -322,7 +322,7 @@ def check_rsp_copies(exe, root):
                      "65 48 8b 40 28", "b0 00 48 8b 40 28"):
         case(sequence, call=False)
     pe.write(path)
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         rows = session(exe, path, [f"fields {ip:x} 64" for ip in cases], mode=mode)
         for (ip, want), row in zip(cases.items(), rows):
             got = [(r["rva"], r["text"]) for r in row["lines"] if " write" not in r["text"]]
@@ -380,7 +380,7 @@ def check_assignments(exe, root):
                    "0f ae 0c 24", "85 c0 74 03 0f 57 c9", "f3 0f 10 4c 24 08"):
         case(prefix+" f3 0f 11 49 04", position=len(bytes.fromhex(prefix)))
     pe.write(path)
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         rows = session(exe, path, [f"fields {ip:x}" for ip in cases], mode=mode)
         for (ip, want), row in zip(cases.items(), rows):
             got = [(r["rva"], r["text"]) for r in row["lines"] if r["rva"] == want[0]]
@@ -491,7 +491,7 @@ def check_field_copies(exe, root):
     unknown, _ = pe.caller("4c 89 c1 31 d2", store)
     literal, _ = pe.caller("4c 89 c1", const)
     pe.write(path)
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         rows = session(exe, path, [f"fields {ip:x}" for ip in cases], mode=mode)
         for (ip, expected), row in zip(cases.items(), rows):
             got = [r["text"].split(" via ")[0] for r in row["lines"] if "; copy@+" in r["text"]]
@@ -550,7 +550,7 @@ def check_scalar_fields(exe, root):
     outer, _ = pe.caller("48 89 54 24 20", callee, wide=True)
     cases[outer] = [(callee+5, f"arg2+0x4 read32 f32 input to cvtss2sd @+{callee+10:x}")]
     pe.write(path)
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         rows = session(exe, path, [f"fields {ip:x}" for ip in cases], mode=mode)
         for (ip, expected), row in zip(cases.items(), rows):
             got = [(v["rva"], v["text"]) for v in row["lines"]]
@@ -601,7 +601,7 @@ def check_field_comparisons(exe, root):
     outer, _ = pe.caller("48 89 54 24 20", inner, wide=True)
     cases[outer] = [(inner+5, "arg2+0x10 read64 ptr"), (inner+9, "*(arg2+0x10)+0x4 read32; cmp 0x5")]
     pe.write(path)
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         rows = session(exe, path, [f"fields {ip:x}" for ip in [*cases, *negative]], mode=mode)
         for (ip, expected), row in zip(cases.items(), rows):
             got = [(v["rva"], v["text"]) for v in row["lines"]]
@@ -643,7 +643,7 @@ def check_register_masks(exe, root):
     ):
         negative.append(pe.add(code+" c3"))
     pe.write(path)
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         rows = session(exe, path, [f"fields {ip:x}" for ip in [*cases, *negative]], mode=mode)
         for (ip, want), row in zip(cases.items(), rows):
             assert [r["text"] for r in row["lines"]] == [want], (hex(ip), want, row)
@@ -732,7 +732,7 @@ def check(exe, root):
     pe.write(path)
 
     def run(commands, *args):
-        raw = subprocess.check_output([exe, path, "--session", "--gpu=off", *args],
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *args],
                                       env=dict(os.environ, DFA_CACHE=str(root/"cache")),
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         rows = list(map(json.loads, raw.splitlines()))

@@ -54,7 +54,7 @@ def byte_dispatch(exe, path):
             (4, "e200", False, True), (4, "e200", True, False)):
         data, sites, targets = threaded(count, arm, counter)
         path.write_bytes(data)
-        commands = ["function-asm entry 256", f"xref {targets[-1]:x} 256", f"explain {sites[1]:x}[255] 1"]
+        commands = ["asm func:entry 256", f"xref {targets[-1]:x} 256", f"explain {sites[1]:x}[255] 1"]
         errors = [] if valid else [f"no switch table recovered at +0x{sites[1]:x}"]
         for compact in (False, True):
             answers = session(exe, path, *commands, compact=compact, errors=errors)
@@ -119,7 +119,7 @@ def selector_windows(exe, path):
                                  ("", "4891", False), ("", "f3a5", False),
                                  ("", "0fa2", False), ("31c9", "4893", False)):
         table(bytes.fromhex(before + " ffc9 " + after), False)
-        page, asm = query(exe, path, ["explain entry 128", "function-asm entry 128"])
+        page, asm = query(exe, path, ["explain entry 128", "asm func:entry 128"])
         assert "unresolved indirect jump" in page["scope"] and "switch (" not in listing(page), page
         assert (0x1050 in {v["rva"] for v in asm["lines"]}) == valid, (before, after, asm)
 
@@ -145,7 +145,7 @@ def selector_bases(exe, path):
                 data = fixture(code)
                 struct.pack_into("<iii", data, 0x400, -0xfb8, -0xfb0, -0xfb8)
                 path.write_bytes(data)
-                commands = ["explain entry 128", "function-asm entry 128"]
+                commands = ["explain entry 128", "asm func:entry 128"]
                 first, other = query(exe, path, commands)
                 assert [other, first] == query(exe, path, commands[::-1])
                 closed = not bypass and change not in clobbers

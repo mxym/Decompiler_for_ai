@@ -72,7 +72,7 @@ def check_entry_pointers(exe, root):
     ip, _ = pe.caller("49 89 ca", clobber, "41 89 42 08 " + after)
     cases[ip] = []
     pe.write(path)
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         results = run(exe, path, [f"fields {ip:x} 20" for ip in cases], mode=mode)
         for (ip, expected), row in zip(cases.items(), results):
             assert [x["text"] for x in row["lines"]] == expected, (hex(ip), expected, row)
@@ -103,7 +103,7 @@ def check_exported_inputs(exe, root):
     for jump in ("75 74", "74 05 e9 6f 00 00 00", "0f 85 70 00 00 00"):
         early = fifth + "8b 48 04 85 d2 " + jump + " 89 c8 c3"
         write(early, "85 c9 74 02 ff c1 89 c8 c3")
-        query, asm, again = run(exe, path, ["fields 1000", "function-asm 1000", "fields 1000"])
+        query, asm, again = run(exe, path, ["fields 1000", "asm func:1000", "fields 1000"])
         assert query == again and text(query) == expected, (jump, query, again)
         assert query["lines"][0]["rva"] == 0x1005 and "0x1080" in text(asm)
     # No stores, calls, stack changes, indirect transfers or edges back
@@ -147,7 +147,7 @@ def check_exported_inputs(exe, root):
         row, = run(exe, path, ["fields 1000"])
         assert [v["text"] for v in row["lines"]] == want, (body, want, row)
     write(save+store+load+read)
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         before, head, next_page, after = run(
             exe, path, ["explain 1000", "fields 1000 1", "next", "explain 1000"], mode=mode)
         assert before == after and intact not in text(before)
@@ -220,8 +220,8 @@ def check_pointer_fields(exe, root):
     for (code, expected), row in zip(cases, answers):
         assert [x["text"] for x in row["lines"]] == expected, (code, row)
     ip = addresses[1]
-    body, full, raw, query = run(exe, path, [f"explain {ip:x} 40", f"decompile {ip:x} 40",
-                                            f"function-asm {ip:x} 40", f"fields {ip:x}"], decl)
+    body, full, raw, query = run(exe, path, [f"explain {ip:x} 40", f"explain detail=full {ip:x} 40",
+                                            f"asm func:{ip:x} 40", f"fields {ip:x}"], decl)
     assert all("item->units" in text(row) for row in (body, full, query)), (body, full, query)
     assert "item->units" not in text(raw) and query["lines"][0]["rva"] == ip+len(bytes.fromhex(branch+fifth))
     for unknown in ("", decl.replace("Order* item", "u64 amount")):
@@ -260,8 +260,8 @@ def check(exe, root):
 
     def pe(code, signature=decl):
         path.write_bytes(program([bytes.fromhex(code)])[0])
-        return tuple(map(text, run(exe, path, ["explain 1000 50", "decompile 1000 50",
-                                               "function-asm 1000 50"], signature)))
+        return tuple(map(text, run(exe, path, ["explain 1000 50", "explain detail=full 1000 50",
+                                               "asm func:1000 50"], signature)))
 
     def framed(body):
         return "48 83 ec 28 " + body + " 48 83 c4 28 c3"

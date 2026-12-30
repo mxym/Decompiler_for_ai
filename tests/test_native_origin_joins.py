@@ -14,8 +14,8 @@ from test_native_throw_flow import fixture as throw_image
 
 
 def session(exe, path, *commands, compact=False, errors=()):
-    mode = "--session-compact" if compact else "--session"
-    raw = subprocess.check_output([exe, path, mode, "--gpu=off"],
+    mode = "--session" if compact else "--session=full"
+    raw = subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=30,
                                   env=dict(os.environ, DFA_CACHE=str(path.parent/"cache")))
     answers = list(map(json.loads, raw.splitlines()))
@@ -145,8 +145,8 @@ def check_edges(exe, path):
     data[0x408:0x40c] = data[0x404:0x408]
     path.write_bytes(data)
     joined, guards, branch, _, first, second, again = after_body(
-        exe, path, "decompile 1000 7", "origin 1040,rax", "guards 1028", "branch 1006",
-        "calls 1000", "decompile 1018[1]", "decompile 1018[2]", "origin 1040,rax")
+        exe, path, "explain detail=full 1000 7", "origin 1040,rax", "guards 1028", "branch 1006",
+        "calls 1000", "explain detail=full 1018[1]", "explain detail=full 1018[2]", "origin 1040,rax")
     assert joined == again and [x["rva"] for x in joined["lines"]] == [0x1020, 0x1028, 0x1038, 0x1000]
     assert [x["rva"] for x in guards["lines"]] == [0x1018, 0x1006], guards
     assert text(guards)[0] == "case edx@+0x1003 [1..2]" and branch["lines"][1]["rva"] == 0x1003
@@ -173,7 +173,7 @@ def check_edges(exe, path):
         if not valid:
             data[0x474] = 0x68  # The parent no longer matches.
         path.write_bytes(data)
-        answer, = after_body(exe, path, "decompile 1000", "origin 100d,rax")
+        answer, = after_body(exe, path, "explain detail=full 1000", "origin 100d,rax")
         assert ("entry rcx" in str(answer)) == valid, answer
 
     # The branch can also replace RCX if the call can return.
@@ -345,7 +345,7 @@ def check_call_entries(exe, path):
         body = bytes.fromhex(code)
         pc = 0x1000 + len(body) - 4
         path.write_bytes(program([body])[0])
-        flag, guards = after_body(exe, path, "decompile entry", f"branch {pc:x}", f"guards {pc+3:x}")
+        flag, guards = after_body(exe, path, "explain detail=full entry", f"branch {pc:x}", f"guards {pc+3:x}")
         assert "always taken" not in str(flag) and "never taken" not in str(flag), flag
         assert "fixed edge" not in str(guards) and "impossible edge" not in str(guards), guards
 
@@ -358,7 +358,7 @@ def check_history(exe, path):
     path.write_bytes(data)
     prefix = []
     for i, ip in enumerate(starts):
-        prefix += [("explain" if i % 2 else "decompile")+f" {ip:x}", f"origin {ip+22:x},rax"]
+        prefix += [("explain" if i % 2 else "explain detail=full")+f" {ip:x}", f"origin {ip+22:x},rax"]
     queries = ["branch 100b", "guards 100d 1", "next", "next", "asm @1 1", "origin 1016,rax",
                "origin 1016,rax 16 0 100d"]
     cold = session(exe, path, *queries)

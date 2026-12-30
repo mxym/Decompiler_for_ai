@@ -79,9 +79,9 @@ def measure(exe, image, expected):
     handlers = {names[f'h{k}']: k for k in range(100)}
     if len(handlers) != 100:
         raise ValueError("handler functions were folded")
-    cmds = ''.join(f"function-asm rva:{names[name]:x} 4096\n" for name in expected)
+    cmds = ''.join(f"asm func:rva:{names[name]:x} 4096\n" for name in expected)
     start = perf_counter()
-    replies = subprocess.check_output([exe, image, "--session", "--gpu=off"],
+    replies = subprocess.check_output([exe, image, "--session=full", "--json=v1", "--gpu=off"],
                                       input=cmds.encode(), timeout=120).splitlines()
     elapsed = round((perf_counter()-start)*1000, 1)
     result = Counter()

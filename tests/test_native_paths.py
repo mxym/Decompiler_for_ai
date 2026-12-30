@@ -381,8 +381,8 @@ def check(exe, path):
     programs.extend(encode_duplicates(g, seed) for seed, g in enumerate(copies))
     image, addresses = program(programs)
     path.write_bytes(image)
-    commands = [f"{mode} rva:{addr:x} 4096" for addr in addresses for mode in ("explain", "decompile")]
-    output = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+    commands = [f"{mode} rva:{addr:x} 4096" for addr in addresses for mode in ("explain", "explain detail=full")]
+    output = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                      input=("\n".join(commands)+"\n").encode(), timeout=60)
     replies = output.splitlines()
     assert len(replies) == len(commands)
@@ -440,7 +440,7 @@ def check_exit_tests(exe, path):
     image, addresses = program(bodies)
     path.write_bytes(image)
     commands = [f"explain {ip:x} 128" for ip in addresses[::2]]
-    raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=30)
     for helper, line in zip(addresses[1::2], raw.splitlines(), strict=True):
         text = "\n".join(x["text"] for x in json.loads(line)["lines"])
@@ -456,8 +456,8 @@ def check_private_exits(exe, path):
     omitted = {1, 2, 3}
     image, _ = program([encode(graph, omitted)])
     path.write_bytes(image)
-    raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
-                                  input=b"explain 1000 128\ndecompile 1000 128\n", timeout=30)
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+                                  input=b"explain 1000 128\nexplain detail=full 1000 128\n", timeout=30)
     brief, full = ("\n".join(x["text"] for x in json.loads(row)["lines"]) for row in raw.splitlines())
     assert reconstruct(brief) == reconstruct(full) == expected(graph, omitted), brief
     assert "goto " not in brief and brief.count("break") == 3, brief
@@ -471,8 +471,8 @@ def check_alignment(exe, path):
     targeted[15] -= 7  # the first JZ now lands on the first NOP
     image, ips = program([code, targeted])
     path.write_bytes(image)
-    commands = [f"explain {i:x} 128" for i in ips]+["function-asm 1000 128", "decompile 1000 128"]
-    out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+    commands = [f"explain {i:x} 128" for i in ips]+["asm func:1000 128", "explain detail=full 1000 128"]
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=30)
     clean, anchored, raw, full = ["\n".join(x["text"] for x in json.loads(l)["lines"]) for l in out.splitlines()]
     assert reconstruct(clean)==expected(graph, set()), clean
@@ -494,8 +494,8 @@ def check_grouped_call(exe, path):
         path.write_bytes(image)
         page = 3 if gate else 1
         commands = ["explain 1000 128", f"explain 1000 1 {page}", "asm @1 3",
-                    "calls 1000", "function-asm 1000 128", "decompile 1000 128"]
-        raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                    "calls 1000", "asm func:1000 128", "explain detail=full 1000 128"]
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         replies = list(map(json.loads, raw.splitlines()))
         view, call, assembly, calls, listing, full = [
@@ -527,8 +527,8 @@ def check_deep_loops(exe, path):
     graphs = [tree+["ret"], side+["ret"], tree+nest(5, len(tree))+["ret"]]
     image, addresses = program([encode(g, set(), True) for g in graphs])
     path.write_bytes(image)
-    commands = [f"{mode} {ip:x} 256" for ip in addresses for mode in ("explain", "decompile")]
-    raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+    commands = [f"{mode} {ip:x} 256" for ip in addresses for mode in ("explain", "explain detail=full")]
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=30)
     replies = list(map(json.loads, raw.splitlines()))
     assert len(replies)==len(commands)
@@ -559,8 +559,8 @@ def check_shared_calculation(exe, path):
     image, addresses = program(bodies)
     path.write_bytes(image)
     commands = [f"explain {ip:x} 64" for ip in addresses]
-    commands += ["decompile 1000 64", "explain 1000 1 1", "asm @1 1", "function-asm 1000 64"]
-    raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+    commands += ["explain detail=full 1000 64", "explain 1000 1 1", "asm @1 1", "asm func:1000 64"]
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=30)
     replies = list(map(json.loads, raw.splitlines()))
     common, shift, base, field, enter, full, single, assembly, original = [

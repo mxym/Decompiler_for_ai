@@ -23,7 +23,7 @@ struct SessionCommand {
     bool background=false,explicit_limit=false,all=false;
     const Command *help_item=nullptr;
 
-    std::string parse(std::string_view row,NativeRequest &q) {
+    std::string parse(std::string_view row,NativeRequest &q,NativeMode detail) {
         using M=NativeMode;
         row=trim_left(row);
         const auto verb=take_word(row);
@@ -36,13 +36,15 @@ struct SessionCommand {
         }
         q.mode=spec->mode;
         q.location={};
-        if (spec->action==Action::Search || spec->action==Action::SearchIn) {
-            const bool region=spec->action==Action::SearchIn;
-            q.from=region ? take_word(row) : std::string_view{};
+        if (spec->action==Action::Search) {
+            if (row.starts_with("region=")) {
+                q.from=take_word(row).substr(7);
+                if (q.from.empty()) return "expected region=REGION before the search text";
+            }
             // Whitespace normally separates fields. An explicit "-- " keeps
             // every following byte, including leading/trailing spaces.
             if (row.starts_with("-- ") || row.starts_with("--\t")) row.remove_prefix(3);
-            if (row.empty()) return region ? "expected search-in REGION TEXT" : "expected search text";
+            if (row.empty()) return "expected search text";
             q.location=row;
             return {};
         }
@@ -56,7 +58,7 @@ struct SessionCommand {
         }
         if (spec->action==Action::Source) {
             map=source_mode(row);
-            if (!map) return "expected source-map on|off|delta";
+            if (!map) return "expected "+spec->syntax();
             return {};
         }
         if (q.mode==M::References && row.ends_with('&')) {
@@ -75,10 +77,19 @@ struct SessionCommand {
         if (spec->action!=Action::Query)
             return row.empty() ? std::string{} : std::string(verb)+" takes no arguments";
 
+        if (q.mode==M::Explain) {
+            q.mode=detail;
+            if (row.starts_with("detail=")) {
+                const auto choice=body_detail(take_word(row).substr(7));
+                if (!choice) return "expected detail=compact|full";
+                q.mode=*choice;
+            }
+        }
         q.location=take_word(row);
         if (spec->has(Command::Optional)) {
             if (q.location=="-") q.location={};
         } else if (q.location.empty()) return "expected an address after "+std::string(verb);
+        if (auto error=assembly_view(q.mode,q.location); !error.empty()) return error;
         if (q.mode==M::Calls && q.location.starts_with("direct:")) {
             q.location.remove_prefix(7);
             q.direct_calls=true;
@@ -93,9 +104,9 @@ struct SessionCommand {
         }
         if (!row.empty() && !parse_decimal(take_word(row),q.skip))
             return "SKIP must be a decimal integer from 0 to 4294967295";
-        if (q.skip && pages_by_address(q.mode)) return "use next or the next address for asm, linear-asm and bytes";
+        if (q.skip && pages_by_address(q.mode)) return "use next or the next address for asm and bytes";
         if (!row.empty()) {
-            if (!accepts_from(q.mode)) return "FROM requires explain, decompile, branch, origin or guards";
+            if (!accepts_from(q.mode)) return "FROM requires explain, branch, origin or guards";
             q.from=take_word(row);
         }
         return row.empty() ? std::string{} : "too many session query fields";
@@ -141,13 +152,14 @@ struct StreamOptions {
     NativeMode mode;
     std::uint32_t limit,skip;
     std::string_view from;
-    bool compact,overview,v2,errors,all;
+    bool compact,overview,v2,all;
+    NativeMode detail;
     SourceMap source;
     std::string_view path;
     bool big_only=false,little_only=false;
 };
 
-inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOptions options,int &exit_status) {
+inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOptions options) {
     using M=NativeMode;
     const bool mixed=options.mode==M::Session;
     const bool compact=options.compact;
@@ -177,8 +189,13 @@ inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOpti
             if (n && row[n-1]=='\r') --n;
             request.location={row,n};
             if (!valid_utf8(request.location)) answer.error="expected a UTF-8 query";
-            else if (mixed) answer.error=command.parse(request.location,request);
-            else if (options.v2) answer.error=explicit_address(request.location,request.mode);
+            else if (mixed) answer.error=command.parse(request.location,request,options.detail);
+            else {
+                answer.error=assembly_view(request.mode,request.location);
+                if (answer.error.empty() && options.all && request.mode!=M::LinearAssembly)
+                    answer.error="all requires a linear assembly selection";
+                if (answer.error.empty() && options.v2) answer.error=explicit_address(request.location,request.mode);
+            }
         } else if (std::cin.bad()) {
             answer.error="could not read native query input";
             return answer;
@@ -229,7 +246,7 @@ inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOpti
                 case Action::Next:
                     if (!page) answer.error="no next page";
                     else if (command.map && !has_sources(page->mode))
-                        answer.error="source-map requires an explain or decompile page";
+                        answer.error="source-map requires an explain page";
                     else {
                         request={page->mode,page->address,page->limit,page->skip,page->from,compact,false};
                         request.selected_reader=page->selected_reader;
@@ -258,14 +275,14 @@ inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOpti
                     control=true;
                 }
             }
+            if (!collected && answer.error.empty()) answer.error=select_section(lookup,request);
             const bool session_all=options.all && (!mixed ||
                 (command.spec && command.spec->action==Action::Query && !command.explicit_limit));
             if (!collected && answer.error.empty() && request.mode==M::LinearAssembly &&
                 (command.all || session_all)) {
                 code=3;
                 LinearListing listing(lookup);
-                answer=write_full_listing(lookup,request.location,true,options.v2,[]{},false,
-                                          mixed ? &listing : nullptr);
+                answer=write_full_listing(lookup,request.location,true,options.v2,mixed ? &listing : nullptr);
                 if (answer.error.empty()) {
                     if (mixed) addresses.remember(std::move(listing));
                     page.reset();
@@ -297,21 +314,17 @@ inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOpti
         if (!answer.error.empty()) {
             prior_scope.clear();
             if (answer.error=="row reference outside the previous result") legacy_focus=false;
-            if (options.errors || options.v2) {
+            if (options.v2) {
                 const auto error=json_error(code,mixed ? "session" : "batch",answer.error,options.v2,options.path,
                                             mixed ? command.spec : CommandRegistry::query(options.mode),line);
                 std::cout<<error<<'\n';
-                if (options.errors) {
-                    std::cerr<<error<<'\n';
-                    exit_status=std::max(exit_status,static_cast<int>(code));
-                }
             } else std::cout<<"{\"error\":\""<<cli_json_escape(answer.error)<<"\"}\n";
             std::cout.flush();
             continue;
         }
         if (compact && request.mode==M::Calls) compact_import_calls(answer.lines);
         if (compact && request.mode==M::Fields) compact_field_sites(answer.lines);
-        JsonFormat format{options.v2,mixed,compact,options.errors,source};
+        JsonFormat format{options.v2,mixed,compact,source};
         format.previous_scope=compact && !options.v2 ? &prior_scope : nullptr;
         format.path=options.path;
         format.stage=mixed ? "session" : "batch";
@@ -319,12 +332,6 @@ inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOpti
         format.location=request.location;
         if (mixed) format.handles=addresses.remember(answer,request,selection);
         write_native_json(answer,request.mode,request.limit,request.skip,format);
-        if (options.errors)
-            for (const auto &fn:answer.functions) if (!fn.error.empty()) {
-                std::cerr<<json_error(3,format.stage,fn.error,options.v2,options.path,
-                                     CommandRegistry::query(request.mode),line)<<'\n';
-                exit_status=std::max(exit_status,3);
-            }
         if (mixed) {
             legacy_focus=true;
             page=SessionPage::after(request,answer,compact);

@@ -14,8 +14,8 @@ from test_native_query import image as pe_image
 from test_native_query import program
 
 
-def run(exe, path, commands, project="", *, mode="--session"):
-    args = [exe, path, mode]
+def run(exe, path, commands, project="", *, mode="--session=full"):
+    args = [exe, path, "--json=v1", mode]
     if project:
         file = path.with_suffix(".dfa")
         file.write_text(project, encoding="utf8")
@@ -44,7 +44,7 @@ def check(exe, root):
         data, ips = program([bytes.fromhex(callee), code])
         assert ips == [0x1000, 0x1010]
         path.write_bytes(data)
-        a, b = run(exe, path, ["decompile 1010 40", "explain 1010 40"], note)
+        a, b = run(exe, path, ["explain detail=full 1010 40", "explain 1010 40"], note)
         return text(a), text(b)
 
     # Keep the scratch write as well as the first argument. The setup
@@ -55,7 +55,7 @@ def check(exe, root):
     assert call in brief and "rcx=rax=" not in full, (full,brief)
     at=brief.splitlines().index(call)
     page, raw, expanded, again=run(exe,path,[f"explain 1010 1 {at}", "asm @1 4",
-                                            "decompile 1010 40","explain 1010 40"])
+                                            "explain detail=full 1010 40","explain 1010 40"])
     assert text(page)==call and [x["rva"] for x in raw["lines"]]==[0x1014,0x1018,0x101b,0x1020], raw
     assert text(expanded)==full and text(again)==brief
     for setup in (prefix+"48 89 c2",       # second input also reads RAX
@@ -118,7 +118,7 @@ def check(exe, root):
     full, brief = pe("", end="48 89 c3 e8 dfffffff 89 c1 31 d2", note="")
     assert brief.splitlines()[:2] == ["rbx=call(+0x1000).rax", "ecx=call(+0x1000).eax"], brief
     page, raw, wide, again = run(exe, path, [
-        "explain 1010 1 1", "asm @1 2", "decompile 1010 40", "explain 1010 40"])
+        "explain 1010 1 1", "asm @1 2", "explain detail=full 1010 40", "explain 1010 40"])
     assert text(page) == brief.splitlines()[1] and text(wide) == full and text(again) == brief
     assert [v["rva"] for v in raw["lines"]] == [0x101c, 0x1021]
     tail = "74 05 b8 01000000 31 d2"
@@ -153,8 +153,8 @@ def check(exe, root):
     assert "subtotal(9, 7);" in a and "subtotal(9,7)" in b, (a, b)
     index = a.splitlines().index("subtotal(9, 7);")
     first, asm, full, page, rest = run(exe, path, [
-        f"decompile 1010 1 {index}", "asm @1 3", "function-asm 1010 20",
-        "decompile 1010 2", "next"], signature)
+        f"explain detail=full 1010 1 {index}", "asm @1 3", "asm func:1010 20",
+        "explain detail=full 1010 2", "next"], signature)
     assert first["lines"][0]["rva"] == 0x1014 and text(first) == "subtotal(9, 7);"
     assert [x["rva"] for x in asm["lines"]] == [0x1014, 0x1019, 0x101e]
     assert [x["text"].split()[0] for x in asm["lines"]] == ["mov", "mov", "call"]
@@ -174,7 +174,7 @@ def check(exe, root):
     full, _ = pe(setup)
     line = "subtotal(u32((u32(mem32[rbx+8]) << 16) | eax), 5);"
     assert line in full and full.count("mem32[rbx+8]") == 1, full
-    first, raw = run(exe, path, [f"decompile 1010 1 {full.splitlines().index(line)}", "asm @1 5"], signature)
+    first, raw = run(exe, path, [f"explain detail=full 1010 1 {full.splitlines().index(line)}", "asm @1 5"], signature)
     assert text(first) == line and first["lines"][0]["rva"] == 0x1014
     assert [v["text"].split()[0] for v in raw["lines"]] == ["mov", "shl", "or", "mov", "call"]
     full, _ = pe(setup, note=signature+"1017 ; scale\n")
@@ -195,7 +195,7 @@ def check(exe, root):
     full, brief = pe(setup, note="")
     line = "call(sub_1000, edx = ebx, ecx <<= 3, r8d = 9);"
     assert line in full and "call +0x1000 [edx=ebx,ecx<<=3,r8d=9]" in brief, (full, brief)
-    page, raw = run(exe, path, [f"decompile 1010 1 {full.splitlines().index(line)}", "asm @1 4"])
+    page, raw = run(exe, path, [f"explain detail=full 1010 1 {full.splitlines().index(line)}", "asm @1 4"])
     assert text(page) == line and [v["rva"] for v in raw["lines"]] == [0x1014, 0x1016, 0x1019, 0x101f]
     assert "edx = ebx;\ncall(sub_1000, ecx += edx);" in pe("89 da 01 d1", note="")[0]
     assert "edx = ecx;\ncall(sub_1000, ecx <<= 3);" in pe("89 ca c1 e1 03", note="")[0]
@@ -209,7 +209,7 @@ def check(exe, root):
     full, brief = pe(swap, note="")
     line = "call(sub_1000, rdx = entry.rcx, rcx = r9);"
     assert line in full and "call +0x1000 [rdx=entry.rcx,rcx=r9]" in brief, (full, brief)
-    page, raw = run(exe, path, [f"decompile 1010 1 {full.splitlines().index(line)}", "asm @1 3"])
+    page, raw = run(exe, path, [f"explain detail=full 1010 1 {full.splitlines().index(line)}", "asm @1 3"])
     assert text(page) == line and page["lines"][0]["rva"] == 0x1014
     assert [v["text"].split()[0] for v in raw["lines"]] == ["mov", "mov", "call"]
     assert "subtotal(r8d, price);" in pe("89 ca 44 89 c1", note=caller)[0]
@@ -272,7 +272,7 @@ def check(exe, root):
     for off in (0x428, 0x528):
         struct.pack_into("<Q", data, off, len(f))
     path.write_bytes(data)
-    a, b = run(exe, path, ["decompile 1000 30", "function-asm 1000 30"],
+    a, b = run(exe, path, ["explain detail=full 1000 30", "asm func:1000 30"],
                "1020 u32 add_tax(u32 amount, u32 rate)\n")
     assert "add_tax(9, 7);" in text(a) and "mov esi" in text(b) and "mov edi" in text(b), (a, b)
 
@@ -283,7 +283,7 @@ def check(exe, root):
     for off in (0x428, 0x528):
         struct.pack_into("<Q", data, off, len(code))
     path.write_bytes(data)
-    a, = run(exe, path, ["decompile 1000 30"],
+    a, = run(exe, path, ["explain detail=full 1000 30"],
              "1000 u32 invoice(u32 cents, u32 tax)\n1020 u32 add_tax(u32 amount, u32 rate)\n")
     assert "add_tax(cents, tax);" in text(a), a
 
@@ -297,14 +297,14 @@ def check_entry_copies(exe, root):
         data, starts = program([bytes.fromhex("8b 01 c3"), bytes.fromhex(prior+" c3"), body])
         assert starts == [0x1000, 0x1010, 0x1020]
         path.write_bytes(data)
-        return run(exe, path, ["decompile 1020", "explain 1020", "function-asm 1020"])
+        return run(exe, path, ["explain detail=full 1020", "explain 1020", "asm func:1020"])
 
     # A register callback denotes a saved entry value. A pointer in
     # memory must still be read at the call, not at the earlier copy.
     def callback(setup, target="ff d3"):
         code = bytes.fromhex("53 48 83 ec 20 "+setup+" "+target+" 48 83 c4 20 5b c3")
         path.write_bytes(program([code])[0])
-        return run(exe, path, ["decompile entry", "explain entry", "function-asm entry"])
+        return run(exe, path, ["explain detail=full entry", "explain entry", "asm func:entry"])
 
     prefix = "4c 89 c3 45 31 c0 "
     full, brief, raw = callback(prefix+"48 89 d1")
@@ -346,7 +346,7 @@ def check_entry_copies(exe, root):
     assert "assumes Win64 callee-save" in brief["scope"]
     assert "mov rcx, rbx" in text(raw) and "entry." not in text(raw)
     ip = text(full).splitlines().index("call(sub_1000, rcx = entry.rdx);")
-    page, evidence, again = run(exe, path, [f"decompile 1020 1 {ip}", "asm @1 2", "decompile 1020"])
+    page, evidence, again = run(exe, path, [f"explain detail=full 1020 1 {ip}", "asm @1 2", "explain detail=full 1020"])
     assert text(page) == "call(sub_1000, rcx = entry.rdx);" and again == full
     assert [line["rva"] for line in evidence["lines"]] == [0x102d, 0x1030]
     assert "entry." not in text(bill(saved, prior="48 89 cb")[0])  # callee writes RBX
@@ -366,8 +366,8 @@ def check_entry_copies(exe, root):
     guard = "if (eax) call +0x1000 [rcx=entry.rdx]"
     index = text(brief).splitlines().index(guard)
     before, page, evidence, last, whole, after = run(exe, path, [
-        "decompile 1020", f"explain 1020 1 {index}", "asm @1 1",
-        f"explain 1020 1 {index+1}", "explain 1020", "decompile 1020"])
+        "explain detail=full 1020", f"explain 1020 1 {index}", "asm @1 1",
+        f"explain 1020 1 {index+1}", "explain 1020", "explain detail=full 1020"])
     assert before == full == after and whole == brief
     assert "if (eax != 0) {\n  call(sub_1000, rcx = entry.rdx);\n}" in text(full)
     assert text(page) == guard and "assumes Win64 callee-save" in page["scope"], page
@@ -379,7 +379,7 @@ def check_entry_copies(exe, root):
     bill(saved+" 8b 43 04 03 43 08", src="48 8d 4b 10")
     early, late = "explain call:rva:1028 1", "explain call:rva:1037 1"
     whole, first, second, repeat, after = run(exe, path, ["explain 1020", early, late, early, "explain 1020"],
-                                              mode="--session-compact")
+                                              mode="--session")
     assert whole == after and first == repeat and "assumes Win64 callee-save" in whole["scope"]
     assert text(first) == "call +0x1010" and "callee-save" not in first["scope"], first
     assert "rcx=arg2+16" in text(second) and "assumes Win64 callee-save" in second["scope"], second
@@ -393,7 +393,7 @@ def check_entry_copies(exe, root):
     for off in (0x428, 0x528):
         struct.pack_into("<Q", data, off, len(body))
     path.write_bytes(data)
-    view, = run(exe, path, ["decompile 1000"])
+    view, = run(exe, path, ["explain detail=full 1000"])
     assert "edi = entry.esi" in text(view) and "callee-save" not in view["scope"], view
 
 
@@ -405,7 +405,7 @@ def check_local_retry(exe, root):
     data, starts = program([bytes.fromhex("8b 01 c3"), retry])
     assert starts == [0x1000, 0x1010]
     path.write_bytes(data)
-    view, = run(exe, path, ["decompile 1010"])
+    view, = run(exe, path, ["explain detail=full 1010"])
     assert "entry." not in text(view) and "rcx = rbx" in text(view), view
 
 
@@ -424,7 +424,7 @@ def check_call_bytes(exe, root):
         if writable:
             struct.pack_into("<I", data, 0x98+240+40+36, 0xc0000040)
         path.write_bytes(data)
-        return run(exe, path, ["decompile 1000 1 1", "decompile 1000", "function-asm 1000"])
+        return run(exe, path, ["explain detail=full 1000 1 1", "explain detail=full 1000", "asm func:1000"])
 
     second, full, raw = install(b"total %u")
     assert text(full).count('/* "total %u" */') == 1 and text(full).count("image+0x2000") == 2, full
@@ -460,7 +460,7 @@ def check_call_bytes(exe, root):
         code = head+struct.pack("<i", label-after)+b"\xe8"+struct.pack("<i", 0x1040-after-5)
         data[0x3b0:0x3bf] = code+bytes.fromhex(tail)
         path.write_bytes(data)
-        return run(exe, path, ["explain 11b0", "decompile 11b0", "function-asm 11b0"], project)
+        return run(exe, path, ["explain 11b0", "explain detail=full 11b0", "asm func:11b0"], project)
 
     address = f'image+0x{label:x} /* "currency %u" */'
     setup = "89 d1 4c 8d 05"
@@ -489,7 +489,7 @@ def check_scheduled_labels(exe, root):
         label = "invoice total\0".encode(encoding)
         data[offset+128:offset+128+len(label)] = label
         path.write_bytes(data)
-        for mode in ("--session", "--session-compact"):
+        for mode in ("--session=full", "--session"):
             page, raw, whole, again = run(exe, path, ["explain 1020 1 1", "asm @1 1",
                                                      "explain 1020", "explain 1020 1 1"], mode=mode)
             assert text(page) == f'sub_1010(rcx,image+0x2080 /* {prefix}"invoice total" */)', page
@@ -509,16 +509,16 @@ def check_scheduled_labels(exe, root):
         if writable:
             struct.pack_into("<I", data, 0x98+240+40+36, 0xc0000040)
         path.write_bytes(data)
-        a, b, c, page, again = run(exe, path, ["explain 1000", "decompile 1000",
-                                               "function-asm 1000", "decompile 1000 1", "explain 1000"], project)
+        a, b, c, page, again = run(exe, path, ["explain 1000", "explain detail=full 1000",
+                                               "asm func:1000", "explain detail=full 1000 1", "explain 1000"], project)
         assert a == again and text(page) == text(b).splitlines()[0], (a, b, page)
         assert "/* " not in text(c), c
         return text(a), text(b)
 
     address = 'image+0x2000 /* "subtotal" */'
     inspect()
-    brief, full, again = run(exe, path, ["explain 1000", "decompile 1000", "explain 1000"],
-                             mode="--session-compact")
+    brief, full, again = run(exe, path, ["explain 1000", "explain detail=full 1000", "explain 1000"],
+                             mode="--session")
     assert text(brief).count(address) == 1, brief
     assert '/* "subtotal" */' in text(full) and text(brief) == text(again), (brief, full, again)
     for gap in ("ff c3", "48 89 5c 24 08", "48 89 cb 48 8d 49 10"):
@@ -579,7 +579,7 @@ def check_scheduled_labels(exe, root):
         struct.pack_into("<Q", data, table+24+16, 15)
     path = root/"scheduled.so"
     path.write_bytes(data)
-    brief, full = run(exe, path, ["explain 1000", "decompile 1000"])
+    brief, full = run(exe, path, ["explain 1000", "explain detail=full 1000"])
     assert '"USD"' in text(brief) and '"USD"' in text(full), (brief, full)
 
 
@@ -597,7 +597,7 @@ def check_member_addresses(exe, root):
         data[512:523] = code.ljust(10, b"\x90")+b"\xc3"
         data[576:580] = bytes.fromhex("31 c0 90 c3")
         path.write_bytes(data)
-        return run(exe, path, ["explain entry 1", "asm @1 2", "decompile entry", "fields entry"])
+        return run(exe, path, ["explain entry 1", "asm @1 2", "explain detail=full entry", "fields entry"])
 
     # Both header and header.id start at +32, both header.totals and
     # header.totals.amount at +36. LEA does not read the scalar field.
@@ -630,7 +630,7 @@ def check_pointer_bases(exe, root):
         data = image(symbols)
         data[512:523] = bytes.fromhex(body).ljust(10, b"\x90")+b"\xc3"
         path.write_bytes(data)
-        return run(exe, path, ["explain entry 1 1", "asm @1 2", "decompile entry", "fields entry"])
+        return run(exe, path, ["explain entry 1 1", "asm @1 2", "explain detail=full entry", "fields entry"])
 
     # This read spans two bit fields and the next member. Keep its full
     # width, its original byte address and the following call's own load.
@@ -663,7 +663,7 @@ def check_pointer_bases(exe, root):
     # The copied pointer is read before the write to its own low half.
     data[0x220:0x22a] = bytes.fromhex("48 89 f9 0f b7 49 02 ff d3 c3")
     path.write_bytes(data)
-    view, = run(exe, path, ["decompile 1020"])
+    view, = run(exe, path, ["explain detail=full 1020"])
     assert "call(rbx, ecx = u16(mem16[order+2]));" in text(view), view
 
 
@@ -686,12 +686,12 @@ def check_untyped_wrapper(exe, root):
         struct.pack_into("<I", data, table+4*12+4, 0x1040+len(code))
         data[576:576+len(code)] = code
         path.write_bytes(data)
-        return run(exe, path, ["explain 1040", "decompile 1040"])
+        return run(exe, path, ["explain 1040", "explain detail=full 1040"])
 
     setup = "89 da 48 89 e9"
     a, b = caller(setup)
     assert "+0x1020 -> post(rbp,ebx)" in text(a) and "post(rbp, ebx);" in text(b), (a, b)
-    first, raw = run(exe, path, ["decompile 1040 1", "asm @1 3"])
+    first, raw = run(exe, path, ["explain detail=full 1040 1", "asm @1 3"])
     assert first["lines"][0]["rva"] == 0x1040
     assert [v["rva"] for v in raw["lines"]] == [0x1040, 0x1042, 0x1045]
     assert "post(rbp, entry.ecx);" in text(caller("89 cb "+setup)[1])
@@ -717,12 +717,12 @@ def check_jump_setup(exe, root):
         setup = bytes.fromhex(prefix+" ba 07000000 b9 09000000")
         body = setup+b"\xe9"+struct.pack("<i", target-0x1010-len(setup)-5)
         path.write_bytes(program([bytes.fromhex("8d 04 11 c3"), body])[0])
-        return run(exe, path, ["explain 1010", "decompile 1010"], note)
+        return run(exe, path, ["explain 1010", "explain detail=full 1010"], note)
 
     brief, full = pe()
     assert text(brief) == "jmp +0x1000 [edx=7,ecx=9]", brief
     assert text(full) == "jump_to(image+0x1000, edx = 7, ecx = 9);", full
-    page, raw, refs, calls = run(exe, path, ["decompile 1010 1", "asm @1 3", "xref 1000", "calls 1010"])
+    page, raw, refs, calls = run(exe, path, ["explain detail=full 1010 1", "asm @1 3", "xref 1000", "calls 1010"])
     assert page["lines"][0]["rva"] == 0x1010
     assert [v["rva"] for v in raw["lines"]] == [0x1010, 0x1015, 0x101a]
     assert text(refs) == "jump" and refs["lines"][0]["rva"] == 0x101a and not calls["lines"]
@@ -747,7 +747,7 @@ def check_jump_setup(exe, root):
     for off in (0x428, 0x528):
         struct.pack_into("<Q", data, off, len(body))
     path.write_bytes(data)
-    brief, full = run(exe, path, ["explain 1000", "decompile 1000"])
+    brief, full = run(exe, path, ["explain 1000", "explain detail=full 1000"])
     assert text(brief) == "jmp add_tax [esi=7,edi=9]", brief
     assert text(full) == "jump_to(add_tax, esi = 7, edi = 9);", full
 
@@ -766,7 +766,7 @@ def check_prepared_inputs(exe, root):
         body = head+direct+bytes.fromhex(tail)
         data[0x3b0:0x3bf] = body.ljust(14, b"\x90")+b"\xc3"
         path.write_bytes(data)
-        return run(exe, path, ["explain 11b0", "decompile 11b0"], note)
+        return run(exe, path, ["explain 11b0", "explain detail=full 11b0"], note)
 
     # The store stays between setting the two arguments and calling post.
     setup = "48 89 d9 89 fa 89 07"
@@ -814,7 +814,7 @@ def check_observed_inputs(exe, root):
                 encoded = struct.pack("<II", 0, 4)
             data += struct.pack("<8sIhHBBI", encoded, 16, 1, 0x20, 2, 0, 4 + len(spelling)) + spelling
         path.write_bytes(data)
-        return tuple(map(text, run(exe, path, ["explain 1020 40", "decompile 1020 40"])))
+        return tuple(map(text, run(exe, path, ["explain 1020 40", "explain detail=full 1020 40"])))
 
     # The second encoded slot is unused in the callee. Both arms must
     # explicitly prepare it, even if only one arm is rendered as a row.
@@ -956,7 +956,7 @@ def check_observed_inputs(exe, root):
     assert line in short and "esi = eax;" in full, (short, full)
     at = short.splitlines().index(line)
     page, assembly, again, wide = run(exe, path, [f"explain 1020 1 {at}", "asm @1 5",
-                                                  "explain 1020 40", "decompile 1020 40"])
+                                                  "explain 1020 40", "explain detail=full 1020 40"])
     assert text(page) == line and text(again) == short and text(wide) == full
     assert [a["text"].split()[0] for a in assembly["lines"]] == ["mov", "imul", "add", "mov", "call"], assembly
 
@@ -990,7 +990,7 @@ def check_observed_inputs(exe, root):
             else:
                 data += struct.pack("<IIIhHBBI", 0, 4, 16, 1, 0x20, 2, 0, 5+len(name)) + name + b"\0"
         path.write_bytes(data)
-        return run(exe, path, ["explain 1020 40", "decompile 1020 40", "function-asm 1020 40"])
+        return run(exe, path, ["explain 1020 40", "explain detail=full 1020 40", "asm func:1020 40"])
 
     # An opaque exit on the other arm leaves the caller incomplete, but
     # this direct CALL still has the callee's exact observed layout.
@@ -1076,7 +1076,7 @@ def check_padded_call_extent(exe, root):
     line = "Bill::subtotal(ecx,edx,r8d,r9d) /* +0x1010 */"
     for gap,last in (("","66 90"),("0f 1f 00","90")):
         call,end = fixture(gap=gap,last=last)
-        brief,full = run(exe,path,["explain 1020 40","decompile 1020 40"])
+        brief,full = run(exe,path,["explain 1020 40","explain detail=full 1020 40"])
         assert "extent ends at fall-through" in brief["scope"] and line in text(brief), brief
         assert f"falls through to +0x{end:x}" in text(brief) and "eax=edx" not in text(brief), brief
         assert "mem32[rbx+8] = eax;" in text(full) and "call(_ZN4Bill8subtotalEiiii);" in text(full), full
@@ -1088,13 +1088,13 @@ def check_padded_call_extent(exe, root):
     for options in (dict(gap="eb e5"),dict(gap="ff e0"),dict(neighbor="eb f0"),dict(entry=True),dict(cut=True),
                     dict(extra="48 83 c4 20"),dict(extra="c6 44 24 21 07")):
         call,_ = fixture(**options)
-        brief,raw = run(exe,path,["explain 1020 40","function-asm 1020 40"])
+        brief,raw = run(exe,path,["explain 1020 40","asm func:1020 40"])
         assert "partial" in brief["scope"] and line not in text(brief), (options,brief)
         assert any(row["rva"]==call and row["text"].startswith("call ") for row in raw["lines"]), (options,raw)
 
     memory = "48 8b 43 18 48 8b 7b 20 4c 8b 63 28 48 89 73 10 48 89 7b 18 4c 89 63 20 "
     fixture(extra=memory+"ba 27000000 45 31 c0 41 b9 ffffffff")
-    brief,full = run(exe,path,["explain 1020 40","decompile 1020 40"])
+    brief,full = run(exe,path,["explain 1020 40","explain detail=full 1020 40"])
     assert all(value in text(brief) for value in ("edx=39","r8d=0","r9d=-1")), brief
     assert "Bill::subtotal(ecx,39,0,0xffffffff)" in text(brief), brief
     assert "edx = 39;" in text(full) and "r9d = -1;" in text(full), full
@@ -1139,7 +1139,7 @@ def check_predecessor_preparation_budget(exe, root):
     line = "Bill::subtotal(rcx) /* +0x1010 */"
     for extra in ("","49 89 f8"):  # R8 is outside the alternative two-slot layout
         call = fixture(extra)
-        brief,expanded,transfers = run(exe,path,["explain 1020 40","decompile 1020 40","calls 1020"])
+        brief,expanded,transfers = run(exe,path,["explain 1020 40","explain detail=full 1020 40","calls 1020"])
         assert line in text(brief) and "mem32[rbx+12] = eax;" in text(expanded), (brief,expanded)
         assert "call(_ZN4Bill8subtotalEPi);" in text(expanded) and transfers["lines"][0]["rva"]==call, transfers
         offset = text(brief).splitlines().index(line)
@@ -1217,7 +1217,7 @@ def check_indexed_call_evidence(exe, root):
         data[table:table] = struct.pack("<8sIhHBB", b"_Z3feeii", 0x20, 1, 0x20, 2, 0)
         struct.pack_into("<I", data, 0x90, 1)
         path.write_bytes(data)
-        brief, raw, warm = run(exe, path, ["explain entry", "function-asm entry 30", "explain entry"])
+        brief, raw, warm = run(exe, path, ["explain entry", "asm func:entry 30", "explain entry"])
         assert brief == warm and any(line["rva"] == ip and line["text"].startswith("call ") for line in raw["lines"])
         if typed:
             callee_view, = run(exe,path,[f"explain {target:x}"])
@@ -1263,7 +1263,7 @@ def check_guarded_signature(exe, root):
         body = bytes.fromhex(target)
         data[at:at+len(body)] = body
         path.write_bytes(data)
-        return text(run(exe, path, ["decompile entry"])[0])
+        return text(run(exe, path, ["explain detail=full entry"])[0])
 
     # post(Invoice*, u32) can test its pointer before using the amount.
     # Either successor may be the one with all declared inputs.
@@ -1271,7 +1271,7 @@ def check_guarded_signature(exe, root):
         full = caller(target)
         assert "post(bill, 7);" in full, full
         index = next(i for i, line in enumerate(full.splitlines()) if "post(" in line)
-        first, raw = run(exe, path, [f"decompile entry 1 {index}", "asm @1 2"])
+        first, raw = run(exe, path, [f"explain detail=full entry 1 {index}", "asm @1 2"])
         assert first["lines"][0]["rva"] == 0x1000
         assert [v["rva"] for v in raw["lines"]] == [0x1000, 0x1005]
 
@@ -1310,7 +1310,7 @@ def check_bound_results(exe, root):
         at = 512+0x1b0
         data[at:at+len(code)] = code
         path.write_bytes(data)
-        full, short = run(exe, path, ["decompile 11b0", "explain 11b0"])
+        full, short = run(exe, path, ["explain detail=full 11b0", "explain 11b0"])
         return text(full), text(short)
 
     # A definite overwrite makes the physical copy unnecessary. Keep
@@ -1366,7 +1366,7 @@ def check_narrow_arguments(exe, root):
         body = bytes.fromhex(callee)
         data[544:544+len(body)] = body
         path.write_bytes(data)
-        full, short, raw = run(exe, path, ["decompile entry", "explain entry", "function-asm entry"])
+        full, short, raw = run(exe, path, ["explain detail=full entry", "explain entry", "asm func:entry"])
         return text(full), text(short), text(raw)
 
     # Even when the target is known, a low write does not define a
@@ -1406,7 +1406,7 @@ def check_project_inputs(exe, root):
         struct.pack_into("<H", data, 0x98+68, subsystem)
         path.write_bytes(data)
         return run(exe, path, [f"explain {begin:x} 1", "asm @1 2",
-                               f"decompile {begin:x} 50", f"calls {begin:x}"], note)
+                               f"explain detail=full {begin:x} 50", f"calls {begin:x}"], note)
 
     brief, raw, full, calls = pe()
     assert text(brief) == "unit(cl=7)" and "unit(cl = 7);" in text(full), (brief, full)
@@ -1452,9 +1452,9 @@ def check_project_inputs(exe, root):
     path = symbols.with_suffix(".dll")
     path.write_bytes(data)
     note = "1020 u32 post(u8 cents)\n"
-    assert "post(cl = 7);" in text(run(exe, path, ["decompile 1000"], note)[0])
+    assert "post(cl = 7);" in text(run(exe, path, ["explain detail=full 1000"], note)[0])
     symbols.write_bytes(pdb())
-    assert "post(" not in text(run(exe, path, ["decompile 1000"], note)[0])
+    assert "post(" not in text(run(exe, path, ["explain detail=full 1000"], note)[0])
 
     # SysV uses DIL, not CL. Preserve the caller's actual extension.
     path = root/"unit.so"
@@ -1468,7 +1468,7 @@ def check_project_inputs(exe, root):
         body = head+b"\xe8"+struct.pack("<i", 0x20-len(head)-5)+b"\xc3"
         data[0x200:0x200+len(body)] = body
         path.write_bytes(data)
-        answer = run(exe, path, ["decompile 1000"], "1020 u32 add_tax(u8 cents)\n")[0]
+        answer = run(exe, path, ["explain detail=full 1000"], "1020 u32 add_tax(u8 cents)\n")[0]
         assert ("add_tax(edi = u8(dil));" in text(answer)) == good, answer
 
     # A declaration on the caller's first instruction is not an
@@ -1487,7 +1487,7 @@ def check_project_inputs(exe, root):
         if alias:
             struct.pack_into("<QQ", data, 0x450, 0x400000+alias, len(body)-(alias-0x1000))
         path.write_bytes(data)
-        return run(exe, path, ["explain 1000 1", "asm @1 2", "decompile 1000"],
+        return run(exe, path, ["explain 1000 1", "asm @1 2", "explain detail=full 1000"],
                    f"1020 u32 add_tax({arg} cents)\n"+note)
 
     brief, raw, full = invoice()
@@ -1512,14 +1512,14 @@ def check_call_setup_extras(exe, root):
         code = head+call+bytes.fromhex("48 83 c4 38 c3")
         data, _ = program([bytes.fromhex("8b 01 c3"), code])
         path.write_bytes(data)
-        a, b = run(exe, path, ["decompile 1010", "explain 1010"], note)
+        a, b = run(exe, path, ["explain detail=full 1010", "explain 1010"], note)
         return text(a), text(b)
 
     regs, store = "ba 07000000 b9 09000000 ", "c7442420 01000000"
     a, b = pe(regs+store)
     line = "call(sub_1000, edx = 7, ecx = 9, mem32[rsp+32] = 1);"
     assert line in a and "call +0x1000 [edx=7,ecx=9,mem32[rsp+32]=1]" in b, (a, b)
-    page, raw = run(exe, path, [f"decompile 1010 1 {a.splitlines().index(line)}", "asm @1 4"])
+    page, raw = run(exe, path, [f"explain detail=full 1010 1 {a.splitlines().index(line)}", "asm @1 4"])
     assert text(page) == line and page["lines"][0]["rva"] == 0x1014
     assert [x["text"].split()[0] for x in raw["lines"]] == ["mov", "mov", "mov", "call"]
     assert "mem64[rsp+32]=rbx]" in pe(regs+"48 895c24 20")[1]
@@ -1543,7 +1543,7 @@ def check_call_setup_extras(exe, root):
         for off in (0x428, 0x528):
             struct.pack_into("<Q", data, off, len(code))
         path.write_bytes(data)
-        return text(run(exe, path, ["decompile invoice"])[0])
+        return text(run(exe, path, ["explain detail=full invoice"])[0])
 
     regs = "be 07000000 bf 09000000 "
     assert "call(add_tax, esi = 7, edi = 9, eax = 0);" in elf_call(regs+"31 c0")
@@ -1578,8 +1578,8 @@ def check_ordered_arguments(exe, root):
         struct.pack_into("<I", data, 0x98 + 16, entries[1])
         path.write_bytes(data)
         query = f"explain call:rva:{pc:x} 1"
-        row, view, asm, repeat = run(exe, path, [query, "explain 1020 64", "function-asm 1020 64",
-                                                query], mode="--session-compact")
+        row, view, asm, repeat = run(exe, path, [query, "explain 1020 64", "asm func:1020 64",
+                                                query], mode="--session")
         assert row == repeat and "1000" in text(view), (row, view)
         assert "rsp+40" in text(view) and "rsp+32" in text(view), view
         assert any(line["rva"] == pc and line["text"].startswith("call") for line in asm["lines"]), asm
@@ -1610,8 +1610,8 @@ def check_selected_setters(exe, root):
         struct.pack_into("<I", data, 0x98 + 16, entries[1])
         path.write_bytes(data)
         query = f"explain call:rva:{pc:x} 1"
-        commands = [query, "asm @1 1", f"asm rva:{pc:x} 1", "explain 1010 40", "decompile 1010", query]
-        one, raw, call, whole, _, repeat = run(exe, path, commands, mode="--session-compact")
+        commands = [query, "asm @1 1", f"asm rva:{pc:x} 1", "explain 1010 40", "explain detail=full 1010", query]
+        one, raw, call, whole, _, repeat = run(exe, path, commands, mode="--session")
         assert one["lines"] == repeat["lines"] and raw["lines"][0]["rva"] == one["lines"][0]["rva"]
         assert call["lines"][0]["rva"] == pc and text(call).startswith("call "), call
         return text(one), text(whole)
@@ -1675,7 +1675,7 @@ def check_ordered_inputs(exe, root):
         if name not in calls:
             call = entry+4+len(bytes.fromhex(cases[name]))
             struct.pack_into("<i", data, 0x200+call-0x1000+1, starts[0]-call-5)
-        commands.extend((f"decompile {entry:x} 40", f"explain {entry:x} 40"))
+        commands.extend((f"explain detail=full {entry:x} 40", f"explain {entry:x} 40"))
     path.write_bytes(data)
     results = iter(run(exe, path, commands))
     full, brief = {}, {}
@@ -1722,7 +1722,7 @@ def check_ordered_inputs(exe, root):
         struct.pack_into("<I", data, 0x98 + 16, 0x1010)
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
-        row, full_view, body, repeat = run(exe, path, [ask, "decompile entry", "explain entry", ask])
+        row, full_view, body, repeat = run(exe, path, [ask, "explain detail=full entry", "explain entry", ask])
         expected = f"call +0x1000 [[rsp+32]=rdi,r9=rbx,r8=rsi,{rhs},rdx=r12,rcx=r13]"
         assert expected in text(body), body
         if rhs == "[rsp+40]=eax":
@@ -1739,7 +1739,7 @@ def check_ordered_inputs(exe, root):
     for off in (0x428, 0x528):
         struct.pack_into("<Q", data, off, len(code))
     path.write_bytes(data)
-    full, brief = run(exe, path, ["decompile invoice", "explain invoice"])
+    full, brief = run(exe, path, ["explain detail=full invoice", "explain invoice"])
     assert "(edi = mem32[rbx], call(add_tax, esi = mem32[rbx+4]));" in text(full)
     assert "call add_tax [edi=[rbx],esi=[rbx+4]]" in text(brief)
 
@@ -1757,7 +1757,7 @@ def check_automatic_call_extras(exe, root):
         code = bytes.fromhex(setup+" 41 ff d3")
         data[0x3b0:0x3bf] = code.ljust(14, b"\x90")+b"\xc3"
         path.write_bytes(data)
-        view, = run(exe, path, ["decompile 11b0"], note)
+        view, = run(exe, path, ["explain detail=full 11b0"], note)
         assert "PDB void local_post(" in view["scope"]
         return text(view)
 
@@ -1777,7 +1777,7 @@ def check_automatic_call_extras(exe, root):
     data[0x200:0x204] = bytes.fromhex("8d 04 37 c3")
     data[0x220:0x22a] = bytes.fromhex("89 df 31 c0 e8 d7ffffff c3")
     path.write_bytes(data)
-    view, raw = run(exe, path, ["decompile 1020 1", "asm @1 3"])
+    view, raw = run(exe, path, ["explain detail=full 1020 1", "asm @1 3"])
     assert "DWARF u16 add_tax(" in view["scope"] and text(view) == "call(invoice, edi = ebx, eax = 0);", view
     assert [v["rva"] for v in raw["lines"]] == [0x1020, 0x1022, 0x1024]
 
@@ -1798,7 +1798,7 @@ def check_repeated_imports(exe, root):
             body += b"\xff\x15"+struct.pack("<i", 0x1080-len(body)-6)
         data[0x200:0x201+len(body)] = body+b"\xc3"
         path.write_bytes(data)
-        return run(exe, path, ["explain entry 1 1", "explain entry", "decompile entry", "function-asm entry"])
+        return run(exe, path, ["explain entry 1 1", "explain entry", "explain detail=full entry", "asm func:entry"])
 
     module = "invoice-and-cost-reporting-library-v03.dll"
     second, both, full, raw = imported(module)
@@ -1821,7 +1821,7 @@ def check_repeated_imports(exe, root):
         body = before+bytes([0x74,len(call)])+call+bytes.fromhex(tail)
         data[0x200:0x200+len(body)] = body
         path.write_bytes(data)
-        return run(exe,path,["explain entry", "decompile entry", "function-asm entry"],note)
+        return run(exe,path,["explain entry", "explain detail=full entry", "asm func:entry"],note)
     brief, full, raw = guard()
     assert "if (edx)" in text(brief) and "test edx" not in text(brief), brief
     assert "flags = test32" in text(full) and "test edx, edx" in text(raw), (full,raw)
@@ -1846,7 +1846,7 @@ def check_repeated_imports(exe, root):
         struct.pack_into("<III",data,0x4d0,0x1000,0x1000+len(body),0)
         data[0x200:0x200+len(body)] = body
         path.write_bytes(data)
-        return tuple(map(text,run(exe,path,["explain entry","decompile entry","function-asm entry"])))
+        return tuple(map(text,run(exe,path,["explain entry","explain detail=full entry","asm func:entry"])))
     for short, full, raw in (pricing(),pricing(before="85 db",tail=True)):
         assert "push" not in short and "rsp" not in short and "ReportCost" in short, short
         assert all("push" in s and "rsp" in s and "pop" in s for s in (full,raw)), (full,raw)
@@ -1856,7 +1856,7 @@ def check_repeated_imports(exe, root):
     # Both discovery paths should agree. A missing slot and a delay
     # import may still lead to local code, so neither proves an exit.
     def unresolved(expected):
-        commands = ["function-asm entry","explain entry","decompile entry"]
+        commands = ["asm func:entry","explain entry","explain detail=full entry"]
         answers = run(exe,path,commands)
         assert all(("unresolved indirect jump" in x["scope"]) == expected for x in answers), answers
     unresolved(True)
@@ -1902,7 +1902,7 @@ def check_imported_conditions(exe, root):
     path.write_bytes(data)
 
     page, evidence, brief, calls, raw = run(exe, path, ["explain entry 1 1", "asm @1 2",
-        "explain entry", "calls entry", "function-asm entry 40"])
+        "explain entry", "calls entry", "asm func:entry 40"])
     first, again, other, *_ = text(brief).splitlines()
     assert f"!({modules[0]}!memcmp(rcx,rdx,r8).eax /* +0x1000 */)" in first, first
     assert "!memcmp(rcx,rdx,r8).eax /* +0x1000 */" in again, again
@@ -1940,7 +1940,7 @@ def check_cpp_imports(exe, root):
     names = ("?tax@Sale@cart@@QEBAHH@Z", "?tax@Sale@cart@@QEBAHN@Z", "ReportCost")
     install(names, (0, 1, 2, 0, 1))
     page, evidence, small, full, raw = run(exe, path, ["explain entry 1 3", "asm @1 2",
-                                                       "explain entry", "decompile entry", "function-asm entry"])
+                                                       "explain entry", "explain detail=full entry", "asm func:entry"])
     assert text(small).splitlines()[:5] == [
         "call iat[+0x20b0 -> rates.dll!cart::Sale::tax] [ecx=1]",
         "call iat[+0x20b8 -> rates.dll!cart::Sale::tax] [ecx=2]",
@@ -1953,7 +1953,7 @@ def check_cpp_imports(exe, root):
     # Eliding template arguments must not conflate the two specializations.
     names = ("?tax@?$Sale@I@@QEBAHH@Z", "?tax@?$Sale@D@@QEBAHH@Z")
     install(names, (0, 1, 0))
-    small, raw = run(exe, path, ["explain entry", "function-asm entry"])
+    small, raw = run(exe, path, ["explain entry", "asm func:entry"])
     assert text(small).splitlines()[:3] == [
         "call iat[+0x20b0 -> rates.dll!Sale<...>::tax] [ecx=1]",
         "call iat[+0x20b8 -> rates.dll!Sale<...>::tax] [ecx=2]",
@@ -1964,7 +1964,7 @@ def check_cpp_imports(exe, root):
     # accept an incomplete symbol, or raise the ordinary name limit.
     long_name = "?post@Bill@@QEAAXPEBU"+"Line"*80+"@@@Z"
     install([long_name], [0])
-    small, full = run(exe, path, ["explain entry", "decompile entry"])
+    small, full = run(exe, path, ["explain entry", "explain detail=full entry"])
     assert "iat[+0x20b0 -> rates.dll!Bill::post]" in text(small) and "LineLine" not in str(full)
     for bad in (long_name[:-1], long_name.replace("Line", "Line!"), long_name.replace("Line", "Line"*4),
                 long_name.replace("Line", "L\0"), "Bill"*80):
@@ -1981,7 +1981,7 @@ def check_cpp_imports(exe, root):
     data[0x230:0x23c] = bytes.fromhex("bf 07000000 ff 15")+struct.pack("<i", 0x30e0-0x103b)+b"\xc3"
     struct.pack_into("<Q", data, 0x458, 12)
     path.write_bytes(data)
-    plt, indirect, raw = run(exe, path, ["explain invoice", "explain refund", "function-asm refund"])
+    plt, indirect, raw = run(exe, path, ["explain invoice", "explain refund", "asm func:refund"])
     assert "call +0x1050 -> got:Sale::tax" in text(plt), plt
     assert "call got[+0x30e0 -> Sale::tax] [edi=7]" in text(indirect), indirect
     assert "Sale::tax" not in text(raw) and "iiiiiii" not in text(raw), raw
@@ -2012,7 +2012,7 @@ def check_lifetime_aliases(exe, root):
         # body into a function that consumes an object pointer.
         path.write_bytes(fixture(first, second))
         page, body, calls, raw, a, b = run(exe, path, [
-            "explain invoice 1 1", "explain invoice", "calls invoice", "function-asm invoice",
+            "explain invoice 1 1", "explain invoice", "calls invoice", "asm func:invoice",
             "asm sym:"+first+" 1", "asm sym:"+second+" 1"])
         assert text(body).splitlines()[:2] == ["call +0x1020 -> "+label, "call +0x1020"], body
         assert text(page) == "call +0x1020" and a == b and a["lines"][0]["rva"] == 0x1020
@@ -2022,7 +2022,7 @@ def check_lifetime_aliases(exe, root):
 
         path.write_bytes(fixture(first,second,bytes.fromhex(object_write)))
         page,raw,body,expanded = run(exe,path,["explain invoice 1 1","asm @1 1",
-                                               "explain invoice","decompile invoice"])
+                                               "explain invoice","explain detail=full invoice"])
         assert text(body).splitlines()[:2]==[f"{label}(rdi) /* +0x1020 */","sub_1020(rdi)"], body
         assert text(page)=="sub_1020(rdi)" and page["lines"][0]["rva"]==raw["lines"][0]["rva"]==0x1005
         assert text(raw).startswith("call ") and text(expanded).count("call(sub_1020);")==2, (raw,expanded)
@@ -2093,7 +2093,7 @@ def check_names(exe, root):
             struct.pack_into("<I", data, off, 0x60)
         struct.pack_into("<Q", data, 0x700+5*64+32, 0x60+len(name))
         path.write_bytes(data)
-        small, full, calls, again = run(exe, path, ["explain invoice", "decompile invoice",
+        small, full, calls, again = run(exe, path, ["explain invoice", "explain detail=full invoice",
                                                   "calls invoice", "explain invoice"])
         assert small == again and label in text(full) and label in text(calls), (small, full, calls)
         if compact:
@@ -2121,7 +2121,7 @@ def check_names(exe, root):
     data[0x492:0x492+len(symbol)] = symbol
     path.write_bytes(data)
     second, both, full, raw = run(exe, path, ["explain entry 1 1", "explain entry",
-                                            "decompile entry", "function-asm entry"])
+                                            "explain detail=full entry", "asm func:entry"])
     assert text(both).splitlines()[:2] == ["call +0x1040 -> rates.dll!Sale::tax",
                                          "call +0x1040 -> tax"], both
     assert text(second) == text(both).splitlines()[1] and second["lines"][0]["rva"] == 0x1005, second
@@ -2132,7 +2132,7 @@ def check_names(exe, root):
     repeated[0x20a:0x21f] = bytes.fromhex("b9 03000000 e8 2c000000 b9 04000000 e8 22000000 c3")
     path.write_bytes(repeated)
     third, brief, full, page, again = run(exe, path, [
-        "explain entry 1 2", "explain entry", "decompile entry", "explain entry 2 2", "explain entry"])
+        "explain entry 1 2", "explain entry", "explain detail=full entry", "explain entry 2 2", "explain entry"])
     assert text(brief).splitlines()[:4] == text(both).splitlines()[:2]+[
         "call +0x1040 [ecx=3]", "call +0x1040 [ecx=4]"], brief
     assert text(third) == "call +0x1040 -> tax [ecx=3]" and text(brief) == text(again), (third, brief, again)
@@ -2164,7 +2164,7 @@ def check_names(exe, root):
     ):
         data[0x492:0x492+len(symbol)+1] = symbol.encode()+bytes(1)
         path.write_bytes(data)
-        small, full = run(exe, path, ["explain entry", "decompile entry"])
+        small, full = run(exe, path, ["explain entry", "explain detail=full entry"])
         assert "rates.dll!" + (name or symbol) + "\n" in text(small), small
         if name:
             short = name.split("::")[-1] if symbol.startswith("?") and not symbol.startswith("??") else name
@@ -2250,12 +2250,12 @@ def check_msvc_returns(exe, root):
     assert "return xmm0.f64" in text(forwarded[5]), forwarded[5]
     for i in (2, 3, 4, 6, 7):
         assert "return " not in text(forwarded[i]), forwarded[i]
-    full, raw = run(exe, path, ["decompile 10a0", "function-asm 10a0"])
+    full, raw = run(exe, path, ["explain detail=full 10a0", "asm func:10a0"])
     assert "return xmm0.f32;" in text(full) and "return " not in text(raw)
     for name, row in zip(bad, answers[len(known):]):
         assert "MSVC export" not in row["scope"], (name, row)
-    raw, fields, full, again = run(exe, path, ["function-asm 1000", "fields 1000",
-                                             "decompile 1000", "explain 1000"])
+    raw, fields, full, again = run(exe, path, ["asm func:1000", "fields 1000",
+                                             "explain detail=full 1000", "explain 1000"])
     assert "MSVC export" not in str((raw, fields)) and again == answers[0]
     assert "MSVC export return bool" in full["scope"]
     override, = run(exe, path, ["explain 1000"], "1000 u32 manual(u32 amount)\n")
@@ -2281,7 +2281,7 @@ def check_switch_returns(exe, root):
         # particular the table lookup left a dispatch address in RAX.
         body[0x20] = opcode
         path.write_bytes(program([body])[0])
-        full, short, raw = run(exe, path, ["decompile entry 50", "explain entry 50", "function-asm entry 50"],
+        full, short, raw = run(exe, path, ["explain detail=full entry 50", "explain entry 50", "asm func:entry 50"],
                                "1000 i32 amount(u64 order, u8* kind)\n")
         for item in (short, full):
             assert "switch (" in text(item) and "return 33" in text(item), item
@@ -2297,7 +2297,7 @@ def check_switch_returns(exe, root):
         b[0x35:0x3b] = bytes.fromhex(default)
         struct.pack_into("<i",b,0x54,second-0x50)
         path.write_bytes(program([bytes.fromhex("53 48 83 ec 20")+b])[0])
-        return tuple(map(text,run(exe,path,["explain entry 50","decompile entry 50","function-asm entry 50"])))
+        return tuple(map(text,run(exe,path,["explain entry 50","explain detail=full entry 50","asm func:entry 50"])))
     short, full, raw = framed()
     assert "switch (" in short and "L101d:" in short and "L1025:" in short, short
     assert "push" not in short and "pop" not in short and "rsp" not in short, short
@@ -2310,10 +2310,10 @@ def check_switch_returns(exe, root):
     path.write_bytes(program([bytes.fromhex("89 11 85 d2 74 08 8b 41 04 c1 e0 03 09 d0 c3")])[0])
     spec = "1000 u32 calculate(u32* basis, u32 mask)\n"
     # Both paths reach the same RET. The arithmetic path cannot claim it.
-    item, = run(exe, path, ["decompile entry 50"], spec)
+    item, = run(exe, path, ["explain detail=full entry 50"], spec)
     assert "return u32(" not in text(item), item
     path.write_bytes(program([bytes.fromhex("89 11 85 d2 74 09 8b 41 04 c1 e0 03 09 d0 c3 31 c0 c3")])[0])
-    full, raw = run(exe, path, ["decompile entry 50", "function-asm entry 50"], spec)
+    full, raw = run(exe, path, ["explain detail=full entry 50", "asm func:entry 50"], spec)
     assert "return u32(" in text(full) and "<< 3" in text(full) and "| mask" in text(full), full
     assert "shl eax" in text(raw) and "or eax" in text(raw), raw
 
@@ -2415,7 +2415,7 @@ def check_gnu_unwind_inputs(exe, root):
         assert cause["lines"][0]["rva"] == at and "call " in text(cause), cause
         assert cleanup["lines"][0]["rva"] == resume and "mov rcx, rbx" in text(cleanup), cleanup
         if options.get("handler"):
-            routes, listing = run(exe, path, ["handlers 1000 32", f"function-asm {resume:x} 8"])
+            routes, listing = run(exe, path, ["handlers 1000 32", f"asm func:{resume:x} 8"])
             assert "landing pad" in text(routes) and f"+0x{resume:x}" in text(routes), routes
             assert any("call " in item["text"] and deallocate in item["text"] for item in listing["lines"]), listing
 
@@ -2450,7 +2450,7 @@ def check_call_path_evidence(exe, root):
         struct.pack_into("<I", data, 0x98 + 16, start)
         path.write_bytes(data)
         qs = [f"explain call:rva:{pc:x} 1", "explain entry 4096"]
-        rows = [text(r) for r in run(exe, path, qs + qs[::-1], mode="--session-compact")]
+        rows = [text(r) for r in run(exe, path, qs + qs[::-1], mode="--session")]
         assert rows == rows[::-1], rows
         assert all(("sub_1000(" in row) == expect for row in rows), (setup, rows)
         if expect:
@@ -2505,7 +2505,7 @@ def check_scalar_sign_mask(exe, root):
         data += bytes(8) + struct.pack("<QQ", mask, 0)
         path.write_bytes(data)
         qs = [f"explain call:rva:{pc:x} 1", "explain rva:1010 4096"]
-        return [text(r) for r in run(exe, path, qs, mode="--session-compact")]
+        return [text(r) for r in run(exe, path, qs, mode="--session")]
 
     for op in ("0f570d", "c5f0570d", "660fef0d"):  # XORPS, VXORPS, PXOR
         for row in query(1 << 63, op):
@@ -2555,7 +2555,7 @@ def check_stack_peer_proof(exe, root):
             struct.pack_into("<I", data, sh + 16, size + len(unwind))
         path.write_bytes(data)
         queries = [f"explain call:rva:{pc:x} 1", f"explain rva:{entry:x} 4096"]
-        rows = [text(r) for r in run(exe, path, queries + queries[::-1], mode="--session-compact")]
+        rows = [text(r) for r in run(exe, path, queries + queries[::-1], mode="--session")]
         assert rows == rows[::-1], rows
         assert all((f"sub_{target:x}(" in row) == expect for row in rows), rows
         assert all("mem32[rsp+32]=7" in row for row in rows), rows
@@ -2620,7 +2620,7 @@ def check_stack_peer_proof(exe, root):
         path.write_bytes(data)
         point = f"explain call:rva:{first:x} 1"
         other = f"explain call:rva:{second:x} 1"
-        listing = "function-asm rva:1050 2 4095"
+        listing = "asm func:rva:1050 2 4095"
         end, before, own, after = run(exe, path, [listing, point, other, point])
         cold, warm, repeat = run(exe, path, [point, listing, other])
         assert len(end["lines"]) == (1 if valid else 2) and end == warm, end
@@ -2826,11 +2826,11 @@ def check_prepared_live_call_navigation(exe, root):
         expected=[first,last] if early else [last]
         n=len(expected)
         calls="calls direct:rva:1000"
-        for mode in ("--session","--session-compact"):
+        for mode in ("--session=full","--session"):
             commands=[calls,f"explain @{n}",calls,f"asm @{n} 1"]
             if early:
                 commands += [calls,"explain @1",calls,"asm @1 1"]
-            output=subprocess.check_output([exe,path,mode,"--gpu=off"],
+            output=subprocess.check_output([exe,path, "--json=v1",mode,"--gpu=off"],
                        input=("\n".join(commands)+"\n").encode())
             replies=list(map(json.loads,output.splitlines()))
             assert len(replies)==len(commands) and all("error" not in r for r in replies),replies
@@ -2899,7 +2899,7 @@ def check_forwarded_slot_aliases(exe, root):
         data, entries = program(bodies)
         struct.pack_into("<I", data, 0x98+16, entries[1])
         path.write_bytes(data)
-        for row, want in zip(run(exe, path, commands, mode="--session-compact"), expected, strict=True):
+        for row, want in zip(run(exe, path, commands, mode="--session"), expected, strict=True):
             assert want in text(row), (want, row)
 
 
@@ -2916,7 +2916,7 @@ def check_submitted_inputs(exe, root):
         struct.pack_into("<I", data, 0x98+16, start)
         path.write_bytes(data)
         cmd = f"explain call:rva:{pc:x} 1"
-        first, full, again = run(exe, path, [cmd, "explain entry 64", cmd], mode="--session-compact")
+        first, full, again = run(exe, path, [cmd, "explain entry 64", cmd], mode="--session")
         assert text(first) == text(again) and "[prior " not in text(full), (first, full, again)
         return text(first), text(full)
 
@@ -2955,7 +2955,7 @@ def check_submitted_inputs(exe, root):
             one, body = select(open_exit + setup + copies, leaf)
             assert one == f"call +0x1000 [path {op}@+0x101a]", one
             assert "jmp rax" in body and "[path " not in body, body
-            answer, = run(exe, path, ["explain entry 64"], mode="--session-compact")
+            answer, = run(exe, path, ["explain entry 64"], mode="--session")
             assert "partial: unresolved indirect jump" in answer["scope"], answer
 
     for leaf in ("c3", "4531c0 " + use_gpr, "41b0 00 " + use_gpr,
@@ -2985,7 +2985,7 @@ def check_submitted_inputs(exe, root):
         assert f"[prior {expected}@+0x1014]" in selected and "sub_1000(" not in selected, selected
         pc = 0x1014 + len(bytes.fromhex(setup + copies))
         raw_query = f"origin rva:{pc:x},{register}"
-        a, b = run(exe, path, [raw_query, raw_query.replace(".lo", ".f")], mode="--session-compact")
+        a, b = run(exe, path, [raw_query, raw_query.replace(".lo", ".f")], mode="--session")
         assert a["lines"] == b["lines"] and a["lines"][0]["rva"] == 0x1014, (a, b)
     last, _ = select(load + "f3 0f 10 4f 08" + copies, use)
     assert "xmm1.lo32=[rdi+8]@+0x1019" in last and "rdi+4" not in last, last
@@ -3011,7 +3011,7 @@ def check_submitted_inputs(exe, root):
         data, _ = program([code + b"\xc3"])
         path.write_bytes(data)
         cmd = f"origin rva:{0x1000+len(code):x},xmm1"
-        low, full = run(exe, path, [cmd+f".lo{lane}", cmd+".u128"], mode="--session-compact")
+        low, full = run(exe, path, [cmd+f".lo{lane}", cmd+".u128"], mode="--session")
         assert f"entry xmm3.f{lane}" in text(low) and "xmm7" not in text(low), low
         assert f"xmm7[{high}..127]" in text(full), full
 
@@ -3298,7 +3298,7 @@ def check_submitted_inputs(exe, root):
     saved = "89cb "+relative_call(0x1016, 0x1000).hex()+" 89da"+tail
     assert select(saved, add)[0] == "sub_1000(7,entry.ecx)"
     pc = 0x1014+len(bytes.fromhex(saved))
-    one, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+    one, = run(exe, path, [f"explain call:rva:{pc:x} 1"], mode="--session")
     assert "assumes Win64 callee-save" in one["scope"], one
 
     # A positional -1 does not identify the high half. Preserve the
@@ -3319,7 +3319,7 @@ def check_submitted_inputs(exe, root):
     row, full = select(setup, "8bc1 01d0 4401c0 4401c8 c3")
     assert row == "sub_1000(u32(-1),edx=7,4,1)" and "u32(-1)" not in full, (row, full)
     pc = 0x1014+len(bytes.fromhex(setup))
-    warm, focus = run(exe, path, ["explain entry 64", f"explain call:rva:{pc:x} 1"], mode="--session-compact")
+    warm, focus = run(exe, path, ["explain entry 64", f"explain call:rva:{pc:x} 1"], mode="--session")
     assert text(warm) == full and text(focus) == row, (warm, focus)
 
 

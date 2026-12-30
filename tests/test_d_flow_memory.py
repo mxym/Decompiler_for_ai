@@ -151,7 +151,7 @@ def callee_frames(exe, path):
         use, helper = install(bytes.fromhex("55 4889e5 " + body + " 5d c3"), ptr)
         query = f"origin {use:x},mem32[rsp+32]"
         direct, via, _, warm = session(exe, path, query, f"origin {use+4:x},edx",
-                                       f"function-asm {helper:x} 8", query, compact=True)
+                                       f"asm func:{helper:x} 8", query, compact=True)
         assert direct == warm and not direct["limited"], direct
         assert text(direct) == (["u32(0x12345678)"] if known else []), (body, direct)
         assert [row["rva"] for row in via["lines"]] == ([use, 0x1004] if known else [use]), via
@@ -193,7 +193,7 @@ def mixed_exits(exe, path):
     for target in (0x1040, 0x1080):
         install(target)
         for compact in (False, True):
-            field, body, warm = session(exe, path, "fields 1010", "decompile 1010 64", "fields 1010", compact=compact)
+            field, body, warm = session(exe, path, "fields 1010", "explain detail=full 1010 64", "fields 1010", compact=compact)
             assert text(field) == expected and field == warm, field
             assert "switch (" in str(body["lines"]) and "partial" not in body["scope"], body
     for target, prefix in ((0x1080, "c644242f00"),  # damaged input
@@ -230,7 +230,7 @@ def incoming_reads(exe, path):
         commands = []
         for ip in entries[1:len(pairs)+1]:
             commands.extend((f"explain {ip:x} 1", "asm @1 1", f"explain {ip:x} 1 1", "asm @1 1",
-                             f"decompile {ip:x} 8", f"explain {ip:x} 1"))
+                             f"explain detail=full {ip:x} 8", f"explain {ip:x} 1"))
         commands.extend(f"explain {ip:x} 16" for ip in entries[len(pairs)+1:])
         replies = session(exe, path, *commands, compact=compact)
         for i, row in enumerate(replies):
@@ -270,7 +270,7 @@ def scheduled_values(exe, path):
             fixture(path, code.hex())
             ip = 0x1000
         query = f"explain {ip:x} 512"
-        cold, full, warm = session(exe, path, query, f"decompile {ip:x} 512", query)
+        cold, full, warm = session(exe, path, query, f"explain detail=full {ip:x} 512", query)
         assert cold == warm and not full["limited"] and not cold["limited"], (cold, full)
         return "\n".join(text(cold))
 
@@ -338,7 +338,7 @@ def packed_reads(exe, path):
         else:
             fixture(path, code)
             entry = 0x1000
-        cold, full, warm = session(exe, path, f"explain {entry:x}", f"decompile {entry:x}", f"explain {entry:x}")
+        cold, full, warm = session(exe, path, f"explain {entry:x}", f"explain detail=full {entry:x}", f"explain {entry:x}")
         assert cold == warm and not cold["limited"] and not full["limited"], (cold, full)
         return text(cold)[0], text(full)[0]
 
@@ -407,8 +407,8 @@ def scalar_calls(exe, path):
         path.write_bytes(framed_elf({entry: body, target: child}))
     for compact in (False, True):
         query = f"explain {entry:x} 64"
-        cold, full, _, warm = session(exe, path, query, f"decompile {entry:x} 64",
-                                      f"function-asm {target:x} 8", query, compact=compact)
+        cold, full, _, warm = session(exe, path, query, f"explain detail=full {entry:x} 64",
+                                      f"asm func:{target:x} 8", query, compact=compact)
         assert cold == warm, cold
         code = "\n".join(text(cold))
         name = f"sub_{target:x}"
@@ -539,7 +539,7 @@ def scalar_reads(exe, path):
         for compact in (False, True):
             brief, a, full, b, warm = session(
                 exe, path, f"explain {entry:x} 512", f"origin {first:x},mem32[rsp+32]",
-                f"decompile {entry:x} 512", f"origin {last:x},mem32[rsp+0xfb8]", f"explain {entry:x} 512",
+                f"explain detail=full {entry:x} 512", f"origin {last:x},mem32[rsp+0xfb8]", f"explain {entry:x} 512",
                 compact=compact)
             assert brief == warm
             for row in (brief, full):
@@ -820,7 +820,7 @@ def guarded_footprints(exe, path):
         path.write_bytes(case)
         query = "origin 1091,mem32[rsp+32]"
         direct, via, _, warm = session(exe, path, query, "origin 1095,edx",
-                                        "function-asm 1000 32", query)
+                                        "asm func:1000 32", query)
         assert direct == warm and text(direct) == (["u32(0x12345678)"] if keep else []), (patch, direct)
         assert [r["rva"] for r in via["lines"]] == ([0x1091, 0x1084] if keep else [0x1091]), via
 

@@ -47,7 +47,7 @@ def shared_calls(exe, path, depth, last, *, back_edge=False):
     whole = "explain entry 64"
     for ordered in ([exact, whole], [whole, exact]):
         first, second, _, repeat = map(text, run(
-            exe, path, [*ordered, "explain 1020 64", ordered[0]], mode="--session-compact"))
+            exe, path, [*ordered, "explain 1020 64", ordered[0]], mode="--session"))
         assert first == repeat, (first, repeat)
         expected = last == "0f57c0 31c0 c3" and not back_edge
         for row in (first, second):
@@ -242,7 +242,7 @@ def padded_self(exe, path):
         path.write_bytes(data)
         exact = f"explain call:rva:{pc:x} 1"
         whole = "explain 1000 128"
-        first, full, again = map(text, run(exe, path, [exact, whole, exact], mode="--session-compact"))
+        first, full, again = map(text, run(exe, path, [exact, whole, exact], mode="--session"))
         assert first == again
         assert ("sub_1000(" in first) == ("sub_1000(" in full), (first, full)
         if "sub_1000(" in first:
@@ -296,7 +296,7 @@ def frame_return(exe, path):
         path.write_bytes(data)
         exact = f"explain call:rva:{pc:x} 1"
         whole = "explain entry 64"
-        first, full, again = map(text, run(exe, path, [exact, whole, exact], mode="--session-compact"))
+        first, full, again = map(text, run(exe, path, [exact, whole, exact], mode="--session"))
         assert first == again
         assert ("sub_1000()" in first) == ("sub_1000()" in full), (first, full)
         return "sub_1000()" in first
@@ -398,8 +398,8 @@ def joined_origins(exe, path):
         assert entries[-1] == 0x1020
         path.write_bytes(data)
         exact = f"explain call:rva:{pc:x} 1"
-        parts = run(exe, path, [exact, "explain 1020 256", "decompile 1020 256", exact],
-                    mode="--session-compact")
+        parts = run(exe, path, [exact, "explain 1020 256", "explain detail=full 1020 256", exact],
+                    mode="--session")
         assert parts[0] == parts[-1]
         assert all(("entry.rdx" in text(row)) == valid for row in parts), (edit, parts)
 
@@ -462,7 +462,7 @@ def conditional_target(exe, path):
         path.write_bytes(d)
         cmds = ["xref 1060"]+[f"explain {pc:x}[*] 4" for pc in jumps]
         for step in (1, -1):
-            raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
                                           input=("\n".join(cmds[::step])+"\n").encode())
             refs, *pages = map(json.loads, raw.splitlines()[::step])
             assert [r["rva"] for r in refs["lines"]] == ([] if replaced else jumps), (issue, refs)
@@ -500,7 +500,7 @@ def widened_spill(exe, path):
         emit(d, 0x70, "31 c0 c3")
         struct.pack_into("<4i", d, 0x400, *(ip-0x2000 for ip in targets))
         path.write_bytes(d)
-        a, refs, b = run(exe, path, ["explain entry 128", "xref 1040", "decompile entry 128"])
+        a, refs, b = run(exe, path, ["explain entry 128", "xref 1040", "explain detail=full entry 128"])
         valid = issue in ("", "sign", "copy", "neighbour")
         partial = issue in ("bypass", "skip_copy", "back")
         for answer in (a, b):
@@ -541,7 +541,7 @@ def masked_after_address(exe, path):
             emit(d, 0x60, "ffe0")
         struct.pack_into("<4i", d, 0x400, *(ip-0x2000 for ip in targets))
         path.write_bytes(d)
-        a, refs, b = run(exe, path, ["explain entry 128", "xref 1060", "decompile entry 128"])
+        a, refs, b = run(exe, path, ["explain entry 128", "xref 1060", "explain detail=full entry 128"])
         valid = issue in ("", "counter", "reuse")
         for answer in (a,b):
             assert text(answer).count("switch (") == (2 if valid else 0), (issue, answer)
@@ -580,7 +580,7 @@ def retried_selector(exe, path):
             altered[offset] = value
         path.write_bytes(altered)
         query = "explain entry 128"
-        a, b, c = run(exe, path, [query, "decompile entry 128", query])
+        a, b, c = run(exe, path, [query, "explain detail=full entry 128", query])
         assert a["lines"] == c["lines"]
         for answer in (a,b):
             assert ("switch (" in text(answer)) == (offset == 0), (offset, answer)
@@ -642,7 +642,7 @@ def dispatch_order(exe, path):
             struct.pack_into("<I", data, 0x98+56, (base+size+4095) & ~4095)
             path.write_bytes(data)
             query = f"explain call:rva:{pc:x} 1"
-            a, b = run(exe, path, [query, query], mode="--session-compact")
+            a, b = run(exe, path, [query, query], mode="--session")
             assert text(a) == text(b) and ("sub_1000(" in text(a)) == (not change), (joined, change, a)
 
 
@@ -682,7 +682,7 @@ def vector_scratch(exe, path):
         append_unwind(data, [f for _, f in parts]+[info])
         path.write_bytes(data)
         call = f"explain call:rva:{pc:x} 1"
-        a, b, c = map(text, run(exe, path, [call, "explain entry 64", call], mode="--session-compact"))
+        a, b, c = map(text, run(exe, path, [call, "explain entry 64", call], mode="--session"))
         assert a == c and ("sub_1000(" in a) == ("sub_1000(" in b), (a, b, c)
         return "sub_1000()" in a
 
@@ -822,7 +822,7 @@ def table_call(exe, path, body, target_unwind, setup, destinations):
     struct.pack_into("<III", data, 0x98+240+48, 40, 0x2000, 40)
     append_unwind(data, [target_unwind, unwind])
     path.write_bytes(data)
-    first, _, again = map(text, run(exe, path, [query, "explain 1000", query], mode="--session-compact"))
+    first, _, again = map(text, run(exe, path, [query, "explain 1000", query], mode="--session"))
     assert first == again
     return first
 
@@ -934,7 +934,7 @@ def checked_amount(exe, path):
         path.write_bytes(data)
         ask = f"explain call:rva:{pc:x} 1"
         one, whole, again = map(text, run(exe, path, [ask, "explain entry", ask],
-                                         mode="--session-compact"))
+                                         mode="--session"))
         assert one == again and one in whole, (one, whole, again)
         return "sub_1040(rbx,edx=4,3,2,mem32[rsp+32]=9)" in one
 
@@ -1070,7 +1070,7 @@ def saved_above_arguments(exe, path):
         full = f"explain {entries[index]:x} 128"
         peer = f"explain {entries[-1]:x} 128"
         commands = [peer, full, exact] if reverse else [exact, full, peer]
-        rows = list(map(text, run(exe, path, commands + commands[::-1], mode="--session-compact")))
+        rows = list(map(text, run(exe, path, commands + commands[::-1], mode="--session")))
         assert rows == rows[::-1], rows
         focused = rows[2] if reverse else rows[0]
         for label in ("sub_1000(", "if Win64 frames"):
@@ -1297,7 +1297,7 @@ def classified_helper(exe, path, head, leaf, prep, count, reverse, offset=0):
     commands += [f"explain {entry:x} 128" for entry in entries[2:]]
     if reverse:
         commands.reverse()
-    rows = list(map(text, run(exe, path, commands + commands[::-1], mode="--session-compact")))
+    rows = list(map(text, run(exe, path, commands + commands[::-1], mode="--session")))
     assert rows == rows[::-1], rows
     return rows[:len(commands)]
 
@@ -1401,7 +1401,7 @@ def sibling_vetoes(exe, path):
         struct.pack_into("<I", data, 0x98+16, entries[1])
         path.write_bytes(data)
         for jobs in (asks, asks[::-1]):
-            replies = run(exe, path, jobs+jobs[:1], mode="--session-compact")
+            replies = run(exe, path, jobs+jobs[:1], mode="--session")
             assert text(replies[0]) == text(replies[-1]), replies
             row = text(replies[jobs.index(asks[0])])
             assert ("sub_1000()" in row) == expect, (left, right, expect, row)
@@ -1435,7 +1435,7 @@ def sibling_stack_origins(exe, path):
         struct.pack_into("<I", data, 0x98+16, entries[1])
         path.write_bytes(data)
         for jobs in (asks, asks[::-1]):
-            replies = run(exe, path, jobs + jobs[:1], mode="--session-compact")
+            replies = run(exe, path, jobs + jobs[:1], mode="--session")
             row = text(replies[jobs.index(asks[0])])
             assert text(replies[0]) == text(replies[-1]), replies
             assert ("sub_1000(" in row) == valid, (sequence, row)
@@ -1470,7 +1470,7 @@ def copied_call(exe, path):
         calls = [f"explain call:rva:{pc:x} 1" for pc in (site, peer)]
         if reverse:
             calls.reverse()
-        replies = run(exe, path, calls + calls[::-1], mode="--session-compact")
+        replies = run(exe, path, calls + calls[::-1], mode="--session")
         assert text(replies[0]) == text(replies[-1]) and text(replies[1]) == text(replies[-2]), replies
         return text(replies[1 if reverse else 0])
 
@@ -1548,7 +1548,7 @@ def helper_frontier(exe, path):
         jobs = [f"explain {at:x}" for at in locs[2:4]]
         if reverse:
             jobs.reverse()
-        first, other, repeat = run(exe, path, jobs+jobs[:1], mode="--session-compact")
+        first, other, repeat = run(exe, path, jobs+jobs[:1], mode="--session")
         a, b = text(first), text(other)
         assert a == text(repeat) and ("sub_1010(" in a) == ("sub_1010(" in b), (a, b)
         return a
@@ -1620,7 +1620,7 @@ def receiver_relays(exe, path):
         data.extend(symbol)
         path.write_bytes(data)
         for order in (jobs, jobs[::-1]):
-            rows = run(exe, path, order+order[:1], mode="--session-compact")
+            rows = run(exe, path, order+order[:1], mode="--session")
             assert text(rows[0]) == text(rows[-1]), rows
             values = [text(rows[order.index(job)]) for job in jobs]
             assert ["Pill::insert()" in line for line in values] == valid, (late, groups, values)
@@ -1786,7 +1786,7 @@ def deferred_consumers(exe, path):
             data[raw+0xe0:raw+0xe0+len(encoded)] = encoded
         path.write_bytes(data)
         for order in (jobs, jobs[::-1]):
-            rows = list(map(text, run(exe, path, order+order[:1], mode="--session-compact")))
+            rows = list(map(text, run(exe, path, order+order[:1], mode="--session")))
             assert rows[0] == rows[-1]
             for row in rows:
                 assert ("sub_" in row) == expected and ("rdx=" if wide else "edx=") in row, (
@@ -1873,7 +1873,7 @@ def formatted_homes(exe, path):
         encoded = (fmt+"\0").encode("utf-16le" if wide else "ascii")
         data[raw+0xc0:raw+0xc0+len(encoded)] = encoded
         path.write_bytes(data)
-        rows = list(map(text, run(exe, path, jobs+jobs[::-1], mode="--session-compact")))
+        rows = list(map(text, run(exe, path, jobs+jobs[::-1], mode="--session")))
         assert rows == rows[::-1], rows
         return rows
 
@@ -1942,7 +1942,7 @@ def helper_limits(exe, path):
         append_unwind(data, headers)
         path.write_bytes(data)
         for order in (jobs, jobs[::-1]):
-            rows = list(map(text, run(exe, path, order+order[:1], mode="--session-compact")))
+            rows = list(map(text, run(exe, path, order+order[:1], mode="--session")))
             assert rows[0] == rows[-1]
             for query, row in zip(order, rows):
                 # Either wrapper must prove the actual operand. A
@@ -1987,7 +1987,7 @@ def bounded_object(exe, path):
         path.write_bytes(data)
         for order in (jobs, jobs[::-1]):
             queries = [q for q, expected in order]
-            rows = list(map(text, run(exe, path, queries + queries[:1], mode="--session-compact")))
+            rows = list(map(text, run(exe, path, queries + queries[:1], mode="--session")))
             assert rows[0] == rows[-1]
             for row, (query, expected) in zip(rows, order):
                 assert ("sub_1000(" in row) == expected, (query, row, expected)
@@ -2062,7 +2062,7 @@ def body_cache_orders(exe, path):
     path.write_bytes(data)
     baseline = None
     for order in (jobs, jobs[::-1], jobs[1::3]+jobs[2::3]+jobs[::3]):
-        rows = run(exe, path, order+order[:1], mode="--session-compact")
+        rows = run(exe, path, order+order[:1], mode="--session")
         assert text(rows[0]) == text(rows[-1])
         by_site = dict(zip(order, map(text, rows[:-1])))
         if baseline is None:
@@ -2105,7 +2105,7 @@ def sibling_limits(exe, path):
         path.write_bytes(data)
         point = f"explain call:rva:{pc:x} 1"
         one, full, again = map(text, run(exe, path, [point, "explain 1010 128", point],
-                                         mode="--session-compact"))
+                                         mode="--session"))
         assert one == again and ("sub_1000()" in one) == ("sub_1000()" in full), (one, full, again)
         return "sub_1000()" in one
 
@@ -2164,7 +2164,7 @@ def peer_windows(exe, path):
         path.write_bytes(data)
         replies = []
         for order in (commands, commands[::-1]):
-            result = run(exe, path, [*order, commands[0]], mode="--session-compact")
+            result = run(exe, path, [*order, commands[0]], mode="--session")
             replies.append(text(result[-1]))
         assert replies[0] == replies[1], replies
         return "sub_1000(" in replies[0]
@@ -2264,7 +2264,7 @@ def opaque_update(exe, path):
     append_unwind(data, ["01000000"]*2 + ["01060200 0672 02c0"]*len(cases))
     struct.pack_into("<I", data, 0x98+16, entries[2])
     path.write_bytes(data)
-    for mode, commands in (("--session", sites), ("--session-compact", sites[::-1])):
+    for mode, commands in (("--session=full", sites), ("--session", sites[::-1])):
         rows = dict(zip(commands, map(text, run(exe, path, commands, mode=mode))))
         for case, query in zip(cases, sites):
             assert ("sub_1000()" in rows[query]) == case[0], (case, query, rows[query])
@@ -2310,7 +2310,7 @@ def passed_cell(exe, path):
         append_unwind(data, frames+[unwind]*4+[bare])
         path.write_bytes(data)
         for step in (1, -1):
-            mode = "--session-compact" if step == 1 else "--session"
+            mode = "--session" if step == 1 else "--session=full"
             cmds = [f"explain call:rva:{ip:x} 1" for ip in sites[::step]]
             rows = list(map(text, run(exe, path, cmds+cmds[::-1], mode=mode)))
             assert rows == rows[::-1], rows
@@ -2358,7 +2358,7 @@ def recursive_entry(exe, path):
         commands = [f"explain call:rva:{pc:x} 1" for pc in calls + sites]
         if reverse:
             commands.reverse()
-        rows = list(map(text, run(exe, path, commands + commands[::-1], mode="--session-compact")))
+        rows = list(map(text, run(exe, path, commands + commands[::-1], mode="--session")))
         assert rows == rows[::-1], rows
         return rows[len(commands)-1 if reverse else 0]
 
@@ -2524,8 +2524,8 @@ def packed_installs(exe, path):
         data[0x360:0x360+len(body)] = body
         struct.pack_into("<I", data, 0x71c, 0x1160+len(body))
         path.write_bytes(data)
-        cmds = ["explain 1000 96", "function-asm 1000 96", "xref 1080"]
-        rows = list(map(text, run(exe, path, cmds+cmds[::-1], mode="--session-compact")))
+        cmds = ["explain 1000 96", "asm func:1000 96", "xref 1080"]
+        rows = list(map(text, run(exe, path, cmds+cmds[::-1], mode="--session")))
         assert rows == rows[::-1] and "indirect-" not in rows[2], rows
         assert ("=> +0x1080" in rows[0]) == ("=> +0x1080" in rows[1]), rows
         return "if " in rows[0] and "=> +0x1080" in rows[0]
@@ -2561,8 +2561,8 @@ def callback_flow(exe, path):
         if inferred:
             struct.pack_into("<I", image, 0x98+140, 12)
         path.write_bytes(image)
-        commands = ["function-asm entry", "explain entry", "xref 1000"]
-        rows = list(map(text, run(exe, path, commands+commands[::-1], mode="--session-compact")))
+        commands = ["asm func:entry", "explain entry", "xref 1000"]
+        rows = list(map(text, run(exe, path, commands+commands[::-1], mode="--session")))
         assert rows == rows[::-1], rows
         return rows[0]
 

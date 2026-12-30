@@ -90,7 +90,7 @@ struct HandleRange {
 };
 
 struct JsonFormat {
-    bool v2=false,mixed=false,compact=false,errors=false;
+    bool v2=false,mixed=false,compact=false;
     SourceMap source=SourceMap::Off;
     std::string *previous_scope=nullptr;
     HandleRange handles{};
@@ -190,7 +190,7 @@ inline void write_native_json(const NativeAnswer &answer,NativeMode mode,std::ui
     auto *prev=format.previous_scope;
     if (prev && (!answer.error.empty() || batch || bytes || search)) prev->clear();
     if (!answer.error.empty()) {
-        if (v2 || format.errors)
+        if (v2)
             std::cout<<json_error(3,format.stage,answer.error,v2,format.path,CommandRegistry::query(mode),format.line)
                      <<(newline ? "\n" : "");
         else std::cout<<"{\"error\":\""<<cli_json_escape(answer.error)<<'"'<<end;
@@ -256,7 +256,7 @@ inline void write_native_json(const NativeAnswer &answer,NativeMode mode,std::ui
             std::cout<<"{\"at\":\""<<cli_json_escape(answer.next_address)<<"\"}";
         else if (answer.next_rva)
             std::cout<<"{\"at\":\""<<hex_address(*answer.next_rva)<<"\"}";
-        else if (search && limited) std::cout<<"{\"command\":\"search-next\"}";
+        else if (search && limited) std::cout<<"{\"command\":\"next\"}";
         else if (limited && next<=UINT32_MAX) std::cout<<"{\"skip\":"<<next<<'}';
         else std::cout<<"null";
     } else if (!answer.next_address.empty()) {

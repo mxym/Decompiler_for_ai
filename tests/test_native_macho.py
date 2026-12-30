@@ -81,7 +81,7 @@ def check(exe, root):
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
     def query(*args, error=False):
-        result = subprocess.run([exe, path, *args, "--json", "--json-errors"], env=env,
+        result = subprocess.run([exe, path, *args, "--json=v1"], env=env,
                                 capture_output=True, timeout=30)
         if error:
             assert result.returncode == 3, result
@@ -93,8 +93,8 @@ def check(exe, root):
         data = dwarf_image(kind, local)
         path.write_bytes(data)
         assert query("--xref=320")["lines"] == [{"rva": 0x330, "text": "call"}]
-        assert query("--function-asm=332")["lines"][0]["rva"] == 0x330
-        assert not query("--linear-asm=330", "--native-limit=2")["limited"]
+        assert query("--asm=func:332")["lines"][0]["rva"] == 0x330
+        assert not query("--asm=330", "--native-limit=2")["limited"]
         data[0x520] ^= 1
         path.write_bytes(data)
         assert not query("--xref=320")["lines"]
@@ -109,16 +109,17 @@ def check(exe, root):
         a = query("--asm=_invoice")
         assert a == query("--asm=invoice") == query("--asm=entry") == query("--asm=off:300")
         assert "_add_tax" in a["lines"][0]["text"], a
-        assert "arg1 + 7" in str(query("--decompile=sym:_add_tax"))
+        assert "arg1 + 7" in str(query("--explain=sym:_add_tax", "--detail=full"))
         assert query("--calls=entry")["lines"][0]["text"] == "_add_tax"
         assert query("--bytes=currency", "--native-limit=4")["bytes"] == "55 53 44 00"
         assert query("--bytes=count") == query(f"--bytes=va:{base+0x2000:x}")
         assert query("--bytes=count")["bytes"] == query("--bytes=off:500")["bytes"]
         assert "non-executable" in query("--asm=currency", error=True)
-        assert query("--linear-asm=__text", "--native-limit=2")["next_address"] == "0x30c..0x336"
-        assert all(0x300 <= x["rva"] < 0x336 for x in query("--linear-asm=all", "--native-limit=128")["lines"])
+        assert query("--asm=section:__text", "--native-limit=2")["next_address"] == "0x30c..0x336"
+        assert "section name" in query("--asm=section:add_tax", "--native-limit=all", error=True)
+        assert all(0x300 <= x["rva"] < 0x336 for x in query("--asm=all", "--native-limit=128")["lines"])
         assert [x["rva"] for x in query("--xref=add_tax")["lines"]] == [0x300, 0x330]
-        search = subprocess.check_output([exe, path, "--session"], input=b"search-in __cstring USD\n",
+        search = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=b"search region=__cstring USD\n",
                                          timeout=30, env=env)
         assert json.loads(search)["hits"][0]["at"] == "str:0x400"
 
@@ -126,7 +127,7 @@ def check(exe, root):
     framed[0x320:0x32d]=bytes.fromhex("55 48 89 e5 48 8b 07 0f b7 40 04 5d c3")
     path.write_bytes(framed)
     assert "return mem16[mem64[arg1] + 4]" in str(query("--explain=add_tax"))
-    assert query("--function-asm=add_tax")["lines"][0]["text"]=="push rbp"
+    assert query("--asm=func:add_tax")["lines"][0]["text"]=="push rbp"
 
     # A direct call reaches a RIP-relative stub. The lazy slot is backed
     # by an undefined external symbol and a valid indirect table index.

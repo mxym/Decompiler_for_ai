@@ -312,9 +312,9 @@ def cleanup_fragments(exe, path):
                                       (0, 0x30, 0x1020, "landing pad +0x1030"),
                                       (0x18, 0x18, 0x1018, "landing pad +0x1018")):
         path.write_bytes(pads(early, late))
-        commands = ["function-asm 1022 16", "function-asm entry 16", "explain 1022 16",
-                    "decompile 1022 16", "function-asm entry,1022 16", "function-asm 1022 16",
-                    "function-asm 1023 16", "function-asm 1022 1", "next"]
+        commands = ["asm func:1022 16", "asm func:entry 16", "explain 1022 16",
+                    "explain detail=full 1022 16", "asm func:entry,1022 16", "asm func:1022 16",
+                    "asm func:1023 16", "asm func:1022 1", "next"]
         raw, normal, explained, body, batch, again, middle, first, more = run(exe, path, commands)
         assert raw == again and 0x1022 in addresses(raw) and addresses(raw)[0] == start, raw
         assert addresses(normal)[0] == 0x1000 and 0x1022 not in addresses(normal), normal
@@ -330,7 +330,7 @@ def cleanup_fragments(exe, path):
     data = pads(0x18, 0x30)
     data[0x212:0x214] = bytes.fromhex("eb0c")
     path.write_bytes(data)
-    normal, = run(exe, path, ["function-asm 1022 16"])
+    normal, = run(exe, path, ["asm func:1022 16"])
     assert addresses(normal)[0] == 0x1000 and 0x1022 in addresses(normal), normal
 
     # The second pad jumps into the middle of a distinct unwind
@@ -347,8 +347,8 @@ def cleanup_fragments(exe, path):
     split[0x4c0:0x4d4] = bytes.fromhex("19000300 00340600 00620000 d0100000 ffff0100")
     path.write_bytes(split)
     raw, normal, branch, full, batch, refs, replay = run(exe, path, [
-        "function-asm 105a", "function-asm 1050", "branch 105a", "explain 105a",
-        "function-asm 105a,1050", "xref 1058", "function-asm 105a"])
+        "asm func:105a", "asm func:1050", "branch 105a", "explain 105a",
+        "asm func:105a,1050", "xref 1058", "asm func:105a"])
     assert addresses(normal)[0] == 0x1050 and 0x105a not in addresses(normal), normal
     assert 0x1030 in addresses(refs) and replay == raw, (refs, raw, replay)
     assert 0x105a in addresses(raw) and 0x105a in addresses(branch), (raw, branch)
@@ -360,17 +360,17 @@ def cleanup_fragments(exe, path):
     guarded[0x20f:0x217] = bytes.fromhex("7447 4883c430 5b c3")
     guarded[0x456] = 0
     path.write_bytes(guarded)
-    selected, = run(exe, path, ["function-asm 105a"])
+    selected, = run(exe, path, ["asm func:105a"])
     assert addresses(selected)[0] == 0x1058, selected
     # A direct jump remains sufficient on its own. Replacing the
     # hot CALL with an early return leaves only unreachable bytes.
     guarded[0x452] = 0
     path.write_bytes(guarded)
-    selected, = run(exe, path, ["function-asm 105a"])
+    selected, = run(exe, path, ["asm func:105a"])
     assert addresses(selected)[0] == 0x1058, selected
     guarded[0x205] = 0xc3
     path.write_bytes(guarded)
-    untouched, = run(exe, path, ["function-asm 105a"])
+    untouched, = run(exe, path, ["asm func:105a"])
     assert addresses(untouched)[0] == 0x1050, untouched
 
     # The end of SUB is not the end of a frame with XMM saves.
@@ -389,7 +389,7 @@ def cleanup_fragments(exe, path):
         if offset:
             trial[offset] ^= 1
         path.write_bytes(trial)
-        selected, = run(exe, path, ["function-asm 105a"])
+        selected, = run(exe, path, ["asm func:105a"])
         assert (0x105a in addresses(selected)) == (offset is None), (offset, selected)
 
     # Equivalent signed short allocation and its combined synthetic
@@ -405,7 +405,7 @@ def cleanup_fragments(exe, path):
     for op in (0x80, 0x7f):
         add[0x204] = op
         path.write_bytes(add)
-        selected, = run(exe, path, ["function-asm 105a"])
+        selected, = run(exe, path, ["asm func:105a"])
         assert (0x105a in addresses(selected)) == (op == 0x80), selected
 
     # A trap on another path cannot lend state or invalidate the
@@ -413,7 +413,7 @@ def cleanup_fragments(exe, path):
     trap = pads(0x18, 0x30)
     trap[0x212] = 0xcc
     path.write_bytes(trap)
-    raw, branch = run(exe, path, ["function-asm 1022", "branch 1022"])
+    raw, branch = run(exe, path, ["asm func:1022", "branch 1022"])
     assert 0x1022 in addresses(raw) and 0x1022 in addresses(branch), (raw, branch)
 
     # Matching frame alone, matching address alone, malformed metadata
@@ -422,7 +422,7 @@ def cleanup_fragments(exe, path):
         broken = split.copy()
         broken[offset] = value
         path.write_bytes(broken)
-        row, = run(exe, path, ["function-asm 105a"])
+        row, = run(exe, path, ["asm func:105a"])
         assert addresses(row)[0] == 0x1050 and 0x105a not in addresses(row), (offset, row)
 
 
@@ -458,12 +458,12 @@ def check(exe, root):
     for msvc, cleanup in ((False, 0x1020), (True, 0x1050)):
         data = isolated_cleanup(msvc)
         expected, paths, raw, full = query(
-            data, "explain entry", "handlers entry", "function-asm entry", "decompile entry")
+            data, "explain entry", "handlers entry", "asm func:entry", "explain detail=full entry")
         assert targets(paths) == [cleanup] and "cleanup" in text(paths)
         assert "normal flow" in expected["scope"] and "rsp=entry.rsp-56" in expected["scope"], expected
         assert "[rsp+32]" in text(expected) and "push" not in text(expected)
         assert all("push" in text(view) and "pop" in text(view) for view in (raw, full))
-        for primer in ("explain entry 50 0 1000", "decompile entry 50 0 1000", "handlers entry", "fields entry"):
+        for primer in ("explain entry 50 0 1000", "explain detail=full entry 50 0 1000", "handlers entry", "fields entry"):
             _, again, first, follow, direct = query(
                 data, primer, "explain entry", "explain entry 1", "next", "explain entry 1 1")
             assert again == expected and targets(first) == [0x1005] and follow == direct, (primer, again)
@@ -489,10 +489,10 @@ def check(exe, root):
         return data
 
     path.write_bytes(joined_cleanup())
-    for mode in ("--session", "--session-compact"):
+    for mode in ("--session=full", "--session"):
         normal, regs, flags, guards, first, rest, explicit, after, again = call_pages(exe, path, root, mode,
-            "function-asm entry 100", "origin 102a,ecx", "branch 102a", "guards 102d",
-            "origin 102a,ecx 1", "next", "origin 102a,ecx 12 0 1020", "function-asm entry 100", "origin 102a,ecx")
+            "asm func:entry 100", "origin 102a,ecx", "branch 102a", "guards 102d",
+            "origin 102a,ecx 1", "next", "origin 102a,ecx 12 0 1020", "asm func:entry 100", "origin 102a,ecx")
         assert regs == again and targets(regs) == [0x1020, 0x1030] and "EH" in regs["scope"], regs
         assert "unresolved" not in regs["scope"] and targets(flags) == [0x102a, 0x1025, 0x1035], flags
         assert targets(guards) == [0x102a] and all(t in text(guards) for t in ("+0x1025", "+0x1035")), guards
@@ -517,7 +517,7 @@ def check(exe, root):
     partial = joined_cleanup(tail="e8 81000000 c3")
     partial[0x212:0x214] = bytes.fromhex("ff e0")  # normal arm has an indirect exit
     path.write_bytes(partial)
-    refs, selected, exact, sources = call_pages(exe, path, root, "--session-compact",
+    refs, selected, exact, sources = call_pages(exe, path, root, "--session",
         "xref call:10b0", "explain @1", "explain call:102a", "origin 102a,ecx")
     assert targets(refs) == [0x102a] and selected == exact and targets(exact) == [0x102a], (refs, selected)
     assert targets(sources) == [0x1020, 0x1030] and "unresolved indirect jump" in sources["scope"], sources
@@ -533,7 +533,7 @@ def check(exe, root):
     data[0x211:0x220] = bytes.fromhex("e8 8a000000 8b 44 24 20 48 83 c4 30 5b c3")
     data[0x220:0x22b] = bytes.fromhex("e8 8b000000 ff 15 95120000")
     data[0x44c:0x458] = bytes.fromhex("ff ff 01 08 0c 05 20 00 11 05 20 00")
-    whole, asm, fragment, again = query(data, "explain entry 100", "function-asm entry 100",
+    whole, asm, fragment, again = query(data, "explain entry 100", "asm func:entry 100",
                                         "explain entry 100 0 1005", "explain entry 100")
     assert whole == again and text(whole).count("EH call +0x10b0") == 1, whole
     assert targets(whole)[-1] == 0x1020 and 0x1020 not in targets(asm), (whole, asm)
@@ -542,11 +542,11 @@ def check(exe, root):
     lead, tail, direct = query(data, f"explain entry {offset}", "next", f"explain entry 1 {offset}")
     assert lead["next_skip"] == offset and tail == direct and not tail["limited"], (lead, tail, direct)
     assert tail["lines"] == whole["lines"][-1:]
-    compact, = run(exe, path, ["explain entry 100"], mode="--session-compact")
+    compact, = run(exe, path, ["explain entry 100"], mode="--session")
     assert "EH " not in text(compact)
     # Exact lookup includes a bare call without adding noise to the
     # compact supplement, or inventing an order between landing pads.
-    for mode, expected in (("--session",whole),("--session-compact",compact)):
+    for mode, expected in (("--session=full",whole),("--session",compact)):
         exact,normal,again,interior=call_pages(exe,path,root,mode,
             "explain call:1020","explain entry 100","explain call:1020 1","explain call:1021")
         assert exact==again and exact["lines"]==whole["lines"][-1:] and not exact["limited"],exact
@@ -561,13 +561,13 @@ def check(exe, root):
         # its IAT resume. Neither page enters the normal assembly graph.
         page,tail,chosen,all_sites,grouped,by_group,replay,regular=call_pages(exe,path,root,mode,
             "calls direct:entry 2","next","explain @1","calls direct:entry 8","calls entry 8",
-            "explain @3","calls direct:entry 8","function-asm entry 32")
+            "explain @3","calls direct:entry 8","asm func:entry 32")
         assert page["limited"] and not tail["limited"] and chosen==exact,(page,tail,chosen)
         assert page["lines"]+tail["lines"]==all_sites["lines"] and replay==all_sites
         assert targets(all_sites)==[0x100c,0x1011,0x1020] and text(tail)=="+0x10b0 ; EH",all_sites
         assert targets(grouped)==[0x100c,0x1020,0x1025] and text(grouped).count(" ; EH")==2,grouped
         assert "_Unwind_Resume" in text(grouped) and "noreturn" in text(grouped)
-        if mode=="--session-compact":
+        if mode=="--session":
             assert targets(by_group)==[0x1025] and "EH call iat[" in text(by_group),by_group
         assert 0x1020 not in targets(regular) and 0x1025 not in targets(regular)
     # The pad is physically between two normal calls and jumps to
@@ -579,10 +579,10 @@ def check(exe, root):
     interleaved[0x230:0x23a]=bytes.fromhex("e8 6b000000 4883c428 c3")
     interleaved[0x44c:0x454]=bytes.fromhex("ff ff 01 04 04 05 20 00")
     path.write_bytes(interleaved)
-    for mode in ("--session","--session-compact"):
+    for mode in ("--session=full","--session"):
         grouped,first,middle,last,all_sites,selected,assembly,again=call_pages(exe,path,root,mode,
             "calls entry","calls direct:entry 1","next","next","calls direct:entry",
-            "explain @2","function-asm entry","calls entry")
+            "explain @2","asm func:entry","calls entry")
         assert targets(grouped)==[0x1004] and text(grouped)=="+0x10a0 x3 (1 EH)" and grouped==again,grouped
         assert targets(all_sites)==[0x1004,0x1020,0x1030] and text(all_sites).count("EH")==1,all_sites
         assert first["lines"]+middle["lines"]+last["lines"]==all_sites["lines"] and not last["limited"]
@@ -597,17 +597,17 @@ def check(exe, root):
     for padding in (0, 4200, 22000):
         wide,pc=wide_cleanup(padding)
         path.write_bytes(wide)
-        before,refs,selected,same,interior=call_pages(exe,path,root,"--session-compact",
+        before,refs,selected,same,interior=call_pages(exe,path,root,"--session",
             f"explain call:{pc:x} 1","xref call:10b0 32","explain call:@1 1",
             f"explain call:{pc:x} 1",f"explain call:{pc+1:x} 1")
         assert targets(before)==targets(refs)==[pc] and "EH call +0x10b0" in text(before),(before,refs)
         assert selected==same==before and "error" in interior,(selected,same,interior)
-        refs,selected,asm=call_pages(exe,path,root,"--session","xref call:10b0 32","explain @1",f"asm {pc:x} 1")
+        refs,selected,asm=call_pages(exe,path,root,"--session=full","xref call:10b0 32","explain @1",f"asm {pc:x} 1")
         assert targets(refs)==targets(selected)==targets(asm)==[pc] and "EH call " in text(selected),(refs,selected)
         # The following IAT call has no immediate target. It is addressable
         # from the same verified pad, but does not extend the normal pages.
         ask=f"explain call:{pc+5:x} 1"
-        for mode in ("--session","--session-compact"):
+        for mode in ("--session=full","--session"):
             resume,page,direct,inside,repeat,again=call_pages(exe,path,root,mode,
                 ask,"explain entry 512",f"explain call:{pc:x} 1",f"explain call:{pc+6:x} 1",ask,"explain entry 512")
             assert resume==repeat and not resume["limited"] and targets(resume)==[pc+5],resume
@@ -618,7 +618,7 @@ def check(exe, root):
         # cleanup at the call. INT3 on its own is resumable.
         wide[0x6a0]=ord("x")
         path.write_bytes(wide)
-        rejected=call_pages(exe,path,root,"--session",f"explain call:{pc:x} 1",ask)
+        rejected=call_pages(exe,path,root,"--session=full",f"explain call:{pc:x} 1",ask)
         assert all("error" in row for row in rejected),rejected
     # A direct call into a rethrow/resume thunk ends this pad. It
     # remains addressable, but never adds a fall-through or a second
@@ -628,25 +628,25 @@ def check(exe, root):
         wide,pc=wide_cleanup(padding,count=3)
         wide[0x2b0:0x2b6]=b"\xff\x25"+struct.pack("<i",slot-0x10b6)
         path.write_bytes(wide)
-        main,refs,chosen,exact,inside,again=call_pages(exe,path,root,"--session-compact",
+        main,refs,chosen,exact,inside,again=call_pages(exe,path,root,"--session",
             "explain entry 64","xref call:10b0 1","explain call:@1 1",f"explain call:{pc:x} 1",
             f"explain call:{pc+1:x} 1","explain entry 64")
         assert main==again and pc not in targets(main) and "error" in inside,(main,inside)
         assert targets(refs)==targets(chosen)==[pc] and chosen==exact,(refs,chosen,exact)
         assert name+" [noreturn]" in text(chosen) and not chosen["limited"],chosen
         if not padding:
-            page,full,again=call_pages(exe,path,root,"--session",
+            page,full,again=call_pages(exe,path,root,"--session=full",
                 f"explain call:{pc:x} 1","explain entry 100",f"explain call:{pc:x} 1")
             assert page==again and targets(full).count(pc)==1 and name in text(page),(page,full)
     # The broad entry graph is shared by origin and guards. A reached
     # local setter is still valid after more than 512 incoming pads.
     wide,pc=wide_cleanup(4200,520,True)
     path.write_bytes(wide)
-    source,exact,again=call_pages(exe,path,root,"--session-compact",
+    source,exact,again=call_pages(exe,path,root,"--session",
         f"origin {pc:x},rcx",f"explain call:{pc:x}",f"origin {pc:x},rcx")
     assert source==again and targets(source)==[pc-3] and "mov rcx, rbx" in text(source),source
     assert targets(exact)==[pc] and "EH call " in text(exact),exact
-    tail,chosen,grouped=call_pages(exe,path,root,"--session-compact",
+    tail,chosen,grouped=call_pages(exe,path,root,"--session",
         "calls direct:entry 2 519","explain @2","calls entry")
     assert targets(tail)[-1]==pc and len(targets(tail))==2 and not tail["limited"] and chosen==exact,tail
     assert targets(grouped)==[0x3005+4200,pc,pc+5] and "x520" in text(grouped),grouped
@@ -676,7 +676,7 @@ def check(exe, root):
     assert targets(normal)==[0x100c,0x1020,0x1030] and text(normal).count(" ; EH")==2,normal
     nested[0x455]=4  # Ends before the protected CALL completes.
     path.write_bytes(nested)
-    assert "error" in call_pages(exe,path,root,"--session","explain call:1030")[0]
+    assert "error" in call_pages(exe,path,root,"--session=full","explain call:1030")[0]
     before,group,again=query(nested,"calls direct:entry","calls entry","calls direct:entry")
     assert targets(before)==[0x100c,0x1020] and before==again,(before,again)
     assert "partial: EH walk" in before["scope"] and "partial: EH walk" in group["scope"],(before,group)
@@ -685,7 +685,7 @@ def check(exe, root):
     nested[0x240]=0xc3
     nested[0x250:0x255]=bytes.fromhex("e9 ebffffff")
     path.write_bytes(nested)
-    refs,invalid=call_pages(exe,path,root,"--session-compact","xref rva:1040","explain call:1030")
+    refs,invalid=call_pages(exe,path,root,"--session","xref rva:1040","explain call:1030")
     assert 0x1050 in targets(refs) and "error" in invalid,(refs,invalid)
     # A small pad jumps back to a long, already verified normal suffix.
     # The normal instructions must not consume the pad's walk budget.
@@ -712,12 +712,12 @@ def check(exe, root):
     for pad, argument in ((0x20, "rsp+32"), (0x25, "rcx")):
         known[0x456] = pad
         path.write_bytes(known)
-        compact, = run(exe, path, ["explain entry 100"], mode="--session-compact")
+        compact, = run(exe, path, ["explain entry 100"], mode="--session")
         assert targets(compact)[-1] == 0x1025 and f"EH finish({argument})" in text(compact), compact
-        exact,ordinary,exact_again=call_pages(exe,path,root,"--session-compact",
+        exact,ordinary,exact_again=call_pages(exe,path,root,"--session",
             "explain call:1025","explain entry 100","explain call:1025")
         assert exact==exact_again and exact["lines"]==compact["lines"][-1:] and ordinary==compact
-        refs,selected,cached,selected_again=call_pages(exe,path,root,"--session-compact",
+        refs,selected,cached,selected_again=call_pages(exe,path,root,"--session",
             "xref 10b0","explain @1","xref call:10b0","explain @1")
         assert targets(refs)==targets(cached)==[0x1025] and selected==selected_again==exact,(refs,selected)
     # An echoed pointer that was written through can be hidden result
@@ -728,7 +728,7 @@ def check(exe, root):
         for pad in (0x20, 0x25):
             known[0x456] = pad
             path.write_bytes(known)
-            compact, = run(exe, path, ["explain entry 100"], mode="--session-compact")
+            compact, = run(exe, path, ["explain entry 100"], mode="--session")
             assert "EH finish(" not in text(compact), compact
             if pad == 0x20:
                 assert f"[in rcx={value}]" in text(compact), compact
@@ -754,7 +754,7 @@ def check(exe, root):
         target=bytes.fromhex(callee)
         probe[0x2b0:0x2b0+len(target)]=target
         path.write_bytes(probe)
-        body,exact,listed,selected=call_pages(exe,path,root,"--session-compact",
+        body,exact,listed,selected=call_pages(exe,path,root,"--session",
             "explain entry 100",f"explain call:{pc:x} 1","calls direct:entry","explain @3")
         assert targets(listed)==[0x100c,0x1011,pc] and selected==exact,(listed,selected,exact)
         assert targets(exact)==[pc] and "EH call +0x10b0" in text(exact),exact
@@ -781,7 +781,7 @@ def check(exe, root):
     # A table entry entering the middle of another pad's CALL is invalid.
     data[0x456] = 0x21
     assert "EH " not in text(query(data, "explain entry 100")[0])
-    assert "error" in call_pages(exe,path,root,"--session","explain call:1020")[0]
+    assert "error" in call_pages(exe,path,root,"--session=full","explain call:1020")[0]
     direct,grouped=query(data,"calls direct:entry","calls entry")
     assert targets(direct)==[0x100c,0x1011] and targets(grouped)==[0x100c],(direct,grouped)
     assert all("partial: EH" in r["scope"] for r in (direct,grouped))
@@ -801,7 +801,7 @@ def check(exe, root):
     # The query address can be the dispatch instruction, while the body
     # starts in a different protected interval (or outside every interval).
     data = protected_switch()
-    for mode in ("explain", "decompile"):
+    for mode in ("explain", "explain detail=full"):
         for i, (pc, pad) in enumerate(((0x1010, 0x1028), (0x1018, 0), (0x1020, 0x1030))):
             case, direct, rows = query(data, f"{mode} 100d[{i}]", f"{mode} 1000 12 0 {pc:x}", f"handlers {pc:x}")
             assert case == direct and targets(case)[0] == pc, (case, direct)
@@ -810,8 +810,8 @@ def check(exe, root):
                 assert (f"except +0x{dest:x}" in case["scope"]) == (pad == dest), case
             assert ("outside listed EH ranges" in case["scope"]) == (not pad), case
     for pc in (0x1005, 0x103b):
-        plain, asm, batch, rows = query(invoice(), f"explain {pc:x}", f"function-asm {pc:x}",
-                                         f"function-asm entry,{pc:x}", f"handlers {pc:x}")
+        plain, asm, batch, rows = query(invoice(), f"explain {pc:x}", f"asm func:{pc:x}",
+                                         f"asm func:entry,{pc:x}", f"handlers {pc:x}")
         assert not rows["lines"]
         for answer in (plain, asm, batch["functions"][1]["answer"]):
             assert f"+0x{pc:x} outside listed EH ranges" in answer["scope"], answer
@@ -822,7 +822,7 @@ def check(exe, root):
     # ordinary view and larger pages keep both interval boundaries.
     path.write_bytes(shared_pads(2))
     one, caller, page, detail = run(exe, path, ["explain call:100d 1", "explain caller:10a0,1 1",
-                                                "explain call:100d 2", "handlers 100d"], mode="--session-compact")
+                                                "explain call:100d 2", "handlers 100d"], mode="--session")
     full, = run(exe, path, ["explain call:100d 1"])
     assert targets(one) == targets(caller) == [0x100d] and targets(detail) == [0x1018], (one, caller, detail)
     assert one["scope"].endswith("normal flow; EH landing pad +0x1018"), one
@@ -832,10 +832,10 @@ def check(exe, root):
     outside = shared_pads(1)
     outside[0x450] = 0x12
     path.write_bytes(outside)
-    off, = run(exe, path, ["explain call:100d 1"], mode="--session-compact")
+    off, = run(exe, path, ["explain call:100d 1"], mode="--session")
     assert off["scope"].endswith("normal flow; outside listed EH ranges"), off
     path.write_bytes(invoice())
-    filters, = run(exe, path, ["explain call:100d 1"], mode="--session-compact")
+    filters, = run(exe, path, ["explain call:100d 1"], mode="--session")
     assert "filter +0x1080 for [+0x100d," in filters["scope"], filters
 
     # A summary projected from the metadata cannot substitute for a
@@ -881,7 +881,7 @@ def check(exe, root):
     assert [line["rva"] for line in refs["lines"]] == [0x1020], refs
     assert outer["lines"] == rows["lines"][-1:] and not done["lines"], (outer, done)
     normal, fallback, asm, both, origin = query(invoice(flags=1),
-        "calls entry", "calls 1020", "function-asm 1020 40", "function-asm entry,1020 40", "origin 1020,rcx")
+        "calls entry", "calls 1020", "asm func:1020 40", "asm func:entry,1020 40", "origin 1020,rcx")
     assert [item["rva"] for item in normal["lines"]] == [0x100d], normal
     assert [item["rva"] for item in fallback["lines"]] == [0x1020], fallback
     assert asm["lines"][0]["rva"] == 0x1018 and 0x1020 in [r["rva"] for r in asm["lines"]], asm
@@ -1010,7 +1010,7 @@ def check(exe, root):
     # first must yield the same ranges as one starting at the owner.
     split = split_cpp()
     cold, hot, gap, end, resume, refs = query(split, "handlers 10ea", "handlers 100d",
-        "handlers 10e8", "handlers 10ef", "function-asm 10f4 8", "xref 10b0")
+        "handlers 10e8", "handlers 10ef", "asm func:10f4 8", "xref 10b0")
     assert cold["lines"] == hot["lines"] and "state PCs [+0x100d, +0x1041), [+0x10ea, +0x10ef)" in text(cold)
     assert not gap["lines"] and not end["lines"], (gap, end)
     assert targets(resume)[:2] == [0x10f4, 0x10f9] and targets(refs) == [0x10f4], (resume, refs)
@@ -1019,7 +1019,7 @@ def check(exe, root):
     two = split.copy()
     two[0x5b0], two[0x499] = 2, 0x28
     struct.pack_into("<I", two, 0x4a2, 0x1032)
-    cold, hot, rows = query(two, "function-asm 10f4 4", "function-asm 1032 4", "handlers 10ea")
+    cold, hot, rows = query(two, "asm func:10f4 4", "asm func:1032 4", "handlers 10ea")
     assert targets(cold)[0] == 0x10f4 and targets(hot)[0] == 0x1032 and not rows["lines"], (cold, hot, rows)
     foreign, same_handler, relative = two.copy(), split.copy(), split.copy()
     struct.pack_into("<I", foreign, 0x4a2, 0x1080)  # A second, unrelated PC.
@@ -1047,7 +1047,7 @@ def check(exe, root):
     struct.pack_into("<II", empty, 0x4c8, 0x10d0, 0x2060)
     struct.pack_into("<BIB", empty, 0x460, 1, 0, 0x70)
     empty[0x259:0x269] = bytes.fromhex("b8 00 00 00 00 48 83 c4 20 5d c3 cc cc cc cc cc")
-    rows, resume, refs = query(empty, "handlers entry", "function-asm 10f4 4", "xref 10b0")
+    rows, resume, refs = query(empty, "handlers entry", "asm func:10f4 4", "xref 10b0")
     assert "catch returns slot 0; protected PCs unknown" in rows["scope"] and "state PCs" not in text(rows), rows
     point, whole = query(empty, "handlers pc:0x100d", "handlers func:0x100d")
     assert not point["lines"] and "protected PCs unknown" in point["scope"], point
@@ -1076,8 +1076,8 @@ def check(exe, root):
     siblings[0x218:0x21d] = bytes.fromhex("e9 d7 00 00 00")
     siblings[0x232:0x237] = bytes.fromhex("e9 bd 00 00 00")
     siblings[0x2f4:0x302] = bytes.fromhex("8b 5c 24 48 e8 b3 ff ff ff e9 39 ff ff ff")
-    rows, first, second, refs = query(siblings, "handlers entry", "function-asm 1018 8",
-                                      "function-asm 1032 8", "xref 10b0")
+    rows, first, second, refs = query(siblings, "handlers entry", "asm func:1018 8",
+                                      "asm func:1032 8", "xref 10b0")
     assert "each catch returns slot 0; protected PCs unknown" in rows["scope"], rows
     for start, route in ((0x1018, first), (0x1032, second)):
         assert targets(route)[0] == start and {0x10f4, 0x10f8, 0x103b} <= set(targets(route)), route
@@ -1204,7 +1204,7 @@ def check(exe, root):
     triple[0x259:0x280] = bytes.fromhex(
         "85 c0 74 0d 78 14 48 8d 05 ba ff ff ff eb 12 cc cc "
         "48 8d 05 c1 ff ff ff eb 07 48 8d 05 9e ff ff ff 48 83 c4 20 5d c3")
-    rows, last = query(triple, "handlers entry", "function-asm 1032 8")
+    rows, last = query(triple, "handlers entry", "asm func:1032 8")
     assert "continues +0x1020, +0x1018, +0x1032" in text(rows), rows
     assert "resume after catch" in last["scope"] and targets(last)[0] == 0x1032, last
 
@@ -1225,7 +1225,7 @@ def check(exe, root):
     resumed = child.copy()
     resumed[0x259:0x25d] = bytes.fromhex("eb 08 90 90")
     struct.pack_into("<BBIB", resumed, 0x4b5, 2, 0x10, 0x1080, 2*0x0b)
-    entry, inner, refs = query(resumed, "function-asm 1050 20", "function-asm 105b 8", "xref 10c0")
+    entry, inner, refs = query(resumed, "asm func:1050 20", "asm func:105b 8", "xref 10c0")
     assert 0x105d not in targets(entry) and targets(inner)[0] == 0x105b, (entry, inner)
     assert "resume after catch" in inner["scope"] and targets(refs) == [0x105d], (inner, refs)
     for pos, value in ((0x4b2, 4), (0x4bb, 2*0x0e), (0x4b6, 0x20)):
@@ -1233,7 +1233,7 @@ def check(exe, root):
         bad = resumed.copy()
         bad[pos] = value
         bad[0x4bc] = 2*0x60
-        inner, refs = query(bad, "function-asm 105b 8", "xref 10c0")
+        inner, refs = query(bad, "asm func:105b 8", "xref 10c0")
         assert targets(inner)[0] == 0x1050 and not refs["lines"], (pos, inner, refs)
 
     # No explicit parent slots. Two LEA instructions feed the same RET,
@@ -1245,8 +1245,8 @@ def check(exe, root):
     struct.pack_into("<I", combined, 0x410, 0x106f)
     combined[0x259:0x26f] = bytes.fromhex(
         "48 8d 05 d2 ff ff ff eb 07 48 8d 05 b7 ff ff ff 48 83 c4 20 5d c3")
-    rows, outer, inner, refs = query(combined, "handlers entry", "function-asm 1020 8",
-                                      "function-asm 1062 8", "xref 10b0")
+    rows, outer, inner, refs = query(combined, "handlers entry", "asm func:1020 8",
+                                      "asm func:1062 8", "xref 10b0")
     assert "continues +0x1032, +0x1020" in text(rows) and "continues +0x1062" in text(rows), rows
     assert targets(outer)[0] == 0x1020 and targets(inner)[0] == 0x1062 and targets(refs) == [0x1020]
     for pos, value in ((0x265, 0xb8), (0x264, 0x0d), (0x4b2, 4), (0x460, 0x10), (0x499, 0x10)):
@@ -1297,7 +1297,7 @@ def check(exe, root):
     assert "catch type#1;" in text(rows) and "rethrow" not in text(rows), rows
 
     dispatch = gnu_dispatch()
-    hot, cold, shared = query(dispatch, "handlers entry", "handlers 1068", "function-asm 1012 8")
+    hot, cold, shared = query(dispatch, "handlers entry", "handlers 1068", "asm func:1012 8")
     assert "catch type#1 (int), catch type#2 (double)" in text(hot), hot
     for selector, begin, call in ((1, "1062", "1068"), (2, "1070", "1076")):
         assert (f"selector {selector} -> begin_catch +0x{begin}; if +0x{call} throws -> landing pad +0x1083; "
@@ -1414,7 +1414,7 @@ def check(exe, root):
     for ip, slot in ((0x1071, 0x2158), (0x107d, 0x2158), (0x1083, 0x2160)):
         struct.pack_into("<BBi", saved, ip-0xe00, 0xff, 0x15, slot-ip-6)
     struct.pack_into("<Bi", saved, 0x289, 0xe9, 0x1012-0x108e)
-    rows, normal = query(saved, "handlers entry", "function-asm 1012 8")
+    rows, normal = query(saved, "handlers entry", "asm func:1012 8")
     assert ("if +0x105c returns preserving [rsp+0x20] and [rsp+0x28] "
             "[selector 1 -> begin_catch +0x107d; end_catch +0x1083 -> +0x1012; "
             "selector 2 -> begin_catch +0x1071; end_catch +0x1083 -> +0x1012]") in text(rows), rows

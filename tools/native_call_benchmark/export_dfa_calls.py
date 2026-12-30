@@ -287,10 +287,10 @@ class CallAnchors:
 
 class Session:
     def __init__(self, executable, binary, error_log, compact=False, source_map=False):
-        mode = "--session-compact" if compact else "--session"
+        mode = "--session" if compact else "--session=full"
         self.source_map = source_map
         options = ["--source-map"] if source_map else []
-        self.process = subprocess.Popen([str(executable), str(binary), mode, "--gpu=off", *options],
+        self.process = subprocess.Popen([str(executable), str(binary), mode, "--json=v1", "--gpu=off", *options],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_log)
 
     def query(self, entry, limit, skip):
@@ -502,13 +502,13 @@ def main():
     cli.add_argument("output", type=Path)
     cli.add_argument("--unique-export-names", action="store_true",
                      help="Attribute exact public PE export names to their independently decoded E8 targets")
-    cli.add_argument("--session-compact", action="store_true", help="Score the AI session body")
+    cli.add_argument("--session", choices=("full", "compact"), default="full", help="Session row format for scoring")
     cli.add_argument("--source-map", action="store_true",
                      help="Verify single calls from mapped instruction RVAs, independently of display order")
     args = cli.parse_args()
     export(args.executable.resolve(strict=True), args.binary.resolve(strict=True),
            json.loads(args.entries.read_text(encoding="utf-8")), args.output, args.unique_export_names,
-           args.session_compact, args.source_map)
+           args.session == "compact", args.source_map)
 
 
 if __name__ == "__main__":
