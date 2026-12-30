@@ -954,6 +954,31 @@ def joined_submissions(exe, path):
         assert "rsp+32]=" not in row and "rsp+40]" not in row, row
 
 
+def selected_inputs(exe, path):
+    # The two data operands of CMOV must be independently prepared.
+    # A self move can truncate a prior value, never create one.
+    target = B("8b442428 0301 4801d0 4c01c0 4c01c8 85c0 7402 ffe3 c3")
+    prefix = B("c704dc05000000")+fork(FIFTH, B("c744242005000000"))
+    prefix += B("4889d9 4889fa 4989e9")
+    cases = (
+        ("41b803000000 41ba05000000", True),
+        ("4c8b03 4589c0 41ba05000000", True),
+        ("4c8b03 49c7c205000000 66490f7ec3 4d01da", True),
+        ("4c8b03 49c7c205000000", True),
+        ("4589c0 41ba05000000", False),
+        ("4c8b03 4589c0 41b203", False),
+        ("4c8b03 4c8d542430", False),
+        ("4c8b03 4c8d542430 4901da", False),
+        ("4c8b03", False),
+    )
+    groups = [prefix+B(code+" 85c0 4d0f45c2") for code, _ in cases]
+    rows = view(exe, path, target, groups+[FIFTH+REGS])
+    expect(rows, [good for _, good in cases]+[True])
+    for row, (_, good) in zip(rows, cases):
+        if good:
+            assert ",r8," in row and "rsp+32]=" not in row, row
+
+
 def full_store_width(exe, path):
     # A qword was passed in a stack slot. The original register
     # was reused and the receiver tests only the low dword.
@@ -1045,8 +1070,9 @@ def wide_and_windowed(exe, path):
 
 def main(exe):
     with tempfile.TemporaryDirectory() as tmp:
-        for test in (addresses, joins, overlap, local_ranges, sources, ordinals, entries, folded_setup, joined_submissions,
-                     agreement, exits, fixed_writes, consumed_lanes, vector_sources, output_copies,
+        for test in (addresses, joins, overlap, local_ranges, sources, ordinals, entries, folded_setup,
+                     joined_submissions, selected_inputs, agreement, exits, fixed_writes, consumed_lanes,
+                     vector_sources, output_copies,
                      entry_allocations, recursive_sources, shared_byte_routes, alias_rows, masked_rows,
                      restored_tails, continuation_and_homes,
                      full_store_width, frame_variants, dynamic_frames, wide_and_windowed):

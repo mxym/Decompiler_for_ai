@@ -95,6 +95,7 @@ struct Integer {
     Byte extracted=0;            // width of a bounded field of an incoming value
     bool integer_live=false;
     bool operator==(const Integer &) const = default;
+    bool prepared() const {return fresh==64 && written>=32;}
     void merge(const Integer &other) {
         bits=std::min(bits,other.bits);
         fresh=std::min(fresh,other.fresh);
@@ -1021,7 +1022,11 @@ void State::define_gpr(const Ins &ins,const Operand *ops,Byte width,bool conditi
         gpr_number(ops[1].reg.value) : -1;
     const auto supplied=[&](int reg) {
         const auto &r=integer(reg);
-        return r.fresh==64 && r.written>=width && (width==32 || address[reg]==outside);
+        // A dword assignment defines the whole GPR by zero extension.
+        // Unknown scalar bits are still a prepared value. A potential
+        // frame address remains a veto, and no alias fact is promoted.
+        return r.prepared() && (width==32 || address[reg]==outside ||
+            (address[reg]==unknown && !escaped && !relayed_address && !(frame_sources&(1u<<reg))));
     };
     // A clamp often selects an extracted field into a separately
     // initialized temporary. The field can keep that definition
@@ -1154,7 +1159,7 @@ void State::exchange(int a,int b,unsigned width) {
         const auto i=win64_abi.ordinal(id);
         if (i<0) return;
         guard&=static_cast<Byte>(~(1u<<i));
-        if (a!=b) prepare(static_cast<Byte>(1u<<i),value.fresh==64 && value.written>=32);
+        if (a!=b) prepare(static_cast<Byte>(1u<<i),value.prepared());
     };
     write(a,right);
     if (a!=b) write(b,left);
@@ -1423,6 +1428,14 @@ void State::step(const Image &image,const FlowInstruction &flow,const FunctionOp
             r.inherited=false;
             r.vector_live=r.possible_scalar=m!=ZYDIS_MNEMONIC_VZEROALL;
         }
+    }
+    // MOV r32,r32 has the same effect on a submitted value as
+    // XCHG r32,r32. Truncate its provenance without adding a setter.
+    if (m==ZYDIS_MNEMONIC_MOV && n==2 && !named && dst.size==32 &&
+        dst.type==ZYDIS_OPERAND_TYPE_REGISTER && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        dst.reg.value==src.reg.value) {
+        const int id=gpr_number(dst.reg.value);
+        if (id>=0 && integer(id).prepared()) return exchange(id,id,32);
     }
     const auto all=visible_data(ins) ? physical.operands.first(n) : physical.operands;
     const bool lea=m==ZYDIS_MNEMONIC_LEA;
