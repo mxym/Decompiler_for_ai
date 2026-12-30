@@ -4402,13 +4402,11 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     // its 80-character budget. A lower limit on just its operands can
     // split off the test as additional arguments are recovered.
     const auto limit=expression ? 88u : inferred && !copy ? 80u : 56u;
-    // A newly observed physical input must not evict a short result
-    // copy. Charge the call as before and fit the complete annotated
-    // assignment into the same 80 columns as a compact condition.
-    const auto body=setup.size()+value.size();
-    const auto total=body+evidence.size();
-    if (!replay && total>limit && !(copy && inferred && site->second.incomplete &&
-        body<=limit && total+2+reg(source.reg.value).size()+reg(destination.reg.value).size()<=80)) return {};
+    // A physical-input annotation is printed on either form of
+    // the call. Count the actual expression for a plain copy so
+    // adding evidence cannot evict the register receiving the result.
+    const bool annotated=copy && !expression && inferred && site->second.incomplete;
+    if (!replay && setup.size()+value.size()+(annotated ? 0 : evidence.size())>limit) return {};
     if (open==value.npos ||
         !value.ends_with(')') || (!bound && !value.starts_with("call(")) ||
         (!inferred && value.find_first_of("();{}",open+1)!=value.size()-1)) return {};
@@ -4463,9 +4461,11 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     if (projected_at && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
         op.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && op.ins.opcode==0xe8)
         *projected_at=std::prev(it)->first;
-    if (copy) return setup+reg(destination.reg.value)+"="+value;
-    if (kind==Projection::Operand) return value;
-    return render_condition(image,code,use,true,{source.reg.value,std::move(value)},expression);
+    if (copy) value=setup+reg(destination.reg.value)+"="+value;
+    else if (kind!=Projection::Operand)
+        value=render_condition(image,code,use,true,{source.reg.value,std::move(value)},expression);
+    if (!expression && !replay && !annotated && value.size()>80) return {};
+    return value;
 }
 
 // Work on the final compact order. Keep the original rows available for
@@ -5600,7 +5600,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 --budget;
                 text=projected_call(image,code,call,body.compact_at(id_at(i+1)),Projection::Statement,prepared.values,&projected_at);
             }
-            const bool result_used=!text.empty() && text.size()<=80;
+            const bool result_used=!text.empty();
             if (!result_used && prepared.remove_rows) {
                 text=render_call_site(image,code,call,true,statement,update_expression,false,prepared.values);
                 // This standalone replacement has no op pointer. Retain the

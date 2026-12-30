@@ -2697,14 +2697,14 @@ struct Binding {
     // lost on a branch or at an intervening call. The entire stack
     // group must consist of distinct, unambiguous submissions.
     enum class IntegerGroup { Prefix, Caller, Recursion, Demanded, Physical };
-    bool integer_group(const State &s,IntegerGroup kind) {
+    bool integer_group(const State &s,IntegerGroup kind,unsigned consumers=0) {
         const bool demanded=kind==IntegerGroup::Demanded;
         const bool physical=kind==IntegerGroup::Physical;
         const auto n=unsigned(use.count);
         if (!n || n>slots || !s.closed || s.skew || s.room<first+8*n || s.unbounded_store || s.duplicates ||
             use.vectors || use.floating || use.untyped || use.gaps || use.setters ||
             use.declared || use.discover || use.physical || use.relayed || use.check_return ||
-            (s.argument(n).possible && !separate_object(s,use,n))) return false;
+            (!physical && s.argument(n).possible && !separate_object(s,use,n))) return false;
         const unsigned incoming=s.original()&~s.assigned;
         if ((kind==IntegerGroup::Prefix || demanded) &&
             (!incoming || incoming==15 || (incoming&(incoming+1)))) return false;
@@ -2721,14 +2721,16 @@ struct Binding {
         if (demanded) {
             if (s.common!=group || s.recent!=group || s.unknown_submission || s.argument(n).possible)
                 return false;
-        } else if (s.continuous!=group) return false;
+            consumers=group;
+        } else if ((s.continuous|consumers)!=group) return false;
         for (unsigned i=0;i<4;++i) {
             const auto &reg=s.regs[i];
             const auto width=use.bits[i];
             if ((width!=32 && width!=64) || reg.vector_live || reg.bits<width) return false;
             if (incoming&(1u<<i)) {
                 if (reg.integer_live || reg.fresh || reg.written) return false;
-            } else if ((!reg.integer_live && !demanded) || reg.fresh<width || reg.written<32) return false;
+            } else if ((!reg.integer_live && !(consumers&(1u<<i))) ||
+                       reg.fresh<width || reg.written<32) return false;
         }
         for (unsigned i=0;i<n;++i) {
             if (physical && !use.stack[i]) continue;
@@ -2743,20 +2745,31 @@ struct Binding {
     // A complete group of stores does not close an open prototype.
     // Publish only physical positions also read before a clobber
     // in the callee. Missing middle positions remain missing.
-    bool observed_stores(const State &s,const WinEntryReads &reads) {
-        if (!open_tail || !use.stack[0] || use.count>=slots || s.argument(use.count).possible ||
-            !reads.normal || !reads.independent_return || reads.conflict || reads.escaped ||
-            reads.indexed || reads.self_call || reads.returned_storage || reads.floating ||
-            reads.bytes!=reads.needed) return false;
-        for (unsigned i=0;i<4;++i)
+    bool observed_stores(const State &s,const WinEntryReads &reads,const CallInputs &layout) {
+        if (!use.open || !use.stack[0] || use.count>=slots || !reads.normal || !reads.independent_return ||
+            reads.indexed || reads.self_call || reads.conflict || reads.returned_storage ||
+            reads.floating || reads.bytes!=reads.needed) return false;
+        const auto &next=s.argument(use.count);
+        if (next.possible) {
+            // An adjacent spill may itself be another argument.
+            // Publish only the prefix fetched before the first barrier.
+            if (s.unplaced(use.count) || s.frame_unknown || !next.writer || !next.submitted(64) ||
+                next.literal || next.source || (layout.trial && !layout.trial.site_only) ||
+                layout.trial.required || layout.trial.holes || layout.required ||
+                reads.initial!=reads.bytes || !reads.observed_positions(use,0)) return false;
+        } else if (!open_tail || reads.escaped || layout.trial) return false;
+        unsigned consumers=0;
+        for (unsigned i=0;i<4;++i) {
             if (reads.xmm[i] || WinEntryReads::physical_width(reads.gpr[i])!=use.bits[i]) return false;
+            if (next.possible && !s.unknown_submission && reads.demanded[i]==reads.gpr[i]) consumers|=1u<<i;
+        }
         bool joined=false;
         for (unsigned i=0;i<use.count;++i) {
             if (reads.bytes[i] && !use.stack[i]) return false;
             if (WinEntryReads::physical_width(reads.bytes[i])!=use.stack[i]) return false;
             joined|=use.stack[i] && !s.argument(i).writer;
         }
-        if (!joined || !integer_group(s,IntegerGroup::Physical)) return false;
+        if ((!joined && !next.possible) || !integer_group(s,IntegerGroup::Physical,consumers)) return false;
         use.physical=true;
         return true;
     }
@@ -4347,9 +4360,10 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
         }
     }
     const auto physical=[&] {
-        if (self || !audit || layout.trial || layout.unsupported_vectors ||
-            !binding.observed_stores(s,*audit)) return false;
-        binding.apply(s,layout,call);
+        if (self || !audit || layout.unsupported_vectors) return false;
+        auto proof=binding;
+        if (!proof.observed_stores(s,*audit,layout)) return false;
+        proof.apply(s,layout,call);
         return true;
     };
     if (!binding.match(s,layout,carried,!self)) {

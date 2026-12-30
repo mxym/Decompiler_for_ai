@@ -979,6 +979,39 @@ def selected_inputs(exe, path):
             assert ",r8," in row and "rsp+32]=" not in row, row
 
 
+def prefix_with_spill(exe, path):
+    target = LEAF[:-1]+B("85c0 7402 ffe3 c3")
+    save = B("4889442428 31c0")
+    other = B("c744242009000000")
+    for pair in ((FIFTH, FIFTH), (FIFTH, other), (other, FIFTH)):
+        setup = save+fork(*pair)+REGS
+        row, = view(exe, path, target, [setup])
+        assert NAME not in row and "[in mem32[rsp+32]" in row, row
+        assert ("rsp+32]=7" in row) == (pair[0] == pair[1]), row
+        assert "rsp+40]" not in row and "rsp+32]=9" not in row, row
+
+    for change in (fork(FIFTH), fork(FIFTH, VIA), fork(FIFTH, other)+B("c644242101"),
+                   fork(FIFTH, other)+B("c704dc05000000")):
+        row, = view(exe, path, target, [save+change+REGS])
+        assert NAME not in row and "[in mem32" not in row, row
+
+    for store in (SIXTH, B("4c89542428"), B("48c744242809000000")):
+        row, = view(exe, path, target, [store+fork(FIFTH, other)+REGS])
+        assert NAME not in row and "[in mem32" not in row, row
+
+    # A physical group can be longer than the compact expression
+    # limit. Keep the actual return-register copy in the same row.
+    target = LEAF[:4]+B("448b542430 4401d0 448b542438 4401d0")+target[4:]
+    args = FIFTH+SIXTH+SEVENTH
+    setup = B("4889442438 31c0")+fork(args, args)+REGS
+    for post, result in (("4889c6", "rsi=call(+0x1000"), ("89c6", "esi=call(+0x1000")):
+        row, = view(exe, path, target, [setup], after=B(post))
+        assert result in row and "mem32[rsp+48]=11" in row, row
+        assert (".rax" if post == "4889c6" else ".eax") in row, row
+    row, = view(exe, path, target, [setup], after=B("31c0 4889c6"))
+    assert "rsi=call(" not in row and "mem32[rsp+48]=11" in row, row
+
+
 def full_store_width(exe, path):
     # A qword was passed in a stack slot. The original register
     # was reused and the receiver tests only the low dword.
@@ -1071,7 +1104,8 @@ def wide_and_windowed(exe, path):
 def main(exe):
     with tempfile.TemporaryDirectory() as tmp:
         for test in (addresses, joins, overlap, local_ranges, sources, ordinals, entries, folded_setup,
-                     joined_submissions, selected_inputs, agreement, exits, fixed_writes, consumed_lanes,
+                     joined_submissions, selected_inputs, prefix_with_spill, agreement, exits,
+                     fixed_writes, consumed_lanes,
                      vector_sources, output_copies,
                      entry_allocations, recursive_sources, shared_byte_routes, alias_rows, masked_rows,
                      restored_tails, continuation_and_homes,
