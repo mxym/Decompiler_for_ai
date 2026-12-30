@@ -280,7 +280,19 @@ def shared_preparation(exe, path):
                 assert "mem32[rsp+32]=7" in view, view
 
 
-def submissions(exe, path, target, *setups):
+def callback_cell(data, target):
+    # Store a file-backed, mutable pointer after the unwind rows.
+    section = 0x98+240+40
+    va = struct.unpack_from("<Q", data, 0x98+24)[0]
+    rva, size, raw = struct.unpack_from("<III", data, section+12)
+    assert rva == 0x2000 and size <= 0x200
+    data.extend(bytes(raw+0x208-len(data)))
+    struct.pack_into("<Q", data, raw+0x200, va+target if target else 0)
+    struct.pack_into("<III", data, section+8, 0x208, rva, 0x208)
+    struct.pack_into("<I", data, section+36, 0xc0000040)
+
+
+def submissions(exe, path, target, *setups, callback=None):
     arms = [bytes.fromhex("4883ec48") + setup for setup in setups]
     data, starts = program([target] + [arm + bytes.fromhex("0000000000 4883c448 c3") for arm in arms])
     struct.pack_into("<I", data, 0x98 + 16, starts[1])
@@ -289,6 +301,8 @@ def submissions(exe, path, target, *setups):
         off = 0x200 + pc - 0x1000
         data[off:off+5] = direct(0xe8, pc, starts[0])
     append_unwind(data, ["01000000"] + ["01040100 04820000"] * len(arms))
+    if callback is not None:
+        callback_cell(data, starts[1] if callback == "other" else callback)
     path.write_bytes(data)
     focus = f"explain call:rva:{pc:x} 1"
     cold, full, repeat = run(exe, path, [focus, f"explain {starts[-1]:x} 128", focus], mode="--session-compact")
@@ -759,6 +773,17 @@ def object_tails(exe, path):
             body = B("4885c9 74") + bytes([len(arm)]) + arm + B("31c0 c3") if guard else arm
             for page in submissions(exe, path, body, first, other):
                 assert ("sub_1000(" in page) == closes, (load, guard, page)
+
+    # A full-width callback read through one ordinary global slot
+    # survives copies. It gives no address or layout after arithmetic,
+    # narrowing or when the image only supplies a local code label.
+    for change, slot, closes in (("", "other", True), ("4989c3 4c89d8", "other", True),
+                                 ("89c0", "other", False), ("4883c008", "other", False),
+                                 ("", 0, False), ("", 0x1002, False)):
+        arm = B("488b05") + struct.pack("<i", 0x2200-0x100c) + B(change+" ffe0")
+        body = B("4885c9 74") + bytes([len(arm)]) + arm + B("31c0 c3")
+        for page in submissions(exe, path, body, first, other, callback=slot):
+            assert ("sub_1000(" in page) == closes, (change, slot, page)
 
     # Two identical preparations are not independent proof of arity.
     # A computed local destination can read a third, unprepared register

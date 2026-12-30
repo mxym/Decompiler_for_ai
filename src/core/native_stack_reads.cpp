@@ -858,6 +858,17 @@ struct EntryCheck {
             return true;
         }
 
+        // Only a child can tail out under a frame convention. A root
+        // callback reuses the very bytes whose extent is in dispute.
+        bool nested() const { return current && !list; }
+        bool callback(const Entry &s,unsigned &work) {
+            if (!nested() || s.relative[4] || s.escaped || s.nonhome_escape || !returns(s)) return false;
+            for (auto reg:EntryReads::win) if (s.relative[reg]!=none) return false;
+            if (!s.excludes_spills(8,active().limit,work)) return false;
+            conditional=true;
+            return true;
+        }
+
         // An inherited pointer stays in its original allocation. A
         // direct RSP access never gets to use a more distant limit.
         bool covers(int origin,int pos,unsigned bytes,unsigned &work) const {
@@ -2928,6 +2939,13 @@ struct EntryFlow {
             const auto id=cfg.owner[i];
             const auto &block=cfg.blocks[id];
             WinImportResult result{};
+            if (auto *frames=bounds();frames && frames->nested() && ins.mnemonic==ZYDIS_MNEMONIC_JMP &&
+                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_count_visible==1 &&
+                (block.exit==FunctionCFG::Exit::Unresolved || block.exit==FunctionCFG::Exit::Tail) &&
+                AbiBody::callback_cell(image,{first,end},ip,ins,v[0]) && frames->callback(s,work)) {
+                returning(0,false);
+                return Route::Done;
+            }
             if (!check && kind==ZYDIS_CATEGORY_UNCOND_BR && imported(s,ins,v,next,result)) {
                 reads.touches_xmm0=other_vector=true;
                 reads.independent_return|=s.before_self;
@@ -3022,7 +3040,8 @@ struct EntryFlow {
             table_tail=depth && !local->switches.empty();
             const bool open=local->resume || local->malformed || local->truncated ||
                 local->apx || !local->call_entries.empty();
-            if (!local->graph || (check && (!local->ordinary(image) || !local->graph->partition_valid)) ||
+            const bool check_tails=bounds() && bounds()->nested();
+            if (!local->graph || (check && (!local->ordinary(image,check_tails) || !local->graph->partition_valid)) ||
                 (unframed && (open || !local->partial.empty())) ||
                 (table_tail && (open || !local->graph->partition_valid || local->switch_limited))) {
                 work-=std::min(work,std::max(1u,unseen));

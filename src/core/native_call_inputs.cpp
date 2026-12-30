@@ -18,6 +18,7 @@
 #include "native_decode.hpp"
 #include "native_xmm.hpp"
 #include "native_xref_decode.hpp"
+#include "native_xref_indirect.hpp"
 #include "demangle.hpp"
 #include <bit>
 #include <bitset>
@@ -3577,7 +3578,11 @@ struct InputTransfer : InputConclusion {
                         address=restored.inputs && !restored.result && !s.frame_escaped &&
                             !s.bounded(4) && s.stack[4]!=no_stack && restored.at>=s.stack[4]+32;
                     } else address=object;
-                } else address=mem.base==ZYDIS_REGISTER_RIP && mem.index==ZYDIS_REGISTER_NONE;
+                } else {
+                    address=mem.base==ZYDIS_REGISTER_RIP && mem.index==ZYDIS_REGISTER_NONE;
+                    member=address && member_tails &&
+                        AbiBody::callback_cell(image,{base,base+extent},base+s.off-ins.length,ins,ops[1]);
+                }
             } else if (copy) {
                 member=s.member&(1u<<copy_src);
                 address=s.address&(1u<<copy_src);
@@ -7270,11 +7275,26 @@ void AbiBody::Return::operator()(AbiBody *p) const noexcept {
     slots.front().swap(evicted);
 }
 
-bool AbiBody::ordinary(const Image &image) const {
+// A writable callback cell describes an indirect transfer, never a
+// resolved edge to its initial contents. Reject local destinations
+// and indexed, narrowed, segmented or loader-owned cells.
+bool AbiBody::callback_cell(const Image &image,FlowRange owner,U32 ip,const Ins &ins,const Operand &op) {
+    if (op.type!=ZYDIS_OPERAND_TYPE_MEMORY || op.mem.base!=ZYDIS_REGISTER_RIP ||
+        ins.address_width!=64 || op.size!=64 || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) return false;
+    const auto slot=xref::static_address(image,ip,ins,op);
+    if (!slot || (*slot&7)) return false;
+    const auto initial=xref::FilePointers(image).initial(*slot);
+    return initial && (*initial<owner.start || *initial>=owner.end);
+}
+
+bool AbiBody::ordinary(const Image &image,bool check_indirect_exits) const {
     if (!graph || resume || malformed || truncated || apx || !partial.empty() || !call_entries.empty() ||
         !switches.empty() || !jumps.empty() || switch_limited ||
-        std::ranges::any_of(ops,[](const auto &op){return op.flow==Flow::IndirectJump;}) ||
-        std::ranges::any_of(graph->blocks,[](const auto &b){return b.exit==FunctionCFG::Exit::Unresolved;}))
+        (!check_indirect_exits && std::ranges::any_of(ops,[](const auto &op){return op.flow==Flow::IndirectJump;})) ||
+        std::ranges::any_of(graph->blocks,[&](const auto &b){
+            return b.exit==FunctionCFG::Exit::Unresolved && (!check_indirect_exits ||
+                b.last>=graph->instructions.size() || graph->instructions[b.last].flow!=Flow::IndirectJump);
+        }))
         return false;
     const auto piece=image.runtime_piece(range.start);
     return piece && piece->entry==range.start && piece->begin==range.start && piece->end==range.end &&

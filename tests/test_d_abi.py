@@ -1035,7 +1035,8 @@ def saved_above_arguments(exe, path):
     # into unrelated registers. Two other caller bodies must agree
     # about the stack extent, even if this owner contains more sites.
     def case(*, save="4c89442428", left="4c8b542428 4c01d0", right="488b542428 4839da 7602 31c0",
-             peers=2, reverse=False, competing=False, child="", prep="", nested=(), setup=FIFTH+REGS, straight=False):
+             peers=2, reverse=False, competing=False, child="", prep="", nested=(), setup=FIFTH+REGS,
+             straight=False, callback=None):
         before, unwind, end = FRAME
         parts, sites = list(nested) or [LEAF], []
         fall, taken = B(left)+end, B(right)+end
@@ -1061,6 +1062,9 @@ def saved_above_arguments(exe, path):
         struct.pack_into("<I", data, 0x98+16, entries[index])
         forms = ["01040100 04420000"]*index if nested else ["01000000"]*index
         append_unwind(data, forms + [unwind]*(peers+1))
+        if callback is not None:
+            from test_d_call_definitions import callback_cell
+            callback_cell(data, entries[index] if callback == "other" else callback)
         path.write_bytes(data)
         exact = f"explain call:rva:{sites[0]:x} 1"
         full = f"explain {entries[index]:x} 128"
@@ -1110,6 +1114,23 @@ def saved_above_arguments(exe, path):
                     ok = 0<=off<=20
                     assert ("sub_1000(" in row) == ok, (parts, straight, row)
                     assert ("if Win64 frames" in row) == (ok and len(parts)>1), row
+
+    # Only a child borrows its caller's private area. A root-level
+    # indirect tail, an inherited address, or an initialized local
+    # label cannot be closed by a general frame convention.
+    prefix = pro+B("8b442450") + LEAF[4:-1]
+    next_pc = 0x1000+len(prefix)+5+len(end)
+    dest = (next_pc+15) & ~15
+    parent = prefix+direct(0xe8, 0x1000+len(prefix), dest)+end
+    for slot, before_jump, ok in (("other", "", True), (0, "", False), (dest, "", False),
+                                   ("other", "488d4c2410", False)):
+        start = pro+B(before_jump+" 4883c428 ff25")
+        child = start+struct.pack("<i", 0x2200-dest-len(start)-4)
+        row = case(nested=(parent, child), callback=slot)
+        assert ("if Win64 frames" in row) == ok and ("sub_1000(" in row) == ok, (slot, before_jump, row)
+    start = prefix+B("4883c428 ff25")
+    arm = start+struct.pack("<i", 0x2200-0x1000-len(start)-4)
+    assert "sub_1000(" not in case(nested=(arm,), callback="other")
 
     # A disputed word follows argument five. Its full reload proves
     # a caller save only if the nested byte accesses stay in range.

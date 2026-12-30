@@ -15,7 +15,9 @@ struct AbiBody final : FlowListing {
     FlowRange range;
     std::optional<FunctionCFG> graph;
 
-    bool ordinary(const Image &) const;
+    bool ordinary(const Image &,bool check_indirect_exits=false) const;
+    static bool callback_cell(const Image &,FlowRange,std::uint32_t ip,
+                              const ZydisDecodedInstruction &,const ZydisDecodedOperand &);
 
     AbiBody(const AbiBody &)=delete;
     AbiBody &operator=(const AbiBody &)=delete;
