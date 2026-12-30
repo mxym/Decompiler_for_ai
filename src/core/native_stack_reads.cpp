@@ -773,6 +773,7 @@ struct EntryCheck {
         std::vector<Window> pending;
         unsigned current=0;
         bool conditional=false;
+        int caller_first=0,caller_end=0;
         Window &active() { return pending[current]; }
         unsigned inherited() const { return current ? pending[pending[current].parent].observed : 0; }
 
@@ -815,7 +816,12 @@ struct EntryCheck {
                     const auto home=offset+((origin-offset)&~7);
                     return home<offset+base_slot && pos>=home && pos+int(bytes)<=home+8;
                 }
-                if (!i || !work) return false;
+                // A supplied pointer can name a separate caller
+                // object. It cannot expand direct RSP access, cross
+                // the saved words or be rebased to another activation.
+                if (!i) return origin>=offset+caller_first && origin<offset+caller_end &&
+                    pos>=offset+caller_first && pos+int(bytes)<=offset+caller_end;
+                if (!work) return false;
                 --work;
                 offset=end;
             }
@@ -3087,7 +3093,7 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
     if (auto *frames=audit.bounds()) {
         frames->active().observed=frames->inherited();
         start.pointers=std::move(frames->active().pointers);
-        if (frames->current) start.relative=frames->active().registers;
+        start.relative=frames->active().registers;
     }
     for (unsigned i=0;i<4;++i) {
         auto &copy=start.copies[EntryReads::win[i]];
@@ -3209,11 +3215,27 @@ void EntryCheck::cross(const Image &image,Entry &s,U32 target,unsigned &work) co
     } else s.before_self=false;
 }
 
-WinExtent win64_stack_extent(const Image &image,U32 target,unsigned slots,unsigned &work) {
+WinExtent win64_stack_extent(const Image &image,U32 target,unsigned slots,unsigned &work,
+                             const WinFrameInputs &inputs) {
     // A tail reuses the interval through EntryFlow::follow. A child
     // CALL starts one word below the current stack allocation.
     EntryCheck::Frames frames;
     frames.pending.push_back({target,int(win64_abi.entry_stack(slots))});
+    auto &root=frames.active();
+    root.registers.fill(none);
+    root.registers[4]=0;
+    if (inputs.limit>span-8 || inputs.first>inputs.limit ||
+        slots>WinStackWidths{}.size() || inputs.first<win64_abi.caller_stack(slots)) return WinExtent::Open;
+    frames.caller_first=int(inputs.first)+8;
+    frames.caller_end=int(inputs.limit)+8;
+    for (unsigned i=0;i<4+slots;++i) {
+        const auto at=inputs.offsets[i];
+        if (!at) continue;
+        if (at<inputs.first || at>=inputs.limit || !work) return WinExtent::Open;
+        --work;
+        if (i<4) root.registers[EntryReads::win[i]]=int(at)+8;
+        else root.pointers.emplace_back(int(win64_abi.entry_stack(i-4)),int(at)+8);
+    }
     EntryCheck check{EntryCheck::Kind::Frame,0,&frames};
     const bool ok=abi_work(frames.pending,[&](const auto &next) {
         const auto pc=next.target; // pending can grow during a transfer

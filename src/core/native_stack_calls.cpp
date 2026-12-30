@@ -3969,10 +3969,24 @@ struct WinStackCalls::Index {
         }).sources();
     }
 
-    WinExtent saved_extent(const Image &image,U32 target,unsigned count,unsigned cap=win64_read_limit) {
+    WinExtent saved_extent(const Image &image,U32 target,const State &s,const WinStackUse &use,
+                           unsigned after,unsigned cap=win64_read_limit) {
+        // A spill being reloaded by the caller says nothing about a
+        // prior access through &local. Keep exact offsets in both banks.
+        WinFrameInputs args{after,s.room};
+        for (unsigned i=0;i<4u+use.count;++i) {
+            if (i<4 ? (use.vectors&(1u<<i)) : (use.floating&(1u<<(i-4)))) continue;
+            const auto pos=i<4 ? s.address[bank[i]] : s.argument(i-4).pointer;
+            if (pos==outside) continue;
+            if (pos==unknown && (i<4 ? use.bits[i] : use.stack[i-4])<64) continue;
+            if (pos==unknown && (i<4 ? !(s.frame_sources&(1u<<bank[i])) :
+                !(s.frame_spills&frame_words(int(first+8*(i-4)),64)))) continue;
+            if (pos<=0) return WinExtent::Open;
+            args.offsets[i]=unsigned(pos);
+        }
         const auto allowance=std::min(extra_work,cap);
         auto work=allowance;
-        const auto extent=win64_stack_extent(image,target,count,work);
+        const auto extent=win64_stack_extent(image,target,use.count,work,args);
         extra_work-=allowance-work;
         return extent;
     }
@@ -4002,7 +4016,7 @@ struct WinStackCalls::Index {
         AbiBudget cost{cap};
         const bool reloaded=retained_slots(image,code,pc,mask,cost);
         extra_work-=cap-cost.remaining;
-        if (reloaded) extent=saved_extent(image,target,use.count,cost.remaining);
+        if (reloaded) extent=saved_extent(image,target,s,use,8*unsigned(std::bit_width(mask)),cost.remaining);
         return reloaded;
     }
 
@@ -4528,7 +4542,7 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
     // An immediate reload into the original register shows a caller
     // save. It cannot limit what a nested helper reads before return.
     if (binding.restores_next && !use.physical && !use.declared) {
-        const auto extent=index->saved_extent(image,target,use.count);
+        const auto extent=index->saved_extent(image,target,s,use,first+8*(use.count+1));
         use.physical=extent==WinExtent::Open;
         binding.assumed_frame=!use.physical && (extent==WinExtent::Assumed || (audit && audit->escaped));
     }

@@ -1086,6 +1086,31 @@ def saved_above_arguments(exe, path):
         assert ("[r12+48]" in row) == (i<2) and "sub_1000(" not in row, row
         assert row.count("mem64[rsp+32]") == 1 and "rsp+48" in row, row
 
+    # A separately addressed object begins one byte past a disputed
+    # save. Both source banks and both reload patterns must reject
+    # reads/writes which touch either end of the caller-owned interval.
+    for register in (False, True):
+        if register:
+            setup = FIFTH+B("488d4c2430")+REGS[3:]
+            head = pro+B("8b442450 4801d0 4c01c0 4c01c8")
+        else:
+            setup = B("488d442430 4889442420")+REGS
+            head = pro+B("4c8b542450 488b01 4801d0 4c01c0 4c01c8")
+        prefix = head+B("4885c9" if register else "4c89d1")
+        addr = (len(prefix)+5+len(end)+15) & ~15
+        parent = prefix+direct(0xe8, len(prefix), addr)+end
+        for off in (0, -1, -8, 20, 21):
+            disp = bytes([off&255])
+            child = pro+B("8b41")+disp+end
+            load = head+B("0341" if register else "410342")+disp+end
+            store = head+B("8941" if register else "418942")+disp+end
+            for parts in ((load,), (store,), (parent, child)):
+                for straight in (True, False):
+                    row = case(nested=parts, setup=setup, straight=straight)
+                    ok = 0<=off<=20
+                    assert ("sub_1000(" in row) == ok, (parts, straight, row)
+                    assert ("if Win64 frames" in row) == (ok and len(parts)>1), row
+
     # A disputed word follows argument five. Its full reload proves
     # a caller save only if the nested byte accesses stay in range.
     def extent(leaf, *stages, expected="physical", resume=b"", reverse=False):

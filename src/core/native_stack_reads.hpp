@@ -184,7 +184,14 @@ WinEntryReads win64_stack_reads(const Image &,std::uint32_t target,unsigned &wor
                                const FunctionCode *owner=nullptr,std::uint8_t relay=0);
 // Verify byte extents, not just argument slots, across direct calls and tails.
 enum class WinExtent : std::uint8_t { Open, Bounded, Assumed };
-WinExtent win64_stack_extent(const Image &,std::uint32_t target,unsigned slots,unsigned &work);
+// Concrete frame pointers at one caller, in bytes above its current
+// stack pointer. The admissible interval excludes all disputed saves.
+struct WinFrameInputs {
+    unsigned first,limit;
+    std::array<unsigned,4+WinStackWidths{}.size()> offsets{};
+};
+WinExtent win64_stack_extent(const Image &,std::uint32_t target,unsigned slots,unsigned &work,
+                             const WinFrameInputs &);
 WinEntryReads win64_unframed_return(const Image &,std::uint32_t target,unsigned &work);
 // Resolve only direct forwarding edges needed by a register-only
 // question. The original cache never contains transitive evidence.
