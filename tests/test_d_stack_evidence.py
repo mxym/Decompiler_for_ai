@@ -1,4 +1,4 @@
-"""Win64 stack extents in synthetic PE bodies. Never execute the fixtures."""
+"""Physical stack evidence in x86-64 PE and ELF bodies. Never execute the fixtures."""
 
 import struct
 import sys
@@ -16,6 +16,33 @@ FRAME = (B("4155 57 4883ec48"), "01070300 0782 0370 02d0 0000", B("4883c448 5f 4
 GROUP = FIFTH + REGS
 SAVE = B("4c896c2428")
 ARMS = SAVE+B("4531ed"), SAVE+B("41bd01000000")
+
+
+def frame_inputs(exe, path):
+    # A matched declaration cannot justify hiding a SysV save when
+    # the callee may still observe the original nonvolatile input.
+    from test_native_frame import bill
+    file = path.with_suffix(".so")
+    caller = B("53 55 50 4889fb e815000000 488b4b08 4883c408 5d5b c3")
+    for move in ("488bdf", "89fb90", "0fbcdf", "0fbddf", "0f44df", "668bdf"):
+        data = bill(caller)
+        data[0x220:0x229] = B("53 "+move+" 8bc3 90 5bc3")
+        file.write_bytes(data)
+        body, asm, again = run(exe, file, ["explain 1000", "function-asm 1000", "explain 1000"])
+        assert body == again and "mov rbx, rdi" in text(asm), (body, asm, again)
+        # BSF/BSR leave the register undefined on a zero source.
+        assert ("rbx=order" in text(body)) == (move not in ("488bdf", "89fb90")), (move, body)
+
+    # X64 fixed offsets are valid only before the first escaped address,
+    # indexed bit string, implicit stack change or partially aliased input.
+    decl = "1000 u32 f(u32 a, u32 b, u32 c, u32 d, u32 price)\n"
+    for op in ("4889442420", "66448944244e", "4889642420", "0fa30c24",
+               "66448944244f", "4889e5", "9c", "678b0424", "654889442420"):
+        path.write_bytes(program([B("53 4883ec20 "+op+" 8b442450 4883c420 5b c3")])[0])
+        views = run(exe, path, ["explain 1000", "decompile 1000", "function-asm 1000"], decl)
+        assert "price" not in text(views[2])
+        for row in views[:2]:
+            assert ("price" in text(row)) == (op in ("4889442420", "66448944244e")), (op, row)
 
 
 def joined_error(exe, path):
@@ -513,4 +540,5 @@ if __name__ == "__main__":
         first_transfers(exe, path)
         sparse_stack(exe, path)
         joined_error(exe, path)
-    print("[PASS] Win64 stack evidence")
+        frame_inputs(exe, path)
+    print("[PASS] x86-64 stack evidence")
