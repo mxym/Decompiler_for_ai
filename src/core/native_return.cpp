@@ -1,5 +1,7 @@
 #include "native_function.hpp"
 #include "native_function_cfg.hpp"
+#include "native_abi_inputs.hpp"
+#include "native_register_ssa.hpp"
 #include "native_callsite.hpp"
 #include "native_decode.hpp"
 #include "native_xmm.hpp"
@@ -46,50 +48,63 @@ using Iter=decltype(FunctionCode::ops)::const_iterator;
 // Reserve debug lookups for calls that could actually supply this
 // function's result. The normal data-flow pass below still checks every
 // path, including any other entrances to the epilogue.
-bool near_return(const FunctionCode &code,Iter it,unsigned width,unsigned fp) {
-    for (unsigned left=16;left;--left) {
-        const auto &[ip,op]=*it;
-        if (op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) {
-            if (!op.destination || !op.direct) return false;
-            it=code.ops.find(*op.direct);
-            if (it==code.ops.end()) return false;
-        } else if (++it==code.ops.end() || it->first!=ip+op.ins.length) return false;
-        const auto &next=it->second;
-        if (next.ins.mnemonic==ZYDIS_MNEMONIC_RET) return true;
-        if (next.no_return || next.ins.meta.category==ZYDIS_CATEGORY_CALL) return false;
-        if (fp ? (floating_written(next,0,fp) || !floating_written(next,fp,fp)) :
-                 (written(next,0)>=width || written(next,width)<width)) return false;
-    }
-    return false;
+bool near_return(const FunctionCode &code,const FunctionCFG &cfg,unsigned call,unsigned width,unsigned fp) {
+    using Route=FunctionCFG::Route;
+    unsigned steps=17; // the CALL itself and up to 16 following instructions
+    return cfg.project_from(call,steps,[&](unsigned pos,const FlowInstruction &line) {
+        if (pos==call) return Route::Fall;
+        const auto &op=code.ops.at(line.ip);
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_RET) return Route::Done;
+        if (op.no_return || line.flow==Flow::Call) return Route::Reject;
+        if (fp ? (floating_written(op,0,fp) || !floating_written(op,fp,fp)) :
+                 (written(op,0)>=width || written(op,width)<width)) return Route::Reject;
+        return line.flow==Flow::Jump ? Route::Taken : Route::Fall;
+    })==Route::Done;
 }
 
-// Intersect at all control-flow joins. Each block's input can decrease
-// only three times, even in a loop. Keep straight-line code allocation-free
-// until an exit or a branch, and never assume unmodelled predecessors.
+// A declaration supplies the required width, not the value. Intersect the
+// available low bits on every normal edge. An alternate entry cannot
+// inherit a definition from the normal predecessor.
 std::map<U32,unsigned> exits(const Image &image,const FunctionCode &code,Iter entry,unsigned width,bool floating=false) {
-    const auto fp=floating ? width : 0u;
-    std::vector<std::pair<Iter,unsigned>> pending;
-    std::map<U32,unsigned> joins,returns,results;
     if (!code.jumps.empty()) return {};
-    std::size_t dispatch_budget=code.ops.size()*8+256;
-    pending.emplace_back(entry,0);
-    while (!pending.empty()) {
-        auto [it,bits]=pending.back();
-        pending.pop_back();
-        for (;;) {
+    const auto &cfg=function_cfg(image,code);
+    const auto start=cfg.block_at(entry->first);
+    if (start==FunctionCFG::absent || cfg.instructions[cfg.blocks[start].first].ip!=entry->first ||
+        !cfg.linked_tables(code)) return {};
+    struct Width {
+        unsigned bits=0;
+        bool merge(Width other) {
+            if (bits<=other.bits) return false;
+            bits=other.bits;
+            return true;
+        }
+    };
+    const auto fp=floating ? width : 0u;
+    std::map<U32,unsigned> returns,results;
+    AbiBudget work{unsigned(std::min<std::size_t>(UINT32_MAX,code.ops.size()*8+256))};
+    const auto visit=[&](unsigned id,Width &out) {
+        const auto &b=cfg.blocks[id];
+        if (!work.spend(b.last-b.first+1)) return false;
+        auto &bits=out.bits;
+        if (cfg.external(id) || cfg.call_entry(id,entry->first)) bits=0;
+        auto it=code.ops.find(cfg.instructions[b.first].ip);
+        for (auto i=b.first;i<=b.last;++i,++it) {
             const auto &[ip,op]=*it;
             const auto &ins=op.ins;
-            if (op.incoming) {
-                auto [saved,first]=joins.emplace(ip,bits);
-                if (!first && saved->second<=bits) break;
-                saved->second=bits;
-            }
             if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
-                auto [saved,first]=returns.emplace(ip,bits);
-                if (!first) saved->second=std::min(saved->second,bits);
-                break;
+                returns[ip]=bits;
+                return true;
             }
-            if (op.no_return || terminal_instruction(ins,image.pe.subsystem)) break;
+            if (op.no_return || terminal_instruction(ins,image.pe.subsystem)) return true;
+            if (cfg.instructions[i].flow==Flow::IndirectJump) {
+                // An old selector in RAX is not the return value. Charge
+                // physical slots even though equal targets share an edge.
+                const auto t=code.switches.find(ip);
+                if (ins.mnemonic!=ZYDIS_MNEMONIC_JMP || t==code.switches.end() || t->second.possible()) return false;
+                const auto &table=t->second;
+                bits=0;
+                return work.spend(unsigned(table.aliases.empty() ? table.targets.size() : table.aliases.size()));
+            }
             bits=fp ? floating_written(op,bits,fp) : written(op,bits);
             if (ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.direct) {
                 auto call=code.known_calls.find(ip);
@@ -100,40 +115,17 @@ std::map<U32,unsigned> exits(const Image &image,const FunctionCode &code,Iter en
                 } else if (!bits && !op.destination && code.bound && !code.inferred &&
                            (target<code.ops.begin()->first || target>=*code.bound) &&
                            ins.operand_width==64 && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-                           ins.raw.imm[0].is_relative && near_return(code,it,width,fp)) {
+                           ins.raw.imm[0].is_relative && near_return(code,cfg,i,width,fp)) {
                     auto cached=results.find(target);
                     if (cached==results.end() && results.size()<8)
                         cached=results.emplace(target,call_result_width(image,target,floating)).first;
                     if (cached!=results.end() && (!fp || cached->second==fp)) bits=cached->second;
                 }
             }
-            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) {
-                if (!op.direct) {
-                    auto table=code.switches.find(ip);
-                    if (ins.mnemonic!=ZYDIS_MNEMONIC_JMP || table==code.switches.end() ||
-                        table->second.possible()) return {};
-                    bool complete=true;
-                    table->second.each_transfer([&](U32 target,unsigned) {
-                        if (!complete || !dispatch_budget) { complete=false; return; }
-                        --dispatch_budget;
-                        auto next=code.ops.find(target);
-                        if (next==code.ops.end() || !next->second.incoming) { complete=false; return; }
-                        // A selector or table address can occupy the result
-                        // register. Require a new definition inside the case.
-                        pending.emplace_back(next,0);
-                    });
-                    if (!complete) return {};
-                    break;
-                }
-                if (op.destination) {
-                    if (!op.destination->incoming) return {};
-                    pending.emplace_back(code.ops.find(*op.direct),bits);
-                }
-                if (ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) break;
-            }
-            if (++it==code.ops.end() || std::uint64_t(ip)+ins.length!=it->first) break;
         }
-    }
+        return true;
+    };
+    if (!abi_inputs(cfg,start,unsigned(cfg.blocks.size()),Width{},work.remaining,visit)) return {};
     return returns;
 }
 
@@ -309,53 +301,36 @@ std::size_t result_boundary(const Image &image,const FunctionCode &code,
     return i;
 }
 
-// A landing pad shared by several return paths has no single preceding
-// row. Walk each incoming JMP back to its value, including the physical
-// fall-through. A guarded default needs an independent comparison on
-// the taken edge. A cycle or missing definition defeats the inference.
-struct ExitValues {
+// Without a declared result, inspect the actual writers feeding each
+// normal return. FunctionCFG supplies the predecessors, including jumps
+// over padding. Unknown or entry inputs cannot stand in for a writer.
+struct ResultEvidence {
     const Image &image;
     const FunctionCode &code;
-    std::array<Iter,16> joins;
-    unsigned count=0,work=256;
-    unsigned widths=8|32|64;
-    bool predicate=false,material=false,guarded=false;
+    const FunctionCFG &cfg;
+    unsigned work=256,widths=8|32|64;
+    bool predicate=false,material=false,guarded=false,joined=false;
     static constexpr auto prefix=ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK|
                                  ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE;
 
-    bool demand(Iter at) {
-        if (!at->second.incoming) return true;
-        if (count==joins.size() || std::find(joins.begin(),joins.begin()+count,at)!=joins.begin()+count)
-            return false;
-        joins[count++]=at;
-        return true;
-    }
-
-    // SETcc writes just AL. Never erase a separately computed high part
-    // of RAX. A zero-extended condition already uses the wider proof.
+    // A SETcc after a separately computed high part is not a byte result.
+    // Check every reaching write, including implicit operands and AH.
     bool single_byte(Iter at) {
         if (at==code.ops.begin() || at->second.incoming) return false;
         const auto cmp=std::prev(at);
         const auto m=cmp->second.ins.mnemonic;
-        if ((m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) || anchored(image,code,cmp->first)) return false;
-        for (unsigned left=16;left;--left) {
-            if (at->second.incoming) return false;
-            if (at==code.ops.begin()) return true;
-            const auto pc=at->first;
-            const auto &[ip,op]=*--at;
-            if (ip+op.ins.length!=pc) return false;
-            if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) return !op.destination && !op.no_return;
-            if (op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || op.no_return ||
-                terminal_instruction(op.ins,image.pe.subsystem)) return false;
-            ZydisDecodedOperand storage[ZYDIS_MAX_OPERAND_COUNT];
-            const auto args=data_operands(image,ip,op,storage);
-            if (!args.data()) return false;
-            for (const auto &v:args) if (v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
-                ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,v.reg.value)==ZYDIS_REGISTER_RAX)
-                return false;
-        }
-        return false;
+        if ((m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) ||
+            cmp->first+cmp->second.ins.length!=at->first || anchored(image,code,cmp->first)) return false;
+        using Step=BraunSSA::Step;
+        const BraunSSA prior(cfg,code.ops.begin()->first,cfg.index_at(at->first),work,image,
+            {SSARegister::Bank::Gpr,0,UINT64_MAX},[&](unsigned i,const MicroOp &op) {
+                const auto &line=cfg.instructions[i];
+                return op && line.flow==Flow::Call && !line.no_return && !code.ops.at(line.ip).destination ?
+                    Step::Write : Step::Barrier;
+            },&code);
+        const auto defs=prior.sources();
+        return !prior.bounded() && !defs.unresolved && (defs.from_entry || !defs.writers.empty()) &&
+            std::ranges::all_of(defs.writers,[&](unsigned i){return cfg.instructions[i].flow==Flow::Call;});
     }
 
     bool take(Iter it) {
@@ -387,34 +362,11 @@ struct ExitValues {
         return widths!=0;
     }
 
-    bool trace(Iter at) {
-        for (unsigned depth=0;depth<12;++depth) {
-            if (!work || at==code.ops.end() || at==code.ops.begin() ||
-                anchored(image,code,at->first) || !demand(at)) return false;
-            --work;
-            const auto next=at--;
-            const auto &[ip,op]=*at;
-            const auto &ins=op.ins;
-            if (op.no_return || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
-                terminal_instruction(ins,image.pe.subsystem)) return next->second.incoming!=0;
-            if (ip+ins.length!=next->first || (ins.attributes&prefix) || anchored(image,code,ip)) return false;
-            if (ins.mnemonic==ZYDIS_MNEMONIC_POP && ins.operand_width==64 &&
-                ins.operand_count_visible==1 && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                nonvolatile_gpr(op.ops[0].reg.value,image.sysv_abi())) continue;
-            if (ins.mnemonic==ZYDIS_MNEMONIC_ADD && ins.operand_count_visible==2 &&
-                op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].reg.value==ZYDIS_REGISTER_RSP &&
-                op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op.ops[1].imm.value.s>0 &&
-                !(op.ops[1].imm.value.u%8)) continue;
-            return take(at);
-        }
-        return false;
-    }
-
     // A default value can flow to the exit over a forward Jcc. The
-    // alternate arm is checked separately by trace. Only skip one
+    // other arm must pass the same SSA query. Only skip one
     // contiguous comparison, with no other entrance and no dependence
     // on the supposed result (including a base or index register).
-    bool trace_guard(Iter edge) {
+    bool guard(Iter edge) {
         const auto &[ip,branch]=*edge;
         if (edge==code.ops.begin() || branch.incoming || !branch.ins.cpu_flags ||
             !branch.ins.cpu_flags->tested || *branch.direct<=std::uint64_t(ip)+branch.ins.length ||
@@ -432,7 +384,34 @@ struct ExitValues {
                 (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (result(v.mem.base) || result(v.mem.index)))) return false;
         }
         guarded=true;
-        return trace(cmp);
+        return true;
+    }
+
+    BraunSSA::Step step(unsigned pos) {
+        using Step=BraunSSA::Step;
+        const auto &line=cfg.instructions[pos];
+        const auto it=code.ops.find(line.ip);
+        const auto &op=it->second;
+        const auto &ins=op.ins;
+        if ((ins.attributes&prefix) || anchored(image,code,line.ip)) return Step::Barrier;
+        if (line.flow==Flow::Conditional || line.flow==Flow::Jump) {
+            if (!op.direct || !op.destination || ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) return Step::Barrier;
+            if (line.flow==Flow::Conditional ? !guard(it) : ins.mnemonic!=ZYDIS_MNEMONIC_JMP) return Step::Barrier;
+        } else {
+            const auto last=cfg.blocks[cfg.owner[pos]].last;
+            // guard() checked this exact comparison on the preceding step.
+            const bool compare=pos+1==last && cfg.instructions[last].flow==Flow::Conditional;
+            const bool pop=ins.mnemonic==ZYDIS_MNEMONIC_POP && ins.operand_width==64 &&
+                ins.operand_count_visible==1 && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                nonvolatile_gpr(op.ops[0].reg.value,image.sysv_abi());
+            const bool adjust=ins.mnemonic==ZYDIS_MNEMONIC_ADD && ins.operand_count_visible==2 &&
+                op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].reg.value==ZYDIS_REGISTER_RSP &&
+                op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op.ops[1].imm.value.s>0 &&
+                !(op.ops[1].imm.value.u%8);
+            if (!compare && !pop && !adjust) return Step::Write;
+        }
+        joined|=op.incoming!=0;
+        return Step::Pass;
     }
 
     unsigned collect(const FunctionBody &body,unsigned &found) {
@@ -440,33 +419,17 @@ struct ExitValues {
         for (const auto &r:body.rows) if (r.op && r.op->ins.mnemonic==ZYDIS_MNEMONIC_RET) {
             if (r.kind!=Kind::Statement || r.op->ins.operand_width!=64 ||
                 r.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || r.op->ins.operand_count_visible ||
-                !trace(code.ops.find(r.rva))) return 0;
+                anchored(image,code,r.rva)) return 0;
+            joined|=r.op->incoming!=0;
+            const BraunSSA result(cfg,code.ops.begin()->first,cfg.index_at(r.rva),work,
+                                  [&](unsigned pos){return step(pos);});
+            const auto defs=result.sources();
+            if (result.bounded() || defs.from_entry || defs.unresolved || defs.writers.empty()) return 0;
+            for (auto pos:defs.writers) if (!take(code.ops.find(cfg.instructions[pos].ip))) return 0;
             ++found;
         }
-        if (!count && !predicate) return 0;
-        // Index only ordinary jumps, and only if an exit actually
-        // has a join. Bound the traversal across all exits together.
-        if (count) {
-            std::vector<Iter> edges;
-            for (auto it=code.ops.begin();it!=code.ops.end();++it) {
-                const auto &op=it->second;
-                if ((op.ins.mnemonic==ZYDIS_MNEMONIC_JMP || op.ins.meta.category==ZYDIS_CATEGORY_COND_BR) &&
-                    op.direct && op.destination &&
-                    !(op.ins.attributes&prefix) && op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR)
-                    edges.push_back(it);
-            }
-            for (unsigned j=0;j<count;++j) {
-                unsigned seen=0;
-                for (auto edge:edges) {
-                    if (*edge->second.direct!=joins[j]->first) continue;
-                    if (!(edge->second.ins.mnemonic==ZYDIS_MNEMONIC_JMP ? trace(edge) : trace_guard(edge))) return 0;
-                    ++seen;
-                }
-                if (seen!=joins[j]->second.incoming) return 0;
-            }
-        }
         if (predicate) return widths==8 ? 8 : 0;
-        if (!material) return 0;
+        if (!joined || !material) return 0;
         return (widths&32) ? 32u : (widths&64);
     }
 };
@@ -567,9 +530,9 @@ unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBod
     auto bits=local_candidate(image,code,body,found);
     bool joined=false,guarded=false;
     if (!bits && code.bound && !code.inferred && !body.split_entry && code.switches.empty()) {
-        ExitValues values{image,code,{}};
+        ResultEvidence values{image,code,function_cfg(image,code)};
         bits=values.collect(body,found);
-        joined=values.count!=0;
+        joined=values.joined;
         guarded=values.guarded;
     }
     if (!bits || !found || independent_result(code,joined,guarded)) return 0;

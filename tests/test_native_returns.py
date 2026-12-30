@@ -508,6 +508,37 @@ def check_common_exits(exe, root):
     assert "result?" not in kept["scope"] and text(kept).count("// share cleanup")==1, kept
 
 
+def check_return_sources(exe, root):
+    path = root/"joined-results.dll"
+    # The comparison has two predecessors. A reaching high byte on
+    # either arm vetoes an isolated AL result, including an implicit write.
+    def arms(left, right, tail):
+        a, b = bytes.fromhex(left), bytes.fromhex(right)
+        return (bytes.fromhex("89 11 85 d2 74") + bytes([len(a)+2]) + a +
+                bytes([0xeb, len(b)]) + b + bytes.fromhex(tail))
+
+    setcc = "85 c9 0f 95 c0 c3"
+    cases = [arms("ff c1", x, setcc) for x in ("41 ff c0", "b4 07", "41 f7 e0", "0f c1 c8")]
+    cases += [arms("b4 03", "41 ff c0", setcc)]
+    data, sites = program(cases)
+    path.write_bytes(data)
+    queries = [f"decompile {ip:x} 48" for ip in sites]
+    answers = run(exe, path, queries + queries[::-1])
+    assert answers[:len(sites)] == answers[:len(sites)-1:-1], answers
+    for i, answer in enumerate(answers[:len(sites)]):
+        assert ("AL result?" in answer["scope"]) == (i == 0), answer
+
+    # A declaration gives a width. Its value is still needed on every
+    # path. A low-byte write alone is insufficient for a dword result.
+    cases = [arms("b8 03000000", x, "c3") for x in ("31 c0", "ff c1", "b0 01")]
+    data, sites = program(cases)
+    path.write_bytes(data)
+    notes = "".join(f"{ip:x} u32 choose{i}(u64 p, u32 k)\n" for i, ip in enumerate(sites))
+    answers = run(exe, path, [f"decompile {ip:x} 48" for ip in sites], notes)
+    for i, answer in enumerate(answers):
+        assert ("return " in text(answer)) == (i == 0), answer
+
+
 def check_guarded_results(exe, root):
     path = root/"guarded.dll"
     store = "89 11 "
@@ -732,6 +763,7 @@ if __name__ == "__main__":
         check_shared_jumps(Path(sys.argv[1]).resolve(), Path(tmp))
         check_switch_exits(Path(sys.argv[1]).resolve(), Path(tmp))
         check_common_exits(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_return_sources(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_computed_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_live_copies(Path(sys.argv[1]).resolve(), Path(tmp))

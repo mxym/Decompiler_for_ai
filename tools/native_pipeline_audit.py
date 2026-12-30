@@ -411,6 +411,19 @@ def joint_consumers(data):
             and "reaching(sink,pending,seen," in graph and "if (!edge(add(id),i))" in edges
             and all(w in local for w in stack_use)):
         shared["stack-predecessors"] = "MemorySSA"
+    # Return evidence uses both directions of the shared machinery.
+    # Reject a facade that merely renames the exit queue or the join list.
+    returns = data.get(filename("return"), "")
+    required = ("abi_inputs(cfg,start,unsigned(cfg.blocks.size()),Width{},work.remaining,visit)",
+                "near_return(code,cfg,i,width,fp)", "cfg.project_from(call,steps,",
+                "const BraunSSA result(cfg,code.ops.begin()->first,cfg.index_at(r.rva),work,",
+                "const auto defs=result.sources();", "for (auto pos:defs.writers) if (!take(",
+                "const BraunSSA prior(cfg,code.ops.begin()->first,cfg.index_at(at->first),work,image,",
+                "ResultEvidence values{image,code,function_cfg(image,code)};")
+    old = ("struct ExitValues {", "bool trace_guard(Iter edge)", "std::array<Iter,16> joins",
+           "pending.emplace_back(entry,0)", "pending.emplace_back(code.ops.find(*op.direct),bits)")
+    if all(w in returns for w in required) and not any(w in returns for w in old):
+        shared["exit-values"] = "BraunSSA"
     return shared
 
 
