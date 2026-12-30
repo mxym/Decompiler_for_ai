@@ -5,6 +5,8 @@
 #include "native_input_ssa.hpp"
 #include "native_known_facts.hpp"
 #include "native_micro_ir.hpp"
+#include "native_abi_summary.hpp"
+#include "native_call_inputs.hpp"
 #include "native_use.hpp"
 #include "native_function_cfg.hpp"
 #include "native_call_predecessors.hpp"
@@ -164,6 +166,40 @@ void micro_leases() {
     for (unsigned i=0;i<leases.size();++i) require(valid(leases[i],i),"orphaned lease");
     auto last=MicroIR{}.read(image,start+5*(n-1));
     require(valid(last,n-1),"temporary graph lease");
+}
+
+// Exercise both storage policies with the same logical keys. Equal
+// changes to a small entry and its limit keep these in one two-way set.
+template<bool sparse>
+void abi_summary_costs() {
+    AbiSummaryCache<CallInputs,1,sparse> cache;
+    unsigned work=20;
+    const AbiTarget a{1,AbiId::Win64},b{2,AbiId::Win64},c{3,AbiId::Win64};
+    require(!cache.find({},0,work) && work==20,"empty summary hit");
+    CallInputs input;
+    input.bits[2]=16;
+    input.stack[15]=64;
+    input.stack_floating=0x8000;
+    input.trial.holes=0x100;
+    input.trial.bits[1]=8;
+    input.trial.site_only=true;
+    input.corroborate=true;
+    cache.store(a,17,9,input);
+    cache.store(b,18,6,{});
+    require(!cache.find(a,16,work) && !cache.find({1,AbiId::SysV64},17,work) &&
+            work==20,"input key or limit crossed");
+    auto hit=cache.find(a,17,work);
+    require(hit && work==11 && hit->bits==input.bits && hit->stack==input.stack &&
+            hit->stack_floating==input.stack_floating && hit->trial==input.trial &&
+            hit->corroborate,"full input proof not retained");
+    cache.store(c,19,5,{});
+    require(!cache.find(b,18,work) && work==11,"cold way not evicted");
+    hit=cache.find(c,19,work);
+    require(hit && !hit->resolved && work==6,"negative entry not charged");
+    require(!cache.find(a,17,work) && work==6,"overdrawn summary hit");
+    cache.store(a,17,6,{});
+    hit=cache.find(a,17,work);
+    require(hit && !work && !hit->corroborate && !hit->stack[15],"stale entry after replacement");
 }
 
 void consumers() {
@@ -459,6 +495,8 @@ int main() {
         partition();
         exceptions();
         micro_leases();
+        abi_summary_costs<false>();
+        abi_summary_costs<true>();
         consumers();
         graphs();
     } catch (const std::exception &e) {

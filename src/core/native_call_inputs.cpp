@@ -903,20 +903,17 @@ InputProbe guarded_transfer(const Image &image,U32 target,WinImportResult *kind=
 // reference to an evictable slot can escape a lookup.
 template<class T,unsigned Bits>
 class ImageSummary {
-    using Table=AbiSummaryCache<T,Bits>;
-    std::unique_ptr<Table> entries;
+    AbiSummaryCache<T,Bits,true> entries;
     std::mutex mutex;
 public:
-    std::optional<T> find(U32 target,unsigned limit,unsigned &remaining) {
+    std::optional<T> find(U32 target,unsigned limit,unsigned &remaining,AbiId abi=AbiId::Win64) {
         std::lock_guard lock(mutex);
-        if (!entries) return {};
-        if (const auto *hit=entries->find({target,AbiId::Win64},limit,remaining)) return *hit;
+        if (const auto *hit=entries.find({target,abi},limit,remaining)) return *hit;
         return {};
     }
-    void save(U32 target,unsigned limit,unsigned cost,const T &value) {
+    void save(U32 target,unsigned limit,unsigned cost,const T &value,AbiId abi=AbiId::Win64) {
         std::lock_guard lock(mutex);
-        if (!entries) entries=std::make_unique<Table>();
-        entries->store({target,AbiId::Win64},limit,cost,value);
+        entries.store({target,abi},limit,cost,value);
     }
 };
 
@@ -928,7 +925,9 @@ struct Budget {
     std::array<U32,depth> active{};
     std::array<Summary,target_limit> closed{};
     unsigned count=0,inherited=0;
-    unsigned instructions=1536;
+    static constexpr unsigned instruction_limit=1536,capacity=instruction_limit+target_limit;
+    unsigned instructions=instruction_limit;
+    unsigned spent() const {return capacity-instructions-targets;}
     unsigned targets=target_limit;
     unsigned cycles=0;
     // A repeated helper can cost more than all remaining paths.
@@ -6921,44 +6920,15 @@ InputEncoding call_input_encoding(const Image &image,U32 target) {
 }
 
 struct Image::InputSummaries {
-    static constexpr unsigned bits=14;
-    std::array<std::atomic<std::uint64_t>,1u<<bits> cells{};
+    // The full record and its proof cost have one lifetime. In
+    // particular stack widths, bank conflicts and physical trials
+    // cannot be truncated by a compact layout tag or a side-table miss.
+    ImageSummary<CallInputs,13> roots;
     ImageSummary<InputProbe,10> nested;
-    // The common one-word cache stays lock free. An unresolved summary
-    // and its separate trial cannot be packed in the same word. Allocate
-    // these slots only on demand. A collision just costs a new proof.
-    struct TrialSlot {U32 key=0; CallInputs inputs;};
-    using Trials=std::array<TrialSlot,2048>;
-    std::unique_ptr<Trials> trials;
-    // This projection depends on the entry bytes alone. It must never
-    // contain a caller's submission or a speculative parameter count.
+    // The entry audit depends only on the body, never on a submission.
     ImageSummary<WinEntryReads,9> reads;
     std::array<std::unique_ptr<AbiBody>,8> bodies;
     std::mutex mutex;
-
-    // Adjacent cells absorb collisions without growing the primary
-    // table. No deletion or waiting on an in-progress analysis. A
-    // concurrent replacement may cause a miss, never a different key.
-    static constexpr unsigned probes=4;
-    std::atomic<std::uint64_t> &lookup(unsigned index,U32 target,std::uint64_t &memo) {
-        for (unsigned i=0;i<probes;++i) {
-            auto &word=cells[(index+i)&(cells.size()-1)];
-            memo=word.load(std::memory_order_relaxed);
-            if (!memo || (memo>>32)==target) return word;
-        }
-        memo=0;
-        return cells[index];
-    }
-
-    // Only used under mutex. The compact marker may outlive the
-    // corresponding record, so check the original target here too.
-    TrialSlot &trial(unsigned index,U32 target) {
-        for (unsigned i=0;i<probes;++i) {
-            auto &slot=(*trials)[(index+i)&(trials->size()-1)];
-            if (!slot.key || slot.key==target) return slot;
-        }
-        return (*trials)[index&(trials->size()-1)];
-    }
 };
 
 
@@ -7060,101 +7030,26 @@ bool fixed_win64_rax_result(std::string_view linkage) {
 CallInputs call_inputs(const Image &image,U32 target) {
     if (!target) return {};
     auto &cache=input_cache(image);
-    const unsigned index=((target^(target>>12))*2654435761u)>>(32-Image::InputSummaries::bits);
-    std::uint64_t memo;
-    auto &word=cache.lookup(index,target,memo);
-    // An observed argument leaves at least one bit clear in the unresolved mask.
-    constexpr unsigned bounded_marker=63,win_trial=16;
-    // Four Win64 base-five digits fit in ten bits. The full fourteen
-    // bits are needed by System V and remain unchanged there.
-    constexpr unsigned win_closed_stack=1u<<13,win_scalar_layout=5,win_declared_stack=6;
-    // A scalar tag with no register digits is never a real layout.
-    const auto trial_key=(std::uint64_t(target)<<32)|win_scalar_layout;
-    const auto incompatible_key=(std::uint64_t(target)<<32)|7u;
-    if (memo==incompatible_key && !image.sysv_abi()) return {.unsupported_vectors=true};
-    if (memo==trial_key && !image.sysv_abi()) {
-        std::lock_guard lock(cache.mutex);
-        const auto &slot=cache.trial(index,target);
-        if (slot.key==target) return slot.inputs;
-    } else if ((memo>>32)==target) {
-        CallInputs result;
-        result.count=memo&7;
-        if ((result.count==win_scalar_layout || result.count==win_declared_stack) && !image.sysv_abi()) {
-            // Only contiguous layouts use this tag. Decode nonzero digits
-            // so no count or per-position padding is needed.
-            const bool declared=result.count==win_declared_stack;
-            result.count=0;
-            result.resolved=(memo>>31)&1;
-            auto regs=static_cast<unsigned>((memo>>3)&2047);
-            auto stack=static_cast<unsigned>((memo>>14)&131071);
-            for (unsigned i=0;regs;++i) {
-                const auto kind=--regs%6;
-                if (kind>=4) result.vectors|=1u<<i;
-                result.bits[i]=8u<<(kind>=4 ? kind-2 : kind);
-                ++result.count;
-                regs/=6;
-            }
-            if (declared) {
-                result.corroborate=stack&1;
-                result.required=(stack>>1)&15;
-                stack>>=5;
-            } else {
-                result.closed_stack=stack==1;
-                if (stack) --stack;
-            }
-            const auto radix=declared ? 6u : 4u;
-            for (unsigned i=0;stack;++i) {
-                const auto kind=--stack%radix;
-                result.stack[i]=static_cast<std::uint8_t>(kind<4 ? 8u<<kind : 32u);
-                if (kind>=4) result.promoted_stack[i]=static_cast<std::uint8_t>(8u<<(kind-4));
-                stack/=radix;
-            }
-            return result;
-        }
-        const bool prefix=result.count==7;
-        if (prefix) {
-            result.count=0;
-            result.entry_reads=(memo>>17)&63;
-        } else result.required=(memo>>17)&63;
-        result.unresolved=(memo>>23)&63;
-        result.resolved=(memo>>29)&1;
-        result.encoded=(memo>>30)&1;
-        result.corroborate=(memo>>31)&1;
-        if (result.encoded) {
-            result.alternatives=result.unresolved&1;
-            result.unresolved=0;
-        } else if (result.count && result.unresolved==bounded_marker) {
-            result.bounded_body=true;
-            result.unresolved=0;
-        } else if (!image.sysv_abi() && (result.unresolved&win_trial)) {
-            result.caller_trial=result.count!=0;
-            result.empty_trial=!result.count;
-            result.unresolved&=~win_trial;
-        }
-        auto widths=(memo>>3)&0x3fff;
-        if (!image.sysv_abi() && (widths&win_closed_stack)) {
-            result.closed_stack=true;
-            widths&=~win_closed_stack;
-        }
-        if (!prefix && !result.count) result.fresh_result=(widths&1u)!=0;
-        for (unsigned i=0;i<(prefix ? result.bits.size() : result.count);++i) {
-            const auto width=widths%5;
-            result.bits[i]=width ? 4u<<width : 0;
-            if (prefix && width) result.count=i+1;
-            widths/=5;
-        }
-        return result;
-    }
+    // A top-level query owns up to four separate allowances: initial,
+    // retry, stack-tail and forwarding. A hit spends the same consumed
+    // units, including negative answers. It never enters a child's walk.
+    const auto abi=image.sysv_abi() ? AbiId::SysV64 : AbiId::Win64;
+    constexpr unsigned allowance=1+4*Budget::capacity;
+    unsigned remaining=allowance;
+    if (const auto hit=cache.roots.find(target,allowance,remaining,abi)) return *hit;
+    --remaining;
+    const auto publish=[&](const CallInputs &inputs) {
+        cache.roots.save(target,allowance,allowance-remaining,inputs,abi);
+        return inputs;
+    };
     Budget budget{image.sysv_abi() ? nullptr : &cache.nested};
     std::optional<InputProbe> feasible;
     budget.guarded=&feasible;
     U32 forward=0;
     const auto initial=inspect(image,target,budget,0,nullptr,&forward);
     auto result=initial.inputs;
-    if (result.unsupported_vectors) {
-        word.store(incompatible_key,std::memory_order_relaxed);
-        return result;
-    }
+    remaining-=budget.spent();
+    if (result.unsupported_vectors) return publish(result);
     // Never change an already supported layout to make room for another
     // path. Require the retry to keep every observed slot and width.
     const bool child_stop=initial.deferred_stop && !budget.repeated && !initial.stack_bytes && !result.trial &&
@@ -7169,6 +7064,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
         retry.coalesce=budget.repeated;
         retry.check_child_stop=child_stop;
         const auto candidate=inspect(image,target,retry,0);
+        remaining-=retry.spent();
         const auto &more=candidate.inputs;
         if (budget.context && retry.context)
             budget.include(retry.context,retry.context_floating,!retry.cycles);
@@ -7217,6 +7113,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
         // transfer its register widths or treat the candidate as closed.
         Budget check{&cache.nested};
         const auto dest=inspect(image,budget.stack_tail,check,0);
+        remaining-=check.spent();
         const auto &child=dest.inputs;
         const auto &trial=child.trial;
         const auto &stack=trial ? trial.stack : child.stack;
@@ -7235,6 +7132,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
         std::optional<InputProbe> projected;
         check.guarded=&projected;
         const auto dest=inspect(image,forward,check,0);
+        remaining-=check.spent();
         const auto inputs=reconcile_guard(image,forward,check,dest,dest.inputs);
         if (dest.stack_bytes && !check.cycles) {
             if (inputs.stack[0] && inputs.resolved && !inputs.encoded && !inputs.required &&
@@ -7289,69 +7187,6 @@ CallInputs call_inputs(const Image &image,U32 target) {
     if (!image.sysv_abi() && !budget.cycles && (result.count ? result.caller_trial :
         budget.optional_void && !result.receiver_trial && !result.encoded))
         win64_check_suffix(image,target,result);
-    // Keep the single-word encoding and hot cache unchanged for
-    // the common case. Longer layouts and declared scalar imports
-    // need the full record. The compact scalar tag has no encoded bit.
-    if (result.trial || result.stack_use || result.stack[8] || result.stack_floating || result.empty_peers ||
-        result.receiver_trial || result.reused_slot_vectors || result.audit_empty_vectors || result.ambiguous_empty ||
-        (result.encoded && (result.vectors || result.empty_trial))) {
-        std::lock_guard lock(cache.mutex);
-        if (!cache.trials) cache.trials=std::make_unique<Image::InputSummaries::Trials>();
-        cache.trial(index,target)={target,result};
-        word.store(trial_key,std::memory_order_relaxed);
-        return result;
-    }
-    if (result.stack[0] || result.vectors) {
-        // GPR 8/16/32/64 and XMM 32/64 occupy 1..6. Four such digits
-        // fit in 11 bits (1554). Eight stack widths in 1..4 fit in
-        // 17 bits (87380). Reserve 0/1 for open/closed empty stacks.
-        unsigned regs=0,stack=0;
-        for (unsigned i=result.count;i;--i) {
-            const auto width=std::countr_zero(result.bits[i-1])-2;
-            regs=6*regs+width+((result.vectors&(1u<<(i-1))) ? 2u : 0u);
-        }
-        // The alternate Win64 tag carries four required-definition
-        // bits and the corroboration flag. Digits 5/6 describe a dword
-        // observed for an 8/16-bit declaration. Never cache a lossy
-        // summary if an unusually long promoted layout cannot fit.
-        const bool declared=result.corroborate || result.required ||
-            std::ranges::any_of(result.promoted_stack,[](auto width){return width!=0;});
-        for (unsigned i=result.stack.size();i;--i) {
-            const auto bits=result.stack[i-1];
-            if (!bits) continue;
-            const auto narrow=result.promoted_stack[i-1];
-            const auto kind=narrow ? (narrow==8 ? 5u : 6u) : unsigned(std::countr_zero(bits)-2);
-            stack=(declared ? 6u : 4u)*stack+kind;
-        }
-        if (declared) {
-            if (!stack || stack>=4096 || result.required>=16) return result;
-            stack=(stack<<5)|(result.required<<1)|unsigned(result.corroborate);
-        } else if (stack || result.closed_stack) ++stack;
-        const auto tag=declared ? win_declared_stack : win_scalar_layout;
-        word.store((std::uint64_t(target)<<32)|tag|(regs<<3)|(stack<<14)|
-                   (unsigned(result.resolved)<<31),std::memory_order_relaxed);
-        return result;
-    }
-    // Six base-five digits encode a gap or one of four physical widths.
-    // Keep the target and the result in a single atomic cache entry.
-    unsigned widths=0;
-    for (unsigned i=result.count;i;--i)
-        widths=5*widths+(result.bits[i-1] ? std::countr_zero(result.bits[i-1])-2 : 0);
-    if (result.closed_stack) widths|=win_closed_stack;
-    // An encoded layout has no unresolved integer slots. Share that field
-    // with its alternative-layout flag.
-    const auto missing=result.encoded ? unsigned(result.alternatives) :
-        result.bounded_body ? bounded_marker : result.unresolved|((result.caller_trial || result.empty_trial) ? win_trial : 0u);
-    // The spare count tag is private to this process-local memo. It is
-    // emitted only for unencoded, unclosed and strictly observed widths.
-    const bool prefix=result.entry_reads!=0;
-    // No base-five digits are needed with zero positions.
-    if (!prefix && !result.count && result.fresh_result) widths|=1u;
-    const auto value=(std::uint64_t(target)<<32)|(prefix ? 7 : result.count)|(widths<<3)|
-        ((prefix ? result.entry_reads : result.required)<<17)|
-        (missing<<23)|(unsigned(result.resolved)<<29)|(unsigned(result.encoded)<<30)|
-        (unsigned(result.corroborate)<<31);
-    word.store(value,std::memory_order_relaxed);
-    return result;
+    return publish(result);
 }
 } // namespace dfa::native

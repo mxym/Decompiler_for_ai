@@ -3,6 +3,8 @@
 #include "native_components.hpp"
 #include <algorithm>
 #include <compare>
+#include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -26,37 +28,46 @@ struct AbiBudget {
 // prefix must not displace or answer a complete audit. Negative answers
 // are cached and charged too. A shared owner protects lookup and store,
 // never the traversal between them.
-template<class T,unsigned Bits>
+template<class T,unsigned Bits,bool Sparse=false>
 class AbiSummaryCache {
     struct Item {
         AbiTarget key{};
         unsigned limit=0,cost=0;
         T value{};
     };
-    struct Pair {Item items[2];unsigned recent=0;};
-    std::array<Pair,1u<<Bits> sets{};
-    Pair &bucket(AbiTarget key,unsigned limit) {
+    struct Pair {std::optional<Item> items[2];unsigned recent=0;};
+    // Only the touched sets of image-wide summaries need payloads.
+    // Small caller-local caches keep both ways directly in the set.
+    using Set=std::conditional_t<Sparse,std::unique_ptr<Pair>,Pair>;
+    std::array<Set,1u<<Bits> sets{};
+    template<bool create>
+    Pair *bucket(AbiTarget key,unsigned limit) {
         const auto input=key.entry^(key.entry>>12)^limit^unsigned(key.abi);
-        return sets[(input*2654435761u)>>(32-Bits)];
+        auto &set=sets[(input*2654435761u)>>(32-Bits)];
+        if constexpr (Sparse) {
+            if constexpr (create) if (!set) set=std::make_unique<Pair>();
+            return set.get();
+        } else return &set;
     }
 public:
     const T *find(AbiTarget key,unsigned limit,unsigned &remaining) {
-        auto &set=bucket(key,limit);
+        auto *set=bucket<false>(key,limit);
+        if (!set) return nullptr;
         for (unsigned i=0;i<2;++i) {
-            const auto &item=set.items[i];
-            if (item.limit!=limit || item.key!=key || remaining<item.cost) continue;
-            set.recent=i;
-            remaining-=item.cost;
-            return &item.value;
+            const auto &item=set->items[i];
+            if (!item || item->limit!=limit || item->key!=key || remaining<item->cost) continue;
+            set->recent=i;
+            remaining-=item->cost;
+            return &item->value;
         }
         return nullptr;
     }
     void store(AbiTarget key,unsigned limit,unsigned cost,T value) {
-        auto &set=bucket(key,limit);
+        auto &set=*bucket<true>(key,limit);
         auto &index=set.recent;
         const auto &last=set.items[index];
-        if (last.limit!=limit || last.key!=key) index^=1;
-        set.items[index]={key,limit,cost,std::move(value)};
+        if (last && (last->limit!=limit || last->key!=key)) index^=1;
+        set.items[index]=Item{key,limit,cost,std::move(value)};
     }
 };
 
