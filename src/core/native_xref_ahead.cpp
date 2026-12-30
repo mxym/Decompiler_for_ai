@@ -32,6 +32,7 @@ struct SwitchAhead::State {
     using Key=std::uint64_t;
     const Image &image;
     RuntimeTable directory;
+    std::shared_ptr<SwitchFacts::Memo> memo;
     std::mutex lock;
     std::list<SwitchPlan> plans;
     std::unordered_map<Key,decltype(plans)::iterator> index;
@@ -48,9 +49,8 @@ struct SwitchAhead::State {
         for (auto &job:jobs) if (job.valid()) job.wait();
     }
 
-    // A result is paid for once by a complete, independently budgeted
-    // read_switch. Nothing from the speculative traversal seeds a proof.
-    // Eviction or rejection simply runs the original proof in place.
+    // A complete read_switch pays the original proof cost, even on a
+    // memo hit. Eviction or rejection runs the ordinary proof in place.
     void publish(SwitchPlan &plan) {
         if (plan.paths.empty() || plan.storage()>capacity || done.load(std::memory_order_relaxed)) return;
         plan.seal();
@@ -85,12 +85,7 @@ struct SwitchAhead::State {
             p.owner=(Key{first}<<32)|last;
             SwitchFacts large;
             auto &facts=bytes.size()>small_extent ? large : small;
-            if (&facts==&large) {
-                small.prepare_memo();
-                large.memo=small.memo;
-            }
-            facts.clear_walk();
-            facts.version=0;
+            facts.memo=queue.memo;
             visited.assign(last-first,0);
             pending.clear();
             auto add=[&](std::int64_t ip) {
@@ -135,6 +130,9 @@ struct SwitchAhead::State {
                         const auto ips=std::span(path).last(std::min(path.size(),SwitchSequence{}.size()));
                         const auto n=p.tables.size();
                         if (!n) facts.clear_walk();
+                        // Only immutable image queries may share a result. Local table
+                        // counts are not generations of the foreground owner graph.
+                        facts.version=0;
                         p.paths.emplace_back().record(ips,static_cast<Word>(n));
                         auto table=read_switch(image,ips,first,last,SwitchView::Destinations,n ? &p.tables : nullptr,&facts);
                         if (table) {
@@ -199,7 +197,7 @@ struct SwitchAhead::State {
 SwitchAhead::SwitchAhead()=default;
 SwitchAhead::~SwitchAhead()=default;
 
-void SwitchAhead::start(const Image &image) {
+void SwitchAhead::start(const Image &image,SwitchFacts &facts) {
     if (closed || state || image.symbols || image.dump || image.windows ||
         image.pe.exception.size<4096u*12 || (image.coff && image.coff->has_go_section)) return;
     const auto n=std::min(6u,std::thread::hardware_concurrency()/3u);
@@ -207,6 +205,8 @@ void SwitchAhead::start(const Image &image) {
     const auto stop=Request::token();
     try {
         state=std::make_unique<State>(image);
+        facts.prepare_memo();
+        state->memo=facts.memo;
         state->jobs.reserve(n);
         for (unsigned i=0;i<n;++i) {
             state->jobs.push_back(std::async(std::launch::async,[pool=state.get(),stop,i,n] {

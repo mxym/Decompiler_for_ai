@@ -580,7 +580,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         if (publish) {
             switch_proofs.push_back({table->proof_start,jump,table->partial_paths});
             if constexpr (!one_region) {
-                if (!retry && switch_proofs.size()==1) ahead.start(image);
+                if (!retry && switch_proofs.size()==1) ahead.start(image,facts);
             }
             table_sites.insert(jump);
         }

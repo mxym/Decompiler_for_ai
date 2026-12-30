@@ -35,7 +35,7 @@ class SwitchAhead {
 public:
     SwitchAhead();
     ~SwitchAhead();
-    void start(const Image &image);
+    void start(const Image &image,SwitchFacts &facts);
     void finish();
     bool take(std::uint64_t owner,std::uint64_t trail,std::size_t known,
               std::span<const std::uint32_t> ips,std::optional<SwitchTable> &out,std::uint64_t &ticket);

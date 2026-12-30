@@ -12,6 +12,7 @@
 #include <array>
 #include <bit>
 #include <bitset>
+#include <limits>
 #include <type_traits>
 #include <mutex>
 
@@ -97,33 +98,6 @@ struct SelectorRegisters {
         reg.constrain(limit,32);
         if ((extended32&(1u<<i)) && reg.low_maximum<=INT32_MAX)
             reg.constrain(reg.low_maximum,64);
-    }
-    bool merge(const SelectorRegisters &other,unsigned back_edges,unsigned rows,const WidenLimits &limits) {
-        bool changed=false;
-        for (unsigned i=0;i<regs.size();++i) {
-            auto &old=regs[i];
-            const auto &added=other.regs[i];
-            changed|=parts[i].merge(other.parts[i],old.low_maximum,added.low_maximum,back_edges,rows);
-            if (old.maximum<added.maximum) {
-                const auto fallback=added.maximum<=limits[i] ? limits[i] : UINT64_MAX;
-                old.maximum=widen(back_edges,added.maximum,rows) ? fallback : added.maximum;
-                changed=true;
-            }
-            if (old.low_maximum<added.low_maximum) {
-                const auto fallback=added.low_maximum<=limits[i] ? limits[i] : UINT32_MAX;
-                old.low_maximum=widen(back_edges,added.low_maximum,rows) ? fallback : added.low_maximum;
-                changed=true;
-            }
-            if (old.rva!=unknown_rva && old.rva!=added.rva) { old.rva=unknown_rva; changed=true; }
-        }
-        if (extended32&~other.extended32) {
-            extended32&=other.extended32;
-            changed=true;
-        }
-        if (pushed && pushed!=other.pushed) { pushed.reset(); changed=true; }
-        if (compare.reg>=0 && compare!=other.compare) { compare={}; changed=true; }
-        if (restoring && restoring!=other.restoring) { restoring=0; changed=true; }
-        return changed;
     }
 };
 int number(ZydisRegister r) {
@@ -374,11 +348,11 @@ struct State : SelectorRegisters {
     bool exposed=true;
 
     unsigned aliases(unsigned reg) const { return copies[reg] | (1u<<reg); }
-    void forget_wide(unsigned reg) {
-        if (!wide[reg]) return;
+    static void detach(auto &peers,unsigned reg) {
+        if (!peers[reg]) return;
         const auto keep=static_cast<std::uint16_t>(~(1u<<reg));
-        for (auto &group:wide) group&=keep;
-        wide[reg]=0;
+        for (auto &group:peers) group&=keep;
+        peers[reg]=0;
     }
     void forget(unsigned reg) {
         if (input.reg==static_cast<int>(reg)) input={};
@@ -395,11 +369,10 @@ struct State : SelectorRegisters {
             if (live) compare.reg=std::countr_zero(live);
             else compare={};
         }
-        forget_wide(reg);
+        detach(wide,reg);
+        detach(copies,reg);
         const auto keep=static_cast<std::uint16_t>(~(1u<<reg));
-        if (copies[reg]) for (auto &group:copies) group&=keep;
         for (auto &slot:slots) slot.copies&=keep;
-        copies[reg]=0;
         selector&=keep;
         nonzero64&=keep;
         values[reg]={};
@@ -407,17 +380,18 @@ struct State : SelectorRegisters {
     }
     void copy(unsigned dst,unsigned src,bool full) {
         if (dst==src) {
-            if (!full) forget_wide(dst);
+            if (!full) detach(wide,dst);
             return;
         }
-        if (full) {
-            const unsigned group=wide[src]|(1u<<src)|(1u<<dst);
-            for (unsigned i=0;i<wide.size();++i)
-                if (group&(1u<<i)) wide[i]=static_cast<std::uint16_t>(group & ~(1u<<i));
-        }
-        const unsigned group=aliases(src)|(1u<<dst);
-        for (unsigned i=0;i<copies.size();++i)
-            if (group&(1u<<i)) copies[i]=static_cast<std::uint16_t>(group & ~(1u<<i));
+        const auto link=[&](auto &peers) {
+            const unsigned group=peers[src]|(1u<<src)|(1u<<dst);
+            for (auto members=group;members;members&=members-1) {
+                const auto i=std::countr_zero(members);
+                peers[i]=static_cast<std::uint16_t>(group^(1u<<i));
+            }
+        };
+        link(copies);
+        if (full) link(wide);
         if (selector&(1u<<src)) selector|=static_cast<std::uint16_t>(1u<<dst);
         for (auto &slot:slots) if (slot.copies&(1u<<src)) slot.copies|=static_cast<std::uint16_t>(1u<<dst);
     }
@@ -468,24 +442,44 @@ struct State : SelectorRegisters {
         if (difference.amount && difference!=other.difference) { difference={}; changed=true; }
         if (input.at && input!=other.input) { input={}; changed=true; }
         if ((outcomes|other.outcomes)!=outcomes) { outcomes|=other.outcomes; changed=true; }
-        if ((selector&other.selector)!=selector) { selector&=other.selector; changed=true; }
-        if (nonzero64&~other.nonzero64) { nonzero64&=other.nonzero64; changed=true; }
-        for (unsigned i=0;i<regs.size();++i) {
-            if ((copies[i]&other.copies[i])!=copies[i]) { copies[i]&=other.copies[i]; changed=true; }
-            if ((wide[i]&other.wide[i])!=wide[i]) { wide[i]&=other.wide[i]; changed=true; }
-            if (!values[i].count && lower[i]!=regs[i].low_maximum) continue;
-            const auto a=domain(i),b=other.domain(i);
-            if (a==b) continue;
-            const auto both=back_edges>=6 ? Values{} : a.join(b);
-            if (values[i]!=both) { values[i]=both; changed=true; }
-        }
-        changed|=SelectorRegisters::merge(other,back_edges,rows,limits);
+        auto intersect=[&](auto &mask,auto incoming) {
+            if (mask&~incoming) { mask&=incoming; changed=true; }
+        };
+        intersect(selector,other.selector);
+        intersect(nonzero64,other.nonzero64);
+        intersect(extended32,other.extended32);
         auto combine=[&](auto &minimum,auto added) {
             if (added>=minimum) return;
             minimum=back_edges>=4 ? 0 : added;
             changed=true;
         };
-        for (unsigned i=0;i<lower.size();++i) combine(lower[i],other.lower[i]);
+        for (unsigned i=0;i<regs.size();++i) {
+            intersect(copies[i],other.copies[i]);
+            intersect(wide[i],other.wide[i]);
+            if (values[i].count || lower[i]==regs[i].low_maximum) {
+                const auto a=domain(i),b=other.domain(i);
+                if (a!=b) {
+                    const auto both=back_edges>=6 ? Values{} : a.join(b);
+                    if (values[i]!=both) { values[i]=both; changed=true; }
+                }
+            }
+            combine(lower[i],other.lower[i]);
+            auto &old=regs[i];
+            const auto &added=other.regs[i];
+            changed|=parts[i].merge(other.parts[i],old.low_maximum,added.low_maximum,back_edges,rows);
+            auto upper=[&](auto &maximum,auto incoming) {
+                if (maximum>=incoming) return;
+                const auto fallback=incoming<=limits[i] ? limits[i] : std::numeric_limits<decltype(incoming)>::max();
+                maximum=widen(back_edges,incoming,rows) ? fallback : incoming;
+                changed=true;
+            };
+            upper(old.maximum,added.maximum);
+            upper(old.low_maximum,added.low_maximum);
+            if (old.rva!=unknown_rva && old.rva!=added.rva) { old.rva=unknown_rva; changed=true; }
+        }
+        if (pushed && pushed!=other.pushed) { pushed.reset(); changed=true; }
+        if (compare.reg>=0 && compare!=other.compare) { compare={}; changed=true; }
+        if (restoring && restoring!=other.restoring) { restoring=0; changed=true; }
         if (sp!=unknown && sp!=other.sp) { sp=unknown; slots={}; changed=true; }
         if (bp!=unknown && bp!=other.bp) { bp=unknown; changed=true; }
         if (!exposed && other.exposed) { exposed=true; changed=true; }
@@ -493,7 +487,7 @@ struct State : SelectorRegisters {
             const auto *added=other.find(slot.at,slot.width);
             if (!added || slot.rva!=added->rva) { slot={}; changed=true; continue; }
             if (slot.saved_index && !added->saved_index) { slot.saved_index=false; changed=true; }
-            if (slot.copies&~added->copies) { slot.copies&=added->copies; changed=true; }
+            intersect(slot.copies,added->copies);
             combine(slot.minimum,added->minimum);
             if (added->maximum>slot.maximum) {
                 if (widen(back_edges,added->maximum,rows)) slot={};
@@ -1516,7 +1510,7 @@ bool LocalSpills::verify(const Image &image,std::uint32_t target,unsigned first)
         work.pop_back();
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
-        if (!intel_decoder().read_data(image.at(ip,true),ins,v) || ins.length>end-ip) return false;
+        if (!intel_decoder().read_data_selected(image.at(ip,true),ins,v) || ins.length>end-ip) return false;
         const auto at=ip-frame.body,after=ip+ins.length;
         for (unsigned i=1;i<ins.length;++i) {
             if (states[at+i]) return false;
@@ -1586,7 +1580,7 @@ bool tail_adapter(const Image &im,std::uint32_t ip,std::uint32_t caller) {
         pending.reset(off);
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-        if (!intel_decoder().read_data(code.subspan(off),ins,ops) || im.runtime_piece(ip+off)) return false;
+        if (!intel_decoder().read_data_selected(code.subspan(off),ins,ops) || im.runtime_piece(ip+off)) return false;
         const auto after=off+ins.length;
         if (ins.length>1 && im.runtime_piece(ip+after-1)) return false;
         if (ins.mnemonic==ZYDIS_MNEMONIC_JMP || ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
@@ -1758,17 +1752,20 @@ struct SwitchFacts::Memo {
         unsigned cost;
         std::optional<SwitchBound> value;
     };
-    explicit Memo(Scope scope) : bits(scope==Scope::Function ? 6 : 14) {}
+    // Retain both an unqualified query and a graph revision at the
+    // same jump without expanding either scope's storage.
+    explicit Memo(Scope scope) : bits(scope==Scope::Function ? 5 : 13) {}
     unsigned bits;
     std::mutex mutex;
-    std::vector<Entry> entries;
-    std::size_t bucket(const Key &key) const {
-        return (key.jump*0x9e3779b9u)>>(32-bits);
+    std::vector<std::array<Entry,2>> entries;
+    auto &bucket(const Key &key) {
+        return entries[(key.jump*0x9e3779b9u)>>(32-bits)];
     }
     bool lookup(const Key &key,Budget &budget,std::optional<SwitchBound> &result) {
         std::lock_guard lock(mutex);
         if (entries.empty()) return false;
-        const auto &entry=entries[bucket(key)];
+        auto &[entry,older]=bucket(key);
+        if (entry.key!=key && older.key==key) std::swap(entry,older);
         if (entry.key!=key || !key.end || entry.cost>budget.left) return false;
         budget.left-=entry.cost;
         result=entry.value;
@@ -1777,7 +1774,9 @@ struct SwitchFacts::Memo {
     void store(const Key &key,const Budget &budget,const std::optional<SwitchBound> &result) {
         std::lock_guard lock(mutex);
         if (entries.empty()) entries.resize(1u<<bits);
-        entries[bucket(key)]={key,budget.initial-budget.left,result};
+        auto &[entry,older]=bucket(key);
+        if (entry.key!=key) older=entry;
+        entry={key,budget.initial-budget.left,result};
     }
 };
 
@@ -2268,7 +2267,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         const auto window=bytes.first(std::min<std::size_t>(stop-ip,bytes.size()));
         SwitchFacts::Workspace::Decoded scratch;
         const auto *decoded=instructions && local ? instructions->read(at,window) :
-            intel_decoder().read_data(window,scratch.ins,scratch.ops) ? &scratch : nullptr;
+            intel_decoder().read_data_selected(window,scratch.ins,scratch.ops) ? &scratch : nullptr;
         if (!decoded) return {};
         const auto &ins=decoded->ins;
         const auto &ops=decoded->ops;

@@ -147,11 +147,17 @@ bool check_switch_walks() {
         if (n==2) code(start+10,{0x41,0xf7,0xe1}); // mul r9d implicitly replaces eax
         code(load,{0x48,0x63,0x14,0x81,0x48,0x01,0xca,0xff,0xe2,0xc3});
     }
+    // The first, unresolved jump may reach either mask. A prediction
+    // knows its own prefix, but cannot assign it a foreground revision.
+    constexpr unsigned at=0x1c000;
+    put(0x1f024,at); put(0x1f028,at+27); put(0x1f02c,0x1f100);
+    code(at,{0x48,0x8d,0x0d,0x59,0,0,0,0xff,0xe2,0x83,0xe0,3,0xeb,3,0x83,0xe0,7,
+             0x48,0x63,0x14,0x81,0x48,0x01,0xca,0xff,0xe2,0xc3});
     put(0x1f100,1);
     Image image(bytes);
     image.pe.image_size=0x20000;
     image.pe.sections.push_back({".text",0x1000,0x1f000,0x1000,0x1f000,0x60000020});
-    image.pe.exception={true,0x1f000,36};
+    image.pe.exception={true,0x1f000,48};
     SwitchFacts facts;
     for (unsigned n:{0,1,2,0,2}) {
         const auto start=0x1000+n*0x9000,load=start+(n==2 ? 32 : 0x8100);
@@ -169,6 +175,34 @@ bool check_switch_walks() {
                           cached->partial!=plain->partial || cached->dense!=plain->dense ||
                           cached->taken_entry!=plain->taken_entry)) return false;
         }
+    }
+    SwitchFacts ahead;
+    ahead.memo=facts.memo;
+    std::map<std::uint32_t,SwitchTable> known;
+    auto prove=[&](SwitchFacts &s,unsigned version,unsigned mask,const SwitchInput *limit=nullptr) {
+        s.clear_walk();
+        s.version=version;
+        s.input=limit;
+        known[at+7].targets={at+(mask==3 ? 9u : 14u)};
+        const auto b=switch_bound(image,at,at+27,at+17,at+24,0,1,{},mask ? &known : nullptr,false,-1,&s);
+        s.input=nullptr;
+        if (!mask) return !b;
+        return b && b->base==at+0x60 && b->maximum==mask && b->dense &&
+               !b->guarded_nonzero && !b->sparse;
+    };
+    for (unsigned mask:{3,7,3,7}) {
+        const auto revision=mask==3 ? 1u : 2u;
+        if (!prove(facts,revision,mask) || !prove(ahead,0,mask==3 ? 7 : 3) || !prove(ahead,0,0) ||
+            !prove(facts,revision,mask)) return false;
+        // Six common instructions and one arm, plus the optional jump.
+        const unsigned charge=mask==3 ? 8 : 7;
+        unsigned work=charge;
+        const SwitchInput input{UINT32_MAX,UINT32_MAX,work};
+        if (!prove(facts,revision,mask,&input) || work) return false;
+        work=charge-1;
+        if (prove(ahead,0,mask,&input) || work) return false;
+        work=charge;
+        if (!prove(ahead,0,mask,&input) || work) return false;
     }
     return true;
 }
