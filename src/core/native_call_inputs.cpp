@@ -5707,7 +5707,9 @@ struct InputTransfer : InputConclusion {
     void finish_transfers() {
         if (deferred_inputs.empty() || inconsistent_decode || input_conflict) return;
         std::ranges::sort(deferred_inputs,{},&DeferredInput::target);
-        constexpr auto allowance=3*win64_read_limit;
+        // Distinct destinations share a bounded review pool. A
+        // broad relay must not exhaust a later direct group's walk.
+        constexpr auto allowance=(1+Budget::target_limit)*win64_read_limit;
         auto work=allowance;
         auto rows=std::span(deferred_inputs);
         while (!rows.empty() && work) {

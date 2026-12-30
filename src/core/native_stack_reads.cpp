@@ -121,6 +121,9 @@ struct WinReadLinks {
         // Outgoing stack positions with an intact incoming GPR on
         // at least one path. This is positive evidence only.
         std::array<std::uint16_t,4> integer_slots{};
+        // A literal format belongs to one call, never to the
+        // callee. Conflicting sites cannot share that evidence.
+        std::uint32_t first_word_site=0;
         std::array<std::uint16_t,4> addressed{};
         // An incoming dword held in a nonvolatile register while
         // this ordinal carries the address of a pristine stack input.
@@ -145,6 +148,9 @@ struct WinReadLinks {
     std::uint8_t relay=0,stack_relays=0;
     std::vector<Edge> edges;
 };
+
+static unsigned format_read(const Image &,std::uint32_t,unsigned,const FunctionCFG &,
+                            std::uint32_t,std::uint32_t,unsigned &,bool);
 
 namespace {
 using Byte=std::uint8_t;
@@ -819,11 +825,15 @@ struct EntryCheck {
             unsigned slot;
             Byte format=0;
             bool wide=false;
+            bool supplied=false; // wrapper receives an existing va_list
+            bool inspect(const Image &,U32,unsigned &);
+            bool relay(const Image &,const Entry &,U32,unsigned &);
             bool submitted(const Entry &s,std::string_view linkage,unsigned &work) {
                 const auto split=linkage.find('!');
                 const int home=int(8+8*slot);
-                if (split==linkage.npos || !s.initialized_home(home) ||
-                    s.saved[slot].full!=(1u<<slot)) return false;
+                if (split==linkage.npos) return false;
+                if (!supplied && (slot==4 ? s.bytes[0]!=255 :
+                    (!s.initialized_home(home) || s.saved[slot].full!=(1u<<slot)))) return false;
                 const auto module=linkage.substr(0,split),symbol=linkage.substr(split+1);
                 const bool ucrt=pe_module_is(module,"ucrtbase.dll") || pe_module_is(module,"ucrtbased.dll") ||
                     pe_module_is(module,"api-ms-win-crt-stdio-l1-1-0.dll");
@@ -841,7 +851,10 @@ struct EntryCheck {
                                     symbol=="__stdio_common_vswprintf" || symbol=="__stdio_common_vswprintf_s")) {
                     spec=4;args=6;
                 } else return false;
-                if (args<=4) {
+                if (supplied) {
+                    if (args<=4 ? s.copies[EntryReads::win[args-1]].full!=(1u<<slot) :
+                        s.integer_submission[slot]!=args-4) return false;
+                } else if (args<=4) {
                     if (s.relative[EntryReads::win[args-1]]!=home) return false;
                 } else {
                     const int address=s.relative[4]+int(win64_abi.caller_stack(args-5));
@@ -1174,6 +1187,11 @@ struct EntryFlow {
     bool local_address(const Entry &s,int pos,bool formed=false) {
         if (pos==none || pos==unknown || s.relative[4]<-span || pos<s.relative[4]) return false;
         if (pos>=0) {
+            // A stack va_arg starts just after the four homes. This
+            // authorizes the address only. covers() still forbids
+            // loads or stores outside the wrapper's own home area.
+            if (pos==base_slot && bounds()->list && bounds()->list->slot==4 &&
+                s.bytes[0]==255) return true;
             // A fresh incoming home address requires a complete
             // preceding write. A received address was checked at its source.
             if (pos<8 || (formed && !s.initialized_home(pos)) ||
@@ -1444,6 +1462,11 @@ struct EntryFlow {
             }
         }
         if (integers) for (unsigned i=0;i<4;++i) if (const auto slot=s.integer_submission[i]) {
+            if (slot==1) {
+                const auto ip=next-ins.length;
+                auto &site=it->first_word_site;
+                site=!site || site==ip ? ip : UINT32_MAX;
+            }
             links->stack_relays|=static_cast<Byte>(1u<<i);
             it->integer_slots[i]|=static_cast<std::uint16_t>(1u<<(slot-1));
         }
@@ -1837,7 +1860,9 @@ struct EntryFlow {
             pos+int(v.size/8)>base_slot || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT))) reads.conflict=true;
         if (const auto bound=bounds()) {
             if (!bound->access(s,ins,ops,op,pos,read,write,loaded,work)) reads.conflict=true;
-            if (pos>=8 && !write) return; // not a request to classify an argument
+            // Width checks stop here. A va_list wrapper also needs
+            // whole format/cursor copies reloaded through its own homes.
+            if (pos>=8 && !write && (!bound->list || pos>=base_slot)) return;
         }
         if (s.original_first && m==ZYDIS_MNEMONIC_MOV && ins.address_width==64 &&
             v.mem.base==ZYDIS_REGISTER_RCX && v.mem.index==ZYDIS_REGISTER_NONE &&
@@ -3303,9 +3328,23 @@ struct EntryFlow {
                     return Route::Reject;
                 const auto name=ordinary_call(image,ip,ins,v,first,end);
                 if (frames->list->submitted(s,name,work)) return Route::Done;
-                // Disjoint helper writes cannot affect the home or
-                // private cursor. Never carry it through shadow space.
-                if (!name.empty() || !win64_private_call_mask(image,ip,work)) return Route::Reject;
+                const bool relative=name.empty() && ins.raw.imm[0].is_relative &&
+                    op.target!=first && op.target!=UINT32_MAX && abi_at(image,op.target).id==AbiId::Win64;
+                const bool stack=relative && frames->list->slot==4 && !frames->list->supplied;
+                if (stack && frames->list->relay(image,s,op.target,work)) return Route::Done;
+                // A disjoint leaf, or a preceding print of exactly
+                // one register integer with a constant format. Neither
+                // may receive the cursor or a caller-frame alias.
+                if (!name.empty()) return Route::Reject;
+                if (!win64_private_call_mask(image,ip,work)) {
+                    if (!stack || !s.pointers.empty() ||
+                        std::ranges::any_of(EntryReads::win,[&](int id){return s.relative[id]!=none;}))
+                        return Route::Reject;
+                    bool plain=false;
+                    for (unsigned arg=1;arg<4 && work && !plain;++arg)
+                        plain=format_read(image,op.target,arg,graph(),first,ip,work,true)!=0;
+                    if (!plain) return Route::Reject;
+                }
                 for (const auto &[slot,value]:s.pointers)
                     if (slot<sp+int(win64_abi.shadow)) return Route::Reject;
             } else if (frames) {
@@ -3849,23 +3888,44 @@ WinExtent win64_stack_extent(const Image &image,U32 target,unsigned slots,unsign
     return frames.conditional ? WinExtent::Assumed : WinExtent::Bounded;
 }
 
-// A saved home is not itself a use. Prove that the unmodified word
-// is the first va_arg of an output routine and that the caller passed
-// an immutable format needing that particular integer or pointer.
-unsigned win64_format_read(const Image &image,U32 target,unsigned slot,const FunctionCFG &cfg,
-                           U32 entry,U32 site,unsigned &work) {
-    if (!slot || slot>=4 || !work || !image.import_directory.present) return 0;
-    const auto pos=cfg.index_at(site);
-    if (pos==FunctionCFG::absent) return 0;
-    EntryCheck::Frames::List list{slot};
+bool EntryCheck::Frames::List::inspect(const Image &image,U32 target,unsigned &work) {
+    if (!work || !image.import_directory.present || abi_at(image,target).id!=AbiId::Win64) return false;
+    --work;
     EntryCheck::Frames frames;
-    frames.list=&list;
+    frames.list=this;
     auto &root=frames.pending.emplace_back(EntryCheck::Frames::Window{target,base_slot});
     root.registers.fill(none);
     root.registers[4]=0;
     EntryCheck check{EntryCheck::Kind::Frame,0,&frames};
     const auto audit=inspect_reads(image,target,work,nullptr,nullptr,nullptr,nullptr,0,0,&check);
-    if (!work || !list.format || audit.conflict || audit.nonhome_escape || audit.indexed) return 0;
+    return work && format && !audit.conflict && !audit.nonhome_escape && !audit.indexed;
+}
+
+bool EntryCheck::Frames::List::relay(const Image &image,const Entry &s,U32 target,unsigned &work) {
+    if (s.bytes[0]!=255) return false;
+    for (unsigned i=1;i<4;++i) {
+        if (s.relative[EntryReads::win[i]]!=base_slot) continue;
+        List child{i};
+        child.supplied=true;
+        if (!child.inspect(image,target,work)) return false;
+        const auto source=s.copies[EntryReads::win[std::countr_zero(child.format)]].full;
+        if (!std::has_single_bit(source)) return false;
+        format=source;
+        wide=child.wide;
+        return true;
+    }
+    return false;
+}
+
+// A home, a spill, or the address of the fifth word is not a use.
+// Require an unbroken va_list and an immutable consuming format.
+static unsigned format_read(const Image &image,U32 target,unsigned slot,const FunctionCFG &cfg,
+                            U32 entry,U32 site,unsigned &work,bool single) {
+    if (!slot || slot>4 || !work) return 0;
+    const auto pos=cfg.index_at(site);
+    if (pos==FunctionCFG::absent) return 0;
+    EntryCheck::Frames::List list{slot};
+    if (!list.inspect(image,target,work)) return 0;
     const SSARegister reg{SSARegister::Bank::Gpr,unsigned(EntryReads::win[std::countr_zero(list.format)]),UINT64_MAX};
     const auto origin=BraunSSA(cfg,entry,pos,work,image,reg).sources();
     if (!work || origin.from_entry || origin.unresolved || origin.writers.size()!=1) return 0;
@@ -3903,6 +3963,8 @@ unsigned win64_format_read(const Image &image,U32 target,unsigned slot,const Fun
     skip("0123456789");
     if (fmt.starts_with('.')) {fmt.remove_prefix(1);skip("0123456789");}
     const auto has=[&](std::string_view set){return !fmt.empty() && set.find(fmt.front())!=set.npos;};
+    if (single && (slot!=std::bit_width(list.format) || !has("cCdiouxX") ||
+                   fmt.find('%',1)!=fmt.npos)) return 0;
     if (has("pSs")) return 255;
     if (has("cCdiouxX")) return 15;
     if (fmt.starts_with("ll") || fmt.starts_with("I64")) {
@@ -3916,6 +3978,11 @@ unsigned win64_format_read(const Image &image,U32 target,unsigned slot,const Fun
         if (has("cC") || (!string_only && has("diouxX"))) return 15;
     }
     return 0;
+}
+
+unsigned win64_format_read(const Image &image,U32 target,unsigned slot,const FunctionCFG &cfg,
+                           U32 entry,U32 site,unsigned &work) {
+    return format_read(image,target,slot,cfg,entry,site,work,false);
 }
 
 WinEntryReads win64_stack_reads(const Image &image,U32 target,unsigned &work,const FunctionCode *owner,Byte relay) {
@@ -3997,6 +4064,25 @@ struct DemandStart {
     bool closed=false;
 };
 
+// Recover the caller CFG only for a disputed first stack word.
+// Charge discovery even when the shared listing was already cached.
+bool format_word(const Image &image,const WinReadLinks &links,const WinReadLinks::Edge &edge,unsigned &work) {
+    if (!edge.first_word_site || edge.first_word_site==UINT32_MAX || !image.import_directory.present || !work)
+        return false;
+    --work;
+    bool plain=false;
+    const auto end=audit_end(image,links.owner,plain);
+    if (!plain || !end) return false;
+    const auto listing=AbiBody::read(image,{links.owner,*end},std::min(work,win64_read_limit),LocalBody::Direct,0);
+    work-=std::min(work,std::max(1u,unsigned(listing->ops.size())));
+    if (!work || !listing->ordinary(image) || !listing->graph->partition_valid) return false;
+    const auto &cfg=*listing->graph;
+    const auto i=cfg.index_at(edge.first_word_site);
+    if (i==FunctionCFG::absent || cfg.instructions[i].flow!=Flow::Call ||
+        cfg.instructions[i].target!=edge.target) return false;
+    return win64_format_read(image,edge.target,4,cfg,links.owner,edge.first_word_site,work)==255;
+}
+
 // A missing first argument may have stopped only because another
 // ordinal's home address escaped. Report that boundary separately.
 bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const DemandStart> starts,
@@ -4018,12 +4104,17 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
     Demand root;
     struct Body : Demand {
         std::shared_ptr<const WinReadLinks> links;
-        bool closed=false,valid=false;
+        bool closed=false,valid=false,cursor=false;
         std::uint16_t stack_reads=0;
     };
     std::map<AbiTarget,Body> bodies;
     std::vector<Body *> expand;
-    const auto allowance=std::min(work,win64_read_limit+(observed ? win64_read_limit : win64_relay_limit));
+    // A high-fanout relay can have many disjoint first-hop
+    // consumers. Reserve one helper inspection per distinct edge,
+    // bounded by the caller's charged review allowance.
+    const auto reserve_rows=observed ? std::clamp(unsigned(out.links->edges.size())*win64_relay_limit,
+                                                    win64_read_limit,4*win64_read_limit) : win64_relay_limit;
+    const auto allowance=std::min(work,win64_read_limit+reserve_rows);
     AbiBudget budget{allowance};
     unsigned reserve=1; // One evaluation per row and one visit per edge.
     const auto follow=[&](Demand &row,const WinReadLinks &links,const DemandStart *start) {
@@ -4086,6 +4177,7 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                     home=true;
                 node.closed=!observed && child.normal && !child.escaped &&
                     ((child.complete && !child.indexed) || (checked && child.registers_only));
+                node.cursor=observed && child.nonhome_escape;
                 if (observed) for (unsigned p=0;p<child.local_stack.size();++p)
                     if (child.local_stack[p]==255) node.stack_reads|=static_cast<std::uint16_t>(1u<<p);
                 bool propagate=(child.through&15) || (observed && child.links && child.links->stack_relays);
@@ -4128,8 +4220,18 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                 }
             }
             if (!node.valid) continue;
-            if (stack && node.stack_reads) for (unsigned i=0;i<4;++i) {
-                if (!(edge.integer_slots[i]&node.stack_reads)) continue;
+            auto words=node.stack_reads;
+            // The same target can receive a different format at
+            // another site. Never publish this bit in the shared node.
+            if (stack && start && node.cursor && !(words&1) && edge.first_word_site &&
+                budget.remaining>reserve+win64_relay_limit) {
+                const auto cap=std::min(win64_read_limit,budget.remaining-reserve-win64_relay_limit);
+                auto left=cap;
+                if (format_word(image,links,edge,left)) words|=1;
+                budget.spend(cap-left);
+            }
+            if (stack && words) for (unsigned i=0;i<4;++i) {
+                if (!(edge.integer_slots[i]&words)) continue;
                 if (start) {
                     for (unsigned j=0;j<slots;++j) if (need&(1u<<j))
                         row.facts.read[j]|=start->bytes[i][j];

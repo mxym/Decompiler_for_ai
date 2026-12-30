@@ -1728,7 +1728,8 @@ def deferred_consumers(exe, path):
     # must receive those same bytes. Cycles and moves cannot supply it.
     pre, unwind, post = FRAME
 
-    def check(terminal, expected, change="", recursive=False, *, relay_slot=None):
+    def check(terminal, expected, change="", recursive=False, *, relay_slot=None,
+              fmt=None, writable=False, cursor="70"):
         parts, headers = [], []
         pos = 0x1000
 
@@ -1741,9 +1742,20 @@ def deferred_consumers(exe, path):
             pos += (len(parts[-1])+15) & ~15
             return start
 
-        dest = add(B("89c8 " + terminal + " c3"))
+        if fmt is None:
+            dest = add(B("89c8 " + terminal + " c3"))
+        else:
+            # The first variadic word belongs to the outer call. A
+            # separate wrapper submits the cursor to the CRT in #5.
+            send = pre + B("4c89442420 4989d0 4889ca 31c9 4531c9 " + terminal)
+            send += B("ff15") + struct.pack("<i", 0x2160-pos-len(send)-6)
+            sink = add(send + post, header=unwind)
+            args = pre + B("4c894c2468 4c8d4424" + cursor + " 488b542468")
+            dest = add(args, sink, post, unwind)
         wide = relay_slot is not None
         bridge = pre + (B("90")*144 if wide else b"") + B((relay_slot if wide else "4589c1 4531c0 ") + change)
+        if fmt is not None:
+            bridge += B("4c8d0d") + struct.pack("<i", 0x20e0-pos-len(bridge)-7)
         if recursive:
             branch = B("85d2 7409 ffca")
             branch += direct(0xe8, pos+len(pre)+len(branch), pos) + B("eb") + bytes([len(bridge)-len(pre)+5])
@@ -1764,6 +1776,14 @@ def deferred_consumers(exe, path):
         data, starts = program(parts)
         struct.pack_into("<I", data, 0x98+16, starts[-1])
         append_unwind(data, headers)
+        if fmt is not None:
+            section = 0x98+240+40
+            assert struct.unpack_from("<I", data, section+16)[0] <= 0xe0
+            add_crt_import(data, "ucrtbase.dll", "__stdio_common_vfprintf", writable=writable)
+            raw = struct.unpack_from("<I", data, section+20)[0]
+            encoded = (fmt+"\0").encode("ascii")
+            assert len(encoded) <= 0x20
+            data[raw+0xe0:raw+0xe0+len(encoded)] = encoded
         path.write_bytes(data)
         for order in (jobs, jobs[::-1]):
             rows = list(map(text, run(exe, path, order+order[:1], mode="--session-compact")))
@@ -1794,6 +1814,17 @@ def deferred_consumers(exe, path):
         check(use, False, f"c64424{offset}00", relay_slot=bridge)
     check(use, False, relay_slot=saved + "c644246700 " + submit)
     check(use, False, relay_slot=saved + "448b542460 4c89542420 4531d2 ")
+
+    check("", True, relay_slot=bridge, fmt="field=%% %s")
+    check("", True, relay_slot=bridge, fmt="%p")
+    check("", False, relay_slot=bridge, fmt="%p", writable=True)
+    for fmt in ("%%s", "%f", "%d", "%*s", "%q"):
+        check("", False, relay_slot=bridge, fmt=fmt)
+    for wrong in ("68", "71", "78"):
+        check("", False, relay_slot=bridge, fmt="%s", cursor=wrong)
+    check("c644242300", False, relay_slot=bridge, fmt="%s")
+    check("4531c0", False, relay_slot=bridge, fmt="%s")
+    check("", False, "c644242400", relay_slot=bridge, fmt="%s")
 
 
 def formatted_homes(exe, path):
