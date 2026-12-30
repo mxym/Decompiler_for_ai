@@ -6976,16 +6976,22 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                             evidence=="mem"+std::to_string(dst.size)+input) input=evidence;
                         if (input==evidence || (same && evidence.find('=')==evidence.npos &&
                             input.starts_with(evidence+"="))) {
-                            // A focused query may replace the stored
-                            // register with its source at the same PC.
-                            // Keep one assignment in execution order.
+                            bool separate=false;
                             if (focus && same) {
                                 auto origin=stack_argument(image,*observed,unsigned(slot),&code,
                                                            selected ? focus : nullptr,statement);
-                                if (origin!=evidence && origin!=input+"@+0x"+hex_rva(at))
+                                // A register forwarded from function
+                                // entry and the actual temporary at the
+                                // store are distinct facts. A concrete
+                                // address just refines the assignment.
+                                separate=origin.find("=entry.")!=origin.npos;
+                                if (separate) {
+                                    if (slot<static_cast<int>(values.size()-4))
+                                        values[4+slot]=std::move(origin);
+                                } else if (origin!=evidence && origin!=input+"@+0x"+hex_rva(at))
                                     input=std::move(origin);
                             }
-                            shown_stack|=1u<<slot;
+                            if (!separate) shown_stack|=1u<<slot;
                         }
                     }
                 }
