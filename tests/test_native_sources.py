@@ -88,6 +88,29 @@ def check(exe, root):
     # MOV lies between CMP and Jcc, but does not produce the flags.
     assert inspect(delayed, ["explain entry"]) == [[[6], [4, 9, 11], [20]]]
 
+    # A distant temporary assignment and its store share one line.
+    # Neither the intervening copy nor the following overwrite belongs to it.
+    stores = image("4885c9 740c b82a000000 4589d8 8902 31c0 c3")
+    shifts = image("4885c9 740a 83f901 19c0 c1e81f 8902 c3")
+    for data, expected in ((stores, [[0, 3], [10], [5, 13], [15], [], [17]]),
+                           (shifts, [[0, 3], [5, 8, 10], [13], [], [15]])):
+        pages = inspect(data, ["explain entry 2", "next", "next", "explain entry"], compact=True)
+        assert pages[0]+pages[1]+pages[2] == pages[3] == expected, pages
+
+    # Paired updates and stack operations can cover several instructions
+    # even if their textual shorthand has just one navigable anchor.
+    for code, expected in (
+        ("89c8 c1e81f 01c8 d1f8 01c8 8902 c3", [0, 2, 5, 7, 9]),
+        ("4889c8 48c1e83f 4801c8 48d1f8 488902 c3", [0, 3, 7, 10]),
+        ("55 4889e5 4883ec40 31c0 48894d10 8b4510 01d0 4883c440 5d c3", [0, 1, 4]),
+    ):
+        assert inspect(image(code), ["explain entry 1"]) == [[expected]], code
+    saves = image("55 4889e5 4157 4989cf 4156 4989d6 4155 4d89c5 4154 4d89cc 53 4883ec20 "
+                  "8b4104 85c0 740a 03420c 83c008 83f02a 90 83c001 83e07f 83c820 2b4210 "
+                  "4883c420 5b 415c 415d 415e 415f 5d c3")
+    brief, = inspect(saves, ["explain entry 6"])
+    assert brief == [[0, 1], [4, 9, 14, 19, 24], [6], [11], [16], [21]], brief
+
     short = image("85c9 7406 85d2 7402 8901 c3")
     brief, full = inspect(short, ["explain entry", "decompile entry"])
     assert brief == full == [[0, 2, 4, 6, 8], [10]]

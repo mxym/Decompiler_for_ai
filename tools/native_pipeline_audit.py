@@ -463,6 +463,24 @@ def joint_consumers(data):
             and "switch (comparison_set(cc))" in cases and "const auto bits=condition_set(cc)" in cases
             and "tree.partition(cuts,outcomes)" in layout):
         shared["integer-choices"] = "KnownFacts"
+    # Selection has two responsibilities. Require the actual arithmetic
+    # consumer and the shared row/evidence writer, including the folding
+    # passes that can precede or follow the conditional expression.
+    selects = data.get(filename("integer_select"), "")
+    display = data.get(filename("function"), "")
+    rows = data.get(filename("compact_rows.hpp"), "")
+    required = ("micro::shift_write(op.ins,op.ops)", "fixed_width::unary<V>", "V::arithmetic(",
+                "using V=fixed_width::Facts;", "output.run([&]", "output.sources(merged,i+kept,",
+                "output.emit(std::move(pair->branch))")
+    old = ("switch (m)", "std::iota(ids.begin()", "ids.resize(kept)", "v+=b; break;")
+    if (not any(w in selects for w in old) and all(w in selects for w in required)
+            and "if (const auto n=rewrite(i,id,body.compact_at(id)))" in rows
+            and "body.include_source(row,id)" in rows and "ids.resize(kept)" in rows
+            and "rows.sources(*choice,i,used)" in display and "rows.replace(i+distance," in display
+            and "pass.sources(body.alternatives.back(),i,n,true)" in display
+            and "rows.sources(body.alternatives.back(),i,2,true)" in display
+            and display.count("rows.run([&]") >= 3 and "inherit_move_sources(" not in display):
+        shared["integer-select"] = "KnownFacts+CompactRows"
     return shared
 
 

@@ -1,4 +1,6 @@
 #include "native_function.hpp"
+#include "native_integer_select.hpp"
+#include "native_compact_rows.hpp"
 #include "native_conditions.hpp"
 #include "native_sources.hpp"
 #include "native_apx.hpp"
@@ -3082,64 +3084,50 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
     if (image.project && image.project->has_comments()) return;
     if (!code.has_targets && !body.inline_assembly &&
         (body.rows.size()<2 || std::none_of(body.rows.begin(),body.rows.end(),half_candidate))) return;
-    auto &index=body.compact_rows;
-    const auto size=index.empty() ? body.rows.size() : index.size();
-    auto id_at=[&](std::size_t i) {return index.empty() ? i : index[i];};
-    auto ensure_index=[&] {
-        if (!index.empty()) return;
-        index.resize(size);
-        for (std::size_t j=0;j<size;++j) index[j]=j;
-    };
+    CompactRows rows{body};
+    const auto size=rows.size;
     std::optional<bool> condition_name;
-    bool stores=false;
     const bool window_transfers=code.windowed &&
         (!code.jumps.empty() || !code.switches.empty() || !code.transfers.empty());
     const bool choices=!image.project && !code.overlap && !code.fragment && code.partial.empty() && !window_transfers;
     const bool trim_padding=!image.project && !code.overlap && !code.fragment && code.partial.empty();
-    std::size_t kept=0;
-    auto save_condition=[&](const BodyRow &label,std::string expr) {
+    auto save_condition=[&](std::size_t id,std::string expr) {
+        const auto &label=body.compact_at(id);
         const auto prefix=label.compact_label ? "L"+hex_rva(label.rva)+": " : std::string{};
-        index[kept++]=body.rows.size()+body.alternatives.size();
-        body.alternatives.push_back({.rva=label.rva,.kind=BodyRowKind::Text,.saved_input=label.saved_input,
-            .indented=label.indented,.inline_action=0,.op=nullptr,.text=prefix+"cond="+expr});
+        BodyRow row{.rva=label.rva,.kind=BodyRowKind::Text,.saved_input=label.saved_input,
+                    .indented=label.indented,.op=nullptr,.text=prefix+"cond="+expr};
+        body.include_source(row,id);
+        rows.emit(std::move(row));
     };
-    for (std::size_t i=0;i<size;++i) {
-        const auto id=id_at(i);
-        auto &label=body.compact_at(id);
+    rows.run([&](std::size_t i,std::size_t id,BodyRow &label)->std::size_t {
         if (trim_padding && label.kind==BodyRowKind::Text && i+1<size &&
             (label.text=="nop" || label.text.starts_with("/* ")) &&
-            alignment_before_join(code,label,body.compact_at(id_at(i+1)))) {
-            ensure_index();
-            continue;
+            alignment_before_join(code,label,body.compact_at(rows.id_at(i+1)))) {
+            return 1;
         }
         if (half_candidate(label) && i+1<size && trim_padding && !code.windowed &&
-            !code.transfers.contains(label.rva) && !code.transfers.contains(body.compact_at(id_at(i+1)).rva)) {
-            const auto &next=body.compact_at(id_at(i+1));
+            !code.transfers.contains(label.rva) && !code.transfers.contains(body.compact_at(rows.id_at(i+1)).rva)) {
+            const auto &next=body.compact_at(rows.id_at(i+1));
             auto rhs=half_update(image,code,label,next);
             if (!rhs.empty()) {
-                ensure_index();
-                index[kept++]=body.rows.size()+body.alternatives.size();
-                body.alternatives.push_back({.rva=label.rva,.kind=BodyRowKind::Text,
+                BodyRow row{.rva=label.rva,.kind=BodyRowKind::Text,
                     .saved_input=bool(label.saved_input || next.saved_input),.indented=label.indented,
-                    .inline_action=0,.op=nullptr,.text=reg(label.op->ops[0].reg.value)+"="+rhs});
-                ++i;
-                continue;
+                    .op=nullptr,.text=reg(label.op->ops[0].reg.value)+"="+rhs};
+                rows.sources(row,i,2);
+                rows.emit(std::move(row));
+                return 2;
             }
         }
         if (choices && i+1<size && (!label.compact_label || (label.conditional() && !code.windowed)) &&
             (label.kind==BodyRowKind::Condition || label.kind==BodyRowKind::LoadedCondition ||
              label.kind==BodyRowKind::FlagCondition ||
-             (label.kind==BodyRowKind::Statement && body.compact_at(id_at(i+1)).kind==BodyRowKind::Condition))) {
+             (label.kind==BodyRowKind::Statement && body.compact_at(rows.id_at(i+1)).kind==BodyRowKind::Condition))) {
             if (label.kind==BodyRowKind::Condition && size-i>=6 && !code.windowed) {
                 if (auto shared=shared_prefix(image,code,body,i)) {
-                    ensure_index();
-                    if (!shared->capture.empty()) save_condition(label,std::move(shared->capture));
-                    index[kept++]=body.rows.size()+body.alternatives.size();
-                    body.alternatives.push_back(std::move(shared->common));
-                    index[kept++]=body.rows.size()+body.alternatives.size();
-                    body.alternatives.push_back(std::move(shared->guard));
-                    i+=5;
-                    continue;
+                    if (!shared->capture.empty()) save_condition(id,std::move(shared->capture));
+                    rows.emit(std::move(shared->common));
+                    rows.emit(std::move(shared->guard));
+                    return 6;
                 }
             }
             unsigned used=0;
@@ -3150,20 +3138,16 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                 // A jump to the test still enters at the same operation.
                 // Keep the label on the expression, never inside an arm.
                 if (label.compact_label) choice->text.insert(0,"L"+hex_rva(label.rva)+": ");
-                if (body.track_sources)
-                    for (unsigned n=0;n<used;++n) body.include_source(*choice,id_at(i+n));
-                ensure_index();
-                index[kept++]=body.rows.size()+body.alternatives.size();
-                body.alternatives.push_back(std::move(*choice));
-                i+=used-1;
-                continue;
+                rows.sources(*choice,i,used);
+                rows.emit(std::move(*choice));
+                return used;
             }
         }
         if ((label.kind==BodyRowKind::Assembly || label.kind==BodyRowKind::ShortAssembly) && i+1<size) {
             const auto [distance,capture,select]=flag_span(image,code,body,i,size,proof);
             if (capture && !condition_name) condition_name=condition_name_available(code);
             if (select!=ZYDIS_MNEMONIC_INVALID && (!capture || *condition_name)) {
-                auto row=body.compact_at(id_at(i+distance));
+                auto row=body.compact_at(rows.id_at(i+distance));
                 const auto &op=*row.op;
                 const bool set=op.ins.meta.category==ZYDIS_CATEGORY_SETCC;
                 const auto dst=value(image,row.rva,op,op.ops[0]);
@@ -3172,69 +3156,62 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                 auto test=set && !capture ? memory_order_test(image,label.rva,*label.op,select) : std::string{};
                 const bool typed=!test.empty();
                 if (!typed) test=predicate(image,code.ops.find(label.rva),select,!set,op.ops[0].size);
-                ensure_index();
-                auto other=!set && distance==2 ? choice_default(image,body.compact_at(id_at(i+1)),op) : std::string{};
+                auto other=!set && distance==2 ? choice_default(image,body.compact_at(rows.id_at(i+1)),op) : std::string{};
                 const bool seeded=!other.empty();
                 if (seeded) {
                     row.rva=label.rva;
-                    row.saved_input|=label.saved_input || body.compact_at(id_at(i+1)).saved_input;
+                    row.saved_input|=label.saved_input || body.compact_at(rows.id_at(i+1)).saved_input;
                 } else if (capture) {
-                    save_condition(label,std::move(test));
+                    save_condition(id,std::move(test));
                     test="cond";
                 } else {
                     row.saved_input|=label.saved_input;
                     if (distance==1) row.rva=label.rva;
                 }
                 body.include_source(row,id);
-                if (seeded) body.include_source(row,id_at(i+1));
-                body.include_source(row,id_at(i+distance));
+                if (seeded) body.include_source(row,rows.id_at(i+1));
+                body.include_source(row,rows.id_at(i+distance));
                 row.kind=BodyRowKind::Text;
                 row.op=nullptr;
                 row.text=set ? dst+"="+(capture || typed ? test : "("+test+")") :
                     dst+"=("+test+" ? "+reg(op.ops[1].reg.value)+" : "+(seeded ? other : dst)+")";
-                index[i+distance]=body.rows.size()+body.alternatives.size();
-                body.alternatives.push_back(std::move(row));
-                if (seeded) ++i;
-                stores=true;
-                continue;
+                rows.replace(i+distance,std::move(row));
+                rows.assembly_changed=true;
+                return seeded ? 2 : 1;
             }
             if (distance && (!capture || *condition_name) &&
-                compact_flag_test(image,code,label,body.compact_at(id_at(i+distance)),
-                    distance==1 && i+2<size ? &body.compact_at(id_at(i+2)) : nullptr,proof,distance!=1,capture)) {
-                auto row=body.compact_at(id_at(i+distance));
+                compact_flag_test(image,code,label,body.compact_at(rows.id_at(i+distance)),
+                    distance==1 && i+2<size ? &body.compact_at(rows.id_at(i+2)) : nullptr,proof,distance!=1,capture)) {
+                auto row=body.compact_at(rows.id_at(i+distance));
                 row.kind=BodyRowKind::FlagCondition;
                 row.count=static_cast<std::uint8_t>(distance+1);
                 row.text.clear();
-                ensure_index();
                 if (distance==1) {
                     row.rva=label.rva;
                     row.compact_label=label.compact_label;
                 }
                 if (capture) {
-                    save_condition(label,predicate(image,code.ops.find(label.rva),captured_test(row.op->ins.mnemonic),true));
+                    save_condition(id,predicate(image,code.ops.find(label.rva),captured_test(row.op->ins.mnemonic),true));
                     row.count=1;
                 } else if (result_sets_zero_sign(label.op->ins,label.op->ops)) {
                     auto update=label;
                     update.kind=BodyRowKind::Statement;
                     update.text.clear();
-                    index[kept++]=body.rows.size()+body.alternatives.size();
-                    body.alternatives.push_back(std::move(update));
+                    rows.emit(std::move(update));
                 } else row.saved_input|=label.saved_input;
                 // Revisit the combined row so it can keep a single inline action.
-                index[i+distance]=body.rows.size()+body.alternatives.size();
-                body.alternatives.push_back(std::move(row));
-                stores=true;
-                continue;
+                rows.replace(i+distance,std::move(row));
+                rows.assembly_changed=true;
+                return 1;
             }
         }
         if (i+1<size && label.kind==BodyRowKind::Text && label.text.starts_with('L')) {
-            auto &next=body.compact_at(id_at(i+1));
+            auto &next=body.compact_at(rows.id_at(i+1));
             if (next.rva==label.rva && next.indented==label.indented && !next.result_bits &&
                 next.kind!=BodyRowKind::Text && next.kind!=BodyRowKind::SwitchPage &&
                 next.kind!=BodyRowKind::ReturnValue && next.kind!=BodyRowKind::FloatReturn) {
-                ensure_index();
                 next.compact_label=true;
-                continue;
+                return 1;
             }
         }
         // A compact guard may contain one action or a proven write/RET
@@ -3246,8 +3223,8 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                         (label.region==RegionForm::If || label.region==RegionForm::Taken ||
                          (label.region==RegionForm::None && label.op->guard && !label.op->inline_guard));
         if (i+2<size && !label.has_action() && (compound || gate)) {
-            const auto action=id_at(i+1);
-            const auto &mid=body.compact_at(action),&end=body.compact_at(id_at(i+2));
+            const auto action=rows.id_at(i+1);
+            const auto &mid=body.compact_at(action),&end=body.compact_at(rows.id_at(i+2));
             auto closes=[&](const BodyRow &r) {
                 return r.kind==BodyRowKind::Text && r.text=="}" && r.indented==label.indented;
             };
@@ -3255,14 +3232,14 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                 !mid.conditional() && mid.region==RegionForm::None && !mid.compact_label) {
                 if (!compound && closes(end) && !ordered_call_setup(mid) && (!image.project ||
                     (image.project->label(mid.rva).empty() && image.project->label(end.rva).empty()))) {
-                    ensure_index();
                     label.inline_action=static_cast<std::uint32_t>(action+1);
-                    i+=2;
+                    rows.keep(id);
+                    return 3;
                 } else if (choices && code.bound && !code.inferred && !code.windowed && !label.compact_exit() &&
                            mid.op && !mid.op->non_branch_entry && !code.transfers.contains(mid.rva)) {
                     std::string text;
                     const bool single=closes(end);
-                    if (!single && i+3<size && closes(body.compact_at(id_at(i+3)))) text=guard_status(mid,end);
+                    if (!single && i+3<size && closes(body.compact_at(rows.id_at(i+3)))) text=guard_status(mid,end);
                     else if (compound && single && (mid.kind==BodyRowKind::Statement ||
                              mid.kind==BodyRowKind::ReturnValue || mid.kind==BodyRowKind::Select ||
                              mid.kind==BodyRowKind::Vector || mid.kind==BodyRowKind::Update)) {
@@ -3270,7 +3247,6 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                         if (text.size()+label.text.size()>140) text.clear();
                     }
                     if (!text.empty()) {
-                        ensure_index();
                         const auto next=body.rows.size()+body.alternatives.size();
                         if (compound) {
                             auto row=label;
@@ -3279,40 +3255,29 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                             row.text.pop_back(); // opening brace
                             row.text+=text;
                             body.include_source(row,action);
-                            if (!single) body.include_source(row,id_at(i+2));
+                            if (!single) body.include_source(row,rows.id_at(i+2));
                             // This action has already been rendered into
                             // the compound guard. Keep its own machine PC
                             // separate from any calls tested by the guard.
                             if (single && mid.kind==BodyRowKind::Statement &&
                                 mid.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL)
                                 body.project_call(row,mid.rva);
-                            index[kept++]=next;
-                            body.alternatives.push_back(std::move(row));
+                            rows.emit(std::move(row));
                         } else {
                             label.inline_action=static_cast<std::uint32_t>(next+1);
-                            index[kept++]=id;
+                            rows.keep(id);
                             body.alternatives.push_back({.rva=mid.rva,.kind=BodyRowKind::Text,
                                 .saved_input=mid.saved_input,.op=nullptr,.text=std::move(text)});
                             body.include_source(body.alternatives.back(),action);
-                            if (!single) body.include_source(body.alternatives.back(),id_at(i+2));
+                            if (!single) body.include_source(body.alternatives.back(),rows.id_at(i+2));
                         }
-                        i+=single ? 2 : 3;
-                        continue;
+                        return single ? 3 : 4;
                     }
                 }
             }
         }
-        if (!index.empty()) index[kept]=id;
-        ++kept;
-    }
-    if (!index.empty()) index.resize(kept);
-    if (stores) {
-        const auto raw=[](const BodyRow &r){return r.kind==BodyRowKind::Assembly || r.short_assembly();};
-        body.compact_assembly=std::any_of(index.begin(),index.end(),[&](auto id) {
-            const auto &row=body.compact_at(id);
-            return raw(row) || (row.has_action() && raw(body.compact_at(row.inline_action-1)));
-        });
-    }
+        return 0;
+    });
 }
 
 bool consumes_comparison(const FunctionOp &cmp,const FunctionOp &select) {
@@ -4866,9 +4831,9 @@ std::optional<unsigned> enter_size(const FunctionCode &code,std::uint32_t entry,
 void compact_saves(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (code.fragment || code.windowed || !code.bound || code.inferred || !code.partial.empty() ||
         code.automatic_types || body.stack_depth) return;
-    auto &index=body.compact_rows;
-    const auto size=index.empty() ? body.rows.size() : index.size();
-    auto row_at=[&](std::size_t i) -> const BodyRow & {return body.compact_at(index.empty() ? i : index[i]);};
+    CompactRows rows{body};
+    const auto size=rows.size;
+    auto row_at=[&](std::size_t i) -> const BodyRow & {return body.compact_at(rows.id_at(i));};
     const auto entry=body.split_entry ? body.split_entry : code.ops.begin()->first;
     auto it=code.ops.find(entry);
     std::uint64_t ip=entry;
@@ -4937,18 +4902,16 @@ void compact_saves(const Image &image,const FunctionCode &code,FunctionBody &bod
         ++it;
     }
     if (last<=begin) return;
-    for (auto i=begin+1;i<=last && i<default_native_limit;++i)
-        if (row_at(i).kind==BodyRowKind::Stack) ++body.entry_savings;
     const auto &first=row_at(begin);
     auto text=stack_list(std::span(saves).first(count),true,true);
     if (first.compact_label) text.insert(0,"L"+hex_rva(first.rva)+": ");
-    const auto id=body.rows.size()+body.alternatives.size();
-    body.alternatives.push_back({.rva=first.rva,.kind=BodyRowKind::Text,.op=first.op,.text=std::move(text)});
-    if (index.empty()) {
-        index.resize(size);
-        for (std::size_t i=0;i<size;++i) index[i]=i;
+    BodyRow merged{.rva=first.rva,.kind=BodyRowKind::Text,.op=first.op,.text=std::move(text)};
+    for (auto i=begin;i<=last;++i) if (row_at(i).kind==BodyRowKind::Stack) {
+        body.include_source(merged,rows.id_at(i));
+        if (i!=begin && i<default_native_limit) ++body.entry_savings;
     }
-    index[begin]=id;
+    rows.replace(begin,std::move(merged));
+    auto &index=rows.ids;
     auto start=index.begin()+begin+1;
     auto end=index.begin()+last+1;
     index.erase(std::remove_if(start,end,[&](auto i){return body.compact_at(i).kind==BodyRowKind::Stack;}),end);
@@ -4958,8 +4921,9 @@ void compact_saves(const Image &image,const FunctionCode &code,FunctionBody &bod
 // the memory access. Scan just a few adjacent display rows. Do not cross
 // labels, implicit uses, memory-dependent definitions or grouped actions.
 // Keep the original rows for the detailed view and paging.
-void compact_store(const Image &image,const FunctionCode &code,FunctionBody &body,std::size_t size,
-                   std::size_t &id,std::size_t &kept,unsigned &budget) {
+void compact_store(const Image &image,const FunctionCode &code,CompactRows &rows,std::size_t &id,unsigned &budget) {
+    auto &body=rows.body;
+    auto &kept=rows.kept;
     const auto &row=body.compact_at(id);
     const auto &op=*row.op;
     const auto &src=op.ops[1];
@@ -4976,11 +4940,10 @@ void compact_store(const Image &image,const FunctionCode &code,FunctionBody &bod
     const auto reg=full_register(src.reg.value);
     if (reg<ZYDIS_REGISTER_RAX || reg>ZYDIS_REGISTER_R15 || reg==ZYDIS_REGISTER_RSP ||
         uses_address(op.ops[0],reg)) return;
-    auto &index=body.compact_rows;
     auto next=row.rva;
     for (auto k=kept;k && kept-k<12;) {
         --k;
-        const auto &step=body.compact_at(index.empty() ? k : index[k]);
+        const auto &step=body.compact_at(rows.id_at(k));
         if (!simple(step) || step.indented!=row.indented || step.rva+step.op->ins.length!=next) return;
         const auto &ins=step.op->ins;
         const auto &d=step.op->ops[0],&s=step.op->ops[1];
@@ -5003,15 +4966,13 @@ void compact_store(const Image &image,const FunctionCode &code,FunctionBody &bod
         if (address.empty()) return;
         auto bytes=byte_literal(*literal,src.size);
         auto text=std::move(address)+"="+(bytes.empty() ? integer(*literal) : bytes);
-        if (index.empty()) {
-            index.resize(size);
-            for (std::size_t i=0;i<size;++i) index[i]=i;
-        }
-        for (auto j=k+1;j<kept;++j) index[j-1]=index[j];
+        BodyRow merged{.rva=row.rva,.kind=BodyRowKind::Text,.indented=row.indented,.op=nullptr,.text=std::move(text)};
+        body.include_source(merged,rows.id_at(k));
+        body.include_source(merged,id);
+        rows.materialize();
+        for (auto j=k+1;j<kept;++j) rows.ids[j-1]=rows.ids[j];
         --kept;
-        id=body.rows.size()+body.alternatives.size();
-        body.alternatives.push_back({.rva=row.rva,.kind=BodyRowKind::Text,.indented=row.indented,
-                                     .op=nullptr,.text=std::move(text)});
+        id=rows.add(std::move(merged));
         return;
     }
 }
@@ -5231,26 +5192,14 @@ std::optional<unsigned> fold_import_setup(const Image &image,const FunctionCode 
     return grouped ? 0u : signature.count;
 }
 
-// The packed row already spans the physical MOVs. Preserve any extra
-// evidence (such as a state transition leading to the first copy) by
-// its original row ID before the compact index is overwritten.
-void inherit_move_sources(FunctionBody &body,BodyRow &packed,const auto &id_at,
-                          std::size_t first,unsigned count) {
-    if (!body.track_sources) return;
-    for (unsigned j=0;j<count;++j) {
-        const auto id=id_at(first+j);
-        const auto &input=body.compact_at(id);
-        if (input.source_rows || input.projected_calls) body.include_source(packed,id);
-    }
-}
-
 void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (image.project || code.overlap) return;
     compact_saves(image,code,body);
     unsigned stores=code.fragment || code.windowed || !code.partial.empty() ? 0 : 32;
-    auto &index=body.compact_rows;
-    const auto size=index.empty() ? body.rows.size() : index.size();
-    auto id_at=[&](std::size_t i){return index.empty() ? i : index[i];};
+    CompactRows rows{body};
+    const auto size=rows.size;
+    auto &kept=rows.kept;
+    auto id_at=[&](std::size_t i){return rows.id_at(i);};
     auto plain=[&](const BodyRow &r) {
         return r.kind==BodyRowKind::Statement && r.count==1 && r.compact_count==1 &&
                !r.compact_exit() && r.region==RegionForm::None && r.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
@@ -5258,21 +5207,13 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
                !r.op->folded && r.op->ins.operand_count_visible==2 && r.op->ins.address_width==64 &&
                !(r.op->ins.attributes&special_prefix) && !code.transfers.contains(r.rva);
     };
-    auto ensure_index=[&](std::size_t length) {
-        if (!index.empty()) return;
-        index.resize(length);
-        for (std::size_t i=0;i<length;++i) index[i]=i;
-    };
     unsigned copies=0;
-    std::size_t kept=0;
     // In a threaded interpreter the same mapping can occur at dozens of
     // jumps. Keep the first full listing. Later jumps retain their own
     // selector and address, and remain independently addressable by slot.
     using TableKey=std::tuple<std::uint32_t,std::uint32_t,bool,bool>;
     std::map<TableKey,std::uint32_t> listed;
-    for (std::size_t i=0;i<size;) {
-        auto id=id_at(i);
-        const auto &first=body.compact_at(id);
+    rows.run([&](std::size_t i,std::size_t id,const BodyRow &first)->unsigned {
         unsigned n=1;
         if (first.kind==BodyRowKind::SwitchPage) {
             auto &row=body.compact_at(id);
@@ -5300,12 +5241,9 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
                         auto text=std::string(table.prefix ? "known slots " : table.possible() ? "possible table " : "switch ")+
                             table.selector+" at +0x"+hex_rva(selector)+" = +0x"+hex_rva(prior->second)+"[*]";
                         if (first.compact_label) text.insert(0,"L"+hex_rva(first.rva)+": ");
-                        ensure_index(size);
-                        index[kept++]=body.rows.size()+body.alternatives.size();
-                        body.alternatives.push_back({.rva=first.rva,.kind=BodyRowKind::Text,
+                        rows.emit({.rva=first.rva,.kind=BodyRowKind::Text,
                             .compact_label=first.compact_label,.indented=first.indented,.op=nullptr,.text=std::move(text)});
-                        i+=pages;
-                        continue;
+                        return pages;
                     }
                 }
             }
@@ -5315,18 +5253,19 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
         } else if (!i && size>=3 && first.kind==BodyRowKind::Stack) {
             const auto entry=body.split_entry ? body.split_entry : code.ops.begin()->first;
             if (const auto bytes=enter_size(code,entry,first,body.compact_at(id_at(1)),body.compact_at(id_at(2)))) {
-                id=body.rows.size()+body.alternatives.size();
                 auto text="enter "+std::to_string(*bytes);
                 if (first.compact_label) text.insert(0,"L"+hex_rva(first.rva)+": ");
-                body.alternatives.push_back({.rva=first.rva,.kind=BodyRowKind::Text,
-                    .op=nullptr,.text=std::move(text)});
+                BodyRow merged{.rva=first.rva,.kind=BodyRowKind::Text,.op=nullptr,.text=std::move(text)};
                 n=*bytes ? 3 : 2;
+                rows.sources(merged,i,n);
+                id=rows.add(std::move(merged));
                 if (!*bytes) ++body.entry_savings;
             }
         } else if (i+1<size && plain(first)) {
             const unsigned m=first.op->ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY ? 0 : 1;
             const auto &mem=first.op->ops[m];
             const auto base=mem.type==ZYDIS_OPERAND_TYPE_MEMORY ? mem.mem.base : ZYDIS_REGISTER_NONE;
+            if (mem.type==ZYDIS_OPERAND_TYPE_REGISTER && first.op->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) ++copies;
             if (base>=ZYDIS_REGISTER_RAX && base<=ZYDIS_REGISTER_R15 && (mem.size==32 || mem.size==64)) {
                 unsigned used=0;
                 bool saved=false;
@@ -5360,14 +5299,12 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
                 // the offset and its own evidence row directly searchable.
                 if (n<3) n=1;
                 else {
-                    id=body.rows.size()+body.alternatives.size();
-                    body.alternatives.push_back({.rva=first.rva,.kind=BodyRowKind::MoveList,
+                    id=rows.add({.rva=first.rva,.kind=BodyRowKind::MoveList,
                         .count=static_cast<std::uint8_t>(n),.compact_label=first.compact_label,
                         .saved_input=saved,.indented=first.indented,.op=first.op,.text={}});
-                    inherit_move_sources(body,body.alternatives.back(),id_at,i,n);
+                    rows.sources(body.alternatives.back(),i,n,true);
                 }
             }
-            if (mem.type==ZYDIS_OPERAND_TYPE_REGISTER && first.op->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) ++copies;
         }
         // Preserve any existing move list. A literal substitution must
         // never split a run of adjacent stores into separate lines.
@@ -5378,29 +5315,19 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
         if (n==1 && stores && kept && first.kind==BodyRowKind::Statement &&
             first.op && first.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
             first.op->ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY)
-            compact_store(image,code,body,size,id,kept,stores);
-        bool replaced=false;
+            compact_store(image,code,rows,id,stores);
         if (n==1 && id<body.rows.size() && body.rows[id].op &&
             body.rows[id].op->ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
-            if (const auto count=fold_import_setup(image,code,body,kept,id)) {
-                ensure_index(size);
-                kept-=*count;
-                replaced=true;
-            }
+            if (const auto count=fold_import_setup(image,code,body,kept,id)) kept-=*count;
         }
-        if (n>1) ensure_index(size);
-        if (!index.empty() && (kept!=i || n>1 || replaced)) index[kept]=id;
-        ++kept;
-        i+=n;
-    }
-    if (kept<size) index.resize(kept);
+        rows.keep(id);
+        return n;
+    });
     // Literal stores can look back across independent copies. Leave
     // those rows intact until every store has inspected its inputs.
     if (copies<3 || !code.local_branches_known() || code.windowed || code.fragment) return;
-    std::size_t out=0;
-    for (std::size_t i=0;i<kept;) {
-        auto id=id_at(i);
-        const auto &first=body.compact_at(id);
+    CompactRows pass{body};
+    pass.run([&](std::size_t i,std::size_t id,const BodyRow &first)->unsigned {
         unsigned n=1;
         if (i+2<kept && plain(first) && first.op->ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
             // Multiple reads of one source are fine. Never combine
@@ -5423,26 +5350,22 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
             }
             if (n<3) n=1;
             else {
-                id=body.rows.size()+body.alternatives.size();
-                body.alternatives.push_back({.rva=first.rva,.kind=BodyRowKind::MoveList,
+                id=pass.add({.rva=first.rva,.kind=BodyRowKind::MoveList,
                     .count=static_cast<std::uint8_t>(n),.compact_label=first.compact_label,
                     .indented=first.indented,.op=first.op,.text={}});
-                inherit_move_sources(body,body.alternatives.back(),id_at,i,n);
+                pass.sources(body.alternatives.back(),i,n,true);
             }
         }
-        if (n>1) ensure_index(kept);
-        if (out!=i || n>1) index[out]=id;
-        ++out;
-        i+=n;
-    }
-    if (out<kept) index.resize(out);
+        pass.keep(id);
+        return n;
+    });
 }
 
 // Remove a whole literal setup only when the rendered load overwrites
 // its own index. Follow the actual instruction sequence as well as the
 // displayed rows. A folded pointer load may include a separate base reload.
-void trim_index_setup(const FunctionCode &code,FunctionBody &body,const BodyRow &load,
-                      std::size_t size,std::size_t &kept) {
+void trim_index_setup(const FunctionCode &code,CompactRows &rows,const BodyRow &load) {
+    auto &kept=rows.kept;
     const auto &op=*load.op;
     const auto &dst=op.ops[0],&src=op.ops[1];
     if (load.compact_label || load.compact_count!=1 || load.count!=1 ||
@@ -5464,11 +5387,10 @@ void trim_index_setup(const FunctionCode &code,FunctionBody &body,const BodyRow 
     if (pointer) {
         if (!base_reload(it->second) || std::next(it)==code.ops.end() || &std::next(it)->second!=&op) return;
     } else if (&it->second!=&op) return;
-    auto &index=body.compact_rows;
     bool reload=false;
     for (auto k=kept;k && kept-k<16;) {
         --k;
-        const auto &row=body.compact_at(index.empty() ? k : index[k]);
+        const auto &row=rows.body.compact_at(rows.id_at(k));
         if ((row.kind!=BodyRowKind::Statement && row.kind!=BodyRowKind::Update) ||
             row.compact_count!=1 || row.compact_exit() || row.compact_label || row.saved_input ||
             row.region!=RegionForm::None || row.indented!=load.indented || !row.count) return;
@@ -5499,11 +5421,8 @@ void trim_index_setup(const FunctionCode &code,FunctionBody &body,const BodyRow 
         if (it->first!=row.rva) return;
         if (!seed) continue;
         if (reload) {
-            if (index.empty()) {
-                index.resize(size);
-                for (std::size_t j=0;j<size;++j) index[j]=j;
-            }
-            index[k]=index[kept-1];
+            rows.materialize();
+            rows.ids[k]=rows.ids[kept-1];
         }
         kept=k+reload;
         return;
@@ -5561,10 +5480,10 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
         (dispatch_only && (code.partial!="interrupt transfer" || code.switches.empty() ||
                            code.breakpoints==FunctionCode::Breakpoints::Unknown)) ||
         (calls_only && !local_setters && !window_inputs)) return;
-    auto &index=body.compact_rows;
-    const auto size=index.empty() ? body.rows.size() : index.size();
-    auto id_at=[&](std::size_t i) {return index.empty() ? i : index[i];};
-    std::size_t kept=0;
+    CompactRows rows{body};
+    const auto size=rows.size;
+    auto &kept=rows.kept;
+    auto id_at=[&](std::size_t i){return rows.id_at(i);};
     unsigned budget=calls_only ? 0 : 32,switch_budget=512;
     std::map<std::uint32_t,unsigned> landings;
     const auto unused_after_jump=[&](const BodyRow &call) -> unsigned {
@@ -5578,12 +5497,9 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
         if (landings.size()>=16) return 0;
         return landings.emplace(*jump.direct,unused_win64_inputs(image,listing,*jump.direct)).first->second;
     };
-    bool replaced=false;
-    std::size_t raw=0;
     const auto trim_switch=[&](const BodyRow &row) {
         const auto start=switch_setup(image,code,row.rva,switch_budget);
         auto prior=kept;
-        std::size_t removed_raw=0;
         while (prior && start<row.rva) {
             const auto &r=body.compact_at(id_at(--prior));
             if (r.rva<start || r.rva>=row.rva || r.compact_label || r.indented!=row.indented ||
@@ -5591,17 +5507,14 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 (r.kind!=BodyRowKind::Statement && r.kind!=BodyRowKind::Assembly &&
                  r.kind!=BodyRowKind::Update && r.kind!=BodyRowKind::Copy && r.kind!=BodyRowKind::PointerLoad))
                 break;
-            removed_raw+=r.kind==BodyRowKind::Assembly;
             if (r.rva==start) {
                 kept=prior;
-                raw-=removed_raw;
                 break;
             }
         }
     };
-    for (std::size_t i=0;i<size;++i) {
-        auto id=id_at(i);
-        const auto &first=body.compact_at(id);
+    rows.run([&](std::size_t i,std::size_t id,const BodyRow &first) {
+        const auto start=i;
         if (calls_only && first.kind!=BodyRowKind::ForwardCall) {
             // Keep unrelated rows unchanged in a window with remote edges.
         } else if (first.kind==BodyRowKind::SwitchPage || dispatch_only) {
@@ -5613,8 +5526,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
             ((first.kind==BodyRowKind::Text && first.text=="while (true) {") ||
              (first.conditional() && (first.region==RegionForm::While || first.region==RegionForm::WhileTaken)))) {
             if (auto header=loop_test(image,code,body,first,i,size)) {
-                id=body.rows.size()+body.alternatives.size();
-                body.alternatives.push_back(std::move(*header));
+                id=rows.add(std::move(*header));
             }
         } else if (i+1<size && !code.windowed && (first.kind==BodyRowKind::Assembly ||
                    (first.kind==BodyRowKind::Vector && first.op->ins.mnemonic==ZYDIS_MNEMONIC_MOVQ) ||
@@ -5623,29 +5535,22 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
             const auto *prior=kept ? &body.compact_at(id_at(kept-1)) : nullptr;
             if ((first.kind==BodyRowKind::Assembly && compact_update(image,code,first,prior,proof,update)) ||
                 compact_vector(first,prior,update)) {
-                if (update.count>1) {
-                    --kept;
-                    if (prior->kind==BodyRowKind::Assembly) --raw;
-                }
-                id=body.rows.size()+body.alternatives.size();
-                body.alternatives.push_back(std::move(update));
-                replaced=true;
+                if (update.count>1) --kept;
+                id=rows.add(std::move(update));
             }
         } else if (i+1<size && first.kind==BodyRowKind::Statement && chained_move(first,body.compact_at(id_at(i+1)))) {
             const auto &second=body.compact_at(id_at(i+1));
-            id=body.rows.size()+body.alternatives.size();
-            body.alternatives.push_back({.rva=first.rva,.kind=BodyRowKind::Statement,.compact_count=2,
+            id=rows.add({.rva=first.rva,.kind=BodyRowKind::Statement,.compact_count=2,
                 .compact_label=first.compact_label,.saved_input=bool(first.saved_input || second.saved_input),
                 .late_preview=first.late_preview,.indented=first.indented,.op=first.op,.text={}});
-            inherit_move_sources(body,body.alternatives.back(),id_at,i,2);
+            rows.sources(body.alternatives.back(),i,2,true);
             ++i;
         } else if (i+1<size && !code.windowed && first.kind==BodyRowKind::Statement &&
                    body.compact_at(id_at(i+1)).kind==BodyRowKind::Condition) {
             if (auto latch=advance_test(image,code,first,body.compact_at(id_at(i+1)))) {
                 body.include_source(*latch,id);
                 body.include_source(*latch,id_at(i+1));
-                id=body.rows.size()+body.alternatives.size();
-                body.alternatives.push_back(std::move(*latch));
+                id=rows.add(std::move(*latch));
                 ++i;
             }
         } else if (first.op && first.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
@@ -5667,8 +5572,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                         if (first.projected_calls && !first.source_rows) body.include_source(chain,id);
                     }
                     --kept;
-                    id=body.rows.size()+body.alternatives.size();
-                    body.alternatives.push_back(std::move(chain));
+                    id=rows.add(std::move(chain));
                 }
             }
             const auto &call=body.compact_at(id);
@@ -5714,48 +5618,32 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                             (local_setters || known->second.wide || (known->second.literals && known->second.literals->stack_addresses)))
                             body.projected_setups.push_back({projected_at,prepared.copies,std::move(prepared.values)});
                     }
-                    if (index.empty()) {
-                        index.resize(size);
-                        for (std::size_t j=0;j<size;++j) index[j]=j;
-                    }
+                    rows.materialize();
+                    auto &index=rows.ids;
                     auto next=kept-n;
                     for (auto j=kept-n;j<kept;++j) {
                         const auto back=kept-1-j;
                         if (prepared.remove_rows&(1u<<back)) {
                             merged.saved_input|=preceding[back]->saved_input;
                             body.include_source(merged,index[j]);
-                            if (preceding[back]->kind==BodyRowKind::Assembly) --raw;
                         } else index[next++]=index[j];
                     }
                     kept=next;
                 }
                 const auto input=id;
                 const auto test=result_used ? id_at(i+1) : UINT32_MAX;
-                id=body.rows.size()+body.alternatives.size();
-                body.alternatives.push_back(std::move(merged));
+                id=rows.add(std::move(merged));
                 body.project_call(body.alternatives.back(),projected_at,input,test);
                 if (result_used) ++i;
             }
         }
         const auto &row=body.compact_at(id);
         if (!dispatch_only && !calls_only && kept && row.op && row.op->fixed_index)
-            trim_index_setup(code,body,row,size,kept);
-        raw+=row.kind==BodyRowKind::Assembly || row.short_assembly();
-        if (row.has_action()) {
-            const auto &action=body.compact_at(row.inline_action-1);
-            raw+=action.kind==BodyRowKind::Assembly || action.short_assembly();
-        }
-        if (kept<i || id!=id_at(i)) {
-            if (index.empty()) {
-                index.resize(size);
-                for (std::size_t j=0;j<size;++j) index[j]=j;
-            }
-            index[kept]=id;
-        }
-        ++kept;
-    }
-    if (kept<size) index.resize(kept);
-    if (kept<size || replaced) body.compact_assembly=raw!=0;
+            trim_index_setup(code,rows,row);
+        rows.assembly_changed|=kept!=i || id!=id_at(i);
+        rows.keep(id);
+        return i+1-start;
+    });
 }
 
 // Exact on short bodies. On longer bodies each sampled row represents a

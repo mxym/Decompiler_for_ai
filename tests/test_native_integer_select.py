@@ -208,6 +208,11 @@ def cases(exe, path):
         # EAX clears the high half. RAX+5 can then be larger than UINT32_MAX.
         ("41 83 f9 25 19 c0 48 83 c0 05", "rax=(u32(r9d) < 37 ? 0x100000004 : 5)"),
         ("48 f7 d8 48 19 c0 f7 d0 48 83 e0 03", "rax=(!rax ? 3 : 0)"),
+        # Width-specific shift after the mask. Include the five/six-bit count masks.
+        ("83 f9 01 19 c0 c1 e8 1f", "eax=(!ecx)"),
+        ("48 83 f9 01 48 19 c0 48 c1 e8 3c", "rax=(!rcx ? 15 : 0)"),
+        ("83 f9 01 19 c0 c1 e0 24", "eax=(!ecx ? 0xfffffff0 : 0)"),
+        ("83 f9 01 19 c0 c1 f8 04", "eax=-(!ecx)"),
     ]
     bad = [
         ("89 c8 f7 d8 0f 48 c2", "cmovs"),               # different positive source
@@ -222,6 +227,8 @@ def cases(exe, path):
         ("f7 d8 18 c0", "sbb"),                          # NEG affected more than AL
         ("f6 dc 18 c0", "sbb"),                          # AH is live
         ("83 f9 01 19 c0 0f 92 c2", "sbb"),             # borrow observed
+        ("83 f9 01 19 c0 c1 e8 20 0f 92 c2", "sbb"),    # zero-effective shift preserves CF
+        ("83 f9 01 19 c0 c1 e8 01 0f 92 c2", "shr"),    # shift flags escape
         ("83 f9 01 19 c0 ff c1 0f 92 c2", "sbb"),       # INC preserves CF
         ("83 f9 01 19 c8", "sbb"),                       # different register
         ("64 83 39 01 19 c0", "sbb"),                    # segment base

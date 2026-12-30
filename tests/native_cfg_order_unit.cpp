@@ -1,5 +1,6 @@
 // Independent reachability oracle for the two CFG projections.
 #include "native_function.hpp"
+#include "native_compact_rows.hpp"
 #include "native_exception.hpp"
 #include "native_liveness.hpp"
 #include "native_input_ssa.hpp"
@@ -22,6 +23,50 @@ using Graph=std::array<unsigned,count>;
 
 void require(bool value,const char *what) {
     if (!value) throw std::runtime_error(what);
+}
+
+void compact_coordinates() {
+    using K=BodyRowKind;
+    FunctionBody body;
+    body.track_sources=true;
+    for (unsigned i=0;i<6;++i)
+        body.rows.push_back({.rva=i,.kind=i==4 ? K::Assembly : K::Text,.op=nullptr,.text=std::to_string(i)});
+    CompactRows identity{body};
+    identity.run([](auto,auto,auto &) {return 0u;});
+    require(body.compact_rows.empty() && body.alternatives.empty(),"identity leaves the index implicit");
+    // Merge a pair, schedule a future condition, and retain its raw
+    // action. Reallocation cannot change the original source IDs.
+    CompactRows first{body};
+    first.run([&](std::size_t i,std::size_t id,const BodyRow &) {
+        if (!i) {
+            BodyRow pair{.rva=0,.kind=K::Text,.op=nullptr,.text="pair"};
+            first.sources(pair,0,2);
+            first.emit(std::move(pair));
+            first.replace(3,{.rva=3,.kind=K::Condition,.inline_action=5,.op=nullptr,.text={}});
+            first.assembly_changed=true;
+            return 2u;
+        }
+        if (i==3) {
+            first.keep(id);
+            return 2u;
+        }
+        return 0u;
+    });
+    require(body.compact_rows==std::vector<std::size_t>{6,2,7,5} && body.compact_assembly==true,
+            "deferred and inline rows retain their coordinates");
+    require(body.view_size(false)==6 && body.view_at(false,1).text=="1" &&
+            body.view_at(true,0).text=="pair" && body.source_links.size()==2 &&
+            body.source_links[1].input==1 && body.source_links[0].input==0,"compact evidence and original view");
+    CompactRows second{body};
+    second.run([&](std::size_t i,std::size_t,const BodyRow &) {
+        if (i!=2) return 0u;
+        --second.kept;
+        second.emit({.rva=2,.kind=K::Text,.op=nullptr,.text="two"});
+        second.assembly_changed=true;
+        return 1u;
+    });
+    require(body.compact_rows==std::vector<std::size_t>{6,8,5} && body.compact_assembly==false,
+            "preceding row consumption recomputes assembly without renumbering");
 }
 
 // Production paths consume the same transfer through different
@@ -680,6 +725,7 @@ void partition() {
 
 int main() {
     try {
+        compact_coordinates();
         value_domains();
         integer_predicates();
         input_equations();

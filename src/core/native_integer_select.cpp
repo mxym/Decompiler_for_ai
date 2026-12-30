@@ -1,8 +1,10 @@
 #include "native_integer_select.hpp"
+#include "native_compact_rows.hpp"
 #include "native_use.hpp"
 #include <algorithm>
 #include <array>
-#include <numeric>
+#include "native_micro_ir.hpp"
+#include "native_value_bits.hpp"
 
 namespace dfa::native {
 namespace {
@@ -18,11 +20,11 @@ bool gpr(const Operand &a) {
            enclosing64(a.reg.value)!=ZYDIS_REGISTER_RSP;
 }
 bool imm(const Operand &a) { return a.type==ZYDIS_OPERAND_TYPE_IMMEDIATE; }
-U mask(unsigned bits) { return ~U{}>>(64-bits); }
+
 std::string reg(const Operand &a) { return ZydisRegisterGetString(a.reg.value); }
 std::string integer(U v) { return v<1000 ? std::to_string(v) : "0x"+hex_rva(v); }
 std::string literal(U v,unsigned bits) {
-    if (v==mask(bits)) return "-1";
+    if (v==fixed_width::low(bits)) return "-1";
     return v<=255 ? std::to_string(v) : "0x"+hex_rva(v);
 }
 
@@ -49,25 +51,18 @@ struct Results {
         const auto &a=op.ops[0];
         if (a.reg.value!=output->reg.value && !(a.size>=32 && output->size>=32 &&
             enclosing64(a.reg.value)==enclosing64(output->reg.value))) return false;
-        const auto m=op.ins.mnemonic;
-        const bool unary=m==ZYDIS_MNEMONIC_NOT || m==ZYDIS_MNEMONIC_NEG ||
-                         m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC;
-        if (!unary && (op.ins.operand_count_visible!=2 || !imm(op.ops[1]))) return false;
-        const auto b=unary ? 0 : op.ops[1].imm.value.u;
+        const auto count=op.ins.operand_count_visible;
+        if ((count!=1 && (count!=2 || !imm(op.ops[1]))) ||
+            !(a.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
+            micro::shift_write(op.ins,op.ops)!=micro::ShiftWrite::Written) return false;
+        using V=fixed_width::Facts;
         for (auto &v:values) {
-            switch (m) {
-            case ZYDIS_MNEMONIC_NOT: v=~v; break;
-            case ZYDIS_MNEMONIC_NEG: v=0-v; break;
-            case ZYDIS_MNEMONIC_INC: ++v; break;
-            case ZYDIS_MNEMONIC_DEC: --v; break;
-            case ZYDIS_MNEMONIC_AND: v&=b; break;
-            case ZYDIS_MNEMONIC_OR:  v|=b; break;
-            case ZYDIS_MNEMONIC_XOR: v^=b; break;
-            case ZYDIS_MNEMONIC_ADD: v+=b; break;
-            case ZYDIS_MNEMONIC_SUB: v-=b; break;
-            default: return false;
-            }
-            v&=mask(a.size);
+            const auto input=V::exact(v);
+            const auto next=count==1 ?
+                fixed_width::unary<V>(op.ins.mnemonic,a.size,[&]{return input;}) :
+                V::arithmetic(op.ins.mnemonic,a.size,input,V::exact(op.ops[1].imm.value.u));
+            if (!next.full()) return false;
+            v=next.value;
         }
         output=&a;
         return true;
@@ -86,7 +81,7 @@ std::optional<std::string> register_condition(const FunctionOp &cmp,ZydisMnemoni
         cmp.ins.operand_count_visible!=2 || cmp.object_inputs[0] || cmp.object_inputs[1] ||
         !gpr(a) || (!imm(b) && !gpr(b)) || branch==ZYDIS_MNEMONIC_INVALID ||
         !comparison_supported(cmp,branch)) return {};
-    const auto value=imm(b) ? std::optional<U>{b.imm.value.u&mask(a.size)} : std::nullopt;
+    const auto value=imm(b) ? std::optional<U>{b.imm.value.u&fixed_width::low(a.size)} : std::nullopt;
     auto left=reg(a),right=value ? integer(*value) : reg(b);
     if (branch==ZYDIS_MNEMONIC_JZ || branch==ZYDIS_MNEMONIC_JNZ) {
         const bool zero=(branch==ZYDIS_MNEMONIC_JZ)!=inverse;
@@ -307,7 +302,7 @@ struct Rows {
             return inverse ? "!"+reg(a) : reg(a)+" != 0";
         }
         const auto &b=op.ops[1];
-        const auto rhs=imm(b) ? std::optional<U>{b.imm.value.u&mask(a.size)} : std::nullopt;
+        const auto rhs=imm(b) ? std::optional<U>{b.imm.value.u&fixed_width::low(a.size)} : std::nullopt;
         // A comparison may load from the old destination itself. Keep
         // that read once, before the write. The unsigned comparison
         // supplies the load width except in a Boolean test.
@@ -360,15 +355,15 @@ struct Rows {
         const bool sub=next->ins.mnemonic==ZYDIS_MNEMONIC_SBB;
         if (imm(src)) {
             if (op.ins.mnemonic!=ZYDIS_MNEMONIC_CMP) return {};
-            const auto value=src.imm.value.u&mask(dst.size);
-            if (value && value!=mask(dst.size)) return {};
+            const auto value=src.imm.value.u&fixed_width::low(dst.size);
+            if (value && value!=fixed_width::low(dst.size)) return {};
             const auto cond=carry(op,value!=0);
             if (!cond) return {};
             const bool lower=sub!=(value!=0);
             auto lhs=reg(dst);
             if (initial) {
                 const auto &input=initial->ops[1];
-                const auto from=imm(input) ? literal(input.imm.value.u&mask(dst.size),dst.size) : reg(input);
+                const auto from=imm(input) ? literal(input.imm.value.u&fixed_width::low(dst.size),dst.size) : reg(input);
                 lhs+="=";
                 if (from!="0") lhs+=from+(lower ? "-" : "+");
                 else if (lower) lhs+="-";
@@ -385,7 +380,7 @@ struct Rows {
             if (!replaced && !dead_from(image,code,row(pos).rva+next->ins.length,input)) return {};
         }
         // SBB x,x is -CF at the encoded width.
-        Results pair{&dst,{0,mask(dst.size)}};
+        Results pair{&dst,{0,fixed_width::low(dst.size)}};
         const auto n=extend(pair,pos+1,row(pos).rva+next->ins.length);
         const auto &[result,value]=pair;
         const bool invert=!value[1] && value[0];
@@ -393,7 +388,7 @@ struct Rows {
         if (!cond || value[0]==value[1]) return {};
         const auto yes=value[!invert],no=value[invert];
         const auto lhs=reg(*result)+"=";
-        if (!no && (yes==mask(result->size) || yes==1))
+        if (!no && (yes==fixed_width::low(result->size) || yes==1))
             return Line{lhs+(yes==1 ? "(" : "-(")+*cond+")",n};
         return Line{lhs+"("+*cond+" ? "+literal(yes,result->size)+" : "+literal(no,result->size)+")",n};
     }
@@ -413,72 +408,48 @@ struct Rows {
 void compact_integer_selects(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (image.project || code.fragment || code.overlap || code.windowed || !code.partial.empty() ||
         !code.operand_names.empty() || (!body.inline_assembly && !body.has_short_assembly)) return;
-    auto &ids=body.compact_rows;
-    const auto size=ids.empty() ? body.rows.size() : ids.size();
-    const auto initial=body.alternatives.size();
-    std::size_t kept=0;
-    const auto ensure_index=[&]() {
-        if (!ids.empty()) return;
-        ids.resize(size);
-        std::iota(ids.begin(),ids.end(),std::size_t{});
-    };
-    const auto append=[&](BodyRow row) {
-        ensure_index();
-        ids[kept++]=body.rows.size()+body.alternatives.size();
-        body.alternatives.push_back(std::move(row));
-    };
-    for (std::size_t i=0;i<size;++i) {
-        const auto id=ids.empty() ? i : ids[i];
-        const auto &first=body.compact_at(id);
+    CompactRows output{body};
+    output.run([&](std::size_t i,std::size_t id,const BodyRow &first)->std::size_t {
         const auto m=first.op ? first.op->ins.mnemonic : ZYDIS_MNEMONIC_INVALID;
         const bool compare=m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST;
-        if (first.op && (first.kind==Kind::Assembly || first.kind==Kind::ShortAssembly) && i+1<size) {
+        const Rows matches{image,code,body,output.ids,i,output.size};
+        if (first.op && (first.kind==Kind::Assembly || first.kind==Kind::ShortAssembly) && i+1<output.size) {
             const auto distance=compare ? 2u : 1u;
-            const auto *prior=kept ? &body.compact_at(ids.empty() ? kept-1 : ids[kept-1]) : nullptr;
+            const auto *prior=output.kept ? &body.compact_at(output.id_at(output.kept-1)) : nullptr;
             bool single_loop=false;
-            if (auto row=Rows{image,code,body,ids,i,size}.branch(distance,prior,single_loop)) {
-                if (single_loop) --kept;
-                if (body.track_sources)
-                    for (unsigned n=0;n<=distance;++n) body.include_source(*row,ids.empty() ? i+n : ids[i+n]);
-                append(std::move(*row));
-                i+=distance;
-                continue;
+            if (auto row=matches.branch(distance,prior,single_loop)) {
+                if (single_loop) --output.kept;
+                output.sources(*row,i,distance+1);
+                output.emit(std::move(*row));
+                output.assembly_changed=true;
+                return distance+1;
             }
             if (compare) {
-                if (auto pair=Rows{image,code,body,ids,i,size}.capture()) {
+                if (auto pair=matches.capture()) {
                     body.include_source(pair->saved,id);
-                    append(std::move(pair->saved));
-                    for (unsigned n=1;n<pair->distance;++n) ids[kept++]=ids[i+n];
-                    append(std::move(pair->branch));
-                    i+=pair->distance;
-                    continue;
+                    output.emit(std::move(pair->saved));
+                    for (unsigned n=1;n<pair->distance;++n) output.keep(output.id_at(i+n));
+                    output.emit(std::move(pair->branch));
+                    output.assembly_changed=true;
+                    return pair->distance+1;
                 }
             }
         }
         if (body.inline_assembly && (compare || m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_MOV)) {
-            if (auto line=Rows{image,code,body,ids,i,size}.simplify()) {
-                ensure_index();
-                if (line->keep_copy) ids[kept++]=id;
-                const auto &anchor=line->keep_copy ? body.compact_at(ids[i+1]) : first;
+            if (auto line=matches.simplify()) {
+                const auto kept=unsigned(line->keep_copy);
+                const auto &anchor=body.compact_at(output.id_at(i+kept));
                 if (anchor.compact_label) line->text.insert(0,"L"+hex_rva(anchor.rva)+": ");
                 BodyRow merged{.rva=anchor.rva,.kind=Kind::Text,.indented=anchor.indented,
                                .op=nullptr,.text=std::move(line->text)};
-                if (body.track_sources)
-                    for (unsigned n=line->keep_copy;n<line->count;++n) body.include_source(merged,ids[i+n]);
-                append(std::move(merged));
-                i+=line->count-1;
-                continue;
+                output.sources(merged,i+kept,line->count-kept);
+                if (kept) output.keep(id);
+                output.emit(std::move(merged));
+                output.assembly_changed=true;
+                return line->count;
             }
         }
-        if (!ids.empty()) ids[kept]=id;
-        ++kept;
-    }
-    if (initial==body.alternatives.size()) return;
-    ids.resize(kept);
-    const auto raw=[](const BodyRow &r){return r.kind==Kind::Assembly || r.short_assembly();};
-    body.compact_assembly=std::any_of(ids.begin(),ids.end(),[&](auto id) {
-        const auto &row=body.compact_at(id);
-        return raw(row) || (row.has_action() && raw(body.compact_at(row.inline_action-1)));
+        return 0;
     });
 }
 }
