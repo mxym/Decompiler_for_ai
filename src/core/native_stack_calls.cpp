@@ -1787,15 +1787,17 @@ struct Submission : State {
         return dst.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.mem.base==ZYDIS_REGISTER_RSP &&
                frame_slot(dst,ins.address_width) && (prologue || dst.mem.disp.value>=first);
     }
-    bool forwards(const WinStackWidths &widths,unsigned n) const {
+    unsigned forwarded_prefix(const WinStackWidths &widths,unsigned n) const {
         if (!moves || !n || n>slots || !closed || skew || room<first+8*n || reset || assigned ||
-            original()!=15 || duplicates || frame_unknown || escaped || unbounded_store || unplaced(n))
-            return false;
+            original()!=15 || duplicates || frame_unknown || escaped || unbounded_store || unplaced(n)) return 0;
+        unsigned copied=0;
         for (unsigned i=0;i<n;++i) {
             const auto &arg=argument(i);
-            if (!arg.same_input || !arg.exact(widths[i])) return false;
+            if (!arg.exact(widths[i])) return 0;
+            if (arg.same_input && copied==i) ++copied;
+            else if (arg.forwarded || arg.same_input) return 0;
         }
-        return true;
+        return copied;
     }
 };
 using Submissions=std::map<U32,Submission>;
@@ -2980,7 +2982,7 @@ bool confirm_forwarded_peer(const Image &image,const FunctionCFG &cfg,U32 pc,con
     if (trial.required || trial.vectors || std::ranges::find(trial.bits,0)!=trial.bits.end()) return false;
     project_peer(image,cfg,false,cache,trial.consumed_bank);
     const auto it=cache->submissions.find(pc);
-    return it!=cache->submissions.end() && it->second.forwards(trial.stack,count);
+    return count && it!=cache->submissions.end() && it->second.forwarded_prefix(trial.stack,count)==count;
 }
 
 bool confirm_stack_peer(const Image &image,const FunctionCFG &cfg,U32 pc,
@@ -3924,90 +3926,91 @@ struct WinStackCalls::Index {
         return true;
     }
 
-    // Forwarding all four integer registers can leave a site-only
-    // proposal without a single fresh setter. A straight wrapper still
-    // supplies a concrete group when it copied every entry stack slot
-    // to the identical outgoing offset. Recheck all physical consumers
-    // and require a different caller to prepare the same inputs.
-    bool copied_submission(const Image &image,U32 target,U32 entry,const Submission &s,
-                           const CallInputs &layout,const Binding &binding) {
+    // Original integer inputs must reach real consumers. Reuse the
+    // submission and entry projections both for an unchanged prefix
+    // and for wrappers forwarding the whole register bank.
+    bool forwarded_submission(const Image &image,U32 target,U32 entry,const Submission &s,
+                              const CallInputs &layout,Binding &binding) {
         const auto &trial=layout.trial;
-        const auto &use=binding.use;
+        auto &use=binding.use;
+        if (!trial || !trial.stack[0] || trial.holes || trial.recursive || trial.forwardable ||
+            trial.typed_setup || layout.encoded || layout.required || layout.entry_reads || !use.open ||
+            (image.has_entry() && image.pe.entry_rva==entry)) return false;
         const bool direct=trial.site_only && !trial.peers && !trial.required && !trial.relayed;
         const bool relay=!trial.site_only && trial.peers && trial.required==1 && trial.relayed==1;
-        if (!trial || (!direct && !relay) || trial.holes ||
-            trial.recursive || trial.forwardable || trial.typed_setup || !trial.stack[0] ||
-            layout.stack_use || layout.encoded || layout.required || layout.entry_reads ||
-            layout.count!=4 || use.vectors || use.floating || !use.open ||
-            !s.forwards(use.stack,use.count) || s.argument(use.count).possible || s.unknown_submission ||
-            (image.has_entry() && (image.pe.entry_rva==entry || image.pe.entry_rva==target)) ||
-            abi_at(image,entry).id!=AbiId::Win64 || abi_at(image,target).id!=AbiId::Win64) return false;
-        for (auto bits:use.bits) if (bits!=32 && bits!=64) return false;
-        for (unsigned i=0;i<use.count;++i)
-            if (use.stack[i]!=32 && use.stack[i]!=64) return false;
+        const bool prefix=!trial.site_only && trial.peers && trial.required==15 && !trial.relayed;
+        unsigned copied=0;
+        if (prefix) {
+            if (use.recheck || image.go_code(entry) || image.vectorcall_entry(entry) ||
+                !binding.integer_group(s,Binding::IntegerGroup::Prefix)) return false;
+        } else {
+            if ((!direct && !relay) || layout.stack_use || layout.count!=4 || use.vectors || use.floating ||
+                s.argument(use.count).possible || s.unknown_submission ||
+                (image.has_entry() && image.pe.entry_rva==target) ||
+                abi_at(image,entry).id!=AbiId::Win64 || abi_at(image,target).id!=AbiId::Win64) return false;
+            copied=s.forwarded_prefix(use.stack,use.count);
+            if (!copied || (relay && copied!=use.count)) return false;
+            for (unsigned i=0;i<use.count;++i) if (use.stack[i]!=32 && use.stack[i]!=64) return false;
+            if (copied==use.count)
+                for (auto bits:use.bits) if (bits!=32 && bits!=64) return false;
+        }
+        const bool extended=!prefix && copied<use.count;
         const auto piece=image.runtime_piece(target);
-        if (!piece || piece->handler_flags || !piece->win64_unwind || piece->entry!=target ||
-            piece->begin!=target || piece->entry_end!=piece->end) return false;
+        if (!piece || piece->handler_flags || (!prefix && (!piece->win64_unwind || piece->entry!=target ||
+            piece->begin!=target || piece->entry_end!=piece->end))) return false;
         const auto clean=[](const WinEntryReads &v) {
-            return v.complete && v.normal && v.independent_return && !v.self_call && !v.indexed &&
-                !v.conflict && !v.escaped && !v.returned_storage && !v.floating && !v.typed &&
-                !v.scalar_slots && v.bytes==v.needed;
+            return v.normal && v.independent_return && !v.self_call && !v.indexed && !v.conflict &&
+                !v.escaped && !v.returned_storage && !v.floating && !v.typed && !v.scalar_slots;
         };
         auto to=inputs(image,target,true);
-        if (!to || !clean(*to) || to->untraced || (to->saved_home && (!relay || (to->saved_home&1))))
-            return false;
+        if (!to || !clean(*to) || to->untraced) return false;
+        if (prefix) {
+            if (!to->scalar_result || to->modified) return false;
+        } else if (!to->complete || (to->saved_home && (!relay || (to->saved_home&1)))) return false;
         if (relay) {
             if (use.bits[0]!=64 || to->gpr[0]!=255 || to->demanded[0] || to->modified ||
                 !(to->through&1) || !to->scalar_result) return false;
             win64_integer_consumers(image,*to,1,forward_work,WinConsumer::FirstLoad);
         }
-        if (to->gpr!=to->demanded || !to->observed_positions(use,15,true)) return false;
-        const auto from=inputs(image,entry,true);
-        if (!from || !clean(*from) || from->saved_home || from->modified || from->bytes!=to->bytes) return false;
-        // A modified first pointer could be return storage. Require
-        // actual reads of pre-existing contents on both sides.
-        if (to->modified && (to->modified!=1 || !to->first_load ||
-                            !(to->prior_contents&from->prior_contents&1))) return false;
+        if (!to->observed_positions(use,15,!extended) ||
+            (!prefix && !extended && to->gpr!=to->demanded)) return false;
         auto proof=binding.evidence(layout,s);
         proof.projected=true;
-        const auto expected=1u<<(use.count-1);
-        if (stack_peers<(relay ? 1u : 2u)) return false;
-        if (direct) {
-            --stack_peers;
-            const auto siblings=win64_trial_peers(image,target,proof,entry);
-            if (siblings.stack_seen&~expected) return false;
-        } else if (from->gpr!=to->gpr) return false;
-        --stack_peers;
-        proof.required=15;
-        proof.excluded_owner=relay ? entry : target;
-        const auto other=win64_trial_peers(image,relay ? target : entry,proof,entry);
-        return other.stack_seen==expected && other.matching_owner && other.matching_owner!=proof.excluded_owner;
-    }
-
-    // A stopped entry walk cannot close a prototype. It can still
-    // supply positive consumers for a *particular* integer call.
-    // Require exact consumers of every GPR and every stack byte, a
-    // separate owner with the same complete stack group and no
-    // observed conflicting extent. This cannot fill an unused hole.
-    bool consumed_submission(const Image &image,U32 target,U32 entry,const State &s,
-                             const CallInputs &layout,Binding &binding) {
-        const auto &trial=layout.trial;
-        const auto &use=binding.use;
-        if (!trial || !trial.peers || !trial.stack[0] || trial.required!=15 || trial.site_only ||
-            trial.recursive || trial.relayed || trial.holes || trial.forwardable || trial.typed_setup ||
-            !use.open || use.recheck || layout.encoded || layout.required || layout.entry_reads ||
-            (image.has_entry() && image.pe.entry_rva==entry) || image.go_code(entry) ||
-            image.vectorcall_entry(entry) || !binding.integer_group(s,Binding::IntegerGroup::Prefix) ||
-            !(trial.required&~binding.fresh)) return false;
-        const auto piece=image.runtime_piece(target);
-        if (!piece || piece->handler_flags) return false;
-        const auto r=inputs(image,target,true);
-        if (!r || !r->normal || !r->independent_return || !r->scalar_result || r->returned_storage ||
-            r->conflict || r->indexed || r->escaped || r->self_call || r->untraced || r->modified ||
-            r->floating || r->typed || r->scalar_slots) return false;
-        if (!r->observed_positions(use,15,true)) return false;
-        auto proof=binding.evidence(layout,s);
-        proof.projected=proof.consumed_bank=true;
+        if (!prefix) {
+            const auto from=inputs(image,entry,true);
+            if (!from || !clean(*from) || !from->complete || from->saved_home || from->modified ||
+                from->bytes!=from->needed) return false;
+            // A modified first pointer could be return storage. Both
+            // sides must read pre-existing contents. Only the pure
+            // copy can rely on the target's unconditional load.
+            if (to->modified && (to->modified!=1 || !(to->prior_contents&from->prior_contents&1) ||
+                !(extended ? from->first_load : to->first_load))) return false;
+            if (extended) {
+                // Do not upgrade the newly appended physical stores
+                // to an arity. Require two other owners to agree.
+                for (unsigned i=0;i<to->bytes.size();++i) {
+                    if (from->bytes[i]!=(i<copied ? to->bytes[i] : 0)) return false;
+                    if (i<use.count && (!WinEntryReads::physical_width(to->needed[i]) ||
+                        (to->needed[i]&~to->bytes[i]))) return false;
+                }
+                proof.excluded_owner=entry;
+                use.relayed=15;
+                use.physical=true;
+            } else {
+                if (from->bytes!=to->bytes || stack_peers<(relay ? 1u : 2u)) return false;
+                const auto expected=1u<<(use.count-1);
+                if (direct) {
+                    --stack_peers;
+                    if (win64_trial_peers(image,target,proof,entry).stack_seen&~expected) return false;
+                } else if (from->gpr!=to->gpr) return false;
+                --stack_peers;
+                proof.required=15;
+                proof.excluded_owner=relay ? entry : target;
+                const auto other=win64_trial_peers(image,relay ? target : entry,proof,entry);
+                return other.stack_seen==expected && other.matching_owner && other.matching_owner!=proof.excluded_owner;
+            }
+        }
+        proof.consumed_bank=true;
         proof.required=15;
         bool longer=false;
         return accepts(image,target,entry,proof,use.count,true,longer);
@@ -4241,8 +4244,7 @@ bool WinStackCalls::bind(const Image &image,const FunctionCode &code,U32 entry,c
             return true;
         }
         Binding forwarded{proposal(layout)};
-        if (!index->copied_submission(image,target,entry,s,layout,forwarded) &&
-            !index->consumed_submission(image,target,entry,s,layout,forwarded)) return false;
+        if (!index->forwarded_submission(image,target,entry,s,layout,forwarded)) return false;
         forwarded.apply(s,layout,call);
         return true;
     }

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from test_native_call_inputs import direct
 from test_native_callsite import run, text
-from test_native_stack_calls import B, FIFTH, LEAF, REGS, fork, view
+from test_native_stack_calls import B, FIFTH, LEAF, REGS, SIXTH, fork, view
 
 
 # Preserve R13 and RDI in the caller's unwind record.
@@ -14,6 +14,38 @@ FRAME = (B("4155 57 4883ec48"), "01070300 0782 0370 02d0 0000", B("4883c448 5f 4
 GROUP = FIFTH + REGS
 SAVE = B("4c896c2428")
 ARMS = SAVE+B("4531ed"), SAVE+B("41bd01000000")
+
+
+def extended_inputs(exe, path):
+    # Forward the full integer bank, copy a stack prefix unchanged,
+    # then append an immediate or a field read. A possible receiver
+    # update must not turn the physical group into a declaration.
+    obj = B("8b442428 03442430 0301 03c2 4401c0 4401c8 894104 4889c8 c3")
+    load, copy = B("488b4108"), B("8b442470 89442420")
+    peer = FIFTH + SIXTH + REGS
+
+    def check(setup=load+copy+SIXTH, target=obj, owner=peer, n=2):
+        row = view(exe, path, target, [owner]*n+[setup])[-1]
+        assert "sub_1000(" not in row, row
+        return row
+
+    group = "[in rcx,edx,r8d,r9d,mem"
+    for append, value in (("c744242809000000", "9"), ("8b4108 89442428", "[rcx+8]")):
+        row = check(load+copy+B(append))
+        assert group+"32[rsp+32]=entry.slot5.u32@" in row and "mem32[rsp+40]="+value in row, row
+    wide = obj.replace(B("8b442428"), B("488b442428"))
+    row = check(load+B("488b442470 4889442420")+SIXTH, wide, B("48c744242007000000")+SIXTH+REGS)
+    assert group+"64[rsp+32]=entry.slot5.u64@" in row and "mem32[rsp+40]=9" in row, row
+
+    # Wrong owner count/extent, different input or additional input,
+    # intervening partial updates, unknown write alias, missing read.
+    for row in (check(n=1), check(owner=FIFTH+REGS), check(owner=peer+B("c744243009000000")),
+                check(copy+SIXTH), check(load+copy.replace(B("2470"), B("2478"))+SIXTH),
+                check(load+copy+B("8b442470 89442428")), check(load+copy+B("8b442478")+SIXTH),
+                check(target=obj.replace(B("03442430"), B("90")))):
+        assert group not in row, row
+    for op in ("b108", "c644242001", "488910", "c744243000000000"):
+        assert group not in check(load+copy+B(op)+SIXTH)
 
 
 def physical_prefix(exe, path):
@@ -79,4 +111,5 @@ def physical_prefix(exe, path):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         physical_prefix(Path(sys.argv[1]).resolve(), Path(temp) / "stack-evidence.dll")
+        extended_inputs(Path(sys.argv[1]).resolve(), Path(temp) / "extended-inputs.dll")
     print("[PASS] Win64 stack evidence")
