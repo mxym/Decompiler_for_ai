@@ -951,15 +951,32 @@ public:
 struct Budget {
     static constexpr unsigned depth=6,target_limit=7;
     struct Summary {U32 target; unsigned level; InputProbe probe; U32 parent=UINT32_MAX;};
-    ImageSummary<InputProbe,10> *nested;
+    struct Child {InputProbe probe; unsigned reviews,reserve;};
+    using Cache=ImageSummary<Child,10>;
+    Cache *nested;
     unsigned dependencies=0;
     std::array<U32,depth> active{};
     std::array<Summary,target_limit> closed{};
     unsigned count=0,inherited=0;
     static constexpr unsigned instruction_limit=1536,capacity=instruction_limit+target_limit;
-    unsigned instructions=instruction_limit;
-    unsigned spent() const {return capacity-instructions-targets;}
-    unsigned targets=target_limit;
+    unsigned instructions=instruction_limit,targets=target_limit,reviews=0;
+    // An independent check owns its existing allowance. Record what it
+    // spent even on rejection, without taking work from its siblings.
+    Budget *parent=nullptr;
+    unsigned offered=capacity;
+    explicit Budget(Cache *cache):nested(cache) {}
+    Budget(Budget &outer,unsigned work,unsigned calls=0)
+        :nested(calls ? outer.nested : nullptr),instructions(work),targets(calls),
+         parent(&outer),offered(work+calls) {}
+    Budget(const Budget &)=delete;
+    Budget &operator=(const Budget &)=delete;
+    ~Budget() {if (parent) parent->reviews+=spent();}
+    unsigned spent() const {return offered-instructions-targets+reviews;}
+    void rows(unsigned n) {
+        const auto ordinary=std::min(instructions,n);
+        instructions-=ordinary;
+        reviews+=n-ordinary;
+    }
     unsigned cycles=0;
     // A repeated helper can cost more than all remaining paths.
     // Record exact target and depth pairs on the normal walk. Reuse
@@ -1565,9 +1582,11 @@ struct InputTransfer : InputConclusion {
         // fixed 32-step result, never a lane-specific CMOV question.
         auto &cached=points[index].killed;
         if (!watch && cached) return *cached;
-        unsigned left=watch ? 48 : 32;
+        const auto allowed=watch ? 48u : 32u;
+        unsigned left=allowed;
         const auto mask=watch ? watch : 0xffffu&~(1u<<4);
         const auto result=killed(*graph,{base+off,base+U32(bytes.size())},left,mask,watch ? 3u : 2u,lanes);
+        budget.reviews+=allowed-left;
         if (!watch) cached=static_cast<std::uint16_t>(result);
         return result;
     }
@@ -1867,10 +1886,13 @@ struct InputTransfer : InputConclusion {
     // continuation. Unlisted bytes and absent successors stay unknown.
     template<class Visit> bool suffix(unsigned off,unsigned &steps,Visit visit) const {
         if (!graph || off>=bytes.size()) return false;
-        return graph->project_from(graph->index_at(base+off),steps,[&](unsigned i,const auto &flow) {
+        const auto allowed=steps;
+        const auto end=graph->project_from(graph->index_at(base+off),steps,[&](unsigned i,const auto &flow) {
             const auto op=instruction(i);
             return op ? visit(op,flow) : Route::Reject;
-        })==Route::Done;
+        });
+        if (&steps!=&budget.instructions) budget.reviews+=allowed-steps;
+        return end==Route::Done;
     }
 
     static unsigned register_bytes(Reg reg,unsigned width) {
@@ -3764,10 +3786,8 @@ struct InputTransfer : InputConclusion {
             // At depth two the extra walk checks the active caller chain.
             // Restrict reuse to the same parent, including on a root retry.
             used_late_helper=true;
-            Budget local{budget.nested};
+            Budget local{budget,late_work,1};
             local.active=budget.active;
-            local.targets=1;
-            local.instructions=late_work;
             const auto proof=inspect(image,target,local,depth+1);
             late_work=local.instructions;
             const auto &args=proof.inputs;
@@ -4126,8 +4146,11 @@ struct InputTransfer : InputConclusion {
                         !(child_inputs.required&(1u<<i))) pending|=1u<<reg;
                 }
                 pending&=~(excluded|frontier);
-                if (pending && target>0 && target<=UINT32_MAX)
+                if (pending && target>0 && target<=UINT32_MAX) {
+                    const auto allowed=silent_work;
                     excluded|=silent_inputs(static_cast<U32>(target),silent_work,4,pending);
+                    budget.reviews+=allowed-silent_work;
+                }
             }
             defer(s,excluded);
             if (!depth && !unix_abi && !layout) {
@@ -4451,7 +4474,7 @@ struct InputTransfer : InputConclusion {
         const bool repeat=path_limit==max_paths && points[index].height.has_value();
         if (!repeat || !(revisited++&1)) --remaining;
         if (pending_rows) --pending_rows;
-        else if (budget.instructions) --budget.instructions;
+        else budget.rows(1);
         const auto op=instruction(index);
         if (!op || !stack_height(index,s)) {
             inconsistent_decode=true;
@@ -4861,13 +4884,13 @@ struct InputTransfer : InputConclusion {
         body=AbiBody::read(image,range,credit,kind,tables,cleanups);
         pending_rows=unsigned(body->ops.size());
         if (!body->graph) {
-            budget.instructions-=std::min(budget.instructions,std::max(1u,pending_rows));
+            budget.rows(std::max(1u,pending_rows));
             return false;
         }
         // One unit covers one physical boundary and one transfer.
         // Pay for discovery before exploring any helper. Every visit
         // consumes one prepared unit, including cache hits and loops.
-        budget.instructions-=std::min(budget.instructions,pending_rows);
+        budget.rows(pending_rows);
         graph=&*body->graph;
         points.resize(pending_rows);
         const auto start=graph->index_at(base);
@@ -5384,6 +5407,7 @@ struct InputTransfer : InputConclusion {
             if (missing || trial.relayed) return {};
             unsigned work=win64_read_limit;
             const auto r=cached_stack_reads(image,base,work);
+            budget.reviews+=win64_read_limit-work;
             if (!r.normal || !r.independent_return || r.conflict || r.self_call || r.escaped ||
                 r.returned_storage || r.untraced || r.saved_home ||
                 ((r.modified&1) && !(r.prior_contents&1) && !r.scalar_result) ||
@@ -6215,8 +6239,7 @@ bool empty_terminal_wrapper(const InputTransfer &probe) {
                 if (!paths.gnu_roots || !paths.cleanup_only || paths.paths.empty() || paths.paths.size()>8)
                     return Route::Reject;
             }
-            Budget work{nullptr};
-            work.targets=0;
+            Budget work{probe.budget,Budget::instruction_limit};
             work.active[0]=dest;
             auto check=std::make_unique<InputTransfer>(image,bytes.first(n),dest,n,work,0,nullptr,false,false,handler);
             check->remaining=128;
@@ -6259,12 +6282,17 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     if (depth && budget.nested && !image.sysv_abi()) {
         // An independent child must have finished before its last
         // instruction credit. Reserve that credit on a hit as well.
+        // Replay isolated checks separately. They never competed for
+        // the parent's ordinary instruction allowance on a cold walk.
         auto available=budget.instructions-1;
         if (const auto cached=budget.nested->find(target,depth,available)) {
-            budget.instructions=available+1;
+            // A failed table replay still required temporary headroom.
+            // Availability includes it, only ordinary work stays spent.
+            budget.instructions=available+1+cached->reserve;
             --budget.targets;
-            budget.remember(target,*cached,depth);
-            return *cached;
+            budget.reviews+=cached->reviews;
+            budget.remember(target,cached->probe,depth);
+            return cached->probe;
         }
     }
     if (!depth && !image.sysv_abi()) {
@@ -6307,7 +6335,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     --budget.targets;
     budget.active[depth]=target;
     const auto previous_cycles=budget.cycles;
-    const auto previous_work=budget.instructions;
+    const auto previous_work=budget.instructions,previous_reviews=budget.reviews;
     const auto previous_dependencies=budget.dependencies;
     const bool possible_handler=!piece || !piece->win64_unwind || piece->entry_end!=piece->end ||
         piece->handler_flags || piece->handler || piece->handler_data;
@@ -6425,9 +6453,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         // Keep late checks of an XMM helper out of the caller's shared
         // instruction budget. Only a complete, independently proved
         // register bank may replace the original partial observations.
-        Budget local{nullptr};
-        local.targets=0;
-        local.instructions=192;
+        Budget local{budget,192};
         local.active=budget.active;
         auto retry=std::make_unique<InputTransfer>(image,bytes.first(n),target,extent,local,depth,
                                           nullptr,inferred_leaf,false,possible_handler);
@@ -6454,6 +6480,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         std::all_of(result.inputs.bits.begin(),result.inputs.bits.begin()+4,[](auto n){return n!=0;}))
         budget.stack_tail=probe.stack_tail;
     bool reusable=true;
+    unsigned reserve=0;
     // A nested helper can spend the shared allowance before a short
     // outer function reaches its last return. Finish a bounded helper
     // or the interrupted root using only children already checked in
@@ -6463,9 +6490,8 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         !probe.input_conflict && !probe.rejected_flow && !probe.inconsistent_decode &&
         (previous_dependencies!=budget.dependencies || (depth==1 && !shared && probe.uses_fixed_import)) &&
         !layout && n==extent && !inferred_leaf) {
-        Budget local{nullptr};
+        Budget local{budget,Budget::instruction_limit};
         local.active=budget.active;
-        local.targets=0;
         // A child with only fixed imports has no unresolved
         // descendants. Let it finish on its own as well, without
         // consulting siblings or changing what the cache can reuse.
@@ -6492,10 +6518,8 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     // reads if any arm is missing, leaves the body or needs another call.
     if (depth==1 && probe.can_refine && !result.inputs.resolved && !probe.inconsistent_decode &&
         !probe.input_conflict && budget.instructions && previous_dependencies==budget.dependencies) {
-        Budget local{nullptr};
+        Budget local{budget,budget.instructions};
         local.active=budget.active;
-        local.targets=0;
-        local.instructions=budget.instructions;
         auto retry=std::make_unique<InputTransfer>(image,bytes.first(n),target,extent,local,depth,
             layout ? &*layout : nullptr,inferred_leaf,shared,possible_handler);
         retry->local_tables=true;
@@ -6503,9 +6527,10 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         reusable=local.instructions!=0;
         if (more.inputs.resolved && !retry->incomplete && !retry->unknown_jump &&
             !retry->dispatches.empty() && !local.dependencies) {
-            budget.instructions=local.instructions;
+            // A successful replay consumes the ordinary credits instead.
+            std::swap(budget.instructions,local.instructions);
             result=more;
-        }
+        } else reserve=budget.instructions-local.instructions;
     }
     // Only a verified cleanup table permits a replay of the local
     // exceptional edges. A throw can lie outside every protected call.
@@ -6514,7 +6539,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         n==extent && (!result.inputs.resolved || result.inputs.alternatives || result.inputs.corroborate)) {
         const auto paths=ExceptionRootScan(image).get(*piece,false);
         if (paths.gnu_roots && paths.cleanup_only && !paths.paths.empty()) {
-            Budget work{budget.nested};
+            Budget work{budget,Budget::instruction_limit,Budget::target_limit};
             work.active[0]=target;
             auto retry=std::make_unique<InputTransfer>(image,bytes.first(n),target,extent,work,0,
                 layout ? &*layout : nullptr,false,shared,true);
@@ -6604,7 +6629,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     if (!depth && !image.sysv_abi() &&
         (finish_prefix || missed || stack_replay || scalar_replay || table_replay || return_replay) &&
         !probe.input_conflict && !probe.inconsistent_decode && !probe.return_storage) {
-        Budget extra{budget.nested};
+        Budget extra{budget,Budget::instruction_limit,Budget::target_limit};
         extra.coalesce=budget.coalesce;
         std::optional<InputProbe> feasible;
         if (budget.guarded) extra.guarded=&feasible;
@@ -6807,7 +6832,8 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         const bool scoped=depth==2 && probe.used_late_helper;
         budget.remember(target,result,independent ? depth : 0,scoped ? budget.active[1] : UINT32_MAX);
         if (budget.nested && independent && !scoped)
-            budget.nested->save(target,depth,previous_work-budget.instructions,result);
+            budget.nested->save(target,depth,previous_work-budget.instructions+reserve,
+                                {result,budget.reviews-previous_reviews,reserve});
     }
     return result;
 }
@@ -7013,7 +7039,7 @@ struct Image::InputSummaries {
     // particular stack widths, bank conflicts and physical trials
     // cannot be truncated by a compact layout tag or a side-table miss.
     ImageSummary<CallInputs,13> roots;
-    ImageSummary<InputProbe,10> nested;
+    Budget::Cache nested;
     // The entry audit depends only on the body, never on a submission.
     ImageSummary<WinEntryReads,9> reads;
     std::array<std::unique_ptr<AbiBody>,8> bodies;
@@ -7126,9 +7152,11 @@ CallInputs call_inputs(const Image &image,U32 target) {
     constexpr unsigned allowance=1+4*Budget::capacity;
     unsigned remaining=allowance;
     if (const auto hit=cache.roots.find(target,allowance,remaining,abi)) return *hit;
-    --remaining;
+    unsigned paid=1;
     const auto publish=[&](const CallInputs &inputs) {
-        cache.roots.save(target,allowance,allowance-remaining,inputs,abi);
+        // The cache is optional. A proof that cannot be replayed in this
+        // allowance still answers the cold query at its full cost.
+        if (paid<=allowance) cache.roots.save(target,allowance,paid,inputs,abi);
         return inputs;
     };
     Budget budget{image.sysv_abi() ? nullptr : &cache.nested};
@@ -7137,7 +7165,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
     U32 forward=0;
     const auto initial=inspect(image,target,budget,0,nullptr,&forward);
     auto result=initial.inputs;
-    remaining-=budget.spent();
+    paid+=budget.spent();
     if (result.unsupported_vectors || result.stack_conflict) return publish(result);
     // Never change an already supported layout to make room for another
     // path. Require the retry to keep every observed slot and width.
@@ -7153,7 +7181,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
         retry.coalesce=budget.repeated;
         retry.check_child_stop=child_stop;
         const auto candidate=inspect(image,target,retry,0);
-        remaining-=retry.spent();
+        paid+=retry.spent();
         const auto &more=candidate.inputs;
         if (more.stack_conflict) return publish(more);
         if (budget.context && retry.context)
@@ -7203,7 +7231,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
         // transfer its register widths or treat the candidate as closed.
         Budget check{&cache.nested};
         const auto dest=inspect(image,budget.stack_tail,check,0);
-        remaining-=check.spent();
+        paid+=check.spent();
         const auto &child=dest.inputs;
         const auto &trial=child.trial;
         const auto &stack=trial ? trial.stack : child.stack;
@@ -7222,7 +7250,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
         std::optional<InputProbe> projected;
         check.guarded=&projected;
         const auto dest=inspect(image,forward,check,0);
-        remaining-=check.spent();
+        paid+=check.spent();
         const auto inputs=reconcile_guard(image,forward,check,dest,dest.inputs);
         if (dest.stack_bytes && !check.cycles) {
             if (inputs.stack[0] && inputs.resolved && !inputs.encoded && !inputs.required &&

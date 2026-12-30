@@ -1592,6 +1592,13 @@ def body_cache_orders(exe, path):
         expected[jobs[-1]] = None if extra else f"sub_{callee:x}(9)"
         if extra or size <= 480:
             expected[jobs[-2]] = None if extra else f"sub_{proxy:x}(7)"
+        # A second parent reaches this child after a different number
+        # of steps. A warm negative probe must still owe the same checks.
+        if size in (191, 193, 479, 481):
+            peer = caller(callee, B("90")*23)
+            caller(peer, B("b90b000000"))
+            if extra or size <= 480:
+                expected[jobs[-1]] = None if extra else f"sub_{peer:x}(11)"
     data, entries = program(chunks)
     struct.pack_into("<I", data, 0x98+16, entries[2])
     append_unwind(data, headers)
