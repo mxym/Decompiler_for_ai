@@ -162,7 +162,7 @@ struct OriginScan {
     bool follow_xmm=false, xmm_bits=false;
     // Only a complete straight-line entry-to-RET query can also use
     // the integer leaf's proof of a multiply/shift result.
-    bool complete_return=false;
+    std::shared_ptr<const FunctionCFG> complete_return;
     JoinedInputs *xmm_joined=nullptr;
     bool pending_base = false;
     // Leading full GPR definitions remain evidence even when an earlier

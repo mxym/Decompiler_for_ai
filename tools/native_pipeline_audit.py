@@ -481,6 +481,20 @@ def joint_consumers(data):
             and "rows.sources(body.alternatives.back(),i,2,true)" in display
             and display.count("rows.run([&]") >= 3 and "inherit_move_sources(" not in display):
         shared["integer-select"] = "KnownFacts+CompactRows"
+    # A multiply/shift provenance query consumes the same SSA operand
+    # definitions as a scalar leaf. The local code only selects a
+    # printable domain and replays live definitions in evidence order.
+    leaf = data.get(filename("leaf"), "")
+    core = local.partition("std::optional<NativeAnswer> arithmetic_return(")[2].partition("std::string register_ranges(")[0]
+    old = ("struct Step {", "step.high&=", "steps[--i].written", "decoder.read(", "live&~step.written")
+    required = ("code.cfg=graph;", "row=graph->micro_ir().read(", "plan.lower(image,code,",
+                "proof.walk(plan.result()+1,", "const auto owner=step.inputs[lane]", "pending.push_back(owner+1)",
+                "proof.seen[i+1]", "leaf_return(code,entry,", "decoder.format(op,")
+    if (not any(w in core for w in old) and all(w in core for w in required)
+            and "source.complete_return=g.cfg;" in flow and "program.lower(image,code,frame)" in leaf
+            and "trace.walk(root," in leaf and "bool ScalarOperands::lower(" in scalar
+            and "program.bind(reg_count,end," in scalar and "if (writer.op==Op::Entry) input=entry;" in scalar):
+        shared["arithmetic-returns"] = "ScalarOperands"
     return shared
 
 

@@ -4403,9 +4403,9 @@ static NativeAnswer local_evidence(const Image &image,FlowAnalysis &g,FlowRange 
         source.show_candidates=function_entry && g.code.partial.empty() && !g.code.switch_limited && !image.sysv_abi() &&
             !g.cfg->has_extra_entry(range.start) && !image.go_code(range.start);
         source.stack_fields=&fields;
-        source.complete_return=function_entry && reached && !join && repeats.empty() &&
-            g.code.partial.empty() && !g.cfg->has_extra_entry(range.start) && g.cfg->blocks.size()==1 &&
-            !g.code.switch_limited && target==ops.back().ip && ops.front().ip==range.start;
+        if (function_entry && reached && !join && repeats.empty() && g.code.partial.empty() &&
+            !g.cfg->has_extra_entry(range.start) && g.cfg->blocks.size()==1 && !g.code.switch_limited &&
+            target==ops.back().ip && ops.front().ip==range.start) source.complete_return=g.cfg;
         // Convert at the source instruction. The handoff traces only
         // its prefix, so later writes at the integer use cannot flow
         // backwards into the FP or bit-copy operand.

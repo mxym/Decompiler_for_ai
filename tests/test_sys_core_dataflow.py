@@ -195,8 +195,31 @@ def products(exe,path):
             for result in (origin,brief,full):
                 assert (" / 7" in str(result))!=changed,result
             if not changed:
-                assert "high product" in str(origin) and "Win64 arg1" in str(origin),origin
+                abi="Win64 arg1" if path.suffix==".dll" else "SysV integer arg4"
+                assert "high product" in str(origin) and abi in str(origin),origin
                 assert "unresolved" not in origin["scope"] and text(brief)[0][7:] in text(origin)[0],origin
+
+        # A dead arithmetic result and a multi-byte NOP do not feed
+        # either use of the original dividend. A load can still fault.
+        prefix=bytes.fromhex("41b807000000 0f1f00")
+        data=prefix+bytes.fromhex(body)
+        write_fixture(path,data)
+        pc=0x1000+len(data)-1
+        for compact in (False,True):
+            commands=(f"origin {pc:x},{reg} 64","explain 1000",f"origin {pc:x},eax 64")
+            full,brief,narrow=session(exe,path,*commands,compact=compact)
+            assert text(brief)[0][7:] in text(full)[0] and " / 7" in text(full)[0],full
+            assert len(text(full))==7 and all("r8" not in line and "nop" not in line for line in text(full)),full
+            assert abi in text(full)[-1] and text(full)[4].endswith("(high product)"),full
+            assert ("u32(u64(" in text(narrow)[0])==(width==64),narrow
+            assert session(exe,path,*reversed(commands),compact=compact)[::-1]==[full,brief,narrow]
+            small,=session(exe,path,f"origin {pc:x},{reg} 2",compact=compact)
+            assert text(small)==text(full)[:2],(small,full)
+        for prefix in ("448b00", "4883ec20", "4c01c1", "6689c1"):
+            data=bytes.fromhex(prefix+body)
+            write_fixture(path,data)
+            rows,=session(exe,path,f"origin {0x1000+len(data)-1:x},{reg}")
+            assert " / 7" not in text(rows)[0],(prefix,rows)
 
 
 def fanin(count,frame,damage=None):
@@ -274,9 +297,9 @@ if __name__=="__main__":
         for path in (pe,pe.with_suffix(".so")):
             origins(exe,path)
             vectors(exe,path)
+            products(exe,path)
             branches(exe,path)
         stack(exe,pe)
         jmpabs(exe,pe)
         indices(exe,pe)
-        products(exe,pe)
     print("[PASS] register and stack provenance, branch intersections, vector lanes and APX transfers")
