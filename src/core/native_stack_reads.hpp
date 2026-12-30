@@ -93,6 +93,9 @@ struct WinEntryReads {
     // whole pointer load rooted at RIP. A single direct result call
     // with the same evidence in RAX can also reach every normal exit.
     bool image_receiver=false;
+    // Interior stack words dereferenced together on a verified table
+    // path. For matching physical stores only, never for a prototype.
+    std::uint16_t table_addresses=0;
     std::uint32_t return_call=0;
     bool local_receiver() const {
         return image_receiver && !scalar_result && !(through&1) && integer_exits && !return_lanes;

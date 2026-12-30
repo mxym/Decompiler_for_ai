@@ -378,6 +378,72 @@ def peer_tail(exe, path):
             assert "sub_1000(" not in row, row
 
 
+def partial_table_reads(exe, path):
+    # Both caller paths write the same physical words. The callee
+    # touches their neighbours before dispatch, and uses both words
+    # as pointers on one case before a large loop exhausts its walk.
+    p, q = B("488b442430 8b00"), B("4c8b542438 410302")
+    pair = "mem64[rsp+40],mem64[rsp+48]"
+    full = B("48897c2428 4889742430")
+    low = B("48897c2428")
+    early = B("8b442428 0301 03c2 4401c0 4401c8 03442440 85ff 7403 31c0 c3")
+
+    def case(loads=p+q, *, extra=b"", selector=B("418d42f9"), order=(0, 1, 0, 1), bad=False, pad=1150,
+             mixed=False, wild=True, mode="--session-compact"):
+        table = 0x2000+12*(3 if mixed else 2)
+        code = early+B("448b542428")+extra+selector+B("83f803 7710 4c8d1d")
+        code += struct.pack("<i", table-0x1004-len(code))+B("49630483 4c01d8 ffe0 c3")
+        left = 0x1000+len(code)
+        code += loads+B("90")*pad+B("31c9 ffca 0f85")+struct.pack("<i", -pad-10)+B("c3")
+        right = 0x1000+len(code)
+        code += B("90")*64+B("31c0 c3")
+        parts, cmds = [code], []
+        owner = 0x1000+((len(code)+15)&-16)
+        for stores in ([full, low] if mixed else [full]):
+            end = B("c74424380b000000")
+            intro = B("4883ec48")+(B("c704dc05000000") if wild else b"")
+            intro += fork(FIFTH+stores+end, B("c744242009000000 0f11742428")+end)+REGS
+            site = owner+len(intro)
+            parts.append(intro+direct(0xe8,site,0x1000)+B("4883c448 c3"))
+            cmds += [f"explain call:rva:{site:x} 1", f"explain {owner:x} 128"]
+            owner += (len(parts[-1])+15)&-16
+        data, entries = program(parts)
+        struct.pack_into("<I", data, 0x98+16, entries[1])
+        slots = [(left, right)[i]-table for i in order]
+        if bad:
+            slots[-1] = left+2-table  # inside the first MOV
+        data += struct.pack("<4i", *slots)
+        size = len(parts)*12+16
+        struct.pack_into("<III", data, 0x98+240+48, size, 0x2000, size)
+        append_unwind(data, ["01000000"]+["01040100 04820000"]*(len(parts)-1))
+        path.write_bytes(data)
+        cmds.append("switches 1000 32")
+        out = [text(row) for row in run(exe, path, cmds+cmds[::-1], mode=mode)]
+        assert out[:len(cmds)] == out[len(cmds):][::-1], out
+        if mixed:
+            assert "[in mem32[rsp+32],mem32[rsp+56]=11]" in out[2] and pair not in out[3], out
+        return out[0], out[1]
+
+    for focus, body in (case(), case(q+p, selector=B("418d42fa"), order=(1, 0, 1, 0),
+                                        mixed=True, mode="--session")):
+        assert "[in mem32[rsp+32],"+pair+",mem32[rsp+56]=11]" in focus and focus in body, (focus, body)
+        assert "sub_1000(" not in focus+body
+    # Removing the caller's earlier uncertain write must not convert
+    # the unfinished callee into a complete prototype.
+    assert "sub_1000(" not in "".join(case(wild=False))
+    assert "sub_1000(" in case(wild=False, pad=180)[0]
+    for focus, body in (case(fork(p, q)), case(fork(q, p)), case(bad=True),
+                        case(selector=B("b801000000")), case(order=(1, 1, 1, 1)),
+                        case(extra=B("4183fa09 7419"), order=(1, 1, 0, 1)),
+                        case(extra=fork(B("8903 448b542428"), B("41ba08000000"))),
+                        case(extra=fork(B("41ba08000000"), B("8903 448b542428"))),
+                        case(B("31ff 85ff 740e")+p+q), case(B("8903")+p+q),
+                        case(p+B("ff13")+q), case(p+B("8903")+q), case(extra=B("8913")),
+                        case(B("4c8d5c2430 41c6430101")+p+q), case(B("8b442430 8b00")+q),
+                        case(p+B("4c8b542438 41ffc2 410302")), case(B("488b442430 658b00")+q)):
+        assert pair not in focus+body and "sub_1000(" not in focus+body, (focus, body)
+
+
 def tail_tables(exe, path):
     # The two arms can reach one physical table with distinct home
     # contents. Reuse its graph, but always replay the incoming state.
@@ -573,6 +639,7 @@ if __name__ == "__main__":
         relay_inputs(exe, path)
         relay_operands(exe, path)
         peer_tail(exe, path)
+        partial_table_reads(exe, path)
         tail_tables(exe, path)
         first_transfers(exe, path)
         sparse_stack(exe, path)

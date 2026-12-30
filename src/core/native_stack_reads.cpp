@@ -3,6 +3,7 @@
 #include "native_abi_body.hpp"
 #include "native_abi_scalar.hpp"
 #include "native_liveness.hpp"
+#include "native_known_query.hpp"
 #include "native_stack_reads.hpp"
 #include "native_stack_calls.hpp"
 #include "native_stack_mask.hpp"
@@ -651,6 +652,18 @@ struct Entry {
         if (mask&(1u<<EntryReads::win[0])) original_first=false;
     }
     bool pristine=true;
+    // A path without an intervening CALL or possible stack write
+    // can witness a use. Only pristine can authorize a definite copy.
+    // Keep the same stack selector through successive dispatches.
+    // An earlier explicit test of that input can exclude an arm.
+    unsigned table_inputs=0,table_regs=0;
+    void uncertain_write() { pristine=false; table_inputs=table_regs=0; }
+    void test_input(unsigned slots) {
+        if (slots&table_inputs) {
+            table_inputs&=~slots;
+            table_regs=0;
+        }
+    }
     // Existential path facts. A witness must keep the receiver test
     // and the absence of a result definition on the very same path.
     enum : Byte { Clean=1,Tested=2 };
@@ -706,6 +719,8 @@ struct Entry {
         image_loads&=other.image_loads;
         original_first|=other.original_first;
         pristine&=other.pristine;
+        table_inputs|=other.table_inputs;
+        table_regs|=other.table_regs;
         receiver_exit|=other.receiver_exit;
         if (address_call!=other.address_call) address_call=0;
         if (return_call!=other.return_call) return_call=0;
@@ -770,7 +785,7 @@ struct Entry {
         clear_direction&=trusted;
         expose_frame();
         invalidate();
-        pristine=false;
+        uncertain_write();
         restored={};
         if (trusted) address_call=0;
         if (address_call) for (auto m=win64_abi.preserved_gpr();m;m&=m-1) {
@@ -911,6 +926,15 @@ struct EntryFlow {
     std::shared_ptr<WinReadLinks> links;
     unsigned link_limit=1+work/16;
     std::optional<WinEntryReads> prefix;
+    // Direct, block-local uses of an incoming stack word as a pointer.
+    // No per-edge state: never pair a load and a use from different arms.
+    struct {
+        int reg=-1;
+        unsigned slot=0,wanted=0,seen=0,verified=0,block=FunctionCFG::absent;
+        std::array<unsigned,16> formed{};
+        bool written=false;
+        void split() { reg=-1; seen=0; formed={}; }
+    } pointer;
     bool late_index=false,padded_import=false,base_status=false,unframed=false;
     bool table_tail=false,terminal_pad=false;
     std::map<unsigned,Entry> deferred;
@@ -1181,8 +1205,12 @@ struct EntryFlow {
     }
 
     bool merge(Entry &dest,const Entry &source) {
-        const auto old=dest;
+        auto old=dest;
         dest.join(source,reads.buffer_exclusions);
+        // Record the witness on any already scheduled transfer. A
+        // physical hint alone must not displace a complete proof.
+        old.table_inputs=dest.table_inputs;
+        old.table_regs=dest.table_regs;
         if (old==dest) return false;
         if (dest.relative[4]==unknown) reads.complete=false;
         return true;
@@ -1190,6 +1218,16 @@ struct EntryFlow {
 
     bool project(unsigned id,unsigned to,Entry &out) const {
         if (stopped || (selected!=FunctionCFG::absent && selected!=to)) return false;
+        if (out.table_inputs) {
+            const auto &cfg=graph();
+            const auto &jump=cfg.instructions[cfg.blocks[to].last];
+            if (jump.flow==Flow::IndirectJump) {
+                const auto it=local->switches.find(jump.ip);
+                out.table_inputs&=it!=local->switches.end() && it->second.subscript<16 ?
+                    pointer.formed[it->second.subscript] : 0u;
+                if (!out.table_inputs) out.table_regs=0;
+            }
+        }
         if (taken) {
             const auto &block=graph().blocks[id];
             out.indices=to==block.taken ? taken : fall;
@@ -1237,9 +1275,11 @@ struct EntryFlow {
             if (a.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 if (m!=ZYDIS_MNEMONIC_LEA && i<ins.operand_count_visible &&
                     (a.actions&ZYDIS_OPERAND_ACTION_READ) && ins.address_width==64 &&
-                    a.mem.index==ZYDIS_REGISTER_NONE && !(ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) {
+                    !(ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) {
                     const auto base=gpr_number(a.mem.base);
-                    for (unsigned j=0;j<s.staged_pointer.size();++j) {
+                    if (base>=0 && base==pointer.reg && !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK))
+                        pointer.seen|=pointer.slot;
+                    if (a.mem.index==ZYDIS_REGISTER_NONE) for (unsigned j=0;j<s.staged_pointer.size();++j) {
                         if (base!=Entry::scratch_ids[j]) continue;
                         for (auto mask=unsigned(s.staged_pointer[j]>>4);mask;mask&=mask-1)
                             reads.demanded[std::countr_zero(mask)]=255;
@@ -1271,6 +1311,8 @@ struct EntryFlow {
                 !zero) {
                 const auto id=gpr_number(a.reg.value);
                 if (id>=0) {
+                    if (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST)
+                        s.test_input(s.copies[id].source.front());
                     if (i==1 && source>=0) {
                         if (a.size!=64) reads.buffer_exclusions|=s.result_alias[id];
                         continue;
@@ -1311,6 +1353,22 @@ struct EntryFlow {
                 for (unsigned k=0;k<4;++k)
                     if (source==EntryReads::win[k]) origin=static_cast<Byte>(1u<<k);
             }
+            s.table_regs&=~(1u<<id);
+            // Accept a selector formed in this guard from a stack
+            // input. A register arriving intact from a previous test
+            // may have had individual cases excluded by that test.
+            if (s.table_inputs && (i || ins.operand_count_visible!=2 ||
+                (m!=ZYDIS_MNEMONIC_ADD && m!=ZYDIS_MNEMONIC_SUB) ||
+                v[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || a.size<32)) {
+                pointer.formed[id]=0;
+                if (!i && ins.operand_count_visible==2 && a.size>=32) {
+                    const auto src=m==ZYDIS_MNEMONIC_LEA && v[1].mem.index==ZYDIS_REGISTER_NONE ?
+                        gpr_number(v[1].mem.base) : m==ZYDIS_MNEMONIC_MOVZX && pair ?
+                        gpr_number(v[1].reg.value) : source;
+                    if (src>=0 && (s.table_regs&(1u<<src)) && std::has_single_bit(s.copies[src].source.front()))
+                        pointer.formed[id]=s.table_inputs&s.copies[src].source.front();
+                }
+            }
             reads.written_gpr|=static_cast<std::uint16_t>(1u<<id);
             for (unsigned j=0;j<4;++j) if (id==EntryReads::win[j]) s.restored[j]=0;
             if (a.actions&ZYDIS_OPERAND_ACTION_WRITE)
@@ -1321,6 +1379,7 @@ struct EntryFlow {
             }
         }
         if (source>=0) s.copies[dest]=moved;
+        pointer.reg=-1;
     }
 
     void returning(Byte outputs,bool allocator,Byte integer=0,U32 source=0) {
@@ -1471,8 +1530,9 @@ struct EntryFlow {
             }
         }
         if (write && (pos==none || pos==unknown || pos+int(v.size/8)>base_slot)) {
+            pointer.split();
             s.invalidate();
-            s.pristine=false;
+            s.uncertain_write();
         }
         const auto registers_dead=[&] {
             return !s.extra_xmm && !s.scratch_live &&
@@ -1569,11 +1629,13 @@ struct EntryFlow {
             }
             return;
         }
+        pointer.written|=write;
         if (pos<base_slot || last>end_slot || (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) {
             reads.conflict=true;
             return;
         }
         const auto i=(pos-base_slot)/8;
+        if (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) s.test_input(1u<<i);
         if (v.size>64 || pos%8+v.size/8>8) {
             // A bulk transfer can include padding, or be a save of a
             // single vector. Only the main lane analysis may split it.
@@ -1592,6 +1654,14 @@ struct EntryFlow {
                 live==mask && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ? gpr_number(ops[0].reg.value) : -1;
             if (dst>=0) {
                 s.copies[dst].load(i,live,s.pristine && !s.escaped);
+                if (s.table_inputs&(1u<<i)) s.table_regs|=1u<<dst;
+                if ((pointer.wanted&(1u<<i)) && s.table_inputs &&
+                    !s.escaped && live==255 && dst!=4 && ins.address_width==64 &&
+                    v.mem.base==ZYDIS_REGISTER_RSP && v.mem.index==ZYDIS_REGISTER_NONE &&
+                    !(ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) {
+                    pointer.reg=dst;
+                    pointer.slot=1u<<i;
+                }
                 if (s.pristine && !s.escaped && !s.frame_exposed) reads.initial[i]|=live;
             } else {
                 const auto used=static_cast<Byte>(!op && !(pos%8) ? live&tested_bytes(ins,ops) : live);
@@ -1900,7 +1970,7 @@ struct EntryFlow {
             s.relative[7]=advance(dst);
             if (copy) s.relative[6]=advance(src);
             s.relative[1]=none;
-            s.pristine=false;
+            s.uncertain_write();
             s.invalidate();
         }
         s.allocation=0;
@@ -2056,6 +2126,13 @@ struct EntryFlow {
     std::map<unsigned,Entry> *resume() {
         if (deferred.empty() || !reads.complete || late_index || !work) return nullptr;
         prefix=reads;
+        if (tables && !level && !pointer.written && reads.bytes[0] && reads.needed==reads.bytes) {
+            unsigned gaps=0;
+            for (unsigned i=1;i<reads.bytes.size();++i) {
+                if (!reads.bytes[i]) gaps|=1u<<i;
+                else pointer.wanted=gaps;
+            }
+        }
         if (links) prefix->links=std::make_shared<const WinReadLinks>(*links);
         const auto &cfg=graph();
         for (const auto &[id,state]:deferred) {
@@ -2068,12 +2145,44 @@ struct EntryFlow {
         return &deferred;
     }
 
+    // Until the static rows already outnumber the remaining credit a
+    // full result takes precedence. Only then spend the same allowance
+    // checking that no guard already forces a narrower selection.
+    void check_pointers() {
+        const auto &cfg=graph();
+        const auto open=[&](unsigned id) {
+            const auto incoming=cfg.predecessors(id);
+            if (incoming.size()!=1) return false;
+            const auto last=cfg.blocks[incoming.front()].last;
+            const auto &op=cfg.instructions[last];
+            if (op.flow==Flow::IndirectJump) return local->switches.contains(op.ip);
+            return op.flow==Flow::Conditional && !known_path(image,*local,cfg,first,last,work).direction && work;
+        };
+        if (open(pointer.block) && std::ranges::all_of(local->switches,[&](const auto &item) {
+                const auto pos=cfg.index_at(item.first);
+                return pos!=FunctionCFG::absent && open(cfg.owner[pos]);
+            })) pointer.verified=pointer.wanted;
+        pointer.wanted=0;
+    }
+
     // A predecessor bypassing the selector proof invalidates only
     // table-dependent observations, including their forwarding links.
     void check_tables() {
         if (!prefix) return;
         for (const auto pc:local->labels) note_switch_entry(local->switches,pc);
         if (reads.complete && close_input_switches(image,local->switches,first,false)) return;
+        // On exhaustion retain only witnessed interior words from
+        // verified tables. No tail extension, register facts, links or
+        // absence proof can come from the unfinished transfer.
+        if (!work && pointer.verified && !pointer.written && prefix->normal && !prefix->returned_storage &&
+            !reads.conflict && !reads.escaped && !reads.indexed && !reads.returned_storage &&
+            !reads.self_call && !reads.floating && !reads.scalar_slots &&
+            std::ranges::all_of(local->switches,[](const auto &p){return p.second.closed_cases();})) {
+            auto expected=prefix->bytes;
+            for (auto slots=pointer.verified;slots;slots&=slots-1) expected[std::countr_zero(slots)]=255;
+            if (reads.bytes==expected && reads.needed==expected)
+                prefix->table_addresses=static_cast<std::uint16_t>(pointer.verified);
+        }
         const auto conflict=reads.conflict;
         reads=*prefix;
         reads.complete=false;
@@ -2441,6 +2550,7 @@ struct EntryFlow {
             path->step(ins,v,s.relative[4]);
         }
         if (kind==ZYDIS_CATEGORY_CALL) {
+            pointer.split();
             if (ins.raw.imm[0].is_relative && !ins.raw.imm[0].value.s) {
                 reads.conflict=true;
                 return Route::Reject;
@@ -2587,7 +2697,10 @@ struct EntryFlow {
             for (unsigned i=0;i<4;++i)
                 if (s.result_alias[EntryReads::win[i]]==(1u<<i)) aliases[id]|=static_cast<Byte>(1u<<i);
         }
+        if (visits==1)
+            s.table_inputs=!level && tables && !local->switches.empty() && s.pristine ? 65535u : 0;
         selected=FunctionCFG::absent;
+        pointer.split();
         stopped=true;
         taken.reset();
         ScalarExponent test;
@@ -2596,6 +2709,10 @@ struct EntryFlow {
             if (!work) return false;
             --work;
             const auto route=instruction(i,s,test,fixed);
+            if (pointer.wanted && !pointer.written) {
+                if (pointer.seen==pointer.wanted) pointer.block=id;
+                if (pointer.block!=FunctionCFG::absent && work && work<=unseen) check_pointers();
+            }
             if (route!=Route::Fall) return route==Route::Done;
         }
         if (block.fall==FunctionCFG::absent) {

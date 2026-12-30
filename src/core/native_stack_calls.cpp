@@ -2791,6 +2791,14 @@ struct Binding {
             joined|=use.stack[i] && !s.argument(i).writer;
         }
         if ((!joined && !next.possible) || !integer_group(s,IntegerGroup::Physical,consumers)) return false;
+        // A table-path witness can fill interior physical positions
+        // only after the original group has passed on its own.
+        if (reads.table_addresses && !(reads.table_addresses>>use.count)) {
+            Binding candidate{use};
+            for (auto bits=unsigned(reads.table_addresses);bits;bits&=bits-1)
+                candidate.use.stack[std::countr_zero(bits)]=64;
+            if (candidate.integer_group(s,IntegerGroup::Physical,consumers)) use=candidate.use;
+        }
         use.physical=true;
         return true;
     }
