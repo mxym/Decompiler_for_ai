@@ -1,5 +1,6 @@
 #include "native_elf_records.hpp"
 #include "native_exception.hpp"
+#include "native_unwind.hpp"
 #include <limits>
 
 namespace dfa::native {
@@ -66,6 +67,10 @@ struct Cursor {
         if ((encoding&8) && n<8 && (raw&(U64(1)<<(n*8-1)))) raw|=UINT64_MAX<<(n*8);
         return raw;
     }
+    void skip(U32 size) {
+        require(pos<=data.size() && size<=data.size()-pos);
+        pos+=size;
+    }
     // A zero is a null entry even for a PC-relative encoding. Keep
     // indirect type references at the physical slot for naming.
     std::optional<U32> pointer(const Image &image,unsigned encoding) {
@@ -88,6 +93,137 @@ struct Cursor {
         }
     }
 };
+
+// Observe just the RIP column of a verified FDE. The CFI describes how
+// an unwinder would recover RIP. It does not establish any transfer edge.
+struct ReturnAddressRules {
+    enum class Rule { Other, Location, Value };
+    struct Range { U32 begin,end; Rule rule; };
+    static constexpr unsigned rip=16; // x86-64 System V DWARF register number.
+
+    const Image &image;
+    unsigned address_width;
+    U32 ip,end;
+    Rule rule=Rule::Other,initial=Rule::Other;
+    std::array<Rule,ExceptionMetadataBudget::cfi_state_depth> saved;
+    std::size_t depth=0;
+    std::vector<Range> ranges;
+
+    void advance(U32 delta) {
+        require(delta<=end-ip);
+        if (!delta) return;
+        if (rule!=Rule::Other) {
+            if (!ranges.empty() && ranges.back().end==ip && ranges.back().rule==rule) ranges.back().end+=delta;
+            else ranges.push_back({ip,ip+delta,rule});
+        }
+        ip+=delta;
+    }
+
+    void read(Bytes program,bool cie) {
+        Cursor in{program,0};
+        const auto move=[&](U32 delta){require(!cie);advance(delta);};
+        const auto set=[&](U32 reg,Rule value){if (reg==rip) rule=value;};
+        while (in.pos<program.size()) {
+            const auto op=in.byte();
+            const auto reg=op&63;
+            switch (op&0xc0) {
+            case 0x40: move(reg);continue; // DW_CFA_advance_loc
+            case 0x80: in.count();set(reg,Rule::Other);continue; // DW_CFA_offset
+            case 0xc0: set(reg,initial);continue; // DW_CFA_restore
+            }
+            switch (op) {
+            case 0x00: break; // DW_CFA_nop
+            case 0x01: { // DW_CFA_set_loc, with the FDE's PC-relative encoding
+                const auto offset=static_cast<U64>(program.data()-image.bytes.data())+in.pos;
+                const auto slot=image.from_offset(offset);
+                const auto delta=std::bit_cast<std::int64_t>(in.integer(address_width==4 ? 11 : 12));
+                require(slot && delta>=std::int64_t(ip)-*slot && delta<=std::int64_t(end)-*slot);
+                move(static_cast<U32>(*slot+delta-ip));
+                break;
+            }
+            case 0x02: move(in.byte());break;
+            case 0x03: move(in.count(2));break;
+            case 0x04: move(in.count(3));break;
+            case 0x05: // DW_CFA_offset_extended
+            case 0x09: // DW_CFA_register
+            case 0x14: // DW_CFA_val_offset
+            case 0x2f: { // DW_CFA_GNU_negative_offset_extended
+                const auto target=in.count();
+                in.count();
+                set(target,Rule::Other);
+                break;
+            }
+            case 0x06: set(in.count(),initial);break; // DW_CFA_restore_extended
+            case 0x07: // DW_CFA_undefined
+            case 0x08: set(in.count(),Rule::Other);break; // DW_CFA_same_value
+            case 0x0a:
+                require(depth<saved.size());
+                saved[depth++]=rule;
+                break;
+            case 0x0b:
+                require(depth!=0);
+                rule=saved[--depth];
+                break;
+            case 0x0c: in.count();in.count();break; // DW_CFA_def_cfa
+            case 0x0d: // DW_CFA_def_cfa_register
+            case 0x0e: // DW_CFA_def_cfa_offset
+            case 0x2e: in.count();break; // DW_CFA_GNU_args_size
+            case 0x0f: in.skip(in.count());break; // DW_CFA_def_cfa_expression
+            case 0x10: // DW_CFA_expression
+            case 0x16: { // DW_CFA_val_expression
+                const auto target=in.count();
+                const auto size=in.count();
+                require(size!=0);
+                in.skip(size);
+                set(target,op==0x10 ? Rule::Location : Rule::Value);
+                break;
+            }
+            case 0x11: // DW_CFA_offset_extended_sf
+            case 0x15: { // DW_CFA_val_offset_sf
+                const auto target=in.count();
+                in.leb(true);
+                set(target,Rule::Other);
+                break;
+            }
+            case 0x12: in.count();in.leb(true);break; // DW_CFA_def_cfa_sf
+            case 0x13: in.leb(true);break; // DW_CFA_def_cfa_offset_sf
+            default: throw BadLsda{};
+            }
+        }
+        if (cie) {
+            require(!depth);
+            initial=rule;
+        }
+    }
+};
+
+void describe_return_address(const Image &image,U32 begin,U32 end,ExceptionPaths &out) {
+    const auto cfi=elf_cfi_program(image,begin,end);
+    if (!cfi) return;
+    out.unwind_incomplete=true;
+    if (cfi->initial.size()+cfi->program.size()>ExceptionMetadataBudget::cfi_bytes) return;
+    for (auto bytes:{cfi->initial,cfi->program}) {
+        if (bytes.empty()) continue;
+        const auto rva=image.from_offset(static_cast<U64>(bytes.data()-image.bytes.data()));
+        if (!rva || image.at(*rva).size()<bytes.size() || !elf_unrelocated(image,*rva,static_cast<U32>(bytes.size())))
+            return;
+    }
+    ReturnAddressRules state{image,cfi->address_width,begin,end};
+    try {
+        state.read(cfi->initial,true);
+        state.read(cfi->program,false);
+        state.advance(end-state.ip);
+    } catch (const BadLsda &) {
+        return;
+    }
+    out.unwind_incomplete=false;
+    for (const auto &[lo,hi,rule]:state.ranges) {
+        const bool value=rule==ReturnAddressRules::Rule::Value;
+        auto detail=std::string(value ? "value uses DW_CFA_val_expression" : "location uses DW_CFA_expression")+
+            " (RIP); PCs [+0x"+hex_rva(lo)+", +0x"+hex_rva(hi)+")";
+        out.unwind_notes.push_back({lo,"return address",std::move(detail),lo,hi});
+    }
+}
 
 std::string_view indirect_name(const Image &image,U32 slot) {
     auto name=elf_relocation_name(image,slot);
@@ -248,16 +384,18 @@ struct Lsda {
 };
 } // namespace
 
-ExceptionPaths elf_exception_paths(const Image &image,std::uint32_t entry,std::uint32_t end) {
+ExceptionPaths elf_exception_paths(const Image &image,std::uint32_t entry,std::uint32_t end,bool details) {
+    ExceptionPaths out{"no ELF language handler"};
     if (const auto frame=elf_eh_frame(image,entry,end)) {
         unsigned work=65536;
         try {
-            return Lsda{image,*frame,false,work}.parse();
+            out=Lsda{image,*frame,false,work}.parse();
         } catch (const BadLsda &) {
-            return {work ? "unsupported or invalid ELF LSDA" : "partial: ELF LSDA budget"};
+            out={work ? "unsupported or invalid ELF LSDA" : "partial: ELF LSDA budget"};
         }
     }
-    return {"no ELF language handler"};
+    if (details) describe_return_address(image,entry,end,out);
+    return out;
 }
 
 std::span<const std::uint32_t> elf_landing_roots(const Image &image) {

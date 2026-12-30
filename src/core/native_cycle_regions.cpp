@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_function_cfg.hpp"
 #include <algorithm>
 #include <charconv>
 #include <unordered_map>
@@ -38,6 +39,95 @@ struct Label {
     }
 };
 
+// Use the owner's closed graph to exclude any switch arm that can reach
+// a cycle, and any cycle that can reach a dispatch or enter one of its arms.
+// The kept rows may have been scheduled or folded; their text cannot prove
+// the absence of an incoming edge from the suppressed part of an arm.
+struct DispatchIsolation {
+    std::vector<Site> excluded;
+    std::vector<std::pair<Site,unsigned>> entries;
+    std::unordered_map<const FunctionOp *,Site> physical;
+
+    bool collect(const Image &image,const FunctionCode &code) {
+        if (!code.local_dispatch_closed() || code.switch_limited || code.separate_cleanup ||
+            code.ops.empty()) return false;
+        const auto &cfg=function_cfg(image,code);
+        if (!cfg.linked_tables(code) || cfg.has_extra_entry(code.ops.begin()->first) ||
+            std::ranges::any_of(cfg.blocks,[](const auto &block){
+                return block.exit==FunctionCFG::Exit::Unresolved;
+            })) return false;
+        std::vector<unsigned> seeds;
+        std::vector<bool> root(cfg.blocks.size());
+        const auto seed=[&](Site ip) {
+            const auto block=cfg.block_at(ip);
+            if (block==FunctionCFG::absent) return false;
+            if (!root[block]) {
+                root[block]=true;
+                seeds.push_back(block);
+            }
+            return true;
+        };
+        for (const auto &[ip,table]:code.switches) {
+            if (!table.closed_cases() || !seed(ip) ||
+                (table.otherwise && !seed(*table.otherwise))) return false;
+            bool complete=true;
+            table.each_transfer([&](auto target,unsigned){complete&=seed(target);});
+            if (!complete) return false;
+        }
+        const auto visit=[&](bool reverse) {
+            auto seen=root;
+            auto work=seeds;
+            for (Index i=0;i<work.size();++i) {
+                const auto add=[&](unsigned block) {
+                    if (seen[block]) return;
+                    seen[block]=true;
+                    work.push_back(block);
+                };
+                if (reverse) for (auto block:cfg.predecessors(work[i])) add(block);
+                else cfg.successors(work[i],add);
+            }
+            return seen;
+        };
+        const auto from=visit(false),to=visit(true);
+        physical.reserve(code.ops.size());
+        Index index=0;
+        for (const auto &[ip,op]:code.ops) {
+            const auto block=cfg.owner[index++];
+            if (from[block] || to[block] || op.remote_label) excluded.push_back(ip);
+            if (op.incoming) entries.emplace_back(ip,op.incoming);
+            physical.emplace(&op,ip);
+        }
+        return true;
+    }
+
+    bool extend(const Row &row,Site &low,Site &high) const {
+        const auto op=row.op ? physical.find(row.op) : physical.end();
+        if (row.op && op==physical.end()) return false;
+        const auto ip=row.op ? op->second : row.rva;
+        low=std::min({low,row.rva,ip});
+        high=std::max({high,row.rva,ip});
+        return true;
+    }
+
+    bool contains(Site low,Site high) const {
+        const auto pc=std::ranges::lower_bound(excluded,low);
+        return pc!=excluded.end() && *pc<=high;
+    }
+
+    bool visible(const std::unordered_map<Site,Label> &labels,Site low,Site high,
+                 Index begin,Index end,Index &budget) const {
+        for (auto it=std::ranges::lower_bound(entries,low,{},&std::pair<Site,unsigned>::first);
+             it!=entries.end() && it->first<=high;++it) {
+            if (!budget) return false;
+            --budget;
+            const auto label=labels.find(it->first);
+            if (label==labels.end() || label->second.pos<begin || label->second.pos>end ||
+                label->second.uses!=it->second) return false;
+        }
+        return true;
+    }
+};
+
 struct Edge {
     std::optional<Site> target;
     bool inverse=false;
@@ -68,7 +158,8 @@ Row structured(Row r,Form form) {
 // block. A goto into the body skips the prefix only on that iteration.
 // No instructions (especially reads or calls) are cloned or reordered.
 template<class At>
-std::vector<Row> cycles(FunctionBody &body,std::span<const Site> effects,Index n,bool compact,At at) {
+std::vector<Row> cycles(const FunctionCode &code,FunctionBody &body,std::span<const Site> effects,
+                        const DispatchIsolation *isolation,Index n,bool compact,At at) {
     std::unordered_map<Site,Label> labels;
     std::vector<Edge> edges;
     edges.reserve(n);
@@ -114,6 +205,7 @@ std::vector<Row> cycles(FunctionBody &body,std::span<const Site> effects,Index n
         }
         bool entered=false,valid=true;
         Site low=test.rva,high=test.rva;
+        if (isolation && !isolation->extend(test,low,high)) continue;
         // A jump after a return may be a separate entry stub. Check a
         // forward path from the proposed header to this exact latch.
         std::vector<bool> live(i-begin+1);
@@ -122,7 +214,8 @@ std::vector<Row> cycles(FunctionBody &body,std::span<const Site> effects,Index n
             const auto &r=at(j);
             low=std::min(low,r.rva);
             high=std::max(high,r.rva);
-            if (r.indented!=depth+unsigned(j>gate) || r.kind==Kind::SwitchPage ||
+            if ((isolation && !isolation->extend(r,low,high)) ||
+                r.indented!=depth+unsigned(j>gate) || r.kind==Kind::SwitchPage || r.kind==Kind::CaseUpdate ||
                 (r.op && (r.op->loop_head || r.op->loop_latch || r.op->non_branch_entry ||
                           (j!=gate && r.op->guard && !r.op->inline_guard && !(compact && r.has_action()))))) {
                 valid=false; break;
@@ -150,13 +243,16 @@ std::vector<Row> cycles(FunctionBody &body,std::span<const Site> effects,Index n
                 !r.text.starts_with("/*") && r.text!="nop") {valid=false; break;}
             if (compact && r.has_action()) {
                 const auto &a=body.compact_at(r.inline_action-1);
-                if (a.kind==Kind::Text && !jump_text(a) &&
-                    !a.text.starts_with("return ") && a.text!="ret") {valid=false;break;}
+                if ((isolation && !isolation->extend(a,low,high)) ||
+                    (a.kind==Kind::Text && !jump_text(a) &&
+                     !a.text.starts_with("return ") && a.text!="ret")) {valid=false;break;}
             } else if (r.region!=Form::None && !(compact && r.compact_exit() && r.conditional())) {
                 valid=false;break;
             }
         }
         if (!valid || !entered || !live.back()) continue;
+        if (isolation && (code.intersects_dispatch(low,std::uint64_t(high)+1) ||
+            isolation->contains(low,high) || !isolation->visible(labels,low,high,begin,i,budget))) continue;
         const auto effect=std::lower_bound(effects.begin(),effects.end(),low);
         if (effect!=effects.end() && *effect<=high) continue;
         if (out.empty()) out.reserve(n+2);
@@ -191,7 +287,9 @@ std::vector<Row> cycles(FunctionBody &body,std::span<const Site> effects,Index n
         // layout label only when no other path can still reference it.
         if (done && marker(at(i+1))) {
             const auto &exit=labels.at(*done);
-            if (breaks && exit.uses==breaks) ++copied;
+            const auto physical=code.ops.find(*done);
+            if (breaks && exit.uses==breaks &&
+                (!isolation || (physical!=code.ops.end() && physical->second.incoming==breaks))) ++copied;
         }
     }
     if (!out.empty()) for (;copied<n;++copied) out.push_back(at(copied));
@@ -201,11 +299,12 @@ std::vector<Row> cycles(FunctionBody &body,std::span<const Site> effects,Index n
 
 void structure_cycles(const Image &image,const FunctionCode &code,FunctionBody &body,bool compact) {
     if (!code.back_edge || image.project || code.fragment || code.overlap || !code.partial.empty() ||
-        code.windowed || code.resume_rva || body.split_entry || !code.switches.empty() ||
+        code.windowed || code.resume_rva || body.split_entry || code.cfg_eh ||
         !code.jumps.empty() || !code.transfers.empty()) return;
-    const bool indexed=compact && !body.compact_rows.empty();
-    const Index size=indexed ? body.compact_rows.size() : body.rows.size();
+    const auto size=body.view_size(compact);
     if (size<5 || size>8192) return;
+    std::optional<DispatchIsolation> isolation;
+    if (!code.switches.empty() && (image.is_macho() || !isolation.emplace().collect(image,code))) return;
     // Keep externally addressable loads, stores and call actions in
     // the existing layout. A lateral entry must still be able to name
     // the exact memory operation, including after compact projection.
@@ -220,8 +319,8 @@ void structure_cycles(const Image &image,const FunctionCode &code,FunctionBody &
         for (unsigned i=0;i<ins.operand_count_visible;++i)
             if (op.ops[i].type==ZYDIS_OPERAND_TYPE_MEMORY) {effects.push_back(ip);break;}
     }
-    auto rows=cycles(body,effects,size,compact,[&](Index i)->const Row &{
-        return indexed ? body.compact_at(body.compact_rows[i]) : body.rows[i];
+    auto rows=cycles(code,body,effects,isolation ? &*isolation : nullptr,size,compact,[&](Index i)->const Row &{
+        return body.view_at(compact,i);
     });
     if (rows.empty()) return;
     if (!compact) {

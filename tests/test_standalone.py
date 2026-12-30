@@ -62,7 +62,14 @@ def main():
         tail = run(paths, "--header=paths", "--native-limit=2", "--native-skip=2")
         assert first["next_skip"] == 2 and "next_skip" not in tail
         assert first["paths"] + tail["paths"] == expected
-        for other in ("--asm=entry", "--explain=entry", "--detail=full"):
+        default = run(program, "--header")
+        assert run(program, "--header", "--detail=compact") == default
+        full = run(program, "--header", "--detail=full")
+        assert full["entry_rva"] == default["entry_rva"]
+        assert "triage" not in default  # v1 keeps its small legacy header
+        assert full["triage"]["local_entropy"]["high_windows"] == []
+        assert full["triage"]["pe_links"]["api_set_contracts"] == []
+        for other in ("--asm=entry", "--explain=entry", "--source-map", "--detail=invalid"):
             assert run(program, "--header", other, status=2)["error"]["kind"] == "usage"
 
         # A trailer outside the mapped image must not change the default entry

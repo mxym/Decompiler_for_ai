@@ -1226,7 +1226,7 @@ std::optional<U32> next_elf_frame(const Image &image,U32 rva) {
     return {};
 }
 
-std::optional<PlainElfFrame> plain_elf_frame(const Image &image,U32 entry,U32 end,bool allow_language) {
+std::optional<ElfCfiProgram> elf_cfi_program(const Image &image,U32 entry,U32 end) {
     if (!image.is_elf()) return {};
     const auto &table=image.symbols->load(image);
     Bytes data;
@@ -1251,33 +1251,34 @@ std::optional<PlainElfFrame> plain_elf_frame(const Image &image,U32 entry,U32 en
     }
     if (!offset) return {};
     ElfEhFrame lang{};
-    const auto range=frame_range(image,data,frame,*offset,allow_language ? &lang : nullptr);
+    const auto range=frame_range(image,data,frame,*offset,&lang);
     if (!range || range->first!=entry || range->second!=end) return {};
-    // frame_range verified both physical records. Retain the distinction
-    // between an ordinary call entry and additional initial unwind rules.
+    // frame_range verified both physical records and their augmentation.
     const auto size=field<U32>(data,*offset);
-    if (size<13 || size>4096) return {};
-    const auto fde=data.subspan(*offset,4+size);
+    if (size<13) return {};
+    const auto fde=data.subspan(*offset,std::size_t(4)+size);
     const auto base=U64(*offset)+4-field<U32>(fde,4);
     const auto length=field<U32>(data,base);
-    if (allow_language && lang.lsda) {
-        // frame_range validated all three zPLR encodings and lengths.
-        // CFI starts beyond the personality/LSDA prefix, not at zR's
-        // hard-coded offset. Require the same initial CFA and saved RIP.
-        const auto record=data.subspan(base,4+length);
-        const auto cfi=record.subspan(18+record[17]);
-        constexpr std::uint8_t standard[]{0x0c,7,8,0x90,1};
-        if (cfi.size()<sizeof(standard) || !std::equal(std::begin(standard),std::end(standard),cfi.begin()) ||
-            !std::all_of(cfi.begin()+sizeof(standard),cfi.end(),[](auto b){return !b;})) return {};
+    const auto record=data.subspan(base,std::size_t(4)+length);
+    if (lang.lsda) {
         const unsigned width=record[17+record[17]]==0x1b ? 4 : 8;
-        return PlainElfFrame{fde.subspan(9+2*width+fde[8+2*width]),true};
+        return ElfCfiProgram{record.subspan(18+record[17]),fde.subspan(9+2*width+fde[8+2*width]),true,width,size};
     }
-    if (length<18 || length>32 || fde[16]) return {};
-    const auto cie=data.subspan(base+8,length-4);
-    constexpr std::uint8_t initial[]{1,'z','R',0,1,0x78,16,1,0x1b,0x0c,7,8,0x90,1};
-    if (!std::equal(std::begin(initial),std::end(initial),cie.begin())) return {};
-    const bool standard=std::all_of(cie.begin()+sizeof(initial),cie.end(),[](auto b){return b==0;});
-    return PlainElfFrame{fde.subspan(17),standard};
+    if (record[10]!='R') return {}; // a zPLR descriptor cannot stand in for zR
+    const unsigned width=record[16]==0x1b ? 4 : 8;
+    return ElfCfiProgram{record.subspan(17),fde.subspan(9+2*width),false,width,size};
+}
+
+std::optional<PlainElfFrame> plain_elf_frame(const Image &image,U32 entry,U32 end,bool allow_language) {
+    const auto cfi=elf_cfi_program(image,entry,end);
+    if (!cfi || cfi->record_size>ElfCfiProgram::plain_record_bytes || (cfi->language && !allow_language) ||
+        (!cfi->language && (cfi->address_width!=4 || cfi->initial.size()>19))) return {};
+    constexpr std::uint8_t standard[]{0x0c,7,8,0x90,1};
+    if (cfi->initial.size()<sizeof(standard) ||
+        !std::equal(std::begin(standard),std::end(standard),cfi->initial.begin())) return {};
+    const bool ordinary=std::all_of(cfi->initial.begin()+sizeof(standard),cfi->initial.end(),[](auto b){return !b;});
+    if (cfi->language && !ordinary) return {};
+    return PlainElfFrame{cfi->program,ordinary};
 }
 
 void elf_exit_slots(const Image &image,NoReturnImports &out) {

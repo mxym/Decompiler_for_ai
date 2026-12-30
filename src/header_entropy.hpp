@@ -22,7 +22,8 @@ class HeaderEntropy {
         double entropy;
     };
     std::vector<Window> high;
-    std::uint64_t available=0,examined=0;
+    std::uint64_t available=0,examined=0,high_count=0;
+    double peak=0;
 
     static double histogram(Bytes b,std::size_t samples) {
         if (!samples) return 0;
@@ -56,7 +57,7 @@ public:
     std::size_t global_samples=0;
     double global=0;
 
-    HeaderEntropy(const native::Image &image,std::span<const PeFileRange> overlay) {
+    HeaderEntropy(const native::Image &image,std::span<const PeFileRange> overlay,bool full) {
         const auto b=image.bytes;
         global_samples=std::min(b.size(),HeaderBudget::entropy_bytes);
         global=histogram(b,global_samples);
@@ -89,7 +90,11 @@ public:
             const auto delta=std::min(current->file.size-size,(index-first)*HeaderBudget::entropy_stride_bytes);
             const auto offset=current->file.offset+delta;
             const auto h=histogram(b.subspan(offset,size),static_cast<std::size_t>(size));
-            if (h>=HeaderBudget::high_entropy) add({{offset,size},current->section,h});
+            peak=std::max(peak,h);
+            if (h>=HeaderBudget::high_entropy) {
+                ++high_count;
+                if (full) add({{offset,size},current->section,h});
+            }
         }
     }
     static std::string format(double value) {
@@ -97,10 +102,23 @@ public:
         out<<std::fixed<<std::setprecision(3)<<value;
         return out.str();
     }
-    void print(const native::Image &image,std::ostream &out,bool json) const {
-        if (json) out<<",\"local_entropy\":{\"threshold\":"<<HeaderBudget::high_entropy
-                     <<",\"windows_examined\":"<<examined<<",\"windows_available\":"<<available
-                     <<",\"high_windows\":[";
+    void print(const native::Image &image,std::ostream &out,bool json,bool full) const {
+        if (json) {
+            if (!full && !examined) return;
+            out<<",\"local_entropy\":{\"high_window_count\":"<<high_count;
+            if (examined) out<<",\"peak_entropy\":"<<format(peak);
+            if (full) out<<",\"threshold\":"<<HeaderBudget::high_entropy;
+            if (full || examined<available)
+                out<<",\"windows_examined\":"<<examined<<",\"windows_available\":"<<available;
+            if (full) print_windows(image,out,json);
+            out<<'}';
+        } else {
+            if (examined) out<<"  high_entropy_windows="<<high_count<<" peak="<<format(peak);
+            if (examined<available) out<<"  local entropy sampled "<<examined<<'/'<<available<<" windows";
+        }
+    }
+    void print_windows(const native::Image &image,std::ostream &out,bool json) const {
+        if (json) out<<",\"high_windows\":[";
         for (const auto &window:high) {
             const auto [offset,size]=window.file;
             const auto at="off:"+hex_address(offset);
@@ -116,8 +134,7 @@ public:
                 out<<'}';
             } else out<<"\n  H="<<format(window.entropy)<<"  "<<at<<" +"<<size<<"  "<<region;
         }
-        if (json) out<<"]}";
-        else if (examined<available) out<<"\n  local entropy sampled "<<examined<<'/'<<available<<" windows";
+        if (json) out<<']';
     }
 };
 } // namespace dfa::cli

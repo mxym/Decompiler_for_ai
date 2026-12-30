@@ -6732,6 +6732,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                              std::span<const std::string> inputs,bool show_inferred_inputs,FocusedCall *focus,
                              std::string *before_call) {
     const bool show_frame_addresses=focus!=nullptr;
+    const bool tight=!image.is_macho() && !image.legacy_text && !image.project && !focus;
     const auto leading=row.kind==BodyRowKind::CallSetup ? (row.entry_inputs>>update_shift)&3u : 0u;
     const auto prefix=row.kind==BodyRowKind::CallSetup ? row.entry_inputs>>prefix_shift : 0u;
     if (prefix && expression) return {};
@@ -6913,7 +6914,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             dead_from(image,code,ip+row.op->ins.length,dst.reg.value);
         const bool omit=position_only || (!stack && known!=code.known_calls.end() && (!physical || position) &&
             (known->second.omit&bit(dst.reg.value)));
-        const bool brief=compact && !omit && (!stack || prefix);
+        const bool brief=(compact || (tight && !stack && !leading && !chain)) && !omit && (!stack || prefix);
         auto origin=(row.entry_inputs>>(3*(i+extra)))&Copies::slot;
         // Apply the final register state only to an unmodified copy
         // at the call. Keep explicit expressions and sequenced updates.
@@ -7144,7 +7145,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         }
         if (observed && observed->sysv && observed->sysv->vectors[0])
             observed->sysv->append_inputs(joined,i+1);
-        if (!joined.empty()) joined+=compact ? "," : ", ";
+        if (!joined.empty()) joined+=compact || tight ? "," : ", ";
         if (observed && (observed->vectors&(1u<<i))) {
             const auto bits=physical_width(*observed,i);
             if (!observed->incomplete && observed->prepared_values && i<4) {
@@ -7358,7 +7359,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             // A named import thunk has a trailing symbol comment.
             const auto suffix=text.ends_with(");") ? text.size()-2 : text.find("); /* ");
             if (!sequence.empty()) text.insert(suffix+1,")");
-            if (!joined.empty()) text.insert(suffix,", "+joined);
+            if (!joined.empty()) text.insert(suffix,(tight ? "," : ", ")+joined);
             if (!sequence.empty()) text.insert(0,"("+sequence);
         }
     }

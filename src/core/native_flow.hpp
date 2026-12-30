@@ -141,7 +141,7 @@ public:
         bool guarded_index=false,abi_index=false;
         int abi_from=-1,replacement=-1;
         bool abi_table=false;
-        bool closed_switch=false;
+        bool closed_switch=false,stack_candidate=false;
     };
     DispatchMappings dispatch_mappings(FlowRange range,std::uint32_t at);
     CallCases call_cases(FlowRange range,std::uint32_t at,std::optional<std::uint64_t> input);

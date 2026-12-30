@@ -30,7 +30,8 @@ struct ContextData {
     std::vector<NativeLine> rows;
     bool limited=false;
 };
-FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange range,ContextData *data=nullptr);
+FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange range,ContextData *data=nullptr,
+                                 std::string *hint=nullptr);
 NativeAnswer function_summary(const Image &image,FlowSession &flow,const NativeRequest &request,ExceptionCache *exceptions,
                               ContextData *data=nullptr);
 NativeAnswer context_page(const Image &,FlowSession &,const NativeRequest &,ExceptionCache &,const SessionLookup &);

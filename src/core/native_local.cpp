@@ -2741,12 +2741,7 @@ static bool preserves_extended(const ZydisDecodedInstruction &ins) {
          cat==ZYDIS_CATEGORY_BMI1 || cat==ZYDIS_CATEGORY_BMI2 || cat==ZYDIS_CATEGORY_PREFETCH);
 }
 
-std::optional<DirectBody> direct_body(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &op,
-                                      std::size_t limit=256) {
-    if (!op.raw.imm[0].is_relative) return {};
-    const auto target=std::int64_t(ip)+op.length+op.raw.imm[0].value.s;
-    if (target<0 || target>=image.pe.image_size) return {};
-    const auto start=static_cast<std::uint32_t>(target);
+std::optional<DirectBody> bounded_body(const Image &image,std::uint32_t start,std::size_t limit) {
     const auto fn=image.runtime_piece(start);
     if (fn && fn->begin!=start) return {};
     const auto length=std::min<std::size_t>(image.at(start,true).size(),fn ? limit : 256);
@@ -2761,6 +2756,14 @@ std::optional<DirectBody> direct_body(const Image &image,std::uint32_t ip,const 
     const bool extra=fn && (fn->entry!=start || fn->handler ||
         (image.is_elf() && elf_eh_frame(image,start,fn->end)));
     return DirectBody{start,bound,extra};
+}
+
+std::optional<DirectBody> direct_body(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &op,
+                                      std::size_t limit=256) {
+    if (!op.raw.imm[0].is_relative) return {};
+    const auto target=std::int64_t(ip)+op.length+op.raw.imm[0].value.s;
+    if (target<0 || target>=image.pe.image_size) return {};
+    return bounded_body(image,static_cast<std::uint32_t>(target),limit);
 }
 
 static std::optional<DirectBody> result_body(const Image &image,std::uint32_t ip,
@@ -6172,6 +6175,7 @@ struct EffectQuery {
     SavedInput *saved=nullptr;
     CallSite *caller=nullptr;
     ResultFlow *result=nullptr;
+    bool forbid_writes=false;
     unsigned credit() const {
         if (bounds) return bounds->budget;
         return use==EffectUse::Origin || (saved && saved->expanded) ? 4096u : DirectLeafCache::max_work-1;
@@ -6291,7 +6295,7 @@ struct CallFootprint {
             if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
                 if (parent(v.reg.value)==ZYDIS_REGISTER_RSP) stack_address=true;
             } else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                if (tail_exit && write) return false;
+                if ((tail_exit || query.forbid_writes) && write) return false;
                 if (write && local_frame_write(op,v,-depth)) continue;
                 if (query.result && query.result->single && write) {
                     if (fixed_data_write(image,ip,op,v)) continue;
@@ -6796,6 +6800,18 @@ unsigned direct_leaf_untouched(const Image &image,std::uint32_t ip,const ZydisDe
     if (!body || image.go_code(ip) || image.go_code(body->start) ||
         !image.readonly_section(body->start,body->size,true)) return 0;
     return local_effects(decoder,image,*body,{.use=EffectUse::Inputs,.unused_vectors=unused_vectors}).untouched;
+}
+
+unsigned readonly_leaf_untouched(const Image &image,std::uint32_t entry,AbiBudget &work) {
+    // Reserve the existing leaf allowance before decoding an independent
+    // body. Only charge the instructions actually examined by that proof.
+    if (work.remaining<DirectLeafCache::max_work || !work.spend()) return 0;
+    const auto body=bounded_body(image,entry,leaf_byte_limit);
+    if (!body || image.go_code(entry) || !image.readonly_section(entry,body->size,true)) return 0;
+    static const Decoder decoder;
+    unsigned cost=0;
+    const auto result=local_effects(decoder,image,*body,{.use=EffectUse::Preserve,.cost=&cost,.forbid_writes=true});
+    return work.spend(cost) && result.verified && !result.stores ? result.untouched : 0;
 }
 
 bool win64_frame_data(const ZydisDecodedInstruction &ins) {

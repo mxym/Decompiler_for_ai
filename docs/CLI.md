@@ -52,17 +52,48 @@ status
 
 ### 一次了解函数
 
-运行 `dfa FILE --explain=context:entry --json`，或在会话中输入 `explain context:0x1040`。摘要显示入口、范围、ABI、调用、字符串、跳表和异常信息。之后穿插字段、调用点和直接寻址的数据，避免某一类证据挤满首页。调用者须另查 `--xref=call:ADDR`，卡片不会为此建立全局引用索引。每类最多汇集 64 行，超过时在覆盖说明中给出后续查询。用 `--native-skip` 或会话 `next` 翻页。
+运行 `dfa FILE --explain=context:entry --json`，或在会话中输入 `explain context:0x1040`。摘要显示入口、范围、ABI、调用、字符串、跳表和异常信息。之后按字段、调用点和直接寻址的数据分组，组内保留原顺序。调用者须另查 `--xref=call:ADDR`，卡片不会为此建立全局引用索引。每类最多汇集 64 行，超过时在覆盖说明中给出后续查询。用 `--native-skip` 或会话 `next` 翻页。
 
 `field[observed]` 表示本函数有对应访问，`via,possible` 表示可能通过直接调用透传，`conditional` 需要行内前提成立，`overlap` 表示存储范围重叠，`candidate` 仅作线索。记录按输入来源、字节位移和读写位宽区分。不能由某条访问推定整个结构体、字段类型或该路径一定执行。匹配的本地 PDB 或内嵌 DWARF 可补充目录、调用和静态数据地址的名称，类型与字段仍由已有调试类型解析器核验。重名或复杂位置表达式可能无法解析。
 
 `--budget=tokens:240` 约取 20 行。分页查询按每行 12 Token 估计，至少一行，最多 4096 行，同时给出 `--native-limit` 时取较小者。会话中的显式行数同样受预算上限约束。估算不包括 JSON 外壳、长注释和来源映射，可能超过目标。程序不会截断一条证据或拆走警告。续读使用实际返回的 `next`，保留原来的视图和预算。线性全扫 `all` 不能和预算同时使用。
 
+### 按需追踪一个值
+
+在 Windows x64 PE 和 Linux x86-64 ELF 上，`slice:back:ADDR,VALUE` 取来源，`slice:forward:ADDR,VALUE` 取可能受影响的使用点。两者沿当前函数的普通路径追踪数据和控制依赖。每行带一条指令的 RVA，`guard` 是控制条件，`via` 指明进入该块的分支方向。汇合点之后只保留仍有影响的条件。循环按静态指令归并。按页续读用 `next` 或 `--native-skip`，不与 `--from` 组合。
+
+```sh
+dfa app.exe --explain=slice:back:entry,return --source-map=full --json
+dfa app.exe --explain=slice:forward:entry,arg1 --json
+dfa app.exe '--explain=slice:back:0x1240,mem32[rsp+0x20]' --json
+```
+
+| VALUE | 查询点与含义 |
+| --- | --- |
+| `rax`、`eax`、`ah` 等 | 指令执行前的物理寄存器位，32 位写入还会覆盖高半部 |
+| `mem32[rsp+32]`、`mem64[rbp-0x10]` | 指令前的固定栈槽，支持 8、16、32、64 位。输入位移使用十进制或 `0x` |
+| `arg1` 等 | 在入口按 Win64 或 SysV 的整数寄存器顺序编号，浮点或混合签名需要另核对 |
+| `var:NAME` | 入口处的声明参数，或调试信息在该指令完整覆盖的单个通用寄存器位置 |
+| `call` | 地址必须是 CALL。向后追调用目标与候选整数实参，向前追正常返回时假设的 RAX 结果 |
+| `return` | 在 RET 处追 RAX，函数入口会合并所有找到的普通 RET。返回类型和调用者使用情况需另核对 |
+
+`boundary` 和 `coverage.unresolved` 标明不确定性。未知调用、异常边、外部内存、栈基址变化和部分覆盖都可能使切片不完整。分析不判定路径实际可达性，控制依赖和一条指令内的多输入可能引入额外行。每次最多分析 4,096 条指令，累计 262,144 步，32,768 个数据需求和 32,768 条控制依赖。每行最多展开 8 个控制前提，省略时本行和覆盖信息都会提示。
+
+### 跨函数字段证据
+
+`dfa FILE --explain=layout:ADDR --source-map=full --json` 按入口参数和各层指针加载位置分组。直接调用的实参传递须有寄存器来源证据。调整过的指针按字节重新计算偏移，`via` 列出经过的调用点。只在同一对象来源内比较区间。两个参数即使访问同样的偏移和位宽也保持分开，它们在运行时仍可能互为别名。
+
+`observed` 表示本地访问，`possible` 表示沿传递关系找到的候选。`owners` 统计不同函数，`pointer-use` 表示加载值又被解引用。`stride` 是循环步长，`index scale` 只说明一个寻址比例。区间重叠时输出 union 候选，也可能是向量访问、部分写或其他存储复用。单次最多追踪 3 层直接调用、16 个调用上下文、每条路径 4 层解引用、每个函数 32 个传递点和 1,024 条访问证据。
+
 ### 伪代码记法
 
-`eax=[rsp+$20]` 按 EAX 的 32 位宽读取。即时数存储和位宽不明确的内存操作保留显式宽度。`flags=test(eax)` 表示对 EAX 自身执行 TEST，仍按原指令设置标志。`test`、`cmp` 后省略的位宽由第一个寄存器给出。`push(r15..r12)` 按所列方向逐个压栈。全文视图可以合并连续、单次使用且随即失效的整数寄存器复制，原始指令用 `--source-map=full` 或 `--asm=func:ADDR` 核对。
+`eax=[rsp+$20]` 按 EAX 的 32 位宽读取。即时数存储和位宽不明确的内存操作保留显式宽度。`flags=test(eax)` 表示对 EAX 自身执行 TEST，仍按原指令设置标志。若后续还会读标志，`if(flags=test(ecx);!ZF)` 先赋值一次再判断。`test`、`cmp` 后省略的位宽由第一个寄存器给出。`push(r15..r12)` 按所列方向逐个压栈。全文视图可以合并连续、单次使用且随即失效的整数寄存器复制，原始指令用 `--source-map=full` 或 `--asm=func:ADDR` 核对。
 
-VEX 写入用 `zmm0={xmm1}` 表示低 128 位复制，其余高位清零。`aligned256[rcx]` 要求 32 字节对齐。`eq32` 逐槽比较，真值填全 1。`msb8` 从低字节起提取各字节最高位。`ziplo32` 和 `ziphi32` 在各 128 位块内交错低半部或高半部。`shufd` 在各 128 位块内按同一立即数重排。`splat8(a.x)` 复制最低 32 位八次。
+`if((rax=[rcx]))` 会先将一次读取的结果写入 RAX，再检查它是否为零，后续语句仍可使用这个结果。`rcx,flags=add(rcx,1)` 同时保留算术结果和标志，按 RCX 的宽度运算。
+
+多个独立赋值可写成 `rbx,rsi=rcx,rdx`。带括号的 `(eax,ecx)=(ecx+edx,ecx&edx)` 同时取右侧旧值，结果按各自寄存器宽度截断。线性 MBA 化简验证 32 或 64 位下所有布尔输入组合的等价性。连续等宽访问如 `[rcx+$0..$8]=rax,rdx` 含首尾两个偏移，按列出顺序执行，仍可能分别触发异常，不保证原子性。
+
+VEX 写入保留实际寄存器名，花括号表示寄存器宽度以上的高位清零。例如 `xmm0={xmm1}` 复制低 128 位并清零高位，`ymm0={0}` 将 256 位及以上高位清零。`aligned256[rcx]` 要求 32 字节对齐。`eq32` 逐槽比较，真值填全 1。`msb8` 从低字节起提取各字节最高位。`ziplo32` 和 `ziphi32` 在各 128 位块内交错低半部或高半部。`shufd` 在各 128 位块内按同一立即数重排。`splat8(a.x)` 复制最低 32 位八次。
 
 `maxps(a,b)` 和 `minps(a,b)` 保留 x86 操作数顺序和 NaN、零相等时的选择规则。`addss(a,b)` 和 `movss(a,b)` 仅在低 32 位进行运算或复制，保留 a 的其余 96 位。标量内存加载会清零高位。EVEX 掩码和未覆盖的形式保留汇编。
 
@@ -79,6 +110,10 @@ VEX 写入用 `zmm0={xmm1}` 表示低 128 位复制，其余高位清零。`alig
 `--list=KIND[:FILTER]` 支持 `functions`、`exports`、`symbols`、`switches`、`strings`、`imports` 和 `sections`。普通筛选词匹配子串，星号可匹配任意长度的字符，例如 `--list=exports:*Accept*`。函数可按 `size`、`refs`、`switches`、`calls` 或 `strings` 降序。字符串按 `size` 或 `refs` 排序，例 `--list=strings:*config*,min-length=5,max-length=80,min-refs=1 --sort=refs`。引用数统计指向起始地址的直接引用。调用或列表的可读名称若由修饰名生成，独立 JSON 和 `--session=full` 的 v2 行用 `raw_name` 保留原拼写。紧凑会话省略冗长的原名。需要查看原始指令可用 `--asm=func:ADDR`。
 
 `--header` 在 PE64 和 ELF64 上给出入口段、权限、采样熵、可读写执行段数、导入、文件附加数据与布局提示。`upx_like_layout` 表示布局特征相符，不能据此确定打包工具。`lifecycle_roots` 按来源列出运行时入口，`--explain=entry` 首屏给出摘要。PE 的 `pdb_status` 区分 `missing`、`incomplete`、`loaded`。转储搜索默认仅覆盖主模块，对多模块转储会明确提示，用 `--header=modules` 和 `--module=NAME` 选择另一个模块。
+
+`--header` 默认只给 API-set 数量和局部高熵命中数、峰值，`--header --detail=full` 展开清单。JSON 摘要中，链接表完整且延迟导入和转发导出都为零时，省略这两组零计数。Go 文件还可显示 buildinfo，详细模式预览已验证的 typelinks 与结构体字段。Go 1.19 至 1.26 读取原始字节偏移，嵌入标志来自字段名的第 3 位，不能把偏移右移。无法验证版本或元数据边界时保留限制说明。
+
+`--list=summary:ADDR` 和函数正文可提示状态机、密集布尔运算、多级分派和代码直接引用的只读常量表。提示只描述静态证据，不推断程序意图。栈上构造的 XOR 相对表只给条件候选，要求槽位、栈帧、基址和掩码均未改变，不会据此生成确定的反向引用。`--calls` 和正文中的 RTTI、Rust 虚表或后续槽候选同样受标注的调用者和返回条件限制。`--handlers` 可显示嵌套的 FH4 catch funclet 和 ELF 返回地址规则表达式生效的 PC 区间。
 
 字符串目录枚举可读、不可执行区间内以 NUL 结尾的 ASCII 和 UTF-16LE 文本。最多扫描 64 MiB，保留最多 16,384 个候选。函数体排序最多分析 8,192 个函数或累计约 1,048,576 条指令。出现 `partial` 时，排名和计数仅反映已检查的范围。
 

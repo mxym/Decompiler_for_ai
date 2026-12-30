@@ -4,6 +4,7 @@
 #include "native_xref_decode.hpp"
 #include "native_xref_flow.hpp"
 #include "native_pointer_returns.hpp"
+#include "metadata/language_metadata.hpp"
 
 namespace dfa::native {
 // A long straight-line body costs no more address entries than a short
@@ -226,6 +227,41 @@ std::uint64_t conditional_successor_rows(const Image &image,std::span<const Flow
     return transfer_paths(image,cursor).successor_rows(image,entry,load,base,table,selector);
 }
 
+void metadata::language_transfer_notes(const Image &image,std::uint32_t entry,std::span<const FlowInstruction> ops,
+        const std::map<std::uint32_t,SwitchTable> &switches,const JumpEdges &jumps,
+        std::span<const std::uint32_t> local_entries,TransferNotes &notes) {
+    if (image.legacy_text || ops.size()>Budget::runtime_instructions) return;
+    std::vector<std::pair<std::uint32_t,RuntimeCall>> sites;
+    xref::FilePointers slots(image);
+    unsigned after_seed=0;
+    for (const auto &op:ops) {
+        if (rust_vtable_seed(image,slots,op)) {
+            after_seed=Budget::trait_seed_window;
+            continue;
+        }
+        const bool table=after_seed && op.target!=UINT32_MAX;
+        if (after_seed) --after_seed;
+        if (op.flow!=Flow::Call) continue;
+        const auto runtime=runtime_call(image,op.ip,op.no_return);
+        if (!runtime && !table) continue;
+        sites.emplace_back(op.ip,runtime);
+        if (sites.size()==Budget::body_sites) break;
+    }
+    if (sites.empty()) return;
+    CFGIncoming index;
+    index.build(entry,ops,switches,jumps,local_entries);
+    CFGCursor cursor(index,ops);
+    auto paths=transfer_paths(image,cursor);
+    xref::TransferDecode decoded;
+    paths.decoded=&decoded;
+    for (const auto &[site,runtime]:sites) {
+        decoded.next_site();
+        const auto note=runtime ? runtime_evidence(image,paths,site,runtime) :
+            paths.callback(image,slots,site,false,nullptr,false,xref::CallbackView::Tables);
+        if (!note.empty()) notes[site].text+=(runtime ? " ; " : "")+note;
+    }
+}
+
 CallbackNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
                              std::span<const std::uint32_t> sites,CallCases *cases) {
     CallPredecessors scratch;
@@ -248,7 +284,13 @@ CallbackNotes callback_page(const Image &image,std::uint32_t entry,const FlowLis
             if (paths.decoded) paths.decoded->next_site();
             auto *selection=batch.empty() ? cases : &batch[n++];
             if (!batch.empty()) selection->callbacks_only=true;
-            auto note=paths.callback(image,slots,site,conditional_only,selection);
+            bool terminal=false;
+            if (!selection && !image.legacy_text) {
+                const auto op=std::lower_bound(code.ops.begin(),code.ops.end(),site,
+                    [](const auto &item,auto ip){return item.ip<ip;});
+                terminal=op!=code.ops.end() && op->ip==site && op->no_return;
+            }
+            auto note=paths.callback(image,slots,site,conditional_only,selection,terminal);
             if (!note.empty()) notes.emplace(site,std::move(note));
         }
     };
@@ -581,6 +623,7 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             ZydisDecodedInstruction ins;
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
             xref::TransferTargets result;
+            std::array<xref::FixedTransferSlot,metadata::Budget::slot_witnesses> witnesses{};
             std::string origin;
             xref::DispatchInput info;
             auto call_reg=ZYDIS_REGISTER_NONE;
@@ -629,8 +672,10 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
                         (!image.symbols && (image.xref_dirs.relocations.present ||
                         image.xref_dirs.exports.present || image.import_directory.present));
                     field_candidate=!jump && evidence && image.xref_dirs.exports.present && ops.size()<=512;
+                    const auto fixed=render && !image.legacy_text && !image.is_macho() ? std::span<xref::FixedTransferSlot>(witnesses) :
+                        std::span<xref::FixedTransferSlot>{};
                     result=paths.resolve(image,slots,op.ip,source,evidence ? &origin : nullptr,
-                                         regions.initial.first,evidence ? &info : nullptr);
+                                         regions.initial.first,evidence ? &info : nullptr,nullptr,true,fixed);
                     // Even a fully enumerated join loses its selector-to-arm
                     // mapping when its reaching definitions are merged.
                     if (jump && !result.byte_table && !result.values.empty() &&
@@ -806,6 +851,8 @@ TransferSummary function_transfer_notes(const Image &image,FunctionRegions &regi
             if (!result.complete) text+=", ?";
             else if (!result.first_if.empty()) text+=" ; first if "+result.first_if;
             if (!origin.empty()) text+=" ; via "+origin;
+            if (std::any_of(witnesses.begin(),witnesses.end(),[](const auto &row){return row.base!=0;}))
+                text+=metadata::fixed_slot_evidence(image,slots,witnesses);
             if ((!jump || !result.first_if.empty()) && result.complete && result.imports.empty() &&
                 result.values.size()>1 && !result.byte_table)
                 note.choices=std::make_shared<const TransferNote::Choices>(

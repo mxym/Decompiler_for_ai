@@ -1,4 +1,5 @@
 #include "native_image.hpp"
+#include "debug/go_metadata.hpp"
 #include <cstring>
 
 namespace dfa::native {
@@ -62,9 +63,10 @@ struct Table {
     // A module may share .text with C code. In newer versions pcHeader
     // no longer stores textStart. Require the module's pointers to all
     // five subtables, its function count and both PC limits to agree.
-    std::optional<U32> text(const Image &image,const Section &code,const Section &pcln,Bytes modules) const {
+    std::optional<std::pair<U32,U32>> text(const Image &image,const Section &code,const Section &pcln,Bytes modules) const {
         const auto va=image.pe.image_base+pcln.rva;
-        std::optional<U32> found;
+        const auto *first=modules.data();
+        std::optional<std::pair<U32,U32>> found;
         for (;modules.size()>=192;modules=modules.subspan(8)) {
             if (field<U64>(modules,0)!=va) continue;
             bool match=true;
@@ -78,7 +80,7 @@ struct Table {
             if (found || !rva || (pc && pc!=base) || *rva<code.rva || end<=base ||
                 end>image.pe.image_base+code.rva+code.size || start(count)>end-base ||
                 field<U64>(modules,160)!=base+start(0) || field<U64>(modules,168)!=base+start(count)) return {};
-            found=rva;
+            found=std::pair{*rva,static_cast<U32>(modules.data()-first)};
         }
         return found;
     }
@@ -113,8 +115,6 @@ U32 extent(Bytes programs,U32 at,U32 limit,U32 &budget) {
     return 0;
 }
 
-constexpr std::string_view build_info="\xff Go buildinf:\x08\x02";
-
 // Windows Go links the PC tables into .rdata. Use the module pointers
 // and their declared spans. Do not search the read-only section for magic.
 bool pe_sections(const Image &image,NativeSymbols &symbols) {
@@ -133,7 +133,7 @@ bool pe_sections(const Image &image,NativeSymbols &symbols) {
     if (!code.size || !ro.size || data.size<192 || (data.rva&7) ||
         image.pe.image_base>UINT64_MAX-image.pe.image_size) return false;
     const auto writable=image.at(data.rva).first(data.size);
-    if (std::memcmp(writable.data(),build_info.data(),build_info.size())) return false;
+    if (!go_inline_buildinfo_header(writable)) return false;
     const auto first=image.pe.image_base+ro.rva,end=first+ro.size;
     const auto bound=std::min<U32>(data.size,4u<<20);
     for (U32 pos=32;pos<=bound-192;pos+=8) {
@@ -204,9 +204,8 @@ struct PeOwners {
 bool NativeSymbols::pe_go_header(Bytes bytes,const PeInfo &layout) {
     if (!layout.valid || !layout.pe64 || layout.machine!=0x8664 || layout.sections.size()>256) return false;
     for (const auto &s:layout.sections) if (s.name==".data") {
-        return s.raw_size>=build_info.size() && s.raw_offset<=bytes.size() &&
-            build_info.size()<=bytes.size()-s.raw_offset &&
-            !std::memcmp(bytes.data()+s.raw_offset,build_info.data(),build_info.size());
+        return s.raw_offset<=bytes.size() &&
+            go_inline_buildinfo_header(bytes.subspan(s.raw_offset,std::min<std::uint64_t>(s.raw_size,bytes.size()-s.raw_offset)));
     }
     return false;
 }
@@ -252,6 +251,9 @@ void NativeSymbols::read_go(const Image &image) {
     if (!table.setup(directory.first(pcln->size),*this)) return;
     const auto base=table.text(image,*code,*pcln,metadata.first(module->size));
     if (!base) return;
+    const auto origin=module->rva+base->second;
+    const auto max_size=windows ? image.at(origin).size() : module->size-base->second;
+    go_module=GoModule{origin,static_cast<U32>(max_size),field<U32>(directory,0)};
 
     // Validate all ranges before publishing names. A budget cut must
     // never make a repeated spelling appear unique.
@@ -284,7 +286,7 @@ void NativeSymbols::read_go(const Image &image) {
     std::sort(named.begin(),named.end());
     for (U32 i=0;i<table.count;++i) {
         if (!lengths[i]) continue;
-        const auto rva=*base+table.start(i);
+        const auto rva=base->first+table.start(i);
         if (windows) {
             const auto next=std::upper_bound(named.begin(),named.end(),rva);
             if ((next!=named.end() && *next<rva+lengths[i]) || !owners.matches(rva,rva+lengths[i])) continue;

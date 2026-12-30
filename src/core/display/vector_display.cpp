@@ -170,12 +170,10 @@ std::string vector_statement(const FunctionOp &op,bool compact,const std::functi
         return (aligned ? "aligned" : "mem")+size+text;
     };
     const auto assign_vector=[&](std::string expression) {
-        // VEX clears every architectural bit above VL. The full register
-        // spelling and aggregate's implicit zeros describe this for 128/256.
-        if (vex && expression!="0") expression="{"+expression+"}";
-        auto name=vex ? "zmm"+std::to_string(dst.reg.value-
-                          (width==128 ? ZYDIS_REGISTER_XMM0 : ZYDIS_REGISTER_YMM0)) : reg(dst);
-        return name+assign+expression+suffix;
+        // Keep the decoded VL. Braces distinguish VEX zeroing above VL
+        // from a legacy SSE write, including a self-move or zero idiom.
+        if (vex) expression="{"+expression+"}";
+        return reg(dst)+assign+expression+suffix;
     };
     const auto call=[&](std::string_view name,const std::string &left,const std::string &right) {
         return std::string(name)+"("+left+comma+right+")";

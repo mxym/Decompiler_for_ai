@@ -161,6 +161,14 @@ std::string scalar_statement(const FunctionOp &op,bool compact,const std::functi
     const char *end=compact ? "" : ";";
     const auto dst=operand(0);
     const auto width=std::to_string(op.ops[0].size);
+    // A physical GPR spells out both the width and the overwritten
+    // destination. Keep the typed form for memory and named operands.
+    if (!compact && gpr(op.ops[0]) && !op.names && !op.object_inputs[0] && !op.object_inputs[1] &&
+        (op.ins.mnemonic==ZYDIS_MNEMONIC_ADD || op.ins.mnemonic==ZYDIS_MNEMONIC_SUB ||
+         op.ins.mnemonic==ZYDIS_MNEMONIC_XOR)) {
+        const auto name=std::string(ZydisMnemonicGetString(op.ins.mnemonic));
+        return dst+",flags="+name+"("+dst+","+operand(1)+");";
+    }
     switch (op.ins.mnemonic) {
     case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB:
         return "("+dst+comma+"flags)"+assign+(op.ins.mnemonic==ZYDIS_MNEMONIC_ADD ? "add_flags" : "sub_flags")+

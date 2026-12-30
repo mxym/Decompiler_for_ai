@@ -1,5 +1,6 @@
 #pragma once
 #include "native_image.hpp"
+#include "dfa/native_query.hpp"
 #include <array>
 #include <map>
 #include <memory>
@@ -64,7 +65,8 @@ struct SwitchTable {
             for (const auto &dest:aliases) visit(dest.ip,dest.count);
         }
     }
-    bool possible() const { return alternate_entry || partial_paths; }
+    bool stack_candidate=false; // always provisional, even with one static initializer per slot
+    bool possible() const { return alternate_entry || partial_paths || stack_candidate; }
     // A complete physical table can still have local alternatives not
     // represented by a slot. Only a closed domain proves all successors.
     bool full_table() const { return !possible() && !prefix && !roots_only && !targets.empty(); }
@@ -98,6 +100,10 @@ struct SwitchInput {
     }
 };
 struct FlowInstruction;
+inline constexpr std::string_view stack_dispatch_assumption="[XOR arms assume unchanged slots/frame/base/mask]";
+bool has_stack_dispatch(const std::map<std::uint32_t,SwitchTable> &);
+void qualify_stack_dispatch(NativeAnswer &,const std::map<std::uint32_t,SwitchTable> &,bool assembly=false);
+void qualify_stack_dispatch(NativeAnswer &);
 bool keep_closed_dispatch(const Image &,const std::map<std::uint32_t,SwitchTable> &,
                           std::span<const FlowInstruction>,std::span<const std::uint32_t> overlaps);
 // True only if an unproved selector domain is the sole reason for a
@@ -143,6 +149,10 @@ struct SwitchFacts {
     std::uint32_t version=0;
     enum class Scope { Index, Function, Scratch };
     Scope scope;
+    // At most four complete initializer scans in one ordinary body
+    // walk, shared with retries. An exhausted walk retains an open JMP.
+    static constexpr unsigned stack_scan_ops=512,stack_slots=64;
+    unsigned stack_budget=4*stack_scan_ops;
     const SwitchInput *input=nullptr;
     explicit SwitchFacts(Scope scope=Scope::Index);
     void adding(const SwitchTable &table);
@@ -203,13 +213,20 @@ std::span<const std::uint32_t> switch_window(SwitchSequence &seq,std::uint32_t j
     return std::span(seq).subspan(i);
 }
 
+std::optional<SwitchTable> stack_dispatch(const Image &,std::span<const std::uint32_t>,
+                                          std::uint32_t start,std::uint32_t end,SwitchFacts &);
 template<class Previous>
 std::optional<SwitchTable> switch_at(const Image &image, std::uint32_t jump, std::uint32_t start,
                                      std::uint32_t end, Previous previous, SwitchView view=SwitchView::Cases,
                                      const std::map<std::uint32_t,SwitchTable> *known=nullptr,
                                      SwitchFacts *facts=nullptr) {
     SwitchSequence seq;
-    return read_switch(image,switch_window(seq,jump,start,previous),start,end,view,known,facts);
+    const auto window=switch_window(seq,jump,start,previous);
+    auto result=read_switch(image,window,start,end,view,known,facts);
+    if (!result && view==SwitchView::Cases && facts && facts->scope==SwitchFacts::Scope::Function &&
+        !image.legacy_text && facts->stack_budget)
+        return stack_dispatch(image,window,start,end,*facts);
+    return result;
 }
 
 struct FlowListing;

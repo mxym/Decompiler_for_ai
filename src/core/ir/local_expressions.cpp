@@ -1,4 +1,6 @@
 #include "local_expressions.hpp"
+#include "../display/native_display.hpp"
+#include "move_groups.hpp"
 #include "native_function.hpp"
 #include "native_micro_ir.hpp"
 
@@ -87,15 +89,94 @@ std::string substitute(const Image &image,const FunctionCode &code,const BodyRow
 }
 }
 
+// Keep the actual flag assignment in the init-statement of the
+// branch. No repeated loads or regenerated register comparisons. A
+// branch reachable without its writer must remain a separate row.
+static bool pair_flags(const Image &image,const FunctionCode &code,const BodyRow &a,const BodyRow &b) {
+    constexpr auto exclude=ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE |
+        ZYDIS_ATTRIB_HAS_REPNE | ZYDIS_ATTRIB_HAS_SEGMENT | ZYDIS_ATTRIB_HAS_BND;
+    if (a.kind!=Kind::ShortAssembly || !a.op || !b.op ||
+        (b.kind!=Kind::Condition && b.kind!=Kind::ShortAssembly) || a.count!=1 || b.count!=1 ||
+        a.compact_exit() || b.compact_exit() || a.region!=RegionForm::None ||
+        (b.region!=RegionForm::None && b.region!=RegionForm::If && b.region!=RegionForm::Taken) ||
+        a.indented!=b.indented || a.source_rows || b.source_rows || a.preview_input || b.preview_input ||
+        a.late_preview || b.late_preview || a.saved_input || b.saved_input || b.has_action()) return false;
+    const auto &cmp=*a.op,&branch=*b.op;
+    if ((cmp.ins.mnemonic!=ZYDIS_MNEMONIC_CMP && cmp.ins.mnemonic!=ZYDIS_MNEMONIC_TEST) ||
+        !cmp.ins.cpu_flags || cmp.ins.operand_count_visible!=2 || cmp.names || cmp.folded ||
+        ((cmp.ins.attributes|branch.ins.attributes)&exclude) || branch.names || cmp.guard_end ||
+        cmp.indirect_entry || cmp.incoming || cmp.non_branch_entry || cmp.loop_head ||
+        a.rva+cmp.ins.length!=b.rva || !branch.direct || branch.ins.meta.category!=ZYDIS_CATEGORY_COND_BR ||
+        branch.incoming || branch.indirect_entry || branch.non_branch_entry || branch.comparisons ||
+        branch.compare_back || branch.pair!=FunctionOp::Single || branch.guard_end ||
+        branch.loop_head || branch.loop_latch || branch.inline_guard || branch.folded ||
+        code.transfers.contains(a.rva) || code.transfers.contains(b.rva) ||
+        code.intersects_dispatch(a.rva,std::uint64_t(b.rva)+branch.ins.length)) return false;
+    return display::operand_preview(image,a.rva,cmp).empty();
+}
+
+// A live load on the first arm of a short-circuit expression cannot
+// disappear. The existing LoadedCondition renderer can keep the exact
+// assignment inside TEST r,r. Only equality branches consume it once.
+static bool assigned_test(const Image &image,const FunctionCode &code,const BodyRow &a,const BodyRow &b) {
+    if (a.kind!=Kind::Statement || b.kind!=Kind::Condition || !a.op || !b.op ||
+        a.count!=1 || b.count!=1 || a.source_rows || b.source_rows ||
+        a.indented!=b.indented || a.region!=RegionForm::None ||
+        (b.region!=RegionForm::None && b.region!=RegionForm::If && b.region!=RegionForm::Taken) ||
+        a.compact_exit() || b.compact_exit() || a.saved_input || b.saved_input || b.has_action() ||
+        a.preview_input || b.preview_input || a.late_preview || b.late_preview ||
+        a.projected_calls || b.projected_calls) return false;
+    const auto &load=*a.op,&branch=*b.op;
+    if (load.ins.operand_count_visible!=2 || load.ins.address_width!=64 ||
+        load.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || !reg(load.ops[0]) ||
+        (load.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && load.ins.mnemonic!=ZYDIS_MNEMONIC_LEA &&
+         load.ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX && load.ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD &&
+         load.ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX) || load.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+        load.names || load.object_inputs[0] || load.object_inputs[1] || load.fixed_index ||
+        load.folded || load.inline_guard || load.guard_end || load.loop_head ||
+        !branch.comparisons || branch.pair!=FunctionOp::Single || branch.compare_back ||
+        branch.loop_head || branch.loop_latch || branch.inline_guard || branch.folded ||
+        a.rva+load.ins.length!=b.rva || code.transfers.contains(a.rva) ||
+        code.intersects_dispatch(a.rva,std::uint64_t(b.rva)+1)) return false;
+    const auto cmp=code.ops.find(b.rva);
+    if (cmp==code.ops.end() || std::next(cmp)==code.ops.end()) return false;
+    const auto &test=cmp->second,&jump=std::next(cmp)->second;
+    constexpr auto exclude=ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE |
+        ZYDIS_ATTRIB_HAS_REPNE | ZYDIS_ATTRIB_HAS_SEGMENT | ZYDIS_ATTRIB_HAS_BND;
+    if (test.incoming || test.non_branch_entry || test.indirect_entry || test.loop_head || test.guard_end ||
+        test.names || jump.incoming || jump.indirect_entry || jump.non_branch_entry ||
+        ((test.ins.attributes|load.ins.attributes|jump.ins.attributes)&exclude) ||
+        (jump.ins.mnemonic!=ZYDIS_MNEMONIC_JZ && jump.ins.mnemonic!=ZYDIS_MNEMONIC_JNZ) ||
+        test.ins.mnemonic!=ZYDIS_MNEMONIC_TEST || test.ins.operand_count_visible!=2 ||
+        !reg(test.ops[0]) || !reg(test.ops[1]) || test.ops[0].reg.value!=load.ops[0].reg.value ||
+        test.ops[1].reg.value!=load.ops[0].reg.value) return false;
+    return display::operand_preview(image,a.rva,load).empty();
+}
+
 void ordered_expressions(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (image.legacy_text || image.project || code.overlap || code.fragment || code.windowed ||
         !code.partial.empty() || !code.local_branches_known()) return;
     // Never mutate the compact layout or its source links. Allocate an
     // ordered view lazily only when we have a complete substitution.
     const auto &input=body.ordered_rows.empty() ? body.rows : body.ordered_rows;
+    const bool extended=!image.is_macho();
     std::vector<BodyRow> out;
     for (std::size_t i=0;i<input.size();++i) {
         if (i+1<input.size()) {
+            const bool assign=extended && assigned_test(image,code,input[i],input[i+1]);
+            if (assign || (extended && pair_flags(image,code,input[i],input[i+1]))) {
+                if (out.empty()) {
+                    out.reserve(input.size());
+                    out.insert(out.end(),input.begin(),input.begin()+i);
+                }
+                auto &row=out.emplace_back(input[i+1]);
+                row.kind=assign ? Kind::LoadedCondition : Kind::FlagCondition;
+                row.keep_effect=true;
+                row.count=assign ? 1 : 2;
+                row.rva=input[i++].rva;
+                row.text.clear();
+                continue;
+            }
             auto text=substitute(image,code,input[i],input[i+1]);
             if (!text.empty()) {
                 if (out.empty()) {
@@ -114,5 +195,9 @@ void ordered_expressions(const Image &image,const FunctionCode &code,FunctionBod
         if (!out.empty()) out.push_back(input[i]);
     }
     if (!out.empty()) body.ordered_rows=std::move(out);
+    if (!extended) return;
+    linear_expressions(image,code,body);
+    path_expressions(image,code,body);
+    ordered_moves(image,code,body);
 }
 }

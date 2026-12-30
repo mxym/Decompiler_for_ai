@@ -3,6 +3,7 @@
 #include "native_xref_indirect.hpp"
 #include "native_xref_scratch.hpp"
 #include "native_xref_visited.hpp"
+#include <compare>
 #include <functional>
 #include <future>
 #include <memory>
@@ -109,6 +110,14 @@ struct TransferTargets {
     }
 };
 
+// Display witnesses for a code pointer actually read from a fixed image
+// address. Do not use the table base as an additional transfer target.
+struct FixedTransferSlot {
+    std::uint32_t base=0,slot=0,target=0;
+    auto operator<=>(const FixedTransferSlot &) const = default;
+};
+enum class CallbackView : std::uint8_t { Targets, Tables };
+
 // The whole-image index and a local function graph supply the same three
 // facts to the transfer proof without allocating each other's indexes.
 struct TransferPaths {
@@ -145,11 +154,14 @@ struct TransferPaths {
                            unsigned offset,unsigned &work,bool &conditional) const;
     TransferTargets resolve(const Image &image,FilePointers &slots,std::uint32_t site,PointerSource input,
                             std::string *origin=nullptr,std::uint32_t entry=UINT32_MAX,DispatchInput *dispatch=nullptr,
-                            const ReturnedPointer *expression=nullptr,bool group_offsets=true) const;
+                            const ReturnedPointer *expression=nullptr,bool group_offsets=true,
+                            std::span<FixedTransferSlot> fixed={}) const;
+    // The same unique-predecessor scalar proof used for argument selectors.
+    std::optional<std::uint64_t> exact_register(const Image &,std::uint32_t site,unsigned reg) const;
     std::uint64_t successor_rows(const Image &image,std::uint32_t entry,std::uint32_t load,
                                  std::uint32_t base,ZydisRegister table,ZydisRegister selector) const;
     std::string callback(const Image &image,FilePointers &slots,std::uint32_t site,bool conditional_only=false,
-                         CallCases *cases=nullptr) const;
+                         CallCases *cases=nullptr,bool terminal=false,CallbackView view=CallbackView::Targets) const;
 private:
     std::optional<ZydisDecodedOperand> outgoing_store(const Image &image,std::uint32_t &site,
         std::int64_t offset,unsigned width,TransferTargets &out) const;

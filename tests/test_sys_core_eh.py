@@ -338,8 +338,9 @@ def check_independent_catches(exe, path):
     path.write_bytes(data)
     q = "handlers 10e8"
     parent, child, again = run(exe, path, [q, "handlers 1050", q])
-    assert parent == again and [r["rva"] for r in parent["lines"]] == [0x1050], parent
-    assert "nested cleanup +0x1080" in text(parent) and "continues" not in text(parent), parent
+    assert parent == again and [r["rva"] for r in parent["lines"]] == [0x1050, 0x1080], parent
+    assert parent["lines"][0]["text"].startswith("catch ") and "continues" not in text(parent), parent
+    assert "nested cleanup object" in parent["lines"][1]["text"] and "in catch +0x1050" in text(parent), parent
     assert [r["rva"] for r in child["lines"]] == [0x1080] and "[+0x105d," in text(child), child
     # A broken child must not invalidate its independently verified
     # parent. Conversely the two weaker records cannot certify each other.

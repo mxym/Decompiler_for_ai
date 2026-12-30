@@ -101,6 +101,10 @@ def check(exe, root):
     assert header["at"] == result["lines"][0]["at"] == "0x1000"
     assert header["machine"] == json.loads(run(elf, "--header", "--json").stdout)["machine"] == "x86_64"
     assert result["next"] is None and result["schema_version"] == "2.0"
+    assert json.loads(run(pe, "--header", "--detail=compact", "--json").stdout) == header
+    assert json.loads(run(pe, "--header", "--detail=full", "--json").stdout)["at"] == header["at"]
+    run(pe, "--header", "--source-map", "--json", status=2)
+    run(pe, "--header=modules", "--detail=full", "--json", status=2)
     data = json.loads(run(pe, "--bytes=entry", "--native-limit=3", "--json").stdout)
     assert data["at"] == "0x1000" and data["next"]["at"].startswith("0x1003..")
     assert json.loads(run(pe, "--asm=entry", "--json=v1").stdout)["lines"][0]["rva"] == 0x1000

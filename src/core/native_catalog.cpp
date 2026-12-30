@@ -214,6 +214,8 @@ std::map<U32,std::string> describe_switches(const FlowListing &code) {
         else if (!t.selected.empty())
             rows.try_emplace(ip,"known indices, "+std::to_string(t.selected.size())+" slots");
     }
+    if (has_stack_dispatch(code.switches))
+        for (auto &[ip,text]:rows) text.append(" ").append(stack_dispatch_assumption);
     return rows;
 }
 } // namespace

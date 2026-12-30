@@ -72,11 +72,11 @@ NativeAnswer context_page(const Image &image,FlowSession &flow,const NativeReque
         line.text.insert(0,prefix);
         result.lines.push_back(std::move(line));
     };
-    for (std::size_t i=0;i<std::max({fields.size(),calls.size(),data.rows.size()});++i) {
-        if (i<fields.size()) emit(fields[i],evidence(fields[i]));
-        if (i<calls.size()) emit(calls[i],"call site ");
-        if (i<data.rows.size()) emit(data.rows[i],"");
-    }
+    // Apply the external page after grouping. Each source has already
+    // consumed its independent quota, including for resume requests.
+    for (auto &field:fields) emit(field,evidence(field));
+    for (auto &call:calls) emit(call,"call site ");
+    for (auto &row:data.rows) result.lines.push_back(std::move(row));
     const auto start=std::min<std::size_t>(request.skip,result.lines.size());
     const auto end=start+std::min<std::size_t>(result.lines.size()-start,request.limit);
     result.limited=end<result.lines.size();

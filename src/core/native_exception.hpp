@@ -8,6 +8,12 @@ namespace dfa::native {
 // Extra work only after a verified jump into an inherited cold frame.
 // The same budget covers all siblings and all nested landing pads.
 inline constexpr unsigned split_landing_budget=16384;
+struct ExceptionMetadataBudget {
+    // FH4 nested display is bounded independently of ordinary root discovery.
+    static constexpr unsigned fh4_frames=4, fh4_children=24, fh4_inline=2, fh4_inline_bytes=240;
+    // Maximum combined CIE/FDE bytes and remembered CFI states on one query.
+    static constexpr unsigned cfi_bytes=4096, cfi_state_depth=16;
+};
 std::uint32_t exception_key(const Image &,const Image::RuntimePiece &);
 // A fragment or a secondary piece does not own the primary landing edges.
 inline bool primary_range(const Image::RuntimePiece &p,std::uint32_t start,std::optional<std::uint32_t> end) {
@@ -26,9 +32,14 @@ struct ExceptionPaths {
         std::vector<std::uint32_t> continuations;
         std::vector<std::pair<std::uint32_t,std::uint32_t>> ranges;
         bool pc_incomplete=false, exits_incomplete=false;
+        // Child actions belong to the catch funclet's own physical frame.
+        // They are shown by handlers and never seed the parent's CFG.
+        std::vector<Path> nested;
+        bool nested_parent_unverified=false;
         bool mapped() const { return end || !ranges.empty(); }
         bool protects(std::uint32_t at) const;
         bool resumes_at(std::uint32_t at) const;
+        std::string text(bool inline_nested=false) const;
     };
     std::string format;
     std::vector<Path> paths;
@@ -38,12 +49,16 @@ struct ExceptionPaths {
     // Actual handler actions, independent of the amount of text requested.
     bool cleanup_only = false;
     bool split_incomplete = false;
+    // Descriptive CFI rows (e.g., a return-address rule), independent of
+    // language-specific handler actions and protected-call activation.
+    std::vector<Path> unwind_notes;
+    bool unwind_incomplete=false;
     bool trusted() const { return gnu_roots || seh_roots || msvc_roots; }
     std::shared_ptr<const CFGExceptionEdges> graph_edges() const;
     std::string scope() const;
     NativeAnswer page(unsigned limit,unsigned skip) const;
 };
-ExceptionPaths elf_exception_paths(const Image &image,std::uint32_t entry,std::uint32_t end);
+ExceptionPaths elf_exception_paths(const Image &image,std::uint32_t entry,std::uint32_t end,bool details=false);
 ExceptionPaths elf_body_paths(const Image &image,std::uint32_t entry,std::uint32_t end);
 bool inherited_landing(const Image &,const Image::RuntimePiece &hot,const Image::RuntimePiece &cold);
 std::optional<std::pair<std::uint32_t,std::uint32_t>>
@@ -80,7 +95,7 @@ struct ExceptionCache {
         if (entry!=piece.entry || data!=piece.handler_data || detailed!=details) {
             detailed=details;
             paths=!details && scan.image.is_elf() ? elf_body_paths(scan.image,piece.entry,piece.entry_end) :
-                  scan.image.is_elf() ? elf_exception_paths(scan.image,piece.entry,piece.entry_end) :
+                  scan.image.is_elf() ? elf_exception_paths(scan.image,piece.entry,piece.entry_end,true) :
                   scan.describe(piece,details);
             entry=piece.entry;
             data=piece.handler_data;

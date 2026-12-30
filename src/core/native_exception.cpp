@@ -950,8 +950,8 @@ ExceptionPaths seh(const Image &im,const Image::RuntimePiece &fn,Reader table,La
 
 struct Fh4Context {
     Budget budget;
-    std::array<std::uint32_t,4> ancestors{};
-    unsigned children=24;
+    std::array<std::uint32_t,ExceptionMetadataBudget::fh4_frames> ancestors{};
+    unsigned children=ExceptionMetadataBudget::fh4_children;
     bool peer=false;
 };
 
@@ -1142,7 +1142,7 @@ bool reads_frame_result(const Image &im,const Image::RuntimePiece &fn,std::uint3
     return false;
 }
 ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t info,bool named,bool roots_only,
-                   Fh4Context &context,unsigned depth=0) {
+                   Fh4Context &context,unsigned depth=0,bool include_nested=false) {
     context.ancestors[depth]=info;
     auto &budget=context.budget;
     auto f=data(im,info);
@@ -1331,25 +1331,33 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
     // FH4 gives a catch with its own try or cleanup an independent
     // FuncInfo. Link its actions for navigation, but never transplant
     // the child's state numbers, PC ranges or entry roots into the parent.
-    if ((named || peer) && !roots_only && depth+1<context.ancestors.size()) for (auto &p:out.paths) {
-        if (!context.children || !budget.left) break;
+    // A descriptive outer FH4 layout may still point to a child whose
+    // independently identified handler and metadata establish its actions.
+    if (include_nested) for (auto &p:out.paths) {
         if (p.kind!="catch") continue;
+        if (!context.children || !budget.left) {out.split_incomplete=true;break;}
+        --context.children;
         try {
-            const auto child=fh4_catch(im,p.entry,peer);
+            const auto child=fh4_catch(im,p.entry,true);
             if (!child) continue;
-            --context.children;
-            auto limit=context.ancestors.begin()+depth+1;
-            if (std::find(context.ancestors.begin(),limit,child->info)!=limit) continue;
-            auto nested=fh4(im,child->row,child->info,child->named,false,context,depth+1);
-            unsigned displayed=0;
-            for (const auto &action:nested.paths) {
-                if (displayed==2) { p.detail+="; more at "+at(p.entry); break; }
-                p.detail+="; nested "+action.kind+" "+at(action.entry);
-                if (action.detail.size()<=240) p.detail+=" {"+action.detail+"}";
-                ++displayed;
+            const auto limit=context.ancestors.begin()+depth+1;
+            if (limit==context.ancestors.end() ||
+                std::find(context.ancestors.begin(),limit,child->info)!=limit) {
+                out.split_incomplete=true;
+                continue;
             }
+            const auto old_peer=context.peer;
+            context.peer=!child->named;
+            try {
+                auto nested=fh4(im,child->row,child->info,child->named,false,context,depth+1,true);
+                p.nested=std::move(nested.paths);
+                p.nested_parent_unverified=!named && !peer;
+                out.split_incomplete|=nested.split_incomplete;
+            } catch (const InvalidMetadata &) { out.split_incomplete=true; }
+            context.peer=old_peer;
         } catch (const InvalidMetadata &) {
             // A malformed child cannot invalidate its parent's own actions.
+            out.split_incomplete=true;
         }
     }
     return out;
@@ -2256,7 +2264,7 @@ ExceptionPaths read_paths(const Image &im,const Image::RuntimePiece &fn,Language
             require(!(flags&0x82) && (flags&0x18));
             context.peer=same_msvc_layout(im,fn,false,info);
         }
-        return fh4(im,fn,info,lang==Language::Fh4,roots_only,context);
+        return fh4(im,fn,info,lang==Language::Fh4,roots_only,context,0,mode==PathMode::Details);
     } catch (const InvalidMetadata &) {
         if (roots_only) return {};
         return {"exception handler "+at(fn.handler)+"; handler records unresolved"};
@@ -2478,6 +2486,22 @@ bool ExceptionPaths::Path::resumes_at(std::uint32_t at) const {
     return at && std::find(continuations.begin(),continuations.end(),at)!=continuations.end();
 }
 
+std::string ExceptionPaths::Path::text(bool inline_nested) const {
+    auto result=kind+(detail.empty() ? "" : " "+detail);
+    if (!inline_nested) return result;
+    for (std::size_t i=0;i<nested.size();++i) {
+        if (i==ExceptionMetadataBudget::fh4_inline) {result+="; more at "+at(entry);break;}
+        const auto &child=nested[i];
+        result+="; nested "+child.kind+" "+at(child.entry);
+        const auto description=child.text(true);
+        const auto prefix=child.kind.size()+1;
+        if (prefix<description.size() && description.size()-prefix<=ExceptionMetadataBudget::fh4_inline_bytes)
+            result+=" {"+description.substr(prefix)+"}";
+    }
+    if (!nested.empty() && nested_parent_unverified) result+=" (parent FH4 personality unverified)";
+    return result;
+}
+
 std::shared_ptr<const CFGExceptionEdges> ExceptionPaths::graph_edges() const {
     if (paths.empty() || !trusted()) return {};
     // Keep ranges instead of an instruction x action matrix. A funclet
@@ -2561,6 +2585,7 @@ std::uint32_t CFGProtectedCalls::activate(std::uint32_t pc,std::uint64_t after) 
 std::string ExceptionPaths::scope() const {
     auto result=format;
     if (split_incomplete) result+="; partial: nested EH";
+    if (unwind_incomplete) result+="; partial: unwind return-address rules";
     if (std::ranges::any_of(paths,&Path::pc_incomplete)) result+="; incomplete protected ranges";
     if (std::ranges::any_of(paths,&Path::exits_incomplete)) result+="; incomplete handler exits";
     return result;
@@ -2568,13 +2593,32 @@ std::string ExceptionPaths::scope() const {
 NativeAnswer ExceptionPaths::page(unsigned limit,unsigned skip) const {
     NativeAnswer answer;
     answer.scope=scope();
-    const auto first=std::min<std::size_t>(skip,paths.size());
-    const auto end=first+std::min<std::size_t>(limit,paths.size()-first);
-    for (auto i=first;i<end;++i) {
-        const auto &p=paths[i];
-        answer.lines.push_back({p.entry,p.kind+(p.detail.empty() ? "" : " "+p.detail)});
+    const auto line=[&](std::uint32_t rva,const auto &description) {
+        if (skip) --skip;
+        else if (answer.lines.size()==limit) answer.limited=true;
+        else answer.lines.push_back({rva,description()});
+    };
+    for (const auto &p:paths) {
+        if (answer.limited) break;
+        line(p.entry,[&]{return p.text();});
     }
-    answer.limited=end<paths.size();
+    const auto children=[&](auto &&visit,const Path &parent,bool uncertain) -> void {
+        uncertain|=parent.nested_parent_unverified;
+        for (const auto &p:parent.nested) {
+            if (answer.limited) break;
+            line(p.entry,[&]{return "nested "+p.text()+"; in catch "+at(parent.entry)+
+                                    (uncertain ? " (parent FH4 personality unverified)" : "");});
+            visit(visit,p,uncertain);
+        }
+    };
+    for (const auto &p:paths) {
+        if (answer.limited) break;
+        children(children,p,false);
+    }
+    for (const auto &note:unwind_notes) {
+        if (answer.limited) break;
+        line(note.entry,[&]{return note.text();});
+    }
     return answer;
 }
 } // namespace dfa::native

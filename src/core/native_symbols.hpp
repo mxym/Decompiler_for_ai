@@ -34,6 +34,9 @@ struct NativeSymbols {
     bool has_entry = false;
     bool has_go_section = false;
     std::vector<Section> sections;
+    // Published by load() after the PC tables and their module agree.
+    struct GoModule { std::uint32_t rva,size,pcln_magic; };
+    std::optional<GoModule> go_module;
     struct ElfLoaderSection { std::uint32_t type,rva,size; };
     // Mapped sections used for static ELF images with no PT_DYNAMIC.
     std::vector<ElfLoaderSection> elf_loader_sections;

@@ -11,6 +11,7 @@
 #include "native_value_flags.hpp"
 #include "native_memory_ssa.hpp"
 #include "native_micro_ir.hpp"
+#include "metadata/language_metadata.hpp"
 #include <bit>
 #include <type_traits>
 
@@ -584,6 +585,16 @@ std::optional<std::uint64_t> TransferPaths::constant(const Image &image,std::uin
         width=std::min<unsigned>(width,v[1].size);
     }
     return {};
+}
+
+std::optional<std::uint64_t> TransferPaths::exact_register(const Image &image,std::uint32_t site,unsigned reg) const {
+    ZydisDecodedOperand operand{};
+    operand.type=ZYDIS_OPERAND_TYPE_REGISTER;
+    operand.size=64;
+    operand.reg.value=ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,static_cast<ZyanU8>(reg));
+    TransferTargets proof;
+    const auto value=constant(image,site,operand,proof);
+    return proof.complete ? value : std::nullopt;
 }
 
 // The three consumers differ in what constitutes an answer. They must
@@ -2287,52 +2298,63 @@ std::string TransferPaths::guarded_callback(const Image &image,FilePointers &slo
 
 // A direct caller may close the first indirect dispatch in a wrapper.
 // This evidence is scoped to that call, never added to a global xref.
-std::string TransferPaths::callback(const Image &image,FilePointers &slots,std::uint32_t site,bool conditional_only,CallCases *cases) const {
+std::string TransferPaths::callback(const Image &image,FilePointers &slots,std::uint32_t site,bool conditional_only,
+                                    CallCases *cases,bool terminal,CallbackView view) const {
     ZydisDecodedInstruction ins;
     if (!intel_decoder().read(image.at(site,true),ins,nullptr) || ins.meta.category!=ZYDIS_CATEGORY_CALL) return {};
+    if (!cases && !conditional_only && view==CallbackView::Targets) {
+        const auto runtime=metadata::runtime_call(image,site,terminal);
+        if (runtime) if (auto note=metadata::runtime_evidence(image,*this,site,runtime);!note.empty()) return note;
+    }
     TransferTargets out;
     PointerReturns expressions;
     auto input=[&](const auto &n,unsigned width) { return argument(image,site,n,width,out); };
     if (!pointer_returns(image,slots,site,ins,out,expressions,input,true) || !out.complete) return {};
     if (!expressions.count && expressions.relative && expressions.values[0].base==ReturnedPointer::Base::Arm) {
-        if (cases && cases->callbacks_only) return {};
+        if (view==CallbackView::Tables || (cases && cases->callbacks_only)) return {};
         return guarded_callback(image,slots,site,expressions.values[0],expressions.relative,expressions.site,cases);
     }
     if (conditional_only || !expressions.count) return {};
-    for (unsigned i=0;i<expressions.count;++i) {
-        const auto &v=expressions.values[i];
-        // A folded table lookup has an input domain of its own. Its
-        // resulting address must not be mistaken for a callback argument.
-        if (cases && v.selected) return {};
-        if (v.base==ReturnedPointer::Base::Literal && !v.depth) {
-            auto ip=image.from_va(v.literal);
-            if (!v.selected || !ip || image.at(*ip,true).empty()) return {};
-            if (std::find(out.values.begin(),out.values.end(),*ip)==out.values.end()) {
-                if (out.values.size()==4) return {};
-                out.values.push_back(*ip);
+    std::array<FixedTransferSlot,metadata::Budget::slot_witnesses> witnesses{};
+    const bool display=!image.legacy_text && !cases;
+    auto collect=[&](const PointerReturns &observed,std::vector<std::uint32_t> &targets,
+                     std::span<FixedTransferSlot> fixed) {
+        const auto add=[&](std::uint32_t target) {
+            if (std::find(targets.begin(),targets.end(),target)!=targets.end()) return true;
+            if (targets.size()==PointerReturns::preview_targets) return false;
+            targets.push_back(target);
+            return true;
+        };
+        for (unsigned i=0;i<observed.count;++i) {
+            const auto &v=observed.values[i];
+            // A folded lookup retains its own selector domain. Cases
+            // describe direct caller inputs rather than that domain.
+            if (cases && v.selected) return false;
+            if (v.base==ReturnedPointer::Base::Literal && !v.depth) {
+                const auto ip=image.from_va(v.literal);
+                if (!v.selected || !ip || image.at(*ip,true).empty() || !add(*ip)) return false;
+                continue;
             }
-            continue;
+            PointerSource source{static_cast<int>(v.reg)};
+            if (v.base==ReturnedPointer::Base::Argument)
+                source={4,true,false,static_cast<std::int64_t>(v.literal)};
+            auto expression=v;
+            if (v.base==ReturnedPointer::Base::Literal) {
+                const auto slot=image.from_va(v.literal+v.offset[0]);
+                if (!slot || !slots.writable(*slot)) return false;
+                source=PointerSource::global(*slot);
+                for (unsigned i=0;i<v.depth;++i) expression.offset[i]=v.offset[i+1];
+                --expression.depth;
+            }
+            auto proof=resolve(image,slots,site,source,nullptr,UINT32_MAX,nullptr,&expression,true,fixed);
+            if (!proof.complete || proof.values.empty()) return false;
+            for (auto target:proof.values) if (!add(target)) return false;
         }
-        PointerSource source{static_cast<int>(v.reg)};
-        if (v.base==ReturnedPointer::Base::Argument)
-            source={4,true,false,static_cast<std::int64_t>(v.literal)};
-        auto expression=v;
-        if (v.base==ReturnedPointer::Base::Literal) {
-            const auto slot=image.from_va(v.literal+v.offset[0]);
-            if (!slot || !slots.writable(*slot)) return {};
-            source=PointerSource::global(*slot);
-            for (unsigned i=0;i<v.depth;++i) expression.offset[i]=v.offset[i+1];
-            --expression.depth;
-        }
-        auto proof=resolve(image,slots,site,source,nullptr,UINT32_MAX,nullptr,&expression);
-        if (!proof.complete || proof.values.empty()) return {};
-        for (auto target:proof.values) {
-            if (std::find(out.values.begin(),out.values.end(),target)!=out.values.end()) continue;
-            if (out.values.size()==4) return {};
-            out.values.push_back(target);
-        }
-    }
-    std::sort(out.values.begin(),out.values.end());
+        std::sort(targets.begin(),targets.end());
+        return !targets.empty();
+    };
+    if (!collect(expressions,out.values,display ? std::span<FixedTransferSlot>(witnesses) :
+                                                 std::span<FixedTransferSlot>{})) return {};
     if (cases) {
         cases->callback=true;
         cases->optional=expressions.optional;
@@ -2341,13 +2363,39 @@ std::string TransferPaths::callback(const Image &image,FilePointers &slots,std::
             if (!cases->requested || *cases->requested==target) cases->rows.push_back({target,0,target});
         return {};
     }
-    std::string result=expressions.optional ? "if reached " : "";
-    result+="+0x"+hex_rva(expressions.site)+" -> ";
-    for (auto target:out.values) {
-        if (target!=out.values.front()) result+=", ";
-        result+="+0x"+hex_rva(target);
+    const auto targets_text=[](std::span<const std::uint32_t> targets) {
+        std::string text;
+        for (const auto target:targets) {
+            if (!text.empty()) text+=", ";
+            text+="+0x"+hex_rva(target);
+        }
+        return text;
+    };
+    const auto observed_slots=[](std::span<const std::uint32_t> targets,std::span<const FixedTransferSlot> fixed) {
+        return std::ranges::all_of(targets,[&](auto target) {
+            return std::ranges::any_of(fixed,[&](const auto &slot){return slot.base && slot.target==target;});
+        });
+    };
+    auto tables=display ? metadata::fixed_slot_evidence(image,slots,witnesses,expressions.receiver_pair) : std::string{};
+    std::string next;
+    if (display && !image.dump && !image.is_macho() && !expressions.relative && observed_slots(out.values,witnesses)) {
+        TransferTargets proof;
+        PointerReturns later;
+        auto later_input=[&](const auto &n,unsigned width) {return argument(image,site,n,width,proof);};
+        std::array<FixedTransferSlot,metadata::Budget::slot_witnesses> slots_read{};
+        if (callback_after(image,slots,site,ins,expressions.site,out.values,proof,later,later_input) &&
+            collect(later,proof.values,slots_read) && observed_slots(proof.values,slots_read)) {
+            next=" ; [possible] +0x"+hex_rva(later.site)+" => "+targets_text(proof.values)+
+                 " if reached after +0x"+hex_rva(expressions.site)+" returns normally";
+        }
     }
-    return result;
+    if (view==CallbackView::Tables) {
+        if (tables.empty()) return next;
+        return std::string(expressions.optional ? " ; if reached +0x" : " ; at +0x")+
+            hex_rva(expressions.site)+tables+next;
+    }
+    return std::string(expressions.optional ? "if reached +0x" : "+0x")+hex_rva(expressions.site)+
+        " -> "+targets_text(out.values)+tables+next;
 }
 
 // A binary choice can be printed only if both destinations have consistent,
@@ -2422,7 +2470,7 @@ const TransferDecode::Data *TransferDecode::read(std::uint32_t ip,std::span<cons
 
 TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,std::uint32_t site,PointerSource input,
                                        std::string *origin,std::uint32_t entry,DispatchInput *dispatch,
-                                       const ReturnedPointer *expression,bool group_offsets) const {
+                                       const ReturnedPointer *expression,bool group_offsets,std::span<FixedTransferSlot> fixed) const {
     const auto original=input;
     const bool frame_address=capture_record && !input.stack;
     constexpr unsigned budget=2048;
@@ -2603,6 +2651,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
         }
         exact_offsets=true;
         auto address=std::int64_t(*target)+path.delta;
+        std::uint32_t base=*target,slot=0;
         for (auto i=path.depth;i;--i) {
             if (address<0 || address>=image.pe.image_size) {out.complete=false;return;}
             auto next=slots.mapped(static_cast<std::uint32_t>(address));
@@ -2630,6 +2679,8 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                 out.complete=false;
                 return;
             }
+            slot=static_cast<std::uint32_t>(address);
+            if (i>1) base=*next;
             address=std::int64_t(*next)+path.after[i-1];
         }
         if (address<0 || address>=image.pe.image_size || image.at(static_cast<std::uint32_t>(address),true).empty()) {
@@ -2637,6 +2688,12 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
             return;
         }
         const auto dest=static_cast<std::uint32_t>(address);
+        if (!fixed.empty() && slot && !path.after[0] && !path.spill && !low) {
+            const FixedTransferSlot witness{base,slot,dest};
+            const auto row=std::ranges::find_if(fixed,[&](const auto &item){return !item.base || item==witness;});
+            if (row!=fixed.end()) *row=witness;
+            else if (const auto last=std::ranges::max_element(fixed);witness<*last) *last=witness;
+        }
         if (explain && observations<=evidence.size()) {
             if (observations<evidence.size()) evidence[observations]={dest,before,path.choice};
             ++observations;
@@ -3320,8 +3377,10 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
     // store or a frame conversion after we grouped a loop. Discard the
     // speculative walk and replay in original order with the full budget.
     if (grouped) {
-        if (exact_offsets || !out.values.empty())
-            return resolve(image,slots,site,original,origin,entry,dispatch,expression,false);
+        if (exact_offsets || !out.values.empty()) {
+            std::ranges::fill(fixed,FixedTransferSlot{});
+            return resolve(image,slots,site,original,origin,entry,dispatch,expression,false,fixed);
+        }
         out.complete=false;
     }
     if (dispatch && !alternate.empty()) *dispatch={};

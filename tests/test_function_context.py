@@ -28,6 +28,7 @@ def check(exe, root):
     helper = pe.add("8b 41 14 c3")
     caller, (site,) = pe.caller("48 89 d1", helper)
     killed, _ = pe.caller("48 89 d1 31 c9", helper)
+    grouped, _ = pe.caller("8b 41 04 89 51 08", helper, local)
     pe.write(path)
 
     def view(at, *args):
@@ -42,6 +43,12 @@ def check(exe, root):
     assert "arg2+$14" not in text(killed), text(killed)
     assert "call site" in text(caller) and "callers unqueried" in text(caller)
     assert not list(cache.rglob("*.qix"))
+    group = view(grouped)["lines"]
+    categories = [r["text"].split()[0].split("[")[0] for r in group[2:]]
+    assert categories.count("field") >= 2 and categories.count("call") == 2, group
+    assert categories == sorted(categories, key=["field", "call", "data"].index), categories
+    assert [view(grouped, "--native-limit=1", f"--native-skip={i}")["lines"][0]
+            for i in range(len(group))] == group
     whole = view(caller)["lines"]
     assert view(caller, "--detail=full")["lines"] == whole
     paged = []

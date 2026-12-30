@@ -3036,6 +3036,11 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
 bool switch_coverage(const Image &image,Tables &tables,std::string &partial,
                      std::uint32_t first,std::uint32_t last,std::span<const std::uint32_t> exits,
                      const SwitchInput *input) {
+    if (has_stack_dispatch(tables)) {
+        if (!partial.empty()) partial+=", ";
+        partial+="unresolved indirect jump: initial XOR slots, frame, base and mask stability unverified";
+        return false;
+    }
     const bool clean=partial.empty();
     const bool padded=partial=="extent ends at fall-through";
     if ((partial.empty() || partial=="interrupt transfer" || padded) &&

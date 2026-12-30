@@ -2,6 +2,7 @@
 #include "display/native_display.hpp"
 #include "native_callsite.hpp"
 #include "native_function.hpp"
+#include "discovery/layout_evidence.hpp"
 #include "native_noreturn.hpp"
 #include "native_memory_ssa.hpp"
 #include "native_input_ssa.hpp"
@@ -294,6 +295,8 @@ struct Path {
         U32 site=0,pointer=0,base=0;
         explicit operator bool() const { return site!=0; }
     } result{};
+    unsigned array_root=0,stride=0;
+    bool scale_only=false;
     static Path stack_input(unsigned id) {
         return {"*[entry_rsp+0x"+hex_rva(8*id)+"]",{},Missing,0,true,false,0,nullptr,id};
     }
@@ -3501,7 +3504,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             if (!root.addressable()) continue;
             path=static_cast<unsigned>(paths.size());
             paths.push_back({root.address()+"[i*"+std::to_string(walk.stride)+"]",
-                             element_record(root,walk.index,walk.stride),Missing,0,false,false,0,root.layout});
+                             element_record(root,walk.index,walk.stride),Missing,0,false,false,0,root.layout,0,{},initial.path,walk.stride});
         } else heads.emplace(walk.head,id);
         arrays.push_back({walk.base,walk.index,path,walk.stride});
         for (U32 ip:walk.accesses) {
@@ -3521,7 +3524,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             array.path=static_cast<unsigned>(paths.size());
             paths.push_back({path.address()+"[i*"+std::to_string(array.stride)+"]",
                              element_record(path,array.index,array.stride),path.parent,path.depth,
-                             false,false,0,path.layout,path.entry_slot,path.result});
+                             false,false,0,path.layout,path.entry_slot,path.result,pointer.path,array.stride});
         }
     };
 
@@ -3815,9 +3818,10 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                                           v,index,paths);
                         continue;
                     }
+                    const auto base=ptr.path;
                     ptr.path=static_cast<unsigned>(paths.size());
                     paths.push_back({path.address()+index,{},path.parent,path.depth,false,false,0,nullptr,
-                                     path.entry_slot,path.result});
+                                     path.entry_slot,path.result,base,v.mem.scale,true});
                     if (options.count) bounds.emplace(ptr.path,options);
                 }
             }
@@ -4073,7 +4077,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         // the live input registers at a direct transfer. Discovery of the
         // callee is deferred to an explicit fields query. Return-object
         // accesses in the caller say nothing about the forwarded inputs.
-        if (!replay && !go && !via && (!input_fields || input_slots.recovered()) &&
+        if (!replay && !go && !via && (!input_fields || input_slots.recovered() || code.layout_evidence) &&
             (code.partial.empty() || code.switch_edges_closed) &&
             op.direct && !op.destination &&
             (m==ZYDIS_MNEMONIC_CALL || m==ZYDIS_MNEMONIC_JMP) &&
@@ -4084,10 +4088,12 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             for (unsigned i=0;i<inputs.size();++i) {
                 const auto arg=state[slot(inputs[i])];
                 if (!arg.path || arg.path>inputs.size() || !paths[arg.path].addressable()) continue;
+                if (code.layout_evidence && (arg.load || arg.joined || arg.offset<INT32_MIN || arg.offset>INT32_MAX)) continue;
                 call.inputs[i]={arg.path,static_cast<std::int32_t>(arg.offset)};
                 any=true;
             }
             if (any) {
+                if (code.layout_evidence) code.layout_evidence->transfer(call,{});
                 auto prior=std::find_if(code.field_calls.begin(),code.field_calls.end(),[&](const auto &other) {
                     return other.target==call.target && other.inputs==call.inputs;
                 });
@@ -4465,8 +4471,12 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         call.depth=path.depth;
         call.object_input=child_call.input;
         call.inputs[child_call.input-1].offset=static_cast<std::int32_t>(ptr.offset);
+        if (code.layout_evidence && ptr.offset>=INT32_MIN && ptr.offset<=INT32_MAX)
+            code.layout_evidence->transfer(call,discovery::LayoutEvidence::object(ptr.path,unsigned(inputs.size()),paths,fields));
     };
     register_transfers();
     transfers.append(true);
+    if (code.layout_evidence && !go && !via)
+        code.layout_evidence->capture(unsigned(inputs.size()),paths,fields);
 }
 } // namespace dfa::native

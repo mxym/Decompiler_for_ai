@@ -18,6 +18,7 @@ extern "C" {
 
 namespace dfa::native {
 struct SysVCall;
+namespace discovery {struct LayoutEvidence;}
 struct FunctionCFG;
 struct CFGExceptionEdges;
 // The first exceptional exit must not hide an independent missing edge
@@ -306,6 +307,7 @@ struct FunctionCode {
     DebugTypes::ReturnHint return_hint;
     std::optional<std::vector<NativeLine>> observations;
     std::vector<FieldCall> field_calls;
+    discovery::LayoutEvidence *layout_evidence=nullptr; // private fields query only
     std::string field_scope;
     bool field_limit=false;
     bool types_checked = false;
@@ -531,6 +533,7 @@ struct BodyRow {
     std::uint8_t preview_input : 3 = 0;
     std::uint8_t late_preview : 3 = 0; // Decoration after projection and layout.
     bool bare_exit : 1 = false;
+    bool keep_effect : 1 = false; // preserve the writer when testing its flag or assigned value
     std::uint8_t indented = 0;
     RegionForm region = RegionForm::None;
     std::uint8_t result_bits = 0;
@@ -601,6 +604,9 @@ struct FunctionBody {
     // Optional full pseudocode layout. Its rows do not share mutable
     // spelling or pagination state with the compact explanation.
     std::vector<BodyRow> ordered_rows;
+    // Sparse non-contiguous producers, keyed by the surviving instruction.
+    // These are physical RVAs, independent of mutable compact row indices.
+    std::map<std::uint32_t,std::vector<std::uint32_t>> ordered_inputs;
     bool ordered_checked=false;
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
@@ -897,7 +903,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
                               bool fragment = false, bool *large = nullptr,BodyFormat format={},
                               const FlowListing *listing=nullptr,FieldCache *cache=nullptr,
-                              const ExceptionPaths *exception_paths=nullptr,SelectedArm arm={});
+                              const ExceptionPaths *exception_paths=nullptr,SelectedArm arm={},
+                              discovery::LayoutEvidence *evidence=nullptr);
 
 // A transient view used while preparing a decoded window. Its source
 // index belongs to the listing and is also used by direct call queries.

@@ -14,6 +14,9 @@ std::optional<FieldSource> field_source(const Image &,FunctionRegions::Span,std:
                                         const TransferPaths &,bool &abi);
 bool adjusted_receiver(const Image &,const TransferPaths &,std::uint32_t entry,std::uint32_t site,
                        const ZydisDecodedOperand &,DispatchInput &,bool &abi);
+struct ItaniumTypeInfo { std::string_view encoded; std::string name; };
+ItaniumTypeInfo itanium_type_info(const Image &,FilePointers &,std::uint32_t descriptor);
+bool pe_unrelocated_metadata(const Image &,std::uint32_t first,unsigned size);
 std::string vptr_name(const Image &image,std::uint32_t address);
 bool valid_arm(const Image &image,FunctionRegions::Span function,std::span<const FlowInstruction> ops,std::uint32_t ip);
 std::optional<std::uint32_t> conditional_target(const Image &image,FilePointers &slots,FunctionRegions::Span function,

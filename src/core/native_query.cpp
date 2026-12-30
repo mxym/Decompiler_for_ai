@@ -2,6 +2,8 @@
 #include "native_apx.hpp"
 #include "cfg/candidate_arms.hpp"
 #include "discovery/catalog_discovery.hpp"
+#include "ir/program_slice.hpp"
+#include "discovery/layout_evidence.hpp"
 #include "native_cache.hpp"
 #include "native_catalog.hpp"
 #include "lifecycle_roots.hpp"
@@ -735,7 +737,8 @@ const native::ExceptionPaths *graph_paths(const native::Image &image,native::Flo
 NativeAnswer handler_page(const native::ExceptionPaths &paths,std::uint32_t at,
                           unsigned limit,unsigned skip,bool exact) {
     NativeAnswer answer;
-    if (std::ranges::none_of(paths.paths,&ExceptionPath::mapped)) {
+    const bool indexed=std::ranges::any_of(paths.paths,&ExceptionPath::mapped);
+    if (!indexed && paths.unwind_notes.empty()) {
         if (!exact || paths.paths.empty()) return paths.page(limit,skip);
         answer.scope=paths.scope();
         if (answer.scope.find("protected PCs unknown")==answer.scope.npos) answer.scope+="; protected PCs unknown";
@@ -744,11 +747,17 @@ NativeAnswer handler_page(const native::ExceptionPaths &paths,std::uint32_t at,
     answer.scope=paths.scope()+"; protected ranges at +0x"+native::hex_rva(at);
     bool unmapped=false;
     for (const auto &p:paths.paths) {
-        if (!p.mapped()) unmapped=true;
-        if (!p.protects(at)) continue;
+        if (!p.mapped() && (indexed || exact)) unmapped=true;
+        if ((indexed || exact) && !p.protects(at)) continue;
         if (skip) {--skip;continue;}
         if (answer.lines.size()==limit) {answer.limited=true;break;}
-        answer.lines.push_back({p.entry,p.kind+(p.detail.empty() ? "" : " "+p.detail)});
+        answer.lines.push_back({p.entry,p.text(true)});
+    }
+    for (const auto &note:paths.unwind_notes) {
+        if (!note.protects(at)) continue;
+        if (skip) {--skip;continue;}
+        if (answer.lines.size()==limit) {answer.limited=true;break;}
+        answer.lines.push_back({note.entry,note.text()});
     }
     if (unmapped) answer.scope+="; actions without PC ranges omitted";
     return answer;
@@ -1666,7 +1675,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         auto end=selected->end;
         bool verified=true;
         bool abi_table=false;
-        bool alternate_case=false, external_default=false, separate_case=false, conditional=false, guarded_index=false, abi_index=false;
+        bool stack_case=false, alternate_case=false, external_default=false, separate_case=false, conditional=false, guarded_index=false, abi_index=false;
         bool closed_switch=false;
         std::uint32_t conditional_base=0;
         int abi_from=-1,replacement=-1;
@@ -1764,7 +1773,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 if (!dest) return answer;
                 at=dest->ip;
                 alternate_case=dest->alternate_entry;
-            closed_switch=dest->closed_switch;
+                closed_switch=dest->closed_switch;
+                stack_case=dest->stack_candidate;
                 separate_case=dest->separate;
                 conditional=dest->conditional;
                 guarded_index=dest->guarded_index;
@@ -1894,11 +1904,13 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (conditional_base && result.error.empty()) result.scope+="; assumes table base +0x"+native::hex_rva(conditional_base);
         if (separate_case && result.error.empty()) result.scope+="; switch case outside primary range";
         if (external_default && result.error.empty()) result.scope+="; switch default in separate runtime function";
-        if (alternate_case && result.error.empty()) result.scope+="; table target on verified path, other dispatch paths unresolved";
+        if (stack_case && result.error.empty()) {
+            native::qualify_stack_dispatch(result);
+        } else if (alternate_case && result.error.empty()) result.scope+="; table target on verified path, other dispatch paths unresolved";
         if (recent) {
             // A caller may select an unverified starting byte. Only fragments
             // rooted at an established boundary can certify later requests.
-            if (verified && !external_default && !separate_case && !conditional && result.error.empty()) {
+            if (verified && !external_default && !separate_case && !conditional && !stack_case && result.error.empty()) {
                 slot->verified_owner=handler && start!=entry ? range : *selected;
                 if (!end && slot->code && !slot->code->overlap)
                     for (auto &line:result.lines) line.reader_entry=entry;
@@ -2419,6 +2431,18 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
             return result;
         };
         auto dispatch=[&](NativeRequest request) {
+            if (supported && (request.mode==NativeMode::Explain || request.mode==NativeMode::Decompile) &&
+                (request.location.starts_with("slice:") || request.location.starts_with("layout:"))) {
+                if (image.is_macho()) {
+                    NativeAnswer unsupported;
+                    unsupported.error="slice and layout require Windows x64 PE or Linux x86-64 ELF";
+                    return unsupported;
+                }
+                if (!flow) flow.emplace(image);
+                if (request.location.starts_with("layout:"))
+                    return native::discovery::layout_page(image,*flow,request,exceptions);
+                return native::ir::program_slice(image,*flow,request,exceptions);
+            }
             if (supported && (request.mode==NativeMode::Explain || request.mode==NativeMode::Decompile) &&
                 request.location.starts_with("context:")) {
                 if (!flow) flow.emplace(image);

@@ -14,6 +14,16 @@ struct PlainElfFrame {
 };
 std::optional<PlainElfFrame> plain_elf_frame(
     const Image &image,std::uint32_t entry,std::uint32_t end,bool allow_language=false);
+struct ElfCfiProgram {
+    std::span<const std::uint8_t> initial,program;
+    bool language=false;
+    // The frame reader has already verified the encoded PC width and bounds.
+    unsigned address_width=0;
+    std::uint32_t record_size=0; // DWARF32 length, excluding the length field
+    // The existing plain-frame proof admits at most one page of FDE.
+    static constexpr unsigned plain_record_bytes=4096;
+};
+std::optional<ElfCfiProgram> elf_cfi_program(const Image &image,std::uint32_t entry,std::uint32_t end);
 std::optional<std::pair<std::uint32_t,std::uint32_t>> primary_elf_frame(
     const Image &image,std::uint32_t entry,std::uint32_t end);
 // The caller supplies an independently indexed PC and the physical bounds

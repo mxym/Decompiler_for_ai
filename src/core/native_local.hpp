@@ -7,6 +7,12 @@
 #include <memory>
 
 namespace dfa::native {
+struct AbiBudget;
+// An already resolved local entry. Every normal exit must return with a
+// balanced stack, and the body must have no writes through memory aliases.
+// The result is the physical register mask, or zero for an incomplete proof.
+unsigned readonly_leaf_untouched(const Image &,std::uint32_t entry,AbiBudget &);
+
 // One cache per caller analysis. A slot collision can only make the
 // next proof slower. It never changes the mask or its logical cost.
 class DirectLeafCache {

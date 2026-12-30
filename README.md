@@ -4,6 +4,8 @@
 
 首次查看函数可用 `dfa FILE --explain=context:entry --budget=tokens:240 --json`，同时取得摘要、局部字段证据、调用和数据引用。预算按行估计，实际 Token 可能更多。用返回的 `next` 续读。v0.5.0 的搜索使用 CPU，旧脚本请移除加速器选项。详见[一次了解函数](docs/CLI.md#一次了解函数)。
 
+在 Windows x64 PE 或 Linux x86-64 ELF 上，用 `--explain=slice:back:entry,return` 追踪整数返回值的来源，用 `--explain=slice:forward:entry,arg1` 看首个整数参数的影响。用 `--explain=layout:entry` 按对象来源核对跨函数字段访问。加 `--source-map=full --json` 可逐行追到机器指令，覆盖缺口见 `coverage.unresolved`。参见[切片](docs/CLI.md#按需追踪一个值)和[字段证据](docs/CLI.md#跨函数字段证据)。`--header --detail=full` 展开局部熵、API-set 和可用的 Go 类型信息。
+
 `dfa` 是给 AI 用的静态反编译器。支持 x86-64 PE、ELF 和单架构 Mach-O。打开有入口的程序，默认只解释入口函数。简单跳转直接读汇编，算术、条件和循环可读内置伪 C。
 
 可下载 Windows x64 或 Linux x86-64 预编译包。解压后在该目录用 PowerShell 的 `.\dfa.exe` 或 Linux 的 `./dfa` 运行。下例的 `dfa` 表示已将该目录加入 PATH。[下载发行包](https://github.com/mxym/Decompiler_for_ai/releases/latest)

@@ -137,6 +137,13 @@ struct RowSources {
         }
     }
 
+    void ordered(const FunctionBody &body,const BodyRow &row) {
+        physical(row,false);
+        if (row.kind==Kind::Text || body.ordered_inputs.empty()) return;
+        if (auto it=body.ordered_inputs.find(row.rva);it!=body.ordered_inputs.end())
+            for (Word ip:it->second) append(ip);
+    }
+
     void project(FunctionBody &body,const BodyRow &row,Word selected) {
         const auto size=body.rows.size()+body.alternatives.size();
         for (auto i=row.projected_calls;i;) {
@@ -212,7 +219,7 @@ std::optional<std::size_t> source_body_row(const FunctionCode &code,FunctionBody
         scratch.rvas.clear();
         bool truncated=false;
         if (compact) sources.composed(body,row,truncated);
-        else sources.physical(row,false);
+        else sources.ordered(body,row);
         if (std::ranges::find(scratch.rvas,ip)!=scratch.rvas.end()) return i;
     }
     return {};
@@ -234,7 +241,7 @@ std::optional<std::size_t> source_scalar_row(std::span<const NativeLine> rows,co
 void map_body_row(NativeAnswer &answer,const FunctionCode &code,FunctionBody &body,const BodyRow &row,
                   bool compact,std::string_view text,const FocusedCall *focus,Word predicate) {
     RowSources out{code,source_group(answer)};
-    if (!compact) out.physical(row,false);
+    if (!compact) out.ordered(body,row);
     else if (predicate!=UINT32_MAX) out.project(body,row,predicate);
     else out.composed(body,row,answer.src_truncated);
     if (compact && body.sources_incomplete) answer.src_truncated=true;

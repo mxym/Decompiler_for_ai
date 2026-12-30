@@ -111,7 +111,7 @@ public:
     bool incomplete_pdb=false;
     bool incomplete_tail=false;
     bool incomplete_links() const { return links && !links->complete; }
-    explicit HeaderOverview(const native::Image &input,bool bad_cv):image(input) {
+    explicit HeaderOverview(const native::Image &input,bool bad_cv,bool full):image(input) {
         const auto b=image.bytes;
         const auto &pe=image.pe;
         if (image.is_elf()) {
@@ -123,7 +123,7 @@ public:
                 incomplete_tail=file_tail.certificate!=PeCertificateStatus::Absent &&
                                 file_tail.certificate!=PeCertificateStatus::Unverified;
             }
-            links.emplace(image);
+            links.emplace(image,full);
             imports=links->imports;
             using Pdb=native::PdbTypes;
             auto status=bad_cv ? Pdb::Status::Incomplete : Pdb::Status::Missing;
@@ -135,7 +135,7 @@ public:
             overlay+=range.size;
             markers(b,range);
         }
-        entropy.emplace(image,file_tail.overlay);
+        entropy.emplace(image,file_tail.overlay,full);
         for (const auto &s:pe.sections) {
             if (pe.entry_rva>=s.rva && pe.entry_rva-s.rva<s.virtual_bytes() && image.has_entry()) ep=&s;
             rwx+=permissions(s)=="rwx";
@@ -156,7 +156,7 @@ public:
         const auto &roots=native::lifecycle_roots(image);
         partial_roots=!roots.complete || roots.entries.size()>HeaderBudget::visible_roots;
     }
-    void print(std::ostream &out,bool json) const {
+    void print(std::ostream &out,bool json,bool full) const {
         const auto &roots=native::lifecycle_roots(image).entries;
         const auto h=HeaderEntropy::format(entropy->global);
         if (json) {
@@ -167,8 +167,8 @@ public:
             if (ep) out<<",\"entry_section\":\""<<cli_json_escape(ep->name)
                        <<"\",\"entry_permissions\":\""<<permissions(*ep)<<'"';
             print_tail(out,json);
-            entropy->print(image,out,json);
-            if (links) links->print(out,json);
+            entropy->print(image,out,json,full);
+            if (links) links->print(out,json,full);
             out<<",\"flags\":[";
         } else {
             out<<"  H="<<h<<"  RWX="<<rwx<<"  imports="<<imports;
@@ -176,7 +176,8 @@ public:
             if (ep) out<<"  EP="<<ep->name<<'('<<permissions(*ep)<<')';
             if (overlay) out<<"  overlay="<<overlay;
             print_tail(out,json);
-            if (links) links->print(out,json);
+            entropy->print(image,out,json,false);
+            if (links) links->print(out,json,false);
         }
         bool first=true;
         const auto flag=[&](bool show,View name) {
@@ -197,7 +198,10 @@ public:
         flag(pyinstaller,"pyinstaller_cookie");
         flag(node,"node_sea_marker");
         if (json) out<<"]},\"lifecycle_count\":"<<roots.size()<<",\"lifecycle_roots\":[";
-        else entropy->print(image,out,json);
+        else if (full) {
+            entropy->print_windows(image,out,json);
+            if (links) links->print_details(out,json);
+        }
         for (std::size_t i=0;i<std::min(roots.size(),HeaderBudget::visible_roots);++i) {
             const auto &row=roots[i];
             const auto kind=native::lifecycle_source_name(row.source);

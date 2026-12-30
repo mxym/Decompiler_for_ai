@@ -139,20 +139,29 @@ def entropy_ranges(run):
             struct.pack_into("<QQ", binary, 64 + 32, len(binary), len(binary))
             offset = 0x2000
         report = run(binary, "--header")["triage"]
-        assert not report["local_entropy"]["high_windows"], report
+        assert report["local_entropy"]["high_window_count"] == 0, report
+        assert report["local_entropy"]["peak_entropy"] < 7.5, report
+        assert "high_windows" not in report["local_entropy"], report
+        assert "pe_links" not in report, report
         binary[offset : offset + len(high)] = high
         report = run(binary, "--header")["triage"]
         assert report["entropy"] < 7.5, report
+        summary = report["local_entropy"]
+        assert summary["high_window_count"] == 1 and summary["peak_entropy"] == 8.0, report
+        assert "high_windows" not in summary, report
+        report = run(binary, "--header", "--detail=full")["triage"]
         assert report["local_entropy"]["high_windows"] == [{
             "at": f"off:{offset:#x}", "bytes": len(high), "entropy": 8.0,
             "region": expected[0], "rva": expected[1],
         }], report
 
-    tail = run(image() + high, "--header")["triage"]["local_entropy"]
+    tail = run(image() + high, "--header", "--detail=full")["triage"]["local_entropy"]
     assert tail["high_windows"] == [
         {"at": "off:0x600", "bytes": len(high), "entropy": 8.0, "region": "overlay"}], tail
-    short = run(image() + high[:1023], "--header")["triage"]["local_entropy"]
+    short = run(image() + high[:1023], "--header", "--detail=full")["triage"]["local_entropy"]
     assert not short["high_windows"], short
+    sampled = run(image() + bytes(3 << 20), "--header")["triage"]["local_entropy"]
+    assert sampled["windows_examined"] < sampled["windows_available"] and not sampled["high_window_count"], sampled
 
 
 def pe_links(run):
@@ -175,6 +184,9 @@ def pe_links(run):
     triage = run(data, "--header")["triage"]
     links = triage["pe_links"]
     assert triage["imports"] == 2 and links["delay_imports"] == 1 and links["complete"], triage
+    assert links["forwarded_exports"] == 2 and links["api_set_contract_count"] == 2, links
+    assert not {"delay_modules", "forwarders", "api_set_contracts"} & links.keys(), links
+    links = run(data, "--header", "--detail=full")["triage"]["pe_links"]
     assert links["forwarders"] == [
         {"ordinal": 11, "target": forward}, {"ordinal": 12, "target": "KERNEL32.Sleep"}], links
     assert links["forwarded_exports"] == 2 and links["api_set_contract_count"] == 2, links
@@ -184,6 +196,14 @@ def pe_links(run):
         {"name": "ext-ms-win-core-test-l1-1-0", "sources": ["delay_import"]},
     ], links
 
+    ordinary = bytearray(data)
+    directory(ordinary, 0, 0, 0)
+    directory(ordinary, 13, 0, 0)
+    summary = run(ordinary, "--header")["triage"]["pe_links"]
+    assert summary == {"complete": True, "api_set_contract_count": 1}, summary
+    detail = run(ordinary, "--header", "--detail=full")["triage"]["pe_links"]
+    assert detail["delay_imports"] == detail["delay_module_count"] == detail["forwarded_exports"] == 0
+
     # The forwarder NUL is one byte past the directory. The delay table lacks its terminator.
     directory(data, 0, RVA, 0xa0 + len("KERNEL32.Sleep"))
     directory(data, 13, RVA + 0x260, 32)
@@ -191,6 +211,10 @@ def pe_links(run):
     report = run(data, "--header")
     links = report["triage"]["pe_links"]
     assert not links["complete"] and links["delay_imports"] == 0 and links["forwarded_exports"] == 1, links
+    assert "incomplete PE link tables" in report["coverage"]["unresolved"], report
+    assert links["api_set_contract_count"] == 1 and "api_set_contracts" not in links, links
+    report = run(data, "--header", "--detail=full")
+    links = report["triage"]["pe_links"]
     assert links["api_set_contracts"] == [
         {"name": "api-ms-win-core-test-l1-1-0", "sources": ["forwarded_export"]}], links
     assert "incomplete PE link tables" in report["coverage"]["unresolved"], report

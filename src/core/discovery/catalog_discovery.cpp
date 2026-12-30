@@ -1,4 +1,5 @@
 #include "catalog_discovery.hpp"
+#include "shape_evidence.hpp"
 
 #include "../cfg/transfer_coverage.hpp"
 #include "../native_cppname.hpp"
@@ -108,7 +109,9 @@ bool matches(View name,View filter) {
     return true;
 }
 
-FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange range,ContextData *data) {
+FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange range,ContextData *data,std::string *hint) {
+    std::optional<ShapeEvidence> shape;
+    if (hint && !image.is_macho() && !image.legacy_text) shape.emplace();
     FunctionMetrics result;
     if (range.end && *range.end>range.start) result.size=*range.end-range.start;
     const auto *code=&flow.catalog_listing(range);
@@ -143,6 +146,7 @@ FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange 
         ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
         if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,bytes.data(),bytes.size(),&decoded,operands)) ||
             decoded.length!=op.length || decoded.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        if (shape) shape->observe(image,op,decoded,operands);
         for (unsigned j=0;j<decoded.operand_count_visible;++j) {
             const auto at=xref::static_address(image,op.ip,decoded,operands[j]);
             if (!at || strings.contains(*at)) continue;
@@ -157,7 +161,10 @@ FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange 
             data->rows.push_back({op.ip,std::move(text)});
         }
     }
+    if (data && has_stack_dispatch(code->switches))
+        for (auto &row:data->rows) row.text.append(" ").append(stack_dispatch_assumption);
     result.switches=static_cast<U32>(switches.size());
+    if (shape && !code->overlapping) *hint=shape->text(code->switches);
     result.strings=static_cast<U32>(strings.size());
     return result;
 }
@@ -171,7 +178,8 @@ NativeAnswer function_summary(const Image &image,FlowSession &flow,const NativeR
     }
     const auto owner=image.function_home(*at);
     const auto range=owner ? FlowRange{owner->first,owner->second} : FlowRange{*at,{}};
-    auto metrics=function_metrics(image,flow,range,data);
+    std::string hint;
+    auto metrics=function_metrics(image,flow,range,data,&hint);
     auto raw=image.display_name(range.start,1024);
     if (raw.empty()) raw=debug::label(image,range.start,true,256);
     auto name=short_symbol(raw);
@@ -190,6 +198,7 @@ NativeAnswer function_summary(const Image &image,FlowSession &flow,const NativeR
                 })) note_incomplete(metrics.partial,"exception paths incomplete");
         } else label+=" EH=present";
     } else label+=" EH=none observed";
+    if (!hint.empty()) label+=" ["+hint+"]";
     if (!owner) note_incomplete(metrics.partial,"function bounds unverified");
     if (!metrics.partial.empty()) label+=" (partial: "+metrics.partial+")";
     answer.scope="function summary; calls include verified direct tails; strings count directly referenced literals";

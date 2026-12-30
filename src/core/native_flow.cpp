@@ -23,6 +23,7 @@
 #include "native_value_bits.hpp"
 #include "native_xref_step.hpp"
 #include "native_xref_indirect.hpp"
+#include "metadata/language_metadata.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -464,6 +465,10 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             if (table.pointer_slots) table.append_pointer_targets(code.transfers[ip].text);
         return code;
     }
+    if (view==TransferView::Full && !audit && !cleanups && entries.empty() && !overlap &&
+        !code.resume && code.partial.empty())
+        metadata::language_transfer_notes(image,r.start,code.ops,code.switches,code.jumps,
+                                          code.call_entries,code.transfers);
     if (code.ops.size()>4096) {
         if (first_walk>peer_instruction_limit && !code.switches.empty() && recover_switches &&
             view==TransferView::Full && !cleanups && entries.empty() &&
@@ -532,6 +537,7 @@ NativeAnswer assembly_page(const Image &image, const Listing &code, unsigned lim
     });
     append_conditional_jump(result.scope,code.conditional_jump);
     append_return_gap(result.scope,image,code.ops);
+    if constexpr (requires { code.switches; }) qualify_stack_dispatch(result,code.switches,true);
     return result;
 }
 std::uint64_t range_key(FlowRange r) {
@@ -3267,6 +3273,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         const auto pad=first ? std::ranges::lower_bound(exceptional,range.start,{},&Op::ip)-exceptional.begin() : 0;
         page(std::span(ops).subspan(first),exceptional.subspan(pad));
         if (first && !out.limited) page(std::span(ops).first(first),exceptional.first(pad));
+        qualify_stack_dispatch(out,fn.code.switches);
         return out;
     }
     // Prefer a normal representative even when a landing pad has a lower
@@ -3475,6 +3482,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         out.lines.push_back({op.ip,std::move(text),context});
         out.lines.back().raw_name=std::move(raw);
     }
+    qualify_stack_dispatch(out,fn.code.switches);
     return out;
 }
 namespace {
@@ -3824,6 +3832,7 @@ std::optional<NativeAnswer> FlowSession::table_cases(FlowRange range,std::uint32
         if (dest) out.lines.push_back({.rva=*dest,.text="["+std::to_string(index)+"]"+detail,
                                        .state_value=index});
     }
+    qualify_stack_dispatch(out,code.switches);
     return out;
 }
 
@@ -3839,6 +3848,13 @@ std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,
     };
     auto &code=case_listing(range,at);
     const auto *table=switch_by_address(code.switches,at);
+    // A later, ordinary table may itself be reachable only through a
+    // provisional arm. Selecting its slot cannot establish that path.
+    const auto qualified=[&](CaseTarget arm) {
+        arm.stack_candidate=has_stack_dispatch(code.switches);
+        if (arm.stack_candidate) arm.closed_switch=false;
+        return arm;
+    };
     if (!table) {
         const auto conditional=code.conditional_tables.find(at);
         if (conditional!=code.conditional_tables.end()) {
@@ -3851,11 +3867,11 @@ std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,
                 if (it+1!=known.end() && it[1].first==index)
                     return missing_case("has multiple targets (+0x"+hex_rva(it->second)+", +0x"+
                                         hex_rva(it[1].second)+(it+2!=known.end() && it[2].first==index ? ", ...)" : ")"));
-                if (reached(code,it->second)) return CaseTarget{it->second,slots.preview.count!=0};
+                if (reached(code,it->second)) return qualified(CaseTarget{it->second,slots.preview.count!=0});
                 if (range.end && (it->second<range.start || it->second>=*range.end)) {
                     const auto piece=state->image.runtime_piece(it->second);
                     if ((!piece || piece->entry!=range.start) && !state->image.at(it->second,true).empty())
-                        return CaseTarget{it->second,slots.preview.count!=0,false,true};
+                        return qualified(CaseTarget{it->second,slots.preview.count!=0,false,true});
                 }
             }
             if (index>=slots.preview.count && slots.preview.count<xref::relative_preview) {
@@ -3872,9 +3888,9 @@ std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,
                     if (slots.loop_load) conditional_transitions(state->image,pointers,slots,code.ops);
                     for (auto [to,from]:slots.transitions) if (index==to) {parent=from;break;}
                 }
-                return CaseTarget{*dest,false,true,false,slots.conditional_base ? slots.base : 0,guarded,abi,parent,
+                return qualified(CaseTarget{*dest,false,true,false,slots.conditional_base ? slots.base : 0,guarded,abi,parent,
                                   slots.preview.remapped>=0 && index==unsigned(slots.preview.remapped)
-                                      ? slots.preview.replacement : -1};
+                                      ? slots.preview.replacement : -1});
             }
             return missing_case("has no verified target");
         }
@@ -3888,7 +3904,7 @@ std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,
         // sharing a table. Re-read the requested slot on explicit selection.
         const auto target=xref::FilePointers(state->image).get(direct->second.base+index*8);
         if (!target || !reached(code,*target)) return missing_case("has no verified target");
-        return CaseTarget{.ip=*target,.alternate_entry=false,.abi_table=direct->second.abi};
+        return qualified(CaseTarget{.ip=*target,.alternate_entry=false,.abi_table=direct->second.abi});
     }
     if (index>=table->targets.size()) return outside(table->targets.size(),table->prefix || table->possible());
     const auto target=table->targets[index];
@@ -3896,14 +3912,14 @@ std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,
         CaseTarget arm{target,table->possible()};
         arm.closed_switch=range.end && !table->possible() && !table->prefix && !table->roots_only &&
             !code.overlapping && !code.resume && !code.apx && code.partial.empty() && reached(code,at);
-        return arm;
+        return qualified(arm);
     }
     if (range.end && (target<range.start || target>=*range.end)) {
         const auto piece=state->image.runtime_piece(target);
         // read_switch already validated the exact remote destination. A
         // shared cold label need not begin its own unwind record.
         if ((!piece || piece->entry!=range.start) && !state->image.at(target,true).empty())
-            return CaseTarget{target,table->possible(),false,true};
+            return qualified(CaseTarget{target,table->possible(),false,true});
     }
     return missing_case("target +0x"+hex_rva(target)+" not decoded");
 }
@@ -3986,6 +4002,7 @@ NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit,
         result.lines.insert(result.lines.begin(),fn.outline->begin(),fn.outline->end());
         result.outline_rows=count;
     }
+    qualify_stack_dispatch(result,code.switches);
     result.resume_rva=code.resume;
     if (!format.require_call && result.error.empty()) append_conditional_jump(result.scope,code.conditional_jump);
     if (fn.storage_bytes()>before) state->trim();

@@ -3,6 +3,8 @@
 #include "native_transfer_walk.hpp"
 #include "native_project.hpp"
 #include "native_function.hpp"
+#include "native_cppname.hpp"
+#include "metadata/language_metadata.hpp"
 #include <bit>
 #include <bitset>
 #include <tuple>
@@ -73,7 +75,7 @@ using View=std::string_view;
 template<class Visit>
 bool relocation_entries(const Image &image,std::uint32_t first,std::uint32_t last,Visit visit) {
     const auto &dir=image.xref_dirs.relocations;
-    if (image.symbols || !dir.present || dir.size>(4u<<20)) return false;
+    if (image.symbols || !dir.present || dir.size>metadata::Budget::pe_relocation_bytes) return false;
     auto bytes=image.at(dir.rva);
     if (bytes.size()<dir.size) return false;
     bytes=bytes.first(dir.size);
@@ -298,9 +300,8 @@ View class_encoding(const Image &image,FilePointers &slots,std::uint32_t meta,Cl
     if (!layout_storage(image,meta,16)) return {};
     const auto string=layout_pointer(image,slots,meta+8,ElfClassBinding::TypeName);
     if (!string) return {};
-    if (image.is_elf()) {
-        const auto *vptr=elf_class_binding(image,meta);
-        if (!vptr) return {};
+    const auto *vptr=image.is_elf() ? elf_class_binding(image,meta) : nullptr;
+    if (vptr) {
         switch (vptr->kind) {
         case ElfClassBinding::Single: kind=ClassKind::Single; break;
         case ElfClassBinding::Multiple: kind=ClassKind::Multiple; break;
@@ -308,12 +309,15 @@ View class_encoding(const Image &image,FilePointers &slots,std::uint32_t meta,Cl
         default: return {};
         }
     } else {
-        const auto vptr=slots.mapped(meta);
-        if (!vptr || *vptr<16) return {};
-        const auto label=image.import_slot_name(*vptr-16);
-        if (label.ends_with("!_ZTVN10__cxxabiv120__si_class_type_infoE")) kind=ClassKind::Single;
-        else if (label.ends_with("!_ZTVN10__cxxabiv121__vmi_class_type_infoE")) kind=ClassKind::Multiple;
-        else if (label.ends_with("!_ZTVN10__cxxabiv117__class_type_infoE")) kind=ClassKind::Plain;
+        const auto table=slots.mapped(meta);
+        if (!table || *table<16) return {};
+        auto module_label=image.is_elf() ? std::string{} : image.import_slot_name(*table-16);
+        View label=module_label;
+        if (const auto suffix=label.find('!');suffix!=label.npos) label.remove_prefix(suffix+1);
+        if (label.empty() && image.is_elf() && !image.legacy_text) label=image.symbols->load(image).label(*table-16);
+        if (label=="_ZTVN10__cxxabiv120__si_class_type_infoE") kind=ClassKind::Single;
+        else if (label=="_ZTVN10__cxxabiv121__vmi_class_type_infoE") kind=ClassKind::Multiple;
+        else if (label=="_ZTVN10__cxxabiv117__class_type_infoE") kind=ClassKind::Plain;
         else return {};
     }
     auto bytes=image.at(*string);
@@ -344,44 +348,6 @@ bool atomic_control_block(const Image &image,FilePointers &slots,std::uint32_t m
         meta=*base;
     }
     return true;
-}
-
-std::string ms_type(const Image &image,std::uint32_t type) {
-    const auto bytes=image.at(type);
-    if (bytes.size()<=16 || !load_word<std::uint64_t>(bytes.data()) || load_word<std::uint64_t>(bytes.data()+8))
-        return {};
-    const auto name=bytes.subspan(16,std::min<std::size_t>(bytes.size()-16,257));
-    const auto end=std::find(name.begin(),name.end(),0);
-    if (end==name.end()) return {};
-    return msvc_class_name({reinterpret_cast<const char *>(name.data()),static_cast<std::size_t>(end-name.begin())});
-}
-
-// On x64 MSVC the word before the first virtual method points to
-// a complete object locator. Validate the RVA chain back to the same
-// type via the first base descriptor, not just a name near code pointers.
-std::string msvc_table(const Image &image,std::uint32_t locator,std::uint32_t &meta,std::int64_t &top,
-                       std::uint32_t &class_hierarchy) {
-    if (!image.readonly_section(locator,24)) return {};
-    const auto *p=image.at(locator).data();
-    auto word=[](const std::uint8_t *ptr) { return load_word<std::uint32_t>(ptr); };
-    if (word(p)!=1 || word(p+20)!=locator || word(p+8)) return {};
-    const auto offset=word(p+4),type=word(p+12),hierarchy=word(p+16);
-    if (offset>(1u<<24) || !type || !hierarchy || !image.readonly_section(hierarchy,16)) return {};
-    const auto *h=image.at(hierarchy).data();
-    const auto bases=word(h+8),array=word(h+12);
-    if (word(h) || (word(h+4)&~7u) || !bases || bases>4096 || !array ||
-        !image.readonly_section(array,bases*4)) return {};
-    const auto first=word(image.at(array).data());
-    if (!first || !image.readonly_section(first,24)) return {};
-    const auto *b=image.at(first).data();
-    if (word(b)!=type || word(b+4)!=bases-1 || word(b+8) || word(b+12)!=UINT32_MAX || word(b+16)) return {};
-    if ((word(b+20)&0x40) && (!image.readonly_section(first,28) || word(b+24)!=hierarchy)) return {};
-    auto result=ms_type(image,type);
-    if (result.empty()) return {};
-    meta=type;
-    class_hierarchy=hierarchy;
-    top=-std::int64_t(offset);
-    return result;
 }
 
 struct Base {
@@ -431,7 +397,7 @@ bool ms_bases(const Image &image,const Table &table,std::vector<Base> &out,unsig
             const auto self=word(image.at(word(desc+12)).data());
             if (!self || !image.readonly_section(self,24) || word(image.at(self).data())!=meta) return false;
         }
-        auto name=ms_type(image,meta);
+        auto name=metadata::msvc_type(image,meta).name;
         if (name.empty()) return false;
         if (dynamic) {
             // Caller has already required one address point for this
@@ -577,9 +543,14 @@ void collect(const Image &image,FilePointers &slots) {
         std::int64_t top=0;
         std::uint32_t hierarchy=0;
         std::string name;
-        if (!image.is_elf() && load_word<std::uint32_t>(image.at(*header).data())==1)
-            name=msvc_table(image,*header,meta,top,hierarchy);
-        else if (addr>=16 && layout_storage(image,addr-16,24) && layout_raw(image,addr-16,8)) {
+        if (!image.is_elf() && load_word<std::uint32_t>(image.at(*header).data())==1) {
+            auto locator=metadata::msvc_locator(image,*header);
+            if (locator.construction_offset) continue;
+            meta=locator.type;
+            hierarchy=locator.hierarchy;
+            top=-std::int64_t(locator.offset);
+            name=std::move(locator.name);
+        } else if (addr>=16 && layout_storage(image,addr-16,24) && layout_raw(image,addr-16,8)) {
             top=load_word<std::int64_t>(image.at(addr-16).data());
             if (top>0 || top<-(1<<24) || (top&7)) continue;
             ClassKind kind{};
@@ -2491,6 +2462,20 @@ unsigned relocated_pointer_run(const Image &image,std::uint32_t first,unsigned c
     return local ? extent : count;
 }
 
+bool pe_unrelocated_metadata(const Image &image,std::uint32_t first,unsigned size) {
+    const auto &dir=image.xref_dirs.relocations;
+    if (!dir.present) return !dir.rva && !dir.size;
+    if (!size || std::uint64_t(first)+size>image.pe.image_size) return false;
+    // The widest supported PE64 fixup spans eight bytes. Include the
+    // end of the preceding page when checking for an overlapping entry.
+    constexpr unsigned fixup_width=8;
+    const auto begin=first-std::min(first,fixup_width-1);
+    const auto end=first+size;
+    return relocation_entries(image,begin&~4095u,(end-1)&~4095u,[&](std::uint32_t ip,unsigned) {
+        return ip>=end || std::uint64_t(ip)+fixup_width<=first;
+    });
+}
+
 bool valid_arm(const Image &image,FunctionRegions::Span function,std::span<const FlowInstruction> ops,std::uint32_t ip) {
     if (ip<function.first || ip>=function.second) return false;
     const auto it=std::lower_bound(ops.begin(),ops.end(),ip,[](const auto &op,auto rva){return op.ip<rva;});
@@ -2507,6 +2492,19 @@ std::string vptr_name(const Image &image,std::uint32_t address) {
         [](const Table &t,auto rva){return t.address<rva;});
     if (it==tables.end() || it->address!=address) return {};
     return it->top ? it->type+"@+0x"+hex_rva(-it->top) : it->type;
+}
+
+ItaniumTypeInfo itanium_type_info(const Image &image,FilePointers &slots,std::uint32_t descriptor) {
+    ClassKind kind{};
+    const auto encoding=class_encoding(image,slots,descriptor,kind);
+    auto name=type_name(encoding);
+    if (name.empty() && !encoding.empty()) {
+        name=short_symbol("_ZTI"+std::string(encoding));
+        constexpr std::string_view prefix="typeinfo for ";
+        if (!name.starts_with(prefix)) return {};
+        name.erase(0,prefix.size());
+    }
+    return {encoding,std::move(name)};
 }
 
 // A requested subscript is an expression evaluation, independent of

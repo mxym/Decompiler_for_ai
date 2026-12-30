@@ -10,6 +10,8 @@
 namespace dfa::cli {
 class HeaderPeLinks {
     enum Source : unsigned { Import=1, Delay=2, Forward=4 };
+    static constexpr std::pair<Source,std::string_view> source_labels[]={
+        {Import,"import"},{Delay,"delay_import"},{Forward,"forwarded_export"}};
     struct Forwarder {
         std::uint32_t ordinal;
         std::string_view target;
@@ -51,7 +53,7 @@ class HeaderPeLinks {
 public:
     std::uint64_t imports=0;
     bool complete=true;
-    explicit HeaderPeLinks(const native::Image &image) {
+    explicit HeaderPeLinks(const native::Image &image,bool full) {
         const auto ranges=image.pe_import_ranges(&complete);
         for (const auto &range:ranges) {
             imports+=range.count;
@@ -75,46 +77,58 @@ public:
             const auto target=image.pe_export_forwarder(rva);
             if (target.empty() || i>UINT32_MAX-base) {complete=false;continue;}
             ++forwarded;
-            if (forwarders.size()<HeaderBudget::visible_links)
+            if (full && forwarders.size()<HeaderBudget::visible_links)
                 forwarders.push_back({base+static_cast<std::uint32_t>(i),target});
             api_set(lowercase(target.substr(0,target.rfind('.'))),Forward);
         }
     }
 
-    void print(std::ostream &out,bool json) const {
+    void print(std::ostream &out,bool json,bool full) const {
+        if (!delayed && !forwarded && contracts.empty() && complete && !full) return;
         if (!json) {
-            if (delayed || forwarded || !contracts.empty() || !complete)
-                out<<"  delay_imports="<<delayed<<"  forwarded_exports="<<forwarded
-                   <<"  api_set_contracts="<<contracts.size();
+            out<<"  delay_imports="<<delayed<<"  forwarded_exports="<<forwarded
+               <<"  api_set_contracts="<<contracts.size();
             if (!complete) out<<"  incomplete PE link tables";
             return;
         }
-        out<<",\"pe_links\":{\"complete\":"<<(complete ? "true" : "false")
-           <<",\"delay_imports\":"<<delayed<<",\"delay_module_count\":"<<delay_modules.size()<<",\"delay_modules\":[";
+        out<<",\"pe_links\":{\"complete\":"<<(complete ? "true" : "false");
+        if (full || !complete || delayed || forwarded)
+            out<<",\"delay_imports\":"<<delayed<<",\"delay_module_count\":"<<delay_modules.size()
+               <<",\"forwarded_exports\":"<<forwarded;
+        out<<",\"api_set_contract_count\":"<<contracts.size();
+        if (full) print_details(out,json);
+        out<<'}';
+    }
+    void print_details(std::ostream &out,bool json) const {
         std::size_t n=0;
+        if (json) out<<",\"delay_modules\":[";
         for (const auto &dll:delay_modules) {
-            if (n==HeaderBudget::visible_links) break;
-            out<<(n++ ? ",\"" : "\"")<<cli_json_escape(dll)<<'"';
+            if (n++==HeaderBudget::visible_links) break;
+            if (json) out<<(n==1 ? "\"" : ",\"")<<cli_json_escape(dll)<<'"';
+            else out<<"\n  delay import "<<dll;
         }
-        out<<"],\"forwarded_exports\":"<<forwarded<<",\"forwarders\":[";
-        for (const auto &row:forwarders)
-            out<<(&row==forwarders.data() ? "" : ",")<<"{\"ordinal\":"<<row.ordinal
-               <<",\"target\":\""<<cli_json_escape(row.target)<<"\"}";
-        out<<"],\"api_set_contract_count\":"<<contracts.size()<<",\"api_set_contracts\":[";
+        if (json) out<<"],\"forwarders\":[";
+        for (const auto &row:forwarders) {
+            if (json) out<<(&row==forwarders.data() ? "" : ",")<<"{\"ordinal\":"<<row.ordinal
+                         <<",\"target\":\""<<cli_json_escape(row.target)<<"\"}";
+            else out<<"\n  forward #"<<row.ordinal<<" -> "<<row.target;
+        }
+        if (json) out<<"],\"api_set_contracts\":[";
         n=0;
         for (const auto &[name,sources]:contracts) {
-            if (n==HeaderBudget::visible_links) break;
-            out<<(n++ ? "," : "")<<"{\"name\":\""<<cli_json_escape(name)<<"\",\"sources\":[";
+            if (n++==HeaderBudget::visible_links) break;
+            if (json) out<<(n==1 ? "" : ",")<<"{\"name\":\""<<cli_json_escape(name)<<"\",\"sources\":[";
+            else out<<"\n  API-set "<<name;
             bool shown=false;
-            for (const auto &[source,label]:{std::pair{Import,"import"},std::pair{Delay,"delay_import"},
-                                            std::pair{Forward,"forwarded_export"}}) {
+            for (const auto &[source,label]:source_labels) {
                 if (!(sources&source)) continue;
-                out<<(shown ? ",\"" : "\"")<<label<<'"';
+                if (json) out<<(shown ? ",\"" : "\"")<<label<<'"';
+                else out<<' '<<label;
                 shown=true;
             }
-            out<<"]}";
+            if (json) out<<"]}";
         }
-        out<<"]}";
+        if (json) out<<']';
     }
 };
 } // namespace dfa::cli

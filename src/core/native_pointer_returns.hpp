@@ -26,12 +26,17 @@ struct ReturnedPointer {
     bool operator==(const ReturnedPointer &) const = default;
 };
 struct PointerReturns {
+    // Shared limits for a helper proof and its optional second dispatch.
+    static constexpr unsigned instructions=128,preview_targets=4;
     std::array<ReturnedPointer,8> values;
     unsigned count=0;
     // In callback mode every recorded value reaches the same inner site.
     std::uint32_t site=UINT32_MAX;
     std::uint32_t relative=0;
     bool optional=false;
+    // All recorded first dispatches use one entry register for the
+    // receiver and the adjacent entry register for the method table.
+    bool receiver_pair=false;
     PointerChoice passthrough;
 };
 
@@ -53,4 +58,9 @@ bool callback_inputs(const Image &image,FilePointers &slots,std::uint32_t entry,
 bool pointer_returns(const Image &image,FilePointers &slots,std::uint32_t ip,const ZydisDecodedInstruction &call,
                      TransferTargets &out,PointerReturns &result,const ScalarInput &input,bool callback=false,
                      const StoreQuery *store=nullptr);
+// Resume only across the already resolved first callback. Its targets must
+// all have a verified, read-only normal-return footprint.
+bool callback_after(const Image &,FilePointers &,std::uint32_t ip,const ZydisDecodedInstruction &,
+                    std::uint32_t first_dispatch,std::span<const std::uint32_t> targets,
+                    TransferTargets &,PointerReturns &,const ScalarInput &);
 }

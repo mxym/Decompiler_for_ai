@@ -100,8 +100,8 @@ struct CommandRegistry {
     using C=Command;
     using M=NativeMode;
     static constexpr Command entries[]={
-        {A::Query,"explain","ADDR","Explain an entry, instruction, context:ADDR, call:ADDR or caller:ADDR[,N]",M::Explain,C::From|C::Source},
-        {A::Detail,"detail","compact|full","Choose a concise explanation (default) or full pseudo-code"},
+        {A::Query,"explain","ADDR","Explain an entry, instruction, context:ADDR, layout:ADDR, slice:back|forward:ADDR,VALUE, call:ADDR or caller:ADDR[,N]",M::Explain,C::From|C::Source},
+        {A::Detail,"detail","compact|full","Choose a compact view (default) or full details for --explain or --header"},
         {A::Query,"asm","ADDR|func:ADDR[,ADDR...]|START..END|section:NAME|linear:ADDR|all",
          "Decode at ADDR, follow reachable code with func: (SKIP allowed), or sweep bytes (LIMIT all allowed)",M::Assembly,C::AddressCursor},
         {A::Query,"bytes","ADDR|START..END","Original bytes, off:HEX works on any file",M::Bytes,C::AddressCursor},

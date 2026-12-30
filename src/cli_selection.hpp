@@ -84,7 +84,8 @@ inline std::string explicit_address(std::string_view input,NativeMode mode) {
     if (mode==NativeMode::LinearAssembly && (input.starts_with("all@") || input.starts_with("section@")))
         input.remove_prefix(input.find('@')+1);
     for (const auto prefix:{std::string_view("direct:"),std::string_view("caller:"),std::string_view("call:"),
-                            std::string_view("func:"),std::string_view("pc:"),std::string_view("context:")})
+                            std::string_view("func:"),std::string_view("pc:"),std::string_view("context:"),
+                            std::string_view("layout:"),std::string_view("slice:back:"),std::string_view("slice:forward:")})
         if (input.starts_with(prefix)) { input.remove_prefix(prefix.size()); break; }
     while (!input.empty()) {
         const auto end=separator(input);
@@ -283,8 +284,13 @@ public:
                 if (pos!=input.npos) { tail=input.substr(pos); input=input.substr(0,pos); }
             }
         }
-        if (has_sources(q.mode) && input.starts_with("context:")) {
-            location="context:";
+        if (has_sources(q.mode) && (input.starts_with("slice:back:") || input.starts_with("slice:forward:"))) {
+            location=input.substr(0,input.find(':',6)+1);
+            input.remove_prefix(location.size());
+            const auto pos=input.rfind(',');
+            if (pos!=input.npos) {tail=input.substr(pos);input=input.substr(0,pos);}
+        } else if (has_sources(q.mode) && (input.starts_with("context:") || input.starts_with("layout:"))) {
+            location=input.substr(0,input.find(':')+1);
             input.remove_prefix(location.size());
         }
         if (q.mode==M::Handlers && (input.starts_with("func:") || input.starts_with("pc:"))) {

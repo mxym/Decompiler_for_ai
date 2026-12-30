@@ -157,8 +157,9 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
     if (seen[static_cast<unsigned>(Action::Source)] || seen[static_cast<unsigned>(Action::Detail)]) {
         if (o.mode==Mode::None && !o.header && o.search.needle.empty() && o.snapshot.empty())
             mode(Mode::Explain,"entry");
-        if (!has_sources(o.mode) && o.mode!=Mode::Session)
-            throw std::invalid_argument("--source-map and --detail require --explain or --session");
+        if (!has_sources(o.mode) && o.mode!=Mode::Session &&
+            !(o.header && !o.modules && !seen[static_cast<unsigned>(Action::Source)]))
+            throw std::invalid_argument("--source-map requires --explain or --session; --detail also supports --header");
     }
     if (o.mode==Mode::Explain) o.mode=o.detail;
     std::string_view selector=o.address;
@@ -314,7 +315,7 @@ int run(Options o) {
         if (o.header) {
             if (o.modules) print_modules(input.bytes(),o.json,o.limit,o.skip,o.v2);
             else print_header(input.bytes(),o.json,dump_query_selector(input.bytes(),o.search.module,o.address),
-                              o.paths ? o.limit : 0,o.skip,o.v2,std::cout,&o.path);
+                              o.paths ? o.limit : 0,o.skip,o.v2,std::cout,&o.path,o.detail==Mode::Decompile);
             return 0;
         }
         if (o.mode==Mode::None && o.project.empty() && o.search.module.empty() && !default_entry_view(input.bytes())) {

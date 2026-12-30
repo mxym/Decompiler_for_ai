@@ -5,6 +5,8 @@
 #include "native_callback_lanes.hpp"
 #include "native_value_flags.hpp"
 #include "native_abi.hpp"
+#include "native_abi_summary.hpp"
+#include "native_local.hpp"
 #include "native_pe_runtime.hpp"
 #include "native_xref_decode.hpp"
 #include <algorithm>
@@ -44,6 +46,7 @@ using conditions::known_flags;
 // flow back through a return. No read may reinterpret a return address.
 struct Frame { U32 begin,end,resume; I64 top; };
 struct SlotWatch { unsigned &work; I64 at; bool hit=false; };
+struct ContinuedCall { U32 site; unsigned kept; };
 struct Path {
     U32 pc=0;
     unsigned level=0;
@@ -67,7 +70,7 @@ struct Path {
     // overwrite must never resurrect the incoming stack argument.
     struct Range { I64 at,end; };
     std::vector<Range> modified;
-    bool caller_frame=false;
+    bool caller_frame=false,passed_callback=false;
     SlotWatch *watch=nullptr;
     bool changed(I64 at,unsigned width) const {
         for (const auto &span:modified) if (span.at<at+width && at<span.end) return true;
@@ -208,7 +211,7 @@ bool near_target(const Image &image,U32 next,const Instruction &ins,U32 &target)
 // indirect tail or exhausted budget invalidates the entire summary.
 static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,TransferTargets &out,
                           PointerReturns &result,const ScalarInput &input,bool callback,const StoreQuery *store,
-                          SlotWatch *watch=nullptr) {
+                          SlotWatch *watch=nullptr,const ContinuedCall *continuation=nullptr) {
     using Step=TransferStep;
     TransferFrontier<Path> work;
     auto &p=work.active;
@@ -412,10 +415,22 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
             U32 dest;
             if (!near_target(image,p.pc,ins,dest)) {
                 if (!callback || cat==ZYDIS_CATEGORY_COND_BR || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-                    ins.operand_count_visible!=1 || ops[0].size!=64 || ins.raw.imm[0].is_relative ||
-                    (result.site!=UINT32_MAX && result.site!=at)) return Step::Reject;
-                // End at the first dispatch. A callback can clobber the
-                // incoming state, so no following code is interpreted here.
+                    ins.operand_count_visible!=1 || ops[0].size!=64 || ins.raw.imm[0].is_relative) return Step::Reject;
+                if (continuation && at==continuation->site) {
+                    if (cat!=ZYDIS_CATEGORY_CALL || p.level!=1 || p.passed_callback) return Step::Reject;
+                    // The audited callees all return with the same stack
+                    // pointer and leave memory intact. Keep only registers
+                    // physically unchanged by every possible target.
+                    for (unsigned reg=0;reg<p.regs.size();++reg)
+                        if (reg!=4 && !(continuation->kept&(1u<<reg))) p.regs[reg]={};
+                    p.flags=p.comparison=UINT32_MAX;
+                    p.packed.clear();
+                    p.passed_callback=true;
+                    return Step::Advance;
+                }
+                if ((continuation && !p.passed_callback) || (result.site!=UINT32_MAX && result.site!=at))
+                    return Step::Reject;
+                // Stop as soon as this walk has a callback expression.
                 auto v=source(at,ins,ops[0]);
                 if (const auto slot=static_address(image,at,ins,ops[0]);slot && *slot) {
                     const auto &guards=image.guard_slots();
@@ -429,6 +444,11 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                 }
                 const bool global=v.base==Base::Literal && v.depth>0;
                 if ((v.base!=Base::Input && v.base!=Base::Argument && !v.selected && !global) || !save(v)) return Step::Reject;
+                const unsigned data=image.sysv_abi() ? 7 : 1,table=image.sysv_abi() ? 6 : 2;
+                const auto &receiver=p.regs[data];
+                const bool pair=receiver==Value{Base::Input,data} && v.base==Base::Input && v.reg==table &&
+                    v.depth==1 && !v.offset[1] && v.input_bits==64 && v.wrap_bits==64;
+                result.receiver_pair=pair && (result.site==UINT32_MAX || result.receiver_pair);
                 result.site=at;
                 return Step::Done;
             }
@@ -623,9 +643,9 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
     };
     // After losing a proof, a saved-slot query may still find a
     // contradicting write. No such path can establish a value or an edge.
-    return work.run<128>(image,nullptr,locate,[&](U32 at,const TransferDecode::Data *row) {
-        if (row && (!watch || (image.readonly_section(at,row->ins.length,true) &&
-                               image.loader_unchanged(at,row->ins.length)))) {
+    return work.run<PointerReturns::instructions>(image,nullptr,locate,[&](U32 at,const TransferDecode::Data *row) {
+        if (row && ((!watch && !continuation) || (image.readonly_section(at,row->ins.length,true) &&
+                                                 image.loader_unchanged(at,row->ins.length)))) {
             const auto level=p.level;
             const auto sp=p.regs[4].offset[0];
             const auto outcome=step(at,p.frames[level-1],row->ins,row->ops);
@@ -645,6 +665,27 @@ bool pointer_returns(const Image &image,FilePointers &slots,U32 ip,const Instruc
     U32 start;
     return near_target(image,ip+call.length,call,start) && call.operand_width==64 &&
            pointer_paths(image,slots,start,out,result,input,callback,store);
+}
+
+bool callback_after(const Image &image,FilePointers &slots,U32 ip,const Instruction &call,
+                    U32 first_dispatch,std::span<const U32> targets,TransferTargets &out,
+                    PointerReturns &result,const ScalarInput &input) {
+    U32 start;
+    if (targets.empty() || targets.size()>PointerReturns::preview_targets ||
+        !near_target(image,ip+call.length,call,start) || call.operand_width!=64 || image.go_code(start)) return false;
+    Instruction first;
+    if (!intel_decoder().read(image.at(first_dispatch,true),first,nullptr) || first.mnemonic!=ZYDIS_MNEMONIC_CALL)
+        return false;
+    if (const auto owner=image.runtime_piece(start);owner && (owner->entry!=start || owner->handler ||
+        (image.is_elf() && elf_eh_frame(image,start,owner->end)))) return false;
+    AbiBudget work{static_cast<unsigned>(targets.size())*DirectLeafCache::max_work};
+    ContinuedCall continuation{first_dispatch,UINT32_MAX};
+    for (const auto target:targets) {
+        continuation.kept&=readonly_leaf_untouched(image,target,work);
+        if (!(continuation.kept&0xffffu)) return false;
+    }
+    return pointer_paths(image,slots,start,out,result,input,true,nullptr,nullptr,&continuation) &&
+           out.complete && result.count && !result.relative;
 }
 
 static std::optional<U64> unknown_input(const Value &,unsigned) {return {};}
