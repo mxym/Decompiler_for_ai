@@ -67,7 +67,19 @@ public:
         auto &index=set.recent;
         const auto &last=set.items[index];
         if (last && (last->limit!=limit || last->key!=key)) index^=1;
-        set.items[index]=Item{key,limit,cost,std::move(value)};
+        // The argument already owns a snapshot, even on a self-store.
+        // Stage another Item only if moving the payload could fail
+        // before the previous entry can be replaced.
+        auto &item=set.items[index];
+        if constexpr (!std::is_nothrow_move_constructible_v<T>)
+            item=Item{key,limit,cost,std::move(value)};
+        else if (!item) item.emplace(key,limit,cost,std::move(value));
+        else {
+            item->key=key;
+            item->limit=limit;
+            item->cost=cost;
+            item->value=std::move(value);
+        }
     }
 };
 
