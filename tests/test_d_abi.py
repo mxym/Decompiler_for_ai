@@ -1557,6 +1557,68 @@ def image_receivers(exe, path):
             declared(False, late, 2048)
 
 
+def helper_limits(exe, path):
+    # Both wrappers save and restore RCX and RDX. The second wrapper
+    # spends either its target allowance or its instruction allowance
+    # on leaf calls before reaching the same table. Only the table arms
+    # can consume EDX. The default path reads ECX alone.
+    def check(count, delay, action, consumes, complete=False):
+        pre, unwind, post = FRAME
+        chunks, headers = [], []
+        off = 0x1000
+
+        def add(body, header="01000000"):
+            nonlocal off
+            entry = off
+            chunks.append(body)
+            headers.append(header)
+            off += (len(body)+15) & ~15
+            return entry
+
+        table = 0x2000+12*(5+count)
+        body = bytearray(b"\xcc"*512)
+        head = B("83f903 773b 89c8 4c8d1d")
+        head += struct.pack("<i", table-0x1000-len(head)-4)+B("49630483 4c01d8 ffe0")
+        body[:len(head)] = head
+        body[0x40:0x43] = B("89c8 c3")
+        for at in (0x50, 0x60, 0x70):
+            body[at:at+5] = direct(0xe9, 0x1000+at, 0x1080)
+        arm = B("90")*(2 if complete else 140)+B(action)
+        body[0x80:0x80+len(arm)] = arm
+        target = add(body)
+        leaves = [add(B("90")*delay+B("b801000000 c3")) for _ in range(count)]
+
+        def wrapper(calls):
+            code = B("5356 4883ec28 4889cb 4889d6")
+            for child in calls:
+                code += direct(0xe8, off+len(code), child)
+            code += B("4889d9 4889f2")
+            entry = add(code+direct(0xe8, off+len(code), target)+B("4883c428 5e5bc3"), "01060300 06420260 01300000")
+            setup = pre+B("b902000000 ba07000000")
+            site = off+len(setup)
+            add(setup+direct(0xe8, site, entry)+post, unwind)
+            return f"explain call:rva:{site:x} 1"
+
+        jobs = [wrapper([]), wrapper(leaves)]
+        data, entries = program(chunks)
+        struct.pack_into("<I", data, 0x98+16, entries[-1])
+        data += struct.pack("<4i", *(dest-table for dest in (0x1040, 0x1050, 0x1060, 0x1070)))
+        struct.pack_into("<III", data, 0x98+240+48, table-0x2000+16, 0x2000, table-0x2000+16)
+        append_unwind(data, headers)
+        path.write_bytes(data)
+        for order in (jobs, jobs[::-1]):
+            rows = list(map(text, run(exe, path, order+order[:1], mode="--session-compact")))
+            assert rows[0] == rows[-1]
+            for query, row in zip(order, rows):
+                closed = consumes and (query == jobs[0] or complete)
+                assert ("sub_" in row) == closed and "edx=7" in row, (count, action, query, row)
+
+    for count, delay in ((6, 0), (3, 470)):
+        check(count, delay, "89c8 c3", False)
+        check(count, delay, "89c8 31d2 01d0 c3", False)
+        check(count, delay, "89c8 01d0 c3", True)
+        check(count, delay, "89c8 01d0 c3", True, complete=True)
+
 def body_cache_orders(exe, path):
     # The same helper is reached as a nested transfer and as a direct
     # entry. A shorter credit still owes the entire prefix. Displace
@@ -2164,6 +2226,7 @@ def win64(exe, path):
     sibling_limits(exe, path)
     residual_flags(exe, path)
     body_cache_orders(exe, path)
+    helper_limits(exe, path)
     image_receivers(exe, path)
     receiver_relays(exe, path)
     helper_frontier(exe, path)

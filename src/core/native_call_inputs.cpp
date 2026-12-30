@@ -832,6 +832,9 @@ struct InputProbe {
     bool supplies_rax=false;
     bool scalar_import=false;
     bool header_parameters=false;
+    // A shorter child walk can add observed reads, but cannot turn
+    // a move into a consumer of an otherwise unobserved register.
+    bool limited=false;
     // A relative may-write interval per incoming Win64 GPR. Only use
     // it to reject a read. An absent interval proves nothing.
     struct Span {
@@ -3774,7 +3777,9 @@ struct InputTransfer : InputConclusion {
     // direct call may be the sole consumer of a forwarded position.
     // Check only that helper. It gets no allowance for new descendants.
     InputProbe late_helper(const State &s,U32 target) {
-        if ((depth && depth!=2) || layout || leaf_only || unix_abi || !late_work || !late_targets) return {};
+        InputProbe partial;
+        partial.limited=true;
+        if ((depth && depth!=2) || layout || leaf_only || unix_abi || !late_work || !late_targets) return partial;
         for (const auto reg:slots) {
             const auto v=s.values[reg];
             if (!v.origin || !(initial_args&(1u<<(v.origin-1))) || reads[v.origin-1] ||
@@ -3790,6 +3795,7 @@ struct InputTransfer : InputConclusion {
             local.active=budget.active;
             const auto proof=inspect(image,target,local,depth+1);
             late_work=local.instructions;
+            partial.limited=proof.limited || !late_work;
             const auto &args=proof.inputs;
             if (!local.cycles && args.resolved && !args.bounded_body &&
                 !args.required && !args.unresolved && !args.encoded) return proof;
@@ -3800,7 +3806,6 @@ struct InputTransfer : InputConclusion {
             if (!depth && !local.cycles && proof.normal_return && !proof.stack_bytes &&
                 args.count && !args.resolved && !args.bounded_body && !args.encoded && !args.vectors &&
                 !args.required && !proof.returned && !proof.stored) {
-                InputProbe partial;
                 partial.inputs.count=args.count;
                 partial.inputs.bits=args.bits;
                 partial.inputs.unresolved=args.unresolved;
@@ -3808,7 +3813,7 @@ struct InputTransfer : InputConclusion {
             }
             break;
         }
-        return {};
+        return partial;
     }
     bool transfer(State &s,const Ins &ins,const Operand *ops,bool tail,Continuation *next=nullptr,unsigned reloaded=0) {
         tail_transfer|=tail;
@@ -4167,12 +4172,15 @@ struct InputTransfer : InputConclusion {
             // For the original register, distinguish an actual restore
             // from an untouched value surviving to this call.
             if (!depth && !unix_abi && !shared_lifetime) {
-                for (auto reg:slots) {
+                for (unsigned i=0;i<slots.size();++i) {
+                    const auto reg=slots[i];
                     if (child.unused&(1u<<reg)) continue;
                     const auto v=s.values[reg];
                     if (!tail && !passes_home && (child.entry_deref&(1u<<reg)) &&
                         v.origin==reg+1 && v.bytes==255) passed_deref|=1u<<reg;
                     if (!v.origin || !(initial_args&(1u<<(v.origin-1)))) continue;
+                    if (child.limited && (i>=child_inputs.count || !child_inputs.bits[i] ||
+                        ((child_inputs.vectors|child_inputs.required)&(1u<<i)))) continue;
                     if (v.origin==reg+1) {
                         if (!tail && !passes_home && (reloaded&~excluded&(1u<<reg))) {
                             restored_inputs|=1u<<reg;
@@ -6539,7 +6547,10 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             // A successful replay consumes the ordinary credits instead.
             std::swap(budget.instructions,local.instructions);
             result=more;
-        } else reserve=budget.instructions-local.instructions;
+        } else {
+            result.limited=!reusable || retry->exhausted;
+            reserve=budget.instructions-local.instructions;
+        }
     }
     // Only a verified cleanup table permits a replay of the local
     // exceptional edges. A throw can lie outside every protected call.
@@ -6833,6 +6844,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
             ((!extended->dispatches.empty() && !extended->uncertain_flow) ||
              (more.inputs.bits==result.inputs.bits && more.inputs.count==result.inputs.count)))) return more;
     }
+    if (depth && !result.inputs.resolved) result.limited|=probe.exhausted;
     if (depth && budget.cycles==previous_cycles) {
         const bool independent=!image.sysv_abi() && reusable && previous_dependencies==budget.dependencies &&
             budget.instructions && previous_work>budget.instructions;
