@@ -4,6 +4,7 @@
 #include "native_micro_ir.hpp"
 #include "native_decode.hpp"
 #include "native_leaf_slots.hpp"
+#include "native_local.hpp"
 #include "native_xmm.hpp"
 #include <algorithm>
 #include <array>
@@ -43,6 +44,7 @@ bool implicit_touches(const Image &image,const FunctionCode &code,U32 ip,const F
 // A direct slot requires one memory operand and no second observation
 // of RSP. Keep an invalid access distinct from an unrelated instruction.
 constexpr unsigned sp=1u<<4;
+enum class FrameInputs { Intact, Stores, Escaped };
 struct FrameAccess {
     unsigned visible=0;
     const ZydisDecodedOperand *slot=nullptr;
@@ -60,6 +62,15 @@ struct FrameAccess {
         if (slot && (addresses!=1 || slot->mem.base!=ZYDIS_REGISTER_RSP ||
             !frame_slot(*slot,op.ins.address_width) || !slot->size || slot->size%8 ||
             bit_string_index(op.ins,op.ops))) slot=nullptr;
+    }
+    FrameInputs inputs(const Image &image,const FunctionCode &code,U32 ip,const FunctionOp &op,
+                       std::int64_t first) const {
+        if ((visible&sp) && !slot) return FrameInputs::Escaped;
+        if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) return FrameInputs::Stores;
+        if (slot) return (slot->actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) && slot->mem.disp.value+slot->size/8>first
+            ? FrameInputs::Stores : FrameInputs::Intact;
+        const auto row=micro_op(image,code,ip,op);
+        return row && !row.memory().writes ? FrameInputs::Intact : FrameInputs::Stores;
     }
 };
 std::int64_t frame_change(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
@@ -822,18 +833,24 @@ struct FixedFrame {
     U32 body;
     unsigned saved,allocation;
     bool calls;
+    FrameInputs inputs=FrameInputs::Escaped;
 };
-enum class FramePurpose { Locals, RegisterExits, CallWrites, CleanupWrites };
+enum class FramePurpose { Locals, Inputs, RegisterExits, CallWrites, CleanupWrites };
 std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &code,
                                         const Locals &locals,bool pdb,FramePurpose purpose) {
-    const bool register_exits=purpose!=FramePurpose::Locals;
+    const bool register_exits=purpose!=FramePurpose::Locals && purpose!=FramePurpose::Inputs;
     const bool local_writes=purpose==FramePurpose::CallWrites || purpose==FramePurpose::CleanupWrites;
     if (code.ops.empty()) return {};
     FixedFrame result{};
     bool returned=false,indirect=false;
     // A MinGW frame must also agree with the indexed PE unwind table,
     // instruction by instruction. Reject other saves and dynamic frames.
-    const bool pe=register_exits || (!image.symbols && !locals.cfa.empty());
+    // Existing local declarations keep their original frame contract.
+    // A joined stack input also needs independent Win64 unwind evidence.
+    const bool pe=register_exits || (!image.symbols && !locals.cfa.empty()) ||
+                  (purpose==FramePurpose::Inputs && !image.sysv_abi());
+    auto inputs=!register_exits && (pe || image.sysv_abi()) ? FrameInputs::Intact : FrameInputs::Escaped;
+    const auto &abi=image.sysv_abi() ? sysv64_abi : win64_abi;
     const auto entry=code.ops.begin()->first;
     Win64Prologue proof;
     unsigned restore_xmm=0;
@@ -898,7 +915,7 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
                 if (!locals.cfa.empty() && saved<locals.saved) return FrameStep::Reject;
                 if (pe) {
                     if (!proof.allocate(next-entry,n) || !proof.aligned()) return FrameStep::Reject;
-                    const auto end=register_exits ? *code.bound : locals.cfa.back().ip;
+                    const auto end=register_exits || locals.cfa.empty() ? *code.bound : locals.cfa.back().ip;
                     // An RBP-relative frame must have the exact bias in
                     // the unwind code. The actual teardown still uses RSP.
                     const auto after=std::next(it);
@@ -948,6 +965,8 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
         }
         if (terminal_instruction(ins,image.pe.subsystem) || ins.meta.category==ZYDIS_CATEGORY_INTERRUPT ||
             ins.meta.category==ZYDIS_CATEGORY_SYSCALL || implicit_touches(image,code,ip,op,sp)) return FrameStep::Reject;
+        if (inputs!=FrameInputs::Escaped)
+            inputs=std::max(inputs,FrameAccess(op).inputs(image,code,ip,op,state.depth()+abi.entry_stack()));
         for (unsigned i=0;i<ins.operand_count_visible;++i) {
             const auto &v=op.ops[i];
             if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
@@ -956,6 +975,7 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
         return FrameStep::Next;
     };
     if (!frame_paths(image,code,0,visit) || !returned || (register_exits && !indirect)) return {};
+    result.inputs=inputs;
     return result;
 }
 
@@ -967,12 +987,9 @@ std::int64_t local_base(const Locals &locals,const Locals::Slot &slot,std::int64
 // Display can omit an uncertain operand. Scalar replacement needs every
 // overlapping access to denote the same complete, nonescaping object.
 template<class Code,class Emit>
-bool visit_fixed_locals(const Image &image,const Locals &locals,Code &code,bool pdb,Emit emit,
+bool visit_fixed_locals(const Image &image,const Locals &locals,Code &code,const FixedFrame &frame,Emit emit,
                         const ScalarFrame *scalar=nullptr) {
-    if (locals.slots.empty()) return false;
-    const auto frame=checked_frame(image,code,locals,pdb,FramePurpose::Locals);
-    if (!frame) return false;
-    const auto &[first,saved,allocation,calls]=*frame;
+    const auto &[first,saved,allocation,calls,inputs]=frame;
     const auto stack=-std::int64_t(saved)-allocation;
     if (scalar && (calls || stack!=scalar->sp || first!=scalar->body->first)) return false;
     const auto lower=stack+(calls && !image.sysv_abi() ? win64_abi.shadow : 0);
@@ -1017,8 +1034,12 @@ bool visit_fixed_locals(const Image &image,const Locals &locals,Code &code,bool 
     return true;
 }
 
-void bind_fixed_locals(const Image &image,const Locals &locals,FunctionCode &code,bool pdb) {
-    visit_fixed_locals(image,locals,code,pdb,
+std::optional<FixedFrame> bind_fixed_locals(const Image &image,const Locals &locals,FunctionCode &code,
+                                            bool pdb) {
+    if (locals.slots.empty()) return {};
+    const auto frame=checked_frame(image,code,locals,pdb,FramePurpose::Locals);
+    if (!frame) return {};
+    visit_fixed_locals(image,locals,code,*frame,
         [&](U32 ip,FunctionOp &op,unsigned i,const Locals::Slot &slot,U32 within,U32 bytes) {
             auto name=local_access(slot.name,slot.fields,within,bytes,false);
             if (name.empty()) return true;
@@ -1028,6 +1049,7 @@ void bind_fixed_locals(const Image &image,const Locals &locals,FunctionCode &cod
             op.names=&names;
             return true;
         });
+    return frame;
 }
 
 } // namespace
@@ -1157,7 +1179,8 @@ bool ScalarFrame::named_definitions(const Image &image,const FunctionCode &code,
         defined[index]=true;
         return definitions.emplace(ip,slot.name).second;
     };
-    if (!visit_fixed_locals(image,locals,code,types.from_pdb(),observe,this) || definitions.size()!=names) return false;
+    const auto frame=checked_frame(image,code,locals,types.from_pdb(),FramePurpose::Locals);
+    if (!frame || !visit_fixed_locals(image,locals,code,*frame,observe,this) || definitions.size()!=names) return false;
     out=std::move(definitions);
     return true;
 }
@@ -1166,45 +1189,73 @@ bool ScalarFrame::named_definitions(const Image &image,const FunctionCode &code,
 // eight-byte argument slots in both supported ABIs. Name intact reads
 // while the entry RSP is known, before grouping any copies or conditions.
 void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &code) {
-    bind_local_registers(types.local_variables(),code);
-    bind_fixed_locals(image,types.local_variables(),code,types.from_pdb());
+    const auto &locals=types.local_variables();
+    bind_local_registers(locals,code);
     const auto start=code.ops.begin()->first;
     const auto &abi=abi_at(image,start);
     const unsigned regs=static_cast<unsigned>(abi.gprs.size());
-    if (!regs || !types.parameter(start,regs).bits) return;
-    std::int64_t first=abi.entry_stack();
+    const bool declared=regs && types.parameter(start,regs).bits;
+    auto frame=bind_fixed_locals(image,locals,code,types.from_pdb());
+    if (!declared) return;
     auto next=start;
+    std::int64_t first=abi.entry_stack();
+    OriginCache cache;
+    const FunctionCFG *proof=nullptr;
+    unsigned remaining=0;
+    bool fixed=false;
     for (auto &[ip,op]:code.ops) {
         const auto &ins=op.ins;
-        const auto m=ins.mnemonic;
-        if (ip!=next || op.incoming || op.no_return || terminal_instruction(ins,image.pe.subsystem) ||
-            ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
-            ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || ins.meta.category==ZYDIS_CATEGORY_INTERRUPT ||
-            ins.meta.category==ZYDIS_CATEGORY_SYSCALL) break;
-        next=ip+ins.length;
-        if (m==ZYDIS_MNEMONIC_PUSH) {
-            const auto reg=saved_register(op);
-            if (reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RSP) break;
-            first+=8;
-            continue;
-        }
-        if (const auto n=frame_change(ins,op.ops); n>0 && !(n%8)) {
-            first+=n;
-            continue;
-        }
-        if (implicit_touches(image,code,ip,op,sp)) break;
-        // An address escape, indexed access, or overlapping write ends
-        // the proof. Ordinary outgoing stores below 'first' do not.
+        const auto cat=ins.meta.category;
         const FrameAccess access(op);
-        if (!(access.visible&sp)) continue;
+        bool need_frame=!fixed;
+        if (need_frame && ip==next && !op.incoming && cat!=ZYDIS_CATEGORY_CALL &&
+            cat!=ZYDIS_CATEGORY_COND_BR && cat!=ZYDIS_CATEGORY_UNCOND_BR) {
+            if (op.no_return || terminal_instruction(ins,image.pe.subsystem) ||
+                cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSCALL) break;
+            next=ip+ins.length;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
+                const auto reg=saved_register(op);
+                if (reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RSP) break;
+                first+=8;
+                continue;
+            }
+            if (const auto n=frame_change(ins,op.ops); n>0 && !(n%8)) {
+                first+=n;
+                continue;
+            }
+            if (implicit_touches(image,code,ip,op,sp)) break;
+            const auto effect=access.inputs(image,code,ip,op,first);
+            if (effect==FrameInputs::Escaped) break;
+            need_frame=effect==FrameInputs::Stores;
+        }
+        // A real join or a possible write requires the complete frame.
+        // Keep the cheap straight-line prefix even without unwind info.
+        if (need_frame) {
+            if (!code.bound || code.inferred || code.windowed || code.resume_rva || code.switch_limited) break;
+            if (locals.slots.empty()) frame=checked_frame(image,code,locals,types.from_pdb(),FramePurpose::Inputs);
+            if (!frame || frame->inputs==FrameInputs::Escaped || ip<frame->body) break;
+            fixed=true;
+            first=abi.entry_stack()+frame->allocation+frame->saved;
+            if (frame->inputs==FrameInputs::Stores) {
+                proof=&function_cfg(image,code);
+                remaining=origin_join_work(*proof);
+            }
+        }
         const auto *cell=access.slot;
-        if (!cell) break;
+        if (!cell || cell->actions!=ZYDIS_OPERAND_ACTION_READ ||
+            !local_operation(ins.mnemonic,NameUse::Input) || (op.names && !op.names->field.empty())) continue;
         const auto delta=cell->mem.disp.value-first;
-        if ((cell->actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) && delta+cell->size/8>0) break;
-        if (delta<0 || delta%8 || delta>=64*8 || cell->actions!=ZYDIS_OPERAND_ACTION_READ ||
-            !local_operation(m,NameUse::Input)) continue;
+        if (delta<0 || delta%8 || delta>=64*8) continue;
         const auto arg=types.parameter(start,regs+static_cast<unsigned>(delta/8));
-        if (arg.bits!=cell->size || (op.names && !op.names->field.empty())) continue;
+        if (arg.bits!=cell->size) continue;
+        if (proof) {
+            // Even with a fixed coordinate, every reaching edge must
+            // retain the original bytes without a call-frame assumption.
+            if (!remaining) break;
+            const auto source=stack_origin(image,*proof,start,ip,{0,cell->size,0},remaining,cache);
+            if (!source || source->assumes_call_frame || source->incoming.empty() ||
+                source->incoming_address!=abi.entry_stack()+delta) continue;
+        }
         auto &names=code.operand_names[ip];
         names.field=arg.reference ? "(&"+std::string(arg.name)+")" : std::string(arg.name);
         op.names=&names;

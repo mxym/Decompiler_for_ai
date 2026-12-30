@@ -232,6 +232,68 @@ def frame_inputs(exe, path):
             assert ("price" in text(row)) == (op in ("4889442420", "66448944244e")), (op, row)
 
 
+def joined_declarations(exe, path):
+    """A typed stack value needs its original bytes on every predecessor."""
+    from test_native_elf import image as elf_image
+    head, reads, tail = B("4883ec28"), B("8b442450 488b542458"), B("4883c428 c3")
+    unwind = "01040100 04420000"
+    cases, bodies, records = [], [], []
+
+    def add(body, names, proof=unwind):
+        cases.append((len(bodies), names))
+        bodies.append(head + body + tail)
+        records.append(proof)
+
+    # Offset 80 holds four bytes, 88 holds eight. Check both orders of
+    # the predecessor with a store, including the adjacent padding.
+    for op, names in (("4889442420", 3), ("c644244f01", 3), ("c644245301", 2),
+                      ("c644245401", 3), ("c644245f01", 1), ("f30f7f442449", 0),
+                      ("488d4c2450", 0), ("4889e1", 0), ("890a", 0)):
+        for branch in ("74", "75"):
+            add(B("85c9 "+branch)+bytes([len(B(op))])+B(op)+reads, names)
+    add(B("890a")+reads, 0)  # the generic pointer could alias either slot
+    add(B("85c9740190")+reads, 0, "01040100 04320000")  # unwind amount differs
+    add(reads+B("ffc9 75f3"), 3)
+    add(reads+B("c644245301 ffc9 75ee"), 2)  # back edge damages the earlier read
+    for prefix in (b"", B("85c9740190")):
+        add(prefix+b"\x90"*192+reads*5, 3)
+    for callee, names in (("8d4101c3", 3), ("4889442408c3", 3), ("c644245b01c3", 0),
+                          ("894908c3", 0), ("ffd0c3", 0)):
+        # This 27-byte caller's child always starts at the next 16-byte boundary.
+        add(B("85c97405")+direct(0xe8, 8, 32)+reads, names)
+        bodies.append(B(callee))
+        records.append("01000000")
+    data, entries = program(bodies)
+    append_unwind(data, records)
+    path.write_bytes(data)
+    signature = " u32 settle{}(u32 id, u32 qty, u32 fee, u32 tax, u32 amount, Order* item)\n"
+    decl = "".join(f"{entries[i]:x}"+signature.format(i) for i, _ in cases)
+    for mode in ("--session", "--session-compact"):
+        queries = [f"{view} {entries[i]:x} 1024" for i, _ in cases
+                   for view in ("explain", "decompile", "function-asm", "explain")]
+        rows = iter(run(exe, path, queries, decl, mode=mode))
+        for i, mask in cases:
+            a, b, asm, again = (next(rows) for _ in range(4))
+            assert a == again and "amount" not in text(asm) and "item" not in text(asm)
+            for answer in (a, b):
+                for bit, name in enumerate(("amount", "item")):
+                    copies = bodies[i].count(reads) if mask & (1 << bit) else 0
+                    assert text(answer).count(name) == copies, (i, name, mask, answer)
+
+    # The SysV seventh integer slot starts at entry RSP+8.
+    target = path.with_suffix(".so")
+    decl = "invoice u32 settle(u32 a,u32 b,u32 c,u32 d,u32 e,u32 f,u32 amount,Order* item)\n"
+    for byte in (19, 20):
+        body = B("4883ec08 85ff7402 31c0 c64424")+bytes([byte])+B("01 8b442410 488b542418 4883c408 c3")
+        data = elf_image()
+        data[0x200:0x200+len(body)] = body
+        for offset in (0x428, 0x528):
+            struct.pack_into("<Q", data, offset, len(body))
+        target.write_bytes(data)
+        for row in run(exe, target, ["explain invoice", "decompile invoice"], decl):
+            assert ("amount" in text(row)) == (byte == 20) and "item" in text(row), row
+
+
 def joined_error(exe, path):
     # Taking the address of input five also asks for a frame audit. At the
     # join its normal predecessor must have written every reloaded byte.
@@ -795,6 +857,7 @@ if __name__ == "__main__":
         sparse_stack(exe, path)
         joined_error(exe, path)
         frame_inputs(exe, path)
+        joined_declarations(exe, path)
         saved_copies(exe, path)
         named_locals(exe, path)
         private_index(exe, path)
