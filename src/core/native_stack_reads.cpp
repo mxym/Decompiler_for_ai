@@ -162,9 +162,14 @@ constexpr int none=INT_MIN,unknown=INT_MIN+1;
 constexpr int span=1<<25;
 constexpr int base_slot=win64_abi.entry_stack();
 constexpr int end_slot=base_slot+8*static_cast<int>(WinStackWidths{}.size());
+// At a table join the value can be a private address on one
+// edge and unrelated to this frame on another. It cannot denote
+// an incoming slot. Address arithmetic must still lose precision.
+constexpr int private_mix=INT_MIN+2;
 
 int plus(int value,std::int64_t displacement) {
     if (value==none || value==unknown) return value;
+    if (value==private_mix) return unknown;
     if (displacement < -span || displacement>span || value+displacement < -span || value+displacement>span)
         return unknown;
     return value+static_cast<int>(displacement);
@@ -597,7 +602,7 @@ struct Entry {
         }
     }
 
-    void join(const Entry &other,Byte &unverified) {
+    void join(const Entry &other,Byte &unverified,bool partition) {
         if (repetitions!=other.repetitions) repetitions.reset();
         clear_direction&=other.clear_direction;
         live.merge(other.live);
@@ -606,8 +611,13 @@ struct Entry {
         for (unsigned i=0;i<staged_pointer.size();++i)
             staged_pointer[i]&=other.staged_pointer[i];
         for (unsigned i=0;i<bytes.size();++i) bytes[i]|=other.bytes[i];
-        for (unsigned i=0;i<relative.size();++i)
-            if (relative[i]!=other.relative[i]) relative[i]=unknown;
+        for (unsigned i=0;i<relative.size();++i) {
+            auto &value=relative[i];
+            const auto next=other.relative[i];
+            if (value==next) continue;
+            value=partition && i!=4 && value<0 && next<0 && value!=unknown && next!=unknown ?
+                  private_mix : unknown;
+        }
         for (unsigned i=0;i<result_alias.size();++i) {
             unverified|=static_cast<Byte>(result_alias[i]^other.result_alias[i]);
             result_alias[i]&=other.result_alias[i];
@@ -1528,7 +1538,7 @@ struct EntryFlow {
                 dest.pointers=std::move(both);
             }
         }
-        dest.join(source,reads.buffer_exclusions);
+        dest.join(source,reads.buffer_exclusions,fixed_tables && !check);
         // Record the witness on any already scheduled transfer. A
         // physical hint alone must not displace a complete proof.
         old.table_inputs=dest.table_inputs;
@@ -1930,7 +1940,12 @@ struct EntryFlow {
             // blocks stack closure. Keep tracking the exact register
             // reads on the remaining paths. Exclude home saves, the
             // sole physical transports omitted by the GPR mask.
-            if (pos==unknown && registers_dead()) late_index=true;
+            // A plain store cannot be the consumer. On a complete
+            // table still visit the rest of the arm, and disallow the
+            // projection if any later access might read an input.
+            const bool store_only=fixed_tables && !check && !read && !s.scratch_live &&
+                m==ZYDIS_MNEMONIC_MOV && v.actions==ZYDIS_OPERAND_ACTION_WRITE && v.size<=64;
+            if (pos==unknown && (registers_dead() || store_only)) late_index=true;
             else reads.complete=false;
             return;
         }
@@ -2179,7 +2194,7 @@ struct EntryFlow {
             !v.size || v.size%8 || ins.address_width!=64 ||
             (v.actions!=ZYDIS_OPERAND_ACTION_READ && v.actions!=ZYDIS_OPERAND_ACTION_WRITE) ||
             (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) ||
-            (!extent && ((base!=4 && base!=5) || v.size>64))) return false;
+            (!extent && ((base!=4 && base!=5 && (!fixed_tables || s.relative[base]>=0)) || v.size>64))) return false;
 
         const auto pos=graph().index_at(ip);
         if (!extent && previous.empty()) {
@@ -2505,7 +2520,6 @@ struct EntryFlow {
 
     void follow(Entry s,std::int64_t target,unsigned depth) {
         other_transfer=other_vector=true;
-        if (fixed_tables) possible_input_read=true; // a tail shares the same argument area
         // A direct tail transfer has no pushed return address. Carry
         // surviving entry bytes, not the other function's prototype.
         if (!work || depth>=2 || s.relative[4] || s.escaped || target<=0 || target>UINT32_MAX ||
@@ -2522,6 +2536,9 @@ struct EntryFlow {
         }
         EntryFlow child{image,pc,*last,work};
         child.check=check;
+        // A tail shares the original stack. Check the actual incoming
+        // byte range in the child, exactly as for a local successor.
+        child.fixed_tables=fixed_tables && !check;
         child.return_entry=return_entry;
         child.echo_position=echo_position;
         if (!owner) child.links=links;
@@ -2546,6 +2563,10 @@ struct EntryFlow {
         const auto &more=child.reads;
         if (tables && child.table_tail && more.complete)
             tables->tails.push_back(std::move(child.local));
+        if (child.fixed_tables) {
+            possible_input_read|=child.possible_input_read;
+            late_index|=child.late_index;
+        }
         reads.complete&=more.complete;
         reads.conflict|=more.conflict;
         reads.terminated|=more.terminated;
@@ -2623,7 +2644,7 @@ struct EntryFlow {
             } else if (!prefix) {
                 const auto [row,inserted]=deferred.try_emplace(id,s);
                 if (inserted && table.distinct_targets>work) return false;
-                if (!inserted) row->second.join(s,reads.buffer_exclusions);
+                if (!inserted) row->second.join(s,reads.buffer_exclusions,false);
                 return true;
             }
             if (!complete_table(id,table)) return false;
@@ -3606,7 +3627,7 @@ struct EntryFlow {
                     if (const auto slot=submission.slots[i]) it->scalar_slots[i]|=1u<<(slot-1);
             }
         }
-        if (late_index) {
+        if (late_index && !(depth && fixed_tables && !check)) {
             reads.registers_only=reads.complete && !depth && !owner && !path && !prefix &&
                 !reads.conflict && deferred.empty() && ((local->switches.empty() && !reads.saved_home) ||
                 (fixed_tables && !possible_input_read && !reads.nonhome_escape));
@@ -3691,7 +3712,7 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
     const auto end=leaf_end ? std::optional{leaf_end} : audit_end(image,target,plain);
     if (!end) return {};
     auto steps=check && check->frames && check->frames->nested() ? work :
-        std::min(work,fixed ? 8*win64_read_limit : win64_read_limit);
+        std::min(work,(fixed || (retry && retry->fixed_tables)) ? 8*win64_read_limit : win64_read_limit);
     const auto allowance=steps;
     if (owner && (owner->ops.empty() || owner->ops.begin()->first!=target || owner->bound!=*end ||
         owner->windowed || owner->fragment || owner->overlap || owner->inferred ||
@@ -3714,6 +3735,7 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
     Entry start;
     if (!owner && !path && !copies && !classify) start.receiver_exit=Entry::Clean;
     if (retry) {
+        audit.fixed_tables=retry->fixed_tables;
         audit.local=std::move(retry->local);
         audit.previous=retry->seen;
         audit.indices=std::move(retry->indices);
@@ -3766,7 +3788,7 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
             std::ranges::any_of(out.bytes,[](Byte mask){return mask!=0;})) return {};
         return out;
     }
-    if (check || audit.fixed_tables) return audit.reads; // no unguarded retry of a guarded projection
+    if (check || (retry && audit.fixed_tables)) return audit.reads;
     if (retry) {
         // An unrelated open edge cannot erase a directly consumed
         // intact slot on a proven arm. Do not borrow completeness.
@@ -3783,14 +3805,16 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
     }
     if (!classify && !owner && !path && !copies && out.indexed && !out.complete &&
         !out.conflict && steps && steps>=allowance-steps && !audit.indices.empty() && audit.local && audit.local->graph &&
-        audit.local->graph->partition_valid && audit.local->ordinary(image)) {
+        audit.local->graph->partition_valid && audit.local->ordinary(image,false,audit.fixed_tables)) {
         // Reuse only the remaining allowance. A cache hit pays for
         // both walks, even when this optional pass fails.
         const auto before=steps;
         auto refined=inspect_reads(image,target,steps,nullptr,nullptr,nullptr,&audit);
         work-=before-steps;
-        if (refined.complete && !refined.conflict) return refined;
+        if (!refined.conflict && (refined.complete ||
+            (audit.fixed_tables && refined.registers_only && !out.registers_only))) return refined;
     }
+    if (audit.fixed_tables) return out; // never replace a scoped table with an ordinary retry
     audit.local.reset();
     // Precision adds states to the fixed point. Never charge an
     // unrelated integer proof for them or let a second cutoff erase

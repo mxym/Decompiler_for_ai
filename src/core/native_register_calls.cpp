@@ -238,7 +238,8 @@ WinRegisterUse WinEntryReads::register_inputs(const Image &image,std::uint32_t t
     // made before that transfer. It cannot prove an absent argument.
     const bool tail_home=r.complete && r.escaped && !r.local_escape && !r.nonhome_escape &&
                          !r.returned_storage && !in.entry_reads && !in.stack_use.check_return;
-    const bool prefix=r.normal && (!r.escaped || tail_home) && !r.indexed &&
+    const bool register_table=in.open_dispatch && r.registers_only && !r.saved_home && !r.escaped;
+    const bool prefix=r.normal && (!r.escaped || tail_home) && (!r.indexed || register_table) &&
                       (symbol.layout || in.count || trial ||
                        std::ranges::any_of(r.demanded,[](Byte v){return v!=0;}));
     if (!observed && !outlined && !in.empty_peers && !prefix) return {};

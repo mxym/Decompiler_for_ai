@@ -3326,7 +3326,11 @@ struct WinStackCalls::Index {
             --table_work;
             const auto inputs=s.duplicates ? WinPathInputs{} : bounds(s);
             reads=win64_table_reads(image,target,table_work,inputs);
-            if (!reads.complete) return {};
+            // A checked table can have a late store whose exact
+            // destination remains open, while no arm could consume
+            // incoming stack bytes. Use it only for register peers.
+            if (!reads.complete && (!reads.registers_only || s.stack || s.duplicates ||
+                reads.escaped || reads.saved_home || reads.self_call || !reads.normal)) return {};
         }
         if (layout.empty_trial && layout.resolved && layout.fresh_result && layout.closed_stack &&
             !layout.count && !layout.unresolved && !reads.complete && !reads.normal && !reads.conflict)

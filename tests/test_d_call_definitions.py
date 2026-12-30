@@ -834,6 +834,18 @@ def dispatch_inputs(exe, path):
     for arm in ("89c8 4401c0 c3", "89c8 4401c8 c3", "f30f2cc2 c3", "89c8 03442428 c3"):
         row = inspect(arm)
         assert "sub_1000(" not in row and "ecx=3" in row, (arm, row)
+    # An indexed store does not consume incoming bytes. It must
+    # not erase evidence of a subsequent read, directly or via a
+    # borrowed address, on just one of the table's arms.
+    def stored(suffix):
+        return inspect("4883ec28 c644042001 89c8 " + suffix + " 4883c428 c3")
+
+    assert stored("") == "sub_1000(3)"
+    for suffix in ("01d0", "4401c0", "f30f2cc2", "03442450", "03442457",
+                   "03440420", "488d542450 480302", "488d442450 48890424 488b0424 480300"):
+        row = stored(suffix)
+        assert "sub_1000(" not in row and "ecx=3" in row, (suffix, row)
+
     for target in (0x1061, 0x1200, 0x5000):
         row = inspect(last=target)
         assert "sub_1000(" not in row and "ecx=3" in row, (target, row)
