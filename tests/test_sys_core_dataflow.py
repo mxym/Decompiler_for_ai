@@ -215,6 +215,26 @@ def products(exe,path):
             assert session(exe,path,*reversed(commands),compact=compact)[::-1]==[full,brief,narrow]
             small,=session(exe,path,f"origin {pc:x},{reg} 2",compact=compact)
             assert text(small)==text(full)[:2],(small,full)
+        # The result and its explanation share the same live definitions.
+        # A second chain can be scheduled anywhere after the high product.
+        parts=body.split()
+        def interleaved(index,gap):
+            data=bytes.fromhex(" ".join(parts[:index]+[gap]+parts[index:]))
+            write_fixture(path,data)
+            pc=0x1000+len(data)-1
+            return session(exe,path,f"origin {pc:x},{reg} 64","explain 1000","decompile 1000")
+        for i in range(2,len(parts)):
+            rows,short,full=interleaved(i,"41b908000000 0f1f4000 458d4901")
+            assert len(text(rows))==7 and abi in text(rows)[-1] and "high product" in text(rows)[4],rows
+            assert text(short)[0][7:] in text(rows)[0],(rows,short)
+            for view in (rows,short,full):
+                assert " / 7" in str(view) and "r9" not in str(view),view
+        # A real read can fault. A partial write, clobber, or another
+        # externally observable output cannot be discarded as a gap.
+        for gap in ("448b08","448908","6689ca","89ca","4101d1 4401ca","bb04000000"):
+            for row in interleaved(2,gap):
+                assert " / 7" not in str(row),(gap,row)
+
         for prefix in ("448b00", "4883ec20", "4c01c1", "6689c1"):
             data=bytes.fromhex(prefix+body)
             write_fixture(path,data)

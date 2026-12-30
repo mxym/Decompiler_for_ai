@@ -40,4 +40,15 @@ struct ScalarOperands {
     bool arm(unsigned pos) const { return choice && choice->arm(pos); }
     bool lower(const Image &image,const FunctionCode &code,const ScalarFrame &frame);
 };
+
+// A straight-line product is small enough for one bit per physical
+// instruction. A retained bit names both an evaluated definition and
+// its source row. The synthetic use of RAX corresponds to RET.
+struct ProductExpression {
+    std::uint64_t retained=0,high=0;
+    unsigned inputs=0;
+    bool wide=false;
+    std::string text;
+};
+std::optional<ProductExpression> product_expression(const Image &image,const FunctionCode &code);
 } // namespace dfa::native

@@ -487,10 +487,20 @@ def joint_consumers(data):
     leaf = data.get(filename("leaf"), "")
     core = local.partition("std::optional<NativeAnswer> arithmetic_return(")[2].partition("std::string register_ranges(")[0]
     old = ("struct Step {", "step.high&=", "steps[--i].written", "decoder.read(", "live&~step.written")
-    required = ("code.cfg=graph;", "row=graph->micro_ir().read(", "plan.lower(image,code,",
-                "proof.walk(plan.result()+1,", "const auto owner=step.inputs[lane]", "pending.push_back(owner+1)",
-                "proof.seen[i+1]", "leaf_return(code,entry,", "decoder.format(op,")
-    if (not any(w in core for w in old) and all(w in core for w in required)
+    required = ("code.cfg=graph;", "row=graph->micro_ir().read(", "decoder.format(op,")
+    product = leaf.partition("std::optional<ProductExpression> product_expression(")[2].partition(
+        "std::optional<std::string> leaf_return(")[0]
+    live = ("plan.lower(image,code,", "proof.walk(plan.result()+1,", "const auto owner=step.inputs[lane]",
+            "pending.push_back(owner+1)", "proof.seen[i+1]")
+    if product:
+        required += ("product_expression(image,code)", "result->retained>>i", "result->high>>i")
+        live += ("regs.written&~abi.volatile_gpr", "out.retained|=", "evaluate(code,0,", "~out.retained)")
+        used = ("product_expression(*image,code)" in leaf and "(omit>>i)&1" in leaf
+                and "if (omit&1) continue;" in leaf and all(w in product for w in live))
+    else:
+        # Earlier revisions projected the same operands in the origin query.
+        used = "leaf_return(code,entry," in core and all(w in core for w in live)
+    if (not any(w in core for w in old) and all(w in core for w in required) and used
             and "source.complete_return=g.cfg;" in flow and "program.lower(image,code,frame)" in leaf
             and "trace.walk(root," in leaf and "bool ScalarOperands::lower(" in scalar
             and "program.bind(reg_count,end," in scalar and "if (writer.op==Op::Entry) input=entry;" in scalar):

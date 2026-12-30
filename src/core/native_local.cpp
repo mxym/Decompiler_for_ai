@@ -1,7 +1,6 @@
 #include "native_local.hpp"
 #include "native_micro_ir.hpp"
 #include "native_scalar_operands.hpp"
-#include "native_scalar_schedule.hpp"
 #include "native_register_ssa.hpp"
 #include "native_input_ssa.hpp"
 #include "native_known_query.hpp"
@@ -3434,26 +3433,9 @@ std::optional<NativeAnswer> arithmetic_return(const Decoder &decoder,const Image
         row=graph->micro_ir().read(image,loc.ip,loc.length);
         if (!row || row.ins->encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return {};
         next+=loc.length;
-        const auto &ins=*row.ins;
-        switch (ins.mnemonic) {
-        case ZYDIS_MNEMONIC_NOP: case ZYDIS_MNEMONIC_ENDBR64: continue;
-        case ZYDIS_MNEMONIC_MUL: case ZYDIS_MNEMONIC_IMUL: product=true; break;
-        case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR: shift=true; break;
-        case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_LEA:
-        case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_AND:
-        case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_NEG: break;
-        default: return {};
-        }
-        if (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK)) return {};
-        for (const auto &arg:row.operands) {
-            if (arg.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) continue;
-            if (arg.type==ZYDIS_OPERAND_TYPE_MEMORY && ins.mnemonic==ZYDIS_MNEMONIC_LEA &&
-                (arg.mem.base==ZYDIS_REGISTER_NONE || gpr_number(arg.mem.base)>=0) &&
-                (arg.mem.index==ZYDIS_REGISTER_NONE || gpr_number(arg.mem.index)>=0)) continue;
-            if (arg.type!=ZYDIS_OPERAND_TYPE_REGISTER || arg.size<32) return {};
-        }
-        const auto regs=row.gprs();
-        if (!regs.written || ((regs.written|regs.read)&((1u<<4)|(1u<<5)))) return {};
+        const auto m=row.ins->mnemonic;
+        product|=m==ZYDIS_MNEMONIC_MUL || m==ZYDIS_MNEMONIC_IMUL;
+        shift|=m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR;
     }
     if (!product || !shift || next!=ret) return {};
     std::pmr::monotonic_buffer_resource pool;
@@ -3466,52 +3448,25 @@ std::optional<NativeAnswer> arithmetic_return(const Decoder &decoder,const Image
         dst.ins=op.ins;
         std::copy_n(op.op,op.ins.operand_count_visible,dst.ops);
     }
-    ScalarOperands plan;
-    if (!plan.lower(image,code,{code.ops.begin(),std::prev(code.ops.end())}) || plan.choice) return {};
-    ScalarEvidence proof(plan.steps.size()+1);
-    unsigned live=0;
-    bool wide=false;
-    std::uint64_t high=0;
-    if (!proof.walk(plan.result()+1,[&](unsigned id,auto &pending) {
-        const auto &step=plan.steps[id-1];
-        for (auto lanes=step.reads;lanes;lanes&=lanes-1) {
-            const auto lane=std::countr_zero(lanes);
-            const auto owner=step.inputs[lane];
-            if (owner==ScalarOperands::entry) {
-                if (id>path.size()) return false;
-                const auto &op=rows[id-1];
-                live|=1u<<lane;
-                wide|=op.ins->mnemonic==ZYDIS_MNEMONIC_LEA ? op.ins->operand_width==64 &&
-                    op.ins->address_width==64 : (op.gpr(lane).read>>32)!=0;
-            } else {
-                if (owner>=id-1) return false;
-                pending.push_back(owner+1);
-                if (lane==2) high|=UINT64_C(1)<<owner;
-            }
-        }
-        return true;
-    }) || !std::has_single_bit(live)) return {};
-    // All operations admitted above are register-only and nontrapping.
-    // A dead independent definition need not obscure a complete proof.
-    const auto input=static_cast<ZydisRegister>((wide ? ZYDIS_REGISTER_RAX : ZYDIS_REGISTER_EAX)+std::countr_zero(live));
+    const auto result=product_expression(image,code);
+    if (!result) return {};
+    const auto input=static_cast<ZydisRegister>((result->wide ? ZYDIS_REGISTER_RAX : ZYDIS_REGISTER_EAX)+
+                                               std::countr_zero(result->inputs));
     auto source=entry_register(image,entry,input);
     if (source.empty()) return {};
-    std::vector<NativeLine> fields;
-    const auto result=leaf_return(code,entry,image.sysv_abi(),fields);
-    if (!result || !fields.empty() || result->empty()) return {};
     NativeAnswer out;
     out.scope="known predecessor path";
     for (auto i=path.size();i;) {
         --i;
-        if (!proof.seen[i+1]) continue;
+        if (!(result->retained>>i&1)) continue;
         if (out.lines.size()==limit) {out.limited=true;return out;}
         const auto &op=*rows[i].decoded;
         auto text=decoder.format(op,image.pe.image_base+path[i]);
-        if ((high>>i&1) && op.ins.operand_count_visible==1 &&
+        if ((result->high>>i&1) && op.ins.operand_count_visible==1 &&
             (op.ins.mnemonic==ZYDIS_MNEMONIC_MUL || op.ins.mnemonic==ZYDIS_MNEMONIC_IMUL))
             text+=" (high product)";
         if (out.lines.empty()) text+=" ; "+(wanted==ZYDIS_REGISTER_EAX && (rows[i].gprs().wide&1) ?
-                                             "u32("+*result+")" : *result);
+                                             "u32("+result->text+")" : result->text);
         out.lines.push_back({path[i],std::move(text)});
     }
     if (out.lines.size()==limit) out.limited=true;

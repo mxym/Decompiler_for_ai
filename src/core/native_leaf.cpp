@@ -2396,7 +2396,7 @@ struct ScalarExpressions {
 // Follow only register arithmetic ending in a near return. Unknown uses of
 // the low half, flags, loads, or a partial register force the normal view.
 bool division_tail(const FunctionCode &code,const FunctionOp &mul,State &s,std::uint32_t &ip,unsigned fuel,
-                   std::vector<std::uint32_t> *path) {
+                   std::vector<std::uint32_t> *path,std::uint64_t omit) {
     using Term=Reciprocal::Term;
     const auto sign=mul.ins.mnemonic==ZYDIS_MNEMONIC_IMUL;
     const unsigned width=mul.ins.operand_width;
@@ -2439,8 +2439,9 @@ bool division_tail(const FunctionCode &code,const FunctionOp &mul,State &s,std::
     };
     auto next=ip+mul.ins.length;
     auto it=code.ops.find(ip);
-    for (unsigned steps=0;steps<16 && fuel && ++it!=code.ops.end();++steps) {
+    for (unsigned steps=0;steps<16 && fuel && ++it!=code.ops.end();) {
         const auto &[at,op]=*it;
+        omit>>=1;
         const auto &ins=op.ins;
         const auto m=ins.mnemonic;
         if (next!=at || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
@@ -2466,6 +2467,8 @@ bool division_tail(const FunctionCode &code,const FunctionOp &mul,State &s,std::
             return true;
         }
         --fuel;
+        if (omit&1) continue;
+        ++steps;
         if (&op==s.restore || m==ZYDIS_MNEMONIC_NOP) continue;
         if (path) path->push_back(at);
         if (!ins.operand_count_visible || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
@@ -2714,7 +2717,7 @@ bool overwritten_slice(const FunctionCode &code,const FunctionOp &op,std::uint32
 
 std::optional<std::string> evaluate(const FunctionCode &code,unsigned start,State s,unsigned &fuel,
                                     unsigned depth,std::vector<NativeLine> *fields=nullptr,BranchResult *proof=nullptr,
-                                    LeafSources *sources=nullptr) {
+                                    LeafSources *sources=nullptr,std::uint64_t omit=0) {
     if (depth>6) return {};
     const auto &cfg=*code.cfg;
     using Route=FunctionCFG::Route;
@@ -2735,6 +2738,7 @@ std::optional<std::string> evaluate(const FunctionCode &code,unsigned start,Stat
             if (i!=resume) return Route::Reject;
             resume=0;
         }
+        if (omit && ((omit>>i)&1)) return Route::Fall;
         const auto ip=loc.ip;
         if (it==code.ops.end() || it->first!=ip) it=code.ops.find(ip);
         if (it==code.ops.end()) return Route::Reject;
@@ -2861,7 +2865,7 @@ std::optional<std::string> evaluate(const FunctionCode &code,unsigned start,Stat
         }
         if (m==ZYDIS_MNEMONIC_MUL || (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==1)) {
             auto end=ip;
-            if (!division_tail(code,op,s,end,fuel,sources ? &sources->path : nullptr)) return Route::Reject;
+            if (!division_tail(code,op,s,end,fuel,sources ? &sources->path : nullptr,omit ? omit>>i : 0)) return Route::Reject;
             resume=cfg.index_at(end);
             if (resume<=i || resume==FunctionCFG::absent) return Route::Reject;
             return Route::Fall;
@@ -4020,6 +4024,90 @@ static bool byte_difference(const FunctionCode &code,const LeafFrame &frame,cons
     return owner && owner->first==s.entry && owner->second==*code.bound;
 }
 
+std::optional<ProductExpression> product_expression(const Image &image,const FunctionCode &code) {
+    if (!code.cfg || code.ops.size()<3 || code.ops.size()>64 || code.overlap || code.fragment ||
+        !code.partial.empty() || code.cfg->instructions.size()!=code.ops.size() ||
+        image.project || code.automatic_types) return {};
+    const auto last=std::prev(code.ops.end());
+    const auto &ret=last->second.ins;
+    if (ret.mnemonic!=ZYDIS_MNEMONIC_RET || ret.length!=1 || ret.operand_count_visible ||
+        ret.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return {};
+    const auto entry=code.ops.begin()->first;
+    const auto &abi=abi_at(image,entry);
+    if (image.go_code(entry) || image.vectorcall_entry(entry)) return {};
+    if ((abi.id!=AbiId::Win64 && abi.id!=AbiId::SysV64) || independent_result(code)) return {};
+    ScalarOperands plan;
+    if (!plan.lower(image,code,{code.ops.begin(),last}) || plan.choice || plan.steps.size()!=code.ops.size())
+        return {};
+    // Removing a dead register definition is safe only if no visible
+    // state, memory, trap or observed flags can depend on it. Validate
+    // the entire sequence before applying its SSA use mask.
+    std::uint64_t products=0,shifts=0,next=entry;
+    for (unsigned i=0;i<plan.result();++i) {
+        const auto &step=plan.steps[i];
+        const auto &[ip,op]=*step.row;
+        const auto &ins=op.ins;
+        if (ip!=next || code.cfg->instructions[i].ip!=ip ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return {};
+        next+=ins.length;
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_NOP: case ZYDIS_MNEMONIC_ENDBR64: continue;
+        case ZYDIS_MNEMONIC_MUL: case ZYDIS_MNEMONIC_IMUL: products|=UINT64_C(1)<<i; break;
+        case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR: shifts|=UINT64_C(1)<<i; break;
+        case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_LEA:
+        case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_AND:
+        case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_NEG: break;
+        default: return {};
+        }
+        if (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK)) return {};
+        const auto row=micro_op(image,code,ip,op);
+        if (!row) return {};
+        for (const auto &arg:row.operands) {
+            if (arg.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) continue;
+            if (arg.type==ZYDIS_OPERAND_TYPE_MEMORY && ins.mnemonic==ZYDIS_MNEMONIC_LEA &&
+                (arg.mem.base==ZYDIS_REGISTER_NONE || gpr_number(arg.mem.base)>=0) &&
+                (arg.mem.index==ZYDIS_REGISTER_NONE || gpr_number(arg.mem.index)>=0)) continue;
+            if (arg.type!=ZYDIS_OPERAND_TYPE_REGISTER || arg.size<32) return {};
+        }
+        const auto regs=row.gprs();
+        if (!regs.written || (regs.written&~abi.volatile_gpr) || (regs.read&((1u<<4)|(1u<<5)))) return {};
+    }
+    if (!products || !shifts || next!=last->first || code.cfg->instructions.back().ip!=next) return {};
+    ProductExpression out;
+    ScalarEvidence proof(plan.steps.size()+1);
+    if (!proof.walk(plan.result()+1,[&](unsigned id,auto &pending) {
+        const auto &step=plan.steps[id-1];
+        for (auto lanes=step.reads;lanes;lanes&=lanes-1) {
+            const auto lane=std::countr_zero(lanes);
+            const auto owner=step.inputs[lane];
+            if (owner==ScalarOperands::entry) {
+                if (id>plan.result()) return false;
+                const auto &[ip,row]=*step.row;
+                const auto op=micro_op(image,code,ip,row);
+                if (!op) return false;
+                out.inputs|=1u<<lane;
+                out.wide|=op.ins->mnemonic==ZYDIS_MNEMONIC_LEA ? op.ins->operand_width==64 &&
+                    op.ins->address_width==64 : (op.gpr(lane).read>>32)!=0;
+            } else {
+                if (owner>=id-1) return false;
+                pending.push_back(owner+1);
+                if (lane==2) out.high|=UINT64_C(1)<<owner;
+            }
+        }
+        return true;
+    }) || !std::has_single_bit(out.inputs)) return {};
+    for (unsigned i=0;i<plan.steps.size();++i)
+        if (proof.seen[i+1]) out.retained|=UINT64_C(1)<<i;
+    if (!(products&out.retained) || !(shifts&out.retained)) return {};
+    unsigned fuel=128;
+    State state(image.sysv_abi(),nullptr,entry);
+    std::vector<NativeLine> fields;
+    auto result=evaluate(code,0,std::move(state),fuel,0,&fields,nullptr,nullptr,~out.retained);
+    if (!result || result->empty() || !fields.empty()) return {};
+    out.text=std::move(*result);
+    return out;
+}
+
 std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image,unsigned declared_width,
                                        std::vector<NativeSourceMap> *sources) {
@@ -4076,10 +4164,24 @@ std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,b
     if (!image && !code.cfg) return {};
     const auto &cfg=image ? function_cfg(*image,code) : *code.cfg;
     const auto start=cfg.index_at(frame.body);
-    if (!sources) return evaluate(code,start,std::move(state),fuel,0,&fields);
     LeafSources path;
-    auto result=evaluate(code,start,std::move(state),fuel,0,&fields,nullptr,&path);
-    if (result) path.publish(fields,*sources);
+    auto result=evaluate(code,start,std::move(state),fuel,0,&fields,nullptr,sources ? &path : nullptr);
+    if (!result && image && !types && !declared_width && fields.empty() && !start &&
+        std::ranges::any_of(code.ops,[](const auto &row) {
+            const auto &ins=row.second.ins;
+            return ins.mnemonic==ZYDIS_MNEMONIC_MUL ||
+                (ins.mnemonic==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==1);
+        })) {
+        if (auto product=product_expression(*image,code)) {
+            result=std::move(product->text);
+            if (sources) {
+                path={};
+                for (auto bits=product->retained;bits;bits&=bits-1)
+                    path.path.push_back(cfg.instructions[std::countr_zero(bits)].ip);
+            }
+        }
+    }
+    if (result && sources) path.publish(fields,*sources);
     return result;
 }
 
