@@ -3003,7 +3003,13 @@ public:
         --work;
         const auto reads=cached_stack_reads(image,*call->second.direct,work);
         use.recheck=true;
-        if (!reads.complete || reads.self_call || reads.escaped || reads.returned_storage || reads.untraced ||
+        // An indexed access after the last live register leaves the
+        // stack extent open. Preserve only exact original loads that
+        // reached a local consumer before any possible write or call.
+        const bool local=reads.registers_only && reads.independent_return && !reads.modified &&
+            reads.bytes==reads.initial && reads.bytes==reads.local_stack && reads.bytes==reads.needed &&
+            reads.gpr==reads.demanded;
+        if ((!reads.complete && !local) || reads.self_call || reads.escaped || reads.returned_storage || reads.untraced ||
             reads.saved_home || reads.floating || !reads.corroborate(use) || use.vectors ||
             !std::equal(use.bits.begin(),use.bits.end(),input.bits.begin()) ||
             !std::equal(use.bits.begin(),use.bits.end(),trial.bits.begin(),[](auto a,auto b){return a<=b;})) return;

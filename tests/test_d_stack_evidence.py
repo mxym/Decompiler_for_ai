@@ -18,6 +18,39 @@ SAVE = B("4c896c2428")
 ARMS = SAVE+B("4531ed"), SAVE+B("41bd01000000")
 
 
+def sparse_stack(exe, path):
+    # R8 is absent between consumed registers. The first stack input
+    # is read before a later call and an unclassified indexed access.
+    # It is still a physical input. No argument count is known.
+    regs = B("4889d9 4889f2 4989f9")
+    reads = B("8b442470 4801c8 4801d0 4c01c8")
+    group = FIFTH+regs
+
+    def case(setup=group, before=b"", read=reads, late=B("488b54c440")):
+        head = B("4883ec48")+before+read+B("4885c0")
+        tail = late+B("4883c448 c3")
+        dest = 0x1000+((len(head)+5+len(tail)+15) & -16)
+        body = head+direct(0xe8, 0x1000+len(head), dest)+tail
+        row = view(exe, path, body, [group, setup+B("90")], children=[B("31c0 c3")],
+                   target_unwind="01040100 04820000")[-1]
+        assert "sub_1000(" not in row, row
+        return row
+
+    for row in (case(), case(late=B("83e001 488b54c430")),
+                case(FIFTH+fork(B("90"), B("90"))+regs), case(fork(FIFTH, FIFTH)+regs)):
+        assert "[in rcx=rbx,rdx=rsi,r9=rdi,mem32[rsp+32]=7" in row and "r8" not in row, row
+
+    # Missing stores, overwritten bytes, conflicting banks and late
+    # data unrelated to the original slot cannot witness this group.
+    for row in (case(fork(FIFTH)+regs), case(FIFTH+fork(B("88442423"))+regs),
+                case(FIFTH+fork(B("48895c241c"))+regs), case(group+SIXTH),
+                case(group+B("66480f6ed3")), case(before=B("88442472")),
+                case(before=B("48895c246c")), case(before=B("488906")), case(before=B("488b44c440")),
+                case(before=B("48894c2450")), case(read=B("8b442470 4889c8 4801d0 4c01c8")),
+                case(read=B("488b442470 4801c8 4801d0 4c01c8"))):
+        assert "mem32[rsp+32]" not in row.partition("[in ")[2].split("] [prior")[0], row
+
+
 def first_transfers(exe, path):
     def invoke(code, ip, end):
         target = ip+((len(code)+5+len(end)+15) & -16)
@@ -226,4 +259,5 @@ if __name__ == "__main__":
         extended_inputs(exe, path)
         relay_inputs(exe, path)
         first_transfers(exe, path)
+        sparse_stack(exe, path)
     print("[PASS] Win64 stack evidence")
