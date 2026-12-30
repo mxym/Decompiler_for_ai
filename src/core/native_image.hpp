@@ -6,6 +6,7 @@
 #include "native_elf.hpp"
 #include "native_macho.hpp"
 #include "native_pdb.hpp"
+#include "debug/names.hpp"
 #include "native_project.hpp"
 #include <algorithm>
 #include <array>
@@ -69,6 +70,8 @@ struct Image {
     mutable std::unique_ptr<DebugTypes> debug;
     // Displaying an S_PUB32 must not turn on ABI hints for later commands.
     // Share the physical mapping, but only the type lookup opens that view.
+    mutable std::once_flag debug_names_once;
+    mutable debug::Names debug_names;
     mutable std::once_flag pdb_once;
     mutable std::unique_ptr<PdbTypes> pdb_file;
     mutable PdbTypes *pdb=nullptr;
@@ -118,7 +121,13 @@ struct Image {
     bool has_imports() const { return symbols || import_directory.present || xref_dirs.delay_imports.present; }
     mutable std::optional<std::vector<ImportRange>> imports;
     mutable std::once_flag import_once;
-    std::span<const ImportRange> pe_import_ranges() const;
+    struct PeImportBudget {
+        // Per table. Stop before an unterminated or oversized table supplies slots.
+        static constexpr std::size_t descriptors=4096, thunks=262144;
+    };
+    mutable bool imports_complete=true;
+    std::span<const ImportRange> pe_import_ranges(bool *complete=nullptr) const;
+    std::string_view pe_import_module(const ImportRange &range) const;
     std::string import_slot_name(std::uint32_t slot) const;
     std::optional<std::uint32_t> import_slot(std::string_view qualified) const;
     struct RuntimePiece {
@@ -304,6 +313,12 @@ struct Image {
         std::string_view forwarder;
         bool ambiguous=false;
     };
+    struct PeExportAddresses {
+        std::span<const std::uint8_t> header, targets;
+    };
+    // An empty table is valid. A malformed declaration returns nullopt.
+    std::optional<PeExportAddresses> pe_export_addresses() const;
+    std::string_view pe_export_forwarder(std::uint32_t rva) const;
     ExportLookup lookup_export(std::string_view name) const;
     std::optional<std::uint32_t> export_rva(std::string_view name) const { return lookup_export(name).rva; }
     std::optional<std::uint32_t> from_offset(std::uint64_t offset) const {
@@ -339,10 +354,17 @@ struct Image {
                     const auto matches=coff->load(*this).prefix(name);
                     if (!matches.empty() && matches.front().first==name) return coff_rva(name);
                 }
-                return export_rva(name);
+                const auto match=lookup_export(name);
+                if (match.rva || match.ambiguous || !match.forwarder.empty()) return match.rva;
+                return native::debug::names(*this).resolve(name);
             }
             const auto plain=export_rva(name);
-            if (plain || !is_elf() || name.find('@')==name.npos) return plain;
+            if (plain || !is_elf()) return plain;
+            if (name.find('@')==name.npos) {
+                const auto found=symbols->load(*this).prefix(name);
+                if (!found.empty() && found.front().first==name) return {};
+                return native::debug::names(*this).resolve(name);
+            }
             const auto &table=symbols->load(*this);
             if (table.elf_names_limited() || table.has_go_section) return {};
             const auto literals=table.prefix(name);

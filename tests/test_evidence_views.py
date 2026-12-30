@@ -377,12 +377,12 @@ def check_dispatch_exit(path, session):
     for pad in (0, 480):
         for outcome in ("closed", "return", "bypass", "unknown", "outside", "writable", "truncated"):
             path.write_bytes(build(pad, outcome, outcome == "writable"))
-            first, _, again = session("explain entry 64\nexplain 1060\nexplain entry 64\n", "--gpu=off")
+            first, _, again = session("explain entry 64\nexplain 1060\nexplain entry 64\n")
             assert first == again, (pad, outcome, first, again)
             assert ("partial:" not in first["scope"]) == (outcome == "closed"), (pad, outcome, first)
     # Stay conservative when the instruction budget runs out.
     path.write_bytes(build(640))
-    answer, = session("explain entry 64\n", "--gpu=off")
+    answer, = session("explain entry 64\n")
     assert "partial:" in answer["scope"], answer
 
 
@@ -468,7 +468,7 @@ def check(exe, root):
     commands = [f"asm func:{ip:x}\n" for ip in addresses[3:]]
     for order in (range(6), reversed(range(6))):
         indices = list(order)
-        replies = session("".join(commands[j] for j in indices), "--gpu=off")
+        replies = session("".join(commands[j] for j in indices))
         assert len(replies) == len(indices)
         for j, reply in zip(indices, replies):
             stops = targets[j] == 0x1000
@@ -536,10 +536,10 @@ def check(exe, root):
     groups=[[f"explain {s:x} 5 4150",f"explain detail=full {s:x} 7 4201",f"asm func:{s:x} 3 4150",
              f"guards {s+14:x} 1"] for s in starts]
     requests=[cmd for group in groups for cmd in group]
-    reference=dict(zip(requests,session("\n".join(requests)+"\n","--gpu=off"),strict=True))
+    reference=dict(zip(requests,session("\n".join(requests)+"\n"),strict=True))
     assert all(row["lines"] for cmd,row in reference.items() if not cmd.startswith("guards"))
     interleaved=[groups[i][j] for j in (0,3,1,2,0) for i in (9,3,8,1,7,0,4,6,5,2)]
-    assert session("\n".join(interleaved)+"\n","--gpu=off")==[reference[cmd] for cmd in interleaved]
+    assert session("\n".join(interleaved)+"\n")==[reference[cmd] for cmd in interleaved]
 
     # A search hit inside a comparison is not itself an instruction boundary.
     literal=image()
@@ -691,7 +691,7 @@ def check(exe, root):
     result=query("--explain=entry","--native-limit=64")
     assert "switch (" in str(result) and "1:+0x1023" in str(result) and "unresolved" not in result["scope"]
     assert query("--xref=1023")["lines"]==[{"rva":0x1015,"text":"indirect-jump"}]
-    batch=query("--asm=func:entry,entry","--gpu=off")["functions"]
+    batch=query("--asm=func:entry,entry")["functions"]
     assert all(any(row["rva"]==0x1021 for row in f["answer"]["lines"]) for f in batch)
     # Table subscripts derived from a wrapped 32-bit range, an exclusive
     # upper bound or an immediately reloaded field. Check the independent
@@ -714,7 +714,7 @@ def check(exe, root):
         seq=prefix+code[5:8]+struct.pack("<i",0x1000-len(prefix)-7)+code[14:]
         variant[0x200:0x200+len(seq)]=seq
         path.write_bytes(variant)
-        view,refs=session("explain entry 64\nxref 1023\n","--gpu=off")
+        view,refs=session("explain entry 64\nxref 1023\n")
         assert bool(refs["lines"])==bool(selector),(guard,adjust,refs)
         if selector:
             assert selector in str(view) and "1:+0x1023" in str(view) and "default:+0x1020" in str(view),view
@@ -729,7 +729,7 @@ def check(exe, root):
         struct.pack_into("<II",masked,0x98+136,0x20a0,12)
         struct.pack_into("<III",masked,0x4a0,0x1000,0x1024,0)
         path.write_bytes(masked)
-        view,refs=session("explain entry 64\nxref 1023\n","--gpu=off")
+        view,refs=session("explain entry 64\nxref 1023\n")
         assert "switch (" in str(view) and "1:+0x1023" in str(view) and "default:" not in str(view),view
         assert [r["rva"] for r in refs["lines"]]==[0x1016],refs
     # GCC can split off just the default as a distinct runtime function.
@@ -786,7 +786,7 @@ def check(exe, root):
     path.write_bytes(extra)
     assert query("--xref=1026")["lines"]==ambiguous["lines"]
     assert "possible targets (" in str(query("--explain=entry","--native-limit=64"))
-    recovered=query("--asm=func:entry,entry","--gpu=off")["functions"]
+    recovered=query("--asm=func:entry,entry")["functions"]
     assert all(any(row["rva"]==0x1026 for row in f["answer"]["lines"]) for f in recovered)
 
     earlier=bytearray(data)
@@ -814,7 +814,7 @@ def check(exe, root):
         if flavor=="overwritten": dispatch[12:15]=bytes.fromhex("45 31 e4")
         if flavor=="volatile": dispatch[2],dispatch[26],dispatch[29]=0x05,0x88,0xc2
         path.write_bytes(program([dispatch,bytes.fromhex(helper)])[0])
-        summary,refs=session("explain entry 128\nxref 1038\n","--gpu=off")
+        summary,refs=session("explain entry 128\nxref 1038\n")
         if valid:
             assert "0..1:+0x1035" in str(summary) and "2:+0x1038" in str(summary)
             assert refs["lines"]==[{"at":"0x101e","rva":0x101e,"text":"indirect-jump"}]
@@ -1077,34 +1077,34 @@ def check(exe, root):
         struct.pack_into("<i",switch,table+4*i,case-table)
     blob,_=program([switch])
     path.write_bytes(blob)
-    a,b,refs=session("asm func:entry 4096\nasm func:entry 4096 4096\nxref 13000 4096\n","--gpu=off")
+    a,b,refs=session("asm func:entry 4096\nasm func:entry 4096 4096\nxref 13000 4096\n")
     heads={row["rva"] for page in (a,b) for row in page["lines"]}
     assert a["limited"] and not b["limited"] and "partial" not in a["scope"]
     assert all(0x1000+cases+18*i in heads for i in range(count))
     assert {r["rva"] for r in refs["lines"] if r["text"]=="call"}=={0x1000+cases+18*i+12 for i in range(count)}
-    overview,following=session("explain entry\nnext\n","--gpu=off")
+    overview,following=session("explain entry\nnext\n")
     n=overview["outline_rows"]
     assert 3<=n<12 and overview["lines"][0]["text"].startswith("switch "),overview
     consumed=overview["next_skip"]
     assert 0<consumed<=12-n and "outline_rows" not in following,following
-    first=query("--explain=entry",f"--native-limit={consumed}","--gpu=off")
+    first=query("--explain=entry",f"--native-limit={consumed}")
     assert first["lines"]==overview["lines"][n:]
-    assert following==query("--explain=entry",f"--native-skip={consumed}","--gpu=off")
+    assert following==query("--explain=entry",f"--native-skip={consumed}")
     for i in (0,37,count//2,count-1):
         dest=0x1000+cases+18*i
-        _,part=session(f"explain entry\nexplain @1[{i}]\n","--gpu=off")
-        explicit=query("--explain=entry",f"--from={dest:x}","--gpu=off")
+        _,part=session(f"explain entry\nexplain @1[{i}]\n")
+        explicit=query("--explain=entry",f"--from={dest:x}")
         assert part==explicit and part["lines"][0]["rva"]==dest,(i,part)
-        assert query(f"--explain={0x1000+len(prefix)-2:x}[{i}]","--gpu=off")==part
-    _,via_row=session("explain entry\nexplain detail=full @2\n","--gpu=off")
-    assert via_row==query("--explain=entry", "--detail=full",f"--from={overview['lines'][1]['rva']:x}","--gpu=off")
+        assert query(f"--explain={0x1000+len(prefix)-2:x}[{i}]")==part
+    _,via_row=session("explain entry\nexplain detail=full @2\n")
+    assert via_row==query("--explain=entry", "--detail=full",f"--from={overview['lines'][1]['rva']:x}")
     for selection in (f"@1[{count}]","@1[-1]","@1[1x]","@1[]"):
-        _,bad=session(f"explain entry\nexplain {selection}\n","--gpu=off")
+        _,bad=session(f"explain entry\nexplain {selection}\n")
         assert "error" in bad,bad
     alias=bytearray(switch)
     for i in (0,count//2,count-1): struct.pack_into("<i",alias,table+4*i,0x80-table)
     path.write_bytes(program([alias])[0])
-    shared=query("--explain=entry","--gpu=off")
+    shared=query("--explain=entry")
     names=next(x["text"] for x in shared["lines"][:shared["outline_rows"]] if x["rva"]==0x1080)
     assert all(word in names for word in ("case 0","case 190","case 380","default")),names
     # A tiny dispatch has enough code for three real outcomes. None of the
@@ -1170,13 +1170,13 @@ def check(exe, root):
             assert any(row["rva"]==jump for row in refs["lines"])==(i<expected),(maximum,i,refs)
     # A prior partial reason must not conceal the large assembly coverage cap.
     path.write_bytes(program([b"\xcd\x80"+b"\x90"*(1<<20)+b"\xc3"])[0])
-    capped=query("--asm=func:entry","--native-limit=1","--gpu=off")
+    capped=query("--asm=func:entry","--native-limit=1")
     assert "interrupt transfer" in capped["scope"] and "instruction budget" in capped["scope"]
 
     # The other successor can enter the same diagnostic on a later test/visit.
     loop,_=program([bytes.fromhex("85 c0 74 06 85 c9 75 02 eb f6 31 c0 c3")])
     path.write_bytes(loop)
-    guards=query("--guards=100a","--gpu=off")["lines"]
+    guards=query("--guards=100a")["lines"]
     assert [g["rva"] for g in guards]==[0x1002,0x1006]
     assert all(g["text"].startswith("direct taken:") and "test " in g["text"] for g in guards)
 
@@ -1184,12 +1184,12 @@ def check(exe, root):
     # branch has another quantity test between it and the requested operation.
     record = bytearray.fromhex("85 c9 74 11 85 d2 79 09 83 f8 02 72 04 ff 43 10 90 ff c9 75 ef c3")
     path.write_bytes(program([record])[0])
-    rows = {line["rva"]: line["text"] for line in query("--guards=100d", "--gpu=off")["lines"]}
+    rows = {line["rva"]: line["text"] for line in query("--guards=100d")["lines"]}
     assert rows[0x1006].startswith("before retest fall-through:") and "test edx, edx" in rows[0x1006], rows
     assert rows[0x100b].startswith("direct fall-through:"), rows
     record[0x13:0x15] = b"\x90\x90"
     path.write_bytes(program([record])[0])
-    rows = {line["rva"]: line["text"] for line in query("--guards=100d", "--gpu=off")["lines"]}
+    rows = {line["rva"]: line["text"] for line in query("--guards=100d")["lines"]}
     assert rows[0x1006].startswith("fall-through:") and "retest" not in str(rows), rows
 
     # Registerless memory updates and signed integer-to-float conversions
@@ -1378,7 +1378,7 @@ def check(exe, root):
     body=bytes.fromhex("85 c9 74 05 ba 07 00 00 00 89 d0 c3")
     joined,_=program([body])
     path.write_bytes(joined)
-    origin=query("--origin=1009,edx","--gpu=off")
+    origin=query("--origin=1009,edx")
     assert "join" in origin["scope"] and [r["rva"] for r in origin["lines"]]==[0x1000,0x1004],origin
     assert "arg2" in origin["lines"][0]["text"] and "0x07" in origin["lines"][1]["text"]
     for cmd,where in (("origin","1009,edx"),("branch","1002")):
@@ -1397,7 +1397,7 @@ def check(exe, root):
         assert ("each iteration: rcx += 16" in str(origin))==proves_step,origin
         if proves_step:
             assert [l["rva"] for l in origin["lines"]]==[0x1000,0x1009] and "arg1" in str(origin)
-        assert query("--origin=1004,rcx","--gpu=off")==origin
+        assert query("--origin=1004,rcx")==origin
 
     # One loop edge is the invocation itself. A second way to reach the
     # latch can skip the update, so the constant step no longer holds.
@@ -2180,7 +2180,7 @@ def check(exe, root):
     for displacement in (0x24,0x20):
         data[0x211]=displacement
         path.write_bytes(data)
-        body,refs=session("explain entry 64\nxref 1023\n","--gpu=off")
+        body,refs=session("explain entry 64\nxref 1023\n")
         assert ("switch (mem32[rsp+36] at +0x1000)" in str(body))==(displacement==0x24),body
         assert bool(refs["lines"])==(displacement==0x24),refs
 

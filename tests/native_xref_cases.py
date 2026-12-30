@@ -78,7 +78,7 @@ def check_transfer_flags(exe, tmp, program):
                      "asm func:entry,entry 32 "+str(len(padding)), f"xref {dest:x} 16"]
             # A large function uses independent 4096-op windows. Its leading
             # NOP run is compressed by the body renderer.
-            rows=subprocess.check_output([exe,path, "--json=v1","--session","--gpu=off"],
+            rows=subprocess.check_output([exe,path, "--json=v1","--session"],
                  input=("\n".join(queries)+"\n").encode(),env=dict(os.environ,DFA_CACHE=str(Path(tmp)/"local-cache")))
             asm,explain,decompile,batch,refs=map(json.loads,rows.splitlines())
             copies = [item["answer"] for item in batch["functions"]]
@@ -108,7 +108,7 @@ def check_transfer_batches(exe, tmp, program):
     commands = "".join(f"xref {target:x} 8 {skip}\n" for target, skip in pages).encode()
     expected = None
     for cache in ("batch-a", "batch-b", "batch-a"):
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"], input=commands,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session"], input=commands,
             env=dict(os.environ, DFA_CACHE=str(Path(tmp) / cache)), timeout=30)
         if expected is not None:
             assert raw == expected
@@ -140,7 +140,7 @@ def check_xref_identity(exe, root, image):
     env = dict(os.environ, DFA_CACHE=str(cache))
 
     def rows(request):
-        answers = subprocess.check_output([exe,path, "--json=v1","--session","--gpu=off"],
+        answers = subprocess.check_output([exe,path, "--json=v1","--session"],
                                           input=request,env=env,timeout=30)
         return [json.loads(line)["lines"] for line in answers.splitlines()]
 

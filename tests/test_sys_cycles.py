@@ -51,7 +51,7 @@ def exercise(exe, folder):
 
     def request(queries):
         res = subprocess.check_output(
-            [exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
+            [exe, path, "--json=v1", "--session", "--source-map"],
             input=("\n".join(queries)+"\n").encode(), timeout=25,
             env=dict(os.environ,DFA_CACHE=str(folder/"cache")))
         return list(map(json.loads, res.splitlines()))

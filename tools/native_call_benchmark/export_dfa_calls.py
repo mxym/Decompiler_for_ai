@@ -290,7 +290,7 @@ class Session:
         mode = "--session" if compact else "--session=full"
         self.source_map = source_map
         options = ["--source-map"] if source_map else []
-        self.process = subprocess.Popen([str(executable), str(binary), mode, "--json=v1", "--gpu=off", *options],
+        self.process = subprocess.Popen([str(executable), str(binary), mode, "--json=v1", *options],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_log)
 
     def query(self, entry, limit, skip):

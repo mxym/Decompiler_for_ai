@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -34,6 +35,9 @@ struct PeDirectoryInfo {
     std::uint32_t rva = 0, size = 0;
 };
 struct PeXrefDirectories { PeDirectoryInfo exports, tls, load_config, iat, delay_imports, relocations; };
+struct PeFileRange {
+    std::uint64_t offset = 0, size = 0;
+};
 struct PeInfo {
     bool valid = false, pe64 = false;
     std::uint16_t machine = 0, subsystem = 0;
@@ -41,11 +45,27 @@ struct PeInfo {
     std::uint64_t image_base = 0, overlay_offset = 0, overlay_size = 0;
     std::vector<PeSection> sections;
     PeDirectoryInfo exception, debug;
+    // Unlike the other data directories, the security entry stores a file offset.
+    PeFileRange certificate;
+    std::uint64_t file_image_end = 0;
     std::string error;
     // The complete headers and section bytes suffice for image-only
     // lookups. A symbol/debug stream can also depend on unmapped bytes.
     bool self_contained = false;
 };
+enum class PeCertificateStatus { Absent, Unverified, Malformed, OutOfBounds, OverlapsImage, Budget };
+struct PeFileTail {
+    // An attribute certificate table can divide the overlay into two runs.
+    std::array<PeFileRange,2> overlay{};
+    PeCertificateStatus certificate = PeCertificateStatus::Absent;
+    std::size_t certificate_entries = 0;
+};
+struct PeFileTailBudget {
+    // Header-only structural validation reads at most this many 8-byte record
+    // headers. Exhaustion keeps the declared interval unclassified.
+    static constexpr std::size_t certificate_entries = 4096;
+};
+PeFileTail read_pe_file_tail(std::span<const std::uint8_t> data, const PeInfo &pe);
 struct PeCodeView {
     std::span<const std::uint8_t> guid;
     std::uint32_t age;

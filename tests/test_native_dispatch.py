@@ -116,7 +116,7 @@ def check(exe, path):
     data, addresses = program([case[0] for case in cases])
     path.write_bytes(data)
     commands = [f"{mode} rva:{ip:x} 4096" for ip in addresses for mode in ("explain", "explain detail=full")]
-    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=60)
     lines = raw.splitlines()
     assert len(lines) == len(commands)

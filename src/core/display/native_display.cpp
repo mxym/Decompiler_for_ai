@@ -63,6 +63,7 @@ std::string data_preview(const Image &image,std::uint32_t at,const ZydisDecodedO
         }
         return text;
     }
+    if (const auto data=debug::label(image,at,false,96);!data.empty()) return "data "+data;
     const auto data_section=[](std::string_view name) {return name==".data" || name==".rdata" || name==".rodata";};
     std::string_view name;
     std::size_t available=0;
@@ -84,10 +85,9 @@ std::string data_preview(const Image &image,std::uint32_t at,const ZydisDecodedO
     const auto n=std::min({bytes.size(),available,
                           std::size_t(address ? short_data_bytes : operand.size/8u),std::size_t(short_data_bytes)});
     if (!n) return {};
-    auto text=std::string(name)+" file bytes";
+    auto text=std::string(name)+" file:";
     static constexpr char digits[]="0123456789abcdef";
     for (const auto byte:bytes.first(n)) {
-        text+=' ';
         text+=digits[byte>>4];
         text+=digits[byte&15];
     }
@@ -103,8 +103,8 @@ std::string unsigned_hex(std::uint64_t value,unsigned bits) {
 std::string hex_offset(std::int64_t displacement,bool have_base) {
     if (!displacement && have_base) return {};
     auto magnitude=static_cast<std::uint64_t>(displacement);
-    if (displacement<0) return "-"+unsigned_hex(0-magnitude,64);
-    return (have_base ? "+" : "")+unsigned_hex(magnitude,64);
+    if (displacement<0) return "-$"+hex_rva(0-magnitude);
+    return (have_base ? "+$" : "$")+hex_rva(magnitude);
 }
 
 std::string immediate(const FunctionOp &op,const ZydisDecodedOperand &value) {
@@ -114,8 +114,8 @@ std::string immediate(const FunctionOp &op,const ZydisDecodedOperand &value) {
     const auto bits=op.ins.operand_count_visible>1 ? op.ops[0].size : value.size;
     if (bit_operation(mnemonic)) return unsigned_hex(raw,bits);
     if (stack_delta(op)) {
-        if (value.imm.is_signed && value.imm.value.s<0) return "-"+unsigned_hex(0-raw,64);
-        return unsigned_hex(raw,64);
+        if (value.imm.is_signed && value.imm.value.s<0) return "-$"+hex_rva(0-raw);
+        return "$"+hex_rva(raw);
     }
     if (value.imm.is_signed && value.imm.value.s<0) {
         if (value.imm.value.s<=-1000 && (mnemonic==ZYDIS_MNEMONIC_MOV || mnemonic==ZYDIS_MNEMONIC_ADD ||

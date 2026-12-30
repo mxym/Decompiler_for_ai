@@ -1,4 +1,4 @@
-"""Search byte order, Unicode folding, boundary proofs and device parity."""
+"""Search byte order, Unicode folding, boundary proofs and parallel ordering."""
 import json
 import os
 from pathlib import Path
@@ -12,12 +12,11 @@ from test_native_query import image
 
 def check(exe, root):
     path = root / "spelling.bin"
-    allow_gpu = os.environ.get("DFA_TEST_OPENCL") == "1"
-    env = dict(os.environ, DFA_CACHE=str(root / "cache"), DFA_GPU_TRACE="1")
+    env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
-    def invoke(options, commands=None, gpu="off", workers=None):
+    def invoke(options, commands=None, workers=None):
         extra = {} if workers is None else {"DFA_SEARCH_THREADS": str(workers)}
-        argv = [exe, path, "--gpu=" + gpu, *options]
+        argv = [exe, path, *options]
         if commands:
             argv.append("--session=full")
             if "--json=v2" not in options:
@@ -25,17 +24,15 @@ def check(exe, root):
         result = subprocess.run(argv, capture_output=True, timeout=45, env=dict(env, **extra),
                                 input=("\n".join(commands) + "\n").encode() if commands else None)
         assert result.returncode in ((0,) if commands else (0, 1)), (argv, result.stderr[:500])
-        if gpu != "on":
-            assert b"dfa GPU" not in result.stderr, result.stderr
-        return result.stdout, result.stderr
+        return result.stdout
 
-    def standalone(*words, options=(), gpu="off", workers=None):
-        data, _ = invoke([*("--search=" + word for word in words), "--json=v1", *options],
-                         gpu=gpu, workers=workers)
+    def standalone(*words, options=(), workers=None):
+        data = invoke([*("--search=" + word for word in words), "--json=v1", *options],
+                      workers=workers)
         return list(map(json.loads, data.splitlines()))
 
-    def session(*commands, options=(), gpu="off"):
-        data, _ = invoke(options, commands, gpu)
+    def session(*commands, options=()):
+        data = invoke(options, commands)
         replies = list(map(json.loads, data.splitlines()))
         assert len(replies) == len(commands) and all("error" not in p for p in replies), replies
         return replies
@@ -65,9 +62,8 @@ def check(exe, root):
     for group in (["AB", "ABC"], ["A", "AB", "ABC", "ABé"] + [f"missing{i}" for i in range(12)]):
         expected = sorted((row for word in group for row in standalone(word)), key=lambda row: row["offset"])
         assert (expected[0]["offset"], expected[0]["needle"]) == (1, "ABC")
-        for mode in (["off", "on"] if allow_gpu else ["off"]):
-            assert standalone(*group, gpu=mode) == expected
-            assert standalone(*group, gpu=mode, options=("--search-limit=1",)) == expected[:1]
+        assert standalone(*group) == expected
+        assert standalone(*group, options=("--search-limit=1",)) == expected[:1]
     # Interleave a Unicode-folded word with the fixed-length batch. There
     # are ties at both a wide and a narrow start, in both keyword orders.
     fold = ("--search-ignore-case",)
@@ -139,8 +135,6 @@ def check(exe, root):
         assert expected[0]["offset"] == expected[2]["offset"]
         assert standalone(*group, options=fold) == expected
         assert standalone(*group, options=(*fold, "--search-limit=2")) == expected[:2]
-    if allow_gpu:
-        assert standalone(*records, options=fold, gpu="on") == standalone(*records, options=fold)
 
     # The file offset, BE string start and code reader must remain linked.
     pe = image()
@@ -172,8 +166,8 @@ def check(exe, root):
                     "next", options=("--native-limit=1",))
     assert [[h["offset"] for h in page["hits"]] for page in pages] == [[71], [71], [2048], [positions[2]], []]
 
-    # Cross many CPU reader boundaries, including a split between the two
-    # device queues and the overlap reserved for a long pattern.
+    # Cross many CPU reader boundaries, including the overlap reserved
+    # for a long pattern.
     step = 1 << 20
     size = 65 * step + 17
     needle = "tile-boundary-order"
@@ -207,8 +201,7 @@ def check(exe, root):
     env["DFA_CACHE"] = str(root / "stream-cache")
     for workers in (1, 4, 16):
         assert standalone(needle, long, folded, options=fold, workers=workers) == indexed
-    assert standalone(needle, long, folded, options=fold, gpu="auto") == indexed
-    assert standalone("never-present-in-tile", gpu="auto") == []
+    assert standalone("never-present-in-tile") == []
     many = [needle, long] + [f"not-present-{n}" for n in range(17)]
     reference = standalone(*many)
     assert [item["offset"] for item in reference] == [at for at, _, _ in marks if not (9 * step <= at < 19 * step)]
@@ -219,41 +212,26 @@ def check(exe, root):
     clipped = standalone(*many, options=selected, workers=1)
     assert [row["offset"] for row in clipped] == [row["offset"] for row in reference[:-1]]
     assert clipped[0]["context"].startswith(needle)
-    for mode in (["off", "on"] if allow_gpu else ["off"]):
-        assert standalone(*many, options=selected, gpu=mode, workers=16) == clipped
-        assert standalone(*many, options=(*selected, "--search-limit=2"), gpu=mode, workers=16) == clipped[:2]
+    assert standalone(*many, options=selected, workers=16) == clipped
+    assert standalone(*many, options=(*selected, "--search-limit=2"), workers=16) == clipped[:2]
     assert standalone(needle, long, folded, options=(*selected, *fold), workers=16) == standalone(
         needle, long, folded, options=(*selected, *fold), workers=1)
-    if allow_gpu:
-        for words in ([needle], [long], many):
-            assert standalone(*words, gpu="on") == standalone(*words)
-        # A packed kernel can exceed the output capacity.
-        token = b"DenseMarker!"
-        for count in (4095, 4096, 4097):
-            with path.open("r+b") as output:
-                for at, n in [(128, count // 2), (step + 128, count - count // 2)]:
-                    output.seek(at)
-                    output.write(token * n)
-            rows = standalone(token.decode(), gpu="on")
-            assert len(rows) == count and rows == standalone(token.decode()), len(rows)
-        # The single-reader path supplies an 8 MiB batch after the first
-        # MiB. Match across the split and exceed capacity only in the sum
-        # of both halves. The parallel reader can instead stop on a short
-        # page while the next physical transfer is still in flight.
-        token = b"queue-token-791"
-        batch = (token.decode(), "absent-queue-word")
-        for count in (4095, 4096, 4097):
-            left = count // 2
-            with path.open("r+b") as output:
-                for at, n in [(step + 65536, left), (5 * step - 5, 1), (6 * step + 65536, count - left - 1)]:
-                    output.seek(at)
-                    output.write(token * n)
-            expected = standalone(*batch)
-            assert len(expected) == count and expected[left]["offset"] == 5 * step - 5
-            assert standalone(*batch, gpu="on", workers=1) == expected
-            assert standalone(*batch, gpu="on", options=("--search-limit=2",)) == expected[:2]
-        _, trace = invoke(["--search=" + needle, "--json=v1"], gpu="on")
-        assert b"dfa GPU" in trace and b"search=0 " not in trace, trace
+    # Dense matches on multiple windows must survive the merge. An
+    # unaligned match crosses a reader seam between the dense runs.
+    token = b"queue-token-791"
+    batch = (token.decode(), "absent-queue-word")
+    for count in (4095, 4096, 4097):
+        left = count // 2
+        sites = [(step + 65536, left), (5 * step - 5, 1), (6 * step + 65536, count - left - 1)]
+        with path.open("r+b") as output:
+            for at, n in sites:
+                output.seek(at)
+                output.write(token * n)
+        expected = standalone(*batch, workers=1)
+        offsets = [at + i * len(token) for at, n in sites for i in range(n)]
+        assert [row["offset"] for row in expected] == offsets
+        assert standalone(*batch, workers=16) == expected
+        assert standalone(*batch, options=("--search-limit=2",), workers=16) == expected[:2]
 
     # Equal tiles and equal right halos, but only the second tile has a
     # preceding zero. The first partial wide payload must not suppress it.
@@ -269,8 +247,6 @@ def check(exe, root):
     golden = session(*commands)
     assert [r["hits"] for r in golden] == [
         [{"offset": end - 1, "encoding": "utf16be"}] for end in (tile * 2, tile * 3)]
-    if allow_gpu:
-        assert session(*commands, gpu="on") == golden
 
     # The shared ASCII payload starts one byte after a BE start. It can
     # land in the next 1 MiB page or the next I/O wave. Neither a learned
@@ -289,40 +265,15 @@ def check(exe, root):
         output.write("ABC".encode("utf-16-be"))
     commands = ["search " + edge] + ["next"] * 5
     expected = [[places[0]], places[1:3], [places[3]], [places[4]], [places[5]], []]
-    for mode in (["off", "on"] if allow_gpu else ["off"]):
-        replies = session("search missing-edge", *(commands * 2), "search xxx", "search ABC",
-                          gpu=mode, options=("--native-limit=8",))
-        assert not replies[0]["hits"] and not replies[-2]["hits"]
-        actual = [[row["offset"] for row in page["hits"]] for page in replies[1:-2]]
-        assert actual == expected * 2, (mode, actual)
-        assert all(row["encoding"] == "utf16be" for page in replies for row in page["hits"])
-        assert replies[-1]["hits"][0]["offset"] == 65 * step - 4
-        singles = session(*commands, "next", gpu=mode, options=("--native-limit=1",))
-        assert [[h["offset"] for h in p["hits"]] for p in singles] == [[pos] for pos in places] + [[]]
-
-    if allow_gpu:
-        # An initially empty run can overlap device startup. The first
-        # positive tile has both a GPU-prefix boundary and a later CPU
-        # hit. Dense replay in a fresh process must not publish stale hits.
-        env["DFA_CACHE"] = str(root / "gpu-startup-cache")
-        probe = "StartupMarker"
-        dense = "DenseSession!"
-        sites = [81 * step - 4, 91 * step + 101, 129 * step - 5]
-        with path.open("r+b") as output:
-            for pos in sites:
-                output.seek(pos)
-                output.write(probe.encode())
-            output.seek(4096)
-            output.write(dense.encode() * 4101)
-        commands = ["search " + probe] + ["next"] * 3
-        raw, trace = invoke(("--native-limit=8",), commands, gpu="on")
-        pages = list(map(json.loads, raw.splitlines()))
-        assert b"dfa GPU" in trace and b" search=0 " not in trace, trace
-        assert [[h["offset"] for h in p["hits"]] for p in pages] == [[pos] for pos in sites] + [[]]
-        replies = session("search " + dense, "next", *commands, gpu="on", options=("--native-limit=8",))
-        assert [h["offset"] for p in replies[:2] for h in p["hits"]] == [
-            4096 + i * len(dense) for i in range(16)]
-        assert [p["hits"] for p in replies[2:]] == [p["hits"] for p in pages]
+    replies = session("search missing-edge", *(commands * 2), "search xxx", "search ABC",
+                      options=("--native-limit=8",))
+    assert not replies[0]["hits"] and not replies[-2]["hits"]
+    actual = [[row["offset"] for row in page["hits"]] for page in replies[1:-2]]
+    assert actual == expected * 2, actual
+    assert all(row["encoding"] == "utf16be" for page in replies for row in page["hits"])
+    assert replies[-1]["hits"][0]["offset"] == 65 * step - 4
+    singles = session(*commands, "next", options=("--native-limit=1",))
+    assert [[h["offset"] for h in p["hits"]] for p in singles] == [[pos] for pos in places] + [[]]
 
     if os.name == "nt":
         # A matching byte range advertised by a stale but structurally
@@ -349,35 +300,34 @@ def check(exe, root):
         assert [[r["offset"] for r in page["hits"]] for page in pages] == [[early], [original], []]
 
         # The writer predates the session, so there is no stable read
-        # lease. Neither an old result, learned absence nor resident GPU
-        # data can suppress a new spelling between interactive requests.
-        for mode in (["off", "on"] if allow_gpu else ["off"]):
-            for size in (step, 12 * step):
-                offset = size - 53
-                with path.open("w+b") as output:
-                    for _ in range(size // step):
-                        output.write(block)
+        # lease. Cached results and learned absences cannot suppress a new
+        # spelling between interactive requests.
+        for size in (step, 12 * step):
+            offset = size - 53
+            with path.open("w+b") as output:
+                for _ in range(size // step):
+                    output.write(block)
+                output.seek(offset)
+                output.write(b"InitialLabel")
+                output.flush()
+                with subprocess.Popen([exe, path, "--json=v1", "--session=full"], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, env=env) as proc:
+                    def find(word):
+                        proc.stdin.write(("search " + word + "\n").encode())
+                        proc.stdin.flush()
+                        row = json.loads(proc.stdout.readline())
+                        return [item["offset"] for item in row["hits"]]
+                    assert find("InitialLabel") == [offset]
+                    assert find("UpdatedLabel") == []
                     output.seek(offset)
-                    output.write(b"InitialLabel")
+                    output.write(b"UpdatedLabel")
                     output.flush()
-                    with subprocess.Popen([exe, path, "--json=v1", "--session=full", "--gpu=" + mode], stdin=subprocess.PIPE,
-                                          stdout=subprocess.PIPE, env=env) as proc:
-                        def find(word):
-                            proc.stdin.write(("search " + word + "\n").encode())
-                            proc.stdin.flush()
-                            row = json.loads(proc.stdout.readline())
-                            return [item["offset"] for item in row["hits"]]
-                        assert find("InitialLabel") == [offset]
-                        assert find("UpdatedLabel") == []
-                        output.seek(offset)
-                        output.write(b"UpdatedLabel")
-                        output.flush()
-                        os.fsync(output.fileno())
-                        assert find("InitialLabel") == []
-                        assert find("UpdatedLabel") == [offset]
-                        assert find("datedLabel") == [offset + 2]
-                        proc.stdin.close()
-                        assert proc.wait(timeout=15) == 0
+                    os.fsync(output.fileno())
+                    assert find("InitialLabel") == []
+                    assert find("UpdatedLabel") == [offset]
+                    assert find("datedLabel") == [offset + 2]
+                    proc.stdin.close()
+                    assert proc.wait(timeout=15) == 0
 
 
 if __name__ == "__main__":

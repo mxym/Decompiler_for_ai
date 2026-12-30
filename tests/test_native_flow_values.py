@@ -13,7 +13,7 @@ from cli_views import session_row
 
 
 def session(exe, path, commands):
-    raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=60)
     replies = list(map(json.loads, raw.splitlines()))
     assert len(replies) == len(commands)
@@ -107,7 +107,7 @@ def check_stores(exe, path):
         commands.extend([f"asm func:{ip:x} 128", f"explain detail=full {ip:x} 128",
                          f"explain {ip:x} 1 {page}", "asm @1 1",
                          f"asm func:{ip:x} 128", f"explain detail=full {ip:x} 128"])
-    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=30)
     replies = list(map(json.loads, raw.splitlines()))
     assert len(replies) == len(commands)

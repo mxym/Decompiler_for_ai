@@ -42,7 +42,7 @@ def run(exe, root):
     def ask(data, *commands):
         path = root / "line_items.bin"
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                          input=("\n".join(commands) + "\n").encode(), env=env, timeout=30)
         return list(map(json.loads, result.splitlines()))
 

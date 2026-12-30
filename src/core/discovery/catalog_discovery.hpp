@@ -23,8 +23,17 @@ struct FunctionMetrics {
 bool matches(std::string_view name,std::string_view filter);
 std::uint32_t reference_count(const Image &image,ReferenceIndex &index,const std::filesystem::path &cache,
                               std::uint32_t target,bool &partial);
-FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange range);
-NativeAnswer function_summary(const Image &image,FlowSession &flow,const NativeRequest &request,ExceptionCache *exceptions);
+// Bound each context source independently to avoid a calls-heavy function
+// crowding out field evidence. Beyond 64 rows refer to the original query.
+inline constexpr unsigned context_rows_per_source=64;
+struct ContextData {
+    std::vector<NativeLine> rows;
+    bool limited=false;
+};
+FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange range,ContextData *data=nullptr);
+NativeAnswer function_summary(const Image &image,FlowSession &flow,const NativeRequest &request,ExceptionCache *exceptions,
+                              ContextData *data=nullptr);
+NativeAnswer context_page(const Image &,FlowSession &,const NativeRequest &,ExceptionCache &,const SessionLookup &);
 NativeAnswer string_page(const Image &image,const NativeRequest &request,ReferenceIndex *index,
                         const std::filesystem::path &cache);
 NativeAnswer section_page(const Image &image,const NativeRequest &request);

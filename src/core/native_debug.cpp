@@ -274,7 +274,7 @@ struct Value {
         return form==Data1 || form==Data2 || form==Data4 || form==Data8 || form==SData || form==UData || form==Implicit;
     }
 };
-Value read_value(Cursor &cursor,Attribute attr,Bytes unit) {
+Value read_value(Cursor &cursor,Attribute attr,Bytes unit,U64 *direct=nullptr) {
     if (attr.form==Indirect) {
         const auto form=cursor.leb();
         require(form<=UINT16_MAX && form!=Indirect && form!=Implicit);
@@ -303,6 +303,10 @@ Value read_value(Cursor &cursor,Attribute attr,Bytes unit) {
     case Data16: cursor.take(16); break;
     case Exprloc: {
         const auto expression=cursor.take(cursor.leb());
+        // A solitary DW_OP_addr names static storage. Never interpret a
+        // computed address, TLS expression or stack location as a global.
+        if (direct && attr.kind==Storage && expression.size()==9 && expression[0]==3)
+            *direct=field<U64>(expression,1);
         if (attr.kind==Storage)
             if (auto offset=frame_displacement(expression)) return {FrameRelative,*offset};
         if (attr.kind==Location)
@@ -509,7 +513,7 @@ struct UnitIndex : UnitContents {
         for (const auto &code:table) size+=code.attributes.capacity()*sizeof(Attribute);
         return size;
     }
-    UnitIndex(const Sections &sections,U64 offset,Budget &budget) {
+    UnitIndex(const Sections &sections,U64 offset,Budget &budget,const Image *image=nullptr,debug::Names *names=nullptr) {
         const Header header(sections,offset,unit_span);
         data=header.bytes;
         require(data.size()<=budget.bytes);
@@ -550,9 +554,13 @@ struct UnitIndex : UnitContents {
             }
             Value low{0,0},high{0,0},list{0,0};
             bool declaration=false;
+            U64 storage=absent;
+            Value label{},linked{};
             for (const auto &attr:code.attributes) {
-                const auto v=read_value(cursor,attr,data);
-                if (index && code.tag!=Subprogram) continue;
+                const auto v=read_value(cursor,attr,data,names && code.tag==Local ? &storage : nullptr);
+                if (index && code.tag!=Subprogram && !(names && code.tag==Local)) continue;
+                if (attr.kind==Name) label=v;
+                if (attr.kind==Linkage || attr.kind==MipsLinkage) linked=v;
                 switch (attr.kind) {
                 case LowPC: low=v; break;
                 case HighPC: high=v; break;
@@ -577,6 +585,13 @@ struct UnitIndex : UnitContents {
                 }
             }
             if (!index) base_pc=address(low);
+            else if (image && names && !declaration && (code.tag==Subprogram || code.tag==Local)) {
+                const auto pc=code.tag==Subprogram ? address(low) : storage;
+                if (pc!=absent && pc) if (const auto at=image->from_va(pc)) {
+                    const auto text=spelling(linked.form ? linked : label,debug::NameBudget::spelling+1);
+                    if (!names->add(*image,*at,code.tag==Subprogram,text)) throw Unavailable{};
+                }
+            }
             if (code.tag==Subprogram && list.form && !declaration) {
                 // A split subprogram has a single signature. Index its
                 // pieces for overlap checks, but require a matching symbol
@@ -2509,6 +2524,21 @@ struct DebugTypes::State {
         return limit;
     }
 };
+
+void DebugTypes::names(const Image &image,debug::Names &out) {
+    try {
+        Sections sections;
+        if (image.is_elf()) sections.elf(image.bytes);
+        else if (!image.symbols && image.pe.pe64 && image.pe.machine==0x8664) sections.pe(image);
+        if (sections.info.empty() || sections.abbrev.empty()) return;
+        Budget budget;
+        for (std::size_t offset=0;offset<sections.info.size();) {
+            const UnitIndex unit(sections,offset,budget,&image,&out);
+            require(!unit.data.empty());
+            offset+=unit.data.size();
+        }
+    } catch (const Unavailable &) {out.partial=true;}
+}
 
 DebugTypes::DebugTypes(const Image &image) {
     if (!image.pe.valid) return;

@@ -196,7 +196,7 @@ def machine(seed, form, flaw=None, choice=None):
 
 
 def query(exe, path, commands):
-    reply = subprocess.run([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+    reply = subprocess.run([exe, path, "--json=v1", "--session=full"],
                            input=("\n".join(commands)+"\n").encode(), check=True,
                            capture_output=True, timeout=60)
     rows = list(map(json.loads, reply.stdout.splitlines()))

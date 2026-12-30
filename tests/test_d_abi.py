@@ -462,7 +462,7 @@ def conditional_target(exe, path):
         path.write_bytes(d)
         cmds = ["xref 1060"]+[f"explain {pc:x}[*] 4" for pc in jumps]
         for step in (1, -1):
-            raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                           input=("\n".join(cmds[::step])+"\n").encode())
             refs, *pages = map(json.loads, raw.splitlines()[::step])
             assert [r["rva"] for r in refs["lines"]] == ([] if replaced else jumps), (issue, refs)

@@ -81,7 +81,7 @@ def check_image_locations(binary, tmp):
     data.extend(bytes(8 << 20))
     data[-5:] = b"hello"  # overlay
     path.write_bytes(data)
-    hits = query(binary, path, ["hello"], "--search-index", "--gpu=off")
+    hits = query(binary, path, ["hello"], "--search-index")
     assert query(binary, path, ["hello"]) == hits
     # An explicitly restricted search also clips its context at the section start.
     selected = query(binary, path, ["hello"], "--region=.rdata")
@@ -154,9 +154,9 @@ def check_sparse_rewrite(binary, path):
             out.write(word.encode())
         # No fsync or pre-read. Query immediately after closing the writer.
         if i == 3:
-            assert session_hits(binary, path, [word], "--gpu=off") == [[{"offset": at, "encoding": "ascii"}]]
+            assert session_hits(binary, path, [word]) == [[{"offset": at, "encoding": "ascii"}]]
         else:
-            hits = query(binary, path, [word, "absent-row"] if i == 2 else [word], "--gpu=off")
+            hits = query(binary, path, [word, "absent-row"] if i == 2 else [word])
             assert [hit["offset"] for hit in hits] == [at]
 
 
@@ -179,7 +179,7 @@ def check_many_prefixes(binary, path):
             marks.insert(-2, (16384, 50, "ascii"))
         data[511:521] = "\u0161Bill".encode("utf-16le")
         path.write_bytes(bytes(13)+data+bytes(2))
-        rows = query(binary, path, words, "--gpu=off", "--search-ignore-case",
+        rows = query(binary, path, words, "--search-ignore-case",
                      f"--region=d..{13+len(data):x}")
         got = [(h["offset"]-13, words.index(h["needle"]), h["encoding"]) for h in rows]
         assert got == marks, got
@@ -210,34 +210,34 @@ def check_continuous_search(binary, path):
             codec = "utf-16le" if index%2 else "ascii"
             out.seek(at-len("week ".encode(codec)))
             out.write(("week "+field+" written").encode(codec))
-    hits = query(binary, path, words, "--gpu=off")
+    hits = query(binary, path, words)
     expected = [(mib-3, 0), (mib-3, 1), (mib+(1<<18)-3, 2), (mib+(1<<18)+1, 2),
                 (3*mib-3, 0), (3*mib-3, 1), (5*mib-3, 3), (127*mib-3, 3),
                 (129*mib, 0), (129*mib, 1)]
     assert [(h["offset"], words.index(h["needle"])) for h in hits] == expected, hits
-    assert query(binary, path, small, "--gpu=auto") == [h for h in hits if h["needle"] in small]
-    assert query(binary, path, words, "--gpu=off", "--search-limit=1") == hits[:1]
+    assert query(binary, path, small) == [h for h in hits if h["needle"] in small]
+    assert query(binary, path, words, "--search-limit=1") == hits[:1]
     selected = f"--region={mib-3:x}..{129*mib+7:x}"
-    chosen = query(binary, path, ["Receipt"], "--gpu=off", selected)
+    chosen = query(binary, path, ["Receipt"], selected)
     assert [h["offset"] for h in chosen] == [mib-3, 3*mib-3, 129*mib], chosen
     assert chosen[0]["context"].startswith("Receipt-AB") and chosen[-1]["context"].endswith("Receipt")
     assert query(binary, path, ["Receipt"], selected, "--search-limit=1") == chosen[:1]
     # The selected stream starts at an odd offset. Carry the same suffix
     # across the initial capped probe and subsequent reads, with no replay.
     batch = [field, *words[4:]]
-    fields = query(binary, path, batch, selected, "--gpu=off", "--search-limit=4")
+    fields = query(binary, path, batch, selected, "--search-limit=4")
     assert [h["offset"] for h in fields] == starts, fields
     assert [h["encoding"] for h in fields] == ["ascii", "utf16le"]*2
     assert all("week "+field+" written" in h["context"] for h in fields), fields
-    assert query(binary, path, [field], selected, "--gpu=off") == fields
-    assert query(binary, path, words, "--search-index", "--gpu=off") == hits
-    assert query(binary, path, words, "--gpu=off") == hits
+    assert query(binary, path, [field], selected) == fields
+    assert query(binary, path, words, "--search-index") == hits
+    assert query(binary, path, words) == hits
     # A complete negative sweep may prepare the very next search. Keep
     # both clipped edges and the unaligned wide starts eligible.
     region = selected.split("=", 1)[1]
     commands = [f"search region={region} ledger-night", f"search region={region} {field.upper()}",
                 *(["next"]*4), f"search region={region} receipt", *(["next"]*3)]
-    output = subprocess.check_output([binary, path, "--json=v1", "--gpu=off", "--session",
+    output = subprocess.check_output([binary, path, "--json=v1", "--session",
                                       "--search-ignore-case", "--native-limit=1"],
                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
     replies = list(map(json.loads, output.splitlines()))
@@ -279,17 +279,17 @@ def check_gapped_capture(binary, path):
         out.write(b"joined")
     batch = [field, "xyxyxy", "joined", "billed", "sold", "credit", "debit", "card"]
     selected = "--region=.rdata"
-    rows = query(binary, path, batch, selected, "--gpu=off")
+    rows = query(binary, path, batch, selected)
     assert [h["offset"]-lo for h in rows] == [starts[0], size, *starts[1:]], rows
     assert rows[1]["context"].startswith("xyxyxy") and rows[-1]["context"].endswith(field)
     assert rows[3]["encoding"] == "utf16le"
     assert query(binary, path, batch, selected, "--search-limit=2") == rows[:2]
-    assert query(binary, path, ["xyxyxy"], selected, "--gpu=off") == rows[1:2]
+    assert query(binary, path, ["xyxyxy"], selected) == rows[1:2]
     # Session workers can reject whole chunks, but a hit must be verified
     # against the original run. A later hit may need several continuations.
     commands = ["search region=.rdata joined", f"search region=.rdata {field}", *(["next"]*4),
                 "search region=.rdata joined"]
-    output = subprocess.check_output([binary, path, "--json=v1", "--gpu=off", "--session", "--native-limit=1"],
+    output = subprocess.check_output([binary, path, "--json=v1", "--session", "--native-limit=1"],
                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
     replies = list(map(json.loads, output.splitlines()))
     assert len(replies) == len(commands) and not replies[0]["hits"] and not replies[-1]["hits"], replies
@@ -371,7 +371,7 @@ def check_session_filter(binary,tmp,cache):
     path.write_bytes(data)
     before=set(cache.rglob("*.qix"))
     def run(commands):
-        output=subprocess.check_output([binary,path, "--json=v1","--session=full","--gpu=off","--search-index","--native-limit=1"],
+        output=subprocess.check_output([binary,path, "--json=v1","--session=full","--search-index","--native-limit=1"],
                                        input=commands.encode(),timeout=20)
         return [json.loads(s) for s in output.splitlines()]
     early,inside=run("search early\nsearch region=81..880083 missing-order-number\n")
@@ -383,7 +383,7 @@ def check_session_filter(binary,tmp,cache):
     assert pages[1]["hits"]==[{"offset":len(data)-15,"encoding":"ascii"}] and not pages[2]["hits"]
     check_saved_index(path, set(cache.rglob("*.qix")) - before, 8192)
     for word,at,encoding in needles:
-        assert session_hits(binary,path,[word],"--gpu=off")==[[{"offset":at,"encoding":encoding}]]
+        assert session_hits(binary,path,[word])==[[{"offset":at,"encoding":encoding}]]
 
 
 def check_hot_literals(binary, tmp):
@@ -427,40 +427,38 @@ def check_hot_literals(binary, tmp):
     path.write_bytes(data)
     # Build on repeated visits, change both endpoints and drain all pages
     # after a late hit. Exact matching must also reject the aliases.
-    for gpu in ("off", "auto"):
-        with subprocess.Popen([binary, path, "--json=v1", "--session", "--native-limit=1", "--search-ignore-case",
-                               "--gpu="+gpu], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-            def query_pages(command):
-                hits=[]
-                for _ in range(110):
-                    proc.stdin.write((command+"\n").encode())
-                    proc.stdin.flush()
-                    page=json.loads(proc.stdout.readline())
-                    hits.extend((hit["offset"],hit["encoding"]) for hit in page["hits"])
-                    if not page.get("limited"):
-                        return hits
-                    command="next"
-                raise AssertionError(hits)
-            for i in range(5):
-                assert not query_pages(f"search unavailable-record-{i}")
-            lo, hi = points[0][0]+1, points[-1][0]+10
-            assert query_pages(f"search region={lo:x}..{hi:x} {marker}")==points[1:-1]
-            for i in range(8):
-                assert not query_pages(f"search 未知单据-{i}")
-            assert query_pages("search "+mixed)==mixed_points
-            assert not query_pages("search "+mixed.replace("\u0141","\u0161"))
-            assert not query_pages("search "+mixed.replace("\u4161","\u6161"))
-            assert query_pages(f"search region={21*step:x}..{72*step:x} {mixed}")==mixed_points[1:2]
-            for code in ("QTY", "VAT", "PDB"):
-                query_pages("search "+code)
-            assert query_pages("search SKU")==labels
-            assert query_pages(f"search region={35*step:x}..{49*step:x} sKu")==[
-                (pos, enc) for pos, enc in labels if 35*step <= pos and pos+(3 if enc=="ascii" else 6) <= 49*step]
-            assert query_pages("search "+marker)==points
-            assert not query_pages("search "+marker[:-1]+"!")
-            assert len(query_pages("search "+alias))==48
-            proc.stdin.close()
-            assert proc.wait(timeout=20)==0
+    with subprocess.Popen([binary, path, "--json=v1", "--session", "--native-limit=1", "--search-ignore-case"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        def query_pages(command):
+            hits=[]
+            for _ in range(110):
+                proc.stdin.write((command+"\n").encode())
+                proc.stdin.flush()
+                page=json.loads(proc.stdout.readline())
+                hits.extend((hit["offset"],hit["encoding"]) for hit in page["hits"])
+                if not page.get("limited"):
+                    return hits
+                command="next"
+            raise AssertionError(hits)
+        for i in range(5):
+            assert not query_pages(f"search unavailable-record-{i}")
+        lo, hi = points[0][0]+1, points[-1][0]+10
+        assert query_pages(f"search region={lo:x}..{hi:x} {marker}")==points[1:-1]
+        for i in range(8):
+            assert not query_pages(f"search 未知单据-{i}")
+        assert query_pages("search "+mixed)==mixed_points
+        assert not query_pages("search "+mixed.replace("\u0141","\u0161"))
+        assert not query_pages("search "+mixed.replace("\u4161","\u6161"))
+        assert query_pages(f"search region={21*step:x}..{72*step:x} {mixed}")==mixed_points[1:2]
+        for code in ("QTY", "VAT", "PDB"):
+            query_pages("search "+code)
+        assert query_pages("search SKU")==labels
+        assert query_pages(f"search region={35*step:x}..{49*step:x} sKu")==[
+            (pos, enc) for pos, enc in labels if 35*step <= pos and pos+(3 if enc=="ascii" else 6) <= 49*step]
+        assert query_pages("search "+marker)==points
+        assert not query_pages("search "+marker[:-1]+"!")
+        assert len(query_pages("search "+alias))==48
+        proc.stdin.close()
+        assert proc.wait(timeout=20)==0
 
 
 def check_boundary_search(binary, tmp):
@@ -593,7 +591,7 @@ def main():
                     "search region=0xffffd..0x100001 control02test\n"
                     "search control02test\n"
                     "search region=0x4ffff9..0x900005 测aNCHOR\n")
-        replies = subprocess.check_output([binary,holes, "--json=v1","--session","--gpu=off"],
+        replies = subprocess.check_output([binary,holes, "--json=v1","--session"],
                                           input=commands.encode(),timeout=20)
         assert [[h["offset"] for h in json.loads(line)["hits"]] for line in replies.splitlines()] == [
             [length-13], [65535], [], [], [(1<<20)-3], [(5<<20)-7]],replies
@@ -608,10 +606,10 @@ def main():
                 out.write(b"q\0" if i in positions else b"x\0")
         offsets = [i*(128<<10)+93 for i in positions for _ in range(2)]
         for limit in (1,3,10):
-            found=query(binary,fragment,["q"],"--gpu=off",f"--search-limit={limit}")
+            found=query(binary,fragment,["q"],f"--search-limit={limit}")
             assert [r["offset"] for r in found]==offsets[:limit],found
         commands = "search q\n"+"next\n"*3
-        replies = subprocess.check_output([binary,fragment, "--json=v1","--session","--gpu=off"],
+        replies = subprocess.check_output([binary,fragment, "--json=v1","--session"],
                                           input=commands.encode(),timeout=20)
         assert [r["offset"] for line in replies.splitlines() for r in json.loads(line)["hits"]]==offsets,replies
         terms=["q","missing_item","other"]+[f"unused{i}" for i in range(9)]
@@ -622,10 +620,9 @@ def main():
             out.write(b"\x01B\0")
         terms.append("ĀB")
         expected=sorted(offsets+[(128<<10)*321,(128<<10)*399-1])
-        matches=query(binary,fragment,terms,"--gpu=off")
+        matches=query(binary,fragment,terms)
         assert [r["offset"] for r in matches]==expected,matches
-        assert query(binary,fragment,terms,"--gpu=auto")==matches
-        assert query(binary,fragment,terms,"--search-limit=7","--gpu=auto")==matches[:7]
+        assert query(binary,fragment,terms,"--search-limit=7")==matches[:7]
         # An existing v1 mask admits all candidates; asking to build again
         # must consume it directly and leave the file intact.
         blocks=(dense.stat().st_size+(256<<10)-1)//(256<<10)
@@ -753,7 +750,7 @@ def main():
         for at, w in [((4<<20)-100,words[0]),((9<<20)+2,words[-1])]:
             data[at:at+len(w)] = w.upper().encode()
         dense.write_bytes(data)
-        for flags in (["--gpu=off"], ["--search-index"], []):
+        for flags in (["--search-index"], []):
             rows=query(binary,dense,words,"--search-ignore-case",*flags)
             expected=[((4<<20)-100 + 154-i,word) for i,word in zip(range(154,202,2),words)]
             expected+=[((9<<20)+2 + 200-i,word) for i,word in zip(range(154,202,2),words)]
@@ -768,7 +765,7 @@ def main():
             data[pos:pos+len(field)]=field
         data[-2:]=b"A\0"
         dense.write_bytes(data)
-        rows=query(binary,dense,words,"--search-ignore-case","--gpu=off")
+        rows=query(binary,dense,words,"--search-ignore-case")
         assert [(r["offset"],r["encoding"],r["needle"]) for r in rows]==[(len(data)-1024,"utf16le",words[-1])],rows
         # Vary distinct byte pairs, tails, and encodings. Single-word searches
         # provide independent expected matches for the batched iterator.

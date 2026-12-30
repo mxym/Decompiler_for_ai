@@ -2833,7 +2833,7 @@ def check_prepared_live_call_navigation(exe, root):
             commands=[calls,f"explain @{n}",calls,f"asm @{n} 1"]
             if early:
                 commands += [calls,"explain @1",calls,"asm @1 1"]
-            output=subprocess.check_output([exe,path, "--json=v1",mode,"--gpu=off"],
+            output=subprocess.check_output([exe,path, "--json=v1",mode],
                        input=("\n".join(commands)+"\n").encode())
             replies=list(map(json.loads,output.splitlines()))
             assert len(replies)==len(commands) and all("error" not in r for r in replies),replies

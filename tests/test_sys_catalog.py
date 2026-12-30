@@ -15,7 +15,7 @@ from test_sys_switch import buckets, paired_extensions, twin
 
 def run(exe, path, data, *queries):
     path.write_bytes(data)
-    raw = subprocess.check_output([exe, path, "--session=full", "--gpu=off", "--json=v2"],
+    raw = subprocess.check_output([exe, path, "--session=full", "--json=v2"],
                                   input=("\n".join(queries)+"\n").encode(), timeout=20,
                                   env=dict(os.environ, DFA_CACHE=str(path.parent / "cache")))
     answers = list(map(json.loads, raw.splitlines()))

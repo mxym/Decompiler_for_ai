@@ -49,7 +49,7 @@ def query(config, name, commands, order, part):
         for i in order:
             inv.write(commands[i].encode() + b'\n')
         inv.seek(0)
-        proc = subprocess.run([config.exe, image, '--session', '--json=v1', '--gpu=off'],
+        proc = subprocess.run([config.exe, image, '--session', '--json=v1'],
                               stdin=inv, stdout=capture, stderr=subprocess.PIPE,
                               env=env, timeout=7200)
         if proc.returncode or proc.stderr:

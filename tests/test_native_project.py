@@ -137,7 +137,7 @@ def check_declared_arrays(exe, root):
     array = "Order+0xa u16 line.data[4]\n"
 
     def query(mode, entry=entries[0], *, declared=True, error=False):
-        cmd = [exe, image, *view_args(mode, f"{entry:x}"), "--json=v1", "--gpu=off"]
+        cmd = [exe, image, *view_args(mode, f"{entry:x}"), "--json=v1"]
         if declared:
             cmd.append("--project=" + str(project))
         p = subprocess.run(cmd, env=env, capture_output=True, timeout=30)

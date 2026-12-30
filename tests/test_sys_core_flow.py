@@ -149,7 +149,7 @@ def detached_dispatch(exe, path):
         point = f"explain call:rva:{pcs['call']:x} 1"
         commands = ["explain entry 4096", "calls entry 4096", point, "asm func:entry 4096"]
         reply = subprocess.check_output(
-            [exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
+            [exe, path, "--json=v1", "--session", "--source-map"],
             input=("\n".join(commands)+"\n").encode(), timeout=30)
         short, calls, single, raw = map(json.loads, reply.splitlines())
         text = listing(short)
@@ -332,7 +332,7 @@ def cases(exe, path):
     assert "arg1[i*16]+0x0 read32" in fields, fields
 
     reply = subprocess.check_output(
-        [exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
+        [exe, path, "--json=v1", "--session", "--source-map"],
         input=(commands[0] + "\n").encode(), timeout=30)
     lines = json.loads(reply)["lines"]
     sources = [src for line in lines for text, src in zip(line["text"].splitlines(), line["src"])
@@ -356,7 +356,7 @@ def cases(exe, path):
         assert text.count(choice) == text.count(second) == 1 and "goto" not in text, text
         assert text.index(choice) < text.index(second) and "* v1) + v1" in text, text
     reply = subprocess.check_output(
-        [exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
+        [exe, path, "--json=v1", "--session", "--source-map"],
         input=(commands[0] + "\n").encode(), timeout=30)
     parts = [set(row) for line in json.loads(reply)["lines"] for row in line["src"]]
     assert len(parts)==2 and parts[0].isdisjoint(parts[1]), parts

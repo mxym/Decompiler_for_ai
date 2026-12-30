@@ -15,7 +15,7 @@ def check(exe, root):
     sample = root / "example.exe"
 
     def run(*options, code=0, commands=None):
-        args = [exe, sample, "--gpu=off", "--json", *options]
+        args = [exe, sample, "--json", *options]
         p = subprocess.run(args, capture_output=True, timeout=30, input=commands)
         assert p.returncode == code, (args, p.stdout, p.stderr)
         if commands is not None:
@@ -84,8 +84,8 @@ def check(exe, root):
     assert body.count("// update only") == 1 and "[rdx]=eax // update only" in body, marked
     for rendered in (body, "\n".join(x["text"] for x in plain["lines"])):
         assert "while (" in rendered and "goto" not in rendered, rendered
-        assert rendered.index("if (!r8d)") < rendered.index("[rdx]=eax") < rendered.index("[rdx+0x8]=eax")
-        assert rendered.count("[rdx]=eax") == 1 and rendered.endswith("[rdx+0xc]=eax\nret"), rendered
+        assert rendered.index("if (!r8d)") < rendered.index("[rdx]=eax") < rendered.index("[rdx+$8]=eax")
+        assert rendered.count("[rdx]=eax") == 1 and rendered.endswith("[rdx+$c]=eax\nret"), rendered
     note_line = body[:body.index("// update only")].count("\n")
     page = run(file_arg, "--explain=entry", "--native-limit=1", f"--native-skip={note_line}")
     assert page["lines"][0]["at"] == "0x1006" and "// update only" in page["lines"][0]["text"]

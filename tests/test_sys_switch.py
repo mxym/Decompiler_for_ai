@@ -432,7 +432,7 @@ def run(exe, root):
     def query(data, *commands):
         path.write_bytes(data)
         raw_out = subprocess.check_output(
-            [exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            [exe, path, "--json=v1", "--session=full"],
             input=("\n".join(commands)+"\n").encode(),
             timeout=20, env=dict(os.environ, DFA_CACHE=str(root / "cache")))
         answers = list(map(json.loads, raw_out.splitlines()))
@@ -613,7 +613,7 @@ def run(exe, root):
     struct.pack_into("<ii", data, 0x40c, -0xfb8, -0xfb8)
     path.write_bytes(data)
     raw_out = subprocess.check_output(
-        [exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
+        [exe, path, "--json=v1", "--session", "--source-map"],
         input=(f"explain 1000 64\nexplain detail=full 1000 64\nexplain 1000 64\n"
                f"explain 0x{jump:x}[*] 14\n").encode(),
         timeout=20, env=dict(os.environ, DFA_CACHE=str(root / "cache")))

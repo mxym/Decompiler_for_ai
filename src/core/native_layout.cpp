@@ -1,4 +1,5 @@
 #include "native_project.hpp"
+#include "display/native_display.hpp"
 #include "native_callsite.hpp"
 #include "native_function.hpp"
 #include "native_noreturn.hpp"
@@ -355,9 +356,9 @@ using State=std::array<Pointer,16>;
 std::string displacement(std::int64_t value) {
     return (value<0 ? "-0x" : "+0x")+hex_rva(value<0 ? std::uint64_t(0)-value : value);
 }
-std::string note(const Field &f,const Path &p) {
+std::string note(const Field &f,const Path &p,bool legacy) {
     std::string text=f.label.empty() ? p.address() : p.select(f.label)+" ";
-    text+=displacement(f.delta);
+    text+=legacy ? displacement(f.delta) : f.delta ? display::hex_offset(f.delta) : "+$0";
     text+=f.read && f.write ? " read/write" : f.read ? " read" : " write";
     text+=std::to_string(f.bits);
     if (f.read && f.write && f.first_read!=f.first_write) {
@@ -3182,7 +3183,7 @@ struct Project::ConditionalFields {
         });
     }
 
-    void collect(Field &f,const Path &path) {
+    void collect(Field &f,const Path &path,bool legacy) {
         if (!f.label.empty() || f.storage || f.compress_mask!=ZYDIS_REGISTER_NONE) return;
         auto &seen=known[{path.address(),f.delta,f.bits}];
         const unsigned observed=unsigned(f.read!=0)+2u*unsigned(f.write!=0);
@@ -3199,7 +3200,8 @@ struct Project::ConditionalFields {
         }
         if (!(added&2)) { f.write=0; f.first_write=Missing; }
         f.ip=std::min(f.first_read,f.first_write);
-        rows.push_back({f.ip,note(f,path)+(probe==Probe::Initial ? " (first pass)" : " (if saved args intact)")});
+        rows.push_back({f.ip,note(f,path,legacy)+(probe==Probe::Initial ? " (first pass)" : " (if saved args intact)")});
+        rows.back().field=NativeLine::Field::Conditional;
     }
 
     // Definite observations retain their order and count. Each probe
@@ -4341,10 +4343,10 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             ++field.read;
             field.uses.observe(cas->ip,code.ops.at(cas->ip),0);
         }
-        if (loop || (extra && extra->retry_homes)) extra->collect(field,paths[field.path]);
+        if (loop || (extra && extra->retry_homes)) extra->collect(field,paths[field.path],image.legacy_text);
         if (replay) continue;
         const auto &path=paths[field.path];
-        auto text=note(field,path);
+        auto text=note(field,path,image.legacy_text);
         if (!path.record.empty() && field.delta>=0 && field.delta<=UINT32_MAX) {
             const auto &layout=path.layout ? *path.layout : *this;
             if (!field.label.empty()) {
@@ -4420,6 +4422,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (show_values) assignments.append(transfers,field,text,paths,fields,via!=nullptr);
         if (show_checks) integer_uses.append(text,id,field);
         output.push_back({field.ip,std::move(text)});
+        output.back().field=field.overlap || field.storage ? NativeLine::Field::Conflicting :
+            field.choices.empty() ? NativeLine::Field::Observed : NativeLine::Field::Conditional;
     }
     if (!observed_bits.empty()) {
         auto &description=code.automatic_types->observed_layout;

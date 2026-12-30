@@ -58,7 +58,7 @@ def check_display_pages(exe, tmp, large):
     path=Path(tmp)/"call-pages.exe"
     path.write_bytes(views)
     def listing(commands,*options):
-        raw=subprocess.check_output([exe,path, "--json=v1","--session=full","--gpu=off",*options],
+        raw=subprocess.check_output([exe,path, "--json=v1","--session=full",*options],
                                     input=("\n".join(commands)+"\n").encode(),timeout=30)
         return list(map(json.loads,raw.splitlines()))
     pages=["calls entry 1","calls entry 1 1","asm func:entry 3","asm func:entry 3 3"]
@@ -249,7 +249,7 @@ def check_distinct_direct_calls(exe, directory):
         "asm 1000 1", "calls direct:@1", "asm 1000 1", "calls direct:4096", "calls direct:dec:4096",
         "calls direct:direct:entry")
     for mode in ("--session=full", "--session"):
-        raw = subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"],
+        raw = subprocess.check_output([exe, path, "--json=v1", mode],
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         old, direct, first, second, _, one, _, two, again, _, from_row, _, ambiguity, decimal, nested = map(
             json.loads, raw.splitlines())
@@ -263,14 +263,14 @@ def check_distinct_direct_calls(exe, directory):
         assert ambiguity["error"].startswith("ambiguous address: previous JSON dec:4096"), ambiguity
         assert "error" in nested, nested
     single=json.loads(subprocess.check_output(
-        [exe, path, "--calls=direct:1000", "--json=v1", "--gpu=off"], timeout=30))
+        [exe, path, "--calls=direct:1000", "--json=v1"], timeout=30))
     assert [(r["rva"], r["text"]) for r in single["lines"]] == [(0x1004, "+0x1020"), (0x1009, "+0x1020")]
 
 
 def call_pages(exe, path, tmp, mode, *commands):
     # Keep these fixtures separate from the single-index cache tests below.
     env = dict(os.environ, DFA_CACHE=str(Path(tmp) / "direct-call-page-cache"))
-    result = subprocess.run([exe, path, mode, "--json=v1", "--gpu=off"], env=env,
+    result = subprocess.run([exe, path, mode, "--json=v1"], env=env,
                             input=("\n".join(commands)+"\n").encode(),
                             capture_output=True, check=True, timeout=20)
     assert not result.stderr, result.stderr
@@ -360,7 +360,7 @@ def check_pe_call_pages(exe, tmp):
             assert custom["next_skip"] > 7 and custom["next_skip"] % 7 == 0, custom
             assert ask(f"explain 1000 7 {custom['next_skip']-7}", "next") == [custom, following]
             if mode=="--session=full" and n==22:
-                command=[exe,path,f"--explain=call:0x{second:x}","--gpu=off"]
+                command=[exe,path,f"--explain=call:0x{second:x}"]
                 single=json.loads(subprocess.check_output([*command,"--json=v1"],timeout=10))
                 assert single==focused,(single,focused)
                 text=subprocess.check_output(command,timeout=10).decode()
@@ -384,7 +384,7 @@ def check_pe_call_pages(exe, tmp):
                 assert direct[0] == direct[1] == direct[3] and direct[0]["call"]["rva"] == first
                 assert direct[0]["lines"] == home["lines"]
                 one = json.loads(subprocess.check_output(
-                    [exe,path,f"--explain=caller:{target:x},2","--gpu=off","--json=v1"],
+                    [exe,path,f"--explain=caller:{target:x},2","--json=v1"],
                     env=dict(os.environ, DFA_CACHE=str(Path(tmp) / "direct-call-page-cache")),timeout=10))
                 assert one["call"] == proof and one["lines"] == focused["lines"]
                 rows = ask("calls direct:1000", "explain @2 12", "calls direct:1000", "asm @2 1",
@@ -805,7 +805,7 @@ def check_focused_prior_copies(exe, tmp):
         commands=("explain 1000","next","calls direct:1000","explain @1",
                   "calls direct:1000","explain @1","calls direct:1000","explain @2",
                   f"explain 1000 12 0 {site:x}")
-        result=subprocess.run([exe,path,mode,"--json=v1","--gpu=off"],
+        result=subprocess.run([exe,path,mode,"--json=v1"],
                               input=("\n".join(commands)+"\n").encode(),
                               env=dict(os.environ,DFA_CACHE=str(Path(tmp)/"focused-copy-cache")),
                               capture_output=True,check=True,timeout=20)
@@ -882,7 +882,7 @@ def check_explain_projected_e8_page(exe, tmp):
     path.write_bytes(raw)
 
     def ask(mode,*queries):
-        r=subprocess.run([exe,path,mode,"--json=v1","--gpu=off"],
+        r=subprocess.run([exe,path,mode,"--json=v1"],
                          input=("\n".join(queries)+"\n").encode(),
                          capture_output=True,check=True,timeout=20)
         assert not r.stderr,r.stderr

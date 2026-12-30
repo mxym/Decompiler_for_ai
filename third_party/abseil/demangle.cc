@@ -2997,6 +2997,26 @@ const char* NameComponent(const char* mangled) {
   return nullptr;
 }
 
+bool DemangleObject(const char* mangled, char* out, size_t out_size) {
+  State state;
+  InitState(&state, mangled, out, out_size);
+  if (!ParseTwoCharToken(&state, "_Z")) return false;
+
+  if (ParseOneCharToken(&state, 'T')) {
+    if (!ParseCharClass(&state, "VIS") || !ParseType(&state)) return false;
+  } else {
+    if (!ParseOneCharToken(&state, 'Z') || !ParseName(&state) ||
+        !ParseBareFunctionType(&state)) return false;
+    Optional(ParseQRequiresClauseExpr(&state));
+    if (!ParseOneCharToken(&state, 'E')) return false;
+    const auto scope_end = state.parse_state.out_cur_idx;
+    if (!ParseLocalNameSuffix(&state) || state.parse_state.out_cur_idx == scope_end)
+      return false;
+  }
+  return *RemainingInput(&state) == '\0' && !Overflowed(&state) &&
+         state.parse_state.out_cur_idx > 0;
+}
+
 // The demangler entry point.
 bool Demangle(const char* mangled, char* out, size_t out_size) {
   State state;

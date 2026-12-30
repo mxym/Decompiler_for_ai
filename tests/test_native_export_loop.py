@@ -36,7 +36,7 @@ def leaf():
 
 
 def session(exe, path, *queries):
-    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                   input=("\n".join(queries)+"\n").encode(), timeout=30)
     return list(map(json.loads, raw.splitlines()))
 

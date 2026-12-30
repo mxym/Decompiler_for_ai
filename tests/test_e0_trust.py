@@ -192,7 +192,7 @@ def check(exe, root):
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
     def query(path, *options, error=False, search=False, text=None):
-        args = [exe, path, "--gpu=off", "--json=v2", *options]
+        args = [exe, path, "--json=v2", *options]
         process = subprocess.run(args, input=text, encoding="utf-8", capture_output=True, env=env, timeout=45)
         assert process.returncode in ((3,) if error else (0, 1) if search else (0,)), (args, process.stdout, process.stderr)
         return json.loads(process.stdout or process.stderr)

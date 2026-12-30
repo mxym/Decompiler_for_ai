@@ -56,7 +56,7 @@ def check(exe, root):
 
         def query(*options):
             qs = b"explain detail=full entry 100\nexplain entry 100\nexplain entry 1\nexplain detail=full entry 100\nexplain entry 100\n"
-            result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *options],
+            result = subprocess.check_output([exe, path, "--json=v1", "--session=full", *options],
                 input=qs, timeout=20, env=dict(os.environ, DFA_CACHE=str(root/"cache")))
             a, b, _, again, second = map(json.loads, result.splitlines())
             assert a == again and b == second, (kind, b, second)

@@ -11,7 +11,7 @@ from test_native_query import program
 
 def query(exe, path, *commands, compact=False):
     mode = "--session" if compact else "--session=full"
-    data = subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"],
+    data = subprocess.check_output([exe, path, "--json=v1", mode],
                                    input=("\n".join(commands) + "\n").encode(), timeout=30)
     replies = [json.loads(line) for line in data.splitlines()]
     assert len(replies) == len(commands)
@@ -195,7 +195,7 @@ def rich_cycle(exe, path):
         assert not any("outline_rows" in r for r in (warm, after, second, body, part, direct, explicit))
     for opt in ("--native-limit=12", "--native-skip=0", "--from=0x1000"):
         direct = json.loads(subprocess.check_output(
-            [exe, path, "--explain=entry", "--gpu=off", "--json=v1", opt], timeout=30))
+            [exe, path, "--explain=entry", "--json=v1", opt], timeout=30))
         assert "outline_rows" not in direct and direct["lines"] == warm["lines"]
     # A cycle anchor uses one row of its own. The body then charges
     # independent entry copies against the same budget as a plain page.

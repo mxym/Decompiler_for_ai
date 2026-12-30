@@ -119,7 +119,7 @@ def check(exe, root):
     elf = root / "format.elf"
 
     def query(path, *opts):
-        out = subprocess.run([exe, path, "--gpu=off", "--json", *opts], capture_output=True, timeout=30)
+        out = subprocess.run([exe, path, "--json", *opts], capture_output=True, timeout=30)
         assert not out.returncode, (opts, out.returncode, out.stdout, out.stderr)
         return json.loads(out.stdout)
 
@@ -169,7 +169,7 @@ def check(exe, root):
     escape = bytes.fromhex("48 8d 44 24 20 48 89 38")
     elf.write_bytes(linux_function(prefix + escape + work + suffix))
     rendered = body(query(elf, "--explain=entry", "--detail=full", "--native-limit=40")).lower()
-    assert "rbx" in rendered and "0x20" in rendered, rendered
+    assert "rbx" in rendered and "rsp-=$20" in rendered, rendered
 
     # By contrast with the 64-bit self-move, writing EAX clears its high half.
     elf.write_bytes(linux_function(bytes.fromhex("48 89 f8 89 c0 48 83 c0 01 c3")))
@@ -184,7 +184,9 @@ def check(exe, root):
     self_copy = bytes.fromhex("48 83 ec 28 89 7c 24 1c 8b 44 24 1c 89 44 24 1c 31 c0 48 83 c4 28 c3")
     elf.write_bytes(linux_function(self_copy))
     rendered = body(query(elf, "--explain=entry", "--detail=full", "--native-limit=40")).lower()
-    assert "eax = mem32[rsp+0x1c]" in rendered and "mem32[rsp+0x1c] = eax" in rendered, rendered
+    assert "eax=[rsp+$1c]" in rendered and "[rsp+$1c]=eax" in rendered, rendered
+    raw = body(query(elf, "--asm=func:entry", "--native-limit=40")).lower()
+    assert "rsp+0x1c" in raw and "$" not in raw, raw
 
     constant = b"\x8b\x05" + struct.pack("<i", 0x2008 - 0x1006)
     constant += bytes.fromhex("49 89 f0 4c 89 47 08 89 07 c3")
@@ -193,13 +195,13 @@ def check(exe, root):
     struct.pack_into("<Q", data, 0x700 + 2 * 64 + 32, 0x10)
     elf.write_bytes(data)
     rendered = body(query(elf, "--explain=entry", "--detail=full", "--native-limit=40")).lower()
-    assert ".rodata file bytes aa 00 de ad" in rendered, rendered
+    assert ".rodata file:aa00dead" in rendered, rendered
 
     for wrong_slot, marked in ((False, False), (True, False), (False, True)):
         keep = wrong_slot or marked
         elf.write_bytes(linux_canary(wrong_slot=wrong_slot, marked=marked))
         rendered = body(query(elf, "--explain=entry", "--detail=full", "--native-limit=40")).lower()
-        assert ("fs:[0x28]" in rendered) == keep, rendered
+        assert ("fs:[$28]" in rendered) == keep, rendered
         assert ("sub_1050" in rendered or "__stack_chk_fail" in rendered) == keep, rendered
         raw = body(query(elf, "--asm=func:entry", "--native-limit=40")).lower()
         assert "fs:" in raw and "call +0x1050" in raw, raw

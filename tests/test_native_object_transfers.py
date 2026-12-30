@@ -732,7 +732,7 @@ def check(exe, root):
     pe.write(path)
 
     def run(commands, *args):
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *args],
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", *args],
                                       env=dict(os.environ, DFA_CACHE=str(root/"cache")),
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         rows = list(map(json.loads, raw.splitlines()))

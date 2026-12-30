@@ -52,7 +52,6 @@ inline std::string hex_address(std::uint64_t value) {
 
 inline void command_table(std::ostream &out) {
     for (const auto &entry:CommandRegistry::entries) {
-        if (entry.has(Command::Experimental)) continue;
         if (entry.cli()) out<<entry.option();
         if (entry.cli() && entry.session()) out<<"  /  ";
         if (entry.session()) out<<entry.syntax();
@@ -60,10 +59,9 @@ inline void command_table(std::ostream &out) {
     }
 }
 inline constexpr std::string_view v2_version="\"schema_version\":\"2.0\"";
-inline void command_group(std::ostream &out,bool experimental,bool session_only,const Command *one) {
+inline void command_group(std::ostream &out,bool session_only,const Command *one) {
     bool comma=false;
     for (const auto &entry:CommandRegistry::entries) {
-        if (entry.has(Command::Experimental)!=experimental) continue;
         if ((session_only && !one && !entry.session()) || (one && one!=&entry)) continue;
         if (comma) out<<',';
         comma=true;
@@ -77,12 +75,10 @@ inline void command_json(std::ostream &out,bool session_only=false,const Command
     out<<'{';
     if (v2) out<<v2_version<<',';
     out<<"\"commands\":[";
-    command_group(out,false,session_only,one);
-    if (!session_only && !one) {
-        out<<"],\"experimental\":[";
-        command_group(out,true,false,nullptr);
-    }
-    out<<"]}\n";
+    command_group(out,session_only,one);
+    out<<']';
+    if (!session_only && !one) out<<",\"experimental\":[]";
+    out<<"}\n";
 }
 inline void help(std::string_view format,bool v2=false) {
     if (format=="project") {
@@ -98,7 +94,6 @@ inline void help(std::string_view format,bool v2=false) {
         "dfa FILE|DIR --search TEXT [--region=REGION] [--json]\n"
         "\nQueries and options (session forms follow /)\n";
     for (const auto &entry:CommandRegistry::entries) {
-        if (entry.has(Command::Experimental)) continue;
         if (entry.cli()) std::cout<<"  "<<entry.option();
         if (entry.cli() && entry.session()) std::cout<<"  /";
         if (entry.session()) std::cout<<"  "<<entry.syntax();
@@ -113,11 +108,10 @@ inline void help(std::string_view format,bool v2=false) {
         "  Session @N selects a row. @call:N, @ref:N, @sym:N and @hit:N select typed results.\n"
         "  --native-limit sets page size. Use next in a session, or replay the returned cursor.\n"
         "  --from=ADDR starts a new trace at an instruction. Keep the same view when paging.\n"
+        "  Pseudocode uses $ for hexadecimal displacements (rsp+$20). Addresses and masks use 0x.\n"
         "  SKIP is decimal. Use '*' as a filter for all entries.\n"
         "  xref TARGET& starts a background lookup. wait reads it. EOF cancels pending work.\n"
         "  Use --xref=- or --asm=- for address lines. '--' ends option parsing.\n";
-    for (const auto &entry:CommandRegistry::entries)
-        if (entry.has(Command::Experimental)) std::cout<<"  "<<entry.option()<<"  "<<entry.description<<'\n';
 }
 
 inline std::string json_error(unsigned code,std::string_view stage,std::string_view message,

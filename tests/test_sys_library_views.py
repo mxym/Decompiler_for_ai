@@ -35,7 +35,7 @@ def sample(names):
 
 def query(exe, path, *commands, compact=True, project=None):
     mode = "--session" if compact else "--session=full"
-    args = [exe, path, "--json=v1", mode, "--gpu=off", "--source-map"]
+    args = [exe, path, "--json=v1", mode, "--source-map"]
     if project is not None:
         args.append("--project=" + str(project))
     data = subprocess.check_output(args, input=("\n".join(commands)+"\n").encode(), timeout=20)

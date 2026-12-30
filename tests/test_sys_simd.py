@@ -16,7 +16,7 @@ def install(exe, path, instructions):
     path.write_bytes(data)
     cmds = [session_row(verb, f"{start:x} 80") for start in starts
             for verb in ("explain", "asm func:", "explain detail=full", "explain")]
-    output = subprocess.check_output([exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
+    output = subprocess.check_output([exe, path, "--json=v1", "--session", "--source-map"],
                                      input=("\n".join(cmds)+"\n").encode())
     replies = [json.loads(b) for b in output.splitlines()]
     assert len(replies) == len(cmds)

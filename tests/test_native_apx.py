@@ -19,7 +19,7 @@ def run(exe, root):
         if end is not None:
             struct.pack_into("<I", data, 0x4e4, end)
         path.write_bytes(data)
-        raw = subprocess.check_output([exe, path, "--json=v1", session, "--gpu=off"],
+        raw = subprocess.check_output([exe, path, "--json=v1", session],
                                       input=("\n".join(commands)+"\n").encode(), timeout=20)
         pages = list(map(json.loads, raw.splitlines()))
         assert len(pages) == len(commands)
@@ -580,7 +580,7 @@ def run(exe, root):
     middle = entries[-1] + len(bytes.fromhex(base + prefix + save))
     commands.append(f"origin rva:{middle:x},mem64[rsp+32]")
     counts = [count for _, count in cases] + [1]
-    raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session"],
                                   input=("\n".join(commands + commands[::-1]) + "\n").encode(), timeout=20)
     pages = list(map(json.loads, raw.splitlines()))
     assert len(pages) == len(counts)*2

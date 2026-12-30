@@ -68,7 +68,7 @@ def check(exe, root):
     queries = "".join(f"{q} 0x{pc:x}\n" for pc in pcs[1:] for q in ("explain detail=full", "explain")).encode()
 
     def run(*extra):
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *extra],
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", *extra],
             input=queries, timeout=30, env=dict(os.environ, DFA_CACHE=str(root/"cache")))
         return [json.loads(x) for x in raw.splitlines()]
 

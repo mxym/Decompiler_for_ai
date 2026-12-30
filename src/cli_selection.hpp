@@ -84,7 +84,7 @@ inline std::string explicit_address(std::string_view input,NativeMode mode) {
     if (mode==NativeMode::LinearAssembly && (input.starts_with("all@") || input.starts_with("section@")))
         input.remove_prefix(input.find('@')+1);
     for (const auto prefix:{std::string_view("direct:"),std::string_view("caller:"),std::string_view("call:"),
-                            std::string_view("func:"),std::string_view("pc:")})
+                            std::string_view("func:"),std::string_view("pc:"),std::string_view("context:")})
         if (input.starts_with(prefix)) { input.remove_prefix(prefix.size()); break; }
     while (!input.empty()) {
         const auto end=separator(input);
@@ -282,6 +282,10 @@ public:
                 const auto pos=input.find(',');
                 if (pos!=input.npos) { tail=input.substr(pos); input=input.substr(0,pos); }
             }
+        }
+        if (has_sources(q.mode) && input.starts_with("context:")) {
+            location="context:";
+            input.remove_prefix(location.size());
         }
         if (q.mode==M::Handlers && (input.starts_with("func:") || input.starts_with("pc:"))) {
             location=input.substr(0,input.find(':')+1);

@@ -15,6 +15,9 @@ namespace dfa::native {
 namespace {
 using View=std::string_view;
 using Hint=DebugTypes::ReturnHint;
+// Bound abbreviated Itanium display to the existing input and output sizes.
+constexpr std::size_t itanium_name_bytes=1024;
+constexpr std::size_t itanium_display_bytes=192;
 
 bool explicit_name(View atom) {
     return !atom.empty() && !(atom.front()>='0' && atom.front()<='9') &&
@@ -310,19 +313,32 @@ struct MsTypes {
 
 // The abbreviated name is for display only. No signature or overload
 // is inferred from it. A mapped string view need not be NUL-terminated.
-std::string itanium_function(View raw) {
-    // Keep version tags, compiler clones, special names and thunks exact.
-    if (raw.size()<4 || raw.size()>1024 || !raw.starts_with("_Z") ||
-        raw[2]=='G' || raw[2]=='T' || raw[2]=='Z' || raw.find_first_of(".@$")!=raw.npos) return {};
-    char input[1025],out[192]{};
+std::string itanium_name(View raw,bool objects=false) {
+    // Clones, version tags, and unsupported special names keep their raw spelling.
+    if (raw.size()<4 || raw.size()>itanium_name_bytes || !raw.starts_with("_Z") ||
+        raw[2]=='G' || raw.find_first_of(".@$")!=raw.npos || raw.find('\0')!=raw.npos) return {};
+    View kind;
+    if (raw[2]=='T' || raw[2]=='Z') {
+        if (!objects) return {};
+        if (raw.starts_with("_ZTS")) kind="typeinfo name for ";
+        else if (raw.starts_with("_ZTI")) kind="typeinfo for ";
+        else if (raw.starts_with("_ZTV")) kind="vtable for ";
+        else if (raw.starts_with("_ZZ")) kind="local data ";
+        else return {};
+    }
+    char input[itanium_name_bytes+1],out[itanium_display_bytes]{};
     std::copy(raw.begin(),raw.end(),input);
     input[raw.size()]='\0';
-    if (!itanium::Demangle(input,out,sizeof(out))) return {};
-    std::string_view name(out);
-    if (!name.ends_with("()") || name.find('?')!=name.npos) return {};
-    name.remove_suffix(2);
+    if (kind.empty() ? !itanium::Demangle(input,out,sizeof(out)) :
+                       !itanium::DemangleObject(input,out,sizeof(out))) return {};
+    View name(out);
+    if (name.find('?')!=name.npos) return {};
+    if (kind.empty()) {
+        if (!name.ends_with("()")) return {};
+        name.remove_suffix(2);
+    }
     // Mark elided template arguments explicitly. Keep the ABI namespace.
-    std::string result;
+    std::string result(kind);
     for (;;) {
         const auto i=name.find("<>");
         if (i==name.npos) break;
@@ -337,7 +353,7 @@ std::string cpp_function(const Image &image,View raw) {
     if (image.is_macho() && raw.starts_with("__Z")) raw.remove_prefix(1);
     if (image.legacy_text) {
         if (!image.symbols && raw.starts_with('?')) return microsoft_function(raw);
-        return itanium_function(raw);
+        return itanium_name(raw);
     }
     return short_symbol(raw);
 }
@@ -361,7 +377,7 @@ std::string short_symbol(View raw) {
     if (raw.starts_with('?')) return microsoft_function(raw,true);
     if (raw.starts_with("_R") || raw.starts_with("_ZN"))
         if (auto rust=display::rust_symbol(raw);!rust.empty()) return rust;
-    return itanium_function(raw);
+    return itanium_name(raw,true);
 }
 
 std::string_view complete_lifetime_alias(View a,View b,bool macho) {
@@ -614,6 +630,7 @@ NativeAnswer library_outline(const Image &image,const FunctionCode &code,Functio
 std::string Image::compact_callee(std::uint32_t target,bool repeated) const {
     if (project) if (auto label=project->label(target);!label.empty()) return std::string(label);
     auto name=display_name(target,1024);
+    if (name.empty()) name=debug::label(*this,target,true,256);
     if (!name.empty()) {
         if (go_code(target))
             return "+0x"+hex_rva(target)+(repeated || name.size()>96 ? "" : " -> "+name);

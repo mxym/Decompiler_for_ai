@@ -198,7 +198,7 @@ public:
         threads.clear();
     }
 
-    // The foreground may concurrently deliver the preceding GPU interval.
+    // The foreground may concurrently deliver the preceding interval.
     // Snapshot the per-encoding cursors before that interval can advance them.
     template<class Work>
     std::size_t first(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end,

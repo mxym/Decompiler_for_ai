@@ -15,12 +15,11 @@ struct Options {
     std::filesystem::path path, project, snapshot;
     Mode mode = Mode::None, detail = Mode::Explain;
     std::string address, from;
-    std::uint32_t limit = default_native_limit, skip = 0;
+    std::uint32_t limit = default_native_limit, skip = 0, budget_rows=0;
     bool json = false, compact = false, header = false;
     bool all_rows = false, overview = true, paths = false, modules = false, v2 = false;
     bool encoding_option=false;
     SourceMap source=SourceMap::Off;
-    GpuMode gpu = GpuMode::Auto;
     SearchOptions search;
     ListOptions listing;
 };
@@ -122,12 +121,12 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
             mode(Mode::Session,"-");
             o.compact=!assigned;
             break;
-        case Action::Gpu:
-            if (value=="on") o.gpu=GpuMode::On;
-            else if (value=="off") o.gpu=GpuMode::Off;
-            else if (value!="auto") invalid();
-            break;
         case Action::From: o.from=value; break;
+        case Action::Budget:
+            if (!value.starts_with("tokens:")) invalid();
+            value.remove_prefix(7);
+            o.budget_rows=PageBudget::rows(u32(1));
+            break;
         case Action::Limit:
             o.all_rows=value=="all";
             o.limit=o.all_rows ? 4096 : u32(1,4096);
@@ -192,6 +191,12 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
     } else if (o.all_rows && o.mode!=Mode::LinearAssembly) {
         throw std::invalid_argument("--native-limit=all requires a linear --asm selection or session");
     }
+    if (o.budget_rows) {
+        if (o.mode==Mode::None || o.all_rows)
+            throw std::invalid_argument("--budget requires a paged native query or session");
+        o.limit=seen[static_cast<unsigned>(Action::Limit)] ? std::min(o.limit,o.budget_rows) : o.budget_rows;
+        o.overview=false;
+    }
     if (o.skip && pages_by_address(o.mode))
         throw std::invalid_argument("use the next address for assembly and byte queries");
     current=CommandRegistry::query(o.mode);
@@ -201,7 +206,6 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
     }
     o.search.json_lines=o.json;
     o.search.json_v2=o.v2;
-    o.search.gpu=o.gpu;
     return o;
 }
 
@@ -327,7 +331,7 @@ int run(Options o) {
         if (stream) {
             const StreamOptions settings{o.mode,o.limit,o.skip,o.from,
                                          o.compact,o.overview,o.v2,o.all_rows,o.detail,o.source,path,
-                                         o.search.big_only,o.search.little_only};
+                                         o.search.big_only,o.search.little_only,o.budget_rows};
             return read_native_addresses(lookup,settings);
         }
         NativeRequest request{o.mode,o.address,o.limit,o.skip,o.from,!o.json,o.overview};
@@ -338,7 +342,7 @@ int run(Options o) {
         request.split_blocks=o.v2;
         o.listing.apply(request);
         return lookup(request);
-    },o.gpu,o.search.ignore_case,o.project,o.search.module,o.address,o.json && !o.v2);
+    },o.search.ignore_case,o.project,o.search.module,o.address,o.json && !o.v2);
     if (!answer.error.empty()) throw std::runtime_error(answer.error);
     if (stream || o.all_rows) return 0;
     if (o.json) {

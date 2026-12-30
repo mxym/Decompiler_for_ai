@@ -129,7 +129,7 @@ def check_direct_calls(exe, root):
         "xref call:1020 1", "next", "xref 1020", "xref call:rva:1020", "xref call:1020 1 2",
         "asm 1020 1", "xref call:@1", "asm 1020 1", "xref call:4128", "xref call:dec:4128")
     for mode in ("--session=full", "--session"):
-        raw = subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"],
+        raw = subprocess.check_output([exe, path, "--json=v1", mode],
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         first, second, full, filtered, empty, _, anchored, _, ambiguous, decimal = map(json.loads, raw.splitlines())
         assert [(r["rva"], r["text"]) for r in full["lines"]] == [
@@ -145,7 +145,7 @@ def check_direct_calls(exe, root):
         choices = ["explain caller:1020 1", "explain caller:1020,2 1", "explain caller:1020,3 1",
                    "explain caller:1020,4294967295 1", "asm 1020 1", "explain caller:4128,1 1"]
         choices += ["explain caller:1020," + n for n in ("", "0", "-1", "1,2", "1x", "4294967296")]
-        raw = subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"],
+        raw = subprocess.check_output([exe, path, "--json=v1", mode],
                                       input=("\n".join(choices)+"\n").encode(), timeout=30)
         a, b, missing, huge, _, *bad = map(json.loads, raw.splitlines())
         assert [a["call"]["rva"], b["call"]["rva"]] == [0x1009, 0x100e]
@@ -153,12 +153,12 @@ def check_direct_calls(exe, root):
         for row in (missing, huge):
             assert "call" not in row and not row["lines"] and not row["limited"], row
         assert all(row.get("error") for row in bad), bad
-        pending, chosen, ready = map(json.loads, subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"],
+        pending, chosen, ready = map(json.loads, subprocess.check_output([exe, path, "--json=v1", mode],
             input=b"xref call:1020 2 &\nexplain caller:1020,2 1\nwait\n", timeout=30).splitlines())
         assert pending.get("pending") == "xref" and ready["lines"] == filtered["lines"]
         assert chosen["call"] == b["call"] and chosen["lines"] == b["lines"]
     single = json.loads(subprocess.check_output(
-        [exe, path, "--xref=call:1020", "--json=v1", "--gpu=off"], timeout=30))
+        [exe, path, "--xref=call:1020", "--json=v1"], timeout=30))
     assert [(r["rva"], r["text"]) for r in single["lines"]] == [(0x1009, "call"), (0x100e, "call")]
     assert single["coverage"] == "partial" and not single["limited"]
 
@@ -184,7 +184,7 @@ def check_caller_evidence(exe, root):
     for mode in ("--session=full", "--session"):
         def ask(*commands):
             text = ("\n".join(commands)+"\n").encode()
-            raw = subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"], input=text, timeout=30)
+            raw = subprocess.check_output([exe, path, "--json=v1", mode], input=text, timeout=30)
             rows = list(map(json.loads, raw.splitlines()))
             assert len(rows) == len(commands), rows
             return rows
@@ -252,7 +252,7 @@ def check_compact_guards(exe, root):
     edges = [(start+len(blob)-4, start+len(blob)-1) for blob, start in zip(bodies, starts)]
     commands = "".join(f"guards {to:x}\nbranch @1\nasm @1 1\nguards {to-1:x}\n" for _, to in edges)
     def run(mode):
-        answers = subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"], input=commands.encode(), timeout=30)
+        answers = subprocess.check_output([exe, path, "--json=v1", mode], input=commands.encode(), timeout=30)
         return list(map(json.loads, answers.splitlines()))
     compact = run("--session")
     full = run("--session=full")
@@ -278,21 +278,21 @@ def check_direct_address_domain(exe, root):
                 "xref sym:currency", "xref call:0", "xref call:1040"]
     error = "call: requires a direct code address"
     for mode in ("--session=full", "--session"):
-        raw = subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"],
+        raw = subprocess.check_output([exe, path, "--json=v1", mode],
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         first, data_error, second, address, header_error, empty = map(json.loads, raw.splitlines())
         assert first["limited"] and first["next_skip"] == 1, first
         assert [row["rva"] for row in first["lines"]+second["lines"]] == [0x1000, 0x1030]
         assert data_error.get("error") == header_error.get("error") == error, (data_error, header_error)
         assert [(row["rva"], row["text"]) for row in address["lines"]] == [(0x1005, "address")]
-        raw = subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"],
+        raw = subprocess.check_output([exe, path, "--json=v1", mode],
             input=b"explain caller:sym:add_tax 1\nexplain caller:1020,2 1\nexplain caller:sym:currency 1\n",
             timeout=30)
         a, b, invalid = map(json.loads, raw.splitlines())
         assert a["call"]["rva"] == 0x1000 and "add_tax" in a["lines"][0]["text"], a
         assert b["call"]["rva"] == 0x1030 and invalid["error"] == error
         origin, by_symbol, bad = map(json.loads, subprocess.check_output(
-            [exe, path, "--json=v1", mode, "--gpu=off"],
+            [exe, path, "--json=v1", mode],
             input=b"origin 1030,rdi\norigin caller:sym:add_tax,2,rdi\nguards caller:sym:currency\n",
             timeout=30).splitlines())
         assert origin["lines"] == by_symbol["lines"] and by_symbol["call"] == b["call"]
@@ -301,7 +301,7 @@ def check_direct_address_domain(exe, root):
 
     # The executable segment covers RVA 0x1080 only in memory: no file
     # byte backs it. This is distinct from an ordinary readonly section.
-    response=subprocess.run([exe, path, "--xref=call:rva:1080", "--json=v1", "--gpu=off"],
+    response=subprocess.run([exe, path, "--xref=call:rva:1080", "--json=v1"],
                             capture_output=True, text=True, timeout=30)
     assert response.returncode == 3 and not response.stdout and error in response.stderr, response
 
@@ -317,7 +317,7 @@ def check_direct_address_domain(exe, root):
     data[0x210:0x216] = branch(0x10, 0, True)+b"\xc3"
     path.write_bytes(data)
     response=json.loads(subprocess.check_output(
-        [exe, path, "--xref=call:rva:0", "--json=v1", "--gpu=off"], timeout=30))
+        [exe, path, "--xref=call:rva:0", "--json=v1"], timeout=30))
     assert [(row["rva"], row["text"]) for row in response["lines"]] == [(0x10, "call")], response
 
 

@@ -123,7 +123,7 @@ def fixed_fields(text):
 def measure(exe, image, details, dispatch=False, stack=False):
     samples = list(dispatch_cases() if dispatch else cases(stack))
     commands = "".join(f"fields {name} 4096\n" for name, _, _ in samples)
-    raw = subprocess.check_output([exe, image, "--session=full", "--json=v1", "--gpu=off"],
+    raw = subprocess.check_output([exe, image, "--session=full", "--json=v1"],
                                   input=commands.encode("ascii"), timeout=90)
     replies = raw.splitlines()
     if len(replies) != len(samples):

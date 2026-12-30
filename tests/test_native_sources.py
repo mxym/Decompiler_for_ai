@@ -26,7 +26,7 @@ def check(exe, root):
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
     def read(*args, stdin=None):
-        return subprocess.check_output([exe, path, "--json=v1", "--gpu=off", *args], input=stdin,
+        return subprocess.check_output([exe, path, "--json=v1", *args], input=stdin,
                                        timeout=20, env=env)
 
     def inspect(data, queries, compact=False, extra=()):

@@ -1,7 +1,6 @@
 #include "search_blocks.hpp"
 #include "search_cache.hpp"
 #include "search_extents.hpp"
-#include "search_launch.hpp"
 #include <chrono>
 #include <cstdio>
 #include <random>
@@ -476,12 +475,6 @@ int main() {
     }
     using namespace dfa::search_detail;
     // The same remaining region can finish too soon on a faster host.
-    static_assert(!SearchLaunch::useful(1,1,40) && SearchLaunch::useful(20,1,40));
-    static_assert(!SearchLaunch::useful(500,2,0) && !SearchLaunch::useful(500,0,2));
-    static_assert(!SearchLaunch::profitable(600,64u<<20,1u<<30));
-    static_assert(!SearchLaunch::profitable(600,16u<<20,2u<<30));
-    static_assert(!SearchLaunch::profitable(8,64u<<20,2u<<30));
-    static_assert(SearchLaunch::profitable(120,64u<<20,2u<<30));
     if (!check_search_cache()) {
         std::fputs("search cache replacement or eviction mismatch\n",stderr);
         return 1;

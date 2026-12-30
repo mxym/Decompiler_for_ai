@@ -75,7 +75,7 @@ def check(exe, root):
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
     def run(*args, code=0, commands=None):
-        result = subprocess.run([exe, source, "--gpu=off", *args], capture_output=True, timeout=30, env=env,
+        result = subprocess.run([exe, source, *args], capture_output=True, timeout=30, env=env,
                                 input=("\n".join(commands) + "\n").encode() if commands else None)
         assert result.returncode == code, (args, result.returncode, result.stdout[:500], result.stderr[:500])
         return result

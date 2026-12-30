@@ -59,16 +59,18 @@ def check(exe, root):
     grammar = registry["commands"]
     names = [c["name"] for c in grammar]
     assert len(names) == len(set(names))
-    assert {"list", "sort", "functions", "symbols", "switches", "exports", "region", "detail", "source-map"} <= set(names)
-    assert [item["name"] for item in registry["experimental"]] == ["gpu"]
-    assert "gpu" not in names
+    assert {"list", "sort", "functions", "symbols", "switches", "exports", "region", "detail", "source-map", "budget"} <= set(names)
+    assert registry["experimental"] == []
     removed = {"ghidra": "=entry", "report-lang": "=zh", "header-first": "", "json-v2": "",
                "json-errors": "", "session-compact": "", "decompile": "=entry", "function-asm": "=entry",
-               "linear-asm": "=all", "search-in": "=.text", "search-next": ""}
+               "linear-asm": "=all", "search-in": "=.text", "search-next": "", "gpu": "=off"}
     assert not set(names).intersection(removed)
     for name, tail in removed.items():
         fail = run(pe, "--" + name + tail, "--json", status=2)
         assert not fail.stdout and "unknown" in json.loads(fail.stderr)["error"]["message"]
+    for arg in ("--gpu", "--gpu=auto", "--gpu=on"):
+        bad = run(pe, arg, "--json", status=2)
+        assert not bad.stdout and "unknown" in json.loads(bad.stderr)["error"]["message"]
     for name in ("ghidra", "decompile", "function-asm", "linear-asm", "search-next", "search-in"):
         err, = stream(name + " entry")
         assert "unknown session command" in err["error"]["message"]
@@ -84,7 +86,6 @@ def check(exe, root):
     contract = docs.read_text(encoding="utf-8").split("<!-- BEGIN DFA COMMANDS -->\n", 1)[1]
     assert contract.split("\n<!-- END DFA COMMANDS -->", 1)[0] == "```text\n" + table + "```"
     help_text = run("--help").stdout.decode()
-    assert "Experimental" in help_text and "--gpu=" in help_text
     assert all("--" + name not in help_text for name in removed if name != "search-in")
     assert "--search-in=" not in help_text
     for entry in grammar:

@@ -1,21 +1,10 @@
 #pragma once
-#include "cli_protocol.hpp"
-#include "native_image.hpp"
+#include "header_entropy.hpp"
+#include "header_pe_links.hpp"
 #include "lifecycle_roots.hpp"
-#include <cmath>
 #include <cstring>
-#include <iomanip>
 
 namespace dfa::cli {
-// Bound header work independently of file size. Sample uniformly over
-// the file, scan only overlay edges for markers, cap root previews.
-struct HeaderBudget {
-    static constexpr std::size_t entropy_bytes=1u<<20;
-    static constexpr std::size_t marker_bytes=128u<<10; // ZIP EOCD and a maximum comment
-    static constexpr std::size_t visible_roots=64;
-    static constexpr unsigned max_section_headers=65536;
-};
-
 class HeaderOverview {
     using Bytes=std::span<const std::uint8_t>;
     using View=std::string_view;
@@ -25,27 +14,15 @@ class HeaderOverview {
     unsigned rwx=0;
     bool damaged=false,sectionless=false,packed=false,zip=false,pyinstaller=false,node=false;
     std::string_view pdb_status;
-    double entropy=0;
+    PeFileTail file_tail;
+    std::optional<HeaderEntropy> entropy;
+    std::optional<HeaderPeLinks> links;
     static std::string permissions(const PeSection &s) {
         std::string result="---";
         if (s.characteristics&0x40000000u) result[0]='r';
         if (s.characteristics&0x80000000u) result[1]='w';
         if (s.characteristics&0x20000000u) result[2]='x';
         return result;
-    }
-    static double sample(Bytes b) {
-        if (b.empty()) return 0;
-        const auto n=std::min(b.size(),HeaderBudget::entropy_bytes);
-        std::array<std::size_t,256> counts{};
-        const auto stride=b.size()/n;
-        const auto extra=b.size()%n;
-        for (std::size_t i=0;i<n;++i) ++counts[b[i*stride+i*extra/n]];
-        double h=0;
-        for (auto count:counts) if (count) {
-            const auto p=double(count)/double(n);
-            h-=p*std::log2(p);
-        }
-        return h;
     }
     // ELF64 little endian only. Treat a genuinely absent table as
     // sectionless. Extended section numbering is held in shdr[0].
@@ -68,7 +45,7 @@ class HeaderOverview {
             if (!count) count=field(sh+32);
             if (names==0xffff) names=field(sh+40,4);
             if (!count || count>(b.size()-sh)/entsize || names>=count) damaged=true;
-            else if (count>HeaderBudget::max_section_headers) return;
+            else if (count>HeaderBudget::max_section_headers) { incomplete_tail=true; return; }
             else {
                 end=std::max(end,sh+count*entsize);
                 for (std::uint64_t i=1;i<count;++i) {
@@ -80,40 +57,85 @@ class HeaderOverview {
                 }
             }
         }
-        if (!damaged && end<b.size()) overlay=b.size()-end;
+        if (!damaged && end<b.size()) file_tail.overlay[0]={end,b.size()-end};
+        incomplete_tail|=damaged;
     }
-    void markers(Bytes data) {
-        if (!overlay || overlay>data.size()) return;
-        const auto b=data.last(overlay);
+    void markers(Bytes data,PeFileRange range) {
+        if (!range.size) return;
+        const auto b=data.subspan(range.offset,range.size);
         const auto n=std::min(b.size(),HeaderBudget::marker_bytes);
         const View prefix(reinterpret_cast<const char *>(b.data()),n);
         const View tail(reinterpret_cast<const char *>(b.data()+b.size()-n),n);
-        zip=(prefix.find("PK\x03\x04")!=View::npos && tail.find("PK\x05\x06")!=View::npos);
+        zip|=prefix.find("PK\x03\x04")!=View::npos && tail.find("PK\x05\x06")!=View::npos;
         constexpr View cookie="MEI\x0c\x0b\x0a\x0b\x0e";
         for (const auto bytes:{88u,24u})
             if (n>=bytes && tail.substr(n-bytes).starts_with(cookie)) pyinstaller=true;
-        node=prefix.find("NODE_SEA_FUSE_")!=View::npos && prefix.find("NODE_SEA_BLOB")!=View::npos;
+        node|=prefix.find("NODE_SEA_FUSE_")!=View::npos && prefix.find("NODE_SEA_BLOB")!=View::npos;
+    }
+    static View certificate_status(PeCertificateStatus status) {
+        switch (status) {
+        case PeCertificateStatus::Absent: return {};
+        case PeCertificateStatus::Unverified: return "unverified";
+        case PeCertificateStatus::Malformed: return "malformed";
+        case PeCertificateStatus::OutOfBounds: return "out_of_bounds";
+        case PeCertificateStatus::OverlapsImage: return "overlaps_image";
+        case PeCertificateStatus::Budget: return "budget";
+        }
+        return {};
+    }
+    void print_tail(std::ostream &out,bool json) const {
+        const auto status=certificate_status(file_tail.certificate);
+        if (json) {
+            out<<",\"overlay_ranges\":[";
+            bool shown=false;
+            for (const auto &[offset,size]:file_tail.overlay) {
+                if (!size) continue;
+                out<<(shown ? "," : "")<<"{\"at\":\"off:"<<hex_address(offset)<<"\",\"bytes\":"<<size<<'}';
+                shown=true;
+            }
+            out<<']';
+            if (!status.empty()) {
+                out<<",\"certificate_table\":{\"at\":\"off:"<<hex_address(image.pe.certificate.offset)
+                   <<"\",\"bytes\":"<<image.pe.certificate.size<<",\"status\":\""<<status<<'"';
+                if (file_tail.certificate==PeCertificateStatus::Unverified)
+                    out<<",\"entries\":"<<file_tail.certificate_entries;
+                out<<'}';
+            }
+        } else if (!status.empty()) {
+            out<<"  certificate="<<status<<" off:"<<hex_address(image.pe.certificate.offset)
+               <<" +"<<image.pe.certificate.size;
+        }
     }
 public:
     bool partial_roots=false;
     bool incomplete_pdb=false;
+    bool incomplete_tail=false;
+    bool incomplete_links() const { return links && !links->complete; }
     explicit HeaderOverview(const native::Image &input,bool bad_cv):image(input) {
         const auto b=image.bytes;
-        entropy=sample(b);
         const auto &pe=image.pe;
         if (image.is_elf()) {
             elf_extent(b);
             imports=image.symbols->imported(image).size();
         } else {
-            overlay=image.dump ? 0 : pe.overlay_size;
-            for (const auto &slots:image.pe_import_ranges()) imports+=slots.count;
+            if (!image.dump) {
+                file_tail=read_pe_file_tail(b,pe);
+                incomplete_tail=file_tail.certificate!=PeCertificateStatus::Absent &&
+                                file_tail.certificate!=PeCertificateStatus::Unverified;
+            }
+            links.emplace(image);
+            imports=links->imports;
             using Pdb=native::PdbTypes;
             auto status=bad_cv ? Pdb::Status::Incomplete : Pdb::Status::Missing;
             if (const auto *local=image.local_pdb()) status=local->status();
             incomplete_pdb=bad_cv || status==Pdb::Status::Incomplete;
             pdb_status=Pdb::status_name(incomplete_pdb ? Pdb::Status::Incomplete : status);
         }
-        markers(b);
+        for (const auto &range:file_tail.overlay) {
+            overlay+=range.size;
+            markers(b,range);
+        }
+        entropy.emplace(image,file_tail.overlay);
         for (const auto &s:pe.sections) {
             if (pe.entry_rva>=s.rva && pe.entry_rva-s.rva<s.virtual_bytes() && image.has_entry()) ep=&s;
             rwx+=permissions(s)=="rwx";
@@ -136,21 +158,25 @@ public:
     }
     void print(std::ostream &out,bool json) const {
         const auto &roots=native::lifecycle_roots(image).entries;
-        std::ostringstream h;
-        h<<std::fixed<<std::setprecision(3)<<entropy;
+        const auto h=HeaderEntropy::format(entropy->global);
         if (json) {
             if (!pdb_status.empty()) out<<",\"pdb_status\":\""<<pdb_status<<'"';
-            out<<",\"triage\":{\"entropy\":"<<h.str()<<",\"sample_bytes\":"
-               <<std::min(image.bytes.size(),HeaderBudget::entropy_bytes)
+            out<<",\"triage\":{\"entropy\":"<<h<<",\"sample_bytes\":"
+               <<entropy->global_samples
                <<",\"rwx_sections\":"<<rwx<<",\"imports\":"<<imports<<",\"overlay_bytes\":"<<overlay;
             if (ep) out<<",\"entry_section\":\""<<cli_json_escape(ep->name)
                        <<"\",\"entry_permissions\":\""<<permissions(*ep)<<'"';
+            print_tail(out,json);
+            entropy->print(image,out,json);
+            if (links) links->print(out,json);
             out<<",\"flags\":[";
         } else {
-            out<<"  H="<<h.str()<<"  RWX="<<rwx<<"  imports="<<imports;
+            out<<"  H="<<h<<"  RWX="<<rwx<<"  imports="<<imports;
             if (!pdb_status.empty()) out<<"  PDB="<<pdb_status;
             if (ep) out<<"  EP="<<ep->name<<'('<<permissions(*ep)<<')';
             if (overlay) out<<"  overlay="<<overlay;
+            print_tail(out,json);
+            if (links) links->print(out,json);
         }
         bool first=true;
         const auto flag=[&](bool show,View name) {
@@ -171,6 +197,7 @@ public:
         flag(pyinstaller,"pyinstaller_cookie");
         flag(node,"node_sea_marker");
         if (json) out<<"]},\"lifecycle_count\":"<<roots.size()<<",\"lifecycle_roots\":[";
+        else entropy->print(image,out,json);
         for (std::size_t i=0;i<std::min(roots.size(),HeaderBudget::visible_roots);++i) {
             const auto &row=roots[i];
             const auto kind=native::lifecycle_source_name(row.source);

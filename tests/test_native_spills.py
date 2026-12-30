@@ -144,7 +144,7 @@ def check_red_zone(exe, root):
         data[0x200:0x200+len(body)] = body
         struct.pack_into("<Q", data, 0x528, len(body))
         path.write_bytes(data)
-        out = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"], input=b"fields 1000\n",
+        out = subprocess.check_output([exe, path, "--json=v1", "--session"], input=b"fields 1000\n",
                                       timeout=20, env=env)
         return [r["text"] for r in json.loads(out)["lines"]]
 
@@ -164,7 +164,7 @@ def check_red_zone(exe, root):
     code = bytes.fromhex("48 89 4c 24 f8 89 42 10 48 8b 44 24 f8 8b 40 18 c3")
     path = root / "bill.dll"
     path.write_bytes(program([code])[0])
-    out = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"], input=b"fields 1000\n",
+    out = subprocess.check_output([exe, path, "--json=v1", "--session"], input=b"fields 1000\n",
                                   timeout=20, env=env)
     assert b"arg1+0x18 read32" not in out, out
 

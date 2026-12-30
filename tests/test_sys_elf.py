@@ -98,7 +98,7 @@ def check(exe, root):
     def query(data, *queries):
         path.write_bytes(data)
         result = subprocess.check_output(
-            [exe, path, "--json=v1", "--session=full", "--gpu=off", "--source-map"],
+            [exe, path, "--json=v1", "--session=full", "--source-map"],
             input=("\n".join(queries) + "\n").encode(),
             timeout=30, env=dict(os.environ, DFA_CACHE=str(root / "cache")))
         answers = list(map(json.loads, result.splitlines()))
@@ -227,7 +227,7 @@ def check(exe, root):
         assert addresses(single) == [0x1023] and "EH" in str(single), single
         assert single["lines"][0]["src"] == [[0x1023]] and addresses(asm)[0] == 0x1023
         result = subprocess.check_output(
-            [exe, path, "--session", "--json=v2", "--gpu=off", "--source-map"],
+            [exe, path, "--session", "--json=v2", "--source-map"],
             input=b"calls direct:0x1020 20\nexplain @call:2 1\nasm func:@call:2 1\n",
             timeout=30, env=dict(os.environ, DFA_CACHE=str(root / "cache")))
         page, focused, raw = map(json.loads, result.splitlines())

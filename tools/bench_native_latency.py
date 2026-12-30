@@ -49,7 +49,7 @@ def foreground(exe, target, addresses, cold_ms=None):
     """Run a fixed set of explain requests, then verify the cold index against a new process."""
     with tempfile.TemporaryDirectory() as cache:
         env = dict(os.environ, DFA_CACHE=cache)
-        cmd = [exe, target, "--session", "--json=v1", "--gpu=off"]
+        cmd = [exe, target, "--session", "--json=v1"]
         with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             def ask(command):
                 start = time.perf_counter_ns()

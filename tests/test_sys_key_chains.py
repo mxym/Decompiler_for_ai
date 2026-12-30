@@ -76,7 +76,7 @@ def run(exe, top):
 
     def query(raw, *cmd, mapped=True):
         img.write_bytes(raw)
-        argv = [exe, img, "--json=v1", "--session", "--gpu=off"]
+        argv = [exe, img, "--json=v1", "--session"]
         if mapped:
             argv.append("--source-map")
         answers = subprocess.check_output(

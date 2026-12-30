@@ -84,7 +84,7 @@ def check(exe, image, details=False, returns=False):
     locations = [n for n, *_ in samples] if returns else [f"add{b}" for b in POSITIONS]
     queries = [f"asm func:export:{n} 64" for n in locations]
     queries.extend(f"fields export:{n} 64" for n, *_ in samples)
-    replies = subprocess.check_output([exe, image, "--session=full", "--json=v1", "--gpu=off"],
+    replies = subprocess.check_output([exe, image, "--session=full", "--json=v1"],
                                       input=("\n".join(queries)+"\n").encode(), timeout=60).splitlines()
     rows = list(map(json.loads, replies))
     if len(rows) != len(queries) or any("error" in row or row["limited"] for row in rows):

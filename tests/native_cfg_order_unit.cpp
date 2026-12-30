@@ -1030,7 +1030,7 @@ void bit_selected_tables() {
         require(trial.switches.size()==1 && trial.switches.at(0x1034).targets==
                 std::vector<std::uint32_t>{0x1040,0x1048,0x1050},"BT slot order");
 
-        FlowSession session(image,dfa::GpuMode::Off);
+        FlowSession session(image);
         const auto page=session.table_cases({0x1000,0x1060},0x1034,2,1);
         require(page && page->scope=="switch; 3 slots" && page->lines.size()==2 &&
                 page->lines[0].state_value==1 && page->lines[1].state_value==2 &&

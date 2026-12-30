@@ -162,6 +162,7 @@ struct StreamOptions {
     SourceMap source;
     std::string_view path;
     bool big_only=false,little_only=false;
+    std::uint32_t budget_rows=0;
 };
 
 inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOptions options) {
@@ -280,6 +281,11 @@ inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOpti
                     response("pending","xref");
                     control=true;
                 }
+            }
+            if (options.budget_rows && !collected && answer.error.empty()) {
+                if (command.all) answer.error="--budget cannot be combined with an all sweep";
+                request.limit=std::min(request.limit,options.budget_rows);
+                request.overview=false;
             }
             if (!collected && answer.error.empty()) answer.error=select_section(lookup,request);
             const bool session_all=options.all && (!mixed ||

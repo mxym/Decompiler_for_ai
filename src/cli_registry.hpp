@@ -16,8 +16,8 @@ inline std::optional<SourceMap> source_mode(std::string_view value) {
 }
 
 enum class Action {
-    Query, Sort, Session, Detail, Header, Module, Dump, Project, Gpu,
-    Limit, Skip, From, Source, Search, Region, SearchIndex, IgnoreCase, Encoding, SearchLimit,
+    Query, Sort, Session, Detail, Header, Module, Dump, Project,
+    Limit, Budget, Skip, From, Source, Search, Region, SearchIndex, IgnoreCase, Encoding, SearchLimit,
     MaxDepth, Json, Help, Version, Next,
     Wait, Cancel, Status, Count
 };
@@ -28,10 +28,22 @@ inline std::optional<NativeMode> body_detail(std::string_view value) {
     return {};
 }
 
+// The 96-function full-body corpus averages about 10 tokens per row.
+// Reserve two more for addresses. Keep every row (and its qualifications)
+// indivisible, including a single long row that exceeds the estimate.
+struct PageBudget {
+    static constexpr unsigned tokens_per_row=12;
+    static constexpr unsigned max_rows=4096;
+    static constexpr unsigned rows(unsigned n) {
+        const auto count=n/tokens_per_row;
+        return count ? count>max_rows ? max_rows : count : 1u;
+    }
+};
+
 struct Command {
     using M=NativeMode;
     enum Flag : unsigned {
-        Optional=1, AddressCursor=2, From=4, Site=8, Source=16, Filter=32, Experimental=64
+        Optional=1, AddressCursor=2, From=4, Site=8, Source=16, Filter=32
     };
     Action action;
     std::string_view name,argument,description;
@@ -88,7 +100,7 @@ struct CommandRegistry {
     using C=Command;
     using M=NativeMode;
     static constexpr Command entries[]={
-        {A::Query,"explain","ADDR","Explain an entry, instruction, call:ADDR or caller:ADDR[,N]",M::Explain,C::From|C::Source},
+        {A::Query,"explain","ADDR","Explain an entry, instruction, context:ADDR, call:ADDR or caller:ADDR[,N]",M::Explain,C::From|C::Source},
         {A::Detail,"detail","compact|full","Choose a concise explanation (default) or full pseudo-code"},
         {A::Query,"asm","ADDR|func:ADDR[,ADDR...]|START..END|section:NAME|linear:ADDR|all",
          "Decode at ADDR, follow reachable code with func: (SKIP allowed), or sweep bytes (LIMIT all allowed)",M::Assembly,C::AddressCursor},
@@ -117,7 +129,7 @@ struct CommandRegistry {
         {A::Module,"module","NAME|0xBASE|va:ADDR","Select a minidump module"},
         {A::Dump,"dump-image","OUT.dmp","Write only the selected module's captured bytes"},
         {A::Project,"project","FILE","UTF-8 .dfa text, one declaration per line: 1000 i32 parse(Packet* p) or Packet+4 u32 size or 1010 ; note. Use --project=FILE at startup and explain parse in session."},
-        {A::Gpu,"gpu","auto|off|on","Experimental device policy, with CPU fallback",M::None,C::Experimental},
+        {A::Budget,"budget","tokens:N","Approximate native page size (12 tokens per row, minimum one row). May exceed N."},
         {A::Limit,"native-limit","1..4096|all","Rows per page (default 12), all only for a linear sweep"},
         {A::Skip,"native-skip","0..4294967295","Replay a returned skip cursor in the same view"},
         {A::From,"from","ADDR","Start a body or evidence trace at this instruction"},

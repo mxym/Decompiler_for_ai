@@ -4,10 +4,9 @@
 #include "session_search.hpp"
 #include "search_addresses.hpp"
 #include "search_captured.hpp"
+#include "search_many.hpp"
 #include "search_parallel.hpp"
-#include "search_launch.hpp"
 #include "search_text.hpp"
-#include "search_gpu_batch.hpp"
 #include "search_blocks.hpp"
 #include "dfa/mapped_file.hpp"
 #include "dfa/path_utf8.hpp"
@@ -287,14 +286,11 @@ class SearchPlan {
   public:
     std::vector<Term> terms;
     // Directory searches share one uploaded pattern table across their files.
-    std::optional<search_detail::GpuPatterns> gpu_patterns;
     std::optional<search_detail::ParallelSearch> workers;
 #ifdef _WIN32
     std::optional<search_detail::ParallelSearch> readers;
     unsigned reader_count=0;
 #endif
-    std::vector<search_detail::GpuPatterns::Hit> gpu_hits;
-    bool gpu_failed = false;
     std::size_t max_size = 0, prefix = 0;
     bool matches_zeroes=false,dynamic=false;
     std::vector<std::uint8_t> shift;
@@ -430,7 +426,7 @@ class SearchPlan {
     // An ASCII wide payload can resolve one byte before its probe (BE).
     // It can then overtake only another hit at that probe, or tie one
     // starting on its preceding zero. For those overlapping prefixes use
-    // both complete byte strings, so even a capped GPU/CPU scan delivers
+    // both complete byte strings, so even a capped scan delivers
     // physical positions in order. Unrelated words keep the shared probe.
     void order_prefixes() {
         if (terms.size()<=2 || std::ranges::none_of(terms,[](const Term &t){return t.pattern.projected();}))
@@ -582,7 +578,6 @@ struct FileSearch {
     std::vector<std::size_t> next;
     std::vector<std::size_t> found_sizes;
     std::string hit_prefix;
-    search_detail::SearchLaunch launch;
     const search_detail::SearchSelection *captured=nullptr;
     search_detail::CapturedOrder captured_order;
     search_detail::CapturedExcerpt excerpt;
@@ -958,7 +953,7 @@ struct FileSearch {
         if (!source.valid() || source.size()!=length) return false;
         search_detail::BlockIndex index(path,length,&source,options.build_index);
         if (!index.cacheable()) return false;
-        if (options.gpu!=GpuMode::On && ((options.max_matches && options.build_index) || index.may_verify_contents())) {
+        if ((options.max_matches && options.build_index) || index.may_verify_contents()) {
             // The beginning of the file is independent of any saved mask.
             // Deliver real hits immediately, including a capped lookup that
             // needs no index at all. Each term's cursor prevents replay if
@@ -1009,7 +1004,6 @@ struct FileSearch {
                     if (!mask.includes_any(words)) {
                         if (match_begin < first) window(bytes, base, match_begin, first);
                         if (stats.limit_reached) return;
-                        launch.skip(end-first);
                         match_begin = end;
                     }
                     build.append(mask,base+end,length);
@@ -1024,7 +1018,6 @@ struct FileSearch {
         if (!selection) return false;
         const auto &[ranges, selected] = *selection;
         if (ranges.empty()) return true;
-        launch=search_detail::SearchLaunch(selected);
         if (selected >= (8u<<20) && selected/ranges.size() >= (1u<<20))
             return read_windows(length, plan.max_size-1+options.context,
                                 [&](auto bytes, auto base, auto begin, auto end){ window(bytes, base, begin, end); }, &ranges);
@@ -1037,16 +1030,15 @@ struct FileSearch {
 
     using ByteRanges = std::vector<std::pair<std::size_t,std::size_t>>;
     static constexpr std::size_t cpu_window_size = 1u << 20;
-    static constexpr std::size_t gpu_window_size = 4u << 20;
-    static constexpr std::size_t gpu_stream_size = 8u << 20;
+    static constexpr std::size_t batch_window_size = 4u << 20;
 
-    // The foreground owns the first interval, on either device. Workers
+    // The foreground owns the first interval. Workers
     // prove empty blocks or locate the earliest possible ordered restart.
     template<class Foreground,class Commit>
     void parallel_blocks(std::span<const std::uint8_t> bytes,std::size_t split,
                          std::size_t end,Foreground foreground,Commit commit) {
         if (!plan.workers) plan.workers.emplace();
-        std::array<std::size_t,gpu_window_size/block_size> first;
+        std::array<std::size_t,batch_window_size/block_size> first;
         const auto blocks=1+(end-split-1)/block_size;
         auto finish=[&](auto lo){return lo+std::min(block_size,end-lo);};
         plan.workers->each_index(blocks,[&](std::size_t i) noexcept {
@@ -1067,45 +1059,12 @@ struct FileSearch {
         });
     }
 
-    template<class Work>
-    bool gpu_dispatch(std::size_t count,Work work) {
-        if (options.gpu==GpuMode::Off || plan.gpu_failed || plan.dynamic) return false;
-        try {
-            if (!plan.gpu_patterns) {
-                // A capped single-term lookup often finishes with a handful
-                // of CPU hits. Larger batches can open OpenCL while the host
-                // consumes its input. A ready queue is available to either.
-                const auto wave = search_detail::ParallelSearch::window_size;
-                const bool full_search = plan.terms.size() > 2 || options.build_index || !options.max_matches;
-                const bool bulk = options.gpu==GpuMode::Auto && launch.offer(count,full_search ? cpu_window_size : wave);
-                if (auto *d = gpu::Device::poll(options.gpu, bulk)) {
-                    auto terms=plan.patterns();
-                    if (terms.size()>2 && !plan.many) plan.many.emplace(terms);
-                    plan.gpu_patterns.emplace(*d,terms,options.ignore_case,plan.many ? &*plan.many : nullptr);
-                } else {
-                    return false;
-                }
-            }
-            return work();
-        } catch (const std::runtime_error &) {
-            if (options.gpu == GpuMode::On)
-                throw;
-            plan.gpu_failed = true;
-            plan.gpu_patterns.reset();
-        } catch (const std::length_error &) {
-            // A pattern table larger than the kernel's address width stays on the CPU.
-            plan.gpu_failed = true;
-            plan.gpu_patterns.reset();
-        }
-        return false;
-    }
-
     // A shared prefix can select every term at almost every offset.
     // If the entire input (including overlap) repeats, a first match
     // must also occur within one period. Ignore pagination here: a real
     // match hands the original interval back to the ordered scanner.
     bool excludes_repeated(std::span<const std::uint8_t> bytes,std::size_t begin,std::size_t end) const {
-        if (plan.dynamic || plan.terms.size()<=2 || plan.max_size>gpu_window_size) return false;
+        if (plan.dynamic || plan.terms.size()<=2 || plan.max_size>batch_window_size) return false;
         const auto data=bytes.subspan(begin,end-begin+std::min(plan.max_size-1,bytes.size()-end));
 #if defined(DFA_SEARCH_TARGET_AVX2)
         if (plan.excludes_batch(data)) return true;
@@ -1116,59 +1075,15 @@ struct FileSearch {
         });
     }
 
-    void gpu_prefix(std::span<const std::uint8_t> bytes,std::size_t base,std::size_t begin,std::size_t end) {
-        const auto extra=std::min(plan.max_size-1,bytes.size()-end);
-        if (!plan.gpu_patterns->scan(bytes.subspan(begin,end-begin+extra),end-begin,plan.gpu_hits)) {
-            cpu_window(bytes,base,begin,end);
-            return;
-        }
-        for (auto [offset,k]:plan.gpu_hits) {
-            const auto pos=begin+offset;
-            if (base+pos>=next[k]) hit(k,bytes,base,pos);
-            if (stats.limit_reached) break;
-        }
-    }
-
     void window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
         while (begin<end) {
-            const auto stop=begin+std::min(end-begin,gpu_window_size);
+            const auto stop=begin+std::min(end-begin,batch_window_size);
             if (!excludes_repeated(bytes,begin,stop)) break;
-            launch.skip(stop-begin);
             begin=stop;
         }
         if (begin==end) return;
-        if (gpu_dispatch(end-begin,[&] {
-            while (begin < end) {
-                const auto length = std::min(gpu_stream_size, end - begin);
-                const auto stop = begin + length;
-                // A single word is cheap to check on the host. For batches
-                // keep most bytes in one upload while workers check the tail.
-                const auto prefix_size=std::min(length,std::max(block_size,length/4));
-                const auto tail=std::min(length-prefix_size,(search_detail::search_workers()-1)/2*block_size);
-                const auto split=plan.terms.size()==2 ? begin+prefix_size : stop-tail;
-                auto prefix = [&] {
-                    gpu_prefix(bytes,base,begin,split);
-                    return stats.limit_reached;
-                };
-                if (split == stop) {
-                    prefix();
-                } else if (plan.terms.size()!=2) {
-                    parallel_many(bytes,base,split,stop,prefix);
-                } else {
-                    if (!plan.workers) plan.workers.emplace();
-                    const auto first = plan.workers->first(bytes, base, split, stop,
-                        {&plan.terms[0].pattern, &plan.terms[1].pattern}, std::span(next).first<2>(),
-                        plan.ignore_case, prefix);
-                    if (!stats.limit_reached) cpu_window(bytes, base, first, stop);
-                }
-                if (stats.limit_reached)
-                    return true;
-                begin = stop;
-            }
-            return true;
-        })) return;
         while (begin<end && !stats.limit_reached) {
-            const auto stop=begin+std::min(end-begin,gpu_window_size);
+            const auto stop=begin+std::min(end-begin,batch_window_size);
             if (plan.terms.size()==2 || stop-begin<=block_size || search_detail::search_workers()==1)
                 cpu_window(bytes,base,begin,stop);
             else {
@@ -1186,7 +1101,7 @@ struct FileSearch {
     // interval can then claim starts in parallel without reading outside
     // the selection for either a match or its surrounding text.
     void mapped_window(std::span<const std::uint8_t> bytes,std::size_t base,std::size_t lo,std::size_t hi) {
-        if (plan.terms.size()!=2 || options.gpu==GpuMode::On || hi-lo<gpu_window_size ||
+        if (plan.terms.size()!=2 || hi-lo<batch_window_size ||
             search_detail::search_workers()==1) {
             window(bytes,base,lo,hi);
             return;
@@ -1195,7 +1110,7 @@ struct FileSearch {
         lo+=cpu_window_size;
         if (stats.limit_reached) return;
         while (lo<hi && !stats.limit_reached) {
-            const auto end=lo+std::min(hi-lo,gpu_window_size);
+            const auto end=lo+std::min(hi-lo,batch_window_size);
             parallel_many(bytes,base,lo,end,[]{return false;});
             lo=end;
         }
@@ -1230,7 +1145,6 @@ struct FileSearch {
                 const search_detail::SparseView sparse{*allocated,offset};
                 ByteRanges starts;
                 sparse.candidates(starts,bytes.size(),plan.max_size-1);
-                set_candidates(starts);
                 for (auto [lo,hi]:starts) {
                     const auto first=lo-std::min(lo,options.context);
                     const auto end=hi+std::min(plan.max_size-1+options.context,bytes.size()-hi);
@@ -1241,7 +1155,6 @@ struct FileSearch {
             }
         }
         std::size_t done=0;
-        launch=search_detail::SearchLaunch(bytes.size());
 #ifdef _WIN32
         // Keep halo lengths relative to the selection. Only physical I/O
         // and reported hits gain its file offset, so neither comparison
@@ -1260,25 +1173,6 @@ struct FileSearch {
         // A failed read can fall back to the mapping. Only the ordered
         // visitor advances done, so the delivered prefix is never replayed.
         mapped_window(bytes,offset,done,bytes.size());
-    }
-
-    struct PackedPart { std::size_t offset,base,size,lo,hi; };
-    // Starts in the context, or matches spilling into another record, are
-    // artifacts of packing. Reject them before advancing a pattern cursor.
-    bool scan_packed(std::span<const std::uint8_t> bytes,std::span<const PackedPart> parts) {
-        if (!gpu_dispatch(bytes.size(),[&]{return plan.gpu_patterns->scan(bytes,bytes.size(),plan.gpu_hits);}))
-            return false;
-        std::size_t j=0;
-        for (const auto [at,k]:plan.gpu_hits) {
-            while (j+1<parts.size() && at>=parts[j+1].offset) ++j;
-            const auto &p=parts[j];
-            const auto pos=at-p.offset;
-            if (pos<p.lo || pos>=p.hi || p.base+pos<next[k] || plan.terms[k].pattern.size()>p.size-pos)
-                continue;
-            hit(k,bytes.subspan(p.offset,p.size),p.base,pos);
-            if (stats.limit_reached) break;
-        }
-        return true;
     }
 
     // Back-to-back records can be read together even when their RVAs have
@@ -1307,7 +1201,7 @@ struct FileSearch {
                 }
             };
             while (first<end && !stats.limit_reached) {
-                const auto stop=first+std::min(end-first,gpu_window_size);
+                const auto stop=first+std::min(end-first,batch_window_size);
                 if (stop-first<=block_size || search_detail::search_workers()==1)
                     commit(first_many(bytes,first,stop),stop);
                 else
@@ -1327,26 +1221,11 @@ struct FileSearch {
         search_detail::CapturedWindow block;
         const auto ahead=plan.max_size-1+options.context;
         search_detail::CapturedPlan spans(view);
-        launch=search_detail::SearchLaunch(spans.total);
-        const bool pack=options.gpu==GpuMode::On;
-        if (!pack && spans.consecutive && ordered_capture(view,source,spans.total)) return;
-        const bool serial=ahead>spans.step || (!pack && search_detail::search_workers()==1) ||
+        if (spans.consecutive && ordered_capture(view,source,spans.total)) return;
+        const bool serial=ahead>spans.step || search_detail::search_workers()==1 ||
             (spans.chunks.size()<16 && view.ranges.size()<=64);
         const auto matches=[&](std::span<const std::uint8_t> bytes,std::size_t starts) {
             return !excludes_repeated(bytes,0,starts) && first_many(bytes,0,starts)<starts;
-        };
-        // Forced GPU scans share one upload across short runs. A dense
-        // output is replayed only over the original candidate starts.
-        std::vector<PackedPart> parts;
-        std::vector<std::uint8_t> packed;
-        if (pack && !serial) packed.reserve(gpu_window_size);
-        const auto flush=[&] {
-            if (!parts.empty() && !scan_packed(packed,parts)) for (const auto &p:parts) {
-                cpu_window(std::span(packed).subspan(p.offset,p.size),p.base,p.lo,p.hi);
-                if (stats.limit_reached) break;
-            }
-            parts.clear();
-            packed.clear();
         };
         std::uint64_t mask=UINT64_MAX;
         std::size_t left=cpu_window_size/spans.step;
@@ -1357,7 +1236,7 @@ struct FileSearch {
             const auto &chunk=spans.chunks[i];
             const auto size=serial ? std::min(cpu_window_size,spans.total-i*spans.step) : chunk.size;
             stats.bytes+=size;
-            if (!serial && !pack) {
+            if (!serial) {
                 if (!left) {
                     mask=spans.candidates(plan.workers,view,data,plan.max_size-1,i,false,matches);
                     left=spans.batch;
@@ -1377,16 +1256,9 @@ struct FileSearch {
                     continue;
                 }
                 if (excludes_repeated(block.bytes,lo,block.starts)) continue;
-                if (pack) {
-                    const auto n=std::min(block.bytes.size(),block.starts+ahead);
-                    if (packed.size()+n>gpu_window_size || parts.size()==4096) flush();
-                    if (stats.limit_reached) return;
-                    parts.push_back({packed.size(),block.base,n,lo,block.starts});
-                    packed.insert(packed.end(),block.bytes.begin(),block.bytes.begin()+n);
-                } else cpu_window(block.bytes,block.base,lo,block.starts);
+                cpu_window(block.bytes,block.base,lo,block.starts);
             }
         }
-        if (pack && !serial && !stats.limit_reached) flush();
     }
 
     bool selected(const MappedFile &source) {
@@ -1427,7 +1299,6 @@ struct FileSearch {
             if (source.valid() && minidump_file(source.bytes())) return selected(source);
         }
         if (length && *length >= search_detail::BlockIndex::min_file) {
-            launch=search_detail::SearchLaunch(*length);
             if (!indexed(*length) && !stream(*length)) return false;
         } else {
             const auto &source=file_view();
@@ -1446,12 +1317,13 @@ struct FileSearch {
                             [&](auto bytes, auto base, auto begin, auto end){ window(bytes, base, begin, end); });
     }
 
-    // Pack short ranges into one transfer, including the real lookahead and
+    // Copy short ranges into one buffer, including the real lookahead and
     // context on each side. Only starts inside the original intervals count.
     void sparse_many(std::span<const std::uint8_t> bytes,const ByteRanges &starts,search_detail::SparseView sparse) {
         // sparse_windows caps the interval, term and both context sides.
-        static_assert(4*block_size<=gpu_window_size);
-        std::vector<PackedPart> parts;
+        static_assert(4*block_size<=batch_window_size);
+        struct Part { std::size_t offset,base,size,lo,hi; };
+        std::vector<Part> parts;
         std::vector<std::uint8_t> buffer;
         for (std::size_t i=0;i<starts.size() && !stats.limit_reached;) {
             parts.clear();
@@ -1460,7 +1332,7 @@ struct FileSearch {
                 const auto [lo,hi]=starts[i];
                 const auto base=lo-std::min(lo,options.context);
                 const auto end=hi+std::min(plan.max_size-1+options.context,bytes.size()-hi);
-                if (end-base>gpu_window_size-used) break;
+                if (end-base>batch_window_size-used) break;
                 parts.push_back({used,base,end-base,lo-base,hi-base});
                 used+=end-base;
             }
@@ -1473,23 +1345,15 @@ struct FileSearch {
 #if defined(DFA_SEARCH_TARGET_AVX2)
             if (plan.excludes_batch(packed)) continue;
 #endif
-            if (!scan_packed(packed,parts)) {
-                plan.workers->each_index(parts.size(),[&](std::size_t j) noexcept {
-                    auto &p=parts[j];
-                    p.lo=first_many(packed.subspan(p.offset,p.size),p.lo,p.hi);
-                });
-                for (const auto &p:parts) {
-                    cpu_window(packed.subspan(p.offset,p.size),p.base,p.lo,p.hi);
-                    if (stats.limit_reached) return;
-                }
+            plan.workers->each_index(parts.size(),[&](std::size_t j) noexcept {
+                auto &p=parts[j];
+                p.lo=first_many(packed.subspan(p.offset,p.size),p.lo,p.hi);
+            });
+            for (const auto &p:parts) {
+                cpu_window(packed.subspan(p.offset,p.size),p.base,p.lo,p.hi);
+                if (stats.limit_reached) return;
             }
         }
-    }
-
-    void set_candidates(const ByteRanges &ranges) {
-        std::size_t total=0;
-        for (auto [lo,hi]:ranges) total+=hi-lo;
-        launch=search_detail::SearchLaunch(total);
     }
 
     // Use the mapping for independent reads across many short ranges. A
@@ -1502,7 +1366,6 @@ struct FileSearch {
         const auto &source=file_view();
         if (!source.valid() || source.size()!=length) return false;
         const auto bytes=source.bytes();
-        set_candidates(starts);
         if (!plan.workers) plan.workers.emplace();
         if (plan.terms.size()!=2 || plan.dynamic) {
             sparse_many(bytes,starts,sparse);
@@ -1537,7 +1400,7 @@ struct FileSearch {
     // match at the seam has the same context as a match inside a tile.
     template<class Read,class Visit>
     bool pipeline(std::size_t length,std::size_t ahead,Read &read,Visit &visit) {
-        const auto tile=options.gpu==GpuMode::On ? gpu_stream_size : 2*cpu_window_size;
+        const auto tile=2*cpu_window_size;
         const auto context=options.context;
         std::vector<std::uint8_t> front(tile+context+ahead),back(front.size());
         std::size_t base=0,begin=0,end=cpu_window_size,loaded=end+ahead;
@@ -1582,25 +1445,18 @@ struct FileSearch {
         static_assert(step%block_size==0);
         constexpr auto lanes=24u;
         const auto count=std::min(search_worker_limit(),length<(128u<<20) ? 16u : lanes);
-        if (count<2 || (build && (origin || options.gpu==GpuMode::On)) || length<(64u<<20) ||
-            options.context>block_size || ahead>(64u<<10) ||
-            (options.gpu==GpuMode::Auto && gpu::Device::get(options.gpu,false))) return false;
-        constexpr auto gpu_step=4*step;
+        if (count<2 || (build && origin) || length<(64u<<20) ||
+            options.context>block_size || ahead>(64u<<10)) return false;
         const auto capacity=step+options.context+ahead;
         std::array<ParallelReadSlot,lanes> slots;
         std::array<std::array<BlockMask,step/block_size>,lanes> masks;
         std::array<ContentStamp::Leaf,lanes> digests;
         std::array<SavedLiterals::Row,lanes> summaries;
         bool summarize=false;
-        using Clock=std::chrono::steady_clock;
-        double compute_ms=0;
-        bool opening=false;
-        const bool measure=options.gpu==GpuMode::Auto && !plan.dynamic && !plan.gpu_failed &&
-            length>(std::size_t{2}<<30);
-        const bool view=mapped && mapped->valid() && (selected_bytes.empty() ? mapped->size()==length :
-            selected_base==origin && selected_bytes.size()==length);
         const auto prepare_readers=[&] {
 #if defined(DFA_SEARCH_TARGET_AVX2)
+            const bool view=mapped && mapped->valid() && (selected_bytes.empty() ? mapped->size()==length :
+                selected_base==origin && selected_bytes.size()==length);
             if (view) plan.sample_filter(mapped->bytes().subspan(origin+resume,length-resume));
 #endif
             for (unsigned i=1;i<count;++i) if (!slots[i].open(file,capacity)) return false;
@@ -1633,75 +1489,19 @@ struct FileSearch {
                     }
                 }
             }
-            const auto started=measure ? Clock::now() : Clock::time_point{};
             slot.first=first==through || excludes_repeated(slot.bytes,first,through) ? slot.end :
                 first_many(slot.bytes,first,through);
             if (slot.first==through) slot.first=slot.end;
-            if (measure) slot.compute_ms=std::chrono::duration<double,std::milli>(Clock::now()-started).count();
         };
-        // While an explicitly requested device opens, probe just the CPU
-        // ranges the normal waves would own. One temporary bit per host
-        // slot keeps the candidates to revisit in order. Every device
-        // prefix runs unchanged. No hit precedes driver error handling.
-        static_assert(lanes<=32);
-        std::vector<std::uint32_t> revisit;
-        const bool cold=options.gpu==GpuMode::On && !options.max_matches && !plan.dynamic && !plan.gpu_patterns &&
-            !plan.gpu_failed && view && mapped->pin_contents();
-        if (cold) {
-            gpu::Device::poll(GpuMode::Auto,true);
-            if (!prepare_readers()) return false;
-            std::size_t probed=0;
-            while (length-probed>gpu_step && gpu::Device::preparing()) {
-                const auto start=probed+gpu_step;
-                const auto n=std::min<std::size_t>(count-1,1+(length-start-1)/step);
-                plan.readers->each_index(n,[&](std::size_t i) noexcept {read_probe(slots[i+1],start+i*step,i);});
-                std::uint32_t candidates=0;
-                for (std::size_t i=0;i<n;++i) {
-                    const auto &slot=slots[i+1];
-                    if (slot.bytes.empty() || slot.first<slot.end) candidates|=1u<<i;
-                }
-                // Dense matches would require a second pass anyway.
-                if (2u*std::popcount(candidates)>=n) break;
-                revisit.push_back(candidates);
-                probed=start+std::min(n*step,length-start);
-            }
-        }
-        const bool accelerated=options.gpu==GpuMode::On && gpu_dispatch(0,[]{return true;});
-        const auto front=(accelerated ? gpu_step : step)+options.context+ahead;
-        // Read straight into the host transfer area. It stays alive until
-        // all uploads, any CPU retry and the final ordered hit are done.
-        std::array<std::optional<gpu::Device::HostMemory>,2> staging;
-        const auto open_front=[&](ParallelReadSlot &slot,unsigned id) {
-            std::span<std::uint8_t> transfer;
-            if (accelerated) {
-                auto &area=staging[id].emplace(*gpu::Device::get(options.gpu),front);
-                if (area.data()) transfer={area.data(),front};
-            }
-            return slot.open(file,front,transfer);
-        };
-        if (!open_front(slots[0],0)) return false;
+        if (!slots[0].open(file,capacity)) return false;
         if (options.max_matches && !build) {
             constexpr std::size_t probe=128u<<10;
             if (!slots[0].read(0,probe,length,options.context,ahead,origin)) return false;
-            if (accelerated) gpu_prefix(slots[0].bytes,origin,0,probe);
-            else cpu_window(slots[0].bytes,origin,0,probe);
+            cpu_window(slots[0].bytes,origin,0,probe);
             if (stats.limit_reached) return true;
             resume=probe;
         }
-        if (!cold && !prepare_readers()) return false;
-        // While the foreground uploads and searches one prefix, read just
-        // the next prefix on a separate file position. The reader joins
-        // before either buffer is unmapped, even on a hit limit or failure.
-        ParallelReadSlot spare;
-        auto *current=&slots[0],*following=&spare;
-        auto read_front=[&](ParallelReadSlot *slot,std::size_t begin) {
-            return slot->read(begin,begin+std::min(gpu_step,length-begin),length,options.context,ahead,origin);
-        };
-        std::optional<NextRead<decltype(read_front),ParallelReadSlot *>> prefetch;
-        if (accelerated && open_front(spare,1)) {
-            prefetch.emplace(read_front);
-            prefetch->start(current,resume);
-        }
+        if (!prepare_readers()) return false;
         // No extra pass over a selective file: each reader can hash its
         // 512 KiB leaf while it is hot. The first mask only decides
         // scheduling. A complete digest is still mandatory on publication.
@@ -1717,40 +1517,14 @@ struct FileSearch {
 #endif
             }
         }
-        std::size_t wave=0;
         while (resume<length) {
-            const auto start=resume+(accelerated ? std::min(gpu_step,length-resume) : 0);
-            const auto n=start==length ? 0 : std::min<std::size_t>(count-accelerated,1+(length-start-1)/step);
-            const auto prefix=[&] {
-                if (!accelerated) return false;
-                if (prefetch) {
-                    if (!prefetch->finish()) return true;
-                    if (n*step<length-start) prefetch->start(following,start+n*step);
-                } else if (!read_front(current,resume)) return true;
-                gpu_prefix(current->bytes,origin+current->base,current->begin,current->end);
-                return stats.limit_reached;
-            };
-            const auto active=accelerated && wave<revisit.size() ? revisit[wave] : UINT32_MAX;
-            ++wave;
-            if (!active || !n) prefix();
-            else plan.readers->each_index(n,[&](std::size_t i) noexcept {
-                if (active&(1u<<i)) read_probe(slots[i+accelerated],start+i*step,i);
-            },prefix);
-            if (stats.limit_reached) return true;
-            if (accelerated && current->bytes.empty()) return false;
-            if (prefetch) std::swap(current,following);
-            if (!active) {
-                resume=start+std::min(n*step,length-start);
-                continue;
-            }
-            resume=start;
-            double elapsed=0;
+            const auto start=resume;
+            const auto n=std::min<std::size_t>(count,1+(length-start-1)/step);
+            plan.readers->each_index(n,[&](std::size_t i) noexcept {
+                read_probe(slots[i],start+i*step,i);
+            });
             for (std::size_t i=0;i<n;++i) {
-                if (!(active&(1u<<i))) {
-                    resume+=std::min(step,length-resume);
-                    continue;
-                }
-                const auto &slot=slots[i+accelerated];
+                const auto &slot=slots[i];
                 if (slot.bytes.empty()) return false;
                 if (build) {
                     if (build->stamp) build->stamp->append(slot.base+slot.begin,digests[i]);
@@ -1762,14 +1536,7 @@ struct FileSearch {
                 if (slot.first<slot.end) cpu_window(slot.bytes,origin+slot.base,slot.first,slot.end);
                 if (stats.limit_reached) return true;
                 resume=slot.base+slot.end;
-                elapsed+=slot.compute_ms;
             }
-            if (!measure || resume==length) continue;
-            // Exclude file reads from the estimate. A slow disk alone gives
-            // no reason to start a compiler or add transfers over PCIe.
-            compute_ms+=elapsed/static_cast<double>(count);
-            if (!opening) opening=SearchLaunch::profitable(compute_ms,resume,length-resume);
-            if (opening && gpu::Device::poll(options.gpu,true)) return false;
         }
         return true;
     }
@@ -1781,7 +1548,6 @@ struct FileSearch {
     bool read_windows(std::size_t length,std::size_t ahead,Visit visit,const ByteRanges *ranges=nullptr,
                       [[maybe_unused]] IndexBuilder *build=nullptr) {
         auto buffered=[&](auto seek,auto read,std::size_t resume,const ByteRanges *selected_ranges) {
-            if (selected_ranges) set_candidates(*selected_ranges);
             std::vector<std::uint8_t> buffer;
             auto scan_range = [&](std::size_t begin, std::size_t last) {
                 auto base = begin - std::min(begin, options.context);
@@ -1789,9 +1555,9 @@ struct FileSearch {
                     return false;
                 std::size_t kept = 0;
                 while (begin < last) {
-                    // Feed full tiles once a queue or a worker group is active.
+                    // Feed full tiles once a worker group is active.
                     // Reuse the same input buffer and its cross-window suffix.
-                    const auto step = plan.gpu_patterns || plan.workers ? gpu_window_size : cpu_window_size;
+                    const auto step = plan.workers ? batch_window_size : cpu_window_size;
                     const auto end = begin + std::min(step, last - begin);
                     const auto wanted = end - base + std::min(ahead, length - end);
                     if (buffer.size() < wanted)
@@ -1824,7 +1590,7 @@ struct FileSearch {
 #ifdef _WIN32
         const auto original=mapped && mapped->valid() ? mapped->native_handle() : INVALID_HANDLE_VALUE;
         if (!ranges && search_detail::exceeds_physical_memory(length) &&
-            search_detail::scan_large_disk_file<block_size, gpu_window_size>(
+            search_detail::scan_large_disk_file<block_size, batch_window_size>(
                 path, length, ahead, options.context, resume, [&](auto bytes, auto origin, auto first, auto last) {
                     visit(bytes, origin, first, last);
                     return stats.limit_reached;

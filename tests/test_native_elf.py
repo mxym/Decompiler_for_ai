@@ -685,7 +685,7 @@ def check_entry_move_list_geometry(exe, root):
      "variable":("48 29 cc","48 01 cc",None,"sub rsp, rcx"),
     }
     def run(exe,path,mode,cmds):
-     out=subprocess.check_output([exe,path, "--json=v1",mode,"--gpu=off"],input=("\n".join(cmds)+"\n").encode())
+     out=subprocess.check_output([exe,path, "--json=v1",mode],input=("\n".join(cmds)+"\n").encode())
      ans=list(map(json.loads,out.splitlines())); scope=None
      for r in ans:
         if r.pop("scope_ref",None)=="prev": r["scope"]=scope

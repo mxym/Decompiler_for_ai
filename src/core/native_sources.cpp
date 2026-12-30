@@ -83,7 +83,7 @@ struct RowSources {
         if (compact && row.compact_count>1 && row.kind!=Kind::CallSetup && row.kind!=Kind::SwitchPage)
             count=row.compact_count;
         else switch (row.kind) {
-        case Kind::MoveList: case Kind::Stack: case Kind::Update: case Kind::ReturnValue:
+        case Kind::Expression: case Kind::MoveList: case Kind::Stack: case Kind::Update: case Kind::ReturnValue:
             count=row.count;
             break;
         case Kind::Vector:

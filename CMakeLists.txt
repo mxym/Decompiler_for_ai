@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Decompiler_for_AI VERSION 0.4.0 LANGUAGES C CXX)
+project(Decompiler_for_AI VERSION 0.5.0 LANGUAGES C CXX)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -27,11 +27,7 @@ set_source_files_properties(third_party/miniz/miniz.c PROPERTIES COMPILE_DEFINIT
 target_compile_definitions(dfa_vendors PUBLIC ZYDIS_STATIC_BUILD=1 ZYAN_STATIC_BUILD=1)
 target_include_directories(dfa_vendors SYSTEM PUBLIC third_party/zydis third_party/miniz third_party/abseil)
 
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/core/analysis.cl)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/core/analysis.cl" DFA_CL_SOURCE)
-configure_file(cmake/gpu_source.hpp.in generated/gpu_source.hpp @ONLY)
 add_library(dfa_core STATIC
-    src/core/gpu_device.cpp
     src/core/session_search.cpp
     src/core/native_flow.cpp
     src/core/cfg/transfer_coverage.cpp
@@ -45,8 +41,11 @@ add_library(dfa_core STATIC
     src/core/lifecycle_roots.cpp
     src/core/display/rust_symbol.cpp
     src/core/display/native_display.cpp
+    src/core/display/vector_display.cpp
+    src/core/ir/local_expressions.cpp
     src/core/display/compiler_noise.cpp
     src/core/discovery/catalog_discovery.cpp
+    src/core/discovery/context.cpp
     src/core/native_apx.cpp
     src/core/native_call.cpp
     src/core/native_call_inputs.cpp
@@ -64,6 +63,7 @@ add_library(dfa_core STATIC
     src/core/native_frame.cpp
     src/core/native_decompile.cpp
     src/core/native_debug.cpp
+    src/core/debug/names.cpp
     src/core/native_elf.cpp
     src/core/native_elf_relocations.cpp
     src/core/native_elf_exception.cpp
@@ -78,6 +78,7 @@ add_library(dfa_core STATIC
     src/core/native_function.cpp
     src/core/native_sources.cpp
     src/core/native_function_transfers.cpp
+    src/core/cfg/candidate_arms.cpp
     src/core/native_target_page.cpp
     src/core/native_callback_writes.cpp
     src/core/native_dispatch_targets.cpp
@@ -134,8 +135,8 @@ add_library(dfa_core STATIC
 )
 add_library(dfa::core ALIAS dfa_core)
 find_package(Threads REQUIRED)
-target_include_directories(dfa_core PUBLIC include PRIVATE src/core third_party/opencl "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(dfa_core PRIVATE dfa_vendors Threads::Threads ${CMAKE_DL_LIBS})
+target_include_directories(dfa_core PUBLIC include PRIVATE src/core)
+target_link_libraries(dfa_core PRIVATE dfa_vendors Threads::Threads)
 target_compile_features(dfa_core PUBLIC cxx_std_20)
 if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
     set_source_files_properties(src/core/search_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
@@ -186,14 +187,6 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         target_link_options(dfa_rich_cycle_unit PRIVATE -static)
     endif()
     add_test(NAME rich_cycle_unit COMMAND dfa_rich_cycle_unit)
-    add_executable(dfa_gpu_decode_unit tests/gpu_decode_unit.cpp)
-    target_include_directories(dfa_gpu_decode_unit PRIVATE src/core third_party/opencl)
-    target_link_libraries(dfa_gpu_decode_unit PRIVATE dfa_core dfa_vendors)
-    if(MINGW)
-        target_link_options(dfa_gpu_decode_unit PRIVATE -static)
-    endif()
-    add_test(NAME gpu_decode_unit COMMAND dfa_gpu_decode_unit)
-    set_tests_properties(gpu_decode_unit PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(dfa_search_blocks_unit tests/search_blocks_unit.cpp)
     target_include_directories(dfa_search_blocks_unit PRIVATE src/core)
     target_link_libraries(dfa_search_blocks_unit PRIVATE dfa_core dfa_vendors)
@@ -203,7 +196,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME search_blocks_unit COMMAND dfa_search_blocks_unit)
     if(WIN32)
         add_executable(dfa_search_disk_unit tests/search_disk_unit.cpp)
-        target_include_directories(dfa_search_disk_unit PRIVATE src/core third_party/opencl)
+        target_include_directories(dfa_search_disk_unit PRIVATE src/core)
         target_link_libraries(dfa_search_disk_unit PRIVATE dfa_core dfa_vendors)
         if(MINGW)
             target_link_options(dfa_search_disk_unit PRIVATE -static)
@@ -218,19 +211,14 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        foreach(suite native_query native_apx runtime_image evidence_views search_ranges standalone native_elf native_elf_exits native_elf_split native_macho
+        foreach(suite native_query native_apx runtime_image evidence_views search_ranges cpu_queries standalone native_elf native_elf_exits native_elf_split native_macho
                       native_project native_debug native_fields native_large_fields native_pdb native_coff native_go native_callsite native_call_inputs native_stack_calls native_register_calls native_stride
                       native_alternatives native_paths native_rejoin native_dispatch native_state_dispatch native_integer_select native_flag_branch native_predicates native_loaded_conditions
                       native_frame native_spills native_returns native_exit native_notes native_sources
-                      native_slots native_stack_inputs native_object_transfers native_scalar_ssa native_integer_division native_outline native_switch_forms native_switch_matrix native_switch_closure native_resume native_export_loop native_export_xref native_seh sys_core_eh sys_core_abi sys_sysv_paths sys_core_debug sys_core_flow sys_core_dataflow sys_infra_cli e0_trust e0_contract e1_display_discovery sys_infra_cache sys_infra_strings sys_infra_formats sys_infra_search sys_switch sys_key_chains sys_cycles sys_elf sys_catalog sys_simd sys_float_order sys_guard_call sys_call_groups sys_submissions sys_cleanup_exit sys_import_setup sys_slices sys_series sys_target_page sys_class_views sys_library_views native_throw_flow native_flow_values native_origin_joins native_origin_slots native_transfer_paths native_dispatch_targets d_flow_cfg d_abi d_call_definitions d_stack_evidence d_flow_ssa d_flow_facts d_flow_flags d_flow_memory d_flow_float d_flow_dispatch)
+                      native_slots native_stack_inputs native_object_transfers native_scalar_ssa native_integer_division native_outline native_switch_forms native_switch_matrix native_switch_closure native_resume native_export_loop native_export_xref native_seh sys_core_eh sys_core_abi sys_sysv_paths sys_core_debug sys_core_flow sys_core_dataflow sys_infra_cli e0_trust e0_contract e1_display_discovery candidate_arms f2_names_header debug_names vector_display local_expressions function_context sys_infra_cache sys_infra_strings sys_infra_formats sys_infra_search sys_switch sys_key_chains sys_cycles sys_elf sys_catalog sys_simd sys_float_order sys_guard_call sys_call_groups sys_submissions sys_cleanup_exit sys_import_setup sys_slices sys_series sys_target_page sys_class_views sys_library_views native_throw_flow native_flow_values native_origin_joins native_origin_slots native_transfer_paths native_dispatch_targets d_flow_cfg d_abi d_call_definitions d_stack_evidence d_flow_ssa d_flow_facts d_flow_flags d_flow_memory d_flow_float d_flow_dispatch)
             add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py" $<TARGET_FILE:dfa>)
         endforeach()
-        foreach(accelerator off on)
-            add_test(NAME analysis_gpu_${accelerator} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_queries.py" $<TARGET_FILE:dfa> ${accelerator})
-        endforeach()
-        set_tests_properties(analysis_gpu_on PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)

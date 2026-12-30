@@ -89,6 +89,10 @@ void Catalog::read_names() {
         for (auto [name,at]:table.exported) names.push_back({at,Export,name});
         for (auto [name,at]:table.definitions()) names.push_back({at,Definition,name});
     }
+    for (const auto &row:debug::names(image).rows) {
+        names.push_back({row.at,Definition,row.text});
+        if (row.function) seeds.push_back(row.at);
+    }
     const auto &roots=lifecycle_roots(image);
     partial|=!roots.complete;
     for (const auto &root:roots.entries) {
@@ -356,23 +360,24 @@ NativeAnswer Catalog::sites(FlowSession &flow,const NativeRequest &request) {
     return result;
 }
 
-NativeAnswer Catalog::page(std::optional<FlowSession> &flow,GpuMode gpu,const NativeRequest &request,
+NativeAnswer Catalog::page(std::optional<FlowSession> &flow,const NativeRequest &request,
                            ReferenceIndex *index,ExceptionCache *exceptions,const std::filesystem::path &xref_cache) {
     if (request.mode==NativeMode::Sections) return discovery::section_page(image,request);
     if (request.mode==NativeMode::Strings) return discovery::string_page(image,request,index,xref_cache);
     if (request.mode==NativeMode::FunctionSummary) {
-        if (!flow) flow.emplace(image,gpu);
+        if (!flow) flow.emplace(image);
         return discovery::function_summary(image,*flow,request,exceptions);
     }
     if (request.mode==NativeMode::Switches) {
-        if (!flow) flow.emplace(image,gpu);
+        if (!flow) flow.emplace(image);
         return sites(*flow,request);
     }
     if (request.mode!=NativeMode::Imports) read_names();
     NativeAnswer result;
     const auto filter=request.location=="*" ? std::string_view{} : request.location;
     auto skip=request.skip;
-    bool incomplete=partial;
+    const bool include_debug=request.mode==NativeMode::Symbols || request.mode==NativeMode::Functions;
+    bool incomplete=partial || (include_debug && image.debug_names.partial);
     const auto append=[&](U32 at,std::string text,std::string_view raw=std::string_view{}) {
         if (skip) {--skip;return true;}
         if (result.lines.size()==request.limit) {
@@ -463,7 +468,7 @@ NativeAnswer Catalog::page(std::optional<FlowSession> &flow,GpuMode gpu,const Na
                     metrics_limited=true;
                     return false;
                 }
-                if (!flow) flow.emplace(image,gpu);
+                if (!flow) flow.emplace(image);
                 const auto metrics=discovery::function_metrics(image,*flow,{at,size ? std::optional(at+size) : std::nullopt});
                 steps+=metrics.instructions;
                 ++bodies;

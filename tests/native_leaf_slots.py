@@ -140,7 +140,7 @@ def check_fixed_stack_events(exe, root):
             expected = rendered
         assert rendered == expected, (padding, ordinary)
         compact = json.loads(subprocess.check_output(
-            [exe, path, "--json=v1", "--session", "--gpu=off"], input=b"explain 1010\n"))
+            [exe, path, "--json=v1", "--session"], input=b"explain 1010\n"))
         assert text(compact).replace(" ", "") == text(ordinary).replace(" ", ""), compact
         reads = [r["rva"] for r in raw["lines"] if "[rsp+0x28]" in r["text"]]
         assert reads == [0x1010, 0x101d+len(bytes.fromhex(padding))], raw
@@ -149,7 +149,7 @@ def check_fixed_stack_events(exe, root):
         declared = run(exe, path, ("explain 1010",), decl)[0]
         project = path.with_suffix(".dfa")
         declared_compact = json.loads(subprocess.check_output(
-            [exe, path, "--json=v1", "--session", "--gpu=off", "--project="+str(project)],
+            [exe, path, "--json=v1", "--session", "--project="+str(project)],
             input=b"explain 1010\n"))
         project.unlink()
         for named in (declared, declared_compact):
@@ -169,7 +169,7 @@ def check_fixed_stack_events(exe, root):
         path.write_bytes(fixture)
         ordinary, raw = run(exe, path, ("explain 1010 24", "asm func:1010 16"))
         compact = json.loads(subprocess.check_output(
-            [exe, path, "--json=v1", "--session", "--gpu=off"], input=b"explain 1010 24\n"))
+            [exe, path, "--json=v1", "--session"], input=b"explain 1010 24\n"))
         assert raw["lines"][2]["rva"] == 0x1016, raw
         assert raw["lines"][0]["text"] == "mov eax, [rsp+0x28]", raw
         assert raw["lines"][-2]["text"] == "add eax, [rsp+0x28]", raw
@@ -181,7 +181,7 @@ def check_fixed_stack_events(exe, root):
     path.write_bytes(fixture)
     ordinary, raw = run(exe, path, ("explain 1010 24", "asm func:1010 16"))
     compact = json.loads(subprocess.check_output(
-        [exe, path, "--json=v1", "--session", "--gpu=off"], input=b"explain 1010 24\n"))
+        [exe, path, "--json=v1", "--session"], input=b"explain 1010 24\n"))
     assert [r["rva"] for r in raw["lines"] if "[rsp+" in r["text"]] == [0x1010, 0x1016, 0x101a], raw
     for answer in (ordinary, compact):
         shown = text(answer).replace(" ", "").replace("0x28", "40").replace("0x30", "48")
@@ -197,7 +197,7 @@ def check_fixed_stack_events(exe, root):
         path.write_bytes(fixture)
         for mode in ("--session=full", "--session"):
             answer, raw = map(json.loads, subprocess.check_output(
-                [exe, path, "--json=v1", mode, "--gpu=off"],
+                [exe, path, "--json=v1", mode],
                 input=b"explain 1010 40\nasm func:1010 24\n").splitlines())
             assert raw["lines"][2]["rva"] == 0x1016 and raw["lines"][2]["text"] == raw_prefix, raw
             assert raw["lines"][0]["text"] == "mov eax, [rsp+0x28]", raw

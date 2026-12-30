@@ -193,7 +193,7 @@ def check(exe, root):
     pc = pc[1:]
 
     def run(cmd, *flags):
-        r = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *flags],
+        r = subprocess.check_output([exe, path, "--json=v1", "--session=full", *flags],
             input=("\n".join(cmd)+"\n").encode(), env=dict(os.environ, DFA_CACHE=str(root/"cache")), timeout=30)
         result = list(map(json.loads, r.splitlines()))
         assert len(result) == len(cmd)

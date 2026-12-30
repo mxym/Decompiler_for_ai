@@ -229,6 +229,8 @@ void print_header(std::span<const std::uint8_t> data, bool json, std::string_vie
             weak_hint ? "low-confidence format" : "",
             dump && !pe.valid ? "missing PE header" : "",
             overview && overview->partial_roots ? "incomplete lifecycle roots" : "",
+            overview && overview->incomplete_tail ? "incomplete file tail classification" : "",
+            overview && overview->incomplete_links() ? "incomplete PE link tables" : "",
             pdb.incomplete || (overview && overview->incomplete_pdb) ? "incomplete PDB records" : ""});
         out << "}\n";
     } else {

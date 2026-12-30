@@ -1,5 +1,4 @@
 #pragma once
-#include "dfa/gpu.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -16,7 +15,6 @@ struct SearchOptions {
     std::size_t context=48;
     std::uint32_t max_depth=0xffffffffu;
     bool chinese_labels=false;
-    GpuMode gpu=GpuMode::Auto;
     bool json_v2=false;
     bool big_only=false,little_only=false;
 };

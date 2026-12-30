@@ -65,6 +65,9 @@ PeInfo read_pe_layout(std::span<const std::uint8_t> data, PeDirectoryInfo *impor
         const auto rva = word<std::uint32_t>(p), size = word<std::uint32_t>(p + 4);
         return {rva != 0 && size != 0, rva, size};
     };
+    pe.file_image_end = std::max<std::uint64_t>(raw_end,first+40ull*sections);
+    const auto security = dir(4);
+    pe.certificate = {security.rva,security.size};
     pe.exception = dir(3);
     pe.debug = dir(6);
     pe.self_contained = !pe.debug.present && !word<std::uint32_t>(coff+12) &&
@@ -75,6 +78,47 @@ PeInfo read_pe_layout(std::span<const std::uint8_t> data, PeDirectoryInfo *impor
     pe.valid = true;
     return pe;
 }
+PeFileTail read_pe_file_tail(std::span<const std::uint8_t> data, const PeInfo &pe) {
+    using Status = PeCertificateStatus;
+    PeFileTail tail;
+    const auto image_end = pe.file_image_end;
+    if (image_end < data.size()) tail.overlay[0] = {image_end,data.size()-image_end};
+    const auto [offset,size] = pe.certificate;
+    if (!offset && !size) return tail;
+    if (!offset || !size) tail.certificate = Status::Malformed;
+    else if (offset > data.size() || size > data.size()-offset) tail.certificate = Status::OutOfBounds;
+    else if (offset < image_end) tail.certificate = Status::OverlapsImage;
+    else {
+        constexpr std::uint64_t alignment = 8, record_header = 8;
+        if (offset%alignment || size%alignment) {
+            tail.certificate = Status::Malformed;
+            return tail;
+        }
+        std::size_t entries = 0;
+        for (std::uint64_t pos = 0; pos < size;) {
+            if (entries == PeFileTailBudget::certificate_entries) {
+                tail.certificate = Status::Budget;
+                return tail;
+            }
+            // WIN_CERTIFICATE.dwLength includes its fixed header. Records
+            // advance to the next 8-byte boundary inside the declared table.
+            const auto length = word<std::uint32_t>(data.data()+offset+pos);
+            const auto stride = (std::uint64_t(length)+alignment-1)&~(alignment-1);
+            if (length < record_header || stride > size-pos) {
+                tail.certificate = Status::Malformed;
+                return tail;
+            }
+            pos += stride;
+            ++entries;
+        }
+        tail.certificate = Status::Unverified;
+        tail.certificate_entries = entries;
+        tail.overlay[0] = {image_end,offset-image_end};
+        tail.overlay[1] = {offset+size,data.size()-offset-size};
+    }
+    return tail;
+}
+
 std::string pe_section_label(const PeSection &section) {
     auto name = section.name;
     for (auto &c : name) if (static_cast<unsigned char>(c) < 32 || static_cast<unsigned char>(c) > 126) c = '?';

@@ -423,7 +423,7 @@ def run(exe, directory):
 
     def query(data, *commands):
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=("\n".join(commands)+"\n").encode(), timeout=20)
         answers = list(map(json.loads, result.splitlines()))
         assert len(answers) == len(commands)
@@ -477,7 +477,7 @@ def run(exe, directory):
         assert single["lines"][0]["rva"] == cases[1], single
         for at, valid in ((cold+4, True), (cases[1], True), (cold, False), (cold+5, False)):
             fragment = subprocess.run([exe, path, f"--explain={hot:x}", f"--from={at:x}",
-                "--native-limit=4", "--gpu=off"], capture_output=True, timeout=20)
+                "--native-limit=4"], capture_output=True, timeout=20)
             if valid:
                 assert fragment.returncode == 0 and f"+0x{at:x}".encode() in fragment.stdout, fragment
             else:
@@ -559,7 +559,7 @@ def check_one_paid_return_arm(exe, tmp):
         path.write_bytes(framed([(caller,prefix+probe,""),(helper,callee,""),(child,first,"")]))
         command=f"origin {caller+len(prefix):x},eax\n"
         for mode in ("--session=full", "--session"):
-            result = subprocess.run([exe,path,mode,"--json=v1","--gpu=off"], input=command.encode(),
+            result = subprocess.run([exe,path,mode,"--json=v1"], input=command.encode(),
                                     capture_output=True, check=True, timeout=20)
             assert not result.stderr, result.stderr
             reply=json.loads(result.stdout)
@@ -590,7 +590,7 @@ def check_one_paid_return_arm(exe, tmp):
     path = tmp / "return-arm-budget.elf"
     path.write_bytes(framed([(caller,front+probe,""),(helper,callee,""),(backward_child,first,"")]))
     for mode in ("--session=full", "--session"):
-        raw = subprocess.check_output([exe,path,mode,"--json=v1","--gpu=off"], input=b"origin 1009,eax\n")
+        raw = subprocess.check_output([exe,path,mode,"--json=v1"], input=b"origin 1009,eax\n")
         reply = json.loads(raw)
         assert [row["rva"] for row in reply["lines"]] == [caller+4], reply
         assert "callee result unresolved" in reply["scope"] and "other paths not proved" not in reply["scope"], reply

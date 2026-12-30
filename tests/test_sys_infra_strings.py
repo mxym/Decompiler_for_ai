@@ -73,7 +73,7 @@ def check(exe, root):
 
     def session(raw, *commands):
         path.write_bytes(raw)
-        result = subprocess.run([exe, path, "--session", "--json=v2", "--gpu=off"],
+        result = subprocess.run([exe, path, "--session", "--json=v2"],
                                 input=("\n".join(commands) + "\n").encode(), capture_output=True,
                                 check=True, timeout=30, env=env)
         pages = [json.loads(line) for line in result.stdout.splitlines()]

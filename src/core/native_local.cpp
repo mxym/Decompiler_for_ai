@@ -1065,7 +1065,7 @@ struct StackPath : StackPrefix {
         // SysV integer and vector arguments use separate sets of registers.
         // The stack address alone cannot determine a source argument number.
         if (image.sysv_abi() || image.go_code(entry) || image.vectorcall_entry(entry))
-            return std::string(value_known ? " ; entry " : " ; at entry ")+"[rsp+0x"+hex_rva(address)+"]";
+            return std::string(value_known ? " ; entry " : " ; at entry ")+(image.legacy_text ? "[rsp+0x" : "[rsp+$")+hex_rva(address)+"]";
         auto text=std::string(value_known ? " ; Win64 arg" : " ; at Win64 arg")+std::to_string(arg)+" slot";
         if (address%8) text+="+"+std::to_string(address%8);
         return text;
@@ -7407,7 +7407,7 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
                 if (effects.conditional) text+=" (conditional write)";
                 else if (partial) text+=" (partial register write)";
                 if (effects.stack_adjust==16 && id!=4)
-                    text+=id==effects.stack_next ? " ; slot [rsp+8]" : " ; slot [rsp]";
+                    text+=id==effects.stack_next ? (image.legacy_text ? " ; slot [rsp+8]" : " ; slot [rsp+$8]") : " ; slot [rsp]";
                 evidence(previous,std::move(text));
                 if (effects.conditional || partial) {
                     if (origin) origin->uncertain=true;

@@ -108,7 +108,7 @@ bool matches(View name,View filter) {
     return true;
 }
 
-FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange range) {
+FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange range,ContextData *data) {
     FunctionMetrics result;
     if (range.end && *range.end>range.start) result.size=*range.end-range.start;
     const auto *code=&flow.catalog_listing(range);
@@ -126,7 +126,7 @@ FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange 
     append_return_gap(returns,image,code->ops);
     if (!returns.empty()) note_incomplete(result.partial,returns.substr(2));
     TailEdges tails(image,range,*code);
-    std::unordered_set<U32> switches,strings;
+    std::unordered_set<U32> switches,strings,targets;
     for (const auto &[ip,table]:code->switches) if (!table.targets.empty()) switches.insert(ip);
     for (const auto &[ip,table]:code->byte_tables) switches.insert(ip);
     for (const auto &[ip,table]:code->conditional_tables)
@@ -145,7 +145,16 @@ FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange 
             decoded.length!=op.length || decoded.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
         for (unsigned j=0;j<decoded.operand_count_visible;++j) {
             const auto at=xref::static_address(image,op.ip,decoded,operands[j]);
-            if (at && !strings.contains(*at) && !image.literal(*at).empty()) strings.insert(*at);
+            if (!at || strings.contains(*at)) continue;
+            const auto literal=image.literal(*at);
+            if (!literal.empty()) strings.insert(*at);
+            if (!data || operands[j].type!=ZYDIS_OPERAND_TYPE_MEMORY || targets.contains(*at)) continue;
+            if (targets.size()>=context_rows_per_source) { data->limited=true; continue; }
+            targets.insert(*at);
+            auto text="data 0x"+hex_rva(*at);
+            if (auto name=debug::label(image,*at,false,256); !name.empty()) text+=" "+name;
+            if (!literal.empty()) text+=" "+literal;
+            data->rows.push_back({op.ip,std::move(text)});
         }
     }
     result.switches=static_cast<U32>(switches.size());
@@ -153,7 +162,7 @@ FunctionMetrics function_metrics(const Image &image,FlowSession &flow,FlowRange 
     return result;
 }
 
-NativeAnswer function_summary(const Image &image,FlowSession &flow,const NativeRequest &request,ExceptionCache *exceptions) {
+NativeAnswer function_summary(const Image &image,FlowSession &flow,const NativeRequest &request,ExceptionCache *exceptions,ContextData *data) {
     NativeAnswer answer;
     const auto at=image.resolve(request.location.empty() ? View("entry") : request.location);
     if (!at || image.at(*at,true).empty()) {
@@ -162,8 +171,9 @@ NativeAnswer function_summary(const Image &image,FlowSession &flow,const NativeR
     }
     const auto owner=image.function_home(*at);
     const auto range=owner ? FlowRange{owner->first,owner->second} : FlowRange{*at,{}};
-    auto metrics=function_metrics(image,flow,range);
+    auto metrics=function_metrics(image,flow,range,data);
     auto raw=image.display_name(range.start,1024);
+    if (raw.empty()) raw=debug::label(image,range.start,true,256);
     auto name=short_symbol(raw);
     if (name.empty()) name=raw.empty() ? "sub_"+hex_rva(range.start) : raw;
     std::string label=name+" "+(metrics.size ? std::to_string(metrics.size)+" B" : "size=unknown")+

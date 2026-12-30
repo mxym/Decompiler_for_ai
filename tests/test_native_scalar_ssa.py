@@ -15,7 +15,7 @@ from test_native_query import eval_u32, program
 
 
 def query(exe, path, commands):
-    output = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+    output = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                      input=("\n".join(commands)+"\n").encode())
     rows = [json.loads(line) for line in output.splitlines()]
     assert len(rows) == len(commands) and not any("error" in row for row in rows), rows

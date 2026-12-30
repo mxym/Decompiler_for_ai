@@ -226,7 +226,7 @@ def check_slot_queries(exe, root):
     def run_slot(data, *commands):
         path.write_bytes(data)
         text = ("\n".join(commands) + "\n").encode()
-        lines = subprocess.check_output([exe, path, "--json=v1", "--gpu=off", session], input=text, timeout=20)
+        lines = subprocess.check_output([exe, path, "--json=v1", session], input=text, timeout=20)
         pages = list(map(json.loads, lines.splitlines()))
         for i, reply in enumerate(pages):
             if reply.pop("scope_ref", None) == "prev":
@@ -392,7 +392,7 @@ def run(exe, root):
         queries = ["asm func:entry", "explain entry", "explain detail=full entry", "xref 1080", *extra]
         if name.startswith("owner-"):
             queries[:3] = [q+" 96" for q in queries[:3]]
-        output = subprocess.check_output([exe, path, "--json=v1", "--gpu=off", "--session=full"],
+        output = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                          input=("\n".join(queries) + "\n").encode(), timeout=20)
         pages = list(map(json.loads, output.splitlines()))
         proven = name in ("constructed-bp", "constructed-bx")
@@ -619,7 +619,7 @@ def run(exe, root):
         site = 0x1000 if options.get("direct") else 0x100b
         requests = [session_row(command, "entry"),f"explain {site:x}[*]",f"explain {site:x}[0x{writes[0]:x}]",
                     "xref 1080", "xref 1090"]
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=("\n".join(requests)+"\n").encode(), timeout=20)
         view, listing, selection, first, second = map(json.loads, result.splitlines())
         assert ("retained" in str(view["lines"]))==bool(expected), (n, view)
@@ -652,7 +652,7 @@ def run(exe, root):
         path = root / f"setter-{n}.exe"
         path.write_bytes(data)
         site = 0x1000 if direct else 0x100b
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=f"asm func:entry\nexplain {site:x}[*]\nxref 1080\n".encode(), timeout=20)
         view, listing, refs = map(json.loads, result.splitlines())
         text = str(view["lines"])
@@ -693,7 +693,7 @@ def run(exe, root):
             struct.pack_into("<I", data, 0x98+140, 24)
         path = root / f"private-setter-{n}.exe"
         path.write_bytes(data)
-        output = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        output = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=b"asm func:entry\nexplain 1000[*]\nxref 1080\n", timeout=20)
         view, listing, refs = map(json.loads, output.splitlines())
         text = str(view["lines"])
@@ -760,7 +760,7 @@ def run(exe, root):
     path = root / "many-layouts.exe"
     path.write_bytes(many)
     commands = f"asm func:1100 200\nexplain {tail:x}[*] 1\nnext\nexplain {tail:x}[0x2140]\n"
-    pages = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands.encode(), timeout=20)
+    pages = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=commands.encode(), timeout=20)
     view, a, b, choice = map(json.loads, pages.splitlines())
     assert "2 exported descriptor mappings" in str(view["lines"]), view["lines"][-3:]
     assert a["lines"] + b["lines"] == both["lines"], (a, b)
@@ -788,7 +788,7 @@ def run(exe, root):
         path.write_bytes(mixed)
         command = "calls" if call else "asm func:"
         commands = session_row(command, "entry 64") + f"\nexplain {site:x}[*]\nexplain {site:x}[0x2140]\nxref 1090\n"
-        out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands.encode(), timeout=20)
+        out = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=commands.encode(), timeout=20)
         view, listed, selected, refs = map(json.loads, out.splitlines())
         assert "2 exported descriptor mappings" in str(view["lines"]), (name, view)
         assert [v["rva"] for v in listed["lines"]] == [0x1080,0x1090], (name, listed)
@@ -1041,7 +1041,7 @@ def run(exe, root):
     struct.pack_into("<I", data, 0x854, 0x100b)
     path = root / "forward-call.exe"
     path.write_bytes(data)
-    output = subprocess.check_output([exe, path, "--json=v1", "--gpu=off", "--session=full"],
+    output = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
         input=b"asm func:entry\nexplain 1007[*]\nxref 1080\n", timeout=20)
     body, mapping, refs = map(json.loads, output.splitlines())
     assert "retains Widget => +0x1080" in str(body["lines"]), body
@@ -1125,7 +1125,7 @@ def run(exe, root):
     for style, fixture in (("ms", ms_table), ("gnu", object_image)):
         path = root / f"{style}-virtual-call.exe"
         path.write_bytes(fixture(raw("48 8b 01 ff 50 08 c3")))
-        output = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        output = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
              input=b"calls entry\nasm func:entry\nexplain entry\nexplain detail=full entry\nxref 1080\n", timeout=20)
         *views, refs = map(json.loads, output.splitlines())
         for view in views:
@@ -1185,7 +1185,7 @@ def run(exe, root):
         if op == "15":
             queries.append("calls entry")
         queries.extend(("xref 20b0", "xref 1090"))
-        output = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        output = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                         input=("\n".join(queries)+"\n").encode(), timeout=20)
         *views, slot, placeholder = map(json.loads, output.splitlines())
         for view in views:

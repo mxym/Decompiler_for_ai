@@ -30,7 +30,7 @@ class Catalog {
     template<class Visit> void entries(U32 first,bool &incomplete,Visit &&visit);
 public:
     explicit Catalog(const Image &source) : image(source) {}
-    NativeAnswer page(std::optional<FlowSession> &flow,GpuMode gpu,const NativeRequest &request,
+    NativeAnswer page(std::optional<FlowSession> &flow,const NativeRequest &request,
                       ReferenceIndex *index=nullptr,ExceptionCache *exceptions=nullptr,
                       const std::filesystem::path &xref_cache={});
 };

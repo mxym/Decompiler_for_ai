@@ -68,7 +68,7 @@ def flatten(answer):
 
 
 def fetch(exe, path, commands):
-    run = subprocess.run([exe, path, "--json=v1", "--session", "--source-map", "--gpu=off"],
+    run = subprocess.run([exe, path, "--json=v1", "--session", "--source-map"],
                          input="".join(c + "\n" for c in commands).encode(),
                          capture_output=True, timeout=15, check=True)
     answers = [json.loads(line) for line in run.stdout.splitlines()]

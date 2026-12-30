@@ -34,7 +34,7 @@ def run(exe, root):
             commands.append(f"explain {jump:x}[*] 128")
             commands += ["next" for i in range(128, len(cases), 128)]
         commands += [f"explain {jump:x}[{i}] 3" for i in range(len(cases))]
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                          input=("\n".join(commands) + "\n").encode(), timeout=20)
         text, body, listing, refs, unused, *arms = map(json.loads, result.splitlines())
         for view in (text, body):
@@ -59,7 +59,7 @@ def run(exe, root):
         # Individual targets can still be proven on the first visit.
         # An open back edge must prevent publication of a complete table.
         path.write_bytes(data)
-        page = json.loads(subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        page = json.loads(subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                                   input=b"explain entry 128\n", timeout=20))
         assert "unresolved indirect jump" in page["scope"] and "switch (" not in str(page["lines"]), page
 
@@ -226,7 +226,7 @@ def run(exe, root):
                                    ("66 83 f8 05 77 3a", "98", "cwde")):
         data, jump = compressed(guard=guard, copy=copy)
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=(b"explain entry 1 4\nasm @1 1\nexplain detail=full entry 128\nasm func:entry 128\n"
                    b"explain entry 128\n"), timeout=20)
         page, raw, detail, listing, brief = map(json.loads, result.splitlines())
@@ -294,7 +294,7 @@ def run(exe, root):
     # A back edge that destroys the origin forbids an exhaustive switch.
     data[0x260:0x265] = bytes.fromhex("45 31 c0 eb ab")
     path.write_bytes(data)
-    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                   input=b"explain entry 128\nxref 1058\n", timeout=20)
     body, hole = map(json.loads, out.splitlines())
     assert "switch (" not in str(body["lines"]) and "partial" in body["scope"], body
@@ -469,7 +469,7 @@ def run(exe, root):
         data, left, right = folded(sibling=sibling)
         path.write_bytes(data)
         commands = f"explain entry 64\nexplain {left:x}[*] 8\nexplain {right:x}[*] 8\nxref 1050\nxref 1058\n"
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands.encode(), timeout=20)
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=commands.encode(), timeout=20)
         body, a, b, refs, unused = map(json.loads, result.splitlines())
         assert ("unresolved indirect jump" in body["scope"]) != valid, body
         for table in (a, b):
@@ -647,7 +647,7 @@ def run(exe, root):
     data, jump = relative(after="89 c9 31 c9")
     path.write_bytes(data)
     commands = f"explain {jump:x}[*] 8\nexplain {jump:x}[1] 1\nxref 1050\n"
-    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands.encode(), timeout=20)
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=commands.encode(), timeout=20)
     first, miss, refs = map(json.loads, out.splitlines())
     assert [line["rva"] for line in first["lines"]] == [0x1048], first
     assert "error" in miss and not refs["lines"], (miss, refs)
@@ -684,7 +684,7 @@ def run(exe, root):
         struct.pack_into("<ii", data, 0x400, 0x1048-0x2000, 0x1050-0x2000)
         if delta == 0xf6:
             path.write_bytes(data)
-            output = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            output = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                              input=b"explain entry 64\nxref 1050\n", timeout=20)
             body, edges = map(json.loads, output.splitlines())
             assert "switch (" not in str(body["lines"]) and not edges["lines"], (body, edges)
@@ -703,7 +703,7 @@ def run(exe, root):
     # JA then JAE are different. The second still excludes equality.
     data, jump = relative(after="73 59 89 c9")
     path.write_bytes(data)
-    result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+    result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                      input=b"asm func:entry 128\nxref 1050\n", timeout=20)
     listing, refs = map(json.loads, result.splitlines())
     assert 0x1050 not in {line["rva"] for line in listing["lines"]} and not refs["lines"], (listing, refs)
@@ -898,7 +898,7 @@ def run(exe, root):
     struct.pack_into("<II", interleaved, 0x98+136, 0x20e0, 24)
     struct.pack_into("<III", interleaved, 0x4ec, 0x1090, 0x10c0, 0)
     check(interleaved, 0x103e, cases=targets[:2])
-    other = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+    other = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                     input=b"xref 10b8\n", timeout=20)
     assert [(r["rva"], r["text"]) for r in json.loads(other)["lines"]] == [(0x10a5, "indirect-jump")]
 
@@ -1170,7 +1170,7 @@ def run(exe, root):
         slots = (0x1010, 0x1020, 0x1048 if intact else 0x2000, 0x1050, 0x1058, 0x1060)
         struct.pack_into("<6Q", data, 0x300, *(0x400000+ip for ip in slots))
         path.write_bytes(data)
-        replies = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        replies = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=b"asm func:entry 128\nexplain 1014[*] 1\nnext\nexplain 1014[2] 3\nxref 1050\nxref 1058\n",
             timeout=20)
         listing, first, second, beyond, refs, next_table = map(json.loads, replies.splitlines())
@@ -1240,7 +1240,7 @@ def run(exe, root):
         path.write_bytes(data)
         commands = (f"asm func:rva:1000 128\nexplain {jump:x}[*] 2\nnext\nexplain {jump:x}[4] 3\n"
                     f"fields rva:1000 128\nxref 1018\nxref 1068\n")
-        output = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        output = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                          input=commands.encode(), timeout=20)
         return jump, first, list(map(json.loads, output.splitlines()))
 
@@ -1294,7 +1294,7 @@ def run(exe, root):
         data[0x240:0x246] = bytes([0xe9 if branch else 0xe8])+struct.pack("<i", 0x23)+b"\xc3"
         data[0x268] = 0xc3
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=f"asm func:entry 128\nexplain {jump:x}[*] 128\nxref 1050\n".encode(), timeout=20)
         listing, table, refs = map(json.loads, result.splitlines())
         assert all(r["rva"] < 0x1050 for r in listing["lines"]), listing
@@ -1332,7 +1332,7 @@ def run(exe, root):
             data[0x200+offset:0x202+offset] = bytes([0xeb, (0x30-offset-2)&255])
         data[0x270] = 0xc3
         path.write_bytes(data)
-        listing, table = map(json.loads, subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        listing, table = map(json.loads, subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=f"asm func:entry 128\nexplain {jump:x}[*] 8\n".encode(), timeout=20).splitlines())
         assert ("partial" not in listing["scope"]) == exact, listing
         assert [r["rva"] for r in table.get("lines", [])] == list(absolute_cases), table
@@ -1352,7 +1352,7 @@ def run(exe, root):
                 data[0x200+case:0x200+case+len(code)] = code
             data[0x270:0x275] = bytes.fromhex("41 8b 40 28 c3")
             path.write_bytes(data)
-            fields = json.loads(subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            fields = json.loads(subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                                 input=b"fields 1000 128\n", timeout=20))
             suffix = " (first pass)" if loop and clobber else ""
             # CMP AL,3 consumes the byte loaded by MOVZX. A first-pass
@@ -1371,7 +1371,7 @@ def run(exe, root):
         data[0x248:0x24e] = bytes.fromhex("41 8b 40 18 eb b5")
         data[0x250:0x257] = bytes.fromhex("e8 ab ff ff ff " + ("eb ac" if back else "c3 cc"))
         path.write_bytes(data)
-        fields = json.loads(subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        fields = json.loads(subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                             input=b"fields 1000 128\n", timeout=20))
         suffix = " (first pass)" if back else ""
         assert [(v["rva"], v["text"]) for v in fields["lines"]] == [
@@ -1608,7 +1608,7 @@ def run(exe, root):
         commands = b"fields entry 128\nexplain entry 128\nfields entry 128\nfields entry 1\n"
         if len(expected) > 1:
             commands += b"next\n"
-        out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands, timeout=20)
+        out = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=commands, timeout=20)
         first, view, again, *pages = map(json.loads, out.splitlines())
         assert first == again and ("partial:" in first["scope"]) == partial, first
         assert ("partial:" in view["scope"]) == partial and "first pass" not in str(view), view
@@ -1665,7 +1665,7 @@ def run(exe, root):
         struct.pack_into("<III", wrapped, 0x498+12*i, 0x1000+offset, 0x1000+offset+len(caller), 0x20c8)
     path.write_bytes(wrapped)
     commands = b"fields 10b0\nfields 10c8\nfields 10e0\nfields 10b0\nfields entry\n"
-    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands, timeout=20)
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=commands, timeout=20)
     one, two, zero, again, callee = map(json.loads, out.splitlines())
     assert one == again and not zero["lines"], (one, again, zero)
     for rows, arg, offset, call in ((one, 1, 32, 0x10b8), (two, 2, 0, 0x10d0)):

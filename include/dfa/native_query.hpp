@@ -1,5 +1,4 @@
 #pragma once
-#include "dfa/gpu.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -40,6 +39,10 @@ struct NativeLine {
     // Keep the actual subscript, including non-contiguous 32-bit indices.
     std::uint32_t state_value = 0;
     std::string raw_name{};
+    // Internal provenance, independent of labels or user-provided text.
+    enum class Field { None, Observed, Conditional, Conflicting };
+    Field field=Field::None;
+    bool forwarded=false;
 };
 
 // One group per rendered block. Each newline-separated text row owns
@@ -99,6 +102,8 @@ struct NativeAnswer {
     std::vector<NativeSourceMap> sources;
     bool src_truncated = false;
     std::string entry_hint{};
+    // Conditional previews follow the last ordinary body row.
+    std::uint32_t arm_site=0,arm_base=0;
     std::uint32_t rows_consumed(std::uint32_t limit) const {
         return preview_body_rows.value_or(limit-outline_rows);
     }
@@ -150,7 +155,7 @@ struct NativeRequest {
 using SessionLookup = std::function<NativeAnswer(const NativeRequest &)>;
 using SessionVisitor = std::function<NativeAnswer(const SessionLookup &)>;
 NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode mode, const SessionVisitor &visitor,
-                                  GpuMode gpu = GpuMode::Auto, bool search_ignore_case = false,
+                                  bool search_ignore_case = false,
                                   const std::filesystem::path &project = {}, std::string_view module = {},
                                   std::string_view initial_location = {}, bool legacy_text=false);
 using NativeLookup = std::function<NativeAnswer(std::string_view)>;

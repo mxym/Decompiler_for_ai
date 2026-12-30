@@ -27,20 +27,16 @@ class ParallelReadSlot {
 public:
     std::span<const std::uint8_t> bytes;
     std::size_t base=0,begin=0,end=0,first=0;
-    double compute_ms=0;
     ParallelReadSlot()=default;
     ParallelReadSlot(const ParallelReadSlot &)=delete;
     ParallelReadSlot &operator=(const ParallelReadSlot &)=delete;
     ~ParallelReadSlot() { if (file_!=INVALID_HANDLE_VALUE) CloseHandle(file_); }
-    bool open(HANDLE original,std::size_t capacity,std::span<std::uint8_t> host={}) {
+    bool open(HANDLE original,std::size_t capacity) {
         file_=ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,0);
         if (file_==INVALID_HANDLE_VALUE) return false;
-        if (host.size()<capacity) {
-            owned_.reset(new(std::nothrow) std::uint8_t[capacity]);
-            if (!owned_) return false;
-            host={owned_.get(),capacity};
-        }
-        data_=host.first(capacity);
+        owned_.reset(new(std::nothrow) std::uint8_t[capacity]);
+        if (!owned_) return false;
+        data_={owned_.get(),capacity};
         return true;
     }
     bool read(std::size_t lo,std::size_t hi,std::size_t length,std::size_t context,std::size_t ahead,

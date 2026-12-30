@@ -9,6 +9,7 @@
 
 namespace dfa::native {
 struct Image;
+namespace debug {struct Names;}
 
 class DebugTypes {
 public:
@@ -130,6 +131,7 @@ public:
         std::vector<Register> registers;
         std::map<std::uint32_t,std::vector<Field>> pointees;
     };
+    static void names(const Image &,debug::Names &);
     explicit DebugTypes(const Image &image);
     bool available() const {return state!=nullptr;}
     ~DebugTypes();

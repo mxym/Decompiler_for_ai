@@ -5066,11 +5066,15 @@ static std::string call_number(std::uint64_t value) {
     return value<1000 ? std::to_string(value) : "0x"+hex_rva(value);
 }
 
-static std::string call_literal(const FunctionCode::KnownCall &site,unsigned index,bool show_frame_addresses=false) {
+static std::string stack_location(const Image &image,std::uint64_t offset) {
+    return image.legacy_text ? "rsp+"+std::to_string(offset) : "rsp+$"+hex_rva(offset);
+}
+
+static std::string call_literal(const Image &image,const FunctionCode::KnownCall &site,unsigned index,bool show_frame_addresses=false) {
     if (!site.literals || !(site.literals->mask&(1u<<index))) return {};
     const auto value=site.literals->values[index];
     if (site.literals->stack_addresses&(1u<<index))
-        return show_frame_addresses ? "rsp+"+std::to_string(value) : std::string{};
+        return show_frame_addresses ? stack_location(image,value) : std::string{};
     return call_number(value);
 }
 
@@ -6113,7 +6117,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
             if (const auto addr=local_address(i))
                 add(writes.assigned[i],ZydisRegisterGetString(slots(image)[i]),"image+0x"+hex_rva(*addr));
         if (writes.frame[i] && (wanted&(1u<<i)) && writes.assigned[i] && writes.assigned[i]<row_start)
-            add(writes.assigned[i],ZydisRegisterGetString(slots(image)[i]),"rsp+"+std::to_string(writes.frame[i]));
+            add(writes.assigned[i],ZydisRegisterGetString(slots(image)[i]),stack_location(image,writes.frame[i]));
         const auto bit=1u<<i;
         if (literals.mask&bit) {
             if (observed&bit) {
@@ -6210,7 +6214,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         auto source=value ? call_number(*value) : stack_store_source(image,code,store,false,&focus);
         if (source.empty()) continue;
         if (saved_stores&(1u<<i)) focus.saved=true;
-        add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",std::move(source));
+        add(writes.stack[i],"mem"+std::to_string(bits)+"["+stack_location(image,32+8*i)+"]",std::move(source));
     }
     if (!out.empty()) out+="]";
     return out;
@@ -6355,7 +6359,7 @@ CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &cod
                 site.literals->values[idx]!=pushed_number(*push.op)) break;
             if (!(bit(reg)&(read_after|written_after)) &&
                 dead_from(image,code,call.rva+call.op->ins.length,reg)) {
-                result.values[idx]=call_literal(site,idx);
+                result.values[idx]=call_literal(image,site,idx);
                 result.remove_rows|=3u<<i;
             }
             written_after|=bit(reg);
@@ -6398,7 +6402,7 @@ CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &cod
             if (pos!=args.end()) {
                 const auto index=static_cast<unsigned>(pos-args.begin());
                 const auto width=physical_width(site,index);
-                const auto literal=call_literal(site,index);
+                const auto literal=call_literal(image,site,index);
                 // The physical SysV list can mix independent integer,
                 // SSE and memory positions. Keep explicit extensions
                 // outside it, so the submitted GPR width stays visible.
@@ -6578,7 +6582,7 @@ static std::string stack_argument(const Image &image,const FunctionCode::KnownCa
     using Value=FunctionCode::KnownCall::PreparedValue;
     auto bits=site.stack[slot];
     const auto location=[&] {
-        return "mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*slot)+"]";
+        return "mem"+std::to_string(bits)+"["+stack_location(image,32+8*slot)+"]";
     };
     if (site.prepared_values) {
         const auto [kind,written,single_source,writer,raw]=(*site.prepared_values)[slot];
@@ -6624,7 +6628,7 @@ static std::string stack_argument(const Image &image,const FunctionCode::KnownCa
         case Value::Vector: return xmm_part({static_cast<unsigned>(raw),bits==32 ? 1u : 3u});
         case Value::Scalar: return scalar_argument(raw,bits);
         case Value::Address: {
-            auto value="rsp+"+std::to_string(raw);
+            auto value=stack_location(image,raw);
             return site.incomplete ? assignment(value) : value;
         }
         default: break;
@@ -6759,7 +6763,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     const unsigned constants=selected ? focus->present : 0;
     const auto frame_text=[&](unsigned index) {
         if (focus->saved_frames&(1u<<index)) focus->saved=true;
-        return "rsp+"+std::to_string(focus->frame[index]);
+        return stack_location(image,focus->frame[index]);
     };
     const bool physical=observed && (observed->incomplete || observed->sequence_setup);
     if (physical && expression && !observed->incomplete && !before_call) return {};
@@ -7106,7 +7110,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                     input=std::string(ZydisRegisterGetString(dst.reg.value))+"="+input;
                 focus->saved|=prior.saved_input;
             }
-            if (observed && !physical) if (auto literal=call_literal(*observed,slot,show_frame_addresses);!literal.empty()) {
+            if (observed && !physical) if (auto literal=call_literal(image,*observed,slot,show_frame_addresses);!literal.empty()) {
                 input=omit ? std::move(literal) : std::string(ZydisRegisterGetString(op.ops[0].reg.value))+"="+literal;
             }
         }
@@ -7159,7 +7163,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (frame&(1u<<i)) joined+=frame_text(i);
             else if (show_frame_addresses && observed && observed->literals &&
                 (observed->literals->stack_addresses&(1u<<i)) && !inputs[i].starts_with("rsp+"))
-                joined+=call_literal(*observed,i,true);
+                joined+=call_literal(image,*observed,i,true);
             else if (focus && (focus->projected_copies&(1u<<i))) {
                 if (const auto n=incoming(i)) {
                     joined+="entry.";
@@ -7199,7 +7203,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 joined+="="+call_number(focus->constants[i]);
                 continue;
             }
-            const auto literal=call_literal(site,i,show_frame_addresses);
+            const auto literal=call_literal(image,site,i,show_frame_addresses);
             if (!literal.empty() && !site.incomplete) {
                 if (!setup_count && !image.sysv_abi() && code.partial=="unresolved indirect jump") {
                     joined+=ZydisRegisterGetString(physical_register(slots(image)[i],bits));

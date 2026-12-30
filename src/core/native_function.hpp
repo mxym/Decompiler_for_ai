@@ -516,7 +516,7 @@ ScalarProgram ordered_scalars(const Image &,const FunctionCode &,std::uint32_t s
 // Rows refer to decoded instructions owned by this function's arena.
 enum class BodyRowKind : std::uint8_t {
     Text, Statement, CallSetup, ForwardCall, ReturnValue, FloatReturn, Assembly, ShortAssembly, Vector,
-    Update, PointerLoad, Copy, Stack, MoveList, Condition, LoadedCondition, FlagCondition, Select, SwitchPage, CaseUpdate
+    Update, PointerLoad, Copy, Stack, MoveList, Expression, Condition, LoadedCondition, FlagCondition, Select, SwitchPage, CaseUpdate
 };
 enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken, ElseIf, WhileTaken, BreakIf, BreakUnless, ContinueIf, LatchUnless };
 struct BodyRow {

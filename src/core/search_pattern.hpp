@@ -137,10 +137,6 @@ class Pattern {
                 out[count++]=static_cast<std::uint16_t>(exact_[i-1] | (unsigned(exact_[i])<<8));
         return count;
     }
-    void append_gpu_word(std::vector<std::uint16_t> &out) const {
-        for (std::size_t i = 0; i < size(); ++i)
-            out.push_back(exact_[i] | (std::uint16_t(fold_mask_[i] != 0) << 8));
-    }
     bool matches(const std::uint8_t *at) const {
         if (!ignore_case_)
             return std::memcmp(at, bytes_.data(), size()) == 0;

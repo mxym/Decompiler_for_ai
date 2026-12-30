@@ -35,7 +35,7 @@ def check_guard_actions(exe, root):
     data, _ = program([bytes.fromhex(mixed+"45 89 ca"+tail)])
     path.write_bytes(data)
     normal, = run(exe, path, ["explain 1000 1 3"])
-    out = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+    out = subprocess.check_output([exe, path, "--json=v1", "--session"],
                                   input=b"explain 1000 1 3\nasm @1 1\n", timeout=30)
     tight, raw = map(json.loads, out.splitlines())
     assert text(normal) == "if (ecx == edx || edx == [rax+8]) r10d=r9d", normal

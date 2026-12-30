@@ -15,7 +15,7 @@ from test_native_throw_flow import fixture as throw_image
 
 def session(exe, path, *commands, compact=False, errors=()):
     mode = "--session" if compact else "--session=full"
-    raw = subprocess.check_output([exe, path, "--json=v1", mode, "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", mode],
                                   input=("\n".join(commands)+"\n").encode(), timeout=30,
                                   env=dict(os.environ, DFA_CACHE=str(path.parent/"cache")))
     answers = list(map(json.loads, raw.splitlines()))

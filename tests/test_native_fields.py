@@ -37,7 +37,7 @@ def check_loaded_object(exe, root):
         return entry, site
 
     def read(*commands, typed=False):
-        args = [exe, path, "--json=v1", "--session", "--gpu=off"]
+        args = [exe, path, "--json=v1", "--session"]
         if typed:
             args.append("--project="+str(project))
         out = subprocess.check_output(args, env=env, input=("\n".join(commands)+"\n").encode(), timeout=30)
@@ -221,7 +221,7 @@ def check_home_inputs(exe, root):
         return addresses[2:]
 
     def session(commands, *args):
-        out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *args], env=env,
+        out = subprocess.check_output([exe, path, "--json=v1", "--session=full", *args], env=env,
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return list(map(json.loads, out.splitlines()))
 
@@ -385,7 +385,7 @@ def check_first_slot_inputs(exe, root):
     addr = addresses[1]
     queries = [f"fields {ip:x}" for ip in addresses[1:]]
     queries += [f"explain {addr:x}", f"fields {addr:x} 1", "next", f"explain {addr:x}"]
-    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], env=env,
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full"], env=env,
                                   input=("\n".join(queries)+"\n").encode(), timeout=30)
     *rows, before, first, second, after = map(json.loads, out.splitlines())
     assert len(rows) == len(cases)
@@ -521,7 +521,7 @@ def check_slot_writes(exe, root):
     entries = entries[2::2]
 
     def run(commands, *args):
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *args], env=env,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", *args], env=env,
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return list(map(json.loads, raw.splitlines()))
 
@@ -550,7 +550,7 @@ def check_joined_bases(exe, root):
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
     def ask(*commands, args=()):
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *args], env=env,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", *args], env=env,
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return list(map(json.loads, raw.splitlines()))
 
@@ -747,7 +747,7 @@ def check_pointer_choices(exe, root):
     path.write_bytes(data)
 
     def run(commands, *args):
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off", *args], env=env,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", *args], env=env,
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return list(map(json.loads, raw.splitlines()))
 
@@ -834,7 +834,7 @@ def check_bound_helpers(exe, root):
     addresses = write(bodies, range(1, len(bodies)))[1:]
 
     def query(*commands):
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], env=env,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"], env=env,
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return list(map(json.loads, raw.splitlines()))
 
@@ -895,7 +895,7 @@ def check_bound_helpers(exe, root):
         caller.extend(bytes.fromhex("48 83 c4 20 5b c3"))
         write(bodies+[caller], range(1, len(sites)-1), caller_info, callee_info)
         commands = f"fields {entry:x} 128\nfields {entry:x} 128\n"
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands.encode(),
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=commands.encode(),
                                       env=env, timeout=30)
         first, second = map(json.loads, raw.splitlines())
         assert first == second and "error" not in first and not first["limited"], first
@@ -938,7 +938,7 @@ def check_bound_helpers(exe, root):
     entries = install(order)
     for indices in (list(range(len(entries))), list(reversed(range(len(entries))))):
         commands = "".join(f"fields {entries[i]:x} 100\n" for i in indices)
-        replies = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], env=env,
+        replies = subprocess.check_output([exe, path, "--json=v1", "--session=full"], env=env,
                                           input=commands.encode(), timeout=30).splitlines()
         assert len(replies) == len(order)
         for i, reply in zip(indices, replies):
@@ -961,7 +961,7 @@ def check_bound_helpers(exe, root):
     jump = b"\xe9" + struct.pack("<i", target-entry-5)
     write(helpers + [jump], [1])
     commands = f"fields {entry:x}\nasm func:{target:x}\nfields {target:x}\nfields {entry:x}\n"
-    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], env=env,
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"], env=env,
                                   input=commands.encode(), timeout=30)
     via, listing, direct, repeated = map(json.loads, raw.splitlines())
     assert via == repeated and via["lines"] == direct["lines"], via
@@ -980,7 +980,7 @@ def check_bound_helpers(exe, root):
         _, (_, target, entry) = program(helpers + [b"\xc3"])
         jump = b"\xe9" + struct.pack("<i", target-entry-5)
         write(helpers + [jump], [1])
-        row = json.loads(subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], env=env,
+        row = json.loads(subprocess.check_output([exe, path, "--json=v1", "--session=full"], env=env,
                                                 input=f"fields {entry:x}\n".encode(), timeout=30))
         assert [x["text"] for x in row["lines"]] == [f"arg1+0x{k:x} read32" for k in expected], row
         assert "partial: callee" in row["scope"] and reason in row["scope"], row
@@ -1022,7 +1022,7 @@ def check_index_arithmetic(exe, root):
     # The generator knows the radix. 0x5760, for example, is unrelated
     # to the decimal JSON value 5760 (= 0x1680) emitted much earlier.
     commands = "".join(f"fields 0x{ip:x}\nexplain 0x{ip:x}\n" for ip in ips[1:])
-    raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session"],
                                   input=commands.encode(), timeout=60)
     lines = raw.splitlines()
     assert len(lines) == 2 * len(cases)
@@ -1034,7 +1034,7 @@ def check_index_arithmetic(exe, root):
 
 
 def index_views(exe, path, *commands):
-    raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=30)
     result = list(map(json.loads, raw.splitlines()))
     assert len(result) == len(commands)
@@ -1367,7 +1367,7 @@ def check_guarded_entry_slot(exe, root):
         struct.pack_into("<I",data,0x334,len(raw))
         path.write_bytes(data)
         for mode in ("--session=full","--session"):
-            output=subprocess.check_output([exe,path, "--json=v1",mode,"--gpu=off"],
+            output=subprocess.check_output([exe,path, "--json=v1",mode],
                 input=b"fields 1030 20\nfields 1030 1\nnext\n",env=env,timeout=30)
             full,first,tail=map(json.loads,output.splitlines())
             assert not full["limited"],full

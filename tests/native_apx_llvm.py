@@ -88,7 +88,7 @@ def check(exe, llvm_mc, root):
     path.write_bytes(data)
     commands = [session_row(command, f"rva:{ip:x} {len(group)}") for group, ip in zip(groups, starts)
                 for command in ("asm", "asm func:", "explain detail=full")]
-    raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+    raw = subprocess.check_output([exe, path, "--json=v1", "--session"],
                                   input=("\n".join(commands) + "\n").encode(), timeout=60)
     pages = raw.splitlines()
     assert len(pages) == len(commands)

@@ -27,9 +27,11 @@ public:
 
 // Bound a wire record to 16 physical rows or roughly 1 KiB between
 // statements. Never split an expression, its notes or its source set.
-inline bool new_block(std::string_view text,const BodyRow &row,std::size_t count) {
+inline bool new_block(std::string_view text,const BodyRow &row,std::size_t count,bool compact) {
     constexpr std::size_t max_rows=16,soft_bytes=1024;
     return count>=max_rows || text.size()>=soft_bytes || row.kind==BodyRowKind::SwitchPage ||
-           row.compact_label || row.text.starts_with("case ") || row.text.starts_with("default:");
+           (compact && row.compact_label) ||
+           (row.kind==BodyRowKind::Text && (row.text.starts_with("case ") || row.text.starts_with("default:") ||
+                                           (!compact && row.text.starts_with('L') && row.text.ends_with(':'))));
 }
 } // namespace dfa::native::display

@@ -1,4 +1,5 @@
 #include "rust_symbol.hpp"
+#include "dfa/utf8.hpp"
 
 #include <array>
 #include <charconv>
@@ -7,7 +8,11 @@
 namespace dfa::native::display {
 namespace {
 using View=std::string_view;
-constexpr std::size_t max_symbol_bytes=1024;
+// V0 can expand back-references, so preserve its existing input/output limit.
+constexpr std::size_t max_v0_symbol_bytes=1024;
+// Legacy decoding never expands the byte count. Match the PE export spelling
+// reader's 4096-byte range, including its NUL terminator.
+constexpr std::size_t max_legacy_symbol_bytes=4095;
 constexpr unsigned max_path_depth=32;
 constexpr unsigned max_parse_nodes=256;
 constexpr View ascii_identifier="_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -16,6 +21,26 @@ constexpr View hex_digits="0123456789abcdef";
 bool digit(char c) { return c>='0' && c<='9'; }
 bool letters(View part) {
     return !part.empty() && part.find_first_not_of(ascii_identifier)==part.npos;
+}
+
+bool legacy_escape(View code,std::string &name) {
+    constexpr std::array<View,8> tags{"SP","BP","RF","LT","GT","LP","RP","C"};
+    constexpr View chars="@*&<>(),";
+    for (std::size_t i=0;i<tags.size();++i) if (code==tags[i]) {
+        name+=chars[i];
+        return true;
+    }
+    if (!code.starts_with('u')) return false;
+    code.remove_prefix(1);
+    if (code.size()<2 || code.size()>6 || (code.size()>2 && code.front()=='0') ||
+        code.find_first_not_of(hex_digits)!=View::npos) return false;
+    std::uint32_t scalar=0;
+    const auto parsed=std::from_chars(code.data(),code.data()+code.size(),scalar,16);
+    if (parsed.ec!=std::errc{} || scalar<0x20 || (scalar>=0x7f && scalar<=0x9f) ||
+        (scalar>=0xd800 && scalar<=0xdfff) || scalar>0x10ffff) return false;
+    // Encode the validated Unicode scalar without changing the original raw name.
+    append_utf8_cp(name,scalar);
+    return true;
 }
 
 std::string rust_legacy(View raw) {
@@ -43,16 +68,7 @@ std::string rust_legacy(View raw) {
             else if (part.starts_with('$')) {
                 const auto close=part.find('$',1);
                 if (close==part.npos) return {};
-                const auto code=part.substr(1,close-1);
-                constexpr std::array<View,11> tags{"SP","BP","RF","LT","GT","LP","RP","C","u20","u27","u3b"};
-                constexpr View chars="@*&<>(), ';";
-                bool found=false;
-                for (std::size_t i=0;i<tags.size();++i) if (code==tags[i]) {
-                    name+=chars[i];
-                    found=true;
-                    break;
-                }
-                if (!found) return {};
+                if (!legacy_escape(part.substr(1,close-1),name)) return {};
                 part.remove_prefix(close+1);
             } else {
                 const char ch=part.front();
@@ -97,9 +113,9 @@ class V0 {
         const auto start=pos;
         if (!digit(peek())) return false;
         std::size_t count=0;
-        if (eat('0')) {
-            if (digit(peek())) return false;
-        } else {
+        // Nested anonymous namespaces have adjacent empty identifiers.
+        // Each zero consumes only its own production.
+        if (!eat('0')) {
             while (digit(peek())) {
                 count=count*10+unsigned(take()-'0');
                 if (count>input.size()) return false;
@@ -114,7 +130,7 @@ class V0 {
         return !punycode && (text.empty() || letters(text));
     }
     static bool append(std::string &result,View part) {
-        if (part.size()+result.size()>max_symbol_bytes) return false;
+        if (part.size()+result.size()>max_v0_symbol_bytes) return false;
         result+=part;
         return true;
     }
@@ -218,9 +234,8 @@ public:
 }
 
 std::string rust_symbol(View raw) {
-    if (raw.size()>max_symbol_bytes) return {};
-    if (raw.starts_with("_R")) return V0(raw.substr(2)).name();
-    if (raw.starts_with("_ZN")) return rust_legacy(raw.substr(3));
+    if (raw.starts_with("_R") && raw.size()<=max_v0_symbol_bytes) return V0(raw.substr(2)).name();
+    if (raw.starts_with("_ZN") && raw.size()<=max_legacy_symbol_bytes) return rust_legacy(raw.substr(3));
     return {};
 }
 }

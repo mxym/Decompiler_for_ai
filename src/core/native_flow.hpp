@@ -121,7 +121,7 @@ struct DispatchPreview {
 };
 class FlowSession {
 public:
-    FlowSession(const Image &image, GpuMode mode);
+    explicit FlowSession(const Image &image);
     ~FlowSession();
     NativeAnswer assembly(FlowRange range, unsigned limit, unsigned skip,const FunctionCode *recent=nullptr);
     // The view remains valid until the next flow query in this session.

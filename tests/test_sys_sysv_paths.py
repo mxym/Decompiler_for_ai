@@ -135,7 +135,7 @@ def focus_constants(exe, file):
         all_rows = "explain 0x1000 32"
         commands = [one, all_rows, one, "asm func:0x1000 32", all_rows]
         result = subprocess.check_output(
-            [exe, file, "--json=v1", "--session", "--gpu=off", "--source-map"],
+            [exe, file, "--json=v1", "--session", "--source-map"],
             input=("\n".join(commands)+"\n").encode(), timeout=30)
         cold, body, warm, raw, again = map(json.loads, result.splitlines())
         assert "got:memcpy" in text(cold) and text(cold) == text(warm), (setup, cold, warm)
@@ -169,7 +169,7 @@ def positions(exe, file):
             ask = f"explain call:{pc:#x} 1"
             requests = [ask, "asm func:1000 32", "explain 1000 48", ask]
             result = subprocess.check_output(
-                [exe, file, "--json=v1", "--session", "--source-map", "--gpu=off"],
+                [exe, file, "--json=v1", "--session", "--source-map"],
                 input=("\n".join(requests)+"\n").encode(), timeout=30)
             one, raw, page, again = map(json.loads, result.splitlines())
             assert one["lines"] == again["lines"], (one, again)
@@ -196,7 +196,7 @@ def scalar_arguments(exe, file):
             pc = imported(file, name, prefix=setup, indirect=indirect)
             target = "got:"+name if indirect else "sub_1050"
             commands = [f"explain call:{pc:x} 1", "explain 1000 32", "asm func:1000 32"]
-            result = subprocess.check_output([exe, file, "--json=v1", "--session", "--source-map", "--gpu=off"],
+            result = subprocess.check_output([exe, file, "--json=v1", "--session", "--source-map"],
                                              input=("\n".join(commands+commands[::-1])+"\n").encode(), timeout=30)
             answers = list(map(json.loads, result.splitlines()))
             assert [a["lines"] for a in answers[:3]] == [a["lines"] for a in answers[:2:-1]]

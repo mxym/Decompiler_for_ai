@@ -14,7 +14,7 @@ def inspect(exe, root, data, *queries, compact=False):
     path = root / "dispatch.exe"
     path.write_bytes(data)
     raw = subprocess.check_output(
-        [exe, path, "--json=v1", "--session" if compact else "--session=full", "--gpu=off"],
+        [exe, path, "--json=v1", "--session" if compact else "--session=full"],
         input=("\n".join(queries) + "\n").encode(),
         env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=15)
     answers = list(map(json.loads, raw.splitlines()))

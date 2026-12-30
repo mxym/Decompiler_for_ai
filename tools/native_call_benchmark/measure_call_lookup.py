@@ -79,7 +79,7 @@ def matches(answer, target, names):
 
 @contextmanager
 def session(executable, binary, encoder):
-    with subprocess.Popen([executable, binary, "--session", "--json=v1", "--gpu=off"],
+    with subprocess.Popen([executable, binary, "--session", "--json=v1"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         scope = None
 

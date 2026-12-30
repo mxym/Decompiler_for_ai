@@ -41,7 +41,7 @@ def copied_selector(exe, root):
         path = root / "copies.exe"
         path.write_bytes(data)
         cmd = b"explain entry 64\nasm func:entry 64\nxref 1050\nexplain 102c[*] 8\nguards 1050\n"
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=cmd,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=cmd,
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         brief, listing, refs, cases, guards = map(json.loads, raw.splitlines())
         assert ("case r10@+0x1025 [2]" in str(guards)) == (state == "full"), (state, guards)
@@ -110,7 +110,7 @@ def narrow_copies(exe, root):
         struct.pack_into("<iii", data, 0x400, 0x1040-0x2000, 0x1048-0x2000, 0x1050-0x2000)
         path.write_bytes(data)
         commands = f"asm func:entry 64\nxref 1050\nexplain {jump:x}[*] 8\nexplain entry 64\n"
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands.encode(),
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=commands.encode(),
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         listing, refs, table, body = map(json.loads, result.splitlines())
         assert ("partial" not in listing["scope"]) == valid, listing
@@ -151,7 +151,7 @@ def guarded_nonzero_selector(exe, root):
             struct.pack_into("<4i", data, 0x400, zero-0x1000, one-0x1000, 0x48-0x1000, 0x50-0x1000)
             path.write_bytes(data)
             cmds = f"asm func:entry 1\nexplain {jump:x}[*] 4\nxref 1050\nxref 1058\nexplain entry 64\n"
-            raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=cmds.encode(),
+            raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=cmds.encode(),
                 env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
             listing, cases, refs, absent, body = map(json.loads, raw.splitlines())
             assert (cases.get("scope") == "switch; 4 slots") == valid, cases
@@ -185,7 +185,7 @@ def frame_guarded_selector(exe, root):
             emit(data, at, "c3")
         struct.pack_into("<4i", data, 0x400, first-0x1000, 0x48-0x1000, 0x50-0x1000, 0x60-0x1000)
         path.write_bytes(data)
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=b"asm func:entry 1\nexplain 1039[*] 4\nxref 1060\nexplain entry 64\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         listing, cases, refs, body = map(json.loads, raw.splitlines())
@@ -275,7 +275,7 @@ def selector_calls(exe, root):
             ({"spill": "89 4c 24 28"}, "none"),  # definite overlap
             ({"spill": "31 db"}, "none")):       # guard copy no longer live
         path.write_bytes(saved_selector(**args))
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=b"xref 1050 8\nasm func:entry 64\nexplain entry 64\nexplain 1021[*] 8\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         refs, listing, text, rows = map(json.loads, raw.splitlines())
@@ -296,7 +296,7 @@ def pointer_prefixes(exe, root):
     path = root / "masked.exe"
     for change in ("", "clobber", "missing", "duplicate", "continued", "gap", "other", "writable", "later"):
         path.write_bytes(masked_slots(change))
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session"],
             input=b"explain entry 64\nexplain detail=full entry 64\nexplain 100c[*] 16\nexplain 1029[*] 16\n"
                   b"explain 100c[10] 1\nexplain entry 64\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
@@ -327,7 +327,7 @@ def local_case_calls(exe, root):
         emit(data, 0x50, "e8 5b000000 c3")
         emit(data, 0xb0, "8b c1 c3")
         path.write_bytes(data)
-        output = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+        output = subprocess.check_output([exe, path, "--json=v1", "--session"],
             input=b"xref call:10b0\nxref 1050\nexplain call:1050 1\nxref call:10b0\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         refs, edges, call, again = map(json.loads, output.splitlines())
@@ -381,7 +381,7 @@ def retry_default(exe, root):
             emit(data, 0x40, "b8 07 00 00 00 c3")
             struct.pack_into("<ii", data, 0x400, first-0x2000, 0x1040-0x2000)
             path.write_bytes(data)
-            raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                 input=b"xref 1040 32\nasm func:entry 64\nexplain entry 64\nxref 1040 32\n",
                 env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
             refs, listing, view, again = map(json.loads, raw.splitlines())
@@ -421,7 +421,7 @@ def rva_retry(exe, root):
         emit(data, 0xb0, helper)
         struct.pack_into("<II", data, 0x400, 0x1030, 0x1040)
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=b"xref 1040\nasm func:entry 64\nexplain entry 64\nexplain 1025[*] 8\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         refs, listing, view, table = map(json.loads, result.splitlines())
@@ -454,7 +454,7 @@ def hoisted_rva_retry(exe, root):
             emit(data, at, "c3")
         struct.pack_into("<III", data, 0x400, 0x1040, 0x1050, 0x1058)
         path.write_bytes(data)
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=b"asm func:entry 1\nexplain 1032[*] 4\nxref 1050\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         listing, cases, refs = map(json.loads, raw.splitlines())
@@ -499,7 +499,7 @@ def nested_retry(exe, root):
                f"explain {second:x}[*] 8\nxref 1050\n")
         if third:
             cmd += "xref 10c0\nexplain 1094[*] 8\n"
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=cmd.encode(),
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=cmd.encode(),
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         outer, inner, listing, table, other, again, *extra = map(json.loads, result.splitlines())
         assert outer == again, (outer, again)
@@ -555,7 +555,7 @@ def copied_siblings(exe, root):
             struct.pack_into("<iii", data, 0x400+off, *(ip-0x2000-off for ip in labels))
         path.write_bytes(data)
         cmd = b"xref 1058\nxref 106c\nasm func:entry 64\nexplain 103c[*] 4\nexplain 104c[*] 4\n"
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=cmd,
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=cmd,
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         left, right, listing, first, second = map(json.loads, result.splitlines())
         assert ("partial" not in listing["scope"]) == valid, listing
@@ -583,7 +583,7 @@ def counter_entry(exe, root):
             body[0x40:0x44] = b"\xc3" * 4
             struct.pack_into("<4i", body, 0x60, -32, -31, -30, -29)
             path.write_bytes(program([body])[0])
-            result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                 input=b"xref 1040 8\nasm func:entry 1\n",
                 env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
             answer, listing = map(json.loads, result.splitlines())
@@ -640,7 +640,7 @@ def joint_dispatches(exe, root):
         path.write_bytes(data)
         queries = [f"xref {0x1001+end:x} 64", f"xref {0x1002+end:x} 64", "asm func:entry 1"]
         queries += [f"explain {site:x}[*] 4" for site in sites]
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=("\n".join(queries)+"\n").encode(), env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         one, two, body_view, *tables = map(json.loads, result.splitlines())
         return sites, (one, two), body_view, tables
@@ -701,7 +701,7 @@ def sibling_tables(exe, root):
             extra = 0x1060 if bypass and i == 2 else 0x1054
             struct.pack_into("<4i", data, 0x400+i*16, *(r-table for r in (0x1054, 0x1056, extra, 0x1056)))
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=b"xref 1054 32\nxref 1056 32\nxref 1060 32\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         trap, ret, other = map(json.loads, result.splitlines())
@@ -715,7 +715,7 @@ def sibling_tables(exe, root):
         # through both the full body and the compact control-flow listing.
         for first in (b"asm func:entry 1\nexplain entry 64\n",
                       b"explain entry 64\nasm func:entry 1\n"):
-            got = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            got = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
                 input=first+b"explain 109e[*] 5\nexplain 10ae[*] 5\n", timeout=20)
             left, right, second, third = map(json.loads, got.splitlines())
             for view in (left, right):
@@ -788,7 +788,7 @@ def guard_tables(exe, root):
 
     def ask(cmd, compact):
         return list(map(json.loads, subprocess.check_output(
-            [exe, path, "--json=v1", "--session" if compact else "--session=full", "--gpu=off"],
+            [exe, path, "--json=v1", "--session" if compact else "--session=full"],
             input=cmd.encode(), timeout=20).splitlines()))
 
     for kind in ("ordinary", "mixed", "repeat", "shared", "large"):
@@ -853,7 +853,7 @@ def restored_tables(exe, root):
         emit(data, 0x60, tail.hex() + " eb %02x" % (dest - 0x1062 - len(tail)))
         emit(data, 0x80, "b8 07 00 00 00 c3")
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session"],
             input=b"explain 102c[*] 12\nxref 1050\nasm func:entry 100\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         page, refs, listing = map(json.loads, result.splitlines())
@@ -937,7 +937,7 @@ def separated_cases(exe, root):
 
     def query(data, commands):
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session"],
             input=commands.encode(), env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         return list(map(json.loads, result.splitlines()))
 
@@ -985,7 +985,7 @@ def filtered_index(exe, root):
         emit(data, at, patch)
         path = root / ("filter-" + patch.replace(" ", "") + ".exe")
         path.write_bytes(data)
-        output = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+        output = subprocess.check_output([exe, path, "--json=v1", "--session"],
             input=b"explain 101f[*] 8\nxref call:10b0\nexplain call:1040 1\nasm func:entry 128\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         table, refs, call, listing = map(json.loads, output.splitlines())
@@ -1031,7 +1031,7 @@ def paired_selectors(exe, root):
         struct.pack_into("<iii", data, 0x400, *(x-0x2000 for x in (0x1040, 0x1050, 0x1060)))
         path = root / "paired.exe"
         path.write_bytes(data)
-        output = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+        output = subprocess.check_output([exe, path, "--json=v1", "--session"],
             input=b"explain 1034[*] 8\nxref 1060\nexplain call:1060 1\nasm func:entry 128\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         table, refs, call, listing = map(json.loads, output.splitlines())
@@ -1089,7 +1089,7 @@ def local_spills(exe, root):
         data[0x488:0x488+len(info)] = info
         data[0x490:0x494] = bytes.fromhex("01 00 00 00")
         path.write_bytes(data)
-        output = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+        output = subprocess.check_output([exe, path, "--json=v1", "--session"],
             input=b"explain call:1046 1\nasm func:entry 1\nxref 1040\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         call, listing, refs = map(json.loads, output.splitlines())
@@ -1132,7 +1132,7 @@ def guarded_tables(exe, root):
 
     def check(data, valid=True):
         path.write_bytes(data)
-        output = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+        output = subprocess.check_output([exe, path, "--json=v1", "--session"],
             input=b"xref call:10b0\nexplain call:1050 1\nasm func:entry 128\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         refs, call, listing = map(json.loads, output.splitlines())
@@ -1274,7 +1274,7 @@ def guarded_tables(exe, root):
         emit(data, 0, f"b9 {x:02x}000000 85 d2 74 17 b9 {y:02x}000000 85 ff 74 0e b9 {z:02x}000000 eb 07")
         tags = set((x, y, z))
         check(data, 3 in tags)
-        result = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session"],
             input=b"xref 1040\nxref 1048\nxref 1050\nexplain 1031[*] 8\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         *edges, cases = map(json.loads, result.splitlines())
@@ -1341,7 +1341,7 @@ def byte_roots(exe, root):
         path.write_bytes(data)
         queries = ("xref call:1090 32\nexplain call:1040 1\nasm func:entry 64\n"
                    f"xref 1040 32\nexplain {jump:x}[*] 8\nexplain call:1040 1\nxref call:1090 32\n")
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=queries.encode(),
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=queries.encode(),
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         refs, answer, listing, edges, cases, repeat, again = map(json.loads, result.splitlines())
         assert refs == again and answer == repeat
@@ -1394,7 +1394,7 @@ def spilled_labels(exe, root):
             struct.pack_into("<I", data, 0x98+240+40+36, 0xc0000040)
         path.write_bytes(data)
         commands = b"xref call:10a0 4\nasm func:entry 80\nxref 1050 4\n"
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands,
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=commands,
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         refs, listing, edges = map(json.loads, raw.splitlines())
         assert [x["rva"] for x in refs["lines"]] == ([0x1050] if good else []), refs
@@ -1451,7 +1451,7 @@ def split_bases(exe, root):
         commands = (f"xref call:10b0 16\nexplain {jump:x}[*] 16\nexplain {jump:x}[0] 3\n"
                     "asm func:entry 64\nxref 1050 16\n"
                     f"explain {jump:x}[3] 1\n")
-        output = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands.encode(),
+        output = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=commands.encode(),
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         refs, cases, zero, listing, edges, past = map(json.loads, output.splitlines())
         calls = [r["rva"] for r in refs["lines"]]
@@ -1476,7 +1476,7 @@ def split_bases(exe, root):
     check("unknown", retry=True)
     check("same")
     commands = b"explain entry[0] 2\n"
-    plain = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"], input=commands,
+    plain = subprocess.check_output([exe, path, "--json=v1", "--session"], input=commands,
         env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
     assert json.loads(plain).get("error") == "no switch table recovered at +0x1000", plain
     for pointer in (False, True):
@@ -1516,7 +1516,7 @@ def literal_rows(exe, root):
             struct.pack_into("<4i", data, 0x400, *(ip-0x2000 for ip in slots))
         path.write_bytes(data)
         cmds = f"xref call:10b0 12\nasm func:entry 80\nexplain {jump:x}[*] 8\nxref call:10b0 12\n"
-        output = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=cmds.encode(),
+        output = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=cmds.encode(),
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         refs, body, cases, repeat = map(json.loads, output.splitlines())
         selected = [slots[n] for n in rows]
@@ -1589,7 +1589,7 @@ def relative_inputs(exe, root):
         path.write_bytes(data)
         queries = (f"xref call:1090 4\nexplain call:1030 1\nasm func:entry 128\n"
                    f"xref 1030 4\nexplain {jump:x}[*] 10\n")
-        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=queries.encode(),
+        raw = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=queries.encode(),
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         refs, answer, listing, edges, cases = map(json.loads, raw.splitlines())
         assert [r["rva"] for r in refs["lines"]] == ([0x1030] if valid else []), (index, end, refs)
@@ -1677,7 +1677,7 @@ def check_reentry(exe, root, data, site, labels, valid):
     path = root / "entry-copy.exe"
     path.write_bytes(data)
     commands = f"explain entry 100\nexplain {site:x}[*] 20\nxref 1050\nxref 1058\n"
-    out = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"], input=commands.encode(),
+    out = subprocess.check_output([exe, path, "--json=v1", "--session=full"], input=commands.encode(),
                                   env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
     view, table, refs, extra = map(json.loads, out.splitlines())
     assert ("unresolved indirect jump" in view["scope"]) != valid, (site, view)
@@ -1801,7 +1801,7 @@ def run(exe, root):
     def check(data, valid=True, interrupt=False, padded=False):
         path.write_bytes(data)
         result = subprocess.check_output(
-            [exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            [exe, path, "--json=v1", "--session=full"],
             input=b"asm func:entry 128\nexplain entry 128\nexplain detail=full entry 128\ncalls entry 128\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         listing, explain, body, calls = map(json.loads, result.splitlines())
@@ -1822,7 +1822,7 @@ def run(exe, root):
     # permits ordinary display folding on the line before a breakpoint.
     for tail, folded in (("cc", True), ("cc 90 c3", False)):
         path.write_bytes(program([bytes.fromhex("48 8b 02 48 89 44 24 20 "+tail)])[0])
-        result = subprocess.check_output([exe, path, "--json=v1", "--session=full", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session=full"],
             input=b"explain entry 64\nexplain detail=full entry 64\nasm func:entry 64\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         brief, detail, listing = map(json.loads, result.splitlines())
@@ -1847,7 +1847,7 @@ def run(exe, root):
         struct.pack_into("<ii", data, 0x400, 0x1020-0x2000, 0x1030-0x2000)
         path.write_bytes(data)
         result = subprocess.check_output(
-            [exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            [exe, path, "--json=v1", "--session=full"],
             input=b"explain detail=full entry 64\nexplain entry 64\nasm func:entry 64\nexplain detail=full entry 64\nexplain entry 64\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         full, brief, listing, full2, brief2 = map(json.loads, result.splitlines())
@@ -2017,7 +2017,7 @@ def run(exe, root):
     def unresolved(damaged):
         path.write_bytes(damaged)
         view = json.loads(subprocess.check_output(
-            [exe, path, "--json=v1", "--session=full", "--gpu=off"], input=b"asm func:entry 128\n",
+            [exe, path, "--json=v1", "--session=full"], input=b"asm func:entry 128\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20))
         assert "unresolved indirect jump" in view["scope"], view
 
@@ -2039,14 +2039,14 @@ def run(exe, root):
     def exit_views(data):
         path.write_bytes(data)
         result = subprocess.check_output(
-            [exe, path, "--json=v1", "--session=full", "--gpu=off"],
+            [exe, path, "--json=v1", "--session=full"],
             input=b"asm func:entry 128\nexplain entry 128\nexplain detail=full entry 128\ncalls entry 128\n",
             env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
         return list(map(json.loads, result.splitlines()))
     for view in exit_views(trap):
         assert str(view["lines"]).count("noreturn")==1, view
     nested = json.loads(subprocess.check_output(
-        [exe, path, "--json=v1", "--session=full", "--gpu=off"], input=b"asm func:10a0 32\n",
+        [exe, path, "--json=v1", "--session=full"], input=b"asm func:10a0 32\n",
         env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20))
     assert "interrupt transfer" in nested["scope"], nested
     for at, code in ((0xa8, "c3"), (0xa6, "90 cc c3"), (0xa6, "ff e0"), (0xa7, "03"), (0xa7, "fe"),

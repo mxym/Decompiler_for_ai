@@ -38,43 +38,53 @@ std::string_view identifier(std::span<const std::uint8_t> bytes,std::size_t limi
 
 // Require a terminated descriptor table and terminated, file-backed thunk
 // arrays. Ambiguous overlapping slots retain their original memory operand.
-std::vector<Image::ImportRange> read_import_ranges(const Image &image, PeDirectoryInfo dir, bool delayed) {
-    if (!dir.present) return {};
+std::optional<std::vector<Image::ImportRange>> read_import_ranges(const Image &image, PeDirectoryInfo dir, bool delayed) {
+    using Budget=Image::PeImportBudget;
+    if (!dir.present) {
+        if (dir.rva || dir.size) return std::nullopt;
+        return std::vector<Image::ImportRange>{};
+    }
     const unsigned stride = delayed ? 32 : 20;
     auto descriptors=image.at(dir.rva);
     descriptors=descriptors.first(std::min<std::size_t>(dir.size,descriptors.size()));
     std::vector<Image::ImportRange> ranges;
-    std::size_t budget=262144;
-    while (descriptors.size()>=stride && ranges.size()<4096) {
+    std::size_t budget=Budget::thunks;
+    while (descriptors.size()>=stride) {
         const auto *row=descriptors.data();
         if (std::all_of(row,row+stride,[](auto v){return v==0;})) return ranges;
-        if (delayed && integer<std::uint32_t>(row)!=1) return {};
+        if (ranges.size()==Budget::descriptors) return std::nullopt;
+        if (delayed && integer<std::uint32_t>(row)!=1) return std::nullopt;
         const auto name=integer<std::uint32_t>(row+(delayed ? 4 : 12));
         const auto iat=integer<std::uint32_t>(row+(delayed ? 12 : 16));
         auto lookup=integer<std::uint32_t>(row+(delayed ? 16 : 0));
         if (!lookup && !delayed) lookup=iat;
-        if (!lookup) return {};
+        if (!lookup) return std::nullopt;
         // Keep all structurally valid slots in the overlap check, including
         // modules whose names cannot be represented as a query token.
-        if (!iat || !name || image.at(name).empty()) return {};
+        if (!iat || !name || image.at(name).empty()) return std::nullopt;
         const auto thunks=image.at(lookup), slots=image.at(iat);
         const auto limit=std::min({budget, thunks.size()/8, slots.size()/8});
         std::uint32_t n=0;
         while (n<limit && integer<std::uint64_t>(thunks.data()+8*n)) ++n;
-        if (n==limit) return {};
+        if (n==limit) return std::nullopt;
         ranges.push_back({iat,lookup,name,n,delayed});
         budget-=n+1;
         descriptors=descriptors.subspan(stride);
     }
-    return {};
+    return std::nullopt;
 }
-std::vector<Image::ImportRange> import_ranges(const Image &image) {
-    auto ranges = read_import_ranges(image,image.import_directory,false);
-    auto delay = read_import_ranges(image,image.xref_dirs.delay_imports,true);
-    ranges.insert(ranges.end(),delay.begin(),delay.end());
+std::vector<Image::ImportRange> import_ranges(const Image &image,bool &complete) {
+    auto ordinary=read_import_ranges(image,image.import_directory,false);
+    auto delay=read_import_ranges(image,image.xref_dirs.delay_imports,true);
+    complete=ordinary.has_value() && delay.has_value();
+    auto ranges=ordinary ? std::move(*ordinary) : std::vector<Image::ImportRange>{};
+    if (delay) ranges.insert(ranges.end(),delay->begin(),delay->end());
     std::sort(ranges.begin(),ranges.end(),[](auto a,auto b){return a.first<b.first;});
-    for (std::size_t i=1;i<ranges.size();++i)
-        if (std::uint64_t(ranges[i-1].first)+8ull*ranges[i-1].count>ranges[i].first) return {};
+    for (std::size_t i=1;i<ranges.size();++i) {
+        if (std::uint64_t(ranges[i-1].first)+8ull*ranges[i-1].count<=ranges[i].first) continue;
+        complete=false;
+        return {};
+    }
     return ranges;
 }
 std::size_t next_runtime(const RuntimeTable &table,std::uint32_t rva,
@@ -1062,6 +1072,42 @@ const Image::GuardSlots &Image::guard_slots() const {
     return guards;
 }
 
+std::optional<Image::PeExportAddresses> Image::pe_export_addresses() const {
+    const auto dir=xref_dirs.exports;
+    if (!dir.present) {
+        if (dir.rva || dir.size) return {};
+        return PeExportAddresses{};
+    }
+    const auto header=at(dir.rva);
+    if (dir.size<40 || header.size()<40) return {};
+    const auto count=integer<std::uint32_t>(header.data()+20);
+    const auto table=integer<std::uint32_t>(header.data()+28);
+    const auto targets=at(table);
+    if ((count && !table) || count>targets.size()/4) return {};
+    return PeExportAddresses{header.first(40),targets.first(4ull*count)};
+}
+
+std::string_view Image::pe_export_forwarder(std::uint32_t target) const {
+    const auto dir=xref_dirs.exports;
+    if (!dir.present || target>=pe.image_size || target<dir.rva || target-dir.rva>=dir.size) return std::string_view{};
+    const auto mapped=at(target);
+    const auto limit=std::min<std::size_t>({4096,mapped.size(),dir.size-(target-dir.rva)});
+    if (!limit) return std::string_view{};
+    const auto *name=reinterpret_cast<const char *>(mapped.data());
+    const auto *end=static_cast<const char *>(std::memchr(name,0,limit));
+    if (!end) return std::string_view{};
+    const std::string_view destination(name,end);
+    const auto dot=destination.rfind('.');
+    if (dot==destination.npos || !dot || dot+1==destination.size() ||
+        !std::ranges::all_of(destination.substr(0,dot),identifier_character)) return std::string_view{};
+    const auto symbol=destination.substr(dot+1);
+    if (symbol.front()=='#') {
+        if (symbol.size()==1 || !std::ranges::all_of(symbol.substr(1),[](char c){return c>='0' && c<='9';}))
+            return std::string_view{};
+    } else if (!std::ranges::all_of(symbol,identifier_character)) return std::string_view{};
+    return destination;
+}
+
 const std::vector<std::uint32_t> &Image::executable_exports() const {
     if (symbols) return symbols->load(*this).entries();
     if (!xref_dirs.exports.present && coff && coff->has_go_section) return coff->load(*this).entries();
@@ -1069,13 +1115,10 @@ const std::vector<std::uint32_t> &Image::executable_exports() const {
     // an inferred body, including aliases and ordinal-only functions.
     std::call_once(export_entries_once,[&] {
         const auto dir=xref_dirs.exports;
-        const auto header=at(dir.rva);
-        if (!dir.present || dir.size<40 || header.size()<40) return;
-        const auto count=integer<std::uint32_t>(header.data()+20);
-        const auto addresses=at(integer<std::uint32_t>(header.data()+28));
-        if (count>addresses.size()/4) return;
-        for (std::uint32_t i=0;i<count;++i) {
-            const auto rva=integer<std::uint32_t>(addresses.data()+4ull*i);
+        const auto table=pe_export_addresses();
+        if (!table) return;
+        for (std::size_t i=0;i<table->targets.size();i+=4) {
+            const auto rva=integer<std::uint32_t>(table->targets.data()+i);
             if (rva && !(rva>=dir.rva && rva-dir.rva<dir.size) && !at(rva,true).empty())
                 export_entries.push_back(rva);
         }
@@ -1139,12 +1182,12 @@ Image::ExportLookup Image::lookup_export(std::string_view name) const {
     }
     const auto dir = xref_dirs.exports;
     if (!dir.present || dir.size < 40 || name.empty()) return {};
-    const auto header = at(dir.rva);
-    if (header.size() < 40) return {};
-    const auto word = [&](unsigned field){ return integer<std::uint32_t>(header.data() + field); };
+    const auto table=pe_export_addresses();
+    if (!table) return {};
+    const auto word = [&](unsigned field){ return integer<std::uint32_t>(table->header.data() + field); };
     const auto count = word(24), functions = word(20);
-    const auto names = at(word(32)), ordinals = at(word(36)), addresses = at(word(28));
-    if (count > names.size()/4 || count > ordinals.size()/2 || functions > addresses.size()/4) return {};
+    const auto names = at(word(32)), ordinals = at(word(36)), addresses = table->targets;
+    if (count > names.size()/4 || count > ordinals.size()/2) return {};
     // The PE name table is lexically sorted. Touch only the search path,
     // even when opening a single export of a very large DLL.
     const auto name_at = [&](std::uint32_t i) {
@@ -1165,31 +1208,12 @@ Image::ExportLookup Image::lookup_export(std::string_view name) const {
         const auto index=integer<std::uint16_t>(ordinals.data()+2ull*row);
         return index<functions ? integer<std::uint32_t>(addresses.data()+4ull*index) : 0u;
     };
-    const auto forwarded=[&](std::uint32_t target) {
-        if (target<dir.rva || target-dir.rva>=dir.size) return std::string_view{};
-        const auto mapped=at(target);
-        const auto limit=std::min<std::size_t>({4096,mapped.size(),dir.size-(target-dir.rva)});
-        if (!limit) return std::string_view{};
-        const auto *name=reinterpret_cast<const char *>(mapped.data());
-        const auto *end=static_cast<const char *>(std::memchr(name,0,limit));
-        if (!end) return std::string_view{};
-        const std::string_view destination(name,end);
-        const auto dot=destination.rfind('.');
-        if (dot==destination.npos || !dot || dot+1==destination.size() ||
-            !std::ranges::all_of(destination.substr(0,dot),identifier_character)) return std::string_view{};
-        const auto symbol=destination.substr(dot+1);
-        if (symbol.front()=='#') {
-            if (symbol.size()==1 || !std::ranges::all_of(symbol.substr(1),[](char c){return c>='0' && c<='9';}))
-                return std::string_view{};
-        } else if (!std::ranges::all_of(symbol,identifier_character)) return std::string_view{};
-        return destination;
-    };
     const auto rva=binding(lo);
     if (!rva || rva>=pe.image_size) return {};
-    const auto forwarder=forwarded(rva);
+    const auto forwarder=pe_export_forwarder(rva);
     for (++lo;lo<count && name_at(lo)==name;++lo) {
         const auto other=binding(lo);
-        if (other!=rva && (forwarder.empty() || forwarded(other)!=forwarder)) return {{},{},true};
+        if (other!=rva && (forwarder.empty() || pe_export_forwarder(other)!=forwarder)) return {{},{},true};
     }
     if (rva>=dir.rva && rva-dir.rva<dir.size) return {{},forwarder,false};
     if (!at(rva).empty()) return {rva,{},false};
@@ -1329,8 +1353,7 @@ std::string slot_label(const Image &image,std::uint32_t slot,ImportView view,boo
             !std::all_of(name.begin(),name.end(),identifier_character)) return {};
     } else {
         if (!image.has_imports()) return {};
-        std::call_once(image.import_once,[&] { image.imports.emplace(import_ranges(image)); });
-        const auto &ranges=*image.imports;
+        const auto ranges=image.pe_import_ranges();
         const auto end=std::upper_bound(ranges.begin(),ranges.end(),slot,
                                         [](auto value,const auto &r){return value<r.first;});
         if (end==ranges.begin()) return {};
@@ -1339,7 +1362,7 @@ std::string slot_label(const Image &image,std::uint32_t slot,ImportView view,boo
         const auto delta=slot-range.first;
         if (delta%8 || delta/8>=range.count) return {};
         const auto item=integer<std::uint64_t>(image.at(range.lookup+delta).data());
-        module=identifier(image.at(range.name));
+        module=image.pe_import_module(range);
         if (module.empty()) return {};
         name=import_symbol(image,item,ordinal,compact);
         if (name.empty()) return {};
@@ -1373,22 +1396,26 @@ std::string Image::import_slot_name(std::uint32_t slot) const {
     return slot_label(*this,slot,ImportView::Raw,false);
 }
 
-std::span<const Image::ImportRange> Image::pe_import_ranges() const {
-    if (symbols || !has_imports()) return {};
-    std::call_once(import_once,[&] { imports.emplace(import_ranges(*this)); });
+std::span<const Image::ImportRange> Image::pe_import_ranges(bool *complete) const {
+    if (symbols) return {};
+    std::call_once(import_once,[&] { imports.emplace(import_ranges(*this,imports_complete)); });
+    if (complete) *complete=imports_complete;
     return *imports;
+}
+
+std::string_view Image::pe_import_module(const ImportRange &range) const {
+    return identifier(at(range.name));
 }
 
 std::optional<std::uint32_t> Image::import_slot(std::string_view qualified) const {
     const auto bang = qualified.find('!');
     if (!has_imports() || !bang || bang == qualified.npos || bang + 1 == qualified.size()) return {};
     const auto module = qualified.substr(0, bang), name = qualified.substr(bang + 1);
-    std::call_once(import_once, [&] { imports.emplace(import_ranges(*this)); });
     std::optional<std::uint32_t> found;
     std::array<char, 8> ordinal;
     const auto fold=[](char c) { return (c>='A' && c<='Z') ? char(c+'a'-'A') : c; };
-    for (const auto &range : *imports) {
-        const auto dll=identifier(at(range.name));
+    for (const auto &range : pe_import_ranges()) {
+        const auto dll=pe_import_module(range);
         if (dll.size()!=module.size() || !std::equal(dll.begin(),dll.end(),module.begin(),
             [&](char a,char b){return fold(a)==fold(b);})) continue;
         const auto lookup = at(range.lookup);
@@ -1406,10 +1433,9 @@ const NoReturnImports &Image::nonreturning_imports() const {
         exit_slots.proofs=std::make_unique<NoReturnImports::Proofs>();
         if (is_elf()) return elf_exit_slots(*this,exit_slots);
         if (!import_directory.present) return;
-        std::call_once(import_once,[&] { imports.emplace(import_ranges(*this)); });
-        for (const auto &range : *imports) {
+        for (const auto &range : pe_import_ranges()) {
             if (range.delayed) continue;
-            std::string dll(identifier(at(range.name)));
+            std::string dll(pe_import_module(range));
             for (char &c : dll) if (c>='A' && c<='Z') c=static_cast<char>(c+'a'-'A');
             const bool ucrt=dll=="ucrtbase.dll" || dll=="ucrtbased.dll" ||
                 dll=="api-ms-win-crt-runtime-l1-1-0.dll";

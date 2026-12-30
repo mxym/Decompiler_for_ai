@@ -20,6 +20,7 @@ public:
     PdbTypes(const Image &image,const std::filesystem::path &input);
     bool available() const {return state!=nullptr;}
     ~PdbTypes();
+    void names(const Image &,debug::Names &) const;
     using Locals=DebugTypes::Locals;
     std::optional<DebugTypes::Function> lookup(const Image &image,std::uint32_t entry,
                                                DebugTypes::ReturnHint *hint=nullptr,Locals *locals=nullptr,

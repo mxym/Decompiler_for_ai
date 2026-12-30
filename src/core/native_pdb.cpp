@@ -1431,6 +1431,70 @@ struct PdbTypes::State {
     State(const Path &path,const Identity &id):msf(path,id),modules(msf,id.age),types(msf) {}
 };
 
+// Only the matching PDB can reach this reader. Keep the labels apart
+// from function prototypes, especially for Rust and public-only modules.
+void PdbTypes::names(const Image &image,debug::Names &out) const {
+    if (!state) return;
+    const auto &mods=state->modules;
+    const auto &dbi=mods.dbi;
+    unsigned remaining=debug::NameBudget::records;
+    auto scan=[&](Stream stream,std::size_t pos,std::size_t end) {
+        check(end<=stream.size);
+        while (pos<end) {
+            if (!remaining) {out.partial=true;return;}
+            --remaining;
+            const auto size=stream.record_size(pos,end);
+            const auto kind=stream.u16(pos+2);
+            const bool proc=kind==0x110f || kind==0x1110 || kind==0x1146 || kind==0x1147;
+            const bool pub=kind==0x110e;
+            const bool data=kind==0x110c || kind==0x110d;
+            if ((pub || proc || data) && size<=(debug::NameBudget::spelling+40u)) {
+                check(size>=(proc ? 40u : 16u));
+                const auto record=stream.copy(pos,size);
+                const auto section=word(record,proc ? 36 : 12);
+                const auto offset=dword(record,proc ? 32 : 8);
+                const auto flags=pub ? dword(record,4) : 0u;
+                if (section && section<=image.pe.sections.size() && !(flags&~3u)) {
+                    const auto &s=image.pe.sections[section-1];
+                    const auto is_function=proc || (flags&2u);
+                    const auto extent=s.vsize ? std::min(s.vsize,s.raw_size) : s.raw_size;
+                    if (offset<extent && offset<=UINT32_MAX-s.rva &&
+                        (!is_function || (s.characteristics&0x20000000)) &&
+                        (!proc || (dword(record,16) && dword(record,16)<=extent-offset)) &&
+                        (is_function || !(flags&1u))) {
+                        const auto name=string_at(record,proc ? 39 : 14);
+                        if (!out.add(image,s.rva+offset,is_function,name)) return;
+                    }
+                }
+            }
+            pos+=size;
+        }
+    };
+    try {
+        const auto global=dbi.u16(20);
+        if (global!=0xffff) {
+            const auto records=state->msf.stream(global);
+            scan(records,0,records.size);
+        }
+        unsigned streams=0;
+        for (std::size_t at=64;at<mods.end;) {
+            if (++streams>debug::NameBudget::streams || !remaining || out.bytes>=debug::NameBudget::text) {
+                out.partial=true; break;
+            }
+            check(at+64<=mods.end);
+            const auto number=dbi.u16(at+34);
+            const auto bytes=dbi.u32(at+36);
+            if (number!=0xffff && bytes>4) {
+                const auto stream=state->msf.stream(number);
+                check(stream.u32(0)==4);
+                scan(stream,4,bytes);
+            }
+            const auto next=dbi.after_string(at+64,mods.end);
+            at=(dbi.after_string(next,mods.end)+3)&~std::size_t{3};
+        }
+    } catch (const InvalidPdb &) {out.partial=true;}
+}
+
 std::string PdbTypes::public_label(const Image &image,U32 entry) const {
     if (!state || image.at(entry,true).empty()) return {};
     try {

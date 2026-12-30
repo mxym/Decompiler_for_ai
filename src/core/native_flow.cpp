@@ -1,7 +1,6 @@
 #include "native_flow.hpp"
 #include "cfg/transfer_coverage.hpp"
 #include "native_cppname.hpp"
-#include "gpu_device.hpp"
 #include "native_abi.hpp"
 #include "native_apx.hpp"
 #include "native_branch.hpp"
@@ -41,30 +40,11 @@ namespace dfa::native {
 namespace {
 constexpr std::uint32_t missing = UINT32_MAX;
 using Op = FlowInstruction;
-Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> bytes, int descriptor,FlowListing *listing=nullptr) {
+Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> bytes,FlowListing *listing=nullptr) {
     Op op{ip};
-    if (descriptor > 0) {
-        op.length = descriptor & 15;
-        const unsigned kind = descriptor >> 4;
-        if (op.length > bytes.size()) {
-            if (listing) listing->truncated=true;
-            op.length = 0;
-            return op;
-        }
-        if (kind == 1)
-            op.flow = Flow::Stop;
-        if (kind >= 2) {
-            op.flow = kind <= 3 ? Flow::Jump : kind <= 5 ? Flow::Conditional : Flow::Call;
-            const bool short_disp = kind == 2 || kind == 4;
-            const auto delta = short_disp ? static_cast<std::int8_t>(bytes[op.length - 1])
-                                          : xref::detail::signed32(bytes.data() + op.length - 4);
-            set_flow_target(op,delta,image);
-        }
-        return op;
-    }
     if (bytes.size() >= 15) {
         const auto window = bytes.first<15>();
-        auto step = descriptor < 0 ? xref::common_step(window) : xref::Step{};
+        auto step = xref::common_step(window);
         if (!step.length) step = xref::extra_step(window);
         // The full decoder distinguishes interrupts from undefined opcodes.
         if (step.length && step.kind != xref::Trap) {
@@ -100,82 +80,6 @@ Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> by
     }
     return decoded_flow(image,ip,ins);
 }
-
-class Predecoder {
-    gpu::Buffer bytes, forms, descriptors;
-    gpu::Buffer ranges, marks, stack, pages;
-    bool upload(gpu::Device &d, std::vector<std::uint8_t> &input) {
-        const auto size = input.size();
-        if (!size)
-            return {};
-        if (!forms.value) {
-            using F = xref::detail::Form;
-            static_assert(unsigned(F::One) == 1 && unsigned(F::Call32) == 10 && unsigned(F::Nop) == 19);
-            std::array<std::uint8_t, 512> table;
-            for (unsigned i = 0; i < 256; ++i) {
-                table[i] = static_cast<std::uint8_t>(xref::detail::forms[i]);
-                table[256 + i] = static_cast<std::uint8_t>(xref::detail::escaped_forms[i]);
-            }
-            if (!d.reserve(forms, table.size(), CL_MEM_READ_ONLY) || !d.write(forms, table.data(), table.size())) {
-                forms.reset();
-                return {};
-            }
-        }
-        input.resize(size + 15);
-        return d.reserve(bytes, input.size(), CL_MEM_READ_ONLY) && d.write(bytes, input.data(), input.size());
-    }
-
-public:
-    using Range = std::array<cl_uint, 4>;
-    // The device already marks every reachable instruction. Keep its lengths in
-    // file order so later pages can seek directly without another traversal.
-    template<class VerifyCalls>
-    bool page_batch(gpu::Device &d, std::vector<std::uint8_t> &input, std::span<const Range> functions,
-                    std::vector<cl_uint> &counts, std::vector<std::uint8_t> &lengths,VerifyCalls verify) {
-        const auto n = input.size(), aligned = (n + 3) & ~std::size_t(3);
-        counts.resize(functions.size());
-        if (!upload(d, input) || !d.reserve(ranges, functions.size_bytes(), CL_MEM_READ_ONLY) ||
-            !d.write(ranges, functions.data(), functions.size_bytes()) ||
-            !d.reserve(marks, aligned, CL_MEM_READ_WRITE) || !d.fill(marks, 0, aligned) ||
-            !d.reserve(stack, n * sizeof(cl_uint), CL_MEM_READ_WRITE) ||
-            !d.reserve(pages, counts.size() * sizeof(cl_uint), CL_MEM_WRITE_ONLY) ||
-            !d.run(gpu::Task::Pages, functions.size(), bytes.value, forms.value, ranges.value, marks.value, stack.value,
-                   pages.value) || !d.read(pages, counts.data(), counts.size() * sizeof(cl_uint))) {
-            counts.clear();
-            return false;
-        }
-        auto complete = std::count_if(counts.begin(), counts.end(), [](auto count) { return count != 0; });
-        if (complete) {
-            lengths.resize(n);
-            if (!d.read(marks, lengths.data(), n)) {
-                counts.clear();
-                return false;
-            }
-            constexpr cl_uint check_calls=1u<<31;
-            for (std::size_t i=0;i<counts.size();++i) {
-                if (!(counts[i]&check_calls)) continue;
-                counts[i]&=~check_calls;
-                if (!verify(i,std::span(lengths).subspan(functions[i][0],functions[i][1]))) {
-                    counts[i]=0;
-                    --complete;
-                }
-            }
-            d.completed_pages += complete;
-        }
-        return true;
-    }
-    bool run(gpu::Device &d, std::vector<std::uint8_t> &input, std::vector<std::uint8_t> &result) {
-        const auto size = input.size();
-        result.resize(size);
-        if (!upload(d, input) || !d.reserve(descriptors, size, CL_MEM_WRITE_ONLY) ||
-            !d.run(gpu::Task::Decode, size, bytes.value, forms.value, descriptors.value, static_cast<cl_uint>(size)) ||
-            !d.read(descriptors, result.data(), size)) {
-            result.clear();
-            return false;
-        }
-        return true;
-    }
-};
 
 class Occupied {
     struct Bits {
@@ -296,7 +200,7 @@ struct SplitLandingPads {
             std::ranges::sort(out.paths,{},&ExceptionPaths::Path::begin);
     }
 };
-Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> bytes, std::span<const std::uint8_t> hints,
+Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> bytes,
               std::size_t budget, bool contiguous, bool recover_switches = true, bool listing_only = false,
               TransferView view=TransferView::Full,const ExceptionPaths *cleanups=nullptr,
               std::span<const std::uint32_t> entries={},SplitLandingPads *split=nullptr,
@@ -422,8 +326,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             }
             auto window = local && contiguous ? bytes.subspan(at) : image.at(ip, true);
             window = window.first(std::min<std::size_t>(window.size(), span.second - ip));
-            auto op = decode(image, ip, window, local && at < hints.size() && hints.size() - at >= 15 ? int(hints[at]) : -1,
-                             &code);
+            auto op = decode(image, ip, window, &code);
             if (!op.length) {
                 issue("invalid or truncated instruction");
                 break;
@@ -533,7 +436,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         overlaps.erase(std::unique(overlaps.begin(),overlaps.end()),overlaps.end());
         if (!code.jumps.empty() || !keep_closed_dispatch(image,code.switches,code.ops,overlaps)) {
             if (split) *split=SplitLandingPads{};
-            return discover(image,r,bytes,hints,initial_budget,contiguous,false,listing_only,view,cleanups,entries,split);
+            return discover(image,r,bytes,initial_budget,contiguous,false,listing_only,view,cleanups,entries,split);
         }
     }
     if (!entries.empty())
@@ -563,7 +466,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     }
     if (code.ops.size()>4096) {
         if (first_walk>peer_instruction_limit && !code.switches.empty() && recover_switches &&
-            view==TransferView::Full && !cleanups && entries.empty() && hints.empty() &&
+            view==TransferView::Full && !cleanups && entries.empty() &&
             !overlap && !code.apx && !code.resume && code.partial.empty())
             remember_peer_overflow(image,r);
         for (auto it=code.labels.begin(); it!=code.labels.end();) {
@@ -631,17 +534,6 @@ NativeAnswer assembly_page(const Image &image, const Listing &code, unsigned lim
     append_return_gap(result.scope,image,code.ops);
     return result;
 }
-AssemblyListing device_listing(FlowRange range, std::span<const std::uint8_t> marks, unsigned count) {
-    AssemblyListing listing;
-    listing.ops.reserve(count);
-    for (std::size_t at = 0; at < marks.size() && listing.ops.size() < count;) {
-        const auto length = static_cast<std::uint8_t>(marks[at] & 15);
-        if (length) listing.ops.push_back({range.start + static_cast<std::uint32_t>(at), missing, length});
-        at += length ? length : 1;
-    }
-    return listing;
-}
-
 std::uint64_t range_key(FlowRange r) {
     return (std::uint64_t(r.start) << 32) | r.end.value_or(0);
 }
@@ -824,10 +716,8 @@ struct FlowAnalysis {
     std::optional<bool> padded_exit;
     mutable std::vector<BaseRelation> frame_relations;
     std::vector<unsigned> distances;
-    gpu::Buffer gpu_offsets, gpu_parents, depth, front, next, count, gpu_branches, gpu_choices;
     std::array<GuardResult, 4> recent;
     unsigned next_result = 0;
-    bool uploaded = false;
 
     FlowAnalysis(const Code &c,OriginCache &cache,std::shared_ptr<const FunctionCFG> plan)
         : code(c),origin(cache),cfg(std::move(plan)) {}
@@ -838,85 +728,7 @@ struct FlowAnalysis {
         if (cfg->exceptions) size+=cfg->exceptions->storage_bytes();
         for (const auto &result:recent)
             size+=result.choices.capacity()*sizeof(Choice)+result.arms.capacity()*sizeof(result.arms.front());
-        return size+gpu_offsets.size+gpu_parents.size+depth.size+front.size+next.size+count.size+
-               gpu_branches.size+gpu_choices.size;
-    }
-    bool device_result(gpu::Device &d, unsigned target, GuardResult &result) {
-        // Each conditional edge can produce at most one row.
-        const auto capacity = static_cast<cl_uint>(cfg->branches.size());
-        if (!capacity) return true;
-        if (!gpu_branches.value) {
-            const auto n = cfg->branches.size() * sizeof(cfg->branches.front());
-            if (!d.reserve(gpu_branches, n, CL_MEM_READ_ONLY) || !d.write(gpu_branches, cfg->branches.data(), n)) {
-                gpu_branches.reset();
-                return false;
-            }
-        }
-        cl_uint total;
-        if (!d.reserve(gpu_choices, 4 + 8 * size_t(capacity), CL_MEM_READ_WRITE) || !d.fill(gpu_choices, 0, 4) ||
-            !d.run(gpu::Task::Guards, capacity, gpu_branches.value, depth.value, target, gpu_choices.value, capacity) ||
-            !d.read(gpu_choices, &total, 4) || total > capacity)
-            return false;
-        std::vector<std::array<cl_uint, 2>> rows(total);
-        if (total && !d.read(gpu_choices, rows.data(), 8 * total, 4))
-            return false;
-        for (auto r : rows)
-            result.choices.push_back({r[0], r[1] >> 2, bool(r[1] & 1), bool(r[1] & 2)});
-        return true;
-    }
-    static constexpr unsigned frontier_width = 128;
-    bool gpu_bfs(gpu::Device &d, unsigned target, GuardResult &result, std::span<const unsigned> seeds = {},
-                 cl_uint level = 0) {
-        const auto bytes = cfg->blocks.size() * sizeof(cl_uint);
-        if (!uploaded) {
-            if (!d.reserve(gpu_offsets, cfg->offsets.size() * 4, CL_MEM_READ_ONLY) ||
-                !d.write(gpu_offsets, cfg->offsets.data(), cfg->offsets.size() * 4) ||
-                !d.reserve(gpu_parents, cfg->parents.size() * 4, CL_MEM_READ_ONLY) ||
-                !d.write(gpu_parents, cfg->parents.data(), cfg->parents.size() * 4) ||
-                !d.reserve(depth, bytes, CL_MEM_READ_WRITE) || !d.reserve(front, bytes, CL_MEM_READ_WRITE) ||
-                !d.reserve(next, bytes, CL_MEM_READ_WRITE) || !d.reserve(count, 8, CL_MEM_READ_WRITE))
-                return false;
-            uploaded = true;
-        }
-        cl_uint size = seeds.empty() ? 1 : static_cast<cl_uint>(seeds.size());
-        if (!seeds.empty()) {
-            if (!d.write(depth, distances.data(), bytes) || !d.write(front, seeds.data(), seeds.size_bytes()))
-                return false;
-        } else if (!d.fill(depth, missing, bytes) || !d.write(depth, &level, 4, target * sizeof(cl_uint)) ||
-                   !d.write(front, &target, 4))
-            return false;
-        while (size) {
-            if (level && size < frontier_width) {
-                // One workgroup can advance up to 64 narrow levels per dispatch.
-                cl_uint state[2];
-                if (!d.run(gpu::Task::Tail, frontier_width, gpu_offsets.value, gpu_parents.value, depth.value, front.value,
-                           next.value, count.value, size, level) || !d.read(count, state, sizeof(state)))
-                    return false;
-                size = state[0];
-                // A complete group of narrow levels still has too little
-                // independent work. Resume at the exact frontier on the host.
-                if (size && size < frontier_width && state[1] - level == 64) {
-                    std::vector<unsigned> tail(size);
-                    distances.resize(cfg->blocks.size());
-                    if (!d.read(depth, distances.data(), bytes) || !d.read(next, tail.data(), size * sizeof(unsigned)))
-                        return false;
-                    cpu_bfs(tail);
-                    return d.write(depth, distances.data(), bytes) && device_result(d, target, result);
-                }
-                level = state[1];
-            } else {
-                const cl_uint shift = size >= 256 ? 0u : 5u;
-                if (!d.fill(count, 0, 4) ||
-                    !d.run(gpu::Task::Reverse, std::size_t(size) << shift, gpu_offsets.value, gpu_parents.value,
-                           depth.value, front.value, next.value, count.value, ++level, shift) ||
-                    !d.read(count, &size, 4))
-                    return false;
-            }
-            if (size > cfg->blocks.size())
-                return false;
-            std::swap(front, next);
-        }
-        return device_result(d, target, result);
+        return size;
     }
     void expand(unsigned v, std::vector<unsigned> &queue) {
         for (auto i = cfg->offsets[v]; i < cfg->offsets[v + 1]; ++i) {
@@ -937,42 +749,8 @@ struct FlowAnalysis {
         std::vector<unsigned> queue{target};
         cpu_bfs(queue);
     }
-    // Keep serial predecessor chains on the host. Once an entire breadth
-    // level can fill a workgroup, transfer its exact distances and frontier.
-    // Forced mode also runs the branch selection on a wholly serial graph.
-    gpu::Device *find_choices(unsigned target, GpuMode mode, GuardResult &result) {
-        auto *device = gpu::Device::get(mode, false);
-        if (mode == GpuMode::On && cfg->blocks.size() <= frontier_width) {
-            if (!gpu_bfs(*device, target, result))
-                throw std::runtime_error("GPU control-flow traversal failed");
-            return device;
-        }
-        distances.assign(cfg->blocks.size(), missing);
-        distances[target] = 0;
-        std::vector<unsigned> queue{target};
-        for (std::size_t first = 0; first < queue.size();) {
-            const auto end = queue.size();
-            if (mode != GpuMode::Off && end - first >= frontier_width) {
-                if (!device) device = gpu::Device::poll(mode, true);
-                if (device) {
-                    const auto wave = std::span(queue).subspan(first);
-                    if (gpu_bfs(*device, target, result, wave, distances[queue[first]])) return device;
-                    if (mode == GpuMode::On) throw std::runtime_error("GPU control-flow traversal failed");
-                    cpu_distances(target);
-                    device = nullptr;
-                    mode = GpuMode::Off;
-                    break;
-                }
-            }
-            while (first < end) expand(queue[first++], queue);
-        }
-        if (mode == GpuMode::On || (mode == GpuMode::Auto && cfg->branches.size() >= frontier_width)) {
-            if (!device) device = gpu::Device::get(mode, false);
-            const auto bytes = distances.size() * sizeof(unsigned);
-            if (device && device->reserve(depth, bytes, CL_MEM_READ_WRITE) &&
-                device->write(depth, distances.data(), bytes) && device_result(*device, target, result)) return nullptr;
-            if (mode == GpuMode::On) throw std::runtime_error("GPU control-flow selection failed");
-        }
+    void find_choices(unsigned target, GuardResult &result) {
+        cpu_distances(target);
         for (const auto &b : cfg->branches) {
             if (b[0] == target) continue;
             const auto td = b[1] == missing ? missing : distances[b[1]];
@@ -981,14 +759,6 @@ struct FlowAnalysis {
                 result.choices.push_back({std::min(td, fd), b[0], td != missing, false});
             else if (td != fd && (td == 0 || fd == 0))
                 result.choices.push_back({0, b[0], td == 0, true});
-        }
-        return nullptr;
-    }
-    void host_distances(gpu::Device &device,unsigned target,GpuMode mode) {
-        distances.resize(cfg->blocks.size());
-        if (!device.read(depth,distances.data(),distances.size()*sizeof(cl_uint))) {
-            if (mode==GpuMode::On) throw std::runtime_error("GPU control-flow distances unavailable");
-            cpu_distances(target);
         }
     }
     void table_choices(unsigned target,GuardResult &result,const Dominators *dom) const {
@@ -1031,7 +801,7 @@ struct FlowAnalysis {
             result.choices.push_back({distance,source,false,direct,!direct && repeat,distance==0});
         }
     }
-    void repeat_choices(unsigned target, GuardResult &result, gpu::Device *device, GpuMode mode) {
+    void repeat_choices(unsigned target, GuardResult &result) {
         auto successors = [&](unsigned id, const auto &visit) {
             const auto &block = cfg->blocks[id];
             if (block.taken != missing) visit(block.taken);
@@ -1041,11 +811,7 @@ struct FlowAnalysis {
             for (; it != cfg->switch_edges.end() && it->first == id; ++it) visit(it->second);
         };
         const Dominators dom(target, cfg->offsets, cfg->parents, successors);
-        if (!code.switches.empty()) {
-            if (device) host_distances(*device,target,mode);
-            device=nullptr;
-            table_choices(target,result,&dom);
-        }
+        if (!code.switches.empty()) table_choices(target,result,&dom);
         const auto first = result.choices.size();
         for (const auto &b : cfg->branches) {
             const auto branch = b[0], taken = b[1], fall = b[2];
@@ -1057,14 +823,13 @@ struct FlowAnalysis {
             result.choices.push_back({0, branch, repeat_fall, false, true});
         }
         if (first == result.choices.size()) return;
-        if (device) host_distances(*device,target,mode);
         for (auto i = first; i < result.choices.size(); ++i) {
             auto &choice = result.choices[i];
             const auto &b = cfg->blocks[choice.block];
             choice.distance = distances[choice.taken ? b.taken : b.fall];
         }
     }
-    GuardResult &reverse(unsigned target, GpuMode mode) {
+    GuardResult &reverse(unsigned target) {
         for (auto &saved : recent)
             if (saved.target == target)
                 return saved;
@@ -1074,12 +839,9 @@ struct FlowAnalysis {
         result.choices.clear();
         result.arms.clear();
         if ((!cfg->branches.empty() || !code.switches.empty()) && cfg->offsets[target] != cfg->offsets[target + 1]) {
-            auto *device = find_choices(target, mode, result);
-            if (cfg->may_repeat) repeat_choices(target, result, device, mode);
-            else if (!code.switches.empty()) {
-                if (device) host_distances(*device,target,mode);
-                table_choices(target,result,nullptr);
-            }
+            find_choices(target, result);
+            if (cfg->may_repeat) repeat_choices(target, result);
+            else if (!code.switches.empty()) table_choices(target,result,nullptr);
         }
         result.target = target;
         return result;
@@ -3070,8 +2832,6 @@ void joined_stack(const FlowAnalysis &g,const Image &image,std::uint32_t entry,s
 } // namespace
 struct FlowSession::State {
     const Image &image;
-    GpuMode mode;
-    Predecoder predecoder;
     BatchListings listings;
     OriginCache origin;
     std::list<FunctionView> functions;
@@ -3093,7 +2853,7 @@ struct FlowSession::State {
     std::array<std::optional<FlowRange>,64> evicted{};
     std::size_t next_evicted=0;
     LargeBodyPages body_pages;
-    State(const Image &i, GpuMode m) : image(i), mode(m) {}
+    explicit State(const Image &i) : image(i) {}
     FunctionView *find_function(FlowRange selected);
     FunctionView &function_for(FlowRange selected);
     FunctionView &view_for(FlowRange range,const FunctionCode *recent,Projection view=Projection::Display);
@@ -3109,12 +2869,8 @@ struct FlowSession::State {
         return *fn.graph;
     }
     void trim();
-    void hints(gpu::Device &device, std::vector<std::uint8_t> &bytes, std::vector<std::uint8_t> &out) {
-        if (!bytes.empty() && !predecoder.run(device, bytes, out) && mode == GpuMode::On)
-            throw std::runtime_error("GPU instruction decoding failed");
-    }
 };
-FlowSession::FlowSession(const Image &i, GpuMode m) : state(std::make_unique<State>(i, m)) {}
+FlowSession::FlowSession(const Image &i) : state(std::make_unique<State>(i)) {}
 FlowSession::~FlowSession() = default;
 
 NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &functions, unsigned limit, unsigned skip) {
@@ -3141,23 +2897,15 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
             }
         }
     }
-    std::future<void> previous;
-    gpu::Device *accelerator = nullptr;
-    bool device_checked = false;
-    // A medium request can fit in one staging buffer. Split it just once so
-    // host formatting of the first half can overlap the second dispatch.
-    const auto entries_per_slice = std::max<std::size_t>(32, (functions.size() + 1) / 2);
     for (std::size_t first = 0; first < functions.size();) {
-        std::vector<std::uint8_t> input;
         struct Slice {
-            std::size_t offset, staged;
             std::span<const std::uint8_t> bytes;
             bool contiguous;
         };
         std::vector<Slice> slices;
-        std::size_t total = 0, last = first, staged_functions = 0, cached_rows = 0;
-        for (; last < functions.size() && total < (4u << 20) &&
-               (!accelerator || last - first < entries_per_slice); ++last) {
+        std::size_t total = 0, last = first, cached_rows = 0;
+        // Group uncached function extents to bound each CPU decoding job.
+        for (; last < functions.size() && total < (4u << 20); ++last) {
             const auto &r = functions[last].range;
             if (source[last] != last) {
                 slices.push_back({});
@@ -3171,62 +2919,10 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
             }
             const auto bytes = r ? extent(s.image, *r, 65536) : std::span<const std::uint8_t>{};
             const bool contiguous = r && s.image.contiguous_code(r->start, bytes.size());
-            const auto n = contiguous ? std::min<std::size_t>(bytes.size(), r->end ? 4096u * 15u : 2048u) : 0;
-            if (n && !device_checked) {
-                accelerator = gpu::Device::get(s.mode, false);
-                device_checked = true;
-            }
-            slices.push_back({total, n, bytes, contiguous});
-            if (n) ++staged_functions;
-            total += n;
+            if (contiguous) total += std::min<std::size_t>(bytes.size(), r->end ? 4096u * 15u : 2048u);
+            slices.push_back({bytes, contiguous});
         }
-        std::vector<std::uint8_t> hints, lengths;
-        std::vector<cl_uint> counts;
-        const bool compact_page = limit <= 64 && staged_functions && total / staged_functions <= 2048;
-        // A short host batch can finish before a driver context even opens.
-        // Start opening it alongside the CPU if work spills into another
-        // staging buffer. Later batches can use the ready device immediately.
-        if (staged_functions && !accelerator && s.mode == GpuMode::Auto)
-            accelerator = gpu::Device::poll(s.mode, last < functions.size());
-        auto *device = total ? accelerator : nullptr;
-        if (device) {
-            input.reserve(total + 15);
-            std::vector<Predecoder::Range> ranges(last - first);
-            for (auto i = first; i < last; ++i)
-                if (const auto &r = functions[i].range; r && slices[i - first].staged) {
-                    const auto &slice = slices[i - first];
-                    const auto part = slice.bytes.first(slice.staged);
-                    input.insert(input.end(), part.begin(), part.end());
-                    ranges[i - first] = {static_cast<cl_uint>(slice.offset), static_cast<cl_uint>(part.size()),
-                                         static_cast<cl_uint>(slice.bytes.size()),
-                                         unsigned(!r->end) | (windows_user_subsystem(s.image.pe.subsystem) ||
-                                             s.image.is_elf() || !s.image.nonreturning_imports().empty() ? 2u : 0u)};
-                }
-            if (compact_page) {
-                NoReturnCalls exits(s.image);
-                auto verify=[&](std::size_t i,std::span<const std::uint8_t> marks) {
-                    const auto start=functions[first+i].range->start;
-                    for (std::size_t at=0;at<marks.size();) {
-                        const auto length=marks[at]&15u;
-                        if (marks[at]&64u) {
-                            if (length<5 || length>marks.size()-at) return false;
-                            const auto ip=start+static_cast<std::uint32_t>(at);
-                            const auto dest=std::int64_t(ip)+length+xref::detail::signed32(slices[i].bytes.data()+at+length-4);
-                            if (dest>=0 && dest<s.image.pe.image_size && exits.stops(ip,static_cast<std::uint32_t>(dest))) return false;
-                        }
-                        at+=length ? length : 1;
-                    }
-                    return true;
-                };
-                if (!s.predecoder.page_batch(*device, input, ranges, counts, lengths,verify) && s.mode == GpuMode::On)
-                    throw std::runtime_error("GPU function traversal failed");
-            } else
-                s.hints(*device, input, hints);
-        }
-        // Host data belongs to this formatting job. The next GPU dispatch
-        // may reuse device scratch immediately while CPU workers format these pages.
-        auto format = [&, first, last, total, cached_rows, counts = std::move(counts), lengths = std::move(lengths),
-                       hints = std::move(hints), slices = std::move(slices)] {
+        {
             DecoderScope coordinator;
             auto analyze = [&](std::size_t i) {
                 if (source[i] != i) return;
@@ -3240,14 +2936,8 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                     answer = cached[i]->page(s.image, limit, skip);
                 else {
                     const auto &slice = slices[i - first];
-                    AssemblyListing listing;
-                    if (!counts.empty() && counts[i - first]) {
-                        listing = device_listing(*r, std::span(lengths).subspan(slice.offset, slice.staged), counts[i - first]);
-                    } else {
-                        const auto local_hints = hints.empty() ? std::span<const std::uint8_t>{} :
-                            std::span(hints).subspan(slice.offset, slice.staged);
-                        listing = discover(s.image, *r, slice.bytes, local_hints, r->end ? 1u<<20 : 4096, slice.contiguous, true, true);
-                    }
+                    AssemblyListing listing = discover(s.image, *r, slice.bytes, r->end ? 1u<<20 : 4096,
+                                                        slice.contiguous, true, true);
                     answer = assembly_page(s.image, listing, limit, skip);
                     s.listings.remember(*r, std::move(listing));
                 }
@@ -3282,17 +2972,9 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                 for (auto &job : running)
                     job.get();
             }
-        };
-        if (previous.valid())
-            previous.get();
-        if (device && last < functions.size())
-            previous = std::async(std::launch::async | std::launch::deferred, std::move(format));
-        else
-            format();
+        }
         first = last;
     }
-    if (previous.valid())
-        previous.get();
     for (std::size_t i = 0; i < functions.size(); ++i) {
         if (source[i] != i) out.functions[i] = out.functions[source[i]];
         out.functions[i].requested_address = functions[i].address;
@@ -3301,7 +2983,7 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
 }
 // The discovery budget limits one walk, not the sum of all decoded functions.
 // Charge the actual listing and lazily allocated graphs, including guard pages
-// and device buffers. The currently queried function always stays resident.
+// and cached listings. The currently queried function always stays resident.
 void FlowSession::State::trim() {
     constexpr std::size_t budget=128u<<20;
     std::size_t retained=0;
@@ -3344,15 +3026,8 @@ FunctionView &FlowSession::State::function_for(FlowRange range) {
     if (auto *hit=find_function(range)) return *hit;
     const auto bytes = extent(image, range, 16u << 20);
     const bool contiguous = image.contiguous_code(range.start, bytes.size());
-    auto *device = !bytes.empty() && contiguous ? gpu::Device::get(mode, false) : nullptr;
-    std::vector<std::uint8_t> descriptors;
-    if (device) {
-        const auto part = bytes.first(std::min<std::size_t>(bytes.size(), 4u << 20));
-        std::vector<std::uint8_t> input(part.begin(), part.end());
-        hints(*device, input, descriptors);
-    }
     constexpr std::size_t instruction_budget = 1u << 20;
-    auto code = discover(image, range, bytes, descriptors, instruction_budget, contiguous);
+    auto code = discover(image, range, bytes, instruction_budget, contiguous);
     const auto cost=listing_bytes(code);
     const bool returning=std::find(evicted.begin(),evicted.end(),range)!=evicted.end();
     auto &fn=functions.emplace_front(range,std::move(code),cost,returning);
@@ -3362,7 +3037,7 @@ FunctionView &FlowSession::State::function_for(FlowRange range) {
 
 FunctionView &FlowSession::State::view_for(FlowRange range,const FunctionCode *recent,Projection view) {
     const bool graph=view==Projection::Predecessors;
-    if (!recent || (graph && mode==GpuMode::On)) return function_for(range);
+    if (!recent) return function_for(range);
     if (auto *hit=find_function(range)) return *hit;
     const auto hit=std::find_if(projected.begin(),projected.end(),[&](const auto &fn){return fn.range==range;});
     if (hit!=projected.end()) {
@@ -3437,7 +3112,7 @@ const FlowListing *FlowSession::body_listing(FlowRange range,bool prepare) {
     auto bytes=extent(state->image,range,128);
     auto ip=range.start;
     for (unsigned i=0;i<24;++i) {
-        const auto op=decode(state->image,ip,bytes,-1);
+        const auto op=decode(state->image,ip,bytes);
         if (!op.length || op.flow==Flow::Stop) return nullptr;
         if (op.flow!=Flow::Next) break;
         ip+=op.length;
@@ -3484,7 +3159,7 @@ InstructionPosition instruction_position(const Image &image,FlowRange range,cons
     NoReturnCalls exit_calls(image);
     while (ip<=address && !tail.empty()) {
         if (ip==address) return InstructionPosition::Start;
-        const auto op=decode(image,ip,tail,-1);
+        const auto op=decode(image,ip,tail);
         if (!op.length || next_known-ip<op.length) break;
         if (nearby) nearby->observe(address,ip);
         if (address-ip<op.length) {
@@ -3682,6 +3357,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         if (op.target!=missing) {
             const auto &image=state->image;
             text=image.display_name(op.target,256);
+            if (text.empty()) text=debug::label(image,op.target,true,256);
             if (!image.legacy_text && !image.project && !image.go_code(op.target)) {
                 auto full=text.empty() ? image.display_name(op.target,1024) : text;
                 if (auto brief=short_symbol(full); !brief.empty() && brief!=full) {
@@ -4004,7 +3680,7 @@ static void conditional_transitions(const Image &image,xref::FilePointers &point
             const auto it=locate(arm,ip);
             if (it!=arm.end() && it->ip==ip) continue;
             --fuel;
-            const auto op=decode(image,ip,image.at(ip,true),-1);
+            const auto op=decode(image,ip,image.at(ip,true));
             if (!op.length || op.length>slots.function.second-ip || op.interrupt || op.flow==Flow::Call ||
                 op.flow==Flow::IndirectJump || op.flow==Flow::Stop || overlaps(arm,it,op) ||
                 overlaps(known,locate(known,ip),op)) continue;
@@ -4249,7 +3925,7 @@ NativeAnswer apx_assembly_page(const Image &image,FlowRange range,unsigned limit
     if (!listing) {
         // A fragment or inferred extent keeps the original 4096-op budget.
         const auto bytes=extent(image,range,65536);
-        const auto local=discover(image,range,bytes,{},4096,image.contiguous_code(range.start,bytes.size()));
+        const auto local=discover(image,range,bytes,4096,image.contiguous_code(range.start,bytes.size()));
         return apx_assembly_page(image,range,limit,skip,format,&local);
     }
     auto first=skip;
@@ -4685,7 +4361,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     return local_evidence(state->image,state->control_flow(range,recent,paths),range,target,mode,reg,limit,function_entry,terse);
 }
 
-static NativeAnswer guard_evidence(const Image &image,FlowAnalysis &g,GpuMode gpu,FlowRange range,
+static NativeAnswer guard_evidence(const Image &image,FlowAnalysis &g,FlowRange range,
                                    std::uint32_t target,unsigned limit,unsigned skip,bool compact);
 
 struct ExternalRoots {
@@ -4754,7 +4430,7 @@ FlowAnalysis *FlowSession::State::secondary_graph(FlowRange range,std::span<cons
         // A conditional table query only certifies paths composed of
         // ordinary branches after the selected slot. Inferring a second
         // transfer here would silently add another selector condition.
-        auto listing=discover(image,range,bytes,{},max_bytes/sizeof(Op),image.contiguous_code(range.start,bytes.size()),
+        auto listing=discover(image,range,bytes,max_bytes/sizeof(Op),image.contiguous_code(range.start,bytes.size()),
                               !slots,false,TransferView::Edges,nullptr,entries);
         if (listing.ops.empty() || listing.overlapping || listing.resume ||
             !listing.call_entries.empty() || listing_bytes(listing)>max_bytes) return {};
@@ -4850,7 +4526,7 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
         if (!skip && limit) out.lines.push_back({target,"call +0x"+hex_rva(it->target)});
         return out;
     }
-    if (mode==NativeMode::Guards) return guard_evidence(image,graph,state->mode,range,target,limit,skip,compact);
+    if (mode==NativeMode::Guards) return guard_evidence(image,graph,range,target,limit,skip,compact);
     const bool unwind=!slot_roots && direct_entries.empty();
     return local_evidence(image,graph,range,target,*mode,reg,limit,false,compact,unwind);
 }
@@ -5100,7 +4776,7 @@ static std::string case_guard(const GuardResult &result,const Choice &choice,con
     return text;
 }
 
-static NativeAnswer guard_evidence(const Image &image,FlowAnalysis &g,GpuMode gpu,FlowRange range,
+static NativeAnswer guard_evidence(const Image &image,FlowAnalysis &g,FlowRange range,
                                    std::uint32_t target,unsigned limit,unsigned skip,bool compact) {
     NativeAnswer out;
     const auto dest = g.cfg->block_at(target);
@@ -5111,7 +4787,7 @@ static NativeAnswer guard_evidence(const Image &image,FlowAnalysis &g,GpuMode gp
         out.scope += "; target not reached at an instruction boundary";
         return out;
     }
-    auto &result = g.reverse(dest,gpu);
+    auto &result = g.reverse(dest);
     auto &choices = result.choices;
     if (target==range.start && choices.empty() && !skip)
         out.scope+=entry_read_note(g,image,range);
@@ -5154,7 +4830,7 @@ static NativeAnswer guard_evidence(const Image &image,FlowAnalysis &g,GpuMode gp
 
 NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip,
                                  const FunctionCode *recent,bool compact,const ExceptionPaths *paths) {
-    auto answer=guard_evidence(state->image,state->control_flow(range,recent,paths),state->mode,range,target,limit,skip,compact);
+    auto answer=guard_evidence(state->image,state->control_flow(range,recent,paths),range,target,limit,skip,compact);
     state->trim();
     return answer;
 }
@@ -5162,7 +4838,7 @@ NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned
 void collect_split_landing_pads(const Image &image,FlowRange range,ExceptionPaths &paths) {
     const auto bytes=extent(image,range,0);
     SplitLandingPads split;
-    const auto listing=discover(image,range,bytes,{},peer_instruction_limit,
+    const auto listing=discover(image,range,bytes,peer_instruction_limit,
         image.contiguous_code(range.start,bytes.size()),true,false,TransferView::Edges,&paths,{},&split);
     if (listing.overlapping || listing.switch_limited || listing.ops.empty()) {
         paths.split_incomplete=true;
@@ -5178,7 +4854,7 @@ FlowListing discover_local_body(const Image &image,FlowRange range,unsigned budg
     if (cleanups && (kind!=LocalBody::Direct || !cleanups->gnu_roots || !cleanups->cleanup_only))
         return {};
     const auto bytes=extent(image,range,0);
-    return discover(image,range,bytes,{},budget,image.contiguous_code(range.start,bytes.size()),
+    return discover(image,range,bytes,budget,image.contiguous_code(range.start,bytes.size()),
                     input_tables!=0,false,TransferView::Edges,cleanups,{},nullptr,input_tables,kind);
 }
 
@@ -5190,7 +4866,7 @@ bool close_input_tables(const Image &image,FlowListing &out,std::uint32_t start,
     const SwitchInput input{gpr,maximum,work};
     const FlowRange range{start,end};
     const auto bytes=extent(image,range,0);
-    auto body=discover(image,range,bytes,{},work,image.contiguous_code(start,bytes.size()),
+    auto body=discover(image,range,bytes,work,image.contiguous_code(start,bytes.size()),
                        true,false,TransferView::Edges,nullptr,{},nullptr,{},LocalBody::Direct,&input);
     if (body.ops.empty() || body.ops.front().ip!=start || body.ops.back().ip>=end ||
         !body.partial.empty() || body.resume || body.overlapping || body.malformed || body.truncated ||
@@ -5203,13 +4879,13 @@ bool close_input_tables(const Image &image,FlowListing &out,std::uint32_t start,
 
 FlowListing peer_listing(const Image &image,FlowRange range,const ExceptionPaths *cleanups) {
     const auto bytes=extent(image,range,0);
-    return discover(image,range,bytes,{},peer_instruction_limit,image.contiguous_code(range.start,bytes.size()),
+    return discover(image,range,bytes,peer_instruction_limit,image.contiguous_code(range.start,bytes.size()),
                     true,false,TransferView::Edges,cleanups);
 }
 
 FlowListing field_listing(const Image &image,FlowRange range) {
     const auto bytes=extent(image,range,0);
-    return discover(image,range,bytes,{},field_listing_limit,image.contiguous_code(range.start,bytes.size()),
+    return discover(image,range,bytes,field_listing_limit,image.contiguous_code(range.start,bytes.size()),
                     true,false,TransferView::Edges);
 }
 } // namespace dfa::native

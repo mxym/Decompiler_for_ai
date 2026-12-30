@@ -605,7 +605,7 @@ def check(exe, root):
 
     def query(data, commands=b"fields 1000\nexplain 1000 80\n"):
         path.write_bytes(data)
-        result = subprocess.check_output([exe, path, "--json=v1", "--session", "--gpu=off"],
+        result = subprocess.check_output([exe, path, "--json=v1", "--session"],
                                          input=commands, env=env, timeout=20)
         return list(map(json.loads, result.splitlines()))
 

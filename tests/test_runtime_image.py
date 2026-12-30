@@ -75,7 +75,7 @@ def check(exe, root):
     def session(*commands, module="", limit=1):
         opts = ["--module="+module] if module else []
         data = ("\n".join(commands)+"\n").encode()
-        p = run(*opts, "--gpu=off", "--session", f"--native-limit={limit}", data=data)
+        p = run(*opts, "--session", f"--native-limit={limit}", data=data)
         rows = list(map(json.loads, p.stdout.splitlines()))
         assert len(rows) == len(commands), rows
         return rows
@@ -528,7 +528,7 @@ def check_fragmented_search(src, session, run):
     check = session(*repeated, "search region=.rdata "+detail, "next", "next")[len(repeated):]
     assert [(h["offset"], h["encoding"]) for row in check for h in row["hits"]] == [
         (offsets[pos-pos%page]+pos%page, enc.replace("-", "")) for pos, enc in detail_marks], check
-    batch = run("--search="+tag, "--search=skip-gap", "--region=.rdata", "--json=v1", "--gpu=off")
+    batch = run("--search="+tag, "--search=skip-gap", "--region=.rdata", "--json=v1")
     assert [(h["offset"], h["encoding"]) for h in map(json.loads, batch.stdout.splitlines())] == want
     words = [tag, "skip-gap", "pick-list-17", "pick-list", "missing", "overdue", "pending", "cancelled"]
     batch = run(*["--search="+w for w in words], "--region=.rdata", "--json=v1")
@@ -577,7 +577,7 @@ def check_fragmented_search(src, session, run):
                                         (BASE+0x2000, data[:cut])])
     pack_into("<I", short, 32+24+4+8, image_size)
     src.write_bytes(short)
-    picked = json.loads(run("--search=pick-list-17", "--region=.rdata", "--json=v1", "--gpu=off").stdout)
+    picked = json.loads(run("--search=pick-list-17", "--region=.rdata", "--json=v1").stdout)
     assert picked["offset"] == len(short)-4 and context.decode() in picked["context"], picked
 
     # One short page per record with holes in between. After a hit the
@@ -600,7 +600,7 @@ def check_fragmented_search(src, session, run):
     records = unpack_from("<I", alias, 52)[0]+4
     pack_into("<I", alias, records+16+12, len(alias)-2)
     src.write_bytes(alias)
-    reply = json.loads(run("--session=full", "--gpu=off", data=b"search region=.rdata ABCD\n").stdout)
+    reply = json.loads(run("--session=full", data=b"search region=.rdata ABCD\n").stdout)
     assert reply["hits"][0]["at"].startswith("off:"), reply
 
 
