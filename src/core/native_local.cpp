@@ -166,42 +166,7 @@ ExtendedPart extended_part(std::string_view name) {
     return {id,bits};
 }
 std::string_view predicate(ZydisMnemonic m) {
-    switch (m) {
-    case ZYDIS_MNEMONIC_JZ:
-        return "ZF = 1";
-    case ZYDIS_MNEMONIC_JNZ:
-        return "ZF = 0";
-    case ZYDIS_MNEMONIC_JS:
-        return "SF = 1";
-    case ZYDIS_MNEMONIC_JNS:
-        return "SF = 0";
-    case ZYDIS_MNEMONIC_JB:
-        return "CF = 1";
-    case ZYDIS_MNEMONIC_JNB:
-        return "CF = 0";
-    case ZYDIS_MNEMONIC_JBE:
-        return "CF = 1 or ZF = 1";
-    case ZYDIS_MNEMONIC_JNBE:
-        return "CF = 0 and ZF = 0";
-    case ZYDIS_MNEMONIC_JL:
-        return "SF != OF";
-    case ZYDIS_MNEMONIC_JNL:
-        return "SF = OF";
-    case ZYDIS_MNEMONIC_JLE:
-        return "ZF = 1 or SF != OF";
-    case ZYDIS_MNEMONIC_JNLE:
-        return "ZF = 0 and SF = OF";
-    case ZYDIS_MNEMONIC_JO:
-        return "OF = 1";
-    case ZYDIS_MNEMONIC_JNO:
-        return "OF = 0";
-    case ZYDIS_MNEMONIC_JP:
-        return "PF = 1";
-    case ZYDIS_MNEMONIC_JNP:
-        return "PF = 0";
-    default:
-        return {};
-    }
+    return xref::conditions::forms[xref::conditions::jump_code(m)].description;
 }
 
 // Intel AVX10.2, table 8.1. Here ZF means ordered equality, and signed

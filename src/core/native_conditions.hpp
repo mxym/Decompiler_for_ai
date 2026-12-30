@@ -13,6 +13,62 @@ constexpr std::uint32_t condition_set(unsigned cc) {
     const auto yes=true_sets[(cc&15)/2];
     return cc&1 ? ~yes : yes;
 }
+
+// Jcc, CMOVcc and SETcc use the same low four opcode bits. Keep the
+// decoder's mnemonic layout out of the analysis (SETcc is not contiguous).
+struct FlagForm {
+    ZydisMnemonic jump,move,set;
+    const char *compact,*description;
+};
+inline constexpr unsigned invalid_cc=16;
+inline constexpr FlagForm forms[]={
+    {ZYDIS_MNEMONIC_JO,   ZYDIS_MNEMONIC_CMOVO,   ZYDIS_MNEMONIC_SETO,   "OF",               "OF = 1"},
+    {ZYDIS_MNEMONIC_JNO,  ZYDIS_MNEMONIC_CMOVNO,  ZYDIS_MNEMONIC_SETNO,  "!OF",              "OF = 0"},
+    {ZYDIS_MNEMONIC_JB,   ZYDIS_MNEMONIC_CMOVB,   ZYDIS_MNEMONIC_SETB,   "CF",               "CF = 1"},
+    {ZYDIS_MNEMONIC_JNB,  ZYDIS_MNEMONIC_CMOVNB,  ZYDIS_MNEMONIC_SETNB,  "!CF",              "CF = 0"},
+    {ZYDIS_MNEMONIC_JZ,   ZYDIS_MNEMONIC_CMOVZ,   ZYDIS_MNEMONIC_SETZ,   "ZF",               "ZF = 1"},
+    {ZYDIS_MNEMONIC_JNZ,  ZYDIS_MNEMONIC_CMOVNZ,  ZYDIS_MNEMONIC_SETNZ,  "!ZF",              "ZF = 0"},
+    {ZYDIS_MNEMONIC_JBE,  ZYDIS_MNEMONIC_CMOVBE,  ZYDIS_MNEMONIC_SETBE,  "CF || ZF",         "CF = 1 or ZF = 1"},
+    {ZYDIS_MNEMONIC_JNBE, ZYDIS_MNEMONIC_CMOVNBE, ZYDIS_MNEMONIC_SETNBE, "!(CF || ZF)",      "CF = 0 and ZF = 0"},
+    {ZYDIS_MNEMONIC_JS,   ZYDIS_MNEMONIC_CMOVS,   ZYDIS_MNEMONIC_SETS,   "SF",               "SF = 1"},
+    {ZYDIS_MNEMONIC_JNS,  ZYDIS_MNEMONIC_CMOVNS,  ZYDIS_MNEMONIC_SETNS,  "!SF",              "SF = 0"},
+    {ZYDIS_MNEMONIC_JP,   ZYDIS_MNEMONIC_CMOVP,   ZYDIS_MNEMONIC_SETP,   "PF",               "PF = 1"},
+    {ZYDIS_MNEMONIC_JNP,  ZYDIS_MNEMONIC_CMOVNP,  ZYDIS_MNEMONIC_SETNP,  "!PF",              "PF = 0"},
+    {ZYDIS_MNEMONIC_JL,   ZYDIS_MNEMONIC_CMOVL,   ZYDIS_MNEMONIC_SETL,   "SF != OF",         "SF != OF"},
+    {ZYDIS_MNEMONIC_JNL,  ZYDIS_MNEMONIC_CMOVNL,  ZYDIS_MNEMONIC_SETNL,  "SF == OF",         "SF = OF"},
+    {ZYDIS_MNEMONIC_JLE,  ZYDIS_MNEMONIC_CMOVLE,  ZYDIS_MNEMONIC_SETLE,  "ZF || SF != OF",   "ZF = 1 or SF != OF"},
+    {ZYDIS_MNEMONIC_JNLE, ZYDIS_MNEMONIC_CMOVNLE, ZYDIS_MNEMONIC_SETNLE, "!ZF && SF == OF",  "ZF = 0 and SF = OF"},
+    {ZYDIS_MNEMONIC_INVALID,ZYDIS_MNEMONIC_INVALID,ZYDIS_MNEMONIC_INVALID,nullptr,""}
+};
+inline constexpr auto cc_by_mnemonic=[] {
+    std::array<std::uint8_t,ZYDIS_MNEMONIC_MAX_VALUE+1> result{};
+    result.fill(invalid_cc);
+    for (unsigned i=0;i<invalid_cc;++i) {
+        const auto &f=forms[i];
+        result[f.jump]=result[f.move]=result[f.set]=static_cast<std::uint8_t>(i);
+    }
+    return result;
+}();
+constexpr unsigned flag_code(ZydisMnemonic m) {
+    return unsigned(m)<cc_by_mnemonic.size() ? cc_by_mnemonic[m] : invalid_cc;
+}
+constexpr unsigned jump_code(ZydisMnemonic m) {
+    const auto cc=flag_code(m);
+    return forms[cc].jump==m ? cc : invalid_cc;
+}
+constexpr ZydisMnemonic opposite_jump(ZydisMnemonic m) {
+    const auto cc=jump_code(m);
+    return cc==invalid_cc ? ZYDIS_MNEMONIC_INVALID : forms[cc^1].jump;
+}
+constexpr bool unsigned_order(unsigned cc) {return cc>=2 && cc<=7;}
+constexpr bool signed_order(unsigned cc) {return cc>=12 && cc<=15;}
+constexpr bool compare_code(unsigned cc) {return unsigned_order(cc) || signed_order(cc);}
+constexpr ZydisMnemonic selected_jump(ZydisMnemonic m) {
+    const auto cc=flag_code(m);
+    const auto jump=forms[cc].jump;
+    return m!=jump && (compare_code(cc) || cc==8 || cc==9) ? jump : ZYDIS_MNEMONIC_INVALID;
+}
+
 constexpr std::array<ZyanU32,5> flag_names{ZYDIS_CPUFLAG_CF,ZYDIS_CPUFLAG_PF,ZYDIS_CPUFLAG_ZF,ZYDIS_CPUFLAG_SF,ZYDIS_CPUFLAG_OF};
 constexpr std::uint32_t flip(std::uint32_t states,unsigned flag) {
     const unsigned shift=1u<<flag;
@@ -42,6 +98,51 @@ constexpr std::uint32_t known_flags(unsigned width,std::uint64_t left,std::uint6
     const bool o=!bitwise && ((left^right)&(left^value)&sign)!=0;
     const bool p=(std::popcount(static_cast<std::uint8_t>(value))%2)==0;
     return std::uint32_t{1}<<(unsigned(c) | (p<<1) | (z<<2) | (s<<3) | (o<<4));
+}
+// Project the flag sets into the order the consumer actually tracks.
+// CMP has three outcomes. UCOMI adds an unordered result (CF=PF=ZF=1).
+constexpr unsigned comparison_set(unsigned cc) {
+    if (!compare_code(cc)) return 0;
+    const auto bits=condition_set(cc);
+    return unsigned(bool(bits&known_flags(8,0,1,false))) |
+           (unsigned(bool(bits&known_flags(8,0,0,false)))<<1) |
+           (unsigned(bool(bits&known_flags(8,1,0,false)))<<2);
+}
+constexpr ZydisMnemonic ordered_jump(unsigned outcomes,bool sign) {
+    constexpr unsigned values[2][7]={{16,2,4,6,7,5,3},{16,12,4,14,15,5,13}};
+    return outcomes<7 ? forms[values[sign][outcomes]].jump : ZYDIS_MNEMONIC_INVALID;
+}
+constexpr unsigned floating_set(unsigned cc) {
+    if (!unsigned_order(cc) && cc!=10 && cc!=11) return 0;
+    const auto bits=condition_set(cc);
+    return ((bits>>1)&1) | ((bits>>3)&2) | ((bits&1)<<2) | ((bits>>4)&8);
+}
+// A MOV between CMP and Jcc can destroy the compared register. Retain
+// all four combinations of (CF * 2 + ZF) until the flags are consumed.
+constexpr unsigned carry_zero_set(unsigned cc) {
+    if (!unsigned_order(cc)) return 0;
+    const auto bits=condition_set(cc);
+    return (bits&1) | ((bits>>3)&2) | ((bits&2)<<1) | ((bits>>2)&8);
+}
+// One comparison at the encoded width. Rotating at the sign bit
+// makes the selected set contiguous except for an excluded singleton.
+// Distinguish an empty ordered interval from an unsupported condition.
+struct OrderedRange {
+    std::uint64_t first,last,rotation;
+    bool exclude=false;
+};
+constexpr std::optional<OrderedRange> ordered_range(unsigned cc,std::uint64_t rhs,std::uint64_t mask) {
+    const auto rotation=signed_order(cc) ? (mask>>1)+1 : 0;
+    const auto k=(rhs&mask)^rotation;
+    switch (comparison_set(cc)) {
+    case 1: return k ? OrderedRange{0,k-1,rotation} : OrderedRange{1,0,rotation};
+    case 2: return OrderedRange{k,k,0};
+    case 3: return OrderedRange{0,k,rotation};
+    case 4: return k<mask ? OrderedRange{k+1,mask,rotation} : OrderedRange{1,0,rotation};
+    case 5: return OrderedRange{k,k,0,true};
+    case 6: return OrderedRange{k,mask,rotation};
+    default:return {};
+    }
 }
 // Constraints that hold for every value of the unknown operand. The
 // caller must establish operand equality using physical register IDs.

@@ -1,4 +1,5 @@
 #include "native_scalar_operands.hpp"
+#include "native_conditions.hpp"
 #include "native_scalar_schedule.hpp"
 #include "native_function_cfg.hpp"
 #include "native_dominance.hpp"
@@ -78,14 +79,8 @@ struct ScalarPlan {
     // Restrict this to byte-identical register/immediate tests. Reads,
     // different successors and flags inherited from an arm stay separate.
     static bool opposite(Mn a,Mn b) {
-        switch (a) {
-        case ZYDIS_MNEMONIC_JZ:return b==ZYDIS_MNEMONIC_JNZ;
-        case ZYDIS_MNEMONIC_JB:return b==ZYDIS_MNEMONIC_JNB;
-        case ZYDIS_MNEMONIC_JBE:return b==ZYDIS_MNEMONIC_JNBE;
-        case ZYDIS_MNEMONIC_JL:return b==ZYDIS_MNEMONIC_JNL;
-        case ZYDIS_MNEMONIC_JLE:return b==ZYDIS_MNEMONIC_JNLE;
-        default:return false;
-        }
+        const auto cc=xref::conditions::jump_code(a);
+        return !(cc&1) && xref::conditions::compare_code(cc) && xref::conditions::opposite_jump(a)==b;
     }
     static std::optional<It> tail_test(const ScalarRegion &b) {
         if (!b.split() || b.first==b.last || b.first==std::prev(b.last)) return {};
@@ -2001,23 +1996,11 @@ struct ScalarNodes {
         const bool reverse=b.ip<a.ip;
         // Always write the first read on the left. Swapping operands
         // exchanges < and >, without negating an equality boundary.
-        Mn lt=ZYDIS_MNEMONIC_JB,le=ZYDIS_MNEMONIC_JBE;
-        Mn gt=ZYDIS_MNEMONIC_JNBE,ge=ZYDIS_MNEMONIC_JNB;
-        if (!zero && (pred.op==ZYDIS_MNEMONIC_JL || pred.op==ZYDIS_MNEMONIC_JNL ||
-                      pred.op==ZYDIS_MNEMONIC_JLE || pred.op==ZYDIS_MNEMONIC_JNLE)) {
-            lt=ZYDIS_MNEMONIC_JL;
-            le=ZYDIS_MNEMONIC_JLE;
-            gt=ZYDIS_MNEMONIC_JNLE;
-            ge=ZYDIS_MNEMONIC_JNL;
-        }
-        switch (pred.op) {
-        case ZYDIS_MNEMONIC_JL: case ZYDIS_MNEMONIC_JB: pred.op=reverse ? gt : lt; break;
-        case ZYDIS_MNEMONIC_JNL: case ZYDIS_MNEMONIC_JNB: pred.op=reverse ? le : ge; break;
-        case ZYDIS_MNEMONIC_JLE: case ZYDIS_MNEMONIC_JBE: pred.op=reverse ? ge : le; break;
-        case ZYDIS_MNEMONIC_JNLE: case ZYDIS_MNEMONIC_JNBE: pred.op=reverse ? lt : gt; break;
-        case ZYDIS_MNEMONIC_JZ: case ZYDIS_MNEMONIC_JNZ: break;
-        default: return result;
-        }
+        const auto cc=xref::conditions::jump_code(pred.op);
+        auto outcomes=xref::conditions::comparison_set(cc);
+        if (!outcomes) return result;
+        if (reverse) outcomes=((outcomes&1)<<2) | (outcomes&2) | ((outcomes&4)>>2);
+        pred.op=xref::conditions::ordered_jump(outcomes,!zero && xref::conditions::signed_order(cc));
         if (reverse) std::swap(pred.a,pred.b);
         paired=add(pred);
         return paired;

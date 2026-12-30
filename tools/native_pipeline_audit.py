@@ -446,6 +446,23 @@ def joint_consumers(data):
     old = ("struct Arc {", "parents(nodes.size(),none)", "arcs.push_back(", "seen[v]++", "path.push_back(next)")
     if projection and all(w in rejoin for w in loops) and not any(w in rejoin for w in old):
         shared["join-regions"] = "CFGOrder"
+    # Grouped CMP rows and two-guard SSA rewrites must use the same
+    # circular interval sweep, including the signed cut and complements.
+    choices = data.get(filename("choices.hpp"), "")
+    guards = data.get(filename("guard_range.hpp"), "")
+    cases = data.get(filename("conditions.hpp"), "")
+    bounds = data.get(filename("value_bits.hpp"), "")
+    required = ("guard_range::interval({j,value},mask)", "using Node=guard_range::Split;",
+                "return guard_range::partition(mask,tests,count,nodes,size,cuts,outcomes);")
+    old = ("enum Relation {", "unsigned outcome(U ", "unsigned equality_chain(", "bool taken(U ")
+    if (not any(w in choices for w in old) and all(w in choices for w in required)
+            and "const auto r=ordered_range(cc,value,mask)" in guards
+            and "partition(mask,std::array{*x,*y},2,nodes,2,cuts,targets)" in guards
+            and "active^=events[i++].toggle" in guards and "guard_range::merge(" in scalar
+            and "xref::conditions::ordered_range(cc,rhs,natural.last)" in bounds
+            and "switch (comparison_set(cc))" in cases and "const auto bits=condition_set(cc)" in cases
+            and "tree.partition(cuts,outcomes)" in layout):
+        shared["integer-choices"] = "KnownFacts"
     return shared
 
 

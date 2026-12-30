@@ -4,6 +4,7 @@
 #include "native_liveness.hpp"
 #include "native_input_ssa.hpp"
 #include "native_known_facts.hpp"
+#include "native_guard_range.hpp"
 #include "native_micro_ir.hpp"
 #include "native_abi_summary.hpp"
 #include "native_call_inputs.hpp"
@@ -477,6 +478,90 @@ void exceptions() {
     require(CFGProtectedCalls(paths,normal,true,edges).invalid,"stale exception graph");
 }
 
+// Decode all three instruction families, then check the edge facts
+// and the rendered interval independently against integer order.
+void integer_predicates() {
+    namespace cc=xref::conditions;
+    using U=std::uint64_t;
+    ZydisDecoder decoder;
+    require(ZYAN_SUCCESS(ZydisDecoderInit(&decoder,ZYDIS_MACHINE_MODE_LONG_64,ZYDIS_STACK_WIDTH_64)),"decoder");
+    const auto decode=[&](unsigned op) {
+        const std::uint8_t data[]{0x0f,static_cast<std::uint8_t>(op),0xc1,0,0,0};
+        ZydisDecodedInstruction ins{};
+        require(ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder,nullptr,data,sizeof(data),&ins)),"cc decode");
+        return ins.mnemonic;
+    };
+    for (unsigned n=0;n<16;++n) {
+        const auto j=decode(0x80+n),set=decode(0x90+n),move=decode(0x40+n);
+        require(cc::jump_code(j)==n && cc::opposite_jump(j)==decode(0x80+(n^1)),"complement");
+        const auto select=n<2 || n==10 || n==11 ? ZYDIS_MNEMONIC_INVALID : j;
+        require(cc::selected_jump(set)==select && cc::selected_jump(move)==select &&
+                cc::selected_jump(j)==ZYDIS_MNEMONIC_INVALID && cc::jump_code(move)==16,"selection");
+        constexpr unsigned fp[]{0,0,9,6,10,5,11,4,0,0,8,7,0,0,0,0};
+        constexpr unsigned cfzf[]{0,0,12,3,10,5,14,1,0,0,0,0,0,0,0,0};
+        require(cc::floating_set(n)==fp[n] && cc::carry_zero_set(n)==cfzf[n],"unordered and CF/ZF");
+    }
+    require(cc::jump_code(ZYDIS_MNEMONIC_JRCXZ)==16 &&
+            cc::selected_jump(ZYDIS_MNEMONIC_SETSSBSY)==ZYDIS_MNEMONIC_INVALID,"non-flag consumers");
+    const auto accepts=[](unsigned n,U x,U y,U sign) {
+        const auto less=((x^y)&sign) ? (x&sign)!=0 : x<y;
+        const bool take=n<4 ? x<y : n<6 ? x==y : n<8 ? x<=y :
+                        n<10 ? (x&sign)!=0 : n<14 ? less : less || x==y;
+        return take!=bool(n&1);
+    };
+    for (unsigned n:{2u,3u,4u,5u,6u,7u,8u,9u,12u,13u,14u,15u}) {
+        const auto j=decode(0x80+n);
+        for (unsigned y=0;y<256;++y) {
+            const auto span=guard_range::interval({j,y},255);
+            if (n/2==4 && y) {require(!span,"JS requires zero RHS");continue;}
+            require(bool(span),"byte interval");
+            const fixed_width::Bound guard(n/2==4 ? n+4 : n,8,0,y,nullptr);
+            for (unsigned x=0;x<256;++x) {
+                const bool take=accepts(n,x,y,128);
+                const bool inside=((x-span->first)&255)<((span->end-span->first)&255);
+                require((inside!=span->inverted)==take,"byte domain");
+                require(guard.apply(fixed_width::Facts::exact(x)).is_bottom()!=take,"byte refinement");
+            }
+        }
+        for (unsigned width:{8u,16u,32u,64u}) {
+            const U sign=U{1}<<(width-1),mask=sign|(sign-1);
+            const std::array values{U{0},U{1},sign-1,sign,sign+1,mask-1,mask};
+            for (U y:values) {
+                if (n/2==4 && y) continue;
+                for (U bias:values) {
+                    auto a=*guard_range::interval({j,y},mask);
+                    a.translate(bias,mask);
+                    const auto b=*guard_range::interval({ZYDIS_MNEMONIC_JNZ,bias},mask);
+                    std::array<U,6> cuts;
+                    std::array<unsigned,6> targets;
+                    std::array<guard_range::Split,2> nodes{{{0,1,2,1},{1,2,3,4}}};
+                    const auto len=guard_range::partition(mask,std::array{a,b},2,nodes,2,cuts,targets);
+                    require(len>=2 && len<=6 && !cuts[0] && std::is_sorted(cuts.begin(),cuts.begin()+len),"cuts");
+                    for (U v:values) for (U x:{v,(v+bias)&mask}) {
+                        const auto pos=std::upper_bound(cuts.begin(),cuts.begin()+len,x)-cuts.begin()-1;
+                        const auto expected=accepts(n,(x-bias)&mask,y,sign) ? 0u : x!=bias ? 1u : 2u;
+                        require(targets[pos]==expected,"translated split");
+                    }
+                }
+            }
+        }
+    }
+    std::array<guard_range::Interval,48> keys;
+    std::array<guard_range::Split,48> branches;
+    for (unsigned i=0;i<48;++i) {
+        const U key=(i+238)&255;
+        keys[i]={key,(key+1)&255,false};
+        branches[i]={i,i+1,48,i==47 ? 49u : i+1};
+    }
+    std::array<U,98> cuts;
+    std::array<unsigned,98> targets;
+    const auto n=guard_range::partition(255,keys,48,branches,48,cuts,targets);
+    require(n==4 && cuts[0]==0 && cuts[1]==30 && cuts[2]==128 && cuts[3]==238 &&
+            !targets[0] && targets[1]==1 && targets[2]==1 && !targets[3],"wrapping equality chain");
+    branches[0].no=0;
+    require(!guard_range::partition(255,keys,48,branches,48,cuts,targets),"cyclic decision graph");
+}
+
 void input_equations() {
     using Use=InputSSA::Use;
     using Bank=InputSSA::Bank;
@@ -596,6 +681,7 @@ void partition() {
 int main() {
     try {
         value_domains();
+        integer_predicates();
         input_equations();
         projections();
         case_slots();

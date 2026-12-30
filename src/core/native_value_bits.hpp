@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_integer.hpp"
+#include "native_conditions.hpp"
 #include <algorithm>
 #include <array>
 #include <vector>
@@ -216,23 +217,9 @@ struct Bound {
                 else if (std::has_single_bit(rhs)) known=value=rhs;
                 else nonzero=rhs;
             }
-        } else {
-            auto &r=cc>=12 ? signed_order : natural;
-            const auto limit=cc>=12 ? rhs^(U64{1}<<(bits-1)) : rhs;
-            switch (cc) {
-            case 2: case 12: // below, less
-                if (limit) r.last=limit-1;
-                else r.clear();
-                break;
-            case 3: case 13: r.first=limit; break; // at least
-            case 4: r.first=r.last=limit; break;   // equal
-            case 5: excluded=rhs; break;           // unequal
-            case 6: case 14: r.last=limit; break;  // at most
-            case 7: case 15: // above, greater
-                if (limit<r.last) r.first=limit+1;
-                else r.clear();
-                break;
-            }
+        } else if (const auto r=xref::conditions::ordered_range(cc,rhs,natural.last)) {
+            if (r->exclude) excluded=rhs;
+            else (r->rotation ? signed_order : natural)={r->first,r->last};
         }
         if (!pending || pending->width!=width || pending->shift!=shift) return;
         if ((pending->value^value)&pending->known&known) natural.clear();

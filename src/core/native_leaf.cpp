@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_conditions.hpp"
 #include "native_stored_bytes.hpp"
 #include "native_scalar_operands.hpp"
 #include "native_floating_projection.hpp"
@@ -757,21 +758,12 @@ struct Relation {
     bool signed_operands = false;
 };
 Relation relation(bool test, ZydisMnemonic branch) {
-    switch (branch) {
-    case ZYDIS_MNEMONIC_JZ:   return {" == ", " != "};
-    case ZYDIS_MNEMONIC_JNZ:  return {" != ", " == "};
-    case ZYDIS_MNEMONIC_JB:   return {" < ", " >= "};
-    case ZYDIS_MNEMONIC_JNB:  return {" >= ", " < "};
-    case ZYDIS_MNEMONIC_JBE:  return {" <= ", " > "};
-    case ZYDIS_MNEMONIC_JNBE: return {" > ", " <= "};
-    case ZYDIS_MNEMONIC_JL:   return {" < ", " >= ", true};
-    case ZYDIS_MNEMONIC_JNL:  return {" >= ", " < ", true};
-    case ZYDIS_MNEMONIC_JLE:  return {" <= ", " > ", true};
-    case ZYDIS_MNEMONIC_JNLE: return {" > ", " <= ", true};
-    case ZYDIS_MNEMONIC_JS:   return {test ? " < " : nullptr, " >= ", true};
-    case ZYDIS_MNEMONIC_JNS:  return {test ? " >= " : nullptr, " < ", true};
-    default: return {};
-    }
+    using namespace xref::conditions;
+    unsigned cc=jump_code(branch);
+    if (test && (cc==8 || cc==9)) cc+=4; // SF == signed less when OF is clear
+    constexpr const char *op[]={nullptr," < "," == "," <= "," > "," != "," >= ",nullptr};
+    const auto mask=comparison_set(cc);
+    return {op[mask],op[mask^7],signed_order(cc)};
 }
 std::optional<std::string> remainder_condition(const Comparison &c,ZydisMnemonic branch,bool inverse) {
     const bool swapped=c.left.literal;
@@ -924,46 +916,7 @@ std::optional<std::string> register_extremum(ZydisMnemonic branch,unsigned bits,
 }
 
 ZydisMnemonic branch_for_select(ZydisMnemonic m) {
-    switch (m) {
-    case ZYDIS_MNEMONIC_CMOVB:
-    case ZYDIS_MNEMONIC_SETB:
-        return ZYDIS_MNEMONIC_JB;
-    case ZYDIS_MNEMONIC_CMOVBE:
-    case ZYDIS_MNEMONIC_SETBE:
-        return ZYDIS_MNEMONIC_JBE;
-    case ZYDIS_MNEMONIC_CMOVL:
-    case ZYDIS_MNEMONIC_SETL:
-        return ZYDIS_MNEMONIC_JL;
-    case ZYDIS_MNEMONIC_CMOVLE:
-    case ZYDIS_MNEMONIC_SETLE:
-        return ZYDIS_MNEMONIC_JLE;
-    case ZYDIS_MNEMONIC_CMOVNB:
-    case ZYDIS_MNEMONIC_SETNB:
-        return ZYDIS_MNEMONIC_JNB;
-    case ZYDIS_MNEMONIC_CMOVNBE:
-    case ZYDIS_MNEMONIC_SETNBE:
-        return ZYDIS_MNEMONIC_JNBE;
-    case ZYDIS_MNEMONIC_CMOVNL:
-    case ZYDIS_MNEMONIC_SETNL:
-        return ZYDIS_MNEMONIC_JNL;
-    case ZYDIS_MNEMONIC_CMOVNLE:
-    case ZYDIS_MNEMONIC_SETNLE:
-        return ZYDIS_MNEMONIC_JNLE;
-    case ZYDIS_MNEMONIC_CMOVNS:
-    case ZYDIS_MNEMONIC_SETNS:
-        return ZYDIS_MNEMONIC_JNS;
-    case ZYDIS_MNEMONIC_CMOVNZ:
-    case ZYDIS_MNEMONIC_SETNZ:
-        return ZYDIS_MNEMONIC_JNZ;
-    case ZYDIS_MNEMONIC_CMOVS:
-    case ZYDIS_MNEMONIC_SETS:
-        return ZYDIS_MNEMONIC_JS;
-    case ZYDIS_MNEMONIC_CMOVZ:
-    case ZYDIS_MNEMONIC_SETZ:
-        return ZYDIS_MNEMONIC_JZ;
-    default:
-        return ZYDIS_MNEMONIC_INVALID;
-    }
+    return xref::conditions::selected_jump(m);
 }
 
 namespace {
@@ -1143,20 +1096,10 @@ Value predicate_value(std::string expression,unsigned width,unsigned available,P
 
 // Truth tables over the three possible outcomes of a single integer
 // CMP. A mixed signed/unsigned ordering cannot share this domain.
-unsigned outcomes(ZydisMnemonic cc) {
-    switch (cc) {
-    case ZYDIS_MNEMONIC_JB:case ZYDIS_MNEMONIC_JL:return 1;
-    case ZYDIS_MNEMONIC_JZ:return 2;
-    case ZYDIS_MNEMONIC_JBE:case ZYDIS_MNEMONIC_JLE:return 3;
-    case ZYDIS_MNEMONIC_JNBE:case ZYDIS_MNEMONIC_JNLE:return 4;
-    case ZYDIS_MNEMONIC_JNZ:return 5;
-    case ZYDIS_MNEMONIC_JNB:case ZYDIS_MNEMONIC_JNL:return 6;
-    default:return 0;
-    }
-}
 std::optional<Value> paired_test(const Comparison &c,ZydisMnemonic a,ZydisMnemonic b,
                                  ZydisMnemonic op,unsigned width) {
-    const auto x=outcomes(a),y=outcomes(b);
+    using namespace xref::conditions;
+    const auto x=comparison_set(jump_code(a)),y=comparison_set(jump_code(b));
     if (!x || !y || !c.id || width<32 || c.left.width!=c.right.width) return {};
     const auto ordered=[](unsigned mask){return mask!=2 && mask!=5;};
     const bool sa=relation(false,a).signed_operands,sb=relation(false,b).signed_operands;
@@ -1177,12 +1120,7 @@ std::optional<Value> paired_test(const Comparison &c,ZydisMnemonic a,ZydisMnemon
     const auto mask=op==ZYDIS_MNEMONIC_AND ? x&y : op==ZYDIS_MNEMONIC_OR ? x|y : x^y;
     // Keep both reads represented if the result is independent of them.
     if (!mask || mask==7) return {};
-    constexpr ZydisMnemonic cc[][7]={
-        {ZYDIS_MNEMONIC_INVALID,ZYDIS_MNEMONIC_JB,ZYDIS_MNEMONIC_JZ,ZYDIS_MNEMONIC_JBE,
-         ZYDIS_MNEMONIC_JNBE,ZYDIS_MNEMONIC_JNZ,ZYDIS_MNEMONIC_JNB},
-        {ZYDIS_MNEMONIC_INVALID,ZYDIS_MNEMONIC_JL,ZYDIS_MNEMONIC_JZ,ZYDIS_MNEMONIC_JLE,
-         ZYDIS_MNEMONIC_JNLE,ZYDIS_MNEMONIC_JNZ,ZYDIS_MNEMONIC_JNL}};
-    if (auto pred=condition(c,cc[sign][mask]))
+    if (auto pred=condition(c,ordered_jump(mask,sign)))
         return predicate_value(*pred,width,64,Predicate::Comparison);
     return {};
 }

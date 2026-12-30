@@ -1,4 +1,5 @@
 #include "native_switch.hpp"
+#include "native_conditions.hpp"
 #include "native_call_inputs.hpp"
 #include "native_decode.hpp"
 #include "native_function.hpp"
@@ -172,16 +173,8 @@ struct SavedCondition {
         if (cat==ZYDIS_CATEGORY_SETCC && dst>=0 && s.compare.reg>=0 &&
             s.compare.reg!=dst && s.compare.width>=32) {
             // Bit (CF*2 + ZF) encodes a possible CMP outcome.
-            unsigned char yes=0;
-            switch (m) {
-            case ZYDIS_MNEMONIC_SETB: yes=4; break;
-            case ZYDIS_MNEMONIC_SETBE: yes=6; break;
-            case ZYDIS_MNEMONIC_SETNB: yes=3; break;
-            case ZYDIS_MNEMONIC_SETNBE: yes=1; break;
-            case ZYDIS_MNEMONIC_SETZ: yes=2; break;
-            case ZYDIS_MNEMONIC_SETNZ: yes=5; break;
-            default: break;
-            }
+            const auto yes=static_cast<unsigned char>(
+                xref::conditions::carry_zero_set(xref::conditions::flag_code(m))&7);
             if (yes) {
                 *this={s.compare,dst,yes,static_cast<unsigned char>(7^yes)};
                 return;
@@ -1115,28 +1108,6 @@ void update(State &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstr
 // The four flag combinations are kept separately from register facts.
 // A MOV can overwrite the compared input without changing the flags used
 // by the next Jcc. A subsequent flag writer invalidates both constraints.
-unsigned branch_mask(ZydisMnemonic branch) {
-    switch (branch) {
-    case ZYDIS_MNEMONIC_JZ:   return 10;
-    case ZYDIS_MNEMONIC_JNZ:  return 5;
-    case ZYDIS_MNEMONIC_JB:   return 12;
-    case ZYDIS_MNEMONIC_JNB:  return 3;
-    case ZYDIS_MNEMONIC_JBE:  return 14;
-    case ZYDIS_MNEMONIC_JNBE: return 1;
-    default: return 0;
-    }
-}
-
-ZydisMnemonic signed_order(ZydisMnemonic branch) {
-    switch (branch) {
-    case ZYDIS_MNEMONIC_JL:   return ZYDIS_MNEMONIC_JB;
-    case ZYDIS_MNEMONIC_JNL:  return ZYDIS_MNEMONIC_JNB;
-    case ZYDIS_MNEMONIC_JLE:  return ZYDIS_MNEMONIC_JBE;
-    case ZYDIS_MNEMONIC_JNLE: return ZYDIS_MNEMONIC_JNBE;
-    default: return ZYDIS_MNEMONIC_INVALID;
-    }
-}
-
 // Edge constraints use the same Jcc interpretation as a scalar SSA
 // query. Keep the three possible comparison outcomes until the consuming
 // edge so SETcc and an intervening flag-preserving MOV remain expressible.
@@ -1203,14 +1174,16 @@ bool constrain_comparison(State &s,const Compare &cmp,unsigned outcomes) {
 bool refine(State &s,ZydisMnemonic branch,bool taken) {
     s.memory.refine(branch,taken);
     auto &cmp=s.compare;
-    if (const auto order=signed_order(branch);order!=ZYDIS_MNEMONIC_INVALID) {
+    const auto cc=xref::conditions::jump_code(branch);
+    if (xref::conditions::signed_order(cc)) {
+        const auto order=xref::conditions::ordered_jump(xref::conditions::comparison_set(cc),false);
         if (cmp.reg<0 || cmp.width!=32 || cmp.limit>INT32_MAX) return true;
         const bool lower=taken==(order==ZYDIS_MNEMONIC_JNB || order==ZYDIS_MNEMONIC_JNBE);
         if (!lower && s.regs[cmp.reg].low_maximum>INT32_MAX) return true;
         s.narrow(cmp.reg,INT32_MAX);
         branch=order;
     }
-    const auto mask=branch_mask(branch);
+    const auto mask=xref::conditions::carry_zero_set(xref::conditions::jump_code(branch));
     if (!mask) return true;
     unsigned outcomes=(taken ? mask : ~mask)&15;
     s.outcomes&=outcomes;

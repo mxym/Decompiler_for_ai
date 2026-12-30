@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_conditions.hpp"
 #include "native_sources.hpp"
 #include "native_apx.hpp"
 #include "native_field_listing.hpp"
@@ -460,42 +461,7 @@ std::string value(const Image &image, std::uint32_t ip, const FunctionOp &op, co
 }
 
 const char *flags_test(ZydisMnemonic m) {
-    switch (m) {
-    case ZYDIS_MNEMONIC_JZ:
-        return "ZF";
-    case ZYDIS_MNEMONIC_JNZ:
-        return "!ZF";
-    case ZYDIS_MNEMONIC_JS:
-        return "SF";
-    case ZYDIS_MNEMONIC_JNS:
-        return "!SF";
-    case ZYDIS_MNEMONIC_JB:
-        return "CF";
-    case ZYDIS_MNEMONIC_JNB:
-        return "!CF";
-    case ZYDIS_MNEMONIC_JBE:
-        return "CF || ZF";
-    case ZYDIS_MNEMONIC_JNBE:
-        return "!(CF || ZF)";
-    case ZYDIS_MNEMONIC_JL:
-        return "SF != OF";
-    case ZYDIS_MNEMONIC_JNL:
-        return "SF == OF";
-    case ZYDIS_MNEMONIC_JLE:
-        return "ZF || SF != OF";
-    case ZYDIS_MNEMONIC_JNLE:
-        return "!ZF && SF == OF";
-    case ZYDIS_MNEMONIC_JO:
-        return "OF";
-    case ZYDIS_MNEMONIC_JNO:
-        return "!OF";
-    case ZYDIS_MNEMONIC_JP:
-        return "PF";
-    case ZYDIS_MNEMONIC_JNP:
-        return "!PF";
-    default:
-        return nullptr;
-    }
+    return xref::conditions::forms[xref::conditions::jump_code(m)].compact;
 }
 
 constexpr ZyanU32 arithmetic_flags = ZYDIS_CPUFLAG_CF | ZYDIS_CPUFLAG_PF | ZYDIS_CPUFLAG_AF |
@@ -1293,41 +1259,13 @@ std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op
 using OpIterator = decltype(FunctionCode::ops)::iterator;
 
 ZydisMnemonic opposite(ZydisMnemonic m) {
-    switch (m) {
-    case ZYDIS_MNEMONIC_JO:   return ZYDIS_MNEMONIC_JNO;
-    case ZYDIS_MNEMONIC_JNO:  return ZYDIS_MNEMONIC_JO;
-    case ZYDIS_MNEMONIC_JZ:   return ZYDIS_MNEMONIC_JNZ;
-    case ZYDIS_MNEMONIC_JNZ:  return ZYDIS_MNEMONIC_JZ;
-    case ZYDIS_MNEMONIC_JP:   return ZYDIS_MNEMONIC_JNP;
-    case ZYDIS_MNEMONIC_JNP:  return ZYDIS_MNEMONIC_JP;
-    case ZYDIS_MNEMONIC_JS:   return ZYDIS_MNEMONIC_JNS;
-    case ZYDIS_MNEMONIC_JNS:  return ZYDIS_MNEMONIC_JS;
-    case ZYDIS_MNEMONIC_JB:   return ZYDIS_MNEMONIC_JNB;
-    case ZYDIS_MNEMONIC_JNB:  return ZYDIS_MNEMONIC_JB;
-    case ZYDIS_MNEMONIC_JBE:  return ZYDIS_MNEMONIC_JNBE;
-    case ZYDIS_MNEMONIC_JNBE: return ZYDIS_MNEMONIC_JBE;
-    case ZYDIS_MNEMONIC_JL:   return ZYDIS_MNEMONIC_JNL;
-    case ZYDIS_MNEMONIC_JNL:  return ZYDIS_MNEMONIC_JL;
-    case ZYDIS_MNEMONIC_JLE:  return ZYDIS_MNEMONIC_JNLE;
-    case ZYDIS_MNEMONIC_JNLE: return ZYDIS_MNEMONIC_JLE;
-    default: return ZYDIS_MNEMONIC_INVALID;
-    }
+    return xref::conditions::opposite_jump(m);
 }
 
 // Bits 0..3 represent less, equal, greater and unordered. A pair of
 // branches can select outcomes a single x86 condition cannot express.
 unsigned float_outcomes(ZydisMnemonic branch) {
-    switch (branch) {
-    case ZYDIS_MNEMONIC_JB: return 9;
-    case ZYDIS_MNEMONIC_JNB: return 6;
-    case ZYDIS_MNEMONIC_JBE: return 11;
-    case ZYDIS_MNEMONIC_JNBE: return 4;
-    case ZYDIS_MNEMONIC_JP: return 8;
-    case ZYDIS_MNEMONIC_JNP: return 7;
-    case ZYDIS_MNEMONIC_JZ: return 10;
-    case ZYDIS_MNEMONIC_JNZ: return 5;
-    default: return 0;
-    }
+    return xref::conditions::floating_set(xref::conditions::jump_code(branch));
 }
 
 unsigned combined_outcomes(unsigned a,unsigned b,FunctionOp::Pair pair) {

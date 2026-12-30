@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_function.hpp"
+#include "native_guard_range.hpp"
 #include <algorithm>
 #include <charconv>
 
@@ -12,23 +13,8 @@ namespace dfa::native {
 template<unsigned Limit>
 struct IntegerChoices {
     using U=std::uint64_t;
-    enum Relation { Less, AtMost, Equal };
-    struct Test {
-        U value,start;
-        Relation relation;
-        bool invert;
-        // Unsigned order starts at zero, signed order at the sign bit.
-        // Translating both endpoints also covers intervals across wrap.
-        void translate(U bias,U mask) {
-            value=(value+bias)&mask;
-            start=(start+bias)&mask;
-        }
-        bool taken(U x,U mask) const {
-            const U a=(x-start)&mask,b=(value-start)&mask;
-            return (relation==Equal ? a==b : relation==Less ? a<b : a<=b)!=invert;
-        }
-    };
-    struct Node { unsigned begin,end,yes,no; };
+    using Test=guard_range::Interval;
+    using Node=guard_range::Split;
     static constexpr unsigned first_exit=Limit;
     std::array<Test,Limit> tests;
     std::array<Node,Limit> nodes;
@@ -58,23 +44,9 @@ struct IntegerChoices {
             value=right.imm.value.u&mask;
         else if (op.ins.mnemonic!=ZYDIS_MNEMONIC_TEST || right.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
                  right.reg.value!=reg) return false;
-        // TEST r,r agrees with CMP r,0 for these branches.
-        if (!value && j==ZYDIS_MNEMONIC_JS) j=ZYDIS_MNEMONIC_JL;
-        if (!value && j==ZYDIS_MNEMONIC_JNS) j=ZYDIS_MNEMONIC_JNL;
-        auto &test=tests[count];
-        switch (j) {
-        case ZYDIS_MNEMONIC_JZ: case ZYDIS_MNEMONIC_JNZ:
-            test={value,0,Equal,j==ZYDIS_MNEMONIC_JNZ}; break;
-        case ZYDIS_MNEMONIC_JB: case ZYDIS_MNEMONIC_JNB:
-            test={value,0,Less,j==ZYDIS_MNEMONIC_JNB}; break;
-        case ZYDIS_MNEMONIC_JBE: case ZYDIS_MNEMONIC_JNBE:
-            test={value,0,AtMost,j==ZYDIS_MNEMONIC_JNBE}; break;
-        case ZYDIS_MNEMONIC_JL: case ZYDIS_MNEMONIC_JNL:
-            test={value,sign,Less,j==ZYDIS_MNEMONIC_JNL}; break;
-        case ZYDIS_MNEMONIC_JLE: case ZYDIS_MNEMONIC_JNLE:
-            test={value,sign,AtMost,j==ZYDIS_MNEMONIC_JNLE}; break;
-        default: return false;
-        }
+        const auto test=guard_range::interval({j,value},mask);
+        if (!test || count==Limit) return false;
+        tests[count]=*test;
         ++count;
         return true;
     }
@@ -101,85 +73,17 @@ struct IntegerChoices {
         return true;
     }
 
-    unsigned outcome(U x) const {
-        unsigned id=0;
-        while (id<first_exit) {
-            const auto &node=nodes[id];
-            id=node.no;
-            for (auto i=node.begin;i<node.end;++i)
-                if (tests[i].taken(x,mask)) { id=node.yes; break; }
-        }
-        return id-first_exit;
-    }
-
     using Cuts=std::array<U,2*Limit+2>;
     using Outcomes=std::array<unsigned,2*Limit+2>;
-
-    // When every equality goes to the same exit and each miss falls
-    // through to the next node, the accepted values are exactly the union
-    // of the literals. Form its intervals in O(count log count) instead of
-    // walking the entire chain at every gap. Other trees use outcome().
-    unsigned equality_chain(Cuts &cuts,Outcomes &outcomes) const {
-        if (!size) return 0;
-        for (unsigned i=0;i<size;++i) {
-            const auto &node=nodes[i];
-            const auto next=i+1==size ? first_exit+1 : i+1;
-            if (node.yes!=first_exit || node.no!=next) return 0;
-        }
-        std::array<U,Limit> values;
-        for (unsigned i=0;i<count;++i) {
-            if (tests[i].relation!=Equal || tests[i].invert) return 0;
-            values[i]=tests[i].value;
-        }
-        std::sort(values.begin(),values.begin()+count);
-        unsigned n=0;
-        auto span=[&](U lo,U hi,unsigned result) {
-            cuts[n]=lo;
-            outcomes[n++]=result;
-            // Keep the signed rotation point even inside a single run.
-            if (lo<sign && hi>=sign) {
-                cuts[n]=sign;
-                outcomes[n++]=result;
-            }
-        };
-        U next=0;
-        for (unsigned i=0;i<count;) {
-            const auto lo=values[i++];
-            while (i<count && values[i]-values[i-1]<=1) ++i;
-            const auto hi=values[i-1];
-            if (next<lo) span(next,lo-1,1);
-            span(lo,hi,0);
-            if (hi==mask) return n;
-            next=hi+1;
-        }
-        span(next,mask,1);
-        return n;
-    }
-
     unsigned partition(Cuts &cuts,Outcomes &outcomes) const {
-        // Every outcome is constant between successive cut points.
-        // Each test changes only at the two ends of its circular
-        // interval. Unsigned overflow wraps even for 64-bit limits.
-        auto n=equality_chain(cuts,outcomes);
-        if (!n) {
-            cuts[n++]=0;
-            cuts[n++]=sign;
-            for (unsigned i=0;i<count;++i) {
-                const auto &t=tests[i];
-                cuts[n++]=t.relation==Equal ? t.value : t.start;
-                cuts[n++]=(t.value+unsigned(t.relation!=Less))&mask;
-            }
-            std::sort(cuts.begin(),cuts.begin()+n);
-            n=static_cast<unsigned>(std::unique(cuts.begin(),cuts.begin()+n)-cuts.begin());
-            for (unsigned i=0;i<n;++i) outcomes[i]=outcome(cuts[i]);
-        }
-        return n;
+        return guard_range::partition(mask,tests,count,nodes,size,cuts,outcomes);
     }
 
     bool render(std::string (&expr)[2]) const {
         Cuts cuts;
         Outcomes outcomes;
         const auto n=partition(cuts,outcomes);
+        if (!n) return false;
         const auto pivot=static_cast<unsigned>(std::lower_bound(cuts.begin(),cuts.begin()+n,sign)-cuts.begin());
         constexpr std::size_t text_limit=110;
         const std::string reg_name=ZydisRegisterGetString(reg);
@@ -289,7 +193,7 @@ struct DispatchChoices : IntegerChoices<48> {
         else return false;
         path.bias=(path.bias+translation)&mask;
         path.written=true;
-        tests[count++]={path.bias,0,Equal,j==ZYDIS_MNEMONIC_JNZ};
+        tests[count++]={path.bias,(path.bias+1)&mask,j==ZYDIS_MNEMONIC_JNZ};
         add_test();
         return true;
     }
