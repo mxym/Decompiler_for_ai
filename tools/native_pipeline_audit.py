@@ -495,6 +495,22 @@ def joint_consumers(data):
             and "trace.walk(root," in leaf and "bool ScalarOperands::lower(" in scalar
             and "program.bind(reg_count,end," in scalar and "if (writer.op==Op::Entry) input=entry;" in scalar):
         shared["arithmetic-returns"] = "ScalarOperands"
+    # The leaf domain evaluates expressions, but the shared CFG owns
+    # instruction visits, validated successors, joins and fuel.
+    call = data.get(filename("call"), "")
+    core = leaf.partition("std::optional<std::string> evaluate(")[2].partition("struct Scalar {")[0]
+    old = ("while (fuel)", "ip = *op.direct", "s.backward_count", "evaluate(code,next,", "--fuel")
+    required = ("cfg.project_from(start,fuel,", "const auto taken=cfg.blocks[block.taken].first;",
+                "const auto fall=cfg.blocks[block.fall].first;", "evaluate(code,taken,", "evaluate(code,fall,",
+                "resume=cfg.index_at(end);", "if (sources) sources->path.push_back(next);")
+    gprs = "sysv ? sysv64_abi.gprs : win64_abi.gprs;"
+    if (not any(w in core for w in old) and all(w in core for w in required)
+            and "sysv_slots[]" not in leaf and "constexpr Reg windows[]" not in call
+            and "function_cfg(image,code).index_at(frame.first)" in leaf
+            and "const auto &cfg=image ? function_cfg(*image,code) : *code.cfg;" in leaf
+            and "regs[*logical_gpr(args[i])]" in leaf and gprs in leaf and gprs in call
+            and "evaluate_call_tail(code,frame,image,rows)" in call):
+        shared["scalar-leaf"] = "FunctionCFG+AbiDescriptor"
     return shared
 
 

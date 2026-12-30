@@ -49,7 +49,7 @@ private:
     std::optional<Saved> recent;
 };
 std::optional<std::string> evaluate_call_tail(const FunctionCode &code,const CallFrame &frame,
-                                              bool sysv,std::vector<NativeLine> &fields);
+                                              const Image &image,std::vector<NativeLine> &fields);
 std::optional<std::string> call_result(const Image &image,const FunctionCode &code,
                                        std::uint32_t start,std::vector<NativeLine> &fields,unsigned caller_bits,
                                        ScalarCalls &calls);

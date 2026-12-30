@@ -111,6 +111,16 @@ def check(exe, root):
     brief, = inspect(saves, ["explain entry 6"])
     assert brief == [[0, 1], [4, 9, 14, 19, 24], [6], [11], [16], [21]], brief
 
+    # CDQ/CQO and IDIV form one expression. Both instruction PCs
+    # belong to the returned quotient or remainder.
+    for code, pcs in (
+        ("89c8 41b80d000000 99 41f7f8 c3", [0, 2, 8, 9, 12]),
+        ("4889c8 41b80d000000 4899 49f7f8 c3", [0, 3, 9, 11, 14]),
+        ("89c8 41b80d000000 99 41f7f8 89d0 c3", [0, 2, 8, 9, 12, 14]),
+    ):
+        brief, detailed, again = inspect(image(code), ["explain entry", "decompile entry", "explain entry"])
+        assert brief == again == [pcs] and detailed == [[], pcs, []], (code, brief, detailed)
+
     short = image("85c9 7406 85d2 7402 8901 c3")
     brief, full = inspect(short, ["explain entry", "decompile entry"])
     assert brief == full == [[0, 2, 4, 6, 8], [10]]

@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_function_cfg.hpp"
 #include "native_conditions.hpp"
 #include "native_stored_bytes.hpp"
 #include "native_scalar_operands.hpp"
@@ -165,30 +166,19 @@ Value narrow(Value v, unsigned bits) {
     v.width = bits;
     return v;
 }
-std::optional<unsigned> slot(ZydisRegister r) {
-    switch (ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r)) {
-    case ZYDIS_REGISTER_RAX:
-        return 0;
-    case ZYDIS_REGISTER_RCX:
-        return 1;
-    case ZYDIS_REGISTER_RDX:
-        return 2;
-    case ZYDIS_REGISTER_R8:
-        return 3;
-    case ZYDIS_REGISTER_R9:
-        return 4;
-    case ZYDIS_REGISTER_R10:
-        return 5;
-    case ZYDIS_REGISTER_R11:
-        return 6;
-    case ZYDIS_REGISTER_RDI:
-        return 7;
-    case ZYDIS_REGISTER_RSI:
-        return 8;
-    default:
-        return {};
-    }
+// Keep one dense slot per volatile GPR in either ABI. RAX and RDX
+// retain their physical positions for double-width arithmetic.
+constexpr unsigned win_slots=std::popcount(win64_abi.volatile_gpr);
+constexpr unsigned saved_slot=std::popcount(win64_abi.volatile_gpr|sysv64_abi.volatile_gpr);
+std::optional<unsigned> logical_gpr(unsigned id) {
+    if (id>=16) return {};
+    const auto bit=1u<<id;
+    if (win64_abi.volatile_gpr&bit) return std::popcount(win64_abi.volatile_gpr&(bit-1));
+    if (sysv64_abi.volatile_gpr&bit)
+        return win_slots+std::popcount((sysv64_abi.volatile_gpr&~win64_abi.volatile_gpr)&(bit-1));
+    return {};
 }
+std::optional<unsigned> slot(ZydisRegister reg) {return logical_gpr(gpr_number(reg));}
 bool high_byte(ZydisRegister r) {
     return r == ZYDIS_REGISTER_AH || r == ZYDIS_REGISTER_CH || r == ZYDIS_REGISTER_DH || r == ZYDIS_REGISTER_BH;
 }
@@ -572,7 +562,7 @@ struct State {
     unsigned stack_reads=0;
     StackObservation first_stack{};
     bool incoming_pair=false;
-    std::array<Value, 10> regs;
+    std::array<Value,saved_slot+1> regs;
     std::optional<Comparison> cmp;
     unsigned comparisons=0;
     // Once a scalar operation's flag result is not represented, do not
@@ -582,8 +572,7 @@ struct State {
     std::vector<NativeLine> reads;
     std::size_t bound_reads=0; // reads that dominate both arms of a branch
     std::size_t eager_reads=0; // CMOV's source is read even when not selected
-    std::array<std::uint32_t,6> backward{};
-    unsigned backward_count=0;
+    std::uint64_t visited=0;
     bool high_word=false;
     const FunctionOp *restore=nullptr;
     const FunctionOp *early_restore=nullptr;
@@ -598,9 +587,9 @@ struct State {
     bool direct_zx=false;
     explicit State(bool sysv_abi,const Project *types=nullptr,std::uint32_t start=0)
         : sysv(sysv_abi),shift_names(types),entry(start) {
-        static constexpr unsigned sysv_slots[]={7,8,2,1,3,4};
-        for (unsigned i=0;i<(sysv ? 6u : 4u);++i) {
-            auto &arg=regs[sysv ? sysv_slots[i] : i+1];
+        const auto args=sysv ? sysv64_abi.gprs : win64_abi.gprs;
+        for (unsigned i=0;i<args.size();++i) {
+            auto &arg=regs[*logical_gpr(args[i])];
             arg.text="arg"+std::to_string(i+1);
             if (types) arg.mark_input(types->parameter(entry,i).bits);
         }
@@ -608,10 +597,10 @@ struct State {
     std::optional<unsigned> index(ZydisRegister reg) const {
         if (restore && restore->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
             restore->ops[0].reg.value==ZYDIS_REGISTER_RBX &&
-            ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,reg)==ZYDIS_REGISTER_RBX) return 9;
+            ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,reg)==ZYDIS_REGISTER_RBX) return saved_slot;
         return slot(reg);
     }
-    bool writable(unsigned id) const { return sysv || id<7 || id==9; }
+    bool writable(unsigned id) const { return sysv || id<win_slots || id==saved_slot; }
 };
 std::optional<Value> read_reg(const State &s, ZydisRegister reg) {
     const auto id = s.index(reg);
@@ -1898,20 +1887,17 @@ struct ScalarExpressions {
     bool unnamed_input=false,arithmetic=false;
     ScalarFrame::Definitions source_names;
 
-    static auto logical(unsigned id) {
-        return slot(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+id));
-    }
     const Value *value_at(unsigned writer,unsigned id) const {
         const auto found=values.find({writer,id});
         return found==values.end() ? nullptr : &found->second;
     }
-    bool operands(const std::array<Value,10> &inputs,bool sign_extension=false) {
+    bool operands(const std::array<Value,saved_slot+1> &inputs,bool sign_extension=false) {
         const auto &use=program.steps[pc];
         state.regs={};
         state.cmp.reset();
         for (auto mask=use.reads;mask;mask&=mask-1) {
             const auto id=std::countr_zero(mask);
-            const auto dest=logical(id);
+            const auto dest=logical_gpr(id);
             if (!dest) return false;
             const auto source=use.inputs[id];
             if (source==ScalarOperands::entry) state.regs[*dest]=inputs[*dest];
@@ -1924,7 +1910,7 @@ struct ScalarExpressions {
     bool publish() {
         for (auto mask=program.steps[pc].writes;mask;mask&=mask-1) {
             const auto id=std::countr_zero(mask);
-            auto from=logical(id);
+            auto from=logical_gpr(id);
             if (!from || state.regs[*from].text.empty()) return false;
             values.emplace(std::pair{pc,id},std::move(state.regs[*from]));
         }
@@ -2328,7 +2314,7 @@ struct ScalarExpressions {
             if (types->typed(entry)) {
                 const auto gprs=state.sysv ? sysv64_abi.gprs : win64_abi.gprs;
                 for (unsigned i=0;i<gprs.size();++i) {
-                    auto &input=state.regs[*logical(gprs[i])];
+                    auto &input=state.regs[*logical_gpr(gprs[i])];
                     input.available=types->parameter(entry,i).bits;
                     if (!input.available) input={};
                 }
@@ -2409,7 +2395,7 @@ struct ScalarExpressions {
 // The high half of a product is not an ordinary wrapping multiplication.
 // Follow only register arithmetic ending in a near return. Unknown uses of
 // the low half, flags, loads, or a partial register force the normal view.
-bool division_tail(const FunctionCode &code,const FunctionOp &mul,State &s,std::uint32_t &ip,unsigned &fuel,
+bool division_tail(const FunctionCode &code,const FunctionOp &mul,State &s,std::uint32_t &ip,unsigned fuel,
                    std::vector<std::uint32_t> *path) {
     using Term=Reciprocal::Term;
     const auto sign=mul.ins.mnemonic==ZYDIS_MNEMONIC_IMUL;
@@ -2426,7 +2412,7 @@ bool division_tail(const FunctionCode &code,const FunctionOp &mul,State &s,std::
     const auto signed_input=sign ? signed_term(*a) : std::string{};
     const Reciprocal proof{b->maximum,preshr ? preshr->shift : 0u,width,sign};
     if (!proof.multiplier || proof.pre>=width) return false;
-    std::array<Term,9> regs{};
+    std::array<Term,saved_slot> regs{};
     // Use value identity, including distinct markers for repeated reads
     // of the same address. MUL overwrites both RAX and RDX.
     for (unsigned i=1;i<regs.size();++i) {
@@ -2726,36 +2712,47 @@ bool overwritten_slice(const FunctionCode &code,const FunctionOp &op,std::uint32
         (next.ops[0].size>=16 && next.ops[0].size>=op.ops[0].size);
 }
 
-std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, State s, unsigned &fuel,
+std::optional<std::string> evaluate(const FunctionCode &code,unsigned start,State s,unsigned &fuel,
                                     unsigned depth,std::vector<NativeLine> *fields=nullptr,BranchResult *proof=nullptr,
                                     LeafSources *sources=nullptr) {
-    if (depth > 6)
-        return {};
+    if (depth>6) return {};
+    const auto &cfg=*code.cfg;
+    using Route=FunctionCFG::Route;
     const FunctionOp *first=nullptr,*last=nullptr;
     const auto first_id=s.comparisons+1;
-    while (fuel) {
-        --fuel;
-        const auto it = code.ops.find(ip);
-        if (it == code.ops.end())
-            return {};
-        const auto &op = it->second;
+    std::optional<std::string> answer;
+    const auto finish=[&](std::optional<std::string> result) {
+        answer=std::move(result);
+        return answer ? Route::Done : Route::Reject;
+    };
+    auto it=code.ops.end();
+    unsigned resume=0;
+    const auto route=cfg.project_from(start,fuel,[&](unsigned i,const FlowInstruction &loc)->Route {
+        // A compound operation still visits and pays for every
+        // original row, including the implicit division operands.
+        if (resume) {
+            if (i<resume) return Route::Fall;
+            if (i!=resume) return Route::Reject;
+            resume=0;
+        }
+        const auto ip=loc.ip;
+        if (it==code.ops.end() || it->first!=ip) it=code.ops.find(ip);
+        if (it==code.ops.end()) return Route::Reject;
+        const auto &op=(it++)->second;
         const auto *previous=last;
         last=&op;
         if (!first) first=last;
         const auto &ins = op.ins;
         const auto m = ins.mnemonic;
         const auto next = ip + ins.length;
-        if (&op==s.restore || &op==s.early_restore) {
-            ip=next;
-            continue;
-        }
+        if (&op==s.restore || &op==s.early_restore) return Route::Fall;
         if (sources && m!=ZYDIS_MNEMONIC_NOP && m!=ZYDIS_MNEMONIC_ENDBR64)
             sources->path.push_back(ip);
         if ((ins.attributes & (ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
                                ZYDIS_ATTRIB_HAS_BRANCH_TAKEN | ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN)) ||
             ins.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR)
-            return {};
-        if (s.unmodeled_flags && ins.cpu_flags && ins.cpu_flags->tested) return {};
+            return Route::Reject;
+        if (s.unmodeled_flags && ins.cpu_flags && ins.cpu_flags->tested) return Route::Reject;
         if ((m == ZYDIS_MNEMONIC_RET && !ins.operand_count_visible) || (s.call && ip==s.call->end)) {
             // A known width selects AL, AX or EAX even when a larger
             // register was written. Preserve widths of earlier reads.
@@ -2764,40 +2761,35 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             if (s.narrow_result) {
                 auto low=read_reg(s,s.narrow_result==8 ? ZYDIS_REGISTER_AL :
                                     s.narrow_result==16 ? ZYDIS_REGISTER_AX : ZYDIS_REGISTER_EAX);
-                if (!low) return {};
+                if (!low) return Route::Reject;
                 result=expression(*low);
                 if (proof) proof->observe(*low,first,first_id);
             } else {
-                if (s.regs[0].available!=64) return {};
+                if (s.regs[0].available!=64) return Route::Reject;
                 result=expression(s.regs[0]);
                 if (proof) proof->observe(s.regs[0],first,first_id);
             }
-            if (result.empty()) return {};
-            if (s.reads.size()==s.bound_reads) return result;
-            return finish_reads(s,std::move(result),ip,fields);
+            if (result.empty()) return Route::Reject;
+            if (s.reads.size()==s.bound_reads) return finish(std::move(result));
+            return finish(finish_reads(s,std::move(result),ip,fields));
         }
-        if (ins.meta.category == ZYDIS_CATEGORY_COND_BR || m == ZYDIS_MNEMONIC_JMP) {
-            if (!op.direct) return {};
-            if (*op.direct<next) {
-                // A cold path can rejoin an earlier return or comparison.
-                // A second visit to the same backward branch proves a cycle.
-                if (s.call || code.overlap || s.backward_count==s.backward.size()) return {};
-                for (unsigned i=0;i<s.backward_count;++i) if (s.backward[i]==ip) return {};
-                s.backward[s.backward_count++]=ip;
+        if (loc.flow==Flow::Conditional || loc.flow==Flow::Jump) {
+            const auto &block=cfg.blocks[cfg.owner[i]];
+            if (i!=block.last || block.taken==FunctionCFG::absent) return Route::Reject;
+            const auto taken=cfg.blocks[block.taken].first;
+            if (taken<=i) {
+                if (s.call || code.overlap || i>=64 || (s.visited>>i&1)) return Route::Reject;
+                s.visited|=UINT64_C(1)<<i;
             }
-            if (m == ZYDIS_MNEMONIC_JMP) {
-                ip = *op.direct;
-                continue;
-            }
-            if (!s.cmp) return {};
+            if (loc.flow==Flow::Jump) return Route::Taken;
+            if (!s.cmp) return Route::Reject;
             if (!s.call && s.reads.empty() && s.image && s.address_facts==&code) {
                 // This proof requires a single register-only fallthrough
                 // prefix. It cannot discard a load or an incoming edge.
-                if (const auto taken=known_prefix(*s.image,code,ip)) {
-                    ip=*taken ? *op.direct : next;
-                    continue;
-                }
+                if (const auto known=known_prefix(*s.image,code,ip)) return *known ? Route::Taken : Route::Fall;
             }
+            if (block.fall==FunctionCFG::absent) return Route::Reject;
+            const auto fall=cfg.blocks[block.fall].first;
             // Bind only reads made before the first branch. A read in
             // either arm must stay inside that arm's lazy expression.
             const auto prior=s.bound_reads;
@@ -2805,12 +2797,12 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             s.bound_reads=s.reads.size();
             const auto pred = condition(*s.cmp, m);
             if (!pred)
-                return {};
+                return Route::Reject;
             BranchResult left,right,combined;
             const auto split=sources ? sources->path.size() : 0;
-            auto yes = evaluate(code, *op.direct, s, fuel, depth + 1,nullptr,&left,sources);
+            auto yes=evaluate(code,taken,s,fuel,depth+1,nullptr,&left,sources);
             const auto other=sources ? sources->path.size() : 0;
-            auto no = evaluate(code, next, s, fuel, depth + 1,nullptr,&right,sources);
+            auto no=evaluate(code,fall,s,fuel,depth+1,nullptr,&right,sources);
             // If one arm needs temporaries, first return from the other
             // arm. The guarded loads stay below the branch in their actual
             // execution order, including both source operands of a CMOV.
@@ -2819,7 +2811,7 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             if (fields && yes.has_value()!=no.has_value() && fuel) {
                 auto test=yes ? pred : condition(*s.cmp,m,false,true);
                 const auto &early=yes ? *yes : *no;
-                if (!test || test->size()+early.size()>240) return {};
+                if (!test || test->size()+early.size()>240) return Route::Reject;
                 std::vector<NativeLine> later;
                 if (sources) {
                     auto &path=sources->path;
@@ -2827,25 +2819,25 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                     else path.erase(path.begin()+split,path.begin()+other);
                     sources->guards.push_back({path.size(),s.reads.size()-prior});
                 }
-                auto value=evaluate(code,yes ? next : *op.direct,s,fuel,depth+1,&later,nullptr,sources);
-                if (!value || later.empty() || later.size()>14) return {};
+                auto value=evaluate(code,yes ? fall : taken,s,fuel,depth+1,&later,nullptr,sources);
+                if (!value || later.empty() || later.size()>14) return Route::Reject;
                 later.insert(later.begin(),NativeLine{ip,"if ("+*test+") return "+early});
-                if (!bind_prefix(s,prior,s.reads.size(),later) || later.size()>15) return {};
+                if (!bind_prefix(s,prior,s.reads.size(),later) || later.size()>15) return Route::Reject;
                 *value=later.back().text.substr(7);
                 *fields=std::move(later);
-                return value;
+                return finish(std::move(value));
             }
             if (!yes || !no || yes->size() + no->size() + pred->size() > 500)
-                return {};
+                return Route::Reject;
             bool zero_arm=false;
             auto result=select_value(*s.cmp,m,*pred,*yes,*no,false,&zero_arm);
-            if (!result) return {};
+            if (!result) return Route::Reject;
             if (bind_reads && !fields) {
                 // A nested guard may inline its own read only in the
                 // predicate. A value already loaded before the guard must
                 // never move into just one of the selected arms.
                 if (s.reads.size()!=prior+1 || pred->find(read_marker(prior))==pred->npos ||
-                    !result->starts_with("("+*pred+" ? ")) return {};
+                    !result->starts_with("("+*pred+" ? ")) return Route::Reject;
                 s.bound_reads=prior;
             }
             if (zero_arm) (m==ZYDIS_MNEMONIC_JZ ? left : right).kind=BranchResult::Zero;
@@ -2853,7 +2845,7 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             if (proof) {
                 if (bind_reads && !combined.guard.empty()) {
                     auto test=finish_reads(s,std::move(combined.guard),ip,nullptr);
-                    if (!test) return {};
+                    if (!test) return Route::Reject;
                     combined.guard=std::move(*test);
                 }
                 *proof=std::move(combined);
@@ -2863,34 +2855,36 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                     s.eager_reads=s.reads.size();
                     s.bound_reads=prior;
                 }
-                return finish_reads(s,std::move(*result),ip,fields);
+                return finish(finish_reads(s,std::move(*result),ip,fields));
             }
-            return result;
+            return finish(std::move(result));
         }
         if (m==ZYDIS_MNEMONIC_MUL || (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==1)) {
-            if (!division_tail(code,op,s,ip,fuel,sources ? &sources->path : nullptr)) return {};
-            continue;
+            auto end=ip;
+            if (!division_tail(code,op,s,end,fuel,sources ? &sources->path : nullptr)) return Route::Reject;
+            resume=cfg.index_at(end);
+            if (resume<=i || resume==FunctionCFG::absent) return Route::Reject;
+            return Route::Fall;
         }
         if (m==ZYDIS_MNEMONIC_DIV) {
-            if (!constant_division(s,op)) return {};
-            ip=next;
-            continue;
+            if (!constant_division(s,op)) return Route::Reject;
+            return Route::Fall;
         }
         if (m==ZYDIS_MNEMONIC_CDQ || m==ZYDIS_MNEMONIC_CQO) {
             const auto div=code.ops.find(next);
             if (div!=code.ops.end() && div->second.ins.mnemonic==ZYDIS_MNEMONIC_IDIV) {
                 if (!fuel || div->second.incoming ||
-                    !constant_division(s,div->second,m==ZYDIS_MNEMONIC_CDQ ? 32u : 64u)) return {};
-                --fuel;
-                ip=next+div->second.ins.length;
-                continue;
+                    !constant_division(s,div->second,m==ZYDIS_MNEMONIC_CDQ ? 32u : 64u)) return Route::Reject;
+                if (sources) sources->path.push_back(next);
+                resume=i+2;
+                return Route::Fall;
             }
         }
         if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST) {
             auto a=read_value(s,op,0,op.ops[0].size,ip);
             auto b=read_value(s,op,1,op.ops[0].size,ip);
             if (!a || !b)
-                return {};
+                return Route::Reject;
             // Unsigned SETcc compares the two physical bit patterns.
             // A copied input can be narrower after a zero extension. A
             // raw read or extracted high byte still uses the CMP width.
@@ -2905,18 +2899,18 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             s.cmp = Comparison{*a, *b, m == ZYDIS_MNEMONIC_TEST};
             if (m==ZYDIS_MNEMONIC_CMP) s.cmp->id=++s.comparisons;
         } else if (const auto cc = branch_for_select(m); cc != ZYDIS_MNEMONIC_INVALID) {
-            if (!s.cmp || op.ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER) return {};
+            if (!s.cmp || op.ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER) return Route::Reject;
             const auto id = s.index(op.ops[0].reg.value);
             if ((m==ZYDIS_MNEMONIC_SETZ || m==ZYDIS_MNEMONIC_SETNZ) && word_equality_result(code,s,op))
                 s.cmp->left.text=cast(16,s.cmp->left.text);
             const auto pred = condition(*s.cmp, cc);
             if (!id || !s.writable(*id) || !pred)
-                return {};
+                return Route::Reject;
             const auto old = read_reg(s, op.ops[0].reg.value);
             if (ins.operand_count_visible == 2) {
                 auto rhs = read_value(s,op,1,op.ops[0].size,ip);
                 if (!old || !rhs || op.ops[0].size < 32)
-                    return {};
+                    return Route::Reject;
                 const bool unbound=s.reads.size()>std::max(s.bound_reads,s.eager_reads);
                 auto selected=select_value(*s.cmp,cc,*pred,rhs->text,old->text,unbound);
                 if (!selected && fields && unbound) {
@@ -2925,7 +2919,7 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                     s.eager_reads=s.reads.size();
                     selected=select_value(*s.cmp,cc,*pred,rhs->text,old->text);
                 }
-                if (!selected) return {};
+                if (!selected) return Route::Reject;
                 s.regs[*id] = {std::move(*selected),op.ops[0].size,{},0,Atom,std::max(old->maximum,rhs->maximum)};
             } else {
                 const auto &prior=s.regs[*id];
@@ -2942,36 +2936,35 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 else s.regs[*id]=std::move(*written);
             }
             if (s.regs[*id].text.size() > 240)
-                return {};
+                return Route::Reject;
         } else if (m==ZYDIS_MNEMONIC_CDQ) {
-            if (!division_cdq(s)) return {};
+            if (!division_cdq(s)) return Route::Reject;
         } else if (auto ext=accumulator_extension(m); !ext.high && ext.source!=ZYDIS_REGISTER_NONE) {
             // CBW, CWDE and CDQE only change the accumulator. A partial
             // source cannot supply the missing bits of AX or EAX.
             const auto source=read_reg(s,ext.source);
-            if (!source) return {};
+            if (!source) return Route::Reject;
             const auto bits=ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,ext.destination);
             write_reg(s.regs[0],sign_extend(*source,bits),bits);
-            if (s.regs[0].text.size()>240) return {};
+            if (s.regs[0].text.size()>240) return Route::Reject;
         } else if (m != ZYDIS_MNEMONIC_NOP && m != ZYDIS_MNEMONIC_ENDBR64) {
             if (!ins.operand_count_visible || op.ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
                 (op.ops[0].size != 8 && op.ops[0].size != 16 && op.ops[0].size != 32 && op.ops[0].size != 64))
-                return {};
+                return Route::Reject;
             auto reg = s.index(op.ops[0].reg.value);
-            if (!reg || !s.writable(*reg)) return {};
+            if (!reg || !s.writable(*reg)) return Route::Reject;
             if (!s.call && overwritten_slice(code,op,next)) {
                 if (sources) sources->path.pop_back();
-                ip=next;
-                continue;
+                return Route::Fall;
             }
             // A correlated carry mask can only be updated when both
             // alternatives retain the same slice. The high-byte extraction
             // path does not carry that proof through a read-modify-write.
             if (high_byte(op.ops[0].reg.value) && s.regs[*reg].choice &&
-                (op.ops[0].actions&ZYDIS_OPERAND_ACTION_MASK_READ)) return {};
+                (op.ops[0].actions&ZYDIS_OPERAND_ACTION_MASK_READ)) return Route::Reject;
             auto v = compute(op,s,ip);
             if (!v || v->text.size() > 240)
-                return {};
+                return Route::Reject;
             // Capture the flag-producing value before another MOV or CMOV
             // replaces its register. ADD uses the old value, never a later
             // read of that register. ZF and SF still use the truncated sum.
@@ -2980,18 +2973,19 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                     s.cmp->difference=*v;
                 else if (m==ZYDIS_MNEMONIC_ADD) {
                     auto lhs=read_reg(s,op.ops[0].reg.value);
-                    if (!lhs) return {};
+                    if (!lhs) return Route::Reject;
                     s.cmp=Comparison{*v,std::move(*lhs),true,true,{},true};
                 } else
                     s.cmp=Comparison{*v,{},true,true};
             }
             if (high_byte(op.ops[0].reg.value)) write_high(s.regs[*reg],std::move(*v));
             else write_reg(s.regs[*reg],std::move(*v),op.ops[0].size);
-            if (s.regs[*reg].text.size() > 240) return {};
+            if (s.regs[*reg].text.size() > 240) return Route::Reject;
         }
-        ip = next;
-    }
-    return {};
+        return Route::Fall;
+    });
+    if (route!=Route::Done) return {};
+    return answer;
 }
 // Value of the low scalar lane. An untouched argument or an all-zero register
 // can acquire a width on first use. The physical projection owns all
@@ -3308,7 +3302,7 @@ struct FloatingText {
         for (;loaded;loaded&=loaded-1) integers.regs[std::countr_zero(loaded)]={};
         for (const auto &v:plan.inputs(step())) {
             if (v.lane>=16 || v.lane==4 || (!v.owner && !v.lane)) continue;
-            const auto id=slot(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+v.lane));
+            const auto id=logical_gpr(v.lane);
             if (!id) return false;
             if (v.owner) integers.regs[*id]=numbers[plan.steps[v.owner].index];
             else {
@@ -3821,18 +3815,18 @@ std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMn
 }
 
 std::optional<std::string> evaluate_call_tail(const FunctionCode &code,const CallFrame &frame,
-                                              bool sysv,std::vector<NativeLine> &fields) {
-    State state(sysv);
+                                              const Image &image,std::vector<NativeLine> &fields) {
+    State state(image.sysv_abi());
     state.call=&frame;
     if (frame.caller_bits<64) state.narrow_result=frame.caller_bits;
     for (auto &value:state.regs) value={};
     for (unsigned i=1;i<frame.surviving.size();++i) {
-        const auto id=slot(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+i));
+        const auto id=logical_gpr(i);
         if (id && frame.surviving[i]) state.regs[*id].text="arg"+std::to_string(frame.surviving[i]);
     }
     state.regs[0]={"v0",frame.result_bits};
     unsigned fuel=64;
-    return evaluate(code,frame.first,std::move(state),fuel,0,&fields);
+    return evaluate(code,function_cfg(image,code).index_at(frame.first),std::move(state),fuel,0,&fields);
 }
 
 bool independent_result(const FunctionCode &code,bool include_jumps,bool include_conditions) {
@@ -4078,9 +4072,13 @@ std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,b
     state.direct_zx=state.input_names && (direct_zero_extension(code,frame,entry,declared_width) ||
                                           scaled_word_result(code,frame,state,declared_width) ||
                                           byte_difference(code,frame,state));
-    if (!sources) return evaluate(code,frame.body,std::move(state),fuel,0,&fields);
+    // A frozen call or origin already carries its owner's exact graph.
+    if (!image && !code.cfg) return {};
+    const auto &cfg=image ? function_cfg(*image,code) : *code.cfg;
+    const auto start=cfg.index_at(frame.body);
+    if (!sources) return evaluate(code,start,std::move(state),fuel,0,&fields);
     LeafSources path;
-    auto result=evaluate(code,frame.body,std::move(state),fuel,0,&fields,nullptr,&path);
+    auto result=evaluate(code,start,std::move(state),fuel,0,&fields,nullptr,&path);
     if (result) path.publish(fields,*sources);
     return result;
 }
@@ -4208,7 +4206,7 @@ std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entr
             if (count!=2 || frame.count!=2 ||
                 (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_VEX)) return {};
             const int index=scalar_register(op.ops[1],sysv);
-            if (index<0 || (!sysv && (index>=4 || slot(v.mem.base)==unsigned(index+1)))) return {};
+            if (index<0 || (!sysv && (index>=int(win64_abi.vectors) || win64_abi.ordinal(gpr_number(v.mem.base))==index))) return {};
             auto source=sysv ? "xmm"+std::to_string(index)+".f"+bits : "arg"+std::to_string(index+1);
             rows.push_back({ip,"f"+bits+"["+addr->text+"] = "+source});
             continue;

@@ -12,9 +12,6 @@ using Reg=ZydisRegister;
 constexpr unsigned id(Reg r) {return r-ZYDIS_REGISTER_RAX;}
 Reg full(Reg r) {return enclosing64(r);}
 bool gpr(Reg r) {return r>=ZYDIS_REGISTER_RAX && r<=ZYDIS_REGISTER_R15;}
-constexpr Reg windows[]={ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
-constexpr Reg unix_args[]={ZYDIS_REGISTER_RDI,ZYDIS_REGISTER_RSI,ZYDIS_REGISTER_RDX,
-                           ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
 bool reg(const ZydisDecodedOperand &v,Reg r) {
     return v.type==ZYDIS_OPERAND_TYPE_REGISTER && v.reg.value==r;
 }
@@ -54,7 +51,7 @@ bool IncomingHomes::save(const FunctionOp &op) {
     const auto off=dst.mem.disp.value;
     if (off<8 || off>32 || off%8) return false;
     const auto i=static_cast<unsigned>(off/8-1);
-    if (full(src.reg.value)!=windows[i] || bits[i]) return false;
+    if (gpr_number(src.reg.value)!=int(win64_abi.gprs[i]) || bits[i]) return false;
     bits[i]=src.size;
     return true;
 }
@@ -238,11 +235,11 @@ std::optional<std::string> call_result(const Image &image,const FunctionCode &co
     if (call==code.ops.end() || !call->second.direct || call->second.no_return ||
         call->second.ins.length!=5 || code.ops.contains(*call->second.direct)) return {};
     const bool sysv=image.sysv_abi();
-    const auto args=sysv ? std::span<const Reg>(unix_args) : std::span<const Reg>(windows);
+    const auto args=sysv ? sysv64_abi.gprs : win64_abi.gprs;
     CallFrame frame;
     std::vector<Reg> saved;
     U32 allocated=0,ip=start;
-    for (unsigned i=0;i<args.size();++i) frame.surviving[id(args[i])]=i+1;
+    for (unsigned i=0;i<args.size();++i) frame.surviving[args[i]]=i+1;
     bool closing=false,updates_result=false;
     const auto target=*call->second.direct;
     for (const auto &[at,op]:code.ops) {
@@ -322,7 +319,7 @@ std::optional<std::string> call_result(const Image &image,const FunctionCode &co
     for (unsigned i=0;i<frame.surviving.size();++i)
         if (effects->written&(1u<<i)) frame.surviving[i]=0;
     std::vector<NativeLine> rows;
-    auto result=evaluate_call_tail(code,frame,sysv,rows);
+    auto result=evaluate_call_tail(code,frame,image,rows);
     if (!result) return {};
     if (rows.empty()) rows.push_back({frame.first,"return "+*result});
     if (std::none_of(rows.begin(),rows.end(),[](const auto &row){return row.text.find("v0")!=row.text.npos;}))
