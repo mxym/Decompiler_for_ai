@@ -176,42 +176,50 @@ std::optional<SlotMove> slot_move(const FunctionOp &op) {
 // independent unwind records. Keep one immutable offset per saved register.
 // The path state below tracks which of these slots are still live.
 using Offsets=std::array<unsigned,32>;
-bool checked_slots(const Image &image,const FunctionCode &code,std::optional<unsigned> all,bool calls,Offsets &offsets,
-                   bool pushes_only=false,bool recursive=false,std::vector<const FunctionOp *> *saves=nullptr) {
+enum class SlotUse { Body, Pushes, VectorPrefix, Epilogue };
+struct VerifiedSaves {
+    Win64PointerFrame frame;
+    unsigned xmm;
+};
+std::optional<VerifiedSaves> checked_slots(const Image &image,const FunctionCode &code,
+        std::optional<unsigned> all,bool calls,Offsets &offsets,SlotUse use=SlotUse::Body,bool recursive=false,
+        std::vector<const FunctionOp *> *saves=nullptr) {
     Win64Prologue p;
     const auto start=code.ops.begin()->first;
     unsigned prior_end=0;
     for (const auto &[ip,op]:code.ops) {
         const auto end=ip-start+op.ins.length;
         const auto cat=op.ins.meta.category;
-        if (end>255 || (op.incoming && !(recursive && ip==start)) ||
+        if ((use==SlotUse::Epilogue ? ip-start>=255 : end>255) || (op.incoming && !(recursive && ip==start)) ||
             cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_COND_BR ||
             cat==ZYDIS_CATEGORY_UNCOND_BR || op.ins.mnemonic==ZYDIS_MNEMONIC_RET) break;
-        if (saves && (ip-start!=prior_end || op.non_branch_entry || op.remote_label)) break;
+        if (use==SlotUse::VectorPrefix && (ip-start!=prior_end || op.non_branch_entry || op.remote_label)) break;
         prior_end=end;
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
-            if (!p.push(end,saved_register(op))) return false;
+            if (!p.push(end,saved_register(op))) return {};
         } else if (const auto n=adjust(op,ZYDIS_MNEMONIC_SUB)) {
-            if (!p.allocate(end,n) || !p.aligned()) return false;
+            if (!p.allocate(end,n) || !p.aligned()) return {};
         } else if (const auto move=slot_move(op); move && !move->load) {
-            if (pushes_only) continue;
+            if (use==SlotUse::Pushes) continue;
             if (move->vector()) {
-                if ((calls && move->disp<32) || !p.spill(end,move->id-16,move->disp)) return false;
+                if ((calls && move->disp<32) || !p.spill(end,move->id-16,move->disp)) return {};
                 if (saves) saves->push_back(&op);
-            } else if (!p.home(end,move->id,move->disp)) return false;
+            } else if (use==SlotUse::Epilogue || !p.home(end,move->id,move->disp)) return {};
             offsets[move->id]=move->disp;
-        } else if (saves && !address_hint(op.ins) &&
+        } else if (use==SlotUse::VectorPrefix && !address_hint(op.ins) &&
                    (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
                     full(op.ops[0].reg.value)==ZYDIS_REGISTER_RSP)) {
             break;
         }
     }
-    if (!p.frame.bytes || (all && p.saved()!=*all)) return false;
+    if (!p.frame.bytes || (all && p.saved()!=*all)) return {};
     const auto &[last,op]=*code.ops.rbegin();
-    if (code.separate_cleanup)
-        return code.bound && std::uint64_t(last)+op.ins.length<=*code.bound &&
-               image.matches_cleanup_frame(start,*code.bound,p.proof());
-    return image.matches_frame(start,last+op.ins.length,p.proof());
+    if (code.separate_cleanup) {
+        if (!code.bound || std::uint64_t(last)+op.ins.length>*code.bound ||
+            !image.matches_cleanup_frame(start,*code.bound,p.proof())) return {};
+    } else if (!image.matches_frame(start,last+op.ins.length,p.proof())) return {};
+    p.frame.body=start+p.proof().back().end;
+    return VerifiedSaves{p.frame,p.xmm()<<16};
 }
 
 struct Frame {
@@ -613,7 +621,7 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
     };
     if (!frame_paths(image,code,recursive.pointer,visit) || !exited) return {};
     if (recursive.plain && (recursive.available==UINT32_MAX || recursive.needed>recursive.available)) return {};
-    if ((depth || recursive.plain || detached) && !slots && !checked_slots(image,code,all,call,offsets,true,bool(recursive))) return {};
+    if ((depth || recursive.plain || detached) && !slots && !checked_slots(image,code,all,call,offsets,SlotUse::Pushes,bool(recursive))) return {};
     if (keep_vectors) {
         if (keep_stack || !vector_depth || (depth && depth!=vector_depth)) return {};
         depth=vector_depth;
@@ -947,9 +955,9 @@ std::optional<FixedFrame> checked_frame(const Image &image,const FunctionCode &c
                         // It checks the last decoded op against the extent.
                         const auto &[last,tail]=*code.ops.rbegin();
                         if (std::uint64_t(last)+tail.ins.length!=end) return FrameStep::Reject;
-                        std::vector<const FunctionOp *> saves;
-                        if (!checked_slots(image,code,{},true,spills,false,false,&saves) || saves.empty()) return FrameStep::Reject;
-                        for (auto *save:saves) restore_xmm|=slot_move(*save)->bit();
+                        const auto slots=checked_slots(image,code,{},true,spills,SlotUse::VectorPrefix);
+                        if (!slots || !slots->xmm) return FrameStep::Reject;
+                        restore_xmm=slots->xmm;
                     }
                 }
                 state.allocation=n;
@@ -1224,30 +1232,9 @@ void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &cod
 std::optional<U32> shared_epilogue(const Image &image,const FunctionCode &code,std::span<const RestoreRange> restores) {
     if (restores.empty() || image.sysv_abi() || image.project || !code.bound || code.inferred || code.windowed ||
         !code.local_dispatch_closed() || !code.jumps.empty() || !code.transfers.empty()) return {};
-    const auto entry=code.ops.begin()->first;
-    unsigned count=0,allocation=0,saved=0,spills=0;
-    std::array<Reg,8> pushes{};
-    U32 resume=entry;
-    for (const auto &[ip,op]:code.ops) {
-        if (ip>=restores.front().first || ip-entry>=255 || op.incoming ||
-            op.ins.meta.category==ZYDIS_CATEGORY_CALL || op.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
-            op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) break;
-        if (op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
-            const auto r=saved_register(op);
-            if (!win64_nonvolatile_gpr(r) || (saved&mask(r)) || count==pushes.size() || allocation) return {};
-            pushes[count++]=r;
-            saved|=mask(r);
-        } else if (const auto n=adjust(op,ZYDIS_MNEMONIC_SUB)) {
-            if (allocation) return {};
-            allocation=n;
-        } else if (const auto move=slot_move(op); move && move->vector() && !move->load) {
-            if (!allocation || (spills&move->bit())) return {};
-            spills|=move->bit();
-        } else continue;
-        resume=ip+op.ins.length;
-    }
     Offsets offsets{};
-    if (!allocation || !checked_slots(image,code,saved|spills,true,offsets)) return {};
+    const auto saves=checked_slots(image,code,{},true,offsets,SlotUse::Epilogue);
+    if (!saves || saves->frame.body>restores.front().first) return {};
     // No plain return can bypass the common actions. An independent
     // entry or an unrepresented RET keeps all restores at their sites.
     std::size_t found=0;
@@ -1258,7 +1245,8 @@ std::optional<U32> shared_epilogue(const Image &image,const FunctionCode &code,s
     }
     if (found!=restores.size()) return {};
 
-    auto check=[&](U32 first,U32 last,unsigned count,unsigned allocation,unsigned spills) {
+    auto check=[&](U32 first,U32 last) {
+        unsigned count=saves->frame.count,allocation=saves->frame.bytes,spills=saves->xmm;
         auto it=code.ops.find(first);
         bool result=false;
         for (auto ip=first;;) {
@@ -1274,7 +1262,7 @@ std::optional<U32> shared_epilogue(const Image &image,const FunctionCode &code,s
                 return true;
             }
             if (ins.mnemonic==ZYDIS_MNEMONIC_POP) {
-                if (allocation || !count || saved_register(op)!=pushes[--count]) return false;
+                if (allocation || !count || saved_register(op)!=saves->frame.saved[--count]) return false;
             } else if (const auto add=adjust(op,ZYDIS_MNEMONIC_ADD)) {
                 if (add!=allocation || spills) return false;
                 allocation=0;
@@ -1299,12 +1287,12 @@ std::optional<U32> shared_epilogue(const Image &image,const FunctionCode &code,s
     if (length>ref.size()) return {};
     for (const auto &[first,last]:restores) {
         if (last-first!=length || code.intersects_dispatch(first,std::uint64_t(last)+1) ||
-            !check(first,last,count,allocation,spills)) return {};
+            !check(first,last)) return {};
         if (first==base.first) continue;
         const auto bytes=image.at(first,true);
         if (bytes.size()<length || !std::equal(ref.begin(),ref.begin()+length,bytes.begin())) return {};
     }
-    return resume;
+    return saves->frame.body;
 }
 
 // Recognize individual prologue stores even if the rest of the body
@@ -1315,7 +1303,7 @@ std::vector<const FunctionOp *> prologue_vector_saves(const Image &image,const F
     Offsets offsets{};
     if (!code.ops.empty() && code.bound && !code.inferred && !code.overlap && !code.fragment &&
         !code.windowed && code.partial.empty() && !code.resume_rva && !image.sysv_abi() &&
-        checked_slots(image,code,std::nullopt,true,offsets,false,false,&saves)) return saves;
+        checked_slots(image,code,{},true,offsets,SlotUse::VectorPrefix,false,&saves)) return saves;
     return {};
 }
 
