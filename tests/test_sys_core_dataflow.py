@@ -82,6 +82,15 @@ def joined_operands(exe,path):
             if len(rows)==4:
                 assert "entry edx" in text(cold)[1],cold
 
+    # A shared RET uses the integer result, not every register
+    # written on its incoming arms. Keep ESI's two requested writers.
+    code=bytes.fromhex("85c9 7409 89da 83e23c 89d6 eb07 89ca 83e21c 89d6 c3")
+    write_fixture(path,code)
+    for compact in (False,True):
+        row,=session(exe,path,f"origin {0xfff+len(code):x},esi",compact=compact)
+        assert [r["rva"]-0x1000 for r in row["lines"]]==[9,18],row
+        assert "additional sources unresolved" not in row.get("scope",""),row
+
 
 def vectors(exe,path):
     pe=path.suffix==".dll"

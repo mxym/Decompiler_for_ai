@@ -1861,7 +1861,9 @@ NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned heade
     if (auto loop=induction_source(g,image,header,entry,reg,known_entry,show_candidates)) out=std::move(*loop);
     else {
         unsigned remaining=origin_join_work(*g.cfg);
-        auto defs=origin_definitions(*g.cfg,g.origin,image,g.cfg->blocks[header].first,entry,reg,known_entry,remaining,show_candidates);
+        SSARegister subject{};
+        const auto head=g.cfg->blocks[header].first;
+        auto defs=origin_definitions(*g.cfg,g.origin,image,head,entry,reg,known_entry,remaining,show_candidates,&subject);
         // Save writer identity before adding operand text. A function
         // input and a writer can share the first instruction's address.
         std::set<std::pair<std::uint32_t,std::string>> seen;
@@ -1884,15 +1886,29 @@ NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned heade
             }
         }
         for (auto &row:inputs) row.text.insert(0,"input: ");
-        // Preserve the direct arms previously visible with an open
-        // dispatch. At a shared return the same evidence separates
-        // competing results. Never expand intermediate SSA queries.
-        const auto head=g.cfg->blocks[header].first;
+        // A nearby switch does not make every temporary a live input.
+        // Always show the SSA writers. Expand their operands only for
+        // bytes consumed before the next fork, or the integer return.
+        // A new incoming edge can split a straight-line use across blocks.
+        const auto used=[&] {
+            using Route=FunctionCFG::Route;
+            return g.cfg->project_from(head,remaining,[&](unsigned,const FlowInstruction &line) {
+                const auto op=g.cfg->micro_ir().read(image,line.ip,line.length);
+                if (!op) return Route::Reject;
+                if (op.ins->mnemonic==ZYDIS_MNEMONIC_RET)
+                    return subject.id==0 && subject.bits ? Route::Done : Route::Reject;
+                if (line.flow==Flow::Call || micro::opaque(*op.ins)) return Route::Reject;
+                const auto access=subject.access(op);
+                if (access.read) return Route::Done;
+                subject.bits&=~access.replaced;
+                return subject.bits && line.flow==Flow::Next ? Route::Fall : Route::Reject;
+            })==Route::Done;
+        };
         const auto edges=g.cfg->predecessors(header);
         if (!offset && !base && known_entry && inputs.empty() && defs.barriers.empty() &&
             !defs.bounded && !defs.incoming && defs.lines.size()==edges.size() &&
             edges.size()>=2 && edges.size()<=4 && !g.code.overlapping && !g.code.resume &&
-            (!g.code.switches.empty() || g.cfg->instructions[head].flow==Flow::Stop)) {
+            (!g.code.switches.empty() || g.cfg->instructions[head].flow==Flow::Stop) && used()) {
             for (const auto &writer:defs.lines) {
                 if (!remaining || inputs.size()>=8) break;
                 const auto pos=g.cfg->index_at(writer.rva);

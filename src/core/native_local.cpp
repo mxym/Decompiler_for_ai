@@ -7136,7 +7136,7 @@ unsigned origin_join_work(const FunctionCFG &cfg) {
 
 OriginDefinitions origin_definitions(const FunctionCFG &cfg,OriginCache &cache,const Image &image,
         unsigned before,std::uint32_t entry,std::string_view reg,bool known_entry,unsigned &remaining,
-        bool show_candidates) {
+        bool show_candidates,SSARegister *subject) {
     OriginDefinitions result;
     const auto wanted=gpr(reg);
     const auto ext=wanted==ZYDIS_REGISTER_NONE ? extended_part(reg) : ExtendedPart{};
@@ -7145,6 +7145,7 @@ OriginDefinitions origin_definitions(const FunctionCFG &cfg,OriginCache &cache,c
     const auto width=ext ? ext.bits : ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,wanted);
     const auto bits=fixed_width::low(width)<<fixed_width::byte_shift(wanted);
     const SSARegister key{SSARegister::Bank::Gpr,id,bits};
+    if (subject) *subject=key;
     const auto use=cfg.instructions[before].ip;
     // Keep the actual CALL-site prefix for proofs about caller locals.
     // Earlier register definitions are read by the SSA builder only.

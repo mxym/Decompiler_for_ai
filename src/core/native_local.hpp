@@ -86,10 +86,11 @@ struct OriginDefinitions {
     bool unknown=false,bounded=false,incoming=false;
     std::vector<unsigned> barriers;
 };
+struct SSARegister;
 unsigned origin_join_work(const FunctionCFG &cfg);
 OriginDefinitions origin_definitions(const FunctionCFG &cfg,OriginCache &cache,const Image &image,
         unsigned before,std::uint32_t entry,std::string_view reg,bool known_entry,unsigned &remaining,
-        bool show_candidates=false);
+        bool show_candidates=false,SSARegister *subject=nullptr);
 struct StackOrigin;
 struct OriginScan {
     struct Context {
