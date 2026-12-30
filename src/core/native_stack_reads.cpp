@@ -116,6 +116,9 @@ struct WinReadLinks {
         std::array<std::uint8_t,4> whole{15,15,15,15},low{15,15,15,15};
         std::array<std::array<std::uint16_t,4>,4> vector{};
         std::array<std::uint32_t,4> scalar_slots{};
+        // Outgoing stack positions with an intact incoming GPR on
+        // at least one path. This is positive evidence only.
+        std::array<std::uint16_t,4> integer_slots{};
         std::array<std::uint16_t,4> addressed{};
         // An incoming dword held in a nonvolatile register while
         // this ordinal carries the address of a pristine stack input.
@@ -137,7 +140,7 @@ struct WinReadLinks {
     // load and a store to the current frame. No scalar use or tail.
     bool frame_vector=false;
     // Nonzero only for the explicitly checked physical input.
-    std::uint8_t relay=0;
+    std::uint8_t relay=0,stack_relays=0;
     std::vector<Edge> edges;
 };
 
@@ -469,12 +472,13 @@ struct Entry {
     int fill_first=0,fill_end=0;  // repeated local initialization, never a submission
     // A whole incoming low lane copied to an outgoing stack position.
     // One plus the slot index, with the upper 16 indices for doubles.
-    std::array<Byte,4> scalar_submission{};
+    std::array<Byte,4> scalar_submission{},integer_submission{};
     StackScalars::Local stack_values;
     void reset_outgoing() {
         outgoing={};
         fill_first=fill_end=0;
         scalar_submission={};
+        integer_submission={};
     }
     std::array<Copies,4> saved{};
     std::array<Byte,4> saved_alias{};
@@ -613,6 +617,8 @@ struct Entry {
         stack_values.intersect(other.stack_values);
         for (unsigned i=0;i<scalar_submission.size();++i)
             if (scalar_submission[i]!=other.scalar_submission[i]) scalar_submission[i]=0;
+        for (unsigned i=0;i<integer_submission.size();++i)
+            if (integer_submission[i]!=other.integer_submission[i]) integer_submission[i]=0;
         for (unsigned i=0;i<saved.size();++i) {
             saved[i].join(other.saved[i]);
             unverified|=static_cast<Byte>(saved_alias[i]^other.saved_alias[i]);
@@ -1240,7 +1246,9 @@ struct EntryFlow {
                     addressed[i]=static_cast<std::uint16_t>(1u<<((p-base_slot)/8));
             }
         }
-        if (!pending && addressed==decltype(addressed){}) return;
+        const bool integers=s.integer_submission!=std::array<Byte,4>{} &&
+            !s.escaped && win64_abi.call_frame(s.relative[4]);
+        if (!pending && !integers && addressed==decltype(addressed){}) return;
         if (pending) reads.image_receiver=(!reads.through || reads.image_receiver) && (s.image_loads&2);
         reads.through|=pending;
         if (!s.escaped && s.relative[4]<=-base_slot && s.relative[4]!=unknown && s.relative[4]!=none &&
@@ -1290,6 +1298,10 @@ struct EntryFlow {
                 work-=2; // Record and replay this site.
                 submissions[next]={target,s.scalar_submission};
             }
+        }
+        if (integers) for (unsigned i=0;i<4;++i) if (const auto slot=s.integer_submission[i]) {
+            links->stack_relays|=static_cast<Byte>(1u<<i);
+            it->integer_slots[i]|=static_cast<std::uint16_t>(1u<<(slot-1));
         }
         it->possible|=pending;
         it->intact_copy|=win64_abi.call_frame(s.relative[4]) && s.copies[EntryReads::win[relay_position()]].intact_copy;
@@ -1629,7 +1641,7 @@ struct EntryFlow {
     // escaped. Accept a new full store, but never carry it through
     // another possible writer, an SP change or a frame join with
     // different contents. A local spill on its own proves no type.
-    static void submitted_scalar(Entry &s,const Ins &ins,const Operand *ops,unsigned op,int pos) {
+    static void submitted_value(Entry &s,const Ins &ins,const Operand *ops,unsigned op,int pos) {
         const auto &v=ops[op];
         const int start=s.relative[4]+32;
         const int last=pos+int(v.size/8);
@@ -1637,10 +1649,25 @@ struct EntryFlow {
             const auto at=start+8*((copy-1)%16);
             if (pos!=none && pos<at+(copy>16 ? 8 : 4) && last>at) copy=0;
         }
+        for (auto &copy:s.integer_submission) if (copy) {
+            const auto at=start+8*(copy-1);
+            if (pos!=none && pos<at+8 && last>at) copy=0;
+        }
         if (op || v.actions!=ZYDIS_OPERAND_ACTION_WRITE || pos<start || last>0 ||
             (v.size!=32 && v.size!=64) || (pos-start)%8 || (start+8)%16 ||
             pos-start>=8*int(WinStackWidths{}.size()) || !frame_slot(v,ins.address_width) ||
-            v.mem.base!=ZYDIS_REGISTER_RSP || !xmm_store_copy(ins,ops)) return;
+            v.mem.base!=ZYDIS_REGISTER_RSP) return;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && v.size==64 && ins.operand_count_visible==2 &&
+            ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto id=gpr_number(ops[1].reg.value);
+            if (id<0) return;
+            const auto &copy=s.copies[id];
+            const auto source=copy.source.front()>>16;
+            if ((copy.full || copy.captured) && std::has_single_bit(source))
+                s.integer_submission[std::countr_zero(source)]=static_cast<Byte>(1+(pos-start)/8);
+            return;
+        }
+        if (!xmm_store_copy(ins,ops)) return;
         const int id=xmm_id(ops[1].reg.value);
         if (id<0 || id>=16) return;
         const auto origin=s.lanes.scalar_origin(id,v.size);
@@ -1689,7 +1716,7 @@ struct EntryFlow {
                 !v.size || v.size%8 || m==ZYDIS_MNEMONIC_BTC ||
                 m==ZYDIS_MNEMONIC_BTR || m==ZYDIS_MNEMONIC_BTS) s.reset_outgoing();
             else if (pos!=none) {
-                submitted_scalar(s,ins,ops,op,pos);
+                submitted_value(s,ins,ops,op,pos);
                 if (pos>=sp+32 && pos+int(v.size/8)<=0 &&
                     v.actions==ZYDIS_OPERAND_ACTION_WRITE && !(ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) &&
                     (m==ZYDIS_MNEMONIC_MOV || xmm_store_copy(ins,ops)))
@@ -1794,6 +1821,11 @@ struct EntryFlow {
                         // than joins, a previous must-origin for va_arg.
                         if (v.size==64 && covered==255 && bounds() && bounds()->list)
                             s.saved[i].full=moved.full;
+                        // Preserve the identity of a whole source across a
+                        // home reload. captured is cleared by partial writes
+                        // and disagreement, and never proves a free register.
+                        if (v.size==64 && covered==255 && moved.full)
+                            s.saved[i].captured=true;
                         if (v.size==64) s.saved_alias[i]=s.result_alias[copy];
                     }
                 }
@@ -3548,6 +3580,7 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
     struct Body : Demand {
         std::shared_ptr<const WinReadLinks> links;
         bool closed=false,valid=false;
+        std::uint16_t stack_reads=0;
     };
     std::map<AbiTarget,Body> bodies;
     std::vector<Body *> expand;
@@ -3558,7 +3591,18 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
         for (const auto &edge:links.edges) {
             if (budget.remaining<=win64_relay_limit+reserve) return;
             budget.spend();
-            if (!(edge.possible&15)) continue;
+            // Spend the shared caller budget only on stack routes
+            // carrying one of the requested ordinals.
+            bool stack=false;
+            if (observed) for (auto mask=unsigned(links.stack_relays);mask;mask&=mask-1) {
+                const auto i=std::countr_zero(mask);
+                if (!edge.integer_slots[i]) continue;
+                if (!start) {stack=true;break;}
+                for (unsigned j=0;j<slots;++j)
+                    stack|=(need&(1u<<j)) && start->bytes[i][j];
+                if (stack) break;
+            }
+            if (!(edge.possible&15) && !stack) continue;
             Demand::Route route{edge.integer,true};
             if (start) {
                 route={{},start->closed};
@@ -3582,7 +3626,7 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                 route.bytes={};
                 route.bytes[0][0]=edge.integer[0][0];
             }
-            if (route.bytes==Origins{} || abi_at(image,edge.target).id!=AbiId::Win64) continue;
+            if ((route.bytes==Origins{} && !stack) || abi_at(image,edge.target).id!=AbiId::Win64) continue;
             const auto [it,first]=bodies.try_emplace(AbiTarget{edge.target,AbiId::Win64});
             auto &node=it->second;
             if (first) {
@@ -3603,7 +3647,9 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                     home=true;
                 node.closed=!observed && child.normal && !child.escaped &&
                     ((child.complete && !child.indexed) || (checked && child.registers_only));
-                bool propagate=child.through&15;
+                if (observed) for (unsigned p=0;p<child.local_stack.size();++p)
+                    if (child.local_stack[p]==255) node.stack_reads|=static_cast<std::uint16_t>(1u<<p);
+                bool propagate=(child.through&15) || (observed && child.links && child.links->stack_relays);
                 if (physical) {
                     if (!endpoint && (!child.complete || !child.normal || child.indexed)) continue;
                     const auto j=std::countr_zero(need);
@@ -3643,6 +3689,14 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                 }
             }
             if (!node.valid) continue;
+            if (stack && node.stack_reads) for (unsigned i=0;i<4;++i) {
+                if (!(edge.integer_slots[i]&node.stack_reads)) continue;
+                if (start) {
+                    for (unsigned j=0;j<slots;++j) if (need&(1u<<j))
+                        row.facts.read[j]|=start->bytes[i][j];
+                } else row.facts.read[i]=255;
+            }
+            if (route.bytes==Origins{}) continue;
             ++reserve;
             if (!physical) route.checked&=node.closed;
             row.connect(node,route);
@@ -3727,9 +3781,10 @@ void win64_integer_consumers(const Image &image,WinEntryReads &out,unsigned requ
         (out.escaped && (!physical || out.initial!=out.bytes)))) return;
     Byte pending=0;
     Origins original{};
+    const auto routed=out.through|(observed ? out.links->stack_relays : 0u);
     for (unsigned i=0;i<4;++i) {
         const auto bit=1u<<i;
-        if (!(required&out.through&bit) || out.xmm[i] || out.consumed[i] || out.demanded[i]) continue;
+        if (!(required&routed&bit) || out.xmm[i] || out.consumed[i] || out.demanded[i]) continue;
         pending|=static_cast<Byte>(bit);
         original[i][i]=255;
     }

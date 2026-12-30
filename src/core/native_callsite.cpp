@@ -5996,9 +5996,13 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     }
     // A join or a distant setter can be outside the adjacent walk.
     // Quote its own program point, never the memory state at the call.
-    if (arguments && (writes.unreached&copies)) {
+    unsigned distant=arguments ? writes.unreached&copies : 0;
+    if (statement && local_inputs && (writes.copied || writes.computed))
+        for (unsigned i=0;i<writes.assigned.size();++i)
+            if (!writes.assigned[i] && (wanted&~literals.mask&(1u<<i))) distant|=1u<<i;
+    if (distant) {
         if (const auto *saved=focused_writers(image,code,body,call))
-            for (auto mask=writes.unreached&copies;mask;mask&=mask-1) {
+            for (auto mask=distant;mask;mask&=mask-1) {
                 const auto i=std::countr_zero(mask);
                 if (writes.assigned[i] || !saved->pcs[i]) continue;
                 writes.assigned[i]=saved->pcs[i];

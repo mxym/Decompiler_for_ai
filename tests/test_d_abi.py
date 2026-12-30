@@ -1697,7 +1697,7 @@ def deferred_consumers(exe, path):
     # must receive those same bytes. Cycles and moves cannot supply it.
     pre, unwind, post = FRAME
 
-    def check(terminal, expected, change="", recursive=False):
+    def check(terminal, expected, change="", recursive=False, *, relay_slot=None):
         parts, headers = [], []
         pos = 0x1000
 
@@ -1711,21 +1711,23 @@ def deferred_consumers(exe, path):
             return start
 
         dest = add(B("89c8 " + terminal + " c3"))
-        bridge = pre + B("4589c1 4531c0 " + change)
+        wide = relay_slot is not None
+        bridge = pre + (B("90")*144 if wide else b"") + B((relay_slot if wide else "4589c1 4531c0 ") + change)
         if recursive:
             branch = B("85d2 7409 ffca")
             branch += direct(0xe8, pos+len(pre)+len(branch), pos) + B("eb") + bytes([len(bridge)-len(pre)+5])
             bridge = pre + branch + bridge[len(pre):]
         relay = add(bridge, dest, post, unwind)
         leaves = [add(B("31c0 c3")) for _ in range(6)]
-        source = B("5356 4883ec28 4889cb 89d6")
+        source = B("5356 4883ec28 4889cb " + ("4885c9 4889d6" if wide else "89d6"))
         for target in leaves:
             source += direct(0xe8, pos+len(source), target)
-        source += B("4889d9 31d2 4189f0")
+        source += B("4889d9 31d2 " + ("4989f0" if wide else "4189f0"))
         root = add(source, relay, B("4883c428 5e5b c3"), "01060300 06420260 01300000")
         jobs = []
         for k in (7, 9):
-            prefix = pre + B("b902000000 ba") + struct.pack("<I", k)
+            move = B("488b53")+bytes([k]) if wide else B("ba")+struct.pack("<I", k)
+            prefix = pre + B("b902000000") + move
             pc = add(prefix, root, post, unwind) + len(prefix)
             jobs.append(f"explain call:rva:{pc:x} 1")
         data, starts = program(parts)
@@ -1736,7 +1738,8 @@ def deferred_consumers(exe, path):
             rows = list(map(text, run(exe, path, order+order[:1], mode="--session-compact")))
             assert rows[0] == rows[-1]
             for row in rows:
-                assert ("sub_" in row) == expected and "edx=" in row, (terminal, change, recursive, row)
+                assert ("sub_" in row) == expected and ("rdx=" if wide else "edx=") in row, (
+                    terminal, relay_slot, change, recursive, row)
 
     for recursive in (False, True):
         check("4401c8", True, recursive=recursive)
@@ -1744,6 +1747,22 @@ def deferred_consumers(exe, path):
         check("4589ca 4531d2 4401d0", False, recursive=recursive)
         check("450fb6c9 4401c8", True, recursive=recursive)
 
+    # A register passed through its home to a stack position is an
+    # input only when a real operation consumes the reloaded word.
+    use = "4c8b542428 410302"
+    saved = "4c89442460 4531c0 "
+    submit = "4c8b542460 4c89542420 4531d2 "
+    bridge = saved + submit
+    check(use, True, relay_slot=bridge)
+    check(use, True, "c644241f00 c644242800", relay_slot=bridge)
+    check(use, True, relay_slot="4c89442420 4531c0 ")
+    check("4c8b542428", False, relay_slot=bridge)
+    check("4c8b542428 4531d2 410302", False, relay_slot=bridge)
+    check("4c8b542430 410302", False, relay_slot=bridge)
+    for offset in ("20", "27", "25"):
+        check(use, False, f"c64424{offset}00", relay_slot=bridge)
+    check(use, False, relay_slot=saved + "c644246700 " + submit)
+    check(use, False, relay_slot=saved + "448b542460 4c89542420 4531d2 ")
 
 
 def formatted_homes(exe, path):

@@ -3665,7 +3665,10 @@ def check_padded_writes(exe, path):
     # That adds no new entry between the address setter and this call.
     lea = "488d15e1ffffff"
     assert "[prior rdx=image+0x1000@+0x1018]" in selected(lea)
-    assert "[in rdx=image+0x1000]" in selected(lea, body="8b01 480302 85c9 7402 0f0b c3")
+    # The MOV through RCX is also a real input. Pin its old memory
+    # read to the setter and keep the independent address in RDX.
+    row = selected(lea, body="8b01 480302 85c9 7402 0f0b c3")
+    assert row == "call +0x1000 [in ecx=[rcx]@+0x101f,rdx=image+0x1000]", row
     for option in (dict(gap="cc"), dict(neighbor="eb f0"), dict(arm="ffe0")):
         assert "image+" not in selected(lea, **option)
     for prep in (lea + " b201", "85c0 7407 488d15ddffffff"):

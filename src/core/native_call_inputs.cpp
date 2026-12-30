@@ -821,8 +821,9 @@ struct InputProbe {
     // A read of memory through an unchanged argument in the entry block
     // survives a later open edge, independently of the layout.
     unsigned entry_deref=0;
-    // Positive reads in a helper whose input layout remains open. Only
-    // use these when a caller explicitly forwards an incoming XMM lane.
+    // Positive reads under an open layout. Either a caller forwards
+    // a known XMM lane, or a bounded prefix witnesses one exact GPR
+    // width without closing the caller's setup requirement.
     std::array<std::uint8_t,4> helper_bits{};
     std::uint8_t helper_vectors=0;
     // Every returning path has a checked bank, no inherited stack
@@ -3857,13 +3858,19 @@ struct InputTransfer : InputConclusion {
             const auto &args=proof.inputs;
             if (!local.cycles && args.resolved && !args.bounded_body &&
                 !args.required && !args.unresolved && !args.encoded) return proof;
-            // A bounded follow-up may expose a displaced register at
-            // a returning helper with an open call of its own. Keep
-            // actual reads only. Do not inherit any negative evidence,
-            // preserved register or return guarantee from this probe.
-            if (!depth && !local.cycles && proof.normal_return && !proof.stack_bytes &&
+            // An opaque transfer can leave the return open after
+            // a real prefix read. The local walk must have finished
+            // without any new dependency before that prefix suffices.
+            // Keep only positive widths, never any negative evidence.
+            const bool visited=!proof.limited && late_work && !local.dependencies;
+            if (!depth && !local.cycles && (proof.normal_return || visited) && !proof.stack_bytes &&
                 args.count && !args.resolved && !args.bounded_body && !args.encoded && !args.vectors &&
                 !args.required && !proof.returned && !proof.stored) {
+                if (!proof.normal_return) {
+                    for (unsigned i=0;i<args.count && i<4;++i)
+                        if (!(args.unresolved&(1u<<i))) partial.helper_bits[i]=args.bits[i];
+                    return partial;
+                }
                 partial.inputs.count=args.count;
                 partial.inputs.bits=args.bits;
                 partial.inputs.unresolved=args.unresolved;
@@ -4242,7 +4249,12 @@ struct InputTransfer : InputConclusion {
                     const auto source=v.origin-1u;
                     const bool restored=v.origin==reg+1;
                     if (restored && (tail || passes_home || !(reloaded&~excluded&(1u<<reg)))) continue;
-                    if (child.limited && (i>=child_inputs.count || !child_inputs.bits[i] ||
+                    // Keep the transported width as a caller obligation.
+                    // Observing it as a complete child input here would
+                    // allow a missing or partial setup at a sibling site.
+                    const bool prefix=child.limited && !child.helper_vectors && !child_inputs.count &&
+                        ((v.bytes==15 && child.helper_bits[i]==32) || (v.bytes==255 && child.helper_bits[i]==64));
+                    if (child.limited && !prefix && (i>=child_inputs.count || !child_inputs.bits[i] ||
                         ((child_inputs.vectors|child_inputs.required)&(1u<<i)))) {
                         if (callee && !reads[source] && (v.bytes==15 || v.bytes==255))
                             deferred_inputs.push_back({callee,base+s.off-ins.length,static_cast<unsigned char>(source),

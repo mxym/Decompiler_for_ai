@@ -172,6 +172,18 @@ def joined_windows(exe, path):
 
 
 def cold_assignments(exe, path):
+    # An open callee body can still read a register on its entry
+    # path. Preserve the original LEA when a later branch overwrites
+    # its base, but exclude conflicting definitions across that join.
+    prep = B("498d4b03 4989fb")
+    tail = B("896c2420 4889fa 4c8d442430 4989f1") + B("0f11442430 0f11442438")*2
+    for arm, stable in (("90", True), ("4c8d5108", True), ("4889f9", False),
+                        ("30c9", False), ("488b0a", False), ("ff10", False)):
+        for target, consumed in (("8b01 0302 0f", True), ("8b02 0f", False)):
+            row, _ = submissions(exe, path, B(target), prep+fork(B(arm))+tail)
+            assert ("rcx=r11+3@+0x1014" in row) == (stable and consumed), (arm, target, row)
+            assert "sub_1000(" not in row, (arm, row)
+
     # Each deferred assignment jumps to the common, lower-address
     # call. None can return to a guard. An extra R8D assignment on
     # just one of those arms is a genuinely competing preparation.
