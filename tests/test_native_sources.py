@@ -69,6 +69,22 @@ def check(exe, root):
             expr, ["decompile entry 1", "next", "next", "explain entry", "decompile entry"],
             compact=True, extra=extra)
         assert first+middle+last == full == [[], pcs, []] and compact == [pcs]
+    # The same independent register chain before or inside a division
+    # must not enter the return's source map. Keep the actual RET.
+    dead = "41b908000000 0f1f4000 458d4901"
+    for body in ("b825499224 f7e1 2bca d1e9 8d040a c1e802 c3",
+                 "48b89324499224499224 48f7e1 4829d1 48d1e9 488d040a 48c1e802 c3"):
+        ops = body.split()
+        for pos in (0, 1, 2, len(ops)-1):
+            pcs, ip = [], 0
+            for i, op in enumerate(ops):
+                if i == pos:
+                    ip += len(bytes.fromhex(dead))
+                pcs.append(ip)
+                ip += len(bytes.fromhex(op))
+            data = image(" ".join(ops[:pos]+[dead]+ops[pos:]))
+            brief, full = inspect(data, ["explain entry", "decompile entry"], compact=pos % 2 == 0)
+            assert brief == [pcs] and full == [[], pcs, []], (pos, brief, full)
     # Standalone mapping implies JSON and accepts the default entry.
     direct = json.loads(read("--source-map"))
     assert direct == json.loads(read("--explain=entry", "--source-map"))

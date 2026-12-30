@@ -4117,12 +4117,19 @@ std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,b
         const auto m=row.second.ins.mnemonic;
         return m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SHL;
     }) && types->typed(entry) ? types : nullptr;
-    if (image && std::any_of(code.ops.begin(),code.ops.end(),[](const auto &row) {
-            const auto &op=row.second;
-            return (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && frame_slot(op.ops[0],op.ins.address_width)) ||
-                   (op.ins.operand_count_visible>=2 && frame_slot(op.ops[1],op.ins.address_width) &&
-                    op.ops[1].mem.base==ZYDIS_REGISTER_RBP);
-        })) {
+    bool framed=false,product=false;
+    if (image) for (const auto &[_,op]:code.ops) {
+        const auto &ins=op.ins;
+        if ((ins.mnemonic==ZYDIS_MNEMONIC_MOV && frame_slot(op.ops[0],ins.address_width)) ||
+            (ins.operand_count_visible>=2 && frame_slot(op.ops[1],ins.address_width) &&
+             op.ops[1].mem.base==ZYDIS_REGISTER_RBP)) {
+            framed=true;
+            break;
+        }
+        product|=ins.mnemonic==ZYDIS_MNEMONIC_MUL ||
+                 (ins.mnemonic==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==1);
+    }
+    if (framed) {
         if (const auto frame=ScalarFrame::find(code,*image,entry)) {
             ScalarExpressions locals{*frame,types,entry,State(sysv,named,entry)};
             NativeSourceMap trace;
@@ -4165,22 +4172,19 @@ std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,b
     const auto &cfg=image ? function_cfg(*image,code) : *code.cfg;
     const auto start=cfg.index_at(frame.body);
     LeafSources path;
-    auto result=evaluate(code,start,std::move(state),fuel,0,&fields,nullptr,sources ? &path : nullptr);
-    if (!result && image && !types && !declared_width && fields.empty() && !start &&
-        std::ranges::any_of(code.ops,[](const auto &row) {
-            const auto &ins=row.second.ins;
-            return ins.mnemonic==ZYDIS_MNEMONIC_MUL ||
-                (ins.mnemonic==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==1);
-        })) {
-        if (auto product=product_expression(*image,code)) {
-            result=std::move(product->text);
+    // Derive the expression and the map together. The plain evaluator
+    // can succeed even when the prefix contains unrelated definitions.
+    if (product && !framed && !types && !declared_width && fields.empty() && !start) {
+        if (auto proof=product_expression(*image,code)) {
             if (sources) {
-                path={};
-                for (auto bits=product->retained;bits;bits&=bits-1)
+                for (auto bits=proof->retained;bits;bits&=bits-1)
                     path.path.push_back(cfg.instructions[std::countr_zero(bits)].ip);
+                path.publish(fields,*sources);
             }
+            return std::move(proof->text);
         }
     }
+    auto result=evaluate(code,start,std::move(state),fuel,0,&fields,nullptr,sources ? &path : nullptr);
     if (result && sources) path.publish(fields,*sources);
     return result;
 }
