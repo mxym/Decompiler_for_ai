@@ -1,10 +1,12 @@
 """Win64 stack extents in synthetic PE bodies. Never execute the fixtures."""
 
+import struct
 import sys
 import tempfile
 from pathlib import Path
 
-from test_native_call_inputs import direct
+from test_native_call_inputs import append_unwind, direct
+from test_native_query import program
 from test_native_callsite import run, text
 from test_native_stack_calls import B, FIFTH, LEAF, REGS, SIXTH, fork, view
 
@@ -14,6 +16,64 @@ FRAME = (B("4155 57 4883ec48"), "01070300 0782 0370 02d0 0000", B("4883c448 5f 4
 GROUP = FIFTH + REGS
 SAVE = B("4c896c2428")
 ARMS = SAVE+B("4531ed"), SAVE+B("41bd01000000")
+
+
+def first_transfers(exe, path):
+    def invoke(code, ip, end):
+        target = ip+((len(code)+5+len(end)+15) & -16)
+        return code+direct(0xe8, ip+len(code), target)+end, target
+
+    # The first register goes through two direct helpers. The upper
+    # helper forwards it on only one arm. The next one exposes other
+    # home slots. Both callers keep RCX and RDX intact, and the
+    # second reads R9D into a temporary before the call.
+    one = FIFTH+B("4c8d442430 41b901000000")
+    two = FIFTH+B("4c8d442438 41b902000000 44894c243c")
+    homes = B("4c89442450 4c894c2458 4c8d4c2450 4c894c2428")
+    load = B("488b4110 c3")
+
+    def case(middle=homes, last=load, upper=B("498b00 4885c0 7407"), peer=two, add=b""):
+        root, pc = invoke(B("56 53 4883ec28 4c89c6 4989d0 488d542420 4489cb"), 0x1000,
+                          B("8b06 01d8 03442460 85c0 4883c428 5b 5e c3"))
+        test, pc = invoke(B("4883ec28")+upper, pc, B("31c0 4883c428 c3"))
+        home, _ = invoke(B("4883ec38")+middle, pc, B("4883c438 c3"))
+        setups = [B("90"), one+add, peer]
+        parts = [root, test, home, last]
+        for setup in setups:
+            pc = 0x1000+sum((len(p)+15) & -16 for p in parts)+4+len(setup)
+            parts.append(B("4883ec48")+setup+direct(0xe8, pc, 0x1000)+B("4883c448 c3"))
+        data, entries = program(parts)
+        struct.pack_into("<I", data, 0x98+16, entries[4])
+        append_unwind(data, ["01060300 0642 0230 0160 0000", "01040100 04420000",
+                             "01040100 04620000", "01000000"] + ["01040100 04820000"]*3)
+        path.write_bytes(data)
+        cmds = []
+        for addr, setup in zip(entries[5:], setups[1:]):
+            cmds += [f"explain call:rva:{addr+4+len(setup):x} 1", f"explain {addr:x} 128"]
+        rows = [text(item) for item in run(exe, path, cmds+cmds[::-1], mode="--session-compact")]
+        assert rows[:4] == rows[4:][::-1], rows
+        return rows[:4]
+
+
+    for rows in (case(), case(middle=b""), case(upper=B("498b00")),
+                 case(middle=homes+B("48895c2458")), case(middle=homes+B("85d2 7401 90"))):
+        for row in rows:
+            assert "sub_1000(" in row, row
+        for row, arg in zip(rows[::2], ("rsp+48,1", "rsp+56,2")):
+            assert f"sub_1000(entry.rcx,entry.rdx,{arg},mem32[rsp+32]=7)" in row, row
+
+    # Reject unknown calls or one-arm replacements, false endpoints,
+    # stack writes crossing the frame, return slot or home area, and
+    # missing or conflicting preparations in either owner.
+    for rows in (case(middle=homes+B("ffd0")), case(middle=homes+B("480f44ca")),
+                 case(middle=homes+B("85d2 7403 4889d1")), case(middle=homes+B("488918")),
+                 case(last=B("4889c8 c3")), case(last=B("8a01 c3")), case(last=B("31c0 c3")),
+                 case(last=B("65488b4110 c3")), case(last=B("488b4110 488909 c3")),
+                 case(middle=homes+B("66895c24ff")), case(middle=homes+B("66895c2437")),
+                 case(middle=homes+B("66895c245f")), case(add=B("b107")), case(add=B("41b102")),
+                 case(add=B("c644242300")), case(peer=two+SIXTH), case(peer=B("90"))):
+        for row in rows:
+            assert "sub_1000(" not in row, row
 
 
 def relay_inputs(exe, path):
@@ -165,4 +225,5 @@ if __name__ == "__main__":
         physical_prefix(exe, path)
         extended_inputs(exe, path)
         relay_inputs(exe, path)
+        first_transfers(exe, path)
     print("[PASS] Win64 stack evidence")

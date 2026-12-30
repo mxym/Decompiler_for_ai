@@ -51,7 +51,8 @@ struct WinCallTrial {
     // All four integer inputs and the concrete stack widths have
     // direct machine consumers. A second owner must agree without
     // lending a setter to this owner or to a missing stack slot.
-    bool consumed_bank=false;
+    enum class Bank : std::uint8_t { Unknown, Consumed, FirstLoad } bank=Bank::Unknown;
+    bool consumed_bank() const {return bank!=Bank::Unknown;}
     // The owner proved this particular site's next stack write to be
     // a register save. It cannot witness its own extent, and the same
     // spelling at any other site remains competing evidence.

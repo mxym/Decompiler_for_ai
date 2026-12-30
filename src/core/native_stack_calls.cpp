@@ -2646,29 +2646,38 @@ struct Binding {
     // Never substitute a possible incoming value for a definition
     // lost on a branch or at an intervening call. The entire stack
     // group must consist of distinct, unambiguous submissions.
-    enum class IntegerGroup { Prefix, Caller, Recursion };
+    enum class IntegerGroup { Prefix, Caller, Recursion, Demanded };
     bool integer_group(const State &s,IntegerGroup kind) {
+        const bool demanded=kind==IntegerGroup::Demanded;
         const auto n=unsigned(use.count);
         if (!n || n>slots || !s.closed || s.skew || s.room<first+8*n || s.unbounded_store || s.duplicates ||
             use.vectors || use.floating || use.untyped || use.gaps || use.setters ||
             use.declared || use.discover || use.physical || use.relayed || use.check_return ||
             (s.argument(n).possible && !separate_object(s,use,n))) return false;
         const unsigned incoming=s.original()&~s.assigned;
-        if (kind==IntegerGroup::Prefix && (!incoming || incoming==15 || (incoming&(incoming+1)))) return false;
+        if ((kind==IntegerGroup::Prefix || demanded) &&
+            (!incoming || incoming==15 || (incoming&(incoming+1)))) return false;
         if (kind==IntegerGroup::Recursion) {
             // A closed entry audit fixes the extent. Require fresh
             // setters after any earlier possible alias on every arm.
             if (incoming || s.common!=15 || s.recent!=15) return false;
         } else if ((incoming && s.reset) || s.frame_unknown || s.unplaced(n)) return false;
         const auto group=15u^incoming;
-        if ((s.assigned&15u)!=group || s.continuous!=group) return false;
+        // An actual consumer can use a fresh register after a
+        // non-destructive read. Still require a complete setter on
+        // every path and no writes in the competing vector bank.
+        if ((s.assigned&15u)!=group) return false;
+        if (demanded) {
+            if (s.common!=group || s.recent!=group || s.unknown_submission || s.argument(n).possible)
+                return false;
+        } else if (s.continuous!=group) return false;
         for (unsigned i=0;i<4;++i) {
             const auto &reg=s.regs[i];
             const auto width=use.bits[i];
             if ((width!=32 && width!=64) || reg.vector_live || reg.bits<width) return false;
             if (incoming&(1u<<i)) {
                 if (reg.integer_live || reg.fresh || reg.written) return false;
-            } else if (!reg.integer_live || reg.fresh<width || reg.written<32) return false;
+            } else if ((!reg.integer_live && !demanded) || reg.fresh<width || reg.written<32) return false;
         }
         for (unsigned i=0;i<n;++i) {
             const auto &cell=s.argument(i);
@@ -2979,11 +2988,11 @@ RegisterPeer confirm_register_peer(const Image &image,const FunctionCFG &cfg,U32
 
 bool confirm_forwarded_peer(const Image &image,const FunctionCFG &cfg,U32 pc,const WinCallTrial &trial,
                             unsigned count,std::shared_ptr<const StackCallCache> &cache) {
-    const bool relay=trial.consumed_bank && trial.projected && trial.required==15 && std::has_single_bit(trial.relayed);
+    const bool relay=trial.consumed_bank() && trial.projected && trial.required==15 && std::has_single_bit(trial.relayed);
     if ((trial.required && !relay) || trial.vectors || std::ranges::find(trial.bits,0)!=trial.bits.end()) return false;
     if (relay && (cfg.instructions.empty() || abi_at(image,cfg.instructions.front().ip).id!=AbiId::Win64 ||
         (image.has_entry() && image.pe.entry_rva==cfg.instructions.front().ip))) return false;
-    project_peer(image,cfg,false,cache,trial.consumed_bank);
+    project_peer(image,cfg,false,cache,trial.consumed_bank());
     const auto it=cache->submissions.find(pc);
     if (it==cache->submissions.end()) return false;
     const auto &s=it->second;
@@ -2994,7 +3003,7 @@ bool confirm_forwarded_peer(const Image &image,const FunctionCFG &cfg,U32 pc,con
 bool confirm_stack_peer(const Image &image,const FunctionCFG &cfg,U32 pc,
                         const WinCallTrial &trial,unsigned &seen,std::shared_ptr<const StackCallCache> &cache) {
     if (!trial.holes && !trial.projected) return false;
-    project_peer(image,cfg,false,cache,trial.consumed_bank);
+    project_peer(image,cfg,false,cache,trial.consumed_bank());
     const auto ops=cfg.instructions;
     const auto &out=cache->submissions;
     const auto it=out.find(pc);
@@ -3011,7 +3020,7 @@ bool confirm_stack_peer(const Image &image,const FunctionCFG &cfg,U32 pc,
         s.room>=first+8*(n+1) && !separate_object(s,binding.use,n)) {
         bool full=true;
         for (unsigned i=0;i<n;++i) full&=s.argument(i).bits>=trial.stack[i];
-        if (full && trial.consumed_bank && !trial.holes && trial.projected && trial.required==15 &&
+        if (full && trial.consumed_bank() && !trial.holes && trial.projected && trial.required==15 &&
             (s.by_address&(1u<<n))) {
             bool group=true;
             for (unsigned i=0;i<n;++i) {
@@ -3026,10 +3035,12 @@ bool confirm_stack_peer(const Image &image,const FunctionCFG &cfg,U32 pc,
         return false;
     }
     if ((trial.holes&(1u<<(n-1))) && !cache->locals.available(s.room,n-1)) return false;
-    if (trial.consumed_bank && !trial.holes && trial.projected && trial.required==15 &&
+    if (trial.consumed_bank() && !trial.holes && trial.projected && trial.required==15 &&
         !ops.empty() && !(image.has_entry() && image.pe.entry_rva==ops.front().ip) &&
         !image.vectorcall_entry(ops.front().ip) && !image.go_code(ops.front().ip) &&
-        binding.integer_group(s,Binding::IntegerGroup::Prefix)) return true;
+        binding.integer_group(s,trial.bank==WinCallTrial::Bank::FirstLoad ?
+            Binding::IntegerGroup::Demanded : Binding::IntegerGroup::Prefix)) return true;
+    if (trial.bank==WinCallTrial::Bank::FirstLoad) return false;
     if (!binding.match(s,input) || std::popcount(binding.fresh)<2) return false;
     if ((!trial.holes || (trial.holes&(1u<<(n-1)))) && !binding.independent(s)) return false;
     for (auto mask=unsigned(trial.holes);mask;mask&=mask-1) {
@@ -3569,7 +3580,8 @@ struct WinStackCalls::Index {
         trial.bits=use.bits;
         trial.stack=use.stack;
         trial.required=15;
-        trial.projected=trial.consumed_bank=trial.peers=true;
+        trial.projected=trial.peers=true;
+        trial.bank=WinCallTrial::Bank::Consumed;
         if (external) trial.excluded_owner=target;
         const auto other=win64_trial_peers(image,target,trial,entry);
         // A recursive owner never votes for itself. Even a complete
@@ -3945,11 +3957,13 @@ struct WinStackCalls::Index {
             (image.has_entry() && image.pe.entry_rva==entry)) return false;
         const bool direct=trial.site_only && !trial.peers && !trial.required && !trial.relayed;
         const bool relay=!trial.site_only && trial.required==trial.relayed && std::has_single_bit(trial.relayed);
-        const bool prefix=!trial.site_only && trial.peers && trial.required==15 && !trial.relayed;
+        const bool pointer=trial.required==1 && !trial.relayed;
+        const bool prefix=!trial.site_only && trial.peers && (pointer || (trial.required==15 && !trial.relayed));
         unsigned copied=0;
         if (prefix) {
             if (!use.open || use.recheck || image.go_code(entry) || image.vectorcall_entry(entry) ||
-                !binding.integer_group(s,Binding::IntegerGroup::Prefix)) return false;
+                !binding.integer_group(s,pointer ? Binding::IntegerGroup::Demanded : Binding::IntegerGroup::Prefix))
+                return false;
         } else {
             if ((!direct && !relay) || layout.stack_use || layout.count!=4 || use.vectors || use.floating ||
                 s.argument(use.count).possible || s.unknown_submission ||
@@ -3977,6 +3991,7 @@ struct WinStackCalls::Index {
         if (!to || !clean(*to,appended) || (appended ? to->untraced&trial.relayed : to->untraced)) return false;
         if (prefix) {
             if (!to->scalar_result || to->modified) return false;
+            if (pointer && (!to->complete || to->saved_home)) return false;
         } else if (!to->complete || (to->saved_home && (!relay || (to->saved_home&1)))) return false;
         unsigned required=15;
         if (appended) {
@@ -3986,9 +4001,10 @@ struct WinStackCalls::Index {
             win64_integer_consumers(image,*to,trial.relayed,forward_work,WinConsumer::Physical);
             if (!to->demanded[i] || (to->demanded[i]&~to->gpr[i])) return false;
             required^=trial.relayed;
-        } else if (relay) {
-            if (use.bits[0]!=64 || to->gpr[0]!=255 || to->demanded[0] || to->modified ||
+        } else if (relay || pointer) {
+            if (use.bits[0]!=64 || to->gpr[0]!=(pointer ? 0 : 255) || to->demanded[0] || to->modified ||
                 !(to->through&1) || !to->scalar_result) return false;
+            if (pointer) win64_integer_consumers(image,*to,14,forward_work);
             win64_integer_consumers(image,*to,1,forward_work,WinConsumer::FirstLoad);
         }
         if (!to->observed_positions(use,required,!extended) ||
@@ -4031,7 +4047,7 @@ struct WinStackCalls::Index {
                 return other.stack_seen==expected && other.matching_owner && other.matching_owner!=proof.excluded_owner;
             }
         }
-        proof.consumed_bank=true;
+        proof.bank=pointer ? WinCallTrial::Bank::FirstLoad : WinCallTrial::Bank::Consumed;
         proof.required=15;
         bool longer=false;
         return accepts(image,target,entry,proof,use.count,true,longer);

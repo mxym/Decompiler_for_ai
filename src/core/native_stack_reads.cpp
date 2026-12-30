@@ -866,7 +866,7 @@ std::string ordinary_call(const Image &image,U32 ip,const Ins &ins,const Operand
 }
 
 struct EntryCheck {
-    enum class Kind { Relay, Helper, Leaf } kind;
+    enum class Kind { Relay, Helper, Leaf, Direct } kind;
     unsigned mask;
     void cross(const Image &,Entry &,U32 target,unsigned &work) const;
 };
@@ -889,6 +889,7 @@ struct EntryFlow {
     std::optional<FrameIndex> taken,fall;
     WinCallPath *path=nullptr;
     EntryCheck *check=nullptr;
+    bool direct_first() const {return check && check->kind==EntryCheck::Kind::Direct;}
     unsigned relay_position() const {
         return check && check->kind==EntryCheck::Kind::Relay ? std::countr_zero(check->mask) : 0;
     }
@@ -1090,10 +1091,22 @@ struct EntryFlow {
             std::ranges::all_of(EntryReads::win,[&](unsigned id){return !s.live[id];})) {
             for (unsigned i=0;i<4;++i) reads.restored[i]|=s.restored[i];
         }
+        // A direct observation needs only the original, unmodified
+        // first register. Exposing another home slot cannot overwrite
+        // that register or establish any other relay.
+        if (direct_first()) {
+            pending&=1;
+            if (!pending) return;
+            if (!(s.intact&(1u<<EntryReads::win[0])) || !s.pristine ||
+                s.nonhome_escape || !win64_abi.call_frame(s.relative[4])) {
+                reads.untraced|=pending;
+                return;
+            }
+        }
         const auto address=std::int64_t(next)+ins.raw.imm[0].value.s;
         if (owner || !ins.raw.imm[0].is_relative || address<=0 || address>UINT32_MAX ||
             (address>=first && address<end) || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-            s.relative[4]>-base_slot || s.relative[4]==unknown || s.escaped) {
+            s.relative[4]>-base_slot || s.relative[4]==unknown || (s.escaped && !direct_first())) {
             reads.untraced|=pending;
             return;
         }
@@ -1401,6 +1414,8 @@ struct EntryFlow {
         const auto m=ins.mnemonic;
         const bool write=(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)!=0;
         const bool read=(v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && (op || !fixed_memory_assignment(ins,ops));
+        if (direct_first() && pos!=none && (pos==unknown || pos<s.relative[4] ||
+            pos+int(v.size/8)>base_slot || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT))) reads.conflict=true;
         if (s.original_first && m==ZYDIS_MNEMONIC_MOV && ins.address_width==64 &&
             v.mem.base==ZYDIS_REGISTER_RCX && v.mem.index==ZYDIS_REGISTER_NONE &&
             !v.mem.disp.value && (read || write) && v.size && v.size<=64 &&
@@ -2428,7 +2443,7 @@ struct EntryFlow {
                 recurrence=s.lanes.kinds[echo_position]&~VectorOrigins::Arithmetic;
             if (!terminal && !trusted && (s.image_loads&1) && ins.length==5 && ins.raw.imm[0].is_relative)
                 s.return_call=next;
-            if (check && !terminal) check->cross(image,s,op.target,work);
+            if (check && !direct_first() && !terminal) check->cross(image,s,op.target,work);
             s.call(trusted,trusted && result==WinImportResult::Allocation,saved);
             if (recurrence) s.lanes.kinds[0]=recurrence;
             reads.escaped|=s.escaped;
@@ -2863,6 +2878,7 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
     if (starts.empty() || !out.links || work<win64_relay_limit) return;
     unsigned slots=4;
     const bool pointer=mode==WinConsumer::FirstLoad;
+    const bool direct=pointer && !out.gpr[0];
     const bool physical=mode==WinConsumer::Physical;
     Byte need=checked;
     if (!checked) {
@@ -2905,7 +2921,7 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                 route.bytes={};
                 route.bytes[j][j]=edge.integer[j][j];
             } else if (pointer) {
-                if (!edge.intact_copy || route.bytes[0][0]!=255) continue;
+                if (!edge.intact_copy || route.bytes[0][0]!=255 || (direct && !(edge.whole[0]&1))) continue;
                 route.bytes={};
                 route.bytes[0][0]=edge.integer[0][0];
             }
@@ -2916,8 +2932,9 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                 const auto limit=checked && budget.remaining>win64_read_limit+reserve ?
                     win64_read_limit : win64_relay_limit;
                 auto left=limit;
-                const auto child=physical ? win64_stack_reads(image,edge.target,left,nullptr,need) :
-                    cached_stack_reads(image,edge.target,left);
+                EntryCheck check{EntryCheck::Kind::Direct,1};
+                const auto child=direct ? inspect_reads(image,edge.target,left,nullptr,nullptr,nullptr,false,0,0,&check) :
+                    physical ? win64_stack_reads(image,edge.target,left,nullptr,need) : cached_stack_reads(image,edge.target,left);
                 budget.spend(limit-left);
                 if (child.conflict || child.self_call || child.returned_storage) continue;
                 node.closed=child.normal && !child.escaped &&
@@ -2926,11 +2943,14 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                     // Only an actual dereference is a positive endpoint.
                     // A later escape or terminal exit cannot erase it,
                     // but cannot authorize another transfer either.
-                    if (child.gpr[0]!=255 || child.xmm[0] || child.consumed[0] || (child.saved_home&1))
-                        continue;
+                    if (child.xmm[0] || child.consumed[0] || (child.saved_home&1)) continue;
+                    if (direct) {
+                        if (!child.complete || !child.normal || child.indexed || child.nonhome_escape ||
+                            ((child.modified|child.untraced)&1)) continue;
+                    } else if (child.gpr[0]!=255) continue;
                     node.closed&=child.complete && !child.indexed && !(child.untraced&1);
-                    if (child.first_load && child.demanded[0]==255) node.facts.read[0]=child.demanded[0];
-                    else if (!node.closed) continue;
+                    if (child.first_load && child.gpr[0]==255 && child.demanded[0]==255) node.facts.read[0]=255;
+                    else if (!direct && !node.closed) continue;
                 } else {
                     if (physical ? !child.complete || !child.normal || child.indexed :
                         checked && !node.closed) continue;
@@ -2940,7 +2960,8 @@ void consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                 ++reserve;
                 node.valid=true;
                 if (node.closed) node.facts.checked=node.facts.read;
-                if (!physical && child.links && (child.through&15) && (!pointer || (node.closed && !node.facts.read[0]))) {
+                if (!physical && child.links && (child.through&15) &&
+                    (!pointer || ((direct || node.closed) && !node.facts.read[0]))) {
                     node.links=child.links;
                     expand.push_back(&node);
                 }
@@ -3034,7 +3055,7 @@ void win64_integer_consumers(const Image &image,WinEntryReads &out,unsigned requ
         original[i][i]=255;
     }
     if (!pending || (physical && !std::has_single_bit(pending))) return;
-    const DemandStart start{out.links,original,!physical};
+    const DemandStart start{out.links,original,!physical && !(mode==WinConsumer::FirstLoad && !out.gpr[0])};
     consumed_bytes(image,out,{&start,1},work,pending,mode);
 }
 
