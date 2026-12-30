@@ -53,6 +53,36 @@ def origins(exe,path):
             assert "u16(" in str(brief) and ("arg2" if pe else "arg3") not in str(brief),brief
 
 
+def joined_operands(exe,path):
+    # Keep alternatives ahead of their local operands. The same
+    # register on sibling arms can have distinct incoming values.
+    for body,positions,owners in (
+        ("85c9 7409 89da 83e23c 89d0 eb07 89ca 83e21c 89d0 c3",
+         [9,18,6,4,15,13],[9,9,18,18]),
+        ("85c9 740f 4889fa 4863c6 0fb60402 83e03e eb05 b805000000 c3",
+         [14,19,10,4,7],[14,14,14]),
+        # On the second arm EDX is an entry value. Neither the first
+        # arm's temporary nor the masked EAX influences this write.
+        ("85c9 7409 89da 83e23c 89d0 eb07 89d0 83e004 89d0 c3",
+         [9,18,6,4],[9,9]),
+    ):
+        code=bytes.fromhex(body)
+        write_fixture(path,code)
+        cmd=f"origin {0xfff+len(code):x},eax"
+        for compact in (True,False):
+            cold,_,direct,*pages,whole=session(exe,path,cmd,"explain 1000",cmd+" 2",
+                *(cmd+f" 2 {n}" for n in range(2,len(positions),2)),cmd,compact=compact)
+            rows=cold["lines"]
+            assert [r["rva"]-0x1000 for r in rows]==positions,cold
+            assert direct["lines"]+[r for page in pages for r in page["lines"]]==whole["lines"]==rows,cold
+            for r,at in zip(rows[2:],owners):
+                assert r["text"].startswith(f"via +0x{0x1000+at:x}: "),cold
+            if len(rows)==5:
+                assert "base: mov rdx, rdi" in text(cold)[3] and "index: movsxd" in text(cold)[4],cold
+            if len(rows)==4:
+                assert "entry edx" in text(cold)[1],cold
+
+
 def vectors(exe,path):
     pe=path.suffix==".dll"
     mask="c5f892c9" if pe else "c5f892cf"
@@ -316,6 +346,7 @@ if __name__=="__main__":
         pe=Path(directory)/"data.dll"
         for path in (pe,pe.with_suffix(".so")):
             origins(exe,path)
+            joined_operands(exe,path)
             vectors(exe,path)
             products(exe,path)
             branches(exe,path)

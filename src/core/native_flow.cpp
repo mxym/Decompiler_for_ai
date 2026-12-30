@@ -1883,6 +1883,44 @@ NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned heade
                 }
             }
         }
+        for (auto &row:inputs) row.text.insert(0,"input: ");
+        // Preserve the direct arms previously visible with an open
+        // dispatch. At a shared return the same evidence separates
+        // competing results. Never expand intermediate SSA queries.
+        const auto head=g.cfg->blocks[header].first;
+        const auto edges=g.cfg->predecessors(header);
+        if (!offset && !base && known_entry && inputs.empty() && defs.barriers.empty() &&
+            !defs.bounded && !defs.incoming && defs.lines.size()==edges.size() &&
+            edges.size()>=2 && edges.size()<=4 && !g.code.overlapping && !g.code.resume &&
+            (!g.code.switches.empty() || g.cfg->instructions[head].flow==Flow::Stop)) {
+            for (const auto &writer:defs.lines) {
+                if (!remaining || inputs.size()>=8) break;
+                const auto pos=g.cfg->index_at(writer.rva);
+                if (pos==missing || g.cfg->instructions[pos].flow==Flow::Call ||
+                    g.cfg->blocks[g.cfg->owner[pos]].first==pos ||
+                    std::ranges::find(edges,g.cfg->owner[pos])==edges.end()) continue;
+                if (std::ranges::any_of(loads,[&](const auto &load) {
+                    return load.read.row==static_cast<unsigned>(&writer-defs.lines.data());
+                })) continue;
+                OriginHistory local(g,image,entry,pos,std::min(remaining,128u),false,false,true,true);
+                remaining-=static_cast<unsigned>(local.path().size());
+                auto scan=g.scan();
+                scan.context.separate_inputs=true;
+                const auto room=static_cast<unsigned>(8-inputs.size());
+                auto chain=origin_query(image,entry,writer.rva,reg,room+1,local.path(),false,&scan);
+                if (!chain.error.empty() || chain.limited || chain.lines.size()<2 ||
+                    chain.lines.front().rva!=writer.rva || chain.lines.front().text!=writer.text) continue;
+                auto rows=std::span(chain.lines).subspan(1);
+                if (std::ranges::none_of(rows,[&](const auto &row) {return row.rva!=writer.rva;})) continue;
+                for (auto &row:rows) {
+                    row.text.insert(0,"via +0x"+hex_rva(writer.rva)+": ");
+                    inputs.push_back(std::move(row));
+                }
+                defs.assumptions.merge(scan.assumptions);
+                defs.unknown|=scan.uncertain || !scan.pending.empty() || !scan.xmm_pending.empty() ||
+                              scan.needs_operand_paths || scan.needs_stack_path || scan.stack_read.has_value();
+            }
+        }
         out.lines=std::move(defs.lines);
         out.scope="reaching definitions at control-flow join";
         if (defs.bounded) out.scope+="; partial: predecessor search budget";
@@ -1891,10 +1929,7 @@ NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned heade
         defs.assumptions.note(out,image);
     }
     if (base) for (auto &row:out.lines) row.text.insert(0,"base: ");
-    for (auto &row:inputs) {
-        row.text.insert(0,"input: ");
-        out.lines.push_back(std::move(row));
-    }
+    for (auto &row:inputs) out.lines.push_back(std::move(row));
     return out;
 }
 
