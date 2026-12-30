@@ -4402,7 +4402,14 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     // its 80-character budget. A lower limit on just its operands can
     // split off the test as additional arguments are recovered.
     const auto limit=expression ? 88u : inferred && !copy ? 80u : 56u;
-    if (open==value.npos || (!replay && setup.size()+value.size()+evidence.size()>limit) ||
+    // A newly observed physical input must not evict a short result
+    // copy. Charge the call as before and fit the complete annotated
+    // assignment into the same 80 columns as a compact condition.
+    const auto body=setup.size()+value.size();
+    const auto total=body+evidence.size();
+    if (!replay && total>limit && !(copy && inferred && site->second.incomplete &&
+        body<=limit && total+2+reg(source.reg.value).size()+reg(destination.reg.value).size()<=80)) return {};
+    if (open==value.npos ||
         !value.ends_with(')') || (!bound && !value.starts_with("call(")) ||
         (!inferred && value.find_first_of("();{}",open+1)!=value.size()-1)) return {};
     if (inferred) {

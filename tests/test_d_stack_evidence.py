@@ -26,12 +26,13 @@ def sparse_stack(exe, path):
     reads = B("8b442470 4801c8 4801d0 4c01c8")
     group = FIFTH+regs
 
-    def case(setup=group, before=b"", read=reads, late=B("488b54c440")):
+    def case(setup=group, before=b"", read=reads, late=B("488b54c440"), after=b""):
         head = B("4883ec48")+before+read+B("4885c0")
         tail = late+B("4883c448 c3")
         dest = 0x1000+((len(head)+5+len(tail)+15) & -16)
         body = head+direct(0xe8, 0x1000+len(head), dest)+tail
-        row = view(exe, path, body, [group, setup+B("90")], children=[B("31c0 c3")],
+        row = view(exe, path, body, [group, setup if after else setup+B("90")],
+                   after=after, children=[B("31c0 c3")],
                    target_unwind="01040100 04820000")[-1]
         assert "sub_1000(" not in row, row
         return row
@@ -40,6 +41,14 @@ def sparse_stack(exe, path):
                 case(FIFTH+fork(B("90"), B("90"))+regs), case(fork(FIFTH, FIFTH)+regs)):
         assert "[in rcx=rbx,rdx=rsi,r9=rdi,mem32[rsp+32]=7" in row and "r8" not in row, row
 
+    # A sparse register read can add evidence without replacing the
+    # copy of the return value. Leave R8 absent in both projections.
+    for setup in ("4989f9 4889d9", "4c8d4c2430 4889f9"):
+        placed = B("488b5618")+FIFTH+B(setup)
+        for after, dst in (("4989c6", "r14"), ("4889c3", "rbx")):
+            row = case(placed, after=B(after))
+            assert row.startswith(dst+"=call(") and ").rax /* in rdx */" in row, row
+            assert "r8" not in row and "mem32[rsp+32]=7" in row and len(row) <= 80, row
     # Missing stores, overwritten bytes, conflicting banks and late
     # data unrelated to the original slot cannot witness this group.
     for row in (case(fork(FIFTH)+regs), case(FIFTH+fork(B("88442423"))+regs),
