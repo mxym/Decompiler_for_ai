@@ -4,6 +4,7 @@
 #include "native_liveness.hpp"
 #include "native_input_ssa.hpp"
 #include "native_known_facts.hpp"
+#include "native_micro_ir.hpp"
 #include "native_use.hpp"
 #include "native_function_cfg.hpp"
 #include "native_call_predecessors.hpp"
@@ -125,6 +126,44 @@ bool unused(std::initializer_list<std::uint8_t> data,ZydisRegister reg=ZYDIS_REG
         ++op.destination->incoming;
     }
     return dead_from(image,code,0x1000,reg);
+}
+
+// Leases from a nested query can outlive both cache rotation and the
+// graph itself. Each instruction carries its own distinguishable payload.
+void micro_leases() {
+    constexpr unsigned n=2048,start=0x1000;
+    std::vector<std::uint8_t> raw(5*n+1,0xb8);
+    for (unsigned i=0;i<n;++i)
+        for (unsigned b=0;b<4;++b) raw[5*i+1+b]=std::uint8_t(i>>(8*b));
+    Image image{std::span<const std::uint8_t>(raw)};
+    const auto length=static_cast<std::uint32_t>(raw.size());
+    image.pe.image_size=start+length;
+    image.pe.sections.push_back({".text",start,length,0,length,0x60000020});
+    const auto valid=[](const MicroOp &op,unsigned value) {
+        return op && op.decoded && op.ins==&op.decoded->ins && op.operands.data()==op.decoded->op &&
+               op.ins->mnemonic==ZYDIS_MNEMONIC_MOV && op.ins->length==5 && op.operands.size()==2 &&
+               op.operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op.operands[1].imm.value.u==value;
+    };
+    std::array<MicroOp,256> leases;
+    {
+        MicroIR ir;
+        for (unsigned i=0;i<n*3;++i) {
+            const unsigned index=i<n ? i : (i*617)%n;
+            const auto ip=start+5*index;
+            if (i%29==0) require(!ir.read(image,ip,4),"uncertified boundary");
+            auto op=ir.read(image,ip,5);
+            require(valid(op,index) && !ir.read(image,ip,6),"decode or boundary mismatch");
+            if (i<leases.size()) leases[i]=op;
+            if (i%5==0) require(valid(ir.read(image,ip),index),"hot lease");
+            if (i%11==0) require(!ir.read(image,start+5*n),"truncated opcode");
+        }
+        require(ir.storage_bytes()<=sizeof(ir)+256*(sizeof(MicroInstruction)+128),"decode storage grew");
+        for (unsigned i=0;i<leases.size();++i)
+            require(valid(leases[i],i) && valid(ir.read(image,start+5*i),i),"reloaded lease");
+    }
+    for (unsigned i=0;i<leases.size();++i) require(valid(leases[i],i),"orphaned lease");
+    auto last=MicroIR{}.read(image,start+5*(n-1));
+    require(valid(last,n-1),"temporary graph lease");
 }
 
 void consumers() {
@@ -419,6 +458,7 @@ int main() {
         case_slots();
         partition();
         exceptions();
+        micro_leases();
         consumers();
         graphs();
     } catch (const std::exception &e) {

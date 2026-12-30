@@ -15,45 +15,57 @@ void MicroInstruction::assign(const MicroInstruction &source) {
     else std::memcpy(op,source.op,ins.operand_count*sizeof(*op));
 }
 
-void MicroIR::touch(Entry &entry) const {
-    if (head==&entry) return;
-    if (entry.previous) entry.previous->next=entry.next;
-    if (entry.next) entry.next->previous=entry.previous;
-    if (tail==&entry) tail=entry.previous;
-    entry.previous=nullptr;
-    entry.next=head;
-    if (head) head->previous=&entry;
-    else tail=&entry;
-    head=&entry;
+// Hits are a hash probe and a page lease. At capacity give pages read
+// again a second turn. A page with external leases is only detached.
+MicroIR::Entry *MicroIR::fill(const Image &image,U32 ip,unsigned length) const {
+    const auto bytes=image.at(ip,true);
+    if (bytes.empty() || bytes.size()<length) return nullptr;
+    while (reused&(1u<<hand)) {
+        reused&=~(1u<<hand);
+        hand=(hand+1)%unsigned(pages.size());
+    }
+    auto &page=pages[hand];
+    if (page && page->used==page->rows.size()) {
+        for (auto &old:page->rows) {
+            auto **link=&bucket(old.ip);
+            while (*link!=&old) link=&(*link)->next;
+            *link=old.next;
+        }
+        if (page.use_count()!=1) page.reset();
+        else page->used=0;
+    }
+    if (!page) page=std::make_shared_for_overwrite<Page>();
+    auto &slot=page->rows[page->used];
+    auto &row=slot.record;
+    if (!intel_decoder().read_data_selected(bytes,row.ins,row.op) ||
+        (length && row.ins.length!=length)) return nullptr;
+    auto &head=bucket(ip);
+    slot.ip=ip;
+    slot.page=hand;
+    slot.next=head;
+    head=&slot;
+    if (++page->used==page->rows.size()) hand=(hand+1)%unsigned(pages.size());
+    return &slot;
 }
 
 MicroOp MicroIR::read(const Image &image,U32 ip,unsigned length) const {
-    auto it=decoded.lower_bound(ip);
-    if (it==decoded.end() || it->first!=ip) {
-        const auto bytes=image.at(ip,true);
-        if (bytes.empty() || bytes.size()<length) return {};
-        auto ins=std::make_shared_for_overwrite<MicroInstruction>();
-        if (!intel_decoder().read_data_selected(bytes,ins->ins,ins->op) ||
-            (length && ins->ins.length!=length)) return {};
-        it=decoded.emplace_hint(it,ip,Entry{std::move(ins),nullptr,nullptr,ip});
-        // Keep the working set bounded even on a single very large
-        // graph. Eviction changes decode cost only, never proof fuel.
-        if (decoded.size()>256) {
-            const auto last=tail->ip;
-            tail=tail->previous;
-            tail->next=nullptr;
-            decoded.erase(last);
-        }
+    auto *at=bucket(ip);
+    while (at && at->ip!=ip) at=at->next;
+    if (!at) {
+        at=fill(image,ip,length);
+        if (!at) return {};
+    } else {
+        if (length && at->record.ins.length!=length) return {};
+        const auto &page=*pages[at->page];
+        if (page.used==page.rows.size()) reused|=1u<<at->page;
     }
-    const auto &record=it->second.record;
-    if (length && record->ins.length!=length) return {};
-    touch(it->second);
-    return {&record->ins,{record->op,record->ins.operand_count},record};
+    const auto &record=at->record;
+    return {&record.ins,{record.op,record.ins.operand_count},{pages[at->page],&record}};
 }
 
 std::size_t MicroIR::storage_bytes() const {
-    return sizeof(*this)+decoded.size()*(sizeof(decltype(decoded)::value_type)+
-        sizeof(MicroInstruction)+6*sizeof(void *));
+    const auto occupied=std::count_if(pages.begin(),pages.end(),[](const auto &p){return bool(p);});
+    return sizeof(*this)+occupied*(sizeof(Page)+2*sizeof(void *));
 }
 
 MicroOp micro_op(const Image &image,const FunctionCode &code,U32 ip,const FunctionOp &op) {

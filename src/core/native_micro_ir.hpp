@@ -1,6 +1,5 @@
 #pragma once
 #include "native_decode.hpp"
-#include <map>
 
 namespace dfa::native {
 struct FunctionCode;
@@ -73,14 +72,22 @@ struct MicroIR {
     MicroOp read(const Image &image,std::uint32_t ip,unsigned length=0) const;
     std::size_t storage_bytes() const;
 private:
+    // Allocate and retire records in small groups. A borrowed MicroOp
+    // pins the group and can outlive both eviction and the whole graph.
     struct Entry {
-        std::shared_ptr<const MicroInstruction> record;
-        Entry *previous=nullptr,*next=nullptr;
-        std::uint32_t ip;
+        Entry *next;
+        std::uint32_t ip,page;
+        MicroInstruction record;
     };
-    mutable std::map<std::uint32_t,Entry> decoded;
-    mutable Entry *head=nullptr,*tail=nullptr;
-    void touch(Entry &entry) const;
+    struct Page {
+        unsigned used=0;
+        std::array<Entry,8> rows;
+    };
+    mutable std::array<Entry *,128> heads{};
+    mutable std::array<std::shared_ptr<Page>,32> pages;
+    mutable std::uint32_t hand=0,reused=0;
+    Entry *&bucket(std::uint32_t ip) const { return heads[(ip*0x9e3779b9u)>>25]; }
+    Entry *fill(const Image &,std::uint32_t ip,unsigned length) const;
 };
 
 // Physical effects only. A call's ABI clobbers require a separate,
