@@ -905,7 +905,8 @@ void input_equations() {
 // decrement. One self-call passes n-1, a second one in case 2 passes 3.
 // All three indexed edges must be checked before that bound can escape.
 void input_tables() {
-    const auto exercise=[](unsigned change=0,std::initializer_list<std::uint8_t> replacement={}) {
+    const auto exercise=[](unsigned change=0,std::initializer_list<std::uint8_t> replacement={},
+                           std::optional<bool> guarded={}) {
         std::array<std::uint8_t,176> bytes{
             0x53,0x48,0x83,0xec,0x20,0x85,0xd2,0x74,0x1b,0x89,0xd3,0xff,0xcb,
             0x89,0xda,0xe8,0xec,0xff,0xff,0xff,
@@ -923,6 +924,19 @@ void input_tables() {
         bytes[146]=2;
         bytes[149]=0x32;
         bytes[151]=0x30;
+        if (guarded) {
+            // A case re-enters MOV EAX,EAX at +1008 after the unsigned guard.
+            // On the backedge RAX held the jump destination, not the selector.
+            const std::uint8_t head[]{
+                0x53,0x8b,1,0x83,0xf8,2,0x77,0x1c,0x89,0xc0,
+                0x4c,0x8d,0x15,0xef,0x0f,0,0,0x49,0x63,4,0x82,0x4c,1,0xd0,0xff,0xe0
+            };
+            std::ranges::copy(head,bytes.begin());
+            std::fill(bytes.begin()+0x26,bytes.begin()+0x2a,0x90);
+            bytes[145]=bytes[146]=bytes[148]=1; // PUSH RBX only
+            bytes[149]=0x30;
+            bytes[150]=bytes[151]=0;
+        }
         for (unsigned n=160;n<172;n+=4) {
             bytes[n]=0x24+(n-160)*2;
             bytes[n+1]=0xf0;
@@ -943,10 +957,15 @@ void input_tables() {
             const auto ok=close_input_tables(image,trial,0x1000,0x1040,gpr,high,work);
             require(ok==expected && work<credit,"private entry table");
             if (!ok) require(trial.ops.size()==before,"failed attempt leaked a partial graph");
-            else require(trial.switches.size()==1 && trial.switches.at(0x1022).targets==
+            else require(trial.switches.size()==1 && trial.switches.at(guarded?0x1018:0x1022).targets==
                          std::vector<std::uint32_t>{0x1024,0x102c,0x1034},"private slot order");
             return credit-work;
         };
+        if (guarded) {
+            attempt(UINT32_MAX,0,4096,*guarded);
+            attempt(2,3,4096,*guarded);
+            return;
+        }
         if (change) {
             attempt(2,3,4096,false);
             return;
@@ -969,6 +988,10 @@ void input_tables() {
     exercise(0x34,{0xbb,3,0,0,0,0xeb,0xe0});  // a case revisits the load with index 3
     exercise(0x34,{0x49,0x83,0xc2,4,0xeb,0xe1}); // a retry moves the table pointer
     exercise(168,{0x27});                      // overlapping physical destination
+    exercise(0x34,{0xeb,0xd2},false);           // stale jump address in EAX
+    exercise(0x34,{0xb8,3,0,0,0,0xeb,0xcd},false);
+    exercise(0x34,{0xb8,2,0,0,0,0xeb,0xcd},true);
+    exercise(0x34,{0x31,0xc0,0xeb,0xd0},true);
 }
 
 void case_slots() {
