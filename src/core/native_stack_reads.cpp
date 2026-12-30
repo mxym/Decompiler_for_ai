@@ -444,6 +444,14 @@ struct Entry {
     // Only a requested byte-extent proof materializes pointer spills.
     using Spills=std::vector<std::pair<int,int>>;
     Spills pointers;
+    bool excludes_spills(int first,int end,unsigned &work) const {
+        for (const auto &[slot,value]:pointers) {
+            if (!work) return false;
+            --work;
+            if (first<slot+8 && end>slot) return false;
+        }
+        return true;
+    }
     unsigned pending_results=0;
     // Exact entry pointers staged in volatile scratch registers.
     // A low nibble is a candidate before a direct call. The upper
@@ -887,7 +895,12 @@ struct EntryCheck {
             // pointer supplied to a target we cannot inspect.
             if (target==UINT32_MAX) {
                 for (auto id:EntryReads::win) if (s.relative[id]!=none) return false;
-                return s.pointers.empty();
+                // The new activation receives the current outgoing
+                // area, never an inherited pointer merely stored above
+                // our own return address. Keep that ABI condition visible.
+                if (s.pointers.empty()) return true;
+                conditional=true;
+                return s.excludes_spills(sp,0,work);
             }
             auto &child=pending.emplace_back(Window{target,delta,current});
             child.registers=s.relative;
@@ -900,7 +913,10 @@ struct EntryCheck {
                 const int cell=plus(slot,delta);
                 if (cell==unknown) return false;
                 child.pointers.emplace_back(cell,plus(value,delta));
-                value=unknown; // a later reload needs a fresh complete store
+                // A private spill is available after this call only
+                // if every child preserves it. The parent walk records
+                // subsequent reads before the child is inspected.
+                if (slot<sp+int(win64_abi.shadow)) value=unknown;
             }
             return true;
         }
@@ -928,11 +944,15 @@ struct EntryCheck {
             for (auto &[slot,value]:s.pointers) {
                 if (!work) return false;
                 --work;
+                if (pos!=none && (pos>=slot+8 || pos+int(v.size/8)<=slot)) continue;
+                if (write && slot>=8 && value!=unknown && (inherited()&memory)) return false;
                 if (pos==none) {
                     if (write) value=unknown;
-                } else if (pos<slot+8 && pos+int(v.size/8)>slot) {
+                } else {
                     if (read) {
-                        if (value==unknown || slot!=pos || v.size!=64 || op!=1 || id<0) return false;
+                        if (slot!=pos || v.size!=64) return false;
+                        if (!write && (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST)) continue;
+                        if (value==unknown || op!=1 || id<0) return false;
                         loaded=value;
                     }
                     if (write) {
@@ -1292,8 +1312,31 @@ struct EntryFlow {
     }
 
     bool merge(Entry &dest,const Entry &source) {
-        if (dest.pointers!=source.pointers) reads.conflict=true;
         auto old=dest;
+        if (!dest.pointers.empty() || !source.pointers.empty()) {
+            // Keep a may-alias at the join. An actual reload through
+            // a missing or differing definition still fails, while a
+            // disjoint epilogue has no dependency on the dead spill.
+            const auto count=unsigned(dest.pointers.size()+source.pointers.size());
+            work-=std::min(work,count);
+            if (!work) { reads.conflict=true; return false; }
+            if (dest.pointers!=source.pointers) {
+                Entry::Spills both;
+                both.reserve(count);
+                auto a=dest.pointers.cbegin(),b=source.pointers.begin();
+                const auto x=dest.pointers.cend(),y=source.pointers.end();
+                while (a!=x || b!=y) {
+                    if (b==y || (a!=x && a->first<b->first)) both.emplace_back((a++)->first,unknown);
+                    else if (a==x || b->first<a->first) both.emplace_back((b++)->first,unknown);
+                    else {
+                        both.emplace_back(a->first,a->second==b->second ? a->second : unknown);
+                        ++a;
+                        ++b;
+                    }
+                }
+                dest.pointers=std::move(both);
+            }
+        }
         dest.join(source,reads.buffer_exclusions);
         // Record the witness on any already scheduled transfer. A
         // physical hint alone must not displace a complete proof.
@@ -1936,7 +1979,7 @@ struct EntryFlow {
             // Even a constant SIB expression can reload a saved pointer.
             // Only nonsingleton, non-aliasing ranges skip the exact access.
             if (first==last) {address=int(first); return false;}
-            if (!s.pointers.empty()) return false;
+            if (!s.excludes_spills(int(first),int(end),work)) return false;
             if (first>=8 && v.actions==ZYDIS_OPERAND_ACTION_READ)
                 return extent->covers(s.relative[base],int(first),unsigned(end-first),work);
         }
@@ -2023,7 +2066,7 @@ struct EntryFlow {
             if (ins.operand_width!=64 || !n || v[0].type==ZYDIS_OPERAND_TYPE_MEMORY) return false;
             if (m==ZYDIS_MNEMONIC_POP) {
                 const auto id=v[0].type==ZYDIS_OPERAND_TYPE_REGISTER ? gpr_number(v[0].reg.value) : -1;
-                if (id<0 || id==4 || !s.pointers.empty()) return false;
+                if (id<0 || id==4 || !s.excludes_spills(s.relative[4],s.relative[4]+8,work)) return false;
                 if (s.scratch_live && s.relative[4]==s.scratch) {
                     // A POP can recycle an unused allocation. Only the
                     // discarded value in a volatile register is harmless.

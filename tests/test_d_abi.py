@@ -1160,6 +1160,28 @@ def saved_above_arguments(exe, path):
     for after in (B("8b4015"), B("66b80000 8b4015"), fork(B("31c0"), B("8b4015"))):
         extent(B("488b442430"), take, resume=after)
     extent(B("488b442430"), take, resume=B("31c0"), expected="conditional")
+    # A disjoint POP or bounded SIB load cannot consume an unrelated
+    # spill. Both the overlap and the one-byte overrun must stay open.
+    extent(B("53 5b")+get+B("418b4314"), take, expected="conditional")
+    extent(B("53 4c8b5c2438 4c891c24 5b 8b4315"), take)
+    extent(B("83e203 8b449410")+get+B("418b4314"), take, expected="conditional")
+    extent(B("83e203 8b449425"), take)
+    # An independent helper can preserve a pointer in our private
+    # area. Its writes to this word, even partial ones, veto the proof.
+    private = B("4c8d542410 4c89542420 4531d2")
+    reload = B("4c8b542420 418b420c")
+    extent(B("c744244c00000000"), private, resume=reload, expected="conditional")
+    for clobber in ("c744244d00000000", "c644245700", "48c744245000000000", "c70100000000"):
+        extent(B(clobber), private, resume=reload)
+    extent(B("90"), private, resume=B("4c8b542420 418b4215"))
+    extent(B("90"), take, resume=B("4c8b1424 418b4214"))
+    extent(B("48837c243000")+get+B("418b4314"), take, expected="conditional")
+    extent(B("48837c243000")+get+B("418b4315"), take)
+    extent(B("ffd0 48837c243000")+get+B("418b4314"), take, expected="conditional")
+    extent(B("ffd0 48837c243000")+get+B("418b4315"), take)
+    for join in (fork(private), fork(B("90"), private)):
+        extent(B("90"), join, expected="conditional")
+        extent(B("90"), join, resume=reload)
 
     for reverse in (False, True):
         # The other arm supplies the comparison witness. This arm must
