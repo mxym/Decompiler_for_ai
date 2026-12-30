@@ -1658,12 +1658,15 @@ def helper_limits(exe, path):
             rows = list(map(text, run(exe, path, order+order[:1], mode="--session-compact")))
             assert rows[0] == rows[-1]
             for query, row in zip(order, rows):
-                closed = consumes and (query == jobs[0] or complete)
-                assert ("sub_" in row) == closed and "edx=7" in row, (count, action, query, row)
+                # Either wrapper must prove the actual operand. A
+                # short child walk can now use a paid entry-use replay.
+                assert ("sub_" in row) == consumes and "edx=7" in row, (count, action, query, row)
 
     for count, delay in ((6, 0), (3, 470)):
         check(count, delay, "89c8 c3", False)
         check(count, delay, "89c8 31d2 01d0 c3", False)
+        check(count, delay, "89c8 4189d2 4531d2 4401d0 c3", False)
+        check(count, delay, "89c8 4189d2 31d2 4401d0 c3", True)
         check(count, delay, "89c8 01d0 c3", True)
         check(count, delay, "89c8 01d0 c3", True, complete=True)
 

@@ -4306,7 +4306,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // Reuse the caller-wide join for the register bank only
         // when a shorter proof is insufficient. Do not transfer a
         // site-specific result to any other call or named prototype.
-        const bool register_candidate=op.direct && !confirmed && !input.open_dispatch && !unwind && !dwarf && !pdb &&
+        const bool register_candidate=op.direct && !confirmed && !unwind && !dwarf && !pdb &&
             !image.sysv_abi() && !code.inferred && !recursive && prior==code.known_calls.end() &&
             !input.stack[0] && !input.trial.stack[0] && !input.stack_use.count;
         const auto bind_registers=[&] {

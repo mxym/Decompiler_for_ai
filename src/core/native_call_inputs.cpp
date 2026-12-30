@@ -1476,6 +1476,11 @@ struct InputTransfer : InputConclusion {
     // A same-position restore can support a fresh caller setup, but
     // an earlier conditional write leaves the saved origin uncertain.
     unsigned restored_inputs=0,restored_wide=0,conditional_inputs=0;
+    struct DeferredInput {
+        U32 target;
+        unsigned char source,slot,bytes;
+    };
+    std::vector<DeferredInput> deferred_inputs;
     unsigned entry_deref=0,passed_deref=0;
     unsigned displaced=0;
     bool needs_cleanups=false,cleanup_unwinds=false;
@@ -3881,6 +3886,7 @@ struct InputTransfer : InputConclusion {
             if (!memory(s,base+s.off-ins.length,dest,64,false,nullptr,nullptr,false,stack_target)) return false;
         }
         InputProbe child;
+        U32 callee=0;
         const auto site=tail ? ImportSite::General : ImportSite::OrdinaryCall;
         unsigned unchanged_self=0;
         if (!unix_abi && (dest.type==ZYDIS_OPERAND_TYPE_MEMORY ||
@@ -3916,6 +3922,7 @@ struct InputTransfer : InputConclusion {
                         unchanged_self|=1u<<reg;
             } else if (destination>0 && destination<=UINT32_MAX) {
                 const auto at=static_cast<U32>(destination);
+                callee=at;
                 if (!unix_abi) child=import_probe(image,at,site);
                 if (next) next->fixed_import=child.inputs.resolved && child.inputs.encoded;
                 if (!unix_abi && !child.inputs.resolved && child.end==CallEnd::Returns)
@@ -4224,17 +4231,17 @@ struct InputTransfer : InputConclusion {
                     if (!tail && !passes_home && (child.entry_deref&(1u<<reg)) &&
                         v.origin==reg+1 && v.bytes==255) passed_deref|=1u<<reg;
                     if (!v.origin || !(initial_args&(1u<<(v.origin-1)))) continue;
+                    const auto source=v.origin-1u;
+                    const bool restored=v.origin==reg+1;
+                    if (restored && (tail || passes_home || !(reloaded&~excluded&(1u<<reg)))) continue;
                     if (child.limited && (i>=child_inputs.count || !child_inputs.bits[i] ||
-                        ((child_inputs.vectors|child_inputs.required)&(1u<<i)))) continue;
-                    if (v.origin==reg+1) {
-                        if (!tail && !passes_home && (reloaded&~excluded&(1u<<reg))) {
-                            restored_inputs|=1u<<reg;
-                            if (v.bytes==255) restored_wide|=1u<<reg;
-                        }
+                        ((child_inputs.vectors|child_inputs.required)&(1u<<i)))) {
+                        if (callee && !reads[source] && (v.bytes==15 || v.bytes==255))
+                            deferred_inputs.push_back({callee,static_cast<unsigned char>(source),
+                                                       static_cast<unsigned char>(i),v.bytes});
                         continue;
                     }
-                    if (v.bytes==255) forwarded64|=1u<<(v.origin-1);
-                    if (v.bytes==15) forwarded32|=1u<<(v.origin-1);
+                    record_transfer(source,restored,v.bytes);
                 }
             }
         }
@@ -5633,8 +5640,58 @@ struct InputTransfer : InputConclusion {
         }
     }
 
+    void record_transfer(unsigned source,bool restored,unsigned bytes) {
+        const auto bit=1u<<source;
+        if (restored) {
+            restored_inputs|=bit;
+            if (bytes==255) restored_wide|=bit;
+        } else {
+            if (bytes==255) forwarded64|=bit;
+            if (bytes==15) forwarded32|=bit;
+        }
+    }
+
+    // A root that ran out of child credit can only use a preserved
+    // source after the entry audit has followed it to a real operand.
+    // Group by destination so repeated calls share the same paid walk.
+    void finish_transfers() {
+        if (deferred_inputs.empty() || inconsistent_decode || input_conflict) return;
+        std::ranges::sort(deferred_inputs,{},&DeferredInput::target);
+        constexpr auto allowance=3*win64_read_limit;
+        auto work=allowance;
+        auto rows=std::span(deferred_inputs);
+        while (!rows.empty() && work) {
+            const auto target=rows[0].target;
+            unsigned count=0,wanted=0;
+            do {
+                const auto &item=rows[count++];
+                if (!reads[item.source]) wanted|=1u<<item.slot;
+            } while (count<rows.size() && rows[count].target==target);
+            const auto group=rows.first(count);
+            rows=rows.subspan(count);
+            if (!wanted || abi_at(image,target).id!=AbiId::Win64) continue;
+            --work;
+            auto proof=cached_stack_reads(image,target,work);
+            if (proof.conflict || proof.returned_storage) continue;
+            win64_integer_consumers(image,proof,wanted,work,WinConsumer::Observed);
+            for (const auto &item:group) {
+                if (reads[item.source] || proof.xmm[item.slot] || proof.consumed[item.slot]) continue;
+                const auto used=proof.demanded[item.slot]&item.bytes;
+                // A narrow comparison is a genuine consumer of an
+                // explicitly transported low dword. Neither a high lane
+                // alone nor a register copy alone can qualify it.
+                if ((used==1 || used==3) && item.bytes==15 && proof.gpr[item.slot]==15)
+                    record_transfer(item.source,item.source==win[item.slot],15);
+                else if (used==15 || used==255)
+                    record_transfer(item.source,item.source==win[item.slot],used);
+            }
+        }
+        budget.reviews+=allowance-work;
+    }
+
     InputProbe run() {
         if (project()) {
+            finish_transfers();
             auto result=conclude();
             if (depth && !unix_abi) {
                 result.writes=writes;

@@ -191,7 +191,9 @@ bool win64_scalar_relay(const Image &,const WinEntryReads &,WinStackUse &,unsign
 void win64_check_suffix(const Image &,std::uint32_t target,CallInputs &);
 // Physical requires the matching one-bit relay request above. It
 // records positive reads only, never a closed downstream signature.
-enum class WinConsumer { Closed, FirstLoad, Physical };
+// Observed projects only actual byte consumers across direct edges.
+// It cannot close a return, rule out another argument or certify a relay.
+enum class WinConsumer { Closed, FirstLoad, Physical, Observed };
 void win64_integer_consumers(const Image &,WinEntryReads &,unsigned required,unsigned &work,
                              WinConsumer mode=WinConsumer::Closed);
 bool win64_addressed_reads(const Image &,WinEntryReads &,const WinStackWidths &,unsigned &work,

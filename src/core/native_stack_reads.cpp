@@ -3286,6 +3286,7 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
     unsigned slots=4;
     const bool pointer=mode==WinConsumer::FirstLoad;
     const bool direct=pointer && !out.gpr[0];
+    const bool observed=mode==WinConsumer::Observed;
     const bool physical=mode==WinConsumer::Physical;
     Byte need=checked;
     if (!checked) {
@@ -3302,7 +3303,7 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
     };
     std::map<AbiTarget,Body> bodies;
     std::vector<Body *> expand;
-    const auto allowance=std::min(work,win64_read_limit+win64_relay_limit);
+    const auto allowance=std::min(work,win64_read_limit+(observed ? win64_read_limit : win64_relay_limit));
     AbiBudget budget{allowance};
     unsigned reserve=1; // One evaluation per row and one visit per edge.
     const auto follow=[&](Demand &row,const WinReadLinks &links,const DemandStart *start) {
@@ -3345,12 +3346,14 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                 const auto child=(direct || endpoint) ? inspect_reads(image,edge.target,left,nullptr,nullptr,nullptr,nullptr,0,0,&check) :
                     physical ? win64_stack_reads(image,edge.target,left,nullptr,need) : cached_stack_reads(image,edge.target,left);
                 budget.spend(limit-left);
-                if (child.conflict || child.self_call || child.returned_storage) continue;
+                // A recursive or incomplete body can still contain an
+                // actual consumer. Only positive byte facts may leave it.
+                if (child.conflict || (!observed && child.self_call) || child.returned_storage) continue;
                 if (checked==1 && mode==WinConsumer::Closed && !out.gpr[0] && out.bytes[0] &&
                     child.normal && child.complete && child.escaped && !child.nonhome_escape && !child.indexed &&
                     !child.gpr[0] && (child.through&1) && edge.intact_copy && (edge.whole[0]&1))
                     home=true;
-                node.closed=child.normal && !child.escaped &&
+                node.closed=!observed && child.normal && !child.escaped &&
                     ((child.complete && !child.indexed) || (checked && child.registers_only));
                 bool propagate=child.through&15;
                 if (physical) {
@@ -3379,7 +3382,7 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                     else if (!direct && !node.closed) continue;
                     propagate&=(direct || node.closed) && !node.facts.read[0];
                 } else {
-                    if (checked && !node.closed) continue;
+                    if (checked && !observed && !node.closed) continue;
                     node.facts.read=child.demanded;
                     for (unsigned i=0;i<4;++i) node.facts.restored[i][i]=child.restored[i];
                 }
@@ -3470,9 +3473,10 @@ bool win64_addressed_reads(const Image &image,WinEntryReads &out,const WinStackW
 void win64_integer_consumers(const Image &image,WinEntryReads &out,unsigned required,unsigned &work,WinConsumer mode) {
     if (mode==WinConsumer::FirstLoad && required!=1) return;
     const bool physical=mode==WinConsumer::Physical;
-    if (!out.links || out.links->relay!=(physical ? required : 0u) || !out.complete || !out.normal ||
-        out.self_call || (out.escaped && (!physical || out.initial!=out.bytes)) ||
-        out.conflict || out.returned_storage || out.indexed) return;
+    const bool observed=mode==WinConsumer::Observed;
+    if (!out.links || out.links->relay!=(physical ? required : 0u) || out.conflict || out.returned_storage) return;
+    if (!observed && (!out.complete || !out.normal || out.self_call || out.indexed ||
+        (out.escaped && (!physical || out.initial!=out.bytes)))) return;
     Byte pending=0;
     Origins original{};
     for (unsigned i=0;i<4;++i) {
@@ -3482,7 +3486,7 @@ void win64_integer_consumers(const Image &image,WinEntryReads &out,unsigned requ
         original[i][i]=255;
     }
     if (!pending || (physical && !std::has_single_bit(pending))) return;
-    DemandStart start{out.links,original,!physical && !(mode==WinConsumer::FirstLoad && !out.gpr[0])};
+    DemandStart start{out.links,original,!observed && !physical && !(mode==WinConsumer::FirstLoad && !out.gpr[0])};
     if (consumed_bytes(image,out,{&start,1},work,pending,mode)) {
         // Spend only the remaining allowance on the stricter, unchanged
         // RCX path. Only an actual load can contribute a positive read.

@@ -3301,6 +3301,10 @@ struct WinStackCalls::Index {
         if (register_work<=win64_read_limit) return {};
         --register_work;
         auto reads=cached_stack_reads(image,target,register_work);
+        // A normal exit on one arm cannot settle a register prefix
+        // when an indirect jump could reach another local block. An
+        // independent walk of every arm can discharge the uncertainty.
+        if (layout.open_dispatch && !reads.complete) return {};
         if (layout.empty_trial && layout.resolved && layout.fresh_result && layout.closed_stack &&
             !layout.count && !layout.unresolved && !reads.complete && !reads.normal && !reads.conflict)
             reads=win64_unframed_return(image,target,register_work);
