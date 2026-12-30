@@ -92,6 +92,29 @@ def joined_operands(exe,path):
         assert "additional sources unresolved" not in row.get("scope",""),row
 
 
+def queried_continuation(exe,path):
+    # Both functions use ESI at the queried store and kill it after.
+    # A fork on the way to the store, or a use behind the cursor,
+    # must not decide if this particular use needs operand provenance.
+    from test_native_switch_forms import fixture as dispatch
+    prefix = bytes.fromhex("85c9 7409 89da 83e23c 89d6 eb07 89ca 83e21c 89d6")
+    for test in ("4585c9 7427", ""):
+        before = prefix + bytes.fromhex(test)
+        body = before + bytes.fromhex("8937 90 be09000000 89c9 83f902")
+        body += bytes([0x77, 0x40-len(body)-2]) + bytes.fromhex("4c8d05")
+        body += struct.pack("<i", 0x1000-len(body)-4) + bytes.fromhex("49630488 4c01c0 ffe0")
+        data = dispatch(body)
+        struct.pack_into("<iii", data, 0x400, -0xfb8, -0xfb0, -0xfa8)
+        path.write_bytes(data)
+        ip = 0x1000 + len(before)
+        live, dead, reset, table = session(exe, path, f"origin {ip:x},esi", f"origin {ip+2:x},esi",
+            f"origin {ip+3:x},esi", f"explain {0x1000+len(body)-2:x}[*] 32")
+        assert [r["rva"]-0x1000 for r in live["lines"]]==[9,18,6,4,15,13],live
+        for row in (dead,reset):
+            assert [r["rva"]-0x1000 for r in row["lines"]]==[9,18],row
+        assert len(table["lines"])==3,table
+
+
 def vectors(exe,path):
     pe=path.suffix==".dll"
     mask="c5f892c9" if pe else "c5f892cf"
@@ -359,6 +382,7 @@ if __name__=="__main__":
             vectors(exe,path)
             products(exe,path)
             branches(exe,path)
+        queried_continuation(exe,pe)
         stack(exe,pe)
         jmpabs(exe,pe)
         indices(exe,pe)

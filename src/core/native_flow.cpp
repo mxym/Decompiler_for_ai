@@ -1857,16 +1857,17 @@ std::vector<NativeLine> joined_inputs(const FlowAnalysis &g,const Image &image,s
 }
 
 NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned header,std::uint32_t entry,
-                         std::string_view reg,bool known_entry,bool base,std::vector<DeferredLoad> &loads,unsigned offset,
-                         bool show_candidates,bool need_bounds) {
+                         unsigned query,bool known_entry,const OriginScan &request,
+                         std::vector<DeferredLoad> &loads,unsigned offset) {
+    const auto reg=request.pending;
     NativeAnswer out;
     std::vector<NativeLine> inputs;
-    if (auto loop=induction_source(g,image,header,entry,reg,known_entry,show_candidates)) out=std::move(*loop);
+    if (auto loop=induction_source(g,image,header,entry,reg,known_entry,request.show_candidates)) out=std::move(*loop);
     else {
         unsigned remaining=origin_join_work(*g.cfg);
         SSARegister subject{};
         const auto head=g.cfg->blocks[header].first;
-        auto defs=origin_definitions(*g.cfg,g.origin,image,head,entry,reg,known_entry,remaining,show_candidates,&subject);
+        auto defs=origin_definitions(*g.cfg,g.origin,image,head,entry,reg,known_entry,remaining,request.show_candidates,&subject);
         // Save writer identity before adding operand text. A function
         // input and a writer can share the first instruction's address.
         std::set<std::pair<std::uint32_t,std::string>> seen;
@@ -1892,10 +1893,12 @@ NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned heade
         // A nearby switch does not make every temporary a live input.
         // Always show the SSA writers. Expand their operands only for
         // bytes consumed before the next fork, or the integer return.
-        // A new incoming edge can split a straight-line use across blocks.
+        // The unique prefix already took us from this join to the
+        // queried instruction without a local definition. A fork or
+        // unrelated read before the query says nothing about its use.
         const auto used=[&] {
             using Route=FunctionCFG::Route;
-            return g.cfg->project_from(head,remaining,[&](unsigned,const FlowInstruction &line) {
+            return g.cfg->project_from(query,remaining,[&](unsigned,const FlowInstruction &line) {
                 const auto op=g.cfg->micro_ir().read(image,line.ip,line.length);
                 if (!op) return Route::Reject;
                 if (op.ins->mnemonic==ZYDIS_MNEMONIC_RET)
@@ -1908,10 +1911,10 @@ NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned heade
             })==Route::Done;
         };
         const auto edges=g.cfg->predecessors(header);
-        if (!offset && !base && known_entry && inputs.empty() && defs.barriers.empty() &&
+        if (!offset && !request.pending_base && known_entry && inputs.empty() && defs.barriers.empty() &&
             !defs.bounded && !defs.incoming && defs.lines.size()==edges.size() &&
             edges.size()>=2 && edges.size()<=4 && !g.code.overlapping && !g.code.resume &&
-            (!g.code.switches.empty() || g.cfg->instructions[head].flow==Flow::Stop) && used()) {
+            (!g.code.switches.empty() || g.cfg->instructions[query].flow==Flow::Stop) && used()) {
             for (const auto &writer:defs.lines) {
                 if (!remaining || inputs.size()>=8) break;
                 const auto pos=g.cfg->index_at(writer.rva);
@@ -1947,8 +1950,8 @@ NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned heade
             out.scope+="; additional sources unresolved";
         defs.assumptions.note(out,image);
     }
-    if (need_bounds) for (auto &row:out.lines) row.needs_array_bounds=true;
-    if (base) for (auto &row:out.lines) row.text.insert(0,"base: ");
+    if (request.pending_bounds) for (auto &row:out.lines) row.needs_array_bounds=true;
+    if (request.pending_base) for (auto &row:out.lines) row.text.insert(0,"base: ");
     for (auto &row:inputs) out.lines.push_back(std::move(row));
     return out;
 }
@@ -4590,8 +4593,8 @@ static NativeAnswer local_evidence(const Image &image,FlowAnalysis &g,FlowRange 
     if (join && source.stack_read) loads.emplace_back().read=*source.stack_read;
     bool missing_base=false;
     if (join && walk && !source.pending.empty()) {
-        auto extra=join_origin(g,image,block,range.start,source.pending,function_entry,source.pending_base,
-                               loads,static_cast<unsigned>(result.lines.size()),source.show_candidates,source.pending_bounds);
+        auto extra=join_origin(g,image,block,range.start,pos,function_entry,source,
+                               loads,static_cast<unsigned>(result.lines.size()));
         // A complete frame proof supplies the base even if a separate
         // register search did not reach the prologue.
         missing_base=source.pending_base && source.stack_read && extra.lines.empty() && loads.size()==1;
