@@ -1,4 +1,5 @@
 #include "native_pointer_returns.hpp"
+#include "native_transfer_walk.hpp"
 #include "native_function.hpp"
 #include "native_micro_ir.hpp"
 #include "native_callback_lanes.hpp"
@@ -208,7 +209,9 @@ bool near_target(const Image &image,U32 next,const Instruction &ins,U32 &target)
 static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,TransferTargets &out,
                           PointerReturns &result,const ScalarInput &input,bool callback,const StoreQuery *store,
                           SlotWatch *watch=nullptr) {
-    Path p;
+    using Step=TransferStep;
+    TransferFrontier<Path> work;
+    auto &p=work.active;
     p.watch=watch;
     if (!p.enter(image,start,0,0)) return false;
     for (unsigned i=0;i<16;++i) p.regs[i]={i==4 ? Base::Stack : Base::Input,i};
@@ -237,8 +240,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
         v.base=Base::Index;
         return v;
     };
-    std::vector<Path> pending;
-    unsigned budget=128,forks=0;
+    unsigned forks=0;
     auto absolute=[&](Value v) {
         if (v.base==Base::Input && store->alias>=0 && v.reg==unsigned(store->alias))
             v.reg=static_cast<unsigned>(store->receiver);
@@ -330,11 +332,11 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
         const auto no=p.flags&~yes;
         if (yes && no) {
             ++forks;
-            pending.push_back(p);
-            pending.back().flags=no;
+            auto &other=work.schedule(p);
+            other.flags=no;
             if (forks==1 && p.comparison!=UINT32_MAX) {
                 p.choice={p.comparison,cc&15};
-                pending.back().choice={p.comparison,(cc&15)^1};
+                other.choice={p.comparison,(cc&15)^1};
             }
         }
         if (yes) p.flags=yes;
@@ -384,41 +386,34 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
             return false;
         return untouched();
     };
-    auto resume=[&] {
-        p=std::move(pending.back());
-        pending.pop_back();
-    };
-    // No result means this path can consume another instruction.
-    auto step=[&](U32 at,const Frame &frame,const Instruction &ins,const Operand *ops)->std::optional<bool> {
+    auto step=[&](U32 at,Frame frame,const Instruction &ins,const Operand *ops)->Step {
         p.pc+=ins.length;
         const auto m=ins.mnemonic;
         const auto cat=ins.meta.category;
         if (ins.cpu_flags && (ins.cpu_flags->modified|ins.cpu_flags->set_0|ins.cpu_flags->set_1|ins.cpu_flags->undefined))
             p.comparison=UINT32_MAX;
-        if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) return std::nullopt;
+        if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) return Step::Advance;
         auto &sp=p.regs[4].offset[0];
         if (m==ZYDIS_MNEMONIC_RET) {
             if (ins.operand_width!=64 || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-                ins.operand_count_visible || sp!=frame.top) return false;
+                ins.operand_count_visible || sp!=frame.top) return Step::Reject;
             if (--p.level) {
-                if (!p.set_sp(sp+8)) return false;
+                if (!p.set_sp(sp+8)) return Step::Reject;
                 p.pc=frame.resume;
-                return std::nullopt;
+                return Step::Advance;
             }
             if (store) {
-                if (!stored_value()) return false;
+                if (!stored_value()) return Step::Reject;
             } else if (callback) result.optional=true;
-            else if (!save(p.regs[0])) return false;
-            if (pending.empty()) return store || result.count!=0;
-            resume();
-            return std::nullopt;
+            else if (!save(p.regs[0])) return Step::Reject;
+            return !work.empty() || store || result.count ? Step::Done : Step::Reject;
         }
         if (cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
             U32 dest;
             if (!near_target(image,p.pc,ins,dest)) {
                 if (!callback || cat==ZYDIS_CATEGORY_COND_BR || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
                     ins.operand_count_visible!=1 || ops[0].size!=64 || ins.raw.imm[0].is_relative ||
-                    (result.site!=UINT32_MAX && result.site!=at)) return false;
+                    (result.site!=UINT32_MAX && result.site!=at)) return Step::Reject;
                 // End at the first dispatch. A callback can clobber the
                 // incoming state, so no following code is interpreted here.
                 auto v=source(at,ins,ops[0]);
@@ -430,48 +425,45 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                     p.level==1 && frame.begin==start && !result.count && !result.optional) {
                     result.site=at;
                     result.values[0]=v;
-                    return true;
+                    return Step::Done;
                 }
                 const bool global=v.base==Base::Literal && v.depth>0;
-                if ((v.base!=Base::Input && v.base!=Base::Argument && !v.selected && !global) || !save(v)) return false;
+                if ((v.base!=Base::Input && v.base!=Base::Argument && !v.selected && !global) || !save(v)) return Step::Reject;
                 result.site=at;
-                if (pending.empty()) return true;
-                resume();
-                return std::nullopt;
+                return Step::Done;
             }
             if (cat==ZYDIS_CATEGORY_CALL) {
-                if (ins.operand_width!=64 || !p.set_sp(sp-8) || !p.enter(image,dest,p.pc,sp)) return false;
-                return std::nullopt;
+                if (ins.operand_width!=64 || !p.set_sp(sp-8) || !p.enter(image,dest,p.pc,sp)) return Step::Reject;
+                return Step::Advance;
             }
             if (cat==ZYDIS_CATEGORY_COND_BR) {
-                if (!((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
-                      (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80))) return false;
-                if (!split(ins.opcode)) return std::nullopt;
-                if (forks>12) return false;
-                if (dest<frame.begin || dest>=frame.end) return false;
+                if (!conditions::flag_branch(ins)) return Step::Reject;
+                if (!split(ins.opcode)) return Step::Advance;
+                if (forks>12) return Step::Reject;
+                if (dest<frame.begin || dest>=frame.end) return Step::Reject;
             } else if (dest<frame.begin || dest>=frame.end) {
-                if (sp!=frame.top) return false;
+                if (sp!=frame.top) return Step::Reject;
                 --p.level;
-                if (!p.enter(image,dest,frame.resume,frame.top)) return false;
-                return std::nullopt;
+                if (!p.enter(image,dest,frame.resume,frame.top)) return Step::Reject;
+                return Step::Advance;
             }
             p.pc=dest;
-            return std::nullopt;
+            return Step::Advance;
         }
-        if (!ins.operand_count_visible) return false;
+        if (!ins.operand_count_visible) return Step::Reject;
         const auto &a=ops[0];
         const auto dst=a.type==ZYDIS_OPERAND_TYPE_REGISTER ? index(a.reg.value) : 16u;
         if (m==ZYDIS_MNEMONIC_PUSH || m==ZYDIS_MNEMONIC_POP) {
-            if (ins.operand_width!=64 || dst==4) return false;
+            if (ins.operand_width!=64 || dst==4) return Step::Reject;
             if (m==ZYDIS_MNEMONIC_PUSH) {
                 const auto value=source(at,ins,a);
-                if (!p.set_sp(sp-8) || !p.write(sp,8,value)) return false;
+                if (!p.set_sp(sp-8) || !p.write(sp,8,value)) return Step::Reject;
             } else {
-                if (dst>=16) return false;
+                if (dst>=16) return Step::Reject;
                 p.regs[dst]=p.read(sp);
-                if (!p.set_sp(sp+8)) return false;
+                if (!p.set_sp(sp+8)) return Step::Reject;
             }
-            return std::nullopt;
+            return Step::Advance;
         }
         if ((a.size==64 || a.size==128) && callback_lane(ins,0)) {
             // Preserve identity only for full qword copies. Evaluate both
@@ -481,7 +473,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                 auto part=callback_lane(ins,n);
                 if (!part) continue;
                 auto operand=lane_operand(ops,*part);
-                if (operand.size<64*(part->lane+1) || operand.size>128) return false;
+                if (operand.size<64*(part->lane+1) || operand.size>128) return Step::Reject;
                 if (operand.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     ZydisRegisterGetClass(operand.reg.value)==ZYDIS_REGCLASS_XMM) {
                     pair[n]=p.lane(operand.reg.value,part->lane);
@@ -491,30 +483,30 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                     pair[n]=source(at,ins,operand);
                 } else if (operand.type==ZYDIS_OPERAND_TYPE_REGISTER && !part->lane && operand.size==64 &&
                            index(operand.reg.value)<16) pair[n]=source(at,ins,operand);
-                else return false;
+                else return Step::Reject;
             }
             if (a.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 if (ins.address_width!=64 || a.mem.index!=ZYDIS_REGISTER_NONE ||
-                    a.mem.segment==ZYDIS_REGISTER_GS || a.mem.segment==ZYDIS_REGISTER_FS) return false;
+                    a.mem.segment==ZYDIS_REGISTER_GS || a.mem.segment==ZYDIS_REGISTER_FS) return Step::Reject;
                 auto memory=a;
                 memory.size=64;
                 auto addr=p.address(image,at,ins,memory);
-                if (addr.base==Base::Unknown || addr.depth) return false;
+                if (addr.base==Base::Unknown || addr.depth) return Step::Reject;
                 for (unsigned n=0;n<a.size/64;++n) {
                     if (addr.base==Base::Stack) {
-                        if (!p.write(addr.offset[0]+8*n,8,pair[n])) return false;
+                        if (!p.write(addr.offset[0]+8*n,8,pair[n])) return Step::Reject;
                     } else {
-                        if (!store || p.writes.size()>=16) return false;
+                        if (!store || p.writes.size()>=16) return Step::Reject;
                         p.writes.push_back({plus(addr,8*n),pair[n],8});
                     }
                 }
             } else if (a.type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(a.reg.value)==ZYDIS_REGCLASS_XMM)
                 p.assign(a.reg.value,pair);
             else if (dst<16 && dst!=4 && a.size==64) p.regs[dst]=pair[0];
-            else return false;
-            return std::nullopt;
+            else return Step::Reject;
+            return Step::Advance;
         }
-        if (ins.operand_count_visible!=2 || !a.size) return false;
+        if (ins.operand_count_visible!=2 || !a.size) return Step::Reject;
         const auto &b=ops[1];
         if (a.type==ZYDIS_OPERAND_TYPE_MEMORY && m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) {
             // Discard unrelated SIMD saves, invalidating every overlapping
@@ -525,40 +517,39 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                 m==ZYDIS_MNEMONIC_VMOVAPS || m==ZYDIS_MNEMONIC_VMOVUPS;
             const auto base=index(a.mem.base);
             if ((!vector && m!=ZYDIS_MNEMONIC_MOV) || ins.address_width!=64 || a.mem.index!=ZYDIS_REGISTER_NONE ||
-                a.mem.segment==ZYDIS_REGISTER_FS || a.mem.segment==ZYDIS_REGISTER_GS || (a.size&7)) return false;
+                a.mem.segment==ZYDIS_REGISTER_FS || a.mem.segment==ZYDIS_REGISTER_GS || (a.size&7)) return Step::Reject;
             const auto value=vector ? Value{} : source(at,ins,b);
             if (base<16 && p.regs[base].base==Base::Stack) {
-                if (!p.write(p.regs[base].offset[0]+a.mem.disp.value,a.size/8,value)) return false;
+                if (!p.write(p.regs[base].offset[0]+a.mem.disp.value,a.size/8,value)) return Step::Reject;
             } else {
-                if (!store || p.writes.size()>=16) return false;
+                if (!store || p.writes.size()>=16) return Step::Reject;
                 Value address;
                 if (const auto slot=static_address(image,at,ins,a)) address=number(image.pe.image_base+*slot);
                 else if (base<16) address=plus(p.regs[base],a.mem.disp.value);
-                if (address.base==Base::Unknown || address.depth) return false;
+                if (address.base==Base::Unknown || address.depth) return Step::Reject;
                 p.writes.push_back({address,value,unsigned(a.size/8)});
             }
-            return std::nullopt;
+            return Step::Advance;
         }
-        if (a.size>64) return false;
+        if (a.size>64) return Step::Reject;
         if (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) {
             p.comparison=at;
             const auto lhs=source(at,ins,a),rhs=source(at,ins,b);
             auto x=scalar(lhs,a.size,input),y=scalar(rhs,a.size,input);
             p.flags=branch::operand_states(m,a.size,x,y,lhs==rhs && lhs.base!=Base::Unknown);
-            return std::nullopt;
+            return Step::Advance;
         }
-        if (dst>=16 || a.size<32) return false;
+        if (dst>=16 || a.size<32) return Step::Reject;
         Value v;
         if (m==ZYDIS_MNEMONIC_MOV || cat==ZYDIS_CATEGORY_CMOV || m==ZYDIS_MNEMONIC_MOVZX) {
             v=narrow(source(at,ins,b),m==ZYDIS_MNEMONIC_MOVZX ? b.size : a.size);
             if (cat==ZYDIS_CATEGORY_CMOV) {
-                if (ins.opcode_map!=ZYDIS_OPCODE_MAP_0F || dst==4) return false;
-                const auto old=narrow(p.regs[dst],a.size);
-                if (v==old) {p.regs[dst]=v;return std::nullopt;}
-                const auto before=forks;
-                if (!split(ins.opcode)) v=old;
-                if (forks>12) return false;
-                if (forks!=before) pending.back().regs[dst]=old;
+                if (ins.opcode_map!=ZYDIS_OPCODE_MAP_0F || dst==4) return Step::Reject;
+                // Both outcomes zero-extend a 32-bit CMOV. Fork from
+                // that narrowed state, then replace only the taken value.
+                p.regs[dst]=narrow(p.regs[dst],a.size);
+                if (p.regs[dst]==v || !split(ins.opcode)) return Step::Advance;
+                if (forks>12) return Step::Reject;
             }
         } else if ((m==ZYDIS_MNEMONIC_MOVSXD || m==ZYDIS_MNEMONIC_MOVSX) &&
                    (b.size==8 || b.size==16 || b.size==32)) {
@@ -615,41 +606,38 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                 v=narrow(plus(old,m==ZYDIS_MNEMONIC_ADD ? delta : -delta),a.size);
             const auto x=old.base==Base::Literal && !old.depth ? std::optional{old.literal} : std::nullopt;
             p.flags=branch::operand_states(m,a.size,x,b.imm.value.u);
-        } else return false;
+        } else return Step::Reject;
         if (dst==4) {
-            if (v.base!=Base::Stack || !p.set_sp(v.offset[0])) return false;
+            if (v.base!=Base::Stack || !p.set_sp(v.offset[0])) return Step::Reject;
         } else p.regs[dst]=v;
-        return std::nullopt;
+        return Step::Advance;
     };
-    // For a saved slot we can keep looking for contradictions after
-    // losing a proof. No such path may establish a value or an edge.
-    while (budget--) {
+    const auto locate=[&](const Path &state) -> std::optional<TransferSite> {
         if (watch) {
-            if (!watch->work) return false;
+            if (!watch->work) return {};
             --watch->work;
         }
-        const auto level=p.level;
-        const auto frame=p.frames[level-1];
-        const auto at=p.pc;
-        out.depends_on(at);
-        Instruction ins;
-        Operand ops[ZYDIS_MAX_OPERAND_COUNT];
-        if (at>=frame.begin && at<frame.end && intel_decoder().read_data(image.at(at,true),ins,ops) &&
-            ins.length<=frame.end-at && (!watch || (image.readonly_section(at,ins.length,true) &&
-                                                    image.loader_unchanged(at,ins.length)))) {
+        out.depends_on(state.pc);
+        const auto &frame=state.frames[state.level-1];
+        return TransferSite{state.pc,frame.begin,frame.end};
+    };
+    // After losing a proof, a saved-slot query may still find a
+    // contradicting write. No such path can establish a value or an edge.
+    return work.run<128>(image,nullptr,locate,[&](U32 at,const TransferDecode::Data *row) {
+        if (row && (!watch || (image.readonly_section(at,row->ins.length,true) &&
+                               image.loader_unchanged(at,row->ins.length)))) {
+            const auto level=p.level;
             const auto sp=p.regs[4].offset[0];
-            const auto outcome=step(at,frame,ins,ops);
-            if (!outcome) continue;
-            if (*outcome || !watch || watch->hit) return *outcome;
+            const auto outcome=step(at,p.frames[level-1],row->ins,row->ops);
+            if (outcome!=Step::Reject || !watch || watch->hit) return outcome;
             out.complete=false;
-            if (p.level==level && p.pc==at+ins.length &&
-                p.skip_unknown(image,{&ins,{ops,ins.operand_count}},sp)) continue;
+            if (p.level==level && p.pc==at+row->ins.length &&
+                p.skip_unknown(image,{&row->ins,{row->ops,row->ins.operand_count}},sp)) return Step::Advance;
         }
-        if (!watch || watch->hit || pending.empty()) return false;
+        if (!watch || watch->hit || work.empty()) return Step::Reject;
         out.complete=false;
-        resume();
-    }
-    return false;
+        return Step::Done;
+    });
 }
 
 bool pointer_returns(const Image &image,FilePointers &slots,U32 ip,const Instruction &call,TransferTargets &out,

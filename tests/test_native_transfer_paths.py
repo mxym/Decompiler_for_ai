@@ -622,6 +622,15 @@ def run(exe, root):
              raw("48 8d 05 79 00 00 00 48 89 44 24 20"))
     returned("nested", "53 48 89 cb e8 47 00 00 00 5b c3", {0x1080},
              raw("48 8d 0d 19 10 00 00"), child=raw("48 8b 03 48 8b 40 18 c3"))
+    # The second child path resumes with its own flags, return PC and
+    # saved RBX. A bad frame on either feasible path must veto the result.
+    nested = "53 e8 4a 00 00 00 5b c3"
+    child = (rip_ref("48 8d 05", 0x10b0, 0x1080) + rip_ref("48 8d 15", 0x10b7, 0x1090) +
+             raw("85 c9 48 0f 45 c2 75 01 c3 c3"))
+    returned("nested-forks", nested, both, child=child)
+    bad_fall = child[:-4] + raw("75 01 53 c3")
+    returned("nested-bad-frame", nested, set(), child=bad_fall, partial=True)
+    returned("nested-unreachable", nested, {0x1090}, raw("b9 01 00 00 00"), child=bad_fall)
     returned("tail", "e9 4b 00 00 00", {0x1080}, child=raw("48 8d 05 c9 ff ff ff c3"))
     for name, helper in (
         ("cycle", "eb fe"),

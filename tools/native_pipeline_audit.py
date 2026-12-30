@@ -353,10 +353,18 @@ def joint_consumers(data):
     byte = data.get(filename("byte_dispatch"), "")
     stores = data.get(filename("callback_writes"), "")
     frontier = ("AbiArrivals<State>", "arrivals.offer(slot,ip,s,domain,capacity)",
-                "arrivals.apply(arrivals.rows[id],project)", "decoded->read(ip,image.at(ip,true),scratch)",
-                "domain.step(ip,ins,at->ops,state)", "offer(U32(to),state,true)", "offer(next,state)",
-                "trace(ip,state,offer)", "domain.visit(ip)", "transfer_dispatch(domain,ip,*at,state,offer)",
+                "decoded->read(ip,image.at(ip,true),scratch)", "domain.step(ip,ins,at->ops,state)",
+                "offer(U32(to),state,true)", "offer(next,state)", "domain.visit(ip)",
+                "transfer_dispatch(domain,ip,*at,state,offer)",
                 "return domain.dispatch(ip,at.ins,at.ops,state,offer)")
+    split_jobs = "class TransferFrontier {" in walk
+    if split_jobs:
+        frontier += ("TransferFrontier<unsigned> work;", "work.schedule(slot.first)",
+                     "return work.run(image,decoded,[&](unsigned id)", "const auto site=locate(active);",
+                     "arrivals.apply(arrivals.rows[work.active],project)",
+                     "const auto step=apply(ip,at);", "step==TransferStep::Done && !resume()")
+    else:
+        frontier += ("arrivals.apply(arrivals.rows[id],project)", "trace(ip,state,offer)")
     byte_use = ("graph.run(cache->sites,decode)", "transfer_walk(image,start,end,State{},*this,65536,&decode)",
                 "op.gprs().written", "unsigned *slot(U32 ip,bool branch)", "if (!group.visited) return false;")
     store_use = ("collect_writes(image,slots,entry,end,left,*result,!range)", "return &nodes[ip].index;",
@@ -372,6 +380,15 @@ def joint_consumers(data):
             and not any(w in byte for w in ("struct Point {", "while (!work.empty())", "bool push(U32 ip,const State &s"))
             and not any(w in stores for w in ("void walk(const Image", "node.queued", "pending.push_back", "node.in=regs"))):
         shared["byte-dispatch"] = shared["callback-outputs"] = "transfer_walk"
+    pointer = data.get(filename("pointer_returns"), "")
+    split = ("TransferFrontier<Path> work;", "auto &p=work.active;", "auto &other=work.schedule(p);",
+             "work.run<128>(image,nullptr,locate,", "TransferSite{state.pc,frame.begin,frame.end}",
+             "step(at,p.frames[level-1],row->ins,row->ops)", "p.skip_unknown(image,")
+    old = ("std::vector<Path> pending", "while (budget--)", "pending.back()", "intel_decoder().read_data(")
+    if (split_jobs and "byte-dispatch" in shared and all(w in pointer for w in split)
+            and not any(w in pointer for w in old)):
+        shared["returned-base"] = "TransferFrontier"
+    straight = "work.run(image,decoded,locate," if split_jobs else "trace(entry,state,nullptr)"
     lane_uses = ("struct DispatchStep {", "callback_lane(ins,i)", "regs[i]=!j && dst.size>=64",
                  "regs[i+1]=!j && dst.size==128", "read(lane_operand(v,*from),load)", "store(j,dst,value)")
     factory = ("InstallSources trace{image,slots,catalog,entry,span->second,fuel}",
@@ -393,7 +410,7 @@ def joint_consumers(data):
     if (joined_stores and "callback-outputs" in shared and "struct FactoryTrace {" not in targets
             and "for (auto pc=entry;pc<end && pc-entry<1024 && fuel;)" not in targets
             and all(w in targets for w in factory) and targets.count("trace.collect();") >= 2
-            and all(w in registers for w in lane_uses) and "trace(entry,state,nullptr)" in walk):
+            and all(w in registers for w in lane_uses) and straight in walk):
         shared["indirect-arguments"] = "DispatchStep"
     # The full and near-use stack proofs now project through the same
     # predecessor closure. The legacy dense consumer remains mandatory.
