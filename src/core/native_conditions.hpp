@@ -85,10 +85,6 @@ constexpr std::uint32_t matching(ZyanU32 known,ZyanU32 bits) {
         if (known&flag_names[i]) possible &= bits&flag_names[i] ? flag_sets[i] : ~flag_sets[i];
     return possible;
 }
-constexpr ZyanU32 result_flags(std::uint64_t value,std::uint64_t sign) {
-    return (value==0 ? ZYDIS_CPUFLAG_ZF : 0) | (value&sign ? ZYDIS_CPUFLAG_SF : 0) |
-           (std::popcount(static_cast<std::uint8_t>(value))%2==0 ? ZYDIS_CPUFLAG_PF : 0);
-}
 // Preserve correlations between flags from a single comparison. The operands
 // are the bit patterns at the comparison width, including immediate extension.
 constexpr std::uint32_t known_flags(unsigned width,std::uint64_t left,std::uint64_t right,bool bitwise) {

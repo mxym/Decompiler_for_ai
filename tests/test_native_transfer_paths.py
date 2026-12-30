@@ -598,6 +598,17 @@ def run(exe, root):
     select = "48 8d 05 19 00 00 00 48 8d 15 22 00 00 00 85 c9 48 0f 45 c2 c3"
     returned("cmov", select, {0x1080, 0x1090}, condition="first if ecx == 0 @+0x106e")
     returned("cmov-zero", select, {0x1080}, raw("31 c9"))
+    # A partially known value may still fix every consumed flag.
+    # Overwriting the relevant flags must reopen the alternatives.
+    for key, ins, targets in (
+        ("forced-nz", "83 c9 01", {0x1090}),
+        ("forced-z", "83 e1 00", {0x1080}),
+        ("wrap-add", "b9 ff ff ff ff 83 c1 01", {0x1080}),
+        ("wrap-sub", "b9 01 00 00 00 83 e9 01", {0x1080}),
+        ("add-register", "31 c9 31 ff 01 f9", {0x1080}),
+        ("new-flags", "83 c9 01 85 ff", {0x1080, 0x1090}),
+    ):
+        returned("cmov-" + key, select.replace("85 c9", ins), targets)
     returned("forwarded", "48 89 ca 48 8b 02 48 8b 40 18 c3", {0x1080},
              raw("48 8d 0d 19 10 00 00"))
     returned("spill", "48 83 ec 28 48 89 0c 24 48 8b 14 24 48 8b 02 48 83 c4 28 c3",

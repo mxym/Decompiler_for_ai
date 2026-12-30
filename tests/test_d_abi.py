@@ -426,18 +426,31 @@ def conditional_target(exe, path):
 
     # The sum is an image address. CMOVNZ replaces every such sum.
     # A copy preserves ZF, while a later TEST, DEC or XOR replaces it.
-    for issue in ("direct", "saved", "inverse", "flags", "flag_copy", "increment", "logical"):
+    # A flag writer between the address calculation and the select
+    # can force either arm even if the full operand is unavailable.
+    cases = [
+        # Copy, intervening instructions, CMOVcc, discards the sum.
+        (False, "", "45", True), (True, "", "45", True), (False, "", "44", False),
+        (False, "85d2", "45", False), (True, "85d2", "45", False),
+        (False, "ffca", "45", False), (False, "31d2", "45", False),
+        (False, "83ca01", "45", True), (True, "83ca01", "45", True),
+        (True, "83ca00", "45", False), (False, "83ca01 85ff", "45", False),
+        (False, "83ca80", "48", True), (True, "81caff000000", "4a", True),
+        (False, "83faff", "46", True), (True, "81fa00000080", "4d", True),
+        (True, "83e200", "44", True), (False, "83ca01", "44", False),
+        (False, "bf01000000 09fa", "45", True),
+    ]
+    for copied, written, condition, replaced in cases:
+        issue = copied, written, condition
         d = fixture()
         emit(d, 0, "4c8d15 f90f0000 85ff 752d eb03")
         jumps = []
         for off in (0x10, 0x38):
             code = "0fb601 83e003 4d631c82 4d01d3 "
-            if issue in ("saved", "flag_copy"):
+            if copied:
                 code += "4d89d9 "
-            code += {"flags": "85d2 ", "flag_copy": "85d2 ", "increment": "ffca ",
-                     "logical": "31d2 "}.get(issue, "")
-            code += "4d0f" + ("44" if issue == "inverse" else "45")
-            if issue in ("saved", "flag_copy"):
+            code += written+" 4d0f"+condition
+            if copied:
                 emit(d, off, code+"ca 41ffe1")
             else:
                 emit(d, off, code+"da 41ffe3")
@@ -452,7 +465,6 @@ def conditional_target(exe, path):
             raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
                                           input=("\n".join(cmds[::step])+"\n").encode())
             refs, *pages = map(json.loads, raw.splitlines()[::step])
-            replaced = issue in ("direct", "saved")
             assert [r["rva"] for r in refs["lines"]] == ([] if replaced else jumps), (issue, refs)
             for page in pages:
                 if replaced:

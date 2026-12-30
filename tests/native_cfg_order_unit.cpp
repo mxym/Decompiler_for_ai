@@ -5,6 +5,7 @@
 #include "native_liveness.hpp"
 #include "native_input_ssa.hpp"
 #include "native_known_facts.hpp"
+#include "native_value_flags.hpp"
 #include "native_guard_range.hpp"
 #include "native_micro_ir.hpp"
 #include "native_abi_summary.hpp"
@@ -594,6 +595,43 @@ void exceptions() {
 
 // Decode all three instruction families, then check the edge facts
 // and the rendered interval independently against integer order.
+// Validate the shared forward and reverse flag equations without
+// consulting the decoder's flag model. Use a widened signed result for OF.
+void arithmetic_states() {
+    namespace cc=xref::conditions;
+    const auto sign=[](unsigned x) {return int(x)-int(x&128u)*2;};
+    for (auto m:{ZYDIS_MNEMONIC_ADD,ZYDIS_MNEMONIC_SUB,ZYDIS_MNEMONIC_CMP,
+                 ZYDIS_MNEMONIC_OR,ZYDIS_MNEMONIC_AND,ZYDIS_MNEMONIC_XOR,ZYDIS_MNEMONIC_TEST}) {
+        const bool add=m==ZYDIS_MNEMONIC_ADD, sub=m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_CMP;
+        for (unsigned y=0;y<256;++y) {
+            const auto any=branch::operand_states(m,8,{},y);
+            const auto subset=branch::operand_states(m,8,{},y,false,0x95);
+            for (unsigned x=0;x<256;++x) {
+                const int wide=add ? sign(x)+sign(y) : sub ? sign(x)-sign(y) : 0;
+                const unsigned value=(add || sub) ? unsigned(wide)&255 :
+                    m==ZYDIS_MNEMONIC_OR ? x|y : m==ZYDIS_MNEMONIC_XOR ? x^y : x&y;
+                const bool carry=add ? x+y>=256 : sub && x<y;
+                const bool overflow=wide< -128 || wide>127;
+                const unsigned flags=unsigned(carry) | ((std::popcount(value)%2==0)<<1) | ((!value)<<2) |
+                                     ((value>=128)<<3) | (overflow<<4);
+                const auto expected=1u<<flags;
+                require(branch::operand_states(m,8,x,y)==expected,"exact flags");
+                require((any&expected) && ((x&~0x95u) || (subset&expected)),"conservative operand flags");
+            }
+        }
+    }
+    for (unsigned width:{8u,16u,32u,64u}) {
+        const auto neg=std::uint64_t{1}<<(width-1);
+        require(!(branch::operand_states(ZYDIS_MNEMONIC_OR,width,{},neg)&(cc::zf|~cc::sf)),"forced sign");
+        require(branch::operand_states(ZYDIS_MNEMONIC_SUB,width,{},{},true)==cc::known_flags(width,0,0,false),
+                "same source subtraction");
+        for (auto m:{ZYDIS_MNEMONIC_INC,ZYDIS_MNEMONIC_DEC}) {
+            const auto flags=branch::operand_states(m,width,1,{});
+            require(flags && cc::flip(flags,0)==flags,"incoming carry retained");
+        }
+    }
+}
+
 void integer_predicates() {
     namespace cc=xref::conditions;
     using U=std::uint64_t;
@@ -796,6 +834,7 @@ int main() {
     try {
         compact_coordinates();
         value_domains();
+        arithmetic_states();
         integer_predicates();
         input_equations();
         projections();

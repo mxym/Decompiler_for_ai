@@ -7,7 +7,7 @@
 #include "native_function.hpp"
 #include "native_xref_decode.hpp"
 #include "native_xref_index.hpp"
-#include "native_value_bits.hpp"
+#include "native_value_flags.hpp"
 #include "native_memory_ssa.hpp"
 #include "native_micro_ir.hpp"
 #include <bit>
@@ -1428,65 +1428,45 @@ bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::ui
 std::uint32_t TransferPaths::written_flags(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
         const ZydisDecodedOperand *operands,ZyanU32 live,TransferTargets &out) const {
     const auto &effects=*ins.cpu_flags;
-    ZyanU32 known=effects.set_0|effects.set_1, bits=effects.set_1;
+    live&=effects.modified|effects.set_0|effects.set_1;
+    const auto fixed=matching(live&(effects.set_0|effects.set_1),effects.set_1);
+    if (!(effects.modified&live)) return fixed;
     const auto m=ins.mnemonic;
-    const bool dec=m==ZYDIS_MNEMONIC_DEC, inc=m==ZYDIS_MNEMONIC_INC;
-    const bool sub=m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_SUB || dec;
-    const bool add=m==ZYDIS_MNEMONIC_ADD || inc;
-    const bool bit_and=m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_AND;
-    const bool bit_xor=m==ZYDIS_MNEMONIC_XOR;
-    constexpr ZyanU32 arithmetic=ZYDIS_CPUFLAG_CF|ZYDIS_CPUFLAG_OF|ZYDIS_CPUFLAG_ZF|ZYDIS_CPUFLAG_SF|ZYDIS_CPUFLAG_PF;
-    if ((effects.modified&live) && (sub || add || bit_and || bit_xor || m==ZYDIS_MNEMONIC_OR)) {
-        ZydisDecodedInstruction decoded;
-        ZydisDecodedOperand local[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        if (!operands && intel_decoder().read(image.at(ip,true),decoded,local)) operands=local;
-        if (operands && ins.operand_count_visible==(inc || dec ? 1 : 2)) {
-            const auto &lhs=operands[0];
-            const unsigned width=lhs.size;
-            if (width==8 || width==16 || width==32 || width==64) {
-                const auto mask=value_mask(width), sign=UINT64_C(1)<<(width-1);
-                const bool same=ins.operand_count_visible==2 && lhs.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                                operands[1].type==ZYDIS_OPERAND_TYPE_REGISTER && lhs.reg.value==operands[1].reg.value;
-                if (same && (sub || bit_xor)) {
-                    known|=arithmetic;
-                    bits=result_flags(0,sign);
-                } else {
-                    auto b=inc || dec ? std::optional<std::uint64_t>(1) :
-                           same && bit_and ? std::optional{mask} : constant(image,ip,operands[1],out);
-                    if (b) {
-                        *b&=mask;
-                        if (!*b && (sub || add)) known|=ZYDIS_CPUFLAG_CF|ZYDIS_CPUFLAG_OF;
-                        std::uint64_t possible_bits;
-                        if (bit_and && !*b) {
-                            known|=arithmetic;
-                            bits=result_flags(0,sign);
-                        } else if (auto a=constant(image,ip,lhs,out,&possible_bits)) {
-                            *a&=mask;
-                            const auto result=(sub ? *a-*b : add ? *a+*b : bit_and ? *a&*b : bit_xor ? *a^*b : *a|*b)&mask;
-                            const bool carry=sub ? *a<*b : add && result<*a;
-                            const bool overflow=sub ? ((*a^*b)&(*a^result)&sign)!=0 : add && (~(*a^*b)&(*a^result)&sign)!=0;
-                            known|=arithmetic;
-                            bits=result_flags(result,sign)|(carry ? ZYDIS_CPUFLAG_CF : 0)|(overflow ? ZYDIS_CPUFLAG_OF : 0);
-                        } else if ((m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) &&
-                                   std::popcount(possible_bits)<=6) {
-                            // The taken arm of a CMOV overwrites its input.
-                            // Validate the predicate independently, including
-                            // holes in a bit mask, before adding that arm.
-                            const IndexGuard cmp{*b,0,width,1,bit_and,false};
-                            std::uint32_t possible=0;
-                            for (auto n=possible_bits;;n=(n-1)&possible_bits) {
-                                possible|=cmp.state_bit(n,1);
-                                if (!n) break;
-                            }
-                            return forget(possible,~(live&arithmetic));
-                        }
-                    }
-                }
-            }
-        }
+    const bool unary=m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_INC;
+    const bool test=m==ZYDIS_MNEMONIC_TEST;
+    const bool bit_and=test || m==ZYDIS_MNEMONIC_AND;
+    if ((!unary && !bit_and && m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_SUB &&
+         m!=ZYDIS_MNEMONIC_ADD && m!=ZYDIS_MNEMONIC_XOR && m!=ZYDIS_MNEMONIC_OR) ||
+        ins.operand_count_visible!=(unary ? 1 : 2)) return fixed;
+    ZydisDecodedInstruction decoded;
+    ZydisDecodedOperand local[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (!operands) {
+        if (!intel_decoder().read(image.at(ip,true),decoded,local)) return fixed;
+        operands=local;
     }
-    known &= live & (effects.modified|effects.set_0|effects.set_1);
-    return matching(known,bits);
+    const auto &lhs=operands[0];
+    const unsigned width=lhs.size;
+    if (width!=8 && width!=16 && width!=32 && width!=64) return fixed;
+    const bool same=!unary && lhs.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        operands[1].type==ZYDIS_OPERAND_TYPE_REGISTER && lhs.reg.value==operands[1].reg.value;
+    if (same && (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_XOR))
+        return fixed&forget(known_flags(width,0,0,false),~live);
+    const auto mask=value_mask(width);
+    const auto b=unary ? std::optional<std::uint64_t>{1} :
+        same && bit_and ? std::optional{mask} : constant(image,ip,operands[1],out);
+    std::uint64_t allowed=mask;
+    const auto a=b && (!bit_and || (*b&mask)) ? constant(image,ip,lhs,out,&allowed) : std::nullopt;
+    std::uint32_t states=0;
+    if (!a && b && (m==ZYDIS_MNEMONIC_CMP || test) && std::popcount(allowed)<=6) {
+        // Keep holes in the small selector domain. The resulting set
+        // can be tighter than the interval enclosing all alternatives.
+        const IndexGuard cmp{*b,0,width,1,test,false};
+        for (auto n=allowed;;n=(n-1)&allowed) {
+            states|=cmp.state_bit(n,1);
+            if (!n) break;
+        }
+    } else states=branch::operand_states(m,width,a,b,same,allowed);
+    return fixed&forget(states,~live);
 }
 
 // Project each incoming branch onto the flags still live at the consumer.

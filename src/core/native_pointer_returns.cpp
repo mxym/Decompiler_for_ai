@@ -2,7 +2,7 @@
 #include "native_function.hpp"
 #include "native_micro_ir.hpp"
 #include "native_callback_lanes.hpp"
-#include "native_conditions.hpp"
+#include "native_value_flags.hpp"
 #include "native_abi.hpp"
 #include "native_pe_runtime.hpp"
 #include "native_xref_decode.hpp"
@@ -544,12 +544,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
             p.comparison=at;
             const auto lhs=source(at,ins,a),rhs=source(at,ins,b);
             auto x=scalar(lhs,a.size,input),y=scalar(rhs,a.size,input);
-            p.flags=UINT32_MAX;
-            if (x && y) p.flags=known_flags(a.size,*x,*y,m==ZYDIS_MNEMONIC_TEST);
-            else if (m==ZYDIS_MNEMONIC_CMP && lhs==rhs && lhs.base!=Base::Unknown)
-                p.flags=known_flags(a.size,0,0,false);
-            else if (m==ZYDIS_MNEMONIC_TEST)
-                p.flags=~(conditions::cf|conditions::of|(conditions::zf&(conditions::sf|~conditions::pf)));
+            p.flags=branch::operand_states(m,a.size,x,y,lhs==rhs && lhs.base!=Base::Unknown);
             return std::nullopt;
         }
         if (dst>=16 || a.size<32) return false;
@@ -592,7 +587,7 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                 v=number((*x+*y)&mask(a.size));
                 v.selected=p.regs[dst].selected || rhs.selected;
             }
-            p.flags=UINT32_MAX;
+            p.flags=branch::operand_states(m,a.size,x,y);
         } else if (m==ZYDIS_MNEMONIC_LEA) {
             v=narrow(p.address(image,at,ins,b),a.size);
             if (v.base==Base::Index && v.wrap_bits<a.size && b.mem.disp.value) {
@@ -607,11 +602,9 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
             p.flags=known_flags(a.size,0,0,true);
         } else if ((m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR) && dst!=4) {
             const auto x=scalar(p.regs[dst],a.size,input),y=scalar(source(at,ins,b),a.size,input);
-            p.flags=~(conditions::cf|conditions::of);
-            if (x && y) {
+            p.flags=branch::operand_states(m,a.size,x,y);
+            if (x && y)
                 v=number(m==ZYDIS_MNEMONIC_XOR ? *x^*y : m==ZYDIS_MNEMONIC_AND ? *x&*y : *x|*y);
-                p.flags=known_flags(a.size,v.literal,v.literal,true);
-            }
         } else if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) && b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
             const auto delta=I64(static_cast<std::int32_t>(b.imm.value.u));
             const auto &old=p.regs[dst];
@@ -620,7 +613,8 @@ static bool pointer_paths(const Image &image,FilePointers &slots,U32 start,Trans
                 v.wrap_bits=static_cast<std::uint8_t>(a.size);
             } else if (old.base!=Base::Index || old.wrap_bits>=a.size)
                 v=narrow(plus(old,m==ZYDIS_MNEMONIC_ADD ? delta : -delta),a.size);
-            p.flags=UINT32_MAX;
+            const auto x=old.base==Base::Literal && !old.depth ? std::optional{old.literal} : std::nullopt;
+            p.flags=branch::operand_states(m,a.size,x,b.imm.value.u);
         } else return false;
         if (dst==4) {
             if (v.base!=Base::Stack || !p.set_sp(v.offset[0])) return false;
