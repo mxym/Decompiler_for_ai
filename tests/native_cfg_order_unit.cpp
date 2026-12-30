@@ -11,6 +11,7 @@
 #include "native_transfer_frontier.hpp"
 #include "native_guard_range.hpp"
 #include "native_micro_ir.hpp"
+#include "native_abi_inputs.hpp"
 #include "native_abi_summary.hpp"
 #include "native_call_inputs.hpp"
 #include "native_register_calls.hpp"
@@ -21,6 +22,8 @@
 #include <array>
 #include <cstdio>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace {
 using namespace dfa::native;
@@ -393,6 +396,66 @@ void abi_summary_costs() {
     cache.store(a,17,6,{});
     hit=cache.find(a,17,work);
     require(hit && !work && !hit->corroborate && !hit->stack[15],"stale entry after replacement");
+}
+
+void abi_queue_boundaries() {
+    struct Node : AbiEquation<Node> { unsigned visits=0; };
+    for (bool ordered:{false,true}) for (bool exact:{false,true}) {
+        Node a,b;
+        a.depends(a);
+        a.depends(b);
+        b.depends(a);
+        b.depends(a);
+        // Four edges, eight notifications and five or six visits.
+        // A self-notification can refill the slot just popped. Repeated
+        // edges are charged even though a queued node cannot enter twice.
+        AbiBudget work{4u+8u+(ordered ? 6u : 5u)};
+        if (!exact) --work.remaining;
+        std::string order;
+        const auto visit=[&](Node &n) {
+            order.push_back(&n==&a ? 'a' : 'b');
+            return ++n.visits<=2;
+        };
+        const auto later=[&](Node *x,Node *y) {return x==&a && y==&b;};
+        bool ok=ordered ? solve_abi(a,work,visit,later) : solve_abi(a,work,visit);
+        std::string_view expected=ordered ? "bababa" : "baaba";
+        if (!exact) expected.remove_suffix(1);
+        require(ok==exact && !work.remaining && order==expected,"ABI cycle order or budget");
+    }
+}
+
+void abi_state_lifetime() {
+    struct Rejected {};
+    struct State {
+        unsigned tag;
+        explicit State(unsigned tag):tag(tag) {}
+        State(const State &s):tag(s.tag) {if (!tag) throw Rejected{};}
+        bool merge(const State &) {return false;}
+    };
+    using Rows=AbiArrivals<State,true,0,AbiBlockRows>;
+    Rows rows(17);
+    Rows::Slot slot;
+    for (unsigned i=1;i<=16;++i) require(rows.add(0,State{i},17,&slot),"ABI admission");
+    auto *first=&rows.rows[0];
+    try {
+        rows.add(0,State{0},17,&slot);
+        require(false,"failed copy accepted");
+    } catch (const Rejected &) {}
+    require(rows.rows.size()==16 && slot.last==15 && rows.rows[15].next==Rows::none,
+            "failed admission published a link");
+    require(rows.add(0,first->value,17,&slot) && first==&rows.rows[0] &&
+            rows.rows[15].next==16 && rows.rows[16].value.tag==1,"ABI tail page retry");
+
+    // Admission must snapshot an initial state borrowed from the output.
+    FlowListing listing;
+    FunctionCFG cfg(listing);
+    cfg.blocks.resize(1);
+    cfg.offsets={0,0};
+    std::vector<std::optional<State>> inputs(1);
+    inputs.front().emplace(7);
+    const auto step=[&](unsigned,State &s) {inputs.at(0).value().tag=0;return s.tag==7;};
+    require(abi_inputs(cfg,0,1,*inputs.front(),1,step,&inputs) && inputs.size()==1 &&
+            inputs[0] && inputs[0]->tag==7,"ABI seed aliases output");
 }
 
 // A terminal call has no result that could corroborate a tentative
@@ -1096,6 +1159,8 @@ int main() {
         micro_leases();
         abi_summary_costs<false>();
         abi_summary_costs<true>();
+        abi_queue_boundaries();
+        abi_state_lifetime();
         terminal_arguments();
         consumers();
         graphs();
