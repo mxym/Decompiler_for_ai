@@ -419,6 +419,45 @@ def outgoing_cycles(exe, path):
     assert all("mem32[rsp+32]=7" in rows[i] for i in (2, 4)), rows
 
 
+def widened_spill(exe, path):
+    from test_native_switch_closure import emit, fixture
+
+    for issue in ("", "sign", "copy", "high", "source", "short", "clobber",
+                  "saved", "alias", "neighbour", "bypass", "skip_copy", "back"):
+        d = fixture()
+        src = {"high": "488bc1", "sign": "4863c1", "source": "8bc2", "short": "668bc1",
+               "copy": "4189ca 4489d0"}.get(issue, "8bc1")
+        tail = {"clobber": "ffc1", "saved": "c644241f01", "alias": "8912",
+                "neighbour": "89542420"}.get(issue, "")
+        setup = src+" 4889442418 "+tail
+        if issue in ("bypass", "skip_copy"):
+            skip = setup if issue == "bypass" else src
+            setup = f"85d2 74{len(B(skip)):02x} "+setup
+        guard = setup+" 83f903"
+        guard += f" 77{0x70-len(B(guard))-2:02x}"
+        here = len(B(guard))
+        emit(d, 0, guard+" 488d05 "+struct.pack("<i", 0x1000-here-7).hex()+
+             " 488b4c2418 48630c88 4801c1 4889d0 ffe1")
+        targets = [0x1040+8*i for i in range(4)]
+        for i, site in enumerate(targets):
+            emit(d, site-0x1000, f"b8 0{i}000000 c3")
+        if issue == "back":
+            emit(d, 0x40, "eb c0")
+        emit(d, 0x70, "31 c0 c3")
+        struct.pack_into("<4i", d, 0x400, *(ip-0x2000 for ip in targets))
+        path.write_bytes(d)
+        a, refs, b = run(exe, path, ["explain entry 128", "xref 1040", "decompile entry 128"])
+        valid = issue in ("", "sign", "copy", "neighbour")
+        partial = issue in ("bypass", "skip_copy", "back")
+        for answer in (a, b):
+            assert ("switch (" in text(answer)) == valid, (issue, answer)
+            assert ("alternate entry" in answer["scope"]) == partial, (issue, answer)
+        # The original arm still reaches each label. A bypass excludes
+        # a closed graph and its argument proofs, preserving local refs.
+        assert bool(refs["lines"]) == (valid or partial), (issue, refs)
+        assert (refs["coverage"] == "partial") == (not valid), (issue, refs)
+
+
 def masked_after_address(exe, path):
     from test_native_switch_closure import emit, fixture
 
@@ -497,6 +536,7 @@ def retried_selector(exe, path):
 
 
 def dispatch_order(exe, path):
+    widened_spill(exe, path)
     masked_after_address(exe, path)
     retried_selector(exe, path)
     # A join between LEA and MOVZX retains the resolved targets but loses

@@ -562,14 +562,21 @@ bool checked_spill(Window w,int compare,int guard,const Bits &index,unsigned cou
     const auto &op=w[compare].a;
     if (index.definition<=guard || (!reg(op,32) && !reg(op,64))) return false;
     const auto &read=w[index.definition];
-    if (!frame_slot(read.b,read.address_width) || read.b.size!=op.size) return false;
+    if (!frame_slot(read.b,read.address_width) || read.b.size<op.size) return false;
     const auto previous=w.writer(compare,parent(op.reg.value));
     for (auto i=w.last(compare,w.defs.stores);i>previous;i=w.last(i,w.defs.stores)) {
         const auto &save=w[i];
         if (save.m!=ZYDIS_MNEMONIC_MOV || !same_frame_slot(read.b,save.a,save.address_width)) continue;
-        if (!reg(save.b,op.size) || save.b.reg.value!=op.reg.value || !same_memory_index(w,i,index,count))
-            return false;
-        first=std::min(first,save.ip);
+        if (!reg(save.b,read.b.size) || !same_memory_index(w,i,index,count)) return false;
+        auto begin=std::min(first,save.ip);
+        // The spill may hold a full-width copy of a dword selector.
+        // Check the saved bits before the store, including high bits,
+        // and retain the source definition as a required entry point.
+        if (save.b.reg.value!=op.reg.value) {
+            const auto saved=value_before(w,i,save.b.reg.value,low(save.b.size),begin);
+            if (!checked_index(w,compare,saved,count,begin)) return false;
+        }
+        first=begin;
         return true;
     }
     return false;
