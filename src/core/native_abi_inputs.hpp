@@ -1,7 +1,9 @@
 #pragma once
 #include "native_abi_summary.hpp"
 #include "native_function_cfg.hpp"
+#include <bit>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -66,31 +68,53 @@ template<AbiDirection Direction,class Value,class Update,class Resume=std::nullp
 bool abi_blocks(const FunctionCFG &cfg,unsigned count,unsigned budget,Update update,
                 const AbiDispatches *shared=nullptr,Resume resume=nullptr) {
     if (!count || count>cfg.blocks.size() || !budget) return false;
-    struct Row : AbiEquation<Row> {Value value{};unsigned order=0;};
+    struct Row {
+        std::span<Row *> dependencies,users;
+        ComponentMark scc;
+        bool queued=false;
+        unsigned order=0,in=0,out=0;
+        Value value{};
+    };
     const auto virtuals=shared ? unsigned(shared->first.size()) : 0u;
     if (virtuals && (count!=cfg.blocks.size() || Direction!=AbiDirection::Forward)) return false;
     std::vector<Row> rows(count+virtuals);
-    Row all;
-    all.dependencies.reserve(rows.size());
-    for (unsigned i=0;i<rows.size();++i) {
-        rows[i].order=i;
-        all.dependencies.push_back(&rows[i]);
-    }
-    for (unsigned i=0;i<count;++i) {
-        auto &row=rows[i];
-        if (virtuals && shared->at(i)!=FunctionCFG::absent) rows[count+shared->at(i)].depends(row);
-        const auto edges=cfg.predecessors(i);
-        if constexpr (Direction==AbiDirection::Forward) {
-            if (!virtuals) row.dependencies.reserve(edges.size());
-        } else row.users.reserve(edges.size());
-        for (auto from:edges) {
-            if (from>=count) return false;
-            if (virtuals && shared->at(from)!=FunctionCFG::absent) {
-                if (shared->representative(from)) row.depends(rows[count+shared->at(from)]);
-            } else if constexpr (Direction==AbiDirection::Forward) row.depends(rows[from]);
-            else rows[from].depends(row);
+    // The projection is frozen. Pack both directions of its edges into
+    // one allocation. The order of predecessors, users and virtual rows
+    // matters to the bounded solver, including repeated edges.
+    const auto connect=[&](auto link) {
+        for (unsigned i=0;i<count;++i) {
+            auto &row=rows[i];
+            if (virtuals && shared->at(i)!=FunctionCFG::absent) link(rows[count+shared->at(i)],row);
+            for (auto from:cfg.predecessors(i)) {
+                if (from>=count) return false;
+                if (virtuals && shared->at(from)!=FunctionCFG::absent) {
+                    if (shared->representative(from)) link(row,rows[count+shared->at(from)]);
+                } else if constexpr (Direction==AbiDirection::Forward) link(row,rows[from]);
+                else link(rows[from],row);
+            }
         }
+        return true;
+    };
+    auto slots=rows.size();
+    if (!connect([&](Row &row,Row &child){++row.in;++child.out;slots+=2;})) return false;
+    auto links=std::make_unique_for_overwrite<Row *[]>(slots);
+    Row all;
+    all.dependencies={links.get(),rows.size()};
+    auto *next=links.get()+rows.size();
+    for (unsigned i=0;i<rows.size();++i) {
+        auto &row=rows[i];
+        all.dependencies[i]=&row;
+        row.order=i;
+        row.dependencies={next,row.in};
+        next+=row.in;
+        row.users={next,row.out};
+        next+=row.out;
+        row.in=row.out=0;
     }
+    if (!connect([](Row &row,Row &child) {
+        row.dependencies[row.in++]=&child;
+        child.users[child.out++]=&row;
+    })) return false;
     // A bounded transfer pays for instructions in its own domain. Meet
     // and cycle costs have a separate limit, so representing a join no
     // longer takes away a previously affordable instruction.
@@ -144,10 +168,32 @@ struct AbiChange {
     bool changed,auxiliary;
     AbiChange(bool changed,bool auxiliary=false):changed(changed),auxiliary(auxiliary) {}
 };
+// A block projection joins at most one state per slot. States can be
+// large, so allocate only reached pages. Neither the page directory nor
+// a published row moves when a transfer admits another state.
+template<class Row> class AbiBlockRows {
+    // Prefer fewer than 16 KiB of state per page. Keep at least four
+    // rows together, with power-of-two indexing even for large states.
+    static constexpr unsigned width=std::clamp(std::bit_floor(unsigned((16*1024-1)/sizeof(Row))),4u,16u);
+    std::vector<std::vector<Row>> pages;
+    unsigned count=0;
+    const unsigned limit;
+public:
+    explicit AbiBlockRows(unsigned limit):pages(limit/width+unsigned(limit%width!=0)),limit(limit) {}
+    unsigned size() const {return count;}
+    Row &operator[](std::size_t i) {return pages[i/width][i%width];}
+    template<class... Args> void emplace_back(Args &&...args) {
+        auto &page=pages[count/width];
+        if (page.empty()) page.reserve(std::min(width,limit-count));
+        page.emplace_back(std::forward<Args>(args)...);
+        ++count;
+    }
+};
+
 // Incoming facts use one storage limit and a shared admission rule.
 // Joined summaries widen one state. Trace proofs retain incomparable
 // arrivals and may merge only with a real state at the same boundary.
-template<class State,bool Split=false,unsigned Inline=0>
+template<class State,bool Split=false,unsigned Inline=0,template<class...> class Storage=std::deque>
 struct AbiArrivals {
     static constexpr unsigned none=FunctionCFG::absent;
     struct Slot {unsigned first=none,last=none;};
@@ -157,12 +203,14 @@ struct AbiArrivals {
         unsigned next=none;
         bool pending=true,auxiliary=false;
     };
-    // References survive admissions during a transfer. Short bounded
-    // witnesses use caller storage without allocating a per-block map.
-    std::array<Row,Inline> local;
-    std::conditional_t<Inline!=0,std::span<Row>,std::deque<Row>> rows;
+    // A zero-length array can still instantiate a State. Avoid that
+    // extra object in recursive and heap-backed projections.
+    std::conditional_t<Inline!=0,std::array<Row,Inline>,std::nullptr_t> local;
+    std::conditional_t<Inline!=0,std::span<Row>,Storage<Row>> rows;
     const Row *active=nullptr;
     AbiArrivals()=default;
+    explicit AbiArrivals(unsigned bound) requires std::is_same_v<Storage<Row>,AbiBlockRows<Row>>
+        : rows(bound) {}
     AbiArrivals(const AbiArrivals &)=delete;
     AbiArrivals &operator=(const AbiArrivals &)=delete;
 
@@ -173,11 +221,13 @@ struct AbiArrivals {
             if (slot->first==none) slot->first=index;
             else rows[slot->last].next=index;
             slot->last=index;
-        } else if (std::ranges::find(rows,at,&Row::at)!=rows.end()) return true;
+        } else {
+            for (unsigned i=0;i<index;++i) if (rows[i].at==at) return true;
+        }
         if constexpr (Inline) {
             local[index]={at,s};
             rows=std::span(local).first(index+1);
-        } else rows.push_back({at,s});
+        } else rows.emplace_back(at,s);
         return true;
     }
 
@@ -260,8 +310,11 @@ bool abi_inputs(const FunctionCFG &cfg,unsigned start,unsigned count,State initi
                 unsigned budget,Transfer &&transfer,std::vector<std::optional<State>> *inputs=nullptr,
                 Enter enter={},const AbiDispatches *shared=nullptr,unsigned storage=UINT32_MAX) {
     if (start>=count || count>cfg.blocks.size() || !budget || !storage) return false;
-    AbiArrivals<State> arrivals;
-    using Slot=typename AbiArrivals<State>::Slot;
+    using Joined=AbiArrivals<State,false,0,AbiBlockRows>;
+    using Slot=typename Joined::Slot;
+    // Each admission owns a distinct slot, including a virtual dispatch.
+    const auto capacity=std::min(storage,count+(shared ? unsigned(shared->first.size()) : 0u));
+    Joined arrivals(capacity);
     std::vector<std::optional<State>> before;
     if (inputs) before.resize(count);
     constexpr bool projected=requires(Transfer &t,State &s) {t.project(0u,0u,s);};
@@ -270,7 +323,7 @@ bool abi_inputs(const FunctionCFG &cfg,unsigned start,unsigned count,State initi
         for (auto *user:users) {
             if constexpr (projected)
                 if (!replay && !transfer.project(id,user->order,out)) continue;
-            const auto effect=arrivals.offer(user->value,user->order,out,transfer,storage,&work);
+            const auto effect=arrivals.offer(user->value,user->order,out,transfer,capacity,&work);
             if (!effect) return {};
             changed|=*effect;
         }
@@ -278,7 +331,7 @@ bool abi_inputs(const FunctionCFG &cfg,unsigned start,unsigned count,State initi
     };
     const auto update=[&](unsigned id,Slot &slot,const auto &users,AbiBudget &work)->std::optional<bool> {
         if (id==start && slot.first==FunctionCFG::absent &&
-            !arrivals.offer(slot,id,initial,transfer,storage)) return {};
+            !arrivals.offer(slot,id,initial,transfer,capacity)) return {};
         if (slot.first==FunctionCFG::absent) return false;
         return arrivals.apply(arrivals.rows[slot.first],[&](unsigned at,State &state,bool auxiliary)->std::optional<bool> {
             if (at<count) enter(at,state);
