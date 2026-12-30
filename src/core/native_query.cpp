@@ -2,6 +2,7 @@
 #include "native_apx.hpp"
 #include "native_cache.hpp"
 #include "native_catalog.hpp"
+#include "lifecycle_roots.hpp"
 #include "native_decode.hpp"
 #include "native_decompile.hpp"
 #include "native_dispatch_targets.hpp"
@@ -523,13 +524,23 @@ NativeAnswer raw_bytes(const native::Image &image, std::string_view selection, s
     const auto split = selection.find("..");
     auto head = selection.substr(0, split);
     const bool file = head.starts_with("off:") || head.starts_with("str:") || head.starts_with("wstr:") || head.starts_with("bstr:");
-    const auto start = file ? native::Image::number(head.substr(head.find(':') + 1))
-                            : std::optional<std::uint64_t>{image.resolve(head)};
+    auto start = file ? native::Image::number(head.substr(head.find(':') + 1))
+                      : std::optional<std::uint64_t>{image.resolve(head)};
+    // A section that isn't mapped can be read as file data only. It
+    // never becomes a runtime address, code seed or reference target.
+    std::span<const std::uint8_t> section_data;
+    if (!start && !file && image.is_elf()) {
+        const auto rva=native::Image::number(head.starts_with("rva:") ? head.substr(4) : head);
+        if (rva && *rva<=UINT32_MAX) {
+            section_data=native::elf_unmapped_data(image,static_cast<std::uint32_t>(*rva));
+            if (!section_data.empty()) start=rva;
+        }
+    }
     if (!start || (file && *start >= image.bytes.size())) return address_error(image,head,"unmapped byte address");
     if (image.dump && head=="entry" && !image.has_entry())
         return selection_error(image.pe.error.empty() ? "image header declares no entry point" : image.pe.error);
     std::size_t index=0;
-    auto bytes = file ? image.bytes.subspan(static_cast<std::size_t>(*start)) :
+    auto bytes = !section_data.empty() ? section_data : file ? image.bytes.subspan(static_cast<std::size_t>(*start)) :
         image.dump ? captured_bytes(image,static_cast<std::uint32_t>(*start),index) : image.at(static_cast<std::uint32_t>(*start));
     if (bytes.empty()) {
         auto reason=missing_bytes(image,static_cast<std::uint32_t>(*start));
@@ -549,15 +560,19 @@ NativeAnswer raw_bytes(const native::Image &image, std::string_view selection, s
                 tail.remove_prefix(tail.find(':') + 1);
             n = native::Image::number(tail);
         }
+        else if (!section_data.empty()) n=native::Image::number(tail.starts_with("rva:") ? tail.substr(4) : tail);
         else n = mapped_end(image,tail,static_cast<std::uint32_t>(*start),bytes,continued);
         if (!n || *n <= *start || *n > end) return selection_error("invalid byte range; END is exclusive");
         stop = *n;
     }
     const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(stop - *start, limit));
     // Dump ranges are disjoint by construction and may include PE headers.
-    if (!file && !image.dump && !unique_mapping(image,static_cast<std::uint32_t>(*start),*start+count))
+    if (section_data.empty() && !file && !image.dump && !unique_mapping(image,static_cast<std::uint32_t>(*start),*start+count))
         return selection_error("ambiguous section mapping at byte address");
     NativeAnswer answer;
+    if (!section_data.empty())
+        answer.scope="partial: ELF file-only section outside PT_LOAD at off:0x"+
+                     native::hex_rva(section_data.data()-image.bytes.data());
     answer.requested_address=(file ? "off:0x" : "0x")+native::hex_rva(*start);
     answer.byte_dump.reserve(count * 3);
     for (auto left=count;left;) {
@@ -1282,6 +1297,11 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         address=address.substr(0,open);
         rva=image.resolve(address);
     }
+    if (!rva && !image.symbols && (address.starts_with("export:") || address.starts_with("sym:"))) {
+        const auto dest=image.lookup_export(address.substr(address.find(':')+1));
+        if (dest.ambiguous) return selection_error("ambiguous export: use an explicit RVA");
+        if (!dest.forwarder.empty()) return selection_error("forwarded export has no local body: "+std::string(dest.forwarder));
+    }
     if (!rva) return address_error(image,address,"invalid or unmapped address (entry, hex RVA, va:HEX or off:HEX)");
     if (!image.symbols && image.at(*rva).empty()) {
         if (auto reason=missing_bytes(image,*rva);!reason.empty()) return selection_error(std::move(reason));
@@ -1813,7 +1833,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
               request.direct_call_owner==((std::uint64_t(entry)<<32)|*end)))));
         const native::BodyFormat format{request.overview && from.empty() && !case_index,
                                         request.terse_blocks,call_selector || hint ? *rva : UINT32_MAX,
-                                        request.direct_ref_target,call_selector,request.source_map,source && hint};
+                                        request.direct_ref_target,call_selector,request.source_map,source && hint,request.split_blocks};
         const auto wide_body=[&] {
             const auto *paths=call_selector && handler && primary_body ? &exceptions.get(*owner) : nullptr;
             return flow->body(range,mode,limit,skip,format,paths);
@@ -1893,12 +1913,13 @@ bool has_native_entry(std::span<const std::uint8_t> bytes) {
 
 NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode mode, const SessionVisitor &visitor,
                                   GpuMode gpu, bool search_ignore_case,const std::filesystem::path &project,
-                                  std::string_view module,std::string_view initial_location) {
+                                  std::string_view module,std::string_view initial_location,bool legacy_text) {
     const MappedFile file(path);
     if (file.valid()) {
         native::DecoderScope session;
         const auto bytes=file.bytes();
         native::Image image(bytes,dump_query_selector(bytes,module,initial_location));
+        image.legacy_text=legacy_text;
         if (!image.dump) image.input_path=&path;
         if (!module.empty() && !image.dump) return selection_error(image.pe.error);
         if (image.dump && mode==NativeMode::Ghidra)
@@ -1916,7 +1937,10 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
         }
         if (!project.empty()) {
             if (!supported) return unsupported();
-            image.project=native::Project::read(project,image);
+            try { image.project=native::Project::read(project,image); }
+            catch (const std::invalid_argument &error) {
+                throw std::invalid_argument(std::string("project: ")+error.what());
+            }
         }
         native::ReferenceIndex index;
         native::ExceptionCache exceptions(image);
@@ -1942,7 +1966,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
             if (!cache) {
                 // Coverage counters are stored alongside the edges. Invalidate
                 // older indexes even when a stronger proof keeps every target.
-                std::string purpose="refs-v76-";
+                std::string purpose="refs-v77-";
                 purpose+=image.is_elf() && image.symbols->has_go_section ? "elf-go-switch" :
                          image.is_elf() ? "elf-switch" :
                          image.coff && image.coff->has_go_section ? "pe-go-switch" :
@@ -1985,7 +2009,11 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                         else label=exception_label(paths,root.value_or(*at),owner->entry,row);
                     }
                 }
-                if (!label.empty()) result.scope+=label;
+                if (!label.empty()) {
+                    result.scope+=label;
+                    if (!legacy_text && !point && label.starts_with("normal flow; EH"))
+                        result.scope+="; exception paths not traversed in normal view";
+                }
                 else {
                     result.scope+=image.is_elf() ? "unresolved ELF LSDA +0x" : "exception paths not traversed (handler +0x";
                     result.scope+=native::hex_rva(handler);
@@ -2027,6 +2055,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                 if (captured) {
                     result.native_hits=supported;
                     result.partial_search=captured->view.partial;
+                    if (module.empty() && image.dump && image.dump->total>1) result.scope="partial: minidump main module only, select another with --module=NAME";
                     captured->page(result,image,request.limit);
                     if (request.hit_details) search_detail::describe_hits(image,result,&captured->view);
                     return result;
@@ -2074,6 +2103,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                 result.limited=pending_hit || part<selection.ranges.size();
                 result.native_hits=supported;
                 result.partial_search=selection.partial;
+                if (image.dump && image.dump->total>1 && module.empty()) result.scope="partial: minidump main module only, select another with --module=NAME";
                 if (supported)
                     for (auto &hit:result.hits) hit.mapped=image.from_offset(hit.offset).has_value();
                 if (request.hit_details) search_detail::describe_hits(image,result,&selection);
@@ -2081,8 +2111,14 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
             }
             if (!supported) return unsupported();
             if (request.mode==NativeMode::Functions || request.mode==NativeMode::Symbols ||
-                request.mode==NativeMode::Exports || request.mode==NativeMode::Switches) {
-                auto result=catalog.page(flow,gpu,request);
+                request.mode==NativeMode::Exports || request.mode==NativeMode::Switches ||
+                request.mode==NativeMode::Strings || request.mode==NativeMode::Imports ||
+                request.mode==NativeMode::Sections || request.mode==NativeMode::FunctionSummary) {
+                const bool refs=request.mode==NativeMode::Strings || request.sort==NativeSort::Refs;
+                std::unique_lock guard(reference_mutex,std::defer_lock);
+                if (refs) guard.lock();
+                auto result=catalog.page(flow,gpu,request,refs ? &index : nullptr,&exceptions,
+                                         refs ? reference_cache() : std::filesystem::path{});
                 annotate(result);
                 return result;
             }
@@ -2275,6 +2311,21 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
                 eh={};
                 result=query_image(image,path,request,request.limit,&history,flow,gpu,eh,exceptions,index,lookup);
             }
+            // A caller may bring a physical row offset from the full view
+            // to a folded body. Try that coordinate only on an empty page.
+            if (!image.legacy_text && request.mode==NativeMode::Explain && request.skip && request.limit &&
+                !call_selector && !evidence && request.from.empty() && result.error.empty() &&
+                !result.limited && result.lines.empty()) {
+                auto expanded=request;
+                expanded.mode=NativeMode::Decompile;
+                HandlerSite full_site;
+                auto full=query_image(image,path,expanded,request.limit,nullptr,flow,gpu,full_site,exceptions,index,lookup);
+                if (full.error.empty() && !full.lines.empty()) {
+                    full.scope+="; compact rows exhausted, showing detail=full";
+                    result=std::move(full);
+                    eh=full_site;
+                }
+            }
             if (request.source_map && result.cleanup_call && result.lines.size()==1 && !result.lines.front().has_sources)
                 native::map_assembly_row(result,result.lines.front().rva);
             if (caller && call_selector) {
@@ -2298,6 +2349,22 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
             if (eh.handler && !request.from.empty()) subject=request.from;
             else if (eh.handler && subject.ends_with(']')) subject=subject.substr(0,subject.rfind('['));
             annotate(result,eh,subject,call_selector && request.terse_blocks && request.limit==1 && !request.skip);
+            if ((request.mode==NativeMode::Explain || request.mode==NativeMode::Decompile) &&
+                subject=="entry" && request.from.empty() && !request.skip && result.error.empty()) {
+                const auto &roots=native::lifecycle_roots(image);
+                constexpr std::size_t preview_limit=8; // Keep entry hints shorter than a normal page.
+                std::size_t count=0;
+                for (const auto &root:roots.entries) {
+                    if (count==preview_limit) {
+                        result.entry_hint+=", ... (see --header)";
+                        break;
+                    }
+                    result.entry_hint+=count++ ? ", " : "lifecycle: ";
+                    result.entry_hint+=native::lifecycle_source_name(root.source);
+                    result.entry_hint+=" 0x"+native::hex_rva(root.rva);
+                }
+                if (!roots.complete) result.scope+="; incomplete lifecycle roots";
+            }
             return result;
         };
         auto hit_query=[&](NativeRequest request) {

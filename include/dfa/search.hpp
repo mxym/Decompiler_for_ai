@@ -22,7 +22,7 @@ struct SearchOptions {
 };
 struct SearchStats {
     std::uint64_t files=0, bytes=0, matches=0, unreadable=0;
-    bool limit_reached=false, partial=false;
+    bool limit_reached=false, partial=false, module_only=false;
     std::filesystem::path first_unreadable;
     std::string error;
 };

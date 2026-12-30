@@ -15,6 +15,8 @@
 --branch=ADDR  /  branch ADDR [LIMIT [SKIP [FROM]]]
 --origin=ADDR,OPERAND  /  origin ADDR,OPERAND [LIMIT [SKIP [FROM]]]
 --guards=ADDR  /  guards ADDR [LIMIT [SKIP [FROM]]]
+--list=KIND[:FILTER][,KEY=VALUE...]  /  list KIND[:FILTER][,KEY=VALUE...] [LIMIT [SKIP]]
+--sort=size|refs|switches|calls|strings
 --functions[=FILTER]  /  functions [FILTER] [LIMIT [SKIP]]
 --exports[=FILTER]  /  exports [FILTER] [LIMIT [SKIP]]
 --symbols[=FILTER]  /  symbols [FILTER] [LIMIT [SKIP]]
@@ -40,7 +42,7 @@ status
 --search-limit=N
 --max-depth=0..1024
 --json[=v1|v2]
---help[=commands|json]  /  help [COMMAND]
+--help[=commands|json|project]  /  help [COMMAND]
 --version
 ```
 <!-- END DFA COMMANDS -->
@@ -51,7 +53,19 @@ status
 
 没有已知地址时，可在新会话中先输入 `functions * 3`。若首项为 `@sym:1`，输入 `explain @sym:1 4 source-map=delta` 取四行正文和紧凑指令映射，再用 `handlers @sym:1` 查同一函数的异常表。
 
-后续如增加 `strings`、`imports`、`sections` 或 `vtables`，约定统一放在 `--list=…` 下。此版本尚无 `--list` 选项。
+### 全局地图与摘要卡
+
+`dfa program.exe --list=functions --sort=size --native-limit=8 --json` 按大小列出八个函数入口。会话中可用 `list functions,sort=calls 8`，再用 `list summary:@sym:1` 查询函数卡片。`next` 保留筛选和排序。`--list=summary:entry` 一次返回入口、大小、ABI、调用、直接引用的字符串、跳表和异常信息。统计只描述可见代码，预算耗尽时查看 `coverage.unresolved`。
+
+`--list=KIND[:FILTER]` 支持 `functions`、`exports`、`symbols`、`switches`、`strings`、`imports` 和 `sections`。普通筛选词匹配子串，星号可匹配任意长度的字符，例如 `--list=exports:*Accept*`。函数可按 `size`、`refs`、`switches`、`calls` 或 `strings` 降序。字符串按 `size` 或 `refs` 排序，例 `--list=strings:*config*,min-length=5,max-length=80,min-refs=1 --sort=refs`。引用数统计指向起始地址的直接引用。调用或列表的可读名称若由修饰名生成，独立 JSON 和 `--session=full` 的 v2 行用 `raw_name` 保留原拼写。紧凑会话省略冗长的原名。需要查看原始指令可用 `--asm=func:ADDR`。
+
+`--header` 在 PE64 和 ELF64 上给出入口段、权限、采样熵、可读写执行段数、导入、文件附加数据与布局提示。`upx_like_layout` 表示布局特征相符，不能据此确定打包工具。`lifecycle_roots` 按来源列出运行时入口，`--explain=entry` 首屏给出摘要。PE 的 `pdb_status` 区分 `missing`、`incomplete`、`loaded`。转储搜索默认仅覆盖主模块，对多模块转储会明确提示，用 `--header=modules` 和 `--module=NAME` 选择另一个模块。
+
+字符串目录枚举可读、不可执行区间内以 NUL 结尾的 ASCII 和 UTF-16LE 文本。最多扫描 64 MiB，保留最多 16,384 个候选。函数体排序最多分析 8,192 个函数或累计约 1,048,576 条指令。出现 `partial` 时，排名和计数仅反映已检查的范围。
+
+v2 将长正文分为多个块，分页仍按正文行计数。保持原视图，用 `next.skip` 翻页。`resume_from` 指向截断后的片段，按 `resume_with` 给出的 `--from=ADDR` 改变分析起点。若 `--native-skip` 已越过折叠视图尾部，在完整视图的相同偏移仍有正文时，工具返回该页，并在 `scope` 标明 `compact rows exhausted, showing detail=full`。独立续读请指定 `--detail=full`。
+
+在 ELF64 中，`0x1000` 始终按 RVA 解释。明确查虚拟地址时写 `va:1000`。若地址没有映射进 PT_LOAD，但能唯一对应到文件中的非执行数据节，`--bytes` 仍可返回文件字节，并用 `partial` 和文件偏移标明来源。它不会让该地址成为可执行入口。
 
 v2 的查询结果标有 `"schema_version":"2.0"`。把行内 `at` 直接传给下一次查询。普通指令的 `at` 是 `0x` 开头的 RVA，文件偏移用 `off:0x…`，虚拟地址用 `va:0x…`。普通文件中可映射的搜索命中用 `str:0x…`、`wstr:0x…` 或 `bstr:0x…` 携带文件偏移，分别表示窄字符串、UTF-16LE 和 UTF-16BE。转储中按虚拟地址搜索时，`at` 直接使用模块内的 `rva:0x…`。独立搜索和两种会话都会给出十六进制 `offset`、`at`、编码和上下文，能确认时另给十六进制 `rva`、`va` 和 `section` 或 `segment`。v2 在独立搜索中用一个 `hits` 数组容纳整次查询，无命中时数组为空，退出码仍为 1。
 
@@ -103,7 +117,7 @@ PE 的可执行节可能只在内存中占有地址。DFA 区分原始大小为�
 | `--project=文件` | 从 UTF-8 文本读取已确认的名称、签名、结构体字段和注释。见[项目文件](#项目文件) |
 | `--fields=RVA` | 从函数入口追踪参数指针，按偏移和宽度合并读写，保留首处指令地址。见[结构体访问](#结构体访问) |
 | `--asm=RVA` | 指令及操作数 |
-| `--calls=RVA` | 列出函数内可达的 CALL。相同直接目标按首个调用点排序。直接跳到命名导入槽的跳板会附导入名，`xN` 表示 N 个不同调用点。间接调用逐处显示，尾跳可在函数汇编中查看 |
+| `--calls=RVA` | 列出函数内可达的 CALL。相同直接目标按首个调用点排序。直接跳到命名导入槽的跳板会附导入名，`xN` 表示 N 个不同调用点。间接调用逐处显示。跳至独立入口的直接尾跳标为 `tail`，直接 CALL 专用视图 `--calls=direct:ADDR` 仍只列物理 CALL。尾跳需指向另一个已知入口，且可达路径上的栈指针已恢复。证据不足时用 `--asm=func:ADDR` 核对跳转 |
 | `--asm=func:RVA` | 函数可静态到达的汇编，每条指令有独立 RVA。直接转移中的 `+0x…` 表示目标相对于映像基址的 RVA。直接调用或尾跳指向可确认的导入跳板时，附带导入名 |
 | `--asm=起点..终点` | 线性扫描到终点之前，跨过跳转和返回。`--asm=linear:地址` 从该地址扫到所在范围末尾，`--asm=section:.text` 扫指定段，`--asm=all` 扫全部有文件内容的可执行段。线性扫描可用 `--native-limit=all` 一次导出 |
 | `--bytes=地址` | 查看原始字节，也接受 `起点..终点`。`off:` 文件偏移适用于任意文件 |
@@ -778,6 +792,8 @@ dfa app.exe --search hello --search-index --json
 会话在多处函数间来回查询时，会额外保留最近访问的完整函数分析结果，按估算内存 128 MiB 和 512 个函数淘汰。连续只看新函数会逐步释放这些结果。此缓存仅在会话内有效，进程总内存还包括索引、当前分析及分配器开销。
 
 用 `DFA_CACHE` 可指定独立缓存目录。Windows 默认在 `%LOCALAPPDATA%/dfa/cache`，其他系统默认使用临时目录下以 `dfa-` 开头的专用子目录。xref 和查询缓存共用 256 MiB 与 4096 个文件的存储配额。
+
+普通全局 xref 索引使用 `ARXREF08` 格式。加载前验证头部及载荷的 CRC32、长度和尾标，损坏或过期的文件按缓存未命中处理。该校验可发现意外改写，无法对有能力重写校验值的来源做身份认证。
 
 Windows 上的 xref 和 `--search-index` 使用文件身份或时间戳定位缓存，复用前还会核对影响结果的字节。内存映射写入可能先于 USN 或时间戳更新，因此 NTFS 和 exFAT 都做这项检查，也都支持大于 256 MiB 的文件。对头部与节数据完整、无独立符号和调试目录的 PE，xref 核对头部和全部原始节，跳过节间大空隙和文件尾附加数据。其余映像和搜索索引校验完整文件。工具保留只读句柄，按顺序合并 512 KiB 分块的 SHA-256 摘要。同一会话可复用已核验的摘要。其他进程有写权限冲突时跳过持久化复用。每个工作线程只保留 256 KiB 读取缓冲。没有持久化索引且未请求建索引的普通搜索不额外扫描输入。
 

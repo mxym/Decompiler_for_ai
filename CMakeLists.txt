@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Decompiler_for_AI VERSION 0.3.0 LANGUAGES C CXX)
+project(Decompiler_for_AI VERSION 0.4.0 LANGUAGES C CXX)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -34,6 +34,7 @@ add_library(dfa_core STATIC
     src/core/gpu_device.cpp
     src/core/session_search.cpp
     src/core/native_flow.cpp
+    src/core/cfg/transfer_coverage.cpp
     src/core/native_function_cfg.cpp
     src/core/native_micro_ir.cpp
     src/core/native_register_ssa.cpp
@@ -41,6 +42,11 @@ add_library(dfa_core STATIC
     src/core/mapped_file.cpp
     src/core/native_cache.cpp
     src/core/native_catalog.cpp
+    src/core/lifecycle_roots.cpp
+    src/core/display/rust_symbol.cpp
+    src/core/display/native_display.cpp
+    src/core/display/compiler_noise.cpp
+    src/core/discovery/catalog_discovery.cpp
     src/core/native_apx.cpp
     src/core/native_call.cpp
     src/core/native_call_inputs.cpp
@@ -137,6 +143,8 @@ endif()
 
 add_executable(dfa src/main.cpp src/header_cli.cpp)
 target_link_libraries(dfa PRIVATE dfa_core)
+target_include_directories(dfa PRIVATE src/core)
+target_link_libraries(dfa PRIVATE dfa_vendors)
 target_compile_definitions(dfa PRIVATE DFA_VERSION="${PROJECT_VERSION}")
 if(WIN32)
     target_link_libraries(dfa PRIVATE shell32)
@@ -214,7 +222,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                       native_project native_debug native_fields native_large_fields native_pdb native_coff native_go native_callsite native_call_inputs native_stack_calls native_register_calls native_stride
                       native_alternatives native_paths native_rejoin native_dispatch native_state_dispatch native_integer_select native_flag_branch native_predicates native_loaded_conditions
                       native_frame native_spills native_returns native_exit native_notes native_sources
-                      native_slots native_stack_inputs native_object_transfers native_scalar_ssa native_integer_division native_outline native_switch_forms native_switch_matrix native_switch_closure native_resume native_export_loop native_export_xref native_seh sys_core_eh sys_core_abi sys_sysv_paths sys_core_debug sys_core_flow sys_core_dataflow sys_infra_cli sys_infra_cache sys_infra_strings sys_infra_formats sys_infra_search sys_switch sys_key_chains sys_cycles sys_elf sys_catalog sys_simd sys_float_order sys_guard_call sys_call_groups sys_submissions sys_cleanup_exit sys_import_setup sys_slices sys_series sys_target_page sys_class_views sys_library_views native_throw_flow native_flow_values native_origin_joins native_origin_slots native_transfer_paths native_dispatch_targets d_flow_cfg d_abi d_call_definitions d_stack_evidence d_flow_ssa d_flow_facts d_flow_flags d_flow_memory d_flow_float d_flow_dispatch)
+                      native_slots native_stack_inputs native_object_transfers native_scalar_ssa native_integer_division native_outline native_switch_forms native_switch_matrix native_switch_closure native_resume native_export_loop native_export_xref native_seh sys_core_eh sys_core_abi sys_sysv_paths sys_core_debug sys_core_flow sys_core_dataflow sys_infra_cli e0_trust e0_contract e1_display_discovery sys_infra_cache sys_infra_strings sys_infra_formats sys_infra_search sys_switch sys_key_chains sys_cycles sys_elf sys_catalog sys_simd sys_float_order sys_guard_call sys_call_groups sys_submissions sys_cleanup_exit sys_import_setup sys_slices sys_series sys_target_page sys_class_views sys_library_views native_throw_flow native_flow_values native_origin_joins native_origin_slots native_transfer_paths native_dispatch_targets d_flow_cfg d_abi d_call_definitions d_stack_evidence d_flow_ssa d_flow_facts d_flow_flags d_flow_memory d_flow_float d_flow_dispatch)
             add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py" $<TARGET_FILE:dfa>)
         endforeach()

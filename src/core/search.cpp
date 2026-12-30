@@ -35,6 +35,7 @@
 #endif
 #include <windows.h>
 #include "search_disk_win.hpp"
+#include "mapped_file_path.hpp"
 #endif
 namespace dfa { namespace {
 std::string lower(std::string s){for(auto&c:s)c=char(std::tolower(static_cast<unsigned char>(c)));return s;}
@@ -186,18 +187,21 @@ void record_unreadable(SearchStats &stats, const std::filesystem::path &path) {
     if (!stats.unreadable++) stats.first_unreadable = path;
 }
 bool link_or_reparse(const std::filesystem::path &p) {
-    std::error_code ec;
-    auto st = std::filesystem::symlink_status(p, ec);
-    if (!ec && st.type() == std::filesystem::file_type::symlink) return true;
 #ifdef _WIN32
-    auto a = GetFileAttributesW(p.c_str());
-    if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+    const auto attributes=GetFileAttributesW(windows_input_path(p).c_str());
+    return attributes!=INVALID_FILE_ATTRIBUTES && (attributes&FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+    std::error_code ec;
+    return std::filesystem::is_symlink(std::filesystem::symlink_status(p,ec));
 #endif
-    return false;
 }
 void add_candidate(std::vector<Candidate> &files, const std::filesystem::path &p) {
     std::error_code ec;
-    auto sz = std::filesystem::file_size(p, ec);
+#ifdef _WIN32
+    const auto sz=std::filesystem::file_size(windows_input_path(p),ec);
+#else
+    const auto sz=std::filesystem::file_size(p,ec);
+#endif
     files.push_back({p, priority(p), ec ? 0 : sz, !ec, path_utf8(p)});
 }
 void collect_candidates(const std::filesystem::path &root, const SearchOptions &options, std::vector<Candidate> &files,
@@ -233,7 +237,7 @@ void collect_candidates(const std::filesystem::path &root, const SearchOptions &
             ~FindHandle() {
                 if (value != INVALID_HANDLE_VALUE) FindClose(value);
             }
-        } handle{FindFirstFileExW((dir / L"*").c_str(), FindExInfoBasic, &entry, FindExSearchNameMatch, nullptr, 0)};
+        } handle{FindFirstFileExW(windows_input_path(dir / L"*").c_str(), FindExInfoBasic, &entry, FindExSearchNameMatch, nullptr, 0)};
         if (handle.value == INVALID_HANDLE_VALUE) {
             if (GetLastError() != ERROR_FILE_NOT_FOUND) record_unreadable(stats, dir);
             continue;
@@ -493,7 +497,8 @@ class SearchPlan {
                     continue;
                 matches_zeroes |= std::all_of(pattern.keys().begin(), pattern.keys().end(), [](auto c) { return c == 0; });
                 max_size=std::max(max_size,folded ? folded->maximum() : pattern.width());
-                terms.push_back({std::move(pattern),word,search_detail::TextHit{0,0,kind}.encoding(ascii),folded,kind});
+                terms.push_back({std::move(pattern),word,search_detail::TextHit{0,0,kind}.encoding(ascii),folded,kind,
+                                 ascii && (o.big_only || o.little_only)});
             }
         };
         add(o.needle);
@@ -677,15 +682,18 @@ struct FileSearch {
                 base=selected_base;
             }
         }
+        if (term.kind && !order.kind) order=search_detail::ByteOrder::detect(bytes,0,base);
+        const bool explicit_order=options.big_only || options.little_only;
         if (term.pattern.projected() || term.full_ascii) {
             const auto found=search_detail::wide_payload(bytes,pos+(term.kind==2),
-                                                          term.pattern.size()-term.full_ascii,order);
+                                                          term.pattern.size()-term.full_ascii,order,
+                                                          explicit_order ? term.kind : 0);
             if (!found || (term.full_ascii && found.kind!=term.kind) || base+found.at<next[k]) return;
             pos=found.at;
             size=found.size;
             encoding=found.encoding(true);
-        } else if (!options.big_only && !options.little_only && term.kind && term.text.size()>1 &&
-                   !search_detail::preferred_order(bytes,{pos,size,term.kind},order)) {
+        } else if (term.kind && term.text.size()>1 &&
+                   !search_detail::preferred_order(bytes,{pos,size,term.kind},order,explicit_order)) {
             return;
         }
         const auto label = [&](const char *en, const char *zh) { return options.chinese_labels ? zh : en; };
@@ -942,7 +950,7 @@ struct FileSearch {
 
     bool indexed(std::size_t length) {
 #ifdef _WIN32
-        const auto attrs=GetFileAttributesW(path.c_str());
+        const auto attrs=GetFileAttributesW(windows_input_path(path).c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_SPARSE_FILE))
             return false; // Allocated extents already give a cheaper, exact filter.
 #endif
@@ -1394,6 +1402,7 @@ struct FileSearch {
             return false;
         }
         stats.partial|=view.partial;
+        stats.module_only|=layout->dump && layout->dump->total>1 && options.module.empty();
         if (!view.rvas.empty()) {
             captured=&view;
             captured_windows(view,source);
@@ -1829,7 +1838,7 @@ struct FileSearch {
                     CloseHandle(file);
             }
         } input{original==INVALID_HANDLE_VALUE ?
-            CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
+            CreateFileW(windows_input_path(path).c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
                         OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr) :
             ReOpenFile(original,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_FLAG_SEQUENTIAL_SCAN)};
         if (input.file==INVALID_HANDLE_VALUE && original!=INVALID_HANDLE_VALUE) {
@@ -1967,11 +1976,20 @@ void search_detail::describe_hits(const native::Image &image,NativeAnswer &resul
     }
 }
 SearchStats search_tree_streaming(const std::filesystem::path&root,const SearchOptions&o){
-    SearchStats st;if(o.needle.empty())return st;std::vector<Candidate>files;std::error_code ec;
+    SearchStats st;if(o.needle.empty())return st;std::vector<Candidate>files;
     if(link_or_reparse(root))return st;
-    const bool single=std::filesystem::is_regular_file(root,ec);
+#ifdef _WIN32
+    const auto attributes=GetFileAttributesW(windows_input_path(root).c_str());
+    const bool directory=attributes!=INVALID_FILE_ATTRIBUTES && (attributes&FILE_ATTRIBUTE_DIRECTORY);
+    const bool single=attributes!=INVALID_FILE_ATTRIBUTES && !directory && !(attributes&FILE_ATTRIBUTE_DEVICE);
+#else
+    std::error_code ec;
+    const auto status=std::filesystem::status(root,ec);
+    const bool single=std::filesystem::is_regular_file(status);
+    const bool directory=std::filesystem::is_directory(status);
+#endif
     if(single) add_candidate(files,root);
-    else if(std::filesystem::is_directory(root,ec)) {
+    else if(directory) {
         if (!o.region.empty() || !o.module.empty()) {
             st.error="section and module searches require one input file";
             return st;

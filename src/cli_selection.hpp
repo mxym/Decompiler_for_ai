@@ -1,4 +1,5 @@
 #pragma once
+#include "cli_discovery.hpp"
 #include "cli_listing.hpp"
 #include <deque>
 #include <memory>
@@ -259,7 +260,7 @@ public:
         last_=frame;
         if (mode==M::Calls) return pools_[0].issue(frame);
         if (mode==M::References) return pools_[1].issue(frame);
-        if (uses_filter(mode) || mode==M::Switches || frame->directory ||
+        if (uses_filter(mode) || mode==M::Switches || mode==M::FunctionSummary || frame->directory ||
             (frame->state_origin!=UINT32_MAX && q.location.ends_with("[*]")))
             return pools_[2].issue(frame);
         if (frame->offsets) return pools_[3].issue(frame);
@@ -393,6 +394,7 @@ struct SessionPage {
     std::optional<SourceMap> source_override{};
     bool captured_hit=false;
 
+    ListOptions listing{};
     static std::optional<SessionPage> after(const dfa::NativeRequest &q, const dfa::NativeAnswer &result,bool compact) {
         using M = dfa::NativeMode;
         // A script may drain a search until it reads an empty page. Keep

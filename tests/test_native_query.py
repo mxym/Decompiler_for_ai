@@ -1127,11 +1127,11 @@ def main():
         idx, = cache.glob("dfa-xrefs-v1/*.qix")
         assert idx.stat().st_size < 128
         assert query("--xref=dec:4128") == calls
-        # This tiny index uses the original varint rows.
+        # Older versions and even a one-byte header change must rebuild.
+        clean=idx.read_bytes()
         for signature in (b"ARXREF05", b"ARXREF06", b"ARXREF07"):
-            idx.write_bytes(signature + idx.read_bytes()[8:])
-            stamp = idx.stat().st_mtime_ns
-            assert query("--xref=1020") == calls and idx.stat().st_mtime_ns == stamp
+            idx.write_bytes(signature + clean[8:])
+            assert query("--xref=1020") == calls and idx.read_bytes() == clean
         idx.write_bytes(b"ARXREF03" + bytes(120))  # Older encoding at the current cache path.
         assert query("--xref=1020") == calls and idx.read_bytes().startswith(b"ARXREF08")
         assert query("--xref=1030")["lines"] == []

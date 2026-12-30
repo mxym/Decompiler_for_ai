@@ -21,12 +21,14 @@ inline constexpr std::size_t wide_context=260;
 struct ByteOrder {
     unsigned kind=0; // automatic, LE, BE or unknown
     bool odd=false;
-    static ByteOrder detect(unicode::Bytes data,std::size_t offset=0) {
+    bool origin_odd=false;
+    static ByteOrder detect(unicode::Bytes data,std::size_t offset=0,std::size_t origin=0) {
+        const bool alignment=(offset^origin)&1;
         if (data.size()>=2) {
-            if (data[0]==0xfe && data[1]==0xff) return {2,bool(offset&1)};
-            if (data[0]==0xff && data[1]==0xfe) return {1,bool(offset&1)};
+            if (data[0]==0xfe && data[1]==0xff) return {2,bool(offset&1),alignment};
+            if (data[0]==0xff && data[1]==0xfe) return {1,bool(offset&1),alignment};
         }
-        return {3,false};
+        return {3,false,alignment};
     }
     bool aligned(unsigned encoding,std::size_t at) const {
         return kind==encoding && bool(at&1)==odd;
@@ -35,10 +37,10 @@ struct ByteOrder {
 
 // An ASCII UTF-16 payload without its outer zero has the same spelling in
 // both byte orders. Always verify a complete physical encoding. Prefer a BOM,
-// then bounded evidence from both ends of a zero-padded string. If either
-// orientation remains possible, preserve the traditional LE interpretation.
-// A caller can choose one order explicitly to retrieve either byte span.
-inline TextHit wide_payload(unicode::Bytes data,std::size_t at,std::size_t payload,ByteOrder order={}) {
+// then bounded evidence from both ends of a zero-padded string. For an
+// ambiguous byte span, use the requested order or the default LE spelling.
+inline TextHit wide_payload(unicode::Bytes data,std::size_t at,std::size_t payload,ByteOrder order={},
+                            unsigned requested=0) {
     if (!payload || at>=data.size() || payload>data.size()-at) return {};
     const auto after=at+payload;
     const bool le=after<data.size() && !data[after],be=at && !data[at-1];
@@ -60,9 +62,18 @@ inline TextHit wide_payload(unicode::Bytes data,std::size_t at,std::size_t paylo
     std::size_t before_zero=0,after_zero=0;
     while (before_zero<first && before_zero<radius && !data[first-before_zero-1]) ++before_zero;
     while (after_zero<data.size()-last-1 && after_zero<radius && !data[last+after_zero+1]) ++after_zero;
-    if (before_zero<radius && after_zero<radius && (before_zero&1) && !(after_zero&1) &&
-        ((before_zero>=3 && after_zero>=2) || before_zero==first)) return big;
-    return little;
+    if (before_zero<radius && after_zero<radius) {
+        if ((before_zero&1) && !(after_zero&1) &&
+            ((before_zero>=3 && after_zero>=2) || before_zero==first)) return big;
+        if (!(before_zero&1) && (after_zero&1) && before_zero>=2 && after_zero>=3) return little;
+        // With two bounded runs of even, word-sized padding, prefer the
+        // physically aligned spelling. A single adjacent zero, clipped
+        // bounds, and large all-zero extents cannot supply this evidence.
+        if (before_zero>=2 && after_zero>=2 && !(before_zero&1) && !(after_zero&1) &&
+            first>before_zero && data.size()-last-1>after_zero)
+            return bool(first&1)==order.origin_odd ? little : big;
+    }
+    return requested==2 ? big : little;
 }
 
 inline bool ascii_text(std::string_view word) {
@@ -73,7 +84,7 @@ inline bool ascii_text(std::string_view word) {
 // one byte away in the opposite order. This also occurs outside ASCII, for
 // example in Cyrillic text. Prefer LE only after verifying the other full
 // byte span. A BOM or a well-delimited zero-padded string can select BE.
-inline bool preferred_order(unicode::Bytes data,const TextHit &hit,ByteOrder order={}) {
+inline bool preferred_order(unicode::Bytes data,const TextHit &hit,ByteOrder order={},bool explicit_order=false) {
     if (!hit || !hit.kind || hit.size<2 || hit.at>=data.size() || hit.size>data.size()-hit.at) return true;
     const bool big=hit.kind==2;
     const auto bytes=data.subspan(hit.at,hit.size);
@@ -98,15 +109,16 @@ inline bool preferred_order(unicode::Bytes data,const TextHit &hit,ByteOrder ord
         if (hit.at>=2 && data[hit.at-2]==0xff && data[hit.at-1]==0xfe) return !big;
         if (order.kind!=3 && (earlier || later || bool(hit.at&1)==order.odd))
             return order.aligned(hit.kind,hit.at);
-        return !big;
+        return explicit_order || !big;
     }
     if (!earlier && !later) return true;
     if (!(big ? bytes[0] : bytes[1]) && (big ? later : earlier))
-        return wide_payload(data,hit.at+big,hit.size-1,order).kind==hit.kind;
+        return wide_payload(data,hit.at+big,hit.size-1,order,explicit_order ? hit.kind : 0).kind==hit.kind;
     if (big && hit.at>=2 && data[hit.at-2]==0xfe && data[hit.at-1]==0xff) return true;
     if (!big && earlier && hit.at>=3 && data[hit.at-3]==0xfe && data[hit.at-2]==0xff) return false;
     if (order.aligned(2,hit.at+!big)) return big;
-    return !big;
+    if (order.aligned(1,hit.at-big)) return !big;
+    return explicit_order || !big;
 }
 
 class FoldedText {
@@ -490,7 +502,7 @@ public:
             // aliases. Eagerly discarding a long run in one byte order
             // used to rescan every overlapping copy before the first hit.
             const auto k=static_cast<unsigned>(it-hits.begin());
-            if (k && !big_ && !little_ && !ascii_ && !preferred_order(data,hit,order)) {
+            if (k && (!ascii_ || big_ || little_) && !preferred_order(data,hit,order,big_ || little_)) {
                 *it=find(data,hit.at+1,end,k,order);
                 continue;
             }

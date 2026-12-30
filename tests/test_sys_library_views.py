@@ -162,7 +162,16 @@ def run(exe, root):
     for issue in ("interior", "isolated", "framed", "writable"):
         path.write_bytes(exported_thunk(issue))
         calls, = query(exe, path, "calls 0x1005")
-        assert "function +0x1010" not in calls.get("scope", "") and not calls.get("lines"), (issue, calls)
+        assert "function +0x1010" not in calls.get("scope", ""), (issue, calls)
+        # Reject substituting the thunk body. The physical jump itself
+        # is a tail only when its destination is an independent entry.
+        expected = [] if issue == "interior" else (
+            [{"rva": 0x1000, "text": "tail +0x1020"}] if issue == "framed" else
+            [{"rva": 0x1005, "text": "tail +0x1010"}])
+        assert calls["lines"] == expected, (issue, calls)
+        if issue == "interior":
+            assert "unresolved external jump" in calls["scope"], calls
+        assert not query(exe, path, "calls direct:0x1005")[0]["lines"]
 
 
 if __name__ == "__main__":

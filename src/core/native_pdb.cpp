@@ -2,6 +2,7 @@
 #include "native_image.hpp"
 #include "dfa/mapped_file.hpp"
 #include "dfa/utf8.hpp"
+#include "mapped_file_path.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -21,6 +22,7 @@ using Function=DebugTypes::Function;
 // A missing, unsupported or inconsistent debug record never prevents a
 // query on the image itself. All record offsets below include length/kind.
 struct InvalidPdb {};
+struct DifferentPdb {};
 void check(bool ok) { if (!ok) throw InvalidPdb{}; }
 Bytes part(Bytes bytes,std::size_t pos,std::size_t size) {
     check(pos<=bytes.size() && size<=bytes.size()-pos);
@@ -48,9 +50,8 @@ bool identifier(View s) {
 }
 
 using Identity=PeCodeView;
-std::optional<Identity> codeview(const Image &image) {
-    if (image.sysv_abi() || !image.pe.pe64 || image.pe.machine!=0x8664) return {};
-    return read_pe_codeview(image.bytes,image.pe);
+bool same_codeview(const Identity &a,const Identity &b) {
+    return a.age==b.age && a.path==b.path && std::ranges::equal(a.guid,b.guid);
 }
 
 // Only the final component of the linker-supplied name is useful. Do not
@@ -143,9 +144,9 @@ struct Msf {
             cursor+=pages.size();
         }
         const auto info=stream(1);
-        check(info.u32(8)==id.age);
+        const auto age=info.u32(8);
         const auto guid=info.copy(12,16);
-        check(std::equal(guid.begin(),guid.end(),id.guid.begin()));
+        if (age!=id.age || !std::ranges::equal(guid,id.guid)) throw DifferentPdb{};
     }
     Stream stream(unsigned i) const {
         check(i<streams.size());
@@ -1496,30 +1497,64 @@ bool PdbTypes::matches_public(const Image &image,U32 entry,View decorated,View d
     return false;
 }
 
+std::string_view PdbTypes::status_name(Status status) {
+    switch (status) {
+    case Status::Missing: return "missing";
+    case Status::Incomplete: return "incomplete";
+    case Status::Loaded: return "loaded";
+    }
+    return "missing";
+}
+
 PdbTypes::PdbTypes(const Image &image,const std::filesystem::path &input) {
     try {
+        if (image.sysv_abi() || !image.pe.pe64 || image.pe.machine!=0x8664) return;
+        const auto codeviews=read_pe_codeviews(image.bytes,image.pe);
+        if (codeviews.incomplete) { status_=Status::Incomplete; return; }
+        if (codeviews.entries.empty()) return;
+        const auto &id=codeviews.entries.front();
+        if (std::ranges::any_of(codeviews.entries,[&](const auto &record){return !same_codeview(id,record);})) {
+            status_=Status::Incomplete;
+            return;
+        }
         if (!input.has_filename()) return;
         const auto &text=input.native();
         auto slash=[](auto c){return c=='/' || c=='\\';};
-        if (text.size()>=2 && slash(text[0]) && slash(text[1])) return;
-        const auto id=codeview(image);
-        if (!id) return;
+        bool extended_local=false;
+#ifdef _WIN32
+        // The extended prefix on a drive-letter path preserves locality.
+        extended_local=text.starts_with(L"\\\\?\\") && text.size()>=7 &&
+            text[5]==L':' && slash(text[6]);
+#endif
+        if (!extended_local && text.size()>=2 && slash(text[0]) && slash(text[1])) return;
         auto local=input;
         local.replace_extension(".pdb");
         auto try_file=[&](const Path &path) {
             if (path.empty() || path==input) return;
             std::error_code ec;
-            if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path,ec))) return;
-            try { state=std::make_unique<State>(path,*id); }
-            catch (const InvalidPdb &) {}
+#ifdef _WIN32
+            const auto probe=windows_input_path(path);
+            const auto attributes=GetFileAttributesW(probe.c_str());
+            if (attributes==INVALID_FILE_ATTRIBUTES || (attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
+                return;
+#else
+            const auto &probe=path;
+#endif
+            if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(probe,ec))) return;
+            try {
+                state=std::make_unique<State>(path,id);
+                status_=Status::Loaded;
+            } catch (const InvalidPdb &) {
+                status_=Status::Incomplete;
+            } catch (const DifferentPdb &) {} // An unrelated sibling is not a matching PDB.
         };
         try_file(local);
         if (!state) {
-            auto other=sibling(input,id->path);
+            auto other=sibling(input,id.path);
             if (other!=local) try_file(other);
         }
-    } catch (const InvalidPdb &) {
     } catch (const std::filesystem::filesystem_error &) {
+        status_=Status::Incomplete;
     }
 }
 PdbTypes::~PdbTypes()=default;

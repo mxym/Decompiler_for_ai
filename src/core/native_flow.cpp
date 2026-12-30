@@ -1,4 +1,6 @@
 #include "native_flow.hpp"
+#include "cfg/transfer_coverage.hpp"
+#include "native_cppname.hpp"
 #include "gpu_device.hpp"
 #include "native_abi.hpp"
 #include "native_apx.hpp"
@@ -626,6 +628,7 @@ NativeAnswer assembly_page(const Image &image, const Listing &code, unsigned lim
         }
     });
     append_conditional_jump(result.scope,code.conditional_jump);
+    append_return_gap(result.scope,image,code.ops);
     return result;
 }
 AssemblyListing device_listing(FlowRange range, std::span<const std::uint8_t> marks, unsigned count) {
@@ -1104,6 +1107,7 @@ struct FunctionView {
     std::optional<std::vector<Op>> unwind_sites;
     bool unwind_partial=false;
     std::optional<std::vector<CallGroup>> calls;
+    bool unknown_tail=false;
     CallbackNotes callbacks;
     CallPredecessors predecessors;
     std::size_t pending_calls=0;
@@ -3419,6 +3423,10 @@ NativeAnswer FlowSession::assembly(FlowRange range, unsigned limit, unsigned ski
     return assembly_page(state->image,state->view_for(range,recent).code,limit,skip);
 }
 
+const FlowListing &FlowSession::catalog_listing(FlowRange range) {
+    return state->function_for(range).code;
+}
+
 const FlowListing *FlowSession::body_listing(FlowRange range,bool prepare) {
     for (const auto &fn : state->functions)
         if (fn.range==range) return &fn.code;
@@ -3537,6 +3545,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
     const std::span<const Op> exceptional=fn.unwind_sites ? *fn.unwind_sites : std::span<const Op>{};
     out.scope=direct_only ? "reachable direct calls" : "reachable calls";
     if (!fn.code.partial.empty()) out.scope+="; partial: "+fn.code.partial;
+    append_return_gap(out.scope,state->image,ops);
     if (fn.unwind_partial) out.scope+="; partial: EH walk";
     if (paths && paths->split_incomplete) out.scope+="; partial: nested EH";
     if (!exceptional.empty() && (!direct_only || std::ranges::any_of(exceptional,[](const auto &op) {
@@ -3591,6 +3600,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         return i<ops.size() ? ops[i] : exceptional[i-ops.size()];
     };
     if (!fn.calls) {
+        TailEdges tails(state->image,range,fn.code);
         std::vector<FunctionView::CallGroup> groups;
         std::unordered_map<std::uint32_t,std::size_t> direct_groups;
         const auto add=[&](std::uint32_t i,bool eh) {
@@ -3620,6 +3630,14 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         for (std::uint32_t n=0,i=primary_call_order();n<ops.size();++n,++i) {
             if (i==ops.size()) i=0;
             if (ops[i].flow==Flow::Call) add(i,false);
+            else if (ops[i].flow==Flow::Jump && !fn.code.overlapping) {
+                const auto edge=tails.classify(ops[i]);
+                fn.unknown_tail|=edge==TailEdge::Unverified;
+                if (edge!=TailEdge::Direct) continue;
+                // Keep a tail site distinct even if an earlier CALL has
+                // the same destination. No callback/return-site inference.
+                groups.push_back({.index=i,.sites=1,.expanded=true});
+            }
         }
         const auto ordinary=direct_groups.size();
         for (std::uint32_t j=0;j<exceptional.size();++j) add(static_cast<std::uint32_t>(ops.size())+j,true);
@@ -3629,6 +3647,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         fn.bytes+=cost;
         state->trim();
     }
+    if (fn.unknown_tail) out.scope+="; unresolved external jump (target ownership or stack state)";
     auto &groups=*fn.calls;
     const auto first=std::min<std::size_t>(skip,groups.size());
     const auto last=first+std::min<std::size_t>(limit,groups.size()-first);
@@ -3659,10 +3678,17 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
     for (auto i=first;i<last;++i) {
         const auto &group=groups[i];
         const auto &op=at(group.index);
-        std::string text;
+        std::string text,raw;
         if (op.target!=missing) {
             const auto &image=state->image;
             text=image.display_name(op.target,256);
+            if (!image.legacy_text && !image.project && !image.go_code(op.target)) {
+                auto full=text.empty() ? image.display_name(op.target,1024) : text;
+                if (auto brief=short_symbol(full); !brief.empty() && brief!=full) {
+                    raw=std::move(full);
+                    text=std::move(brief);
+                }
+            }
             const bool unnamed=text.empty();
             // The raw ELF slot view intentionally declines long template
             // names. The bounded display parser can still identify them.
@@ -3758,8 +3784,12 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
             text=format_flow_instruction(state->image,op.ip,op.length,{});
             append_transfer(fn.code.transfers,op.ip,text);
         }
+        if (op.flow==Flow::Jump) {
+            text="tail "+text;
+            if (text.find("+0x")==text.npos) text+=" (+0x"+hex_rva(op.target)+")";
+        }
         if (group.exceptional==group.sites) text+=" ; EH";
-        if (contracts.returns_twice(op.ip,op.target==missing ? std::nullopt : std::optional{op.target}))
+        if (op.flow==Flow::Call && contracts.returns_twice(op.ip,op.target==missing ? std::nullopt : std::optional{op.target}))
             text+=" ; returns twice";
         if (group.no_return) text+=" ; noreturn";
         else if (group.terminal!=missing) {
@@ -3767,6 +3797,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
             if (group.more_terminal) text+=" ; ...";
         }
         out.lines.push_back({op.ip,std::move(text),context});
+        out.lines.back().raw_name=std::move(raw);
     }
     return out;
 }

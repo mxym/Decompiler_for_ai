@@ -1,6 +1,7 @@
 #pragma once
 #ifdef _WIN32
 #include "search_extents.hpp"
+#include "mapped_file_path.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -75,7 +76,7 @@ class DiskReadQueue {
         constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         constexpr DWORD flags = FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED;
         file = original == INVALID_HANDLE_VALUE
-                   ? CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, flags, nullptr)
+                   ? CreateFileW(windows_input_path(path).c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, flags, nullptr)
                    : ReOpenFile(original, GENERIC_READ, share, flags);
     }
     DiskReadQueue(const DiskReadQueue &) = delete;

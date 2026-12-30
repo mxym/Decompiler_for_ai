@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_project.hpp"
 #include "native_choices.hpp"
 #include "native_function_cfg.hpp"
 #include "native_integer_select.hpp"
@@ -2411,7 +2412,12 @@ struct Layouts {
 void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,bool go,Cost *result=nullptr,
               std::span<const FunctionBody::Cleanup> exits={}) {
     const auto size=body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size();
-    const bool candidate=!go && code.has_targets && !image.project && !code.fragment && !code.windowed &&
+    // A project signature is a presentation hint. Only interior user
+    // labels constrain the order of blocks. Notes follow physical PCs.
+    const bool named_block=image.project && (image.legacy_text || std::ranges::any_of(code.ops,[&](const auto &p) {
+        return p.first!=code.ops.begin()->first && !image.project->label(p.first).empty();
+    }));
+    const bool candidate=!go && code.has_targets && !named_block && !code.fragment && !code.windowed &&
         !code.overlap && code.local_branches_known() && size>=(body.split_entry ? 5u : 8u) && size<=16384;
     auto local=[&]() {
         // The local passes search contiguous address-ordered ranges.

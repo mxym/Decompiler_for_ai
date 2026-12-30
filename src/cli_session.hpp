@@ -52,7 +52,7 @@ struct SessionCommand {
         if (spec->action==Action::Help) {
             if (!row.empty()) {
                 help_item=CommandRegistry::named(row);
-                if (!help_item || !help_item->session()) return "expected help [COMMAND]";
+                if (!help_item || (!help_item->session() && help_item->action!=Action::Project)) return "expected help [COMMAND]";
             }
             return {};
         }
@@ -89,6 +89,11 @@ struct SessionCommand {
         if (spec->has(Command::Optional)) {
             if (q.location=="-") q.location={};
         } else if (q.location.empty()) return "expected an address after "+std::string(verb);
+        if (q.mode==M::List) {
+            ListOptions listing;
+            if (auto error=listing.parse(q.mode,q.location); !error.empty()) return error;
+            listing.apply(q);
+        }
         if (auto error=assembly_view(q.mode,q.location); !error.empty()) return error;
         if (q.mode==M::Calls && q.location.starts_with("direct:")) {
             q.location.remove_prefix(7);
@@ -255,6 +260,7 @@ inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOpti
                         request.function_batch=page->function_batch;
                         request.direct_calls=page->direct_calls;
                         request.captured_hit=page->captured_hit;
+                        page->listing.apply(request);
                         if (!command.map) command.map=page->source_override;
                     }
                     break;
@@ -300,6 +306,7 @@ inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOpti
                 request.source_map=has_sources(request.mode) && source!=SourceMap::Off;
                 request.hit_details=options.v2;
                 request.handler_owner=options.v2;
+                request.split_blocks=options.v2;
                 request.search_big_endian=options.big_only;
                 request.search_little_endian=options.little_only;
                 request.pending_xref=pending.status()=="running";
@@ -338,6 +345,7 @@ inline NativeAnswer read_native_addresses(const SessionLookup &lookup,StreamOpti
             if (page) {
                 page->verified_reader=selection.verified_reader && page->selected_reader;
                 page->source_override=command.map;
+                page->listing={request.sort,request.min_length,request.max_length,request.min_refs};
                 page->captured_hit=request.captured_hit && page->address==request.location;
             }
         }

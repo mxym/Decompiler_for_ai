@@ -8,7 +8,9 @@ Linux 包在 Ubuntu 22.04（glibc 2.35）验证，已静态链接 libstdc++。
 
 ```sh
 dfa program.exe
-dfa program.exe --functions --native-limit=4 --json
+dfa program.exe --header --json
+dfa program.exe --list=functions --sort=size --native-limit=4 --json
+dfa program.exe --list=summary:entry --json
 dfa program.exe --explain=entry --source-map=delta --json
 dfa program.exe --session
 ```
@@ -48,7 +50,7 @@ explain @call:1 4 source-map=delta
 | 顺序看完整汇编，或核对原始字节 | `--asm=起点..终点`、`--bytes=地址`。整个代码段可用 `--asm=section:.text --native-limit=all` 导出 |
 | 函数的条件、循环和返回值 | `--explain=RVA --detail=full` |
 | 参数指向了哪些字段，读写多少位 | `--fields=RVA`。没有调试信息也能查偏移和嵌套指针，见[结构体访问](docs/CLI.md#结构体访问) |
-| 这个函数调用了谁 | `--calls=RVA`。相同的直接目标只列一次，导入跳板显示目标名。尾跳可用 `--asm=func:RVA` 查看 |
+| 这个函数调用了谁 | `--calls=RVA`。相同的直接目标只列一次，导入跳板显示目标名。已核实的直接尾跳单列为 `tail`，跳转目标或栈状态无法确认时查看 `coverage.unresolved` |
 | 哪里引用了某个地址或数据槽 | `--xref=RVA` |
 | UTF-8、UTF-16LE、UTF-16BE 字符串及地址 | `--search TEXT --json`。用 `--search-ignore-case` 忽略大小写，非 ASCII 关键词采用 Unicode 单码点折叠 |
 | 哪些区间受异常处理程序保护 | `--handlers=RVA --json`，按页查看保护区间、清理动作与落地块 |
@@ -87,6 +89,8 @@ python tests/test_native_xref_oversize.py build/dfa
 后续改进的重点和验收方法见[优化路线](docs/ROADMAP.md)。开发中的问题、解决方法、复现命令和实测结果见[开发测试日志](docs/devlog/README.md)。并行开发时，每个主题单独写一篇。
 
 ## 覆盖范围
+
+0.4.0 在 Win64 和 Linux x86-64 上增加了生命周期入口、文件布局提示和函数摘要。首次查看程序可用 `--list=strings,min-length=8 --sort=refs` 找直接引用较多的字符串，用 `--list=imports` 确认外部依赖。伪代码默认显示短符号名和十六进制偏移。核对实际指令可用 `--asm=func:entry`。
 
 0.3.0 改进了 Win64 栈参数和 SysV AMD64 调用恢复，能跟踪更多跨块赋值和浮点参数。ELF64 可从 `.eh_frame` 和 LSDA 读取异常路径。Win64 增加 Rust MSVC `panic=unwind` 的 FH3 和静态链接 CRT（`/MT`）的 FH4、SEH 识别。间接调用和无调试信息的对象类型仍可能无法确定。
 

@@ -16,7 +16,8 @@ bool has_native_entry(std::span<const std::uint8_t> bytes);
 inline constexpr std::uint32_t default_native_limit=12;
 enum class NativeMode { None, Assembly, References, Branch, Origin, Explain, Decompile, FunctionAssembly, Ghidra,
                         Session, Search, SearchNext, Guards, LinearAssembly, Bytes, Handlers, Calls, Fields,
-                        Functions, Exports, Symbols, Switches };
+                        Functions, Exports, Symbols, Switches, List, Strings, Imports, Sections, FunctionSummary };
+enum class NativeSort { Address, Size, Refs, Switches, Calls, Strings };
 
 // A text hit can identify bytes in the middle of an instruction. Use
 // this one contract for explicit str: offsets and session hit handles.
@@ -38,6 +39,7 @@ struct NativeLine {
     bool needs_array_bounds = false;
     // Keep the actual subscript, including non-contiguous 32-bit indices.
     std::uint32_t state_value = 0;
+    std::string raw_name{};
 };
 
 // One group per rendered block. Each newline-separated text row owns
@@ -96,6 +98,7 @@ struct NativeAnswer {
     std::optional<NativeLine> selected_call = std::nullopt;
     std::vector<NativeSourceMap> sources;
     bool src_truncated = false;
+    std::string entry_hint{};
     std::uint32_t rows_consumed(std::uint32_t limit) const {
         return preview_body_rows.value_or(limit-outline_rows);
     }
@@ -133,6 +136,9 @@ struct NativeRequest {
     // lookup needs the same unfinished background reference index.
     bool pending_xref=false, wait_for_xref=true;
     bool captured_hit=false;
+    NativeSort sort=NativeSort::Address;
+    std::uint32_t min_length=4, max_length=UINT32_MAX, min_refs=0;
+    bool split_blocks=false;
 
     bool selects_caller() const {
         return (mode==NativeMode::Explain || mode==NativeMode::Origin || mode==NativeMode::Guards) &&
@@ -146,7 +152,7 @@ using SessionVisitor = std::function<NativeAnswer(const SessionLookup &)>;
 NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode mode, const SessionVisitor &visitor,
                                   GpuMode gpu = GpuMode::Auto, bool search_ignore_case = false,
                                   const std::filesystem::path &project = {}, std::string_view module = {},
-                                  std::string_view initial_location = {});
+                                  std::string_view initial_location = {}, bool legacy_text=false);
 using NativeLookup = std::function<NativeAnswer(std::string_view)>;
 using NativeVisitor = std::function<NativeAnswer(const NativeLookup &)>;
 NativeAnswer visit_native_queries(const std::filesystem::path &path, NativeMode mode, std::uint32_t limit,

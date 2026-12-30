@@ -75,20 +75,34 @@ void read_names(const Image &image,NativeSymbols &table) {
     }
     std::size_t long_names=1u<<20;
     for (auto data=symbols;!data.empty();data=data.subspan(18u*(1+data[17]))) {
-        if (!function(data)) continue;
+        const bool code=function(data);
+        // CRT range sentinels are ordinary static/external zero data
+        // symbols with short, exact COFF spellings and no aux records.
+        const bool sentinel=!code && !data[17] && (data[16]==2 || data[16]==3) &&
+            !field<std::uint16_t>(data,14) && data[0]=='_' && data[1]=='_' && data[2]=='x' &&
+            pe_crt_sentinel(spelling(data,strings,long_names));
+        if (!code && !sentinel) continue;
         const auto index=field<std::int16_t>(data,12);
         if (index<=0 || static_cast<std::size_t>(index)>image.pe.sections.size()) continue;
         const auto &section=image.pe.sections[index-1];
-        if ((section.characteristics&0x20000020u)!=0x20000020u) continue;
+        if (code ? (section.characteristics&0x20000020u)!=0x20000020u :
+                   (section.characteristics&0x20000040u)!=0x40u) continue;
         const auto value=field<U32>(data,8);
         if (value>=section.raw_size || (section.vsize && value>=section.vsize) ||
             section.rva>=image.pe.image_size || value>=image.pe.image_size-section.rva) continue;
         const auto rva=section.rva+value;
-        const auto mapped=image.at(rva,true);
+        const auto mapped=image.at(rva,code);
         if (mapped.empty() || static_cast<std::size_t>(mapped.data()-image.bytes.data())!=
                               std::uint64_t(section.raw_offset)+value) continue;
         const auto name=spelling(data,strings,long_names);
-        if (name.empty()) table.ambiguous_name(rva);
+        if (sentinel) {
+            if (!(rva%8) && mapped.size()>=8 && !field<std::uint64_t>(mapped,0)) {
+                auto &rows=table.coff_crt_sentinels;
+                const auto existing=std::ranges::find(rows,name,&NativeSymbols::NamedAddress::first);
+                if (existing==rows.end()) rows.emplace_back(name,rva);
+                else if (existing->second!=rva) existing->second=UINT32_MAX;
+            }
+        } else if (name.empty()) table.ambiguous_name(rva);
         else table.add_name(rva,name);
     }
 }

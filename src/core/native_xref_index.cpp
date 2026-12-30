@@ -5,6 +5,7 @@
 #include "native_xref_replay.hpp"
 #include "native_xref_step.hpp"
 #include "dfa/sha256.hpp"
+#include "miniz.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -52,6 +53,7 @@ void describe(NativeAnswer &result, const Stats &s, Detail detail) {
     if (s.issues & BadPdata) result.scope += "; invalid .pdata (rows counted as examined)";
     if (s.issues & BadExports) result.scope += "; incomplete exports";
     if (s.issues & BadTls) result.scope += "; incomplete TLS";
+    if (s.issues & BadCrt) result.scope += "; incomplete CRT callback tables";
     if (s.issues & BadGuard) result.scope += "; incomplete CFG";
     if (s.issues & UnmappedFlow) result.scope += "; unmapped control flow";
     if (s.issues & BadRelocations) result.scope += "; incomplete code relocations";
@@ -62,6 +64,10 @@ void describe(NativeAnswer &result, const Stats &s, Detail detail) {
 // Each block can be read on its own. Within a bucket the target delta is at
 // most 65535, leaving room to encode its kind in the low bits of a varint.
 constexpr std::string_view magic = "ARXREF08";
+// Ordinary global indexes end with a format tag, exact body size and
+// CRC32 over every preceding byte. Unsealed indexes are cache misses.
+constexpr std::string_view index_seal = "DFAXCRC1";
+constexpr std::size_t index_seal_size = 16;
 bool run_signature(const std::uint8_t *p) {
     return !std::memcmp(p, magic.data(), 7) && p[7] >= '5' && p[7] <= '9';
 }
@@ -948,11 +954,12 @@ void direct_calls(std::span<Hits> spans,std::uint32_t limit,std::uint32_t skip,N
 using View = std::span<const std::uint8_t>;
 // Hash and write in the usual byte order, but return to the stop check
 // regularly even when a single run is hundreds of megabytes.
-void consume_view(View data,std::ostream *out,Sha256Hasher *hasher=nullptr) {
+void consume_view(View data,std::ostream *out,Sha256Hasher *hasher=nullptr,mz_ulong *crc=nullptr) {
     while (!data.empty()) {
         Request::check();
         const auto block=data.first(std::min<std::size_t>(data.size(),1u<<20));
         if (hasher) hasher->update(block);
+        if (crc) *crc=mz_crc32(*crc,block.data(),block.size());
         if (out && !out->write(reinterpret_cast<const char *>(block.data()),
                                 static_cast<std::streamsize>(block.size()))) break;
         data=data.subspan(block.size());
@@ -1138,7 +1145,7 @@ bool EncodedIndex::exceeds_disk_limit() const {
     const bool single = parts_.size() == 1;
     std::uint64_t size = single ? 0 : set_header_size + parts_.size() * sizeof(std::uint32_t);
     for (const auto &part : parts_) size += part.disk_size();
-    return size > xref_file_limit;
+    return size > xref_file_limit-index_seal_size;
 }
 
 bool EncodedIndex::save(const std::filesystem::path &path) const {
@@ -1146,6 +1153,7 @@ bool EncodedIndex::save(const std::filesystem::path &path) const {
     const bool single = parts_.size() == 1;
     const auto directory = single ? 0 : set_header_size + parts_.size() * sizeof(std::uint32_t);
     return save_cache_stream(path, xref_file_limit, [&](std::ostream &out) {
+        mz_ulong crc=MZ_CRC32_INIT;
         if (!single) {
             Bytes head(directory);
             write_header(head.data(), set_magic, stats, static_cast<std::uint32_t>(stats.edges),
@@ -1153,16 +1161,23 @@ bool EncodedIndex::save(const std::filesystem::path &path) const {
             put32(head.data() + index_header_size, static_cast<std::uint32_t>(stats.edges >> 32));
             for (std::size_t i = 0; i < parts_.size(); ++i)
                 put32(head.data() + set_header_size + i * 4, static_cast<std::uint32_t>(parts_[i].disk_size()));
-            out.write(reinterpret_cast<const char *>(head.data()), static_cast<std::streamsize>(head.size()));
+            consume_view(head,&out,nullptr,&crc);
         }
         for (const auto &part : parts_) {
             Bytes compact;
             if (!part.shared.empty()) compact = part.compact();
             const auto view = compact.empty() ? part.bytes() : View(compact);
-            consume_view(view,&out);
+            consume_view(view,&out,nullptr,&crc);
             if (!out) return false;
         }
-        return true;
+        const auto size=out.tellp();
+        if (size<0 || static_cast<std::uint64_t>(size)>xref_file_limit-index_seal_size) return false;
+        std::array<std::uint8_t,index_seal_size> seal{};
+        std::memcpy(seal.data(),index_seal.data(),index_seal.size());
+        put32(seal.data()+8,static_cast<std::uint32_t>(size));
+        put32(seal.data()+12,static_cast<std::uint32_t>(crc));
+        out.write(reinterpret_cast<const char *>(seal.data()),seal.size());
+        return bool(out);
     });
 }
 
@@ -1533,7 +1548,24 @@ std::optional<EncodedIndex> EncodedIndex::recover_region(View directory, const I
     return index;
 }
 
+View EncodedIndex::checked_index(View file) {
+    if (file.size()<index_header_size+index_seal_size || file.size()>xref_file_limit ||
+        (!run_signature(file.data()) && std::memcmp(file.data(),set_magic.data(),set_magic.size()))) return {};
+    const auto body=file.first(file.size()-index_seal_size);
+    const auto *seal=file.data()+body.size();
+    if (std::memcmp(seal,index_seal.data(),index_seal.size()) || read32(seal+8)!=body.size()) return {};
+    mz_ulong crc=MZ_CRC32_INIT;
+    consume_view(body,nullptr,nullptr,&crc);
+    return read32(seal+12)==crc ? body : View{};
+}
+
 std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t target,
+                                                     std::uint32_t limit, std::uint32_t skip, bool region, const Image *image,
+                                                     Detail detail, Selection selection) {
+    return from_verified_disk(region ? data : checked_index(data),target,limit,skip,region,image,detail,selection);
+}
+
+std::optional<NativeAnswer> EncodedIndex::from_verified_disk(View data, std::uint32_t target,
                                                      std::uint32_t limit, std::uint32_t skip, bool region, const Image *image,
                                                      Detail detail, Selection selection) {
     if (data.size() < index_header_size || data.size() > xref_file_limit) return {};

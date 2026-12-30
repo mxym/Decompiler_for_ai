@@ -5023,7 +5023,7 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
                     // The signature check can trim the leading assignment.
                     // Keep previews indexed by the final physical writes,
                     // before any argument reordering in the renderer.
-                    if (!jump && !image.project) {
+                    if (!jump && (!image.project || !image.legacy_text)) {
                         // Wider snapshots must not displace existing previews.
                         wide=previews.select(image,assigned.subspan(prefix),row);
                         if (row.preview_input) row.preview_input+=prefix;
@@ -5037,12 +5037,12 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
                 }
             }
         }
-        if (untyped) previews.remember(out,row,wide);
+        if (untyped || (image.project && !image.legacy_text)) previews.remember(out,row,wide);
         if (out!=i) rows[out]=std::move(row);
         ++out;
     }
     rows.resize(out);
-    if (untyped) previews.finish(image,code,rows);
+    if (untyped || (image.project && !image.legacy_text)) previews.finish(image,code,rows);
     if (last_copy || objects) entry_copies(image,code,body,entry,last_copy,objects,pending);
     if (!untyped || debug_targets) forward_calls(image,code,body,entry,known,fresh,debug_targets);
     const std::array<const KnownCalls *,3> checked{&known,&standalone,&fresh};

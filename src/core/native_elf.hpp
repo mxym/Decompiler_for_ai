@@ -17,9 +17,10 @@ std::optional<ElfRelativePointer> elf_relative_pointer(const Image &,std::uint32
 // addend as the post-loader value when a dynamic loader is present.
 std::optional<ElfRelativePointer> elf_loaded_pointer(const Image &,std::uint32_t slot);
 bool elf_relro(const Image &,std::uint32_t slot,std::uint32_t bytes);
-std::span<const std::uint32_t> elf_array_roots(const Image &);
-std::span<const std::uint32_t> elf_landing_roots(const Image &);
+struct LifecycleRoots;
+const LifecycleRoots &elf_lifecycle_roots(const Image &);
 bool elf_loader_complete(const Image &);
+std::span<const std::uint32_t> elf_landing_roots(const Image &);
 bool elf_landings_complete(const Image &);
 bool elf_unrelocated(const Image &,std::uint32_t slot,std::uint32_t bytes);
 enum class ElfBinding { Any, FunctionImport };
@@ -39,5 +40,7 @@ std::optional<std::pair<std::uint32_t,std::uint32_t>> merged_elf_range(
 bool enumerate_elf_frames(const Image &,std::uint32_t first,const std::function<bool(std::uint32_t)> &emit);
 std::optional<std::uint32_t> next_elf_frame(const Image &image,std::uint32_t rva);
 std::optional<std::uint32_t> elf_symbol_version(const Image &image,std::string_view qualified);
+// File-only bytes for an isolated allocated data section outside PT_LOAD.
+std::span<const std::uint8_t> elf_unmapped_data(const Image &image,std::uint32_t rva);
 std::unique_ptr<NativeSymbols> load_elf(std::span<const std::uint8_t> data,PeInfo &layout);
 } // namespace dfa::native

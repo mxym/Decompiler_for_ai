@@ -16,7 +16,7 @@ inline std::optional<SourceMap> source_mode(std::string_view value) {
 }
 
 enum class Action {
-    Query, Session, Detail, Header, Module, Dump, Project, Gpu,
+    Query, Sort, Session, Detail, Header, Module, Dump, Project, Gpu,
     Limit, Skip, From, Source, Search, Region, SearchIndex, IgnoreCase, Encoding, SearchLimit,
     MaxDepth, Json, Help, Version, Next,
     Wait, Cancel, Status, Count
@@ -94,12 +94,14 @@ struct CommandRegistry {
          "Decode at ADDR, follow reachable code with func: (SKIP allowed), or sweep bytes (LIMIT all allowed)",M::Assembly,C::AddressCursor},
         {A::Query,"bytes","ADDR|START..END","Original bytes, off:HEX works on any file",M::Bytes,C::AddressCursor},
         {A::Query,"xref","TARGET","References, call:ADDR for direct callers, str:OFF for strings",M::References,C::Site},
-        {A::Query,"calls","FUNCTION","Reachable calls, direct:FUNCTION lists individual direct sites",M::Calls,C::Site},
+        {A::Query,"calls","FUNCTION","Reachable calls and direct tail jumps, direct:FUNCTION restricts to physical CALL instructions",M::Calls,C::Site},
         {A::Query,"fields","FUNCTION","Observed field offsets, widths and accesses",M::Fields,C::Site},
         {A::Query,"handlers","FUNCTION","Exception landing pads, catch and cleanup targets",M::Handlers,C::Site},
         {A::Query,"branch","ADDR","Branch and flag producers",M::Branch,C::From},
         {A::Query,"origin","ADDR,OPERAND","Register or stack input, also caller:ADDR[,N],OPERAND",M::Origin,C::From},
         {A::Query,"guards","ADDR","Branch edges leading to ADDR or caller:ADDR[,N]",M::Guards,C::From|C::Site},
+        {A::Query,"list","KIND[:FILTER][,KEY=VALUE...]","functions, exports, symbols, switches, strings, imports, sections or summary:ADDR. Keys: sort, min-length, max-length, min-refs",M::List,C::Site|C::Filter},
+        {A::Sort,"sort","size|refs|switches|calls|strings","Order a discovery list by descending metric"},
         {A::Query,"functions","FILTER","Discover function entries",M::Functions,C::Optional|C::Site|C::Filter},
         {A::Query,"exports","FILTER","List exported names and addresses",M::Exports,C::Optional|C::Site|C::Filter},
         {A::Query,"symbols","FILTER","List known symbols",M::Symbols,C::Optional|C::Site|C::Filter},
@@ -114,7 +116,7 @@ struct CommandRegistry {
         {A::Header,"header","paths|modules","Header, embedded paths or minidump modules",M::None,C::Optional},
         {A::Module,"module","NAME|0xBASE|va:ADDR","Select a minidump module"},
         {A::Dump,"dump-image","OUT.dmp","Write only the selected module's captured bytes"},
-        {A::Project,"project","FILE","Read names, prototypes, fields and notes from UTF-8 text"},
+        {A::Project,"project","FILE","UTF-8 .dfa text, one declaration per line: 1000 i32 parse(Packet* p) or Packet+4 u32 size or 1010 ; note. Use --project=FILE at startup and explain parse in session."},
         {A::Gpu,"gpu","auto|off|on","Experimental device policy, with CPU fallback",M::None,C::Experimental},
         {A::Limit,"native-limit","1..4096|all","Rows per page (default 12), all only for a linear sweep"},
         {A::Skip,"native-skip","0..4294967295","Replay a returned skip cursor in the same view"},
@@ -126,7 +128,7 @@ struct CommandRegistry {
         {A::SearchLimit,"search-limit","N","Stop after N standalone search matches"},
         {A::MaxDepth,"max-depth","0..1024","Directory recursion depth for --search"},
         {A::Json,"json","v1|v2","JSON v2 by default with hex addresses, coverage, cursors and structured errors. v1 uses numeric addresses",M::None,C::Optional},
-        {A::Help,"help","commands|json","Usage, command table or machine-readable grammar",M::None,C::Optional},
+        {A::Help,"help","commands|json|project","Usage, command table or machine-readable grammar",M::None,C::Optional},
         {A::Version,"version","","Print the program version"}
     };
     static constexpr const Command *named(std::string_view name) {
@@ -135,6 +137,8 @@ struct CommandRegistry {
     }
     static constexpr const Command *query(M mode) {
         if (mode==M::Decompile) mode=M::Explain;
+        if (mode==M::Strings || mode==M::Imports || mode==M::Sections || mode==M::FunctionSummary)
+            mode=M::List;
         if (mode==M::FunctionAssembly || mode==M::LinearAssembly) mode=M::Assembly;
         for (const auto &c:entries) if (c.mode==mode && c.action==A::Query) return &c;
         return nullptr;
@@ -159,5 +163,5 @@ inline bool site_rows(NativeMode mode) { return CommandRegistry::supports(mode,C
 inline bool accepts_from(NativeMode mode) { return CommandRegistry::supports(mode,Command::From); }
 inline bool pages_by_address(NativeMode mode) { return CommandRegistry::supports(mode,Command::AddressCursor); }
 inline bool has_sources(NativeMode mode) { return CommandRegistry::supports(mode,Command::Source); }
-inline bool uses_filter(NativeMode mode) { return CommandRegistry::supports(mode,Command::Filter); }
+inline bool uses_filter(NativeMode mode) { return mode!=NativeMode::FunctionSummary && CommandRegistry::supports(mode,Command::Filter); }
 } // namespace dfa::cli

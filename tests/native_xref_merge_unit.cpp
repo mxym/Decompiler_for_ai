@@ -355,7 +355,12 @@ bool check_xref_source_sets() {
             put(alias, 1);
             std::memcpy(disk.data() + alias + 4, other.data(), 4);
             std::memcpy(disk.data() + alias + 8, other.data() + 8, 4);
-            auto hit = [&] { return EncodedIndex::from_disk(disk, first + delta, 1, 0, false, &full); };
+            // An unsealed file is a miss. Exercise frame validation
+            // independently using the synthetic body below.
+            if (EncodedIndex::from_disk(disk, first + delta, 1, 0, false, &full)) return false;
+            auto hit = [&] {
+                return EncodedIndex::from_verified_disk(disk, first + delta, 1, 0, false, &full, Detail::Full);
+            };
             auto answer = hit();
             if (!answer || answer->limited || answer->lines.size() != 1 || answer->lines[0].text != "call" ||
                 answer->lines[0].rva != static_cast<std::uint32_t>(shifted.front() >> 3)) return false;

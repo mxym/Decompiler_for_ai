@@ -1,4 +1,7 @@
 #include "native_catalog.hpp"
+#include "discovery/catalog_discovery.hpp"
+#include "lifecycle_roots.hpp"
+#include "native_cppname.hpp"
 #include "native_elf.hpp"
 #include "native_function.hpp"
 #include "native_pdata.hpp"
@@ -23,12 +26,10 @@ std::string_view spelling(Bytes bytes) {
     return {};
 }
 
-bool contains(std::string_view name,std::string_view filter) {
-    if (filter.empty()) return true;
-    if (filter.size()>name.size()) return false;
-    const auto lower=[](char c) { return c>='A' && c<='Z' ? char(c|32) : c; };
-    return std::search(name.begin(),name.end(),filter.begin(),filter.end(),
-        [lower](char a,char b) { return lower(a)==lower(b); })!=name.end();
+bool matches_symbol(std::string_view raw,std::string_view filter) {
+    if (discovery::matches(raw,filter)) return true;
+    const auto short_name=short_symbol(raw);
+    return !short_name.empty() && discovery::matches(short_name,filter);
 }
 
 // Only bound display. A selection resolves via the full RVA, even if
@@ -88,6 +89,19 @@ void Catalog::read_names() {
         for (auto [name,at]:table.exported) names.push_back({at,Export,name});
         for (auto [name,at]:table.definitions()) names.push_back({at,Definition,name});
     }
+    const auto &roots=lifecycle_roots(image);
+    partial|=!roots.complete;
+    for (const auto &root:roots.entries) {
+        seeds.push_back(root.rva);
+        lifecycle.push_back({root.rva,Lifecycle,lifecycle_source_name(root.source)});
+    }
+    std::sort(lifecycle.begin(),lifecycle.end(),[](const auto &a,const auto &b) {
+        if (a.at!=b.at) return a.at<b.at;
+        return a.text<b.text;
+    });
+    lifecycle.erase(std::unique(lifecycle.begin(),lifecycle.end(),[](const auto &a,const auto &b) {
+        return a.at==b.at && a.text==b.text;
+    }),lifecycle.end());
     std::sort(names.begin(),names.end(),[](const auto &a,const auto &b) {
         if (a.at!=b.at) return a.at<b.at;
         if (a.text!=b.text) return a.text<b.text;
@@ -251,11 +265,17 @@ std::optional<NativeAnswer> entry_table_page(FlowSession &flow,FlowRange range,u
 NativeAnswer Catalog::sites(FlowSession &flow,const NativeRequest &request) {
     NativeAnswer result;
     auto text=request.location=="*" ? std::string_view{} : request.location;
-    const bool scan=text.empty() || text.starts_with("scan:");
+    const bool cursor=text.starts_with("scan:");
+    auto pattern=text.find('*')==text.npos || cursor ? std::string_view{} : text;
+    const bool scan=text.empty() || cursor || !pattern.empty();
     U32 first=0,from=0;
     bool incomplete=false;
-    if (scan && !text.empty()) {
+    if (cursor) {
         text.remove_prefix(5);
+        if (const auto separator=text.find(';');separator!=text.npos) {
+            pattern=text.substr(separator+1);
+            text=text.substr(0,separator);
+        }
         // Resume in a fresh session too. A complete suffix cannot close
         // an unresolved dispatch or damaged entry in an earlier page.
         if (text.ends_with(":p")) {
@@ -280,9 +300,17 @@ NativeAnswer Catalog::sites(FlowSession &flow,const NativeRequest &request) {
         result.next_address="scan:0x"+hex_rva(entry);
         if (site) result.next_address+=":0x"+hex_rva(site);
         if (incomplete) result.next_address+=":p";
+        if (!pattern.empty()) result.next_address.append(";").append(pattern);
         return false;
     };
     const auto function=[&](U32 at) {
+        if (!pattern.empty()) {
+            const auto first_name=std::lower_bound(names.begin(),names.end(),at,[](const auto &row,U32 rva){return row.at<rva;});
+            bool match=image.project && discovery::matches(image.project->label(at),pattern);
+            for (auto n=first_name;!match && n!=names.end() && n->at==at;++n)
+                match=n->kind!=Forward && matches_symbol(n->text,pattern);
+            if (!match) return true;
+        }
         const auto home=image.function_home(at);
         const FlowRange range=home ? FlowRange{home->first,home->second} : FlowRange{at,{}};
         if (scan) {
@@ -328,26 +356,34 @@ NativeAnswer Catalog::sites(FlowSession &flow,const NativeRequest &request) {
     return result;
 }
 
-NativeAnswer Catalog::page(std::optional<FlowSession> &flow,GpuMode gpu,const NativeRequest &request) {
+NativeAnswer Catalog::page(std::optional<FlowSession> &flow,GpuMode gpu,const NativeRequest &request,
+                           ReferenceIndex *index,ExceptionCache *exceptions,const std::filesystem::path &xref_cache) {
+    if (request.mode==NativeMode::Sections) return discovery::section_page(image,request);
+    if (request.mode==NativeMode::Strings) return discovery::string_page(image,request,index,xref_cache);
+    if (request.mode==NativeMode::FunctionSummary) {
+        if (!flow) flow.emplace(image,gpu);
+        return discovery::function_summary(image,*flow,request,exceptions);
+    }
     if (request.mode==NativeMode::Switches) {
         if (!flow) flow.emplace(image,gpu);
         return sites(*flow,request);
     }
-    read_names();
+    if (request.mode!=NativeMode::Imports) read_names();
     NativeAnswer result;
     const auto filter=request.location=="*" ? std::string_view{} : request.location;
     auto skip=request.skip;
     bool incomplete=partial;
-    const auto append=[&](U32 at,std::string text) {
+    const auto append=[&](U32 at,std::string text,std::string_view raw=std::string_view{}) {
         if (skip) {--skip;return true;}
         if (result.lines.size()==request.limit) {
             result.limited=true;
             return false;
         }
-        result.lines.push_back({at,std::move(text)});
+        auto &line=result.lines.emplace_back(NativeLine{at,std::move(text)});
+        line.raw_name=raw;
         return true;
     };
-    const auto show=[&](const Name &row) {
+    const auto show=[&](const Name &row) -> bool {
         auto name=row.text;
         std::string storage;
         if (row.kind==Slot && name.empty()) {
@@ -358,38 +394,113 @@ NativeAnswer Catalog::page(std::optional<FlowSession> &flow,GpuMode gpu,const Na
             storage="#"+std::to_string(row.ordinal);
             name=storage;
         }
-        if (!contains(name,filter)) return true;
-        auto label=display(name,request.terse_blocks);
+        const auto separator=row.kind==Slot ? name.rfind('!') : name.npos;
+        const auto start=separator==name.npos ? 0 : separator+1;
+        const auto readable=image.legacy_text ? std::string{} : short_symbol(name.substr(start));
+        auto label=readable.empty() ? display(name,request.terse_blocks) : std::string(name.substr(0,start))+readable;
+        const auto project=image.project && (row.kind==Definition || row.kind==Export) ? image.project->label(row.at) : std::string_view{};
+        if (!discovery::matches(name,filter) && !discovery::matches(label,filter) &&
+            (project.empty() || !discovery::matches(project,filter))) return true;
+        if (!project.empty()) label=display(project,request.terse_blocks);
         if (row.kind==Forward) label+=" -> "+display(spelling(image.at(row.at)),request.terse_blocks);
         if (row.kind==Slot && image.symbols) label=(image.is_elf() ? "got:" : "slot:")+label;
-        return append(row.at,std::move(label));
+        return append(row.at,std::move(label),row.kind==Lifecycle ? std::string_view{} : name);
     };
     if (request.mode==NativeMode::Functions) {
         result.scope="known function entries";
-        auto pos=names.begin();
+        struct Ranked {
+            U32 at,key;
+            std::string label,raw;
+        };
+        std::vector<Ranked> ranked;
+        const bool rank=request.sort!=NativeSort::Address;
+        const bool refs=request.sort==NativeSort::Refs;
+        const bool measure=rank && !refs && request.sort!=NativeSort::Size;
+        if (refs) result.scope+="; refs count direct references to the entry";
+        bool metrics_limited=false;
+        std::size_t steps=0,bodies=0;
+        auto pos=names.begin(),root=lifecycle.begin();
         entries(0,incomplete,[&](U32 at) {
             while (pos!=names.end() && pos->at<at) ++pos;
+            while (root!=lifecycle.end() && root->at<at) ++root;
             // Prefer the first matching spelling. Only one function row
             // per address, even when an export has several aliases.
-            if (image.project) {
-                const auto label=image.project->label(at);
-                if (!label.empty() && contains(label,filter))
-                    return append(at,display(label,request.terse_blocks));
+            const auto project=image.project ? image.project->label(at) : std::string_view{};
+            std::string_view raw;
+            bool matched=!project.empty() && discovery::matches(project,filter);
+            for (auto p=pos;p!=names.end() && p->at==at;++p) {
+                if (p->kind==Forward || p->text.empty()) continue;
+                if (raw.empty()) raw=p->text;
+                if (!matches_symbol(p->text,filter)) continue;
+                matched=true;
+                raw=p->text;
+                break;
             }
-            for (auto p=pos;p!=names.end() && p->at==at;++p)
-                if (p->kind!=Forward && contains(p->text,filter)) return show(*p);
-            if (!filter.empty()) return true;
-            if (skip) {--skip;return true;}
-            if (image.has_entry() && image.pe.entry_rva==at) return append(at,"entry");
+            auto label=!project.empty() ? display(project,request.terse_blocks) :
+                image.legacy_text ? std::string{} : short_symbol(raw);
+            if (label.empty() && !raw.empty()) label=display(raw,request.terse_blocks);
+            for (auto r=root;r!=lifecycle.end() && r->at==at;++r) {
+                matched|=discovery::matches(r->text,filter);
+                if (!label.empty()) label+="; ";
+                label+=r->text;
+            }
+            if (!matched && !filter.empty()) return true;
+            if (label.empty() && image.has_entry() && image.pe.entry_rva==at) label="entry";
+            if (!rank && skip) {--skip;return true;}
+            if (!rank && !label.empty()) return append(at,std::move(label),raw);
             const auto home=image.function_home(at);
-            return append(at,home && home->first==at ? std::to_string(home->second-at)+" B" : "function");
+            const auto size=home && home->first==at ? home->second-at : 0;
+            if (label.empty()) label=size ? std::to_string(size)+" B" : "function";
+            if (!rank) return append(at,std::move(label),raw);
+            U32 key=size;
+            if (refs) {
+                bool partial_refs=false;
+                key=index ? discovery::reference_count(image,*index,{},at,partial_refs) : 0;
+                result.partial_xref|=partial_refs;
+                label+=!index ? " refs=unknown" : (partial_refs ? " refs>=" : " refs=")+std::to_string(key);
+            } else if (measure) {
+                if (bodies>=discovery::max_ranked_function_bodies || steps>=discovery::max_ranked_instructions) {
+                    metrics_limited=true;
+                    return false;
+                }
+                if (!flow) flow.emplace(image,gpu);
+                const auto metrics=discovery::function_metrics(image,*flow,{at,size ? std::optional(at+size) : std::nullopt});
+                steps+=metrics.instructions;
+                ++bodies;
+                metrics_limited|=!metrics.partial.empty();
+                const auto field=request.sort==NativeSort::Calls ? "calls" : request.sort==NativeSort::Strings ? "strings" : "switches";
+                key=request.sort==NativeSort::Calls ? metrics.calls : request.sort==NativeSort::Strings ? metrics.strings : metrics.switches;
+                label+=" "+std::string(field)+"=";
+                if (!metrics.measured) label+="unknown";
+                else label+=(metrics.partial.empty() ? "" : ">=")+std::to_string(key);
+            } else if (!raw.empty() || (root!=lifecycle.end() && root->at==at) || label=="entry") {
+                label+=size ? " "+std::to_string(size)+" B" : " size=unknown";
+            }
+            ranked.push_back({at,key,std::move(label),std::string(raw)});
+            return true;
         });
+        if (rank) {
+            std::stable_sort(ranked.begin(),ranked.end(),[](const auto &a,const auto &b) {return a.key>b.key;});
+            for (auto &row:ranked) if (!append(row.at,std::move(row.label),row.raw)) break;
+            if (metrics_limited) result.scope+="; partial function metrics";
+        }
     } else {
         const bool all=request.mode==NativeMode::Symbols;
-        result.scope=all ? "symbols" : "exports";
-        for (const auto &row:names) if (all || row.kind!=Definition)
-            if (!show(row)) break;
-        if (all && !result.limited) {
+        const bool only_imports=request.mode==NativeMode::Imports;
+        result.scope=all ? "symbols" : only_imports ? "imports" : "exports";
+        if (!only_imports) for (const auto &row:names)
+            if ((all || row.kind!=Definition) && !show(row)) break;
+        if (all && !result.limited) for (const auto &row:lifecycle) if (!show(row)) break;
+        if (all && !result.limited && image.project) {
+            auto pos=names.begin();
+            entries(0,incomplete,[&](U32 at) {
+                while (pos!=names.end() && pos->at<at) ++pos;
+                const auto project=image.project->label(at);
+                if (project.empty() || (pos!=names.end() && pos->at==at) || !discovery::matches(project,filter)) return true;
+                return append(at,display(project,request.terse_blocks));
+            });
+        }
+        if ((all || only_imports) && !result.limited) {
             read_imports();
             incomplete|=incomplete_slots;
             for (const auto &row:imports) if (!show(row)) break;

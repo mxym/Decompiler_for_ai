@@ -724,14 +724,15 @@ def check_xref_cases(exe, tmp, image):
         row = json.loads(subprocess.check_output([exe, root / "offsets.exe", f"--xref={targets[0]:x}", "--json=v1"], env=env))
         assert row["lines"] == [expected[targets[0]]] and index.read_bytes() == original
 
-    # A version 7 packed frame with no exceptions stays readable in place.
+    # An altered version marker invalidates the enclosing integrity seal.
     packed_v7 = b"ARXREF07" + original[8:]
     index.write_bytes(packed_v7)
     inputs = "".join(f"{target:x}\n" for target in targets).encode()
     result = subprocess.check_output([exe, root / "offsets.exe", "--json=v1", "--xref=-"], input=inputs, env=env)
-    assert list(map(json.loads, result.splitlines())) == rows and index.read_bytes() == packed_v7
+    assert list(map(json.loads, result.splitlines())) == rows and index.read_bytes() == original
     # Build a version 6 byte-aligned frame from the known PE addresses.
     # Each source occupies two bytes, with two final padding bytes.
+    # The legacy record lacks a seal and must be rebuilt.
     legacy = bytearray(original[:payload_start])
     legacy[:8] = b"ARXREF06"
     for i, chunk in enumerate((targets[:256], targets[256:])):
@@ -745,7 +746,7 @@ def check_xref_cases(exe, tmp, image):
         legacy.extend(b - a for a, b in zip(chunk, chunk[1:]))
     index.write_bytes(legacy)
     result = subprocess.check_output([exe, root / "offsets.exe", "--json=v1", "--xref=-"], input=inputs, env=env)
-    assert list(map(json.loads, result.splitlines())) == rows and index.read_bytes() == legacy
+    assert list(map(json.loads, result.splitlines())) == rows and index.read_bytes() == original
 
     # Keep the grid for mostly seven-byte slots even when the first source and
     # a few subsequent sources begin one byte later. Exercise variable target

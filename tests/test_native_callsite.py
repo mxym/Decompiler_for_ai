@@ -725,7 +725,10 @@ def check_jump_setup(exe, root):
     page, raw, refs, calls = run(exe, path, ["explain detail=full 1010 1", "asm @1 3", "xref 1000", "calls 1010"])
     assert page["lines"][0]["rva"] == 0x1010
     assert [v["rva"] for v in raw["lines"]] == [0x1010, 0x1015, 0x101a]
-    assert text(refs) == "jump" and refs["lines"][0]["rva"] == 0x101a and not calls["lines"]
+    assert text(refs) == "jump" and refs["lines"][0]["rva"] == 0x101a
+    assert calls["lines"] == [{"rva": 0x101a, "at": "0x101a", "text": "tail +0x1000"}], calls
+    physical, = run(exe, path, ["calls direct:1010"])
+    assert not physical["lines"], physical
 
     # The outgoing stack slot stays separate. A detached branch still
     # owns the grouped assignments, even if they fill the entire arm.

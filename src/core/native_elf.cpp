@@ -71,15 +71,19 @@ void named_sections(Bytes file,const PeInfo &layout,NativeSymbols &table) {
     if (sections.rows.empty()) return;
     const auto index=field<U16>(file,62);
     const auto names=sections.strings(index==0xffff ? field<U32>(sections.row(0),40) : index);
-    if (names.empty()) return;
     for (U32 i=1;i<sections.rows.size()/64;++i) {
         const auto sh=sections.row(i);
-        if (field<U32>(sh,4)==8) continue;
+        const auto type=field<U32>(sh,4);
+        if (type==8) continue;
         const auto rva=allocated(layout,sh);
         if (!rva) continue;
+        const auto size=static_cast<U32>(field<U64>(sh,32));
+        // SHT_RELA, SHT_INIT_ARRAY, SHT_FINI_ARRAY and SHT_PREINIT_ARRAY.
+        if ((type==4 && field<U64>(sh,56)==24) || (type>=14 && type<=16))
+            table.elf_loader_sections.push_back({type,*rva,size});
         const auto name=string_at(names,field<U32>(sh,0));
         if (name==".gopclntab" || name==".data.rel.ro.gopclntab") table.has_go_section=true;
-        if (!name.empty()) table.sections.push_back({name,*rva,static_cast<U32>(field<U64>(sh,32))});
+        if (!name.empty()) table.sections.push_back({name,*rva,size});
     }
 }
 
@@ -348,6 +352,7 @@ void definitions(const Image &image,NativeSymbols &table,Bytes symbols,Bytes nam
             if (image.at(*rva,true).empty()) continue;
             const auto size=field<U64>(row,16);
             table.add_function(*rva,size<=remaining ? static_cast<U32>(size) : 0,name);
+            if (type==10) table.elf_ifuncs.push_back(*rva);
         } else table.add_name(*rva,name);
         const unsigned binding=row[4]>>4,visibility=row[5]&3;
         if (dynamic && !name.empty() && (binding==1 || binding==2 || binding==10) &&
@@ -1277,6 +1282,52 @@ std::optional<PlainElfFrame> plain_elf_frame(const Image &image,U32 entry,U32 en
 
 void elf_exit_slots(const Image &image,NoReturnImports &out) {
     dynamic_symbols(image,*image.symbols,&out);
+}
+
+std::span<const std::uint8_t> elf_unmapped_data(const Image &image,U32 rva) {
+    if (!image.is_elf() || rva>UINT64_MAX-image.pe.image_base) return {};
+    const auto va=image.pe.image_base+rva;
+    const Sections sections(image.bytes);
+    constexpr U64 alloc=2,exec=4,compressed=0x800;
+    struct Extent {
+        U64 start,length;
+        bool contains(U64 at) const {return at>=start && at-start<length;}
+        bool intersects(Extent other) const {
+            return length && other.length && (start<=other.start ? contains(other.start) : other.contains(start));
+        }
+    };
+    Bytes owner,bytes;
+    Extent virtual_range{},file_range{};
+    for (auto rows=sections.rows;!rows.empty();rows=rows.subspan(64)) {
+        const auto flags=field<U64>(rows,8);
+        if (!(flags&alloc)) continue;
+        const Extent addresses{field<U64>(rows,16),field<U64>(rows,32)};
+        if (!addresses.contains(va)) continue;
+        if (!owner.empty() || field<U32>(rows,4)!=1 || (flags&(exec|compressed)) ||
+            addresses.start<image.pe.image_base || addresses.length>UINT64_MAX-addresses.start ||
+            addresses.start-image.pe.image_base+addresses.length>U64(UINT32_MAX)+1) return {};
+        const Extent storage{field<U64>(rows,24),addresses.length};
+        bytes=slice(image.bytes,storage.start,storage.length);
+        if (bytes.empty()) return {};
+        owner=rows.first(64);
+        virtual_range=addresses;
+        file_range=storage;
+    }
+    if (owner.empty()) return {};
+    // Neither runtime memory (including zero-fill) nor any loader-backed
+    // file bytes may alias the section. A section label cannot override a
+    // segment mapping, even if the query starts outside the overlap.
+    for (const auto &segment:image.pe.sections) {
+        if (virtual_range.intersects({image.pe.image_base+segment.rva,segment.vsize}) ||
+            file_range.intersects({segment.raw_offset,segment.raw_size})) return {};
+    }
+    for (auto rows=sections.rows;!rows.empty();rows=rows.subspan(64)) {
+        if (rows.data()==owner.data() || !(field<U64>(rows,8)&alloc)) continue;
+        const auto size=field<U64>(rows,32);
+        if (virtual_range.intersects({field<U64>(rows,16),size}) ||
+            (field<U32>(rows,4)!=8 && file_range.intersects({field<U64>(rows,24),size}))) return {};
+    }
+    return bytes.subspan(static_cast<std::size_t>(va-virtual_range.start));
 }
 
 std::unique_ptr<NativeSymbols> load_elf(Bytes file,PeInfo &layout) {

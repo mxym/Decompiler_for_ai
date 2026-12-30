@@ -64,7 +64,7 @@ inline void command_group(std::ostream &out,bool experimental,bool session_only,
     bool comma=false;
     for (const auto &entry:CommandRegistry::entries) {
         if (entry.has(Command::Experimental)!=experimental) continue;
-        if ((session_only && !entry.session()) || (one && one!=&entry)) continue;
+        if ((session_only && !one && !entry.session()) || (one && one!=&entry)) continue;
         if (comma) out<<',';
         comma=true;
         out<<"{\"name\":\""<<entry.name<<"\"";
@@ -85,6 +85,11 @@ inline void command_json(std::ostream &out,bool session_only=false,const Command
     out<<"]}\n";
 }
 inline void help(std::string_view format,bool v2=false) {
+    if (format=="project") {
+        const auto *project=CommandRegistry::named("project");
+        std::cout<<project->option()<<'\n'<<project->description<<'\n';
+        return;
+    }
     if (format=="commands") return command_table(std::cout);
     if (format=="json") return command_json(std::cout,false,nullptr,v2);
     std::cout<<"dfa " DFA_VERSION " | static decompiler for AI\n"
@@ -156,7 +161,9 @@ inline bool coverage_gap(std::string_view part) {
            part.starts_with("exception paths not traversed") || part.starts_with("external entries pending") ||
            part.starts_with("decode stops=") || part.starts_with("no .pdata roots") ||
            part.starts_with("no function symbols") || part.starts_with("invalid .pdata") ||
-           part=="unmapped control flow" || part=="invalid entry" || part=="protected PCs unknown";
+           part=="unmapped control flow" || part=="invalid entry" || part=="protected PCs unknown" ||
+           part=="personality unverified" || part=="separated continuations unverified" ||
+           part=="exception paths not followed" || part=="EH paths not traversed";
 }
 
 template<class Report>

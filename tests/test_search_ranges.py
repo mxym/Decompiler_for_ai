@@ -336,7 +336,8 @@ def check_english_quick_queries(binary, tmp):
             (b"data", "unknown  4 bytes"),
             (b"\0asm", "WebAssembly  4 bytes (candidate)"),
             (minimal_pe(), "PE  1024 bytes  x86  entry_rva 0x1000"),
-            (minimal_elf(), "ELF  512 bytes  x86-64  entry_va 0x400080"),
+            (minimal_elf(), "ELF  512 bytes  x86-64  entry_va 0x400080  H=0.440  RWX=0  imports=0"
+                            "  EP=LOAD0(r-x)  no_imports  no_shdr"),
             (macho, "Mach-O  57 bytes  x86_64  entry_file_offset 0x38")):
         path.write_bytes(payload)
         assert output("--header") == [english]

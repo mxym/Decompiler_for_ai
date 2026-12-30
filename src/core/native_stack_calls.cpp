@@ -601,7 +601,7 @@ struct State {
             // branch. Other flags may just be constants set by AND.
             const auto access=op.gpr(bank[arg]);
             if (access.read && access.replaced==~U64{})
-                condition={produced&ZYDIS_CPUFLAG_ZF,ZYDIS_REGISTER_NONE,slot};
+                condition={produced&ZyanU32{ZYDIS_CPUFLAG_ZF},ZYDIS_REGISTER_NONE,slot};
         }
         return false;
     }

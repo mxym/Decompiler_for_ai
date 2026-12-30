@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "display/native_display.hpp"
 #include "native_function_cfg.hpp"
 #include "native_conditions.hpp"
 #include "native_stored_bytes.hpp"
@@ -1001,7 +1002,9 @@ std::optional<Value> address(const State &s, const FunctionOp &op, bool load = f
         auto compact=scaled->dividend+" * "+std::to_string(scaled->multiplier);
         if (compact.size()<expr.size()) expr=std::move(compact);
     }
-    if (d && !expr.empty()) {
+    if (s.image && !s.image->legacy_text && (d || expr.empty())) {
+        expr+=display::hex_offset(d,!expr.empty());
+    } else if (d && !expr.empty()) {
         const auto magnitude = d < 0 ? 0 - static_cast<std::uint64_t>(d) : static_cast<std::uint64_t>(d);
         expr += (d < 0 ? " - " : " + ") + std::to_string(magnitude);
     } else if (expr.empty()) {
@@ -1825,8 +1828,12 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
     const auto maximum=m==ZYDIS_MNEMONIC_ADD ? upper_sum(a->maximum,b->maximum) :
         m==ZYDIS_MNEMONIC_IMUL ? upper_product(a->maximum,b->maximum) :
         m==ZYDIS_MNEMONIC_AND ? std::min(a->maximum,b->maximum) : UINT64_MAX;
-    auto result=modular(width,low_term(*a,width,precedence)+symbol+
-        low_term(*b,width,precedence+unsigned(m==ZYDIS_MNEMONIC_SUB)),precedence,maximum);
+    const bool show_mask=s.image && !s.image->legacy_text &&
+        (m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR);
+    const auto lhs=show_mask && a->literal ? display::unsigned_hex(a->maximum,width) : low_term(*a,width,precedence);
+    const auto rhs=show_mask && b->literal ? display::unsigned_hex(b->maximum,width) :
+        low_term(*b,width,precedence+unsigned(m==ZYDIS_MNEMONIC_SUB));
+    auto result=modular(width,lhs+symbol+rhs,precedence,maximum);
     if (m==ZYDIS_MNEMONIC_ADD && width>=32 && s.stack_reads<2 && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
         // Accept either operand order. Exact value identity retains the
         // distinct read markers even for two loads from the same address.

@@ -34,6 +34,9 @@ struct NativeSymbols {
     bool has_entry = false;
     bool has_go_section = false;
     std::vector<Section> sections;
+    struct ElfLoaderSection { std::uint32_t type,rva,size; };
+    // Mapped sections used for static ELF images with no PT_DYNAMIC.
+    std::vector<ElfLoaderSection> elf_loader_sections;
     // Oversized GNU unwind indices stay mapped. Published by load().
     std::shared_ptr<const ElfFrames> large_frames;
     // A validated static ELF can omit .eh_frame_hdr. Only these
@@ -62,6 +65,10 @@ struct NativeSymbols {
     // Export identity is a property of the defining table and binding,
     // independent of whether the label also has a private definition.
     std::vector<NamedAddress> exported;
+    // Executable definitions identified as STT_GNU_IFUNC.
+    std::vector<std::uint32_t> elf_ifuncs;
+    // Kept separate from code name and export resolution. UINT32_MAX is ambiguous.
+    std::vector<NamedAddress> coff_crt_sentinels;
     std::span<const NamedAddress> definitions() const { return names; }
     std::span<const std::pair<std::uint32_t,std::string_view>> imported(const Image &image) {
         load_slots(image);

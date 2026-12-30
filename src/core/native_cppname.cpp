@@ -1,7 +1,9 @@
 #include "native_function.hpp"
+#include "native_cppname.hpp"
 #include "native_call_inputs.hpp"
 #include "native_decode.hpp"
 #include "demangle.hpp"
+#include "display/rust_symbol.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -308,9 +310,7 @@ struct MsTypes {
 
 // The abbreviated name is for display only. No signature or overload
 // is inferred from it. A mapped string view need not be NUL-terminated.
-std::string cpp_function(const Image &image,View raw) {
-    if (!image.symbols && raw.starts_with('?')) return microsoft_function(raw);
-    if (image.is_macho() && raw.starts_with("__Z")) raw.remove_prefix(1);
+std::string itanium_function(View raw) {
     // Keep version tags, compiler clones, special names and thunks exact.
     if (raw.size()<4 || raw.size()>1024 || !raw.starts_with("_Z") ||
         raw[2]=='G' || raw[2]=='T' || raw[2]=='Z' || raw.find_first_of(".@$")!=raw.npos) return {};
@@ -333,6 +333,15 @@ std::string cpp_function(const Image &image,View raw) {
     return result;
 }
 
+std::string cpp_function(const Image &image,View raw) {
+    if (image.is_macho() && raw.starts_with("__Z")) raw.remove_prefix(1);
+    if (image.legacy_text) {
+        if (!image.symbols && raw.starts_with('?')) return microsoft_function(raw);
+        return itanium_function(raw);
+    }
+    return short_symbol(raw);
+}
+
 // ELF often aliases the complete-object and base-object constructor
 // or destructor. Their common spelling accompanies the shared address.
 std::string lifetime_alias(const Image &image,std::uint32_t target) {
@@ -347,6 +356,13 @@ std::string lifetime_alias(const Image &image,std::uint32_t target) {
     return name;
 }
 } // namespace
+
+std::string short_symbol(View raw) {
+    if (raw.starts_with('?')) return microsoft_function(raw,true);
+    if (raw.starts_with("_R") || raw.starts_with("_ZN"))
+        if (auto rust=display::rust_symbol(raw);!rust.empty()) return rust;
+    return itanium_function(raw);
+}
 
 std::string_view complete_lifetime_alias(View a,View b,bool macho) {
     if (a.empty() || a.size()!=b.size() || a.size()>1024) return {};

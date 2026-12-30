@@ -22,6 +22,7 @@ struct Options {
     SourceMap source=SourceMap::Off;
     GpuMode gpu = GpuMode::Auto;
     SearchOptions search;
+    ListOptions listing;
 };
 
 template<class T> T number(std::string_view value, T lo, T hi, std::string_view name) {
@@ -91,6 +92,9 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
             mode(view,value);
             break;
         }
+        case Action::Sort:
+            if (!o.listing.order(value)) invalid();
+            break;
         case Action::Json:
             if (assigned && value!="v1" && value!="v2") invalid();
             version(value!="v1");
@@ -158,6 +162,9 @@ Options parse(const std::vector<std::string> &args,const Command *&current) {
             throw std::invalid_argument("--source-map and --detail require --explain or --session");
     }
     if (o.mode==Mode::Explain) o.mode=o.detail;
+    std::string_view selector=o.address;
+    if (auto error=o.listing.parse(o.mode,selector); !error.empty()) throw std::invalid_argument(error);
+    if (selector.size()!=o.address.size()) o.address=std::string(selector);
     if (o.address=="-") o.json=true;
     o.v2=o.json && json_version.value_or(true);
     if (o.modules && (o.paths || !o.search.module.empty()))
@@ -207,6 +214,7 @@ int search(const Options &o) {
         std::cout<<"],\"limited\":"<<(s.limit_reached ? "true" : "false")<<",\"next\":null";
         v2_coverage(std::cout,"searched",{},{
             s.partial ? "incomplete image" : "",
+            s.module_only ? "minidump: searched main module only, use --module=NAME for another module" : "",
             s.unreadable ? "unreadable input files" : "",
             s.limit_reached ? "match limit reached" : ""});
         std::cout<<"}\n";
@@ -216,6 +224,8 @@ int search(const Options &o) {
         if (o.v2) std::cerr<<v2_version<<',';
         std::cerr<<"\"warning\":\"partial_search\",";
     };
+    if (s.module_only && !o.json)
+        std::cerr<<"Minidump search covers the main module only. Select another with --module=NAME.\n";
     if (s.partial) {
         if (o.json) {
             warning();
@@ -231,7 +241,7 @@ int search(const Options &o) {
         } else std::cerr << "Search incomplete: unreadable=" << s.unreadable << "  first=" << path << '\n';
     }
     if (!o.json) {
-        std::cout << (s.limit_reached ? "Search limit reached: files=" : s.unreadable ? "Search partial: files=" : "Search complete: files=") << s.files
+        std::cout << (s.limit_reached ? "Search limit reached: files=" : (s.unreadable || s.partial || s.module_only) ? "Search partial: files=" : "Search complete: files=") << s.files
                        << (s.limit_reached ? " input_file_bytes=" : " bytes=") << s.bytes << " matches=" << s.matches << '\n';
     }
     return s.matches ? 0 : 1;
@@ -300,11 +310,11 @@ int run(Options o) {
         if (o.header) {
             if (o.modules) print_modules(input.bytes(),o.json,o.limit,o.skip,o.v2);
             else print_header(input.bytes(),o.json,dump_query_selector(input.bytes(),o.search.module,o.address),
-                              o.paths ? o.limit : 0,o.skip,o.v2);
+                              o.paths ? o.limit : 0,o.skip,o.v2,std::cout,&o.path);
             return 0;
         }
         if (o.mode==Mode::None && o.project.empty() && o.search.module.empty() && !default_entry_view(input.bytes())) {
-            print_header(input.bytes(),o.json,{},0,0,o.v2);
+            print_header(input.bytes(),o.json,{},0,0,o.v2,std::cout,&o.path);
             return 0;
         }
     }
@@ -325,8 +335,10 @@ int run(Options o) {
         if (o.all_rows) return write_full_listing(lookup,request.location,o.json,o.v2);
         request.source_map=o.source!=SourceMap::Off;
         request.handler_owner=o.v2;
+        request.split_blocks=o.v2;
+        o.listing.apply(request);
         return lookup(request);
-    },o.gpu,o.search.ignore_case,o.project,o.search.module,o.address);
+    },o.gpu,o.search.ignore_case,o.project,o.search.module,o.address,o.json && !o.v2);
     if (!answer.error.empty()) throw std::runtime_error(answer.error);
     if (stream || o.all_rows) return 0;
     if (o.json) {
@@ -340,6 +352,7 @@ int run(Options o) {
             if (item.resume_rva) std::cout << "resume_from 0x" << std::hex << *item.resume_rva << std::dec << '\n';
             if (item.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip)+o.limit << '\n';
         }
+        if (!answer.entry_hint.empty()) std::cout<<answer.entry_hint<<'\n';
         if (!answer.byte_dump.empty()) std::cout << answer.byte_dump << '\n';
         if (o.mode==Mode::Fields) group_field_condition(answer.lines);
         if (answer.selected_call) write_native_lines({&*answer.selected_call,1},false);
@@ -381,6 +394,7 @@ int main(int argc, char **argv) {
                 (arg.substr(eq+1)=="-" || (spec->mode==Mode::Assembly && arg.ends_with(":-")))));
     });
     bool v2=implicit_json && !enabled("--json=v1");
+    if (enabled("--help=project")) { help("project",v2); return 0; }
     if (enabled("--help") || enabled("--help=commands") || enabled("--help=json")) {
         help(enabled("--help=json") ? "json" : enabled("--help=commands") ? "commands" : "",v2);
         return 0;
@@ -388,13 +402,14 @@ int main(int argc, char **argv) {
     if (enabled("--version")) { std::cout<<"dfa " DFA_VERSION "\n"; return 0; }
     bool json_errors=implicit_json;
     std::string_view stage="argument_parsing";
-    std::string input;
+    std::string input,project;
     const Command *command=nullptr;
     try {
         auto options=parse(args,command);
         v2=options.v2;
         json_errors=options.json;
         input=dfa::path_utf8(options.path);
+        project=dfa::path_utf8(options.project);
         if (!options.snapshot.empty()) stage="dump_image";
         else if (!options.search.needle.empty()) stage="search";
         else if (options.header) stage="header";
@@ -404,6 +419,11 @@ int main(int argc, char **argv) {
         if (!std::cout) { stage="output"; throw std::runtime_error("standard output write failed"); }
         return status;
     } catch (const std::exception &e) {
+        if (!project.empty() && std::string_view(e.what()).starts_with("project: ")) {
+            input=project;
+            stage="project";
+            command=CommandRegistry::named("project");
+        }
         if (!std::cout) stage="output";
         const auto code=stage=="argument_parsing" ? 2 : stage=="output" ? 4 : 3;
         if (json_errors || v2) std::cerr<<json_error(code,stage,e.what(),v2,input,command)<<'\n';

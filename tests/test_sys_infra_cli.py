@@ -59,7 +59,7 @@ def check(exe, root):
     grammar = registry["commands"]
     names = [c["name"] for c in grammar]
     assert len(names) == len(set(names))
-    assert {"functions", "symbols", "switches", "exports", "region", "detail", "source-map"} <= set(names)
+    assert {"list", "sort", "functions", "symbols", "switches", "exports", "region", "detail", "source-map"} <= set(names)
     assert [item["name"] for item in registry["experimental"]] == ["gpu"]
     assert "gpu" not in names
     removed = {"ghidra": "=entry", "report-lang": "=zh", "header-first": "", "json-v2": "",

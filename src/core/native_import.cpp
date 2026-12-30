@@ -1129,8 +1129,14 @@ std::optional<std::pair<std::uint32_t,std::uint32_t>> Image::export_window(std::
     return std::pair{*start,*start+static_cast<std::uint32_t>(size)};
 }
 
-std::optional<std::uint32_t> Image::export_rva(std::string_view name) const {
-    if (symbols) return symbols->load(*this).resolve(name);
+Image::ExportLookup Image::lookup_export(std::string_view name) const {
+    if (symbols) {
+        const auto &table=symbols->load(*this);
+        const auto result=table.resolve(name);
+        if (result) return {result,{},false};
+        const auto matches=table.prefix(name);
+        return {{},{},matches.size()>1 && matches[1].first==name};
+    }
     const auto dir = xref_dirs.exports;
     if (!dir.present || dir.size < 40 || name.empty()) return {};
     const auto header = at(dir.rva);
@@ -1154,16 +1160,43 @@ std::optional<std::uint32_t> Image::export_rva(std::string_view name) const {
         if (name_at(mid) < name) lo = mid+1;
         else hi = mid;
     }
-    if (lo == count || name_at(lo) != name || (lo+1 < count && name_at(lo+1) == name)) return {};
-    const auto index = integer<std::uint16_t>(ordinals.data()+2ull*lo);
-    if (index >= functions) return {};
-    const auto rva = integer<std::uint32_t>(addresses.data()+4ull*index);
-    if (!rva || rva>=pe.image_size || (rva>=dir.rva && rva-dir.rva<dir.size)) return {};
-    if (!at(rva).empty()) return rva;
+    if (lo == count || name_at(lo) != name) return {};
+    const auto binding=[&](std::uint32_t row) {
+        const auto index=integer<std::uint16_t>(ordinals.data()+2ull*row);
+        return index<functions ? integer<std::uint32_t>(addresses.data()+4ull*index) : 0u;
+    };
+    const auto forwarded=[&](std::uint32_t target) {
+        if (target<dir.rva || target-dir.rva>=dir.size) return std::string_view{};
+        const auto mapped=at(target);
+        const auto limit=std::min<std::size_t>({4096,mapped.size(),dir.size-(target-dir.rva)});
+        if (!limit) return std::string_view{};
+        const auto *name=reinterpret_cast<const char *>(mapped.data());
+        const auto *end=static_cast<const char *>(std::memchr(name,0,limit));
+        if (!end) return std::string_view{};
+        const std::string_view destination(name,end);
+        const auto dot=destination.rfind('.');
+        if (dot==destination.npos || !dot || dot+1==destination.size() ||
+            !std::ranges::all_of(destination.substr(0,dot),identifier_character)) return std::string_view{};
+        const auto symbol=destination.substr(dot+1);
+        if (symbol.front()=='#') {
+            if (symbol.size()==1 || !std::ranges::all_of(symbol.substr(1),[](char c){return c>='0' && c<='9';}))
+                return std::string_view{};
+        } else if (!std::ranges::all_of(symbol,identifier_character)) return std::string_view{};
+        return destination;
+    };
+    const auto rva=binding(lo);
+    if (!rva || rva>=pe.image_size) return {};
+    const auto forwarder=forwarded(rva);
+    for (++lo;lo<count && name_at(lo)==name;++lo) {
+        const auto other=binding(lo);
+        if (other!=rva && (forwarder.empty() || forwarded(other)!=forwarder)) return {{},{},true};
+    }
+    if (rva>=dir.rva && rva-dir.rva<dir.size) return {{},forwarder,false};
+    if (!at(rva).empty()) return {rva,{},false};
     // Exported zero-initialized storage has an address and incoming references
     // even when the loader supplies every byte at runtime.
     for (const auto &s : pe.sections) {
-        if (rva>=s.rva && rva-s.rva>=s.raw_size && rva-s.rva<s.vsize) return rva;
+        if (rva>=s.rva && rva-s.rva>=s.raw_size && rva-s.rva<s.vsize) return {rva,{},false};
     }
     return {};
 }

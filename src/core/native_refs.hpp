@@ -136,6 +136,7 @@ class ReferenceIndex {
         explicit StoredRun(std::vector<std::uint8_t> bytes) : local(std::move(bytes)) {}
         std::optional<MappedFile> mapping;
         std::vector<std::uint8_t> local;
+        std::span<const std::uint8_t> index_body;
         bool valid() const { return !local.empty() || (mapping && mapping->valid()); }
         std::span<const std::uint8_t> bytes() const {
             return mapping ? mapping->bytes() : std::span<const std::uint8_t>(local);

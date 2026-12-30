@@ -126,6 +126,12 @@ inline void write_native_lines(std::span<const NativeLine> lines,bool json,bool 
             buffer+=",\"text\":\"";
             append_json_text(buffer,line.text);
             buffer+='"';
+            if (format.v2 && !format.compact && !line.raw_name.empty() &&
+                (line.text!=line.raw_name || line.raw_name.starts_with('_') || line.raw_name.starts_with('?'))) {
+                buffer+=",\"raw_name\":\"";
+                append_json_text(buffer,line.raw_name);
+                buffer+='"';
+            }
             if (line.has_sources && !sources.empty()) {
                 append_source_map(buffer,sources.front(),line.rva,format.source,format.v2);
                 sources=sources.subspan(1);
@@ -202,6 +208,8 @@ inline void write_native_json(const NativeAnswer &answer,NativeMode mode,std::ui
         if (format.handles.first)
             std::cout<<"\"first_handle\":\""<<format.handles.prefix<<format.handles.first<<"\",";
     }
+    if (v2 && !answer.entry_hint.empty())
+        std::cout<<"\"entry_hint\":\""<<cli_json_escape(answer.entry_hint)<<"\",";
     bool limited=answer.limited;
     bool partial_member=false;
     if (batch) {
@@ -268,6 +276,8 @@ inline void write_native_json(const NativeAnswer &answer,NativeMode mode,std::ui
         std::cout<<",\"next_skip\":"<<next;
     }
     if (answer.resume_rva) std::cout<<",\"resume_from\":\""<<hex_address(*answer.resume_rva)<<'"';
+    if (v2 && answer.resume_rva && has_sources(mode))
+        std::cout<<",\"resume_with\":\"--from="<<hex_address(*answer.resume_rva)<<'"';
     if (!batch && !bytes && !search) {
         // Never add a token for the one-word assembly scope. V2 answers
         // are independently decodable even across asynchronous responses.

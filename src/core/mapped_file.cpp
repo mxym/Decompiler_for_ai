@@ -15,6 +15,7 @@
 #endif
 #include <windows.h>
 #include "content_stamp.hpp"
+#include "mapped_file_path.hpp"
 #include "dfa/path_utf8.hpp"
 #include "search_disk_win.hpp"
 #include <atomic>
@@ -55,7 +56,7 @@ std::optional<std::filesystem::file_time_type> native_write_time(std::int64_t se
 MappedFile::MappedFile(const std::filesystem::path& path) {
     metadata_.path=path;
 #ifdef _WIN32
-    HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    HANDLE f=CreateFileW(windows_input_path(path).c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(f==INVALID_HANDLE_VALUE){error_=win32_failure("CreateFileW",GetLastError());return;} file_=f;
     BY_HANDLE_FILE_INFORMATION info{};
     SetLastError(ERROR_SUCCESS);

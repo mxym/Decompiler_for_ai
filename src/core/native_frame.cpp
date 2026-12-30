@@ -676,7 +676,7 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,const Fu
             // first instruction is a save. Keep instruction comments,
             // stand-alone labels and all secondary entries anchored.
             const bool signature=it==code.ops.begin() && !op.incoming && image.project &&
-                image.project->return_width(ip) && image.project->comment(ip).empty();
+                image.project->return_width(ip) && (!image.legacy_text || image.project->comment(ip).empty());
             if (op.folded || op.loop_head || op.loop_latch ||
                 (op.non_branch_entry && !(recursive && it==code.ops.begin())) || code.transfers.contains(ip) ||
                 (!signature && marked(image,ip)) ||

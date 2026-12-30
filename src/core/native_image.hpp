@@ -2,6 +2,7 @@
 
 #include "dfa/pe.hpp"
 #include "dfa/minidump.hpp"
+#include "lifecycle_roots.hpp"
 #include "native_elf.hpp"
 #include "native_macho.hpp"
 #include "native_pdb.hpp"
@@ -51,6 +52,7 @@ struct NoReturnImports {
 };
 
 struct Image {
+    bool legacy_text=false; // Fixed for this image/session, never changed by a page request.
     std::span<const std::uint8_t> bytes;
     PeDirectoryInfo import_directory;
     PeXrefDirectories xref_dirs;
@@ -59,6 +61,8 @@ struct Image {
     std::unique_ptr<NativeSymbols> symbols;
     std::unique_ptr<NativeSymbols> coff;
     std::unique_ptr<const Project> project;
+    mutable std::once_flag lifecycle_once;
+    mutable LifecycleRoots lifecycle;
     // File-backed images borrow the session path for adjacent PDB lookup.
     // A dump has no adjacent image file.
     const std::filesystem::path *input_path=nullptr;
@@ -295,7 +299,13 @@ struct Image {
         if (r.ec != std::errc{} || r.ptr != end) return {};
         return n;
     }
-    std::optional<std::uint32_t> export_rva(std::string_view name) const;
+    struct ExportLookup {
+        std::optional<std::uint32_t> rva;
+        std::string_view forwarder;
+        bool ambiguous=false;
+    };
+    ExportLookup lookup_export(std::string_view name) const;
+    std::optional<std::uint32_t> export_rva(std::string_view name) const { return lookup_export(name).rva; }
     std::optional<std::uint32_t> from_offset(std::uint64_t offset) const {
         if (offset >= bytes.size()) return {};
         std::optional<std::uint32_t> found;
@@ -324,7 +334,13 @@ struct Image {
         const auto original = value;
         if (value.starts_with("sym:")) {
             const auto name=value.substr(4);
-            if (!symbols) return coff_rva(name);
+            if (!symbols) {
+                if (coff) {
+                    const auto matches=coff->load(*this).prefix(name);
+                    if (!matches.empty() && matches.front().first==name) return coff_rva(name);
+                }
+                return export_rva(name);
+            }
             const auto plain=export_rva(name);
             if (plain || !is_elf() || name.find('@')==name.npos) return plain;
             const auto &table=symbols->load(*this);
@@ -375,7 +391,7 @@ struct Image {
         if (!offset) {
             if (n < pe.image_size)
                 return static_cast<std::uint32_t>(n);
-            return explicit_rva || symbol || decimal ? std::nullopt : from_va(n);
+            return explicit_rva || symbol || decimal || is_elf() ? std::nullopt : from_va(n);
         }
         return from_offset(n);
     }

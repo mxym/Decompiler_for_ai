@@ -7,6 +7,9 @@ namespace dfa::native {
 // Optional local CodeView metadata. A matching PDB only affects presentation.
 class PdbTypes {
 public:
+    enum class Status { Missing, Incomplete, Loaded };
+    Status status() const { return status_; }
+    static std::string_view status_name(Status status);
     bool matches_public(const Image &image,std::uint32_t entry,std::string_view decorated,
                         std::string_view declared) const;
     // The contributing module omitted its symbol stream. A matching
@@ -28,6 +31,7 @@ public:
     std::string alternatives(std::uint32_t list,unsigned bytes,unsigned within,unsigned bits) const;
 
 private:
+    Status status_=Status::Missing;
     struct State;
     std::unique_ptr<State> state;
 };

@@ -99,7 +99,8 @@ std::size_t SessionSearch::page_end(std::size_t at) const {
 bool SessionSearch::emit(NativeAnswer &out, unsigned k, std::size_t at, unsigned limit) {
     auto found=search_detail::TextHit{at,patterns[k]->size(),k};
     if (patterns[k]->projected()) {
-        found=search_detail::wide_payload(data,at,patterns[k]->size());
+        found=search_detail::wide_payload(data,at,patterns[k]->size(),
+            search_detail::ByteOrder::detect(data,0,file_offset));
         if (!found || found.at<next[k]) return false;
     }
     if (out.hits.empty())
@@ -807,7 +808,8 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
         if (!out.hits.empty() && out.hits.size()<limit && end<data.size() &&
             patterns[1]->projected() && next[1]<end && patterns[1]->size()<=data.size()-end &&
             !data[end-1] && patterns[1]->matches(data.data()+end)) {
-            const auto hit=search_detail::wide_payload(data,end,patterns[1]->size());
+            const auto hit=search_detail::wide_payload(data,end,patterns[1]->size(),
+            search_detail::ByteOrder::detect(data,0,file_offset));
             if (hit && hit.at==end-1) {
                 next[1]=hit.at+hit.size;
                 out.hits.push_back({file_offset+hit.at,"utf16be",false,static_cast<std::uint32_t>(hit.size)});
@@ -840,7 +842,8 @@ bool SessionSearch::nearby_hit(std::size_t first,std::size_t size) const {
     if (text_) return text_->visit(data,first,end,[](auto,auto,auto,auto){return true;},text_next_);
     return visit_hits(data,0,first,end,[&](unsigned k,std::size_t pos) {
         if (!patterns[k]->projected()) return true;
-        const auto hit=search_detail::wide_payload(data,pos,patterns[k]->size());
+        const auto hit=search_detail::wide_payload(data,pos,patterns[k]->size(),
+            search_detail::ByteOrder::detect(data,0,file_offset));
         return hit && hit.at>=next[k];
     });
 }
@@ -934,7 +937,7 @@ bool SessionSearch::scan_text_window(NativeAnswer &out,std::span<const std::uint
         if (out.hits.size()<limit) return false;
         cursor=at;
         return true;
-    },eligible,search_detail::ByteOrder::detect(data,base));
+    },eligible,search_detail::ByteOrder::detect(data,base,file_offset));
     if (!filled) cursor=end;
     return filled;
 }
@@ -987,7 +990,8 @@ NativeAnswer SessionSearch::scan_text(std::string_view word,unsigned limit,bool 
             pool().each_index(n,[&](std::size_t i) noexcept {
                 const auto lo=cursor+i*step;
                 earliest[i]=stop;
-                text.visit(data,lo,lo+step,[&](auto at,auto,auto,auto){earliest[i]=at;return true;});
+                text.visit(data,lo,lo+step,[&](auto at,auto,auto,auto){earliest[i]=at;return true;},
+                           {},search_detail::ByteOrder::detect(data,0,file_offset));
             });
             const auto first=*std::min_element(earliest.begin(),earliest.begin()+n);
             observe(data,0,cursor,first,true);

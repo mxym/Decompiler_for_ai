@@ -4,7 +4,7 @@ namespace dfa::native {
 struct ElfRelocations {
     std::vector<ElfRelativePointer> pointers;
     std::vector<ElfClassBinding> class_bindings;
-    std::vector<std::uint32_t> roots;
+    LifecycleRoots roots;
     // A symbol in a relocation describes the requested name, not the
     // final definition selected by the loader.
     struct Binding { std::uint32_t slot; bool imported_function; std::string_view name; };
@@ -12,11 +12,12 @@ struct ElfRelocations {
     // Merged half-open intervals, including non-pointer writes.
     std::vector<std::pair<std::uint32_t,std::uint32_t>> writes;
     std::uint64_t relro=0,relro_end=0;
-    bool valid=false,arrays=true,dynamic=false;
+    bool valid=false,dynamic=false;
 };
 
 namespace {
 using namespace elf_detail;
+using Source=LifecycleSource;
 
 bool untouched(const ElfRelocations &data,U32 slot,U32 bytes) {
     const auto &rows=data.writes;
@@ -51,6 +52,9 @@ struct Loader {
     // Fewer than 2^28 dynamic symbols fit in the RVA space. Keep
     // relocation evidence in the symbol word during the one loader pass.
     static constexpr U32 absolute=1u<<31,plus16=1u<<30,global=1u<<29,procedure=1u<<28;
+    // These two binding bits are never combined for an ordinary symbol.
+    static constexpr U32 irelative=absolute|procedure;
+    static constexpr unsigned array_bytes_limit=8u<<20;
     struct Write { U32 begin,end,pointee,symbol; };
     std::vector<Write> writes;
 
@@ -115,14 +119,20 @@ struct Loader {
         if (!count) return true;
         if (count%24 || count/24>max_records || !tags[at] ||
             (at==Rela ? tags[RelaEnt]!=24 : tags[PltType]!=Rela)) return false;
-        auto rows=mapped(tags[at],count);
-        if (rows.empty()) return false;
+        const auto rows=mapped(tags[at],count);
+        return !rows.empty() && rela_rows(rows,at);
+    }
+    bool rela_rows(Bytes rows,Tag at) {
+        if (rows.size()%24 || rows.size()/24>max_records) return false;
         for (;!rows.empty();rows=rows.subspan(24)) {
             const auto va=field<U64>(rows,0),addend=field<U64>(rows,16);
             const auto type=field<U32>(rows,8),symbol=field<U32>(rows,12);
             if (!type) continue;
             if (type==8 && !symbol && at==Rela) { // R_X86_64_RELATIVE
                 if (!add(va,8,image.from_va(addend).value_or(UINT32_MAX))) return false;
+            } else if (type==37) { // R_X86_64_IRELATIVE names the resolver, not its result.
+                const auto resolver=!symbol ? image.from_va(addend) : std::nullopt;
+                if (!add(va,8,resolver.value_or(UINT32_MAX),irelative)) return false;
             } else if (type==5) { // COPY can overwrite several consecutive slots
                 if (!symbol || symbol>=symbols.size()/24 ||
                     !add(va,std::max<U64>(8,field<U64>(symbols,std::size_t(symbol)*24+16)))) return false;
@@ -171,6 +181,12 @@ struct Loader {
     }
     bool relocate() {
         if (!rela(Rela,RelaSize) || !rela(JumpRel,PltSize)) return false;
+        if (!out.dynamic && field<U16>(image.bytes,16)==2) {
+            for (const auto &section:image.symbols->elf_loader_sections) {
+                if (section.type!=4) continue;
+                if (!rela_rows(image.at(section.rva).first(section.size),JumpRel)) return false;
+            }
+        }
         if (tags[Got] && tags[PltSize] && !add(tags[Got],24)) return false;
         if (const auto size=tags[RelrSize]) {
             if (size%8 || size/8>max_records || !tags[Relr] || tags[RelrEnt]!=8) return false;
@@ -191,6 +207,11 @@ struct Loader {
             if (!merged.empty() && merged.back().second>=w.begin)
                 merged.back().second=std::max(merged.back().second,w.end);
             else merged.emplace_back(w.begin,w.end);
+            if (w.symbol==irelative) {
+                if (left || right || (w.begin&7) || !data_slot(w.begin) ||
+                    !root(w.pointee,Source::ElfIrelative,w.begin)) out.roots.complete=false;
+                continue;
+            }
             if (left || right || w.end-w.begin!=8 || (w.begin&7) || image.at(w.begin).size()<8 ||
                 !image.at(w.begin,true).empty()) continue;
             if (w.pointee!=UINT32_MAX) {
@@ -217,32 +238,51 @@ struct Loader {
         return true;
     }
 
-    void root(std::optional<U32> target) {
-        if (target && !image.at(*target,true).empty()) out.roots.push_back(*target);
+    bool data_slot(U32 rva) const {
+        const auto &mappings=image.pe.sections;
+        const auto next=std::ranges::upper_bound(mappings,rva,{},&PeSection::rva);
+        if (next==mappings.begin()) return false;
+        const auto &section=*std::prev(next);
+        return !(section.characteristics&0x20000000u) && U64(rva)-section.rva+8<=section.vsize;
     }
-    bool array(Tag addr,Tag length) {
-        const auto size=tags[length];
-        if (!size) return true;
-        if (!tags[addr] || size%8 || size>(8u<<20) || tags[addr]%8) return false;
-        auto words=mapped(tags[addr],size);
-        const auto rva=image.from_va(tags[addr]);
-        if (words.empty() || !rva) return false;
-        const bool fixed=field<U16>(image.bytes,16)==2;
-        for (U32 offset=0;offset<size;offset+=8) {
-            if (const auto p=lookup(out.pointers,*rva+offset)) root(p->target);
-            else if (fixed && untouched(out,*rva+offset,8)) root(image.from_va(field<U64>(words,offset)));
-        }
+    bool root(std::optional<U32> target,Source source,std::optional<U32> slot={}) {
+        if (!target || image.at(*target,true).empty()) return false;
+        out.roots.entries.push_back({*target,source,slot});
         return true;
+    }
+    bool array(U32 rva,Bytes words,Source source,bool fixed) {
+        if (words.empty() || words.size()%8 || words.size()>array_bytes_limit || rva%8) return false;
+        bool complete=true;
+        for (U32 offset=0;offset<words.size();offset+=8) {
+            const auto slot=rva+offset;
+            if (const auto p=lookup(out.pointers,slot)) complete&=root(p->target,source,slot);
+            else if (fixed && untouched(out,slot,8)) {
+                if (const auto va=field<U64>(words,offset)) complete&=root(image.from_va(va),source,slot);
+            } else if (field<U64>(words,offset) || !untouched(out,slot,8)) complete=false;
+        }
+        return complete;
+    }
+    bool dynamic_array(Tag addr,Tag length,Source source) {
+        const auto size=tags[length];
+        if (!size) return !tags[addr] || (seen&(U64{1}<<length));
+        const auto rva=image.from_va(tags[addr]);
+        return tags[addr] && rva && array(*rva,mapped(tags[addr],size),source,field<U16>(image.bytes,16)==2);
     }
     bool read() {
         if (!read_tags() || !relocate()) return false;
-        if (tags[Init]) root(image.from_va(tags[Init]));
-        if (tags[Fini]) root(image.from_va(tags[Fini]));
-        if (!array(Preinit,PreinitSize) || !array(InitArray,InitSize) || !array(FiniArray,FiniSize))
-            out.arrays=false;
-        auto &roots=out.roots;
-        std::sort(roots.begin(),roots.end());
-        roots.erase(std::unique(roots.begin(),roots.end()),roots.end());
+        if (tags[Init]) out.roots.complete&=root(image.from_va(tags[Init]),Source::ElfInit);
+        if (tags[Fini]) out.roots.complete&=root(image.from_va(tags[Fini]),Source::ElfFini);
+        out.roots.complete&=dynamic_array(Preinit,PreinitSize,Source::ElfPreinitArray);
+        out.roots.complete&=dynamic_array(InitArray,InitSize,Source::ElfInitArray);
+        out.roots.complete&=dynamic_array(FiniArray,FiniSize,Source::ElfFiniArray);
+        if (!out.dynamic && field<U16>(image.bytes,16)==2) {
+            for (const auto &section:image.symbols->elf_loader_sections) {
+                if (section.type<14) continue;
+                const auto source=section.type==14 ? Source::ElfInitArray :
+                    section.type==15 ? Source::ElfFiniArray : Source::ElfPreinitArray;
+                out.roots.complete&=array(section.rva,image.at(section.rva).first(section.size),source,true);
+            }
+        }
         return true;
     }
 };
@@ -295,12 +335,13 @@ std::optional<ElfRelativePointer> elf_loaded_pointer(const Image &image,std::uin
     if (!target) return {};
     return ElfRelativePointer{slot,*target,elf_relro(image,slot,8) || image.readonly_section(slot,8)};
 }
-std::span<const std::uint32_t> elf_array_roots(const Image &image) {
-    return loaded(image).roots;
+const LifecycleRoots &elf_lifecycle_roots(const Image &image) {
+    static const LifecycleRoots incomplete{{},false};
+    const auto &data=loaded(image);
+    return data.valid ? data.roots : incomplete;
 }
 bool elf_loader_complete(const Image &image) {
-    const auto &data=loaded(image);
-    return data.valid && data.arrays;
+    return elf_lifecycle_roots(image).complete;
 }
 bool elf_unrelocated(const Image &image,std::uint32_t slot,std::uint32_t bytes) {
     const auto &data=loaded(image);

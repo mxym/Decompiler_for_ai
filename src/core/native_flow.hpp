@@ -56,6 +56,7 @@ struct BodyFormat {
     // Ordinary result handles may select any *mapped* instruction.
     // They have no effect on the proof required by the call: selector.
     bool focus_source=false;
+    bool split_blocks=false;
     bool maps_input() const { return source_map || focus_source; }
 };
 inline constexpr std::string_view no_call_row="no verified direct call row at this address";
@@ -125,6 +126,8 @@ public:
     NativeAnswer assembly(FlowRange range, unsigned limit, unsigned skip,const FunctionCode *recent=nullptr);
     // The view remains valid until the next flow query in this session.
     const FlowListing *body_listing(FlowRange range,bool prepare);
+    // Unlike the optional body shortcut, metrics also need short leaves.
+    const FlowListing &catalog_listing(FlowRange range);
     InstructionPosition position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start=nullptr,
                                  InstructionNeighbors *nearby=nullptr);
     NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent=nullptr,

@@ -52,14 +52,20 @@ void metadata_roots(const Image &image, Stats &s, Seed seed) {
         for (const auto rva:image.executable_exports())
             if (seed(rva)) ++s.exports;
         if (image.is_elf()) {
-            // ELF uses the two PE-only metadata counters for array and
-            // landing-pad roots. No ordinary incoming edge is implied.
-            Request::check();
-            for (const auto rva:elf_array_roots(image)) {
-                if (seed(rva)) ++s.tls;
-                else s.issues|=BadElfLoader;
+            // Keep the array counter address-based while seeding all
+            // independently witnessed loader entries, including resolvers.
+            const auto &roots=lifecycle_roots(image);
+            std::optional<std::uint32_t> last_counted;
+            for (const auto &root:roots.entries) {
+                Request::check();
+                if (!seed(root.rva)) s.issues|=BadElfLoader;
+                else if (root.source!=LifecycleSource::ElfIfunc && root.source!=LifecycleSource::ElfIrelative &&
+                         last_counted!=root.rva) {
+                    last_counted=root.rva;
+                    ++s.tls;
+                }
             }
-            if (!elf_loader_complete(image)) s.issues|=BadElfLoader;
+            if (!roots.complete) s.issues|=BadElfLoader;
             Request::check();
             for (const auto rva:elf_landing_roots(image)) {
                 if (seed(rva)) ++s.guard;
@@ -166,24 +172,15 @@ void metadata_roots(const Image &image, Stats &s, Seed seed) {
         }
     }
 
-    const auto &tls = image.xref_dirs.tls;
-    if (tls.rva || tls.size) {
-        const auto header = table(tls);
-        if (header.size() < 40) s.issues |= BadTls;
-        else if (xref::load_word<std::uint64_t>(header.data() + 24)) {
-            const auto entries = va_table(header.data() + 24);
-            const auto bound = entries.size() / 8;
-            std::size_t i = 0;
-            for (; i < bound; ++i) {
-                const auto va = xref::load_word<std::uint64_t>(entries.data() + i * 8);
-                if (!va) break;
-                const auto addr = image.from_va(va);
-                if (addr && seed(*addr)) ++s.tls;
-                else s.issues |= BadTls;
-            }
-            if (i == bound) s.issues |= BadTls;
-        }
+    const auto &roots=lifecycle_roots(image);
+    for (const auto &root:roots.entries) {
+        Request::check();
+        const bool callback=root.source==LifecycleSource::PeTls;
+        if (!seed(root.rva)) s.issues|=callback ? BadTls : BadCrt;
+        else if (callback) ++s.tls;
     }
+    if (!roots.tls_complete) s.issues|=BadTls;
+    if (!roots.crt_complete) s.issues|=BadCrt;
 
     const auto &cfg = image.xref_dirs.load_config;
     if (cfg.rva || cfg.size) {
@@ -1217,9 +1214,9 @@ void ReferenceIndex::expose(const std::shared_ptr<const StoredRun> &stored,
                             const std::shared_ptr<const xref::EncodedIndex> &index,std::uint32_t region) {
     const auto before=snapshot_.load();
     if (before && before->stored==stored && before->index==index && before->region==region) return;
-    // A region has a trailing integrity digest. Readers borrow exactly
-    // the validated body while the shared mapping keeps it alive.
-    const auto bytes=stored ? (region==UINT32_MAX ? stored->bytes() : region_bytes_)
+    // Readers borrow exactly the verified body while the shared mapping
+    // keeps it alive.
+    const auto bytes=stored ? (region==UINT32_MAX ? stored->index_body : region_bytes_)
                             : std::span<const std::uint8_t>{};
     snapshot_.store(std::make_shared<const Snapshot>(Snapshot{stored,index,bytes,region}));
 }
@@ -1249,7 +1246,7 @@ std::vector<std::uint32_t> ReferenceIndex::external_entries(const Image &image,s
         if (!budget--) return {};
         constexpr unsigned limit=64;
         auto refs=ready ? std::optional{ready->find(ip,limit,0,xref::Detail::Compact)} :
-            xref::EncodedIndex::from_disk(bytes,ip,limit,0,region,&image,xref::Detail::Compact);
+            xref::EncodedIndex::from_verified_disk(bytes,ip,limit,0,region,&image,xref::Detail::Compact);
         if (!refs || refs->limited || !refs->error.empty()) return {};
         bool entry=false;
         for (const auto &row:refs->lines) {
@@ -1311,27 +1308,31 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
     if (!built_) {
         if (!file.empty()) {
             if (!stored_) {
-                auto stored=std::make_shared<StoredRun>(file);
-                if (!stored->valid()) {
+                const auto open=[&] {
+                    auto stored=std::make_shared<StoredRun>(file);
+                    if (!stored->valid()) return false;
+                    const auto directory=xref::EncodedIndex::checked_directory(stored->bytes());
+                    if (directory.empty()) {
+                        stored->index_body=xref::EncodedIndex::checked_index(stored->bytes());
+                        if (stored->index_body.empty()) return false;
+                    }
+                    // Commit the owner and the verified view together.
+                    stored_=std::move(stored);
+                    directory_=directory;
+                    return true;
+                };
+                if (!open()) {
                     build_lock.emplace(file);
                     xref::Request::check();
                     // A peer can publish between our first open and lock
                     // acquisition, even when the exclusive lock is uncontended.
-                    stored=std::make_shared<StoredRun>(file);
-                }
-                if (stored->valid()) {
-                    // Commit the owner and the view together. A cancelled
-                    // integrity check must leave both in their old state.
-                    const auto directory=xref::EncodedIndex::checked_directory(stored->bytes());
-                    stored_=std::move(stored);
-                    directory_=directory;
-                    build_lock.reset();
+                    if (open()) build_lock.reset();
                 }
             }
             if (!directory_.empty()) {
                 if (auto answer = xref::EncodedIndex::empty_region(directory_, id, detail)) return std::move(*answer);
-            } else if (stored_ && stored_->valid()) {
-                if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip, false, &image, detail, selection)) {
+            } else if (stored_) {
+                if (auto answer = xref::EncodedIndex::from_verified_disk(stored_->index_body, target, limit, skip, false, &image, detail, selection)) {
                     expose(stored_,{});
                     return std::move(*answer);
                 }
@@ -1417,14 +1418,15 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
             retry_full_=!regional_ && !index.save(file);
             xref::Request::check();
             if (!regional_ && !retry_full_) {
-                stored_=std::make_shared<StoredRun>(file);
-                if (stored_->valid()) {
-                    if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip, false, &image, detail, selection)) {
+                auto stored=std::make_shared<StoredRun>(file);
+                if (stored->valid()) {
+                    stored->index_body=xref::EncodedIndex::checked_index(stored->bytes());
+                    if (auto answer = xref::EncodedIndex::from_verified_disk(stored->index_body, target, limit, skip, false, &image, detail, selection)) {
+                        stored_=std::move(stored);
                         expose(stored_,{});
                         return std::move(*answer);
                     }
                 }
-                stored_.reset();
             }
         }
         built_ = std::make_shared<xref::EncodedIndex>(std::move(index));

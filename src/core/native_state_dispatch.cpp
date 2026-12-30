@@ -321,7 +321,7 @@ bool evaluate(const FunctionOp &op,Values &values,std::uint32_t &flags) {
         if (!result.full()) return false;
         if (m!=ZYDIS_MNEMONIC_NOT) {
             auto states=branch::produced(m,a.size,left,right,false);
-            if (m!=ZYDIS_MNEMONIC_NEG) states&=xref::conditions::forget(flags,~ZYDIS_CPUFLAG_CF);
+            if (m!=ZYDIS_MNEMONIC_NEG) states&=xref::conditions::forget(flags,~ZyanU32{ZYDIS_CPUFLAG_CF});
             flags=states;
         }
         return values.put(a,ins.address_width,result.value);

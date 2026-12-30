@@ -139,7 +139,7 @@ public:
                 order_=ByteOrder::detect(head);
             }
         }
-        return {order_.kind,bool((base-first_)&1)};
+        return {order_.kind,bool((base-first_)&1),bool(base&1)};
     }
 };
 

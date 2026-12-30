@@ -1,4 +1,5 @@
 #include "header_cli.hpp"
+#include "header_overview.hpp"
 #include "embedded_paths.hpp"
 #include "cli_protocol.hpp"
 #include "dfa/pe.hpp"
@@ -126,7 +127,8 @@ void print_modules(std::span<const std::uint8_t> data,bool json,std::uint32_t li
 }
 
 void print_header(std::span<const std::uint8_t> data, bool json, std::string_view module,
-                  std::uint32_t path_limit,std::uint32_t path_skip,bool v2,std::ostream &out) {
+                  std::uint32_t path_limit,std::uint32_t path_skip,bool v2,std::ostream &out,
+                  const std::filesystem::path *path) {
     const bool dump=minidump_file(data);
     if (!dump && !module.empty()) throw std::invalid_argument("--module requires a Windows minidump");
     const auto selected=dump ? read_dump_module(data,module) : DumpModule{};
@@ -134,6 +136,15 @@ void print_header(std::span<const std::uint8_t> data, bool json, std::string_vie
     const auto pe = dump ? read_dump_layout(data,selected) :
                     data.size() >= 2 && data[0]=='M' && data[1]=='Z' ? dfa::read_pe_layout(data) : dfa::PeInfo{};
     const PdbMetadata pdb(data,pe);
+    std::optional<native::Image> image;
+    std::optional<HeaderOverview> overview;
+    if ((v2 || !json) && ((pe.valid && pe.pe64 && pe.machine==0x8664) ||
+        (hint.format==PreflightFormat::ELF && data.size()>=64 && data[4]==2 && data[5]==1 &&
+         data[18]==62 && !data[19]))) {
+        image.emplace(data,module);
+        if (!dump) image->input_path=path;
+        if (image->pe.valid) overview.emplace(*image,pdb.incomplete);
+    }
     std::optional<EmbeddedPaths> paths;
     if (path_limit) paths.emplace(data,dump ? &selected : nullptr,pdb.paths,path_limit,path_skip);
     const auto format = dump ? std::string("MDMP") : pe.valid ? std::string("PE") : hint.type_hint.empty() ? std::string("unknown") : std::string(hint.type_hint);
@@ -200,6 +211,7 @@ void print_header(std::span<const std::uint8_t> data, bool json, std::string_vie
             out<<",\"at\":\""<<prefix<<hex_address(entry)<<'"';
         }
         pe_metadata(pe,data.size(),pdb,json,v2,out);
+        if (overview) overview->print(out,json);
         if (paths) {
             out << ",\"paths\":[";
             for (std::size_t i=0;i<paths->items.size();++i) {
@@ -216,7 +228,8 @@ void print_header(std::span<const std::uint8_t> data, bool json, std::string_vie
         if (v2) finish_header(out,paths && paths->more,std::uint64_t(path_skip)+path_limit,{
             weak_hint ? "low-confidence format" : "",
             dump && !pe.valid ? "missing PE header" : "",
-            pdb.incomplete ? "incomplete PDB records" : ""});
+            overview && overview->partial_roots ? "incomplete lifecycle roots" : "",
+            pdb.incomplete || (overview && overview->incomplete_pdb) ? "incomplete PDB records" : ""});
         out << "}\n";
     } else {
         out << format << "  " << data.size() << " bytes";
@@ -231,6 +244,7 @@ void print_header(std::span<const std::uint8_t> data, bool json, std::string_vie
         if (!address_kind.empty()) out << "  " << address_kind
                                              << " 0x" << std::hex << entry << std::dec;
         pe_metadata(pe,data.size(),pdb,json,v2,out);
+        if (overview) overview->print(out,json);
         out << '\n';
         if (paths) {
             for (const auto &item:paths->items)
