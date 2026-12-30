@@ -175,11 +175,18 @@ template<class Row> class AbiBlockRows {
     // Prefer fewer than 16 KiB of state per page. Keep at least four
     // rows together, with power-of-two indexing even for large states.
     static constexpr unsigned width=std::clamp(std::bit_floor(unsigned((16*1024-1)/sizeof(Row))),4u,16u);
-    std::vector<std::vector<Row>> pages;
+    using Page=std::vector<Row>;
+    // Only the vector header is inline. Select its address or the full
+    // directory once, before publishing any references to these rows.
+    Page single;
+    std::vector<Page> directory;
+    Page *const pages=directory.empty() ? &single : directory.data();
     unsigned count=0;
     const unsigned limit;
 public:
-    explicit AbiBlockRows(unsigned limit):pages(limit/width+unsigned(limit%width!=0)),limit(limit) {}
+    explicit AbiBlockRows(unsigned n):directory(n>width ? 1+(n-1)/width : 0),limit(n) {}
+    AbiBlockRows(const AbiBlockRows &)=delete;
+    AbiBlockRows &operator=(const AbiBlockRows &)=delete;
     unsigned size() const {return count;}
     Row &operator[](std::size_t i) {return pages[i/width][i%width];}
     template<class... Args> void emplace_back(Args &&...args) {
@@ -217,17 +224,19 @@ struct AbiArrivals {
     bool add(unsigned at,const State &s,unsigned capacity=Inline,Slot *slot=nullptr) {
         const auto index=unsigned(rows.size());
         if (index>=capacity || (Inline && index>=Inline)) return false;
-        if (slot) {
-            if (slot->first==none) slot->first=index;
-            else rows[slot->last].next=index;
-            slot->last=index;
-        } else {
+        if (!slot) {
             for (unsigned i=0;i<index;++i) if (rows[i].at==at) return true;
         }
         if constexpr (Inline) {
             local[index]={at,s};
             rows=std::span(local).first(index+1);
         } else rows.emplace_back(at,s);
+        // Publish the link only after the row is fully constructed.
+        if (slot) {
+            if (slot->first==none) slot->first=index;
+            else rows[slot->last].next=index;
+            slot->last=index;
+        }
         return true;
     }
 
@@ -306,7 +315,7 @@ struct AbiArrivals {
 // Transfer may select edges with project() and release held outputs via
 // resume(). Only a real incoming state makes a block reachable.
 template<class State,class Transfer,class Enter=AbiNormalEntry>
-bool abi_inputs(const FunctionCFG &cfg,unsigned start,unsigned count,State initial,
+bool abi_inputs(const FunctionCFG &cfg,unsigned start,unsigned count,const State &initial,
                 unsigned budget,Transfer &&transfer,std::vector<std::optional<State>> *inputs=nullptr,
                 Enter enter={},const AbiDispatches *shared=nullptr,unsigned storage=UINT32_MAX) {
     if (start>=count || count>cfg.blocks.size() || !budget || !storage) return false;
