@@ -251,26 +251,41 @@ bool BraunSSA::project(std::uint32_t states,unsigned &work,const Filter &edge,co
     return complete;
 }
 
-BraunSSA::Sources BraunSSA::sources() const {
+BraunSSA::Sources BraunSSA::sources(Via *via) const {
     Sources result;
+    if (via) via->sources={};
     if (values.empty()) { result.unresolved=true; return result; }
     std::vector<bool> seen(values.size());
-    std::vector<Id> pending{root()};
-    while (!pending.empty()) {
-        const auto id=pending.back();
-        pending.pop_back();
-        if (seen[id]) continue;
-        seen[id]=true;
-        const auto &v=values[id];
-        switch (v.kind) {
-        case Kind::Unknown: result.unresolved=true; break;
-        case Kind::Entry: result.from_entry=true; break;
-        case Kind::Write: result.writers.push_back(v.position); break;
-        case Kind::Phi:
-            for (auto [block,value]:inputs(id)) pending.push_back(canonical(value));
-            break;
+    std::vector<Id> pending;
+    const auto collect=[&](Id source) {
+        pending.push_back(source);
+        while (!pending.empty()) {
+            const auto id=pending.back();
+            pending.pop_back();
+            if (seen[id]) continue;
+            seen[id]=true;
+            const auto &v=values[id];
+            switch (v.kind) {
+            case Kind::Unknown: result.unresolved=true; break;
+            case Kind::Entry: result.from_entry=true; break;
+            case Kind::Write: result.writers.push_back(v.position); break;
+            case Kind::Phi:
+                for (auto [block,value]:inputs(id)) pending.push_back(canonical(value));
+                break;
+            }
         }
+    };
+    if (via && !via->exits.empty()) {
+        // Only demanded predecessor exits are materialized. Seed the
+        // marked ones before traversing the root so a collapsed phi
+        // cannot erase a path label. Each canonical input is read once.
+        std::ranges::sort(via->exits);
+        for (Id id=requested()+1;id<size();++id)
+            if (std::binary_search(via->exits.begin(),via->exits.end(),values[id].block)) collect(canonical(id));
+        via->sources=result;
+        std::ranges::sort(via->sources.writers);
     }
+    collect(root());
     std::ranges::sort(result.writers);
     return result;
 }

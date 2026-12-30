@@ -54,6 +54,47 @@ void tree_intervals() {
     }
 }
 
+// Annotating an exit must not visit more graph edges or change the
+// writer set. In particular a trivial phi can hide the selected arm.
+void marked_sources() {
+    using Step=BraunSSA::Step;
+    using Sources=BraunSSA::Sources;
+    const std::array<std::vector<unsigned>,4> pred{{{},{0,2},{0,1},{1,2}}};
+    const BraunSSA::View view{3,4,0,[](unsigned i) {return std::pair{i,i+1};},
+        [&](unsigned i) {return std::span<const unsigned>(pred[i]);}};
+    auto same=[](const Sources &a,const Sources &b) {
+        return a.from_entry==b.from_entry && a.writers==b.writers && a.unresolved==b.unresolved;
+    };
+    for (unsigned writes=0;writes<16;++writes) for (unsigned budget=0;budget<=12;++budget) {
+        auto work=budget;
+        const BraunSSA ssa(view,work,[&](unsigned i) {
+            return writes&(1u<<i) ? Step::Write : Step::Pass;
+        });
+        const auto before=work;
+        const auto all=ssa.sources();
+        for (unsigned marks=0;marks<8;++marks) {
+            BraunSSA::Via selected;
+            for (unsigned i=0;i<3;++i) if (marks&(1u<<i)) selected.exits.push_back(i);
+            require(same(all,ssa.sources(&selected)) && before==work,"exit tag changed the query");
+            if (ssa.bounded()) continue;
+            // A writer below a marked block ends that path. The selected
+            // exits are both arms of a cycle with a common entry.
+            unsigned reached=8;
+            for (unsigned i=0;i<4;++i)
+                for (unsigned b=0;b<4;++b) if (reached&~writes&(1u<<b))
+                    for (auto p:pred[b]) reached|=1u<<p;
+            unsigned via=reached&marks;
+            for (unsigned i=0;i<4;++i)
+                for (unsigned b=0;b<4;++b) if (via&~writes&(1u<<b))
+                    for (auto p:pred[b]) via|=1u<<p;
+            Sources expected;
+            expected.from_entry=via&~writes&1;
+            for (unsigned b=0;b<3;++b) if (via&writes&(1u<<b)) expected.writers.push_back(b);
+            require(same(expected,selected.sources),"incorrect SSA exit provenance");
+        }
+    }
+}
+
 void vector_definitions() {
     using Step=BraunSSA::Step;
     unsigned before=9,work=4;
@@ -947,6 +988,7 @@ int main() {
     try {
         compact_coordinates();
         tree_intervals();
+        marked_sources();
         vector_definitions();
         transfer_arrivals();
         value_domains();

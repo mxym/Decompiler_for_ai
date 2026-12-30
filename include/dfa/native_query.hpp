@@ -33,6 +33,9 @@ struct NativeLine {
     bool comments_rendered = false;
     // The optional source groups follow the order of marked lines.
     bool has_sources = false;
+    // Some origin rows require a conditional preservation proof. Keep
+    // this separate from instruction text until after joins and paging.
+    bool needs_array_bounds = false;
     // Keep the actual subscript, including non-contiguous 32-bit indices.
     std::uint32_t state_value = 0;
 };

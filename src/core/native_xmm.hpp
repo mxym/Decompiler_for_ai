@@ -8,6 +8,7 @@ namespace dfa::native {
 // Four bits describe the four 32-bit lanes in the low 128 bits of a vector.
 struct XmmPart {
     unsigned id, lanes;
+    unsigned guarded=0; // subset pending across a conditional save
 };
 std::optional<XmmPart> xmm_query(std::string_view name);
 int xmm_id(ZydisRegister reg);

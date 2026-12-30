@@ -155,9 +155,12 @@ struct OriginScan {
     std::vector<StackInput> *stack_operands=nullptr;
     std::vector<StackInput> *xmm_stack_inputs=nullptr;
     std::vector<OperandInput> *operand_inputs=nullptr;
+    // The next writer must cross a call whose preservation depends on
+    // staying within the local array. Do not taint unrelated operands.
+    bool pending_bounds=false;
     std::string_view pending;
     std::vector<XmmPart> xmm_pending;
-    unsigned xmm_lanes=0;
+    unsigned xmm_lanes=0,xmm_guarded=0;
     // Only an explicit register query can switch from a GPR to the
     // vector source of a transfer. Nested operands do not inherit it.
     bool follow_xmm=false, xmm_bits=false;
@@ -181,6 +184,18 @@ struct OriginScan {
     bool show_candidates=false,several_calls=false;
     unsigned candidate_from=UINT32_MAX;
     static constexpr std::string_view condition=" [if reached and preserved]";
+    static bool same_line(const NativeLine &a,const NativeLine &b) {
+        return a.rva==b.rva && a.reader_entry==b.reader_entry && a.text==b.text &&
+               a.needs_array_bounds==b.needs_array_bounds;
+    }
+    static bool reuse(std::span<NativeLine> shown,const NativeLine &row) {
+        for (auto &old:shown)
+            if (old.rva==row.rva && old.reader_entry==row.reader_entry && old.text==row.text) {
+                old.needs_array_bounds|=row.needs_array_bounds;
+                return true;
+            }
+        return false;
+    }
     void qualify(NativeAnswer &out) const {
         constexpr std::string_view all=" [if reached and preserved by all calls]";
         for (auto i=candidate_from;i<out.lines.size();++i) {

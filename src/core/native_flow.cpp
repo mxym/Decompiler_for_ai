@@ -1615,7 +1615,7 @@ std::optional<NativeAnswer> joined_paths(const FlowAnalysis &g,const Image &imag
         return std::all_of(paths.begin()+1,paths.end(),[&](const auto &rows){
             if (pos>=rows.size()) return false;
             const auto &other=rows[reverse ? rows.size()-1-pos : pos];
-            return row.rva==other.rva && row.text==other.text;
+            return OriginScan::same_line(row,other);
         });
     };
     std::size_t prefix=0,suffix=0;
@@ -1659,6 +1659,7 @@ void xmm_predecessors(const FlowAnalysis &g,const Image &image,unsigned header,s
     auto scan=[&](XmmPart part,std::span<const std::uint32_t> path,bool at_entry) {
         auto source=g.scan();
         source.xmm_lanes=part.lanes;
+        source.xmm_guarded=part.guarded;
         source.joined=query.joined;
         source.xmm_bits=query.xmm_bits;
         attachments.clear();
@@ -1693,7 +1694,7 @@ void xmm_predecessors(const FlowAnalysis &g,const Image &image,unsigned header,s
         const auto lanes=part.lanes&~seen;
         if (!lanes) return;
         seen|=lanes;
-        operands.push_back({before,{part.id,lanes}});
+        operands.push_back({before,{part.id,lanes,part.guarded&lanes}});
     };
     const auto &cfg=*g.cfg;
     for (auto part:live) enqueue(cfg.blocks[header].first,part);
@@ -1733,7 +1734,8 @@ void xmm_predecessors(const FlowAnalysis &g,const Image &image,unsigned header,s
         if (a.use!=b.use) return a.use<b.use;
         if (a.sequence!=b.sequence) return a.sequence<b.sequence;
         if (a.line.rva!=b.line.rva) return a.line.rva<b.line.rva;
-        return a.line.text<b.line.text;
+        if (a.line.text!=b.line.text) return a.line.text<b.line.text;
+        return a.line.needs_array_bounds>b.line.needs_array_bounds;
     });
     found.erase(std::unique(found.begin(),found.end(),[](const Evidence &a,const Evidence &b) {
         return a.use==b.use && a.line.rva==b.line.rva && a.line.text==b.line.text;
@@ -1749,9 +1751,7 @@ void xmm_predecessors(const FlowAnalysis &g,const Image &image,unsigned header,s
             out.lines.push_back(std::move(row));
             continue;
         }
-        if (std::ranges::none_of(shown,[&](const auto &old) {
-                return old.rva==row.rva && old.text==row.text;
-            })) out.lines.push_back(std::move(row));
+        if (!OriginScan::reuse(shown,row)) out.lines.push_back(std::move(row));
     }
     const auto marker=out.scope.find("; earlier vector sources unresolved");
     if (marker!=out.scope.npos) out.scope.erase(marker,std::string_view("; earlier vector sources unresolved").size());
@@ -1787,12 +1787,14 @@ std::vector<NativeLine> joined_inputs(const FlowAnalysis &g,const Image &image,s
         auto &row=link.row;
         if (link.reg==reg) for (auto &known:defs.lines) {
             if (known.rva!=row.rva) continue;
-            if (known.text==row.text) { known.text+=note; return; }
-            if (known.text==row.text+note) return;
+            if (known.text==row.text || known.text==row.text+note) {
+                if (known.text==row.text) known.text+=note;
+                known.needs_array_bounds|=row.needs_array_bounds;
+                return;
+            }
         }
         row.text+=note;
-        if (std::ranges::none_of(extra,[&](const NativeLine &v) {return v.rva==row.rva && v.text==row.text;}))
-            extra.push_back(std::move(row));
+        if (!OriginScan::reuse(extra,row)) extra.push_back(std::move(row));
     };
     for (auto &writer:defs.lines) {
         if (!remaining) break;
@@ -1843,6 +1845,7 @@ std::vector<NativeLine> joined_inputs(const FlowAnalysis &g,const Image &image,s
                 const auto note=(scan.pending_base ? " ; base: " : " ; ")+source.text;
                 defs.assumptions.merge(assumptions);
                 writer.text+=count ? links[0].reference() : note;
+                (count ? links[count-1].row : writer).needs_array_bounds|=source.needs_array_bounds;
                 for (unsigned i=0;i<count;++i) add(links[i],i+1<count ? links[i+1].reference() : note);
                 break;
             }
@@ -1855,7 +1858,7 @@ std::vector<NativeLine> joined_inputs(const FlowAnalysis &g,const Image &image,s
 
 NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned header,std::uint32_t entry,
                          std::string_view reg,bool known_entry,bool base,std::vector<DeferredLoad> &loads,unsigned offset,
-                         bool show_candidates) {
+                         bool show_candidates,bool need_bounds) {
     NativeAnswer out;
     std::vector<NativeLine> inputs;
     if (auto loop=induction_source(g,image,header,entry,reg,known_entry,show_candidates)) out=std::move(*loop);
@@ -1944,6 +1947,7 @@ NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned heade
             out.scope+="; additional sources unresolved";
         defs.assumptions.note(out,image);
     }
+    if (need_bounds) for (auto &row:out.lines) row.needs_array_bounds=true;
     if (base) for (auto &row:out.lines) row.text.insert(0,"base: ");
     for (auto &row:inputs) out.lines.push_back(std::move(row));
     return out;
@@ -2415,6 +2419,7 @@ bool store_input(const FlowAnalysis &g,const Image &image,std::uint32_t entry,St
     while (!block_only && !scan.stack_read && !scan.uncertain && !scan.pending.empty() && !prefix.reached && remaining && !prefix.exhausted) {
         auto defs=origin_definitions(*g.cfg,g.origin,image,pos,entry,scan.pending,true,remaining);
         if (defs.unknown || defs.bounded || defs.lines.empty()) break;
+        if (scan.pending_bounds) for (auto &row:defs.lines) row.needs_array_bounds=true;
         if (defs.lines.size()>1) {
             // This is the complete set of possible last writers of
             // the stored GPR. Its address is not a unique value. Keep
@@ -2433,6 +2438,7 @@ bool store_input(const FlowAnalysis &g,const Image &image,std::uint32_t entry,St
         if (defs.incoming) {
             auto &line=rows.empty() ? store.line : rows.back();
             line.text+=(scan.pending_base ? " ; base: " : " ; ")+defs.lines.front().text;
+            line.needs_array_bounds|=defs.lines.front().needs_array_bounds;
             assumptions.merge(defs.assumptions);
             scan.pending={};
             if (rows.empty()) {assumptions.merge(scan.assumptions); return true;}
@@ -2454,6 +2460,7 @@ bool store_input(const FlowAnalysis &g,const Image &image,std::uint32_t entry,St
             prior.possible_return || prior.needs_operand_paths ||
             (prior.uncertain && !prior.stack_read && (!show_prefix || !prior.defined_prefix))) break;
         if (scan.pending_base) one.lines.front().text.insert(0,"base: ");
+        one.lines.front().needs_array_bounds|=defs.lines.front().needs_array_bounds;
         rows.push_back(std::move(one.lines.front()));
         prior.assumptions.merge(defs.assumptions);
         prior.assumptions.merge(scan.assumptions);
@@ -2712,9 +2719,7 @@ struct FieldInputs { std::size_t first,end; };
 // later copies to it. Never fold alternatives or match by address
 // alone: two slices of a register can have different entry widths.
 static void share_field_inputs(std::vector<NativeLine> &lines,std::span<const FieldInputs> chains) {
-    auto same=[](const NativeLine &a,const NativeLine &b) {
-        return a.rva==b.rva && a.reader_entry==b.reader_entry && a.text==b.text;
-    };
+    const auto same=OriginScan::same_line;
     // Later removals do not change the positions of earlier chains.
     for (auto n=chains.size();n>1;--n) {
         const auto [first,end]=chains[n-1];
@@ -2866,13 +2871,15 @@ NativeAnswer stack_evidence(const FlowAnalysis &g,const Image &image,std::uint32
         // A shared base or register may supply every arm. Keep its row
         // once without rescanning the full list of alternative stores.
         result.lines.reserve(result.lines.size()+inputs.size());
-        std::set<std::tuple<std::uint32_t,std::uint32_t,std::string_view>> shown;
-        for (const auto &row:result.lines) shown.emplace(row.rva,row.reader_entry,row.text);
+        using Row=std::tuple<std::uint32_t,std::uint32_t,std::string_view,bool>;
+        const auto key=[](const NativeLine &line) {
+            return Row{line.rva,line.reader_entry,line.text,line.needs_array_bounds};
+        };
+        std::set<Row> shown;
+        for (const auto &row:result.lines) shown.emplace(key(row));
         for (auto &row:inputs) {
-            auto key=std::tuple(row.rva,row.reader_entry,std::string_view(row.text));
-            if (shown.contains(key)) continue;
-            const auto &added=result.lines.emplace_back(std::move(row));
-            shown.emplace(added.rva,added.reader_entry,added.text);
+            if (shown.contains(key(row))) continue;
+            shown.emplace(key(result.lines.emplace_back(std::move(row))));
         }
     }
     if (unresolved) result.scope+="; earlier source unresolved";
@@ -2902,7 +2909,8 @@ void joined_stack(const FlowAnalysis &g,const Image &image,std::uint32_t entry,s
             // A loop can feed a value back into the same slot. Reuse the
             // instruction already shown, retaining different byte labels.
             auto same=[&](const NativeLine &line) {
-                if (row.rva!=line.rva || row.reader_entry!=line.reader_entry) return false;
+                if (row.rva!=line.rva || row.reader_entry!=line.reader_entry ||
+                    row.needs_array_bounds!=line.needs_array_bounds) return false;
                 std::string_view text=row.text;
                 if (text.starts_with("input: ")) text.remove_prefix(7);
                 else if (text.starts_with("input base: ")) text.remove_prefix(6);
@@ -4518,7 +4526,7 @@ static NativeAnswer local_evidence(const Image &image,FlowAnalysis &g,FlowRange 
     bool missing_base=false;
     if (join && walk && !source.pending.empty()) {
         auto extra=join_origin(g,image,block,range.start,source.pending,function_entry,source.pending_base,
-                               loads,static_cast<unsigned>(result.lines.size()),source.show_candidates);
+                               loads,static_cast<unsigned>(result.lines.size()),source.show_candidates,source.pending_bounds);
         // A complete frame proof supplies the base even if a separate
         // register search did not reach the prologue.
         missing_base=source.pending_base && source.stack_read && extra.lines.empty() && loads.size()==1;

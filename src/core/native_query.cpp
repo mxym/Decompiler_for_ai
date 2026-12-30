@@ -2368,8 +2368,12 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, NativeMode 
         };
         return visitor([&](NativeRequest request) {
             native::DecoderScope decode;
-            return index.with_context(request.stop,[&] { return dispatch(request); },
-                                      request.pending_xref,request.wait_for_xref);
+            auto result=index.with_context(request.stop,[&] { return dispatch(request); },
+                                           request.pending_xref,request.wait_for_xref);
+            if (request.mode==NativeMode::Origin)
+                for (auto &line:result.lines)
+                    if (line.needs_array_bounds) line.text+=" [if in bounds]";
+            return result;
         });
     }
     return selection_error(file.error());

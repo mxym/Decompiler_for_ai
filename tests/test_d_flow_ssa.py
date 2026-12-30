@@ -334,6 +334,7 @@ def caller_array_domains(exe, path):
         direct, brief = rows[2*i:2*i+2]
         assert ("unresolved" in direct["scope"]) == (status == "unknown"), (i, direct)
         assert ("assumes local array bounds" in direct["scope"]) == (status == "conditional"), (i, direct)
+        assert ("[if in bounds]" in str(direct["lines"])) == (status == "conditional"), (i, direct)
         assert "assumes local array bounds" not in brief["scope"], (i, brief)
         if status != "unknown":
             assert [line["rva"] for line in direct["lines"]] == [starts[2*i] + expected[i][0]-3], direct
@@ -363,6 +364,7 @@ def saved_origin_cases(exe, path, bodies, expected, unwind):
             continue
         assert ("unresolved" not in direct["scope"]) == safe, (i, direct)
         assert ("assumes local array bounds" in direct["scope"]) == array, (i, direct)
+        assert ("[if in bounds]" in str(direct["lines"])) == array, (i, direct)
         assert "assumes local array bounds" not in brief["scope"], (i, brief)
         assert direct["lines"][0]["rva"] == starts[2*i]+length-(5 if safe else 0), (i, direct)
 
@@ -837,6 +839,9 @@ def restored_registers(exe, path):
         assert [r["rva"] for r in via["lines"]] == [0x1008, source], (helper, via)
         assert ("callee-save" in direct["scope"]) == assumes, direct
         assert ("assumes local array bounds" in direct["scope"]) == bounds, direct
+        for answer in (direct, via):
+            assert [r["rva"] for r in answer["lines"] if "[if in bounds]" in r["text"]] == (
+                [source] if bounds else []), (helper, answer)
         assert ("unresolved" in direct["scope"]) != restored, direct
 
     branches = "85d2 7401 90 " * 28
@@ -943,6 +948,49 @@ def restored_registers(exe, path):
                 " " + load + " 418909 4d8b09 418909 " + after + " 4883c440 5b c3")
 
     frame = "01050200 0572 0130"
+    # The left arm depends on the callee's local array staying in bounds.
+    # The right arm and the shared copy after the join do not. The marker
+    # is part of the answer even when a client discards scope or paginates.
+    caller = bytes.fromhex("85c9 740a 4889cb e834000000 eb03 4889d3 4889d8 c3")
+    data, _ = program([caller.ljust(64, b"\xcc"), bytes.fromhex(matrix())])
+    append_unwind(data, ["01000000", frame])
+    path.write_bytes(data)
+    query = "origin 1011,rbx"
+    for compact in (False, True):
+        direct, first, second, copy, brief, warm = session(
+            exe, path, query, query+" 1", "next", "origin 1014,rax",
+            "explain 1000", query, compact=compact)
+        assert direct["lines"] == first["lines"] + second["lines"] == warm["lines"], direct
+        assert "assumes local array bounds" in direct["scope"], direct
+        for answer in (first, second, copy):
+            if compact:
+                assert answer.get("scope_ref") == "prev", answer
+            else:
+                assert answer["scope"] == direct["scope"], answer
+        for answer in (direct, copy):
+            assert [r["rva"] for r in answer["lines"] if "[if in bounds]" in r["text"]] == [0x1004], answer
+            assert any(r["rva"] == 0x100e for r in answer["lines"]), answer
+        assert "[if in bounds]" not in str(brief), brief
+    # Folding a trivial phi must not erase the guarded path. The entry
+    # and the one physical MOV still appear only once.
+    caller = bytes.fromhex("4889cb 85c9 7405 e834000000 4889d8 c3")
+    data, _ = program([caller.ljust(64, b"\xcc"), bytes.fromhex(matrix())])
+    append_unwind(data, ["01000000", frame])
+    path.write_bytes(data)
+    folded, = session(exe, path, "origin 100c,rbx")
+    assert [r["rva"] for r in folded["lines"]] == [0x1000], folded
+    assert folded["lines"][0]["text"].count("[if in bounds]") == 1, folded
+    for arm in ("7406 488b4308 eb09 e82d000000 488b4310",
+                "740b e833000000 488b4308 eb04 488b4310"):
+        caller = bytes.fromhex("4889cb 4585c0 " + arm + " c3")
+        data, _ = program([caller.ljust(64, b"\xcc"), bytes.fromhex(matrix())])
+        append_unwind(data, ["01000000", frame])
+        path.write_bytes(data)
+        joined, = session(exe, path, "origin 1017,rax")
+        # Both display orders use the same base. Dropping the second
+        # copy must preserve its condition on the shared input row.
+        assert [row["rva"] for row in joined["lines"] if "[if in bounds]" in row["text"]] == [0x1000], joined
+        assert sum("base from +0x1000" in row for row in text(joined)) == 2, joined
     for size in (1, 2, 4, 8):
         verify(matrix(size), True, unwind=frame, assumes=True, bounds=True)
         verify(matrix(size, adjust=1), False, unwind=frame)
@@ -986,6 +1034,7 @@ def restored_registers(exe, path):
         direct, brief, again = session(exe, path, "origin 100d,rbx", "explain 1000", "origin 100d,rbx")
         assert direct == again and "unresolved" in direct["scope"], (actual, direct)
         assert "assumes local array bounds" not in str([direct, brief]), (actual, direct, brief)
+        assert "[if in bounds]" not in str([direct, brief]), (actual, direct, brief)
     # Complete XMM saves must match the actual register and offset too.
     mixed = setup + "0f293424 31db 85d2 7402 8801 0f283424 " + release
     verify(mixed, True, unwind="01090400 0968 0000 0532 0130", assumes=True)

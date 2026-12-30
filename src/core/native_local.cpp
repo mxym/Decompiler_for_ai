@@ -3000,8 +3000,12 @@ void operand_entry(NativeAnswer &out,const OriginScan::OperandInput &input,Nativ
     auto anchor=std::find_if(out.lines.rbegin(),out.lines.rend(),[&](const NativeLine &line) {
         return line.rva==input.evidence && !line.text.empty();
     });
-    if (anchor!=out.lines.rend()) anchor->text+=" ; "+input.role+": "+row.text;
-    else append_input(out,{row.rva,input.role+": "+row.text},limit);
+    row.text=input.role+": "+row.text;
+    if (anchor==out.lines.rend()) append_input(out,std::move(row),limit);
+    else {
+        anchor->text+=" ; "+row.text;
+        anchor->needs_array_bounds|=row.needs_array_bounds;
+    }
 }
 
 // Resolve the register at its actual use, before any later reassignment.
@@ -3570,6 +3574,7 @@ class XmmTrace {
     OriginScan &scan;
     NativeAnswer out;
     RegisterSet<std::uint8_t> live;
+    RegisterSet<std::uint8_t> guarded;
     unsigned mask_work=128;
     struct Spill { unsigned pos,lanes; ZydisRegister source; };
     std::vector<Spill> spills;
@@ -3588,7 +3593,30 @@ class XmmTrace {
         if (out.scope.find(reason)==out.scope.npos) {out.scope+="; "; out.scope+=reason;}
     }
     void unknown(std::string_view reason) {scan.uncertain=true; note(reason);}
-    void emit(std::uint32_t ip,std::string text) {append_input(out,{ip,std::move(text)},limit);}
+    void emit(std::uint32_t ip,std::string text,bool conditional=false) {
+        append_input(out,{.rva=ip,.text=std::move(text),.needs_array_bounds=conditional},limit);
+    }
+    bool consume(unsigned id,unsigned lanes) {
+        const bool conditional=(guarded[id]&lanes)!=0;
+        guarded.consume(id,lanes);
+        live.consume(id,lanes);
+        return conditional;
+    }
+    bool begin_write(unsigned pos,unsigned id,unsigned affected,bool known,std::string &text) {
+        const unsigned wanted=live[id];
+        const auto changed=known ? affected : wanted;
+        if (!changed) return false;
+        const bool conditional=consume(id,changed);
+        if (changed!=15 && (wanted==15 || (changed!=1 && changed!=3)))
+            text+=" ; "+part_name({id,changed});
+        if (!known) {
+            emit(path[pos],std::move(text),conditional);
+            unknown("vector inputs unresolved");
+            return false;
+        }
+        emit(path[pos],{},conditional);
+        return true;
+    }
     void integer(unsigned pos,ZydisRegister reg,std::string_view label) {
         OriginScan child;
         if (trace_input(out,image,entry,path[pos],path.first(pos),reaches_entry,limit,label,reg,child,&scan)) {
@@ -3617,19 +3645,9 @@ class XmmTrace {
         std::string text;
         const auto ip=path[pos];
         decode_apx(image.at(ip,true),image.pe.image_base+ip,&text,nullptr,&write);
-        if (!write.known) {
-            live.consume(id,wanted);
-            emit(ip,std::move(text));
-            unknown("vector inputs unresolved");
-            return;
-        }
-        if (!write.affected) return;
-        live.consume(id,write.affected);
-        if (write.affected!=15 && (wanted==15 || (write.affected!=1 && write.affected!=3)))
-            text+=" ; "+part_name({id,write.affected});
-        if (write.zero) text+=" ; "+part_name({id,write.zero})+" = 0";
         const auto row=out.lines.size();
-        emit(ip,{});
+        if (!begin_write(pos,id,write.affected,write.known,text)) return;
+        if (write.zero) text+=" ; "+part_name({id,write.zero})+" = 0";
         bool slot=false;
         if (write.memory_lanes && mem.base<32) {
             if (!stack) stack.emplace(decoder,image,path,true,true);
@@ -3804,6 +3822,8 @@ class XmmTrace {
         ResultFlow result{site,ResultFlow::Use::Vector,live.active&~saved};
         site.project=(result.vectors&1) && scan.expand_returns && !scan.first_write_only;
         const bool valid=result.vectors && result.read(decoder,image,op.ins);
+        const bool result_guarded=site.assumes_bounds;
+        bool conditional=false;
         if (result.vectors) note_call_effect(image,out,&scan,site,CallEffect::Unproved);
         for (auto pending=live.active;pending;pending&=pending-1) {
             const unsigned id=std::countr_zero(pending);
@@ -3812,17 +3832,23 @@ class XmmTrace {
             CallEffect effect;
             if (saved&(1u<<id)) {
                 const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+id);
+                site.assumes_bounds=false;
                 effect=preservation(decoder,image,path[pos],op.ins,reg,false,&site,lanes,&parts);
                 note_call_effect(image,out,&scan,site,effect);
             } else {
                 if (valid) parts=result.lanes[id];
                 effect=parts.effect(lanes);
             }
-            if (effect==CallEffect::Preserved || effect==CallEffect::Convention) continue;
+            const bool depends=(saved&(1u<<id)) ? site.assumes_bounds : result_guarded;
+            if (effect==CallEffect::Preserved || effect==CallEffect::Convention) {
+                if (depends) guarded.need(id,lanes);
+                continue;
+            }
             const unsigned defined=parts.defined&lanes;
             const unsigned unproved=parts.changed&lanes&~defined;
+            if (depends) guarded.need(id,lanes&~(defined|unproved));
             if (!(defined|unproved)) continue;
-            live.consume(id,defined|unproved);
+            conditional|=consume(id,defined|unproved) || (depends && defined);
             if (text.empty()) text=decoder.format(op,image.pe.image_base+path[pos]);
             text+=" ; "+part_name({id,defined|unproved})+" after call";
             if (!scan.xmm_bits && id==0 && defined && !(defined&~3u))
@@ -3850,7 +3876,7 @@ class XmmTrace {
                 }
             }
         }
-        if (!text.empty()) emit(path[pos],std::move(text));
+        if (!text.empty()) emit(path[pos],std::move(text),conditional);
         for (auto &row:leaf_rows) append_input(out,std::move(row),limit);
         for (auto slot:vector_slots) {
             if (!stack) stack.emplace(decoder,image,path,true,true);
@@ -3876,7 +3902,10 @@ class XmmTrace {
             }
         }
         // These lanes are live before the call, even if the leaf also writes them.
-        for (auto part:inputs) live.need(part.id,part.lanes);
+        for (auto part:inputs) {
+            live.need(part.id,part.lanes);
+            if (part.guarded) guarded.need(part.id,part.guarded);
+        }
     }
     void spill_inputs(unsigned pos,const Instruction *op) {
         if (spills.empty() || spills.back().pos!=pos) return;
@@ -3951,15 +3980,10 @@ class XmmTrace {
     void writer(unsigned pos,const Instruction &op,bool primary,unsigned id) {
         const unsigned wanted=live[id];
         auto write=primary ? xmm_write(op.ins,op.op,wanted) : XmmWrite{};
-        if (!write.known) write.affected=wanted;
-        if (!write.affected) return;
-        live.consume(id,write.affected);
+        if (write.known && !write.affected) return;
         auto text=decoder.format(op,image.pe.image_base+path[pos]);
-        if (write.affected!=15 && (wanted==15 || (write.affected!=1 && write.affected!=3)))
-            text+=" ; "+part_name({id,write.affected});
-        if (!write.known) {emit(path[pos],std::move(text));unknown("vector inputs unresolved");return;}
         const auto row=out.lines.size();
-        emit(path[pos],{});
+        if (!begin_write(pos,id,write.affected,write.known,text)) return;
         if (write.masked)
             if (const auto known=writemask(pos,op.ins.avx.mask.reg)) xmm_copy_mask(op.ins,op.op,*known,write);
         if (write.zero) text+=" ; "+part_name({id,write.zero})+" = 0";
@@ -3983,6 +4007,7 @@ public:
     NativeAnswer run(XmmPart part,std::string scope) {
         out.scope=part_name(part)+"; "+scope;
         live.need(part.id,part.lanes);
+        if (part.guarded) guarded.need(part.id,part.guarded);
         const auto visit=[&](unsigned pos,std::uint32_t ip) {
             Instruction op;
             if (!decoder.read(image,ip,op)) {
@@ -4003,8 +4028,9 @@ public:
                 }
                 if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) call(pos,op);
                 else if (op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL) {
-                    if (live.active&0xffffu) emit(ip,"vzeroall");
+                    if (live.active&0xffffu) emit(ip,"vzeroall",guarded.active&0xffffu);
                     live.clear_low();
+                    guarded.clear_low();
                 } else {
                     const auto defs=micro_op(op).vectors();
                     for (auto ids=live.active&defs.written;ids;ids&=ids-1) {
@@ -4020,7 +4046,7 @@ public:
         std::string incoming;
         for (auto active=live.active;active;active&=active-1) {
             const unsigned id=std::countr_zero(active);
-            if (!reaches_entry) {scan.xmm_pending.push_back({id,live[id]});continue;}
+            if (!reaches_entry) {scan.xmm_pending.push_back({id,live[id],guarded[id]});continue;}
             if (!incoming.empty()) incoming+=", ";
             incoming+=part_name({id,live[id]});
             if (scan.xmm_bits) continue;
@@ -4031,7 +4057,7 @@ public:
                 incoming+=std::to_string(id+1)+")";
             }
         }
-        if (!incoming.empty()) emit(entry,"entry "+incoming);
+        if (!incoming.empty()) emit(entry,"entry "+incoming,bool(guarded));
         if (!scan.xmm_pending.empty()) note("earlier vector sources unresolved");
         return std::move(out);
     }
@@ -6575,6 +6601,7 @@ bool ResultFlow::nested(const Decoder &decoder,const Image &image,std::uint32_t 
     }
     site.assumes_frame|=inner.assumes_frame;
     site.unwind_frame|=inner.unwind_frame;
+    site.assumes_bounds|=inner.assumes_bounds;
     return true;
 }
 
@@ -7069,7 +7096,7 @@ static std::optional<NativeAnswer> returned_candidates(const Image &image,std::u
             if (!work.spend(static_cast<unsigned>(bases.size()*chain.size()))) return false;
             const auto same=std::find_if(bases.begin(),bases.end(),[&](const BaseChain &saved) {
                 return saved.size==chain.size() && std::equal(chain.begin(),chain.end(),values.begin()+saved.start,
-                    [](const auto &a,const auto &b){return a.rva==b.rva && a.reader_entry==b.reader_entry && a.text==b.text;});
+                    OriginScan::same_line);
             });
             if (same==bases.end()) bases.push_back({values.size()+1,chain.size()});
             else {
@@ -7112,6 +7139,8 @@ OriginDefinitions origin_definitions(const FunctionCFG &cfg,OriginCache &cache,c
     // Earlier register definitions are read by the SSA builder only.
     std::vector<std::uint32_t> prefix;
     unsigned saved=FunctionCFG::absent;
+    BraunSSA::Via guarded;
+    bool guarded_prefix=false;
     const auto observe=[&](unsigned pos,bool call) {
         const auto &op=cfg.instructions[pos];
         std::span<const std::uint32_t> path(&op.ip,1);
@@ -7145,7 +7174,12 @@ OriginDefinitions origin_definitions(const FunctionCFG &cfg,OriginCache &cache,c
             if (!scan.pending.empty()) result.unknown=true;
             return BraunSSA::Step::Write;
         }
-        return !scan.uncertain && scan.pending==reg ? BraunSSA::Step::Pass : BraunSSA::Step::Barrier;
+        if (scan.uncertain || scan.pending!=reg) return BraunSSA::Step::Barrier;
+        if (scan.pending_bounds) {
+            guarded.exits.push_back(cfg.owner[pos]);
+            guarded_prefix|=pos<before && cfg.owner[pos]==cfg.owner[before];
+        }
+        return BraunSSA::Step::Pass;
     };
     std::vector<unsigned> special;
     const BraunSSA ssa(cfg,entry,before,remaining,image,key,[&](unsigned pos,const MicroOp &op) {
@@ -7154,21 +7188,29 @@ OriginDefinitions origin_definitions(const FunctionCFG &cfg,OriginCache &cache,c
         if (step==BraunSSA::Step::Write) special.push_back(pos);
         return step;
     });
-    auto sources=ssa.sources();
+    const auto sources=ssa.sources(guarded_prefix ? nullptr : &guarded);
     result.bounded|=ssa.bounded();
     result.unknown|=sources.unresolved;
-    if (sources.from_entry) {
-        if (known_entry && !ext) {
-            if (auto text=entry_register(image,entry,wanted);!text.empty()) {
-                result.lines.push_back({entry,std::move(text)});
-                result.incoming=true;
-            } else result.unknown=true;
-        } else result.unknown=true;
-    }
+    const auto conditional=[&](unsigned pos) {
+        const auto &writers=guarded.sources.writers;
+        return guarded_prefix || std::binary_search(writers.begin(),writers.end(),pos);
+    };
+    for (unsigned i=0;i<special.size();++i)
+        result.lines[i].needs_array_bounds|=conditional(special[i]);
     std::ranges::sort(special);
     for (auto pos:sources.writers) {
         if (std::binary_search(special.begin(),special.end(),pos)) continue;
         if (observe(pos,false)!=BraunSSA::Step::Write) result.unknown=true;
+        else result.lines.back().needs_array_bounds|=conditional(pos);
+    }
+    if (sources.from_entry) {
+        if (known_entry && !ext) {
+            if (auto text=entry_register(image,entry,wanted);!text.empty()) {
+                result.lines.push_back({entry,std::move(text)});
+                result.lines.back().needs_array_bounds=guarded_prefix || guarded.sources.from_entry;
+                result.incoming=true;
+            } else result.unknown=true;
+        } else result.unknown=true;
     }
     auto &lines=result.lines;
     std::sort(lines.begin(),lines.end(),[](const auto &a,const auto &b) {
@@ -7254,6 +7296,7 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
         OriginScan scratch;
         auto &scan=origin ? *origin : scratch;
         auto part=*vector;
+        part.guarded=scan.xmm_guarded;
         if (scan.xmm_lanes) part.lanes=scan.xmm_lanes;
         if (!part.lanes) {
             if (legacy) part.lanes=xmm_use_lanes(current.ins,current.op,part.id);
@@ -7282,10 +7325,13 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
         return slot;
     };
     bool next_is_base=false;
+    bool need_bounds=false;
     AbiBudget continuation{CalleeProjection::allowance};
     auto evidence=[&](std::uint32_t address,std::string text) {
         if (next_is_base) { text.insert(0,"base: "); next_is_base=false; }
         out.lines.push_back({address,std::move(text)});
+        out.lines.back().needs_array_bounds=need_bounds;
+        need_bounds=false;
     };
     auto store_source=[&](int index,std::int64_t start,unsigned bits,ExtendedPart *egpr=nullptr) {
         const auto &w=stack->writes[index];
@@ -7502,6 +7548,7 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
             }
             if (origin && site.possible_save && origin->candidate_from==UINT32_MAX) continuation=site.projection.work;
             note_call_effect(image,out,origin,site,effect);
+            if (effect!=CallEffect::Unproved) need_bounds|=site.assumes_bounds;
             if (effect==CallEffect::Preserved || effect==CallEffect::Convention) continue;
             if (root==ZYDIS_REGISTER_RAX) {
                 if (effect!=CallEffect::DefinedReturn) {
@@ -8094,14 +8141,18 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
             if (origin && origin->candidate_from==out.lines.size()) {
                 if (out.lines.size()<limit) evidence(begin,text);
                 else out.limited=true;
-            } else if (out.lines.empty()) out.lines.push_back({begin,text});
-            else out.lines.back().text += (next_is_base ? " ; base: " : " ; ")+text;
+            } else if (out.lines.empty()) evidence(begin,text);
+            else {
+                out.lines.back().text+=(next_is_base ? " ; base: " : " ; ")+text;
+                out.lines.back().needs_array_bounds|=need_bounds;
+            }
             return out;
         }
     }
     if (origin) {
         origin->pending=ZydisRegisterGetString(wanted);
         origin->pending_base=next_is_base;
+        origin->pending_bounds=need_bounds;
     }
     out.scope += "; earlier source unresolved";
     return out;

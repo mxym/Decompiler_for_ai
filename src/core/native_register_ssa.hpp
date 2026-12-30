@@ -65,6 +65,12 @@ public:
         std::vector<unsigned> writers;
         bool from_entry=false,unresolved=false;
     };
+    // Optional subset that reaches the query through at least one
+    // selected block exit. The use prefix has its own transfer.
+    struct Via {
+        std::vector<unsigned> exits;
+        Sources sources;
+    };
     using Transfer=std::function<Step(unsigned)>;
     using Special=std::function<Step(unsigned,const MicroOp &)>;
     // A transient projection may index only memory definitions. Blocks
@@ -102,7 +108,7 @@ public:
     };
     static std::optional<Recurrence> recurrence(const FunctionCFG &cfg,std::uint32_t start,
         unsigned header,unsigned &work,const Transfer &transfer);
-    Sources sources() const;
+    Sources sources(Via *via=nullptr) const;
     using Filter=std::function<std::uint32_t(unsigned,unsigned,std::uint32_t)>;
     using Reach=std::function<void(const Value &,std::uint32_t)>;
     bool project(std::uint32_t states,unsigned &work,const Filter &edge,const Reach &emit) const;
