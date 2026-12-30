@@ -4093,9 +4093,13 @@ struct WinStackCalls::Index {
             trial.typed_setup || layout.encoded || layout.required || layout.entry_reads ||
             (image.has_entry() && image.pe.entry_rva==entry)) return false;
         const bool direct=trial.site_only && !trial.peers && !trial.required && !trial.relayed;
-        const bool relay=!trial.site_only && trial.required==trial.relayed && std::has_single_bit(trial.relayed);
         const bool pointer=trial.required==1 && !trial.relayed;
         const bool prefix=!trial.site_only && trial.peers && (pointer || (trial.required==15 && !trial.relayed));
+        // A cutoff can leave one position unobserved. Use that position
+        // only to select an independent relay audit, never as a witness
+        // or to change the caller's ordinary preparation requirements.
+        const auto slot=trial.peers && !trial.relayed && !prefix ? trial.required : trial.relayed;
+        const bool relay=!trial.site_only && trial.required==slot && std::has_single_bit(slot);
         unsigned copied=0;
         if (prefix) {
             if (!use.open || use.recheck || image.go_code(entry) || image.vectorcall_entry(entry) ||
@@ -4124,8 +4128,8 @@ struct WinStackCalls::Index {
             return v.normal && v.independent_return && !v.self_call && !v.indexed && !v.conflict &&
                 (!v.escaped || early) && !v.returned_storage && !v.floating && !v.typed && !v.scalar_slots;
         };
-        auto to=inputs(image,target,true,nullptr,appended ? trial.relayed : 0);
-        if (!to || !clean(*to,appended) || (appended ? to->untraced&trial.relayed : to->untraced)) return false;
+        auto to=inputs(image,target,true,nullptr,appended ? slot : 0);
+        if (!to || !clean(*to,appended) || (appended ? to->untraced&slot : to->untraced)) return false;
         if (prefix) {
             if (!to->scalar_result || to->modified) return false;
             if (pointer && (!to->complete || to->saved_home)) return false;
@@ -4133,11 +4137,11 @@ struct WinStackCalls::Index {
         unsigned required=15;
         if (appended) {
             if (to->initial!=to->bytes || to->bytes!=to->needed || to->modified || to->saved_home) return false;
-            const auto i=std::countr_zero(trial.relayed);
+            const auto i=std::countr_zero(slot);
             if (i>=4 || use.bits[i]!=64 || to->gpr[i]!=255 || to->demanded[i]) return false;
-            win64_integer_consumers(image,*to,trial.relayed,forward_work,WinConsumer::Physical);
+            win64_integer_consumers(image,*to,slot,forward_work,WinConsumer::Physical);
             if (!to->demanded[i] || (to->demanded[i]&~to->gpr[i])) return false;
-            required^=trial.relayed;
+            required^=slot;
         } else if (relay || pointer) {
             if (use.bits[0]!=64 || to->gpr[0]!=(pointer ? 0 : 255) || to->demanded[0] || to->modified ||
                 !(to->through&1) || !to->scalar_result) return false;
@@ -4166,7 +4170,7 @@ struct WinStackCalls::Index {
                     if (i<use.count && (!WinEntryReads::physical_width(to->needed[i]) ||
                         (to->needed[i]&~to->bytes[i]))) return false;
                 }
-                if (appended) proof.relayed=trial.relayed;
+                if (appended) proof.relayed=slot;
                 else proof.excluded_owner=entry;
                 use.relayed=15;
                 use.physical=!appended || !to->relay_operand || to->gpr!=to->demanded ||
