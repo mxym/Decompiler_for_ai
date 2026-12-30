@@ -1928,6 +1928,7 @@ NativeAnswer join_origin(const FlowAnalysis &g,const Image &image,unsigned heade
                 remaining-=static_cast<unsigned>(local.path().size());
                 auto scan=g.scan();
                 scan.context.separate_inputs=true;
+                scan.joined=request.query_inputs;
                 const auto room=static_cast<unsigned>(8-inputs.size());
                 auto chain=origin_query(image,entry,writer.rva,reg,room+1,local.path(),false,&scan);
                 if (!chain.error.empty() || chain.limited || chain.lines.size()<2 ||
@@ -2502,17 +2503,16 @@ bool store_input(const FlowAnalysis &g,const Image &image,std::uint32_t entry,St
     return complete;
 }
 
-// One budget for the complete vector query, including operands encountered
-// while walking live lanes in other blocks. Reaching writes are evidence
-// at the read. Different operands need not come from the same incoming edge.
-class VectorInputs final : public OriginScan::JoinedInputs {
+// One budget per explicit query. Resolve operands at the instruction
+// reading them, even when the value is later passed to another block.
+class OriginInputs final : public OriginScan::JoinedInputs {
     const FlowAnalysis &g;
     const Image &image;
     std::uint32_t entry;
     unsigned slice,work,display=16;
     StackWork stack_work;
 public:
-    VectorInputs(const FlowAnalysis &g,const Image &image,std::uint32_t entry):
+    OriginInputs(const FlowAnalysis &g,const Image &image,std::uint32_t entry):
         g(g),image(image),entry(entry),slice(origin_join_work(*g.cfg)),
         work(std::min(65536u,2*slice)),stack_work(StackWork::for_origin(g)) {}
     unsigned definitions(std::uint32_t use,std::string_view reg,unsigned room,
@@ -2520,8 +2520,8 @@ public:
         if (!work || !display) return 0;
         const auto pos=g.cfg->index_at(use);
         if (pos==missing) return 0;
-        // An address operand gets the same SSA walk as a direct origin
-        // query. Keep a separate aggregate cap across all live lanes.
+        // One SSA walk per requested input, charged to the same pool
+        // across all contributing writers or vector lanes.
         unsigned available=std::min(work,slice);
         work-=available;
         auto defs=origin_definitions(*g.cfg,g.origin,image,pos,entry,reg,true,available);
@@ -4539,11 +4539,11 @@ static NativeAnswer local_evidence(const Image &image,FlowAnalysis &g,FlowRange 
         source.follow_xmm=function_entry && (!image.sysv_abi() || image.is_elf()) &&
             !image.go_code(range.start);
     }
-    VectorInputs inputs(g,image,range.start);
+    OriginInputs inputs(g,image,range.start);
     if (mode==NativeMode::Origin && function_entry && join && walk && g.cfg->entries.empty() &&
         !g.code.overlapping && !g.code.resume && !image.go_code(range.start)) {
         if (vector) source.joined=&inputs;
-        else if (source.follow_xmm) source.xmm_joined=&inputs;
+        else if (source.follow_xmm) source.query_inputs=&inputs;
     }
     source.report_vector_stack_slice=mode==NativeMode::Origin && !join && reached && function_entry &&
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume;

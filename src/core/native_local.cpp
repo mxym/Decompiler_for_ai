@@ -2958,20 +2958,20 @@ bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::u
         for (auto slot:slots) parent_scan->operand_inputs->push_back({role+" stack input",ip,ZYDIS_REGISTER_NONE,slot,false});
         if (arm.entry_stack) parent_scan->operand_inputs->push_back({role,ip,ZYDIS_REGISTER_NONE,*arm.entry_stack,false});
     }
-    if (parent_scan && !reaches_entry && ((!arm.pending.empty() && !forward) || arm.needs_stack_path || arm.needs_operand_paths))
-        parent_scan->needs_operand_paths = true;
-    // Preserve the path-aware join above when it can close all operands.
-    // Otherwise recover the actual input at this read, not at the later
-    // vector consumer (which may have clobbered the base or index).
+    // A scalar writer at a join may fill a missing operand only with
+    // one proven definition at this read. Vector paths can also display
+    // alternatives, and still need the original edge-sensitive walk.
+    const bool single=parent_scan && parent_scan->context.separate_inputs;
     std::string linked_role;
     unsigned alternatives=0;
     if (parent_scan && parent_scan->joined && !reaches_entry && !capture && !arm.uncertain &&
         !arm.needs_stack_path && !arm.needs_operand_paths && arm.pending==name &&
         !arm.pending_base && !value.limited && value.error.empty() && value.lines.empty() &&
-        out.lines.size()<limit && parent(r)!=ZYDIS_REGISTER_RSP &&
-        (alternatives=parent_scan->joined->definitions(ip,name,limit-static_cast<unsigned>(out.lines.size()),
+        out.lines.size()<limit && parent(r)!=ZYDIS_REGISTER_RSP && (!single || show_missing) &&
+        (alternatives=parent_scan->joined->definitions(ip,name,single ? 1u : limit-static_cast<unsigned>(out.lines.size()),
                                                        value.lines,arm.assumptions))!=0) {
         arm.pending={};
+        if (arm.pending_bounds) for (auto &row:value.lines) row.needs_array_bounds=true;
         constexpr std::string_view tag="; reaching definitions at control-flow join";
         if (out.scope.find(tag)==out.scope.npos) out.scope+=tag;
         if (parent_scan->attachments)
@@ -2984,6 +2984,8 @@ bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::u
             label=linked_role;
         }
     }
+    if (parent_scan && !reaches_entry && ((!arm.pending.empty() && !forward) || arm.needs_stack_path ||
+        arm.needs_operand_paths || (alternatives && !single))) parent_scan->needs_operand_paths=true;
     record_assumptions(image,out,parent_scan,arm.assumptions);
     if (arm.partial_comparison) partial_input(out,parent_scan);
     if (show_missing && value.lines.empty() && !forward && !arm.entry_stack)
@@ -7832,7 +7834,7 @@ NativeAnswer origin_query(const Image &image, std::uint32_t begin, std::uint32_t
                                 m==ZYDIS_MNEMONIC_MOVQ || m==ZYDIS_MNEMONIC_VMOVQ;
                 if ((lanes==1 || lanes==3) && (copy || xmm_numeric_source_bits(item.ins))) {
                     origin->xmm_bits=copy;
-                    origin->joined=origin->xmm_joined;
+                    origin->joined=origin->query_inputs;
                     XmmTrace input(decoder,image,begin,history.first(pos),reaches_entry,
                                    limit-static_cast<unsigned>(out.lines.size()),*origin);
                     // A narrow read of MOVQ only needs a dword. Either

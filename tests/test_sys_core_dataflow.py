@@ -92,6 +92,31 @@ def joined_operands(exe,path):
         assert "additional sources unresolved" not in row.get("scope",""),row
 
 
+def joined_read(exe,path):
+    # EDX is read by ADD and killed again before EAX is assigned.
+    # Accept a unique prior definition or a genuine invocation input.
+    for initial, expected in (
+        ("ba07000000", "mov edx, 0x07"),
+        ("", "entry edx"),
+        ("ba07000000 b208", None),
+        ("ba07000000 ffd3", None),
+        ("ba07000000 4585c0 7405 ba06000000", None),
+    ):
+        code=bytes.fromhex(initial+" 85c9 740a 31f6 01d6 31d2 89f0 eb05 b80a000000 c3")
+        write_fixture(path,code)
+        cmd=f"origin {0xfff+len(code):x},eax"
+        whole,first,last,again=session(exe,path,cmd,cmd+" 3",cmd+" 3 3",cmd)
+        rows=whole["lines"]
+        assert len(rows)==5 and rows==first["lines"]+last["lines"]==again["lines"],whole
+        assert "lhs: xor esi, esi" in rows[-2]["text"],whole
+        rhs=rows[-1]
+        if expected:
+            assert rhs["rva"]==0x1000 and "rhs: "+expected in rhs["text"],whole
+        else:
+            assert "rhs: edx (source unresolved)" in rhs["text"],whole
+        assert ("additional sources unresolved" in whole.get("scope",""))==(expected is None),whole
+
+
 def queried_continuation(exe,path):
     # Both functions use ESI at the queried store and kill it after.
     # A fork on the way to the store, or a use behind the cursor,
@@ -379,6 +404,7 @@ if __name__=="__main__":
         for path in (pe,pe.with_suffix(".so")):
             origins(exe,path)
             joined_operands(exe,path)
+            joined_read(exe,path)
             vectors(exe,path)
             products(exe,path)
             branches(exe,path)

@@ -167,7 +167,8 @@ struct OriginScan {
     // Only a complete straight-line entry-to-RET query can also use
     // the integer leaf's proof of a multiply/shift result.
     std::shared_ptr<const FunctionCFG> complete_return;
-    JoinedInputs *xmm_joined=nullptr;
+    // Shared, bounded SSA lookups for an explicit register query.
+    JoinedInputs *query_inputs=nullptr;
     bool pending_base = false;
     // Leading full GPR definitions remain evidence even when an earlier
     // input, memory value or the other operand cannot be established.
