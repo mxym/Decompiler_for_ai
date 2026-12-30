@@ -446,14 +446,17 @@ bool WinRegisterUse::match(const WinRegisterSetup &s,bool &check_peers,unsigned 
     if (!valid) return false;
     if (!count) {
         if (s.stack || s.xmm || s.duplicates) return false;
-        // An unrelated clobber cannot create an additional stack
-        // position when the verified frame has exactly the home area.
-        // A real competing setup, even in that frame, still vetoes.
-        if (s.unknown && (!s.home_only || s.gpr || !closed || !precise || !corroborated ||
-            !independent_value || !produced || !s.consumes_result || peers)) return false;
+        if ((s.unknown || s.gpr) && (!closed || !precise || !independent_value ||
+            !produced || !s.consumes_result || peers)) return false;
+        // A scalar update through an opaque pointer invalidates stack
+        // values. With room beyond home, only accept it at this closed
+        // site after every incoming path has reset its preparations.
+        if (s.unknown) {
+            if (s.gpr || !corroborated) return false;
+            if (!s.home_only && (!s.indirect_only || !s.clear_call ||
+                s.partial_stack || s.non_home_save || !s.reset_group())) return false;
+        }
         if (s.gpr) {
-            if (!closed || !precise || !independent_value || !produced || !s.consumes_result || peers)
-                return false;
             // With a verified free-function void parameter list and
             // no stack space beyond home, a stale live register on
             // one predecessor need not be an implicit receiver.

@@ -3241,7 +3241,7 @@ public:
                     const auto flags=op.ins.cpu_flags;
                     if (!(used&mask) && !(flags && (flags->modified&op.live_flags_after))) return false;
                 }
-                used=(used&~writes)|reads;
+                used=(used&~writes)|(reads&win64_abi.arguments());
             }
         };
         const bool matched=all_inputs(at,Empty{},0,32,scan,&budget);

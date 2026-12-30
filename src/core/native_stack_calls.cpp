@@ -370,6 +370,9 @@ struct State {
     }
     bool reset=false,saved_input=false,saved_memory=false,unbounded_store=false,rbp_defined=false;
     bool frame_unknown=false,unknown_submission=false;
+    // Eligibility for a consumed zero-input result after an opaque
+    // update. Carry only negative evidence between calls.
+    bool clear_call=false,relayed_address=false;
     bool non_home_save=false;
     bool escaped=false,closed=true,direction_unknown=false;
     bool operator==(const State &) const = default;
@@ -390,6 +393,8 @@ struct State {
         room=std::min(room,other.room);
         frame_sources|=other.frame_sources;
         frame_spills|=other.frame_spills;
+        clear_call&=other.clear_call;
+        relayed_address|=other.relayed_address;
         if (entry_sp!=other.entry_sp) entry_sp=unknown;
         for (unsigned i=0;i<incoming.size();++i) incoming[i].merge(other.incoming[i]);
         if (previous!=other.previous) previous=0;
@@ -458,8 +463,10 @@ struct State {
             const auto i=std::countr_zero(mask);
             if (constant[i]!=other.constant[i]) constants&=~mask;
         }
-        if (before.frame_sources==frame_sources && before.frame_spills==frame_spills)
-            return before!=*this;
+        if (before.frame_sources==frame_sources && before.frame_spills==frame_spills &&
+            before.clear_call==clear_call && before.relayed_address==relayed_address) return before!=*this;
+        before.clear_call=clear_call;
+        before.relayed_address=relayed_address;
         before.frame_sources=frame_sources;
         before.frame_spills=frame_spills;
         return {true,before==*this};
@@ -578,6 +585,9 @@ struct State {
         clobber_from=clobber_from==outside ? lower : std::min(clobber_from,lower);
         if (!unbased) frame_unknown=true;
         if (!indirect) unknown_submission=true;
+        // Clobbering the slot below must not hide a high-only write
+        // or a previous escape of the frame address in this setup.
+        if (relayed_address || argument(0).mixed) clear_call=false;
         if (entry_sp>=0 && lower<entry_sp+40+int(slots*8)) entry_sp=unknown;
         if (lower<=0) sources=0;
         for (auto i=static_cast<unsigned>(std::max(0,lower))/8;i<stack.size();++i) stack[i].clobber();
@@ -604,9 +614,14 @@ struct State {
         const bool direct=closed && !skew && room>=first && ins.length==5 &&
             ins.raw.imm[0].is_relative && !named && !no_return;
         WinPreservedInputs candidates;
+        clear_call=direct && !duplicates;
         if (direct) for (unsigned i=0;i<4;++i) {
             const auto bit=static_cast<Byte>(1u<<i);
             const auto &r=regs[i];
+            // Only full, path-common definitions can be audited for
+            // preservation. A pending setter on one arm still competes.
+            if ((r.integer_live && !(continuous&bit)) ||
+                (r.vector_live && !(continuous&(bit<<4)))) clear_call=false;
             if (duplicates&bit) continue;
             if (!r.vector_live && ((r.fresh==64 && r.written>=32) ||
                 prior.covers(bit,64,false,assigned,duplicates))) candidates.gpr|=bit;
@@ -640,8 +655,13 @@ struct State {
         const bool volatile_inputs=candidates.gpr || candidates.f32 || candidates.f64;
         if (volatile_inputs || pending) {
             kept=proof.leaves.lookup(image,ip,ins,volatile_inputs ? proof.leaf_work : proof.frame_work);
-            for (unsigned i=0;i<4;++i) if (kept&(1u<<bank[i]))
+            // A stale or partial setter can also survive a helper. It
+            // competes even if it cannot establish a preserved value.
+            if (assigned&(kept>>12)&0xf0) clear_call=false;
+            for (unsigned i=0;i<4;++i) if (kept&(1u<<bank[i])) {
+                if (assigned&(1u<<i)) clear_call=false;
                 prior.gpr|=static_cast<Byte>(candidates.gpr&(1u<<i));
+            }
             prior.f32=static_cast<Byte>(candidates.f32&(kept>>16));
             prior.f64=static_cast<Byte>(candidates.f64&(kept>>16));
             prior.competing=static_cast<Byte>(candidates.competing&(prior.f32|prior.f64));
@@ -656,6 +676,9 @@ struct State {
         }
         residual=closed && !skew && room>=first && !no_return ?
             win64_residual_inputs(image,ip,ins,ops,residual) : 255;
+        clear_call&=!prior.gpr && !prior.f32 && !prior.f64 &&
+            (!assigned || (volatile_inputs && proof.leaf_work));
+        relayed_address=false;
         // A subsequent call owns its home area and may use every
         // outgoing slot. No stack or literal facts pass through it.
         stack={};
@@ -1481,8 +1504,10 @@ void State::step(const Image &image,const FlowInstruction &flow,const FunctionOp
     const auto expose=[&](const Operand &to,const Operand &from) {
         if (to.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(to.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
             from.type!=ZYDIS_OPERAND_TYPE_REGISTER) return;
+        // Outside the tracked frame a saved address can return via
+        // another register and drive a subsequent unlocated store.
+        if (register_source && !stored) relayed_address=true;
         const auto id=gpr_number(from.reg.value);
-
         if (id>=0 && from.size==64 && address[id]!=outside) {
             locals.touch(room,address[id]);
             escaped=true;
@@ -1849,6 +1874,7 @@ WinRegisterSetup register_setup(const State &s) {
     result.indirect_only=result.unknown && !s.unknown_submission && !s.unbounded_store;
     result.home_only=s.room==first && s.frame_limit==int(first) && !s.unbounded_store;
     result.reset=s.reset;
+    result.clear_call=s.clear_call && s.closed && !s.skew;
     result.saved_input=s.saved_input;
     result.saved_memory=s.saved_memory;
     result.non_home_save=s.non_home_save;

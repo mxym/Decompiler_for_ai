@@ -59,16 +59,17 @@ struct WinRegisterSetup {
     }
     // A corroborating empty submission has to start after a returning
     // call on every arm. Even a preserved preparation can compete.
-    bool empty_group() const {
+    bool reset_group() const {
         return reset && !assigned && !gpr && !xmm && !duplicates && !stack &&
-            !unknown && !frame_unknown && !prior.gpr && !prior.f32 && !prior.f64;
+            !prior.gpr && !prior.f32 && !prior.f64;
     }
+    bool empty_group() const {return reset_group() && !unknown && !frame_unknown;}
     WinPreservedInputs prior;
     bool unknown=false,frame_unknown=false,reset=false,saved_input=false,saved_memory=false,stack=false;
     bool non_home_save=false,consumes_result=false,home_only=false;
     // Every unresolved write was a scalar pointer access. No fact
     // about a possibly aliased stack slot survives this condition.
-    bool indirect_only=false;
+    bool indirect_only=false,clear_call=false;
 };
 
 // Three separate questions: which positions have consumers, which

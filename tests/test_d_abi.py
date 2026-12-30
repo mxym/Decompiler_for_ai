@@ -1756,6 +1756,56 @@ def peer_setup_limits(exe, path):
         assert ("sub_1000(" in row) == (n == 6), (n, row)
 
 
+def opaque_update(exe, path):
+    # A returning call separates preparations. The second call produces
+    # a consumed constant and has no register or stack input.
+    start = B("4154 4883ec40 4c8b21 488d4c2430")
+    end = B("4189442408 4883c440 415c c3")
+    opaque, slot, store = B("4d8b1424"), B("4c8d542420"), B("418902")
+    spill = B("4c89542438 4c8b542438")
+    partial = B("c644242301")
+    prior = fork(B("4889da"))
+    cases = [
+        (True, b"", opaque+store),
+        (True, partial, opaque+store),           # completed earlier window
+        (True, b"", opaque+store+B("41bb02000000 41ffcb 75fb")),
+        (False, b"", slot+store),
+        (False, b"", slot+B("6641c742ff0100")),  # straddles first byte
+        (False, b"", slot+spill+store),
+        (False, b"", fork(slot, opaque)+store),
+        (False, b"", fork(opaque, slot)+spill+store),
+        (False, b"", slot+B("4d891424")+opaque+store),  # object relays address
+        (False, b"", opaque+B("4c8d5c2420 85c0 4d0f44d3")+store),
+        (False, b"", partial+opaque+store),
+        (False, b"", opaque+store+partial),
+        (False, b"", fork(partial)+opaque+store),
+        (False, b"", opaque+store+B("b901000000")),
+        (False, b"", B("660fefc0")+opaque+store),
+        (False, B("4889da"), opaque+store),      # RDX preserved
+        (False, prior+fork(B("90")), opaque+store),
+        (False, prior+B("85d2 7500"), opaque+store),
+        (False, B("85ff 7405"), opaque+store),   # one arm bypasses the reset
+    ]
+    bodies = [B("b82a000000 c3"), B("31c9 31c0 c3")]
+    pc, sites = 0x1020, []
+    for expected, before, after in cases:
+        head = start+before
+        head += direct(0xe8, pc+len(head), 0x1010)+after
+        site = pc+len(head)
+        sites.append(f"explain call:rva:{site:x} 1")
+        body = head+direct(0xe8, site, 0x1000)+end
+        bodies.append(body)
+        pc += (len(body)+15)&~15
+    data, entries = program(bodies)
+    append_unwind(data, ["01000000"]*2 + ["01060200 0672 02c0"]*len(cases))
+    struct.pack_into("<I", data, 0x98+16, entries[2])
+    path.write_bytes(data)
+    for mode, commands in (("--session", sites), ("--session-compact", sites[::-1])):
+        rows = dict(zip(commands, map(text, run(exe, path, commands, mode=mode))))
+        for case, query in zip(cases, sites):
+            assert ("sub_1000()" in rows[query]) == case[0], (case, query, rows[query])
+
+
 def passed_cell(exe, path):
     # The helper receives an address inside the new frame. Depending on
     # the caller it can touch exactly the first or last byte of the fifth
@@ -1809,6 +1859,7 @@ def passed_cell(exe, path):
 
 
 def recursive_entry(exe, path):
+    opaque_update(exe, path)
     passed_cell(exe, path)
     setup = FIFTH + REGS
     passed = B("8b442470 89442420")
