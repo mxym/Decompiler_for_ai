@@ -219,7 +219,7 @@ struct Bound {
             }
         } else if (const auto r=xref::conditions::ordered_range(cc,rhs,natural.last)) {
             if (r->exclude) excluded=rhs;
-            else (r->rotation ? signed_order : natural)={r->first,r->last};
+            else (r->rotation ? signed_order : natural)=Interval{r->first,r->last};
         }
         if (!pending || pending->width!=width || pending->shift!=shift) return;
         if ((pending->value^value)&pending->known&known) natural.clear();

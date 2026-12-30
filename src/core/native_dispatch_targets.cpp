@@ -576,13 +576,13 @@ void collect(const Image &image,FilePointers &slots) {
         std::uint32_t meta=*header;
         std::int64_t top=0;
         std::uint32_t hierarchy=0;
-        ClassKind kind;
         std::string name;
         if (!image.is_elf() && load_word<std::uint32_t>(image.at(*header).data())==1)
             name=msvc_table(image,*header,meta,top,hierarchy);
         else if (addr>=16 && layout_storage(image,addr-16,24) && layout_raw(image,addr-16,8)) {
             top=load_word<std::int64_t>(image.at(addr-16).data());
             if (top>0 || top<-(1<<24) || (top&7)) continue;
+            ClassKind kind{};
             const auto encoding=class_encoding(image,slots,meta,kind);
             if (!image.is_elf() && !top && !encoding.empty() && kind==ClassKind::Single && i+3<cells.size() &&
                 cells[i+1]==addr+8 && cells[i+2]==addr+16 && cells[i+3]==addr+24 &&

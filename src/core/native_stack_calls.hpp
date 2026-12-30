@@ -54,7 +54,7 @@ struct Win64Setup {
                                          const FlowListing *local=nullptr) {
         const auto rows=cfg.instructions;
         if (at>=rows.size()) return nullptr;
-        decltype(code->ops)::const_iterator decoded{};
+        decltype(FunctionCode::ops)::const_iterator decoded{};
         if (code) decoded=code->ops.find(rows[at].ip);
         for (unsigned depth=0;depth<limit && work;++depth) {
             if (local && (!at || std::ranges::binary_search(local->labels,rows[at].ip))) break;

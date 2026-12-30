@@ -3568,11 +3568,12 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     for (std::size_t n=0;n<count;++n) {
         const auto current=listing ? listing->cached[listing->order[n]] : order.empty() ? cursor++ : order[n];
         const auto ip=listing ? listing->source.ops[listing->order[n]].ip : current->first;
+        const bool adjacent=next==ip;
         if (loops.active()) {
             const bool start=n==loops.next_block();
             const bool target=loops.enter(n,state,bases);
             if (initial && !heads.empty()) bind_arrays(ip,state);
-            if (next!=ip || target) {
+            if (!adjacent || target) {
                 saved.clear();
                 frame=false;
             }
@@ -3602,7 +3603,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 if (row->landing && !replay && (!row->count || row->input) &&
                     (!via || (extra && !via->depth && !via->object_input && via->stack.empty() &&
                               code.partial.empty() && code.bound && !code.inferred))) {
-                    if (next==ip) {
+                    if (adjacent) {
                         normal=state;
                         if (row->input) merge(*normal,*row->input,nullptr);
                     } else if (row->input) normal=*row->input;
@@ -3611,15 +3612,15 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 state={};
             } else {
                 // A rotated loop may enter via the taken edge.
-                if (row->count==1 && (row->input || next==ip)) bind_arrays(ip,row->input ? *row->input : state);
+                if (row->count==1 && (row->input || adjacent)) bind_arrays(ip,row->input ? *row->input : state);
                 if (row->missing) {
                     if (!fixed && order.empty() && code.ops.begin()->first==entry) {
-                        fixed.emplace(loops.stable(image,code,entry,ip,next==ip ? &state : nullptr,paths));
-                        if (untyped_body && !loops.changed() && next==ip && row->count==1 && !row->input)
+                        fixed.emplace(loops.stable(image,code,entry,ip,adjacent ? &state : nullptr,paths));
+                        if (untyped_body && !loops.changed() && adjacent && row->count==1 && !row->input)
                             cas=retry_write(image,code,ip,state);
                     }
                     unsigned candidates=0,stack_inputs=0;
-                    if (next==ip && !row->input)
+                    if (adjacent && !row->input)
                         for (unsigned i=0;i<state.size();++i) if (state[i].path)
                             (paths[state[i].path].entry_slot ? stack_inputs : candidates)|=1u<<i;
                     auto live=candidates ? invariant_registers(image,code,ip,row->count,candidates) : 0;
@@ -3630,10 +3631,10 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                         state[i]=intact ? (*fixed)[i] : Pointer{};
                     }
                 } else if (!row->input) state={};
-                else if (next==ip) merge(state,*row->input,bases);
+                else if (adjacent) merge(state,*row->input,bases);
                 else state=*row->input;
             }
-        } else if (!loops.active() && next!=ip) {
+        } else if (!loops.active() && !adjacent) {
             state={};
             saved.clear();
             frame=false;

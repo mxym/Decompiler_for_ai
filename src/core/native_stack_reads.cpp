@@ -4160,7 +4160,7 @@ bool format_word(const Image &image,const WinReadLinks &links,const WinReadLinks
 bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const DemandStart> starts,
                     unsigned &work,Byte checked=0,WinConsumer mode=WinConsumer::Closed) {
     if (starts.empty() || !out.links || work<win64_relay_limit) return false;
-    unsigned slots=4;
+    unsigned slots=static_cast<unsigned>(out.demanded.size());
     const bool pointer=mode==WinConsumer::FirstLoad;
     const bool direct=pointer && !out.gpr[0];
     const bool observed=mode==WinConsumer::Observed;
@@ -4171,6 +4171,8 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
         for (unsigned i=0;i<slots;++i)
             if ((out.through&(1u<<i)) && !out.demanded[i] && !out.xmm[i]) need|=static_cast<Byte>(1u<<i);
     }
+    // 'need' already excludes unused trailing slots. Index the physical
+    // arrays by their own extent, keeping 'slots' for the last-input rule.
     if (!need) return false;
     bool home=false;
     Demand root;
@@ -4200,7 +4202,7 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
                 const auto i=std::countr_zero(mask);
                 if (!edge.integer_slots[i]) continue;
                 if (!start) {stack=true;break;}
-                for (unsigned j=0;j<slots;++j)
+                for (unsigned j=0;j<out.demanded.size();++j)
                     stack|=(need&(1u<<j)) && start->bytes[i][j];
                 if (stack) break;
             }
@@ -4208,7 +4210,7 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
             Demand::Route route{edge.integer,true};
             if (start) {
                 route={{},start->closed};
-                for (unsigned j=0;j<slots;++j) if (need&(1u<<j))
+                for (unsigned j=0;j<out.demanded.size();++j) if (need&(1u<<j))
                     for (unsigned i=0;i<4;++i) for (unsigned p=0;p<4;++p)
                         route.bytes[i][j]|=edge.integer[i][p]&start->bytes[p][j];
             } else {
@@ -4305,7 +4307,7 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
             if (stack && words) for (unsigned i=0;i<4;++i) {
                 if (!(edge.integer_slots[i]&words)) continue;
                 if (start) {
-                    for (unsigned j=0;j<slots;++j) if (need&(1u<<j))
+                    for (unsigned j=0;j<row.facts.read.size();++j) if (need&(1u<<j))
                         row.facts.read[j]|=start->bytes[i][j];
                 } else row.facts.read[i]=255;
             }
@@ -4323,7 +4325,7 @@ bool consumed_bytes(const Image &image,WinEntryReads &out,std::span<const Demand
     const bool solved=solve_abi(root,budget,Demand::update);
     work-=allowance-budget.remaining;
     if (!solved) return false;
-    for (unsigned j=0;j<slots;++j) {
+    for (unsigned j=0;j<out.demanded.size();++j) {
         if (!(need&(1u<<j))) continue;
         out.demanded[j]|=root.facts.read[j];
         if (physical) out.relay_operand=root.facts.checked[j]==255;

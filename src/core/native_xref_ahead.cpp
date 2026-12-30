@@ -18,11 +18,12 @@ bool SwitchPlan::take(Key trail,std::size_t known,std::span<const Word> ips,
     if (row==paths.end() || known!=row->version || !row->matches(ips,row->version)) return false;
     row->count=0;
     const auto table=tables.find(ips.back());
-    answer.reset();
-    ticket=0;
     if (table!=tables.end()) {
-        answer=std::move(table->second);
+        answer.emplace(std::move(table->second));
         ticket=id;
+    } else {
+        answer.reset();
+        ticket=0;
     }
     return true;
 }
