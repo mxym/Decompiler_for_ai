@@ -521,6 +521,22 @@ def joint_consumers(data):
             and "regs[*logical_gpr(args[i])]" in leaf and gprs in leaf and gprs in call
             and "evaluate_call_tail(code,frame,image,rows)" in call):
         shared["scalar-leaf"] = "FunctionCFG+AbiDescriptor"
+    # AddressPath is still the expression payload. Queueing, masked
+    # arrivals, edge order, decode and flag transfer must all be shared.
+    reverse = data.get(filename("xref_flow"), "")
+    consumers = [reverse.partition(start)[2].partition(stop)[0] for start, stop in (
+        ("TransferPaths::table_inputs(", "TransferPaths::successor_rows("),
+        ("TransferPaths::stores(", "TransferPaths::stack_inputs("),
+        ("TransferTargets TransferPaths::resolve(", "} // namespace dfa::native::xref"))]
+    arrival = ("class ProofQueue {", "flags&=~p.flags;", "if (size==limit) return false;",
+               "TransferPaths::proof_inputs(", "paths_to(image,point.ip,out,*guards,visit)",
+               "step(ProofEdge{", "flags=forget(flags,changed);", "TransferDecode::once(bytes,local)")
+    obsolete = ("class TraceQueue", "std::vector<Point> queue;", "std::array<Point,160> queue;",
+                "const auto &[at,required,wanted,current,link]=queue[cursor]")
+    if (all(w in reverse for w in arrival) and not any(w in reverse for w in obsolete)
+            and all(all(w in body for w in ("ProofQueue<", "queue.offer(", "queue.next()", "proof_inputs(image,"))
+                    and "written_flags(image," not in body for body in consumers)):
+        shared["address-proofs"] = "ProofQueue+TransferPaths"
     return shared
 
 

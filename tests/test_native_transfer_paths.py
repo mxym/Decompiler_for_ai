@@ -445,6 +445,11 @@ def run(exe, root):
     for label, kwargs in (("join", {}), ("staged", {"loaded": True}), ("retrieve", {"getter": True}),
                           ("invoke", {"call": True})):
         mutable(label, choose, both, condition="first if ecx != 0 @+0x1000", **kwargs)
+    # The same flag fact must reject the second store through a direct
+    # slot, an explicit reload, and a getter. Its initializer is not live.
+    forced = raw("83 c9 01 74 10") + assign(0x1005, 0x1080) + raw("eb 0e") + assign(0x1015, 0x1090)
+    for how in ({}, {"loaded": True}, {"getter": True}):
+        mutable("common-flags", forced, {0x1080}, **how)
     def split(prepare):
         start = 0x1000 + len(prepare)
         return prepare + raw("85 c9 74 09") + rip_ref("48 8d 05", start+4, 0x1080) + raw("eb 07") + \
@@ -1381,11 +1386,13 @@ def run(exe, root):
         ("branches", "85 ff 74 0b 48 8d 15 35 10 00 00 31 c9 eb 0c 48 8d 15 4a 10 00 00 b9 01 00 00 00"),
         ("flags", "48 8d 15 39 10 00 00 4c 8d 05 52 10 00 00 31 c9 85 ff 49 0f 45 d0 0f 95 c1"),
     ):
-        setup = raw(code)
-        data = program(setup + raw("48 63 04 8a 48 01 d0 ff e0"))
-        struct.pack_into("<ii", data, 0x440, 0x1080-0x2040, 0x10a0-0x2040)
-        struct.pack_into("<ii", data, 0x460, 0x10a0-0x2060, 0x1090-0x2060)
-        check("paired-" + name, data, 0x1007 + len(setup), {0x1080,0x1090})
+        # The join and the definitions may occupy different queue pages.
+        for gap in (0, 15, 16, 31):
+            setup = raw(code) + b"\x90"*gap
+            data = program(setup + raw("48 63 04 8a 48 01 d0 ff e0"))
+            struct.pack_into("<ii", data, 0x440, 0x1080-0x2040, 0x10a0-0x2040)
+            struct.pack_into("<ii", data, 0x460, 0x10a0-0x2060, 0x1090-0x2060)
+            check("paired-" + name + (f"-{gap}" if gap else ""), data, 0x1007 + len(setup), {0x1080,0x1090})
 
     # State 1 reaches state 2, then an exit. State 0 is not a predecessor.
     data = program(one)

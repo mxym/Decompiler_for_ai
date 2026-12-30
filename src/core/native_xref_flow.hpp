@@ -157,6 +157,9 @@ private:
                                  std::uint32_t base,std::uint32_t jump,CallCases *cases) const;
     std::optional<std::uint64_t> argument(const Image &image,std::uint32_t site,const ReturnedPointer &base,unsigned width,
                                           TransferTargets &out) const;
+    template<class Point,class Step,class Miss,class Fast=std::nullptr_t>
+    void proof_inputs(const Image &,const Point &,TransferTargets &,unsigned *guards,
+                      Step step,Miss miss,Fast fast=nullptr,bool *unique=nullptr) const;
     template<class Edge>
     bool paths_to(const Image &image,std::uint32_t ip,TransferTargets &out,unsigned &fuel,Edge &&visit) const;
     std::array<std::int64_t,16> stack_inputs(const Image &image,std::uint32_t ip,TransferTargets &out,

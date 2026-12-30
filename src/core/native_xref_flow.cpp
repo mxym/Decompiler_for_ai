@@ -292,71 +292,63 @@ struct State {
     std::uint16_t link;
 };
 
-// Keep references into the current state valid when a branch grows the
-// queue. Only a deep graph allocates additional blocks. Flag alternatives
-// with an identical source and pending loads can share the same suffix.
-class TraceQueue {
-    static constexpr unsigned block_size=128;
-    static_assert(std::is_trivially_destructible_v<State>);
-    union Slot { State state; Slot() {} };
-    std::array<Slot,block_size> first;
-    std::array<std::unique_ptr<Slot[]>,15> extra;
-    std::array<std::uint16_t,512> small;
-    using LargeHeads=std::array<std::uint16_t,4096>;
-    std::unique_ptr<LargeHeads> large;
+// Reverse xref proofs share a stable FIFO. Only previously unseen flag
+// alternatives for the same (IP, payload) enter the worklist. Payloads
+// supply equivalence, never storage, iteration order or the path budget.
+// References stay valid when an edge allocates another page.
+template<class Point,unsigned Max,unsigned Inline,unsigned Heads>
+class ProofQueue {
+    static_assert(std::is_trivially_destructible_v<Point> && Inline<=Max && Max<=UINT16_MAX);
+    static constexpr unsigned block=128;
+    union Slot { Point value; Slot() {} };
+    std::array<Slot,Inline> first;
+    std::array<std::unique_ptr<Slot[]>,(Max-Inline+block-1)/block> extra;
+    std::array<std::uint16_t,Heads> small;
+    using Dense=std::array<std::uint16_t,4096>;
+    std::unique_ptr<Dense> large;
     std::span<std::uint16_t> heads{small};
-    // A trace can start grouping offsets and later switch to exact
-    // comparison. All its earlier states must still be findable.
-    const bool hash_delta;
+    const unsigned limit;
     Slot &slot(unsigned n) {
-        if (n<block_size) return first[n];
-        return extra[n/block_size-1][n%block_size];
+        if constexpr (Max>Inline) if (n>=Inline) {
+            n-=Inline;
+            return extra[n/block][n%block];
+        }
+        return first[n];
     }
 public:
-    static constexpr unsigned limit=16*block_size;
-    unsigned size=0;
-    bool exact=false,grouped=false;
-    TraceQueue(bool precise,bool many):hash_delta(precise),exact(precise) {
-        // A deep trace can otherwise scan several unrelated states per
-        // insertion. Only the bucket count changes, never the visit order.
+    unsigned size=0,cursor=0;
+    explicit ProofQueue(unsigned capacity=Max,bool many=false):limit(std::min(capacity,Max)) {
         if (many) {
-            large=std::make_unique<LargeHeads>();
+            large=std::make_unique<Dense>();
             heads=*large;
         } else small.fill(0);
     }
-    const State &operator[](unsigned i) { return slot(i).state; }
-    bool push(std::uint32_t ip,PointerSource source,std::uint32_t flags,const AddressPath &path) {
-        // Loops revisit one IP with many different pointer expressions.
-        // Mix cheap discriminators before comparing the full path.
-        auto key=ip^(ip>>10)^(static_cast<unsigned>(source.reg)*0x9e37u)^
-                 (static_cast<unsigned>(source.offset)>>3)^(path.depth<<4);
-        if (hash_delta) key^=(static_cast<unsigned>(path.delta)>>2)*0x45d9u;
-        auto &head=heads[key&(heads.size()-1)];
+    const Point &operator[](unsigned i) { return slot(i).value; }
+    const Point *next() {return cursor<size ? &slot(cursor++).value : nullptr;}
+    template<class Match,class Build>
+    bool offer(std::uint32_t ip,std::uint32_t flags,unsigned hash,Match match,Build build) {
+        auto &head=heads[hash&(heads.size()-1)];
         for (auto n=head;n;) {
-            const auto &s=slot(n-1).state;
-            n=s.link;
-            if (s.ip==ip && s.source==source) {
-                if (s.path.delta==path.delta) {
-                    if (!s.path.same_loads(path)) continue;
-                    flags&=~s.flags;
-                    if (!flags) return true;
-                } else if (!exact && size>=64 && path.depth && !source.stack &&
-                           source.reg>=0 && !(flags&~s.flags) && s.path.same_loads(path)) {
-                    // A loop walking an unknown array visits the same load
-                    // at successively displaced addresses. Share the search
-                    // for a base, never the result of evaluating a slot.
-                    grouped=true;
-                    return true;
-                }
+            const auto &p=slot(n-1).value;
+            n=p.link;
+            if (p.ip==ip && match(p,flags)) {
+                flags&=~p.flags;
+                if (!flags) return true;
             }
         }
         if (size==limit) return false;
-        if (size && !(size%block_size))
-            extra[size/block_size-1]=std::make_unique_for_overwrite<Slot[]>(block_size);
-        std::construct_at(&slot(size).state,State{ip,flags,source,path,head});
+        if constexpr (Max>Inline) if (size>=Inline && !((size-Inline)%block))
+            extra[(size-Inline)/block]=std::make_unique_for_overwrite<Slot[]>(block);
+        std::construct_at(&slot(size).value,build(flags,head));
         head=static_cast<std::uint16_t>(++size);
         return true;
     }
+};
+
+struct ProofEdge {
+    std::uint32_t ip,flags,tested;
+    const TransferDecode::Data &at;
+    bool fallthrough,sole;
 };
 using namespace conditions;
 std::uint64_t value_mask(unsigned width) { return width==64 ? UINT64_MAX : (UINT64_C(1)<<width)-1; }
@@ -649,6 +641,74 @@ std::optional<std::uint64_t> TransferPaths::constant(const Image &image,std::uin
     return {};
 }
 
+// The three consumers differ in what constitutes an answer. They must
+// agree on control-flow edges, byte boundaries, and the condition mask
+// reaching each operand. A table retains the tested mask before the
+// comparison's flags are forgotten.
+template<class Point,class Step,class Miss,class Fast>
+void TransferPaths::proof_inputs(const Image &image,const Point &point,TransferTargets &out,
+                                 unsigned *guards,Step step,Miss miss,Fast fast,bool *unique) const {
+    bool found=false;
+    const auto visit=[&](std::uint32_t ip,bool fallthrough,bool sole) {
+        const auto bytes=image.at(ip,true);
+        constexpr bool shortcut=!std::is_same_v<Fast,std::nullptr_t>;
+        if constexpr (shortcut) {
+            if (fallthrough && fast(ip,bytes)) {found=true;return;}
+        } else out.depends_on(ip);
+        TransferDecode::Data local;
+        const auto *data=shortcut && decoded ? decoded->read(ip,bytes,local) : TransferDecode::once(bytes,local);
+        if (!data) {miss();return;}
+        const auto &ins=data->ins;
+        const auto cat=ins.meta.category;
+        if (fallthrough && (ip+ins.length!=point.ip || cat==ZYDIS_CATEGORY_UNCOND_BR ||
+                            terminal_instruction(ins,image.pe.subsystem))) return;
+        if (found && unique) *unique=false;
+        found=true;
+        auto flags=point.flags;
+        std::uint32_t tested=UINT32_MAX;
+        if (flag_branch(ins)) {
+            const auto cc=condition_set(ins.opcode);
+            flags&=fallthrough ? ~cc : cc;
+            if (!flags) return;
+        }
+        if (flags!=UINT32_MAX && ins.cpu_flags) {
+            const auto &f=*ins.cpu_flags;
+            const auto changed=f.modified|f.set_0|f.set_1|f.undefined;
+            if (changed) {
+                // Only the full written mask is invariant. Replay the
+                // dependency range even when the decoded row is shared.
+                if (data==&local) flags&=written_flags(image,ip,ins,data->ops,changed,out);
+                else {
+                    auto &fact=data->written;
+                    if (!fact.ready) {
+                        TransferTargets dependencies;
+                        const auto possible=written_flags(image,ip,ins,data->ops,changed,dependencies);
+                        fact={possible,dependencies.first_page,dependencies.last_page,dependencies.complete,true};
+                    }
+                    flags&=fact.possible;
+                    out.first_page=std::min(out.first_page,fact.first_page);
+                    out.last_page=std::max(out.last_page,fact.last_page);
+                    out.complete&=fact.complete;
+                }
+                if (!flags) return;
+                tested=flags;
+                flags=forget(flags,changed);
+            }
+        }
+        if (cat==ZYDIS_CATEGORY_CALL) flags=UINT32_MAX;
+        step(ProofEdge{ip,flags,tested,*data,fallthrough,sole});
+    };
+    // Table projections already constrain each arm at the comparison.
+    // Their raw predecessor set need not fit the look-ahead guard buffer.
+    bool complete;
+    if (guards) complete=paths_to(image,point.ip,out,*guards,visit);
+    else {
+        if (const auto len=previous(point.ip)) visit(point.ip-len,true,false);
+        complete=predecessors(point.ip,[&](auto ip){visit(ip,false,false);});
+    }
+    if (!complete || !found) miss();
+}
+
 // Track the table pointer and its selector on the same incoming path.
 // Combining their independent value sets would invent edges at a join.
 TransferPaths::TableInputs TransferPaths::table_inputs(const Image &image,std::uint32_t at,
@@ -758,9 +818,7 @@ TransferPaths::TableInputs TransferPaths::table_inputs(const Image &image,std::u
             else result.closed=false;
         } else result.closed=false;
     };
-    std::vector<Point> queue;
-    queue.reserve(16);
-    std::array<std::uint16_t,2048> heads{};
+    ProofQueue<Point,8192,16,2048> queue(limit);
     auto connect=[&](unsigned parent,unsigned dest,std::uint64_t rows) {
         if (!parent) { groups[dest-1].rows|=rows; return; }
         if (parent==dest) return;
@@ -778,35 +836,33 @@ TransferPaths::TableInputs TransferPaths::table_inputs(const Image &image,std::u
         const bool group=p.selector.reg==-1 && p.selector.value<64;
         const auto seed=group ? UINT64_C(1)<<p.selector.value : 0;
         if (group) p.selector.value=0;
-        auto &head=heads[(p.ip^(p.ip>>11))%heads.size()];
-        for (unsigned i=head;i;i=queue[i-1].link) {
-            const auto &other=queue[i-1];
-            if (p.ip!=other.ip || p.abi!=other.abi || p.base!=other.base || p.selector!=other.selector) continue;
+        const auto same=[&](const Point &other,std::uint32_t flags) {
+            if (p.abi!=other.abi || p.base!=other.base || p.selector!=other.selector) return false;
             if (group) {
-                if (other.flags!=p.flags) continue;
+                if (other.flags!=flags) return false;
                 connect(p.group,other.group,seed);
-                return;
             }
-            p.flags&=~other.flags;
-            if (!p.flags) return;
-        }
-        if (queue.size()==limit) {finish(p);return;}
-        if (group) {
-            groups.emplace_back();
-            const auto id=static_cast<std::uint16_t>(groups.size());
-            connect(p.group,id,seed);
-            p.group=id;
-        }
-        p.link=head;
-        queue.push_back(p);
-        head=static_cast<std::uint16_t>(queue.size());
+            return true;
+        };
+        const auto make=[&](std::uint32_t flags,std::uint16_t head) {
+            if (group) {
+                groups.emplace_back();
+                const auto id=static_cast<std::uint16_t>(groups.size());
+                connect(p.group,id,seed);
+                p.group=id;
+            }
+            p.flags=flags;
+            p.link=head;
+            return p;
+        };
+        if (!queue.offer(p.ip,p.flags,p.ip^(p.ip>>11),same,make)) finish(p);
     };
     Term input{gpr(index)};
     if (const auto value=IndexLiteral{*this,image,out}.before(at,index);value.full())
         input.literal(value.value);
     enqueue({at,UINT32_MAX,Term{gpr(address)},input});
-    for (unsigned cursor=0;cursor<queue.size();++cursor) {
-        const auto point=queue[cursor];
+    while (const auto *current=queue.next()) {
+        const auto &point=*current;
         out.depends_on(point.ip);
         if (root(point.ip)) {
             // A separate, local case query may start at a conditional
@@ -818,19 +874,15 @@ TransferPaths::TableInputs TransferPaths::table_inputs(const Image &image,std::u
             } else finish(point);
             continue;
         }
-        bool found=false;
-        auto step=[&](std::uint32_t ip,bool fallthrough) {
-            out.depends_on(ip);
-            ZydisDecodedInstruction ins;
-            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data(image.at(ip,true),ins,args)) {finish(point);return;}
+        const auto step=[&](const ProofEdge &edge) {
+            const auto ip=edge.ip;
+            const auto &ins=edge.at.ins;
+            const auto &args=edge.at.ops;
             const auto cat=ins.meta.category;
             const auto m=ins.mnemonic;
-            if (fallthrough && (ip+ins.length!=point.ip || cat==ZYDIS_CATEGORY_UNCOND_BR ||
-                terminal_instruction(ins,image.pe.subsystem))) return;
-            found=true;
             Point next=point;
             next.ip=ip;
+            next.flags=edge.flags;
             if (cat==ZYDIS_CATEGORY_CALL) {
                 for (auto *term:{&next.base,&next.selector}) {
                     if (term->reg==-4 && !direct_call_preserves(image,ip,ins,ZYDIS_REGISTER_NONE))
@@ -849,7 +901,6 @@ TransferPaths::TableInputs TransferPaths::table_inputs(const Image &image,std::u
                         } else term->reg=-2;
                     }
                 }
-                next.flags=UINT32_MAX;
                 enqueue(next);
                 return;
             }
@@ -857,43 +908,31 @@ TransferPaths::TableInputs TransferPaths::table_inputs(const Image &image,std::u
                 finish(point);
                 return;
             }
-            if (flag_branch(ins)) {
-                const auto condition=condition_set(ins.opcode);
-                next.flags&=fallthrough ? ~condition : condition;
-                if (!next.flags) return;
-            } else if (next.flags!=UINT32_MAX && ins.cpu_flags) {
-                const auto &f=*ins.cpu_flags;
-                const auto changed=f.modified|f.set_0|f.set_1|f.undefined;
-                if (changed) {
-                    next.flags&=written_flags(image,ip,ins,args,changed,out);
-                    if (!next.flags) return;
-                    auto &key=next.selector;
-                    const auto &a=args[0],&b=args[1];
-                    if (key.reg>=0 && (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) &&
-                        a.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr(a.reg.value)==key.reg &&
-                        !high_byte(a.reg.value) && a.size && a.size<=64) {
-                        const bool test=m==ZYDIS_MNEMONIC_TEST;
-                        const auto rhs=test && b.type==ZYDIS_OPERAND_TYPE_REGISTER && b.reg.value==a.reg.value
-                                        ? std::optional{value_mask(a.size)} : constant(image,ip,b,out);
-                        if (rhs) {
-                            const auto operand=*rhs&value_mask(a.size);
-                            const bool bounded=test ? operand==value_mask(a.size) && !(next.flags&~zf)
-                                                    : operand<64 && !(next.flags&~(cf|zf));
-                            // A wide equality proves the truncated value, but
-                            // EAX != 6 cannot exclude AL == 6. For a narrow
-                            // comparison filter only the matching low bits.
-                            if (bounded || a.size<=key.width) {
-                                const IndexGuard guard{operand,next.flags,a.size,1,test,false};
-                                const auto last=bounded ? (test ? 0u : unsigned(operand)) : 63u;
-                                std::uint64_t allowed=0;
-                                for (unsigned i=0;i<=last;++i)
-                                    if (guard.accepts(i,1)) allowed|=UINT64_C(1)<<i;
-                                key.constrain(bounded ? a.size : 0,allowed);
-                                if (!key.domain && key.guarded>=key.width) return;
-                            }
+            if (edge.tested!=UINT32_MAX && (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST)) {
+                auto &key=next.selector;
+                const auto &a=args[0],&b=args[1];
+                if (key.reg>=0 && a.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr(a.reg.value)==key.reg &&
+                    !high_byte(a.reg.value) && a.size && a.size<=64) {
+                    const bool test=m==ZYDIS_MNEMONIC_TEST;
+                    const auto rhs=test && b.type==ZYDIS_OPERAND_TYPE_REGISTER && b.reg.value==a.reg.value
+                                    ? std::optional{value_mask(a.size)} : constant(image,ip,b,out);
+                    if (rhs) {
+                        const auto operand=*rhs&value_mask(a.size);
+                        const bool bounded=test ? operand==value_mask(a.size) && !(edge.tested&~zf)
+                                                : operand<64 && !(edge.tested&~(cf|zf));
+                        // A wide equality proves the truncated value, but
+                        // EAX != 6 cannot exclude AL == 6. For a narrow
+                        // comparison filter only the matching low bits.
+                        if (bounded || a.size<=key.width) {
+                            const IndexGuard guard{operand,edge.tested,a.size,1,test,false};
+                            const auto last=bounded ? (test ? 0u : unsigned(operand)) : 63u;
+                            std::uint64_t allowed=0;
+                            for (unsigned i=0;i<=last;++i)
+                                if (guard.accepts(i,1)) allowed|=UINT64_C(1)<<i;
+                            key.constrain(bounded ? a.size : 0,allowed);
+                            if (!key.domain && key.guarded>=key.width) return;
                         }
                     }
-                    next.flags=forget(next.flags,changed);
                 }
             }
             const bool choice=(cat==ZYDIS_CATEGORY_SETCC || cat==ZYDIS_CATEGORY_CMOV) &&
@@ -1056,8 +1095,7 @@ TransferPaths::TableInputs TransferPaths::table_inputs(const Image &image,std::u
                 propagate(next,false);
             } else propagate(next,true);
         };
-        if (const auto len=previous(point.ip)) step(point.ip-len,true);
-        if (!predecessors(point.ip,[&](auto ip){step(ip,false);}) || !found) finish(point);
+        proof_inputs(image,point,out,nullptr,step,[&]{finish(point);});
     }
     if (!exits.empty()) {
         // A group can receive new states through a back edge after the
@@ -1561,20 +1599,18 @@ bool TransferPaths::paths_to(const Image &image,std::uint32_t ip,TransferTargets
 bool TransferPaths::stores(const Image &image,FilePointers &slots,std::uint32_t slot,std::uint32_t ip,
                            std::uint32_t flags,TransferTargets &out,std::vector<StoreDefinition> &defs) const {
     using Base=ReturnedPointer::Base;
-    struct Point { std::uint32_t ip,flags; PointerChoice choice; };
-    std::array<Point,160> queue;
-    unsigned size=0,calls=0,guards=32;
+    struct Point { std::uint32_t ip,flags; PointerChoice choice; std::uint16_t link; };
+    ProofQueue<Point,160,160,256> queue;
+    unsigned calls=0,guards=32;
     bool failed=false;
     auto enqueue=[&](std::uint32_t at,std::uint32_t mask,PointerChoice choice={}) {
-        for (unsigned i=0;i<size && mask;++i)
-            if (queue[i].ip==at && queue[i].choice==choice) mask&=~queue[i].flags;
-        if (!mask) return;
-        if (size==queue.size()) {failed=true;return;}
-        queue[size++]={at,mask,choice};
+        if (mask && !queue.offer(at,mask,at^(at>>8),
+            [&](const Point &s,auto){return s.choice==choice;},
+            [&](auto flags,auto head){return Point{at,flags,choice,head};})) failed=true;
     };
     enqueue(ip,flags);
-    for (unsigned cursor=0;cursor<size;++cursor) {
-        const auto point=queue[cursor];
+    while (const auto *current=queue.next()) {
+        const auto &point=*current;
         auto emit=[&](std::uint32_t at,std::uint32_t mask,ReturnedPointer value) {
             if (defs.size()>=32) {failed=true;return;}
             if (point.choice.test!=UINT32_MAX) value.choice=point.choice;
@@ -1582,31 +1618,12 @@ bool TransferPaths::stores(const Image &image,FilePointers &slots,std::uint32_t 
         };
         out.depends_on(point.ip);
         if (root(point.ip)) return false;
-        bool found=false;
-        auto visit=[&](std::uint32_t before,bool fallthrough,bool) {
+        const auto visit=[&](const ProofEdge &edge) {
             if (failed) return;
-            out.depends_on(before);
-            ZydisDecodedInstruction ins;
-            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data(image.at(before,true),ins,ops)) {failed=true;return;}
+            const auto before=edge.ip,mask=edge.flags;
+            const auto &ins=edge.at.ins;
+            const auto &ops=edge.at.ops;
             const auto cat=ins.meta.category;
-            if (fallthrough && (before+ins.length!=point.ip || cat==ZYDIS_CATEGORY_UNCOND_BR ||
-                                terminal_instruction(ins,image.pe.subsystem))) return;
-            found=true;
-            auto mask=point.flags;
-            if (flag_branch(ins)) {
-                const auto cc=condition_set(ins.opcode);
-                mask&=fallthrough ? ~cc : cc;
-                if (!mask) return;
-            } else if (mask!=UINT32_MAX && ins.cpu_flags) {
-                const auto &f=*ins.cpu_flags;
-                const auto changed=f.modified|f.set_0|f.set_1|f.undefined;
-                if (changed) {
-                    mask&=written_flags(image,before,ins,ops,changed,out);
-                    if (!mask) return;
-                    mask=forget(mask,changed);
-                }
-            }
             if (cat==ZYDIS_CATEGORY_CALL) {
                 if (!ins.raw.imm[0].is_relative || ++calls>8) {failed=true;return;}
                 PointerReturns effect;
@@ -1648,7 +1665,8 @@ bool TransferPaths::stores(const Image &image,FilePointers &slots,std::uint32_t 
             }
             enqueue(before,mask,point.choice);
         };
-        if (!paths_to(image,point.ip,out,guards,visit) || !found || failed) return false;
+        proof_inputs(image,point,out,&guards,visit,[&]{failed=true;});
+        if (failed) return false;
     }
     return !defs.empty();
 }
@@ -2467,7 +2485,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                                        const ReturnedPointer *expression,bool group_offsets) const {
     const auto original=input;
     const bool frame_address=capture_record && !input.stack;
-    constexpr unsigned budget=TraceQueue::limit;
+    constexpr unsigned budget=2048;
     TransferTargets out;
     AddressPath initial;
     if (expression && !initial.prepend(*expression)) {
@@ -2510,10 +2528,28 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
     }
     // Only the whole-image pass can ignore purely symbolic offsets.
     // A user-visible path or a concrete evaluation needs exact offsets.
-    TraceQueue queue(!group_offsets || origin || dispatch || expression || capture_record,decoded && decoded->reuse);
+    // Grouping can switch off mid-walk. Keep the hash chosen at entry
+    // so a later exact query still finds all earlier alternatives.
+    const bool hash_delta=!group_offsets || origin || dispatch || expression || capture_record;
+    bool exact_offsets=hash_delta,grouped=false;
+    ProofQueue<State,budget,128,512> queue(budget,decoded && decoded->reuse);
     const auto &size=queue.size;
     auto enqueue=[&](std::uint32_t ip,PointerSource source,std::uint32_t flags,const AddressPath &path) {
-        if (!queue.push(ip,source,flags,path)) out.complete=false;
+        auto key=ip^(ip>>10)^(static_cast<unsigned>(source.reg)*0x9e37u)^
+                 (static_cast<unsigned>(source.offset)>>3)^(path.depth<<4);
+        if (hash_delta) key^=(static_cast<unsigned>(path.delta)>>2)*0x45d9u;
+        const auto same=[&](const State &s,std::uint32_t mask) {
+            if (s.source!=source) return false;
+            if (s.path.delta==path.delta) return s.path.same_loads(path);
+            // An unknown array may share a symbolic base, never a slot value.
+            if (exact_offsets || size<64 || !path.depth || source.stack || source.reg<0 ||
+                (mask&~s.flags) || !s.path.same_loads(path)) return false;
+            grouped=true;
+            return true;
+        };
+        if (!queue.offer(ip,flags,key,same,[&](auto rest,auto head) {
+            return State{ip,rest,source,path,head};
+        })) out.complete=false;
     };
     enqueue(site,input,UINT32_MAX,initial);
     std::string alternate;
@@ -2608,7 +2644,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
     auto imported=[&](std::uint32_t slot,const AddressPath &path,std::uint32_t ip,std::uint32_t flags) {
         if (expression || path.abi || path.spill || !ordinary_import_slot(image,slot)) return false;
         if (flags!=UINT32_MAX && !(flags&flag_states(image,ip,flags,out))) return true;
-        queue.exact=true;
+        exact_offsets=true;
         if (std::find(out.imports.begin(),out.imports.end(),slot)==out.imports.end()) out.imports.push_back(slot);
         return true;
     };
@@ -2625,7 +2661,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
             out.complete=false;
             return;
         }
-        queue.exact=true;
+        exact_offsets=true;
         auto address=std::int64_t(*target)+path.delta;
         for (auto i=path.depth;i;--i) {
             if (address<0 || address>=image.pe.image_size) {out.complete=false;return;}
@@ -2681,8 +2717,9 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
     unsigned suffix=budget,global_queries=0,object_queries=0,guards=32;
     bool unique=true;
     unsigned next_proof=0;
-    for (unsigned cursor=0;cursor<size;++cursor) {
-        const auto &[at,required,wanted,current,link]=queue[cursor];
+    while (const auto *point=queue.next()) {
+        const auto cursor=queue.cursor-1;
+        const auto &[at,required,wanted,current,link]=*point;
         // The ABI qualifier persists through every load and copy.
         // Such a path can explain an origin, never prove an address
         // or import. Drain all other paths in their original order,
@@ -2764,82 +2801,44 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                 }
             }
         }
-        bool found=false;
-        auto step=[&](std::uint32_t ip,bool fallthrough,bool sole) {
-            const auto bytes=image.at(ip,true);
-            if (fallthrough && !frame_address && !wanted.stack && at-ip<=bytes.size()) {
-                auto src=wanted;
-                auto transparent=[&](std::span<const std::uint8_t> code) {
-                    if (required!=UINT32_MAX) return code.size()==1 && code.front()==0x90;
-                    const auto quick=register_step(code);
-                    if (quick.length!=code.size()) return false;
-                    if (quick.destination==src.reg) {
-                        if (quick.copy_from<0) return false;
-                        src.reg=quick.copy_from;
-                    }
-                    return true;
-                };
-                if (transparent(bytes.first(at-ip))) {
-                    found=true;
-                    // After a fork, count straight-line runs as one step to
-                    // leave room for every arm. Hash collisions must never
-                    // decide which source gets visited first. Stop at joins,
-                    // flag dependencies, entries or unclassified operations.
-                    if (!unique) for (unsigned n=1;n<32;++n) {
-                        const auto len=previous(ip);
-                        if (!len || len>ip || root(ip)) break;
-                        bool branch=false;
-                        if (!predecessors(ip,[&](auto){branch=true;}) || branch) break;
-                        const auto data=image.at(ip-len,true);
-                        if (data.size()<len || !transparent(data.first(len))) break;
-                        ip-=len;
-                    }
-                    enqueue(ip,src,required,current);
-                    return;
+        const auto fast=[&](std::uint32_t ip,std::span<const std::uint8_t> bytes) {
+            if (frame_address || wanted.stack || at-ip>bytes.size()) return false;
+            auto src=wanted;
+            auto transparent=[&](std::span<const std::uint8_t> code) {
+                if (required!=UINT32_MAX) return code.size()==1 && code.front()==0x90;
+                const auto quick=register_step(code);
+                if (quick.length!=code.size()) return false;
+                if (quick.destination==src.reg) {
+                    if (quick.copy_from<0) return false;
+                    src.reg=quick.copy_from;
                 }
+                return true;
+            };
+            if (!transparent(bytes.first(at-ip))) return false;
+            // After a fork, count straight-line runs as one step to
+            // leave room for every arm. Hash collisions must never
+            // decide which source gets visited first. Stop at joins,
+            // flag dependencies, entries or unclassified operations.
+            if (!unique) for (unsigned n=1;n<32;++n) {
+                const auto len=previous(ip);
+                if (!len || len>ip || root(ip)) break;
+                bool branch=false;
+                if (!predecessors(ip,[&](auto){branch=true;}) || branch) break;
+                const auto data=image.at(ip-len,true);
+                if (data.size()<len || !transparent(data.first(len))) break;
+                ip-=len;
             }
-            TransferDecode::Data local;
-            const auto *data=decoded ? decoded->read(ip,bytes,local) :
-                intel_decoder().read_data(bytes,local.ins,local.ops) ? &local : nullptr;
-            if (!data) {out.complete=false;return;}
-            const auto &ins=data->ins;
-            const auto &ops=data->ops;
+            enqueue(ip,src,required,current);
+            return true;
+        };
+        auto step=[&](ProofEdge edge) {
+            const auto ip=edge.ip;
+            auto flags=edge.flags;
+            const bool fallthrough=edge.fallthrough,sole=edge.sole;
+            const auto &ins=edge.at.ins;
+            const auto &ops=edge.at.ops;
             const auto m=ins.mnemonic;
             const auto cat=ins.meta.category;
-            if (fallthrough && (ip+ins.length!=at || cat==ZYDIS_CATEGORY_UNCOND_BR ||
-                terminal_instruction(ins,image.pe.subsystem))) return;
-            if (found) unique=false;
-            found=true;
-            auto flags=required;
-            if (flag_branch(ins)) {
-                const auto branch=condition_set(ins.opcode);
-                flags&=fallthrough ? ~branch : branch;
-                if (!flags) return;
-            }
-            if (flags!=UINT32_MAX && ins.cpu_flags) {
-                const auto &f=*ins.cpu_flags;
-                const auto changed=f.modified|f.set_0|f.set_1|f.undefined;
-                if (changed) {
-                    // Only the full write mask is invariant. Consumers
-                    // still intersect it with their own incoming states.
-                    if (data==&local) flags&=written_flags(image,ip,ins,ops,changed,out);
-                    else {
-                        auto &fact=data->written;
-                        if (!fact.ready) {
-                            TransferTargets dependencies;
-                            const auto possible=written_flags(image,ip,ins,ops,changed,dependencies);
-                            fact={possible,dependencies.first_page,dependencies.last_page,dependencies.complete,true};
-                        }
-                        flags&=fact.possible;
-                        out.first_page=std::min(out.first_page,fact.first_page);
-                        out.last_page=std::max(out.last_page,fact.last_page);
-                        out.complete&=fact.complete;
-                    }
-                    if (!flags) return;
-                    flags=forget(flags,changed);
-                }
-            }
-            if (cat==ZYDIS_CATEGORY_CALL) flags=UINT32_MAX;
             if (frame_address && cat!=ZYDIS_CATEGORY_CALL) {
                 // A stack-relative address is useful only in the same
                 // frame. Do not carry it across pushes, pops or realignment.
@@ -2857,7 +2856,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
             if (!wanted.low && !path.abi && cat==ZYDIS_CATEGORY_CALL && ins.raw.imm[0].is_relative &&
                 !image.go_code(ip) && !path.store_barrier &&
                 (wanted.stack ? (wanted.reg==4 || wanted.reg==5) : path.depth!=0) && ++object_queries<=8) {
-                queue.exact=true;
+                exact_offsets=true;
                 auto field=path;
                 if (!wanted.stack || field.load(wanted.offset)) {
                     StoreQuery key{0,wanted.reg,field.delta};
@@ -2892,7 +2891,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                 for (unsigned i=0;i<ins.operand_count;++i) {
                     const auto &v=ops[i];
                     if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                    if (gpr(v.mem.base)==wanted.reg) queue.exact=true;
+                    if (gpr(v.mem.base)==wanted.reg) exact_offsets=true;
                     if (!wanted.low && ins.address_width==64 && v.mem.index==ZYDIS_REGISTER_NONE &&
                         v.mem.segment!=ZYDIS_REGISTER_FS && v.mem.segment!=ZYDIS_REGISTER_GS &&
                         gpr(v.mem.base)==wanted.reg && v.size && !(v.size&7) &&
@@ -3226,7 +3225,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                         return;
                     }
                     if (next.depth && ops[1].mem.base==ZYDIS_REGISTER_RSP && !next.store_barrier) {
-                        queue.exact=true;
+                        exact_offsets=true;
                         const auto slot=next.delta;
                         next.delta=next.after[--next.depth];
                         next.after[next.depth]=0;
@@ -3374,14 +3373,14 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
             }
             push(ip,wanted);
         };
-        if (!paths_to(image,at,out,guards,step) || !found) out.complete=false;
+        proof_inputs(image,*point,out,&guards,step,[&]{out.complete=false;},fast,&unique);
         unique &= size<=cursor+2;
     }
     // A different incoming path may have exposed a base, a matching
     // store or a frame conversion after we grouped a loop. Discard the
     // speculative walk and replay in original order with the full budget.
-    if (queue.grouped) {
-        if (queue.exact || !out.values.empty())
+    if (grouped) {
+        if (exact_offsets || !out.values.empty())
             return resolve(image,slots,site,original,origin,entry,dispatch,expression,false);
         out.complete=false;
     }
