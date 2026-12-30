@@ -419,7 +419,44 @@ def outgoing_cycles(exe, path):
     assert all("mem32[rsp+32]=7" in rows[i] for i in (2, 4)), rows
 
 
+def retried_selector(exe, path):
+    from test_native_switch_closure import emit, fixture
+
+    # A separate unsigned guard re-enters at the MOVZX. The other exit
+    # restores a frame whose RBP anchor precedes the final saved register.
+    data = fixture()
+    emit(data, 0, "55 4889e5 56 4883ec28 4c8d0d f00f0000 85c9 783c")
+    emit(data, 0x14, "0fb611 80fa03 7744 440fb6c2 4f630481 4d01c8 41ffe0")
+    emit(data, 0x30, "0fb65101 80fa03 76e3 eb25")
+    emit(data, 0x50, "4883c428 5e 5d e925000000")
+    emit(data, 0x60, "4883c428 5e 5d c3")
+    emit(data, 0x68, "31c0 ebf4")
+    emit(data, 0x70, "ffc0 ebec")
+    emit(data, 0x80, "31c0 c3")
+    targets = [0x1030, 0x1060, 0x1068, 0x1070]
+    struct.pack_into("<4i", data, 0x400, *(x-0x2000 for x in targets))
+    struct.pack_into("<II", data, 0x98+136, 0x20e0, 24)
+    struct.pack_into("<6I", data, 0x4e0, 0x1000, 0x1080, 0x20a0, 0x1080, 0x1083, 0x20b0)
+    data[0x4a0:0x4ac] = B("01090405 0942 0560 0403 0150")
+    data[0x4b0:0x4b4] = B("01000000")
+    for offset, value in ((0,0), (0x4a5,0x32), (0x253,0x20), (0x236,4), (0x238,0xe7),
+                          (0x238,0xeb), (0x238,0xe4), (0x257,0x26)):
+        altered = data.copy()
+        if offset:
+            altered[offset] = value
+        path.write_bytes(altered)
+        query = "explain entry 128"
+        a, b, c = run(exe, path, [query, "decompile entry 128", query])
+        assert a["lines"] == c["lines"]
+        for answer in (a,b):
+            assert ("switch (" in text(answer)) == (offset == 0), (offset, answer)
+        if not offset:
+            slots = run(exe, path, ["explain 1027[*] 16"])[0]
+            assert [r["rva"] for r in slots["lines"]] == targets, slots
+
+
 def dispatch_order(exe, path):
+    retried_selector(exe, path)
     # A join between LEA and MOVZX retains the resolved targets but loses
     # the byte-table marker. Its block can precede the first marked one.
     # The recursive arm needs a nonvolatile base from that same table.

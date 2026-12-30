@@ -2513,7 +2513,8 @@ std::optional<SwitchTable> resolve(SelectorInputs &source,Window w,std::uint32_t
     // earlier than the selector may rely only on the actual load.
     if (retry_arms) out.loop=physical.recheck(v.ip,*anchor);
     else if (view==SwitchView::Cases && selector_copy && !computed &&
-        (!hoisted || (rva_table && otherwise && *anchor==0)))
+        (!hoisted || (rva_table && otherwise && *anchor==0) ||
+         (relative32 && otherwise && copy && copy->ip==selector_copy && copy->m==ZYDIS_MNEMONIC_MOVZX)))
         out.loop=physical.recheck(selector_copy,*anchor,true);
     else if ((view==SwitchView::Cases || retry_default || separate || carried || incoming || scheduled_bound) &&
         width==4 && !remap && same_base && (computed || same_selector || hoisted))

@@ -1354,7 +1354,9 @@ struct Frame {
         if (image.sysv_abi()) return sysv(image,start,end);
         const auto layout=image.fixed_stack_allocation(jump);
         if (!layout || layout->begin!=start || layout->end!=end) {
-            if (const auto pointer=checked_pointer_frame(image,start,end)) {
+            // Restoration uses the verified allocation and reverse POP
+            // sequence only, even when RBP was set before later pushes.
+            if (const auto pointer=checked_pointer_frame(image,start,end,nullptr,FrameAnchor::AnyVerified)) {
                 f.saved=pointer->saved;
                 f.count=pointer->count;
                 f.bytes=pointer->bytes;
