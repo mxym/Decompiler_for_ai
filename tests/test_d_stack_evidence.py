@@ -287,6 +287,127 @@ def relay_operands(exe, path):
         assert "[in " not in focus and "sub_1000(" not in focus+body, (focus, body)
 
 
+def peer_tail(exe, path):
+    # RCX/RDX/R8 are all read before the split. One path can forward
+    # R9 to an open call. The other returns through a restored tail
+    # which copies a home address, without consuming a fourth input.
+    start = B("4883ec28 4885c9 4885d2 4983f87f 760d 4c89c2")
+    body = start+direct(0xe8, 0x1000+len(start), 0x1030)+B("4883c428 c3 4883c428")
+    body += direct(0xe9, 0x1000+len(body), 0x1040)
+    home = B("488d442408 4889442418 31c0 c3")
+    peer = B("4889d9 4889f2 4c8bc7")
+    for reverse in (False, True):
+        def query(read="", *, peers=2, extra=b""):
+            setups = [B("4889f2 4889d9")+extra]+[peer]*peers
+            if reverse:
+                setups.reverse()
+            rows = view(exe, path, body, setups, target_unwind="01040100 04420000",
+                        children=(B("ff21"), B(read)+home))
+            return rows[-1 if reverse else 0]
+
+        assert query() == "sub_1000(rbx,rdx=rsi,entry.r8)"
+        assert query("4885d2 7403 4585c9") == "sub_1000(rbx,rdx=rsi,entry.r8,entry.r9d)"
+        reload = "4c894c2420 4c8b542420"
+        assert query(reload+" 4d85d2") == "sub_1000(rbx,rdx=rsi,entry.r8,entry.r9)"
+        for row in (query(peers=1), query(extra=FIFTH), query(extra=B("41b904000000")),
+                    query(reload), query("448b542420"), query("4885d2 7404 8b442428")):
+            assert "sub_1000(" not in row, row
+
+
+def tail_tables(exe, path):
+    # The two arms can reach one physical table with distinct home
+    # contents. Reuse its graph, but always replay the incoming state.
+    setup = FIFTH+B("4889d9 488d542430 4c8d442438 4989f1")
+    front, back = B("4883ec28"), B("4883c428")
+    store, home = B("4c894c2430"), B("4c8b542430")
+    def case(n=1, *, sibling=0, left=b"", right=None, load=b"", restore=back, extra=b"",
+             damage=0, alias=False, terminal="", enter_pad=False, pad=640, bridge=False, eh=False):
+        first = 0x1040
+        child = first+(16 if bridge else 0)
+        # Exercise the full entry audit beyond the short signature scan.
+        end = B("90")*pad+extra+back+B("c3")
+        next_tail = child+64*n+((len(end)+(7 if terminal else 0)+15)&-16)
+        def jump(at, code, target=first):
+            seq = code+restore
+            return seq+direct(0xe9, at+len(seq), target)
+
+        parent = front+B("4585c9 4885c9")
+        hot = jump(0x1002+len(parent),left)
+        parent += B("74")+bytes([len(hot)])+hot
+        parent += (back+B("31c0 c3") if right is None else
+                   jump(0x1000+len(parent), right, next_tail if sibling else first))
+        parts = [parent.ljust(first-0x1000,B("cc"))]
+        info = "01040100 04420000"
+        if bridge:
+            parts.append(front+back+direct(0xe9,first+8,child))
+        tables = bytearray()
+        pc0 = child
+        lengths = [n, sibling] if sibling else [n]
+        table_base = 0x2000+12*(len(parts)+len(lengths)+1)
+        for size in lengths:
+            codes = bytearray(B("cc")*(64*size))
+            finish = end
+            stop = pc0+len(codes)+len(finish)
+            if terminal:
+                finish += B("ff15")+struct.pack("<i",0x2160-stop-6)+B("cc")
+            read = B("48890a 8b442450 0301") if alias else B("8b442450 0301 488902")
+            for i in range(size):
+                base = pc0+64*i
+                table = table_base+len(tables)
+                seq = front+load+read+B("418900 410301") if not i else B("0301")
+                seq += B("83e003 4c8d1d")
+                seq += struct.pack("<i",table-base-len(seq)-4)+B("49630483 4c01d8 ffe0")
+                codes[64*i:64*i+len(seq)] = seq
+                for at in (48,56):
+                    dest = base+64
+                    if terminal and i==size-1 and (at==56 or enter_pad):
+                        dest = stop + (6 if at==48 else 0)
+                    q = 64*i+at
+                    codes[q:q+5] = direct(0xe9,base+at,dest)
+                targets = (48, 56, 48, 56+damage)
+                tables += struct.pack("<4i", *(base+x-table for x in targets))
+
+            parts.append(codes+finish)
+            pc0 += (len(parts[-1])+15)&-16
+        owner = pc0
+        pc = owner+4+len(setup)
+        parts.append(B("4883ec48")+setup+direct(0xe8,pc,0x1000)+B("4883c448 c3"))
+        data, entries = program(parts)
+        assert entries[-len(lengths)-1:] == ([child,next_tail,owner] if sibling else [child,owner])
+        struct.pack_into("<I",data,0x98+16,owner)
+        data += tables
+        size = len(tables)+len(parts)*12
+        struct.pack_into("<III",data,0x98+240+48,size,0x2000,size)
+        append_unwind(data,[info]*(len(parts)-2)+[
+            "09040100 04420000 10100000" if eh else info, "01040100 04820000"])
+        if terminal:
+            add_crt_import(data,"ucrtbase.dll",terminal)
+        path.write_bytes(data)
+        cmds = [f"explain call:rva:{pc:x} 1", f"explain {owner:x} 128", f"explain {child:x} 2048"]
+        rows = [text(item) for item in run(exe, path, cmds+cmds[::-1], mode="--session-compact")]
+        assert rows[:3] == rows[3:][::-1], rows[:2]
+        return rows[:2]
+
+    for focus, body in (case(), case(4), case(4, right=b""), case(4, bridge=True),
+                        case(2, right=b"", sibling=2), case(1, right=b"", sibling=3),
+                        case(left=store, load=home), case(4, left=store, right=store, load=home),
+                        case(terminal="abort"), case(4, pad=1060)):
+        assert "sub_1000(rbx,rdx=rsp+48,rsp+56,rsi,mem32[rsp+32]=7)" in focus, focus
+        assert "sub_1000(" in body, body
+
+    # No fifth table or extra transfer credit. No unopened home,
+    # stale incoming slot, extra argument, or reachable trap.
+    for focus, body in (case(5), case(4, right=b"", pad=1060), case(damage=1), case(eh=True),
+                        case(3, right=b"", sibling=2), case(2, right=b"", sibling=3),
+                        case(left=B("44894c2430"), load=home), case(left=B("64")+store, load=home),
+                        case(left=store, right=b"", load=home), case(right=store, load=home),
+                        case(alias=True), case(left=B("4c8d5c2450 41c70301000000")),
+                        case(restore=B("4883c420")), case(extra=B("03442458")),
+                        case(terminal="strlen"), case(terminal="_assert"),
+                        case(terminal="abort", enter_pad=True)):
+        assert "sub_1000(" not in focus+body, (focus, body)
+
+
 def extended_inputs(exe, path):
     # Forward the full integer bank, copy a stack prefix unchanged,
     # then append an immediate or a field read. A possible receiver
@@ -387,6 +508,8 @@ if __name__ == "__main__":
         extended_inputs(exe, path)
         relay_inputs(exe, path)
         relay_operands(exe, path)
+        peer_tail(exe, path)
+        tail_tables(exe, path)
         first_transfers(exe, path)
         sparse_stack(exe, path)
         joined_error(exe, path)

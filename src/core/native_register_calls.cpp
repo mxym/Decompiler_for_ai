@@ -277,6 +277,15 @@ WinRegisterUse WinEntryReads::register_inputs(const Image &image,std::uint32_t t
                  symbol.layout->count==use.count;
     use.partial=!observed && !known;
     use.terminal=!r.normal && r.terminated;
+    // A home address at a tail is an open observation. Completing
+    // that walk must not discard a separate caller trial when each
+    // member is already consumed at its exact width. Keep the trial
+    // open: the site and independent peers must still support it.
+    bool peer_prefix=tail_home && in.caller_trial && trial.peers && !use.declared &&
+        use.partial && r.normal && r.independent_return && !r.indexed && !use.vectors &&
+        use.count==in.count && use.demanded==all && !((r.untraced|r.saved_home)&15u&~all);
+    for (unsigned i=0;peer_prefix && i<use.count;++i)
+        peer_prefix=WinEntryReads::physical_width(r.demanded[i])==use.bits[i];
     if (r.self_scalar) {
         // Only calls back into this exact body are reachable. Every
         // resubmission has independent physical consumers in the body.
@@ -286,7 +295,7 @@ WinRegisterUse WinEntryReads::register_inputs(const Image &image,std::uint32_t t
             (!known && !trial) || r.self_inputs!=use.bits) return {};
         use.self_scalar=r.self_scalar;
         use.closed=true;
-    } else if (tail_home || routed || r.self_call) {
+    } else if ((tail_home && !peer_prefix) || routed || r.self_call) {
         if (r.indexed || !r.normal || use.vectors || use.count<2 || use.count>4 ||
             (use.demanded|routed)!=all || (r.through&15u&~all) ||
             (routed && !std::has_single_bit(routed))) return {};

@@ -798,7 +798,7 @@ struct Entry {
     }
 };
 
-std::optional<U32> audit_end(const Image &image,U32 target) {
+std::optional<U32> audit_end(const Image &image,U32 target,bool &plain) {
     const auto piece=image.runtime_piece(target);
     if (!piece || !piece->win64_unwind || piece->entry!=target || piece->begin!=target ||
         piece->end!=piece->entry_end || piece->end<=target) return {};
@@ -807,6 +807,7 @@ std::optional<U32> audit_end(const Image &image,U32 target) {
     const auto size=std::min<U32>(piece->end-target,65536);
     if (!image.readonly_section(target,size,true) || !image.contiguous_code(target,size) ||
         !image.loader_unchanged(target,size)) return {};
+    plain=target+size==piece->end && !piece->handler_flags && !piece->handler && !piece->handler_data;
     return target+size;
 }
 
@@ -884,6 +885,15 @@ struct EntryFlow {
     WinEntryReads reads{};
     EntryReads registers{false};
     AbiBody::Ptr local;
+    // Each verified tail retains its graph only for this inspection.
+    // The same table reached from two branches pays for both transfers
+    // but occupies one place in the original per-root table allowance.
+    struct Tables {
+        static constexpr unsigned limit=4;
+        unsigned left=limit;
+        std::vector<AbiBody::Ptr> tails;
+    };
+    Tables *tables=nullptr;
     std::vector<bool> seen;
     std::vector<Byte> aliases;
     unsigned unseen=0,level=0,visits=0;
@@ -902,6 +912,7 @@ struct EntryFlow {
     unsigned link_limit=1+work/16;
     std::optional<WinEntryReads> prefix;
     bool late_index=false,padded_import=false,base_status=false,unframed=false;
+    bool table_tail=false,terminal_pad=false;
     std::map<unsigned,Entry> deferred;
     std::map<U32,int> recursive;
     bool recursive_conflict=false,other_transfer=false,first_address=false;
@@ -1573,6 +1584,7 @@ struct EntryFlow {
         const auto mask=static_cast<Byte>(((1u<<(v.size/8))-1)<<(pos%8));
         if (read) {
             const auto live=static_cast<Byte>(mask&s.bytes[i]);
+            if (live && table_tail && (!s.pristine || s.escaped || s.frame_exposed)) reads.complete=false;
             if (live) stack_scalars.address(i,v.size,!(pos%8) && live==mask &&
                 v.actions==ZYDIS_OPERAND_ACTION_READ);
             if (v.actions&ZYDIS_OPERAND_ACTION_READ) reads.bytes[i]|=live;
@@ -1908,7 +1920,8 @@ struct EntryFlow {
             return;
         }
         const auto pc=static_cast<U32>(target);
-        const auto last=audit_end(image,pc);
+        bool plain=false;
+        const auto last=audit_end(image,pc,plain);
         if (!last || (pc<end && *last>first) || (check && abi_at(image,pc).id!=AbiId::Win64)) {
             reads.complete=false;
             return;
@@ -1919,8 +1932,22 @@ struct EntryFlow {
         child.echo_position=echo_position;
         if (!owner) child.links=links;
         child.link_limit=link_limit;
+        if (tables && plain && s.pristine && !s.frame_exposed && !s.scratch_live &&
+            std::ranges::count(s.relative,none)==std::ssize(s.relative)-1 &&
+            abi_at(image,first).id==AbiId::Win64 && abi_at(image,pc).id==AbiId::Win64) {
+            child.tables=tables;
+            auto &tails=tables->tails;
+            const auto it=std::ranges::find(tails,FlowRange{pc,*last},[](const auto &t){return t->range;});
+            if (it!=tails.end()) {
+                if ((*it)->ops.size()>work) {work=0;reads.complete=false;return;}
+                child.local=std::move(*it);
+                tails.erase(it);
+            }
+        }
         child.walk(s,depth+1);
         const auto &more=child.reads;
+        if (tables && child.table_tail && more.complete)
+            tables->tails.push_back(std::move(child.local));
         reads.complete&=more.complete;
         reads.conflict|=more.conflict;
         reads.terminated|=more.terminated;
@@ -1989,9 +2016,9 @@ struct EntryFlow {
     // destinations, but never take its current call annotation as
     // evidence of an input. A conditional table is not a closed set.
     bool dispatch(unsigned id,U32 ip,const Entry &s) {
-        const auto &tables=owner ? owner->switches : local->switches;
-        const auto it=tables.find(ip);
-        if (it!=tables.end()) {
+        const auto &switches=owner ? owner->switches : local->switches;
+        const auto it=switches.find(ip);
+        if (it!=switches.end()) {
             const auto &table=it->second;
             if (owner) {
                 if (table.possible() || table.roots_only || !table.other_local.empty()) return false;
@@ -2478,6 +2505,7 @@ struct EntryFlow {
             reads.nonhome_escape|=s.nonhome_escape;
             if (terminal) {
                 reads.terminated=true;
+                terminal_pad|=end-next==1 && i+2==cfg.instructions.size() && cfg.instructions.back().ip==next;
                 return Route::Done;
             }
         } else if (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) {
@@ -2583,16 +2611,24 @@ struct EntryFlow {
         const auto credit=work;
         if (!owner) {
             const FlowRange range{first,end};
-            local=AbiBody::read(image,range,credit,unframed ? LocalBody::Leaf : LocalBody::Direct,
-                                unframed || depth || path ? 0u : 4u);
+            if (!local) {
+                const auto limit=tables ? tables->left : (unframed || depth || path ? 0u : Tables::limit);
+                local=AbiBody::read(image,range,credit,unframed ? LocalBody::Leaf : LocalBody::Direct,limit);
+                if (tables) tables->left-=std::min(tables->left,unsigned(local->switches.size()));
+            }
             unseen=unsigned(local->ops.size());
+            table_tail=depth && !local->switches.empty();
+            const bool open=local->resume || local->malformed || local->truncated ||
+                local->apx || !local->call_entries.empty();
             if (!local->graph || (check && (!local->ordinary(image) || !local->graph->partition_valid)) ||
-                (unframed && (local->resume || local->malformed ||
-                local->truncated || !local->partial.empty() || local->apx || !local->call_entries.empty()))) {
+                (unframed && (open || !local->partial.empty())) ||
+                (table_tail && (open || !local->graph->partition_valid || local->switch_limited))) {
                 work-=std::min(work,std::max(1u,unseen));
                 reads.conflict=true;
                 return;
             }
+            if (tables && (open || !local->partial.empty() || !local->graph->partition_valid ||
+                           local->switch_limited)) tables=nullptr;
             seen.resize(unseen);
         }
         const auto &cfg=graph();
@@ -2605,6 +2641,12 @@ struct EntryFlow {
         // A stopped prefix also owes every decoded but unvisited row.
         work-=std::min(work,unseen);
         reads.complete&=solved && work && !reads.conflict && (!check || !unseen);
+        // stops() verified the call and its single padding byte.
+        // Another entrance into that byte, or any other unseen row,
+        // cannot supply a closed table in a tail target.
+        if (table_tail && (unseen || !local->partial.empty()))
+            reads.complete&=terminal_pad && unseen==1 && !seen.back() && !joins(end-1) &&
+                (local->partial.empty() || cfg.instructions.back().interrupt);
         if (padded_import) {
             // A CRT assertion can return. Do not close the graph at
             // that call, even if all other paths returned normally.
@@ -2706,14 +2748,17 @@ static WinEntryReads inspect_reads(const Image &image,U32 target,unsigned &work,
                                    bool bounded_indices=false,Byte classify=0,U32 leaf_end=0,
                                    EntryCheck *check=nullptr) {
     if (!work) return {};
-    const auto end=leaf_end ? std::optional{leaf_end} : audit_end(image,target);
+    bool plain=false;
+    const auto end=leaf_end ? std::optional{leaf_end} : audit_end(image,target,plain);
     if (!end) return {};
     auto steps=std::min(work,win64_read_limit);
     const auto allowance=steps;
     if (owner && (owner->ops.empty() || owner->ops.begin()->first!=target || owner->bound!=*end ||
         owner->windowed || owner->fragment || owner->overlap || owner->inferred ||
         !owner->partial.empty() || owner->resume_rva || owner->switch_limited)) return {};
+    EntryFlow::Tables tables;
     EntryFlow audit{image,target,*end,steps,owner};
+    if (plain && !check && !path && !copies && !owner && !classify) audit.tables=&tables;
     audit.path=path;
     audit.check=check;
     audit.private_copies=copies;
