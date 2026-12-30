@@ -2029,7 +2029,10 @@ struct CallerWrites {
     // a raw incoming subscript. Require a local initializer and a
     // positive update on a repeatable path, following complete copies.
     struct Limit {
-        bool variable=false,checked=false;
+        fixed_width::KnownFacts value;
+        std::int64_t checked=Frame::unknown;
+        ZydisRegister root=ZYDIS_REGISTER_NONE;
+        bool variable=false,called=false;
         static bool runtime(const fixed_width::KnownFacts &v) {
             // A widened induction domain can still have a fixed parity
             // and a zero-extended high half. A finite cap or an explicit
@@ -2045,6 +2048,7 @@ struct CallerWrites {
             return (v.known&mask)==stride && v.lo==(v.value&stride) && v.hi==((mask&~stride)|v.lo);
         }
     };
+    using Limits=std::map<std::pair<unsigned,int>,Limit>;
     struct ArrayCounter {
         using Use=InputSSA::Use;
         using Bank=InputSSA::Bank;
@@ -2054,13 +2058,24 @@ struct CallerWrites {
         AbiBudget &work;
         ZydisRegister array;
         std::int64_t depth;
-        std::map<std::pair<unsigned,int>,Limit> &limits;
+        Limits &limits;
         const CallSite &site;
         std::set<unsigned> updates;
         unsigned seed=0;
         std::uint64_t steps=0;
         bool advanced=false;
         const CallerWrites *invoked=nullptr;
+        // Grouped array demands already contain each side of a
+        // comparison. Only uncovered operands need a separate read.
+        Limit &fact(unsigned pos,int id) {
+            auto [it,fresh]=limits.try_emplace(std::pair{pos,id});
+            if (fresh) {
+                const IntegerInputs none;
+                const auto v=entered_register(image,cfg,pos,id,invoked ? invoked->actual : none,work.remaining);
+                it->second.value=v.bounded ? fixed_width::KnownFacts::bottom() : v.value;
+            }
+            return it->second;
+        }
         bool controlled(unsigned pos,ZydisRegister reg,std::int64_t step) {
             const auto &b=cfg.blocks[cfg.owner[pos]];
             const auto read=[&](unsigned i) {
@@ -2115,31 +2130,22 @@ struct CallerWrites {
             }
             const auto id=gpr_number(limit);
             if (id<0 || id==4) return false;
-            auto [it,fresh]=limits.try_emplace(std::pair{b.last-1,id});
-            auto &bound=it->second;
-            if (fresh) {
-                const IntegerInputs none;
-                const auto proof=entered_register(image,cfg,b.last-1,id,invoked ? invoked->actual : none,work.remaining);
-                const auto value=proof.value.slice(a.size);
-                bound.variable=!proof.bounded && Limit::runtime(value);
-            }
-            if (!bound.variable || bound.checked) return bound.variable;
+            auto &bound=fact(b.last-1,id);
+            const auto rhs=bound.value.slice(a.size);
+            if (!Limit::runtime(rhs)) return false;
             if (invoked && repeat==5) {
-                // Equality cannot terminate the loop if the advancing
-                // counter and its limit have conflicting fixed bits.
-                IntegerDemand pair[]={{b.last-1,unsigned(gpr_number(reg))},{b.last-1,unsigned(id)}};
-                if (!entered_registers(image,cfg,pair,invoked->actual,work.remaining)) return false;
-                const auto lhs=pair[0].value.slice(a.size),rhs=pair[1].value.slice(a.size);
-                if (lhs.is_bottom() || rhs.is_bottom() || ((lhs.value^rhs.value)&lhs.known&rhs.known))
-                    return false;
+                // Equality cannot terminate a loop with conflicting fixed bits.
+                const auto lhs=fact(b.last-1,gpr_number(reg)).value.slice(a.size);
+                if (lhs.is_bottom() || ((lhs.value^rhs.value)&lhs.known&rhs.known)) return false;
             }
-            bound.checked=true;
-            bound.variable=false;
-
-            // A countdown widened at the latch can still start from
-            // a literal. Inspect its non-latch inputs through the same
-            // copies and spill checks as the subscript.
-            bound.variable=runtime_input({b.last-1,Bank::Register,id},test.ins->mnemonic!=ZYDIS_MNEMONIC_CMP);
+            // A spill can ignore stores only through this array root or
+            // the specific caller's verified local pointer substitutions.
+            if (bound.checked!=depth || bound.root!=array || bound.called!=bool(invoked)) {
+                bound.root=array;
+                bound.called=invoked!=nullptr;
+                bound.checked=depth;
+                bound.variable=runtime_input({b.last-1,Bank::Register,id},test.ins->mnemonic!=ZYDIS_MNEMONIC_CMP);
+            }
             return bound.variable;
         }
         bool runtime_input(Use use,bool countdown=false) {
@@ -2246,15 +2252,10 @@ struct CallerWrites {
                     if (m==ZYDIS_MNEMONIC_IMUL && dst.size==64 && v.ins->operand_count_visible==3 &&
                         src.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(src.reg.value)>=0 &&
                         v.operands[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v.operands[2].imm.value.s>0) {
-                        const auto part=entered_register(image,cfg,pos,gpr_number(src.reg.value),
-                                                         invoked->actual,work.remaining);
-                        if (part.bounded || part.value.hi>UINT32_MAX || !Limit::runtime(part.value)) return {};
-                    } else {
-                        if (!move && m!=ZYDIS_MNEMONIC_LEA) return {};
-                        const auto cap=entered_register(image,cfg,use.before,unsigned(use.location),
-                                                        invoked->actual,work.remaining);
-                        if (cap.bounded || !Limit::runtime(cap.value)) return {};
-                    }
+                        const auto &part=fact(pos,gpr_number(src.reg.value)).value;
+                        if (part.hi>UINT32_MAX || !Limit::runtime(part)) return {};
+                    } else if ((!move && m!=ZYDIS_MNEMONIC_LEA) ||
+                               !Limit::runtime(fact(use.before,int(use.location)).value)) return {};
                 }
                 if ((invoked || omit!=FunctionCFG::absent) && !v.gprs().read) return {};
                 return {Use{pos,Bank::Validity,0}};
@@ -2299,7 +2300,7 @@ struct CallerWrites {
             return seed+steps>=UINT32_MAX ? 0 : unsigned(seed+steps+1);
         }
     };
-    std::map<std::pair<unsigned,int>,Limit> limits;
+    Limits limits;
     bool prepare_order(const FunctionCFG &cfg) {
         if (order) return true;
         if (!site.projection.work.spend(2*unsigned(cfg.blocks.size()+cfg.parents.size()))) return false;
@@ -2412,7 +2413,8 @@ struct CallerWrites {
         auto [it,first]=indices.try_emplace(pos);
         if (first) {
             auto &work=site.projection.work;
-            std::vector<IntegerDemand> demands{{pos,unsigned(id)}},tests;
+            std::vector<IntegerDemand> demands{{pos,unsigned(id)}};
+            std::vector<std::pair<unsigned,unsigned>> tests;
             // Repeated accesses to the same local array often share a
             // loop counter or limit. Publish the complete set atomically.
             if (!lea && cfg.may_repeat && pos>=prologue &&
@@ -2424,25 +2426,19 @@ struct CallerWrites {
                     if (line.flow!=Flow::Next || indices.contains(i)) continue;
                     const auto view=cfg.micro_ir().read(image,line.ip,line.length);
                     if (!view || !view.ins->operand_count_visible || view.ins->address_width!=64) continue;
-                    // Counter limits share the same SSA graph as the
-                    // array accesses. Keep explicit constants ineligible
-                    // even if widening lost the finite subscript bound.
                     const auto &b=cfg.blocks[cfg.owner[i]];
                     if (b.split() && b.last==i+1 && view.ins->operand_count_visible==2 &&
                         view.operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER && view.operands[0].size>=32) {
                         const auto m=view.ins->mnemonic;
-                        const auto &a=view.operands[0],&c=view.operands[1];
-                        const auto request=[&](const auto &arg) {
-                            const auto r=gpr_number(arg.reg.value);
-                            if (r>=0 && r!=4 && !limits.contains({i,r}))
-                                tests.push_back({i,unsigned(r)});
-                        };
-                        if (m==ZYDIS_MNEMONIC_CMP && c.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                            request(a);
-                            request(c);
-                        } else if (c.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                        const auto &c=view.operands[1];
+                        const bool pair=m==ZYDIS_MNEMONIC_CMP && c.type==ZYDIS_OPERAND_TYPE_REGISTER;
+                        const bool countdown=c.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                             ((m==ZYDIS_MNEMONIC_ADD && c.imm.value.s<0) ||
-                             (m==ZYDIS_MNEMONIC_SUB && c.imm.value.s>0))) request(a);
+                             (m==ZYDIS_MNEMONIC_SUB && c.imm.value.s>0));
+                        if (pair || countdown) for (const auto &arg:view.operands.first(pair ? 2 : 1)) {
+                            const auto r=gpr_number(arg.reg.value);
+                            if (r>=0 && r!=4 && !limits.contains({i,r})) tests.emplace_back(i,r);
+                        }
                     }
                     for (const auto &arg:view.operands.first(view.ins->operand_count_visible)) {
                         if (arg.type!=ZYDIS_OPERAND_TYPE_MEMORY || arg.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
@@ -2455,14 +2451,14 @@ struct CallerWrites {
                 }
             }
             const auto count=demands.size();
-            demands.insert(demands.end(),tests.begin(),tests.end());
+            for (auto [i,r]:tests) demands.push_back({i,r});
             const auto offered=demands.size()>1 ? work.remaining/2 : work.remaining/4;
             auto budget=offered;
             const auto complete=entered_registers(image,cfg,demands,actual,budget);
             work.spend(offered-budget);
             if (complete)
                 for (const auto &d:std::span(demands).subspan(count))
-                    limits[{d.position,int(d.reg)}].variable=Limit::runtime(d.value);
+                    limits[{d.position,int(d.reg)}].value=d.value;
             for (const auto &d:std::span(demands).first(count)) {
                 auto &result=indices[d.position];
                 if (!complete) continue;

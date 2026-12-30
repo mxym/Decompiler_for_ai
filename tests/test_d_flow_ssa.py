@@ -277,6 +277,14 @@ def caller_array_domains(exe, path):
 
     case("conditional")
     case("conditional", caller="48894c2420")
+    # The two arrays share the same depth and latch. A spill reloaded
+    # after an R8 store has not been isolated through RCX or vice versa.
+    for base in ("c6040100", "41c6040000"):
+        for early in (False, True):
+            read = "4c8b5c2408"
+            before = "4889542408 " + (read + base if early else base + read)
+            case("conditional" if early or base == "c6040100" else "unknown",
+                 caller="4c8d442428", before=before, check="4c39d8")
     case("conditional", helper="48635208 85d2 7e12", jump=0x75)
     # Align a known positive signed length down to whole pairs. A
     # narrower literal mask or a missing positivity check is different.
@@ -944,7 +952,14 @@ def restored_registers(exe, path):
     for read in ("418b00", "438b0458", "418b00 438b0458", "438b0458 418b00"):
         verify(matrix(read=read), True, unwind=frame, assumes=True, bounds=True)
         verify(matrix(read=read, step=1), False, unwind=frame)
+    # Reversing the latch operands keeps the paired facts. A narrowed
+    # comparison or an extra unknown step cannot reuse that witness.
+    verify(matrix(compare="4439d2", init="8d1409"), True, unwind=frame, assumes=True, bounds=True)
     for args in (
+        dict(compare="4439d2", init="8d540901"),
+        dict(compare="664139d2"),
+        dict(compare="4939d2"),
+        dict(compare="4439d2", init="8d1409", read="4585c9 7404 4183c201"),
         dict(compare="4539d2"),             # same register
         dict(init="ba77000000"),           # explicit excessive count
         dict(init="8d540901"),             # odd bound, even step
